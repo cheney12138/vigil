@@ -31,6 +31,7 @@ import type {
 } from '../src/ports/index.js';
 // @ts-expect-error -- JS/untyped Pi extension with @ts-nocheck
 import agentPulseBeacon, {
+  consumeHeadlessSteeringSync as consumePiHeadlessSteeringSync,
   evaluatePiCommandGuards,
   HINT_BEACON_TIMEOUT_MS,
   isDangerousBashCommand,
@@ -1058,5 +1059,166 @@ process.stdout.write('RESOLVED:' + String(hint));`,
         `evaluatePiCommandGuards: ${cmd}`,
       ).toBe('deny-rm-rf');
     }
+  });
+});
+
+// ============================================================================
+// 7. Pi Beacon 跨 CWD 消费与活跃运行期实时 soft_inject 轮询/工具结束刷新
+// ============================================================================
+
+describe('Pi beacon — 跨 CWD 消费与活跃运行期实时 steering 注入', () => {
+  it('Pi beacon consumeHeadlessSteeringSync 支持跨 CWD 按 sessionId 消费并隔离其他 sessionId', async () => {
+    const dir = await makeTempDir('vigil-pi-cross-cwd-');
+    const steeringDir = path.join(dir, 'steering');
+    const repoCwd = '/work/project/train_mrn_app_grabticket';
+    const multicaWorkdir = '/multica_workspaces/ws1/49b9b99e/workdir';
+
+    const enqueued = enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'sess-multica-1',
+      mode: 'soft_inject',
+      message: '跨目录实时纠偏',
+      nowMs: 10_000,
+      steeringDir,
+    });
+
+    // 不同 sessionId 不可消费
+    expect(
+      consumePiHeadlessSteeringSync(multicaWorkdir, {
+        callerSessionId: 'sess-multica-2',
+        nowMs: 10_100,
+        steeringDir,
+      }),
+    ).toBeUndefined();
+
+    // 相同 sessionId 可跨目录消费
+    const consumed = consumePiHeadlessSteeringSync(multicaWorkdir, {
+      callerSessionId: 'sess-multica-1',
+      nowMs: 10_200,
+      steeringDir,
+    });
+    expect(consumed?.id).toBe(enqueued.id);
+    expect(consumed?.formattedHookMessage).toContain('跨目录实时纠偏');
+
+    // 二次消费应为空
+    expect(
+      consumePiHeadlessSteeringSync(repoCwd, {
+        callerSessionId: 'sess-multica-1',
+        nowMs: 10_300,
+        steeringDir,
+      }),
+    ).toBeUndefined();
+  });
+
+  it('活跃运行期通过定时轮询与 tool_execution_end 立即 steer 注入 soft_inject，agent_end 停止轮询且保留 hard_brake 给 tool_call', async () => {
+    const dir = await makeTempDir('vigil-pi-live-steer-');
+    const steeringDir = path.join(dir, 'steering');
+    const repoCwd = '/work/project/train_mrn_app_grabticket';
+    const multicaWorkdir = path.join(dir, 'multica_workspaces', 'ws1', '49b9b99e', 'workdir');
+    await mkdir(multicaWorkdir, { recursive: true });
+    await mkdir(steeringDir, { recursive: true });
+
+    const sentMessages: Array<{
+      msg: { customType?: string; content?: string; display?: boolean };
+      options?: { deliverAs?: string };
+    }> = [];
+    const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+    agentPulseBeacon(
+      {
+        on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => handlers.set(name, fn),
+        registerTool: () => undefined,
+        sendMessage: (
+          msg: { customType?: string; content?: string; display?: boolean },
+          options?: { deliverAs?: string },
+        ) => {
+          sentMessages.push({ msg, options });
+        },
+      },
+      {
+        steeringDir,
+        steeringPollIntervalMs: 30,
+      },
+    );
+
+    const ctx = {
+      sessionManager: {
+        getSessionId: () => 'pi-live-1',
+        getSessionFile: () => '/tmp/pi-live-1.jsonl',
+        getCwd: () => multicaWorkdir,
+      },
+    };
+    cleanups.push(() => {
+      handlers.get('agent_end')?.({ aborted: false }, ctx);
+    });
+
+    // 1. 启动活跃运行轮询（不触发 tool_call）
+    handlers.get('before_agent_start')?.({ prompt: '开始执行任务' }, ctx);
+
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'pi-live-1',
+      mode: 'soft_inject',
+      message: '轮询即时注入指令',
+      steeringDir,
+    });
+
+    await viWaitFor(() => sentMessages.length === 1, 'live poller soft_inject');
+    expect(sentMessages[0]?.msg).toMatchObject({
+      customType: 'vigil-headless-steering',
+      display: false,
+    });
+    expect(sentMessages[0]?.msg.content).toContain('轮询即时注入指令');
+    expect(sentMessages[0]?.options).toEqual({ deliverAs: 'steer' });
+
+    // 2. hard_brake + soft_inject 并存时，tool_execution_end 立即刷新 soft_inject，同时保留 hard_brake
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'pi-live-1',
+      mode: 'hard_brake',
+      message: '紧急停止下一次工具调用',
+      steeringDir,
+    });
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'pi-live-1',
+      mode: 'soft_inject',
+      message: '工具结束后立刻纠偏',
+      steeringDir,
+    });
+
+    await handlers.get('tool_execution_end')?.(
+      { toolName: 'subagent', toolCallId: 'sub-1', isError: false },
+      ctx,
+    );
+    expect(sentMessages).toHaveLength(2);
+    expect(sentMessages[1]?.msg.content).toContain('工具结束后立刻纠偏');
+    expect(sentMessages[1]?.options).toEqual({ deliverAs: 'steer' });
+
+    // hard_brake 完好保留，在下次 tool_call 时物理拦截
+    const brakeResult = (await handlers.get('tool_call')?.(
+      { toolName: 'read', toolCallId: 'r-1', input: { path: 'README.md' } },
+      ctx,
+    )) as { block?: boolean; reason?: string } | undefined;
+    expect(brakeResult?.block).toBe(true);
+    expect(brakeResult?.reason).toContain('紧急停止下一次工具调用');
+    expect(sentMessages).toHaveLength(2);
+
+    // 3. agent_end 停止轮询，后续入队不会再被轮询消费
+    handlers.get('agent_end')?.({ aborted: false }, ctx);
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'pi-live-1',
+      mode: 'soft_inject',
+      message: '结束后不应被轮询消费',
+      steeringDir,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(sentMessages).toHaveLength(2);
+    expect(
+      consumePiHeadlessSteeringSync(repoCwd, {
+        callerSessionId: 'pi-live-1',
+        steeringDir,
+      })?.message,
+    ).toBe('结束后不应被轮询消费');
   });
 });

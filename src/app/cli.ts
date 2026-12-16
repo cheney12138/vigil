@@ -74,6 +74,7 @@ import { GitWaveCheckpointAdapter } from '../adapters/git-ground-truth/wave-chec
 import { readImmuneRuleModesSync } from '../adapters/headless-steering/fs-steering-store.js';
 import { createImmuneTraceStore } from '../adapters/smartflow/immune-trace-store.js';
 import { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
+import { HygieneSnoozeStore } from '../adapters/hygiene/hygiene-snooze-store.js';
 import { SqliteTrapMemoryAdapter } from '../adapters/smartflow/trap-memory.js';
 import {
   SqliteCommandBaselinesAdapter,
@@ -1757,6 +1758,12 @@ async function runDaemon(options: CliOptions): Promise<number> {
         `[vigil] runtimeStateStore error: ${error instanceof Error ? errorToString(error) : String(error)}\n`,
       ),
   });
+  const hygieneSnoozeStore = new HygieneSnoozeStore({
+    onError: (error) =>
+      process.stderr.write(
+        `[vigil] hygieneSnoozeStore error: ${error instanceof Error ? errorToString(error) : String(error)}\n`,
+      ),
+  });
   let smartflowSyncer: SmartFlowBackgroundSyncer | undefined;
   const harnessWorkshop = new HarnessWorkshopService({
     resolvePlaybooksForSource: (sourceId) => sourceRegistry.getInstalledHarnessPlaybooks(sourceId),
@@ -1814,6 +1821,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     traceRecorder,
     sourceRegistry,
     runtimeStateStore,
+    hygieneSnoozeStore,
     ...llmConfigHandlers,
     enableCodexAppServer: options.codex,
     codexRoot,
@@ -1833,15 +1841,28 @@ async function runDaemon(options: CliOptions): Promise<number> {
       ),
     onSourceControl: async (control) => {
       const result = await sourceRegistry.applyControl(control);
-      if (
-        result.ok &&
-        (control.op === 'install_harness_pack' ||
+      if (result.ok) {
+        if (control.op === 'set_harness_playbook' && control.playbookId !== undefined) {
+          if (control.enabled === false) {
+            harnessWorkshop.markPlaybookDismissed(control.sourceId, control.playbookId);
+          } else if (control.enabled === true) {
+            harnessWorkshop.clearPlaybookDismissed(control.sourceId, control.playbookId);
+          }
+        } else if (control.op === 'uninstall_harness_pack') {
+          harnessWorkshop.markPlaybookDismissed(control.sourceId);
+        } else if (control.op === 'install_harness_pack') {
+          harnessWorkshop.clearPlaybookDismissed(control.sourceId);
+        }
+
+        if (
+          control.op === 'install_harness_pack' ||
           control.op === 'uninstall_harness_pack' ||
           control.op === 'set_harness_playbook' ||
-          control.op === 'promote_harness_pack_top')
-      ) {
-        harnessWorkshop.syncLocalPlaybookStates();
-        void harnessWorkshop.refresh();
+          control.op === 'promote_harness_pack_top'
+        ) {
+          harnessWorkshop.syncLocalPlaybookStates();
+          void harnessWorkshop.refresh();
+        }
       }
       return result;
     },

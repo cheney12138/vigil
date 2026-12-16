@@ -216,6 +216,7 @@ export interface Episode {
   readonly evidenceLevel: EvidenceLevel;
   readonly touchedFiles: readonly string[];
   readonly inspectedFiles: readonly string[];
+  readonly fileLastMutatedAt?: Readonly<Record<string, number>>;
   readonly probeCount: number;
   readonly verifyPassCount: number;
   readonly verifyFailCount: number;
@@ -254,6 +255,7 @@ export interface FileChangeSummary {
   readonly removedLines: number;
   readonly symbols: readonly string[];
   readonly editCount: number;
+  readonly lastMutatedAt?: number;
   /** True when this file or its line delta was reconciled from read-only Git worktree truth. */
   readonly fromGit?: boolean;
 }
@@ -464,6 +466,72 @@ export interface SessionHygieneReason {
   readonly detail: string;
 }
 
+export type HygieneRecommendedAction = 'none' | 'compact' | 'new_session';
+export type HygieneDecisionSeverity = 'none' | 'passive' | 'gentle' | 'advisory' | 'urgent';
+export type HygieneSuppressedReason =
+  | 'healthy'
+  | 'running_silent'
+  | 'below_threshold'
+  | 'headless_surface'
+  | 'snoozed_by_user'
+  | 'false_positive_muted'
+  | 'post_compaction_grace'
+  | 'global_network_congestion'
+  | 'cold_cache_disabled';
+
+export interface SessionHygieneSurfaceFlags {
+  readonly collapsedPill: boolean;
+  readonly completionPeek: boolean;
+  readonly runningCardStrip: boolean;
+  readonly settledCardCallout: boolean;
+}
+
+export interface SessionHygieneEvidenceLine {
+  readonly label: string;
+  readonly current: string;
+  readonly threshold: string;
+  readonly triggered: boolean;
+}
+
+export interface SessionHygieneCopy {
+  readonly badgeTitle: string;
+  readonly cardTitle: string;
+  readonly compactTitle: string;
+  readonly explanation: string;
+  readonly primaryActionTitle: string;
+  readonly secondaryActionTitle?: string;
+  readonly evidenceLines: readonly SessionHygieneEvidenceLine[];
+}
+
+export interface SessionHygieneDecision {
+  readonly decisionVersion: 1;
+  readonly recommendedAction: HygieneRecommendedAction;
+  readonly severity: HygieneDecisionSeverity;
+  readonly guidanceTier?: HygieneGuidanceTier;
+  readonly primaryReasonCode?: SessionHygieneReasonCode;
+  readonly suppressedReason?: HygieneSuppressedReason;
+  readonly reclaimableTokens?: number;
+  readonly effectiveWindowTokens?: number;
+  readonly compactionRetentionRatio?: number;
+  readonly surfaces: SessionHygieneSurfaceFlags;
+  readonly copy: SessionHygieneCopy;
+  readonly evidence: {
+    readonly metrics: Readonly<Record<string, number>>;
+    readonly thresholds: Readonly<Record<string, number>>;
+  };
+}
+
+export interface SessionHygieneSuppressionInput {
+  readonly mode: 'session' | 'false_positive' | 'cooldown';
+  readonly suppressedAt: number;
+  readonly suppressedAtTurn: number;
+  readonly suppressedContextRatio?: number;
+  readonly untilTurn?: number;
+  readonly untilTs?: number;
+  readonly compactionCountAtSuppression?: number;
+  readonly completionPeekShownCount?: number;
+}
+
 /** Pure data snapshot produced by a read-only SessionFootprintProbePort adapter. */
 export interface SessionDiskFootprint {
   /** Primary session transcript/DB file size in bytes (0 if unknown). */
@@ -521,6 +589,21 @@ export interface ArchivedHygieneBaseline {
   readonly pendingToolCallIds?: readonly string[];
   readonly lastTurnAnchorTs?: number;
   readonly pendingStartAnchoredNote?: { readonly startTs: number; readonly out: number };
+  readonly lastPreCompactionTokens?: number;
+  readonly compactionRetentionRatio?: number;
+  readonly turnCountAtLastCompaction?: number;
+  readonly promptCount?: number;
+  readonly lastStepContextTokens?: number;
+  readonly lastLlmStepTs?: number;
+  readonly prefixRetentionRatio?: number;
+  readonly trailingPrefixMissStreak?: number;
+  readonly hadPrefixThrashBeforeCompaction?: boolean;
+  readonly hadPrefixThrashInWindow?: boolean;
+  readonly activeWindowPromptImageCount?: number;
+  readonly activeWindowImagePaths?: readonly string[];
+  readonly confirmedImagePaths?: readonly string[];
+  readonly pendingImageCalls?: readonly { readonly callId: string; readonly path: string }[];
+  readonly explicitLatencySampleCount?: number;
   /** Fact ID of an opening prompt kept in ledger[0] after already being folded. */
   readonly skipFactId?: string;
 }
@@ -533,6 +616,14 @@ export interface SessionHygieneTelemetry {
   readonly contextFillRatio?: number;
   readonly postCompactionFloorTokens?: number;
   readonly postCompactionFloorRatio?: number;
+  readonly lastPreCompactionTokens?: number;
+  readonly compactionRetentionRatio?: number;
+  readonly turnCountAtLastCompaction?: number;
+  readonly lastStepContextTokens?: number;
+  readonly prefixRetentionRatio?: number;
+  readonly trailingPrefixMissStreak?: number;
+  readonly hadPrefixThrashBeforeCompaction?: boolean;
+  readonly explicitLatencySampleCount?: number;
   /** Median prompt-cache hit ratio over recent active-window steps (`cacheRead / (uncached + cacheRead)`). */
   readonly recentCacheHitRatio?: number;
   /** Cumulative uncached prefill tokens over recent consecutive active-window steps (excluding cold post-compaction / post-idle steps). */
@@ -565,6 +656,9 @@ export interface SessionHygieneReport {
   readonly contextFillRatio?: number;
   readonly postCompactionFloorRatio?: number;
   readonly postCompactionFloorTokens?: number;
+  readonly lastPreCompactionTokens?: number;
+  readonly compactionRetentionRatio?: number;
+  readonly prefixRetentionRatio?: number;
   readonly recentCacheHitRatio?: number;
   readonly recentUncachedTokens?: number;
   readonly activeWindowImageCount?: number;
@@ -580,6 +674,8 @@ export interface SessionHygieneReport {
   readonly idleMinutes?: number;
   /** Optional traceable decision ledger ID linked to `immune_traces`. */
   readonly traceId?: string;
+  /** Authoritative Single-Source-of-Truth causal decision contract. */
+  readonly decision?: SessionHygieneDecision;
 }
 
 export type SilentRiskCode =
@@ -674,6 +770,7 @@ export interface TurnProjection {
   readonly toolsUsed: Readonly<Record<string, number>>;
   readonly touchedFiles: readonly string[];
   readonly inspectedFiles: readonly string[];
+  readonly fileLastMutatedAt?: Readonly<Record<string, number>>;
   readonly activeAlertCount: number;
   /** 纯确定性内容指纹（无 I/O），用于本地磁盘缓存键，避免相同内容重复调 LLM */
   readonly contentHash: string;
@@ -904,6 +1001,7 @@ export interface WaveWorkerSummary {
   readonly microSteps: readonly TurnMicroStep[];
   readonly touchedFiles: readonly string[];
   readonly inspectedFiles: readonly string[];
+  readonly fileLastMutatedAt?: Readonly<Record<string, number>>;
   readonly steeringGuidance?: SteeringGuidance;
   readonly multicaIssue?: MulticaIssueContext;
   readonly stalledDetail?: string;
@@ -1282,6 +1380,7 @@ export interface AssetWorkbenchSnapshot {
   readonly idleBudgetStatus: DistillIdleBudgetStatus;
   readonly livePrompts: readonly LiveDistillPrompt[];
   readonly unreadCandidateCount: number;
+  readonly unreadCandidateIds?: readonly string[];
   readonly observability?: DistilledObservabilitySnapshot;
 }
 
@@ -1445,6 +1544,7 @@ export interface ImmuneTraceEvidence {
   readonly summary: string;
   readonly metrics?: Readonly<Record<string, ImmuneMetricScalar>>;
   readonly thresholds?: Readonly<Record<string, ImmuneMetricScalar>>;
+  readonly guidanceTier?: HygieneGuidanceTier;
   readonly errorFingerprint?: string;
   readonly commandNormalized?: string;
   readonly affectedFiles?: readonly string[];
@@ -1452,6 +1552,7 @@ export interface ImmuneTraceEvidence {
 
 export interface ImmuneCounterfactualResult {
   readonly status: ImmuneCounterfactualStatus;
+  readonly outcomeCode?: HygieneSessionOutcome;
   readonly evaluatedAt?: number;
   readonly extraFailureSteps?: number;
   readonly extraWastedMs?: number;
@@ -1723,6 +1824,7 @@ export interface SessionHygieneAuditEvent {
   readonly activeWindowImageCount?: number;
   readonly userFeedback: ImmuneUserFeedback;
   readonly counterfactualStatus: ImmuneCounterfactualStatus;
+  readonly outcomeCode?: HygieneSessionOutcome;
   readonly extraWastedMs?: number;
   readonly note?: string;
 }

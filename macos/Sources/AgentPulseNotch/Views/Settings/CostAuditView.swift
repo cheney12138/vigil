@@ -284,6 +284,7 @@ struct CostAuditView: View {
                 }
 
                 guardrailsSection
+                overloadPeekSettingsSection
                 historyDetailsSection
 
             case .sessionHygieneAudit:
@@ -638,9 +639,9 @@ struct CostAuditView: View {
                 VigilSettingsDivider()
 
                 guardrailToggleRow(
-                    title: "长对话缓存失效或上下文过长前提前提醒",
-                    description: "长对话缓存过期前提醒开新窗",
-                    tooltip: "超过 12 万字的对话闲置超过 10 分钟后继续追问会从头重算变慢；灵动岛会提前提醒一键复制摘要开新对话。\n覆盖：全部已接入工具",
+                    title: "长对话闲置变冷后提醒开新窗",
+                    description: "仅在长对话闲置超时导致缓存过期后，在卡片内温和提示",
+                    tooltip: "仅当超过 12 万字的对话闲置超过 10 分钟、缓存已失效时，在展开卡片内温和提示一键复制摘要开新对话，不会主动弹窗打断。\n覆盖：全部已接入工具",
                     evidence: coldEvidence,
                     evidenceIsActiveHit: card.coldCacheHandoffCount > 0,
                     isOn: Binding(
@@ -649,6 +650,22 @@ struct CostAuditView: View {
                     )
                 )
             }
+        }
+    }
+
+    private var overloadPeekSettingsSection: some View {
+        VigilSettingsSection("顶栏完成条附带提示") {
+            guardrailToggleRow(
+                title: "上下文过载时附带换窗建议",
+                description: "仅在压缩难腾出空间或连续报错时，于任务完成条底部附带建议，每会话最多一次",
+                tooltip: "可与「完成后弹出简要提示」独立关闭；关闭后不会在顶栏任务完成条附带换窗建议，展开卡片内仍可按需查看。",
+                evidence: nil,
+                evidenceIsActiveHit: false,
+                isOn: Binding(
+                    get: { store.hygieneOverloadPeekEnabled },
+                    set: { store.setHygieneOverloadPeekEnabled($0) }
+                )
+            )
         }
     }
 

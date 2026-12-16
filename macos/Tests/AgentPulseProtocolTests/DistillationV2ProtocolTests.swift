@@ -219,6 +219,7 @@ final class DistillationV2ProtocolTests: XCTestCase {
             idleBudgetStatus,
             liveDistillPrompts,
             unreadCandidateCount,
+            unreadCandidateIds,
             _,
             ts
         ) = message else {
@@ -228,6 +229,7 @@ final class DistillationV2ProtocolTests: XCTestCase {
         XCTAssertNil(lastDecision)
         XCTAssertEqual(ts, 1760000100000)
         XCTAssertEqual(unreadCandidateCount, 3)
+        XCTAssertNil(unreadCandidateIds)
 
         let cand = try XCTUnwrap(candidates.first)
         XCTAssertEqual(cand.detectorId, "approval_reject_exact")
@@ -325,6 +327,7 @@ final class DistillationV2ProtocolTests: XCTestCase {
             idleBudgetStatus,
             liveDistillPrompts,
             unreadCandidateCount,
+            unreadCandidateIds,
             _,
             ts
         ) = message else {
@@ -340,6 +343,7 @@ final class DistillationV2ProtocolTests: XCTestCase {
         XCTAssertNil(idleBudgetStatus)
         XCTAssertNil(liveDistillPrompts)
         XCTAssertNil(unreadCandidateCount)
+        XCTAssertNil(unreadCandidateIds)
 
         let cand = try XCTUnwrap(candidates.first)
         XCTAssertNil(cand.detectorId)
@@ -768,5 +772,114 @@ final class DistillationV2ProtocolTests: XCTestCase {
             }
         }
         XCTAssertEqual(sentTypes, ["legacy_audit_action", "get_snapshot", "get_snapshot"])
+    }
+
+    func testDecodesUnreadCandidateIdsAndManagesFreshHighlightLifecycle() throws {
+        let jsonWithUnreadIds = """
+        {
+          "type": "asset_candidates_update",
+          "ts": 1760000500000,
+          "unreadCandidateCount": 2,
+          "unreadCandidateIds": ["cand-new-1", "cand-new-2", "cand-stale"],
+          "assetCandidates": [
+            {
+              "id": "cand-old-1",
+              "fingerprint": "fp-old-1",
+              "projectName": "agentBuild",
+              "title": "存量规则",
+              "draftContent": "old rule",
+              "targetPath": "/tmp/AGENTS.md",
+              "displayTargetPath": "AGENTS.md",
+              "latestAt": 1760000100000
+            },
+            {
+              "id": "cand-new-1",
+              "fingerprint": "fp-new-1",
+              "projectName": "agentBuild",
+              "title": "新规则一",
+              "draftContent": "new rule 1",
+              "targetPath": "/tmp/AGENTS.md",
+              "displayTargetPath": "AGENTS.md",
+              "latestAt": 1760000300000
+            },
+            {
+              "id": "cand-new-2",
+              "fingerprint": "fp-new-2",
+              "projectName": "agentBuild",
+              "title": "新规则二",
+              "draftContent": "new rule 2",
+              "targetPath": "/tmp/AGENTS.md",
+              "displayTargetPath": "AGENTS.md",
+              "latestAt": 1760000400000
+            }
+          ]
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(IpcServerMessage.self, from: Data(jsonWithUnreadIds.utf8))
+        guard case let .assetCandidatesUpdate(
+            decodedCandidates,
+            _, _, _, _, _, _, _,
+            decodedUnreadCount,
+            decodedUnreadIds,
+            _, _
+        ) = decoded else {
+            return XCTFail("Expected .assetCandidatesUpdate")
+        }
+        XCTAssertEqual(decodedCandidates.count, 3)
+        XCTAssertEqual(decodedUnreadCount, 2)
+        XCTAssertEqual(decodedUnreadIds, ["cand-new-1", "cand-new-2", "cand-stale"])
+
+        let (store, _) = makeConnectedStore()
+        defer { store.setConnectedRunningForTesting(false) }
+
+        store.handle(decoded)
+        // 只保留当前有效候选里的未读 ID
+        XCTAssertEqual(store.unreadDistillCandidateIds, Set(["cand-new-1", "cand-new-2"]))
+        XCTAssertEqual(store.unreadDistillCandidateCount, 2)
+        XCTAssertTrue(store.highlightedFreshCandidateIds.isEmpty)
+
+        // 标记已读：清空未读计数与未读集合，并转入 highlightedFreshCandidateIds 保留本次审阅高亮
+        store.markDistillCandidatesSeen()
+        XCTAssertEqual(store.unreadDistillCandidateCount, 0)
+        XCTAssertTrue(store.unreadDistillCandidateIds.isEmpty)
+        XCTAssertEqual(store.highlightedFreshCandidateIds, Set(["cand-new-1", "cand-new-2"]))
+
+        // 乐观决策移除某条候选时，同步清理其高亮标记
+        store.submitAssetDecision(candidateId: "cand-new-2", action: .dismiss)
+        XCTAssertEqual(store.highlightedFreshCandidateIds, Set(["cand-new-1"]))
+
+        // 主动清空全部新规则高亮
+        store.clearHighlightedFreshCandidates()
+        XCTAssertTrue(store.highlightedFreshCandidateIds.isEmpty)
+
+        // 传入 unreadCandidateIds 且 unreadCandidateCount == nil 时，未读数以有效交集为准
+        store.handle(.assetCandidatesUpdate(
+            assetCandidates: [decodedCandidates[0], decodedCandidates[1]],
+            lastDecision: nil,
+            unreadCandidateCount: nil,
+            unreadCandidateIds: ["cand-new-1", "missing-id"],
+            ts: 1760000600000
+        ))
+        XCTAssertEqual(store.unreadDistillCandidateIds, Set(["cand-new-1"]))
+        XCTAssertEqual(store.unreadDistillCandidateCount, 1)
+
+        // 旧版 daemon 缺省 unreadCandidateIds 时，按 latestAt 降序兜底取前 unreadCandidateCount 条
+        let (legacyStore, _) = makeConnectedStore()
+        defer { legacyStore.setConnectedRunningForTesting(false) }
+        legacyStore.handle(.assetCandidatesUpdate(
+            assetCandidates: decodedCandidates,
+            lastDecision: nil,
+            unreadCandidateCount: 1,
+            unreadCandidateIds: nil,
+            ts: 1760000700000
+        ))
+        XCTAssertEqual(legacyStore.unreadDistillCandidateIds, Set(["cand-new-2"]))
+        XCTAssertEqual(legacyStore.unreadDistillCandidateCount, 1)
+
+        // requestOpenAutoCaptureFeed 递增 nonce
+        let prevNonce = store.openAutoCaptureFeedNonce
+        store.requestOpenAutoCaptureFeed()
+        XCTAssertEqual(store.openAutoCaptureFeedNonce, prevNonce &+ 1)
     }
 }

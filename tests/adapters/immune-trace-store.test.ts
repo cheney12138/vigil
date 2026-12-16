@@ -493,4 +493,137 @@ describe('SqliteImmuneTraceStore & recordImmuneTraceBestEffort', () => {
     const reader = new SqliteImmuneTraceStore({ dbPath: explicitDb });
     expect(reader.getById('best-effort-ok')?.traceId).toBe('best-effort-ok');
   });
+
+  it('persists and restores guidanceTier and outcomeCode across SQLite reopen and migrates legacy tables safely', () => {
+    const dir = makeTempDir('immune-hygiene-roundtrip-');
+    const dbPath = join(dir, 'trace.db');
+
+    // 1. Fresh DB round-trip across reopen
+    const writer = new SqliteImmuneTraceStore({ dbPath });
+    writer.record(
+      makeTrace({
+        traceId: 'hyg-rt-1',
+        category: 'hygiene',
+        ruleId: 'context_fill_high',
+        evidence: {
+          citedFactIds: [],
+          summary: '建议 /compact',
+          guidanceTier: 'compact_recoverable',
+          thresholds: { compactFillRatio: 0.85, rolloverFloorRatio: 0.5 },
+        },
+        counterfactual: {
+          status: 'pending',
+          outcomeCode: 'pending',
+        },
+      }),
+    );
+
+    const reopened1 = new SqliteImmuneTraceStore({ dbPath });
+    const initial = reopened1.getById('hyg-rt-1');
+    expect(initial?.evidence.guidanceTier).toBe('compact_recoverable');
+    expect(initial?.counterfactual.outcomeCode).toBe('pending');
+
+    expect(
+      reopened1.updateCounterfactual('hyg-rt-1', {
+        status: 'confirmed_waste',
+        outcomeCode: 'adopted_compacted',
+        evaluatedAt: 1_700_000_050_000,
+        note: 'compacted',
+      }),
+    ).toBe(true);
+
+    const reopened2 = new SqliteImmuneTraceStore({ dbPath });
+    const settled = reopened2.getById('hyg-rt-1');
+    expect(settled?.evidence.guidanceTier).toBe('compact_recoverable');
+    expect(settled?.counterfactual.status).toBe('confirmed_waste');
+    expect(settled?.counterfactual.outcomeCode).toBe('adopted_compacted');
+
+    // 2. Legacy DB without cf_outcome_code column
+    const legacyDbPath = join(dir, 'legacy-trace.db');
+    const rawDb = new DatabaseSync(legacyDbPath);
+    try {
+      rawDb.exec(`
+        CREATE TABLE immune_traces (
+          trace_id               TEXT PRIMARY KEY,
+          timestamp              INTEGER NOT NULL,
+          session_id             TEXT NOT NULL,
+          wave_id                TEXT,
+          agent                  TEXT NOT NULL,
+          project_key            TEXT,
+          rule_id                TEXT NOT NULL,
+          category               TEXT NOT NULL,
+          mode                   TEXT NOT NULL,
+          evidence_json          TEXT NOT NULL,
+          cf_status              TEXT NOT NULL DEFAULT 'pending',
+          cf_evaluated_at        INTEGER,
+          cf_extra_failure_steps INTEGER,
+          cf_extra_wasted_ms     INTEGER,
+          cf_note                TEXT,
+          user_feedback          TEXT NOT NULL DEFAULT 'none',
+          feedback_note          TEXT,
+          feedback_at            INTEGER
+        );
+      `);
+      rawDb
+        .prepare(
+          `INSERT INTO immune_traces (
+            trace_id, timestamp, session_id, agent, rule_id, category, mode, evidence_json, cf_status, user_feedback
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          'legacy-1',
+          1_700_000_000_000,
+          'sess-leg',
+          'pi',
+          'compaction_floor_high',
+          'hygiene',
+          'alert',
+          JSON.stringify({ citedFactIds: [], summary: 'legacy' }),
+          'pending',
+          'none',
+        );
+    } finally {
+      rawDb.close();
+    }
+
+    const legacyStore = new SqliteImmuneTraceStore({ dbPath: legacyDbPath });
+    // Read before migration works cleanly
+    const legacyRow = legacyStore.getById('legacy-1');
+    expect(legacyRow?.traceId).toBe('legacy-1');
+    expect(legacyRow?.counterfactual.outcomeCode).toBeUndefined();
+
+    // Write / update triggers safe ALTER TABLE migration
+    expect(
+      legacyStore.updateCounterfactual('legacy-1', {
+        status: 'confirmed_waste',
+        outcomeCode: 'adopted_rolled_over',
+        evaluatedAt: 1_700_000_600_000,
+      }),
+    ).toBe(true);
+    legacyStore.record(
+      makeTrace({
+        traceId: 'legacy-migrated-2',
+        category: 'hygiene',
+        ruleId: 'memory_drift_compounded',
+        evidence: {
+          citedFactIds: [],
+          summary: 'urgent rollover',
+          guidanceTier: 'urgent_rollover',
+        },
+        counterfactual: {
+          status: 'pending',
+          outcomeCode: 'pending',
+        },
+      }),
+    );
+
+    const legacyReopened = new SqliteImmuneTraceStore({ dbPath: legacyDbPath });
+    expect(legacyReopened.getById('legacy-1')?.counterfactual.outcomeCode).toBe(
+      'adopted_rolled_over',
+    );
+    expect(legacyReopened.getById('legacy-migrated-2')?.evidence.guidanceTier).toBe(
+      'urgent_rollover',
+    );
+    expect(legacyReopened.getById('legacy-migrated-2')?.counterfactual.outcomeCode).toBe('pending');
+  });
 });

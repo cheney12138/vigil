@@ -1472,6 +1472,42 @@ struct ApprovalDiffReviewView: View {
                     .padding(.vertical, 7)
                 }
             }
+
+            if let snapshot = session.snapshot, snapshot.hiddenNoiseFileCount > 0 {
+                hiddenNoiseFooterStrip(count: snapshot.hiddenNoiseFileCount)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func hiddenNoiseFooterStrip(count: Int) -> some View {
+        let stagesAll = session.target?.stagesAll == true
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(PulsePalette.hairline)
+                .frame(height: 1)
+
+            HStack(spacing: 5) {
+                Image(systemName: stagesAll ? "exclamationmark.triangle" : "line.3.horizontal.decrease")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(stagesAll ? PulsePalette.amber.opacity(0.85) : PulsePalette.metaText)
+
+                Text("已过滤 \(count) 个缓存/隐藏目录文件")
+                    .font(NotchTypography.microBadge)
+                    .foregroundStyle(PulsePalette.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.02))
+            .help(
+                stagesAll
+                    ? "检测到 git add . / -A，可能暂存这些缓存或隐藏目录文件，建议检查 .gitignore"
+                    : "已自动过滤未追踪的构建缓存与工具隐藏目录文件"
+            )
         }
     }
 

@@ -246,10 +246,12 @@ final class SessionHygieneTests: XCTestCase {
         let decodedCache = try decoder.decode(SessionHygieneReasonCode.self, from: Data("\"cache_thrashing\"".utf8))
         let decodedMultimodal = try decoder.decode(SessionHygieneReasonCode.self, from: Data("\"multimodal_bloat\"".utf8))
         let decodedCompound = try decoder.decode(SessionHygieneReasonCode.self, from: Data("\"multi_watch_compounded\"".utf8))
+        let decodedColdCache = try decoder.decode(SessionHygieneReasonCode.self, from: Data("\"idle_cache_cold\"".utf8))
         let decodedUnknown = try decoder.decode(SessionHygieneReasonCode.self, from: Data("\"unrecognized_future_code\"".utf8))
         XCTAssertEqual(decodedCache, .cacheThrashing)
         XCTAssertEqual(decodedMultimodal, .multimodalBloat)
         XCTAssertEqual(decodedCompound, .multiWatchCompounded)
+        XCTAssertEqual(decodedColdCache, .idleCacheCold)
         XCTAssertEqual(decodedUnknown, .unknown)
 
         // Codable round-trip & Equatable preserve V4 fields
@@ -543,12 +545,53 @@ final class SessionHygieneTests: XCTestCase {
             userDefaults: defaults
         )
 
+        // 1. Cooldown mode with explicit turns lasts N turns.
         XCTAssertFalse(store.isSessionHygieneSnoozed(sessionId: "sess-1", currentTurnCount: 5))
-        store.snoozeSessionHygiene(sessionId: "sess-1", currentTurnCount: 5)
+        store.snoozeSessionHygiene(
+            sessionId: "sess-1",
+            currentTurnCount: 5,
+            compactionCount: 1,
+            mode: "cooldown",
+            turns: 3,
+            durationMs: 60_000
+        )
         XCTAssertTrue(store.isSessionHygieneSnoozed(sessionId: "sess-1", currentTurnCount: 5))
         XCTAssertTrue(store.isSessionHygieneSnoozed(sessionId: "sess-1", currentTurnCount: 6))
         XCTAssertTrue(store.isSessionHygieneSnoozed(sessionId: "sess-1", currentTurnCount: 7))
         XCTAssertFalse(store.isSessionHygieneSnoozed(sessionId: "sess-1", currentTurnCount: 8))
+
+        // 2. Default session snooze suppresses across turns, then resets when compactionCount increments.
+        store.snoozeSessionHygiene(sessionId: "sess-session", currentTurnCount: 5, compactionCount: 2)
+        let sameCompactionReport = SessionHygieneReport(
+            sessionId: "sess-session",
+            level: "rollover_recommended",
+            headline: "建议开新窗",
+            summary: "底噪偏高",
+            compactionCount: 2,
+            turnCount: 25
+        )
+        let incrementedCompactionReport = SessionHygieneReport(
+            sessionId: "sess-session",
+            level: "rollover_recommended",
+            headline: "建议开新窗",
+            summary: "底噪偏高",
+            compactionCount: 3,
+            turnCount: 26
+        )
+        XCTAssertTrue(store.isSessionHygieneSnoozed(for: sameCompactionReport))
+        XCTAssertFalse(store.isSessionHygieneSnoozed(for: incrementedCompactionReport))
+
+        // 3. False-positive mute stays permanent even after new compactions.
+        store.markSessionHygieneFalsePositive(sessionId: "sess-fp", compactionCount: 2)
+        let fpAfterCompaction = SessionHygieneReport(
+            sessionId: "sess-fp",
+            level: "rollover_recommended",
+            headline: "建议开新窗",
+            summary: "底噪偏高",
+            compactionCount: 5,
+            turnCount: 40
+        )
+        XCTAssertTrue(store.isSessionHygieneSnoozed(for: fpAfterCompaction))
 
         let tempDir = try makeTempDir()
         let tempPng = tempDir.appendingPathComponent("capture.png")
@@ -676,15 +719,45 @@ final class SessionHygieneTests: XCTestCase {
             trashablePaths: ["/tmp/temp-1.png", "/tmp/temp-2.png"]
         )
 
-        // Running live capsule: only rollover_recommended renders; healthy and watch stay hidden.
-        XCTAssertNil(WaveCard.sessionHygieneLivePillText(for: healthyHeavyTempHygiene))
-        XCTAssertNil(WaveCard.sessionHygieneLivePillText(for: watchHygiene))
-        XCTAssertEqual(WaveCard.sessionHygieneLivePillText(for: rolloverHygiene), "建议收口后换窗")
+        // Running waves NEVER show settled hygiene callouts, regardless of hygiene severity.
+        XCTAssertFalse(WaveCard.shouldShowSettledHygieneCallout(
+            wave: makeWave(id: "w-run-healthy", isRunning: true, sessionHygiene: healthyHeavyTempHygiene),
+            isFocusCard: true,
+            coldCacheAlertEnabled: true,
+            isSnoozed: false
+        ))
+        XCTAssertFalse(WaveCard.shouldShowSettledHygieneCallout(
+            wave: makeWave(id: "w-run-watch", isRunning: true, sessionHygiene: watchHygiene),
+            isFocusCard: true,
+            coldCacheAlertEnabled: true,
+            isSnoozed: false
+        ))
+        XCTAssertFalse(WaveCard.shouldShowSettledHygieneCallout(
+            wave: makeWave(id: "w-run-rollover", isRunning: true, sessionHygiene: rolloverHygiene),
+            isFocusCard: true,
+            coldCacheAlertEnabled: true,
+            isSnoozed: false
+        ))
 
-        // Settled inline label in statusRow: only watch renders "· <summary>".
-        XCTAssertNil(WaveCard.sessionHygieneWatchInlineText(for: healthyHeavyTempHygiene))
-        XCTAssertEqual(WaveCard.sessionHygieneWatchInlineText(for: watchHygiene), "· 底噪 28% (压缩 1 次)")
-        XCTAssertNil(WaveCard.sessionHygieneWatchInlineText(for: rolloverHygiene))
+        // Settled waves: healthy/watch stay quiet; legacy rollover_recommended shows settled callout.
+        XCTAssertFalse(WaveCard.shouldShowSettledHygieneCallout(
+            wave: makeWave(id: "w-set-healthy", isRunning: false, sessionHygiene: healthyHeavyTempHygiene),
+            isFocusCard: true,
+            coldCacheAlertEnabled: true,
+            isSnoozed: false
+        ))
+        XCTAssertFalse(WaveCard.shouldShowSettledHygieneCallout(
+            wave: makeWave(id: "w-set-watch", isRunning: false, sessionHygiene: watchHygiene),
+            isFocusCard: true,
+            coldCacheAlertEnabled: true,
+            isSnoozed: false
+        ))
+        XCTAssertTrue(WaveCard.shouldShowSettledHygieneCallout(
+            wave: makeWave(id: "w-set-rollover", isRunning: false, sessionHygiene: rolloverHygiene),
+            isFocusCard: true,
+            coldCacheAlertEnabled: true,
+            isSnoozed: false
+        ))
 
         let suiteName = "SessionHygieneTests.V2Render.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -908,103 +981,147 @@ final class SessionHygieneTests: XCTestCase {
     // MARK: - 7. Rollover Callout Copy, Sticky Post-Turn Peek & Per-Turn Dismiss
 
     func testRolloverCopyExplicitlyCommunicatesWatermarkEfficiencyAndOpenNewWindow() {
-        let compoundHygiene = SessionHygieneReport(
-            sessionId: "sess-compound-copy",
-            level: "rollover_recommended",
-            headline: "建议切换新会话",
-            summary: "4 项预警叠加 · 上下文 280K · 响应 14.6s",
+        // 1. TS SSOT `decision` governs everything: even with compactionCount == 4 + 9 images,
+        // Swift MUST NOT second-guess TS `.compact` decision into `.newSession`.
+        let ssotCompactWithRepeatedCompactions = SessionHygieneReport(
+            sessionId: "sess-ssot-compact-k4",
+            level: "watch",
+            headline: "上下文水位偏高，建议 /compact 减负",
+            summary: "占用 456K/512K (89%) · 底噪 10%",
             reasons: [
                 SessionHygieneReason(
-                    code: .multiWatchCompounded,
-                    severity: "alert",
-                    label: "多项预警复合升级",
-                    detail: "同时命中 4 项会话退化信号"
+                    code: .contextFillHigh,
+                    severity: "watch",
+                    label: "可 /compact 减负",
+                    detail: "底噪仅 50K (10%)"
                 ),
             ],
-            compactionCount: 11,
-            sessionAgeHours: 6.5,
-            turnCount: 52,
-            latencyDegradationRatio: 2.7,
-            recentMedianLatencyMs: 14_600,
-            totalFootprintBytes: 58 * 1024 * 1024,
-            tempFileBytes: 0,
-            latestContextTokens: 280_000,
-            contextWindowTokens: 1_000_000
+            compactionCount: 4,
+            contextFillRatio: 0.89,
+            postCompactionFloorRatio: 0.097,
+            postCompactionFloorTokens: 49_800,
+            sessionAgeHours: 4.8,
+            turnCount: 42,
+            latestContextTokens: 455_680,
+            contextWindowTokens: 512_000,
+            recentCacheHitRatio: 0.994,
+            activeWindowImageCount: 9,
+            decision: SessionHygieneDecision(
+                decisionVersion: 1,
+                recommendedAction: .compact,
+                severity: .gentle,
+                guidanceTier: .compactRecoverable,
+                primaryReasonCode: .contextFillHigh,
+                reclaimableTokens: 405_880,
+                effectiveWindowTokens: 512_000,
+                surfaces: SessionHygieneSurfaceFlags(
+                    collapsedPill: false,
+                    completionPeek: false,
+                    runningCardStrip: false,
+                    settledCardCallout: true
+                ),
+                copy: SessionHygieneCopy(
+                    badgeTitle: "可 /compact 减负",
+                    cardTitle: "上下文水位偏高，建议 /compact 减负",
+                    compactTitle: "占用 456K/512K (89%)",
+                    explanation: "底噪仅 50K (10%)，执行 /compact 预计可释放 ~406K。",
+                    primaryActionTitle: "复制 /compact",
+                    secondaryActionTitle: "复制交接包",
+                    evidenceLines: [
+                        SessionHygieneEvidenceLine(label: "当前占用", current: "456K/512K (89%)", threshold: ">= 85%", triggered: true),
+                        SessionHygieneEvidenceLine(label: "上次压缩底噪", current: "50K (10%)", threshold: ">= 50%", triggered: false),
+                    ]
+                ),
+                evidence: SessionHygieneDecisionEvidence()
+            )
         )
+        let compactCopy = SessionHygieneRolloverCopy.resolve(for: ssotCompactWithRepeatedCompactions)
+        XCTAssertEqual(compactCopy.recommendedAction, .compact)
+        XCTAssertEqual(compactCopy.tier, .compactRecoverable)
+        XCTAssertEqual(compactCopy.badgeTitle, "可 /compact 减负")
+        XCTAssertEqual(compactCopy.primaryActionTitle, "复制 /compact")
+        XCTAssertEqual(compactCopy.secondaryHandoffTitle, "复制交接包")
+        XCTAssertEqual(compactCopy.evidenceLines.count, 2)
 
-        let copy = SessionHygieneRolloverCopy.resolve(for: compoundHygiene)
-        XCTAssertEqual(copy.tier, .rolloverRecommended)
-        XCTAssertEqual(copy.badgeTitle, "建议开新窗")
-        XCTAssertTrue(copy.cardTitle.contains("水位"))
-        XCTAssertTrue(copy.cardTitle.contains("效率"))
-        XCTAssertTrue(copy.cardTitle.contains("开新窗"))
-        XCTAssertTrue(copy.peekTitle.contains("开新窗"))
-        XCTAssertEqual(copy.primaryActionTitle, "复制摘要 · 开新窗")
-        XCTAssertEqual(copy.compactActionTitle, "复制摘要·开新窗")
-        XCTAssertNil(copy.secondaryHandoffTitle)
-        XCTAssertTrue(copy.copiedToast.contains("新建对话窗口"))
-        XCTAssertTrue(copy.metricsLine.contains("上下文 280K"))
-        XCTAssertTrue(copy.metricsLine.contains("已压缩 11 次"))
-        XCTAssertTrue(copy.metricsLine.contains("日志 58 MB"))
-
-        // Fresh window with 17 images + 16.3s latency -> compactRecoverable (suggest /compact first, not forced new window)
-        let freshImagesHygiene = SessionHygieneReport(
-            sessionId: "sess-fresh-images",
+        // 2. SSOT `.newSession` (unrecoverable floor / drift) maps faithfully to rollover copy & peek.
+        let ssotRollover = SessionHygieneReport(
+            sessionId: "sess-ssot-rollover",
             level: "rollover_recommended",
-            headline: "建议切换新会话",
-            summary: "携带 17 张图片 · 响应 16.3s",
+            headline: "压缩残留底噪过高，建议换新窗",
+            summary: "压缩后仍留 290K (57%)",
+            compactionCount: 3,
+            contextFillRatio: 0.84,
+            postCompactionFloorRatio: 0.566,
+            postCompactionFloorTokens: 290_000,
+            sessionAgeHours: 3.1,
+            turnCount: 31,
+            latestContextTokens: 430_000,
+            contextWindowTokens: 512_000,
+            activeWindowImageCount: 0,
+            decision: SessionHygieneDecision(
+                decisionVersion: 1,
+                recommendedAction: .newSession,
+                severity: .advisory,
+                guidanceTier: .rolloverRecommended,
+                primaryReasonCode: .compactionFloorHigh,
+                surfaces: SessionHygieneSurfaceFlags(
+                    collapsedPill: false,
+                    completionPeek: true,
+                    runningCardStrip: false,
+                    settledCardCallout: true
+                ),
+                copy: SessionHygieneCopy(
+                    badgeTitle: "建议开新窗",
+                    cardTitle: "压缩后仍残留 57% 底噪，建议带交接包开新窗",
+                    compactTitle: "底噪 290K (57%) · 建议开新窗",
+                    explanation: "继续 /compact 可释放空间有限，建议开新窗继续。",
+                    primaryActionTitle: "复制交接包",
+                    secondaryActionTitle: "仍试 /compact",
+                    evidenceLines: []
+                ),
+                evidence: SessionHygieneDecisionEvidence()
+            )
+        )
+        let rolloverCopy = SessionHygieneRolloverCopy.resolve(for: ssotRollover)
+        XCTAssertEqual(rolloverCopy.recommendedAction, .newSession)
+        XCTAssertEqual(rolloverCopy.tier, .rolloverRecommended)
+        XCTAssertEqual(rolloverCopy.badgeTitle, "建议开新窗")
+        XCTAssertEqual(rolloverCopy.primaryActionTitle, "复制交接包")
+        XCTAssertEqual(rolloverCopy.secondaryHandoffTitle, "仍试 /compact")
+        XCTAssertTrue(rolloverCopy.surfaces.completionPeek)
+        XCTAssertFalse(rolloverCopy.cardTitle.contains("图片"))
+        XCTAssertFalse(rolloverCopy.metricsLine.contains("图片"))
+
+        // 3. Zero-image legacy fallback (decision == nil) NEVER mentions "图片".
+        let legacyZeroImageHygiene = SessionHygieneReport(
+            sessionId: "sess-legacy-zero-img",
+            level: "rollover_recommended",
+            headline: "上下文已偏满",
+            summary: "上下文 460K/512K (90%)",
             reasons: [
                 SessionHygieneReason(
-                    code: .multimodalBloat,
+                    code: .contextFillHigh,
                     severity: "alert",
-                    label: "活跃窗口图片偏多",
-                    detail: "当前上下文仍携带 17 张图片且已引发缓存/延迟退化"
-                ),
-                SessionHygieneReason(
-                    code: .latencyDegraded,
-                    severity: "alert",
-                    label: "首字响应明显变慢",
-                    detail: "近 4 步首字响应中位数 16.3s"
+                    label: "上下文接近上限",
+                    detail: "当前占用 90%"
                 ),
             ],
             compactionCount: 0,
-            sessionAgeHours: 0.4,
-            turnCount: 6,
-            latencyDegradationRatio: 3.1,
-            recentMedianLatencyMs: 16_300,
-            activeWindowImageCount: 17
+            contextFillRatio: 0.90,
+            sessionAgeHours: 0.6,
+            turnCount: 14,
+            latestContextTokens: 460_000,
+            contextWindowTokens: 512_000,
+            activeWindowImageCount: 0
         )
-        let freshImagesCopy = SessionHygieneRolloverCopy.resolve(for: freshImagesHygiene)
-        XCTAssertEqual(freshImagesCopy.tier, .compactRecoverable)
-        XCTAssertEqual(freshImagesCopy.badgeTitle, "可先 /compact")
-        XCTAssertTrue(freshImagesCopy.cardTitle.contains("/compact"))
-        XCTAssertEqual(freshImagesCopy.primaryActionTitle, "复制 /compact")
-        XCTAssertEqual(freshImagesCopy.secondaryHandoffTitle, "开新窗摘要")
-        XCTAssertEqual(WaveCard.sessionHygieneLivePillText(for: freshImagesHygiene), "收口后可 /compact")
+        let legacyZeroImageCopy = SessionHygieneRolloverCopy.resolve(for: legacyZeroImageHygiene)
+        XCTAssertEqual(legacyZeroImageCopy.recommendedAction, .compact)
+        XCTAssertFalse(legacyZeroImageCopy.cardTitle.contains("图片"))
+        XCTAssertFalse(legacyZeroImageCopy.metricsLine.contains("图片"))
 
-        // Same 17 images AFTER repeated compactions (>= 2) -> rolloverRecommended
-        let chronicImagesHygiene = SessionHygieneReport(
-            sessionId: "sess-chronic-images",
-            level: "rollover_recommended",
-            headline: "建议切换新会话",
-            summary: "携带 17 张图片 · 响应 16.3s",
-            reasons: freshImagesHygiene.reasons,
-            compactionCount: 3,
-            sessionAgeHours: 3.0,
-            turnCount: 30,
-            latencyDegradationRatio: 3.1,
-            recentMedianLatencyMs: 16_300,
-            activeWindowImageCount: 17
-        )
-        let chronicImagesCopy = SessionHygieneRolloverCopy.resolve(for: chronicImagesHygiene)
-        XCTAssertEqual(chronicImagesCopy.tier, .rolloverRecommended)
-        XCTAssertTrue(chronicImagesCopy.cardTitle.contains("已压缩 3 次"))
-        XCTAssertTrue(chronicImagesCopy.peekTitle.contains("已压缩 3 次"))
-        XCTAssertEqual(WaveCard.sessionHygieneLivePillText(for: chronicImagesHygiene), "建议收口后换窗")
-
-        // Memory drift error loop at high context -> urgentRollover
-        let driftHygiene = SessionHygieneReport(
-            sessionId: "sess-drift-urgent",
+        // 4. Legacy fallback keeps drift -> urgent rollover and floor >= 50% -> rolloverRecommended.
+        let legacyDrift = SessionHygieneReport(
+            sessionId: "sess-legacy-drift",
             level: "rollover_recommended",
             headline: "建议切换新会话",
             summary: "高水位叠加报错循环 · 上下文 86%",
@@ -1017,77 +1134,9 @@ final class SessionHygieneTests: XCTestCase {
                 ),
             ]
         )
-        let driftCopy = SessionHygieneRolloverCopy.resolve(for: driftHygiene)
-        XCTAssertEqual(driftCopy.tier, .urgentRollover)
-        XCTAssertEqual(driftCopy.badgeTitle, "立即开新窗")
-
-        let cacheHygiene = SessionHygieneReport(
-            sessionId: "sess-cache-copy",
-            level: "rollover_recommended",
-            headline: "建议切换新会话",
-            summary: "未命中 480K (缓存 15%)",
-            reasons: [
-                SessionHygieneReason(
-                    code: .cacheThrashing,
-                    severity: "alert",
-                    label: "缓存持续未命中",
-                    detail: "连续 3 步未命中"
-                ),
-            ]
-        )
-        let cacheCopy = SessionHygieneRolloverCopy.resolve(for: cacheHygiene)
-        XCTAssertEqual(cacheCopy.tier, .rolloverRecommended)
-        XCTAssertTrue(cacheCopy.cardTitle.contains("缓存持续未命中"))
-        XCTAssertTrue(cacheCopy.cardTitle.contains("开新窗"))
-
-        // Fresh window hitting 97% context with 0 compactions -> compactRecoverable (/compact first)
-        let freshContextFullHygiene = SessionHygieneReport(
-            sessionId: "sess-fresh-ctx-97",
-            level: "rollover_recommended",
-            headline: "建议切换新会话",
-            summary: "上下文 97%",
-            reasons: [
-                SessionHygieneReason(
-                    code: .contextFillHigh,
-                    severity: "alert",
-                    label: "上下文接近上限",
-                    detail: "当前上下文已达 97%"
-                ),
-            ],
-            compactionCount: 0,
-            contextFillRatio: 0.97,
-            sessionAgeHours: 0.5,
-            turnCount: 14,
-            latestContextTokens: 496_000,
-            contextWindowTokens: 512_000
-        )
-        let freshContextCopy = SessionHygieneRolloverCopy.resolve(for: freshContextFullHygiene)
-        XCTAssertEqual(freshContextCopy.tier, .compactRecoverable)
-        XCTAssertEqual(freshContextCopy.badgeTitle, "可先 /compact")
-        XCTAssertTrue(freshContextCopy.cardTitle.contains("97%"))
-        XCTAssertTrue(freshContextCopy.cardTitle.contains("/compact"))
-        XCTAssertEqual(freshContextCopy.primaryActionTitle, "复制 /compact")
-        XCTAssertEqual(freshContextCopy.secondaryHandoffTitle, "开新窗摘要")
-        XCTAssertEqual(WaveCard.sessionHygieneLivePillText(for: freshContextFullHygiene), "收口后可 /compact")
-
-        // Same 97% context AFTER >= 2 compactions -> rolloverRecommended
-        let repeatedCompactedContextHygiene = SessionHygieneReport(
-            sessionId: "sess-chronic-ctx-97",
-            level: "rollover_recommended",
-            headline: "建议切换新会话",
-            summary: "上下文 97%",
-            reasons: freshContextFullHygiene.reasons,
-            compactionCount: 2,
-            contextFillRatio: 0.97,
-            sessionAgeHours: 2.0,
-            turnCount: 38,
-            latestContextTokens: 496_000,
-            contextWindowTokens: 512_000
-        )
-        let chronicContextCopy = SessionHygieneRolloverCopy.resolve(for: repeatedCompactedContextHygiene)
-        XCTAssertEqual(chronicContextCopy.tier, .rolloverRecommended)
-        XCTAssertTrue(chronicContextCopy.cardTitle.contains("已压缩 2 次"))
-        XCTAssertEqual(WaveCard.sessionHygieneLivePillText(for: repeatedCompactedContextHygiene), "建议收口后换窗")
+        let legacyDriftCopy = SessionHygieneRolloverCopy.resolve(for: legacyDrift)
+        XCTAssertEqual(legacyDriftCopy.tier, .urgentRollover)
+        XCTAssertEqual(legacyDriftCopy.recommendedAction, .newSession)
     }
 
     @MainActor
@@ -1102,7 +1151,34 @@ final class SessionHygieneTests: XCTestCase {
         )
         defer { store.dismissCompletionPeek() }
         store.setCompletionPeekEnabled(true)
+        store.setHygieneOverloadPeekEnabled(true)
         store.setCompletionPeekDurationPreset(.brief)
+
+        func makeRolloverDecision(summary: String) -> SessionHygieneDecision {
+            SessionHygieneDecision(
+                decisionVersion: 1,
+                recommendedAction: .newSession,
+                severity: .advisory,
+                guidanceTier: .rolloverRecommended,
+                primaryReasonCode: .compactionFloorHigh,
+                surfaces: SessionHygieneSurfaceFlags(
+                    collapsedPill: false,
+                    completionPeek: true,
+                    runningCardStrip: false,
+                    settledCardCallout: true
+                ),
+                copy: SessionHygieneCopy(
+                    badgeTitle: "建议开新窗",
+                    cardTitle: "压缩底噪过高，建议开新窗继续",
+                    compactTitle: "压缩残留高 · 建议开新窗",
+                    explanation: summary,
+                    primaryActionTitle: "复制交接包",
+                    secondaryActionTitle: "仍试 /compact",
+                    evidenceLines: []
+                ),
+                evidence: SessionHygieneDecisionEvidence()
+            )
+        }
 
         let hygieneTurn10 = SessionHygieneReport(
             sessionId: "sess-sticky-1",
@@ -1111,10 +1187,10 @@ final class SessionHygieneTests: XCTestCase {
             summary: "4 项预警叠加 · 上下文 280K · 响应 14.6s",
             reasons: [
                 SessionHygieneReason(
-                    code: .multiWatchCompounded,
+                    code: .compactionFloorHigh,
                     severity: "alert",
-                    label: "多项预警复合升级",
-                    detail: "同时命中 4 项退化信号"
+                    label: "压缩底噪过高",
+                    detail: "底噪已不可逆"
                 ),
             ],
             compactionCount: 11,
@@ -1123,10 +1199,11 @@ final class SessionHygieneTests: XCTestCase {
             latencyDegradationRatio: 2.7,
             recentMedianLatencyMs: 14_600,
             latestContextTokens: 280_000,
-            contextWindowTokens: 1_000_000
+            contextWindowTokens: 1_000_000,
+            decision: makeRolloverDecision(summary: "上下文 280K · 底噪过高，建议开新窗")
         )
 
-        func makeWs(waveId: String, isRunning: Bool, hygiene: SessionHygieneReport?) -> WorkspaceSummary {
+        func makeWs(waveId: String, sessionId: String, isRunning: Bool, hygiene: SessionHygieneReport?) -> WorkspaceSummary {
             let wave = WorkWave(
                 id: waveId,
                 mode: .singleTurn,
@@ -1149,7 +1226,7 @@ final class SessionHygieneTests: XCTestCase {
                 verifyFailCount: 0,
                 touchedFiles: ["src/a.ts"],
                 inspectedFiles: [],
-                primarySessionId: "sess-sticky-1",
+                primarySessionId: sessionId,
                 primaryTurnId: waveId,
                 turnNumber: 10,
                 dominantPhase: .verifying,
@@ -1178,11 +1255,11 @@ final class SessionHygieneTests: XCTestCase {
                 sessionHygiene: hygiene
             )
             return WorkspaceSummary(
-                id: "ws-sticky",
+                id: "ws-\(sessionId)",
                 projectName: "agentBuild",
                 cwd: "/Users/dev/work/agentBuild",
                 agentTypes: ["antigravity"],
-                primarySessionId: "sess-sticky-1",
+                primarySessionId: sessionId,
                 isBusy: isRunning,
                 activeWorkerCount: isRunning ? 1 : 0,
                 totalSessionCount: 1,
@@ -1193,54 +1270,81 @@ final class SessionHygieneTests: XCTestCase {
             )
         }
 
-        // Seed running wave -> settle into rollover_recommended
-        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-10", isRunning: true, hygiene: hygieneTurn10)])
-        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-10", isRunning: false, hygiene: hygieneTurn10)])
+        // 1. Settling with completionPeek=true attaches hygiene bar WITHOUT replacing .success green tone or receipt subtitle!
+        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-10", sessionId: "sess-sticky-1", isRunning: true, hygiene: hygieneTurn10)])
+        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-10", sessionId: "sess-sticky-1", isRunning: false, hygiene: hygieneTurn10)])
 
         let peek1 = try XCTUnwrap(store.completionPeek)
         XCTAssertTrue(peek1.isPersistentRollover)
+        XCTAssertEqual(peek1.tone, .success, "严禁把完工 .success 绿灯强制改成 .warn 黄灯")
+        XCTAssertEqual(peek1.subtitle, "改 1 文件 · 校验通过", "严禁吞掉本轮真实交付回执")
         XCTAssertTrue(peek1.rolloverTitle?.contains("开新窗") == true)
         XCTAssertTrue(peek1.rolloverMetrics?.contains("上下文 280K") == true)
 
-        // Rollover peek lingers past .brief (1.2s) so user won't miss it, yet auto-dismisses cleanly after hover leave instead of hanging forever
+        // Hover-leave auto-dismisses and triggers 10-turn cooldown (no nagging every turn).
         try await Task.sleep(for: .milliseconds(1400))
         XCTAssertNotNil(store.completionPeek, "换窗提示微展条应比普通 1.2s 驻留更久，避免瞬间闪过漏看")
         store.setCompletionPeekHovered(true)
         store.setCompletionPeekHovered(false)
         try await Task.sleep(for: .milliseconds(1700))
-        XCTAssertNil(store.completionPeek, "鼠标移开换窗微展条后应温和自动收起，不长期挡住顶部标签栏")
+        XCTAssertNil(store.completionPeek, "鼠标移开换窗微展条后应温和自动收起并进入冷却")
+        XCTAssertTrue(store.isSessionHygieneSnoozed(for: hygieneTurn10))
 
-        // Re-present turn 10 rollover peek and verify explicit per-turn dismiss only snoozes 1 turn
-        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-10b", isRunning: true, hygiene: hygieneTurn10)])
-        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-10b", isRunning: false, hygiene: hygieneTurn10)])
-        XCTAssertNotNil(store.completionPeek)
-        store.dismissCompletionPeekRolloverForCurrentTurn()
-        XCTAssertNil(store.completionPeek)
-        XCTAssertTrue(store.isSessionHygieneSnoozed(sessionId: "sess-sticky-1", currentTurnCount: 10))
-        XCTAssertFalse(store.isSessionHygieneSnoozed(sessionId: "sess-sticky-1", currentTurnCount: 11))
-
-        // Next turn (turn 11) starts and finishes -> rollover peek appears again right after the conversation
+        // Same session turn 11 does NOT fire a second completion peek (max 1 peek per session).
         let hygieneTurn11 = SessionHygieneReport(
             sessionId: "sess-sticky-1",
             level: "rollover_recommended",
             headline: "建议切换新会话",
-            summary: "4 项预警叠加 · 上下文 295K · 响应 14.8s",
+            summary: "上下文 295K",
             reasons: hygieneTurn10.reasons,
             compactionCount: 11,
             sessionAgeHours: 5.2,
             turnCount: 11,
-            latencyDegradationRatio: 2.8,
-            recentMedianLatencyMs: 14_800,
             latestContextTokens: 295_000,
-            contextWindowTokens: 1_000_000
+            contextWindowTokens: 1_000_000,
+            decision: makeRolloverDecision(summary: "上下文 295K")
         )
-        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-11", isRunning: true, hygiene: hygieneTurn11)])
-        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-11", isRunning: false, hygiene: hygieneTurn11)])
+        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-11", sessionId: "sess-sticky-1", isRunning: true, hygiene: hygieneTurn11)])
+        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-11", sessionId: "sess-sticky-1", isRunning: false, hygiene: hygieneTurn11)])
+        let turn11Peek = try XCTUnwrap(store.completionPeek)
+        XCTAssertFalse(turn11Peek.isPersistentRollover, "同一会话最多微展 1 次换窗提示")
+        store.dismissCompletionPeek()
+
+        // 2. Explicit × dismiss strips hygiene attachment while keeping delivery receipt, and snoozes entire session until compaction increments.
+        let hygieneSess2 = SessionHygieneReport(
+            sessionId: "sess-sticky-2",
+            level: "rollover_recommended",
+            headline: "建议切换新会话",
+            summary: "上下文 295K · 响应 14.8s",
+            reasons: hygieneTurn10.reasons,
+            compactionCount: 11,
+            sessionAgeHours: 5.2,
+            turnCount: 11,
+            latestContextTokens: 295_000,
+            contextWindowTokens: 1_000_000,
+            decision: makeRolloverDecision(summary: "上下文 295K · 响应 14.8s")
+        )
+        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-s2", sessionId: "sess-sticky-2", isRunning: true, hygiene: hygieneSess2)])
+        store.applySnapshot(sessions: [], workspaces: [makeWs(waveId: "w-s2", sessionId: "sess-sticky-2", isRunning: false, hygiene: hygieneSess2)])
         let peek2 = try XCTUnwrap(store.completionPeek)
         XCTAssertTrue(peek2.isPersistentRollover)
-        XCTAssertTrue(peek2.rolloverMetrics?.contains("295K") == true)
 
-        // Geometry for rollover peek is wider and taller than standard peek while default stays backward-compatible
+        store.dismissCompletionPeekRolloverForSession()
+        let receiptAfterDismiss = try XCTUnwrap(store.completionPeek)
+        XCTAssertFalse(receiptAfterDismiss.isPersistentRollover, "关闭底部换窗建议条后仍应保留交付回执")
+        XCTAssertEqual(receiptAfterDismiss.subtitle, "改 1 文件 · 校验通过")
+        XCTAssertTrue(store.isSessionHygieneSnoozed(sessionId: "sess-sticky-2", currentTurnCount: 11))
+        XCTAssertTrue(store.isSessionHygieneSnoozed(sessionId: "sess-sticky-2", currentTurnCount: 12), "本会话忽略不再只静默 1 轮")
+        XCTAssertFalse(store.isSessionHygieneSnoozed(for: SessionHygieneReport(
+            sessionId: "sess-sticky-2",
+            level: "rollover_recommended",
+            headline: "建议切换新会话",
+            summary: "压缩后再次偏高",
+            compactionCount: 12,
+            turnCount: 15
+        )), "发生新的 compaction 后应自动解除 session 级静默")
+
+        // Geometry for rollover peek matches NotchGeometry.rolloverPeekShelfHeight (86)
         let metrics = NotchMetrics(
             screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
             hasNotch: true,
@@ -1456,7 +1560,7 @@ final class SessionHygieneTests: XCTestCase {
 
         store.submitImmuneTraceFeedback(traceId: traceId, feedback: "false_positive")
         XCTAssertEqual(store.immuneTraceFeedbackById[traceId], "false_positive")
-        XCTAssertEqual(store.toastMessage, "已标记误报，将用于调优规则 ✓")
+        XCTAssertEqual(store.toastMessage, "已标记误报，本会话不再提醒 ✓")
 
         store.handle(.immuneTraceFeedbackResult(
             requestId: "req-2",
@@ -1518,5 +1622,125 @@ final class SessionHygieneTests: XCTestCase {
         let renderer = ImageRenderer(content: card)
         renderer.scale = 2.0
         XCTAssertNotNil(renderer.cgImage)
+    }
+
+    func testRunningWaveSilencesHygieneBannersAndShowsQuietContextGauge() throws {
+        let highTelemetry = WaveLiveTelemetry(
+            inputTokens: 380_000,
+            outputTokens: 6_200,
+            totalTokens: 386_200,
+            llmCalls: 12,
+            latestContextTokens: 379_926,
+            contextWindowTokens: 512_000,
+            contextFillRatio: 0.742,
+            model: "gemini-4-neon-high",
+            budgetAlert: WaveBudgetAlert(
+                severity: "red",
+                reason: "上下文水位已达 74%",
+                suggestion: "测试旧告警字段不再在运行中触发"
+            )
+        )
+        let runningHygiene = SessionHygieneReport(
+            sessionId: "sess-running-91",
+            level: "rollover_recommended",
+            headline: "上下文水位偏高",
+            summary: "91% 水位",
+            reasons: [],
+            compactionCount: 4,
+            sessionAgeHours: 4.5,
+            turnCount: 38,
+            latestContextTokens: 465_920,
+            contextWindowTokens: 512_000,
+            recentCacheHitRatio: 0.99,
+            activeWindowImageCount: 9,
+            decision: SessionHygieneDecision(
+                decisionVersion: 1,
+                recommendedAction: .compact,
+                severity: .gentle,
+                guidanceTier: .compactRecoverable,
+                primaryReasonCode: .contextFillHigh,
+                suppressedReason: .runningSilent,
+                reclaimableTokens: 416_120,
+                effectiveWindowTokens: 512_000,
+                surfaces: SessionHygieneSurfaceFlags(
+                    collapsedPill: false,
+                    completionPeek: false,
+                    runningCardStrip: false,
+                    settledCardCallout: false
+                ),
+                copy: SessionHygieneCopy(
+                    badgeTitle: "可 /compact 减负",
+                    cardTitle: "上下文水位偏高，建议 /compact 减负",
+                    compactTitle: "占用 466K/512K (91%)",
+                    explanation: "运行态静默",
+                    primaryActionTitle: "复制 /compact",
+                    evidenceLines: []
+                ),
+                evidence: SessionHygieneDecisionEvidence()
+            )
+        )
+
+        let runningWave = WorkWave(
+            id: "wave-running-silent",
+            mode: .singleTurn,
+            title: "运行中任务",
+            summary: "处理中",
+            decisionNote: nil,
+            userPrompt: "继续实现",
+            agentTypes: ["codex"],
+            orchestratorAgentType: nil,
+            startedAt: 1_759_260_000_000,
+            endedAt: nil,
+            isRunning: true,
+            runningWorkerCount: 1,
+            totalWorkerCount: 1,
+            health: .healthy,
+            evidenceLevel: .unverifiedMutation,
+            actionCount: 6,
+            mutationCount: 1,
+            verifyPassCount: 0,
+            verifyFailCount: 0,
+            touchedFiles: [],
+            inspectedFiles: [],
+            primarySessionId: "sess-running-91",
+            primaryTurnId: "turn-38",
+            turnNumber: 38,
+            dominantPhase: .mutating,
+            microSteps: [],
+            cacheHit: nil,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: nil,
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            multicaIssue: nil,
+            hasAiNarrative: false,
+            liveTelemetry: highTelemetry,
+            sessionHygiene: runningHygiene
+        )
+
+        // Running wave shows quiet neutral context gauge (`380K/512K (74%)`), no banner/callout.
+        XCTAssertEqual(
+            WaveCard.liveTelemetryDisplayText(for: runningWave, showSessionTokenUsage: false),
+            "380K/512K (74%)"
+        )
+        XCTAssertFalse(WaveCard.shouldShowSettledHygieneCallout(
+            wave: runningWave,
+            isFocusCard: true,
+            coldCacheAlertEnabled: true,
+            isSnoozed: false
+        ))
     }
 }

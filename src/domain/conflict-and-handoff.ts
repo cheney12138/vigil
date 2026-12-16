@@ -19,9 +19,15 @@ const MAX_HANDOFF_TITLE_CHARS = 60;
 const MAX_HANDOFF_FILES = 10;
 const MAX_HANDOFF_SYMBOLS_PER_FILE = 4;
 const PLACEHOLDER_SESSION_ID_RE = /^unknown-[a-z0-9_-]+-session$/iu;
+export const DEFAULT_FILE_CONFLICT_OVERLAP_MS = 5 * 60 * 1000;
+const MAX_ANCESTOR_DEPTH = 16;
 
 export interface WaveHandoffOptions {
   readonly workspaceCwd?: string;
+}
+
+export interface DetectFileConflictsOptions {
+  readonly overlapWindowMs?: number;
 }
 
 export interface ConflictParticipant {
@@ -29,13 +35,20 @@ export interface ConflictParticipant {
   readonly label: string;
   readonly isRunning: boolean;
   readonly mutatedFiles: readonly string[];
+  readonly parentSessionId?: string;
+  readonly startedAt?: number;
+  readonly cwd?: string;
+  readonly fileLastMutatedAt?: Readonly<Record<string, number>>;
 }
 
 interface NormalizedParticipant {
   readonly sessionId: string;
   label: string;
   isRunning: boolean;
-  readonly mutatedFiles: string[];
+  parentSessionId?: string;
+  startedAt?: number;
+  readonly mutatedFiles: Map<string, NormalizedFileRef>;
+  readonly fileLastMutatedAt: Map<string, number>;
 }
 
 interface NormalizedFileRef {
@@ -112,21 +125,73 @@ function normalizeParticipantFile(
   return { filePath: norm, fileName };
 }
 
+function lexicalNormalizePosixPath(rawPath: string): string {
+  const slashNormalized = rawPath.trim().replace(/\\/gu, '/');
+  if (slashNormalized.length === 0) {
+    return '';
+  }
+  const isAbs = slashNormalized.startsWith('/');
+  const segments = slashNormalized.split('/');
+  const stack: string[] = [];
+  for (const segment of segments) {
+    if (segment.length === 0 || segment === '.') {
+      continue;
+    }
+    if (segment === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop();
+      } else if (!isAbs) {
+        stack.push('..');
+      }
+      continue;
+    }
+    stack.push(segment);
+  }
+  if (isAbs) {
+    return `/${stack.join('/')}`;
+  }
+  return stack.length > 0 ? stack.join('/') : '.';
+}
+
+function resolveParticipantFile(
+  rawPath: string,
+  participantCwd: string | undefined,
+  workspaceCwd: string | undefined,
+): NormalizedFileRef | undefined {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  const slashPath = trimmed.replace(/\\/gu, '/');
+  const isRelative =
+    !slashPath.startsWith('/') &&
+    !/^[A-Za-z]:\//u.test(slashPath);
+  const cleanCwd = participantCwd?.trim();
+  const joined =
+    isRelative && cleanCwd !== undefined && cleanCwd.length > 0
+      ? lexicalNormalizePosixPath(`${cleanCwd.replace(/\\/gu, '/').replace(/\/+$/u, '')}/${slashPath}`)
+      : lexicalNormalizePosixPath(slashPath);
+  return normalizeParticipantFile(joined, workspaceCwd);
+}
+
 /**
  * Detects concurrent source file mutation conflicts across participants.
  *
  * A file triggers a conflict iff:
- *  - >= 2 distinct sessions mutated the same normalized non-exempt file, AND
- *  - >= 1 of those colliding sessions is currently running.
+ *  - >= 2 currently running sessions mutated the same normalized non-exempt file,
+ *  - at least one pair is NOT a sequential ancestor -> descendant handoff (`tAncestor < descendant.startedAt`), AND
+ *  - when both mutation timestamps are known, they occurred within `overlapWindowMs` (default 5 min).
  */
 export function detectFileConflicts(
   participants: readonly ConflictParticipant[],
   workspaceCwd?: string,
+  options?: DetectFileConflictsOptions,
 ): FileConflictDetail[] {
   if (participants.length < 2) {
     return [];
   }
 
+  const overlapWindowMs = Math.max(0, options?.overlapWindowMs ?? DEFAULT_FILE_CONFLICT_OVERLAP_MS);
   const bySession = new Map<string, NormalizedParticipant>();
   for (const participant of participants) {
     const sessionId = participant.sessionId.trim();
@@ -134,13 +199,26 @@ export function detectFileConflicts(
       continue;
     }
     const label = collapseWhitespace(participant.label);
+    const parentSessionId = participant.parentSessionId?.trim();
+    const cleanParentId =
+      parentSessionId !== undefined && parentSessionId.length > 0 && parentSessionId !== sessionId
+        ? parentSessionId
+        : undefined;
+    const startedAt =
+      participant.startedAt !== undefined && Number.isFinite(participant.startedAt)
+        ? participant.startedAt
+        : undefined;
+
     let existing = bySession.get(sessionId);
     if (existing === undefined) {
       existing = {
         sessionId,
         label,
         isRunning: participant.isRunning,
-        mutatedFiles: [],
+        ...(cleanParentId === undefined ? {} : { parentSessionId: cleanParentId }),
+        ...(startedAt === undefined ? {} : { startedAt }),
+        mutatedFiles: new Map<string, NormalizedFileRef>(),
+        fileLastMutatedAt: new Map<string, number>(),
       };
       bySession.set(sessionId, existing);
     } else {
@@ -148,10 +226,36 @@ export function detectFileConflicts(
       if (existing.label.length === 0 && label.length > 0) {
         existing.label = label;
       }
+      if (existing.parentSessionId === undefined && cleanParentId !== undefined) {
+        existing.parentSessionId = cleanParentId;
+      }
+      if (startedAt !== undefined) {
+        existing.startedAt =
+          existing.startedAt === undefined ? startedAt : Math.min(existing.startedAt, startedAt);
+      }
     }
-    for (const file of participant.mutatedFiles) {
-      if (!existing.mutatedFiles.includes(file)) {
-        existing.mutatedFiles.push(file);
+
+    for (const rawFile of participant.mutatedFiles) {
+      const normalized = resolveParticipantFile(rawFile, participant.cwd, workspaceCwd);
+      if (normalized !== undefined && !existing.mutatedFiles.has(normalized.filePath)) {
+        existing.mutatedFiles.set(normalized.filePath, normalized);
+      }
+    }
+
+    if (participant.fileLastMutatedAt !== undefined) {
+      for (const [rawFile, ts] of Object.entries(participant.fileLastMutatedAt)) {
+        if (!Number.isFinite(ts)) {
+          continue;
+        }
+        const normalized = resolveParticipantFile(rawFile, participant.cwd, workspaceCwd);
+        if (normalized === undefined) {
+          continue;
+        }
+        const prev = existing.fileLastMutatedAt.get(normalized.filePath);
+        existing.fileLastMutatedAt.set(
+          normalized.filePath,
+          prev === undefined ? ts : Math.max(prev, ts),
+        );
       }
     }
   }
@@ -159,6 +263,36 @@ export function detectFileConflicts(
   if (bySession.size < 2) {
     return [];
   }
+
+  const parentBySessionId = new Map<string, string>();
+  for (const participant of bySession.values()) {
+    if (participant.parentSessionId !== undefined) {
+      parentBySessionId.set(participant.sessionId, participant.parentSessionId);
+    }
+  }
+
+  const isAncestorOf = (ancestorId: string, descendantId: string): boolean => {
+    if (ancestorId === descendantId) {
+      return false;
+    }
+    let current: string | undefined = descendantId;
+    const visited = new Set<string>([descendantId]);
+    for (let depth = 0; depth < MAX_ANCESTOR_DEPTH && current !== undefined; depth += 1) {
+      const parentId = parentBySessionId.get(current);
+      if (parentId === undefined) {
+        return false;
+      }
+      if (parentId === ancestorId) {
+        return true;
+      }
+      if (visited.has(parentId)) {
+        return false;
+      }
+      visited.add(parentId);
+      current = parentId;
+    }
+    return false;
+  };
 
   const byFile = new Map<
     string,
@@ -170,14 +304,7 @@ export function detectFileConflicts(
   >();
 
   for (const participant of bySession.values()) {
-    const seenFilesForSession = new Set<string>();
-    for (const rawFile of participant.mutatedFiles) {
-      const normalized = normalizeParticipantFile(rawFile, workspaceCwd);
-      if (normalized === undefined || seenFilesForSession.has(normalized.filePath)) {
-        continue;
-      }
-      seenFilesForSession.add(normalized.filePath);
-
+    for (const normalized of participant.mutatedFiles.values()) {
       let bucket = byFile.get(normalized.filePath);
       if (bucket === undefined) {
         bucket = {
@@ -191,29 +318,68 @@ export function detectFileConflicts(
     }
   }
 
+  const pairsCollide = (
+    filePath: string,
+    u: NormalizedParticipant,
+    v: NormalizedParticipant,
+  ): boolean => {
+    const tU = u.fileLastMutatedAt.get(filePath);
+    const tV = v.fileLastMutatedAt.get(filePath);
+
+    // Ancestor -> descendant sequential delegation exemption:
+    // if ancestor's last mutation happened strictly before descendant started, it is a valid handoff.
+    if (
+      isAncestorOf(u.sessionId, v.sessionId) &&
+      tU !== undefined &&
+      v.startedAt !== undefined &&
+      tU < v.startedAt
+    ) {
+      return false;
+    }
+    if (
+      isAncestorOf(v.sessionId, u.sessionId) &&
+      tV !== undefined &&
+      u.startedAt !== undefined &&
+      tV < u.startedAt
+    ) {
+      return false;
+    }
+
+    if (tU !== undefined && tV !== undefined && Math.abs(tU - tV) > overlapWindowMs) {
+      return false;
+    }
+    return true;
+  };
+
   const conflicts: FileConflictDetail[] = [];
   for (const bucket of byFile.values()) {
-    if (bucket.entries.length < 2) {
-      continue;
-    }
     // 真正的「并发文件撞车」必须至少有 2 个会话同时处于运行中；
-    // 子任务完成后由主控顺序接手优化同一文件属于正常串行交接，绝不误报撞车。
-    const runningCount = bucket.entries.reduce(
-      (count, entry) => (entry.isRunning ? count + 1 : count),
-      0,
-    );
-    if (runningCount < 2) {
+    // 已结束的会话绝不混入并发撞车归因。
+    const runningEntries = bucket.entries.filter((entry) => entry.isRunning);
+    if (runningEntries.length < 2) {
       continue;
     }
 
-    const sessionIds = bucket.entries.map((entry) => entry.sessionId);
-    const agentLabels: string[] = [];
-    for (const entry of bucket.entries) {
-      const label = entry.label.length > 0 ? entry.label : entry.sessionId;
-      if (!agentLabels.includes(label)) {
-        agentLabels.push(label);
+    const collidingSet = new Set<NormalizedParticipant>();
+    for (let i = 0; i < runningEntries.length; i += 1) {
+      for (let j = i + 1; j < runningEntries.length; j += 1) {
+        const u = runningEntries[i]!;
+        const v = runningEntries[j]!;
+        if (pairsCollide(bucket.filePath, u, v)) {
+          collidingSet.add(u);
+          collidingSet.add(v);
+        }
       }
     }
+    if (collidingSet.size < 2) {
+      continue;
+    }
+
+    const collidingEntries = runningEntries.filter((entry) => collidingSet.has(entry));
+    const sessionIds = collidingEntries.map((entry) => entry.sessionId);
+    const agentLabels = collidingEntries.map((entry) =>
+      entry.label.length > 0 ? entry.label : entry.sessionId,
+    );
 
     conflicts.push({
       filePath: bucket.filePath,

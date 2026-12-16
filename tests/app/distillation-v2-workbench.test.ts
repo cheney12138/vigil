@@ -1028,6 +1028,9 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
 
     // ① unreadCandidateCount starts at 1 -> mark_seen clears to 0 -> new candidate makes unread = 1
     expect(snap1.unreadCandidateCount).toBe(1);
+    const initialCandidateId = snap1.assetCandidates[0]?.id;
+    expect(initialCandidateId).toBeDefined();
+    expect(snap1.unreadCandidateIds).toEqual([initialCandidateId]);
     client.send({ type: 'distill_mark_seen' });
     const afterSeen = await waitFor(
       () =>
@@ -1038,6 +1041,7 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
       'mark_seen resets unreadCandidateCount to 0',
     );
     expect(afterSeen.unreadCandidateCount).toBe(0);
+    expect(afterSeen.unreadCandidateIds).toEqual([]);
 
     // Add a second distinct candidate -> unreadCandidateCount becomes 1 (only newly added candidate)
     recordLiveCorrectionBestEffort(
@@ -1066,6 +1070,10 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
       'only new candidate counted as unread',
     );
     expect(afterNewCand.unreadCandidateCount).toBe(1);
+    const secondCandidate = afterNewCand.assetCandidates.find((c) => c.id !== initialCandidateId);
+    expect(secondCandidate).toBeDefined();
+    expect(afterNewCand.unreadCandidateIds).toEqual([secondCandidate?.id]);
+    expect(afterNewCand.unreadCandidateIds).not.toContain(initialCandidateId);
 
     // ② legacy_audit_action('keep') persists dismissal across restarts
     expect(

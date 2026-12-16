@@ -34,39 +34,12 @@ struct CollapsedPillView: View {
         return focusWorkspace ?? store.workspaces.first
     }
 
-    /// 当前焦点已结束会话的换窗/减负分级（仅用于静态克制提示，绝不闪烁）。
-    private var activeRolloverTier: SessionHygieneGuidanceTier? {
-        guard store.isConnected, !isAlerting, !isWaitingUser, !isWatching, !logoIsProcessing else {
-            return nil
-        }
-        guard let wave = activeWorkspace?.waves.first,
-              !wave.isRunning,
-              let hygiene = wave.sessionHygiene,
-              hygiene.isRolloverRecommended else {
-            return nil
-        }
-        guard !store.isSessionHygieneSnoozed(
-            sessionId: hygiene.sessionId,
-            currentTurnCount: hygiene.turnCount
-        ) else {
-            return nil
-        }
-        return SessionHygieneRolloverCopy.resolve(for: hygiene).tier
-    }
-
     private var pulseColor: Color {
         guard store.isConnected else { return PulsePalette.tertiaryText }
         if isAlerting { return PulsePalette.coral }
         if isWaitingUser { return PulsePalette.amber }
         // 运行中轻度关注或已结束未跑编译/测试：保持温润克制的柔沙金色，不与危险告警混淆。
         if isWatching { return PulsePalette.warn }
-        if let tier = activeRolloverTier {
-            switch tier {
-            case .compactRecoverable: return PulsePalette.sky.opacity(0.9)
-            case .rolloverRecommended: return PulsePalette.warn
-            case .urgentRollover: return PulsePalette.coral
-            }
-        }
         return logoIsProcessing ? PulsePalette.emerald : PulsePalette.tertiaryText
     }
 
@@ -166,11 +139,6 @@ struct CollapsedPillView: View {
         }
         if isWatching {
             return "有代码改动尚未验证 · 点击查看"
-        }
-        if let tier = activeRolloverTier {
-            return tier == .compactRecoverable
-                ? "活跃图片较多已拖慢响应 · 点击展开可先 /compact 清图"
-                : "会话已达换窗水位，影响运行效率 · 点击展开复制摘要并开新窗"
         }
         if logoIsProcessing {
             return "AI 任务运行中 · 点击展开"
@@ -294,23 +262,6 @@ struct CollapsedPillView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.warn.opacity(0.9))
                 .help("有代码改动尚未验证 · 点击查看")
-        } else if let tier = activeRolloverTier {
-            let iconName = tier == .compactRecoverable ? "photo.stack" : "arrow.triangle.2.circlepath"
-            let iconColor: Color = {
-                switch tier {
-                case .compactRecoverable: return PulsePalette.sky.opacity(0.9)
-                case .rolloverRecommended: return PulsePalette.warn
-                case .urgentRollover: return PulsePalette.coral
-                }
-            }()
-            Image(systemName: iconName)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(iconColor)
-                .help(
-                    tier == .compactRecoverable
-                        ? "活跃图片较多已拖慢响应 · 点击展开可先 /compact 清图"
-                        : "会话已达换窗水位，影响运行效率 · 点击展开复制摘要并开新窗"
-                )
         }
     }
 }

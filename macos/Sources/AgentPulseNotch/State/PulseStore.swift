@@ -166,6 +166,11 @@ public final class PulseStore {
         case failed
     }
 
+    public enum CompletionPeekKind: Equatable, Sendable {
+        case taskCompleted
+        case actionReceipt
+    }
+
     public struct CompletionPeekState: Equatable, Sendable {
         public let id: String
         public let workspaceId: String
@@ -182,13 +187,23 @@ public final class PulseStore {
         public let sessionId: String
         public let projectName: String
         public let terminal: TerminalRoutingHint?
+        /// 无头外部任务（如 Multica）的浏览器直达链接；非空时微展主跳转打开浏览器而非切本地窗口。
+        public let externalUrl: String?
         /// 达到换窗水位线时附带的体检报告（驱动手办右侧强提示对话气泡与稳态驻留）。
         public let rolloverHygiene: SessionHygieneReport?
         public let rolloverTitle: String?
         public let rolloverMetrics: String?
         public let rolloverHandoffText: String?
-        /// true 时不按 1.85s 自动消失，稳态驻留直到点击「复制摘要·开新窗」/「×」忽略本轮或发起下一轮对话。
+        public let rolloverActionTitle: String?
+        public let rolloverRecommendedAction: HygieneRecommendedAction?
+        public let rolloverSeverity: HygieneDecisionSeverity?
+        /// true 时附带轻量可关闭的换窗建议条，但绝不吞掉正常交付摘要。
         public let isPersistentRollover: Bool
+        public let kind: CompletionPeekKind
+        public let actionRequestId: String?
+        public let receiptBadgeText: String?
+        public let receiptSymbolName: String?
+        public let customLingerSeconds: TimeInterval?
 
         public init(
             id: String,
@@ -206,11 +221,20 @@ public final class PulseStore {
             sessionId: String = "",
             projectName: String = "",
             terminal: TerminalRoutingHint? = nil,
+            externalUrl: String? = nil,
             rolloverHygiene: SessionHygieneReport? = nil,
             rolloverTitle: String? = nil,
             rolloverMetrics: String? = nil,
             rolloverHandoffText: String? = nil,
-            isPersistentRollover: Bool = false
+            rolloverActionTitle: String? = nil,
+            rolloverRecommendedAction: HygieneRecommendedAction? = nil,
+            rolloverSeverity: HygieneDecisionSeverity? = nil,
+            isPersistentRollover: Bool = false,
+            kind: CompletionPeekKind = .taskCompleted,
+            actionRequestId: String? = nil,
+            receiptBadgeText: String? = nil,
+            receiptSymbolName: String? = nil,
+            customLingerSeconds: TimeInterval? = nil
         ) {
             self.id = id
             self.workspaceId = workspaceId
@@ -227,11 +251,54 @@ public final class PulseStore {
             self.sessionId = sessionId
             self.projectName = projectName
             self.terminal = terminal
+            self.externalUrl = externalUrl
             self.rolloverHygiene = rolloverHygiene
             self.rolloverTitle = rolloverTitle
             self.rolloverMetrics = rolloverMetrics
             self.rolloverHandoffText = rolloverHandoffText
+            self.rolloverActionTitle = rolloverActionTitle
+            self.rolloverRecommendedAction = rolloverRecommendedAction
+            self.rolloverSeverity = rolloverSeverity
             self.isPersistentRollover = isPersistentRollover
+            self.kind = kind
+            self.actionRequestId = actionRequestId
+            self.receiptBadgeText = receiptBadgeText
+            self.receiptSymbolName = receiptSymbolName
+            self.customLingerSeconds = customLingerSeconds
+        }
+
+        public func withoutHygieneAttachment() -> CompletionPeekState {
+            CompletionPeekState(
+                id: id,
+                workspaceId: workspaceId,
+                multicaIssueId: multicaIssueId,
+                agentType: agentType,
+                title: title,
+                subtitle: subtitle,
+                completedCount: completedCount,
+                remainingBusyCount: remainingBusyCount,
+                tone: tone,
+                followUpPrompt: followUpPrompt,
+                hasCodeChanges: hasCodeChanges,
+                cwd: cwd,
+                sessionId: sessionId,
+                projectName: projectName,
+                terminal: terminal,
+                externalUrl: externalUrl,
+                rolloverHygiene: nil,
+                rolloverTitle: nil,
+                rolloverMetrics: nil,
+                rolloverHandoffText: nil,
+                rolloverActionTitle: nil,
+                rolloverRecommendedAction: nil,
+                rolloverSeverity: nil,
+                isPersistentRollover: false,
+                kind: kind,
+                actionRequestId: actionRequestId,
+                receiptBadgeText: receiptBadgeText,
+                receiptSymbolName: receiptSymbolName,
+                customLingerSeconds: customLingerSeconds
+            )
         }
     }
 
@@ -271,6 +338,7 @@ public final class PulseStore {
     public var autoExpandOnApproval: Bool
     public var completionPeekEnabled: Bool
     public var completionPeekDurationPreset: PeekDurationPreset
+    public var hygieneOverloadPeekEnabled: Bool
     public var alertBannerEnabled: Bool
     public var alertBannerDurationPreset: AlertDurationPreset
     /// 允许后台未挂载的 Antigravity 原生弹窗自动切窗代点（默认关闭，避免未点原窗口却闪切 Tab）。
@@ -301,11 +369,19 @@ public final class PulseStore {
     public var coldCacheAlertEnabled: Bool
     /// 任务卡片状态栏是否显示会话累计 Token 与估算费用（默认关闭）。
     public var showSessionTokenUsage: Bool
+    /// 任务卡片运行中 / 待确认时是否显示实时示波器（默认关闭，关闭后改为简洁状态点与耗时）。
+    public var showInlinePulseMonitor: Bool
     @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
+    @ObservationIgnored public var onExpandedIntentChanged: (() -> Void)?
     @ObservationIgnored public var onWindowPreferencesChanged: (() -> Void)?
     /// 展开态内容自适应高度：由 `ExpandedDrawerView` 实测内容自然高度后回调，
     /// 面板与岛体据此伸缩底边（顶边永远贴死屏幕顶部）。初始取紧凑下限，避免短内容先撑高再回缩。
     public var desiredExpandedHeight: CGFloat = NotchGeometry.minExpandedHeight
+    /// 展开态因点击底部按钮切面（如 `拓扑 >`）或收起长折叠块导致高度骤缩时，
+    /// 短暂保留收缩前的悬停高度包络，防止用户光标留在原按钮位置时瞬间落出新容差框被 0ms 误收起。
+    @ObservationIgnored public var expandedHeightShrinkHoldHeight: CGFloat? = nil
+    @ObservationIgnored public var expandedHeightShrinkHoldDeadline: Date? = nil
+    public static let expandedHeightShrinkHoldDuration: TimeInterval = 2.5
     public var toastMessage: String?
     public var socketPath: String
     /// 守护进程侧的 LLM 用量与缓存审计（旧版 daemon 不发送时为 nil）。
@@ -338,6 +414,10 @@ public final class PulseStore {
     public private(set) var distillIdleBudgetStatus: DistillIdleBudgetStatus? = nil
     public private(set) var liveDistillPrompts: [LiveDistillPrompt] = []
     public private(set) var unreadDistillCandidateCount: Int = 0
+    public private(set) var unreadDistillCandidateIds: Set<String> = []
+    public private(set) var highlightedFreshCandidateIds: Set<String> = []
+    public private(set) var openAutoCaptureFeedNonce: UInt64 = 0
+    @ObservationIgnored private var pendingOpenAutoCaptureFeed: Bool = false
     public private(set) var isDistillScanning: Bool = false
     public private(set) var distillScanIncludedAi: Bool = false
     public private(set) var hasMoreAiDistillPendingAfterLastRun: Bool = false
@@ -527,10 +607,41 @@ public final class PulseStore {
     public private(set) var lastDaemonActionNotice: String? = nil
     public private(set) var isBatchHookInstallInFlight: Bool = false
 
-    /// Session Hygiene 换窗体检交互状态（内存级轻量去重/延迟提醒）。
+    public struct PersistedHygieneSnoozeRecord: Codable, Equatable, Sendable {
+        public let mode: String
+        public let compactionCountAtSuppression: Int
+        public let untilTurn: Int?
+        public let untilTimestampMs: Double?
+        public let suppressedContextRatio: Double?
+        public let suppressedSeverityRaw: String?
+        public let recordedAtMs: Double
+
+        public init(
+            mode: String,
+            compactionCountAtSuppression: Int = 0,
+            untilTurn: Int? = nil,
+            untilTimestampMs: Double? = nil,
+            suppressedContextRatio: Double? = nil,
+            suppressedSeverityRaw: String? = nil,
+            recordedAtMs: Double = Date().timeIntervalSince1970 * 1000.0
+        ) {
+            self.mode = mode
+            self.compactionCountAtSuppression = compactionCountAtSuppression
+            self.untilTurn = untilTurn
+            self.untilTimestampMs = untilTimestampMs
+            self.suppressedContextRatio = suppressedContextRatio
+            self.suppressedSeverityRaw = suppressedSeverityRaw
+            self.recordedAtMs = recordedAtMs
+        }
+    }
+
+    /// Session Hygiene 换窗体检持久化静默/冷却状态（乐观抑制 + 同步至 daemon）。
+    public private(set) var hygieneSnoozeRecords: [String: PersistedHygieneSnoozeRecord] = [:]
     public var snoozedHygieneUntilTurn: [String: Int] = [:]
+    public private(set) var hygieneCompletionPeekShownSessionIds: Set<String> = []
     public var cleanedHygieneSessionIds: Set<String> = []
     @ObservationIgnored private var cleanedHygienePathsBySessionId: [String: Set<String>] = [:]
+    @ObservationIgnored private var pendingHygieneSnoozeRollbacks: [String: (sessionId: String, previousRecord: PersistedHygieneSnoozeRecord?, previousUntilTurn: Int?)] = [:]
 
     /// 免疫追溯轻量状态（按 traceId 索引，按需查询判定依据与记录误报反馈）。
     public private(set) var immuneTraceDetails: [String: ImmuneTraceDetailDTO] = [:]
@@ -589,6 +700,9 @@ public final class PulseStore {
     // MARK: - Private wiring
 
     @ObservationIgnored private let client: PulseSocketClient
+
+    /// 当前已连接的后台守护进程 PID（供菜单栏资源监控条按需采样使用）。
+    public var connectedDaemonPid: pid_t? { client.connectedPeerPid }
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let soundManager: VigilSoundManager
     @ObservationIgnored private let sceneMonitor: SceneMuteMonitor
@@ -676,6 +790,8 @@ public final class PulseStore {
     /// 已经触发过自动展开的原生等待指纹，防止用户手动收起后在同一次等待中被反复强弹。
     @ObservationIgnored private var seenWaitingUserAutoExpandIds: Set<String> = []
     @ObservationIgnored private var lastAutoExpandAt: Date?
+    @ObservationIgnored private var recentlyRespondedInteractionAtBySession: [String: Date] = [:]
+    private static let recentlyRespondedWaitingGraceSeconds: TimeInterval = 2.5
     @ObservationIgnored private var workspaceIdBeforeInteractionAutoFocus: String?
     @ObservationIgnored private var axApprovalBridge: AntigravityAXApprovalBridge?
     @ObservationIgnored private var rawSessions: [LiveSessionSnapshot] = []
@@ -724,6 +840,7 @@ public final class PulseStore {
     @ObservationIgnored private var completionPeekGeneration = 0
     @ObservationIgnored private var completionPeekTask: Task<Void, Never>?
     @ObservationIgnored private var isCompletionPeekHovered = false
+    @ObservationIgnored private var recentActionReceipt: CompletionPeekState?
     @ObservationIgnored private var hasSeededRedAlertWorkspaces = false
     @ObservationIgnored private var previousRedAlertWorkspaceIds: Set<String> = []
 
@@ -802,6 +919,11 @@ public final class PulseStore {
             from: userDefaults,
             forKey: VigilPreferenceKeys.completionPeekDurationPreset,
             defaultValue: .standard
+        )
+        self.hygieneOverloadPeekEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.hygieneOverloadPeekEnabled,
+            defaultValue: true
         )
         self.alertBannerEnabled = Self.readBool(
             from: userDefaults,
@@ -883,9 +1005,21 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.coldCacheAlertEnabled,
             defaultValue: true
         )
+        // 存量用户一次性迁移：默认关闭「卡片显示会话 Token 消耗」与「卡片显示实时示波」，
+        // 迁移完成后保留用户后续手动开启的偏好。
+        if !userDefaults.bool(forKey: VigilPreferenceKeys.migratedCardDisplayOptionalMetricsOffV1) {
+            userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
+            userDefaults.set(false, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
+            userDefaults.set(true, forKey: VigilPreferenceKeys.migratedCardDisplayOptionalMetricsOffV1)
+        }
         self.showSessionTokenUsage = Self.readBool(
             from: userDefaults,
             forKey: VigilPreferenceKeys.showSessionTokenUsage,
+            defaultValue: false
+        )
+        self.showInlinePulseMonitor = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.showInlinePulseMonitor,
             defaultValue: false
         )
         let initialGuardConfigURL = guardConfigURL ?? (Self.isRunningUnderXCTest
@@ -901,6 +1035,13 @@ public final class PulseStore {
             }
         }
         self.jitSnoozeUntilByKind = initialJitSnooze
+        self.hygieneSnoozeRecords = Self.readHygieneSnoozeRecords(from: userDefaults)
+        for (sessionId, record) in self.hygieneSnoozeRecords where record.mode == "cooldown" {
+            if let untilTurn = record.untilTurn {
+                self.snoozedHygieneUntilTurn[sessionId] = untilTurn
+            }
+        }
+        self.hygieneCompletionPeekShownSessionIds = Self.readHygieneCompletionPeekShownSessionIds(from: userDefaults)
         self.axApprovalBridge = AntigravityAXApprovalBridge(store: self)
         if localNotificationManager != nil {
             self.localNotificationManager.onNotificationActivated = { [weak self] workspaceId, cwd, sessionId, requestId in
@@ -1120,12 +1261,24 @@ public final class PulseStore {
         setExpanded(expanded, autoFocusActiveWorkspace: true)
     }
 
+    /// 悬停展开时若已有待处理交互且未钉住，标记为交互自动展开，方便用户处理完审批后一步顺滑收起。
+    public func setExpandedFromHover() {
+        if !isExpanded {
+            let hasAliveInteractions = pendingInteractions.contains { !$0.isExpired() }
+            if hasAliveInteractions && !isPinned {
+                autoExpandedForInteraction = true
+            }
+        }
+        setExpanded(true)
+    }
+
     private func setExpanded(_ expanded: Bool, autoFocusActiveWorkspace: Bool) {
         guard isExpanded != expanded else { return }
         isExpanded = expanded
         // 展开后卡片里本来就能看到告警，冒泡胶囊立即收回，不和抽屉重复刷屏。
         if expanded {
             pruneExpiredInteractions()
+            restoreWorkspaceAfterInteractionsIfNeeded()
             if autoFocusActiveWorkspace {
                 autoFocusActiveWorkspaceOnExpandIfNeeded()
             }
@@ -1138,9 +1291,12 @@ public final class PulseStore {
             lastAutoExpandAt = nil
             autoExpandedForInteraction = false
             autoExpandedForWaitingUser = false
+            expandedHeightShrinkHoldHeight = nil
+            expandedHeightShrinkHoldDeadline = nil
             // 收起回刘海：还有没处理的交互请求，就把那枚常驻冒泡重新滴出来。
             syncInteractionBanner()
         }
+        onExpandedIntentChanged?()
     }
 
     // MARK: - 首次展开 3 步气泡引导状态机
@@ -1451,7 +1607,7 @@ public final class PulseStore {
         )
         completionPeekEnabled = enabled
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.completionPeekEnabled)
-        if !enabled {
+        if !enabled && completionPeek?.kind != .actionReceipt {
             dismissCompletionPeek()
         }
     }
@@ -1464,6 +1620,19 @@ public final class PulseStore {
         )
         completionPeekDurationPreset = preset
         userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.completionPeekDurationPreset)
+    }
+
+    public func setHygieneOverloadPeekEnabled(_ enabled: Bool) {
+        guard hygieneOverloadPeekEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_hygiene_overload_peek_enabled", "enabled": enabled ? "true" : "false"]
+        )
+        hygieneOverloadPeekEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.hygieneOverloadPeekEnabled)
+        if !enabled, let current = completionPeek, current.isPersistentRollover {
+            completionPeek = current.withoutHygieneAttachment()
+        }
     }
 
     public func triggerCompletionPeekPreview() {
@@ -1709,6 +1878,16 @@ public final class PulseStore {
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.showSessionTokenUsage)
     }
 
+    public func setShowInlinePulseMonitor(_ enabled: Bool) {
+        guard showInlinePulseMonitor != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_show_inline_pulse_monitor", "enabled": enabled ? "true" : "false"]
+        )
+        showInlinePulseMonitor = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
+    }
+
     public var clearableCompletedWorkspaceCount: Int {
         workspaces.filter { !$0.isBusy }.count
     }
@@ -1760,6 +1939,7 @@ public final class PulseStore {
         autoExpandOnApproval = true
         completionPeekEnabled = true
         completionPeekDurationPreset = .standard
+        hygieneOverloadPeekEnabled = true
         alertBannerEnabled = true
         alertBannerDurationPreset = .standard
         allowBackgroundTabSwitchApproval = false
@@ -1777,6 +1957,7 @@ public final class PulseStore {
         preventRunawayCommandEnabled = true
         coldCacheAlertEnabled = true
         showSessionTokenUsage = false
+        showInlinePulseMonitor = false
 
         userDefaults.set(ScreenPlacementMode.followMouse.rawValue, forKey: VigilPreferenceKeys.screenPlacement)
         userDefaults.set(true, forKey: VigilPreferenceKeys.hoverToExpandEnabled)
@@ -1785,6 +1966,7 @@ public final class PulseStore {
         userDefaults.set(true, forKey: VigilPreferenceKeys.autoExpandOnApproval)
         userDefaults.set(true, forKey: VigilPreferenceKeys.completionPeekEnabled)
         userDefaults.set(PeekDurationPreset.standard.rawValue, forKey: VigilPreferenceKeys.completionPeekDurationPreset)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.hygieneOverloadPeekEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.alertBannerEnabled)
         userDefaults.set(AlertDurationPreset.standard.rawValue, forKey: VigilPreferenceKeys.alertBannerDurationPreset)
         userDefaults.set(false, forKey: VigilPreferenceKeys.allowBackgroundTabSwitchApproval)
@@ -1808,6 +1990,7 @@ public final class PulseStore {
         userDefaults.set(true, forKey: VigilPreferenceKeys.preventRunawayCommandEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.coldCacheAlertEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
+        userDefaults.set(false, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
         userDefaults.set(true, forKey: VigilWindowPreferenceKeys.hideInFullscreen)
         userDefaults.set(true, forKey: VigilWindowPreferenceKeys.menuBarIconAvoidance)
         writeGuardConfigFile()
@@ -1974,14 +2157,44 @@ public final class PulseStore {
 
     /// 内容高度回调入口：钳制到合法区间，且只在变化 ≥ 1.5pt 时写入，
     /// 防止亚像素抖动把「测量 → 改窗口高度 → 再测量」变成死循环。
-    public func updateDesiredExpandedHeight(_ rawHeight: CGFloat) {
+    public func updateDesiredExpandedHeight(_ rawHeight: CGFloat, now: Date = Date()) {
         guard rawHeight.isFinite else { return }
         let clamped = min(
             max(rawHeight, NotchGeometry.minExpandedHeight),
             NotchGeometry.maxExpandedHeight
         )
-        guard abs(desiredExpandedHeight - clamped) >= 1.5 else { return }
+        let previousHeight = desiredExpandedHeight
+        guard abs(previousHeight - clamped) >= 1.5 else { return }
+        if isExpanded && clamped + 8 < previousHeight {
+            let activeHold = (expandedHeightShrinkHoldDeadline ?? .distantPast) > now
+                ? (expandedHeightShrinkHoldHeight ?? 0)
+                : 0
+            expandedHeightShrinkHoldHeight = max(previousHeight, activeHold)
+            expandedHeightShrinkHoldDeadline = now.addingTimeInterval(Self.expandedHeightShrinkHoldDuration)
+        } else if let hold = expandedHeightShrinkHoldHeight, clamped >= hold {
+            expandedHeightShrinkHoldHeight = nil
+            expandedHeightShrinkHoldDeadline = nil
+        }
         desiredExpandedHeight = clamped
+    }
+
+    /// 供悬停离岛判定使用的有效展开高度：
+    /// 若近期刚发生高度骤缩且光标尚未滑回新卡片范围，在宽限期内按旧包络高度判定（移出旧包络仍 0ms 秒收；
+    /// 一旦光标进入新卡片范围或宽限到期，立刻解除包络恢复精确判定）。
+    public func resolveHoverExpandedHeight(
+        mouseInsideActualRect: Bool,
+        now: Date = Date()
+    ) -> CGFloat {
+        guard let holdHeight = expandedHeightShrinkHoldHeight,
+              let deadline = expandedHeightShrinkHoldDeadline else {
+            return desiredExpandedHeight
+        }
+        if mouseInsideActualRect || now >= deadline {
+            expandedHeightShrinkHoldHeight = nil
+            expandedHeightShrinkHoldDeadline = nil
+            return desiredExpandedHeight
+        }
+        return max(desiredExpandedHeight, holdHeight)
     }
 
     public func requestDiagnose(sessionId: String, episodeId: String? = nil, turnId: String? = nil) {
@@ -2004,15 +2217,219 @@ public final class PulseStore {
 
     // MARK: - Session Hygiene
 
-    public func snoozeSessionHygiene(sessionId: String, currentTurnCount: Int, turns: Int = 3) {
-        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        snoozedHygieneUntilTurn[trimmed] = currentTurnCount + max(1, turns)
+    private static let maxPersistedHygieneRecords = 200
+
+    private static func readHygieneSnoozeRecords(from defaults: UserDefaults) -> [String: PersistedHygieneSnoozeRecord] {
+        guard let data = defaults.data(forKey: VigilPreferenceKeys.hygieneSnoozeRecords),
+              let decoded = try? JSONDecoder().decode([String: PersistedHygieneSnoozeRecord].self, from: data) else {
+            return [:]
+        }
+        return decoded
     }
 
-    public func isSessionHygieneSnoozed(sessionId: String, currentTurnCount: Int) -> Bool {
+    private func persistHygieneSnoozeRecords() {
+        if hygieneSnoozeRecords.count > Self.maxPersistedHygieneRecords {
+            let trimmedKeys = hygieneSnoozeRecords
+                .sorted { $0.value.recordedAtMs > $1.value.recordedAtMs }
+                .prefix(Self.maxPersistedHygieneRecords)
+                .map(\.key)
+            let keep = Set(trimmedKeys)
+            hygieneSnoozeRecords = hygieneSnoozeRecords.filter { keep.contains($0.key) }
+        }
+        if let data = try? JSONEncoder().encode(hygieneSnoozeRecords) {
+            userDefaults.set(data, forKey: VigilPreferenceKeys.hygieneSnoozeRecords)
+        }
+    }
+
+    private static func readHygieneCompletionPeekShownSessionIds(from defaults: UserDefaults) -> Set<String> {
+        let array = defaults.stringArray(forKey: VigilPreferenceKeys.hygieneCompletionPeekShownSessionIds) ?? []
+        return Set(array.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+    }
+
+    private func persistHygieneCompletionPeekShownSessionIds() {
+        var items = Array(hygieneCompletionPeekShownSessionIds)
+        if items.count > Self.maxPersistedHygieneRecords {
+            items = Array(items.suffix(Self.maxPersistedHygieneRecords))
+            hygieneCompletionPeekShownSessionIds = Set(items)
+        }
+        userDefaults.set(items, forKey: VigilPreferenceKeys.hygieneCompletionPeekShownSessionIds)
+    }
+
+    public func snoozeSessionHygiene(
+        sessionId: String,
+        currentTurnCount: Int,
+        compactionCount: Int = 0,
+        mode: String = "session",
+        turns: Int? = nil,
+        durationMs: Int? = nil,
+        contextFillRatio: Double? = nil,
+        traceId: String? = nil,
+        severity: HygieneDecisionSeverity? = nil,
+        now: Date = Date()
+    ) {
         let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let untilTurn = snoozedHygieneUntilTurn[trimmed] else {
+        guard !trimmed.isEmpty else { return }
+
+        let normalizedMode: String = {
+            switch mode {
+            case "false_positive", "cooldown", "session":
+                return mode
+            default:
+                return "session"
+            }
+        }()
+
+        let nowMs = now.timeIntervalSince1970 * 1000.0
+        let resolvedTurns: Int? = normalizedMode == "cooldown" ? max(1, turns ?? 10) : nil
+        let resolvedDurationMs: Int? = normalizedMode == "cooldown" ? max(1_000, durationMs ?? 1_800_000) : nil
+        let untilTurn = resolvedTurns.map { currentTurnCount + $0 }
+        let untilTimestampMs = resolvedDurationMs.map { nowMs + Double($0) }
+
+        let previousRecord = hygieneSnoozeRecords[trimmed]
+        let previousUntilTurn = snoozedHygieneUntilTurn[trimmed]
+
+        hygieneSnoozeRecords[trimmed] = PersistedHygieneSnoozeRecord(
+            mode: normalizedMode,
+            compactionCountAtSuppression: compactionCount,
+            untilTurn: untilTurn,
+            untilTimestampMs: untilTimestampMs,
+            suppressedContextRatio: contextFillRatio,
+            suppressedSeverityRaw: severity?.rawValue,
+            recordedAtMs: nowMs
+        )
+        persistHygieneSnoozeRecords()
+
+        if let untilTurn {
+            snoozedHygieneUntilTurn[trimmed] = untilTurn
+        } else {
+            snoozedHygieneUntilTurn.removeValue(forKey: trimmed)
+        }
+
+        let requestId = UUID().uuidString
+        pendingHygieneSnoozeRollbacks[requestId] = (
+            sessionId: trimmed,
+            previousRecord: previousRecord,
+            previousUntilTurn: previousUntilTurn
+        )
+
+        let trimmedTraceId = traceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTraceId = (trimmedTraceId?.isEmpty == false) ? trimmedTraceId : nil
+        client.send(.hygieneSnooze(
+            requestId: requestId,
+            sessionId: trimmed,
+            mode: normalizedMode,
+            turns: resolvedTurns,
+            durationMs: resolvedDurationMs,
+            contextFillRatio: contextFillRatio,
+            traceId: resolvedTraceId
+        ))
+    }
+
+    public func markSessionHygieneFalsePositive(
+        sessionId: String,
+        traceId: String? = nil,
+        compactionCount: Int = 0,
+        contextFillRatio: Double? = nil
+    ) {
+        let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSessionId.isEmpty else { return }
+        snoozeSessionHygiene(
+            sessionId: trimmedSessionId,
+            currentTurnCount: 0,
+            compactionCount: compactionCount,
+            mode: "false_positive",
+            contextFillRatio: contextFillRatio,
+            traceId: traceId
+        )
+        if let trimmedTraceId = traceId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedTraceId.isEmpty {
+            submitImmuneTraceFeedback(
+                traceId: trimmedTraceId,
+                feedback: ImmuneUserFeedback.falsePositive.rawValue,
+                note: nil,
+                sessionId: trimmedSessionId,
+                showFeedbackToast: false
+            )
+        }
+        showToast("已标为误报，本会话不再提醒 ✓")
+    }
+
+    public func acknowledgeSessionHygieneAction(hygiene: SessionHygieneReport) {
+        snoozeSessionHygiene(
+            sessionId: hygiene.sessionId,
+            currentTurnCount: hygiene.turnCount,
+            compactionCount: hygiene.compactionCount,
+            mode: "cooldown",
+            turns: 10,
+            durationMs: 1_800_000,
+            contextFillRatio: hygiene.contextFillRatio,
+            traceId: hygiene.traceId,
+            severity: hygiene.decision?.severity
+        )
+    }
+
+    public func isSessionHygieneSnoozed(
+        for hygiene: SessionHygieneReport,
+        now: Date = Date()
+    ) -> Bool {
+        let trimmed = hygiene.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        if let record = hygieneSnoozeRecords[trimmed] {
+            switch record.mode {
+            case "false_positive":
+                return true
+            case "session":
+                if hygiene.compactionCount > record.compactionCountAtSuppression {
+                    return false
+                }
+                if hygiene.decision?.severity == .urgent,
+                   record.suppressedSeverityRaw != HygieneDecisionSeverity.urgent.rawValue {
+                    return false
+                }
+                return true
+            case "cooldown":
+                if hygiene.compactionCount > record.compactionCountAtSuppression {
+                    return false
+                }
+                let nowMs = now.timeIntervalSince1970 * 1000.0
+                let withinTurn = record.untilTurn.map { hygiene.turnCount < $0 } ?? false
+                let withinTime = record.untilTimestampMs.map { nowMs < $0 } ?? false
+                return withinTurn && withinTime
+            default:
+                break
+            }
+        }
+
+        if let untilTurn = snoozedHygieneUntilTurn[trimmed] {
+            return hygiene.turnCount < untilTurn
+        }
+        return false
+    }
+
+    public func isSessionHygieneSnoozed(
+        sessionId: String,
+        currentTurnCount: Int,
+        now: Date = Date()
+    ) -> Bool {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        if let record = hygieneSnoozeRecords[trimmed] {
+            switch record.mode {
+            case "false_positive", "session":
+                return true
+            case "cooldown":
+                let nowMs = now.timeIntervalSince1970 * 1000.0
+                let withinTurn = record.untilTurn.map { currentTurnCount < $0 } ?? false
+                let withinTime = record.untilTimestampMs.map { nowMs < $0 } ?? false
+                return withinTurn && withinTime
+            default:
+                break
+            }
+        }
+
+        guard let untilTurn = snoozedHygieneUntilTurn[trimmed] else {
             return false
         }
         return currentTurnCount < untilTurn
@@ -2049,7 +2466,8 @@ public final class PulseStore {
         projectName: String,
         cwd: String,
         agentType: String,
-        terminal: TerminalRoutingHint? = nil
+        terminal: TerminalRoutingHint? = nil,
+        triggerSource: String = "manual"
     ) {
         AppTraceRecorder.shared.record(
             "user_action",
@@ -2057,6 +2475,8 @@ public final class PulseStore {
                 "action": "activate_session_panel",
                 "agentType": agentType,
                 "project": projectName,
+                "sessionIdsCount": String(sessionIds.count),
+                "triggerSource": triggerSource,
             ]
         )
 
@@ -2126,36 +2546,105 @@ public final class PulseStore {
         )
     }
 
+    /// 默认调用系统浏览器打开外链；测试可注入拦截桩避免 XCTest 拉起真实浏览器。
+    @ObservationIgnored internal var externalURLOpener: (String) -> Bool = {
+        HostWindowNavigator.openIssueURL($0)
+    }
+
     public func openExternalURL(_ urlString: String, toastMessage: String? = nil) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         setExpanded(false)
-        if HostWindowNavigator.openIssueURL(trimmed) {
+        if externalURLOpener(trimmed) {
             if let toastMessage, !toastMessage.isEmpty {
                 showToast(toastMessage)
             }
         }
     }
 
+    /// 解析无头外部任务（如 Multica）的浏览器直达链接：
+    /// 优先取当前子任务自己的 `issueUrl` 或按 `issueTree` 节点 ID 推导子单页 URL，最后回落主需求页 URL。
+    /// 仅在工作目录属于无头托管目录（`/multica_workspaces/` 或 `/workdir`）或 `multica:` 外部工作区且无本地终端路由时生效，
+    /// 确保本地终端 / IDE 会话依然优先跳转原生窗口。
+    func resolvedExternalTaskURL(
+        for wave: WorkWave?,
+        in workspace: WorkspaceSummary?,
+        candidateCwds: [String],
+        issueIdHint: String? = nil,
+        terminal: TerminalRoutingHint?
+    ) -> String? {
+        let cleanCwds = candidateCwds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let isHeadlessWorkdir = !cleanCwds.isEmpty && cleanCwds.allSatisfy {
+            $0.contains("/multica_workspaces/") || $0.hasSuffix("/workdir")
+        }
+        let isExternalWorkspace = workspace?.id.hasPrefix("multica:") == true
+        guard isHeadlessWorkdir || (isExternalWorkspace && terminal == nil) else {
+            return nil
+        }
+
+        if let directUrl = nonEmptyTrimmed(wave?.multicaIssue?.issueUrl) {
+            return directUrl
+        }
+
+        let req = workspace?.multicaRequirement ?? wave?.multicaIssue
+        if let req {
+            let targetNode: MulticaIssueNode? = {
+                if let wave, let workspace, let node = resolvedNode(for: wave, in: workspace) {
+                    return node
+                }
+                if let hint = nonEmptyTrimmed(issueIdHint),
+                   let tree = req.issueTree {
+                    return tree.first(where: {
+                        $0.id == hint || $0.identifier.caseInsensitiveCompare(hint) == .orderedSame
+                    })
+                }
+                return nil
+            }()
+            if let node = targetNode,
+               let derived = Self.derivedExternalNodeURL(nodeId: node.id, in: req) {
+                return derived
+            }
+        }
+
+        return nonEmptyTrimmed(wave?.multicaIssue?.rootIssueUrl)
+            ?? nonEmptyTrimmed(workspace?.multicaRequirement?.issueUrl)
+            ?? nonEmptyTrimmed(workspace?.multicaRequirement?.rootIssueUrl)
+    }
+
+    private static func derivedExternalNodeURL(nodeId: String, in req: MulticaIssueContext) -> String? {
+        let trimmedNodeId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNodeId.isEmpty else { return nil }
+        if trimmedNodeId == req.rootIssueId,
+           let url = req.rootIssueUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !url.isEmpty {
+            return url
+        }
+        if trimmedNodeId == req.issueId,
+           let url = req.issueUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !url.isEmpty {
+            return url
+        }
+        guard let base = (req.rootIssueUrl ?? req.issueUrl)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !base.isEmpty,
+              let parsed = URL(string: base) else {
+            return nil
+        }
+        let last = parsed.lastPathComponent
+        guard !last.isEmpty, last != "/" else { return base }
+        return parsed.deletingLastPathComponent().appendingPathComponent(trimmedNodeId).absoluteString
+    }
+
     public func activateWavePanel(_ wave: WorkWave, workspace: WorkspaceSummary?) {
         let resolvedWorkspace = workspace ?? selectedWorkspace
-        let multicaIssue = wave.multicaIssue ?? resolvedWorkspace?.multicaRequirement
         let workerCwds: [String] = wave.workers.compactMap { worker in
             sessions.first(where: { $0.sessionId == worker.sessionId })?.cwd
         }.filter { !$0.isEmpty }
         let candidateCwds = workerCwds.isEmpty
             ? [resolvedWorkspace?.cwd].compactMap { $0 }.filter { !$0.isEmpty }
             : workerCwds
-        let isMulticaWorkdir = !candidateCwds.isEmpty && candidateCwds.allSatisfy {
-            $0.contains("/multica_workspaces/") || $0.hasSuffix("/workdir")
-        }
-        if isMulticaWorkdir,
-           let url = (wave.multicaIssue?.issueUrl ?? multicaIssue?.rootIssueUrl ?? multicaIssue?.issueUrl)?
-               .trimmingCharacters(in: .whitespacesAndNewlines),
-           !url.isEmpty {
-            openExternalURL(url)
-            return
-        }
         var ids = wave.workers.map(\.sessionId)
         if !wave.primarySessionId.isEmpty, !ids.contains(wave.primarySessionId) {
             ids.insert(wave.primarySessionId, at: 0)
@@ -2182,6 +2671,15 @@ public final class PulseStore {
         }.first ?? snapshotSessions.first(where: {
             !targetCwd.isEmpty && $0.cwd == targetCwd && $0.terminal != nil
         })?.terminal
+        if let externalUrl = resolvedExternalTaskURL(
+            for: wave,
+            in: resolvedWorkspace,
+            candidateCwds: candidateCwds,
+            terminal: resolvedTerminal
+        ) {
+            openExternalURL(externalUrl)
+            return
+        }
         activateSessionPanel(
             sessionIds: ids,
             projectName: resolvedWorkspace?.projectName ?? "",
@@ -2444,6 +2942,8 @@ public final class PulseStore {
         if let idx = assetCandidates.firstIndex(where: { $0.id == candidateId }) {
             let removed = assetCandidates.remove(at: idx)
             optimisticRemovedAssets[candidateId] = (candidate: removed, index: idx)
+            unreadDistillCandidateIds.remove(candidateId)
+            highlightedFreshCandidateIds.remove(candidateId)
             if unreadDistillCandidateCount > 0 {
                 unreadDistillCandidateCount = max(0, unreadDistillCandidateCount - 1)
             }
@@ -2485,6 +2985,7 @@ public final class PulseStore {
         idleBudgetStatus: DistillIdleBudgetStatus? = nil,
         liveDistillPrompts: [LiveDistillPrompt]? = nil,
         unreadCandidateCount: Int? = nil,
+        unreadCandidateIds: [String]? = nil,
         distilledObservability: DistilledObservabilitySnapshot? = nil
     ) {
         if !distillScanIncludedAi {
@@ -2568,11 +3069,44 @@ public final class PulseStore {
         if let liveDistillPrompts, self.liveDistillPrompts != liveDistillPrompts {
             self.liveDistillPrompts = liveDistillPrompts
         }
-        let nextUnreadCount = max(0, (unreadCandidateCount ?? resolvedCandidates.count) - optimisticRemovedAssets.count)
+        let validIds = Set(resolvedCandidates.map(\.id))
+        let resolvedUnreadIds: Set<String>
+        let nextUnreadCount: Int
+        if let unreadCandidateIds {
+            let filteredIds = unreadCandidateIds.filter { optimisticRemovedAssets[$0] == nil && validIds.contains($0) }
+            resolvedUnreadIds = Set(filteredIds)
+            if let unreadCandidateCount {
+                nextUnreadCount = max(0, unreadCandidateCount - optimisticRemovedAssets.count)
+            } else {
+                nextUnreadCount = resolvedUnreadIds.count
+            }
+        } else {
+            nextUnreadCount = max(0, (unreadCandidateCount ?? resolvedCandidates.count) - optimisticRemovedAssets.count)
+            if nextUnreadCount > 0 {
+                let fallbackIds = resolvedCandidates.enumerated()
+                    .sorted { lhs, rhs in
+                        if lhs.element.latestAt != rhs.element.latestAt {
+                            return lhs.element.latestAt > rhs.element.latestAt
+                        }
+                        return lhs.offset < rhs.offset
+                    }
+                    .prefix(nextUnreadCount)
+                    .map(\.element.id)
+                resolvedUnreadIds = Set(fallbackIds)
+            } else {
+                resolvedUnreadIds = []
+            }
+        }
         if unreadDistillCandidateCount != nextUnreadCount {
             unreadDistillCandidateCount = nextUnreadCount
         }
-        let validIds = Set(resolvedCandidates.map(\.id))
+        if unreadDistillCandidateIds != resolvedUnreadIds {
+            unreadDistillCandidateIds = resolvedUnreadIds
+        }
+        let nextHighlightedFresh = highlightedFreshCandidateIds.intersection(validIds)
+        if highlightedFreshCandidateIds != nextHighlightedFresh {
+            highlightedFreshCandidateIds = nextHighlightedFresh
+        }
         for candidate in resolvedCandidates {
             guard let candidateReview = candidate.aiReview else { continue }
             if let existing = assetReviewsByCandidateId[candidate.id] {
@@ -2703,8 +3237,23 @@ public final class PulseStore {
     }
 
     public func markDistillCandidatesSeen() {
-        guard unreadDistillCandidateCount > 0 || !assetCandidates.isEmpty else { return }
+        guard unreadDistillCandidateCount > 0 || !unreadDistillCandidateIds.isEmpty || !assetCandidates.isEmpty else { return }
+        if !unreadDistillCandidateIds.isEmpty {
+            highlightedFreshCandidateIds.formUnion(unreadDistillCandidateIds)
+        } else if unreadDistillCandidateCount > 0 {
+            let fallbackIds = assetCandidates.enumerated()
+                .sorted { lhs, rhs in
+                    if lhs.element.latestAt != rhs.element.latestAt {
+                        return lhs.element.latestAt > rhs.element.latestAt
+                    }
+                    return lhs.offset < rhs.offset
+                }
+                .prefix(unreadDistillCandidateCount)
+                .map(\.element.id)
+            highlightedFreshCandidateIds.formUnion(fallbackIds)
+        }
         unreadDistillCandidateCount = 0
+        unreadDistillCandidateIds.removeAll()
         let candidateIds = assetCandidates.map(\.id)
         AppTraceRecorder.shared.record(
             "user_action",
@@ -2714,6 +3263,22 @@ public final class PulseStore {
             ]
         )
         client.send(.distillMarkSeen(candidateIds: candidateIds))
+    }
+
+    public func clearHighlightedFreshCandidates() {
+        guard !highlightedFreshCandidateIds.isEmpty else { return }
+        highlightedFreshCandidateIds.removeAll()
+    }
+
+    public func requestOpenAutoCaptureFeed() {
+        pendingOpenAutoCaptureFeed = true
+        openAutoCaptureFeedNonce &+= 1
+    }
+
+    public func consumePendingOpenAutoCaptureFeed() -> Bool {
+        guard pendingOpenAutoCaptureFeed else { return false }
+        pendingOpenAutoCaptureFeed = false
+        return true
     }
 
     public func keepLegacyAuditFinding(_ finding: LegacyAssetAuditFinding) {
@@ -5138,6 +5703,364 @@ public final class PulseStore {
 
     // MARK: - v0.9 交互请求（权限确认 / 单选多选问答）
 
+    private static func nonEmptyTrimmedStatic(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func extractUserFeedbackSnippet(from rawReason: String?) -> String? {
+        guard let trimmed = nonEmptyTrimmedStatic(rawReason) else { return nil }
+        let openMarker = "修改意见：「"
+        if let openRange = trimmed.range(of: openMarker),
+           let closeRange = trimmed.range(of: "」", options: .backwards),
+           closeRange.lowerBound >= openRange.upperBound {
+            let extracted = String(trimmed[openRange.upperBound..<closeRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return extracted.isEmpty ? nil : extracted
+        }
+        return trimmed
+    }
+
+    public static func summarizeInteractionAnswers(_ answers: [InteractionAnswer]?) -> String? {
+        guard let answers, !answers.isEmpty else { return nil }
+        var seen = Set<String>()
+        var items: [String] = []
+        for answer in answers {
+            let trimmedCustom = nonEmptyTrimmedStatic(answer.customText)
+            if answer.skipped == true && answer.selectedOptions.isEmpty && trimmedCustom == nil {
+                continue
+            }
+            for option in answer.selectedOptions {
+                if let trimmedOption = nonEmptyTrimmedStatic(option),
+                   seen.insert(trimmedOption).inserted {
+                    items.append(trimmedOption)
+                }
+            }
+            if let trimmedCustom, seen.insert(trimmedCustom).inserted {
+                items.append(trimmedCustom)
+            }
+        }
+        return items.isEmpty ? nil : items.joined(separator: " · ")
+    }
+
+    static func compactCommandOrToolHint(for request: InteractionRequest?) -> String? {
+        guard let request else { return nil }
+        if let rawCmd = request.command?
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression),
+           let trimmedCmd = nonEmptyTrimmedStatic(rawCmd) {
+            return trimmedCmd.count > 36 ? String(trimmedCmd.prefix(35)) + "…" : trimmedCmd
+        }
+        return nonEmptyTrimmedStatic(request.toolName)
+    }
+
+    private struct ResolvedReceiptContext {
+        let targetName: String
+        let agentType: String
+        let workspaceId: String
+        let cwd: String
+        let sessionId: String
+        let multicaIssueId: String?
+        let externalUrl: String?
+    }
+
+    private static func resolveReceiptContext(
+        request: InteractionRequest?,
+        workspace: WorkspaceSummary?,
+        defaultAgentType: String = "agent"
+    ) -> ResolvedReceiptContext {
+        let reqSid = nonEmptyTrimmedStatic(request?.sessionId)
+        let validReqSid = (reqSid?.lowercased() == "unknown") ? nil : reqSid
+        let reqCwd = nonEmptyTrimmedStatic(request?.cwd)
+
+        let matchedWave: WorkWave? = {
+            guard let waves = workspace?.waves, !waves.isEmpty else { return nil }
+            if let sid = validReqSid,
+               let bySid = waves.first(where: {
+                   $0.primarySessionId == sid || $0.workers.contains(where: { $0.sessionId == sid })
+               }) {
+                return bySid
+            }
+            if let reqCwd, let multicaPath = parseMulticaWorkdirPath(reqCwd) {
+                if let byPath = waves.first(where: { wave in
+                    guard let waveIssue = wave.multicaIssue else { return false }
+                    return multicaContext(
+                        waveIssue,
+                        matchesPathWorkspaceId: multicaPath.workspaceId,
+                        taskShortId: multicaPath.taskShortId,
+                        fallbackWorkspaceId: workspace?.multicaRequirement?.workspaceId
+                    )
+                }) {
+                    return byPath
+                }
+            }
+            return waves.count == 1 ? waves.first : nil
+        }()
+
+        let matchedTreeNode: MulticaIssueNode? = {
+            guard let tree = workspace?.multicaRequirement?.issueTree, !tree.isEmpty else { return nil }
+            if let waveIssueId = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.issueId),
+               let node = tree.first(where: { $0.id == waveIssueId }) {
+                return node
+            }
+            if let waveIdent = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.identifier),
+               let node = tree.first(where: { $0.identifier.caseInsensitiveCompare(waveIdent) == .orderedSame }) {
+                return node
+            }
+            if let reqCwd, let multicaPath = parseMulticaWorkdirPath(reqCwd) {
+                return tree.first(where: { matchesTaskToken(multicaPath.taskShortId, againstIssueId: $0.id) })
+            }
+            return nil
+        }()
+
+        let multicaIssueId = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.issueId)
+            ?? matchedTreeNode.flatMap { nonEmptyTrimmedStatic($0.id) }
+            ?? nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.identifier)
+            ?? (workspace?.waves.count ?? 0 <= 1 ? nonEmptyTrimmedStatic(workspace?.multicaRequirement?.issueId) : nil)
+
+        let matchedIdentifier = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.identifier)
+            ?? matchedTreeNode.flatMap { nonEmptyTrimmedStatic($0.identifier) }
+
+        let targetName: String = {
+            if let matchedIdentifier {
+                return matchedIdentifier
+            }
+            if let reqProject = nonEmptyTrimmedStatic(request?.projectName),
+               reqProject.lowercased() != "workdir" {
+                return reqProject
+            }
+            return nonEmptyTrimmedStatic(workspace?.multicaRequirement?.identifier)
+                ?? nonEmptyTrimmedStatic(workspace?.projectName)
+                ?? nonEmptyTrimmedStatic(request?.projectName)
+                ?? "Agent"
+        }()
+
+        let agentType = nonEmptyTrimmedStatic(request?.agentType)
+            ?? workspace?.agentTypes.compactMap(nonEmptyTrimmedStatic).first
+            ?? defaultAgentType
+        let workspaceId = workspace?.id ?? ""
+        let cwd = reqCwd ?? nonEmptyTrimmedStatic(workspace?.cwd) ?? ""
+        let sessionId = validReqSid
+            ?? nonEmptyTrimmedStatic(matchedWave?.primarySessionId)
+            ?? nonEmptyTrimmedStatic(workspace?.primarySessionId)
+            ?? ""
+
+        let isHeadless = (workspace?.id.hasPrefix("multica:") == true && request?.terminal == nil)
+            || cwd.contains("/multica_workspaces/")
+            || cwd.hasSuffix("/workdir")
+        let externalUrl: String? = {
+            guard isHeadless else { return nil }
+            if let direct = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.issueUrl) {
+                return direct
+            }
+            if let req = workspace?.multicaRequirement ?? matchedWave?.multicaIssue,
+               let nodeId = multicaIssueId,
+               let derived = derivedExternalNodeURL(nodeId: nodeId, in: req) {
+                return derived
+            }
+            return nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.rootIssueUrl)
+                ?? nonEmptyTrimmedStatic(workspace?.multicaRequirement?.issueUrl)
+                ?? nonEmptyTrimmedStatic(workspace?.multicaRequirement?.rootIssueUrl)
+        }()
+
+        return ResolvedReceiptContext(
+            targetName: targetName,
+            agentType: agentType,
+            workspaceId: workspaceId,
+            cwd: cwd,
+            sessionId: sessionId,
+            multicaIssueId: multicaIssueId,
+            externalUrl: externalUrl
+        )
+    }
+
+    static func makeInteractionReceiptPeek(
+        request: InteractionRequest?,
+        workspace: WorkspaceSummary?,
+        response: InteractionResponse,
+        isConnected: Bool
+    ) -> CompletionPeekState? {
+        guard response.action != .fallbackNative else { return nil }
+        let ctx = resolveReceiptContext(request: request, workspace: workspace)
+
+        let badge: String
+        let symbol: String
+        let tone: CompletionPeekTone
+        let title: String
+        let subtitle: String
+        let linger: TimeInterval
+
+        if !isConnected {
+            badge = "未送达"
+            symbol = "exclamationmark.triangle.fill"
+            tone = .failed
+            title = "未送达 · \(ctx.targetName)"
+            subtitle = "后台服务未连接，请切回原窗口核对"
+            linger = 4.0
+        } else {
+            switch response.action {
+            case .deny:
+                if let snippet = extractUserFeedbackSnippet(from: response.reason) {
+                    badge = "已送达"
+                    symbol = "arrow.uturn.backward.circle.fill"
+                    tone = .warn
+                    title = "已送达 · \(ctx.targetName)"
+                    subtitle = "修改意见：「\(snippet)」"
+                    linger = 2.6
+                } else {
+                    let cmdHint = compactCommandOrToolHint(for: request)
+                    badge = "已拦截"
+                    symbol = "xmark.circle.fill"
+                    tone = .failed
+                    title = "已拦截 · \(ctx.targetName)"
+                    subtitle = cmdHint.map { "已拒绝 · \($0)" } ?? "已拒绝本次操作"
+                    linger = 1.8
+                }
+            case .answer:
+                let answerSummary = summarizeInteractionAnswers(response.answers)
+                badge = "已回复"
+                symbol = "checkmark.circle.fill"
+                tone = .success
+                title = "已回复 · \(ctx.targetName)"
+                subtitle = answerSummary.map { "已选：\($0)" } ?? "回答已送达 Agent"
+                linger = 2.6
+            case .alwaysAllow:
+                let cmdHint = compactCommandOrToolHint(for: request)
+                badge = "同类免审"
+                symbol = "checkmark.circle.fill"
+                tone = .success
+                title = "已放行 · \(ctx.targetName)"
+                subtitle = cmdHint.map { "本会话同类免审 · \($0)" } ?? "已设为本会话同类免审"
+                linger = 1.8
+            case .allow:
+                let cmdHint = compactCommandOrToolHint(for: request)
+                badge = "已放行"
+                symbol = "checkmark.circle.fill"
+                tone = .success
+                title = "已放行 · \(ctx.targetName)"
+                subtitle = cmdHint.map { "允许本次 · \($0)" } ?? "已允许本次操作"
+                linger = 1.8
+            case .fallbackNative:
+                return nil
+            }
+        }
+
+        return CompletionPeekState(
+            id: "receipt:\(response.requestId):\(UUID().uuidString)",
+            workspaceId: ctx.workspaceId,
+            multicaIssueId: ctx.multicaIssueId,
+            agentType: ctx.agentType,
+            title: title,
+            subtitle: subtitle,
+            completedCount: 1,
+            remainingBusyCount: 0,
+            tone: tone,
+            followUpPrompt: nil,
+            hasCodeChanges: false,
+            cwd: ctx.cwd,
+            sessionId: ctx.sessionId,
+            projectName: ctx.targetName,
+            terminal: request?.terminal,
+            externalUrl: ctx.externalUrl,
+            kind: .actionReceipt,
+            actionRequestId: response.requestId,
+            receiptBadgeText: badge,
+            receiptSymbolName: symbol,
+            customLingerSeconds: linger
+        )
+    }
+
+    static func makeNativeAxReceiptPeek(
+        request: InteractionRequest?,
+        workspace: WorkspaceSummary?,
+        choice: NativeAxApprovalChoice
+    ) -> CompletionPeekState? {
+        guard choice != .openPanel else { return nil }
+        let ctx = resolveReceiptContext(request: request, workspace: workspace, defaultAgentType: "antigravity")
+        let cmdHint = compactCommandOrToolHint(for: request)
+
+        let badge: String
+        let symbol: String
+        let tone: CompletionPeekTone
+        let title: String
+        let subtitle: String
+        let linger: TimeInterval = 1.8
+
+        switch choice {
+        case .allowOnce:
+            badge = "已放行"
+            symbol = "checkmark.circle.fill"
+            tone = .success
+            title = "已放行 · \(ctx.targetName)"
+            subtitle = cmdHint.map { "允许本次 · \($0)" } ?? "已允许本次操作"
+        case .allowAlways:
+            badge = "始终允许"
+            symbol = "checkmark.circle.fill"
+            tone = .success
+            title = "已放行 · \(ctx.targetName)"
+            subtitle = "已设为原窗口始终允许"
+        case .deny:
+            badge = "已拦截"
+            symbol = "xmark.circle.fill"
+            tone = .failed
+            title = "已拦截 · \(ctx.targetName)"
+            subtitle = cmdHint.map { "已拒绝 · \($0)" } ?? "已拒绝本次操作"
+        case .openPanel:
+            return nil
+        }
+
+        return CompletionPeekState(
+            id: "ax-receipt:\(request?.requestId ?? UUID().uuidString):\(UUID().uuidString)",
+            workspaceId: ctx.workspaceId,
+            multicaIssueId: ctx.multicaIssueId,
+            agentType: ctx.agentType,
+            title: title,
+            subtitle: subtitle,
+            completedCount: 1,
+            remainingBusyCount: 0,
+            tone: tone,
+            followUpPrompt: nil,
+            hasCodeChanges: false,
+            cwd: ctx.cwd,
+            sessionId: ctx.sessionId,
+            projectName: ctx.targetName,
+            terminal: request?.terminal,
+            externalUrl: ctx.externalUrl,
+            kind: .actionReceipt,
+            actionRequestId: request?.requestId,
+            receiptBadgeText: badge,
+            receiptSymbolName: symbol,
+            customLingerSeconds: linger
+        )
+    }
+
+    static func inlineReceiptToastText(
+        for receipt: CompletionPeekState,
+        remainingPendingCount: Int
+    ) -> String {
+        if remainingPendingCount > 0 {
+            return "\(receipt.title) · 剩余 \(remainingPendingCount) 项待确认"
+        }
+        let trimmedSub = receipt.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSub.isEmpty else { return receipt.title }
+        let clippedSub = trimmedSub.count > 42 ? String(trimmedSub.prefix(41)) + "…" : trimmedSub
+        return "\(receipt.title) · \(clippedSub)"
+    }
+
+    static func receiptTargetName(from peek: CompletionPeekState) -> String {
+        if let badge = nonEmptyTrimmedStatic(peek.receiptBadgeText) {
+            let prefixes = ["\(badge) · ", "已放行 · "]
+            for prefix in prefixes where peek.title.hasPrefix(prefix) {
+                if let rest = nonEmptyTrimmedStatic(String(peek.title.dropFirst(prefix.count))) {
+                    return rest
+                }
+            }
+        }
+        return nonEmptyTrimmedStatic(peek.projectName)
+            ?? nonEmptyTrimmedStatic(peek.title)
+            ?? "Agent"
+    }
+
     /// 把用户在灵动岛上的裁决回给 daemon，并乐观地把卡片从队列里摘掉。
     /// - `fallbackNative`：交回原窗口处理，只给一枚轻量 Toast，不假装「已处理」。
     public func respondToInteraction(_ response: InteractionResponse) {
@@ -5149,13 +6072,21 @@ public final class PulseStore {
                 "requestId": response.requestId,
             ]
         )
+        let existingRequest = pendingInteractions.first(where: { $0.requestId == response.requestId })
+        let matchedWorkspace = existingRequest.flatMap { owningWorkspace(for: $0) }
+        let wasExpanded = isExpanded
+        let shouldAutoCollapse = autoExpandedForInteraction && !isPinned
+
         client.send(.interactionResponse(response))
         recordUserRespondedInteraction(response.requestId)
         if response.action == .fallbackNative {
             workspaceIdBeforeInteractionAutoFocus = nil
+            recentActionReceipt = nil
             if response.requestId.hasPrefix(Self.nativeAxRequestPrefix) {
                 axApprovalBridge?.recordOpenHostCooldown(for: response.requestId)
             }
+        } else {
+            recordRecentlyRespondedInteraction(for: existingRequest)
         }
         pendingInteractions.removeAll { $0.requestId == response.requestId }
         remoteNotifiedByRequestId.removeValue(forKey: response.requestId)
@@ -5163,7 +6094,30 @@ public final class PulseStore {
         if transientAlertBanner?.requestId == response.requestId {
             dismissTransientAlertBanner()
         }
+        pruneExpiredInteractionsShallow()
         reconcileDisplayedSnapshots()
+
+        let receiptPeek = Self.makeInteractionReceiptPeek(
+            request: existingRequest,
+            workspace: matchedWorkspace,
+            response: response,
+            isConnected: isConnected
+        )
+        if let receiptPeek {
+            recentActionReceipt = receiptPeek
+            let willBeCollapsedAfterAction = pendingInteractions.isEmpty && (!wasExpanded || shouldAutoCollapse)
+            if willBeCollapsedAfterAction {
+                presentCompletionPeek(receiptPeek)
+            } else {
+                showToast(
+                    Self.inlineReceiptToastText(
+                        for: receiptPeek,
+                        remainingPendingCount: pendingInteractions.count
+                    )
+                )
+            }
+        }
+
         autoCollapseIfInteractionsCleared()
         if response.action != .fallbackNative {
             restoreWorkspaceAfterInteractionsIfNeeded()
@@ -5352,9 +6306,15 @@ public final class PulseStore {
         )
 
         let existingRequest = pendingInteractions.first(where: { $0.requestId == requestId })
+        let matchedWorkspace = existingRequest.flatMap { owningWorkspace(for: $0) }
+        let wasExpanded = isExpanded
+        let shouldAutoCollapse = autoExpandedForInteraction && !isPinned
 
         if choice == .openPanel {
             workspaceIdBeforeInteractionAutoFocus = nil
+            recentActionReceipt = nil
+        } else {
+            recordRecentlyRespondedInteraction(for: existingRequest)
         }
         recordUserRespondedInteraction(requestId)
         pendingInteractions.removeAll { $0.requestId == requestId }
@@ -5364,7 +6324,29 @@ public final class PulseStore {
         if transientAlertBanner?.requestId == requestId {
             dismissTransientAlertBanner()
         }
+        pruneExpiredInteractionsShallow()
         reconcileDisplayedSnapshots()
+
+        let receiptPeek = Self.makeNativeAxReceiptPeek(
+            request: existingRequest,
+            workspace: matchedWorkspace,
+            choice: choice
+        )
+        if let receiptPeek {
+            recentActionReceipt = receiptPeek
+            let willBeCollapsedAfterAction = pendingInteractions.isEmpty && (!wasExpanded || shouldAutoCollapse)
+            if willBeCollapsedAfterAction {
+                presentCompletionPeek(receiptPeek)
+            } else {
+                showToast(
+                    Self.inlineReceiptToastText(
+                        for: receiptPeek,
+                        remainingPendingCount: pendingInteractions.count
+                    )
+                )
+            }
+        }
+
         autoCollapseIfInteractionsCleared()
         if choice != .openPanel {
             restoreWorkspaceAfterInteractionsIfNeeded()
@@ -5392,6 +6374,65 @@ public final class PulseStore {
 
         Task { @MainActor [weak self] in
             await self?.axApprovalBridge?.performChoice(choice, for: requestId)
+        }
+    }
+
+    public func handleNativeAxApprovalOutcome(
+        requestId: String,
+        choice: NativeAxApprovalChoice,
+        outcome: NativeAxDirectClickOutcome
+    ) {
+        switch outcome {
+        case .succeeded:
+            if isExpanded {
+                let toastText: String
+                switch choice {
+                case .allowOnce:
+                    toastText = "已静默放行 ✓"
+                case .allowAlways:
+                    toastText = "已设为始终允许 ✓"
+                case .deny:
+                    toastText = "已静默拒绝 ✓"
+                case .openPanel:
+                    toastText = "已交回原窗口处理"
+                }
+                showToast(toastText)
+            }
+        case .cardAlreadyGone:
+            if isExpanded {
+                showToast("原确认卡已处理 ✓")
+            }
+        case .fellBackToHostWindow:
+            let base = (completionPeek?.actionRequestId == requestId ? completionPeek : nil)
+                ?? (recentActionReceipt?.actionRequestId == requestId ? recentActionReceipt : nil)
+            if !isExpanded {
+                let target = base.map(Self.receiptTargetName(from:)) ?? "原窗口"
+                let warnPeek = CompletionPeekState(
+                    id: "ax-fallback:\(requestId):\(UUID().uuidString)",
+                    workspaceId: base?.workspaceId ?? "",
+                    multicaIssueId: base?.multicaIssueId,
+                    agentType: base?.agentType ?? "antigravity",
+                    title: "请原窗口确认 · \(target)",
+                    subtitle: "后台点击未生效，已为你切回原窗口",
+                    completedCount: 1,
+                    remainingBusyCount: base?.remainingBusyCount ?? currentRemainingBusyCount,
+                    tone: .warn,
+                    cwd: base?.cwd ?? "",
+                    sessionId: base?.sessionId ?? "",
+                    projectName: base?.projectName ?? target,
+                    terminal: base?.terminal,
+                    externalUrl: base?.externalUrl,
+                    kind: .actionReceipt,
+                    actionRequestId: requestId,
+                    receiptBadgeText: "已切原窗口",
+                    receiptSymbolName: "arrow.up.forward.circle.fill",
+                    customLingerSeconds: 3.0
+                )
+                recentActionReceipt = warnPeek
+                presentCompletionPeek(warnPeek)
+            } else {
+                showToast("后台点击未生效，已切回原窗口确认")
+            }
         }
     }
 
@@ -5574,6 +6615,11 @@ public final class PulseStore {
             if !isExpanded {
                 autoExpandedForInteraction = true
                 setExpanded(true)
+            } else if autoExpandedForWaitingUser {
+                // 此前由 waitingUser 自动弹开，随后真实审批卡落地：升级为交互自动展开，
+                // 操作完审批后立刻一步回缩，避免先删卡再等 daemon 清 waitingUser 才二次收起。
+                autoExpandedForInteraction = true
+                autoExpandedForWaitingUser = false
             }
         }
     }
@@ -5587,15 +6633,64 @@ public final class PulseStore {
     }
 
     /// 若因交互自动聚焦切换过工作区且交互队列已清空，自动恢复到聚焦前的工作区。
+    /// 若面板此刻正处于视觉展开态或收起动画途中（`!isExpanded && (visualExpanded || isAnimatingExpansion)`），
+    /// 则暂缓到收起动画落稳后由 `completePendingWorkspaceRestoreAfterCollapseIfNeeded()` 执行，
+    /// 避免在收起第 0 帧卸载/重建整棵抽屉工作区子树引起掉帧。
     private func restoreWorkspaceAfterInteractionsIfNeeded() {
         guard pendingInteractions.isEmpty,
               let saved = workspaceIdBeforeInteractionAutoFocus else {
+            return
+        }
+        if !isExpanded && (visualExpanded || isAnimatingExpansion) {
             return
         }
         workspaceIdBeforeInteractionAutoFocus = nil
         if let workspace = workspaces.first(where: { $0.id == saved }) {
             applyWorkspaceSelection(workspace)
         }
+    }
+
+    /// 供 `NotchPanelController` 在收起动画落稳后调用：完成收起前暂缓的工作区自动恢复。
+    func completePendingWorkspaceRestoreAfterCollapseIfNeeded() {
+        guard !isExpanded, !visualExpanded, !isAnimatingExpansion else { return }
+        restoreWorkspaceAfterInteractionsIfNeeded()
+    }
+
+    private func recordRecentlyRespondedInteraction(for request: InteractionRequest?, now: Date = Date()) {
+        recentlyRespondedInteractionAtBySession = recentlyRespondedInteractionAtBySession.filter {
+            now.timeIntervalSince($0.value) <= Self.recentlyRespondedWaitingGraceSeconds
+        }
+        guard let request else { return }
+        let sid = request.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sid.isEmpty && sid.lowercased() != "unknown" {
+            recentlyRespondedInteractionAtBySession[sid] = now
+        }
+        let cwd = request.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cwd.isEmpty {
+            recentlyRespondedInteractionAtBySession["cwd:\(cwd)"] = now
+        }
+    }
+
+    public func hasRecentlyRespondedInteraction(for wave: WorkWave, now: Date = Date()) -> Bool {
+        recentlyRespondedInteractionAtBySession = recentlyRespondedInteractionAtBySession.filter {
+            now.timeIntervalSince($0.value) <= Self.recentlyRespondedWaitingGraceSeconds
+        }
+        guard !recentlyRespondedInteractionAtBySession.isEmpty else { return false }
+
+        let candidateIds = ([wave.primarySessionId] + wave.workers.map(\.sessionId))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if candidateIds.contains(where: { recentlyRespondedInteractionAtBySession[$0] != nil }) {
+            return true
+        }
+        if let wsCwd = workspaces.first(where: { ws in
+            ws.waves.contains(where: { $0.id == wave.id })
+        })?.cwd.trimmingCharacters(in: .whitespacesAndNewlines),
+           !wsCwd.isEmpty,
+           recentlyRespondedInteractionAtBySession["cwd:\(wsCwd)"] != nil {
+            return true
+        }
+        return false
     }
 
     /// 交互冒泡的唯一入口：»有请求 + 收起态« 时常驻冒泡；其余情况不冒。
@@ -5974,6 +7069,7 @@ public final class PulseStore {
             idleBudgetStatus,
             liveDistillPrompts,
             unreadCandidateCount,
+            unreadCandidateIds,
             distilledObservability,
             _
         ):
@@ -5987,6 +7083,7 @@ public final class PulseStore {
                 idleBudgetStatus: idleBudgetStatus,
                 liveDistillPrompts: liveDistillPrompts,
                 unreadCandidateCount: unreadCandidateCount,
+                unreadCandidateIds: unreadCandidateIds,
                 distilledObservability: distilledObservability
             )
 
@@ -6474,6 +7571,39 @@ public final class PulseStore {
                 }
             }
 
+        case let .hygieneSnoozeResult(requestId, ok, sessionId, mode, error):
+            if ok {
+                if let requestId {
+                    pendingHygieneSnoozeRollbacks.removeValue(forKey: requestId)
+                }
+            } else {
+                if let requestId,
+                   let rollback = pendingHygieneSnoozeRollbacks.removeValue(forKey: requestId) {
+                    if let previousRecord = rollback.previousRecord {
+                        hygieneSnoozeRecords[rollback.sessionId] = previousRecord
+                    } else {
+                        hygieneSnoozeRecords.removeValue(forKey: rollback.sessionId)
+                    }
+                    if let previousUntilTurn = rollback.previousUntilTurn {
+                        snoozedHygieneUntilTurn[rollback.sessionId] = previousUntilTurn
+                    } else {
+                        snoozedHygieneUntilTurn.removeValue(forKey: rollback.sessionId)
+                    }
+                    persistHygieneSnoozeRecords()
+                } else {
+                    let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, hygieneSnoozeRecords[trimmed]?.mode == mode {
+                        hygieneSnoozeRecords.removeValue(forKey: trimmed)
+                        snoozedHygieneUntilTurn.removeValue(forKey: trimmed)
+                        persistHygieneSnoozeRecords()
+                    }
+                }
+                let detail = (error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !detail.isEmpty {
+                    showToast("静默设置同步失败：\(detail)")
+                }
+            }
+
         case let .ack(requestType, ok, detail, _):
             let trimmedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             switch requestType {
@@ -6584,6 +7714,44 @@ public final class PulseStore {
                     inFlightRetrospectiveItemIds.removeAll()
                     let message = trimmedDetail.isEmpty ? "处理复盘建议失败，请稍后重试" : trimmedDetail
                     showRetrospectiveNotice(message: message, isError: true)
+                }
+            case "interaction_response":
+                if ok {
+                    recentActionReceipt = nil
+                } else {
+                    let base = recentActionReceipt
+                        ?? (completionPeek?.kind == .actionReceipt ? completionPeek : nil)
+                    let target = base.map(Self.receiptTargetName(from:)) ?? "Agent"
+                    let subtitle = trimmedDetail.isEmpty
+                        ? "后台服务未确认，请切回原窗口核对"
+                        : trimmedDetail
+                    let failedReceipt = CompletionPeekState(
+                        id: "receipt-failed:\(base?.actionRequestId ?? UUID().uuidString):\(UUID().uuidString)",
+                        workspaceId: base?.workspaceId ?? "",
+                        multicaIssueId: base?.multicaIssueId,
+                        agentType: base?.agentType ?? "agent",
+                        title: "未送达 · \(target)",
+                        subtitle: subtitle,
+                        completedCount: 1,
+                        remainingBusyCount: base?.remainingBusyCount ?? currentRemainingBusyCount,
+                        tone: .failed,
+                        cwd: base?.cwd ?? "",
+                        sessionId: base?.sessionId ?? "",
+                        projectName: base?.projectName ?? target,
+                        terminal: base?.terminal,
+                        externalUrl: base?.externalUrl,
+                        kind: .actionReceipt,
+                        actionRequestId: base?.actionRequestId,
+                        receiptBadgeText: "未送达",
+                        receiptSymbolName: "exclamationmark.triangle.fill",
+                        customLingerSeconds: 4.0
+                    )
+                    recentActionReceipt = failedReceipt
+                    if !isExpanded {
+                        presentCompletionPeek(failedReceipt)
+                    } else {
+                        showToast("未送达：\(failedReceipt.subtitle)")
+                    }
                 }
             default:
                 break
@@ -6757,13 +7925,21 @@ public final class PulseStore {
             var anyWaitingRemainingInRunningWave = false
 
             let nextWaves = workspace.waves.map { wave -> WorkWave in
-                if let hygiene = wave.sessionHygiene,
-                   cleanedHygieneSessionIds.contains(hygiene.sessionId),
-                   let incomingPaths = hygiene.trashablePaths,
-                   !incomingPaths.isEmpty {
-                    let previouslyCleaned = cleanedHygienePathsBySessionId[hygiene.sessionId] ?? []
-                    if incomingPaths.contains(where: { !previouslyCleaned.contains($0) }) {
-                        cleanedHygieneSessionIds.remove(hygiene.sessionId)
+                if let hygiene = wave.sessionHygiene {
+                    if cleanedHygieneSessionIds.contains(hygiene.sessionId),
+                       let incomingPaths = hygiene.trashablePaths,
+                       !incomingPaths.isEmpty {
+                        let previouslyCleaned = cleanedHygienePathsBySessionId[hygiene.sessionId] ?? []
+                        if incomingPaths.contains(where: { !previouslyCleaned.contains($0) }) {
+                            cleanedHygieneSessionIds.remove(hygiene.sessionId)
+                        }
+                    }
+                    if let record = hygieneSnoozeRecords[hygiene.sessionId],
+                       record.mode != "false_positive",
+                       hygiene.compactionCount > record.compactionCountAtSuppression {
+                        hygieneSnoozeRecords.removeValue(forKey: hygiene.sessionId)
+                        snoozedHygieneUntilTurn.removeValue(forKey: hygiene.sessionId)
+                        persistHygieneSnoozeRecords()
                     }
                 }
                 guard wave.isRunning else { return wave }
@@ -7489,7 +8665,7 @@ public final class PulseStore {
                       !self.isCompletionPeekHovered else {
                     return
                 }
-                self.dismissCompletionPeek()
+                self.handleCompletionPeekNaturalTimeout()
             }
         }
     }
@@ -7499,7 +8675,9 @@ public final class PulseStore {
         let wsId = peek.workspaceId
         let issueId = peek.multicaIssueId
         dismissCompletionPeek()
-        selectWorkspace(wsId)
+        if !wsId.isEmpty {
+            selectWorkspace(wsId)
+        }
         if let issueId, !issueId.isEmpty {
             pendingMulticaIssueFocusId = issueId
         } else {
@@ -7512,15 +8690,60 @@ public final class PulseStore {
     public func jumpFromCompletionPeek() {
         guard let peek = completionPeek else { return }
         dismissCompletionPeek()
-        Task { @MainActor in
-            await HostWindowNavigator.navigateToSession(
-                agentType: peek.agentType,
-                sessionId: peek.sessionId,
-                cwd: peek.cwd,
-                projectName: peek.projectName,
-                terminal: peek.terminal
-            )
+        if let directUrl = nonEmptyTrimmed(peek.externalUrl) {
+            openExternalURL(directUrl)
+            return
         }
+        var candidateSessionIds: [String] = []
+        let appendSessionId: (String?) -> Void = { raw in
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  !candidateSessionIds.contains(trimmed) else { return }
+            candidateSessionIds.append(trimmed)
+        }
+        appendSessionId(peek.sessionId)
+        var resolvedTerminal = peek.terminal
+        if let workspace = workspaces.first(where: { $0.id == peek.workspaceId }) {
+            let matchedWave: WorkWave? = {
+                if let issueId = nonEmptyTrimmed(peek.multicaIssueId) {
+                    return workspace.waves.first(where: {
+                        resolvedWaveMulticaIssueId($0, in: workspace) == issueId
+                            || waveIssueKey($0)?.caseInsensitiveCompare(issueId) == .orderedSame
+                    })
+                }
+                return workspace.waves.first(where: { !$0.isRunning }) ?? workspace.waves.first
+            }()
+            if let fallbackUrl = resolvedExternalTaskURL(
+                for: matchedWave,
+                in: workspace,
+                candidateCwds: [peek.cwd, workspace.cwd].filter { !$0.isEmpty },
+                issueIdHint: peek.multicaIssueId,
+                terminal: peek.terminal
+            ) {
+                openExternalURL(fallbackUrl)
+                return
+            }
+            appendSessionId(matchedWave?.orchestratorWorker?.sessionId)
+            appendSessionId(matchedWave?.primarySessionId)
+            for worker in matchedWave?.workers ?? [] {
+                appendSessionId(worker.sessionId)
+            }
+            appendSessionId(workspace.primarySessionId)
+            if resolvedTerminal == nil {
+                let snapshotSessions = rawSessions
+                resolvedTerminal = candidateSessionIds.lazy.compactMap { id in
+                    snapshotSessions.first(where: { $0.sessionId == id })?.terminal
+                }.first
+            }
+        }
+        activateSessionPanel(
+            sessionIds: candidateSessionIds,
+            projectName: peek.projectName,
+            cwd: peek.cwd,
+            agentType: peek.agentType,
+            terminal: resolvedTerminal,
+            triggerSource: "completion_peek"
+        )
     }
 
     public func copyCompletionPeekFollowUp() {
@@ -7529,47 +8752,79 @@ public final class PulseStore {
         dismissCompletionPeek()
     }
 
-    /// 从完工微展提醒一键复制主动作（可压缩清图时复制 `/compact`，否则复制净身交接摘要）。
+    /// 从完工微展提醒一键复制主动作（按 SSOT 决策执行 `/compact` 或净身交接摘要，并立即乐观收起 + 记冷却）。
     public func copyCompletionPeekRolloverHandoff(dismissImmediately: Bool = true) {
         guard let peek = completionPeek else { return }
-        let copy = peek.rolloverHygiene.map { SessionHygieneRolloverCopy.resolve(for: $0) }
-        if copy?.isCompactRecoverable == true {
+        let hygiene = peek.rolloverHygiene
+        let copy = hygiene.map { SessionHygieneRolloverCopy.resolve(for: $0) }
+        let recommendedAction = peek.rolloverRecommendedAction ?? copy?.recommendedAction ?? .newSession
+
+        if recommendedAction == .compact {
             copyToClipboard(
                 "/compact",
-                toast: copy?.copiedToast ?? "已复制 /compact ✓ 贴入当前对话即可清理历史图片提速"
+                toast: copy?.copiedToast ?? "已复制 /compact ✓ 贴入当前对话即可压缩释放空间"
             )
-            if dismissImmediately {
-                dismissCompletionPeek()
-            }
-            return
+        } else {
+            let text = nonEmptyTrimmed(peek.rolloverHandoffText) ?? {
+                guard let hygiene else { return nil }
+                let ws = workspaces.first(where: { $0.id == peek.workspaceId })
+                let wave = ws?.waves.first(where: { !$0.isRunning }) ?? ws?.waves.first
+                guard let wave else { return nil }
+                return CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
+                    wave: wave,
+                    workspace: ws,
+                    hygiene: hygiene,
+                    sessions: sessions
+                )
+            }()
+            guard let text else { return }
+            let toast = copy?.handoffCopiedToast ?? "交接摘要已复制 ✓ 请直接新建对话窗口粘贴继续"
+            copyToClipboard(text, toast: toast)
         }
-        let text = nonEmptyTrimmed(peek.rolloverHandoffText) ?? {
-            guard let hygiene = peek.rolloverHygiene else { return nil }
-            let ws = workspaces.first(where: { $0.id == peek.workspaceId })
-            let wave = ws?.waves.first(where: { !$0.isRunning }) ?? ws?.waves.first
-            guard let wave else { return nil }
-            return CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
-                wave: wave,
-                workspace: ws,
-                hygiene: hygiene,
-                sessions: sessions
-            )
-        }()
-        guard let text else { return }
-        let toast = copy?.handoffCopiedToast ?? "交接摘要已复制 ✓ 请直接新建对话窗口粘贴继续"
-        copyToClipboard(text, toast: toast)
+
+        if let hygiene {
+            acknowledgeSessionHygieneAction(hygiene: hygiene)
+        }
         if dismissImmediately {
             dismissCompletionPeek()
+        } else {
+            completionPeek = peek.withoutHygieneAttachment()
         }
     }
 
-    /// 关闭当前这一轮的换窗微展强提示（仅忽略本轮 `turns: 1`，下一轮对话跑完仍会跟在后面提醒）。
+    /// 关闭微展底部附带的换窗建议条：发送 `mode: "session"` 静默本会话并保留正常交付回执。
+    public func dismissCompletionPeekRolloverForSession() {
+        guard let current = completionPeek else { return }
+        if let hygiene = current.rolloverHygiene {
+            snoozeSessionHygiene(
+                sessionId: hygiene.sessionId,
+                currentTurnCount: hygiene.turnCount,
+                compactionCount: hygiene.compactionCount,
+                mode: "session",
+                contextFillRatio: hygiene.contextFillRatio,
+                traceId: hygiene.traceId,
+                severity: hygiene.decision?.severity
+            )
+        }
+        completionPeek = current.withoutHygieneAttachment()
+    }
+
     public func dismissCompletionPeekRolloverForCurrentTurn() {
+        dismissCompletionPeekRolloverForSession()
+    }
+
+    private func handleCompletionPeekNaturalTimeout() {
         if let hygiene = completionPeek?.rolloverHygiene {
             snoozeSessionHygiene(
                 sessionId: hygiene.sessionId,
                 currentTurnCount: hygiene.turnCount,
-                turns: 1
+                compactionCount: hygiene.compactionCount,
+                mode: "cooldown",
+                turns: 10,
+                durationMs: 1_800_000,
+                contextFillRatio: hygiene.contextFillRatio,
+                traceId: hygiene.traceId,
+                severity: hygiene.decision?.severity
             )
         }
         dismissCompletionPeek()
@@ -7585,6 +8840,7 @@ public final class PulseStore {
     private func resetCompletionPeekTracking() {
         hasSeededRunningUnits = false
         observedRunningUnits.removeAll()
+        recentActionReceipt = nil
     }
 
     private struct CompletionCandidate {
@@ -7602,10 +8858,14 @@ public final class PulseStore {
         let sessionId: String
         let projectName: String
         let terminal: TerminalRoutingHint?
+        let externalUrl: String?
         let rolloverHygiene: SessionHygieneReport?
         let rolloverTitle: String?
         let rolloverMetrics: String?
         let rolloverHandoffText: String?
+        let rolloverActionTitle: String?
+        let rolloverRecommendedAction: HygieneRecommendedAction?
+        let rolloverSeverity: HygieneDecisionSeverity?
         let isPersistentRollover: Bool
     }
 
@@ -7691,7 +8951,7 @@ public final class PulseStore {
 
             let previousCount = completionPeek?.completedCount ?? 0
             let totalCompleted = previousCount + ordered.count
-            let resolvedSubtitle = totalCompleted > 1 && !latest.isPersistentRollover
+            let resolvedSubtitle = totalCompleted > 1
                 ? "等 \(totalCompleted) 个任务已完成"
                 : latest.subtitle
 
@@ -7711,10 +8971,14 @@ public final class PulseStore {
                 sessionId: latest.sessionId,
                 projectName: latest.projectName,
                 terminal: latest.terminal,
+                externalUrl: latest.externalUrl,
                 rolloverHygiene: latest.rolloverHygiene,
                 rolloverTitle: latest.rolloverTitle,
                 rolloverMetrics: latest.rolloverMetrics,
                 rolloverHandoffText: latest.rolloverHandoffText,
+                rolloverActionTitle: latest.rolloverActionTitle,
+                rolloverRecommendedAction: latest.rolloverRecommendedAction,
+                rolloverSeverity: latest.rolloverSeverity,
                 isPersistentRollover: latest.isPersistentRollover
             )
             presentCompletionPeek(nextState)
@@ -7723,6 +8987,12 @@ public final class PulseStore {
         }
 
         if let currentPeek = completionPeek {
+            if currentPeek.kind == .actionReceipt {
+                if isExpanded || !pendingInteractions.isEmpty {
+                    dismissCompletionPeek()
+                }
+                return
+            }
             guard completionPeekEnabled, !isExpanded, pendingInteractions.isEmpty else {
                 dismissCompletionPeek()
                 return
@@ -7758,10 +9028,14 @@ public final class PulseStore {
                     sessionId: currentPeek.sessionId,
                     projectName: currentPeek.projectName,
                     terminal: currentPeek.terminal,
+                    externalUrl: currentPeek.externalUrl,
                     rolloverHygiene: currentPeek.rolloverHygiene,
                     rolloverTitle: currentPeek.rolloverTitle,
                     rolloverMetrics: currentPeek.rolloverMetrics,
                     rolloverHandoffText: currentPeek.rolloverHandoffText,
+                    rolloverActionTitle: currentPeek.rolloverActionTitle,
+                    rolloverRecommendedAction: currentPeek.rolloverRecommendedAction,
+                    rolloverSeverity: currentPeek.rolloverSeverity,
                     isPersistentRollover: currentPeek.isPersistentRollover
                 )
             }
@@ -7999,19 +9273,58 @@ public final class PulseStore {
             .compactMap { id in snapshotSessions.first(where: { $0.sessionId == id })?.terminal }
             .first
             ?? snapshotSessions.first(where: { !workspace.cwd.isEmpty && $0.cwd == workspace.cwd && $0.terminal != nil })?.terminal
+        let workerCwds = wave.workers.compactMap { worker in
+            snapshotSessions.first(where: { $0.sessionId == worker.sessionId })?.cwd
+                ?? sessions.first(where: { $0.sessionId == worker.sessionId })?.cwd
+        }.filter { !$0.isEmpty }
+        let candidateCwds = workerCwds.isEmpty
+            ? [workspace.cwd].filter { !$0.isEmpty }
+            : workerCwds
+        let externalUrl = resolvedExternalTaskURL(
+            for: wave,
+            in: workspace,
+            candidateCwds: candidateCwds,
+            issueIdHint: multicaIssueId,
+            terminal: resolvedTerminal
+        )
 
+        let activeRolloverDecision: SessionHygieneDecision?
         let activeRolloverHygiene: SessionHygieneReport? = {
-            guard let hygiene = wave.sessionHygiene,
-                  hygiene.isRolloverRecommended,
-                  !isSessionHygieneSnoozed(
-                    sessionId: hygiene.sessionId,
-                    currentTurnCount: hygiene.turnCount
-                  ) else {
+            guard hygieneOverloadPeekEnabled,
+                  let hygiene = wave.sessionHygiene,
+                  !hygieneCompletionPeekShownSessionIds.contains(hygiene.sessionId),
+                  !isSessionHygieneSnoozed(for: hygiene) else {
+                return nil
+            }
+            let decision = SessionHygieneRolloverCopy.resolvedDecision(
+                for: hygiene,
+                isRunning: false,
+                isHeadlessOrchestrated: wave.isHeadlessOrchestrated,
+                coldCacheAlertEnabled: coldCacheAlertEnabled
+            )
+            guard decision.surfaces.completionPeek else {
                 return nil
             }
             return hygiene
         }()
-        let rolloverCopy = activeRolloverHygiene.map { SessionHygieneRolloverCopy.resolve(for: $0) }
+        if let activeRolloverHygiene {
+            activeRolloverDecision = SessionHygieneRolloverCopy.resolvedDecision(
+                for: activeRolloverHygiene,
+                isRunning: false,
+                isHeadlessOrchestrated: wave.isHeadlessOrchestrated,
+                coldCacheAlertEnabled: coldCacheAlertEnabled
+            )
+        } else {
+            activeRolloverDecision = nil
+        }
+        let rolloverCopy = activeRolloverHygiene.map {
+            SessionHygieneRolloverCopy.resolve(
+                for: $0,
+                isRunning: false,
+                isHeadlessOrchestrated: wave.isHeadlessOrchestrated,
+                coldCacheAlertEnabled: coldCacheAlertEnabled
+            )
+        }
         let rolloverHandoffText = activeRolloverHygiene.map { hygiene in
             CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
                 wave: wave,
@@ -8020,9 +9333,8 @@ public final class PulseStore {
                 sessions: snapshotSessions
             )
         }
-        let resolvedTone: CompletionPeekTone = (activeRolloverHygiene != nil && tone == .success)
-            ? .warn
-            : tone
+        // 严禁将 .success 绿灯强行改成 .warn 黄灯：照常保留本轮真实交付色调。
+        let resolvedTone = tone
 
         return CompletionCandidate(
             signature: signature,
@@ -8039,10 +9351,14 @@ public final class PulseStore {
             sessionId: wave.primarySessionId,
             projectName: workspace.projectName,
             terminal: resolvedTerminal,
+            externalUrl: externalUrl,
             rolloverHygiene: activeRolloverHygiene,
             rolloverTitle: rolloverCopy?.peekTitle,
-            rolloverMetrics: rolloverCopy?.compactMetrics,
+            rolloverMetrics: rolloverCopy?.metricsLine,
             rolloverHandoffText: rolloverHandoffText,
+            rolloverActionTitle: rolloverCopy?.primaryActionTitle,
+            rolloverRecommendedAction: activeRolloverDecision?.recommendedAction,
+            rolloverSeverity: activeRolloverDecision?.severity,
             isPersistentRollover: activeRolloverHygiene != nil
         )
     }
@@ -8051,15 +9367,24 @@ public final class PulseStore {
     public static let rolloverCompletionPeekLingerSeconds: TimeInterval = 8.0
 
     private func presentCompletionPeek(_ state: CompletionPeekState) {
+        if state.isPersistentRollover, let sessionId = state.rolloverHygiene?.sessionId, !sessionId.isEmpty {
+            hygieneCompletionPeekShownSessionIds.insert(sessionId)
+            persistHygieneCompletionPeekShownSessionIds()
+        }
         isCompletionPeekHovered = false
         completionPeekGeneration += 1
         let generation = completionPeekGeneration
         completionPeek = state
         completionPeekTask?.cancel()
         completionPeekTask = nil
-        let lingerSeconds = state.isPersistentRollover
-            ? max(completionPeekDurationPreset.seconds, Self.rolloverCompletionPeekLingerSeconds)
-            : completionPeekDurationPreset.seconds
+        let lingerSeconds: TimeInterval
+        if let custom = state.customLingerSeconds {
+            lingerSeconds = custom
+        } else if state.isPersistentRollover {
+            lingerSeconds = max(completionPeekDurationPreset.seconds, Self.rolloverCompletionPeekLingerSeconds)
+        } else {
+            lingerSeconds = completionPeekDurationPreset.seconds
+        }
         completionPeekTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(lingerSeconds * 1_000_000_000))
             guard let self,
@@ -8068,7 +9393,7 @@ public final class PulseStore {
                   !self.isCompletionPeekHovered else {
                 return
             }
-            self.dismissCompletionPeek()
+            self.handleCompletionPeekNaturalTimeout()
         }
     }
 
@@ -8243,7 +9568,13 @@ public final class PulseStore {
         client.send(.immuneTraceGet(requestId: requestId, traceId: trimmed))
     }
 
-    public func submitImmuneTraceFeedback(traceId: String, feedback: String, note: String? = nil) {
+    public func submitImmuneTraceFeedback(
+        traceId: String,
+        feedback: String,
+        note: String? = nil,
+        sessionId: String? = nil,
+        showFeedbackToast: Bool = true
+    ) {
         let trimmedId = traceId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedFeedback = feedback.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty, !trimmedFeedback.isEmpty else { return }
@@ -8274,15 +9605,44 @@ public final class PulseStore {
             note: resolvedNote
         ))
 
-        switch trimmedFeedback {
-        case "false_positive":
-            showToast("已标记误报，将用于调优规则 ✓")
-        case "helpful":
-            showToast("已记录有帮助反馈 ✓")
-        case "snoozed":
-            showToast("已暂缓此类提示 ✓")
-        default:
-            break
+        if trimmedFeedback == ImmuneUserFeedback.falsePositive.rawValue {
+            let matchingWaveHygiene = workspaces
+                .flatMap(\.waves)
+                .compactMap(\.sessionHygiene)
+                .first(where: { $0.traceId == trimmedId })
+            let matchingAuditRow = hygieneSessionAudit?.sessions.first(where: {
+                $0.events.contains(where: { $0.traceId == trimmedId })
+            })
+            let resolvedSessionId = nonEmptyTrimmed(sessionId)
+                ?? nonEmptyTrimmed(immuneTraceDetails[trimmedId]?.sessionId)
+                ?? nonEmptyTrimmed(matchingWaveHygiene?.sessionId)
+                ?? nonEmptyTrimmed(matchingAuditRow?.sessionId)
+            if let resolvedSessionId {
+                let compactionCount = matchingWaveHygiene?.compactionCount ?? 0
+                let contextFillRatio = matchingWaveHygiene?.contextFillRatio
+                let turnCount = matchingWaveHygiene?.turnCount ?? 0
+                snoozeSessionHygiene(
+                    sessionId: resolvedSessionId,
+                    currentTurnCount: turnCount,
+                    compactionCount: compactionCount,
+                    mode: "false_positive",
+                    contextFillRatio: contextFillRatio,
+                    traceId: trimmedId
+                )
+            }
+        }
+
+        if showFeedbackToast {
+            switch trimmedFeedback {
+            case "false_positive":
+                showToast("已标记误报，本会话不再提醒 ✓")
+            case "helpful":
+                showToast("已记录有帮助反馈 ✓")
+            case "snoozed":
+                showToast("已暂缓此类提示 ✓")
+            default:
+                break
+            }
         }
     }
 
@@ -8474,7 +9834,11 @@ public final class PulseStore {
             guard rowMatched else { return row }
 
             let rowFpCount = updatedEvents.filter { $0.userFeedback == .falsePositive }.count
-            let resolved = Self.resolveHygieneSessionOutcome(for: updatedEvents, fallback: (row.outcome, row.outcomeSummary))
+            let isRowFalsePositive = !updatedEvents.isEmpty
+                && (updatedEvents.allSatisfy { $0.userFeedback == .falsePositive }
+                    || updatedEvents.last?.userFeedback == .falsePositive)
+            let nextOutcome: HygieneSessionOutcome = isRowFalsePositive ? .falsePositive : row.outcome
+            let nextOutcomeSummary: String = isRowFalsePositive ? "已标为误报" : row.outcomeSummary
             return SessionHygieneAuditRow(
                 sessionId: row.sessionId,
                 projectKey: row.projectKey,
@@ -8486,8 +9850,8 @@ public final class PulseStore {
                 rolloverSuggestedCount: row.rolloverSuggestedCount,
                 urgentRolloverCount: row.urgentRolloverCount,
                 latestTier: row.latestTier,
-                outcome: resolved.outcome,
-                outcomeSummary: resolved.summary,
+                outcome: nextOutcome,
+                outcomeSummary: nextOutcomeSummary,
                 peakContextFillRatio: row.peakContextFillRatio,
                 peakLatencyMs: row.peakLatencyMs,
                 falsePositiveCount: rowFpCount,
@@ -8538,48 +9902,6 @@ public final class PulseStore {
             falsePositiveRate: falsePositiveRate,
             sessions: updatedSessions
         )
-    }
-
-    private static func resolveHygieneSessionOutcome(
-        for events: [SessionHygieneAuditEvent],
-        fallback: (HygieneSessionOutcome, String)
-    ) -> (outcome: HygieneSessionOutcome, summary: String) {
-        let allFp = !events.isEmpty && events.allSatisfy { $0.userFeedback == .falsePositive }
-        if allFp || events.last?.userFeedback == .falsePositive {
-            return (.falsePositive, "已标为误报")
-        }
-
-        for event in events.reversed() {
-            let note = event.note ?? ""
-            let hasExplicitNote = note.contains("adopted_compacted")
-                || note.contains("adopted_rolled_over")
-                || note.contains("ignored_degraded")
-                || note.contains("ignored_recovered")
-
-            if !hasExplicitNote && (event.counterfactualStatus == .pending || event.counterfactualStatus == .inconclusive) {
-                continue
-            }
-            if note.contains("adopted_compacted") {
-                return (.adoptedCompacted, "已采纳压缩")
-            }
-            if note.contains("adopted_rolled_over") {
-                return (.adoptedRolledOver, "已切新窗")
-            }
-            if note.contains("ignored_degraded") {
-                return (.ignoredDegraded, "忽略后变慢或报错")
-            }
-            if note.contains("ignored_recovered") || event.counterfactualStatus == .selfRecovered {
-                return (.ignoredRecovered, "忽略后保持平稳")
-            }
-            if event.counterfactualStatus == .confirmedWaste {
-                return (.ignoredDegraded, "忽略后变慢或报错")
-            }
-        }
-
-        if fallback.0 == .falsePositive {
-            return (.pending, "观察中")
-        }
-        return fallback
     }
 
     // MARK: - M7 多锚点飞行记录仪与免疫规则晋升

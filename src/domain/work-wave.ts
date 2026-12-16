@@ -20,6 +20,8 @@ import type {
   RuleAlertCode,
   SemanticAnnotation,
   SessionDiskFootprint,
+  SessionHygieneReport,
+  SessionHygieneSuppressionInput,
   SessionProjection,
   SiblingWorktreeOverlap,
   StalledCommandDiagnosis,
@@ -170,6 +172,8 @@ export interface WorkWaveOptions {
   readonly pendingSteeringBySessionId?: ReadonlyMap<string, PendingHeadlessSteeringSummary>;
   /** 可选：是否启用闲置冷对话变慢前的主动提醒（默认 false，保持纯函数向后兼容）。 */
   readonly coldCacheAlertEnabled?: boolean;
+  /** 可选：按 sessionId 归类的用户静默/误报/冷却输入（纯数据，无 I/O）。 */
+  readonly hygieneSuppressionMap?: ReadonlyMap<string, SessionHygieneSuppressionInput>;
 }
 
 const DEFAULT_WAVE_GAP_MS = 5 * 60 * 1000;
@@ -927,12 +931,25 @@ function buildWorker(
   const lastEpisode = episodes[episodes.length - 1];
   const turns = projection.turns ?? [];
   const latestTurn = turns[turns.length - 1];
+  const sessionActive = session.isActive !== false;
+  const latestTurnEnded =
+    latestTurn !== undefined &&
+    !latestTurn.isRunning &&
+    (latestTurn.endedAt !== undefined ||
+      latestTurn.deliveryReceipt !== undefined ||
+      latestTurn.stopAttribution !== undefined ||
+      projection.lifecycleState === 'idle' ||
+      projection.lifecycleState === 'aborted');
   const deterministicallySettled =
     turn === undefined &&
     session.agentType !== 'antigravity' &&
-    latestTurn !== undefined &&
-    !latestTurn.isRunning &&
-    (projection.lifecycleState === 'idle' || projection.lifecycleState === 'aborted');
+    latestTurnEnded;
+  const settledFallbackState: LifecycleState =
+    session.liveState === 'aborted' ||
+    projection.lifecycleState === 'aborted' ||
+    (turn ?? latestTurn)?.stopAttribution?.kind === 'user_aborted'
+      ? 'aborted'
+      : 'idle';
   const totalPromptTurns = projection.summary.totalTurns;
   const isCurrentPromptTurn =
     turn !== undefined && (totalPromptTurns === 0 || turn.turnIndex >= totalPromptTurns - 1);
@@ -940,20 +957,32 @@ function buildWorker(
     isCurrentPromptTurn && latestTurn !== undefined && turn.id === latestTurn.id;
   const isExplicitlyAborted =
     session.liveState === 'aborted' && (turn === undefined || isLatestSessionTurn);
+  const isTurnStoppedFault =
+    turn !== undefined &&
+    !turn.isRunning &&
+    turn.stopAttribution !== undefined;
   // AGY 以 DB `not_fully_idle` / Daemon watchdog 为权威活跃源：子任务或主控在等待后台命令期间
   // 可能先输出无 tool_calls 的 PLANNER_RESPONSE 让 turn.isRunning 提前变 false，最新一轮绝不能把
   // 正在跑或已标红 stalled 的权威 liveState 抹回 idle。
   const liveAgyOverride =
+    sessionActive &&
     !isExplicitlyAborted &&
     isLatestSessionTurn &&
     session.agentType === 'antigravity' &&
     (isRunningState(session.liveState) || session.liveState === 'stalled');
+  const isLatestTurnByArray = latestTurn === undefined || turn === undefined || turn.id === latestTurn.id;
+  const isTurnSuperseded = turn !== undefined && !isLatestTurnByArray;
   const isStalledActive =
+    sessionActive &&
     !isExplicitlyAborted &&
+    !isTurnStoppedFault &&
+    !isTurnSuperseded &&
     session.liveState === 'stalled' &&
-    (turn === undefined ? !deterministicallySettled : turn.isRunning || liveAgyOverride);
+    (turn === undefined
+      ? !deterministicallySettled
+      : turn.isRunning || liveAgyOverride);
   const isRunning =
-    isExplicitlyAborted || isStalledActive
+    !sessionActive || isExplicitlyAborted || isStalledActive || isTurnSuperseded
       ? false
       : turn !== undefined
         ? turn.isRunning || (liveAgyOverride && isRunningState(session.liveState))
@@ -965,15 +994,19 @@ function buildWorker(
     ? 'aborted'
     : isStalledActive
       ? 'stalled'
-      : turn === undefined
-        ? deterministicallySettled
-          ? projection.lifecycleState
-          : session.liveState
-        : liveAgyOverride
-          ? session.liveState
-          : isRunning
-            ? session.liveState
-            : 'idle';
+      : isTurnSuperseded
+        ? (turn.stopAttribution?.kind === 'user_aborted' ? 'aborted' : 'idle')
+        : !sessionActive
+          ? settledFallbackState
+          : turn === undefined
+            ? deterministicallySettled
+              ? settledFallbackState
+              : session.liveState
+            : liveAgyOverride
+              ? session.liveState
+              : isRunning
+                ? session.liveState
+                : 'idle';
   const safeHeadline =
     isLegacyAlertRatioHeadline(session.headline) || isGenericLiveStateHeadline(session.headline)
       ? undefined
@@ -995,7 +1028,9 @@ function buildWorker(
   const health = turnHealthFor(projection, turn);
   const startedAt = turn?.startedAt ?? episodes[0]?.startedAt ?? session.lastActivityAt;
   const endedAt =
-    turn?.endedAt ?? (isRunning || liveState === 'stalled' ? undefined : session.lastActivityAt);
+    isRunning || liveState === 'stalled'
+      ? undefined
+      : (turn?.endedAt ?? session.lastActivityAt);
 
   const actionCount = turn?.actionCount ?? projection.summary.totalActions;
   const mutationCount = turn?.mutationCount ?? projection.summary.totalMutations;
@@ -1021,6 +1056,50 @@ function buildWorker(
 
   const sourcePath = validSourcePath(session.sourcePath);
   const parentSessionId = nonEmpty(session.parentSessionId);
+  const fileLastMutatedAt: Record<string, number> = {};
+  const recordFileMutationTs = (file: string, ts: number | undefined): void => {
+    if (ts === undefined || !Number.isFinite(ts) || isNoiseFilePath(file)) {
+      return;
+    }
+    const prev = fileLastMutatedAt[file];
+    fileLastMutatedAt[file] = prev === undefined ? ts : Math.max(prev, ts);
+  };
+  if (turn !== undefined) {
+    if (turn.fileLastMutatedAt !== undefined) {
+      for (const [file, ts] of Object.entries(turn.fileLastMutatedAt)) {
+        recordFileMutationTs(file, ts);
+      }
+    }
+    for (const change of turn.codeChanges ?? []) {
+      recordFileMutationTs(change.path, change.lastMutatedAt);
+    }
+    if (turn.episodeIds.length > 0) {
+      const turnEpisodeIds = new Set(turn.episodeIds);
+      for (const episode of episodes) {
+        if (!turnEpisodeIds.has(episode.id)) {
+          continue;
+        }
+        if (episode.fileLastMutatedAt !== undefined) {
+          for (const [file, ts] of Object.entries(episode.fileLastMutatedAt)) {
+            recordFileMutationTs(file, ts);
+          }
+        }
+      }
+    }
+  } else {
+    for (const episode of episodes) {
+      if (episode.fileLastMutatedAt !== undefined) {
+        for (const [file, ts] of Object.entries(episode.fileLastMutatedAt)) {
+          recordFileMutationTs(file, ts);
+        }
+      }
+      for (const file of episode.touchedFiles) {
+        if (episode.fileLastMutatedAt?.[file] === undefined) {
+          recordFileMutationTs(file, episode.endedAt ?? episode.startedAt);
+        }
+      }
+    }
+  }
 
   const baseWorker: WaveWorkerSummary = {
     sessionId: session.sessionId,
@@ -1048,6 +1127,7 @@ function buildWorker(
     microSteps,
     touchedFiles,
     inspectedFiles,
+    ...(Object.keys(fileLastMutatedAt).length > 0 ? { fileLastMutatedAt } : {}),
     ...(steeringGuidance === undefined ? {} : { steeringGuidance }),
     ...(session.multicaIssue === undefined ? {} : { multicaIssue: session.multicaIssue }),
   };
@@ -1193,6 +1273,58 @@ function workerLabel(worker: WaveWorkerSummary): string {
     nonEmpty(worker.roleTitle) ??
     LIVE_STATE_TEXT[worker.liveState];
   return collapse(label).replace(/[。.]+$/u, '');
+}
+
+function formatConflictHostName(agentType: string): string {
+  const normalized = agentType.trim().toLowerCase();
+  if (ORCHESTRATOR_AGENT_HINTS.includes(normalized)) {
+    return 'Antigravity';
+  }
+  switch (normalized) {
+    case 'claude-code':
+    case 'claude':
+      return 'Claude Code';
+    case 'codex':
+      return 'Codex';
+    case 'pi':
+      return 'Pi';
+    case 'workbuddy':
+    case 'codebuddy':
+      return 'WorkBuddy';
+    case 'copilot':
+    case 'github-copilot':
+    case 'gh-copilot':
+      return 'Copilot';
+    case 'dsh':
+    case 'deepseek-harness':
+      return 'DSH';
+    default:
+      return nonEmpty(agentType) ?? 'Agent';
+  }
+}
+
+function conflictParticipantLabel(worker: WaveWorkerSummary): string {
+  if (worker.role === 'orchestrator') {
+    return isOrchestratorAgent(worker.agentType) ? ORCHESTRATOR_ROLE_TITLE : workerLabel(worker);
+  }
+  const rawLabel = workerLabel(worker);
+  if (worker.parentSessionId !== undefined) {
+    const hostName = formatConflictHostName(worker.agentType);
+    const isGeneric =
+      rawLabel.length === 0 ||
+      rawLabel === '子任务' ||
+      LIVE_STATE_VALUES.has(rawLabel) ||
+      GENERIC_SUBAGENT_TYPES.has(rawLabel.toLowerCase());
+    if (isGeneric) {
+      return `${hostName} 子任务`;
+    }
+    if (rawLabel.toLowerCase().includes(hostName.toLowerCase())) {
+      return clip(rawLabel, 36);
+    }
+    const prefix = `${hostName} 子任务 · `;
+    return `${prefix}${clip(rawLabel, Math.max(8, 38 - prefix.length))}`;
+  }
+  return rawLabel;
 }
 
 function uniqueLabels(workers: readonly WaveWorkerSummary[]): string[] {
@@ -1652,6 +1784,15 @@ function buildLiveSteering(input: {
   readonly timeline: readonly TurnTimelineStep[];
 }): SteeringGuidance | undefined {
   if (!input.isRunning && input.liveState !== 'stalled') {
+    return undefined;
+  }
+  if (
+    !input.isRunning &&
+    input.liveState === 'stalled' &&
+    input.turn !== undefined &&
+    !input.turn.isRunning &&
+    input.projection.agentType !== 'antigravity'
+  ) {
     return undefined;
   }
   const turn = input.turn;
@@ -2664,18 +2805,17 @@ function collectGuardrailCandidates(
         other.worker.liveState !== 'stalled',
     );
     if (entry.turn?.activeGuardrail !== undefined) {
-      if (
-        entry.turn.activeGuardrail.code === 'stalled' &&
-        entry.worker.liveState === 'stalled'
-      ) {
-        const guardrail = resolveEntryStalledGuardrail(
-          entry,
-          diagnosis,
-          hasOtherRunningWorkers,
-          nowMs,
-        );
-        if (guardrail !== undefined) {
-          candidates.push(guardrail);
+      if (entry.turn.activeGuardrail.code === 'stalled') {
+        if (entry.worker.liveState === 'stalled') {
+          const guardrail = resolveEntryStalledGuardrail(
+            entry,
+            diagnosis,
+            hasOtherRunningWorkers,
+            nowMs,
+          );
+          if (guardrail !== undefined) {
+            candidates.push(guardrail);
+          }
         }
       } else {
         candidates.push(entry.turn.activeGuardrail);
@@ -2858,6 +2998,9 @@ function buildParallelWave(
 
   const workers = entries.map((entry) => entry.worker);
   const counts = workerCounts(entries);
+  const hasActiveStalled = entries.some(
+    (entry) => entry.worker.liveState === 'stalled' && isEntrySessionActive(entry),
+  );
   const totals = sumWorkers(entries);
   const primary = entries[0];
   const startedAt = Math.min(...entries.map((entry) => entry.worker.startedAt));
@@ -2865,7 +3008,9 @@ function buildParallelWave(
     .map((entry) => entry.worker.endedAt)
     .filter((value): value is number => typeof value === 'number');
   const endedAt =
-    counts.isRunning || endCandidates.length === 0 ? undefined : Math.max(...endCandidates);
+    counts.isRunning || hasActiveStalled || endCandidates.length === 0
+      ? undefined
+      : Math.max(...endCandidates);
   const completed = workers.filter((worker) => !worker.isRunning).length;
   const primaryWorker = primary?.worker;
   const primaryTurn = primary?.turn;
@@ -2895,7 +3040,7 @@ function buildParallelWave(
   const currentStep = mergeCurrentStep(entries);
   const liveProgressNote = counts.isRunning ? pickLiveProgressNote(entries) : undefined;
   const planSteps = pickPlanSteps(primaryTurn, entries);
-  const deliveryReceipt = mergeDeliveryReceipts(entries);
+  const deliveryReceipt = hasActiveStalled ? undefined : mergeDeliveryReceipts(entries);
   const stopAttribution = mergeStopAttribution(entries, counts.isRunning);
   const parallelTurns = entries
     .map((entry) => entry.turn)
@@ -3023,7 +3168,7 @@ function buildSingleTurnWave(
   const currentStep = isRunning || isStalledAndActive ? resolveEntryCurrentStep(entry) : {};
   const liveProgressNote = isRunning ? nonEmpty(turn?.liveProgressNote) : undefined;
   const planSteps = pickPlanSteps(turn);
-  const deliveryReceipt = turn?.deliveryReceipt;
+  const deliveryReceipt = isStalledAndActive ? undefined : turn?.deliveryReceipt;
   const stopAttribution = isRunning || isStalledAndActive ? undefined : turn?.stopAttribution;
   const liveTelemetry = turn === undefined ? undefined : buildWaveLiveTelemetry([turn]);
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
@@ -3694,20 +3839,9 @@ function buildOrchestratedWave(
       // 若主控已进入后续 steering 新 Turn，历史被取代 Turn 上残留的 stalled/未收口子任务必须收口，
       // 严禁继续亮红「响应停滞」或把旧 Turn 重新拖回进行中。
       if (!window.isLatestTurn && (roleWorker.liveState === 'stalled' || roleWorker.isRunning)) {
-        const {
-          stalledDetail: _stalledDetail,
-          stalledActionability: _stalledActionability,
-          steeringGuidance: _steeringGuidance,
-          ...settled
-        } = roleWorker;
         return {
           ...entry,
-          worker: {
-            ...settled,
-            liveState: (roleWorker.liveState === 'stalled' ? 'aborted' : 'idle') as LifecycleState,
-            isRunning: false,
-            endedAt: settled.endedAt ?? entry.session.lastActivityAt,
-          },
+          worker: settleWorkerSummary(roleWorker, entry.session.lastActivityAt),
         };
       }
       const nextEntry: WorkerEntry = { ...entry, worker: roleWorker };
@@ -3727,8 +3861,33 @@ function buildOrchestratedWave(
     })
     .sort(compareEntries);
   const rawMaster = orchestratorEntry({ ...window, turn: effectiveTurn }, nowMs);
+  // 若主控本轮已确定性收口（非运行、非 stalled，且 Turn 已非 running 并带 endedAt），
+  // 遗留未收口的 stalled 子任务不得再把已完成的主控波次拖成「当前步骤长时间无响应」。
+  const initialChildCounts = workerCounts(children);
+  const masterTurnSettled =
+    !orchestratorRunning &&
+    !rawMaster.worker.isRunning &&
+    rawMaster.worker.liveState !== 'stalled' &&
+    rawMaster.turn !== undefined &&
+    !rawMaster.turn.isRunning &&
+    rawMaster.turn.endedAt !== undefined;
+  const settledChildren =
+    masterTurnSettled && initialChildCounts.running === 0
+      ? children.map((entry) => {
+          if (entry.worker.liveState !== 'stalled' && !entry.worker.isRunning) {
+            return entry;
+          }
+          return {
+            ...entry,
+            worker: settleWorkerSummary(
+              entry.worker,
+              rawMaster.worker.endedAt ?? entry.session.lastActivityAt,
+            ),
+          };
+        })
+      : children;
   // 子任务口径：主控不算 worker（totalWorkerCount 只数派出去的子任务）。
-  const counts = workerCounts(children);
+  const counts = workerCounts(settledChildren);
   // 双保险：只要还有活子任务在跑，主控等待回执绝不算卡住，抹掉残留的 orchestrator stalled 状态。
   let master: WorkerEntry = rawMaster;
   if (counts.running > 0 && rawMaster.worker.liveState === 'stalled') {
@@ -3742,10 +3901,13 @@ function buildOrchestratedWave(
       worker: { ...healedMasterWorker, liveState: 'thinking', isRunning: true },
     };
   }
-  const entries: readonly WorkerEntry[] = [master, ...children];
-  const childWorkers = children.map((entry) => entry.worker);
+  const entries: readonly WorkerEntry[] = [master, ...settledChildren];
+  const childWorkers = settledChildren.map((entry) => entry.worker);
   const totals = sumWorkers(entries);
   const isRunning = orchestratorRunning || counts.running > 0;
+  const hasActiveStalled = entries.some(
+    (entry) => entry.worker.liveState === 'stalled' && isEntrySessionActive(entry),
+  );
   const startedAt = Math.min(
     master.worker.startedAt,
     ...childWorkers.map((worker) => worker.startedAt),
@@ -3753,7 +3915,10 @@ function buildOrchestratedWave(
   const endCandidates = entries
     .map((entry) => entry.worker.endedAt)
     .filter((value): value is number => typeof value === 'number');
-  const endedAt = isRunning || endCandidates.length === 0 ? undefined : Math.max(...endCandidates);
+  const endedAt =
+    isRunning || hasActiveStalled || endCandidates.length === 0
+      ? undefined
+      : Math.max(...endCandidates);
 
   const view = annotationViewFor(orchestrator.projection, turn);
   const cleanedPrompt = cleanPromptText(turn.userPrompt);
@@ -3782,7 +3947,7 @@ function buildOrchestratedWave(
   const currentStep = mergeCurrentStep(entries);
   const liveProgressNote = isRunning ? pickLiveProgressNote(entries) : undefined;
   const planSteps = pickPlanSteps(turn, entries);
-  const deliveryReceipt = mergeDeliveryReceipts(entries);
+  const deliveryReceipt = hasActiveStalled ? undefined : mergeDeliveryReceipts(entries);
   const stopAttribution = mergeStopAttribution(entries, isRunning, master);
   const liveTelemetry = buildWaveLiveTelemetry(
     entries
@@ -4257,10 +4422,35 @@ function lookupWaveByCwdWithFallback<T>(
 }
 
 function isWaveActivelyStalled(wave: WorkWave): boolean {
+  if (!wave.isRunning && wave.endedAt !== undefined) {
+    return false;
+  }
   return (
     wave.activeGuardrail?.code === 'stalled' ||
     wave.workers.some((worker) => worker.liveState === 'stalled')
   );
+}
+
+/** 收口残留的 running/stalled worker 行，清理停滞诊断与纠偏提示。 */
+function settleWorkerSummary(
+  worker: WaveWorkerSummary,
+  fallbackEndedAt: number,
+): WaveWorkerSummary {
+  if (!worker.isRunning && worker.liveState !== 'stalled') {
+    return worker;
+  }
+  const {
+    stalledDetail: _stalledDetail,
+    stalledActionability: _stalledActionability,
+    steeringGuidance: _steeringGuidance,
+    ...settled
+  } = worker;
+  return {
+    ...settled,
+    liveState: (worker.liveState === 'stalled' ? 'aborted' : 'idle') as LifecycleState,
+    isRunning: false,
+    endedAt: settled.endedAt ?? fallbackEndedAt,
+  };
 }
 
 function compareWaves(left: WorkWave, right: WorkWave): number {
@@ -4337,32 +4527,35 @@ function trimMulticaWaves(waves: readonly WorkWave[], maxWaves: number): WorkWav
 }
 
 function settleSupersededSameSessionWaves(waves: readonly WorkWave[]): WorkWave[] {
+  const latestStartedAtByPrimary = new Map<string, number>();
+  for (const wave of waves) {
+    const prev = latestStartedAtByPrimary.get(wave.primarySessionId);
+    if (prev === undefined || wave.startedAt > prev) {
+      latestStartedAtByPrimary.set(wave.primarySessionId, wave.startedAt);
+    }
+  }
   const seenRunningPrimaryIds = new Set<string>();
+  const seenPrimaryIds = new Set<string>();
   return waves.map((wave) => {
-    if (!wave.isRunning) {
-      return wave;
-    }
-    if (!seenRunningPrimaryIds.has(wave.primarySessionId)) {
+    const isFirstForPrimary = !seenPrimaryIds.has(wave.primarySessionId);
+    seenPrimaryIds.add(wave.primarySessionId);
+    const hasNewerWaveForPrimary =
+      (latestStartedAtByPrimary.get(wave.primarySessionId) ?? wave.startedAt) > wave.startedAt;
+    const shouldSettleRunning =
+      wave.isRunning && seenRunningPrimaryIds.has(wave.primarySessionId);
+    if (wave.isRunning) {
       seenRunningPrimaryIds.add(wave.primarySessionId);
+    }
+    const shouldSettleSupersededStalled =
+      !wave.isRunning &&
+      isWaveActivelyStalled(wave) &&
+      (!isFirstForPrimary || hasNewerWaveForPrimary);
+    if (!shouldSettleRunning && !shouldSettleSupersededStalled) {
       return wave;
     }
-    const settledWorkers = wave.workers.map((worker) => {
-      if (!worker.isRunning && worker.liveState !== 'stalled') {
-        return worker;
-      }
-      const {
-        stalledDetail: _stalledDetail,
-        stalledActionability: _stalledActionability,
-        steeringGuidance: _steeringGuidance,
-        ...rest
-      } = worker;
-      return {
-        ...rest,
-        liveState: (worker.liveState === 'stalled' ? 'aborted' : 'idle') as LifecycleState,
-        isRunning: false,
-        endedAt: rest.endedAt ?? wave.startedAt,
-      };
-    });
+    const settledWorkers = wave.workers.map((worker) =>
+      settleWorkerSummary(worker, wave.startedAt),
+    );
     const endedAt =
       wave.endedAt ??
       Math.max(
@@ -4527,6 +4720,7 @@ function buildWorkspaceSummary(
   checkpointInputByWaveId?: ReadonlyMap<string, WorkspaceCheckpointInput>,
   pendingSteeringBySessionId?: ReadonlyMap<string, PendingHeadlessSteeringSummary>,
   coldCacheAlertEnabled?: boolean,
+  hygieneSuppressionMap?: ReadonlyMap<string, SessionHygieneSuppressionInput>,
 ): WorkspaceSummary {
   const isMulticaGroup =
     workspaceId.startsWith('multica:') ||
@@ -4626,26 +4820,33 @@ function buildWorkspaceSummary(
         ) ??
         primary);
 
-  const conflictParticipants: ConflictParticipant[] = [];
-  for (const wave of initialRunningWaves) {
-    for (const worker of wave.workers) {
-      conflictParticipants.push({
-        sessionId: worker.sessionId,
-        label: workerLabel(worker),
-        isRunning: worker.isRunning || isRunningState(worker.liveState),
-        mutatedFiles: worker.touchedFiles,
-      });
-    }
-  }
-  const workspaceConflicts = detectFileConflicts(conflictParticipants, workspaceOwner.cwd);
-  const workspaceConflictGuardrail = buildFileConflictGuardrail(workspaceConflicts);
-
   const sessionCwdById = new Map<string, string>(
     sessions.map((session) => [session.sessionId, session.cwd]),
   );
   const sessionAgentTypeById = new Map<string, string>(
     sessions.map((session) => [session.sessionId, session.agentType]),
   );
+
+  const conflictParticipants: ConflictParticipant[] = [];
+  for (const wave of initialRunningWaves) {
+    for (const worker of wave.workers) {
+      const workerCwd = sessionCwdById.get(worker.sessionId);
+      conflictParticipants.push({
+        sessionId: worker.sessionId,
+        label: conflictParticipantLabel(worker),
+        isRunning: worker.isRunning || isRunningState(worker.liveState),
+        mutatedFiles: worker.touchedFiles,
+        ...(worker.parentSessionId === undefined ? {} : { parentSessionId: worker.parentSessionId }),
+        startedAt: worker.startedAt,
+        ...(workerCwd === undefined ? {} : { cwd: workerCwd }),
+        ...(worker.fileLastMutatedAt === undefined
+          ? {}
+          : { fileLastMutatedAt: worker.fileLastMutatedAt }),
+      });
+    }
+  }
+  const workspaceConflicts = detectFileConflicts(conflictParticipants, workspaceOwner.cwd);
+  const workspaceConflictGuardrail = buildFileConflictGuardrail(workspaceConflicts);
 
   const enrichedWaves: WorkWave[] = trimmedWaves.map((wave) => {
     if (!wave.isRunning) {
@@ -4833,62 +5034,10 @@ function buildWorkspaceSummary(
       };
     }
   }
-  if (enrichedWaves.length > 0) {
-    const headWave = enrichedWaves[0]!;
-    const sessionById = new Map<string, WorkWaveSessionInput>(
-      sessions.map((session) => [session.sessionId, session]),
-    );
-    const orchestratorWorker = headWave.workers.find((worker) => worker.role === 'orchestrator');
-    const latestWorker =
-      headWave.workers.length > 0
-        ? headWave.workers[headWave.workers.length - 1]
-        : undefined;
-    const hygieneSessionId =
-      (orchestratorWorker !== undefined && sessionById.has(orchestratorWorker.sessionId)
-        ? orchestratorWorker.sessionId
-        : undefined) ??
-      (nonEmpty(headWave.primarySessionId) !== undefined &&
-      sessionById.has(headWave.primarySessionId)
-        ? headWave.primarySessionId
-        : undefined) ??
-      (latestWorker !== undefined && sessionById.has(latestWorker.sessionId)
-        ? latestWorker.sessionId
-        : undefined) ??
-      primary.sessionId;
-    const hygieneSession = sessionById.get(hygieneSessionId);
-    const hygieneTelemetry = hygieneSession?.projection.hygieneTelemetry;
-    const footprint = sessionFootprintBySessionId?.get(hygieneSessionId);
-    if (hygieneTelemetry !== undefined || footprint !== undefined) {
-      const congestionRefNowMs =
-        nowMs ??
-        (hygieneSession !== undefined && Number.isFinite(hygieneSession.lastActivityAt)
-          ? hygieneSession.lastActivityAt
-          : undefined);
-      const globalNetworkCongestionDetected = detectGlobalNetworkCongestion(
-        allSessions,
-        hygieneSessionId,
-        congestionRefNowMs,
-      );
-      const sessionHygiene = evaluateSessionHygiene({
-        sessionId: hygieneSessionId,
-        telemetry: hygieneTelemetry,
-        footprint,
-        globalNetworkCongestionDetected,
-        ...(nowMs === undefined ? {} : { nowMs }),
-        isRunning: headWave.isRunning,
-        coldCacheAlertEnabled: coldCacheAlertEnabled === true,
-      });
-      if (
-        sessionHygiene.level !== 'healthy' ||
-        (sessionHygiene.trashablePaths?.length ?? 0) > 0
-      ) {
-        enrichedWaves[0] = {
-          ...headWave,
-          sessionHygiene,
-        };
-      }
-    }
-  }
+  const hygieneSessionById = new Map<string, WorkWaveSessionInput>(
+    sessions.map((session) => [session.sessionId, session]),
+  );
+  const seenHygieneSessionIds = new Set<string>();
   const attachedSteeringCwds = new Set<string>();
   for (let i = 0; i < enrichedWaves.length; i += 1) {
     const wave = enrichedWaves[i]!;
@@ -4897,6 +5046,66 @@ function buildWorkspaceSummary(
       cwd: waveCwd,
       hasMulticaIssue: wave.multicaIssue !== undefined,
     });
+    const isHeadlessSurface = surface === 'headless_orchestrated';
+
+    let attachedSessionHygiene: SessionHygieneReport | undefined;
+    const orchestratorWorker = wave.workers.find((worker) => worker.role === 'orchestrator');
+    const latestWorker =
+      wave.workers.length > 0 ? wave.workers[wave.workers.length - 1] : undefined;
+    const hygieneSessionId =
+      (orchestratorWorker !== undefined && hygieneSessionById.has(orchestratorWorker.sessionId)
+        ? orchestratorWorker.sessionId
+        : undefined) ??
+      (nonEmpty(wave.primarySessionId) !== undefined &&
+      hygieneSessionById.has(wave.primarySessionId)
+        ? wave.primarySessionId
+        : undefined) ??
+      (latestWorker !== undefined && hygieneSessionById.has(latestWorker.sessionId)
+        ? latestWorker.sessionId
+        : undefined) ??
+      (i === 0 ? primary.sessionId : undefined);
+
+    if (hygieneSessionId !== undefined && !seenHygieneSessionIds.has(hygieneSessionId)) {
+      seenHygieneSessionIds.add(hygieneSessionId);
+      const hygieneSession = hygieneSessionById.get(hygieneSessionId);
+      const hygieneTelemetry = hygieneSession?.projection.hygieneTelemetry;
+      const footprint = sessionFootprintBySessionId?.get(hygieneSessionId);
+      const suppression = hygieneSuppressionMap?.get(hygieneSessionId);
+      if (hygieneTelemetry !== undefined || footprint !== undefined) {
+        const congestionRefNowMs =
+          nowMs ??
+          (hygieneSession !== undefined && Number.isFinite(hygieneSession.lastActivityAt)
+            ? hygieneSession.lastActivityAt
+            : undefined);
+        const globalNetworkCongestionDetected = detectGlobalNetworkCongestion(
+          allSessions,
+          hygieneSessionId,
+          congestionRefNowMs,
+        );
+        const sessionHygiene = evaluateSessionHygiene({
+          sessionId: hygieneSessionId,
+          telemetry: hygieneTelemetry,
+          footprint,
+          globalNetworkCongestionDetected,
+          ...(nowMs === undefined ? {} : { nowMs }),
+          isRunning: wave.isRunning,
+          isHeadlessSurface,
+          ...(suppression === undefined ? {} : { suppression }),
+          coldCacheAlertEnabled: coldCacheAlertEnabled === true,
+        });
+        const suppressed = sessionHygiene.decision?.suppressedReason;
+        if (
+          sessionHygiene.level !== 'healthy' ||
+          (sessionHygiene.trashablePaths?.length ?? 0) > 0 ||
+          suppressed === 'snoozed_by_user' ||
+          suppressed === 'false_positive_muted' ||
+          suppressed === 'post_compaction_grace'
+        ) {
+          attachedSessionHygiene = sessionHygiene;
+        }
+      }
+    }
+
     const primaryAgentType =
       nonEmpty(wave.orchestratorAgentType) ??
       nonEmpty(sessionAgentTypeById.get(wave.primarySessionId)) ??
@@ -4924,9 +5133,8 @@ function buildWorkspaceSummary(
     }
     enrichedWaves[i] = {
       ...wave,
-      ...(surface === 'headless_orchestrated'
-        ? { executionSurface: 'headless_orchestrated' as const }
-        : {}),
+      ...(attachedSessionHygiene === undefined ? {} : { sessionHygiene: attachedSessionHygiene }),
+      ...(isHeadlessSurface ? { executionSurface: 'headless_orchestrated' as const } : {}),
       steeringCapabilities,
       ...(pendingHeadlessSteering === undefined ? {} : { pendingHeadlessSteering }),
     };
@@ -4947,9 +5155,24 @@ function buildWorkspaceSummary(
         };
 
   const runningWaves = enrichedWaves.filter((wave) => wave.isRunning);
-  const stalledWaves = enrichedWaves.filter((wave) => isWaveActivelyStalled(wave));
+  const rawStalledWaves = enrichedWaves.filter((wave) => isWaveActivelyStalled(wave));
   const activeWorkerCount = countActiveWorkers(runningWaves);
   const isBusy = runningWaves.length > 0;
+  const latestWave = enrichedWaves[0];
+  // 当整个工作区已空闲且最新焦点波次已确定性收口完成（非运行、非 stalled）时，
+  // 历史/早先滞后的 stalled 波次不得再把整个空闲工作区拉成 alert 或挂上「当前步骤长时间无响应」。
+  const latestSettledCleanly =
+    !isBusy && latestWave !== undefined && !isWaveActivelyStalled(latestWave);
+  const stalledWaves = latestSettledCleanly
+    ? rawStalledWaves.filter((wave) => {
+        const waveActivity = wave.workers.reduce((maxTs, worker) => {
+          const sessionTs = sessionById.get(worker.sessionId)?.lastActivityAt ?? 0;
+          return Math.max(maxTs, sessionTs, worker.startedAt);
+        }, wave.startedAt);
+        const latestBoundary = latestWave.endedAt ?? latestWave.startedAt;
+        return waveActivity > latestBoundary;
+      })
+    : rawStalledWaves;
   const agentTypes: string[] = [];
   // 外面（工作区与封面）优先展示主控品牌：Gemini 在前，子任务品牌在后。
   for (const orchestrator of orchestrators) {
@@ -4974,7 +5197,6 @@ function buildWorkspaceSummary(
     (latest, session) => Math.max(latest, session.lastActivityAt),
     0,
   );
-  const latestWave = enrichedWaves[0];
   let health: HealthLevel;
   if (isBusy) {
     health = worstHealth([...runningWaves, ...stalledWaves].map((wave) => wave.health));
@@ -5733,6 +5955,7 @@ export function buildWorkspaceSummaries(
         options?.checkpointInputByWaveId,
         options?.pendingSteeringBySessionId,
         options?.coldCacheAlertEnabled,
+        options?.hygieneSuppressionMap,
       ),
     );
   }

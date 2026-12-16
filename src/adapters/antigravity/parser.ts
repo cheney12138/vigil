@@ -838,7 +838,9 @@ export class AntigravityTranscriptParser {
         const outputTokensRaw = asFiniteNumber(entry['output_tokens']);
         const observedPromptTokens = Math.max(
           0,
-          Math.round((inputTokensRaw ?? 0) + (cacheReadTokensRaw ?? 0)),
+          Math.round(
+            (inputTokensRaw ?? 0) + (cacheReadTokensRaw ?? 0) + (cacheWriteTokensRaw ?? 0),
+          ),
         );
         const explicitContextWindow = positiveRoundedNumber(
           asFiniteNumber(entry['model_context_window'] ?? entry['context_window']),
@@ -856,11 +858,17 @@ export class AntigravityTranscriptParser {
         const hasTokenUsage =
           inputTokensRaw !== undefined ||
           cacheReadTokensRaw !== undefined ||
+          cacheWriteTokensRaw !== undefined ||
           outputTokensRaw !== undefined;
         const totalTokens = hasTokenUsage
           ? Math.max(
               0,
-              Math.round((inputTokensRaw ?? 0) + (cacheReadTokensRaw ?? 0) + (outputTokensRaw ?? 0)),
+              Math.round(
+                (inputTokensRaw ?? 0) +
+                  (cacheReadTokensRaw ?? 0) +
+                  (cacheWriteTokensRaw ?? 0) +
+                  (outputTokensRaw ?? 0),
+              ),
             )
           : undefined;
         const outputTokens =
@@ -1062,12 +1070,26 @@ export class AntigravityTranscriptParser {
         if (tokensBefore === undefined) {
           const inputTokens = asFiniteNumber(entry['input_tokens']);
           const cacheReadTokens = asFiniteNumber(entry['cache_read_tokens']);
-          if (inputTokens !== undefined || cacheReadTokens !== undefined) {
-            const derivedTokensBefore = Math.round((inputTokens ?? 0) + (cacheReadTokens ?? 0));
+          const cacheWriteTokens =
+            asFiniteNumber(entry['cache_creation_input_tokens']) ??
+            asFiniteNumber(entry['cache_write_tokens']);
+          if (
+            inputTokens !== undefined ||
+            cacheReadTokens !== undefined ||
+            cacheWriteTokens !== undefined
+          ) {
+            const derivedTokensBefore = Math.round(
+              (inputTokens ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0),
+            );
             if (derivedTokensBefore > 0) {
               tokensBefore = derivedTokensBefore;
             }
           }
+        }
+        // 仅在观测到真实上下文压缩（tokensBefore > 0）时发射 compaction，
+        // 避免 0-token / 元数据 checkpoint 污染下游 compactionCount。
+        if (tokensBefore === undefined || tokensBefore <= 0) {
+          return { events, warnings };
         }
         const content = asString(entry['content']);
         const compaction: CompactionFact = {
@@ -1075,7 +1097,7 @@ export class AntigravityTranscriptParser {
           id: this.uniqueId(`${stepBase}:compaction`),
           parentId: this.previousFactId,
           ts,
-          ...(tokensBefore === undefined ? {} : { tokensBefore }),
+          tokensBefore: Math.round(tokensBefore),
           ...(content === undefined
             ? {}
             : { summarySnippet: summarize(content, ERROR_SUMMARY_LIMIT) }),

@@ -362,6 +362,8 @@ export class ClaudeCodeSessionParser {
   private callSeq = 0;
   private readonly seenFactIds = new Set<string>();
   private readonly seenToolUseIds = new Set<string>();
+  /** Maps `message.id` -> whether an `assistant_note` carrying usage has already been emitted. */
+  private readonly seenAssistantMessageUsage = new Map<string, boolean>();
   private readonly pendingCalls = new Map<string, PendingCall>();
   private readonly silentStateToolIds = new Set<string>();
   private taskCounter = 0;
@@ -429,6 +431,124 @@ export class ClaudeCodeSessionParser {
       pushFact(this.buildSessionMeta(ts));
     };
 
+    type QueuedToolEmission =
+      | {
+          readonly kind: 'plan_updated';
+          readonly lineNo: number;
+          readonly ts: number;
+          readonly steps: readonly PlanStepItem[];
+        }
+      | {
+          readonly kind: 'action_started';
+          readonly lineNo: number;
+          readonly ts: number;
+          readonly fact: Omit<ActionStartedFact, 'id' | 'parentId'>;
+        };
+
+    interface PendingAssistantGroup {
+      readonly messageId: string | undefined;
+      readonly firstLineNo: number;
+      readonly firstTs: number;
+      lastTs: number;
+      model: string | undefined;
+      isApiError: boolean;
+      errorMessage: string | undefined;
+      stopReason: string | undefined;
+      readonly textChunks: string[];
+      hasThinking: boolean;
+      thinkingLength: number;
+      hasAnyToolUseBlock: boolean;
+      hasUsage: boolean;
+      outputTokens: number | undefined;
+      totalTokens: number | undefined;
+      uncachedInputTokens: number | undefined;
+      cacheReadTokens: number | undefined;
+      cacheWriteTokens: number | undefined;
+      readonly queuedTools: QueuedToolEmission[];
+      emittedToolCallsInMsg: number;
+    }
+
+    let pendingAssistant: PendingAssistantGroup | undefined;
+
+    const flushPendingAssistant = (): void => {
+      const group = pendingAssistant;
+      if (group === undefined) return;
+      pendingAssistant = undefined;
+
+      const joinedText = group.textChunks.join('\n').trim();
+      const isEmptySynthetic =
+        group.model === '<synthetic>' &&
+        joinedText.length === 0 &&
+        !group.hasAnyToolUseBlock &&
+        !group.hasThinking &&
+        !group.hasUsage &&
+        !group.isApiError;
+      if (isEmptySynthetic) {
+        return;
+      }
+
+      const prevEmittedUsage =
+        group.messageId !== undefined
+          ? this.seenAssistantMessageUsage.get(group.messageId)
+          : undefined;
+      const shouldEmitNote =
+        prevEmittedUsage === undefined || (!prevEmittedUsage && group.hasUsage);
+
+      if (shouldEmitNote) {
+        ensureMetaBeforeFact(group.firstTs);
+        const note: AssistantNoteFact = {
+          kind: 'assistant_note',
+          id: this.uniqueId(`${this.sessionId}:l${group.firstLineNo}:note`),
+          parentId: this.previousFactId,
+          ts: group.lastTs,
+          text: joinedText.length > 0 ? summarize(joinedText, NOTE_TEXT_LIMIT) : '',
+          hasThinking: group.hasThinking,
+          ...(group.stopReason !== undefined ? { stopReason: group.stopReason } : {}),
+          ...(group.model !== undefined ? { model: group.model } : {}),
+          provider: 'anthropic',
+          ...(group.errorMessage !== undefined ? { errorMessage: group.errorMessage } : {}),
+          ...(group.thinkingLength > 0 ? { thinkingLength: group.thinkingLength } : {}),
+          ...(group.emittedToolCallsInMsg > 0
+            ? { toolCallCount: group.emittedToolCallsInMsg }
+            : {}),
+          ...(group.outputTokens !== undefined ? { outputTokens: group.outputTokens } : {}),
+          ...(group.totalTokens !== undefined ? { totalTokens: group.totalTokens } : {}),
+          ...(group.uncachedInputTokens !== undefined
+            ? { uncachedInputTokens: group.uncachedInputTokens }
+            : {}),
+          ...(group.cacheReadTokens !== undefined
+            ? { cacheReadTokens: group.cacheReadTokens }
+            : {}),
+          ...(group.cacheWriteTokens !== undefined
+            ? { cacheWriteTokens: group.cacheWriteTokens }
+            : {}),
+        };
+        pushFact(note);
+        if (group.messageId !== undefined) {
+          this.seenAssistantMessageUsage.set(group.messageId, group.hasUsage);
+        }
+      }
+
+      for (const item of group.queuedTools) {
+        ensureMetaBeforeFact(item.ts);
+        if (item.kind === 'plan_updated') {
+          pushFact({
+            kind: 'plan_updated',
+            id: this.uniqueId(`${this.sessionId}:l${item.lineNo}:plan`),
+            parentId: this.previousFactId,
+            ts: item.ts,
+            steps: [...item.steps],
+          });
+        } else {
+          pushFact({
+            ...item.fact,
+            id: this.uniqueId(`${this.sessionId}:l${item.lineNo}:call`),
+            parentId: this.previousFactId,
+          });
+        }
+      }
+    };
+
     for (const rawLine of content.split('\n')) {
       this.lineCounter += 1;
       const lineNo = this.lineCounter;
@@ -490,6 +610,10 @@ export class ClaudeCodeSessionParser {
       // Claude Code `type === 'summary'` nodes are session title / resume metadata, not context compactions.
       if (type === 'summary') {
         continue;
+      }
+
+      if (type !== 'assistant') {
+        flushPendingAssistant();
       }
 
       if (type === 'system') {
@@ -674,6 +798,14 @@ export class ClaudeCodeSessionParser {
       }
 
       if (type === 'assistant') {
+        const messageId = nonEmptyString(asString(msg['id']));
+        if (
+          pendingAssistant !== undefined &&
+          (messageId === undefined || pendingAssistant.messageId !== messageId)
+        ) {
+          flushPendingAssistant();
+        }
+
         const model = nonEmptyString(asString(msg['model']));
         const content = msg['content'];
         const usage = asObject(msg['usage']);
@@ -710,14 +842,15 @@ export class ClaudeCodeSessionParser {
             : undefined;
 
         const contentBlocks = asArray(content);
-        const textChunks: string[] = [];
-        let hasThinking = false;
-        let thinkingLength = 0;
-        let emittedToolCallsInMsg = 0;
-        let hasAnyToolUseBlock = false;
+        const lineTextChunks: string[] = [];
+        let lineHasThinking = false;
+        let lineThinkingLength = 0;
+        let lineHasAnyToolUseBlock = false;
+        const lineQueuedTools: QueuedToolEmission[] = [];
+        let lineEmittedToolCalls = 0;
 
         if (typeof content === 'string') {
-          if (content.length > 0) textChunks.push(content);
+          if (content.length > 0) lineTextChunks.push(content);
         } else if (contentBlocks !== undefined) {
           for (const rawBlock of contentBlocks) {
             const block = asObject(rawBlock);
@@ -726,20 +859,20 @@ export class ClaudeCodeSessionParser {
 
             if (bType === 'text') {
               const t = asString(block['text']);
-              if (t !== undefined && t.length > 0) textChunks.push(t);
+              if (t !== undefined && t.length > 0) lineTextChunks.push(t);
               continue;
             }
 
             if (bType === 'thinking') {
-              hasThinking = true;
+              lineHasThinking = true;
               const thinkingText =
                 asString(block['thinking']) ?? asString(block['text']) ?? '';
-              thinkingLength += thinkingText.trim().length;
+              lineThinkingLength += thinkingText.trim().length;
               continue;
             }
 
             if (bType === 'tool_use') {
-              hasAnyToolUseBlock = true;
+              lineHasAnyToolUseBlock = true;
               const rawId = nonEmptyString(asString(block['id']));
               if (rawId !== undefined && this.seenToolUseIds.has(rawId)) {
                 continue;
@@ -754,20 +887,16 @@ export class ClaudeCodeSessionParser {
               const toolLower = tool.trim().toLowerCase();
               const input = asObject(block['input']) ?? {};
 
-              ensureMetaBeforeFact(ts);
-
               if (toolLower === 'todowrite' || toolLower === 'todo_write') {
                 this.silentStateToolIds.add(callId);
                 const steps = parseTodoWriteSteps(input);
                 if (steps.length > 0) {
-                  const planFact: PlanUpdatedFact = {
+                  lineQueuedTools.push({
                     kind: 'plan_updated',
-                    id: this.uniqueId(`${this.sessionId}:l${lineNo}:plan`),
-                    parentId: this.previousFactId,
+                    lineNo,
                     ts,
                     steps,
-                  };
-                  pushFact(planFact);
+                  });
                 }
                 continue;
               }
@@ -793,10 +922,9 @@ export class ClaudeCodeSessionParser {
                   this.pendingTaskCreateIds.set(callId, taskId);
                   const steps = this.snapshotTaskSteps();
                   if (steps.length > 0) {
-                    pushFact({
+                    lineQueuedTools.push({
                       kind: 'plan_updated',
-                      id: this.uniqueId(`${this.sessionId}:l${lineNo}:plan`),
-                      parentId: this.previousFactId,
+                      lineNo,
                       ts,
                       steps,
                     });
@@ -841,10 +969,9 @@ export class ClaudeCodeSessionParser {
                   }
                   const steps = this.snapshotTaskSteps();
                   if (steps.length > 0 || rawStatus === 'deleted') {
-                    pushFact({
+                    lineQueuedTools.push({
                       kind: 'plan_updated',
-                      id: this.uniqueId(`${this.sessionId}:l${lineNo}:plan`),
-                      parentId: this.previousFactId,
+                      lineNo,
                       ts,
                       steps,
                     });
@@ -853,7 +980,7 @@ export class ClaudeCodeSessionParser {
                 continue;
               }
 
-              emittedToolCallsInMsg += 1;
+              lineEmittedToolCalls += 1;
               this.pendingCalls.set(callId, { tool, startedAt: ts });
 
               const category = this.classifyAction(tool, input);
@@ -887,80 +1014,112 @@ export class ClaudeCodeSessionParser {
                   ? summarize(firstLineOf(rawSubagentTask), SUBAGENT_TASK_LIMIT)
                   : undefined;
 
-              const started: ActionStartedFact = {
+              lineQueuedTools.push({
                 kind: 'action_started',
-                id: this.uniqueId(`${this.sessionId}:l${lineNo}:call`),
-                parentId: this.previousFactId,
+                lineNo,
                 ts,
-                callId,
-                tool,
-                category,
-                ...(targetPath !== undefined ? { targetPath } : {}),
-                ...(readRange !== undefined ? { readRange } : {}),
-                ...(command !== undefined ? { command } : {}),
-                ...(editStats !== undefined
-                  ? {
-                      addedLines: editStats.addedLines,
-                      removedLines: editStats.removedLines,
-                      ...(editStats.changedSymbols.length > 0
-                        ? { changedSymbols: editStats.changedSymbols }
-                        : {}),
-                    }
-                  : {}),
-                ...(subagentName !== undefined ? { subagentName } : {}),
-                ...(subagentTask !== undefined ? { subagentTask } : {}),
-                ...(requiresApprovalHint ? { requiresApprovalHint: true } : {}),
-                ...(toolSummary !== undefined ? { toolSummary } : {}),
-              };
-              pushFact(started);
+                fact: {
+                  kind: 'action_started',
+                  ts,
+                  callId,
+                  tool,
+                  category,
+                  ...(targetPath !== undefined ? { targetPath } : {}),
+                  ...(readRange !== undefined ? { readRange } : {}),
+                  ...(command !== undefined ? { command } : {}),
+                  ...(editStats !== undefined
+                    ? {
+                        addedLines: editStats.addedLines,
+                        removedLines: editStats.removedLines,
+                        ...(editStats.changedSymbols.length > 0
+                          ? { changedSymbols: editStats.changedSymbols }
+                          : {}),
+                      }
+                    : {}),
+                  ...(subagentName !== undefined ? { subagentName } : {}),
+                  ...(subagentTask !== undefined ? { subagentTask } : {}),
+                  ...(requiresApprovalHint ? { requiresApprovalHint: true } : {}),
+                  ...(toolSummary !== undefined ? { toolSummary } : {}),
+                },
+              });
             }
           }
         }
 
-        const joinedText = textChunks.join('\n').trim();
-        // Skip empty <synthetic> placeholder messages
-        if (
-          model === '<synthetic>' &&
-          joinedText.length === 0 &&
-          !hasAnyToolUseBlock &&
-          !hasThinking &&
-          !hasUsage &&
-          !isApiError
-        ) {
-          continue;
-        }
-
-        const stopReason = mapClaudeStopReason(asString(msg['stop_reason']), isApiError);
-        const rawErr =
+        const lineJoinedText = lineTextChunks.join('\n').trim();
+        const lineStopReason = mapClaudeStopReason(asString(msg['stop_reason']), isApiError);
+        const lineRawErr =
           nonEmptyString(asString(d['error'])) ??
           nonEmptyString(asString(msg['error'])) ??
-          (isApiError && joinedText.length > 0 ? joinedText : undefined);
-        const errorMessage =
-          rawErr !== undefined ? summarize(rawErr, ERROR_SUMMARY_LIMIT) : undefined;
+          (isApiError && lineJoinedText.length > 0 ? lineJoinedText : undefined);
+        const lineErrorMessage =
+          lineRawErr !== undefined ? summarize(lineRawErr, ERROR_SUMMARY_LIMIT) : undefined;
 
-        ensureMetaBeforeFact(ts);
-        const note: AssistantNoteFact = {
-          kind: 'assistant_note',
-          id: this.uniqueId(`${this.sessionId}:l${lineNo}:note`),
-          parentId: this.previousFactId,
-          ts,
-          text: joinedText.length > 0 ? summarize(joinedText, NOTE_TEXT_LIMIT) : '',
-          hasThinking,
-          ...(stopReason !== undefined ? { stopReason } : {}),
-          ...(model !== undefined ? { model } : {}),
-          provider: 'anthropic',
-          ...(errorMessage !== undefined ? { errorMessage } : {}),
-          ...(thinkingLength > 0 ? { thinkingLength } : {}),
-          ...(emittedToolCallsInMsg > 0 ? { toolCallCount: emittedToolCallsInMsg } : {}),
-          ...(outputTokens !== undefined ? { outputTokens } : {}),
-          ...(totalTokens !== undefined ? { totalTokens } : {}),
-          ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : {}),
-          ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
-        };
-        pushFact(note);
+        if (pendingAssistant === undefined) {
+          pendingAssistant = {
+            messageId,
+            firstLineNo: lineNo,
+            firstTs: ts,
+            lastTs: ts,
+            model,
+            isApiError,
+            errorMessage: lineErrorMessage,
+            stopReason: lineStopReason,
+            textChunks: [...lineTextChunks],
+            hasThinking: lineHasThinking,
+            thinkingLength: lineThinkingLength,
+            hasAnyToolUseBlock: lineHasAnyToolUseBlock,
+            hasUsage,
+            outputTokens,
+            totalTokens,
+            uncachedInputTokens,
+            cacheReadTokens,
+            cacheWriteTokens,
+            queuedTools: [...lineQueuedTools],
+            emittedToolCallsInMsg: lineEmittedToolCalls,
+          };
+        } else {
+          pendingAssistant.lastTs = Math.max(pendingAssistant.lastTs, ts);
+          if (model !== undefined) pendingAssistant.model = model;
+          if (isApiError) pendingAssistant.isApiError = true;
+          if (lineErrorMessage !== undefined) pendingAssistant.errorMessage = lineErrorMessage;
+          if (lineStopReason !== undefined) pendingAssistant.stopReason = lineStopReason;
+          if (lineTextChunks.length > 0) pendingAssistant.textChunks.push(...lineTextChunks);
+          if (lineHasThinking) pendingAssistant.hasThinking = true;
+          pendingAssistant.thinkingLength += lineThinkingLength;
+          if (lineHasAnyToolUseBlock) pendingAssistant.hasAnyToolUseBlock = true;
+          if (hasUsage) {
+            const shouldOverwriteUsage =
+              !pendingAssistant.hasUsage ||
+              (outputTokens ?? 0) >= (pendingAssistant.outputTokens ?? 0);
+            if (shouldOverwriteUsage) {
+              pendingAssistant.hasUsage = true;
+              if (outputTokens !== undefined) pendingAssistant.outputTokens = outputTokens;
+              if (totalTokens !== undefined) pendingAssistant.totalTokens = totalTokens;
+              if (uncachedInputTokens !== undefined) {
+                pendingAssistant.uncachedInputTokens = uncachedInputTokens;
+              }
+              if (cacheReadTokens !== undefined) {
+                pendingAssistant.cacheReadTokens = cacheReadTokens;
+              }
+              if (cacheWriteTokens !== undefined) {
+                pendingAssistant.cacheWriteTokens = cacheWriteTokens;
+              }
+            }
+          }
+          if (lineQueuedTools.length > 0) {
+            pendingAssistant.queuedTools.push(...lineQueuedTools);
+          }
+          pendingAssistant.emittedToolCallsInMsg += lineEmittedToolCalls;
+        }
+
+        if (messageId === undefined) {
+          flushPendingAssistant();
+        }
       }
     }
+
+    flushPendingAssistant();
 
     return { events, warnings };
   }

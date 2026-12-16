@@ -649,6 +649,132 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         XCTAssertTrue(store.isExpanded)
     }
 
+    @MainActor
+    func testMulticaCompletionPeekJumpOpensExternalBrowserSubIssueURL() throws {
+        let suiteName = "DeliveryHandoffEngineTests.MulticaPeek.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PulseStore(
+            socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+        defer { store.dismissCompletionPeek() }
+        var openedURLs: [String] = []
+        store.externalURLOpener = { url in
+            openedURLs.append(url)
+            return true
+        }
+
+        let multicaJSON = """
+        {
+          "issueId": "uuid-sub-42",
+          "identifier": "TRA-42",
+          "title": "修复微展跳浏览器",
+          "ownership": "mine",
+          "rootIssueId": "uuid-root-10",
+          "rootIdentifier": "TRA-10",
+          "rootTitle": "主需求",
+          "rootIssueUrl": "https://multica.example.com/issues/uuid-root-10",
+          "issueTree": [
+            {
+              "id": "uuid-root-10",
+              "identifier": "TRA-10",
+              "title": "主需求",
+              "status": "in_progress",
+              "depth": 0,
+              "isRoot": true,
+              "ownership": "mine"
+            },
+            {
+              "id": "uuid-sub-42",
+              "identifier": "TRA-42",
+              "title": "修复微展跳浏览器",
+              "status": "done",
+              "depth": 1,
+              "isRoot": false,
+              "ownership": "mine"
+            }
+          ]
+        }
+        """
+        let runningWsJSON = """
+        {
+          "id": "multica:TRA-10",
+          "cwd": "/Users/dev/multica_workspaces/task-42/workdir",
+          "projectName": "agentBuild",
+          "primarySessionId": "sess-m-42",
+          "agentTypes": ["codex"],
+          "isBusy": true,
+          "activeWorkerCount": 1,
+          "totalSessionCount": 1,
+          "health": "healthy",
+          "lastActivityAt": 1759260100000,
+          "headline": "修复微展跳浏览器",
+          "ownership": "mine",
+          "multicaRequirement": \(multicaJSON),
+          "waves": [
+            {
+              "id": "wave-m-42",
+              "mode": "single_turn",
+              "title": "修复微展跳浏览器",
+              "summary": "执行中",
+              "userPrompt": "修复微展跳浏览器",
+              "primarySessionId": "sess-m-42",
+              "agentTypes": ["codex"],
+              "startedAt": 1759260000000,
+              "isRunning": true,
+              "runningWorkerCount": 1,
+              "totalWorkerCount": 1,
+              "health": "healthy",
+              "evidenceLevel": "runtime_probed",
+              "actionCount": 2,
+              "mutationCount": 1,
+              "verifyPassCount": 0,
+              "verifyFailCount": 0,
+              "multicaIssue": {
+                "issueId": "uuid-sub-42",
+                "identifier": "TRA-42",
+                "title": "修复微展跳浏览器",
+                "ownership": "mine",
+                "rootIssueId": "uuid-root-10",
+                "rootIssueUrl": "https://multica.example.com/issues/uuid-root-10"
+              },
+              "workers": []
+            }
+          ]
+        }
+        """
+        let finishedWsJSON = runningWsJSON
+            .replacingOccurrences(of: "\"isBusy\": true", with: "\"isBusy\": false")
+            .replacingOccurrences(of: "\"activeWorkerCount\": 1", with: "\"activeWorkerCount\": 0")
+            .replacingOccurrences(of: "\"isRunning\": true", with: "\"isRunning\": false")
+            .replacingOccurrences(of: "\"runningWorkerCount\": 1", with: "\"runningWorkerCount\": 0")
+            .replacingOccurrences(of: "\"evidenceLevel\": \"runtime_probed\"", with: "\"evidenceLevel\": \"verified_pass\"")
+            .replacingOccurrences(of: "\"verifyPassCount\": 0", with: "\"verifyPassCount\": 1")
+
+        let runningWs = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(runningWsJSON.utf8))
+        let finishedWs = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(finishedWsJSON.utf8))
+
+        store.applySnapshot(sessions: [], workspaces: [runningWs])
+        store.applySnapshot(sessions: [], workspaces: [finishedWs])
+
+        let peek = try XCTUnwrap(store.completionPeek)
+        XCTAssertEqual(
+            peek.externalUrl,
+            "https://multica.example.com/issues/uuid-sub-42",
+            "Multica 子任务微展应推导出精确的子单浏览器链接"
+        )
+
+        store.jumpFromCompletionPeek()
+        XCTAssertNil(store.completionPeek)
+        XCTAssertEqual(
+            openedURLs,
+            ["https://multica.example.com/issues/uuid-sub-42"],
+            "点击微展跳转应走浏览器外链打开对应 Multica 任务页"
+        )
+    }
+
     // MARK: - 7. SwiftUI 离屏渲染冒烟测试
 
     @MainActor
@@ -1026,20 +1152,24 @@ final class DeliveryHandoffEngineTests: XCTestCase {
             liveTelemetry: telemetry
         )
 
-        let stopLoss = CrossAgentHandoffBuilder.buildStopLossHandoff(
+        let workspace = WorkspaceSummary(
+            id: "ws-rollover-copy",
+            projectName: "Vigil",
+            cwd: "/Users/dev/work/agentBuild",
+            headline: "重构遥测"
+        )
+        let cleanHandoff = CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
             wave: wave,
-            workspaceName: "Vigil",
-            workspaceCwd: "/Users/dev/work/agentBuild"
+            workspace: workspace
         )
 
-        XCTAssertTrue(stopLoss.contains("上下文/预算止损接力说明"))
-        XCTAssertTrue(stopLoss.contains("42.5K tok · ~$0.38 · CTX 78%"))
-        XCTAssertTrue(stopLoss.contains("单波上下文已达 78% 高水位"))
-        XCTAssertTrue(stopLoss.contains("不要重复探索"))
-        XCTAssertTrue(stopLoss.contains("## 任务交接：Vigil (`/Users/dev/work/agentBuild`)"))
-        XCTAssertTrue(stopLoss.contains("`macos/Sources/AgentPulseNotch/Models/ProtocolModels.swift` (+48/-2)"))
-        XCTAssertTrue(stopLoss.contains("UI 视图尚未补跑单测"))
-        XCTAssertTrue(stopLoss.contains("运行 swift test --package-path macos"))
+        XCTAssertTrue(cleanHandoff.contains("# 净身换窗交接包 · Vigil (`/Users/dev/work/agentBuild`)"))
+        XCTAssertTrue(cleanHandoff.contains("## 换窗原因（已体检）"))
+        XCTAssertTrue(cleanHandoff.contains("## 刚完成的已验证进展"))
+        XCTAssertTrue(cleanHandoff.contains("42.5K tok · ~$0.38 · CTX 78% · 上下文水位 156K/200K (78%)"))
+        XCTAssertTrue(cleanHandoff.contains("`macos/Sources/AgentPulseNotch/Models/ProtocolModels.swift` (+48/-2)"))
+        XCTAssertTrue(cleanHandoff.contains("UI 视图尚未补跑单测"))
+        XCTAssertTrue(cleanHandoff.contains("运行 swift test --package-path macos"))
     }
 
     @MainActor
@@ -1573,18 +1703,17 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         XCTAssertTrue(built.contains("Protocol 模型（Pi） · `\(child1Id)` · `\(child1File.standardizedFileURL.path)`"))
         XCTAssertTrue(built.contains("定位引擎（Codex） · `\(child2Id)` · `\(child2File.standardizedFileURL.path)`"))
 
-        let stopLoss = CrossAgentHandoffBuilder.buildStopLossHandoff(
+        let cleanHandoffWithPaths = CrossAgentHandoffBuilder.buildCleanRolloverHandoff(
             wave: wave,
-            workspaceName: "Vigil",
-            workspaceCwd: cwd,
+            workspace: workspace,
             sessions: [],
             probeDisk: true,
             homeDirectory: home.path,
             environment: [:]
         )
-        XCTAssertTrue(stopLoss.contains("- **来源会话**：Antigravity · Session ID `\(primaryId)`"))
-        XCTAssertTrue(stopLoss.contains("- **会话路径**：`\(primaryTranscript.standardizedFileURL.path)`"))
-        XCTAssertTrue(stopLoss.contains("- **关联子会话（2 个）**："))
+        XCTAssertTrue(cleanHandoffWithPaths.contains("- **来源会话**：Antigravity · Session ID `\(primaryId)`"))
+        XCTAssertTrue(cleanHandoffWithPaths.contains("- **会话路径**：`\(primaryTranscript.standardizedFileURL.path)`"))
+        XCTAssertTrue(cleanHandoffWithPaths.contains("- **关联子会话（2 个）**："))
     }
 
     func testWorkWaveAndWorkerTolerantlyDecodeSourcePaths() throws {

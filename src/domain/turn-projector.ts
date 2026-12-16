@@ -655,7 +655,7 @@ function artifactReadAt(facts: readonly FactEvent[]): number | undefined {
 function buildCodeChanges(pairs: readonly ActionPair[]): FileChangeSummary[] {
   const byPath = new Map<
     string,
-    { added: number; removed: number; symbols: string[]; editCount: number }
+    { added: number; removed: number; symbols: string[]; editCount: number; lastMutatedAt: number }
   >();
   for (const pair of pairs) {
     const { started, finished } = pair;
@@ -666,9 +666,10 @@ function buildCodeChanges(pairs: readonly ActionPair[]): FileChangeSummary[] {
     if (target === undefined || isNoiseFilePath(target)) {
       continue;
     }
+    const mutatedAt = finished?.ts ?? started.ts;
     let entry = byPath.get(target);
     if (entry === undefined) {
-      entry = { added: 0, removed: 0, symbols: [], editCount: 0 };
+      entry = { added: 0, removed: 0, symbols: [], editCount: 0, lastMutatedAt: mutatedAt };
       byPath.set(target, entry);
     }
     let added = Math.max(0, started.addedLines ?? 0);
@@ -688,6 +689,7 @@ function buildCodeChanges(pairs: readonly ActionPair[]): FileChangeSummary[] {
     entry.added += added;
     entry.removed += removed;
     entry.editCount += 1;
+    entry.lastMutatedAt = Math.max(entry.lastMutatedAt, mutatedAt);
     addSymbols(entry.symbols, started.changedSymbols);
   }
   return [...byPath.entries()]
@@ -697,6 +699,7 @@ function buildCodeChanges(pairs: readonly ActionPair[]): FileChangeSummary[] {
       removedLines: entry.removed,
       symbols: entry.symbols,
       editCount: entry.editCount,
+      lastMutatedAt: entry.lastMutatedAt,
     }))
     .sort((left, right) => {
       if (right.editCount !== left.editCount) {
@@ -709,6 +712,44 @@ function buildCodeChanges(pairs: readonly ActionPair[]): FileChangeSummary[] {
       }
       return left.path.localeCompare(right.path);
     });
+}
+
+const SUBAGENT_PRE_LAUNCH_REJECTION_PATTERNS: readonly RegExp[] = [
+  /\bno child(?:ren)? (?:was|were) launched\b/iu,
+  /\bargs contain unsupported fields\b/iu,
+  /\b(?:missing required|invalid|unknown)\s+(?:field|fields|parameter|parameters|argument|arguments|args|workflow|schema)\b/iu,
+];
+
+const GENERIC_SUBAGENT_TASK_KEYS = new Set<string>([
+  '并行子任务',
+  '子任务',
+  'subagent',
+  'delegate',
+  'worker',
+  'task',
+]);
+
+function isSubagentPreLaunchRejection(detail: string | undefined): boolean {
+  if (detail === undefined) {
+    return false;
+  }
+  const trimmed = detail.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  return SUBAGENT_PRE_LAUNCH_REJECTION_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function normalizeTaskKey(taskSnippet: string): string {
+  return collapseWhitespace(taskSnippet).toLowerCase();
+}
+
+function isGenericSubagentTaskKey(normalizedKey: string): boolean {
+  return (
+    normalizedKey.length < 6 ||
+    GENERIC_SUBAGENT_TASK_KEYS.has(normalizedKey) ||
+    /^并行\s*\d+\s*个子任务$/u.test(normalizedKey)
+  );
 }
 
 /** 内置 subagent 活动（Pi `subagent` 工具）：运行中 / 完成 / 失败 + 起止时间。 */
@@ -732,6 +773,15 @@ function buildSubagents(
     const existing = byId.get(key);
     if (existing === undefined && isSubagentQueryOrControlCall(started)) {
       // 孤立的状态轮询 / 控制调用（无对应派发记录）绝不凭空建出裸 UUID 子任务行。
+      continue;
+    }
+    if (
+      existing === undefined &&
+      finished?.isError === true &&
+      (isSubagentPreLaunchRejection(finished.outputSummary) ||
+        isSubagentPreLaunchRejection(finished.errorSummary))
+    ) {
+      // 派发前参数/schema 校验被拒（未实际拉起子代理），不造幽灵失败节点。
       continue;
     }
     let status: SubagentActivity['status'];
@@ -783,9 +833,28 @@ function buildSubagents(
       aliasToKey.set(spawnedId.toLowerCase(), key);
     }
   }
-  return order
+  const activities = order
     .map((id) => byId.get(id))
     .filter((activity): activity is SubagentActivity => activity !== undefined);
+
+  return activities.filter((activity, index) => {
+    if (activity.status !== 'fail') {
+      return true;
+    }
+    const taskKey = normalizeTaskKey(activity.taskSnippet);
+    if (isGenericSubagentTaskKey(taskKey)) {
+      return true;
+    }
+    const thresholdTs = activity.endedAt ?? activity.startedAt;
+    const superseded = activities.some(
+      (later, laterIndex) =>
+        laterIndex > index &&
+        later.startedAt >= thresholdTs &&
+        (later.status === 'done' || later.status === 'running') &&
+        normalizeTaskKey(later.taskSnippet) === taskKey,
+    );
+    return !superseded;
+  });
 }
 
 interface TimelineDraft {
@@ -1266,9 +1335,25 @@ function buildTurn(
   const isRunning = !sessionSettled && last.endedAt === undefined;
   const touchedFiles: string[] = [];
   const inspectedFiles: string[] = [];
+  const fileLastMutatedAt: Record<string, number> = {};
   for (const episode of episodes) {
     addUnique(touchedFiles, episode.touchedFiles.filter((file) => !isNoiseFilePath(file)));
     addUnique(inspectedFiles, episode.inspectedFiles.filter((file) => !isNoiseFilePath(file)));
+    if (episode.fileLastMutatedAt !== undefined) {
+      for (const [file, ts] of Object.entries(episode.fileLastMutatedAt)) {
+        if (!isNoiseFilePath(file) && Number.isFinite(ts)) {
+          const prev = fileLastMutatedAt[file];
+          fileLastMutatedAt[file] = prev === undefined ? ts : Math.max(prev, ts);
+        }
+      }
+    }
+    for (const file of episode.touchedFiles) {
+      if (!isNoiseFilePath(file) && episode.fileLastMutatedAt?.[file] === undefined) {
+        const fallbackTs = episode.endedAt ?? episode.startedAt;
+        const prev = fileLastMutatedAt[file];
+        fileLastMutatedAt[file] = prev === undefined ? fallbackTs : Math.max(prev, fallbackTs);
+      }
+    }
   }
   const episodeIds = episodes.map((episode) => episode.id);
   const rawPrompt = turnPrompts.get(group.turnIndex) ?? '';
@@ -1282,6 +1367,18 @@ function buildTurn(
   const turnFacts = turnFactsOf(episodes, factById);
   const mergedTurnFacts = mergeTurnFacts(turnFacts, promptSlice?.facts, factOrderById);
   const pairs = actionPairsOf(mergedTurnFacts, finishedByCallId);
+  for (const pair of pairs) {
+    if (pair.started.category !== 'mutate') {
+      continue;
+    }
+    const target = nonEmptyText(pair.started.targetPath);
+    if (target === undefined || isNoiseFilePath(target)) {
+      continue;
+    }
+    const mutatedAt = pair.finished?.ts ?? pair.started.ts;
+    const prev = fileLastMutatedAt[target];
+    fileLastMutatedAt[target] = prev === undefined ? mutatedAt : Math.max(prev, mutatedAt);
+  }
   const codeChanges = buildCodeChanges(pairs);
   const subagents = buildSubagents(pairs, isRunning, artifactReadAt(mergedTurnFacts));
   const lastFactTs =
@@ -1363,6 +1460,7 @@ function buildTurn(
     toolsUsed: mergeToolsUsed(episodes),
     touchedFiles,
     inspectedFiles,
+    ...(Object.keys(fileLastMutatedAt).length > 0 ? { fileLastMutatedAt } : {}),
     activeAlertCount: activeAlerts.length,
     contentHash: computeTurnContentHash({
       turnIndex: group.turnIndex,

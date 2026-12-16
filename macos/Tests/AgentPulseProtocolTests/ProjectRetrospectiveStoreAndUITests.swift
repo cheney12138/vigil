@@ -632,6 +632,119 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
         XCTAssertNotNil(integratedRenderer.cgImage)
     }
 
+    func testFileNudgeHintCopyAndOffscreenRendering() throws {
+        let forbiddenJargon = ["L1", "L2", "L3", "Hook", "Fingerprint", "Dossier", "JSON"]
+
+        let pendingPlaybook = RetrospectiveDeliverableItem(
+            itemId: "item-pending-playbook",
+            category: .troubleshootingPlaybook,
+            exportKind: "l1_rule",
+            title: "修改设置面板前核对无障碍焦点约束",
+            problemStatement: "遗漏焦点禁用会导致高亮框闪现",
+            rootCause: "未核对控件修饰符",
+            solutionBody: "所有按钮必须关闭焦点环",
+            affectedFiles: [
+                "macos/Sources/AgentPulseNotch/Views/Settings/ProjectRetrospectiveView.swift",
+                "macos/Sources/AgentPulseNotch/Views/Settings/RulesAndAuditView.swift",
+            ],
+            impactSummary: "防止误触发系统焦点框",
+            confidence: 0.92,
+            status: .pending
+        )
+        let pendingHint = try XCTUnwrap(ProjectRetrospectiveViewHelper.fileNudgeHint(for: pendingPlaybook))
+        XCTAssertEqual(
+            pendingHint.text,
+            "按需触发：启用后，仅在 AI 读写这 2 个文件时自动附带提示（不占全局上下文）"
+        )
+        XCTAssertEqual(
+            pendingHint.collapsedText,
+            "按需触发 · 读写这 2 个文件时自动提醒"
+        )
+        XCTAssertEqual(pendingHint.icon, "bolt.badge.clock.fill")
+        XCTAssertFalse(pendingHint.isAdopted)
+        for term in forbiddenJargon {
+            XCTAssertFalse(pendingHint.text.localizedCaseInsensitiveContains(term))
+            XCTAssertFalse(pendingHint.collapsedText.localizedCaseInsensitiveContains(term))
+        }
+
+        let adoptedRedline = RetrospectiveDeliverableItem(
+            itemId: "item-adopted-redline",
+            category: .engineeringRedline,
+            exportKind: "l1_rule",
+            title: "协议字段更新后同步修改测试",
+            problemStatement: "测试编译失败",
+            rootCause: "漏改解码断言",
+            solutionBody: "全量排查解码测试",
+            affectedFiles: ["macos/Sources/AgentPulseNotch/Models/ProtocolModels.swift"],
+            impactSummary: "减少编译失败",
+            confidence: 0.95,
+            status: .adopted
+        )
+        let adoptedHint = try XCTUnwrap(ProjectRetrospectiveViewHelper.fileNudgeHint(for: adoptedRedline))
+        XCTAssertEqual(adoptedHint.text, "已生效 · AI 读写这 1 个文件时自动附带提示")
+        XCTAssertEqual(adoptedHint.collapsedText, "已生效 · AI 读写这 1 个文件时自动附带提示")
+        XCTAssertEqual(adoptedHint.icon, "bell.badge.fill")
+        XCTAssertTrue(adoptedHint.isAdopted)
+
+        let dismissedRedline = RetrospectiveDeliverableItem(
+            itemId: "item-dismissed-redline",
+            category: .engineeringRedline,
+            exportKind: "l1_rule",
+            title: "已忽略红线",
+            problemStatement: "问题",
+            rootCause: "原因",
+            solutionBody: "方案",
+            affectedFiles: ["Package.swift"],
+            impactSummary: "收益",
+            confidence: 0.8,
+            status: .dismissed
+        )
+        XCTAssertNil(ProjectRetrospectiveViewHelper.fileNudgeHint(for: dismissedRedline))
+
+        let noFilesRedline = RetrospectiveDeliverableItem(
+            itemId: "item-no-files",
+            category: .engineeringRedline,
+            exportKind: "l1_rule",
+            title: "无关联文件",
+            problemStatement: "问题",
+            rootCause: "原因",
+            solutionBody: "方案",
+            affectedFiles: [],
+            impactSummary: "收益",
+            confidence: 0.8,
+            status: .pending
+        )
+        XCTAssertNil(ProjectRetrospectiveViewHelper.fileNudgeHint(for: noFilesRedline))
+
+        let (store, _) = makeConnectedStore()
+        let report = makeSampleReport(items: [pendingPlaybook, adoptedRedline])
+        let snapshot = ProjectRetrospectiveSnapshot(
+            projects: [makeSampleProject()],
+            reportsByProjectKey: ["proj-vigil": report],
+            runningProjectKey: nil,
+            lastError: nil,
+            updatedAt: 1_765_500_600_000
+        )
+        store.handle(
+            .retrospectiveSnapshot(
+                snapshot: snapshot,
+                lastActionMessage: nil,
+                lastActionOk: true,
+                lastAdoptedAssetId: nil,
+                ts: 1_765_500_600_000
+            )
+        )
+
+        let view = ProjectRetrospectiveView(store: store)
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.cgImage)
+    }
+
     func testProjectRetrospectiveViewContainsNoForbiddenModifiersOrJargon() throws {
         let viewPath = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

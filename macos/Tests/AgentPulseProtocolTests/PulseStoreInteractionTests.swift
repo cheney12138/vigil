@@ -608,6 +608,38 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertFalse(store.isExpanded)
     }
 
+    func testNativeAxInteractionDefersWorkspaceRestoreWhileVisualExpandedCollapses() throws {
+        let store = makeStore()
+        let wsA = try makeWorkspace(id: "ws-agentbuild", name: "agentBuild", cwd: "/Users/dev/agentBuild")
+        let wsB = try makeWorkspace(id: "ws-glance", name: "glance", cwd: "/Users/dev/glance")
+        store.applySnapshot(sessions: [], workspaces: [wsA, wsB])
+        store.selectWorkspace("ws-agentbuild")
+
+        let axReq = makeNativeAxRequest(
+            id: "\(PulseStore.nativeAxRequestPrefix)call:test-restore-defer-1",
+            sessionId: "sess-glance-1",
+            cwd: "/Users/dev/glance",
+            projectName: "glance"
+        )
+        store.syncNativeAxInteractions([axReq])
+        // 模拟 NotchPanelController 已把抽屉渲染到视觉展开态
+        store.visualExpanded = true
+
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-glance")
+        XCTAssertTrue(store.isExpanded)
+
+        // 点击允许触发自动收起：收起动画首帧不得立即卸载重建原工作区子树
+        store.respondToNativeAxInteraction(requestId: axReq.requestId, choice: .allowOnce)
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+        XCTAssertFalse(store.isExpanded)
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-glance", "视觉展开态触发收起时应延后恢复原工作区，避免首帧子树重建卡顿")
+
+        // 模拟收起动画落稳后控制器回调
+        store.visualExpanded = false
+        store.completePendingWorkspaceRestoreAfterCollapseIfNeeded()
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-agentbuild", "收起动画落稳后应静默恢复回原工作区 A")
+    }
+
     func testNativeAxInteractionOpenPanelKeepsTargetWorkspace() throws {
         let store = makeStore()
         let wsA = try makeWorkspace(id: "ws-agentbuild", name: "agentBuild", cwd: "/Users/dev/agentBuild")
@@ -1006,6 +1038,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertFalse(store.isPinned)
         XCTAssertTrue(store.autoExpandOnApproval)
         XCTAssertTrue(store.completionPeekEnabled)
+        XCTAssertTrue(store.hygieneOverloadPeekEnabled)
         XCTAssertEqual(store.completionPeekDurationPreset, .standard)
         XCTAssertTrue(store.alertBannerEnabled)
         XCTAssertEqual(store.alertBannerDurationPreset, .standard)
@@ -1168,6 +1201,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         store.setPinned(true, showFeedbackToast: false)
         store.setAutoExpandOnApproval(false)
         store.setCompletionPeekEnabled(false)
+        store.setHygieneOverloadPeekEnabled(false)
         store.setCompletionPeekDurationPreset(.brief)
         store.setAlertBannerEnabled(false)
         store.setAlertBannerDurationPreset(.short)
@@ -1190,6 +1224,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertFalse(store.isPinned)
         XCTAssertTrue(store.autoExpandOnApproval)
         XCTAssertTrue(store.completionPeekEnabled)
+        XCTAssertTrue(store.hygieneOverloadPeekEnabled)
         XCTAssertEqual(store.completionPeekDurationPreset, .standard)
         XCTAssertTrue(store.alertBannerEnabled)
         XCTAssertEqual(store.alertBannerDurationPreset, .standard)
@@ -1205,6 +1240,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertFalse(reloaded.isPinned)
         XCTAssertTrue(reloaded.autoExpandOnApproval)
         XCTAssertTrue(reloaded.completionPeekEnabled)
+        XCTAssertTrue(reloaded.hygieneOverloadPeekEnabled)
         XCTAssertEqual(reloaded.completionPeekDurationPreset, .standard)
         XCTAssertTrue(reloaded.alertBannerEnabled)
         XCTAssertEqual(reloaded.alertBannerDurationPreset, .standard)
@@ -4517,7 +4553,37 @@ final class PulseStoreInteractionTests: XCTestCase {
                 ),
                 "\(agent) 对高危命令绝不可展示「始终允许/放行前缀」按钮"
             )
+            XCTAssertFalse(
+                InteractionPromptCard.showsSessionAlwaysAllowInMoreMenu(
+                    agentType: agent,
+                    riskLevel: .medium,
+                    reversibility: .irreversibleExternal
+                ),
+                "\(agent) 对不可撤回外发动作（如 git push）不得在更多菜单中提供同类免审"
+            )
+            XCTAssertTrue(
+                InteractionPromptCard.showsSessionAlwaysAllowInMoreMenu(
+                    agentType: agent,
+                    riskLevel: .low,
+                    reversibility: .reversibleSnapshot
+                ),
+                "\(agent) 对可回退低风险命令可在更多菜单中提供同类免审"
+            )
         }
+        XCTAssertFalse(
+            InteractionPromptCard.shouldDisplaySupplementaryReason(
+                "【全局门禁 · vigil-preset-confirm-git-push】推送代码到远程仓库前需人工确认",
+                headline: "远端推送确认"
+            ),
+            "内置预设门禁的内部 ID 文案不应在灵动岛拦截卡上重复占行"
+        )
+        XCTAssertTrue(
+            InteractionPromptCard.shouldDisplaySupplementaryReason(
+                "检测到跨仓库依赖未升级，请确认是否继续",
+                headline: "远端推送确认"
+            ),
+            "有价值的自定义说明应保留展示"
+        )
     }
 
     @MainActor
@@ -4686,8 +4752,23 @@ final class PulseStoreInteractionTests: XCTestCase {
             sessionHygiene: coldHygiene
         )
 
-        // 含 idle_cache_cold 的 watch 态不会在标题栏重复展示内联文案
-        XCTAssertNil(WaveCard.sessionHygieneWatchInlineText(for: coldHygiene))
+        // 含 idle_cache_cold 的 watch 态仅在开启冷缓存提醒且为聚焦已收口卡时展示
+        XCTAssertTrue(
+            WaveCard.shouldShowSettledHygieneCallout(
+                wave: coldWave,
+                isFocusCard: true,
+                coldCacheAlertEnabled: true,
+                isSnoozed: false
+            )
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowSettledHygieneCallout(
+                wave: coldWave,
+                isFocusCard: true,
+                coldCacheAlertEnabled: false,
+                isSnoozed: false
+            )
+        )
 
         // 离屏渲染含 idle_cache_cold 的 WaveCard
         let cardView = WaveCard(store: store, wave: coldWave, isFocusCard: true)
@@ -5049,5 +5130,404 @@ final class PulseStoreInteractionTests: XCTestCase {
         let reordered = [initial[3], initial[0], initial[2]]
         store.applySnapshot(sessions: [], workspaces: reordered)
         XCTAssertEqual(store.displayWorkspaces.map(\.id), ["ws-a", "multica:issue-1", "multica:issue-2"])
+    }
+
+    // MARK: - Dynamic Island Approval Completion & Collapse Sync
+
+    func testOnExpandedIntentChangedDefersWorkspaceRestoreWhileAnimatingCollapse() throws {
+        let store = makeStore()
+        let wsA = try makeWorkspace(id: "ws-a", name: "projectA", cwd: "/Users/dev/projectA")
+        let wsB = try makeWorkspace(id: "ws-b", name: "projectB", cwd: "/Users/dev/projectB")
+        store.applySnapshot(sessions: [], workspaces: [wsA, wsB])
+        store.selectWorkspace("ws-a")
+
+        var callbackCount = 0
+        var lastExpandedInCallback: Bool?
+        store.onExpandedIntentChanged = {
+            callbackCount += 1
+            lastExpandedInCallback = store.isExpanded
+            if !store.isExpanded {
+                store.isAnimatingExpansion = true
+            }
+        }
+
+        let req = makeRequest(id: "req-sync-collapse", kind: .permission, cwd: "/Users/dev/projectB", projectName: "projectB")
+        store.enqueueInteraction(req)
+        XCTAssertEqual(callbackCount, 1)
+        XCTAssertEqual(lastExpandedInCallback, true)
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-b")
+
+        store.respondToInteraction(InteractionResponse(requestId: req.requestId, action: .allow))
+        XCTAssertEqual(callbackCount, 2)
+        XCTAssertEqual(lastExpandedInCallback, false)
+        XCTAssertFalse(store.isExpanded)
+        XCTAssertTrue(store.isAnimatingExpansion)
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-b", "收起动画尚未落稳时不得在 Frame 0 切回原工作区")
+
+        store.isAnimatingExpansion = false
+        store.completePendingWorkspaceRestoreAfterCollapseIfNeeded()
+        XCTAssertEqual(store.selectedWorkspaceId, "ws-a", "收起动画落稳后应恢复到原工作区")
+    }
+
+    func testWaitingUserAutoExpandPromotesToInteractionAutoExpandAndCollapsesImmediately() throws {
+        let store = makeStore()
+        store.frontmostAppOverrideForTesting = (bundleId: "com.apple.Finder", appName: "Finder")
+
+        let waitingSession = try makeAntigravitySession(
+            sessionId: "agy-wait-promote",
+            liveState: .waitingUser,
+            toolName: "ask_user_question",
+            waitingPrompt: "等待你回答问题"
+        )
+        let ws = try makeWaveWorkspace(
+            id: "ws-promote",
+            name: "projectA",
+            cwd: "/Users/dev/projectA",
+            isBusy: true,
+            waveRunning: true,
+            workerLiveState: "waiting_user"
+        )
+        let wsJson = """
+        {
+          "id": "ws-promote",
+          "projectName": "projectA",
+          "cwd": "/Users/dev/projectA",
+          "agentTypes": ["antigravity"],
+          "primarySessionId": "agy-wait-promote",
+          "isBusy": true,
+          "activeWorkerCount": 1,
+          "totalSessionCount": 1,
+          "health": "healthy",
+          "lastActivityAt": 1759260120000,
+          "headline": "waiting",
+          "waves": [
+            {
+              "id": "wave-promote",
+              "mode": "single_turn",
+              "isRunning": true,
+              "startedAt": 1759260100000,
+              "agentTypes": ["antigravity"],
+              "primarySessionId": "agy-wait-promote",
+              "workers": [
+                {
+                  "sessionId": "agy-wait-promote",
+                  "agentType": "antigravity",
+                  "liveState": "waiting_user",
+                  "isRunning": true,
+                  "turnId": "turn-promote"
+                }
+              ]
+            }
+          ]
+        }
+        """
+        _ = ws
+        let promotedWs = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(wsJson.utf8))
+        store.applySnapshot(sessions: [waitingSession], workspaces: [promotedWs])
+
+        XCTAssertTrue(store.isExpanded, "waiting_user 应自动展开灵动岛")
+        XCTAssertTrue(store.shouldHoldForAutoExpandedAttention)
+
+        let axReq = makeNativeAxRequest(
+            id: "\(PulseStore.nativeAxRequestPrefix)call:promote-1",
+            sessionId: "agy-wait-promote",
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA"
+        )
+        store.syncNativeAxInteractions([axReq])
+        XCTAssertTrue(store.isExpanded)
+        XCTAssertFalse(store.shouldHoldForAutoExpandedAttention, "真实审批卡落地后应升级为交互自动展开并清除 waitingUser 持有标记")
+
+        // 即使 daemon 尚未清掉 waitingUser，点击批准后仍应立即一步收起
+        store.respondToNativeAxInteraction(requestId: axReq.requestId, choice: .allowOnce)
+        XCTAssertTrue(store.pendingInteractions.isEmpty)
+        XCTAssertFalse(store.isExpanded, "升级为交互自动展开后，响应审批应立刻一步收起而不等 daemon 清除 waitingUser")
+    }
+
+    func testSetExpandedFromHoverAutoCollapsesOnlyWhenPendingInteractionExistedAtHover() throws {
+        // Case 1: 悬停时已有待处理交互 -> 处理完立即收起
+        let storeWithPending = makeStore()
+        let ws = try makeWorkspace(id: "ws-hover", name: "projectA", cwd: "/Users/dev/projectA")
+        storeWithPending.applySnapshot(sessions: [], workspaces: [ws])
+        storeWithPending.setAutoExpandOnApproval(false)
+
+        let req1 = makeRequest(id: "req-hover-1", kind: .permission, cwd: "/Users/dev/projectA", projectName: "projectA")
+        storeWithPending.enqueueInteraction(req1)
+        XCTAssertFalse(storeWithPending.isExpanded)
+
+        storeWithPending.setExpandedFromHover()
+        XCTAssertTrue(storeWithPending.isExpanded)
+
+        storeWithPending.respondToInteraction(InteractionResponse(requestId: req1.requestId, action: .allow))
+        XCTAssertFalse(storeWithPending.isExpanded, "有待审批时悬停展开，审批完应立刻一步收起")
+
+        // Case 2: 悬停时无待处理交互（用户主动浏览）-> 后续到达交互且处理完仍保持展开
+        let storeEmptyHover = makeStore()
+        storeEmptyHover.applySnapshot(sessions: [], workspaces: [ws])
+        storeEmptyHover.setExpandedFromHover()
+        XCTAssertTrue(storeEmptyHover.isExpanded)
+
+        let req2 = makeRequest(id: "req-hover-2", kind: .permission, cwd: "/Users/dev/projectA", projectName: "projectA")
+        storeEmptyHover.enqueueInteraction(req2)
+        storeEmptyHover.respondToInteraction(InteractionResponse(requestId: req2.requestId, action: .allow))
+        XCTAssertTrue(storeEmptyHover.isExpanded, "无待审批时悬停手动浏览，不应被后续到达的交互顺带自动收起")
+    }
+
+    func testRecentlyRespondedInteractionGracePeriodAndFallbackExclusion() throws {
+        let store = makeStore()
+        let ws = try makeWaveWorkspace(
+            id: "ws-grace",
+            name: "projectA",
+            cwd: "/Users/dev/projectA",
+            isBusy: true,
+            waveRunning: true
+        )
+        store.applySnapshot(sessions: [], workspaces: [ws])
+        let wave = try XCTUnwrap(store.workspaces.first?.waves.first)
+
+        // 1. fallbackNative 不触发乐观冷却
+        let fallbackReq = InteractionRequest(
+            requestId: "req-fallback",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: wave.primarySessionId,
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA",
+            toolName: "bash",
+            command: "ls"
+        )
+        store.enqueueInteraction(fallbackReq)
+        store.respondToInteraction(InteractionResponse(requestId: fallbackReq.requestId, action: .fallbackNative))
+        XCTAssertFalse(store.hasRecentlyRespondedInteraction(for: wave))
+
+        // 2. allow 触发乐观冷却，且超过 2.5s 宽限期后失效
+        let allowReq = InteractionRequest(
+            requestId: "req-allow",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: wave.primarySessionId,
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA",
+            toolName: "bash",
+            command: "swift test"
+        )
+        store.enqueueInteraction(allowReq)
+        store.respondToInteraction(InteractionResponse(requestId: allowReq.requestId, action: .allow))
+        XCTAssertTrue(store.hasRecentlyRespondedInteraction(for: wave))
+        XCTAssertFalse(
+            store.hasRecentlyRespondedInteraction(
+                for: wave,
+                now: Date().addingTimeInterval(3.0)
+            )
+        )
+    }
+
+    // MARK: - Action Delivery Receipt & Micro-Peek
+
+    func testRespondToInteractionDiffFeedbackPresentsActionReceiptPeekWhenCollapsed() throws {
+        let store = makeStore()
+        store.setConnectedRunningForTesting(true)
+        store.setCompletionPeekEnabled(false)
+        store.setAutoExpandOnApproval(false)
+
+        let ws = try makeWorkspace(id: "ws-diff-peek", name: "agentBuild", cwd: "/Users/dev/agentBuild", isBusy: true)
+        store.applySnapshot(sessions: [], workspaces: [ws])
+
+        let req = makeRequest(
+            id: "req-diff-feedback",
+            kind: .permission,
+            cwd: "/Users/dev/agentBuild",
+            projectName: "agentBuild"
+        )
+        store.enqueueInteraction(req)
+        XCTAssertFalse(store.isExpanded)
+
+        let wrappedFeedback = "用户在改动审阅浮窗退回了本次操作并给出修改意见：「任何开发任务, 不要写单测」。请不要中止任务，直接按此意见修改并重新验证后再继续。"
+        store.respondToInteraction(
+            InteractionResponse(
+                requestId: req.requestId,
+                action: .deny,
+                reason: wrappedFeedback
+            )
+        )
+
+        XCTAssertFalse(store.isExpanded)
+        let peek = try XCTUnwrap(store.completionPeek, "即使关闭了 completionPeekEnabled，用户操作的交付回执微展条也应显示")
+        XCTAssertEqual(peek.kind, .actionReceipt)
+        XCTAssertEqual(peek.actionRequestId, req.requestId)
+        XCTAssertEqual(peek.receiptBadgeText, "已送达")
+        XCTAssertEqual(peek.subtitle, "修改意见：「任何开发任务, 不要写单测」")
+        XCTAssertEqual(peek.tone, .warn)
+        XCTAssertEqual(peek.customLingerSeconds, 2.6)
+
+        // 后续快照显示工作区仍在忙碌推进，不得把操作回执误当成旧完工微展给清掉
+        store.applySnapshot(sessions: [], workspaces: [ws])
+        XCTAssertEqual(store.completionPeek?.actionRequestId, req.requestId)
+    }
+
+    func testRespondToInteractionInAutoExpandedDrawerTransitionsDirectlyToReceiptPeek() throws {
+        let store = makeStore()
+        store.setConnectedRunningForTesting(true)
+
+        let ws = try makeWorkspace(id: "ws-qa-peek", name: "agentBuild", cwd: "/Users/dev/agentBuild", isBusy: true)
+        store.applySnapshot(sessions: [], workspaces: [ws])
+
+        let req = makeRequest(
+            id: "req-qa-answer",
+            kind: .question,
+            cwd: "/Users/dev/agentBuild",
+            projectName: "agentBuild"
+        )
+        store.enqueueInteraction(req)
+        XCTAssertTrue(store.isExpanded)
+
+        store.respondToInteraction(
+            InteractionResponse(
+                requestId: req.requestId,
+                action: .answer,
+                answers: [
+                    InteractionAnswer(
+                        questionIndex: 0,
+                        selectedOptions: ["Option A"],
+                        customText: "优先最小改动"
+                    )
+                ]
+            )
+        )
+
+        XCTAssertFalse(store.isExpanded)
+        let peek = try XCTUnwrap(store.completionPeek)
+        XCTAssertEqual(peek.kind, .actionReceipt)
+        XCTAssertEqual(peek.actionRequestId, req.requestId)
+        XCTAssertEqual(peek.receiptBadgeText, "已回复")
+        XCTAssertEqual(peek.tone, .success)
+        XCTAssertEqual(peek.subtitle, "已选：Option A · 优先最小改动")
+        XCTAssertEqual(peek.customLingerSeconds, 2.6)
+    }
+
+    func testRespondToInteractionKeepsDrawerOpenAndShowsToastWhenPinnedOrMorePending() throws {
+        // Case 1: 队列仍有下一项待确认时，抽屉保持展开并弹轻量 Toast（不设置微展条）
+        let storeMulti = makeStore()
+        storeMulti.setConnectedRunningForTesting(true)
+        let ws = try makeWorkspace(id: "ws-stay-open", name: "agentBuild", cwd: "/Users/dev/agentBuild")
+        storeMulti.applySnapshot(sessions: [], workspaces: [ws])
+
+        let req1 = makeRequest(id: "req-multi-1", kind: .permission, cwd: "/Users/dev/agentBuild", projectName: "agentBuild")
+        let req2 = makeRequest(id: "req-multi-2", kind: .permission, cwd: "/Users/dev/agentBuild", projectName: "agentBuild")
+        storeMulti.enqueueInteraction(req1)
+        storeMulti.enqueueInteraction(req2)
+        XCTAssertTrue(storeMulti.isExpanded)
+
+        storeMulti.respondToInteraction(InteractionResponse(requestId: req1.requestId, action: .allow))
+        XCTAssertTrue(storeMulti.isExpanded)
+        XCTAssertNil(storeMulti.completionPeek)
+        let multiToast = try XCTUnwrap(storeMulti.toastMessage)
+        XCTAssertTrue(multiToast.contains("已放行"), "Toast 应包含动作摘要，实际：\(multiToast)")
+        XCTAssertTrue(multiToast.contains("剩余 1 项待确认"), "Toast 应提示剩余待确认数，实际：\(multiToast)")
+
+        // Case 2: 抽屉被钉住时，处理完最后一项也保持展开并用 Toast 回执
+        let storePinned = makeStore()
+        storePinned.setConnectedRunningForTesting(true)
+        storePinned.applySnapshot(sessions: [], workspaces: [ws])
+        let reqPin = makeRequest(id: "req-pin-toast", kind: .permission, cwd: "/Users/dev/agentBuild", projectName: "agentBuild")
+        storePinned.enqueueInteraction(reqPin)
+        storePinned.togglePinned()
+        XCTAssertTrue(storePinned.isPinned)
+
+        storePinned.respondToInteraction(InteractionResponse(requestId: reqPin.requestId, action: .allow))
+        XCTAssertTrue(storePinned.isExpanded)
+        XCTAssertNil(storePinned.completionPeek)
+        let pinnedToast = try XCTUnwrap(storePinned.toastMessage)
+        XCTAssertTrue(pinnedToast.contains("已放行"), "钉住态应通过 Toast 反馈，实际：\(pinnedToast)")
+    }
+
+    func testInteractionResponseAckFailureUpgradesReceiptToFailed() throws {
+        let store = makeStore()
+        store.setConnectedRunningForTesting(true)
+
+        let ws = try makeWorkspace(id: "ws-ack-fail", name: "agentBuild", cwd: "/Users/dev/agentBuild")
+        store.applySnapshot(sessions: [], workspaces: [ws])
+
+        let req = makeRequest(id: "req-ack-fail", kind: .permission, cwd: "/Users/dev/agentBuild", projectName: "agentBuild")
+        store.enqueueInteraction(req)
+        XCTAssertTrue(store.isExpanded)
+
+        store.respondToInteraction(InteractionResponse(requestId: req.requestId, action: .allow))
+        XCTAssertFalse(store.isExpanded)
+        XCTAssertEqual(store.completionPeek?.tone, .success)
+
+        store.handle(.ack(requestType: "interaction_response", ok: false, detail: "request expired", ts: 1_759_260_150_000))
+        let failedPeek = try XCTUnwrap(store.completionPeek)
+        XCTAssertEqual(failedPeek.kind, .actionReceipt)
+        XCTAssertEqual(failedPeek.tone, .failed)
+        XCTAssertEqual(failedPeek.receiptBadgeText, "未送达")
+        XCTAssertTrue(failedPeek.subtitle.contains("request expired"), "失败回执应透传错误原因，实际：\(failedPeek.subtitle)")
+        XCTAssertEqual(failedPeek.customLingerSeconds, 4.0)
+    }
+
+    func testActionReceiptPeekOffscreenRender() {
+        let warnReceipt = PulseStore.CompletionPeekState(
+            id: "render-warn-receipt",
+            workspaceId: "ws-1",
+            multicaIssueId: nil,
+            agentType: "codex",
+            title: "已送达 · TRA-1850",
+            subtitle: "修改意见：「请补充边界单测并再跑一次校验」",
+            completedCount: 1,
+            remainingBusyCount: 0,
+            tone: .warn,
+            cwd: "/Users/dev/agentBuild",
+            sessionId: "sess-1",
+            projectName: "TRA-1850",
+            kind: .actionReceipt,
+            actionRequestId: "req-render-1",
+            receiptBadgeText: "已送达",
+            receiptSymbolName: "arrow.uturn.backward.circle.fill",
+            customLingerSeconds: 2.6
+        )
+        let warnBar = CompletionPeekBarView(
+            peek: warnReceipt,
+            onTap: {},
+            onJumpToHost: {}
+        )
+        .frame(width: 410, height: NotchGeometry.completionPeekShelfHeight)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let warnRenderer = ImageRenderer(content: warnBar)
+        warnRenderer.scale = 2.0
+        XCTAssertNotNil(warnRenderer.cgImage, "CompletionPeekBarView (.actionReceipt warn) 应可正常离屏渲染")
+
+        let failedReceipt = PulseStore.CompletionPeekState(
+            id: "render-failed-receipt",
+            workspaceId: "ws-1",
+            multicaIssueId: nil,
+            agentType: "claude-code",
+            title: "未送达 · agentBuild",
+            subtitle: "request expired",
+            completedCount: 1,
+            remainingBusyCount: 0,
+            tone: .failed,
+            cwd: "/Users/dev/agentBuild",
+            sessionId: "sess-2",
+            projectName: "agentBuild",
+            kind: .actionReceipt,
+            actionRequestId: "req-render-2",
+            receiptBadgeText: "未送达",
+            receiptSymbolName: "exclamationmark.triangle.fill",
+            customLingerSeconds: 4.0
+        )
+        let failedBar = CompletionPeekBarView(
+            peek: failedReceipt,
+            onTap: {},
+            onJumpToHost: {}
+        )
+        .frame(width: 410, height: NotchGeometry.completionPeekShelfHeight)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let failedRenderer = ImageRenderer(content: failedBar)
+        failedRenderer.scale = 2.0
+        XCTAssertNotNil(failedRenderer.cgImage, "CompletionPeekBarView (.actionReceipt failed) 应可正常离屏渲染")
     }
 }

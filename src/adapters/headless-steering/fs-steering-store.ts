@@ -5,6 +5,7 @@ import {
   linkSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -71,12 +72,16 @@ export function normalizeSessionId(sessionId?: string): string | undefined {
   return trimmed;
 }
 
+function hashSteeringKey(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
 export function steeringFilePathForCwd(
   cwd: string,
   steeringDir = defaultSteeringDir(),
 ): string {
   const normalized = normalizeCwdKey(cwd);
-  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 16);
+  const hash = hashSteeringKey(normalized);
   return join(steeringDir, `${hash}.json`);
 }
 
@@ -93,9 +98,51 @@ export function steeringFilePathForTarget(
     return steeringFilePathForCwd(cwd, steeringDir);
   }
   const normalizedCwd = normalizeCwdKey(cwd);
-  const cwdHash = createHash('sha256').update(normalizedCwd).digest('hex').slice(0, 16);
-  const sidHash = createHash('sha256').update(normSid).digest('hex').slice(0, 16);
+  const cwdHash = hashSteeringKey(normalizedCwd);
+  const sidHash = hashSteeringKey(normSid);
   return join(steeringDir, `${cwdHash}__sid_${sidHash}.json`);
+}
+
+function findCrossCwdSessionSlotPrimaryPathsSync(
+  steeringDir: string,
+  sidHash: string,
+  excludePrimaryPath: string,
+): readonly string[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(steeringDir);
+  } catch {
+    return [];
+  }
+
+  const primarySuffix = `__sid_${sidHash}.json`;
+  const softSuffix = `__sid_${sidHash}.soft.json`;
+  const exactPrimary = `sid_${sidHash}.json`;
+  const exactSoft = `sid_${sidHash}.soft.json`;
+  const deduped = new Set<string>();
+
+  for (const entry of entries) {
+    if (
+      entry.startsWith('.') ||
+      entry.includes('.claiming-') ||
+      entry.endsWith('.lock') ||
+      entry.endsWith('.tmp')
+    ) {
+      continue;
+    }
+    const isSoft = entry.endsWith(softSuffix) || entry === exactSoft;
+    const isPrimary = !isSoft && (entry.endsWith(primarySuffix) || entry === exactPrimary);
+    if (!isSoft && !isPrimary) {
+      continue;
+    }
+    const baseFile = isSoft ? `${entry.slice(0, -10)}.json` : entry;
+    const fullPath = join(steeringDir, baseFile);
+    if (fullPath !== excludePrimaryPath) {
+      deduped.add(fullPath);
+    }
+  }
+
+  return Array.from(deduped).sort();
 }
 
 function isHeadlessSteeringMode(value: unknown): value is HeadlessSteeringMode {
@@ -651,6 +698,17 @@ export function peekHeadlessSteeringSync(
       if (targeted !== undefined) {
         return targeted;
       }
+      const sidHash = hashSteeringKey(normSid);
+      for (const crossPath of findCrossCwdSessionSlotPrimaryPathsSync(
+        steeringDir,
+        sidHash,
+        targetedPath,
+      )) {
+        const crossPeeked = peekSlotSync(crossPath, nowMs, normSid);
+        if (crossPeeked !== undefined) {
+          return crossPeeked;
+        }
+      }
       if (options.fallbackToCwdWildcard !== false) {
         const wildcardPath = steeringFilePathForCwd(cwd, steeringDir);
         return peekSlotSync(wildcardPath, nowMs, normSid);
@@ -838,6 +896,17 @@ export function consumeHeadlessSteeringSync(
       if (targeted !== undefined) {
         return targeted;
       }
+      const sidHash = hashSteeringKey(callerSessionId);
+      for (const crossPath of findCrossCwdSessionSlotPrimaryPathsSync(
+        steeringDir,
+        sidHash,
+        targetedPath,
+      )) {
+        const crossConsumed = consumeFromSlotSync(crossPath, callerSessionId, nowMs, allowedModes);
+        if (crossConsumed !== undefined) {
+          return crossConsumed;
+        }
+      }
     }
 
     const wildcardPath = steeringFilePathForCwd(cwd, steeringDir);
@@ -885,30 +954,47 @@ export function clearHeadlessSteeringSync(
       });
     };
 
+    const unlinkMatchingSessionInSlot = (slotPrimaryPath: string, expectedSid: string): boolean => {
+      const slotSoftPath = steeringSoftFilePath(slotPrimaryPath);
+      if (!existsSync(slotPrimaryPath) && !existsSync(slotSoftPath)) {
+        return false;
+      }
+      const lockPath = steeringLockFilePath(slotPrimaryPath);
+      return withSteeringLockSync(lockPath, () => {
+        let changed = false;
+        for (const candidate of [slotPrimaryPath, slotSoftPath]) {
+          const stored = readStoredSteeringSync(candidate);
+          if (stored !== undefined && stored.sessionId === expectedSid) {
+            try {
+              unlinkSync(candidate);
+              changed = true;
+            } catch {
+              /* ignore missing */
+            }
+          }
+        }
+        return changed;
+      });
+    };
+
     if (normSid !== undefined) {
       const targetedPath = steeringFilePathForTarget(cwd, normSid, steeringDir);
       let removed = unlinkSlot(targetedPath);
 
+      const sidHash = hashSteeringKey(normSid);
+      for (const crossPath of findCrossCwdSessionSlotPrimaryPathsSync(
+        steeringDir,
+        sidHash,
+        targetedPath,
+      )) {
+        if (unlinkMatchingSessionInSlot(crossPath, normSid)) {
+          removed = true;
+        }
+      }
+
       const wildcardPath = steeringFilePathForCwd(cwd, steeringDir);
-      const wildcardSoftPath = steeringSoftFilePath(wildcardPath);
-      if (existsSync(wildcardPath) || existsSync(wildcardSoftPath)) {
-        const lockPath = steeringLockFilePath(wildcardPath);
-        const removedFromWildcard = withSteeringLockSync(lockPath, () => {
-          let changed = false;
-          for (const candidate of [wildcardPath, wildcardSoftPath]) {
-            const stored = readStoredSteeringSync(candidate);
-            if (stored !== undefined && stored.sessionId === normSid) {
-              try {
-                unlinkSync(candidate);
-                changed = true;
-              } catch {
-                /* ignore missing */
-              }
-            }
-          }
-          return changed;
-        });
-        removed = removed || removedFromWildcard;
+      if (unlinkMatchingSessionInSlot(wildcardPath, normSid)) {
+        removed = true;
       }
       return removed;
     }

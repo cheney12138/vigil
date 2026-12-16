@@ -1518,6 +1518,24 @@ private struct RuleScenarioPreset: Identifiable {
 }
 
 struct RulesAndAuditView: View {
+    enum AuditRecordRowAction: Equatable {
+        case viewRules
+        case convertToRule(PolicyRulePrefillDraft)
+    }
+
+    static func auditRecordRowAction(for record: ApprovalAuditRecord) -> AuditRecordRowAction? {
+        if (record.ruleId ?? "").hasPrefix("efficiency_") {
+            return nil
+        }
+        if ApprovalAuditFilter.source(for: record) == .vigilPolicy || record.outcome == .policyBlock {
+            return .viewRules
+        }
+        if let prefillDraft = PolicyRulePrefillBuilder.fromAuditRecord(record) {
+            return .convertToRule(prefillDraft)
+        }
+        return nil
+    }
+
     let store: PulseStore
     let navigation: SettingsNavigationModel?
     let accessibilityMonitor: AccessibilityTrustMonitor?
@@ -4300,13 +4318,25 @@ struct RulesAndAuditView: View {
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
 
-                if !isEfficiencyGuard, let prefillDraft = PolicyRulePrefillBuilder.fromAuditRecord(record) {
-                    VigilGhostLinkButton(title: "转为规则", icon: "plus", tint: PulsePalette.sky) {
-                        selectSubtab(.vigilPreGate)
-                        openAddRuleForm(with: prefillDraft)
-                        navigation?.requestScroll(to: "vigil-add-rule-form")
+                if let rowAction = Self.auditRecordRowAction(for: record) {
+                    switch rowAction {
+                    case .viewRules:
+                        VigilGhostLinkButton(
+                            title: "查看规则",
+                            icon: "slider.horizontal.3",
+                            tint: VigilSettingsTheme.metaText
+                        ) {
+                            selectSubtab(.vigilPreGate)
+                        }
+                        .help("该操作由 Vigil 规则触发，点击前往规则列表查看或调整")
+                    case .convertToRule(let prefillDraft):
+                        VigilGhostLinkButton(title: "转为规则", icon: "plus", tint: PulsePalette.sky) {
+                            selectSubtab(.vigilPreGate)
+                            openAddRuleForm(with: prefillDraft)
+                            navigation?.requestScroll(to: "vigil-add-rule-form")
+                        }
+                        .help("根据这条记录快速创建拦截规则")
                     }
-                    .help("根据这条记录快速创建拦截规则")
                 }
             }
 

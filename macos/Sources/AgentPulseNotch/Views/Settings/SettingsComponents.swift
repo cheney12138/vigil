@@ -467,16 +467,14 @@ struct VigilSettingsRow<Control: View, Footer: View>: View {
 
     @ViewBuilder
     private var labelColumn: some View {
-        let stack = VStack(alignment: .leading, spacing: 4) {
-            if trimmedTooltip != nil {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
+            if let trimmedTooltip {
+                HStack(alignment: .center, spacing: 5) {
                     Text(title)
                         .font(isSubRow ? VigilSettingsTypography.control : VigilSettingsTypography.rowTitle)
                         .foregroundStyle(isSubRow ? VigilSettingsTheme.rowTitleMuted : VigilSettingsTheme.rowTitle)
                         .fixedSize(horizontal: false, vertical: true)
-                    Image(systemName: "info.circle")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(Color.white.opacity(0.38))
+                    VigilSettingsInfoTipButton(text: trimmedTooltip)
                 }
             } else {
                 Text(title)
@@ -495,13 +493,6 @@ struct VigilSettingsRow<Control: View, Footer: View>: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-
-        if let trimmedTooltip {
-            stack.help(trimmedTooltip)
-        } else {
-            stack
-        }
     }
 
     var body: some View {
@@ -562,16 +553,12 @@ struct VigilSettingsStackedRow<TrailingHeader: View, Control: View, Footer: View
     @ViewBuilder
     private var titleLabel: some View {
         if let trimmedTooltip {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
+            HStack(alignment: .center, spacing: 5) {
                 Text(title)
                     .font(isSubRow ? VigilSettingsTypography.control : VigilSettingsTypography.rowTitle)
                     .foregroundStyle(isSubRow ? VigilSettingsTheme.rowTitleMuted : VigilSettingsTheme.rowTitle)
-                Image(systemName: "info.circle")
-                    .font(VigilSettingsTypography.caption)
-                    .foregroundStyle(Color.white.opacity(0.38))
+                VigilSettingsInfoTipButton(text: trimmedTooltip)
             }
-            .contentShape(Rectangle())
-            .help(trimmedTooltip)
         } else {
             Text(title)
                 .font(isSubRow ? VigilSettingsTypography.control : VigilSettingsTypography.rowTitle)
@@ -603,6 +590,87 @@ struct VigilSettingsStackedRow<TrailingHeader: View, Control: View, Footer: View
         .padding(.leading, isSubRow ? 28 : 16)
         .padding(.trailing, 16)
         .padding(.vertical, 12)
+    }
+}
+
+/// 可悬停、可点击的设置项说明浮层触发器：替代在滚动设置页里无反应的静态 `.help` 图标。
+private struct VigilSettingsInfoTipButton: View {
+    let text: String
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isPopoverPresented = false
+    @State private var isPinnedByClick = false
+    @State private var hoverTask: Task<Void, Never>?
+
+    var body: some View {
+        Button {
+            hoverTask?.cancel()
+            hoverTask = nil
+            if isPopoverPresented && isPinnedByClick {
+                isPinnedByClick = false
+                isPopoverPresented = false
+            } else {
+                isPinnedByClick = true
+                isPopoverPresented = true
+            }
+        } label: {
+            Image(systemName: "info.circle")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(Color.white.opacity(isHovered || isPopoverPresented ? 0.86 : 0.42))
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .accessibilityLabel("查看说明")
+        .accessibilityHint(text)
+        .onHover { hovering in
+            isHovered = hovering
+            hoverTask?.cancel()
+            hoverTask = nil
+            if hovering {
+                guard !isPopoverPresented else { return }
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 240_000_000)
+                    guard !Task.isCancelled, isHovered else { return }
+                    isPopoverPresented = true
+                }
+            } else if !isPinnedByClick {
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    guard !Task.isCancelled, !isHovered, !isPinnedByClick else { return }
+                    isPopoverPresented = false
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
+        .popover(
+            isPresented: Binding(
+                get: { isPopoverPresented },
+                set: { next in
+                    isPopoverPresented = next
+                    if !next {
+                        isPinnedByClick = false
+                    }
+                }
+            ),
+            arrowEdge: .top
+        ) {
+            Text(text)
+                .font(VigilSettingsTypography.body)
+                .foregroundStyle(Color.white.opacity(0.88))
+                .lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 260, alignment: .leading)
+                .padding(12)
+                .background(VigilSettingsTheme.popoverBackground)
+        }
+        .onDisappear {
+            hoverTask?.cancel()
+            hoverTask = nil
+        }
     }
 }
 

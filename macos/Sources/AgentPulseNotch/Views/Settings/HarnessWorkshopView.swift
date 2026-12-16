@@ -11,11 +11,17 @@ import SwiftUI
 // ============================================================================
 
 enum HarnessWorkshopRecommendationHelper {
+    static func isActionableRecommendation(_ agent: HarnessPlaybookAgentState) -> Bool {
+        agent.recommended == true
+            && !agent.enabled
+            && agent.abVerdict != "rollback_recommended"
+    }
+
     static func pendingRecommendations(from snapshot: HarnessWorkshopSnapshot?) -> [HarnessPlaybookBatchTarget] {
         let playbooks = snapshot?.playbooks ?? []
         var targets: [HarnessPlaybookBatchTarget] = []
         for item in playbooks {
-            for agent in item.agents where agent.recommended == true && !agent.enabled {
+            for agent in item.agents where isActionableRecommendation(agent) {
                 targets.append(
                     HarnessPlaybookBatchTarget(
                         sourceId: agent.sourceId,
@@ -57,13 +63,13 @@ struct HarnessWorkshopView: View {
 
     private var priorityPlaybooks: [HarnessPlaybookItem] {
         (workshop?.playbooks ?? []).filter { item in
-            item.agents.contains { $0.recommended == true && !$0.enabled }
+            item.agents.contains { HarnessWorkshopRecommendationHelper.isActionableRecommendation($0) }
         }
     }
 
     private var optionalPlaybooks: [HarnessPlaybookItem] {
         let rest = (workshop?.playbooks ?? []).filter { item in
-            !item.agents.contains { $0.recommended == true && !$0.enabled }
+            !item.agents.contains { HarnessWorkshopRecommendationHelper.isActionableRecommendation($0) }
         }
         let enabledFirst = rest.filter { $0.agents.contains { $0.enabled } }
         let remaining = rest.filter { !$0.agents.contains { $0.enabled } }
@@ -999,7 +1005,7 @@ struct HarnessWorkshopView: View {
         let isInFlight = store.inFlightPlaybookKeys.contains(key)
         let compactName = Self.compactAgentName(for: agent.sourceId)
         let displayName = displayAgentName(for: agent.sourceId)
-        let isRecommended = agent.recommended == true && !agent.enabled
+        let isRecommended = HarnessWorkshopRecommendationHelper.isActionableRecommendation(agent)
         let buttonTooltip: String = {
             if agent.enabled, let path = nonEmpty(agent.targetPath) {
                 return "已写入：\(path)"

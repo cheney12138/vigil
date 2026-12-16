@@ -41,6 +41,7 @@ import type {
   ClientFocusState,
   ForegroundDeferralMode,
   HarnessPlaybookId,
+  HygieneSnoozeMode,
   InteractionAction,
   InteractionRequest,
   InteractionResponse,
@@ -388,6 +389,15 @@ function isImmuneUserFeedback(value: unknown): value is ImmuneUserFeedback {
     value === 'helpful' ||
     value === 'false_positive' ||
     value === 'snoozed'
+  );
+}
+
+function isHygieneSnoozeMode(value: unknown): value is HygieneSnoozeMode {
+  return (
+    value === 'session' ||
+    value === 'false_positive' ||
+    value === 'cooldown' ||
+    value === 'clear'
   );
 }
 
@@ -1222,6 +1232,9 @@ export class UnixSocketServer implements IpcServerPort {
       case 'hygiene_session_audit':
         this.handleHygieneSessionAudit(state, message);
         return;
+      case 'hygiene_snooze':
+        this.handleHygieneSnooze(state, message);
+        return;
       case 'flight_timeline_list':
         this.handleFlightTimelineList(state, message);
         return;
@@ -1639,6 +1652,9 @@ export class UnixSocketServer implements IpcServerPort {
             idleBudgetStatus: snap.idleBudgetStatus,
             liveDistillPrompts: snap.livePrompts,
             unreadCandidateCount: snap.unreadCandidateCount,
+            ...(snap.unreadCandidateIds === undefined
+              ? {}
+              : { unreadCandidateIds: snap.unreadCandidateIds }),
             ...(snap.observability === undefined
               ? {}
               : { distilledObservability: snap.observability }),
@@ -3938,6 +3954,100 @@ export class UnixSocketServer implements IpcServerPort {
           snapshot: this.emptyHygieneAuditSnapshot(sinceDays),
           ts: Date.now(),
         });
+      });
+  }
+
+  private handleHygieneSnooze(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'hygiene_snooze' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const sessionId = nonEmptyString(raw.sessionId);
+    const rawMode = raw.mode;
+    const mode: HygieneSnoozeMode = isHygieneSnoozeMode(rawMode) ? rawMode : 'clear';
+
+    const replyError = (error: string): void => {
+      this.write(state, {
+        type: 'hygiene_snooze_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        sessionId: sessionId ?? (typeof raw.sessionId === 'string' ? raw.sessionId : ''),
+        mode,
+        error,
+      });
+    };
+
+    if (sessionId === undefined || !isHygieneSnoozeMode(rawMode)) {
+      replyError('hygiene_snooze 缺少有效的 sessionId 或 mode（session | false_positive | cooldown | clear）');
+      return;
+    }
+
+    let turns: number | undefined;
+    if (raw.turns !== undefined) {
+      if (typeof raw.turns !== 'number' || !Number.isFinite(raw.turns) || raw.turns <= 0) {
+        replyError('hygiene_snooze 的 turns 必须为正整数');
+        return;
+      }
+      turns = Math.trunc(raw.turns);
+    }
+
+    let durationMs: number | undefined;
+    if (raw.durationMs !== undefined) {
+      if (
+        typeof raw.durationMs !== 'number' ||
+        !Number.isFinite(raw.durationMs) ||
+        raw.durationMs <= 0
+      ) {
+        replyError('hygiene_snooze 的 durationMs 必须为正数');
+        return;
+      }
+      durationMs = Math.trunc(raw.durationMs);
+    }
+
+    let contextFillRatio: number | undefined;
+    if (raw.contextFillRatio !== undefined) {
+      if (
+        typeof raw.contextFillRatio !== 'number' ||
+        !Number.isFinite(raw.contextFillRatio) ||
+        raw.contextFillRatio < 0
+      ) {
+        replyError('hygiene_snooze 的 contextFillRatio 必须为非负有限数字');
+        return;
+      }
+      contextFillRatio = raw.contextFillRatio;
+    }
+
+    const traceId = nonEmptyString(raw.traceId);
+    const handler = this.handlers?.onHygieneSnooze;
+    if (handler === undefined) {
+      replyError('hygiene_snooze 处理器未注册');
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          sessionId,
+          mode: rawMode,
+          ...(turns === undefined ? {} : { turns }),
+          ...(durationMs === undefined ? {} : { durationMs }),
+          ...(contextFillRatio === undefined ? {} : { contextFillRatio }),
+          ...(traceId === undefined ? {} : { traceId }),
+        }),
+      )
+      .then((res) => {
+        this.write(state, {
+          type: 'hygiene_snooze_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: res.ok,
+          sessionId,
+          mode: rawMode,
+          ...(res.error === undefined ? {} : { error: res.error }),
+        });
+      })
+      .catch((error: unknown) => {
+        replyError(error instanceof Error ? error.message : String(error));
       });
   }
 

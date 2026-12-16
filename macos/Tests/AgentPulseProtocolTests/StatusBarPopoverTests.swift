@@ -116,21 +116,21 @@ final class StatusBarPopoverTests: XCTestCase {
         return try JSONDecoder().decode(WorkspaceSummary.self, from: Data(json.utf8))
     }
 
-    // MARK: - Live Banner Priority Tests (All 6 Levels)
+    // MARK: - Live Banner Priority Tests (2-Tier Critical Override Contract)
 
-    func testResolveLiveBannerPriority1Disconnected() {
+    func testResolveLiveBannerPriority1Disconnected() throws {
         let store = makeIsolatedStore(connected: false)
         store.pendingInteractions = [makeInteraction()]
         store.assetCandidates = [makeCandidate()]
 
-        let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
+        let banner = try XCTUnwrap(StatusBarPopoverView.resolveLiveBanner(for: store))
         XCTAssertEqual(banner.title, "后台服务未连接")
         XCTAssertEqual(banner.actionLabel, "启动服务")
         XCTAssertEqual(banner.tone, .critical)
         XCTAssertEqual(banner.action, .startDaemon)
     }
 
-    func testResolveLiveBannerPriority2PendingInteractionOverridesLowerTiers() {
+    func testResolveLiveBannerPriority2PendingInteractionOverridesLowerTiers() throws {
         let store = makeIsolatedStore(connected: true)
         store.pendingInteractions = [
             makeInteraction(id: "req-expired", expired: true),
@@ -150,14 +150,14 @@ final class StatusBarPopoverTests: XCTestCase {
             ts: 1_759_260_000_000
         ))
 
-        let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
+        let banner = try XCTUnwrap(StatusBarPopoverView.resolveLiveBanner(for: store))
         XCTAssertEqual(banner.title, "有 2 项审批待确认")
         XCTAssertEqual(banner.actionLabel, "去处理 ↗")
         XCTAssertEqual(banner.tone, .warning)
         XCTAssertEqual(banner.action, .expandNotch)
     }
 
-    func testResolveLiveBannerPriority3UnreadDistillCandidates() {
+    func testResolveLiveBannerReturnsNilWhenConnectedAndNoPendingInteractions() throws {
         let store = makeIsolatedStore(connected: true)
         store.handle(.assetCandidatesUpdate(
             assetCandidates: [makeCandidate(id: "c1"), makeCandidate(id: "c2")],
@@ -171,102 +171,39 @@ final class StatusBarPopoverTests: XCTestCase {
             unreadCandidateCount: 2,
             ts: 1_759_260_000_000
         ))
-
-        let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(banner.title, "经验提取发现 2 条新规则")
-        XCTAssertEqual(banner.actionLabel, "去查看 ↗")
-        XCTAssertEqual(banner.tone, .accent)
-        XCTAssertEqual(banner.action, .openExperience)
-    }
-
-    func testResolveLiveBannerPriority4LegacyAuditFindings() {
-        let store = makeIsolatedStore(connected: true)
-        store.handle(.assetCandidatesUpdate(
-            assetCandidates: [makeCandidate()],
-            lastDecision: nil,
-            rejectedCandidates: nil,
-            distillPolicy: nil,
-            migrationNotice: nil,
-            legacyAuditFindings: [makeLegacyFinding(id: "l1"), makeLegacyFinding(id: "l2")],
-            idleBudgetStatus: nil,
-            liveDistillPrompts: nil,
-            unreadCandidateCount: 0,
-            ts: 1_759_260_000_000
-        ))
-
-        let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(banner.title, "2 条存量规则待复检")
-        XCTAssertEqual(banner.actionLabel, "去查看 ↗")
-        XCTAssertEqual(banner.tone, .warning)
-        XCTAssertEqual(banner.action, .openLegacyAudit)
-    }
-
-    func testResolveLiveBannerPriority5PendingReviewCandidates() {
-        let store = makeIsolatedStore(connected: true)
-        store.handle(.assetCandidatesUpdate(
-            assetCandidates: [makeCandidate(id: "c1"), makeCandidate(id: "c2"), makeCandidate(id: "c3")],
-            lastDecision: nil,
-            rejectedCandidates: nil,
-            distillPolicy: nil,
-            migrationNotice: nil,
-            legacyAuditFindings: [],
-            idleBudgetStatus: nil,
-            liveDistillPrompts: nil,
-            unreadCandidateCount: 0,
-            ts: 1_759_260_000_000
-        ))
-
-        let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(banner.title, "经验提取 · 3 条待审规则")
-        XCTAssertEqual(banner.actionLabel, "去审阅")
-        XCTAssertEqual(banner.tone, .accentSubtle)
-        XCTAssertEqual(banner.action, .openExperience)
-    }
-
-    func testResolveLiveBannerPriority6DefaultMonitoringStates() throws {
-        let store = makeIsolatedStore(connected: true)
-
-        // 6a. Red alert workspace
-        let redWorkspace = try makeWorkspace(id: "ws-red", isBusy: true, hasRedAlert: true)
-        let normalWorkspace = try makeWorkspace(id: "ws-ok", isBusy: true, hasRedAlert: false)
-        store.workspaces = [redWorkspace, normalWorkspace]
-        let redBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(redBanner.title, "需关注 · 1 个项目异常")
-        XCTAssertEqual(redBanner.tone, .alertRed)
-        XCTAssertEqual(redBanner.action, .expandNotch)
-
-        // 6b. Healthy running workspaces
-        store.workspaces = [normalWorkspace]
-        let runningBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(runningBanner.title, "运行中 · 1 个项目")
-        XCTAssertEqual(runningBanner.tone, .healthy)
-
-        // 6c. Idle with ready sources
-        store.workspaces = []
+        store.workspaces = [
+            try makeWorkspace(id: "ws-red", isBusy: true, hasRedAlert: true),
+        ]
         store.handle(.agentSourcesUpdate(
             agentSources: [
-                AgentSourceStatus(id: "claude-code", monitoringEnabled: true, detectedOnDisk: true, activeSessionCount: 0, hookSupported: true, hookInstalled: false),
-                AgentSourceStatus(id: "codex", monitoringEnabled: true, detectedOnDisk: true, activeSessionCount: 1, hookSupported: true, hookInstalled: false),
-                AgentSourceStatus(id: "pi", monitoringEnabled: false, detectedOnDisk: true, activeSessionCount: 0, hookSupported: true, hookInstalled: false),
+                AgentSourceStatus(
+                    id: "claude-code",
+                    monitoringEnabled: true,
+                    detectedOnDisk: true,
+                    activeSessionCount: 1,
+                    hookSupported: true,
+                    hookInstalled: false
+                ),
             ],
             lastResult: nil,
             ts: 1_759_260_000_000
         ))
-        let guardingBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(guardingBanner.title, "运行中 · 监听 2 个工具")
-        XCTAssertEqual(guardingBanner.tone, .idle)
-
-        // 6d. Idle without ready sources
-        store.handle(.agentSourcesUpdate(
-            agentSources: [
-                AgentSourceStatus(id: "claude-code", monitoringEnabled: true, detectedOnDisk: false, activeSessionCount: 0, hookSupported: true, hookInstalled: false),
-            ],
-            lastResult: nil,
+        store.handle(.contextAblationSnapshot(
+            requestId: "r-zombie",
+            ok: true,
+            snapshot: ContextAblationSnapshot(
+                zombieCount: 4,
+                zombieEstimatedTokens: 8_000,
+                mechanicalCandidateCount: 3
+            ),
+            error: nil,
             ts: 1_759_260_000_000
         ))
-        let readyBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(readyBanner.title, "Vigil 就绪 · 等待任务")
-        XCTAssertEqual(readyBanner.tone, .idle)
+
+        XCTAssertNil(
+            StatusBarPopoverView.resolveLiveBanner(for: store),
+            "已连接且无待审批交互时，顶栏应回落为 Vigil 系统资源监控卡"
+        )
     }
 
     // MARK: - Offscreen ImageRenderer Tests
@@ -338,6 +275,41 @@ final class StatusBarPopoverTests: XCTestCase {
         )
         XCTAssertEqual(leftClamped.minX, screenVisible.minX + 8, accuracy: 0.01)
         XCTAssertEqual(leftClamped.maxY, leftButtonFrame.minY - 6, accuracy: 0.01)
+    }
+
+    func testStatusBarPopoverSpringCurveHasCrispBounceAndSettlesCleanly() {
+        XCTAssertEqual(StatusBarPopoverMotion.springProgress(elapsed: 0), 0, accuracy: 0.0001)
+        XCTAssertEqual(
+            StatusBarPopoverMotion.springProgress(elapsed: StatusBarPopoverMotion.openTotalDuration),
+            1.0,
+            accuracy: 0.0001
+        )
+
+        // 采样整条曲线验证存在清晰柔和微弹过冲（约 10%~18%），且不会过度晃动
+        var peakProgress: Double = 0
+        for step in 1...60 {
+            let t = StatusBarPopoverMotion.openTotalDuration * (Double(step) / 60.0)
+            peakProgress = max(peakProgress, StatusBarPopoverMotion.springProgress(elapsed: t))
+        }
+        XCTAssertGreaterThan(peakProgress, 1.08, "微弹弹簧应在峰值处产生肉眼可感知的轻度过冲")
+        XCTAssertLessThan(peakProgress, 1.20, "微弹过冲应克制，避免橡皮筋式大幅回弹")
+
+        // 透明度在 120ms 内完全显形，完整展现后半段微弹落位
+        XCTAssertEqual(StatusBarPopoverMotion.openAlpha(elapsed: 0), 0, accuracy: 0.0001)
+        XCTAssertGreaterThan(StatusBarPopoverMotion.openAlpha(elapsed: 0.06), 0.7)
+        XCTAssertEqual(
+            StatusBarPopoverMotion.openAlpha(elapsed: StatusBarPopoverMotion.openAlphaDuration),
+            1.0,
+            accuracy: 0.0001
+        )
+
+        // 退场单调缓出并在 100ms 结束
+        XCTAssertEqual(StatusBarPopoverMotion.closeProgress(elapsed: 0), 0, accuracy: 0.0001)
+        XCTAssertEqual(
+            StatusBarPopoverMotion.closeProgress(elapsed: StatusBarPopoverMotion.closeDuration),
+            1.0,
+            accuracy: 0.0001
+        )
     }
 
     // MARK: - Cost Audit Badge Resolution Tests
@@ -433,6 +405,7 @@ final class StatusBarPopoverTests: XCTestCase {
         let targetFiles = [
             macosRoot.appendingPathComponent("Sources/AgentPulseNotch/Views/StatusBarPopoverView.swift"),
             macosRoot.appendingPathComponent("Sources/AgentPulseNotch/Window/StatusBarPopoverController.swift"),
+            macosRoot.appendingPathComponent("Sources/AgentPulseNotch/State/VigilResourceMonitor.swift"),
         ]
 
         let forbiddenTokens = [
@@ -531,145 +504,170 @@ final class StatusBarPopoverTests: XCTestCase {
         XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "1 待审")
     }
 
-    // MARK: - Phase 1.4 JIT Contextual Trigger & 7-Day Snooze Tests
+    // MARK: - 7-Day Snooze & Resource Monitor Tests
 
-    func testResolveLiveBannerJitTriggersRespectPriorityOrderAndThresholds() throws {
+    func testJitTriggerSnoozeExpiry() {
         let store = makeIsolatedStore(connected: true)
-        store.handle(.agentSourcesUpdate(
-            agentSources: [
-                AgentSourceStatus(id: "claude-code", monitoringEnabled: true, detectedOnDisk: true, activeSessionCount: 0, hookSupported: true, hookInstalled: false),
-            ],
-            lastResult: nil,
-            ts: 1_759_260_000_000
-        ))
-
-        // Below threshold context ablation -> falls through to readySources > 0
-        store.handle(.contextAblationSnapshot(
-            requestId: "r-low",
-            ok: true,
-            snapshot: ContextAblationSnapshot(
-                zombieCount: 2,
-                zombieEstimatedTokens: 6_000,
-                mechanicalCandidateCount: 1
-            ),
-            error: nil,
-            ts: 100
-        ))
-        XCTAssertEqual(StatusBarPopoverView.resolveLiveBanner(for: store).title, "运行中 · 监听 1 个工具")
-
-        // Zombie count >= 3 but tokens < 5000 -> still below threshold
-        store.handle(.contextAblationSnapshot(
-            requestId: "r-low-tok",
-            ok: true,
-            snapshot: ContextAblationSnapshot(
-                zombieCount: 3,
-                zombieEstimatedTokens: 4_999,
-                mechanicalCandidateCount: 1
-            ),
-            error: nil,
-            ts: 101
-        ))
-        XCTAssertEqual(StatusBarPopoverView.resolveLiveBanner(for: store).title, "运行中 · 监听 1 个工具")
-
-        // Meet zombie threshold (3 files, 5000 tokens) in idle state -> shows unusedRules JIT banner
-        store.handle(.contextAblationSnapshot(
-            requestId: "r-zombie",
-            ok: true,
-            snapshot: ContextAblationSnapshot(
-                zombieCount: 3,
-                zombieEstimatedTokens: 5_000,
-                mechanicalCandidateCount: 0
-            ),
-            error: nil,
-            ts: 102
-        ))
-        let zombieBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(zombieBanner.title, "发现 3 个长期未用指令文件，可省约 5k Token")
-        XCTAssertEqual(zombieBanner.actionLabel, "查看")
-        XCTAssertEqual(zombieBanner.action, .openUnusedRulesCleanup(.unused))
-        XCTAssertEqual(zombieBanner.snoozeKind, .unusedRules)
-
-        // Busy workspace (tier 7) MUST override JIT banner
-        let busyWorkspace = try makeWorkspace(id: "ws-busy", isBusy: true, hasRedAlert: false)
-        store.workspaces = [busyWorkspace]
-        let busyBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(busyBanner.title, "运行中 · 1 个项目")
-        XCTAssertEqual(busyBanner.action, .expandNotch)
-
-        // Back to idle + add immuneReady -> immuneReady takes priority over unusedRules
-        store.workspaces = []
-        store.handle(.immuneAuditSummaryResult(
-            requestId: "r-immune",
-            ok: true,
-            summary: ImmuneAuditSummarySnapshotDTO(
-                generatedAt: 1000,
-                sinceMs: 0,
-                totalTraces: 12,
-                rules: [
-                    ImmuneRuleAuditStatsDTO(
-                        ruleId: "shadow_loop_breaker",
-                        category: "loop_breaker",
-                        totalHits: 12,
-                        confirmedWaste: 11,
-                        readyForGraduation: true,
-                        executionMode: .shadow
-                    ),
-                ],
-                activeModes: .allShadow
-            ),
-            ts: 103
-        ))
-        let immuneBanner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(immuneBanner.title, "有 1 条保护规则已观察达标，可开启自动拦截")
-        XCTAssertEqual(immuneBanner.action, .openImmuneReady)
-        XCTAssertEqual(immuneBanner.snoozeKind, .immuneReady)
-
-        // Snooze immuneReady -> falls back to unusedRules
-        store.dismissJitTrigger(.immuneReady, snoozeDays: 7)
-        XCTAssertTrue(store.isJitTriggerSnoozed(.immuneReady))
-        XCTAssertEqual(
-            StatusBarPopoverView.resolveLiveBanner(for: store).action,
-            .openUnusedRulesCleanup(.unused)
-        )
-
-        // Snooze unusedRules -> falls back to readySources > 0
-        store.dismissJitTrigger(.unusedRules, snoozeDays: 7)
-        XCTAssertTrue(store.isJitTriggerSnoozed(.unusedRules))
-        XCTAssertEqual(
-            StatusBarPopoverView.resolveLiveBanner(for: store).title,
-            "运行中 · 监听 1 个工具"
-        )
-    }
-
-    func testResolveLiveBannerMechanicalCandidatesAndSnoozeExpiry() {
-        let store = makeIsolatedStore(connected: true)
-        store.handle(.contextAblationSnapshot(
-            requestId: "r-mech",
-            ok: true,
-            snapshot: ContextAblationSnapshot(
-                zombieCount: 1,
-                zombieEstimatedTokens: 800,
-                mechanicalCandidateCount: 2
-            ),
-            error: nil,
-            ts: 200
-        ))
-
-        let banner = StatusBarPopoverView.resolveLiveBanner(for: store)
-        XCTAssertEqual(banner.title, "发现 2 条可转为自动拦截的规则")
-        XCTAssertEqual(banner.action, .openUnusedRulesCleanup(.convertible))
-        XCTAssertEqual(banner.snoozeKind, .unusedRules)
-
-        // Offscreen render check with JIT banner active
-        let renderer = ImageRenderer(content: StatusBarPopoverView(store: store))
-        renderer.scale = 2.0
-        XCTAssertNotNil(renderer.cgImage)
-
-        // Deterministic 7-day snooze expiration check
         let t0 = Date(timeIntervalSince1970: 1_760_000_000)
         store.dismissJitTrigger(.unusedRules, snoozeDays: 7, now: t0)
         XCTAssertTrue(store.isJitTriggerSnoozed(.unusedRules, now: t0.addingTimeInterval(6 * 86_400)))
         XCTAssertFalse(store.isJitTriggerSnoozed(.unusedRules, now: t0.addingTimeInterval(7 * 86_400 + 1)))
+    }
+
+    func testResourceSnapshotFormattingAndLoadLevels() {
+        XCTAssertEqual(VigilResourceSnapshot.formatMemory(0), "0 MB")
+        XCTAssertEqual(VigilResourceSnapshot.formatMemory(512 * 1024), "1 MB")
+        XCTAssertEqual(VigilResourceSnapshot.formatMemory(128 * 1_048_576), "128 MB")
+        XCTAssertEqual(VigilResourceSnapshot.formatMemory(1_610_612_736), "1.5 GB")
+
+        XCTAssertEqual(VigilResourceSnapshot.formatCpu(12.3, hasSample: false), "—")
+        XCTAssertEqual(VigilResourceSnapshot.formatCpu(-1.0, hasSample: true), "0.0%")
+        XCTAssertEqual(VigilResourceSnapshot.formatCpu(0.04, hasSample: true), "0.0%")
+        XCTAssertEqual(VigilResourceSnapshot.formatCpu(4.26, hasSample: true), "4.3%")
+        XCTAssertEqual(VigilResourceSnapshot.formatCpu(14.6, hasSample: true), "15%")
+
+        // Light load: totalCpu < 15% and totalMemory < 450 MB
+        let lightSnap = VigilResourceSnapshot(
+            app: ProcessResourceSample(pid: 10, memoryBytes: 120 * 1_048_576, cpuPercent: 4.5),
+            daemon: ProcessResourceSample(pid: 20, memoryBytes: 180 * 1_048_576, cpuPercent: 5.5),
+            hasCpuSample: true
+        )
+        XCTAssertEqual(lightSnap.totalMemoryBytes, 300 * 1_048_576)
+        XCTAssertEqual(lightSnap.totalCpuPercent, 10.0, accuracy: 0.001)
+        XCTAssertEqual(lightSnap.loadLevel, .light)
+        XCTAssertEqual(lightSnap.statusLabel, "后台轻载")
+
+        // Moderate load: CPU in [15%, 40%) or memory in [450 MB, 800 MB)
+        let moderateCpuSnap = VigilResourceSnapshot(
+            app: ProcessResourceSample(pid: 10, memoryBytes: 100 * 1_048_576, cpuPercent: 18.0),
+            daemon: nil,
+            hasCpuSample: true
+        )
+        XCTAssertEqual(moderateCpuSnap.loadLevel, .moderate)
+        XCTAssertEqual(moderateCpuSnap.statusLabel, "运行平稳")
+
+        let moderateMemFirstTick = VigilResourceSnapshot(
+            app: ProcessResourceSample(pid: 10, memoryBytes: 500 * 1_048_576, cpuPercent: 0),
+            daemon: nil,
+            hasCpuSample: false
+        )
+        XCTAssertEqual(moderateMemFirstTick.loadLevel, .moderate)
+
+        // Heavy load: CPU >= 40% or memory >= 800 MB
+        let heavyCpuSnap = VigilResourceSnapshot(
+            app: ProcessResourceSample(pid: 10, memoryBytes: 100 * 1_048_576, cpuPercent: 25.0),
+            daemon: ProcessResourceSample(pid: 20, memoryBytes: 100 * 1_048_576, cpuPercent: 15.0),
+            hasCpuSample: true
+        )
+        XCTAssertEqual(heavyCpuSnap.loadLevel, .heavy)
+        XCTAssertEqual(heavyCpuSnap.statusLabel, "负载偏高")
+
+        let heavyMemSnap = VigilResourceSnapshot(
+            app: ProcessResourceSample(pid: 10, memoryBytes: 850 * 1_048_576, cpuPercent: 1.0),
+            daemon: nil,
+            hasCpuSample: true
+        )
+        XCTAssertEqual(heavyMemSnap.loadLevel, .heavy)
+    }
+
+    func testResourceMonitorDeltaCpuCalculationWithInjectedSampler() throws {
+        let nowNsBox = MutableSendableBox<UInt64>(10_000_000_000)
+        let appRawBox = MutableSendableBox(
+            RawProcessUsageSample(pid: 101, memoryBytes: 90 * 1_048_576, cpuTimeNs: 500_000_000)
+        )
+        let daemonRawBox = MutableSendableBox(
+            RawProcessUsageSample(pid: 202, memoryBytes: 140 * 1_048_576, cpuTimeNs: 300_000_000)
+        )
+
+        let monitor = VigilResourceMonitor(
+            sampler: { pid in
+                if pid == 101 { return appRawBox.value }
+                if pid == 202 { return daemonRawBox.value }
+                return nil
+            },
+            nowNsProvider: { nowNsBox.value }
+        )
+
+        // Tick 1: immediate memory sample, no CPU delta yet
+        monitor.sampleOnce(appPid: 101, daemonPid: 202)
+        let first = try XCTUnwrap(monitor.snapshot)
+        XCTAssertFalse(first.hasCpuSample)
+        XCTAssertEqual(first.app.memoryBytes, 90 * 1_048_576)
+        XCTAssertEqual(first.daemon?.memoryBytes, 140 * 1_048_576)
+        XCTAssertEqual(first.totalMemoryBytes, 230 * 1_048_576)
+        XCTAssertEqual(first.app.cpuPercent, 0, accuracy: 0.001)
+        XCTAssertEqual(first.daemon?.cpuPercent ?? -1, 0, accuracy: 0.001)
+
+        // Tick 2: +1s wall time, +50ms App CPU (5.0%), +25ms Daemon CPU (2.5%)
+        nowNsBox.value += 1_000_000_000
+        appRawBox.value = RawProcessUsageSample(pid: 101, memoryBytes: 92 * 1_048_576, cpuTimeNs: 550_000_000)
+        daemonRawBox.value = RawProcessUsageSample(pid: 202, memoryBytes: 145 * 1_048_576, cpuTimeNs: 325_000_000)
+
+        monitor.sampleOnce(appPid: 101, daemonPid: 202)
+        let second = try XCTUnwrap(monitor.snapshot)
+        XCTAssertTrue(second.hasCpuSample)
+        XCTAssertEqual(second.app.cpuPercent, 5.0, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(second.daemon?.cpuPercent), 2.5, accuracy: 0.01)
+        XCTAssertEqual(second.totalCpuPercent, 7.5, accuracy: 0.01)
+        XCTAssertEqual(second.loadLevel, .light)
+    }
+
+    func testResourceMonitorRealSelfProcessSampling() throws {
+        let selfPid = ProcessInfo.processInfo.processIdentifier
+        let raw = try XCTUnwrap(
+            VigilResourceMonitor.readProcessUsage(pid: selfPid),
+            "应对当前进程返回有效 proc_pid_rusage 采样"
+        )
+        XCTAssertEqual(raw.pid, selfPid)
+        XCTAssertGreaterThan(raw.memoryBytes, 0)
+    }
+
+    func testStatusBarPopoverOffscreenRenderWithResourceMonitorCollapsedAndExpanded() {
+        let store = makeIsolatedStore(connected: true)
+        let nowNsBox = MutableSendableBox<UInt64>(1_000_000_000)
+        let monitor = VigilResourceMonitor(
+            sampler: { pid in
+                if pid == 111 {
+                    return RawProcessUsageSample(pid: 111, memoryBytes: 96 * 1_048_576, cpuTimeNs: 100_000_000)
+                }
+                if pid == 222 {
+                    return RawProcessUsageSample(pid: 222, memoryBytes: 164 * 1_048_576, cpuTimeNs: 200_000_000)
+                }
+                return nil
+            },
+            nowNsProvider: { nowNsBox.value }
+        )
+        monitor.sampleOnce(appPid: 111, daemonPid: 222)
+        nowNsBox.value += 1_000_000_000
+        monitor.sampleOnce(appPid: 111, daemonPid: 222)
+
+        let collapsedView = StatusBarPopoverView(
+            store: store,
+            actions: StatusBarPopoverActions(),
+            resourceMonitor: monitor,
+            initialResourceExpanded: false
+        )
+        let collapsedRenderer = ImageRenderer(content: collapsedView)
+        collapsedRenderer.scale = 2.0
+        let collapsedImage = collapsedRenderer.cgImage
+        XCTAssertNotNil(collapsedImage, "收起资源分项的 StatusBarPopoverView 应能离屏渲染出有效 CGImage")
+
+        let expandedView = StatusBarPopoverView(
+            store: store,
+            actions: StatusBarPopoverActions(),
+            resourceMonitor: monitor,
+            initialResourceExpanded: true
+        )
+        let expandedRenderer = ImageRenderer(content: expandedView)
+        expandedRenderer.scale = 2.0
+        let expandedImage = expandedRenderer.cgImage
+        XCTAssertNotNil(expandedImage, "展开资源分项的 StatusBarPopoverView 应能离屏渲染出有效 CGImage")
+
+        if let collapsedImage, let expandedImage {
+            XCTAssertEqual(collapsedImage.width, Int(StatusBarPopoverLayout.width * 2))
+            XCTAssertEqual(expandedImage.width, Int(StatusBarPopoverLayout.width * 2))
+            XCTAssertGreaterThan(expandedImage.height, collapsedImage.height, "展开 App 与 Daemon 资源分项后高度应大于收起态")
+        }
     }
 
     func testWorkflowRecommendationBadgeRequiresCasesAndRespectsSnooze() {
@@ -711,5 +709,27 @@ final class StatusBarPopoverTests: XCTestCase {
 
         store.dismissJitTrigger(.workflowRecommendation, snoozeDays: 7)
         XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "已同步")
+    }
+}
+
+private final class MutableSendableBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ value: Value) {
+        self.storage = value
+    }
+
+    var value: Value {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            storage = newValue
+        }
     }
 }

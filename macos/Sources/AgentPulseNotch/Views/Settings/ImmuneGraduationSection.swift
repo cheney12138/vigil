@@ -150,16 +150,24 @@ enum ImmuneGraduationPresentation {
 struct ImmuneGraduationSection: View {
     let store: PulseStore
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isExpanded: Bool
     @State private var hasUserToggled = false
+    @State private var expandedInfoRuleIds: Set<GraduatableImmuneRuleId>
+    @State private var hoveredInfoRuleId: GraduatableImmuneRuleId? = nil
 
-    init(store: PulseStore) {
+    init(
+        store: PulseStore,
+        initialExpandedInfoRuleIds: Set<GraduatableImmuneRuleId> = []
+    ) {
         self.store = store
+        self._expandedInfoRuleIds = State(initialValue: initialExpandedInfoRuleIds)
         self._isExpanded = State(
-            initialValue: ImmuneGraduationPresentation.shouldDefaultExpand(
-                modes: store.immuneRuleModes,
-                summary: store.immuneAuditSummary
-            )
+            initialValue: !initialExpandedInfoRuleIds.isEmpty
+                || ImmuneGraduationPresentation.shouldDefaultExpand(
+                    modes: store.immuneRuleModes,
+                    summary: store.immuneAuditSummary
+                )
         )
     }
 
@@ -235,59 +243,117 @@ struct ImmuneGraduationSection: View {
         let badge = ImmuneGraduationPresentation.statusBadge(mode: mode, stats: stats)
         let scorecard = ImmuneGraduationPresentation.scorecardText(stats: stats)
         let earlyHint = ImmuneGraduationPresentation.earlyTrialHint(mode: mode, stats: stats)
+        let isInfoExpanded = expandedInfoRuleIds.contains(meta.ruleId)
+        let isInfoHovered = hoveredInfoRuleId == meta.ruleId
 
-        return HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center, spacing: 6) {
-                    Text(meta.title)
-                        .font(VigilSettingsTypography.rowTitle)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .fixedSize(horizontal: false, vertical: true)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(meta.title)
+                            .font(VigilSettingsTypography.rowTitle)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                    if let badge {
-                        VigilSoftTag(
-                            title: badge.title,
-                            tint: badge.isEarlyTrial ? PulsePalette.amber : PulsePalette.emerald,
-                            fillOpacity: 0.14
-                        )
+                        if let badge {
+                            VigilSoftTag(
+                                title: badge.title,
+                                tint: badge.isEarlyTrial ? PulsePalette.amber : PulsePalette.emerald,
+                                fillOpacity: 0.14
+                            )
+                        }
+
+                        Button {
+                            if expandedInfoRuleIds.contains(meta.ruleId) {
+                                expandedInfoRuleIds.remove(meta.ruleId)
+                            } else {
+                                expandedInfoRuleIds.insert(meta.ruleId)
+                            }
+                        } label: {
+                            Image(systemName: isInfoExpanded ? "info.circle.fill" : "info.circle")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(
+                                    isInfoExpanded
+                                        ? PulsePalette.sky
+                                        : Color.white.opacity(isInfoHovered ? 0.82 : 0.52)
+                                )
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .onHover { hovering in
+                            if hovering {
+                                hoveredInfoRuleId = meta.ruleId
+                            } else if hoveredInfoRuleId == meta.ruleId {
+                                hoveredInfoRuleId = nil
+                            }
+                        }
+                        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isInfoHovered)
+                        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isInfoExpanded)
+                        .help(meta.tooltip)
                     }
 
-                    Image(systemName: "info.circle")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(Color.white.opacity(0.38))
-                }
-
-                Text(meta.subtitle)
-                    .font(VigilSettingsTypography.body)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text(scorecard)
-                    .font(VigilSettingsTypography.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(VigilSettingsTheme.metaText)
-
-                if let earlyHint {
-                    Text(earlyHint)
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(PulsePalette.amber.opacity(0.88))
+                    Text(meta.subtitle)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .help(meta.tooltip)
 
-            VigilSegmentedPicker(
-                options: ImmuneRuleExecutionMode.allCases,
-                selection: mode,
-                titleForOption: { ImmuneGraduationPresentation.modeLabel($0) },
-                expands: false
-            ) { nextMode in
-                store.setImmuneRuleMode(ruleId: meta.ruleId, mode: nextMode)
+                    Text(scorecard)
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+
+                    if let earlyHint {
+                        Text(earlyHint)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(PulsePalette.amber.opacity(0.88))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .help(meta.tooltip)
+
+                VigilSegmentedPicker(
+                    options: ImmuneRuleExecutionMode.allCases,
+                    selection: mode,
+                    titleForOption: { ImmuneGraduationPresentation.modeLabel($0) },
+                    expands: false
+                ) { nextMode in
+                    store.setImmuneRuleMode(ruleId: meta.ruleId, mode: nextMode)
+                }
+                .layoutPriority(1)
             }
-            .layoutPriority(1)
+
+            if isInfoExpanded {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(PulsePalette.sky)
+                        .padding(.top, 2)
+
+                    Text(meta.tooltip)
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(PulsePalette.sky.opacity(0.08))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(PulsePalette.sky.opacity(0.24), lineWidth: 1)
+                        )
+                )
+            }
         }
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isInfoExpanded)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }

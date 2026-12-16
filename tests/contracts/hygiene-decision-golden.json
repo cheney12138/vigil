@@ -1,0 +1,1206 @@
+{
+  "contractVersion": 1,
+  "cases": [
+    {
+      "id": "agentbuild-false-positive-scene",
+      "description": "Real agentBuild scene: 512K window, 380K (74%), 9 images, 9.07s latency, 49.8K floor (9.7%), 99.4% cache, k=4 -> passive watch only, action=none, all surfaces false",
+      "input": {
+        "sessionId": "golden-agentbuild-scene",
+        "telemetry": {
+          "compactionCount": 4,
+          "latestContextTokens": 379926,
+          "contextWindowTokens": 512000,
+          "postCompactionFloorTokens": 49800,
+          "postCompactionFloorRatio": 0.0973,
+          "recentCacheHitRatio": 0.994,
+          "prefixRetentionRatio": 0.994,
+          "activeWindowImageCount": 9,
+          "sessionAgeHours": 4.5,
+          "turnCount": 38,
+          "turnCountAtLastCompaction": 28,
+          "earlyMedianLatencyMs": 3500,
+          "recentMedianLatencyMs": 9071,
+          "latencyDegradationRatio": 2.59,
+          "latencySampleCount": 12,
+          "hasMemoryDriftAlert": false,
+          "model": "gemini-4-neon-high"
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false
+      },
+      "expectedReport": {
+        "sessionId": "golden-agentbuild-scene",
+        "level": "watch",
+        "headline": "上下文负载留意中",
+        "summary": "占用 380K/512K (74%) · 含 9 张图",
+        "reasons": [
+          {
+            "code": "multimodal_bloat",
+            "severity": "watch",
+            "label": "活跃携带 9 张图",
+            "detail": "当前占用 380K/512K (74%)（含 9 张图），底噪仅 50K (10%)，后续可按需 /compact 释放 ~330K。"
+          }
+        ],
+        "compactionCount": 4,
+        "latestContextTokens": 379926,
+        "contextWindowTokens": 512000,
+        "contextFillRatio": 0.742,
+        "postCompactionFloorRatio": 0.0973,
+        "postCompactionFloorTokens": 49800,
+        "prefixRetentionRatio": 0.994,
+        "recentCacheHitRatio": 0.994,
+        "activeWindowImageCount": 9,
+        "sessionAgeHours": 4.5,
+        "turnCount": 38,
+        "latencyDegradationRatio": 2.59,
+        "recentMedianLatencyMs": 9071,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "none",
+          "severity": "passive",
+          "primaryReasonCode": "multimodal_bloat",
+          "reclaimableTokens": 330126,
+          "effectiveWindowTokens": 512000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": false,
+            "runningCardStrip": false,
+            "settledCardCallout": false
+          },
+          "copy": {
+            "badgeTitle": "水位留意",
+            "cardTitle": "上下文负载留意中",
+            "compactTitle": "占用 380K/512K (74%) · 含 9 张图",
+            "explanation": "当前占用 380K/512K (74%)（含 9 张图），底噪仅 50K (10%)，后续可按需 /compact 释放 ~330K。",
+            "primaryActionTitle": "复制 /compact",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "380K/512K (74%)",
+                "threshold": ">= 85%",
+                "triggered": false
+              },
+              {
+                "label": "上次压缩底噪",
+                "current": "50K (10%)",
+                "threshold": ">= 50%",
+                "triggered": false
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "330K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              },
+              {
+                "label": "活跃图片数",
+                "current": "9 张",
+                "threshold": ">= 12 张 (且占用 >= 70%)",
+                "triggered": false
+              },
+              {
+                "label": "前缀缓存留存",
+                "current": "99%",
+                "threshold": "连续 3 步 < 30%",
+                "triggered": false
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 4,
+              "turnCount": 38,
+              "hasMemoryDriftAlert": 0,
+              "latestContextTokens": 379926,
+              "effectiveWindowTokens": 512000,
+              "contextFillRatio": 0.742,
+              "postCompactionFloorTokens": 49800,
+              "postCompactionFloorRatio": 0.0973,
+              "reclaimableTokens": 330126,
+              "activeWindowImageCount": 9,
+              "prefixRetentionRatio": 0.994,
+              "recentCacheHitRatio": 0.994,
+              "recentMedianLatencyMs": 9071,
+              "latencyDegradationRatio": 2.59,
+              "turnsSinceCompaction": 10
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "agentbuild-grown-89-compact",
+      "description": "Same clean-floor session grows to 89% (455.7K/512K) -> recommend_compact, settledCardCallout=true, completionPeek=false",
+      "input": {
+        "sessionId": "golden-agentbuild-89",
+        "telemetry": {
+          "compactionCount": 4,
+          "latestContextTokens": 455680,
+          "contextWindowTokens": 512000,
+          "postCompactionFloorTokens": 49800,
+          "postCompactionFloorRatio": 0.0973,
+          "recentCacheHitRatio": 0.994,
+          "prefixRetentionRatio": 0.994,
+          "activeWindowImageCount": 9,
+          "sessionAgeHours": 4.8,
+          "turnCount": 42,
+          "turnCountAtLastCompaction": 28,
+          "latencySampleCount": 12,
+          "recentMedianLatencyMs": 10200,
+          "latencyDegradationRatio": 2.8,
+          "hasMemoryDriftAlert": false
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false
+      },
+      "expectedReport": {
+        "sessionId": "golden-agentbuild-89",
+        "level": "watch",
+        "headline": "上下文水位偏高，建议 /compact 减负",
+        "summary": "占用 456K/512K (89%) · 可 /compact 清 9 张图",
+        "reasons": [
+          {
+            "code": "context_fill_high",
+            "severity": "watch",
+            "label": "可 /compact 减负",
+            "detail": "当前占用 456K/512K (89%)（含 9 张图），底噪仅 50K (10%)，执行 /compact 预计可释放 ~406K 并清零图片负载。"
+          }
+        ],
+        "compactionCount": 4,
+        "latestContextTokens": 455680,
+        "contextWindowTokens": 512000,
+        "contextFillRatio": 0.89,
+        "postCompactionFloorRatio": 0.0973,
+        "postCompactionFloorTokens": 49800,
+        "prefixRetentionRatio": 0.994,
+        "recentCacheHitRatio": 0.994,
+        "activeWindowImageCount": 9,
+        "sessionAgeHours": 4.8,
+        "turnCount": 42,
+        "latencyDegradationRatio": 2.8,
+        "recentMedianLatencyMs": 10200,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "compact",
+          "severity": "gentle",
+          "guidanceTier": "compact_recoverable",
+          "primaryReasonCode": "context_fill_high",
+          "reclaimableTokens": 405880,
+          "effectiveWindowTokens": 512000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": false,
+            "runningCardStrip": false,
+            "settledCardCallout": true
+          },
+          "copy": {
+            "badgeTitle": "可 /compact 减负",
+            "cardTitle": "上下文水位偏高，建议 /compact 减负",
+            "compactTitle": "占用 456K/512K (89%) · 可 /compact 清 9 张图",
+            "explanation": "当前占用 456K/512K (89%)（含 9 张图），底噪仅 50K (10%)，执行 /compact 预计可释放 ~406K 并清零图片负载。",
+            "primaryActionTitle": "复制 /compact",
+            "secondaryActionTitle": "复制交接包",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "456K/512K (89%)",
+                "threshold": ">= 85%",
+                "triggered": true
+              },
+              {
+                "label": "上次压缩底噪",
+                "current": "50K (10%)",
+                "threshold": ">= 50%",
+                "triggered": false
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "406K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              },
+              {
+                "label": "活跃图片数",
+                "current": "9 张",
+                "threshold": ">= 12 张 (且占用 >= 70%)",
+                "triggered": false
+              },
+              {
+                "label": "前缀缓存留存",
+                "current": "99%",
+                "threshold": "连续 3 步 < 30%",
+                "triggered": false
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 4,
+              "turnCount": 42,
+              "hasMemoryDriftAlert": 0,
+              "latestContextTokens": 455680,
+              "effectiveWindowTokens": 512000,
+              "contextFillRatio": 0.89,
+              "postCompactionFloorTokens": 49800,
+              "postCompactionFloorRatio": 0.0973,
+              "reclaimableTokens": 405880,
+              "activeWindowImageCount": 9,
+              "prefixRetentionRatio": 0.994,
+              "recentCacheHitRatio": 0.994,
+              "recentMedianLatencyMs": 10200,
+              "latencyDegradationRatio": 2.8,
+              "turnsSinceCompaction": 14
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "running-91-percent-silent",
+      "description": "Running at 91% -> keeps recommendedAction=compact for continuity, suppressedReason=running_silent, all surfaces false",
+      "input": {
+        "sessionId": "golden-running-91",
+        "telemetry": {
+          "compactionCount": 4,
+          "latestContextTokens": 465920,
+          "contextWindowTokens": 512000,
+          "postCompactionFloorTokens": 49800,
+          "postCompactionFloorRatio": 0.0973,
+          "recentCacheHitRatio": 0.99,
+          "prefixRetentionRatio": 0.99,
+          "activeWindowImageCount": 0,
+          "sessionAgeHours": 4.9,
+          "turnCount": 43,
+          "turnCountAtLastCompaction": 28,
+          "latencySampleCount": 0,
+          "hasMemoryDriftAlert": false
+        },
+        "isRunning": true,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false
+      },
+      "expectedReport": {
+        "sessionId": "golden-running-91",
+        "level": "watch",
+        "headline": "上下文水位偏高，建议 /compact 减负",
+        "summary": "占用 466K/512K (91%) · 建议 /compact",
+        "reasons": [
+          {
+            "code": "context_fill_high",
+            "severity": "watch",
+            "label": "可 /compact 减负",
+            "detail": "当前占用 466K/512K (91%)，底噪仅 50K (10%)，执行 /compact 预计可释放 ~416K，无需重新建窗。"
+          }
+        ],
+        "compactionCount": 4,
+        "latestContextTokens": 465920,
+        "contextWindowTokens": 512000,
+        "contextFillRatio": 0.91,
+        "postCompactionFloorRatio": 0.0973,
+        "postCompactionFloorTokens": 49800,
+        "prefixRetentionRatio": 0.99,
+        "recentCacheHitRatio": 0.99,
+        "activeWindowImageCount": 0,
+        "sessionAgeHours": 4.9,
+        "turnCount": 43,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "compact",
+          "severity": "gentle",
+          "guidanceTier": "compact_recoverable",
+          "primaryReasonCode": "context_fill_high",
+          "suppressedReason": "running_silent",
+          "reclaimableTokens": 416120,
+          "effectiveWindowTokens": 512000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": false,
+            "runningCardStrip": false,
+            "settledCardCallout": false
+          },
+          "copy": {
+            "badgeTitle": "可 /compact 减负",
+            "cardTitle": "上下文水位偏高，建议 /compact 减负",
+            "compactTitle": "占用 466K/512K (91%) · 建议 /compact",
+            "explanation": "当前占用 466K/512K (91%)，底噪仅 50K (10%)，执行 /compact 预计可释放 ~416K，无需重新建窗。",
+            "primaryActionTitle": "复制 /compact",
+            "secondaryActionTitle": "复制交接包",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "466K/512K (91%)",
+                "threshold": ">= 85%",
+                "triggered": true
+              },
+              {
+                "label": "上次压缩底噪",
+                "current": "50K (10%)",
+                "threshold": ">= 50%",
+                "triggered": false
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "416K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              },
+              {
+                "label": "前缀缓存留存",
+                "current": "99%",
+                "threshold": "连续 3 步 < 30%",
+                "triggered": false
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 4,
+              "turnCount": 43,
+              "hasMemoryDriftAlert": 0,
+              "latestContextTokens": 465920,
+              "effectiveWindowTokens": 512000,
+              "contextFillRatio": 0.91,
+              "postCompactionFloorTokens": 49800,
+              "postCompactionFloorRatio": 0.0973,
+              "reclaimableTokens": 416120,
+              "prefixRetentionRatio": 0.99,
+              "recentCacheHitRatio": 0.99,
+              "turnsSinceCompaction": 15
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "plaintext-92-zero-images",
+      "description": "Plaintext 92% with 0 images -> recommend_compact, settledCardCallout=true, completionPeek=false, zero mention of images anywhere",
+      "input": {
+        "sessionId": "golden-plaintext-92",
+        "telemetry": {
+          "compactionCount": 1,
+          "latestContextTokens": 184000,
+          "contextWindowTokens": 200000,
+          "postCompactionFloorTokens": 30000,
+          "postCompactionFloorRatio": 0.15,
+          "activeWindowImageCount": 0,
+          "sessionAgeHours": 1.5,
+          "turnCount": 12,
+          "turnCountAtLastCompaction": 5,
+          "latencySampleCount": 0,
+          "hasMemoryDriftAlert": false
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false
+      },
+      "expectedReport": {
+        "sessionId": "golden-plaintext-92",
+        "level": "watch",
+        "headline": "上下文水位偏高，建议 /compact 减负",
+        "summary": "占用 184K/200K (92%) · 建议 /compact",
+        "reasons": [
+          {
+            "code": "context_fill_high",
+            "severity": "watch",
+            "label": "可 /compact 减负",
+            "detail": "当前占用 184K/200K (92%)，底噪仅 30K (15%)，执行 /compact 预计可释放 ~154K，无需重新建窗。"
+          }
+        ],
+        "compactionCount": 1,
+        "latestContextTokens": 184000,
+        "contextWindowTokens": 200000,
+        "contextFillRatio": 0.92,
+        "postCompactionFloorRatio": 0.15,
+        "postCompactionFloorTokens": 30000,
+        "activeWindowImageCount": 0,
+        "sessionAgeHours": 1.5,
+        "turnCount": 12,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "compact",
+          "severity": "gentle",
+          "guidanceTier": "compact_recoverable",
+          "primaryReasonCode": "context_fill_high",
+          "reclaimableTokens": 154000,
+          "effectiveWindowTokens": 200000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": false,
+            "runningCardStrip": false,
+            "settledCardCallout": true
+          },
+          "copy": {
+            "badgeTitle": "可 /compact 减负",
+            "cardTitle": "上下文水位偏高，建议 /compact 减负",
+            "compactTitle": "占用 184K/200K (92%) · 建议 /compact",
+            "explanation": "当前占用 184K/200K (92%)，底噪仅 30K (15%)，执行 /compact 预计可释放 ~154K，无需重新建窗。",
+            "primaryActionTitle": "复制 /compact",
+            "secondaryActionTitle": "复制交接包",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "184K/200K (92%)",
+                "threshold": ">= 85%",
+                "triggered": true
+              },
+              {
+                "label": "上次压缩底噪",
+                "current": "30K (15%)",
+                "threshold": ">= 50%",
+                "triggered": false
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "154K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 1,
+              "turnCount": 12,
+              "hasMemoryDriftAlert": 0,
+              "latestContextTokens": 184000,
+              "effectiveWindowTokens": 200000,
+              "contextFillRatio": 0.92,
+              "postCompactionFloorTokens": 30000,
+              "postCompactionFloorRatio": 0.15,
+              "reclaimableTokens": 154000,
+              "turnsSinceCompaction": 7
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "unshrinkable-floor-rollover",
+      "description": "True unshrinkable structural floor: W=200K, F_3=112K (56%), C=170K (85%) -> recommend_rollover, completionPeek=true, settledCardCallout=true",
+      "input": {
+        "sessionId": "golden-floor-rollover",
+        "telemetry": {
+          "compactionCount": 3,
+          "latestContextTokens": 170000,
+          "contextWindowTokens": 200000,
+          "postCompactionFloorTokens": 112000,
+          "postCompactionFloorRatio": 0.56,
+          "sessionAgeHours": 3.0,
+          "turnCount": 25,
+          "turnCountAtLastCompaction": 18,
+          "latencySampleCount": 0,
+          "hasMemoryDriftAlert": false
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false
+      },
+      "expectedReport": {
+        "sessionId": "golden-floor-rollover",
+        "level": "rollover_recommended",
+        "headline": "建议切换新会话",
+        "summary": "底噪 56% · 建议开新窗",
+        "reasons": [
+          {
+            "code": "compaction_floor_high",
+            "severity": "alert",
+            "label": "底噪饱和 · 建议切新窗",
+            "detail": "上次 /compact 后仍残留 112K (56%) 不可压缩底噪，当前 170K/200K (85%)（再压缩仅能释放 ~58K），建议开新窗。"
+          }
+        ],
+        "compactionCount": 3,
+        "latestContextTokens": 170000,
+        "contextWindowTokens": 200000,
+        "contextFillRatio": 0.85,
+        "postCompactionFloorRatio": 0.56,
+        "postCompactionFloorTokens": 112000,
+        "sessionAgeHours": 3.0,
+        "turnCount": 25,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "new_session",
+          "severity": "advisory",
+          "guidanceTier": "rollover_recommended",
+          "primaryReasonCode": "compaction_floor_high",
+          "reclaimableTokens": 58000,
+          "effectiveWindowTokens": 200000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": true,
+            "runningCardStrip": false,
+            "settledCardCallout": true
+          },
+          "copy": {
+            "badgeTitle": "底噪饱和 · 建议切新窗",
+            "cardTitle": "压缩后底噪已饱和，建议开新窗",
+            "compactTitle": "底噪 56% · 建议开新窗",
+            "explanation": "上次 /compact 后仍残留 112K (56%) 不可压缩底噪，当前 170K/200K (85%)（再压缩仅能释放 ~58K），建议开新窗。",
+            "primaryActionTitle": "复制交接包",
+            "secondaryActionTitle": "仍试 /compact",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "170K/200K (85%)",
+                "threshold": ">= 80%",
+                "triggered": true
+              },
+              {
+                "label": "上次压缩底噪",
+                "current": "112K (56%)",
+                "threshold": ">= 50%",
+                "triggered": true
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "58K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 3,
+              "turnCount": 25,
+              "hasMemoryDriftAlert": 0,
+              "latestContextTokens": 170000,
+              "effectiveWindowTokens": 200000,
+              "contextFillRatio": 0.85,
+              "postCompactionFloorTokens": 112000,
+              "postCompactionFloorRatio": 0.56,
+              "reclaimableTokens": 58000,
+              "turnsSinceCompaction": 7
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "urgent-error-loop-rollover",
+      "description": "Unresolved current-turn error_loop at 70% context -> urgent_rollover, completionPeek=true, settledCardCallout=true",
+      "input": {
+        "sessionId": "golden-urgent-error-loop",
+        "telemetry": {
+          "compactionCount": 0,
+          "latestContextTokens": 140000,
+          "contextWindowTokens": 200000,
+          "sessionAgeHours": 1.0,
+          "turnCount": 8,
+          "latencySampleCount": 0,
+          "hasMemoryDriftAlert": true
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false
+      },
+      "expectedReport": {
+        "sessionId": "golden-urgent-error-loop",
+        "level": "rollover_recommended",
+        "headline": "建议切换新会话",
+        "summary": "报错循环 · 建议切新窗",
+        "reasons": [
+          {
+            "code": "memory_drift_compounded",
+            "severity": "alert",
+            "label": "报错循环 · 建议切新窗",
+            "detail": "当前占用 140K/200K (70%) 且当轮出现未解决的报错死循环，压缩会把错误轨迹带入摘要，建议直接切新窗。"
+          }
+        ],
+        "compactionCount": 0,
+        "latestContextTokens": 140000,
+        "contextWindowTokens": 200000,
+        "contextFillRatio": 0.7,
+        "sessionAgeHours": 1.0,
+        "turnCount": 8,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "new_session",
+          "severity": "urgent",
+          "guidanceTier": "urgent_rollover",
+          "primaryReasonCode": "memory_drift_compounded",
+          "reclaimableTokens": 110000,
+          "effectiveWindowTokens": 200000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": true,
+            "runningCardStrip": false,
+            "settledCardCallout": true
+          },
+          "copy": {
+            "badgeTitle": "报错循环 · 建议切新窗",
+            "cardTitle": "高水位叠加报错循环，建议切新窗止损",
+            "compactTitle": "报错循环 · 建议切新窗",
+            "explanation": "当前占用 140K/200K (70%) 且当轮出现未解决的报错死循环，压缩会把错误轨迹带入摘要，建议直接切新窗。",
+            "primaryActionTitle": "复制交接包",
+            "secondaryActionTitle": "仍试 /compact",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "140K/200K (70%)",
+                "threshold": ">= 65%",
+                "triggered": true
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "110K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              },
+              {
+                "label": "当轮报错循环",
+                "current": "未解决",
+                "threshold": "高水位/刚压缩仍循环",
+                "triggered": true
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 0,
+              "turnCount": 8,
+              "hasMemoryDriftAlert": 1,
+              "latestContextTokens": 140000,
+              "effectiveWindowTokens": 200000,
+              "contextFillRatio": 0.7,
+              "reclaimableTokens": 110000
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "session-snoozed-ordinary",
+      "description": "User snoozed for the session at 85%; ordinary 88% stays silenced with suppressedReason=snoozed_by_user and all surfaces false",
+      "input": {
+        "sessionId": "golden-session-snoozed",
+        "telemetry": {
+          "compactionCount": 0,
+          "latestContextTokens": 176000,
+          "contextWindowTokens": 200000,
+          "sessionAgeHours": 1.0,
+          "turnCount": 12,
+          "latencySampleCount": 0,
+          "hasMemoryDriftAlert": false
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false,
+        "suppression": {
+          "mode": "session",
+          "suppressedAt": 1735000000000,
+          "suppressedAtTurn": 10,
+          "suppressedContextRatio": 0.85,
+          "compactionCountAtSuppression": 0
+        }
+      },
+      "expectedReport": {
+        "sessionId": "golden-session-snoozed",
+        "level": "healthy",
+        "headline": "会话状态轻快",
+        "summary": "上下文 176K/200K (88%)",
+        "reasons": [],
+        "compactionCount": 0,
+        "latestContextTokens": 176000,
+        "contextWindowTokens": 200000,
+        "contextFillRatio": 0.88,
+        "sessionAgeHours": 1.0,
+        "turnCount": 12,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "none",
+          "severity": "none",
+          "suppressedReason": "snoozed_by_user",
+          "reclaimableTokens": 146000,
+          "effectiveWindowTokens": 200000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": false,
+            "runningCardStrip": false,
+            "settledCardCallout": false
+          },
+          "copy": {
+            "badgeTitle": "状态轻快",
+            "cardTitle": "上下文状态轻快",
+            "compactTitle": "176K/200K (88%)",
+            "explanation": "已按你的偏好静默本会话水位提醒。",
+            "primaryActionTitle": "复制 /compact",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "176K/200K (88%)",
+                "threshold": ">= 85%",
+                "triggered": true
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "146K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 0,
+              "turnCount": 12,
+              "hasMemoryDriftAlert": 0,
+              "latestContextTokens": 176000,
+              "effectiveWindowTokens": 200000,
+              "contextFillRatio": 0.88,
+              "reclaimableTokens": 146000
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "false-positive-permanently-muted",
+      "description": "User marked false_positive -> permanently muted even if floor saturation and error_loop exist",
+      "input": {
+        "sessionId": "golden-fp-muted",
+        "telemetry": {
+          "compactionCount": 3,
+          "latestContextTokens": 170000,
+          "contextWindowTokens": 200000,
+          "postCompactionFloorTokens": 112000,
+          "postCompactionFloorRatio": 0.56,
+          "sessionAgeHours": 3.0,
+          "turnCount": 25,
+          "turnCountAtLastCompaction": 18,
+          "latencySampleCount": 0,
+          "hasMemoryDriftAlert": true
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false,
+        "suppression": {
+          "mode": "false_positive",
+          "suppressedAt": 1735000000000,
+          "suppressedAtTurn": 24
+        }
+      },
+      "expectedReport": {
+        "sessionId": "golden-fp-muted",
+        "level": "healthy",
+        "headline": "会话状态轻快",
+        "summary": "上下文 170K/200K (85%)",
+        "reasons": [],
+        "compactionCount": 3,
+        "latestContextTokens": 170000,
+        "contextWindowTokens": 200000,
+        "contextFillRatio": 0.85,
+        "postCompactionFloorRatio": 0.56,
+        "postCompactionFloorTokens": 112000,
+        "sessionAgeHours": 3.0,
+        "turnCount": 25,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "none",
+          "severity": "none",
+          "suppressedReason": "false_positive_muted",
+          "reclaimableTokens": 58000,
+          "effectiveWindowTokens": 200000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": false,
+            "runningCardStrip": false,
+            "settledCardCallout": false
+          },
+          "copy": {
+            "badgeTitle": "状态轻快",
+            "cardTitle": "上下文状态轻快",
+            "compactTitle": "170K/200K (85%)",
+            "explanation": "已标为误报并永久静默本会话水位提醒。",
+            "primaryActionTitle": "复制 /compact",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "170K/200K (85%)",
+                "threshold": ">= 65%",
+                "triggered": true
+              },
+              {
+                "label": "上次压缩底噪",
+                "current": "112K (56%)",
+                "threshold": ">= 50%",
+                "triggered": true
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "58K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              },
+              {
+                "label": "当轮报错循环",
+                "current": "未解决",
+                "threshold": "高水位/刚压缩仍循环",
+                "triggered": true
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 3,
+              "turnCount": 25,
+              "hasMemoryDriftAlert": 1,
+              "latestContextTokens": 170000,
+              "effectiveWindowTokens": 200000,
+              "contextFillRatio": 0.85,
+              "postCompactionFloorTokens": 112000,
+              "postCompactionFloorRatio": 0.56,
+              "reclaimableTokens": 58000,
+              "turnsSinceCompaction": 7
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "post-compaction-grace-silent",
+      "description": "Within 3 turns after compaction without P0 drift -> suppressedReason=post_compaction_grace, all surfaces false",
+      "input": {
+        "sessionId": "golden-grace",
+        "telemetry": {
+          "compactionCount": 1,
+          "latestContextTokens": 170000,
+          "contextWindowTokens": 200000,
+          "postCompactionFloorTokens": 110000,
+          "postCompactionFloorRatio": 0.55,
+          "sessionAgeHours": 1.0,
+          "turnCount": 12,
+          "turnCountAtLastCompaction": 10,
+          "latencySampleCount": 0,
+          "hasMemoryDriftAlert": false
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false
+      },
+      "expectedReport": {
+        "sessionId": "golden-grace",
+        "level": "healthy",
+        "headline": "会话状态轻快",
+        "summary": "上下文 170K/200K (85%)",
+        "reasons": [],
+        "compactionCount": 1,
+        "latestContextTokens": 170000,
+        "contextWindowTokens": 200000,
+        "contextFillRatio": 0.85,
+        "postCompactionFloorRatio": 0.55,
+        "postCompactionFloorTokens": 110000,
+        "sessionAgeHours": 1.0,
+        "turnCount": 12,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "none",
+          "severity": "none",
+          "suppressedReason": "post_compaction_grace",
+          "reclaimableTokens": 60000,
+          "effectiveWindowTokens": 200000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": false,
+            "runningCardStrip": false,
+            "settledCardCallout": false
+          },
+          "copy": {
+            "badgeTitle": "状态轻快",
+            "cardTitle": "上下文状态轻快",
+            "compactTitle": "170K/200K (85%)",
+            "explanation": "刚完成压缩，处于 3 轮观察保护期内。",
+            "primaryActionTitle": "复制 /compact",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "170K/200K (85%)",
+                "threshold": ">= 80%",
+                "triggered": true
+              },
+              {
+                "label": "上次压缩底噪",
+                "current": "110K (55%)",
+                "threshold": ">= 50%",
+                "triggered": true
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "60K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": true
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 1,
+              "turnCount": 12,
+              "hasMemoryDriftAlert": 0,
+              "latestContextTokens": 170000,
+              "effectiveWindowTokens": 200000,
+              "contextFillRatio": 0.85,
+              "postCompactionFloorTokens": 110000,
+              "postCompactionFloorRatio": 0.55,
+              "reclaimableTokens": 60000,
+              "turnsSinceCompaction": 2
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "true-prefix-thrashing-rollover",
+      "description": "True intra-burst prefix cache invalidation: 3 consecutive rho_t < 0.30 with compactionCount >= 1 and floor >= 100K -> recommend_rollover",
+      "input": {
+        "sessionId": "golden-prefix-thrash",
+        "telemetry": {
+          "compactionCount": 1,
+          "latestContextTokens": 150000,
+          "contextWindowTokens": 200000,
+          "postCompactionFloorTokens": 105000,
+          "postCompactionFloorRatio": 0.525,
+          "prefixRetentionRatio": 0.12,
+          "trailingPrefixMissStreak": 3,
+          "sessionAgeHours": 1.5,
+          "turnCount": 15,
+          "turnCountAtLastCompaction": 8,
+          "latencySampleCount": 0,
+          "hasMemoryDriftAlert": false
+        },
+        "isRunning": false,
+        "isHeadlessSurface": false,
+        "coldCacheAlertEnabled": false
+      },
+      "expectedReport": {
+        "sessionId": "golden-prefix-thrash",
+        "level": "rollover_recommended",
+        "headline": "建议切换新会话",
+        "summary": "前缀留存 12% · 建议开新窗",
+        "reasons": [
+          {
+            "code": "cache_thrashing",
+            "severity": "alert",
+            "label": "缓存连续失效 · 建议切新窗",
+            "detail": "连续 3 步前缀缓存留存仅 12%（当前 150K/200K (75%)，底噪 105K (53%)），每步重算整段前缀开销过高，建议开新窗。"
+          }
+        ],
+        "compactionCount": 1,
+        "latestContextTokens": 150000,
+        "contextWindowTokens": 200000,
+        "contextFillRatio": 0.75,
+        "postCompactionFloorRatio": 0.525,
+        "postCompactionFloorTokens": 105000,
+        "prefixRetentionRatio": 0.12,
+        "sessionAgeHours": 1.5,
+        "turnCount": 15,
+        "decision": {
+          "decisionVersion": 1,
+          "recommendedAction": "new_session",
+          "severity": "advisory",
+          "guidanceTier": "rollover_recommended",
+          "primaryReasonCode": "cache_thrashing",
+          "reclaimableTokens": 45000,
+          "effectiveWindowTokens": 200000,
+          "surfaces": {
+            "collapsedPill": false,
+            "completionPeek": true,
+            "runningCardStrip": false,
+            "settledCardCallout": true
+          },
+          "copy": {
+            "badgeTitle": "缓存连续失效 · 建议切新窗",
+            "cardTitle": "同轮前缀缓存连续失效，建议开新窗",
+            "compactTitle": "前缀留存 12% · 建议开新窗",
+            "explanation": "连续 3 步前缀缓存留存仅 12%（当前 150K/200K (75%)，底噪 105K (53%)），每步重算整段前缀开销过高，建议开新窗。",
+            "primaryActionTitle": "复制交接包",
+            "secondaryActionTitle": "仍试 /compact",
+            "evidenceLines": [
+              {
+                "label": "当前占用",
+                "current": "150K/200K (75%)",
+                "threshold": ">= 85%",
+                "triggered": false
+              },
+              {
+                "label": "上次压缩底噪",
+                "current": "105K (53%)",
+                "threshold": ">= 50%",
+                "triggered": true
+              },
+              {
+                "label": "预计可回收空间",
+                "current": "45K",
+                "threshold": ">= 25% 或 >= 80K",
+                "triggered": false
+              },
+              {
+                "label": "前缀缓存留存",
+                "current": "12%",
+                "threshold": "连续 3 步 < 30%",
+                "triggered": true
+              }
+            ]
+          },
+          "evidence": {
+            "metrics": {
+              "compactionCount": 1,
+              "turnCount": 15,
+              "hasMemoryDriftAlert": 0,
+              "latestContextTokens": 150000,
+              "effectiveWindowTokens": 200000,
+              "contextFillRatio": 0.75,
+              "postCompactionFloorTokens": 105000,
+              "postCompactionFloorRatio": 0.525,
+              "reclaimableTokens": 45000,
+              "prefixRetentionRatio": 0.12,
+              "trailingPrefixMissStreak": 3,
+              "turnsSinceCompaction": 7
+            },
+            "thresholds": {
+              "watchFillRatio": 0.8,
+              "compactFillRatio": 0.85,
+              "compactImageCount": 12,
+              "compactImageFillRatio": 0.7,
+              "rolloverFloorRatio": 0.5,
+              "rolloverFillRatio": 0.8,
+              "rolloverRetentionFloorRatio": 0.38,
+              "rolloverRetentionRatio": 0.75,
+              "prefixRetentionThreshold": 0.3,
+              "prefixMissStreakThreshold": 3,
+              "urgentDriftFillRatio": 0.65,
+              "urgentDriftTokens": 180000
+            }
+          }
+        }
+      }
+    }
+  ]
+}

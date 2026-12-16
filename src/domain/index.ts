@@ -70,7 +70,10 @@ export type { StopAttributionInput } from './stop-attribution.js';
 export {
   aggregateTurnTelemetry,
   buildWaveLiveTelemetry,
+  evaluateWaveBudgetAlert,
+  isClaude45Or46Model,
   lookupModelSpec,
+  resolveEffectiveContextWindow,
 } from './wave-telemetry.js';
 export type { ModelSpec } from './wave-telemetry.js';
 export * from './approval-brief.js';

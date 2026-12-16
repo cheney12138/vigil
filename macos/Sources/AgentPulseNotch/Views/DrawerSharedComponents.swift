@@ -147,6 +147,7 @@ struct FileConflictBanner: View {
     var onCopyPrompt: (String) -> Void
     var onOpenFile: ((String) -> Void)? = nil
     var onFocusSession: ((String) -> Void)? = nil
+    var focusableSessionIds: Set<String>? = nil
     var onIsolateWorktree: (() -> Void)? = nil
     var isIsolatingWorktree: Bool = false
 
@@ -271,7 +272,7 @@ struct FileConflictBanner: View {
                                 Image(systemName: "arrow.triangle.branch")
                                     .font(.system(size: 9, weight: .semibold))
                             }
-                            Text("新建隔离副本目录")
+                            Text("隔离到新目录")
                                 .font(NotchTypography.microBadge)
                                 .lineLimit(1)
                         }
@@ -292,7 +293,7 @@ struct FileConflictBanner: View {
                     .buttonStyle(.plain)
                     .disabled(isIsolatingWorktree)
                     .opacity(isIsolatingWorktree ? 0.6 : 1.0)
-                    .help("创建独立 Git 分支目录并复制接力指令，需手动去新目录继续，不会自动迁移当前窗口")
+                    .help("新建独立 Git 分支目录并复制接力指令，不会自动迁走当前窗口")
                 }
 
                 if let prompt = trimmedPrompt {
@@ -321,25 +322,43 @@ struct FileConflictBanner: View {
                 }
             }
 
-            if onFocusSession != nil, !agentTargets.isEmpty {
+            let hasFocusableTarget = agentTargets.contains { isFocusableTarget($0) }
+            if hasFocusableTarget {
                 HStack(alignment: .center, spacing: 5) {
                     Text("涉及：")
                         .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.secondaryText)
                         .fixedSize()
 
-                    ForEach(agentTargets) { target in
-                        agentFocusLink(target)
+                    ForEach(Array(agentTargets.enumerated()), id: \.element.id) { index, target in
+                        if index > 0 {
+                            Text("·")
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.secondaryText.opacity(0.6))
+                                .fixedSize()
+                        }
+                        if isFocusableTarget(target) {
+                            agentFocusLink(target)
+                        } else {
+                            Text(target.label)
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
 
                     Spacer(minLength: 0)
                 }
-            } else if !labels.isEmpty {
-                Text("涉及：\(labels.joined(separator: " · "))")
-                    .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            } else {
+                let participantLabels = agentTargets.isEmpty ? labels : agentTargets.map(\.label)
+                if !participantLabels.isEmpty {
+                    Text("涉及：\(participantLabels.joined(separator: " · "))")
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -412,6 +431,89 @@ struct FileConflictBanner: View {
         FileEditorLauncher.openFile(target.url)
     }
 
+    private func isFocusableTarget(_ target: ConflictAgentTarget) -> Bool {
+        onFocusSession != nil && (focusableSessionIds == nil || focusableSessionIds!.contains(target.sessionId))
+    }
+
+    static func focusableSessionIds(
+        for conflicts: [FileConflictDetail],
+        in workspace: WorkspaceSummary?,
+        sessions: [LiveSessionSnapshot]
+    ) -> Set<String> {
+        let workers = workspace?.waves.flatMap(\.workers) ?? []
+        var seenSessionIds = Set<String>()
+        var seenWindowKeys = Set<String>()
+        var representativeIds: [String] = []
+
+        for conflict in conflicts {
+            for rawSessionId in conflict.sessionIds {
+                let sid = rawSessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !sid.isEmpty, seenSessionIds.insert(sid).inserted else { continue }
+
+                let session = sessions.first(where: { $0.sessionId == sid })
+                let worker = workers.first(where: { $0.sessionId == sid })
+
+                // 同宿主的内置子代理且无独立终端上下文时，点击跳转只会聚焦同一个宿主窗口，不单独渲染跳转钮。
+                let rawParent = session?.parentSessionId ?? worker?.parentSessionId
+                let hasParent = !(rawParent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if hasParent && session?.terminal == nil {
+                    continue
+                }
+
+                let windowKey = hostWindowDeduplicationKey(
+                    sessionId: sid,
+                    session: session,
+                    worker: worker
+                )
+                if seenWindowKeys.insert(windowKey).inserted {
+                    representativeIds.append(sid)
+                }
+            }
+        }
+
+        // 所有参与者都在同一个宿主/终端窗口内时，无需展示任何跳转钮。
+        guard representativeIds.count > 1 else { return [] }
+        return Set(representativeIds)
+    }
+
+    private static func hostWindowDeduplicationKey(
+        sessionId: String,
+        session: LiveSessionSnapshot?,
+        worker: WaveWorkerSummary?
+    ) -> String {
+        let agentType = (session?.agentType ?? worker?.agentType ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if let terminal = session?.terminal {
+            let paneToken = [
+                terminal.itermSessionId,
+                terminal.tmuxPane,
+                terminal.weztermPane,
+                terminal.kittyWindowId,
+                terminal.zellijPaneId,
+                terminal.cmuxSurfaceId,
+            ]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+            let ttyToken = terminal.tty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let pidToken = terminal.hostPid.map(String.init) ?? ""
+            let programToken = (terminal.termBundleId ?? terminal.termProgram ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let parts = [programToken, pidToken, ttyToken, paneToken ?? ""].filter { !$0.isEmpty }
+            if !parts.isEmpty {
+                return "\(agentType)::term:\(parts.joined(separator: "|"))"
+            }
+            return "\(agentType)::term"
+        }
+
+        if !agentType.isEmpty {
+            return "\(agentType)::gui"
+        }
+        return "unknown::\(sessionId)"
+    }
+
     @ViewBuilder
     private func agentFocusLink(_ target: ConflictAgentTarget) -> some View {
         let isHovered = hoveredSessionId == target.sessionId
@@ -426,16 +528,16 @@ struct FileConflictBanner: View {
                 Image(systemName: "arrow.up.forward")
                     .font(.system(size: 8, weight: .semibold))
             }
-            .foregroundStyle(isHovered ? Color.white : PulsePalette.coral.opacity(0.95))
+            .foregroundStyle(isHovered ? Color.white : PulsePalette.bodyText)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(PulsePalette.coral.opacity(isHovered ? 0.22 : 0.12))
+                    .fill(Color.white.opacity(isHovered ? 0.11 : 0.05))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(PulsePalette.coral.opacity(isHovered ? 0.28 : 0.18), lineWidth: 0.75)
+                    .stroke(Color.white.opacity(isHovered ? 0.16 : 0.08), lineWidth: 0.75)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .fixedSize(horizontal: false, vertical: true)
@@ -449,7 +551,7 @@ struct FileConflictBanner: View {
                 hoveredSessionId = nil
             }
         }
-        .help("点击切回 \(target.label) 对应窗口")
+        .help("切到「\(target.label)」所在窗口")
     }
 }
 
@@ -556,6 +658,9 @@ struct DeliveryReceiptStrip: View {
     var isDiffActive: Bool = false
     var onToggleDiff: (() -> Void)? = nil
     var onCopyFollowUp: (String) -> Void
+    var followUpActionLabel: String = "复制追问"
+    var followUpActionIcon: String = "doc.on.doc"
+    var followUpActionHelp: String? = nil
     var onCopyHandoff: ((String) -> Void)? = nil
     var onAcknowledge: (() -> Void)? = nil
     var hasSilentRisk: Bool = false
@@ -587,6 +692,9 @@ struct DeliveryReceiptStrip: View {
         isDiffActive: Bool = false,
         onToggleDiff: (() -> Void)? = nil,
         onCopyFollowUp: @escaping (String) -> Void,
+        followUpActionLabel: String = "复制追问",
+        followUpActionIcon: String = "doc.on.doc",
+        followUpActionHelp: String? = nil,
         onCopyHandoff: ((String) -> Void)? = nil,
         onAcknowledge: (() -> Void)? = nil,
         hasSilentRisk: Bool = false,
@@ -612,6 +720,9 @@ struct DeliveryReceiptStrip: View {
         self.isDiffActive = isDiffActive
         self.onToggleDiff = onToggleDiff
         self.onCopyFollowUp = onCopyFollowUp
+        self.followUpActionLabel = followUpActionLabel
+        self.followUpActionIcon = followUpActionIcon
+        self.followUpActionHelp = followUpActionHelp
         self.onCopyHandoff = onCopyHandoff
         self.onAcknowledge = onAcknowledge
         self.hasSilentRisk = hasSilentRisk
@@ -910,7 +1021,7 @@ struct DeliveryReceiptStrip: View {
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
 
-                            HStack(alignment: .center, spacing: 5) {
+                            HStack(alignment: .center, spacing: 6) {
                                 actionButtonsRow
                             }
                             .fixedSize()
@@ -923,7 +1034,7 @@ struct DeliveryReceiptStrip: View {
                         }
                     }
                 }
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
@@ -1346,18 +1457,20 @@ struct DeliveryReceiptStrip: View {
     }
 
     private func followUpCopyButton(_ prompt: String) -> some View {
-        ReceiptGhostActionButton(
-            icon: "doc.on.doc",
+        let resolvedHelp = followUpActionHelp
+            ?? (receipt?.isSandboxBlocked == true
+                ? "复制放行重跑指令，直接粘给 Agent 在沙箱外补跑校验"
+                : "复制追问指令，直接粘给 Agent 补跑验证或修复报错")
+        return ReceiptGhostActionButton(
+            icon: followUpActionIcon,
             iconSize: 9,
-            title: "复制追问",
+            title: followUpActionLabel,
             foreground: tint,
             hoverForeground: tint,
             defaultFill: tint.opacity(isGentleWarn ? 0.10 : 0.18),
             hoverFill: tint.opacity(isGentleWarn ? 0.16 : 0.24),
             strokeColor: tint.opacity(isGentleWarn ? 0.22 : 0.28),
-            helpText: receipt?.isSandboxBlocked == true
-                ? "复制放行重跑指令，直接粘给 Agent 在沙箱外补跑校验"
-                : "复制追问指令，直接粘给 Agent 补跑验证或修复报错"
+            helpText: resolvedHelp
         ) {
             onCopyFollowUp(prompt)
         }

@@ -145,6 +145,36 @@ struct InteractionPromptCard: View {
     ) -> Bool {
         supportsSessionAlwaysAllow(agentType: agentType) && riskLevel != .high
     }
+
+    /// 溢出「···」菜单中是否允许展示「本会话同类免审」：除高危命令外，对外不可撤回动作（如 git push）也禁止免审。
+    nonisolated static func showsSessionAlwaysAllowInMoreMenu(
+        agentType: String,
+        riskLevel: ApprovalRiskLevel?,
+        reversibility: ApprovalReversibility?
+    ) -> Bool {
+        showsSessionAlwaysAllowButton(agentType: agentType, riskLevel: riskLevel)
+            && reversibility != .irreversibleExternal
+    }
+
+    /// 过滤与主标题重复的内部预设规则说明（如 `【全局门禁 · vigil-preset-confirm-git-push】...`），避免短时拦截卡噪音过多。
+    nonisolated static func shouldDisplaySupplementaryReason(_ reason: String, headline: String?) -> Bool {
+        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeHeadline = headline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty, trimmed != activeHeadline else { return false }
+        let redundantSnippets = [
+            "Vigil 高危拦截",
+            "非宿主原生弹窗",
+            "非 Pi 原生弹窗",
+            "内置高危命令门禁",
+            "策略阻塞",
+            "等待确认",
+            "vigil-preset-",
+        ]
+        if redundantSnippets.contains(where: { trimmed.contains($0) }) {
+            return false
+        }
+        return true
+    }
 }
 
 // ============================================================================
@@ -185,6 +215,10 @@ private struct InteractionCardBody: View {
     /// 折叠式退回修改输入（默认折叠，零平时占地）。
     @State private var showDenyReasonField = false
     @State private var denyReasonText = ""
+    @State private var isMoreActionsExpanded = false
+    @State private var isMoreButtonHovered = false
+    @State private var isDiffStripHovered = false
+    @State private var isCommandToggleHovered = false
     @State private var isCommandExpanded = false
     @State private var persistDenyRuleChecked = false
     @State private var isLoadingGitDiff = false
@@ -428,13 +462,201 @@ private struct InteractionCardBody: View {
                 requestPager
             }
 
-            if InteractionPromptCard.shouldShowRulesButton(origin: pipeline.origin) {
-                openRulesButton()
-            }
-
-            if InteractionPromptCard.shouldShowTopFallbackButton(origin: pipeline.origin, mode: pipeline.mode) {
+            if hasHeaderMoreActions {
+                moreActionsToggleButton
+            } else if isQuestionMode,
+                      InteractionPromptCard.shouldShowTopFallbackButton(origin: pipeline.origin, mode: pipeline.mode) {
                 fallbackNativeButton()
             }
+        }
+    }
+
+    private var canOfferDenyWithFeedback: Bool {
+        !isQuestionMode && !isAxDrivenTransport && !isOpenHostOnlyMode
+    }
+
+    private var canOfferProtocolAlwaysAllowInMoreMenu: Bool {
+        !isQuestionMode
+            && !isAxDrivenTransport
+            && !isOpenHostOnlyMode
+            && InteractionPromptCard.showsSessionAlwaysAllowInMoreMenu(
+                agentType: request.agentType,
+                riskLevel: effectiveBrief?.riskLevel,
+                reversibility: effectiveBrief?.reversibility
+            )
+    }
+
+    private var canOfferAxAlwaysAllowInMoreMenu: Bool {
+        guard !isQuestionMode,
+              isAxDrivenTransport,
+              !isOpenHostOnlyMode,
+              effectiveBrief?.riskLevel != .high,
+              effectiveBrief?.reversibility != .irreversibleExternal else {
+            return false
+        }
+        let radioOptions = questions.first?.options ?? []
+        return radioOptions.contains(where: { $0.localizedCaseInsensitiveContains("always allow") })
+    }
+
+    private var hasHeaderMoreActions: Bool {
+        guard !isQuestionMode else { return false }
+        return canOfferDenyWithFeedback
+            || canOfferProtocolAlwaysAllowInMoreMenu
+            || canOfferAxAlwaysAllowInMoreMenu
+            || InteractionPromptCard.shouldShowRulesButton(origin: pipeline.origin)
+            || InteractionPromptCard.shouldShowTopFallbackButton(origin: pipeline.origin, mode: pipeline.mode)
+    }
+
+    private var moreActionsToggleButton: some View {
+        Button {
+            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                isMoreActionsExpanded.toggle()
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(
+                    (isMoreActionsExpanded || isMoreButtonHovered)
+                        ? PulsePalette.primaryText
+                        : PulsePalette.secondaryText
+                )
+                .frame(width: 24, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(
+                            isMoreActionsExpanded
+                                ? Color.white.opacity(0.12)
+                                : (isMoreButtonHovered ? Color.white.opacity(0.08) : Color.white.opacity(0.04))
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(
+                            isMoreActionsExpanded ? Color.white.opacity(0.18) : Color.white.opacity(0.08),
+                            lineWidth: 0.5
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            isMoreButtonHovered = hovering
+        }
+        .help("更多操作（退回提意见、规则设置等）")
+        .accessibilityLabel("更多操作")
+    }
+
+    @ViewBuilder
+    private var moreActionsInlineStrip: some View {
+        if isMoreActionsExpanded && hasHeaderMoreActions {
+            HStack(spacing: 6) {
+                if canOfferDenyWithFeedback {
+                    InteractionSecondaryChromeButton(
+                        title: "退回并写意见",
+                        systemImage: "arrow.uturn.backward.circle",
+                        iconSize: 10,
+                        iconWeight: .medium,
+                        font: NotchTypography.rowSecondary,
+                        horizontalPadding: 8,
+                        verticalPadding: 0,
+                        fixedHeight: 24,
+                        warmHoverAccent: true,
+                        isQuiet: true
+                    ) {
+                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                            isMoreActionsExpanded = false
+                            showDenyReasonField = true
+                        }
+                        isDenyReasonFocused = true
+                    }
+                    .help("退回本次操作并写下修改意见，AI 会直接按意见接着改")
+                }
+
+                if canOfferProtocolAlwaysAllowInMoreMenu {
+                    let allowRawLabel = cleanText(effectiveBrief?.allowPattern?.displayLabel)
+                    InteractionSecondaryChromeButton(
+                        title: "本会话同类免审",
+                        font: NotchTypography.rowSecondary,
+                        horizontalPadding: 8,
+                        verticalPadding: 0,
+                        fixedHeight: 24,
+                        isQuiet: true
+                    ) {
+                        isMoreActionsExpanded = false
+                        respond(action: .alwaysAllow)
+                    }
+                    .help(
+                        allowRawLabel.map { "本次会话内自动放行匹配该规则的同类命令（\($0)）" }
+                            ?? "本次会话内自动放行匹配该规则的同类命令"
+                    )
+                } else if canOfferAxAlwaysAllowInMoreMenu {
+                    InteractionSecondaryChromeButton(
+                        title: "原窗口永久允许",
+                        font: NotchTypography.rowSecondary,
+                        horizontalPadding: 8,
+                        verticalPadding: 0,
+                        fixedHeight: 24,
+                        isQuiet: true
+                    ) {
+                        isMoreActionsExpanded = false
+                        store.respondToNativeAxInteraction(
+                            requestId: request.requestId,
+                            choice: .allowAlways
+                        )
+                    }
+                    .help("代点击原窗口的 Always Allow，以后同类操作不再询问")
+                }
+
+                if InteractionPromptCard.shouldShowRulesButton(origin: pipeline.origin) {
+                    InteractionSecondaryChromeButton(
+                        title: "规则设置",
+                        systemImage: "slider.horizontal.3",
+                        iconSize: 9,
+                        iconWeight: .medium,
+                        iconSpacing: 3,
+                        font: NotchTypography.rowSecondary,
+                        horizontalPadding: 8,
+                        verticalPadding: 0,
+                        fixedHeight: 24,
+                        isQuiet: true
+                    ) {
+                        isMoreActionsExpanded = false
+                        SettingsWindowController.open(tab: .rulesAndAudit, store: store)
+                    }
+                    .help("打开 Vigil「审批与门禁」")
+                }
+
+                if InteractionPromptCard.shouldShowTopFallbackButton(origin: pipeline.origin, mode: pipeline.mode) {
+                    InteractionSecondaryChromeButton(
+                        title: "交回原窗口",
+                        font: NotchTypography.rowSecondary,
+                        horizontalPadding: 8,
+                        verticalPadding: 0,
+                        fixedHeight: 24,
+                        isQuiet: true
+                    ) {
+                        isMoreActionsExpanded = false
+                        openHostPanel()
+                    }
+                    .help("关闭此提醒卡片，并切回原终端或 IDE 窗口操作")
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.white.opacity(0.04))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(PulsePalette.hairline, lineWidth: 0.5)
+            )
+            .transition(.opacity)
         }
     }
 
@@ -546,6 +768,8 @@ private struct InteractionCardBody: View {
         let headlinePresentation = permissionHeadlinePresentation(for: excerpt)
 
         return VStack(alignment: .leading, spacing: 9) {
+            moreActionsInlineStrip
+
             HStack(alignment: .center, spacing: 6) {
                 if let brief = effectiveBrief {
                     let dotColor = (headlinePresentation.isExplicitPolicyRule
@@ -654,21 +878,10 @@ private struct InteractionCardBody: View {
     }
 
     private func shouldDisplaySupplementaryReason(_ reason: String, headline: String? = nil) -> Bool {
-        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        let activeHeadline = headline ?? permissionHeadlineText
-        guard !trimmed.isEmpty, trimmed != activeHeadline else { return false }
-        let redundantSnippets = [
-            "Vigil 高危拦截",
-            "非宿主原生弹窗",
-            "非 Pi 原生弹窗",
-            "内置高危命令门禁",
-            "策略阻塞",
-            "等待确认",
-        ]
-        if redundantSnippets.contains(where: { trimmed.contains($0) }) {
-            return false
-        }
-        return true
+        InteractionPromptCard.shouldDisplaySupplementaryReason(
+            reason,
+            headline: headline ?? permissionHeadlineText
+        )
     }
 
     private func headlineTextView(presentation: ApprovalHeadlinePresentation) -> Text {
@@ -937,84 +1150,101 @@ private struct InteractionCardBody: View {
     }
 
     private func gitChangesSummaryStrip(target: ApprovalGitDiffTarget) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PulsePalette.sky)
+        Button {
+            ApprovalDiffReviewWindowController.shared.show(
+                request: request,
+                target: target,
+                store: store,
+                initialSnapshot: gitDiffSnapshot
+            )
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(PulsePalette.sky)
 
-            if let snapshot = gitDiffSnapshot {
-                if snapshot.files.isEmpty {
-                    Text("工作区暂无文本改动")
-                        .font(NotchTypography.rowSecondaryRegular)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(1)
-                } else {
-                    let prefix = target.actionKind == .push ? "即将推送" : "待提交"
-                    let fileCount = snapshot.hasTruncatedFiles ? snapshot.totalFileCount : snapshot.files.count
-                    let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
-                    let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
-
-                    HStack(spacing: 5) {
-                        Text("\(prefix) \(fileCount) 个文件")
-                            .font(NotchTypography.rowSecondaryStrong)
-                            .monospacedDigit()
-                            .foregroundStyle(PulsePalette.primaryText)
+                if let snapshot = gitDiffSnapshot {
+                    if snapshot.files.isEmpty {
+                        Text("工作区暂无文本改动")
+                            .font(NotchTypography.rowSecondaryRegular)
+                            .foregroundStyle(PulsePalette.secondaryText)
                             .lineLimit(1)
+                    } else {
+                        let prefix = target.actionKind == .push ? "即将推送" : "待提交"
+                        let fileCount = snapshot.hasTruncatedFiles ? snapshot.totalFileCount : snapshot.files.count
+                        let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
+                        let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
 
-                        Text("·")
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.tertiaryText)
+                        HStack(spacing: 5) {
+                            Text("\(prefix) \(fileCount) 个文件")
+                                .font(NotchTypography.rowSecondaryStrong)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.primaryText)
+                                .lineLimit(1)
 
-                        Text("+\(added)")
-                            .font(NotchTypography.rowSecondaryMonoStrong)
-                            .monospacedDigit()
-                            .foregroundStyle(PulsePalette.emerald)
+                            Text("·")
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.tertiaryText)
 
-                        Text("-\(removed)")
-                            .font(NotchTypography.rowSecondaryMonoStrong)
-                            .monospacedDigit()
-                            .foregroundStyle(PulsePalette.coral)
-                    }
-                    .lineLimit(1)
-                }
-            } else {
-                HStack(spacing: 5) {
-                    if isLoadingGitDiff {
-                        ProgressView()
-                            .controlSize(.mini)
-                    }
-                    Text("正在读取待提交改动…")
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.secondaryText)
+                            Text("+\(added)")
+                                .font(NotchTypography.rowSecondaryMonoStrong)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.emerald)
+
+                            Text("-\(removed)")
+                                .font(NotchTypography.rowSecondaryMonoStrong)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.coral)
+                        }
                         .lineLimit(1)
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        if isLoadingGitDiff {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text("正在读取待提交改动…")
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .lineLimit(1)
+                    }
                 }
-            }
 
-            Spacer(minLength: 6)
+                Spacer(minLength: 6)
 
-            InteractionSecondaryChromeButton(
-                title: "审阅改动 ↗",
-                font: NotchTypography.rowSecondaryStrong,
-                horizontalPadding: 8,
-                verticalPadding: 0,
-                fixedHeight: 22
-            ) {
-                ApprovalDiffReviewWindowController.shared.show(
-                    request: request,
-                    target: target,
-                    store: store,
-                    initialSnapshot: gitDiffSnapshot
-                )
+                HStack(spacing: 3) {
+                    Text("审阅")
+                        .font(NotchTypography.rowSecondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundStyle(isDiffStripHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                .fixedSize()
             }
-            .help("打开独立只读 Diff 审阅浮窗，逐文件查看改动并可直接退回修改或放行")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.black.opacity(isDiffStripHovered ? 0.48 : 0.32))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(
+                        isDiffStripHovered ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
+                        lineWidth: 0.5
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.black.opacity(0.32))
-        )
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            isDiffStripHovered = hovering
+        }
+        .help("点击打开只读 Diff 审阅窗，逐文件查看改动并可直接退回修改或放行")
         .task(id: "\(request.requestId)|\(target.repoPath)|\(target.actionKind.rawValue)") {
             await loadGitDiffSummary(target: target)
         }
@@ -1170,19 +1400,23 @@ private struct InteractionCardBody: View {
                             }
                         } label: {
                             HStack(spacing: 3) {
-                                Text(
-                                    isCommandExpanded
-                                        ? (excerpt.isExcerpted ? "收起为命中片段" : "收起")
-                                        : "展开完整命令"
-                                )
+                                Text(isCommandExpanded ? "收起" : "展开")
                                 Image(systemName: isCommandExpanded ? "chevron.up" : "chevron.down")
                                     .font(.system(size: 9, weight: .semibold))
                             }
                             .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(excerpt.isExcerpted ? PulsePalette.sky.opacity(0.88) : PulsePalette.secondaryText)
+                            .foregroundStyle(
+                                isCommandToggleHovered ? PulsePalette.bodyText : PulsePalette.metaText
+                            )
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .onHover { hovering in
+                            isCommandToggleHovered = hovering
+                        }
+                        .help(isCommandExpanded ? "收起为命中片段" : "展开查看完整命令")
                     }
                 }
             }
@@ -1349,8 +1583,6 @@ private struct InteractionCardBody: View {
                 }
                 .help("关闭此提醒卡片，并切回原终端或 IDE 窗口操作")
             } else if isAxDrivenTransport {
-                let radioOptions = questions.first?.options ?? []
-
                 InteractionActionButton(
                     title: "拒绝",
                     tint: PulsePalette.coral,
@@ -1365,56 +1597,20 @@ private struct InteractionCardBody: View {
 
                 Spacer(minLength: 12)
 
-                HStack(spacing: 8) {
-                    if effectiveBrief?.riskLevel != .high,
-                       radioOptions.contains(where: { $0.localizedCaseInsensitiveContains("always allow") }) {
-                        InteractionActionButton(
-                            title: "原窗口永久允许",
-                            style: .quiet
-                        ) {
-                            store.respondToNativeAxInteraction(
-                                requestId: request.requestId,
-                                choice: .allowAlways
-                            )
-                        }
-                        .help("代点击原窗口的 Always Allow，以后同类操作不再询问")
-                    }
-
-                    InteractionActionButton(
-                        title: "允许本次",
-                        tint: PulsePalette.emerald,
-                        style: .filled,
-                        shortcutBadge: shortcutBadge(for: .approve)
-                    ) {
-                        store.respondToNativeAxInteraction(
-                            requestId: request.requestId,
-                            choice: .allowOnce
-                        )
-                    }
+                InteractionActionButton(
+                    title: "允许本次",
+                    tint: PulsePalette.emerald,
+                    style: .filled,
+                    shortcutBadge: shortcutBadge(for: .approve)
+                ) {
+                    store.respondToNativeAxInteraction(
+                        requestId: request.requestId,
+                        choice: .allowOnce
+                    )
                 }
             } else {
                 HStack(spacing: 7) {
                     if !showDenyReasonField {
-                        InteractionSecondaryChromeButton(
-                            title: "退回修改",
-                            systemImage: "arrow.uturn.backward.circle",
-                            iconSize: 10,
-                            iconWeight: .medium,
-                            font: NotchTypography.rowSecondary,
-                            horizontalPadding: 8,
-                            verticalPadding: 0,
-                            fixedHeight: 26,
-                            warmHoverAccent: true,
-                            isQuiet: true
-                        ) {
-                            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                                showDenyReasonField = true
-                            }
-                            isDenyReasonFocused = true
-                        }
-                        .help("退回本次操作并写下修改意见，AI 会直接按意见接着改，不用去原窗口")
-                        .accessibilityLabel("退回修改")
-
                         InteractionActionButton(
                             title: "拒绝",
                             tint: PulsePalette.coral,
@@ -1446,32 +1642,13 @@ private struct InteractionCardBody: View {
 
                 Spacer(minLength: 12)
 
-                HStack(spacing: 8) {
-                    if InteractionPromptCard.showsSessionAlwaysAllowButton(
-                        agentType: request.agentType,
-                        riskLevel: effectiveBrief?.riskLevel
-                    ) {
-                        let allowRawLabel = cleanText(effectiveBrief?.allowPattern?.displayLabel)
-                        InteractionActionButton(
-                            title: "本会话同类免审",
-                            style: .quiet
-                        ) {
-                            respond(action: .alwaysAllow)
-                        }
-                        .help(
-                            allowRawLabel.map { "本次会话内自动放行匹配该规则的同类命令（\($0)）" }
-                                ?? "本次会话内自动放行匹配该规则的同类命令"
-                        )
-                    }
-
-                    InteractionActionButton(
-                        title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
-                        tint: PulsePalette.emerald,
-                        style: (showDenyReasonField && hasDenyReasonText) ? .neutral : .filled,
-                        shortcutBadge: shortcutBadge(for: .approve)
-                    ) {
-                        respond(action: .allow)
-                    }
+                InteractionActionButton(
+                    title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
+                    tint: PulsePalette.emerald,
+                    style: (showDenyReasonField && hasDenyReasonText) ? .neutral : .filled,
+                    shortcutBadge: shortcutBadge(for: .approve)
+                ) {
+                    respond(action: .allow)
                 }
             }
         }

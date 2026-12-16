@@ -35,6 +35,7 @@ const SCREENSHOT_ONLY = '📎 发送了截图';
  * （`/var/folders/...`、`/tmp/...`、`/private/tmp/...`）以及第三方输入法落盘的缓存图
  * （如 `/Users/<name>/Library/Caches/WeType/dsclp/1795833996754.png`），也覆盖 `file://` 前缀。
  */
+const MARKDOWN_IMAGE_PATTERN = /!\[[^\]\n]{0,160}\]\([^)\s\n]+\)/gu;
 const PROMPT_IMAGE_PATTERN =
   /(?:file:\/\/)?\/(?:Users|var|tmp|private)\/[^\s"')]+\.(?:png|jpe?g|webp|gif)/gi;
 /** 只剩空白 / 标点 / 符号（含残留 emoji）时，说明整条 prompt 就是一张截图。 */
@@ -157,7 +158,9 @@ function stripPromptMetadata(text: string): string {
 }
 
 function sanitizePromptImages(text: string): string {
-  const replaced = text.replace(PROMPT_IMAGE_PATTERN, SCREENSHOT_BADGE);
+  const replaced = text
+    .replace(MARKDOWN_IMAGE_PATTERN, SCREENSHOT_BADGE)
+    .replace(PROMPT_IMAGE_PATTERN, SCREENSHOT_BADGE);
   if (replaced.includes(SCREENSHOT_BADGE)) {
     const leftover = replaced.split(SCREENSHOT_BADGE).join('');
     if (SCREENSHOT_ONLY_PATTERN.test(leftover)) {
@@ -186,11 +189,17 @@ function takeFirstSentence(text: string): string {
       break;
     }
     if (char === '。' || char === '！' || char === '？' || char === '!' || char === '?' || char === '\n') {
+      if (trimmed.slice(0, index).replace(/[\s。！？!?.]+/gu, '').length === 0) {
+        continue;
+      }
       return trimmed.slice(0, index + 1).trim();
     }
     if (char === '.') {
       const next = trimmed[index + 1];
       if (next === undefined || /\s/u.test(next)) {
+        if (trimmed.slice(0, index).replace(/[\s。！？!?.]+/gu, '').length === 0) {
+          continue;
+        }
         return trimmed.slice(0, index + 1).trim();
       }
     }
@@ -566,7 +575,10 @@ export function extractWorkerRoleTitle(prompt: string, stageTitle?: string): str
 /** 标题首尾不带标点（`📎 [截图]. 样式没做好.` => `📎 [截图]. 样式没做好`）。 */
 function normalizeRole(text: string): string {
   const trimmed = text.replace(PUNCT_EDGE_PATTERN, '').trim();
-  return trimmed.length === 0 ? FALLBACK_ROLE_TITLE : trimmed;
+  if (trimmed.length === 0 || SCREENSHOT_ONLY_PATTERN.test(trimmed)) {
+    return FALLBACK_ROLE_TITLE;
+  }
+  return trimmed;
 }
 
 // ---------------------------------------------------------------------------

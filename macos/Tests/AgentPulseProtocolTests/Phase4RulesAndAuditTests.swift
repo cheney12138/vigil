@@ -409,6 +409,132 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testAuditRecordRowActionForVigilPolicyNativeAndEfficiencyRecords() throws {
+        let vigilRuleBlocked = ApprovalAuditRecord(
+            id: "row-action-vigil-block",
+            ts: 100,
+            agentType: "claude-code",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            toolName: "Bash",
+            command: "git push --force",
+            headline: "禁止强推远端分支",
+            riskLevel: .high,
+            outcome: .policyBlock,
+            matchedPattern: #"git\s+push\s+--force"#,
+            ruleId: "rule-force-push"
+        )
+        XCTAssertEqual(RulesAndAuditView.auditRecordRowAction(for: vigilRuleBlocked), .viewRules)
+
+        let vigilPolicyConfirm = ApprovalAuditRecord(
+            id: "row-action-vigil-confirm",
+            ts: 200,
+            agentType: "codex",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            toolName: "Bash",
+            command: "git commit -m test",
+            headline: "提交代码需确认",
+            riskLevel: .medium,
+            outcome: .policyConfirm
+        )
+        XCTAssertEqual(RulesAndAuditView.auditRecordRowAction(for: vigilPolicyConfirm), .viewRules)
+
+        let vigilDenyAndRule = ApprovalAuditRecord(
+            id: "row-action-vigil-deny-and-rule",
+            ts: 250,
+            agentType: "codex",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            toolName: "Bash",
+            command: "rm -rf /tmp/demo",
+            headline: "拒绝并写入规则",
+            riskLevel: .high,
+            outcome: .denyAndRule
+        )
+        XCTAssertEqual(RulesAndAuditView.auditRecordRowAction(for: vigilDenyAndRule), .viewRules)
+
+        let policyBlockWithoutRuleId = ApprovalAuditRecord(
+            id: "row-action-policy-block-no-id",
+            ts: 280,
+            agentType: "claude-code",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            toolName: "Bash",
+            command: "git reset --hard",
+            headline: "拦截硬重置",
+            riskLevel: .high,
+            outcome: .policyBlock
+        )
+        XCTAssertEqual(RulesAndAuditView.auditRecordRowAction(for: policyBlockWithoutRuleId), .viewRules)
+
+        let nativeDeny = ApprovalAuditRecord(
+            id: "row-action-native-deny",
+            ts: 300,
+            agentType: "claude-code",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            toolName: "Bash",
+            command: "git push --force origin main",
+            headline: "用户拒绝强制推送",
+            riskLevel: .high,
+            outcome: .deny
+        )
+        let expectedDenyDraft = try XCTUnwrap(PolicyRulePrefillBuilder.fromAuditRecord(nativeDeny))
+        XCTAssertEqual(
+            RulesAndAuditView.auditRecordRowAction(for: nativeDeny),
+            .convertToRule(expectedDenyDraft)
+        )
+
+        let nativeAllow = ApprovalAuditRecord(
+            id: "row-action-native-allow",
+            ts: 400,
+            agentType: "codex",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            toolName: "Bash",
+            command: "npm test",
+            headline: "允许运行单测",
+            riskLevel: .low,
+            outcome: .allow
+        )
+        let expectedAllowDraft = try XCTUnwrap(PolicyRulePrefillBuilder.fromAuditRecord(nativeAllow))
+        XCTAssertEqual(
+            RulesAndAuditView.auditRecordRowAction(for: nativeAllow),
+            .convertToRule(expectedAllowDraft)
+        )
+
+        let efficiencyGuard = ApprovalAuditRecord(
+            id: "row-action-efficiency",
+            ts: 500,
+            agentType: "claude-code",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            toolName: "Read",
+            command: "README.md",
+            headline: "重复读文件已拦截",
+            riskLevel: .low,
+            outcome: .policyBlock,
+            ruleId: "efficiency_read_dedup"
+        )
+        XCTAssertNil(RulesAndAuditView.auditRecordRowAction(for: efficiencyGuard))
+
+        let emptyNative = ApprovalAuditRecord(
+            id: "row-action-empty",
+            ts: 600,
+            agentType: "codex",
+            projectName: "agentBuild",
+            cwd: "/Users/dev/agentBuild",
+            toolName: "",
+            command: nil,
+            headline: "",
+            riskLevel: .low,
+            outcome: .deny
+        )
+        XCTAssertNil(RulesAndAuditView.auditRecordRowAction(for: emptyNative))
+    }
+
     // MARK: - 4. AX Zombie Background Card Dismissal Logic
 
     func testShouldDismissStaleSynthesizedCardLogic() {

@@ -74,8 +74,8 @@ public enum NotchGeometry {
 
     /// 完成微展底栏高度（承载 32pt 3D 手办 + 双行摘要的报喜台）。
     public static let completionPeekShelfHeight: CGFloat = 48
-    /// 换窗水位强提示微展底栏高度（承载 32pt 3D 手办 + 右侧对话气泡强提示卡 + 实心开新窗按钮）。
-    public static let rolloverPeekShelfHeight: CGFloat = 62
+    /// 换窗强提示微展底栏高度（保留 48pt 正常交付报喜台 + 底部轻量换窗建议条，绝不吞掉完工回执）。
+    public static let rolloverPeekShelfHeight: CGFloat = 86
     /// 完成微展在折叠刘海两侧额外舒展的宽度。
     public static let completionPeekEarBoost: CGFloat = 56
     /// 完成微展最小宽度（保证展示 3D 手办、项目名、简短结论与语义胶囊）。

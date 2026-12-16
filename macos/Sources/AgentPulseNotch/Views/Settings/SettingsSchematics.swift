@@ -183,8 +183,12 @@ private struct AboutHeroEcgSweepView: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: isPaused)) { timeline in
-            ecgCanvas(time: isPaused ? 1.4 : timeline.date.timeIntervalSinceReferenceDate)
+        if isPaused {
+            ecgCanvas(time: 1.4)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+                ecgCanvas(time: timeline.date.timeIntervalSinceReferenceDate)
+            }
         }
     }
 

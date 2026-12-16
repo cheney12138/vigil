@@ -164,6 +164,15 @@ describe('cleanPromptText', () => {
     expect(cleaned.startsWith('新建 prompt-cleaner.ts')).toBe(true);
     expect(cleaned).not.toContain('【具体实现要求】');
   });
+
+  it('净化 Markdown 图片语法（含 Multica 附件与混合文本）', () => {
+    expect(cleanPromptText('![image.png](/api/attachments/01a27783-1234/download)')).toBe('📎 发送了截图');
+    expect(cleanPromptText('![screenshot](https://cdn.example.com/a.png)')).toBe('📎 发送了截图');
+    expect(cleanPromptText('![image.png](/api/attachments/01a27783/download) 看下这个报错')).toBe(
+      '📎 [截图] 看下这个报错',
+    );
+    expect(cleanPromptText('![local](/tmp/foo.png)')).toBe('📎 发送了截图');
+  });
 });
 
 describe('extractWorkerRoleTitle', () => {
@@ -199,6 +208,13 @@ describe('extractWorkerRoleTitle', () => {
     );
     expect(cleaned).toBe('Vigil macOS 端三项精准 UI 体验修复。');
     expect(extractWorkerRoleTitle(cleaned)).not.toContain('/Users/');
+  });
+
+  it('纯标点 / 感叹号起手与仅 Markdown 图片输入不产出孤立 "!" 标题', () => {
+    expect(extractWorkerRoleTitle('!')).toBe('并行子任务');
+    expect(extractWorkerRoleTitle('???')).toBe('并行子任务');
+    expect(extractWorkerRoleTitle('![image.png](/api/attachments/01a27783/download)')).toBe('📎 发送了截图');
+    expect(extractWorkerRoleTitle('! 看下这个报错。后续细节超过二十二个字的补充说明')).toBe('! 看下这个报错');
   });
 });
 
@@ -3224,6 +3240,126 @@ describe('buildWorkspaceSummaries · v1.2 跨 Agent 文件撞车雷达与 0-Toke
     expect(notch.activeTaskCount).toBe(2);
   });
 
+  it('Antigravity 主控先改 PinContentView.swift 并在 34 分钟后派发子任务接手修改同一文件时，零误报 file_conflict；若两兄弟子任务并发撞车则精准报警并带宿主标签', () => {
+    const min = 60_000;
+    const t1854 = TS;
+    const t1928 = TS + 34 * min;
+    const t1932 = TS + 38 * min;
+    const parentCwd = '/Users/dev/screenshot';
+    const childCwd = '/Users/dev/screenshot/snapcut';
+
+    const agyParent = makeAgySession({
+      sessionId: '4a52a274',
+      cwd: parentCwd,
+      projectName: 'screenshot',
+      liveState: 'thinking',
+      lastActivityAt: t1932,
+      projection: makeProjection({
+        sessionId: '4a52a274',
+        agentType: AGY,
+        cwd: parentCwd,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'turn-agy-main',
+            userPrompt: '统筹推进 Snapcut Phase 4 改造',
+            startedAt: t1854,
+            endedAt: undefined,
+            isRunning: true,
+            touchedFiles: [`${childCwd}/Sources/Pin/PinContentView.swift`],
+            fileLastMutatedAt: {
+              [`${childCwd}/Sources/Pin/PinContentView.swift`]: t1854 + 30_000,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const childSequential = makeAgySession({
+      sessionId: 'adffb516',
+      parentSessionId: '4a52a274',
+      subagentType: 'Snapcut Phase 4 Wave',
+      cwd: childCwd,
+      projectName: 'snapcut',
+      liveState: 'executing_tool',
+      lastActivityAt: t1932 + 5_000,
+      projection: makeProjection({
+        sessionId: 'adffb516',
+        agentType: AGY,
+        cwd: childCwd,
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'turn-sub-1',
+            userPrompt: '继续完善 PinContentView 交互',
+            startedAt: t1928,
+            endedAt: undefined,
+            isRunning: true,
+            touchedFiles: ['Sources/Pin/PinContentView.swift'],
+            fileLastMutatedAt: {
+              'Sources/Pin/PinContentView.swift': t1932,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const sequentialWorkspaces = buildWorkspaceSummaries([agyParent, childSequential]);
+    expect(sequentialWorkspaces).toHaveLength(1);
+    const seqWs = sequentialWorkspaces[0]!;
+    expect(seqWs.fileConflicts ?? []).toEqual([]);
+    expect(seqWs.waves[0]?.fileConflicts ?? []).toEqual([]);
+    expect(seqWs.waves[0]?.activeGuardrail?.code).not.toBe('file_conflict');
+
+    // 再加入一个同时修改 PinContentView.swift 的兄弟子任务 -> 必须精准检出兄弟撞车，
+    // 标签带宿主上下文（Antigravity 子任务 · ...），且不牵连早期改过的父主控。
+    const childSibling = makeAgySession({
+      sessionId: 'bc998877',
+      parentSessionId: '4a52a274',
+      subagentType: 'Snapcut Toolbar Fix',
+      cwd: childCwd,
+      projectName: 'snapcut',
+      liveState: 'executing_tool',
+      lastActivityAt: t1932 + 10_000,
+      projection: makeProjection({
+        sessionId: 'bc998877',
+        agentType: AGY,
+        cwd: childCwd,
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'turn-sub-2',
+            userPrompt: '调整 PinContentView 工具栏',
+            startedAt: t1928 + 10_000,
+            endedAt: undefined,
+            isRunning: true,
+            touchedFiles: ['Sources/Pin/PinContentView.swift'],
+            fileLastMutatedAt: {
+              'Sources/Pin/PinContentView.swift': t1932 + 10_000,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const collidingWorkspaces = buildWorkspaceSummaries([
+      agyParent,
+      childSequential,
+      childSibling,
+    ]);
+    expect(collidingWorkspaces).toHaveLength(1);
+    const colWs = collidingWorkspaces[0]!;
+    expect(colWs.fileConflicts).toHaveLength(1);
+    const conflict = colWs.fileConflicts![0]!;
+    expect(conflict.filePath).toBe('snapcut/Sources/Pin/PinContentView.swift');
+    expect(conflict.sessionIds).toEqual(['adffb516', 'bc998877']);
+    expect(conflict.sessionIds).not.toContain('4a52a274');
+    expect(conflict.agentLabels[0]).toMatch(/^Antigravity 子任务 · /u);
+    expect(conflict.agentLabels[1]).toMatch(/^Antigravity 子任务 · /u);
+    expect(colWs.waves[0]?.activeGuardrail?.code).toBe('file_conflict');
+    expect(colWs.waves[0]?.activeGuardrail?.severity).toBe('red');
+  });
+
   it('buildWorkspaceSummaries 为已结束且有代码改动的波次附带 handoffSummary，纯只读波次不附带', () => {
     const editedSession = makeSession({
       sessionId: 'pi-done-edit',
@@ -5103,6 +5239,56 @@ describe('buildWorkspaceSummaries · Steering 插入新 Turn 与 kill 子任务�
     expect(redWave.activeAlertBanner).toBe(redWave.activeGuardrail?.reason);
     expect(redWave.health).toBe('alert');
   });
+
+  it('单会话波次处于活跃 stalled 时不提前附带 verified_pass deliveryReceipt，避免客户端误判为已结束并吞掉红框', () => {
+    const nowMs = TS + 180_000;
+    const stalledPi = makeSession({
+      sessionId: 'pi-stalled-after-compile',
+      agentType: 'pi',
+      cwd: '/work/train-server',
+      projectName: 'TRA-1847',
+      liveState: 'stalled',
+      isActive: true,
+      lastActivityAt: nowMs - 75_000,
+      stalledDiagnosis: {
+        processState: 'silent_hung',
+        actionability: 'intervene_now',
+        commandName: 'python3',
+        elapsedMs: 75_000,
+        baselineP90Ms: 22_000,
+        summary: '进程静默挂起（CPU 0%），疑似阻塞等输入或网络无响应',
+        actionHint: '不会自动恢复 · 切终端按 Esc 中断，再粘纠偏',
+      },
+      projection: makeProjection({
+        sessionId: 'pi-stalled-after-compile',
+        agentType: 'pi',
+        cwd: '/work/train-server',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            isRunning: true,
+            endedAt: undefined,
+            startedAt: TS,
+            currentStepLabel: '正在执行 python3',
+            currentStepStartedAt: nowMs - 75_000,
+            touchedFiles: ['/work/train-server/GrabLoginSuccessProducer.java'],
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · 验证通过',
+              mutatedSourceFiles: 1,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const wave = buildWorkspaceSummaries([stalledPi], { nowMs })[0]!.waves[0]!;
+    expect(wave.isRunning).toBe(false);
+    expect(wave.health).toBe('alert');
+    expect(wave.activeGuardrail?.code).toBe('stalled');
+    expect(wave.activeGuardrail?.severity).toBe('red');
+    expect(wave.deliveryReceipt).toBeUndefined();
+  });
 });
 
 // ============================================================================
@@ -6115,5 +6301,321 @@ describe('buildWorkspaceSummaries · P0 止血回归（thinking 防孤儿覆盖 
         wave.workers.every((worker) => worker.sessionId === 'sess-old-manual'),
       ),
     ).toBe(true);
+  });
+});
+
+describe('buildWorkspaceSummaries · 已完成/非活跃/历史波次绝不产出「当前步骤长时间无响应」', () => {
+  it('Pi 轮次已确定性结束（isRunning=false 且 endedAt!=undefined，含 0 动作收口）时即使残留 stalled 也不产出纠偏与告警横幅', () => {
+    const settledTurnPi = makeSession({
+      sessionId: 'pi-train-settled',
+      agentType: 'pi',
+      cwd: '/Users/dev/work/train-server-reclone',
+      projectName: 'train-server-reclone',
+      liveState: 'stalled',
+      isActive: true,
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'pi-train-settled',
+        agentType: 'pi',
+        cwd: '/Users/dev/work/train-server-reclone',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'turn-done-1',
+            isRunning: false,
+            endedAt: TS + 60_000,
+            actionCount: 4,
+            currentStepLabel: '正在运行 mvn test',
+            activeGuardrail: {
+              code: 'stalled',
+              severity: 'red',
+              proactiveBanner: true,
+              reason: '当前步骤「正在运行 mvn test」长时间无响应',
+              steeringPrompt: '请中止卡住命令',
+            },
+          }),
+        ],
+      }),
+    });
+
+    const settledZeroActionPi = makeSession({
+      sessionId: 'pi-train-zero-action',
+      agentType: 'pi',
+      cwd: '/Users/dev/work/train-server-reclone-zero',
+      projectName: 'train-server-reclone-zero',
+      liveState: 'stalled',
+      isActive: true,
+      lastActivityAt: TS + 20_000,
+      projection: makeProjection({
+        sessionId: 'pi-train-zero-action',
+        agentType: 'pi',
+        cwd: '/Users/dev/work/train-server-reclone-zero',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'turn-zero-done',
+            isRunning: false,
+            endedAt: TS + 20_000,
+            actionCount: 0,
+            currentStepLabel: '思考与规划中',
+          }),
+        ],
+      }),
+    });
+
+    const [wsSettled, wsZero] = buildWorkspaceSummaries([settledTurnPi, settledZeroActionPi], {
+      nowMs: TS + 300_000,
+    });
+
+    for (const ws of [wsSettled!, wsZero!]) {
+      const wave = ws.waves[0]!;
+      expect(wave.isRunning).toBe(false);
+      expect(wave.endedAt).toBeDefined();
+      expect(wave.workers[0]?.liveState).not.toBe('stalled');
+      expect(wave.steeringGuidance).toBeUndefined();
+      expect(wave.activeAlertBanner).toBeUndefined();
+      expect(wave.activeGuardrail).toBeUndefined();
+      expect(wave.health).toBe('healthy');
+      expect(ws.isBusy).toBe(false);
+      expect(ws.steeringGuidance).toBeUndefined();
+      expect(ws.activeAlertBanner).toBeUndefined();
+      expect(ws.health).toBe('healthy');
+    }
+  });
+
+  it('非活跃 stalled（isActive=false）绝不产出 stalled worker、steeringGuidance 或工作区 red 告警', () => {
+    const inactiveStalled = makeSession({
+      sessionId: 'pi-inactive-stalled',
+      agentType: 'pi',
+      cwd: '/Users/dev/work/train-server-reclone',
+      projectName: 'train-server-reclone',
+      isActive: false,
+      liveState: 'stalled',
+      lastActivityAt: TS + 10_000,
+      projection: makeProjection({
+        sessionId: 'pi-inactive-stalled',
+        agentType: 'pi',
+        cwd: '/Users/dev/work/train-server-reclone',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'turn-stale',
+            isRunning: true,
+            endedAt: undefined,
+            actionCount: 2,
+            currentStepLabel: '正在执行 git clone',
+          }),
+        ],
+      }),
+    });
+
+    const ws = buildWorkspaceSummaries([inactiveStalled], { nowMs: TS + 300_000 })[0]!;
+    const wave = ws.waves[0]!;
+    expect(wave.isRunning).toBe(false);
+    expect(wave.workers[0]?.liveState).not.toBe('stalled');
+    expect(wave.steeringGuidance).toBeUndefined();
+    expect(wave.activeAlertBanner).toBeUndefined();
+    expect(wave.activeGuardrail).toBeUndefined();
+    expect(ws.steeringGuidance).toBeUndefined();
+    expect(ws.activeAlertBanner).toBeUndefined();
+    expect(ws.health).toBe('healthy');
+  });
+
+  it('同一工作区内旧会话/同会话旧轮次残留 stalled 且最新波次已「本轮已完成」时，工作区绝不向外挂「当前步骤长时间无响应」', () => {
+    const cwd = '/Users/dev/work/train-server-reclone';
+    const olderStalledSession = makeSession({
+      sessionId: 'pi-train-older-stalled',
+      agentType: 'pi',
+      cwd,
+      projectName: 'train-server-reclone',
+      isActive: true,
+      liveState: 'stalled',
+      lastActivityAt: TS - 10 * 60_000,
+      projection: makeProjection({
+        sessionId: 'pi-train-older-stalled',
+        agentType: 'pi',
+        cwd,
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'turn-old-stalled',
+            startedAt: TS - 11 * 60_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 3,
+            currentStepLabel: '正在执行 reclone.sh',
+          }),
+        ],
+      }),
+    });
+
+    const latestFinishedSession = makeSession({
+      sessionId: 'pi-train-latest-done',
+      agentType: 'pi',
+      cwd,
+      projectName: 'train-server-reclone',
+      isActive: true,
+      liveState: 'idle',
+      lastActivityAt: TS + 150_000,
+      projection: makeProjection({
+        sessionId: 'pi-train-latest-done',
+        agentType: 'pi',
+        cwd,
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-latest-done',
+            startedAt: TS + 100_000,
+            endedAt: TS + 150_000,
+            isRunning: false,
+            actionCount: 5,
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · 构建通过',
+              mutatedSourceFiles: 1,
+              verifiedStacks: ['ts'],
+              lastVerifyPassTs: TS + 148_000,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const sameSessionSuperseded = makeSession({
+      sessionId: 'pi-train-multi-turn',
+      agentType: 'pi',
+      cwd: '/Users/dev/work/train-server-reclone-seq',
+      projectName: 'train-server-reclone-seq',
+      isActive: true,
+      liveState: 'stalled',
+      lastActivityAt: TS + 200_000,
+      projection: makeProjection({
+        sessionId: 'pi-train-multi-turn',
+        agentType: 'pi',
+        cwd: '/Users/dev/work/train-server-reclone-seq',
+        lifecycleState: 'idle',
+        summary: {
+          ...EMPTY_SUMMARY,
+          sessionId: 'pi-train-multi-turn',
+          totalTurns: 2,
+        },
+        turns: [
+          makeTurn({
+            id: 'turn-1-stale',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+            currentStepLabel: '正在运行旧命令',
+          }),
+          makeTurn({
+            id: 'turn-2-finished',
+            turnIndex: 1,
+            startedAt: TS + 120_000,
+            endedAt: TS + 200_000,
+            isRunning: false,
+            actionCount: 3,
+          }),
+        ],
+      }),
+    });
+
+    const summaries = buildWorkspaceSummaries(
+      [olderStalledSession, latestFinishedSession, sameSessionSuperseded],
+      { nowMs: TS + 210_000 },
+    );
+    const wsMultiSession = summaries.find((ws) => ws.projectName === 'train-server-reclone')!;
+    const wsSeq = summaries.find((ws) => ws.projectName === 'train-server-reclone-seq')!;
+
+    expect(wsMultiSession.isBusy).toBe(false);
+    expect(wsMultiSession.health).toBe('healthy');
+    expect(wsMultiSession.steeringGuidance).toBeUndefined();
+    expect(wsMultiSession.activeAlertBanner).toBeUndefined();
+    expect(wsMultiSession.waves[0]?.isRunning).toBe(false);
+    expect(wsMultiSession.waves[0]?.steeringGuidance).toBeUndefined();
+    expect(wsMultiSession.waves[0]?.activeAlertBanner).toBeUndefined();
+
+    expect(wsSeq.isBusy).toBe(false);
+    expect(wsSeq.health).toBe('healthy');
+    expect(wsSeq.steeringGuidance).toBeUndefined();
+    expect(wsSeq.activeAlertBanner).toBeUndefined();
+    for (const wave of wsSeq.waves) {
+      expect(wave.steeringGuidance?.headline).not.toBe('当前步骤长时间无响应');
+      expect(wave.activeAlertBanner ?? '').not.toContain('长时间无响应');
+    }
+  });
+
+  it('主控波次已确定性收口（isRunning=false 且 endedAt!=undefined）时，遗留未收口子任务的 stalled 不得倒灌回已完成主卡片', () => {
+    const orchDone = makeAgySession({
+      sessionId: 'agy-orch-settled',
+      cwd: '/Users/dev/work/train-server-reclone-orch',
+      projectName: 'train-server-reclone-orch',
+      liveState: 'idle',
+      lastActivityAt: TS + 120_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-settled',
+        agentType: AGY,
+        cwd: '/Users/dev/work/train-server-reclone-orch',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'orch-t1',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: TS + 120_000,
+            isRunning: false,
+            actionCount: 4,
+            deliveryReceipt: {
+              verdict: 'verified_pass',
+              summary: '改 1 文件 · 构建通过',
+              mutatedSourceFiles: 1,
+              verifiedStacks: ['ts'],
+              lastVerifyPassTs: TS + 118_000,
+            },
+          }),
+        ],
+      }),
+    });
+
+    const lingeringChild = makeSession({
+      sessionId: 'pi-lingering-child',
+      agentType: 'pi',
+      parentSessionId: 'agy-orch-settled',
+      cwd: '/Users/dev/work/train-server-reclone-orch',
+      projectName: 'train-server-reclone-orch',
+      liveState: 'stalled',
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'pi-lingering-child',
+        agentType: 'pi',
+        cwd: '/Users/dev/work/train-server-reclone-orch',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'child-t1',
+            turnIndex: 0,
+            startedAt: TS + 5_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+            currentStepLabel: '正在运行 reclone',
+          }),
+        ],
+      }),
+    });
+
+    const ws = buildWorkspaceSummaries([orchDone, lingeringChild], {
+      nowMs: TS + 200_000,
+    })[0]!;
+    const wave = ws.waves[0]!;
+    expect(wave.isRunning).toBe(false);
+    expect(wave.endedAt).toBe(TS + 120_000);
+    expect(wave.steeringGuidance).toBeUndefined();
+    expect(wave.activeAlertBanner).toBeUndefined();
+    expect(wave.activeGuardrail).toBeUndefined();
+    expect(ws.steeringGuidance).toBeUndefined();
+    expect(ws.activeAlertBanner).toBeUndefined();
+    expect(ws.health).toBe('healthy');
   });
 });

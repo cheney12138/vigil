@@ -36,6 +36,7 @@ public final class PulseSocketClient: @unchecked Sendable {
     private var fileDescriptor: Int32 = -1
     private var readSource: DispatchSourceRead?
     private var receiveBuffer = Data()
+    private var receiveScanOffset: Int = 0
     private var scratch = [UInt8](repeating: 0, count: PulseSocketClient.readChunkSize)
 
     private var messageHandler: (@Sendable (IpcServerMessage) -> Void)?
@@ -45,8 +46,17 @@ public final class PulseSocketClient: @unchecked Sendable {
     private var pendingReconnect = false
     private var reconnectGeneration: UInt64 = 0
     private var isStopped = true
+    private let peerPidLock = NSLock()
+    private var _connectedPeerPid: pid_t?
     internal var onSendForTesting: (@Sendable (IpcClientMessage) -> Void)?
     internal var onSendRawJsonForTesting: (@Sendable (String) -> Void)?
+
+    /// 当前已连接的 Unix Socket 对端（Vigil 后台守护进程）PID；未连接时为 nil。
+    public var connectedPeerPid: pid_t? {
+        peerPidLock.lock()
+        defer { peerPidLock.unlock() }
+        return _connectedPeerPid
+    }
 
     // MARK: - Lifecycle
 
@@ -220,7 +230,9 @@ public final class PulseSocketClient: @unchecked Sendable {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
 
         fileDescriptor = fd
+        updateConnectedPeerPid(from: fd)
         receiveBuffer.removeAll(keepingCapacity: true)
+        receiveScanOffset = 0
         startReadSource(fd)
 
         AppTraceRecorder.shared.record("socket_connected", data: ["path": socketPath])
@@ -258,6 +270,28 @@ public final class PulseSocketClient: @unchecked Sendable {
         return result == 0
     }
 
+    private func updateConnectedPeerPid(from fd: Int32) {
+        var peerPid: pid_t = 0
+        var peerPidLen = socklen_t(MemoryLayout<pid_t>.size)
+        // macOS AF_UNIX: SOL_LOCAL = 0, LOCAL_PEERPID = 0x002
+        let resolved: pid_t?
+        if getsockopt(fd, Int32(SOL_LOCAL), Int32(LOCAL_PEERPID), &peerPid, &peerPidLen) == 0,
+           peerPid > 0 {
+            resolved = peerPid
+        } else {
+            resolved = nil
+        }
+        peerPidLock.lock()
+        _connectedPeerPid = resolved
+        peerPidLock.unlock()
+    }
+
+    private func clearConnectedPeerPid() {
+        peerPidLock.lock()
+        _connectedPeerPid = nil
+        peerPidLock.unlock()
+    }
+
     private func startReadSource(_ fd: Int32) {
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         source.setEventHandler { [weak self] in
@@ -271,11 +305,13 @@ public final class PulseSocketClient: @unchecked Sendable {
     }
 
     private func teardownConnection() {
+        clearConnectedPeerPid()
         let source = readSource
         readSource = nil
         let fd = fileDescriptor
         fileDescriptor = -1
         receiveBuffer.removeAll(keepingCapacity: true)
+        receiveScanOffset = 0
         if let source {
             // Close `fd` only in `source`'s cancel handler after GCD guarantees no more callbacks.
             source.cancel()
@@ -313,6 +349,19 @@ public final class PulseSocketClient: @unchecked Sendable {
 
     // MARK: - Reading
 
+    /// 使用 POSIX `memchr` 从指定 0-based 偏移扫描换行符（`0x0A`），兼容任意 `startIndex` 的 `Data` 切片。
+    internal static func findNewlineOffset(in data: Data, startingAt offset: Int) -> Int? {
+        guard offset >= 0, offset < data.count else { return nil }
+        return data.withUnsafeBytes { raw -> Int? in
+            guard let base = raw.baseAddress else { return nil }
+            let remaining = data.count - offset
+            guard let hit = Darwin.memchr(base.advanced(by: offset), Int32(0x0A), remaining) else {
+                return nil
+            }
+            return base.distance(to: UnsafeRawPointer(hit))
+        }
+    }
+
     private func receiveAvailable() {
         guard fileDescriptor >= 0 else { return }
 
@@ -339,15 +388,35 @@ public final class PulseSocketClient: @unchecked Sendable {
     }
 
     private func drainBufferedLines() {
-        while let newlineIndex = receiveBuffer.firstIndex(of: 0x0A) {
-            let line = Data(receiveBuffer[receiveBuffer.startIndex..<newlineIndex])
-            receiveBuffer.removeSubrange(receiveBuffer.startIndex...newlineIndex)
-            emit(line: line)
+        let baseIndex = receiveBuffer.startIndex
+        var consumedOffset = 0
+        var linesToEmit: [Data] = []
+
+        while let newlineOffset = Self.findNewlineOffset(
+            in: receiveBuffer,
+            startingAt: max(consumedOffset, receiveScanOffset)
+        ) {
+            let lineStart = baseIndex + consumedOffset
+            let lineEnd = baseIndex + newlineOffset
+            linesToEmit.append(Data(receiveBuffer[lineStart..<lineEnd]))
+            consumedOffset = newlineOffset + 1
+            receiveScanOffset = consumedOffset
         }
+
+        if consumedOffset > 0 {
+            receiveBuffer.removeSubrange(baseIndex..<(baseIndex + consumedOffset))
+        }
+        receiveScanOffset = receiveBuffer.count
+
         // Unterminated garbage larger than the frame budget: drop it instead of
         // letting the buffer grow without bound (OOM guard).
         if receiveBuffer.count > Self.maxLineBytes {
             receiveBuffer.removeAll(keepingCapacity: true)
+            receiveScanOffset = 0
+        }
+
+        for line in linesToEmit {
+            emit(line: line)
         }
     }
 

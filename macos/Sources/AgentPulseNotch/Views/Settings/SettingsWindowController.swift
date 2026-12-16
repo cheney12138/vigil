@@ -76,10 +76,15 @@ final class AccessibilityTrustMonitor {
 @MainActor
 @Observable
 final class SettingsWindowVisibilityModel {
+    /// 设置窗口是否处于打开状态：关闭或未上屏预热时为 false，卸载重型视图树；
+    /// 窗口打开后即便暂时被其他应用遮挡也保持为 true，保留后备缓冲与页面状态，避免 Cmd+Tab 切回先空白再重建。
+    var isMounted: Bool
+    /// 设置窗口是否真正在屏幕上可见且未被全屏遮挡：遮挡时为 false，暂停心电示波/Logo 动画与权限轮询。
     var isVisible: Bool
 
-    init(isVisible: Bool = false) {
+    init(isVisible: Bool = false, isMounted: Bool? = nil) {
         self.isVisible = isVisible
+        self.isMounted = isMounted ?? isVisible
     }
 }
 
@@ -99,9 +104,14 @@ private struct SettingsWindowVisibilityHost<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        content()
-            .environment(\.vigilSettingsWindowVisible, visibilityModel.isVisible)
-            .environment(\.vigilDrawerVisible, visibilityModel.isVisible)
+        if visibilityModel.isMounted {
+            content()
+                .environment(\.vigilSettingsWindowVisible, visibilityModel.isVisible)
+                .environment(\.vigilDrawerVisible, visibilityModel.isVisible)
+        } else {
+            VigilSettingsTheme.contentBackground
+                .ignoresSafeArea()
+        }
     }
 }
 
@@ -238,6 +248,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         visibilityModel.isVisible
     }
 
+    var isWindowMounted: Bool {
+        visibilityModel.isMounted
+    }
+
     var isAccessibilityPollingActive: Bool {
         accessibilityMonitor.isPolling
     }
@@ -319,6 +333,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func closeSilently() {
         visibilityModel.isVisible = false
+        visibilityModel.isMounted = false
         accessibilityMonitor.stopPolling()
         window?.orderOut(nil)
     }
@@ -354,7 +369,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         var instantTx = Transaction()
         instantTx.disablesAnimations = true
         withTransaction(instantTx) {
-            if visibilityModel.isVisible {
+            if visibilityModel.isMounted {
                 if let tab {
                     navigation.navigate(to: tab, workshopSubtab: workshopSubtab)
                 } else if let workshopSubtab {
@@ -384,6 +399,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             }
         }
         let targetWindow = ensureWindow()
+        visibilityModel.isMounted = true
         visibilityModel.isVisible = true
         if Self.shouldPollAccessibility(for: navigation.selectedTab) {
             accessibilityMonitor.resumePolling(deferInitialRefresh: !Self.isRunningTests)
@@ -425,6 +441,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         _ = window?.makeFirstResponder(nil)
+        if window?.isVisible == true {
+            if !visibilityModel.isMounted {
+                visibilityModel.isMounted = true
+            }
+            if !visibilityModel.isVisible {
+                visibilityModel.isVisible = true
+            }
+        }
         if visibilityModel.isVisible && Self.shouldPollAccessibility(for: navigation.selectedTab) {
             accessibilityMonitor.resumePolling(deferInitialRefresh: !Self.isRunningTests)
         }
@@ -443,13 +467,21 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         isWindowOnScreen && occlusionState.contains(.visible)
     }
 
+    nonisolated static func resolvedMounted(isWindowOnScreen: Bool) -> Bool {
+        isWindowOnScreen
+    }
+
     func windowDidChangeOcclusionState(_ notification: Notification) {
         let targetWindow = (notification.object as? NSWindow) ?? self.window
         guard let targetWindow else { return }
+        let nextMounted = Self.resolvedMounted(isWindowOnScreen: targetWindow.isVisible)
         let nextVisible = Self.resolvedVisibility(
             isWindowOnScreen: targetWindow.isVisible,
             occlusionState: targetWindow.occlusionState
         )
+        if visibilityModel.isMounted != nextMounted {
+            visibilityModel.isMounted = nextMounted
+        }
         if visibilityModel.isVisible != nextVisible {
             visibilityModel.isVisible = nextVisible
         }
@@ -467,6 +499,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             tourController.skip(navigation: navigation, restorePreviousRoute: true)
         }
         visibilityModel.isVisible = false
+        visibilityModel.isMounted = false
         accessibilityMonitor.stopPolling()
     }
 

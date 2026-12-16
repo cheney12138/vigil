@@ -594,6 +594,68 @@ struct ExperienceDistillView: View {
         store.filterAssetCandidates(capabilityCandidates, scope: effectiveScopeId)
     }
 
+    static func partitionFreshAndRegularCandidates(
+        _ candidates: [AssetCandidate],
+        freshIds: Set<String>
+    ) -> (fresh: [AssetCandidate], regular: [AssetCandidate]) {
+        guard !freshIds.isEmpty else {
+            return (fresh: [], regular: candidates)
+        }
+        var freshIndexed: [(offset: Int, element: AssetCandidate)] = []
+        var regular: [AssetCandidate] = []
+        for (index, candidate) in candidates.enumerated() {
+            if freshIds.contains(candidate.id) {
+                freshIndexed.append((offset: index, element: candidate))
+            } else {
+                regular.append(candidate)
+            }
+        }
+        let sortedFresh = freshIndexed
+            .sorted { lhs, rhs in
+                if lhs.element.latestAt != rhs.element.latestAt {
+                    return lhs.element.latestAt > rhs.element.latestAt
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        return (fresh: sortedFresh, regular: regular)
+    }
+
+    static func formatFreshTimestamp(
+        _ latestAt: Double,
+        nowMs: Double = Date().timeIntervalSince1970 * 1000
+    ) -> String? {
+        guard latestAt > 0, latestAt.isFinite else { return nil }
+        let eventMs = latestAt > 10_000_000_000 ? latestAt : latestAt * 1000.0
+        let resolvedNowMs = nowMs > 10_000_000_000 ? nowMs : nowMs * 1000.0
+        let diffMs = max(0, resolvedNowMs - eventMs)
+        if diffMs < 2 * 60 * 1000 {
+            return "刚刚"
+        }
+        if diffMs < 60 * 60 * 1000 {
+            let mins = max(2, Int(diffMs / 60_000))
+            return "\(mins) 分钟前"
+        }
+        let eventDate = Date(timeIntervalSince1970: eventMs / 1000.0)
+        let nowDate = Date(timeIntervalSince1970: resolvedNowMs / 1000.0)
+        let calendar = Calendar.current
+        if calendar.isDate(eventDate, inSameDayAs: nowDate) {
+            let comps = calendar.dateComponents([.hour, .minute], from: eventDate)
+            if let hour = comps.hour, let minute = comps.minute {
+                return String(format: "%02d:%02d", hour, minute)
+            }
+        }
+        let comps = calendar.dateComponents([.month, .day], from: eventDate)
+        if let month = comps.month, let day = comps.day {
+            return String(format: "%02d-%02d", month, day)
+        }
+        return nil
+    }
+
+    private var freshCandidateIds: Set<String> {
+        store.unreadDistillCandidateIds.union(store.highlightedFreshCandidateIds)
+    }
+
     private var hasRetrospectiveProjects: Bool {
         !(store.projectRetrospective?.projects.isEmpty ?? true)
     }
@@ -669,17 +731,25 @@ struct ExperienceDistillView: View {
             if !isRunningTests && store.projectRetrospective == nil {
                 store.refreshProjectRetrospective()
             }
+            activateAutoCaptureIfRequestedOrUnread()
             reconcileCascadeFilters()
             syncExpandedSelection()
-            if store.unreadDistillCandidateCount > 0 {
-                hasMarkedInitialUnread = true
-                store.markDistillCandidatesSeen()
-            } else if !allCandidates.isEmpty {
-                hasMarkedInitialUnread = true
-            }
+            markAutoCaptureUnreadSeenIfVisible()
         }
         .onDisappear {
             hasMarkedInitialUnread = false
+            store.clearHighlightedFreshCandidates()
+        }
+        .onChange(of: store.openAutoCaptureFeedNonce) { _, _ in
+            activateAutoCaptureIfRequestedOrUnread()
+            reconcileCascadeFilters()
+            syncExpandedSelection()
+            markAutoCaptureUnreadSeenIfVisible()
+        }
+        .onChange(of: isShowingAutoCaptureMode) { _, showing in
+            if showing {
+                markAutoCaptureUnreadSeenIfVisible()
+            }
         }
         .onChange(of: selectedCapability) { _, _ in
             // 第一级切换后：若原先选中的项目在新类型下已无条目，自动回退到「全部」
@@ -696,15 +766,11 @@ struct ExperienceDistillView: View {
         .onChange(of: allCandidates.map(\.id)) { _, _ in
             reconcileCascadeFilters()
             syncExpandedSelection()
-            if !hasMarkedInitialUnread && store.unreadDistillCandidateCount > 0 {
-                hasMarkedInitialUnread = true
-                store.markDistillCandidatesSeen()
-            }
+            markAutoCaptureUnreadSeenIfVisible()
         }
         .onChange(of: store.unreadDistillCandidateCount) { _, nextUnread in
-            if !hasMarkedInitialUnread && nextUnread > 0 {
-                hasMarkedInitialUnread = true
-                store.markDistillCandidatesSeen()
+            if nextUnread > 0 {
+                markAutoCaptureUnreadSeenIfVisible()
             }
         }
     }
@@ -760,65 +826,110 @@ struct ExperienceDistillView: View {
     @ViewBuilder
     private var pendingCandidatesListSection: some View {
         let items = visibleCandidates
-        if selectedCapability == .all {
-            let hardGuards = items.filter { ExperienceCapabilityFilter.hardGuard.matches($0) }
-            let skills = items.filter { ExperienceCapabilityFilter.skill.matches($0) }
-            let ruleHandbooks = items.filter { ExperienceCapabilityFilter.ruleHandbook.matches($0) }
+        let partitioned = Self.partitionFreshAndRegularCandidates(items, freshIds: freshCandidateIds)
+        let fresh = partitioned.fresh
+        let regular = partitioned.regular
 
-            VStack(alignment: .leading, spacing: 6) {
-                if !hardGuards.isEmpty {
-                    capabilityGroupHeader(
-                        title: "拦截规则",
-                        count: hardGuards.count,
-                        dotColor: PulsePalette.coral
-                    )
-                    ForEach(hardGuards) { candidate in
-                        candidateRow(candidate)
-                    }
-                }
-
-                if !skills.isEmpty {
-                    capabilityGroupHeader(
-                        title: "快捷脚本",
-                        count: skills.count,
-                        dotColor: PulsePalette.sky
-                    )
-                    .padding(.top, hardGuards.isEmpty ? 0 : 12)
-
-                    ForEach(skills) { candidate in
-                        candidateRow(candidate)
-                    }
-                }
-
-                if !ruleHandbooks.isEmpty {
-                    capabilityGroupHeader(
-                        title: "文本提示",
-                        count: ruleHandbooks.count,
-                        dotColor: PulsePalette.emerald
-                    )
-                    .padding(.top, (hardGuards.isEmpty && skills.isEmpty) ? 0 : 12)
-
-                    ForEach(ruleHandbooks) { candidate in
-                        candidateRow(candidate)
-                    }
+        VStack(alignment: .leading, spacing: 6) {
+            if !fresh.isEmpty {
+                freshGroupHeader(count: fresh.count)
+                ForEach(fresh) { candidate in
+                    candidateRow(candidate, isFresh: true)
                 }
             }
-            .padding(.top, 12)
-        } else {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(items) { candidate in
-                    candidateRow(candidate)
+
+            if !regular.isEmpty {
+                if selectedCapability == .all {
+                    let hardGuards = regular.filter { ExperienceCapabilityFilter.hardGuard.matches($0) }
+                    let skills = regular.filter { ExperienceCapabilityFilter.skill.matches($0) }
+                    let ruleHandbooks = regular.filter { ExperienceCapabilityFilter.ruleHandbook.matches($0) }
+
+                    if !hardGuards.isEmpty {
+                        capabilityGroupHeader(
+                            title: "拦截规则",
+                            count: hardGuards.count,
+                            dotColor: PulsePalette.coral
+                        )
+                        .padding(.top, fresh.isEmpty ? 0 : 12)
+
+                        ForEach(hardGuards) { candidate in
+                            candidateRow(candidate)
+                        }
+                    }
+
+                    if !skills.isEmpty {
+                        capabilityGroupHeader(
+                            title: "快捷脚本",
+                            count: skills.count,
+                            dotColor: PulsePalette.sky
+                        )
+                        .padding(.top, (fresh.isEmpty && hardGuards.isEmpty) ? 0 : 12)
+
+                        ForEach(skills) { candidate in
+                            candidateRow(candidate)
+                        }
+                    }
+
+                    if !ruleHandbooks.isEmpty {
+                        capabilityGroupHeader(
+                            title: "文本提示",
+                            count: ruleHandbooks.count,
+                            dotColor: PulsePalette.emerald
+                        )
+                        .padding(.top, (fresh.isEmpty && hardGuards.isEmpty && skills.isEmpty) ? 0 : 12)
+
+                        ForEach(ruleHandbooks) { candidate in
+                            candidateRow(candidate)
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(regular) { candidate in
+                            candidateRow(candidate)
+                        }
+                    }
+                    .padding(.top, fresh.isEmpty ? 0 : 12)
                 }
             }
-            .padding(.top, 12)
         }
+        .padding(.top, 12)
     }
 
-    private func candidateRow(_ candidate: AssetCandidate) -> some View {
+    private func freshGroupHeader(count: Int) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(PulsePalette.sky)
+                .frame(width: 6, height: 6)
+            Text("刚刚沉淀 · \(count) 条新")
+                .font(VigilSettingsTypography.sectionTitle)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+            Spacer(minLength: 0)
+            Button {
+                store.clearHighlightedFreshCandidates()
+            } label: {
+                Text("取消新标记")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .focusable(false)
+            .focusEffectDisabled()
+        }
+        .padding(.horizontal, 2)
+        .padding(.bottom, 2)
+    }
+
+    private func candidateRow(_ candidate: AssetCandidate, isFresh: Bool = false) -> some View {
         ExperienceCandidateRow(
             store: store,
             candidate: candidate,
             isExpanded: expandedId == candidate.id,
+            isFresh: isFresh,
             onToggle: {
                 expandedId = (expandedId == candidate.id) ? nil : candidate.id
             },
@@ -828,6 +939,45 @@ struct ExperienceDistillView: View {
                 }
             }
         )
+    }
+
+    private func activateAutoCaptureIfRequestedOrUnread() {
+        let triggeredByBadge = store.consumePendingOpenAutoCaptureFeed()
+        let hasUnread = store.unreadDistillCandidateCount > 0 || !store.unreadDistillCandidateIds.isEmpty
+
+        guard (triggeredByBadge || hasUnread) && !allCandidates.isEmpty else { return }
+        showLegacyAutoFeed = true
+        if activeListMode == .rejected {
+            activeListMode = .pending
+        }
+
+        let freshIds = freshCandidateIds
+        if selectedCapability != .all || effectiveScopeId != "all" {
+            let hasVisibleFresh = !freshIds.isEmpty
+                && visibleCandidates.contains(where: { freshIds.contains($0.id) })
+            if !hasVisibleFresh {
+                selectedCapability = .all
+                store.selectAssetScope("all")
+            }
+        }
+    }
+
+    private func markAutoCaptureUnreadSeenIfVisible() {
+        guard isShowingAutoCaptureMode else { return }
+        let hasUnread = store.unreadDistillCandidateCount > 0 || !store.unreadDistillCandidateIds.isEmpty
+        if hasUnread {
+            hasMarkedInitialUnread = true
+            store.markDistillCandidatesSeen()
+            let freshCandidates = Self.partitionFreshAndRegularCandidates(
+                visibleCandidates,
+                freshIds: freshCandidateIds
+            ).fresh
+            if expandedId == nil, let newestFreshId = freshCandidates.first?.id {
+                expandedId = newestFreshId
+            }
+        } else if !allCandidates.isEmpty && !hasMarkedInitialUnread {
+            hasMarkedInitialUnread = true
+        }
     }
 
     private func capabilityGroupHeader(
@@ -1727,6 +1877,7 @@ struct ExperienceCandidateRow: View {
     let store: PulseStore
     let candidate: AssetCandidate
     let isExpanded: Bool
+    var isFresh: Bool = false
     let onToggle: () -> Void
     var onDecisionSubmitted: () -> Void = {}
 
@@ -2194,14 +2345,22 @@ struct ExperienceCandidateRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(VigilSettingsTheme.groupBackground)
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(VigilSettingsTheme.groupBackground)
+                if isFresh {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(PulsePalette.sky.opacity(0.045))
+                }
+            }
         )
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
-                    isExpanded ? Color.white.opacity(0.14) : VigilSettingsTheme.groupBorder,
+                    isFresh
+                        ? PulsePalette.sky.opacity(isExpanded ? 0.44 : 0.30)
+                        : (isExpanded ? Color.white.opacity(0.14) : VigilSettingsTheme.groupBorder),
                     lineWidth: 1
                 )
         )
@@ -2250,6 +2409,14 @@ struct ExperienceCandidateRow: View {
     private var headerSection: some View {
         Button(action: onToggle) {
             HStack(alignment: isExpanded ? .top : .center, spacing: 8) {
+                if isFresh {
+                    VigilSoftTag(
+                        title: "新",
+                        tint: PulsePalette.sky,
+                        fillOpacity: 0.22
+                    )
+                }
+
                 VigilSoftTag(
                     title: rowTypeBadge.title,
                     tint: rowTypeBadge.color,
@@ -2282,6 +2449,15 @@ struct ExperienceCandidateRow: View {
                             .foregroundStyle(VigilSettingsTheme.metaText)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                    }
+
+                    if isFresh,
+                       let freshTimestamp = ExperienceDistillView.formatFreshTimestamp(candidate.latestAt) {
+                        Text(freshTimestamp)
+                            .font(VigilSettingsTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                            .lineLimit(1)
                     }
 
                     Image(systemName: "chevron.right")

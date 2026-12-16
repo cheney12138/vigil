@@ -323,4 +323,52 @@ final class P1MacOSCoreTests: XCTestCase {
 
         XCTAssertTrue(executedOffMainThread)
     }
+
+    func testAntigravityWebAreaURLRelevanceAndFocusedLinkSafetyGuard() {
+        // Antigravity 2.40.1+ 本地 Web 容器路由（首页、设置、对话页）均应放行，data:/外部 URL 应拦截
+        XCTAssertTrue(HostWindowNavigator.isRelevantAntigravityWebAreaURL("http://127.0.0.1:59879/"))
+        XCTAssertTrue(HostWindowNavigator.isRelevantAntigravityWebAreaURL("http://127.0.0.1:59879/settings"))
+        XCTAssertTrue(HostWindowNavigator.isRelevantAntigravityWebAreaURL("http://127.0.0.1:59879/c/ed5a6cc6-ddb1-443d-a86c-079f1f21c614"))
+        XCTAssertTrue(HostWindowNavigator.isRelevantAntigravityWebAreaURL("http://localhost:59879/powertools"))
+        XCTAssertTrue(HostWindowNavigator.isRelevantAntigravityWebAreaURL("vscode-file://vscode-app/index.html"))
+        XCTAssertTrue(HostWindowNavigator.isRelevantAntigravityWebAreaURL("file:///Applications/Antigravity.app/index.html"))
+        XCTAssertFalse(HostWindowNavigator.isRelevantAntigravityWebAreaURL("data:text/html,<html></html>"))
+        XCTAssertFalse(HostWindowNavigator.isRelevantAntigravityWebAreaURL("about:blank"))
+        XCTAssertFalse(HostWindowNavigator.isRelevantAntigravityWebAreaURL("https://example.com/docs"))
+        XCTAssertFalse(HostWindowNavigator.isRelevantAntigravityWebAreaURL("   "))
+
+        // 发送 Return 键前必须确认焦点落在目标会话 AXLink 上，严防焦点在输入框（AXTextArea）时误发回车
+        XCTAssertTrue(
+            HostWindowNavigator.isVerifiedFocusedConversationLink(
+                focusedRole: "AXLink",
+                focusedURL: "http://127.0.0.1:59879/c/8b922ee2-55cd-4071-b902-b5aa4cc30f61",
+                isSameElement: false,
+                targetSessionIds: ["8b922ee2-55cd-4071-b902-b5aa4cc30f61"]
+            )
+        )
+        XCTAssertTrue(
+            HostWindowNavigator.isVerifiedFocusedConversationLink(
+                focusedRole: "AXLink",
+                focusedURL: nil,
+                isSameElement: true,
+                targetSessionIds: ["8b922ee2-55cd-4071-b902-b5aa4cc30f61"]
+            )
+        )
+        XCTAssertFalse(
+            HostWindowNavigator.isVerifiedFocusedConversationLink(
+                focusedRole: "AXTextArea",
+                focusedURL: "http://127.0.0.1:59879/c/8b922ee2-55cd-4071-b902-b5aa4cc30f61",
+                isSameElement: true,
+                targetSessionIds: ["8b922ee2-55cd-4071-b902-b5aa4cc30f61"]
+            )
+        )
+        XCTAssertFalse(
+            HostWindowNavigator.isVerifiedFocusedConversationLink(
+                focusedRole: "AXLink",
+                focusedURL: "http://127.0.0.1:59879/c/other-session-id",
+                isSameElement: false,
+                targetSessionIds: ["8b922ee2-55cd-4071-b902-b5aa4cc30f61"]
+            )
+        )
+    }
 }

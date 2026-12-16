@@ -196,18 +196,25 @@ enum ProjectRetrospectiveViewHelper {
         }
     }
 
-    static func fileNudgeHint(for item: RetrospectiveDeliverableItem) -> (text: String, icon: String, isAdopted: Bool)? {
+    static func fileNudgeHint(for item: RetrospectiveDeliverableItem) -> (text: String, collapsedText: String, icon: String, isAdopted: Bool)? {
         guard item.category == .troubleshootingPlaybook || item.category == .engineeringRedline else {
             return nil
         }
-        guard !item.affectedFiles.isEmpty else {
+        let count = item.affectedFiles.count
+        guard count > 0 else {
             return nil
         }
         switch item.status {
         case .adopted:
-            return ("已关联 \(item.affectedFiles.count) 个文件 · AI 读取或修改时自动提醒", "bell.badge", true)
+            let message = "已生效 · AI 读写这 \(count) 个文件时自动附带提示"
+            return (message, message, "bell.badge.fill", true)
         case .pending:
-            return ("启用后，AI 读取或修改这 \(item.affectedFiles.count) 个文件时自动附带提示", "bell", false)
+            return (
+                "按需触发：启用后，仅在 AI 读写这 \(count) 个文件时自动附带提示（不占全局上下文）",
+                "按需触发 · 读写这 \(count) 个文件时自动提醒",
+                "bolt.badge.clock.fill",
+                false
+            )
         case .dismissed:
             return nil
         }
@@ -345,6 +352,7 @@ struct ProjectRetrospectiveView: View {
                 if let onOpenAutoCapture, autoCaptureCount > 0 {
                     RetrospectiveAutoCaptureLinkButton(
                         count: autoCaptureCount,
+                        unreadCount: store.unreadDistillCandidateCount,
                         reduceMotion: reduceMotion,
                         action: onOpenAutoCapture
                     )
@@ -1238,20 +1246,29 @@ struct ProjectRetrospectiveView: View {
                         }
 
                         if let fileNudge = ProjectRetrospectiveViewHelper.fileNudgeHint(for: item) {
-                            HStack(spacing: 4) {
+                            let tint = fileNudge.isAdopted ? PulsePalette.emerald : PulsePalette.sky
+                            HStack(spacing: 6) {
                                 Image(systemName: fileNudge.icon)
-                                    .font(VigilSettingsTypography.captionMedium)
-                                Text(isExpanded ? fileNudge.text : "关联 \(item.affectedFiles.count) 个文件")
-                                    .font(VigilSettingsTypography.caption)
+                                    .font(VigilSettingsTypography.captionStrong)
+                                Text(isExpanded ? fileNudge.text : fileNudge.collapsedText)
+                                    .font(VigilSettingsTypography.captionStrong)
                                     .monospacedDigit()
-                                    .lineLimit(1)
+                                    .lineLimit(isExpanded ? 2 : 1)
                                     .truncationMode(.tail)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            .foregroundStyle(
-                                fileNudge.isAdopted
-                                    ? PulsePalette.emerald.opacity(0.9)
-                                    : VigilSettingsTheme.metaText
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(tint.opacity(0.11))
                             )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(tint.opacity(0.28), lineWidth: 1)
+                            )
+                            .padding(.top, 2)
                             .help(fileNudge.text)
                         }
                     }
@@ -1693,20 +1710,36 @@ struct ProjectRetrospectiveView: View {
 
 private struct RetrospectiveAutoCaptureLinkButton: View {
     let count: Int
+    var unreadCount: Int = 0
     let reduceMotion: Bool
     let action: () -> Void
 
     @State private var isHovered: Bool = false
 
     var body: some View {
+        let hasUnread = unreadCount > 0
+
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: "tray")
                     .font(VigilSettingsTypography.caption)
                 Text("自动提取的建议（\(count)）")
                     .font(VigilSettingsTypography.caption)
                     .monospacedDigit()
                     .lineLimit(1)
+                if hasUnread {
+                    Text("+\(unreadCount) 新")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.sky)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.sky.opacity(0.16))
+                        )
+                }
                 Image(systemName: "chevron.right")
                     .font(VigilSettingsTypography.captionStrong)
             }
@@ -1719,7 +1752,12 @@ private struct RetrospectiveAutoCaptureLinkButton: View {
                     .fill(isHovered ? Color.white.opacity(0.06) : VigilSettingsTheme.insetSurface)
                     .overlay(
                         RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                            .stroke(Color.white.opacity(isHovered ? 0.14 : 0.08), lineWidth: 1)
+                            .stroke(
+                                hasUnread
+                                    ? PulsePalette.sky.opacity(isHovered ? 0.48 : 0.32)
+                                    : Color.white.opacity(isHovered ? 0.14 : 0.08),
+                                lineWidth: 1
+                            )
                     )
             )
         }
@@ -1731,7 +1769,11 @@ private struct RetrospectiveAutoCaptureLinkButton: View {
             isHovered = hovering
         }
         .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
-        .help("查看并处理历史自动提取的 \(count) 条建议")
+        .help(
+            hasUnread
+                ? "有 \(unreadCount) 条新沉淀规则待审阅，点击查看全部 \(count) 条建议"
+                : "查看并处理历史自动提取的 \(count) 条建议"
+        )
     }
 }
 

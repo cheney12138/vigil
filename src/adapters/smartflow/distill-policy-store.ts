@@ -667,17 +667,23 @@ export class DistillPolicyStore {
     this.persist();
   }
 
-  countUnseenCandidates(candidateIds: readonly string[]): number {
+  listUnseenCandidateIds(candidateIds: readonly string[]): string[] {
     const seenSet = new Set(this.state.seenCandidateIds);
-    const unseen = new Set<string>();
+    const unseenSet = new Set<string>();
+    const unseenIds: string[] = [];
     for (const rawId of candidateIds) {
       const id = rawId.trim();
-      if (id.length === 0 || seenSet.has(id)) {
+      if (id.length === 0 || seenSet.has(id) || unseenSet.has(id)) {
         continue;
       }
-      unseen.add(id);
+      unseenSet.add(id);
+      unseenIds.push(id);
     }
-    return unseen.size;
+    return unseenIds;
+  }
+
+  countUnseenCandidates(candidateIds: readonly string[]): number {
+    return this.listUnseenCandidateIds(candidateIds).length;
   }
 
   getSeenCandidateIds(): readonly string[] {

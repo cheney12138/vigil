@@ -2,16 +2,31 @@
 
 ## 一、产品愿景与定位跃迁
 
-- **已建成底座（v0.1 – v0.2）**：Coding Agent 的 **「心电监护仪」**
-  零侵入旁观执行过程，将跨宿主黑盒工具调用压缩为人类秒懂的阶段脉络、交付验真与会话健康度提醒。
-- **下一代演进（v0.3 – v1.0）**：Coding Agent 的 **「运行时安全超管 & 免疫系统（Runtime Supervisor）」**
-  从“看见异常、喊人救火”进化为“看清多 Agent 因果树 → 全程可追溯影子验证 → 原子级黑匣子兜底 → 确定性自动止血”。
+- **第一代底座（v0.1 – v0.2.1.1 · 已交付）**：Coding Agent 的 **「桌面心电监护仪 & 应用层安全带」**
+  零侵入旁观 7 大宿主执行过程，提供灵动岛低噪注意力路由、跨宿主统一确定性 Hook 门禁、0-Token 交付验真、全工作区零污染 Git 快照与僵尸 Skill 消融体检。
+- **下一代跃迁（v0.3 – v1.0 · 战略收敛）**：Coding Agent 的 **「跨宿主运行时安全层与精准监控底座（Universal Runtime Safety Layer）」**
+  从「翻各家私有日志 + 字符级正则拦截」跃迁为 **「开放标准协议精准接入（OTLP / ACP）→ AST 语义级防作弊验真 → 操作系统级物理沙箱隔离 → 核心能力双形态分发（macOS 旗舰壳 + 开源 CLI 内核）」**。
 
-> **长期北极星**：未来开发者的常态是同时放出去多个主/子 Agent 跑长任务。没有任何一家模型厂商会替你做跨 Agent 的独立第三方监理与安全气囊——Vigil 的终极价值，是做到 **「没有 Vigil 守着，就不敢放手让 AI 长时间自己跑」**。
+> **长期北极星**：单厂商控制台只会看管自己，且永远无法自我监督。Vigil 的不可替代性在于站在所有异构 Coding Agent 之外，做到 **「没有 Vigil 守着，就不敢放手让 AI 并行长跑或开高自治模式」**。
 
 ---
 
-## 二、不可逾越的演进铁律：Trace-First（可追溯优先）
+## 二、战略边界与冻结红线（2026.12 校准）
+
+为了避免单人产品陷入“重仪表盘膨胀”与“私有适配维护黑洞”，以下边界作为后续版本的硬约束：
+
+1. **核心精力配比（70 / 20 / 10）**：
+   - **70% 主航道**：跨宿主注意力路由与审批直达、跨宿主确定性安全门禁与防作弊验真、全工作区零污染 Git 安全绳（含并发冲突保护）与物理沙箱隔离；
+   - **20% 轻量副翼**：零配置跨宿主消耗/上下文水位提醒、30 天僵尸 Skill 与 `AGENTS.md` 冗余消融（坚持渐进式披露与场景化轻触发，不做重 BI 报表）；
+   - **10% 开放底座**：逐步用行业标准协议替代脆弱逆向。
+2. **明确冻结与去耦合清单**：
+   - **冻结离线 LLM 经验蒸馏工作台**：不再投入新研发到 `SmartFlow` 离线项目复盘、重型知识库与 L2 旁路 LLM 诊断（仅保留存量稳定运行，严控 UI 曝光，不再占用一级心智）；
+   - **停止逆向新的私有数据库与脆弱 AX 切页黑魔法**：不再为长尾私有宿主编写定制 SQLite 爬虫或后台模拟切页点击，新接入统一走标准协议；
+   - **剥离个人向业务命名耦合**：将现有 `Multica` 相关能力抽象为通用的 **「无头 / 工单驱动任务上下文（`ExternalTaskContext`）」**，保留无头后台守护能力的同时让开源内核彻底去业务化。
+
+---
+
+## 三、不可逾越的演进铁律：Trace-First（可追溯优先）
 
 为了杜绝“告警失误导致噪音”或“自动打回误伤体感”，所有运行时监控与免疫能力必须严格遵守三条铁律：
 
@@ -24,7 +39,7 @@
 
 ---
 
-## 三、三位一体闭环护城河
+## 四、三位一体闭环护城河
 
 三项核心能力共享同一套六边形确定性底座（`FactEvent` + `SessionProjection` + `Unified Hook Pipeline` + `GitWaveCheckpointAdapter`），形成互相兜底与增强的闭环：
 
@@ -44,7 +59,7 @@ flowchart LR
 
 ---
 
-## 四、下阶段演进路线（v0.3 → v1.0）
+## 五、演进里程碑路线（M5–M7 已交付 → M8–M11 下一代安全层）
 
 ### Milestone 5（Phase A · 已交付）：高含金量亮灯底座 + 免疫系统 Trace & Shadow 模式
 **目标**：先把每一次亮灯的准确度与解释力打磨到极致，并建立全程可追溯的「影子免疫层」——**先只记不拦、拿真实轨迹验准**，消除设计失误毁体感的风险。
@@ -119,23 +134,69 @@ flowchart LR
 
 ---
 
-### Milestone 8（Phase D · 远期搁置 / 水到渠成）：离座与通宵托管（AFK Guardian）
-**定位说明**：**明确放到最后，不在前三个阶段硬啃**。
-- **延后原因**：各家 Coding Agent（Antigravity / Claude Code / Codex / Pi / Cursor）的权限审批流、挂起恢复协议与窗口控制差异极大，强行拉齐适配成本极高且易随上游升级破碎；同时，若前三阶段的亮灯精度、免疫止血与黑匣子兜底尚未打磨到极高置信度，盲目做无人值守只会带来噪音与信任透支。
-- **远期形态**：待 Phase A–C 彻底成熟后，直接复用现有 `notifier`（`dingtalk-stream-bridge` / `webhook-notifier`）与免疫策略底座，仅做薄层路由（低危按策放行、死循环自动止血、高危熔断冻结并推送手机一键拍板）。
+### Milestone 8（v0.2.2 · 收口减法与实机验证）：极简 UI 瘦身 + 14 天影子免疫转正 + 无头任务去耦合
+**目标**：先做狠减法、稳住现有内核，不急于堆砌新面板；用真实 14 天影子账本跑通零误报免疫转正闭环。
+
+- [ ] **8.1 设置面板信息架构大瘦身（7 Tab → 4 直觉分区）**
+  - 移除重型浏览器前进/后退历史栏等过度设计，收拢为「灵动岛与提醒 / 安全拦截与撤销 / 省时与清理 / 工具接入」4 个直觉分区；已冻结的离线经验复盘工作台退居次级折叠入口。
+- [ ] **8.2 14 天实机影子账本验收与免疫转正**
+  - 基于 `v0.2.1.1` 校准后的词法扫描与报错指纹逻辑，在真实多宿主开发中验证 `loop_breaker`、`unverified_stop_gate`、`evidence_tamper_guard` 达到近零误报并开放平稳转正体验。
+- [ ] **8.3 无头任务接口通用化（去 Multica 硬编码）**
+  - 在领域层提炼通用 `ExternalTaskContext`（支持工单号、无头运行标识与审批回传），`Multica` 下沉为可选薄适配器，为后续接入 Linear / GitHub Issues / 定时自动化铺路。
 
 ---
 
-## 五、已建成底座归档（v0.1 – v0.2 已交付）
+### Milestone 9（v0.3 · 精准监控底座升级）：开放协议接入层（Local OTLP + ACP）
+**目标**：从“翻各家私有数据库与日志尾随”升级为“官方标准协议主动投递”，实现极低功耗、永不因宿主改表结构而失效的精准实时监控。
+
+- **复用现有契约**：`docs/OTEL_EVENT_CONTRACT.md`、`src/adapters/shared/adapter-health.ts`、`src/app/hooks/unified-hook-pipeline.ts`
+- [ ] **9.1 本地 Loopback OTLP 接收器（`127.0.0.1:4318`）**
+  - 在 Vigil Daemon 内置零云端、纯本机的 OTLP/HTTP (`gen_ai.*`) 接收器，直接承接 Claude Code、Codex CLI 及未来所有 OTel 合规 Agent 的原生实时遥测（工具调用、Token、耗时、错误、父子会话关系），自动映射为标准 `FactEvent`。
+  - 提供一键配置与健康探测，与同步 `PreToolUse` Hook 明确分工：**OTLP 负责稳态精准监控，Hook 负责毫秒级同步拦截**。
+- [ ] **9.2 ACP（Agent Client Protocol）代理层预研与适配**
+  - 面向 Zed / JetBrains 推动的开放标准 ACP（JSON-RPC over stdio），探索透明中间件接入，在不抓 UI DOM 的前提下标准化获取执行计划、代码 Diff 与权限请求。
+
+---
+
+### Milestone 10（v0.4 · 语义级防作弊与契约验真）：0-LLM Semantic Verification Oracle
+**目标**：超越“只看命令退出码与文本正则”，识破前沿推理模型的隐蔽作弊（Reward Hacking）与多 Agent 并行语义冲突。
+
+- [ ] **10.1 AST 级测试防篡改与断言削弱检测（0-LLM）**
+  - 结合 `git diff` 与轻量语法树对比，识别将强断言改弱（如 `toBe(100)` → `toBeDefined()`）、静默删除边界测试用例、或用 Mock 绕过真实被测逻辑等高级作弊行为，在交付验真阶段精准标红。
+- [ ] **10.2 跨 Worktree / 跨 Agent 接口契约冲突雷达**
+  - 在原有“同文件写冲突”之上升级为导出符号/接口签名级比对：当 Agent A 修改公共类型或函数签名、Agent B 在并行分支中仍按旧契约编写调用或测试时，在合并前即时预警。
+
+---
+
+### Milestone 11（v0.5 – v1.0 · 提权治理、密钥隔离 & 双形态分发）：沙箱越狱护栏 + 容器/凭证代理 + 核心 CLI 外放
+**目标**：不与 Antigravity / Claude Code / Codex 已内置的 macOS Seatbelt (`sandbox-exec`) 重复造轮子，而是专门补齐宿主原生沙箱的三大盲区（越狱提权失控、工作区内部防毁坏、密钥明文暴露），并将同一套六边形确定性内核拆壳外放为开源 CLI。
+
+- [ ] **11.1 跨宿主沙箱越狱治理 + 无沙箱宿主轻量兜底**
+  - **接管提权盲区**：针对 AGY (`BypassSandbox`)、Claude (`dangerouslyDisableSandbox`)、Codex (`require_escalated`) 频繁因工具链缓存/签名报错而请求“整条命令全裸提权”的痛点，在提权放行前自动拍零污染 Git 快照并高亮越权风险；
+  - **补齐无沙箱宿主**：仅为 Pi / 自定义无头 CLI 等无内置沙箱的 Agent 提供可选的轻量 macOS Seatbelt 封装，避免重造头部宿主已有能力。
+- [ ] **11.2 无人值守隔离容器 & 凭证代换代理（Container + Credential Proxy）**
+  - 面向通宵长任务与高风险批量改造，将独立 `git worktree` 挂载进轻量隔离容器，并通过本机凭证代换代理在出站白名单域名最后一跳注入真实 Token，解决 Seatbelt 无法阻挡明文环境变量泄露的短板。
+- [ ] **11.3 同核双形态外放：轻量开源 CLI（`vigil guard` / `vigil snap` / `vigil ablate`）**
+  - 不新增重复功能，直接将稳定后的确定性内核拆出 5 秒可上手的命令行入口（覆盖跨平台/CI 场景），与 macOS 灵动岛旗舰客户端形成自然漏斗。
+
+---
+
+### 远期形态（水到渠成）：高置信度离座与通宵托管（AFK Guardian）
+- **前提条件**：仅在 M9–M11（精准协议监控 + 语义防作弊 + 物理沙箱隔离）彻底成熟后水到渠成——届时依托物理沙箱兜底 blast radius，再用通用 Webhook / 移动端通道做“异常升级、远程一键拍板”，彻底告别盲目无人值守的信任风险。
+
+---
+
+## 六、早期底座与补丁归档（v0.1 – v0.2.1.1）
 
 - [x] **Milestone 1 · 六边形 TS 内核 + 离线回放验证**：`domain / ports / adapters / app` 严格依赖红线、`FactEvent` 账本与三层数据隔离、确定性状态机与异常引擎、`NoOpDiagnoserAdapter`、离线回放 CLI。
 - [x] **Milestone 2 · L2 旁路语义诊断闸门 + 黄金评估集**：`InterventionGate`、`OpenAI-Compatible` 诊断与反查校验、`GitGroundTruthAdapter`、Golden 回放评估体系（`tests/golden/golden-replay.test.ts` & `distill-replay.test.ts`）。
 - [x] **Milestone 3 · 实时 Daemon + Unified Hook Pipeline + 本地 IPC**：文件尾部增量监听、跨宿主同步 `<5ms` 确定性 Hook 管线、零污染 `refs/vigil/checkpoints/*` 波次快照、Unix Domain Socket 实时投影推送。
 - [x] **Milestone 4 · macOS 原生刘海伴生壳 + 多 Agent 横向接入**：SwiftUI 灵动岛多级渐进披露、独立 Diff Review 窗口、跨 7 宿主接入（Antigravity / Claude Code / Codex / Pi / Copilot / DSH / Workbuddy）、Session Hygiene v4 健康度体检与净身换窗交接、`mcak` 签名与发版流水线（截至 `v0.2.0`）。
+- [x] **v0.2.1.1 · 体验降噪、并发安全绳与瘦身加固**：全屏自动隐藏默认开启并补全刘海屏原生全屏检测、设置页降噪与单一下拉范围选择器、多锚点快照防大产物膨胀 + 并发同伴回滚保护、`adapterHealth` 静默失明自检、`SessionEngine` 有界滑窗与 7 宿主动态退避、M7 影子词法/指纹校准。
 
 ---
 
-## 六、横向待办清单（Backlog / TODO）
+## 七、横向待办清单（Backlog / TODO）
 
 - [x] **（性能优化 · 已交付第一阶段）存储与 Daemon 瘦身（`trace.db` & 常驻内存压降）**：
   - 已将 `~/.smartflow/trace.db` 的 `turns_fts` / `invocations_fts` 切换为 FTS5 外部内容表（`content='turns'` / `content='tool_invocations'` + 自动同步触发器），清除 ~106 MB 重复正文存储；写入与存量去重 `exec` 的 `args_json`、`file_mutate` 仅保留路径与多文件结构、单轮 `text_content` 限 6,000 字符，新增 `sf compact [--retain-days 45]`（保留全部 `assets`/`interaction_verdicts`/`harness_adoptions`）与 24h 自动维护及 `auto_vacuum = INCREMENTAL`。实机保留 45 天（1,432 会话）下 `trace.db` 已从 **471.4 MB → 267.8 MB（-43.2%）**。

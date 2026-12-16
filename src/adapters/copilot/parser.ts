@@ -458,6 +458,144 @@ export function inspectCopilotSourcePath(sourcePath: string | undefined): {
   return { sessionId: stem.length > 0 ? stem : 'unknown-copilot-session' };
 }
 
+interface NormalizedUsageTelemetry {
+  readonly outputTokens?: number;
+  readonly totalTokens?: number;
+  readonly uncachedInputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheWriteTokens?: number;
+}
+
+/**
+ * 归一化多协议（OpenAI/DeepSeek `prompt_tokens` 含缓存 vs Anthropic `input_tokens` 仅未命中）的用量口径，
+ * 避免在缺失 `total_tokens` 时把 `cached_tokens` 重复计入 `totalTokens` 并补齐缓存拆分字段。
+ */
+function normalizeUsageTelemetry(usage: JsonObject | undefined): NormalizedUsageTelemetry {
+  if (usage === undefined) return {};
+
+  const promptTokensRaw = asNumber(usage['prompt_tokens'] ?? usage['promptTokens']);
+  const inputTokensRaw = asNumber(usage['input_tokens'] ?? usage['inputTokens']);
+  const outputTokens = asNumber(
+    usage['outputTokens'] ??
+      usage['output_tokens'] ??
+      usage['completionTokens'] ??
+      usage['completion_tokens'],
+  );
+
+  const promptDetails =
+    asObject(usage['prompt_tokens_details']) ?? asObject(usage['promptTokensDetails']);
+  const inputDetails =
+    asObject(usage['input_tokens_details']) ?? asObject(usage['inputTokensDetails']);
+
+  const openaiCacheReadRaw = asNumber(
+    usage['prompt_cache_hit_tokens'] ??
+      usage['promptCacheHitTokens'] ??
+      usage['cached_tokens'] ??
+      usage['cachedTokens'] ??
+      promptDetails?.['cached_tokens'] ??
+      promptDetails?.['cachedTokens'] ??
+      inputDetails?.['cached_tokens'] ??
+      inputDetails?.['cachedTokens'],
+  );
+  const anthropicCacheReadRaw = asNumber(
+    usage['cache_read_input_tokens'] ??
+      usage['cacheReadInputTokens'] ??
+      usage['cache_read_tokens'] ??
+      usage['cacheReadTokens'],
+  );
+  const cacheWriteRaw = asNumber(
+    usage['cache_creation_input_tokens'] ??
+      usage['cacheCreationInputTokens'] ??
+      usage['cache_write_tokens'] ??
+      usage['cacheWriteTokens'],
+  );
+  const promptCacheMissRaw = asNumber(
+    usage['prompt_cache_miss_tokens'] ?? usage['promptCacheMissTokens'],
+  );
+  const explicitTotal = asNumber(usage['totalTokens'] ?? usage['total_tokens']);
+
+  const cacheReadRaw = openaiCacheReadRaw ?? anthropicCacheReadRaw;
+  const hasCacheTelemetry =
+    cacheReadRaw !== undefined ||
+    cacheWriteRaw !== undefined ||
+    promptCacheMissRaw !== undefined;
+  const rawPrompt = promptTokensRaw ?? inputTokensRaw;
+
+  const isInclusivePrompt =
+    promptTokensRaw !== undefined ||
+    openaiCacheReadRaw !== undefined ||
+    promptCacheMissRaw !== undefined ||
+    (inputTokensRaw !== undefined &&
+      anthropicCacheReadRaw !== undefined &&
+      anthropicCacheReadRaw > 0 &&
+      explicitTotal !== undefined &&
+      Math.round(inputTokensRaw + (cacheWriteRaw ?? 0) + (outputTokens ?? 0)) ===
+        Math.round(explicitTotal));
+
+  if (isInclusivePrompt) {
+    const totalPrompt =
+      rawPrompt !== undefined
+        ? Math.max(0, Math.round(rawPrompt))
+        : Math.max(0, Math.round((promptCacheMissRaw ?? 0) + (cacheReadRaw ?? 0)));
+    const cacheWriteVal = cacheWriteRaw !== undefined ? Math.max(0, Math.round(cacheWriteRaw)) : 0;
+    const hasUsage =
+      explicitTotal !== undefined ||
+      outputTokens !== undefined ||
+      totalPrompt > 0 ||
+      cacheWriteVal > 0 ||
+      (cacheReadRaw ?? 0) > 0;
+    const totalTokens =
+      explicitTotal ?? (hasUsage ? totalPrompt + cacheWriteVal + (outputTokens ?? 0) : undefined);
+    if (!hasCacheTelemetry) {
+      return {
+        ...(outputTokens !== undefined ? { outputTokens } : {}),
+        ...(totalTokens !== undefined ? { totalTokens } : {}),
+      };
+    }
+    const rawCacheRead = Math.max(0, Math.round(cacheReadRaw ?? 0));
+    const cacheReadTokens =
+      rawPrompt !== undefined ? Math.min(rawCacheRead, totalPrompt) : rawCacheRead;
+    const uncachedBase =
+      promptCacheMissRaw !== undefined
+        ? Math.max(0, Math.round(promptCacheMissRaw))
+        : Math.max(0, totalPrompt - cacheReadTokens);
+    const uncachedInputTokens = Math.max(0, uncachedBase + cacheWriteVal);
+    return {
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(totalTokens !== undefined ? { totalTokens } : {}),
+      uncachedInputTokens,
+      cacheReadTokens,
+      ...(cacheWriteRaw !== undefined ? { cacheWriteTokens: cacheWriteVal } : {}),
+    };
+  }
+
+  const inputVal = Math.max(0, Math.round(rawPrompt ?? 0));
+  const cacheReadVal = Math.max(0, Math.round(cacheReadRaw ?? 0));
+  const cacheWriteVal = Math.max(0, Math.round(cacheWriteRaw ?? 0));
+  const hasUsage =
+    explicitTotal !== undefined ||
+    outputTokens !== undefined ||
+    inputVal > 0 ||
+    cacheReadVal > 0 ||
+    cacheWriteVal > 0;
+  const totalTokens =
+    explicitTotal ??
+    (hasUsage ? inputVal + cacheReadVal + cacheWriteVal + (outputTokens ?? 0) : undefined);
+  if (!hasCacheTelemetry) {
+    return {
+      ...(outputTokens !== undefined ? { outputTokens } : {}),
+      ...(totalTokens !== undefined ? { totalTokens } : {}),
+    };
+  }
+  return {
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    uncachedInputTokens: Math.max(0, inputVal + cacheWriteVal),
+    cacheReadTokens: cacheReadVal,
+    ...(cacheWriteRaw !== undefined ? { cacheWriteTokens: cacheWriteVal } : {}),
+  };
+}
+
 // ============================================================================
 // 增量状态机解析器
 // ============================================================================
@@ -984,7 +1122,14 @@ export class CopilotSessionParser {
         const hasThinking = contentThinking.hasThinking || directThinking.trim().length > 0;
         const thinkingLength = contentThinking.thinkingLength + directThinking.trim().length;
 
-        let emittedToolCallsInMsg = 0;
+        interface QueuedEmbeddedCall {
+          readonly rawId: string | undefined;
+          readonly toolName: string;
+          readonly toolInput: JsonObject;
+          readonly callObj: JsonObject;
+        }
+        const queuedEmbeddedCalls: QueuedEmbeddedCall[] = [];
+        const queuedCallIds = new Set<string>();
         const embeddedCalls =
           asArray(data['toolRequests']) ??
           asArray(data['tool_requests']) ??
@@ -1004,6 +1149,12 @@ export class CopilotSessionParser {
                 asString(callObj['id']) ??
                 asString(callObj['callId']),
             );
+            if (rawId !== undefined) {
+              if (this.seenToolCallIds.has(rawId) || queuedCallIds.has(rawId)) {
+                continue;
+              }
+              queuedCallIds.add(rawId);
+            }
             const toolName =
               nonEmptyString(
                 asString(callObj['name']) ??
@@ -1019,56 +1170,23 @@ export class CopilotSessionParser {
               parseJsonObjectMaybe(callObj['input']) ??
               parseJsonObjectMaybe(fnObj?.['arguments']) ??
               {};
-            if (emitToolCall(lineNo, ts, rawId, toolName, toolInput, callObj)) {
-              emittedToolCallsInMsg += 1;
-            }
+            queuedEmbeddedCalls.push({ rawId, toolName, toolInput, callObj });
           }
         }
+        const emittedToolCallsInMsg = queuedEmbeddedCalls.length;
 
         const usage =
           asObject(data['usage']) ??
           asObject(messageObj?.['usage']) ??
           asObject(d['usage']) ??
           data;
-        const inputTokens =
-          asNumber(
-            usage['inputTokens'] ??
-              usage['input_tokens'] ??
-              usage['promptTokens'] ??
-              usage['prompt_tokens'],
-          ) ?? 0;
-        const outputTokens = asNumber(
-          usage['outputTokens'] ??
-            usage['output_tokens'] ??
-            usage['completionTokens'] ??
-            usage['completion_tokens'],
-        );
-        const cacheReadTokens =
-          asNumber(
-            usage['cacheReadTokens'] ??
-              usage['cache_read_tokens'] ??
-              usage['cacheReadInputTokens'] ??
-              usage['cache_read_input_tokens'] ??
-              usage['cached_tokens'],
-          ) ?? 0;
-        const cacheWriteTokens =
-          asNumber(
-            usage['cacheWriteTokens'] ??
-              usage['cache_write_tokens'] ??
-              usage['cache_creation_input_tokens'],
-          ) ?? 0;
-        const explicitTotal = asNumber(usage['totalTokens'] ?? usage['total_tokens']);
-        const hasUsage =
-          explicitTotal !== undefined ||
-          outputTokens !== undefined ||
-          inputTokens > 0 ||
-          cacheReadTokens > 0 ||
-          cacheWriteTokens > 0;
-        const totalTokens =
-          explicitTotal ??
-          (hasUsage
-            ? inputTokens + cacheReadTokens + cacheWriteTokens + (outputTokens ?? 0)
-            : undefined);
+        const {
+          outputTokens,
+          totalTokens,
+          uncachedInputTokens,
+          cacheReadTokens,
+          cacheWriteTokens,
+        } = normalizeUsageTelemetry(usage);
 
         const model =
           nonEmptyString(
@@ -1106,8 +1224,14 @@ export class CopilotSessionParser {
           ...(emittedToolCallsInMsg > 0 ? { toolCallCount: emittedToolCallsInMsg } : {}),
           ...(outputTokens !== undefined ? { outputTokens } : {}),
           ...(totalTokens !== undefined ? { totalTokens } : {}),
+          ...(uncachedInputTokens !== undefined ? { uncachedInputTokens } : {}),
+          ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
         };
         pushFact(note);
+        for (const call of queuedEmbeddedCalls) {
+          emitToolCall(lineNo, ts, call.rawId, call.toolName, call.toolInput, call.callObj);
+        }
         continue;
       }
 

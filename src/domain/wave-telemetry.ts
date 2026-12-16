@@ -38,6 +38,7 @@ const MODEL_SPEC_CHINA_OPEN: ModelSpec = { inputPerM: 0.5, outputPerM: 2.0, cont
 
 const O3_WORD_PATTERN = /(?:^|[^a-z0-9])o3(?:$|[^a-z0-9])/u;
 const ONE_M_WINDOW_PATTERN = /\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i;
+const CLAUDE_45_46_VERSION_PATTERN = /(?:^|[^0-9])4[._-]?(?:5|6)(?:$|[^0-9])/u;
 
 function nonEmptyText(value: string | undefined): string | undefined {
   if (value === undefined) {
@@ -52,6 +53,66 @@ function toNonNegativeInt(value: number | undefined): number {
     return 0;
   }
   return Math.round(value);
+}
+
+/**
+ * Returns true for Claude 4.5/4.6 family models (Opus/Sonnet/Haiku) whose
+ * extended 1M context window may not carry an explicit `[1m]` suffix.
+ */
+export function isClaude45Or46Model(model: string | undefined): boolean {
+  const cleaned = nonEmptyText(model)?.toLowerCase();
+  if (cleaned === undefined) {
+    return false;
+  }
+  const isClaudeFamily =
+    cleaned.includes('claude') ||
+    cleaned.includes('opus') ||
+    cleaned.includes('sonnet') ||
+    cleaned.includes('haiku');
+  return isClaudeFamily && CLAUDE_45_46_VERSION_PATTERN.test(cleaned);
+}
+
+/**
+ * Resolves the effective context window W_eff for a model & observed token watermark.
+ * - Honors explicit `explicitWindow` when present.
+ * - Automatically lifts Claude 4.5/4.6 without explicit window from 200K to 1M
+ *   when observed context tokens exceed 200_000.
+ * - Always guarantees W_eff >= observedContextTokens when both are known.
+ */
+export function resolveEffectiveContextWindow(params: {
+  readonly model?: string;
+  readonly explicitWindow?: number;
+  readonly observedContextTokens?: number;
+}): number | undefined {
+  const explicit =
+    params.explicitWindow !== undefined &&
+    Number.isFinite(params.explicitWindow) &&
+    params.explicitWindow > 0
+      ? Math.round(params.explicitWindow)
+      : undefined;
+  const specWindow =
+    params.model !== undefined ? lookupModelSpec(params.model)?.contextWindow : undefined;
+  const observed =
+    params.observedContextTokens !== undefined &&
+    Number.isFinite(params.observedContextTokens) &&
+    params.observedContextTokens > 0
+      ? Math.round(params.observedContextTokens)
+      : undefined;
+
+  let baseWindow = explicit ?? specWindow;
+  if (
+    explicit === undefined &&
+    isClaude45Or46Model(params.model) &&
+    observed !== undefined &&
+    observed > 200_000
+  ) {
+    baseWindow = Math.max(baseWindow ?? 0, 1_000_000);
+  }
+
+  if (baseWindow === undefined) {
+    return undefined;
+  }
+  return observed !== undefined ? Math.max(baseWindow, observed) : baseWindow;
 }
 
 function matchBaseModelSpec(normalized: string): ModelSpec | undefined {
@@ -212,10 +273,12 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
       inputTokens += stepInput;
       outputTokens += out;
       totalTokens += stepTotal;
-      if (stepInput > 0) {
-        latestContextTokens = stepInput;
-      } else if (tot > 0) {
-        latestContextTokens = tot;
+      if (fact.stopReason !== 'error') {
+        if (stepInput > 0) {
+          latestContextTokens = stepInput;
+        } else if (tot > 0) {
+          latestContextTokens = tot;
+        }
       }
     }
   }
@@ -237,7 +300,7 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
   };
 }
 
-function evaluateWaveBudgetAlert(
+export function evaluateWaveBudgetAlert(
   contextFillRatio: number | undefined,
 ): WaveBudgetAlert | undefined {
   if (contextFillRatio !== undefined && contextFillRatio >= 0.85) {
@@ -245,7 +308,7 @@ function evaluateWaveBudgetAlert(
     return {
       severity: 'red',
       reason: `上下文水位已达 ${pct}%`,
-      suggestion: '继续对话易失忆或触发频繁压缩，建议复制止损交接包切新会话',
+      suggestion: '接近上限，本轮收口后可先 /compact 释放空间',
     };
   }
   if (contextFillRatio !== undefined && contextFillRatio >= 0.72) {
@@ -253,10 +316,54 @@ function evaluateWaveBudgetAlert(
     return {
       severity: 'amber',
       reason: `上下文水位已达 ${pct}%`,
-      suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
+      suggestion: '接近压缩阈值，本轮收口后可按需 /compact',
     };
   }
   return undefined;
+}
+
+function isErrorTurn(turn: TurnProjection): boolean {
+  return (
+    turn.stopAttribution?.stopReason === 'error' ||
+    turn.stopAttribution?.kind === 'llm_api_error'
+  );
+}
+
+function selectActiveNonErrorTurns(turns: readonly TurnProjection[]): readonly TurnProjection[] {
+  const valid = turns.filter(
+    (turn) => !isErrorTurn(turn) && turn.telemetry !== undefined,
+  );
+  if (valid.length <= 1) {
+    return valid;
+  }
+  const running = valid.filter((turn) => turn.isRunning);
+  const pool = running.length > 0 ? running : valid;
+  if (pool.length <= 1) {
+    return pool;
+  }
+
+  let latestTurn = pool[0]!;
+  let latestSortKey = latestTurn.endedAt ?? latestTurn.startedAt;
+  for (let i = 1; i < pool.length; i += 1) {
+    const candidate = pool[i]!;
+    const candidateSortKey = candidate.endedAt ?? candidate.startedAt;
+    if (
+      candidateSortKey > latestSortKey ||
+      (candidateSortKey === latestSortKey && candidate.turnIndex > latestTurn.turnIndex)
+    ) {
+      latestTurn = candidate;
+      latestSortKey = candidateSortKey;
+    }
+  }
+
+  const latestEnd = latestTurn.endedAt ?? Number.POSITIVE_INFINITY;
+  return pool.filter((turn) => {
+    if (turn === latestTurn) {
+      return true;
+    }
+    const turnEnd = turn.endedAt ?? Number.POSITIVE_INFINITY;
+    return turn.startedAt < latestEnd && turnEnd > latestTurn.startedAt;
+  });
 }
 
 export interface BuildWaveLiveTelemetryOptions {
@@ -342,8 +449,9 @@ export function buildWaveLiveTelemetry(
   }
 
   const hasExplicitContextScope = options?.contextTurns !== undefined;
-  const watermarkTurns = options?.contextTurns ?? turns;
-  let maxRawContextTokens: number | undefined;
+  const watermarkTurns = selectActiveNonErrorTurns(options?.contextTurns ?? turns);
+  let latestRawContextTokens: number | undefined;
+  let latestRawContextSortKey = Number.NEGATIVE_INFINITY;
   let contextLatestModel: string | undefined;
   let contextLatestModelWindow: number | undefined;
   let contextLatestModelSortKey = Number.NEGATIVE_INFINITY;
@@ -353,11 +461,14 @@ export function buildWaveLiveTelemetry(
     if (telemetry === undefined) {
       continue;
     }
+    const sortKey = turn.endedAt ?? turn.startedAt;
     if (
       telemetry.latestContextTokens !== undefined &&
-      (maxRawContextTokens === undefined || telemetry.latestContextTokens > maxRawContextTokens)
+      telemetry.latestContextTokens > 0 &&
+      sortKey >= latestRawContextSortKey
     ) {
-      maxRawContextTokens = telemetry.latestContextTokens;
+      latestRawContextTokens = telemetry.latestContextTokens;
+      latestRawContextSortKey = sortKey;
     }
     const turnModel = nonEmptyText(telemetry.latestModel);
     const turnWindow =
@@ -366,7 +477,6 @@ export function buildWaveLiveTelemetry(
       telemetry.modelContextWindow > 0
         ? Math.round(telemetry.modelContextWindow)
         : undefined;
-    const sortKey = turn.endedAt ?? turn.startedAt;
     if (turnModel !== undefined) {
       if (sortKey >= contextLatestModelSortKey) {
         contextLatestModelSortKey = sortKey;
@@ -382,8 +492,11 @@ export function buildWaveLiveTelemetry(
   }
 
   const fallbackWatermarkModel = hasExplicitContextScope ? contextLatestModel : latestModel;
-  const fallbackWatermarkSpec =
-    fallbackWatermarkModel === undefined ? undefined : lookupModelSpec(fallbackWatermarkModel);
+  const fallbackWatermarkWindow = resolveEffectiveContextWindow({
+    model: fallbackWatermarkModel,
+    explicitWindow: hasExplicitContextScope ? contextLatestModelWindow : latestModelContextWindow,
+    observedContextTokens: latestRawContextTokens,
+  });
 
   let bottleneck:
     | {
@@ -401,16 +514,18 @@ export function buildWaveLiveTelemetry(
       continue;
     }
     const turnModel = nonEmptyText(telemetry.latestModel) ?? fallbackWatermarkModel;
-    const turnSpec =
-      (turnModel === undefined ? undefined : lookupModelSpec(turnModel)) ?? fallbackWatermarkSpec;
     const explicitTurnWindow =
       telemetry.modelContextWindow !== undefined &&
       Number.isFinite(telemetry.modelContextWindow) &&
       telemetry.modelContextWindow > 0
         ? Math.round(telemetry.modelContextWindow)
         : undefined;
-    const turnWindowTokens = explicitTurnWindow ?? turnSpec?.contextWindow;
     const ctxTokens = telemetry.latestContextTokens;
+    const turnWindowTokens = resolveEffectiveContextWindow({
+      ...(turnModel === undefined ? {} : { model: turnModel }),
+      ...(explicitTurnWindow === undefined ? {} : { explicitWindow: explicitTurnWindow }),
+      ...(ctxTokens === undefined ? {} : { observedContextTokens: ctxTokens }),
+    });
     if (
       ctxTokens !== undefined &&
       ctxTokens > 0 &&
@@ -438,17 +553,13 @@ export function buildWaveLiveTelemetry(
   }
 
   const estimatedCostUsd = hasKnownCost ? Number(costSum.toFixed(4)) : undefined;
-  const latestContextTokens = bottleneck?.contextTokens ?? maxRawContextTokens;
-  const contextWindowTokens = hasExplicitContextScope
-    ? (bottleneck?.windowTokens ?? contextLatestModelWindow ?? fallbackWatermarkSpec?.contextWindow)
-    : (bottleneck?.windowTokens ?? latestModelContextWindow ?? latestSpec?.contextWindow);
+  const latestContextTokens = bottleneck?.contextTokens ?? latestRawContextTokens;
+  const contextWindowTokens = bottleneck?.windowTokens ?? fallbackWatermarkWindow;
   const contextFillRatio =
     bottleneck !== undefined
       ? Math.min(1, Number(bottleneck.rawRatio.toFixed(4)))
       : undefined;
   const model = bottleneck?.model ?? contextLatestModel ?? latestModel;
-
-  const budgetAlert = evaluateWaveBudgetAlert(contextFillRatio);
 
   return {
     inputTokens,
@@ -460,6 +571,5 @@ export function buildWaveLiveTelemetry(
     ...(contextWindowTokens === undefined ? {} : { contextWindowTokens }),
     ...(contextFillRatio === undefined ? {} : { contextFillRatio }),
     ...(model === undefined ? {} : { model }),
-    ...(budgetAlert === undefined ? {} : { budgetAlert }),
   };
 }

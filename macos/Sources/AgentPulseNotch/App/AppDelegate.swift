@@ -370,7 +370,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button else { return }
         statusBarPopoverController?.toggle(relativeTo: button)
         if statusBarPopoverController?.isShown == true {
-            DispatchQueue.main.async { [weak self] in
+            // 延后到面板弹簧微弹落定后再静默预热设置窗，避免主线程首帧卡顿吃掉入场动效。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                 self?.settingsWindowController.preloadWindowIfNeeded()
             }
         }

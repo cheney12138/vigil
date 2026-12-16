@@ -316,15 +316,14 @@ struct WaveTimelineSection: View {
             ? PulsePalette.bodyText
             : (step.isFailed ? PulsePalette.coral.opacity(0.92) : PulsePalette.secondaryText)
 
-        return HStack(alignment: .top, spacing: 6) {
-            Image(systemName: timelineIcon(step))
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 12, alignment: .center)
-                .padding(.top, 2)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: timelineIcon(step))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 12, alignment: .center)
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
+                HStack(alignment: .center, spacing: 5) {
                     Text(timelineLabel(step))
                         .font(labelFont)
                         .foregroundStyle(labelColor)
@@ -370,14 +369,15 @@ struct WaveTimelineSection: View {
                         )
                     }
                 }
+            }
 
-                if let detail = timelineDetail(step) {
-                    Text(detail)
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
+            if let detail = timelineDetail(step) {
+                Text(detail)
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.leading, 18)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -600,6 +600,7 @@ struct WaveCodeChangesSection: View {
     var silentRisk: SilentRiskReport? = nil
     var isVerifiedDelivery: Bool = true
     var isSandboxBlocked: Bool = false
+    var suppressUnverifiedBadge: Bool = false
     var canRollbackFiles: Bool = false
     var isCheckpointBusy: Bool = false
     var onRollbackFile: ((String) -> Void)? = nil
@@ -876,7 +877,7 @@ struct WaveCodeChangesSection: View {
                         .fixedSize()
                 }
             }
-        } else if !partitioned.unverifiedFiles.isEmpty {
+        } else if !partitioned.unverifiedFiles.isEmpty && !suppressUnverifiedBadge {
             let tint = PulsePalette.warn
             let iconName = isSandbox ? "lock.shield.fill" : "clock.badge.questionmark"
 
@@ -1689,7 +1690,13 @@ struct WaveSubtasksSection: View {
     var traceFeedbackLookup: ((String) -> String?)? = nil
     var onFetchTraceDetail: ((String) -> Void)? = nil
     var onSubmitTraceFeedback: ((String, String) -> Void)? = nil
+    var onOpenTopologyDrilldown: ((String?) -> Void)? = nil
+    @State private var hoveredDotNodeId: String? = nil
+    @State private var isTopRowHovered = false
+    @State private var copiedAnomalyPrompt = false
+    @State private var copyAnomalyResetTask: Task<Void, Never>? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilDrawerVisible) private var drawerVisible
 
     struct SubtaskRow: Identifiable {
         let id: String
@@ -1915,6 +1922,53 @@ struct WaveSubtasksSection: View {
 
     // MARK: - M6 Multi-Lead Topology Helpers
 
+    struct TopologyBucketSummary: Equatable, Sendable {
+        let anomalyCount: Int
+        let runningCount: Int
+        let doneCount: Int
+    }
+
+    static func shouldUseBucketSummary(for childCount: Int) -> Bool {
+        childCount > 6
+    }
+
+    static func summarizeNodeBuckets(
+        for nodes: [AgentTopologyNode],
+        traceFeedbackLookup: ((String) -> String?)? = nil
+    ) -> TopologyBucketSummary {
+        var anomalyCount = 0
+        var runningCount = 0
+        var doneCount = 0
+
+        for node in nodes {
+            let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
+                node,
+                traceFeedbackLookup: traceFeedbackLookup
+            )
+            let hasAnomaly = !isFP && (
+                node.status == .stalled
+                    || node.status == .failed
+                    || TopologyNodeVisuals.hasConflict(node)
+                    || node.reconciliation.verdict == .unverifiedClaim
+                    || node.reconciliation.verdict == .failingClaim
+                    || node.attribution.isBottleneck
+            )
+            if hasAnomaly {
+                anomalyCount += 1
+            } else if node.status == .running || node.status == .waitingUser || node.status == .slow {
+                runningCount += 1
+            } else {
+                doneCount += 1
+            }
+        }
+
+        return TopologyBucketSummary(
+            anomalyCount: anomalyCount,
+            runningCount: runningCount,
+            doneCount: doneCount
+        )
+    }
+
     static func activeTopology(for wave: WorkWave) -> AgentTopologyTree? {
         guard let topology = wave.topology, topology.nodes.count >= 2 else { return nil }
         return topology
@@ -1925,6 +1979,46 @@ struct WaveSubtasksSection: View {
         _ = topology
         _ = waveIsRunning
         return false
+    }
+
+    /// 少量直显折中：仅当波次运行中、无嵌套（maxDepth == 1）且子节点为 1~2 个时在主卡直接透出单行进度。
+    static func shouldInlineSmallRunning(_ topology: AgentTopologyTree, waveIsRunning: Bool) -> Bool {
+        guard waveIsRunning, topology.summary.maxDepth == 1 else { return false }
+        let maxNodeDepth = topology.nodes.map(\.depth).max() ?? 0
+        guard maxNodeDepth == 1 else { return false }
+        let childNodes = topology.nodes.filter { $0.depth > 0 }
+        return (1...2).contains(childNodes.count)
+    }
+
+    /// 按严格优先级提取唯一最高优异常节点（卡住/失败/撞车 > 未验真/校验失败 > 瓶颈/慢 > 待确认），全健康返回 nil。
+    static func primaryAnomalyNode(in topology: AgentTopologyTree) -> AgentTopologyNode? {
+        let candidates = topology.nodes.filter { $0.depth > 0 }
+        if let severe = candidates.first(where: {
+            $0.status == .stalled || $0.status == .failed || !($0.conflictingFiles ?? []).isEmpty
+        }) {
+            return severe
+        }
+        if let failing = candidates.first(where: { $0.reconciliation.verdict == .failingClaim }) {
+            return failing
+        }
+        if let unverified = candidates.first(where: { $0.reconciliation.verdict == .unverifiedClaim }) {
+            return unverified
+        }
+        if let bottleneck = candidates.first(where: { $0.attribution.isBottleneck || $0.status == .slow }) {
+            return bottleneck
+        }
+        if let waiting = candidates.first(where: { $0.status == .waitingUser }) {
+            return waiting
+        }
+        return nil
+    }
+
+    /// 格式化拓扑结构标（如 `1→2` / `1→4 嵌套`）。
+    static func formatTopologyShapeTag(_ topology: AgentTopologyTree) -> String {
+        let childCount = topology.nodes.filter { $0.depth > 0 }.count
+        let count = childCount > 0 ? childCount : max(0, topology.nodes.count - 1)
+        let maxDepth = max(topology.summary.maxDepth, topology.nodes.map(\.depth).max() ?? 0)
+        return maxDepth >= 2 ? "1→\(count) 嵌套" : "1→\(count)"
     }
 
     static func shouldShowRemediationAction(for node: AgentTopologyNode) -> Bool {
@@ -2034,95 +2128,56 @@ struct WaveSubtasksSection: View {
 
     @ViewBuilder
     private func topologyBody(_ topology: AgentTopologyTree) -> some View {
-        let summary = topology.summary
-        let childNodes = topology.nodes.filter { $0.kind != .orchestrator }
-        let countedNodes = childNodes.isEmpty ? topology.nodes : childNodes
-        let totalCount = countedNodes.count
-        let runningCount = countedNodes.filter {
-            $0.status == .running || $0.status == .slow || $0.status == .waitingUser
-        }.count
-        let stalledCount = countedNodes.filter { $0.status == .stalled }.count
-        let doneCount = countedNodes.filter { $0.status == .done }.count
-        let iconTint: Color = (summary.stalledNodes > 0 || summary.discrepancyNodes > 0)
-            ? PulsePalette.coral
-            : (summary.bottleneckNodeId != nil
-                ? PulsePalette.amber
-                : ((runningCount > 0 || summary.runningNodes > 0) ? PulsePalette.sky : PulsePalette.secondaryText))
+        let childNodes = topology.nodes.filter { $0.depth > 0 }
+        let displayDots = childNodes.isEmpty ? topology.nodes : childNodes
+        let inlineSmall = Self.shouldInlineSmallRunning(topology, waveIsRunning: wave.isRunning)
+        let rawAnomaly = inlineSmall ? nil : Self.primaryAnomalyNode(in: topology)
+        let activeAnomaly: AgentTopologyNode? = {
+            guard let rawAnomaly else { return nil }
+            let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
+                rawAnomaly,
+                traceFeedbackLookup: traceFeedbackLookup
+            )
+            return isFP ? nil : rawAnomaly
+        }()
+        let lineSpecs = TopologyTreeLineSpec.computeTreeLineSpecs(for: topology.nodes)
+        let specById = Dictionary(uniqueKeysWithValues: lineSpecs.map { ($0.nodeId, $0) })
+        let hoveredNode = hoveredDotNodeId.flatMap { id in displayDots.first(where: { $0.id == id }) }
+        let shapeTag = Self.formatTopologyShapeTag(topology)
 
-        WaveDisclosureCard(
-            icon: "square.stack.3d.up",
-            iconTint: iconTint,
-            isExpanded: isExpanded,
-            helpText: isExpanded ? "收起子任务列表" : "展开子任务列表",
-            onToggle: {
-                withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
-                    overrideExpanded = !isExpanded
-                }
-            }
-        ) {
-            HStack(spacing: 5) {
-                Text("子任务")
-                    .font(NotchTypography.sectionHeader)
-                    .foregroundStyle(Color.white.opacity(0.84))
-                    .fixedSize()
+        VStack(alignment: .leading, spacing: 0) {
+            topologyTopStrip(
+                topology: topology,
+                displayDots: displayDots,
+                inlineSmall: inlineSmall,
+                activeAnomaly: activeAnomaly,
+                hoveredNode: hoveredNode,
+                shapeTag: shapeTag
+            )
 
-                if runningCount > 0 {
-                    Text("· \(runningCount) 运行中")
-                        .font(NotchTypography.rowSecondaryStrong)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.sky)
-                        .fixedSize()
-                }
+            if inlineSmall {
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 0.5)
 
-                if doneCount > 0 {
-                    Text(runningCount > 0 || stalledCount > 0 || doneCount < totalCount
-                         ? "· \(doneCount)/\(totalCount) 完成"
-                         : "· \(doneCount) 已完成")
-                        .font(NotchTypography.rowSecondary)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .fixedSize()
-                } else if runningCount == 0 && stalledCount == 0 {
-                    Text("· 共 \(totalCount) 项")
-                        .font(NotchTypography.rowSecondary)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .fixedSize()
-                }
-
-                if stalledCount > 0 || summary.stalledNodes > 0 {
-                    topologyHeaderPill("\(max(stalledCount, summary.stalledNodes)) 卡住", tint: PulsePalette.coral)
-                } else if summary.bottleneckNodeId != nil {
-                    topologyHeaderPill("有拖慢", tint: PulsePalette.amber)
-                }
-
-                if summary.discrepancyNodes > 0 {
-                    topologyHeaderPill("\(summary.discrepancyNodes) 未验真", tint: PulsePalette.coral)
-                }
-            }
-        } content: {
-            VStack(alignment: .leading, spacing: 4) {
-                if let bottleneckSummary = summary.bottleneckSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !bottleneckSummary.isEmpty {
-                    let accent = summary.stalledNodes > 0 ? PulsePalette.coral : PulsePalette.amber
-                    HStack(spacing: 6) {
-                        RoundedRectangle(cornerRadius: 1, style: .continuous)
-                            .fill(accent)
-                            .frame(width: 2, height: 11)
-                        Text(bottleneckSummary)
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.bodyText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(displayDots) { node in
+                        inlineSmallRunningRow(node: node, spec: specById[node.id])
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.white.opacity(0.035))
-                    )
                 }
+                .padding(.vertical, 3)
+            } else if let anomaly = activeAnomaly {
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 0.5)
+
+                pinnedAnomalyRow(anomaly)
+            }
+
+            if onOpenTopologyDrilldown == nil && isExpanded {
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 0.5)
 
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(topology.nodes) { node in
@@ -2137,7 +2192,546 @@ struct WaveSubtasksSection: View {
                         )
                     }
                 }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
             }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.white.opacity(0.032))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.white.opacity(0.075), lineWidth: 0.5)
+        )
+        .onChange(of: drawerVisible) { _, visible in
+            if !visible {
+                hoveredDotNodeId = nil
+            }
+        }
+        .onDisappear {
+            copyAnomalyResetTask?.cancel()
+            copyAnomalyResetTask = nil
+        }
+    }
+
+    private func topologyTopStrip(
+        topology: AgentTopologyTree,
+        displayDots: [AgentTopologyNode],
+        inlineSmall: Bool,
+        activeAnomaly: AgentTopologyNode?,
+        hoveredNode: AgentTopologyNode?,
+        shapeTag: String
+    ) -> some View {
+        let runningCount = displayDots.filter {
+            $0.status == .running || $0.status == .slow || $0.status == .waitingUser
+        }.count
+        let iconTint: Color = {
+            if let activeAnomaly {
+                return TopologyNodeVisuals.accentColor(for: activeAnomaly)
+            }
+            if wave.isRunning || runningCount > 0 {
+                return PulsePalette.sky
+            }
+            return PulsePalette.mutedSage
+        }()
+
+        return ZStack {
+            Button {
+                triggerOpenDrilldown(focusNodeId: activeAnomaly?.id)
+            } label: {
+                Color.clear
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .onHover { hovering in
+                withAnimation(reduceMotion ? nil : NotchMotion.hover) {
+                    isTopRowHovered = hovering
+                }
+            }
+            .help("在卡片内查看因果拓扑详情")
+
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(iconTint)
+                    .frame(width: 12, alignment: .center)
+
+                Text("子任务拓扑")
+                    .font(NotchTypography.sectionHeader)
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .fixedSize()
+
+                Text(shapeTag)
+                    .font(NotchTypography.microBadgeMono)
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                    )
+                    .fixedSize()
+
+                if Self.shouldUseBucketSummary(for: displayDots.count) {
+                    bucketSummaryStrip(nodes: displayDots, activeAnomaly: activeAnomaly)
+                } else {
+                    miniDotStrip(nodes: displayDots)
+                }
+
+                Group {
+                    if let hovered = hoveredNode {
+                        let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
+                            hovered,
+                            traceFeedbackLookup: traceFeedbackLookup
+                        )
+                        let statusText = TopologyNodeVisuals.shortStatusLabel(for: hovered, markedFalsePositive: isFP)
+                        let statusColor = TopologyNodeVisuals.accentColor(for: hovered, markedFalsePositive: isFP)
+                        let elapsed = Self.formatCompactTopologyDuration(hovered.attribution.elapsedMs)
+                        let pct = Int((min(1.0, max(0.0, hovered.attribution.durationShare)) * 100.0).rounded())
+                        HStack(spacing: 4) {
+                            Text(statusText)
+                                .font(NotchTypography.microBadgeBold)
+                                .foregroundStyle(statusColor)
+                                .fixedSize()
+                            Text(readableWaveText(hovered.label) ?? hovered.label)
+                                .font(NotchTypography.rowSecondaryStrong)
+                                .foregroundStyle(PulsePalette.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Text("· \(elapsed) (\(pct)%)")
+                                .font(NotchTypography.microBadgeMono)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .fixedSize()
+                        }
+                    } else if let anomaly = activeAnomaly {
+                        topologySummaryAnomalyPill(for: anomaly)
+                    } else if wave.isRunning {
+                        let doneCount = displayDots.filter { $0.status == .done }.count
+                        let liveLabel: String = {
+                            if runningCount > 0 && doneCount > 0 {
+                                return "\(runningCount) 运行 · \(doneCount) 完成"
+                            }
+                            if runningCount > 0 {
+                                return "\(runningCount) 运行中"
+                            }
+                            return "子任务已完成"
+                        }()
+                        Text(liveLabel)
+                            .font(NotchTypography.rowSecondary)
+                            .monospacedDigit()
+                            .foregroundStyle(runningCount > 0 ? PulsePalette.sky : PulsePalette.mutedSage)
+                            .lineLimit(1)
+                    } else {
+                        Text("全部已验真")
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.mutedSage)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .allowsHitTesting(false)
+
+                HStack(spacing: 2) {
+                    Text(inlineSmall ? "拓扑" : "详情")
+                        .font(NotchTypography.rowSecondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundStyle(PulsePalette.sky)
+                .fixedSize()
+                .allowsHitTesting(false)
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34, maxHeight: 34)
+        }
+        .background(Color.white.opacity(isTopRowHovered ? 0.045 : 0.0))
+    }
+
+    private func bucketSummaryStrip(
+        nodes: [AgentTopologyNode],
+        activeAnomaly: AgentTopologyNode?
+    ) -> some View {
+        let summary = Self.summarizeNodeBuckets(for: nodes, traceFeedbackLookup: traceFeedbackLookup)
+        let hasSevereAnomaly = nodes.contains { node in
+            let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
+                node,
+                traceFeedbackLookup: traceFeedbackLookup
+            )
+            return TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isFP)
+        }
+        let anomalyTint = hasSevereAnomaly ? PulsePalette.coral : PulsePalette.amber
+        let runningFocusId = nodes.first(where: {
+            $0.status == .running || $0.status == .waitingUser || $0.status == .slow
+        })?.id ?? activeAnomaly?.id
+
+        return HStack(spacing: 4) {
+            if summary.anomalyCount > 0 {
+                bucketSummaryCapsule(
+                    count: summary.anomalyCount,
+                    label: "异常",
+                    tint: anomalyTint,
+                    focusNodeId: activeAnomaly?.id
+                )
+            }
+            if summary.runningCount > 0 {
+                bucketSummaryCapsule(
+                    count: summary.runningCount,
+                    label: "运行",
+                    tint: PulsePalette.sky,
+                    focusNodeId: runningFocusId
+                )
+            }
+            if summary.doneCount > 0 {
+                bucketSummaryCapsule(
+                    count: summary.doneCount,
+                    label: "完成",
+                    tint: PulsePalette.mutedSage,
+                    focusNodeId: activeAnomaly?.id
+                )
+            }
+        }
+        .fixedSize()
+    }
+
+    private func bucketSummaryCapsule(
+        count: Int,
+        label: String,
+        tint: Color,
+        focusNodeId: String?
+    ) -> some View {
+        Button {
+            triggerOpenDrilldown(focusNodeId: focusNodeId)
+        } label: {
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 5, height: 5)
+                Text("\(count) \(label)")
+                    .font(NotchTypography.microBadgeMono)
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(tint.opacity(0.13))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(tint.opacity(0.24), lineWidth: 0.5)
+            )
+            .contentShape(Capsule(style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+    }
+
+    private func miniDotStrip(nodes: [AgentTopologyNode]) -> some View {
+        let visibleNodes = Array(nodes.prefix(10))
+        let overflowCount = max(0, nodes.count - visibleNodes.count)
+        let hasAnimatedNode = visibleNodes.contains { node in
+            let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
+                node,
+                traceFeedbackLookup: traceFeedbackLookup
+            )
+            return TopologyNodeVisuals.motionMode(for: node, markedFalsePositive: isFP) != .still
+        }
+        let shouldAnimateStrip = drawerVisible && !reduceMotion && hasAnimatedNode
+
+        return Group {
+            if shouldAnimateStrip {
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+                    miniDotStripContent(
+                        visibleNodes: visibleNodes,
+                        overflowCount: overflowCount,
+                        pulseTime: timeline.date.timeIntervalSinceReferenceDate
+                    )
+                }
+            } else {
+                miniDotStripContent(
+                    visibleNodes: visibleNodes,
+                    overflowCount: overflowCount,
+                    pulseTime: nil
+                )
+            }
+        }
+        .fixedSize()
+    }
+
+    private func miniDotStripContent(
+        visibleNodes: [AgentTopologyNode],
+        overflowCount: Int,
+        pulseTime: TimeInterval?
+    ) -> some View {
+        HStack(spacing: 3) {
+            ForEach(Array(visibleNodes.enumerated()), id: \.element.id) { index, node in
+                let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
+                    node,
+                    traceFeedbackLookup: traceFeedbackLookup
+                )
+                let dotColor = TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isFP)
+                let motion = TopologyNodeVisuals.motionMode(for: node, markedFalsePositive: isFP)
+                let statusText = TopologyNodeVisuals.shortStatusLabel(for: node, markedFalsePositive: isFP)
+                let isDotHovered = hoveredDotNodeId == node.id
+
+                Button {
+                    triggerOpenDrilldown(focusNodeId: node.id)
+                } label: {
+                    ZStack {
+                        if isDotHovered {
+                            Circle()
+                                .fill(dotColor.opacity(0.16))
+                                .frame(width: 14, height: 14)
+                        }
+                        TopologyPulseIndicator(
+                            color: dotColor,
+                            coreDiameter: motion == .urgentAlertPulse ? 6.0 : 5.5,
+                            maxRingDiameter: 12.5,
+                            motionMode: motion,
+                            time: pulseTime,
+                            phaseOffset: Double(index) * 0.27,
+                            hollow: node.status == .aborted
+                        )
+                        .scaleEffect(isDotHovered && !reduceMotion ? 1.14 : 1.0)
+                    }
+                    .frame(width: 14, height: 16)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .onHover { hovering in
+                    withAnimation(reduceMotion ? nil : NotchMotion.hover) {
+                        if hovering {
+                            hoveredDotNodeId = node.id
+                        } else if hoveredDotNodeId == node.id {
+                            hoveredDotNodeId = nil
+                        }
+                    }
+                }
+                .help("\(statusText) · \(readableWaveText(node.label) ?? node.label) · \(Self.formatCompactTopologyDuration(node.attribution.elapsedMs))")
+            }
+
+            if overflowCount > 0 {
+                Text("+\(overflowCount)")
+                    .font(NotchTypography.microBadgeMono)
+                    .foregroundStyle(PulsePalette.metaText)
+                    .padding(.leading, 2)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(0.032))
+                if visibleNodes.count > 1 {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.09))
+                        .frame(height: 1)
+                        .padding(.horizontal, 12)
+                }
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(PulsePalette.hairline, lineWidth: 0.5)
+        )
+    }
+
+    @ViewBuilder
+    private func topologySummaryAnomalyPill(for node: AgentTopologyNode) -> some View {
+        if !(node.conflictingFiles ?? []).isEmpty {
+            topologyHeaderPill("1 冲突", tint: PulsePalette.coral)
+        } else if node.reconciliation.verdict == .failingClaim {
+            topologyHeaderPill("1 校验失败", tint: PulsePalette.coral)
+        } else if node.status == .stalled || node.status == .failed {
+            topologyHeaderPill("1 卡住", tint: PulsePalette.coral)
+        } else if node.reconciliation.verdict == .unverifiedClaim {
+            topologyHeaderPill("1 未验真", tint: PulsePalette.amber)
+        } else if node.attribution.isBottleneck || node.status == .slow {
+            topologyHeaderPill("有拖慢", tint: PulsePalette.amber)
+        } else {
+            topologyHeaderPill("待确认", tint: PulsePalette.amber)
+        }
+    }
+
+    private func inlineSmallRunningRow(node: AgentTopologyNode, spec: TopologyTreeLineSpec?) -> some View {
+        let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
+            node,
+            traceFeedbackLookup: traceFeedbackLookup
+        )
+        let barColor = node.attribution.isCriticalPath
+            ? TopologyNodeVisuals.criticalBranchColor(for: node, markedFalsePositive: isFP)
+            : Color.white.opacity(0.35)
+        let shareClamped = min(1.0, max(0.0, node.attribution.durationShare))
+        let reason = TopologyNodeVisuals.primaryReasonText(for: node)
+
+        return Button {
+            triggerOpenDrilldown(focusNodeId: node.id)
+        } label: {
+            HStack(alignment: .center, spacing: 5) {
+                if let spec, spec.depth > 0 {
+                    TopologyTreeBranchGuide(
+                        spec: spec,
+                        criticalColor: TopologyNodeVisuals.criticalBranchColor(for: node, markedFalsePositive: isFP),
+                        elbowY: 14
+                    )
+                    .frame(height: 28)
+                }
+
+                TopologyNodeVisuals.statusGlyph(for: node, markedFalsePositive: isFP)
+
+                Text(readableWaveText(node.label) ?? node.label)
+                    .font(NotchTypography.rowPrimary)
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let reason {
+                    Text("· \(reason)")
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .foregroundStyle(PulsePalette.metaText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 6) {
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                        if shareClamped > 0 {
+                            Capsule(style: .continuous)
+                                .fill(barColor)
+                                .frame(width: max(2, 36 * shareClamped))
+                        }
+                    }
+                    .frame(width: 36, height: 3)
+
+                    Text(Self.formatCompactTopologyDuration(node.attribution.elapsedMs))
+                        .font(NotchTypography.microBadgeMono)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .frame(minWidth: 34, alignment: .trailing)
+                }
+                .fixedSize()
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+    }
+
+    private func pinnedAnomalyRow(_ node: AgentTopologyNode) -> some View {
+        let accent = TopologyNodeVisuals.accentColor(for: node)
+        let reason = TopologyNodeVisuals.primaryReasonText(for: node)
+        let showCopy = Self.shouldShowRemediationAction(for: node)
+        let prompt = node.remediationPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        return HStack(alignment: .center, spacing: 8) {
+            Button {
+                triggerOpenDrilldown(focusNodeId: node.id)
+            } label: {
+                HStack(alignment: .center, spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(accent)
+                        .frame(width: 3, height: 24)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(readableWaveText(node.label) ?? node.label)
+                                .font(NotchTypography.rowPrimaryStrong)
+                                .foregroundStyle(PulsePalette.primaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            TopologyNodeVisuals.statusPills(for: node)
+                        }
+
+                        if let reason {
+                            Text(reason)
+                                .font(NotchTypography.rowSecondaryRegular)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+
+            if showCopy, !prompt.isEmpty {
+                Button {
+                    triggerCopyAnomalyPrompt(prompt)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: copiedAnomalyPrompt ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(copiedAnomalyPrompt ? "已复制" : "复制纠偏")
+                            .font(NotchTypography.microBadgeMedium)
+                    }
+                    .foregroundStyle(copiedAnomalyPrompt ? PulsePalette.emerald : PulsePalette.amber)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill((copiedAnomalyPrompt ? PulsePalette.emerald : PulsePalette.amber).opacity(0.18))
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .fixedSize()
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .help("复制纠偏指令，贴给主控精准处理")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color.white.opacity(0.025))
+    }
+
+    private func triggerOpenDrilldown(focusNodeId: String?) {
+        if let onOpenTopologyDrilldown {
+            onOpenTopologyDrilldown(focusNodeId)
+        } else {
+            withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+                overrideExpanded = !isExpanded
+            }
+        }
+    }
+
+    private func triggerCopyAnomalyPrompt(_ prompt: String) {
+        if let onCopyRemediation {
+            onCopyRemediation(prompt)
+        } else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(prompt, forType: .string)
+        }
+        copiedAnomalyPrompt = true
+        copyAnomalyResetTask?.cancel()
+        copyAnomalyResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            copiedAnomalyPrompt = false
         }
     }
 
@@ -2302,7 +2896,7 @@ private struct WaveTopologyNodeRowView: View {
     }
 
     var body: some View {
-        let clampedDepth = min(max(0, node.depth), 4)
+        let clampedDepth = min(max(0, node.depth), 3)
         let indentWidth = CGFloat(clampedDepth) * 14
         let hasConflicts = !(node.conflictingFiles ?? []).isEmpty
 
@@ -2314,6 +2908,20 @@ private struct WaveTopologyNodeRowView: View {
                 }
 
                 statusGlyph
+
+                if let depthBadge = TopologyNodeVisuals.depthBadgeText(for: node.depth) {
+                    Text(depthBadge)
+                        .font(NotchTypography.microBadgeMono)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.sky)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(PulsePalette.sky.opacity(0.14))
+                        )
+                        .fixedSize()
+                }
 
                 Text(readableWaveText(node.label) ?? node.label)
                     .font(node.depth == 0 ? NotchTypography.rowPrimaryStrong : NotchTypography.rowPrimary)

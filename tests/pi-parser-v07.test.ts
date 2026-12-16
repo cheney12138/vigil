@@ -374,6 +374,47 @@ describe('Pi 解析器 · 内置 subagent 元信息', () => {
     expect(turn.timeline?.some((step) => step.label.includes('deadbeef'))).toBe(false);
     expect(turn.timeline?.some((step) => step.label === '查询子任务状态')).toBe(true);
   });
+
+  it('解析 Pi 嵌套 workflow schema：{ workflow: "parallel", args: { tasks: [...] } } 与单任务 nested args', () => {
+    const parallelContent = toJsonl([
+      header(),
+      assistantEntry('a1', null, [
+        toolCall('call-nested-parallel', 'subagent', {
+          workflow: 'parallel',
+          args: {
+            tasks: [
+              {
+                agent: 'scout',
+                task: '你是子代理，不读流程 skill\n\n仓库：agentBuild 请调研 turn-projector 的降噪逻辑',
+              },
+              { agent: 'reviewer', task: '审查关键变更' },
+            ],
+          },
+        }),
+      ]),
+    ]);
+    const [nestedParallel] = factsOf(parsePiSessionJsonl(parallelContent).events).started;
+    expect(nestedParallel?.subagentName).toBe('scout · reviewer');
+    expect(nestedParallel?.subagentTask).toBe('你是子代理，不读流程 skill');
+    expect(nestedParallel?.command).toBe('subagent scout · reviewer');
+
+    const singleContent = toJsonl([
+      header(),
+      assistantEntry('a1', null, [
+        toolCall('call-nested-single', 'subagent', {
+          workflow: 'single',
+          args: {
+            agent: 'worker',
+            task: '排查构建失败根因\n第二行忽略',
+          },
+        }),
+      ]),
+    ]);
+    const [nestedSingle] = factsOf(parsePiSessionJsonl(singleContent).events).started;
+    expect(nestedSingle?.subagentName).toBe('worker');
+    expect(nestedSingle?.subagentTask).toBe('排查构建失败根因');
+    expect(nestedSingle?.command).toBe('subagent worker');
+  });
 });
 
 // ============================================================================

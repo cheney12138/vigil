@@ -137,8 +137,9 @@ enum NotchMotion {
     static let press: Animation = .spring(response: 0.18, dampingFraction: 0.84)
     static let stateChange: Animation = .spring(response: 0.24, dampingFraction: 0.88)
     static let panelExpand: Animation = .spring(response: 0.36, dampingFraction: 0.84)
-    static let panelCollapse: Animation = .spring(response: 0.22, dampingFraction: 0.90)
-    static let contentResize: Animation = .spring(response: 0.28, dampingFraction: 0.88)
+    static let panelCollapse: Animation = .spring(response: 0.20, dampingFraction: 0.92)
+    static let drawerCollapseFade: Animation = .easeOut(duration: 0.10)
+    static let contentResize: Animation = .spring(response: 0.22, dampingFraction: 0.92)
 }
 
 /// 灵动岛统一 6 级整数 pt 字阶（彻底消除 `.5pt` 碎片与 `<= 8pt` 不可读文字）。

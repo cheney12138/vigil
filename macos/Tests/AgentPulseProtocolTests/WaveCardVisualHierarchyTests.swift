@@ -169,10 +169,96 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
         XCTAssertEqual(plainMode, .idle(verified: false))
         XCTAssertEqual(plainMode.statusLabel, "当前平稳待命")
 
-        // 任务结束且无待确认时隐藏静态平线；运行中或待确认时展示活体动态心电图
+        // 任务结束且无待确认时隐藏静态平线；运行中或待确认时仅在开关开启时展示活体动态心电图
         XCTAssertFalse(WaveCard.shouldShowInlinePulseMonitor(isRunning: false, isWaitingUser: false))
         XCTAssertTrue(WaveCard.shouldShowInlinePulseMonitor(isRunning: true, isWaitingUser: false))
         XCTAssertTrue(WaveCard.shouldShowInlinePulseMonitor(isRunning: false, isWaitingUser: true))
+        XCTAssertFalse(WaveCard.shouldShowInlinePulseMonitor(isRunning: true, isWaitingUser: false, isEnabled: false))
+        XCTAssertFalse(WaveCard.shouldShowInlinePulseMonitor(isRunning: false, isWaitingUser: true, isEnabled: false))
+
+        // 关闭示波时常规运行态提供简洁短标签，异常态与已结束态不重复补标签
+        XCTAssertEqual(WaveCard.compactLiveStatusLabel(for: .executingTool), "执行工具")
+        XCTAssertEqual(WaveCard.compactLiveStatusLabel(for: .thinking), "思考中")
+        XCTAssertEqual(WaveCard.compactLiveStatusLabel(for: .running), "进行中")
+        XCTAssertEqual(WaveCard.compactLiveStatusLabel(for: .done, isWaitingUser: true), "等待你确认")
+        XCTAssertNil(WaveCard.compactLiveStatusLabel(for: .stalled))
+        XCTAssertNil(WaveCard.compactLiveStatusLabel(for: .done))
+    }
+
+    @MainActor
+    func testShowInlinePulseMonitorPreferenceDefaultsOffPersistsAndResets() throws {
+        let suiteName = "WaveCardVisualHierarchyTests.pulseMonitor.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+
+        let store = PulseStore(
+            socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+        XCTAssertFalse(store.showInlinePulseMonitor)
+
+        store.setShowInlinePulseMonitor(true)
+        XCTAssertTrue(store.showInlinePulseMonitor)
+
+        let reloaded = PulseStore(
+            socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+        XCTAssertTrue(reloaded.showInlinePulseMonitor)
+
+        reloaded.setShowInlinePulseMonitor(false)
+        XCTAssertFalse(reloaded.showInlinePulseMonitor)
+
+        reloaded.setShowInlinePulseMonitor(true)
+        reloaded.resetPreferencesToDefaults()
+        XCTAssertFalse(reloaded.showInlinePulseMonitor)
+
+        let runningWave = try decodeWave("""
+        {
+          "id": "w-running-no-osc",
+          "mode": "single_turn",
+          "isRunning": true,
+          "startedAt": 1759260000000,
+          "agentTypes": ["antigravity"],
+          "primarySessionId": "s-running",
+          "health": "healthy",
+          "workers": [
+            { "sessionId": "s-running", "agentType": "antigravity", "liveState": "executing_tool" }
+          ]
+        }
+        """)
+        reloaded.setExpanded(true)
+        let card = WaveCard(store: reloaded, wave: runningWave, isFocusCard: true)
+            .frame(width: 480)
+        let renderer = ImageRenderer(content: card)
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.nsImage)
+
+        // 存量用户一次性迁移：即使旧配置里开启过示波或 Token 消耗，升级首次启动也会默认关闭；
+        // 之后用户手动重新开启则持久化保留。
+        let legacySuite = "WaveCardVisualHierarchyTests.legacyMigration.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        legacyDefaults.removePersistentDomain(forName: legacySuite)
+        legacyDefaults.set(true, forKey: VigilPreferenceKeys.showSessionTokenUsage)
+        legacyDefaults.set(true, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
+
+        let migratedStore = PulseStore(
+            socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
+            userDefaults: legacyDefaults
+        )
+        XCTAssertFalse(migratedStore.showSessionTokenUsage)
+        XCTAssertFalse(migratedStore.showInlinePulseMonitor)
+        XCTAssertTrue(legacyDefaults.bool(forKey: VigilPreferenceKeys.migratedCardDisplayOptionalMetricsOffV1))
+
+        migratedStore.setShowSessionTokenUsage(true)
+        migratedStore.setShowInlinePulseMonitor(true)
+
+        let afterOptInStore = PulseStore(
+            socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
+            userDefaults: legacyDefaults
+        )
+        XCTAssertTrue(afterOptInStore.showSessionTokenUsage)
+        XCTAssertTrue(afterOptInStore.showInlinePulseMonitor)
     }
 
     // MARK: - 4. 离屏 ImageRenderer 渲染验收
@@ -319,7 +405,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
         """)
 
         XCTAssertTrue(
-            WaveCard.shouldShowSessionHygieneRolloverStrip(
+            WaveCard.shouldShowSettledHygieneCallout(
                 wave: coldIdleSettledWave,
                 isFocusCard: true,
                 coldCacheAlertEnabled: true,
@@ -328,7 +414,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
             "闲置冷缓存激活且开启提醒时应展示卫生微条（顶栏不再重复显示垃圾桶）"
         )
         XCTAssertFalse(
-            WaveCard.shouldShowSessionHygieneRolloverStrip(
+            WaveCard.shouldShowSettledHygieneCallout(
                 wave: coldIdleSettledWave,
                 isFocusCard: true,
                 coldCacheAlertEnabled: true,
@@ -337,7 +423,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
             "已 snooze 时不应展示卫生微条"
         )
         XCTAssertFalse(
-            WaveCard.shouldShowSessionHygieneRolloverStrip(
+            WaveCard.shouldShowSettledHygieneCallout(
                 wave: coldIdleSettledWave,
                 isFocusCard: true,
                 coldCacheAlertEnabled: false,
@@ -346,7 +432,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
             "关闭冷缓存提醒且非 rolloverRecommended 时不应展示卫生微条"
         )
         XCTAssertFalse(
-            WaveCard.shouldShowSessionHygieneRolloverStrip(
+            WaveCard.shouldShowSettledHygieneCallout(
                 wave: coldIdleSettledWave,
                 isFocusCard: false,
                 coldCacheAlertEnabled: true,
@@ -380,13 +466,48 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
         }
         """)
         XCTAssertFalse(
-            WaveCard.shouldShowSessionHygieneRolloverStrip(
+            WaveCard.shouldShowSettledHygieneCallout(
                 wave: runningColdWave,
                 isFocusCard: true,
                 coldCacheAlertEnabled: true,
                 isSnoozed: false
             ),
             "运行中的波次不应展示结束态卫生微条"
+        )
+
+        let headlessColdWave = try decodeWave("""
+        {
+          "id": "w-cold-headless",
+          "mode": "single_turn",
+          "isRunning": false,
+          "executionSurface": "headless_orchestrated",
+          "sessionHygiene": {
+            "sessionId": "s-cold-headless",
+            "level": "watch",
+            "headline": "上下文 365K · 已闲置 14 分钟",
+            "summary": "上下文 365K · 已闲置 14 分钟",
+            "reasons": [
+              {
+                "code": "idle_cache_cold",
+                "severity": "warn",
+                "label": "长对话变冷",
+                "detail": "上下文 365K 已闲置 14 分钟"
+              }
+            ],
+            "compactionCount": 0,
+            "sessionAgeHours": 0.4,
+            "turnCount": 3
+          }
+        }
+        """)
+        XCTAssertFalse(
+            WaveCard.shouldShowSettledHygieneCallout(
+                wave: headlessColdWave,
+                isFocusCard: true,
+                coldCacheAlertEnabled: true,
+                isSnoozed: false
+            ),
+            "无头托管波次无本地窗口可粘贴摘要，不应展示换窗/冷缓存微条"
         )
     }
 
@@ -944,5 +1065,269 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
                 )
             }
         }
+    }
+
+    @MainActor
+    func testSettledDoneWaveNeverInheritsWorkspaceOrResidualStalledAlertStrip() throws {
+        let store = makeIsolatedStore()
+        store.setExpanded(true)
+
+        let staleStalledGuidance = try JSONDecoder().decode(
+            SteeringGuidance.self,
+            from: Data(
+                """
+                {
+                  "decision": "intervene",
+                  "headline": "当前步骤长时间无响应",
+                  "detail": "已超过 120s 无输出",
+                  "recommendedAction": "中断卡住命令",
+                  "steeringPrompt": "中断当前卡住的 git clone 并检查 SSH 凭证"
+                }
+                """.utf8
+            )
+        )
+
+        // 1. Completed focus wave (!isRunning, .done) even with stale wave/workspace stall banners MUST stay silent.
+        let doneWaveWithStaleResidual = try decodeWave("""
+        {
+          "id": "w-pi-done",
+          "mode": "single_turn",
+          "title": "重新克隆 train-server",
+          "summary": "克隆完成",
+          "isRunning": false,
+          "endedAt": 1759260050000,
+          "agentTypes": ["pi"],
+          "primarySessionId": "pi-train-1",
+          "health": "healthy",
+          "evidenceLevel": "static_only",
+          "activeAlertBanner": "当前步骤长时间无响应",
+          "activeGuardrail": {
+            "code": "stalled",
+            "severity": "red",
+            "proactiveBanner": true,
+            "reason": "当前步骤长时间无响应",
+            "steeringPrompt": "中断当前卡住的 git clone"
+          },
+          "steeringGuidance": {
+            "decision": "intervene",
+            "headline": "当前步骤长时间无响应",
+            "detail": "疑似卡住",
+            "recommendedAction": "中断并重试",
+            "steeringPrompt": "中断当前卡住的 git clone 并检查 SSH 凭证"
+          },
+          "workers": [
+            {
+              "sessionId": "pi-train-1",
+              "agentType": "pi",
+              "liveState": "idle",
+              "isRunning": false
+            }
+          ]
+        }
+        """)
+
+        let historicalStalledWave = try decodeWave("""
+        {
+          "id": "w-pi-hist-stalled",
+          "mode": "single_turn",
+          "isRunning": false,
+          "endedAt": 1759259900000,
+          "agentTypes": ["pi"],
+          "primarySessionId": "pi-train-old",
+          "health": "alert",
+          "activeAlertBanner": "当前步骤长时间无响应",
+          "steeringGuidance": {
+            "decision": "intervene",
+            "headline": "当前步骤长时间无响应",
+            "detail": "历史卡住",
+            "recommendedAction": "中断",
+            "steeringPrompt": "停止旧步骤"
+          }
+        }
+        """)
+
+        XCTAssertEqual(WaveCard.resolveStatusKind(for: doneWaveWithStaleResidual), .done)
+        XCTAssertTrue(WaveCard.isSettledCompletedWave(doneWaveWithStaleResidual))
+        XCTAssertFalse(WaveCard.shouldShowUnifiedRunningAlerts(for: doneWaveWithStaleResidual))
+        XCTAssertNil(
+            WaveCard.resolveFinishedAlertStripContent(
+                wave: doneWaveWithStaleResidual,
+                alertBannerFallback: "当前步骤长时间无响应",
+                guidanceFallback: staleStalledGuidance
+            ),
+            "「✓ 本轮已完成」卡片绝不能在下方挂载「当前步骤长时间无响应」+「复制纠偏指令」"
+        )
+
+        let staleWorkspace = WorkspaceSummary(
+            id: "ws-train-server",
+            projectName: "train-server-reclone",
+            cwd: "/Users/dev/work/train-server-reclone",
+            agentTypes: ["pi"],
+            primarySessionId: "pi-train-1",
+            isBusy: false,
+            activeWorkerCount: 0,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: 1_759_260_050_000,
+            headline: "本轮已完成",
+            waves: [doneWaveWithStaleResidual, historicalStalledWave],
+            steeringGuidance: staleStalledGuidance,
+            activeAlertBanner: "当前步骤长时间无响应"
+        )
+
+        let settledFallbacks = ExpandedDrawerView.resolvedRuntimeFallbacks(
+            for: doneWaveWithStaleResidual,
+            in: staleWorkspace,
+            isPrimaryWave: true
+        )
+        XCTAssertNil(settledFallbacks.alertBanner)
+        XCTAssertNil(settledFallbacks.guidance)
+
+        // 2. Settled aborted wave preserves genuine abort banner, while rejecting unrelated leaked runtime stall text.
+        let abortedWave = try decodeWave("""
+        {
+          "id": "w-pi-aborted",
+          "mode": "single_turn",
+          "isRunning": false,
+          "endedAt": 1759260060000,
+          "agentTypes": ["pi"],
+          "health": "alert",
+          "stopAttribution": {
+            "kind": "user_aborted",
+            "severity": "amber",
+            "label": "已中断"
+          }
+        }
+        """)
+        let abortStrip = try XCTUnwrap(
+            WaveCard.resolveFinishedAlertStripContent(
+                wave: abortedWave,
+                alertBannerFallback: "当前步骤长时间无响应",
+                guidanceFallback: staleStalledGuidance
+            )
+        )
+        XCTAssertEqual(abortStrip.reason, "任务已中断")
+        XCTAssertNil(abortStrip.steeringPrompt)
+
+        // 3. Actively running wave still receives workspace runtime fallback cleanly.
+        let runningHealthyWave = try decodeWave("""
+        {
+          "id": "w-pi-running",
+          "mode": "single_turn",
+          "isRunning": true,
+          "agentTypes": ["pi"],
+          "health": "watch"
+        }
+        """)
+        let runningWorkspace = WorkspaceSummary(
+            id: "ws-train-running",
+            projectName: "train-server-reclone",
+            cwd: "/Users/dev/work/train-server-reclone",
+            agentTypes: ["pi"],
+            primarySessionId: "pi-train-2",
+            isBusy: true,
+            activeWorkerCount: 1,
+            totalSessionCount: 1,
+            health: .alert,
+            lastActivityAt: 1_759_260_070_000,
+            headline: "执行中",
+            waves: [runningHealthyWave],
+            steeringGuidance: staleStalledGuidance,
+            activeAlertBanner: "当前步骤长时间无响应"
+        )
+        let runningFallbacks = ExpandedDrawerView.resolvedRuntimeFallbacks(
+            for: runningHealthyWave,
+            in: runningWorkspace,
+            isPrimaryWave: true
+        )
+        XCTAssertEqual(runningFallbacks.alertBanner, "当前步骤长时间无响应")
+        XCTAssertEqual(runningFallbacks.guidance?.steeringPrompt, staleStalledGuidance.steeringPrompt)
+
+        // 4. Offscreen render settled card & drawer cleanly without crash.
+        let cardRenderer = ImageRenderer(
+            content: WaveCard(store: store, wave: doneWaveWithStaleResidual, isFocusCard: true)
+                .frame(width: 460)
+                .background(Color.black)
+                .environment(\.colorScheme, .dark)
+        )
+        cardRenderer.scale = 2.0
+        XCTAssertNotNil(cardRenderer.cgImage)
+    }
+
+    func testActiveStalledWaveWithLegacyDeliveryReceiptKeepsTabRedAndCardAlertSynchronized() throws {
+        // 复现 TRA-1847 线上竞态：旧/异常快照同时带 stalled 红灯护栏和 premature verified_pass 时，
+        // 顶栏红点与卡内红框必须保持 1:1 严格一致——卡片必须展示 .stalled 红框，绝不能吞掉告警假装已通过。
+        let stalledWithReceipt = try decodeWave("""
+        {
+          "id": "w-tra-1847-stalled",
+          "mode": "single_turn",
+          "isRunning": false,
+          "agentTypes": ["pi"],
+          "primarySessionId": "pi-tra-1847",
+          "health": "alert",
+          "workers": [
+            {
+              "sessionId": "pi-tra-1847",
+              "agentType": "pi",
+              "liveState": "stalled",
+              "isRunning": false
+            }
+          ],
+          "deliveryReceipt": {
+            "verdict": "verified_pass",
+            "summary": "改 2 文件 · 验证通过",
+            "mutatedSourceFiles": 2
+          },
+          "activeGuardrail": {
+            "code": "stalled",
+            "severity": "red",
+            "proactiveBanner": true,
+            "reason": "python3 已运行 1m 11s（平时 <22s）· 进程静默挂起（CPU 0%）",
+            "steeringPrompt": "中止并排查阻塞"
+          }
+        }
+        """)
+
+        XCTAssertTrue(stalledWithReceipt.hasVisibleRedAlert())
+        XCTAssertEqual(WaveCard.resolveStatusKind(for: stalledWithReceipt), .stalled)
+        XCTAssertFalse(WaveCard.isSettledCompletedWave(stalledWithReceipt))
+        XCTAssertTrue(WaveCard.shouldShowUnifiedRunningAlerts(for: stalledWithReceipt))
+
+        // 反向不变量：若只是已结束波次残留了非红灯或已收口 idle 状态下的 stalled guardrail，顶栏绝不能无故亮红点
+        let settledWithStaleAmberGuardrail = try decodeWave("""
+        {
+          "id": "w-settled-stale-guardrail",
+          "mode": "single_turn",
+          "isRunning": false,
+          "endedAt": 1759260000000,
+          "agentTypes": ["pi"],
+          "primarySessionId": "pi-done",
+          "health": "healthy",
+          "workers": [
+            {
+              "sessionId": "pi-done",
+              "agentType": "pi",
+              "liveState": "idle",
+              "isRunning": false
+            }
+          ],
+          "deliveryReceipt": {
+            "verdict": "verified_pass",
+            "summary": "改 2 文件 · 验证通过",
+            "mutatedSourceFiles": 2
+          },
+          "activeGuardrail": {
+            "code": "stalled",
+            "severity": "amber",
+            "proactiveBanner": true,
+            "reason": "历史耗时偏长",
+            "steeringPrompt": "忽略"
+          }
+        }
+        """)
+
+        XCTAssertFalse(settledWithStaleAmberGuardrail.hasVisibleRedAlert())
+        XCTAssertEqual(WaveCard.resolveStatusKind(for: settledWithStaleAmberGuardrail), .verifiedPass)
+        XCTAssertFalse(WaveCard.shouldShowUnifiedRunningAlerts(for: settledWithStaleAmberGuardrail))
     }
 }

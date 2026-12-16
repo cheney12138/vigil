@@ -39,10 +39,11 @@ struct DrawerHeaderView: View {
             .fixedSize()
         }
         .frame(height: 28, alignment: .center)
-        .padding(.horizontal, 18)
+        .padding(.horizontal, NotchShape.expandedEarWidth + 10)
     }
 
     private func openExperienceDistillSettings() {
+        store.requestOpenAutoCaptureFeed()
         onCollapse()
         if NSApp?.delegate is AppDelegate {
             NotificationCenter.default.post(name: .vigilOpenExperienceWorkshop, object: nil)

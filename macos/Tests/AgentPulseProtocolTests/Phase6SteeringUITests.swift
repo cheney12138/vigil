@@ -55,6 +55,10 @@ final class Phase6SteeringUITests: XCTestCase {
         agentTypes: [String] = ["claude"],
         isRunning: Bool = true,
         primarySessionId: String = "sess-1",
+        workers: [WaveWorkerSummary] = [],
+        timeline: [TurnTimelineStep]? = nil,
+        subagents: [SubagentActivity]? = nil,
+        currentStepLabel: String? = nil,
         executionSurface: ExecutionSurface? = .interactive,
         pendingHeadlessSteering: PendingHeadlessSteeringSummary? = nil,
         steeringCapabilities: WaveSteeringCapabilities? = nil,
@@ -73,7 +77,7 @@ final class Phase6SteeringUITests: XCTestCase {
             endedAt: isRunning ? nil : 1_759_260_020_000,
             isRunning: isRunning,
             runningWorkerCount: isRunning ? 1 : 0,
-            totalWorkerCount: 1,
+            totalWorkerCount: max(1, workers.count),
             health: .healthy,
             evidenceLevel: .runtimeProbed,
             actionCount: 3,
@@ -88,13 +92,13 @@ final class Phase6SteeringUITests: XCTestCase {
             dominantPhase: .mutating,
             microSteps: [],
             cacheHit: nil,
-            workers: [],
+            workers: workers,
             steeringGuidance: nil,
-            timeline: nil,
+            timeline: timeline,
             codeChanges: nil,
-            subagents: nil,
+            subagents: subagents,
             currentStepStartedAt: nil,
-            currentStepLabel: nil,
+            currentStepLabel: currentStepLabel,
             activeAlertBanner: nil,
             liveProgressNote: nil,
             planSteps: nil,
@@ -787,5 +791,235 @@ final class Phase6SteeringUITests: XCTestCase {
         panelHost.frame = NSRect(x: 0, y: 0, width: 540, height: 120)
         panelHost.layoutSubtreeIfNeeded()
         XCTAssertEqual(panelHost.frame.width, 540)
+
+        // Scheme A 无外框子单分段条 + 诚实进度摘要 + 标题归卡渲染测试
+        XCTAssertEqual(
+            MulticaRequirementStrip.compactNodeTitle("执行：抢票前端 (train_mrn_app_grabticket)"),
+            "抢票前端"
+        )
+        XCTAssertEqual(
+            MulticaRequirementStrip.compactNodeTitle("执行：train-server"),
+            "train-server"
+        )
+        let nodeA = MulticaIssueNode(id: "id-1850", identifier: "TRA-1850", title: "执行：train-server", status: "in_progress", statusCategory: "started", depth: 1)
+        let nodeB = MulticaIssueNode(id: "id-1851", identifier: "TRA-1851", title: "执行：抢票前端 (train_mrn_app_grabticket)", status: "in_progress", statusCategory: "started", depth: 1)
+        let doneWaveA = makeWave(
+            id: "w-1850",
+            isRunning: false,
+            executionSurface: .headlessOrchestrated,
+            multicaIssue: MulticaIssueContext(issueId: "id-1850", identifier: "TRA-1850", title: "执行：train-server")
+        )
+        let doneWaveB = makeWave(
+            id: "w-1851",
+            isRunning: false,
+            executionSurface: .headlessOrchestrated,
+            multicaIssue: MulticaIssueContext(issueId: "id-1851", identifier: "TRA-1851", title: "执行：抢票前端 (train_mrn_app_grabticket)")
+        )
+        XCTAssertEqual(
+            MulticaRequirementStrip.progressSummaryText(visibleTree: [nodeA, nodeB], waves: [doneWaveA, doneWaveB]),
+            "2/2 待验收"
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowMulticaHeaderStatusText(
+                hasDeliveryReceipt: true,
+                statusKind: .unverifiedMutation
+            )
+        )
+        XCTAssertTrue(
+            WaveCard.shouldShowMulticaHeaderStatusText(
+                hasDeliveryReceipt: false,
+                statusKind: .unverifiedMutation
+            )
+        )
+
+        let stripReq = MulticaIssueContext(
+            issueId: "id-1851",
+            identifier: "TRA-1851",
+            title: "执行：抢票前端 (train_mrn_app_grabticket)",
+            rootIssueId: "id-1847",
+            rootIdentifier: "TRA-1847",
+            rootTitle: "抢票需求总单",
+            rootIssueUrl: "https://multica.example/issues/id-1847",
+            issueTree: [nodeA, nodeB]
+        )
+        XCTAssertEqual(
+            MulticaRequirementStrip.resolvedTopRightURL(req: stripReq, activeNode: nodeB, displayedWave: doneWaveB),
+            "https://multica.example/issues/id-1851",
+            "选中具体子单时右上角唯一入口应直达该子单"
+        )
+        XCTAssertEqual(
+            MulticaRequirementStrip.resolvedTopRightURL(req: stripReq, activeNode: nil, displayedWave: nil),
+            "https://multica.example/issues/id-1847",
+            "并行概览态时右上角入口应打开父需求看板"
+        )
+        let stripView = MulticaRequirementStrip(
+            req: stripReq,
+            waves: [doneWaveA, doneWaveB],
+            visibleTree: [nodeA, nodeB],
+            displayedWave: doneWaveB,
+            selectedIssueId: .constant("id-1851"),
+            onOpenURL: { _ in }
+        )
+        .frame(width: 580)
+        .environment(\.colorScheme, .dark)
+        let stripHost = NSHostingView(rootView: stripView)
+        stripHost.frame = NSRect(x: 0, y: 0, width: 580, height: 36)
+        stripHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(stripHost.frame.width, 580)
+    }
+
+    // MARK: - 7. Queued Steering Status Copy & Hard-Brake Upgrade
+
+    func testPendingSteeringStatusPrefixAndHardBrakeUpgradeRules() {
+        XCTAssertEqual(
+            WaveCard.pendingSteeringStatusPrefix(for: .softInject, isWaitingOnSubagent: false),
+            "已排队（当前步骤结束后自动注入）"
+        )
+        XCTAssertEqual(
+            WaveCard.pendingSteeringStatusPrefix(for: .hardBrake, isWaitingOnSubagent: false),
+            "已排队（下次调工具时立即拦停）"
+        )
+        XCTAssertEqual(
+            WaveCard.pendingSteeringStatusPrefix(for: .softInject, isWaitingOnSubagent: true),
+            "已排队（当前子任务返回后自动注入）"
+        )
+        XCTAssertEqual(
+            WaveCard.pendingSteeringStatusPrefix(for: .hardBrake, isWaitingOnSubagent: true),
+            "已排队（当前子任务返回后立即拦停）"
+        )
+
+        let softPending = PendingHeadlessSteeringSummary(
+            id: "steer-soft-upgrade",
+            mode: .softInject,
+            message: "补充单测",
+            createdAt: 1_759_260_005_000,
+            sessionId: "sess-1"
+        )
+        let hardPending = PendingHeadlessSteeringSummary(
+            id: "steer-hard-upgrade",
+            mode: .hardBrake,
+            message: "先汇报现状",
+            createdAt: 1_759_260_006_000,
+            sessionId: "sess-1"
+        )
+
+        let canBrakeWave = makeWave(
+            id: "wave-can-brake",
+            isRunning: true,
+            executionSurface: .headlessOrchestrated,
+            pendingHeadlessSteering: softPending,
+            steeringCapabilities: WaveSteeringCapabilities(canSoftInject: true, canHardBrake: true)
+        )
+        let cannotBrakeWave = makeWave(
+            id: "wave-cannot-brake",
+            isRunning: true,
+            executionSurface: .interactive,
+            pendingHeadlessSteering: softPending,
+            steeringCapabilities: WaveSteeringCapabilities(canSoftInject: true, canHardBrake: false)
+        )
+
+        XCTAssertTrue(
+            WaveCard.shouldShowHardBrakeUpgradeInPendingStrip(for: canBrakeWave, pending: softPending)
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowHardBrakeUpgradeInPendingStrip(for: canBrakeWave, pending: hardPending)
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowHardBrakeUpgradeInPendingStrip(for: cannotBrakeWave, pending: softPending)
+        )
+    }
+
+    @MainActor
+    func testQueuedSoftInjectMulticaCardWithRunningSubagentRendersOffscreen() {
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(userDefaults: defaults)
+        store.isExpanded = true
+        store.visualExpanded = true
+
+        let issue = MulticaIssueContext(
+            issueId: "issue-subagent-1",
+            identifier: "VIG-99",
+            title: "子任务运行中升级急停测试",
+            triggerKind: "comment",
+            targetRepo: "Vigil",
+            issueUrl: "https://multica.example/issues/VIG-99"
+        )
+        let runningWorker = WaveWorkerSummary(
+            sessionId: "worker-sub-1",
+            agentType: "pi",
+            role: "worker",
+            roleTitle: "执行子任务",
+            promptSnippet: "跑测试并核对边界",
+            liveState: .executingTool,
+            isRunning: true,
+            health: .healthy,
+            evidenceLevel: .runtimeProbed,
+            turnId: "turn-sub-1",
+            representativeEpisodeId: nil,
+            stageTitle: "等待子任务返回",
+            whatChanged: nil,
+            decisionNote: nil,
+            cacheHit: nil,
+            startedAt: 1_759_260_002_000,
+            endedAt: nil,
+            actionCount: 2,
+            mutationCount: 1,
+            verifyPassCount: 0,
+            verifyFailCount: 0,
+            microSteps: [],
+            touchedFiles: [],
+            inspectedFiles: [],
+            steeringGuidance: nil,
+            multicaIssue: nil
+        )
+        let pendingSoft = PendingHeadlessSteeringSummary(
+            id: "steer-sub-soft",
+            mode: .softInject,
+            message: "完成后请先跑 swift test",
+            createdAt: 1_759_260_005_000,
+            sessionId: "sess-multica-sub"
+        )
+        let wave = makeWave(
+            id: "wave-multica-sub",
+            agentTypes: ["codex"],
+            isRunning: true,
+            primarySessionId: "sess-multica-sub",
+            workers: [runningWorker],
+            currentStepLabel: "等待子任务返回",
+            executionSurface: .headlessOrchestrated,
+            pendingHeadlessSteering: pendingSoft,
+            steeringCapabilities: WaveSteeringCapabilities(canSoftInject: true, canHardBrake: true),
+            multicaIssue: issue
+        )
+        let workspace = WorkspaceSummary(
+            id: "ws-multica-sub",
+            projectName: "Vigil",
+            cwd: "/Users/dev/work/agentBuild",
+            agentTypes: ["codex"],
+            primarySessionId: "sess-multica-sub",
+            isBusy: true,
+            activeWorkerCount: 1,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: 1_759_260_015_000,
+            headline: "子任务等待中",
+            waves: [wave]
+        )
+        store.applySnapshot(sessions: [], workspaces: [workspace])
+
+        let card = WaveCard(
+            store: store,
+            wave: wave,
+            isFocusCard: true,
+            multicaBannerIdentifier: "VIG-99",
+            multicaBannerTitle: "子任务运行中升级急停测试"
+        )
+        .frame(width: 580)
+        .environment(\.colorScheme, .dark)
+
+        let host = NSHostingView(rootView: card)
+        host.frame = NSRect(x: 0, y: 0, width: 580, height: 340)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 580)
     }
 }

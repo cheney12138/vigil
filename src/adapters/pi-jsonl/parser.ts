@@ -540,18 +540,31 @@ function extractSubagentMeta(
   if (args === undefined) return undefined;
   if (tool.trim().toLowerCase() !== SUBAGENT_TOOL_NAME) return undefined;
 
-  const action = nonEmptyString(asString(args['action']));
-  let subagentName = nonEmptyString(
-    firstString(args, ['agent', 'subagentName', 'agentName', 'subagent']),
+  const nestedArgs = asObject(args['args']);
+  const action = nonEmptyString(
+    asString(args['action']) ??
+      (nestedArgs !== undefined ? asString(nestedArgs['action']) : undefined),
   );
-  const subagentId = nonEmptyString(firstString(args, ['id', 'subagentId', 'subagent_id']));
-  const rawTask = firstString(args, ['task', 'subagentTask', 'prompt']);
+  let subagentName =
+    nonEmptyString(firstString(args, ['agent', 'subagentName', 'agentName', 'subagent'])) ??
+    nonEmptyString(firstString(nestedArgs, ['agent', 'subagentName', 'agentName', 'subagent']));
+  const subagentId =
+    nonEmptyString(firstString(args, ['id', 'subagentId', 'subagent_id'])) ??
+    nonEmptyString(firstString(nestedArgs, ['id', 'subagentId', 'subagent_id']));
+  const rawTask =
+    nonEmptyString(firstString(args, ['task', 'subagentTask', 'prompt'])) ??
+    nonEmptyString(firstString(nestedArgs, ['task', 'subagentTask', 'prompt']));
   let subagentTask =
     rawTask === undefined
       ? undefined
       : nonEmptyString(firstLineOf(rawTask).slice(0, SUBAGENT_TASK_LIMIT));
 
-  const batchItems = asArray(args['tasks']) ?? asArray(args['agents']);
+  const batchItems =
+    asArray(args['tasks']) ??
+    asArray(args['agents']) ??
+    (nestedArgs !== undefined
+      ? (asArray(nestedArgs['tasks']) ?? asArray(nestedArgs['agents']))
+      : undefined);
   if (subagentName === undefined && batchItems !== undefined && batchItems.length > 0) {
     const names: string[] = [];
     const seenNames = new Set<string>();
@@ -849,6 +862,9 @@ export function parsePiSessionJsonl(
         if (role === 'assistant') {
           const parts = asArray(messageContent);
           const textChunks: string[] = [];
+          const queuedToolFacts: Array<
+            Omit<PlanUpdatedFact, 'parentId'> | Omit<ActionStartedFact, 'parentId'>
+          > = [];
           let actionSeq = 0;
           let planSeq = 0;
           let thinkingLength = 0;
@@ -885,14 +901,12 @@ export function parsePiSessionJsonl(
                 silentStateToolCallIds.add(callId);
                 const steps = parsePlanSteps(args);
                 if (steps.length > 0) {
-                  const planFact: PlanUpdatedFact = {
+                  queuedToolFacts.push({
                     kind: 'plan_updated',
                     id: `${entry.id}:plan-${planSeq}`,
-                    parentId: previousFactId,
                     ts: factTs,
                     steps,
-                  };
-                  pushFact(planFact);
+                  });
                 }
                 continue;
               }
@@ -909,10 +923,9 @@ export function parsePiSessionJsonl(
               // subagent 的 status/resume 调用没有 command 参数，合成一条便于领域层追进度。
               const effectiveCommand = command ?? subagent?.command;
 
-              const actionStarted: ActionStartedFact = {
+              queuedToolFacts.push({
                 kind: 'action_started',
                 id: `${entry.id}:call-${actionSeq}`,
-                parentId: previousFactId,
                 ts: factTs,
                 callId,
                 tool,
@@ -936,8 +949,7 @@ export function parsePiSessionJsonl(
                 ...(subagent?.subagentId === undefined
                   ? {}
                   : { subagentId: subagent.subagentId }),
-              };
-              pushFact(actionStarted);
+              });
             }
           } else if (typeof messageContent === 'string' && messageContent.length > 0) {
             textChunks.push(messageContent);
@@ -1006,6 +1018,12 @@ export function parsePiSessionJsonl(
             ...(modelContextWindow !== undefined ? { modelContextWindow } : {}),
           };
           pushFact(note);
+          for (const queuedFact of queuedToolFacts) {
+            pushFact({
+              ...queuedFact,
+              parentId: previousFactId,
+            });
+          }
           continue;
         }
 

@@ -330,19 +330,21 @@ describe('ClaudeCodeAdapter & parseClaudeSessionJsonl', () => {
     expect(finished[1]?.errorFingerprint).toBeTruthy();
     expect(finished[1]?.outputSummary).toContain('TS2304');
 
+    // Streaming lines sharing message.id (`msg_1`) coalesce into 1 assistant_note
     const notes = result.events.filter(
       (e): e is AssistantNoteFact => e.kind === 'assistant_note',
     );
-    expect(notes).toHaveLength(3);
+    expect(notes).toHaveLength(2);
     expect(notes[0]).toMatchObject({
       provider: 'anthropic',
       model: 'claude-sonnet-4-5',
       hasThinking: true,
-      toolCallCount: 1,
+      stopReason: 'tool_use',
+      toolCallCount: 3,
       outputTokens: 120,
       totalTokens: 820,
     });
-    expect(notes[2]).toMatchObject({
+    expect(notes[1]).toMatchObject({
       stopReason: 'stop',
       text: 'Done adding multiply.',
       outputTokens: 45,

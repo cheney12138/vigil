@@ -295,7 +295,7 @@ struct SessionHygieneAuditView: View {
                             Text("最高上下文占用 \(Int((fillRatio * 100).rounded()))%")
                                 .font(VigilSettingsTypography.caption)
                                 .monospacedDigit()
-                                .foregroundStyle(fillRatio >= 0.85 ? PulsePalette.amber : VigilSettingsTheme.metaText)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
                         }
 
                         if let peakMs = row.peakLatencyMs, peakMs > 0 {
@@ -370,9 +370,10 @@ struct SessionHygieneAuditView: View {
 
     private func eventTimelineRow(_ event: SessionHygieneAuditEvent) -> some View {
         let tierTint = Self.tierTint(for: event.tier)
-        let summaryText = event.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? event.primaryReason
-            : event.summary
+        let trimmedSummary = event.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summaryText = trimmedSummary.isEmpty
+            ? Self.localizedReasonLabel(event.primaryReason)
+            : trimmedSummary
 
         return HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
@@ -579,6 +580,24 @@ struct SessionHygieneAuditView: View {
             fragments.append("图片 \(images) 张")
         }
         return fragments
+    }
+
+    static func localizedReasonLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        switch SessionHygieneReasonCode(rawValue: trimmed) {
+        case .compactionFloorHigh: return "压缩底噪过高"
+        case .compactionCountHigh: return "连续压缩次数偏多"
+        case .contextFillHigh: return "上下文水位偏高"
+        case .cacheThrashing: return "缓存持续未命中"
+        case .multimodalBloat: return "活跃图片负载偏重"
+        case .diskFootprintBloat: return "会话磁盘体积偏大"
+        case .latencyDegraded: return "首字响应明显变慢"
+        case .memoryDriftCompounded: return "高水位叠加报错循环"
+        case .multiWatchCompounded: return "多项对话负载指标超线"
+        case .idleCacheCold: return "长对话闲置后缓存过期"
+        case .unknown, .none: return trimmed
+        }
     }
 
     static func outcomeTint(for outcome: HygieneSessionOutcome) -> Color {

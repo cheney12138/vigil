@@ -351,6 +351,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
         }),
         livePrompts: [],
         unreadCandidateCount: 0,
+        unreadCandidateIds: [],
         observability: emptyObservabilitySnapshot(nowMs),
       };
     }
@@ -572,9 +573,10 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
         });
       }
 
-      const unreadCandidateCount = this.policyStore.countUnseenCandidates(
+      const unreadCandidateIds = this.policyStore.listUnseenCandidateIds(
         finalCandidates.map((c) => c.id),
       );
+      const unreadCandidateCount = unreadCandidateIds.length;
       const finalIdleBudgetStatus = this.policyStore.getIdleBudgetStatus(
         hasLlmConfigured,
         nowMs,
@@ -598,6 +600,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
         idleBudgetStatus: finalIdleBudgetStatus,
         livePrompts,
         unreadCandidateCount,
+        unreadCandidateIds,
         observability,
       };
       this.lastWorkbenchSnapshot = snapshot;
@@ -615,6 +618,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
         }),
         livePrompts: [],
         unreadCandidateCount: 0,
+        unreadCandidateIds: [],
         observability: emptyObservabilitySnapshot(nowMs),
       };
     } finally {
@@ -782,9 +786,10 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       }
     }
 
-    const unreadCandidateCount = this.policyStore.countUnseenCandidates(
+    const unreadCandidateIds = this.policyStore.listUnseenCandidateIds(
       nextCandidates.map((c) => c.id),
     );
+    const unreadCandidateCount = unreadCandidateIds.length;
     const idleBudgetStatus = this.policyStore.getIdleBudgetStatus(hasLlmConfigured, nowMs, {
       pendingSemanticCount: this.lastPendingSemanticBatch.length,
     });
@@ -795,6 +800,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       idleBudgetStatus,
       livePrompts: nextLivePrompts,
       unreadCandidateCount,
+      unreadCandidateIds,
       observability: nextObservability,
     };
     this.lastSnapshotCandidates = nextCandidates;

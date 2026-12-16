@@ -43,6 +43,37 @@ function makeHygieneTrace(
 
 describe('hygiene session audit domain module', () => {
   describe('classifyHygieneTraceTier', () => {
+    it('prioritizes explicit trace.evidence.guidanceTier and ignores compactionCount < 2', () => {
+      // Explicit guidanceTier overrides legacy heuristic fields
+      expect(
+        classifyHygieneTraceTier(
+          makeHygieneTrace({
+            ruleId: 'compaction_floor_high',
+            evidence: {
+              citedFactIds: [],
+              summary: 'SSOT 裁决为可压缩',
+              guidanceTier: 'compact_recoverable',
+              metrics: { compactionCount: 8, contextFillRatio: 0.89 },
+            },
+          }),
+        ),
+      ).toBe('compact_recoverable');
+
+      expect(
+        classifyHygieneTraceTier(
+          makeHygieneTrace({
+            ruleId: 'context_fill_high',
+            evidence: {
+              citedFactIds: [],
+              summary: 'SSOT 裁决为紧急切新窗',
+              guidanceTier: 'urgent_rollover',
+              metrics: { compactionCount: 0, contextFillRatio: 0.68 },
+            },
+          }),
+        ),
+      ).toBe('urgent_rollover');
+    });
+
     it('returns urgent_rollover when memory_drift_compounded is present', () => {
       expect(
         classifyHygieneTraceTier(makeHygieneTrace({ ruleId: 'memory_drift_compounded' })),
@@ -58,7 +89,7 @@ describe('hygiene session audit domain module', () => {
       ).toBe('urgent_rollover');
     });
 
-    it('returns compact_recoverable for fresh window (<2 compactions) with context_fill_high or multimodal_bloat and healthy signals', () => {
+    it('returns compact_recoverable for recoverable triggers regardless of compactionCount when no structural failure exists', () => {
       expect(
         classifyHygieneTraceTier(
           makeHygieneTrace({
@@ -73,26 +104,54 @@ describe('hygiene session audit domain module', () => {
         ),
       ).toBe('compact_recoverable');
 
+      // High compactionCount (4) with low floor (0.097) and healthy cache MUST stay compact_recoverable
+      expect(
+        classifyHygieneTraceTier(
+          makeHygieneTrace({
+            ruleId: 'context_fill_high',
+            metrics: {
+              compactionCount: 4,
+              contextFillRatio: 0.89,
+              postCompactionFloorRatio: 0.097,
+              recentCacheHitRatio: 0.994,
+            },
+          }),
+        ),
+      ).toBe('compact_recoverable');
+
       expect(
         classifyHygieneTraceTier(
           makeHygieneTrace({
             ruleId: 'multimodal_bloat',
             metrics: {
-              compactionCount: 1,
+              compactionCount: 5,
               activeWindowImageCount: 14,
-              postCompactionFloorRatio: 0.25,
+              postCompactionFloorRatio: 0.15,
+            },
+          }),
+        ),
+      ).toBe('compact_recoverable');
+      expect(
+        classifyHygieneTraceTier(
+          makeHygieneTrace({
+            ruleId: 'latency_degraded',
+            metrics: {
+              compactionCount: 3,
+              contextFillRatio: 0.58,
+              recentCacheHitRatio: 0.98,
+              latencyDegradationRatio: 4.4,
             },
           }),
         ),
       ).toBe('compact_recoverable');
     });
 
-    it('returns rollover_recommended when compacted >= 2 times or unrecoverable deterioration is detected', () => {
+    it('returns rollover_recommended for legacy traces with compaction_floor_high, cache_thrashing, or >= 50% floor', () => {
       expect(
         classifyHygieneTraceTier(
           makeHygieneTrace({
-            ruleId: 'context_fill_high',
-            metrics: { compactionCount: 2, contextFillRatio: 0.97 },
+            ruleId: 'compaction_floor_high',
+            metrics: { compactionCount: 2, postCompactionFloorRatio: 0.52 },
           }),
         ),
       ).toBe('rollover_recommended');
@@ -100,17 +159,8 @@ describe('hygiene session audit domain module', () => {
       expect(
         classifyHygieneTraceTier(
           makeHygieneTrace({
-            ruleId: 'multimodal_bloat',
-            metrics: { compactionCount: 0, recentCacheHitRatio: 0.22 },
-          }),
-        ),
-      ).toBe('rollover_recommended');
-
-      expect(
-        classifyHygieneTraceTier(
-          makeHygieneTrace({
-            ruleId: 'context_fill_high',
-            metrics: { compactionCount: 1, postCompactionFloorRatio: 0.48 },
+            ruleId: 'cache_thrashing',
+            metrics: { compactionCount: 1, recentCacheHitRatio: 0.12 },
           }),
         ),
       ).toBe('rollover_recommended');
@@ -119,7 +169,7 @@ describe('hygiene session audit domain module', () => {
         classifyHygieneTraceTier(
           makeHygieneTrace({
             ruleId: 'context_fill_high',
-            metrics: { compactionCount: 0, latencyDegradationRatio: 3.2 },
+            metrics: { compactionCount: 1, postCompactionFloorRatio: 0.55 },
           }),
         ),
       ).toBe('rollover_recommended');
@@ -146,12 +196,14 @@ describe('hygiene session audit domain module', () => {
       ];
       const res = evaluateHygieneCounterfactual(baseTrace, facts, baseTs + 10_000);
       expect(res.status).toBe('confirmed_waste');
+      expect(res.outcomeCode).toBe('adopted_compacted');
       expect(res.note).toContain('adopted_compacted');
     });
 
     it('detects adopted_rolled_over when no work follows for >= 10 minutes', () => {
       const res = evaluateHygieneCounterfactual(baseTrace, [], baseTs + 10 * 60_000);
       expect(res.status).toBe('confirmed_waste');
+      expect(res.outcomeCode).toBe('adopted_rolled_over');
       expect(res.note).toContain('adopted_rolled_over');
     });
 
@@ -180,8 +232,69 @@ describe('hygiene session audit domain module', () => {
       ];
       const res = evaluateHygieneCounterfactual(baseTrace, facts, baseTs + 60_000);
       expect(res.status).toBe('confirmed_waste');
+      expect(res.outcomeCode).toBe('ignored_degraded');
       expect(res.extraWastedMs).toBe(12_000);
       expect(res.note).toContain('ignored_degraded');
+    });
+
+    it('does not misattribute prior tool duration as LLM latency when timestampAnchor is start', () => {
+      // Previous run_command finishes at +25s; a start-anchored stop note starts 20s later
+      // at +45s (and another at +60s). Backwards subtraction would falsely produce 20s!
+      const facts: FactEvent[] = [
+        {
+          id: 'af-prev',
+          ts: baseTs + 5_000,
+          sessionId: 'sess-1',
+          agentType: 'antigravity',
+          kind: 'action_finished',
+          callId: 'c1',
+          tool: 'run_command',
+          isError: false,
+        },
+        {
+          id: 'n-start-1',
+          ts: baseTs + 35_000,
+          sessionId: 'sess-1',
+          agentType: 'antigravity',
+          kind: 'assistant_note',
+          text: 'step 1',
+          hasThinking: false,
+          stopReason: 'tool_use',
+          timestampAnchor: 'start',
+        },
+        {
+          id: 'lc-1',
+          ts: baseTs + 37_500,
+          sessionId: 'sess-1',
+          agentType: 'antigravity',
+          kind: 'lifecycle',
+          state: 'executing_tool',
+        },
+        {
+          id: 'af-1',
+          ts: baseTs + 50_000,
+          sessionId: 'sess-1',
+          agentType: 'antigravity',
+          kind: 'action_finished',
+          callId: 'c2',
+          tool: 'run_command',
+          isError: false,
+        },
+        {
+          id: 'n-start-2',
+          ts: baseTs + 75_000,
+          sessionId: 'sess-1',
+          agentType: 'antigravity',
+          kind: 'assistant_note',
+          text: 'final stop',
+          hasThinking: false,
+          stopReason: 'stop',
+          timestampAnchor: 'start',
+        },
+      ];
+      const res = evaluateHygieneCounterfactual(baseTrace, facts, baseTs + 80_000);
+      expect(res.status).toBe('self_recovered');
+      expect(res.outcomeCode).toBe('ignored_recovered');
     });
 
     it('detects ignored_degraded when >= 2 subsequent errors occur even without latency spike', () => {
@@ -262,6 +375,7 @@ describe('hygiene session audit domain module', () => {
       ];
       const res = evaluateHygieneCounterfactual(baseTrace, facts, baseTs + 15_000);
       expect(res.status).toBe('self_recovered');
+      expect(res.outcomeCode).toBe('ignored_recovered');
       expect(res.note).toContain('ignored_recovered');
     });
 
@@ -393,6 +507,33 @@ describe('hygiene session audit domain module', () => {
       const sess3 = snapshot.sessions.find((s) => s.sessionId === 'sess-3');
       expect(sess3?.outcome).toBe('false_positive');
       expect(sess3?.falsePositiveCount).toBe(1);
+    });
+
+    it('prefers structured counterfactual.outcomeCode over legacy note string parsing', () => {
+      const snapshot = buildSessionHygieneAuditSnapshot(
+        [
+          makeHygieneTrace({
+            traceId: 't-code',
+            sessionId: 'sess-code',
+            evidence: {
+              citedFactIds: [],
+              summary: '高水位',
+              guidanceTier: 'compact_recoverable',
+              metrics: { compactionCount: 5, contextFillRatio: 0.88 },
+            },
+            counterfactual: {
+              status: 'confirmed_waste',
+              outcomeCode: 'adopted_compacted',
+              note: 'custom summary without legacy token',
+            },
+          }),
+        ],
+        { sinceDays: 7, generatedAt: 1_700_000_050_000 },
+      );
+
+      expect(snapshot.adoptedCount).toBe(1);
+      expect(snapshot.sessions[0]?.outcome).toBe('adopted_compacted');
+      expect(snapshot.sessions[0]?.latestTier).toBe('compact_recoverable');
     });
 
     it('returns null rates when there are no decided sessions or alerts', () => {

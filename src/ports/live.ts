@@ -65,6 +65,7 @@ import {
   type SessionAlwaysAllowRuleSummary,
   type SessionDiskFootprint,
   type SessionHygieneAuditSnapshot,
+  type SessionHygieneSuppressionInput,
   type SessionProjection,
   type StalledCommandDiagnosis,
   type UpgradeMigrationNotice,
@@ -1179,6 +1180,16 @@ export type IpcClientMessage =
       readonly sinceDays?: number;
     }
   | {
+      readonly type: 'hygiene_snooze';
+      readonly requestId?: string;
+      readonly sessionId: string;
+      readonly mode: HygieneSnoozeMode;
+      readonly turns?: number;
+      readonly durationMs?: number;
+      readonly contextFillRatio?: number;
+      readonly traceId?: string;
+    }
+  | {
       readonly type: 'flight_timeline_list';
       readonly requestId: string;
       readonly cwd: string;
@@ -1264,6 +1275,7 @@ export type IpcServerMessage =
       readonly idleBudgetStatus?: DistillIdleBudgetStatus;
       readonly liveDistillPrompts?: readonly LiveDistillPrompt[];
       readonly unreadCandidateCount?: number;
+      readonly unreadCandidateIds?: readonly string[];
       readonly distilledObservability?: DistilledObservabilitySnapshot;
       readonly ts: number;
     }
@@ -1457,6 +1469,14 @@ export type IpcServerMessage =
       readonly ok: boolean;
       readonly snapshot: SessionHygieneAuditSnapshot;
       readonly ts: number;
+    }
+  | {
+      readonly type: 'hygiene_snooze_result';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly sessionId: string;
+      readonly mode: HygieneSnoozeMode;
+      readonly error?: string;
     }
   | {
       readonly type: 'flight_timeline_result';
@@ -1969,6 +1989,16 @@ export interface IpcServerHandlers {
   readonly onHygieneSessionAudit?: (req: {
     readonly sinceDays?: number;
   }) => Promise<SessionHygieneAuditSnapshot> | SessionHygieneAuditSnapshot;
+  readonly onHygieneSnooze?: (req: {
+    readonly sessionId: string;
+    readonly mode: HygieneSnoozeMode;
+    readonly turns?: number;
+    readonly durationMs?: number;
+    readonly contextFillRatio?: number;
+    readonly traceId?: string;
+  }) =>
+    | Promise<{ readonly ok: boolean; readonly error?: string }>
+    | { readonly ok: boolean; readonly error?: string };
   readonly onFlightTimelineList?: (req: {
     readonly cwd: string;
     readonly waveId?: string;
@@ -1996,6 +2026,28 @@ export interface IpcServerHandlers {
         readonly result: WaveCheckpointRollbackResult;
         readonly timeline?: FlightTimelineSnapshot;
       };
+}
+
+export type HygieneSnoozeMode = 'session' | 'false_positive' | 'cooldown' | 'clear';
+
+export interface HygieneSnoozeStorePort {
+  get(sessionId: string): SessionHygieneSuppressionInput | undefined;
+  getMap(): ReadonlyMap<string, SessionHygieneSuppressionInput>;
+  setSnooze(
+    sessionId: string,
+    input: Omit<SessionHygieneSuppressionInput, 'suppressedAt'> & {
+      readonly suppressedAt?: number;
+    },
+  ): SessionHygieneSuppressionInput;
+  recordCompletionPeekShown(
+    sessionId: string,
+    context?: {
+      readonly turnCount?: number;
+      readonly compactionCount?: number;
+      readonly contextFillRatio?: number;
+    },
+  ): SessionHygieneSuppressionInput;
+  clear(sessionId: string): boolean;
 }
 
 export interface IpcServerPort {

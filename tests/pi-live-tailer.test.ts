@@ -257,14 +257,15 @@ describe('PiLiveTailer — 增量追加', () => {
       expect(incremental?.sessionId).toBe('sess-live');
       expect(incremental?.sourcePath).toBe(file);
       expect(kindsOf(incremental)).toEqual([
-        'action_started',
         'assistant_note',
+        'action_started',
         'action_finished',
       ]);
       // 不重复发旧事实，且第一条新事实接在旧链尾部。
       expect(incremental?.events[0]?.parentId).toBe(firstLastFactId);
+      expect(incremental?.events[1]?.parentId).toBe(incremental?.events[0]?.id);
 
-      const started = incremental?.events[0];
+      const started = incremental?.events[1];
       expect(started?.kind === 'action_started' ? started.category : undefined).toBe('inspect');
 
       // 全量事实 id 唯一（无重复发射）。

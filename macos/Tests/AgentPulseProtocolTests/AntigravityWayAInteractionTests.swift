@@ -697,10 +697,10 @@ final class AntigravityWayAInteractionTests: XCTestCase {
             return .succeeded
         }
 
-        let cases: [(sessionId: String, choice: NativeAxApprovalChoice, expectedRadioIndex: Int, expectedToast: String)] = [
-            ("agy-direct-once", .allowOnce, 0, "已静默放行 ✓"),
-            ("agy-direct-always", .allowAlways, 1, "已设为始终允许 ✓"),
-            ("agy-direct-deny", .deny, 2, "已静默拒绝 ✓"),
+        let cases: [(sessionId: String, choice: NativeAxApprovalChoice, expectedRadioIndex: Int, expectedBadge: String)] = [
+            ("agy-direct-once", .allowOnce, 0, "已放行"),
+            ("agy-direct-always", .allowAlways, 1, "始终允许"),
+            ("agy-direct-deny", .deny, 2, "已拦截"),
         ]
 
         for testCase in cases {
@@ -725,12 +725,14 @@ final class AntigravityWayAInteractionTests: XCTestCase {
 
             let expectedCallCount = recordedCalls.count + 1
             store.respondToNativeAxInteraction(requestId: card.requestId, choice: testCase.choice)
-            await waitUntil { recordedCalls.count == expectedCallCount && store.toastMessage == testCase.expectedToast }
+            await waitUntil { recordedCalls.count == expectedCallCount && store.completionPeek?.kind == .actionReceipt }
 
             XCTAssertEqual(recordedCalls.last?.choice, testCase.choice)
             XCTAssertEqual(recordedCalls.last?.requestId, card.requestId)
             XCTAssertEqual(recordedCalls.last?.radioIndex, testCase.expectedRadioIndex)
-            XCTAssertEqual(store.toastMessage, testCase.expectedToast)
+            XCTAssertEqual(store.completionPeek?.kind, .actionReceipt)
+            XCTAssertEqual(store.completionPeek?.actionRequestId, card.requestId)
+            XCTAssertEqual(store.completionPeek?.receiptBadgeText, testCase.expectedBadge)
             XCTAssertTrue(bridge.mockFallbackPanelActivatedRequestIdsForTesting.isEmpty)
             XCTAssertTrue(store.pendingInteractions.isEmpty)
 
@@ -772,12 +774,15 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         await waitUntil {
             executorCalled
                 && bridge.mockFallbackPanelActivatedRequestIdsForTesting.contains(card.requestId)
-                && store.toastMessage == "后台点击未生效，已切回原窗口确认"
+                && store.completionPeek?.receiptBadgeText == "已切原窗口"
         }
 
         XCTAssertTrue(executorCalled)
         XCTAssertEqual(bridge.mockFallbackPanelActivatedRequestIdsForTesting, [card.requestId])
-        XCTAssertEqual(store.toastMessage, "后台点击未生效，已切回原窗口确认")
+        XCTAssertEqual(store.completionPeek?.kind, .actionReceipt)
+        XCTAssertEqual(store.completionPeek?.tone, .warn)
+        XCTAssertEqual(store.completionPeek?.receiptBadgeText, "已切原窗口")
+        XCTAssertEqual(store.completionPeek?.subtitle, "后台点击未生效，已为你切回原窗口")
         XCTAssertTrue(store.pendingInteractions.isEmpty)
 
         // 冷却期内下一轮扫描不得将同一卡片反弹回灵动岛

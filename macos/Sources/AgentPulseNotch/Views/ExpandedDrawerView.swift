@@ -93,23 +93,57 @@ struct ExpandedDrawerView: View {
     @State private var selectedMulticaIssueId: String? = nil
     @State private var lastAppliedFocusWorkspaceId: String? = nil
     @State private var showManualDaemonCommand: Bool = false
+    @State private var frozenInteractionsForCollapse: [InteractionRequest] = []
 
     /// 展开态内容需要避开屏幕顶部的物理刘海（尽量贴紧刘海下缘，不留多余黑带）。
     private var topInset: CGFloat {
         metrics.hasNotch ? max(10, metrics.notchHeight + 2) : 12
     }
 
+    /// 展开态读取实时未过期交互队列；一旦进入收起态（`isExpanded == false`），
+    /// 冻结展示收起前一帧的交互快照直到收起弹簧落稳，彻底杜绝「审批卡先消失 → 下方任务卡上移 → 灵动岛再回缩」的错拍。
+    nonisolated static func displayedInteractions(
+        liveAlive: [InteractionRequest],
+        frozenForCollapse: [InteractionRequest],
+        isExpanded: Bool
+    ) -> [InteractionRequest] {
+        isExpanded ? liveAlive : frozenForCollapse
+    }
+
+    private var liveAliveInteractions: [InteractionRequest] {
+        store.pendingInteractions.filter { !$0.isExpired() }
+    }
+
+    private var liveInteractionLayoutKey: String {
+        let alive = liveAliveInteractions
+        guard !alive.isEmpty else { return "" }
+        let workspaceId = store.selectedWorkspace?.id ?? ""
+        return workspaceId + "|" + alive.map(\.requestId).joined(separator: ",")
+    }
+
+    private var effectiveInteractions: [InteractionRequest] {
+        Self.displayedInteractions(
+            liveAlive: liveAliveInteractions,
+            frozenForCollapse: frozenInteractionsForCollapse,
+            isExpanded: store.isExpanded
+        )
+    }
+
     private var interactionLayoutKey: String {
-        let alive = store.pendingInteractions.filter { !$0.isExpired() }
+        let alive = effectiveInteractions
         guard !alive.isEmpty else { return "" }
         let workspaceId = store.selectedWorkspace?.id ?? ""
         return workspaceId + "|" + alive.map(\.requestId).joined(separator: ",")
     }
 
     private var smoothTopInsertTransition: AnyTransition {
-        reduceMotion
-            ? .opacity
-            : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .scale(scale: 0.985, anchor: .top)),
+            removal: .opacity
+                .combined(with: .move(edge: .top))
+                .combined(with: .scale(scale: 0.97, anchor: .top))
+        )
     }
 
     // MARK: - Body
@@ -124,7 +158,7 @@ struct ExpandedDrawerView: View {
 
             DrawerVerticalScrollContainer(
                 drawerWidth: drawerWidth,
-                hideBottomPill: store.toastMessage != nil
+                hideBottomPill: store.isExpanded && store.toastMessage != nil
             ) {
                 VStack(alignment: .leading, spacing: 10) {
                     if let step = store.activeOnboardingStep,
@@ -179,13 +213,15 @@ struct ExpandedDrawerView: View {
                         emptyState
                     }
                 }
-                .padding(.horizontal, 18)
+                // NotchShape 左右外耳各占 expandedEarWidth(10pt)，这里用 10+10=20pt 与底边 10pt 保持视觉三边等距，
+                // 同时满足同心圆角：外框 22pt = 卡片 12pt + 10pt 内距。
+                .padding(.horizontal, NotchShape.expandedEarWidth + 10)
                 .padding(.top, 8)
-                .padding(.bottom, 18)
+                .padding(.bottom, 10)
                 .frame(width: drawerWidth, alignment: .leading)
                 .clipped()
                 .animation(
-                    reduceMotion ? nil : NotchMotion.contentResize,
+                    (!reduceMotion && store.isExpanded && store.visualExpanded) ? NotchMotion.contentResize : nil,
                     value: interactionLayoutKey
                 )
                 .background(sectionHeightReader(DrawerScrollContentHeightKey.self))
@@ -196,16 +232,42 @@ struct ExpandedDrawerView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .clipped()
         .environment(\.vigilDrawerVisible, store.isExpanded)
-        .overlay(alignment: .bottom) { toastLayer }
-        .animation(reduceMotion ? nil : NotchMotion.contentResize, value: store.toastMessage)
-        .animation(reduceMotion ? nil : NotchMotion.contentResize, value: store.activeOnboardingStep)
+        .overlay(alignment: .bottom) {
+            toastLayer
+                .animation(
+                    (!reduceMotion && store.isExpanded && store.visualExpanded) ? NotchMotion.contentResize : nil,
+                    value: store.toastMessage
+                )
+        }
+        .animation(
+            (!reduceMotion && store.isExpanded && store.visualExpanded) ? NotchMotion.contentResize : nil,
+            value: store.activeOnboardingStep
+        )
         .onAppear {
+            if store.isExpanded {
+                frozenInteractionsForCollapse = liveAliveInteractions
+            }
             consumePendingMulticaIssueFocus()
             triggerOnboardingIfNeeded()
+        }
+        .onChange(of: store.isExpanded) { _, expanded in
+            if expanded {
+                frozenInteractionsForCollapse = liveAliveInteractions
+                reportDesiredHeightImmediatelyIfAllowed()
+            } else if !store.visualExpanded && !store.isAnimatingExpansion {
+                frozenInteractionsForCollapse = []
+            }
+        }
+        .onChange(of: liveInteractionLayoutKey) { _, _ in
+            if store.isExpanded {
+                frozenInteractionsForCollapse = liveAliveInteractions
+            }
         }
         .onChange(of: store.visualExpanded) { _, expanded in
             if expanded {
                 triggerOnboardingIfNeeded()
+            } else if !store.isExpanded && !store.isAnimatingExpansion {
+                frozenInteractionsForCollapse = []
             }
         }
         .onChange(of: store.selectedWorkspace?.waves.map(\.id) ?? []) { _, _ in
@@ -231,6 +293,9 @@ struct ExpandedDrawerView: View {
         }
         .onChange(of: store.isAnimatingExpansion) { _, animating in
             if !animating {
+                if !store.isExpanded && !store.visualExpanded {
+                    frozenInteractionsForCollapse = []
+                }
                 scheduleDesiredHeightReport()
             }
         }
@@ -305,21 +370,27 @@ struct ExpandedDrawerView: View {
         }
     }
 
+    /// 仅在展开意图形态下回写期望高度；一旦 `isExpanded` 翻为 `false` 即刻于第 0 帧冻结，
+    /// 避免在 `NotchPanelController` 尚未启动收起动画的 1 帧空档里触发 `contentResize` 与 `panelCollapse` 抢帧。
+    nonisolated static func shouldReportDesiredHeight(isExpanded: Bool) -> Bool {
+        isExpanded
+    }
+
     /// 在展开态 / 展开途中同步提交测高，避免经 `Task` 滞后 1~2 帧导致外框和内部审批卡动画脱节；
-    /// 仅在收起回弹途中冻结高度，防止底部跳动。
+    /// 一旦进入收起意图立即冻结高度，防止与收起弹簧抢帧或底部跳动。
     private func reportDesiredHeightImmediatelyIfAllowed() {
         heightReportTask?.cancel()
         heightReportTask = nil
-        guard !(store.isAnimatingExpansion && !store.isExpanded) else { return }
+        guard Self.shouldReportDesiredHeight(isExpanded: store.isExpanded) else { return }
         reportDesiredHeight()
     }
 
-    /// 合并同一布局周期的高度回调；仅在收起回弹途中冻结高度，
-    /// 展开态及展开动画期间实时刷新真实内容高度，避免短内容先按旧高度撑大再回缩。
+    /// 合并同一布局周期的高度回调；仅在展开态及展开动画期间实时刷新真实内容高度，
+    /// 避免短内容先按旧高度撑大再回缩，同时在收起期间严格冻结。
     private func scheduleDesiredHeightReport() {
         heightReportTask?.cancel()
         heightReportTask = Task { @MainActor in
-            guard !(store.isAnimatingExpansion && !store.isExpanded) else { return }
+            guard Self.shouldReportDesiredHeight(isExpanded: store.isExpanded) else { return }
             reportDesiredHeight()
         }
     }
@@ -348,7 +419,7 @@ struct ExpandedDrawerView: View {
 
     @ViewBuilder
     private var interactionsSection: some View {
-        let alive = store.pendingInteractions.filter { !$0.isExpired() }
+        let alive = effectiveInteractions
         if !alive.isEmpty {
             if let selectedWorkspace = store.selectedWorkspace {
                 let partitioned = partitionInteractions(alive, selectedWorkspace: selectedWorkspace)
@@ -554,9 +625,6 @@ struct ExpandedDrawerView: View {
                 primaryWaves = Array(focusedWaves.prefix(1))
             }
         }
-        // 告警 / 干预建议只保留一份：第一张活跃卡自己没有的就拿工作区级 / 其它波次的补上。
-        let guidanceFallback = workspace.steeringGuidance ?? latestGuidance(in: workspace)
-        let alertFallback = alertFallbackText(in: workspace)
         let workspaceConflicts = workspace.fileConflicts ?? []
         // 只要工作区处于忙碌态且存在并发文件撞车（含跨 Agent 异构碰撞），即在顶部挂出可操作的防撞横幅，
         // 同时通过 suppressFileConflictGuardrail 抑制卡片内重复提醒。
@@ -577,6 +645,11 @@ struct ExpandedDrawerView: View {
             }
 
             if showWorkspaceConflictBanner {
+                let focusableSessionIds = FileConflictBanner.focusableSessionIds(
+                    for: workspaceConflicts,
+                    in: workspace,
+                    sessions: store.sessions
+                )
                 FileConflictBanner(
                     conflicts: workspaceConflicts,
                     activeConflictPrompt: workspace.activeConflictPrompt,
@@ -590,6 +663,7 @@ struct ExpandedDrawerView: View {
                     onFocusSession: { sessionId in
                         focusConflictSession(sessionId, in: workspace)
                     },
+                    focusableSessionIds: focusableSessionIds,
                     onIsolateWorktree: {
                         let conflictFiles = workspaceConflicts.map(\.filePath)
                         let slug = workspaceConflicts.first?.fileName
@@ -612,47 +686,29 @@ struct ExpandedDrawerView: View {
             if primaryWaves.isEmpty {
                 emptyWavesHint
             } else {
-                let runningSubIssueCount = visibleTree.filter {
-                    if case .running = MulticaIssueWaveMatcher.status(for: $0, in: focusedWaves) {
-                        return true
-                    }
-                    return false
-                }.count
-                let autoHighlightedNode: MulticaIssueNode? = {
-                    guard activeIssueNode == nil,
-                          runningSubIssueCount < 2,
-                          let focusedWave = primaryWaves.first else {
-                        return nil
-                    }
-                    return visibleTree.first(where: {
-                        MulticaIssueWaveMatcher.wave(focusedWave, matches: $0)
-                    })
-                }()
-                let effectiveBannerNode = activeIssueNode ?? autoHighlightedNode
-                let bannerIdentifier: String? = workspace.multicaRequirement.flatMap { req in
-                    Self.nonEmptyTrimmed(effectiveBannerNode?.identifier)
-                        ?? Self.nonEmptyTrimmed(req.rootIdentifier)
-                        ?? Self.nonEmptyTrimmed(req.identifier)
-                }
-                let bannerTitle: String? = workspace.multicaRequirement.flatMap { req in
-                    Self.nonEmptyTrimmed(effectiveBannerNode?.title)
-                        ?? Self.nonEmptyTrimmed(req.rootTitle)
-                        ?? Self.nonEmptyTrimmed(req.title)
-                }
-
+                let showsMulticaStrip = workspace.multicaRequirement != nil
+                    && (visibleTree.count > 1 || primaryWaves.first?.multicaIssue == nil)
                 ForEach(Array(primaryWaves.enumerated()), id: \.element.id) { item in
+                    // 仅运行中的焦点卡才允许回落继承工作区级运行时告警 / 纠偏建议；
+                    // 已确定性收口完成（!isRunning）的卡片绝不继承同工作区其他会话或残留的 stalled 告警。
+                    let runtimeFallbacks = Self.resolvedRuntimeFallbacks(
+                        for: item.element,
+                        in: workspace,
+                        isPrimaryWave: item.offset == 0
+                    )
                     WaveCard(
                         store: store,
                         wave: item.element,
                         isFocusCard: true,
-                        alertBannerFallback: item.offset == 0 ? alertFallback : nil,
-                        guidanceFallback: guidanceFallback,
+                        alertBannerFallback: runtimeFallbacks.alertBanner,
+                        guidanceFallback: runtimeFallbacks.guidance,
                         workspaceFileConflicts: workspace.isBusy ? workspaceConflicts : nil,
                         workspaceConflictPrompt: workspace.isBusy ? workspace.activeConflictPrompt : nil,
                         suppressFileConflictGuardrail: showWorkspaceConflictBanner,
                         allowsOnboardingBubble: item.offset == 0,
-                        multicaBannerIdentifier: bannerIdentifier,
-                        multicaBannerTitle: bannerTitle
+                        multicaBannerIdentifier: nil,
+                        multicaBannerTitle: nil,
+                        hasMulticaRequirementRail: showsMulticaStrip
                     )
                 }
             }
@@ -736,19 +792,35 @@ struct ExpandedDrawerView: View {
         return picked
     }
 
-    /// 最新一波的干预建议（波次级优先，回落到工作区级）。
-    private func latestGuidance(in workspace: WorkspaceSummary) -> SteeringGuidance? {
-        for wave in workspace.waves {
+    /// 仅运行中的焦点卡才可继承工作区级或跨波次运行时告警/纠偏建议；
+    /// 已确定性收口完成的波次直接返回 `(nil, nil)`，杜绝「✓ 本轮已完成」卡片挂红条。
+    static func resolvedRuntimeFallbacks(
+        for wave: WorkWave,
+        in workspace: WorkspaceSummary,
+        isPrimaryWave: Bool
+    ) -> (alertBanner: String?, guidance: SteeringGuidance?) {
+        guard wave.isRunning else { return (nil, nil) }
+        return (
+            isPrimaryWave ? alertFallbackText(in: workspace) : nil,
+            workspace.steeringGuidance ?? latestGuidance(in: workspace)
+        )
+    }
+
+    /// 最新一波的干预建议（仅限活跃运行中的波次，避免历史已结束波次的告警冒泡到当前卡）。
+    private static func latestGuidance(in workspace: WorkspaceSummary) -> SteeringGuidance? {
+        for wave in workspace.waves where wave.isRunning {
             if let guidance = wave.steeringGuidance { return guidance }
         }
         return nil
     }
 
-    /// 默认只渲染一张焦点卡，所以「全项目唯一一条告警」得由它承担展示责任：
-    /// 优先工作区级告警，其次从任意波次里拿第一条 —— 避免告警被埋在更早波次里。
-    private func alertFallbackText(in workspace: WorkspaceSummary) -> String? {
-        if let banner = readableWaveText(workspace.activeAlertBanner ?? "") { return banner }
-        for wave in workspace.waves {
+    /// 默认只渲染一张焦点卡，所以运行态「全项目唯一一条告警」可由活跃卡承担展示：
+    /// 仅当工作区处于忙碌态或存在运行中波次时才读取，绝不把已结束/历史波次告警挂到已完成卡上。
+    private static func alertFallbackText(in workspace: WorkspaceSummary) -> String? {
+        if workspace.isBusy || workspace.waves.contains(where: \.isRunning) {
+            if let banner = readableWaveText(workspace.activeAlertBanner ?? "") { return banner }
+        }
+        for wave in workspace.waves where wave.isRunning {
             if let banner = readableWaveText(wave.activeAlertBanner ?? "") { return banner }
         }
         return nil
@@ -1070,7 +1142,7 @@ struct ExpandedDrawerView: View {
 
     @ViewBuilder
     private var toastLayer: some View {
-        if let message = store.toastMessage, !message.isEmpty {
+        if store.isExpanded, let message = store.toastMessage, !message.isEmpty {
             Text(message)
                 .font(NotchTypography.rowPrimaryStrong)
                 .foregroundStyle(PulsePalette.primaryText)
@@ -1142,7 +1214,7 @@ enum MulticaIssueWaveMatcher {
     }
 }
 
-private struct MulticaRequirementStrip: View {
+struct MulticaRequirementStrip: View {
     let req: MulticaIssueContext
     let waves: [WorkWave]
     let visibleTree: [MulticaIssueNode]
@@ -1151,6 +1223,8 @@ private struct MulticaRequirementStrip: View {
     let onOpenURL: (String) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hoveredTabId: String? = nil
+    @State private var isBoardLinkHovered: Bool = false
 
     private static func nonEmpty(_ raw: String?) -> String? {
         guard let raw else { return nil }
@@ -1168,6 +1242,86 @@ private struct MulticaRequirementStrip: View {
 
     private var boardURL: String? {
         Self.nonEmpty(req.rootIssueUrl) ?? Self.nonEmpty(req.issueUrl)
+    }
+
+    /// 右上角唯一跳转链接：聚焦具体子单时直达该子单，处于并行概览或无子单链接时打开父看板。
+    static func resolvedTopRightURL(
+        req: MulticaIssueContext,
+        activeNode: MulticaIssueNode?,
+        displayedWave: WorkWave?
+    ) -> String? {
+        if let activeNode {
+            if let displayedWave,
+               MulticaIssueWaveMatcher.wave(displayedWave, matches: activeNode),
+               let directUrl = Self.nonEmpty(displayedWave.multicaIssue?.issueUrl) {
+                return directUrl
+            }
+            let nodeId = activeNode.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let rootUrl = Self.nonEmpty(req.rootIssueUrl),
+               !nodeId.isEmpty,
+               nodeId != Self.nonEmpty(req.rootIssueId),
+               let parsed = URL(string: rootUrl),
+               !parsed.lastPathComponent.isEmpty,
+               parsed.lastPathComponent != "/" {
+                return parsed.deletingLastPathComponent().appendingPathComponent(nodeId).absoluteString
+            }
+        }
+        return Self.nonEmpty(req.rootIssueUrl) ?? Self.nonEmpty(req.issueUrl)
+    }
+
+    /// 清理子单短标题：去掉冗余的「执行：/处理：」前缀及括号内的长仓库名，避免切页标签在关键位置被截断。
+    static func compactNodeTitle(_ rawTitle: String) -> String {
+        var text = singleLinePrompt(rawTitle)
+        for prefix in ["执行：", "执行:", "处理：", "处理:"] {
+            if text.hasPrefix(prefix) {
+                text = String(text.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        if let parenIdx = text.firstIndex(where: { $0 == "(" || $0 == "（" }) {
+            let head = text[..<parenIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty {
+                text = head
+            }
+        }
+        if text.count > 14 {
+            return String(text.prefix(14)) + "…"
+        }
+        return text
+    }
+
+    /// 诚实的子单进度摘要：明确区分「已关单」与「本机跑完待验收」，杜绝双打钩却显示 0/2 完成的矛盾。
+    static func progressSummaryText(visibleTree: [MulticaIssueNode], waves: [WorkWave]) -> String {
+        let total = visibleTree.count
+        guard total > 1 else { return "" }
+        var runningCount = 0
+        var closedCount = 0
+        var localDoneCount = 0
+        for node in visibleTree {
+            switch MulticaIssueWaveMatcher.status(for: node, in: waves) {
+            case .running:
+                runningCount += 1
+            case .completed:
+                closedCount += 1
+            case .localDone:
+                localDoneCount += 1
+            case .pending:
+                break
+            }
+        }
+        if runningCount > 0 {
+            return closedCount > 0
+                ? "\(runningCount) 运行中 · \(closedCount)/\(total) 已关单"
+                : "\(runningCount) 运行中 · \(total) 子单"
+        }
+        if closedCount > 0 {
+            return "\(closedCount)/\(total) 已关单"
+        }
+        if localDoneCount > 0 {
+            return "\(localDoneCount)/\(total) 待验收"
+        }
+        return "\(total) 子单"
     }
 
     var body: some View {
@@ -1190,216 +1344,249 @@ private struct MulticaRequirementStrip: View {
             })
         }()
         let effectiveDisplayNode = activeNode ?? autoHighlightedNode
-        let displayIdentifier = effectiveDisplayNode.flatMap { Self.nonEmpty($0.identifier) } ?? rootIdentifier
-        let displayTitle = effectiveDisplayNode.flatMap { Self.nonEmpty($0.title) } ?? rootTitle
-        let targetURL = effectiveDisplayNode.flatMap { resolvedNodeURL(for: $0) } ?? boardURL
 
-        VStack(alignment: .leading, spacing: 7) {
-            // 第一行：当前聚焦 Issue 标识胶囊（可点击跳转）+ 标题 + 完成进度 + 看板
-            HStack(spacing: 6) {
-                let badgeLabel = HStack(spacing: 4) {
-                    Image(systemName: "square.stack.3d.up.fill")
-                        .font(.system(size: 9, weight: .semibold))
-                    if let displayIdentifier {
-                        Text(displayIdentifier)
-                            .font(NotchTypography.microBadgeMonoStrong)
-                    }
-                    if targetURL != nil {
-                        Image(systemName: "arrow.up.forward")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                }
-                .foregroundStyle(PulsePalette.sky)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(PulsePalette.sky.opacity(0.14))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 0.75)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .fixedSize()
-
-                if let targetURL {
-                    Button {
-                        onOpenURL(targetURL)
-                    } label: {
-                        badgeLabel
-                    }
-                    .buttonStyle(.plain)
-                    .help("在浏览器打开 \(displayIdentifier ?? "Multica") 看板")
-                } else {
-                    badgeLabel
-                }
-
-                Text(displayTitle)
-                    .font(NotchTypography.sectionHeader)
-                    .foregroundStyle(PulsePalette.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 4)
-
-                if visibleTree.count > 1 {
-                    let completedCount = visibleTree.filter(\.isCompleted).count
-                    let runningCount = visibleTree.filter {
-                        if case .running = MulticaIssueWaveMatcher.status(for: $0, in: waves) {
-                            return true
+        if visibleTree.count > 1 {
+            // 无外框统一分段 Tab 底座（同心圆角 9pt 外槽 / 7pt 内滑块），让「全部」与各子单清晰呈现可点击切换感
+            HStack(alignment: .center, spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        if showParallelOverviewPill {
+                            parallelRunningTab(count: runningSubIssueCount, isSelected: activeNode == nil)
                         }
-                        return false
-                    }.count
-                    let statsText = runningCount > 0
-                        ? "\(runningCount) 运行中 · \(completedCount)/\(visibleTree.count) 完成"
-                        : "\(completedCount)/\(visibleTree.count) 完成"
-                    Text(statsText)
-                        .font(NotchTypography.microBadgeMedium)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .fixedSize()
+                        ForEach(visibleTree, id: \.id) { node in
+                            let isHighlighted = effectiveDisplayNode?.id == node.id
+                            issueNodeTab(node, isSelected: isHighlighted)
+                        }
+                    }
+                    .padding(2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.white.opacity(0.035))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5)
+                    )
                 }
 
-                if displayIdentifier == nil, let targetURL {
+                let topRightURL = Self.resolvedTopRightURL(
+                    req: req,
+                    activeNode: effectiveDisplayNode,
+                    displayedWave: displayedWave
+                )
+                if let topRightURL {
                     Button {
-                        onOpenURL(targetURL)
+                        onOpenURL(topRightURL)
                     } label: {
-                        HStack(spacing: 2) {
+                        HStack(spacing: 3) {
                             Text("看板")
-                                .font(NotchTypography.microBadge)
+                                .font(NotchTypography.rowSecondary)
                             Image(systemName: "arrow.up.forward")
-                                .font(.system(size: 8, weight: .semibold))
+                                .font(.system(size: 9, weight: .semibold))
                         }
-                        .foregroundStyle(PulsePalette.sky)
+                        .foregroundStyle(isBoardLinkHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
+                        .frame(height: 24)
                         .background(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(PulsePalette.sky.opacity(0.14))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 0.75)
+                                .fill(isBoardLinkHovered ? Color.white.opacity(0.08) : Color.clear)
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .fixedSize()
-                    .help("在浏览器打开 \(displayIdentifier ?? "Multica") 看板")
-                }
-            }
-
-            // 第二行：存在多个可见子 Issue 拆解时展示岛内 Tab 切换链（仅切换不外跳）
-            // 仅当同时有 >= 2 个子任务并行运行时才出现「并行中 (N)」多卡视图入口；
-            // 平时单卡聚焦态不放多余的「全部子任务」按钮，直接高亮当前展示卡片对应的子任务。
-            if visibleTree.count > 1 {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        if showParallelOverviewPill {
-                            parallelRunningPill(count: runningSubIssueCount, isSelected: activeNode == nil)
-                        }
-                        ForEach(visibleTree, id: \.id) { node in
-                            let isHighlighted = effectiveDisplayNode?.id == node.id
-                            issueNodePill(node, isSelected: isHighlighted)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .onHover { hovering in
+                        withAnimation(reduceMotion ? nil : NotchMotion.hover) {
+                            isBoardLinkHovered = hovering
                         }
                     }
-                    .padding(.vertical, 1)
+                    .fixedSize()
+                    .help("在浏览器打开 \(effectiveDisplayNode?.identifier ?? rootIdentifier ?? "Multica")")
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 28, alignment: .leading)
+        } else if displayedWave?.multicaIssue == nil {
+            // 无聚焦子任务卡时的兜底一行无框需求抬头（有聚焦卡时标题与链接已整合进主卡头部，不再重复占高）
+            HStack(alignment: .center, spacing: 8) {
+                if let rootIdentifier {
+                    Text(rootIdentifier)
+                        .font(NotchTypography.rowSecondaryMono)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .fixedSize()
+                }
+                Text(rootTitle)
+                    .font(NotchTypography.rowPrimary)
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                if let boardURL {
+                    Button {
+                        onOpenURL(boardURL)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("看板")
+                                .font(NotchTypography.rowSecondary)
+                            Image(systemName: "arrow.up.forward")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(isBoardLinkHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .onHover { hovering in
+                        withAnimation(reduceMotion ? nil : NotchMotion.hover) {
+                            isBoardLinkHovered = hovering
+                        }
+                    }
+                    .fixedSize()
+                    .help("在浏览器打开 \(rootIdentifier ?? "Multica") 需求看板")
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 24, alignment: .leading)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-        .clipped()
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(PulsePalette.cardFill)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(PulsePalette.hairline, lineWidth: 1)
-        )
     }
 
-    private func parallelRunningPill(count: Int, isSelected: Bool) -> some View {
-        Button {
+    private func parallelRunningTab(count: Int, isSelected: Bool) -> some View {
+        let tabId = "__parallel__"
+        let isHovered = hoveredTabId == tabId
+        return Button {
             withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                 selectedIssueId = nil
             }
         } label: {
-            Text("并行中（\(count)）")
-                .font(isSelected ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
-                .monospacedDigit()
-                .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                .lineLimit(1)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isSelected ? PulsePalette.sky.opacity(0.15) : Color.white.opacity(0.05))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(isSelected ? PulsePalette.sky.opacity(0.28) : Color.white.opacity(0.08), lineWidth: 0.75)
-                )
-                .contentShape(Capsule(style: .continuous))
-                .fixedSize()
+            HStack(spacing: 4) {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                Text("全部")
+                    .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
+                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .lineLimit(1)
+                Text("\(count)")
+                    .font(NotchTypography.rowSecondaryMono)
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? PulsePalette.bodyText : PulsePalette.metaText)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.white.opacity(0.11)
+                            : (isHovered ? Color.white.opacity(0.06) : Color.clear)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.white.opacity(0.16) : Color.clear,
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .fixedSize()
         }
         .buttonStyle(.plain)
-        .help("同时查看 \(count) 个正在并行运行的子任务")
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : NotchMotion.hover) {
+                hoveredTabId = hovering ? tabId : (hoveredTabId == tabId ? nil : hoveredTabId)
+            }
+        }
+        .help("切换为全部视图，同时查看 \(count) 个运行中的子任务")
     }
 
-    private func issueNodePill(_ node: MulticaIssueNode, isSelected: Bool) -> some View {
+    private func issueNodeTab(_ node: MulticaIssueNode, isSelected: Bool) -> some View {
         let liveStatus = MulticaIssueWaveMatcher.status(for: node, in: waves)
-        let pillLabel = formattedNodeLabel(node)
-        let nodeLabel = node.identifier.isEmpty ? node.title : node.identifier
+        let shortTitle = Self.compactNodeTitle(node.title)
+        let trimmedId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nodeLabel = trimmedId.isEmpty ? node.title : trimmedId
+        let isHovered = hoveredTabId == node.id
         let isRunning: Bool = {
             if case .running = liveStatus { return true }
             return false
         }()
-        let textColor: Color = (isRunning || isSelected) ? PulsePalette.primaryText : PulsePalette.secondaryText
+        let textColor: Color = (isRunning || isSelected)
+            ? PulsePalette.primaryText
+            : (isHovered ? PulsePalette.bodyText : PulsePalette.secondaryText)
         let statusTooltip: String = {
             switch liveStatus {
             case .running:
                 return "\(nodeLabel) · 本机运行中"
             case .localDone:
-                return "\(nodeLabel) · 本机已结束（工单未关单）"
+                return "\(nodeLabel) · 本机已跑完（待验收 / 未关单）"
             case .completed:
-                return "\(nodeLabel) · 已完成"
+                return "\(nodeLabel) · 已关单"
             case .pending:
                 return "\(nodeLabel) · 本机未执行"
             }
         }()
-        let tooltipText = statusTooltip
 
         return Button {
             withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                 selectedIssueId = (selectedIssueId == node.id) ? nil : node.id
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 issueNodeStatusIndicator(liveStatus)
-                Text(pillLabel)
-                    .font(isSelected ? NotchTypography.microBadge : NotchTypography.microBadgeMedium)
-                    .foregroundStyle(textColor)
-                    .lineLimit(1)
+                    .frame(width: 10, alignment: .center)
+
+                if !trimmedId.isEmpty {
+                    Text(trimmedId)
+                        .font(NotchTypography.rowSecondaryMono)
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                        .lineLimit(1)
+                }
+
+                if !shortTitle.isEmpty {
+                    if !trimmedId.isEmpty {
+                        Text("·")
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.tertiaryText)
+                    }
+                    Text(shortTitle)
+                        .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
+                        .foregroundStyle(textColor)
+                        .lineLimit(1)
+                }
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 8)
+            .frame(height: 26)
             .background(
-                Capsule(style: .continuous)
-                    .fill(isSelected ? PulsePalette.sky.opacity(0.15) : Color.white.opacity(0.05))
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? Color.white.opacity(0.11)
+                            : (isHovered ? Color.white.opacity(0.06) : Color.clear)
+                    )
             )
             .overlay(
-                Capsule(style: .continuous)
-                    .stroke(isSelected ? PulsePalette.sky.opacity(0.28) : Color.white.opacity(0.08), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.white.opacity(0.16) : Color.clear,
+                        lineWidth: 0.75
+                    )
             )
-            .contentShape(Capsule(style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
-        .help(tooltipText)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : NotchMotion.hover) {
+                hoveredTabId = hovering ? node.id : (hoveredTabId == node.id ? nil : hoveredTabId)
+            }
+        }
+        .help(statusTooltip)
     }
 
     @ViewBuilder
@@ -1409,46 +1596,30 @@ private struct MulticaRequirementStrip: View {
             let dotColor: Color = hasRedAlert
                 ? PulsePalette.coral
                 : (hasWaitingUser ? PulsePalette.amber : PulsePalette.emerald)
-            StatusDot(color: dotColor, size: 5, glowing: true)
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
         case .localDone:
-            Image(systemName: "checkmark")
-                .font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.55))
+            Image(systemName: "circle")
+                .font(.system(size: 7, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.45))
         case .completed:
             Image(systemName: "checkmark")
-                .font(.system(size: 8, weight: .semibold))
-                .foregroundStyle(PulsePalette.emerald.opacity(0.80))
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(PulsePalette.emerald.opacity(0.88))
         case .pending:
             Circle()
-                .fill(Color.white.opacity(0.28))
+                .fill(Color.white.opacity(0.24))
                 .frame(width: 4, height: 4)
         }
     }
 
-    private func formattedNodeLabel(_ node: MulticaIssueNode) -> String {
-        let cleaned = singleLinePrompt(node.title)
-        let shortTitle = cleaned.count > 14 ? String(cleaned.prefix(14)) + "…" : cleaned
-        if shortTitle.isEmpty { return node.identifier }
-        if node.identifier.isEmpty { return shortTitle }
-        return "\(node.identifier) · \(shortTitle)"
-    }
-
-    private func resolvedNodeURL(for node: MulticaIssueNode) -> String? {
-        let nodeId = node.id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !nodeId.isEmpty else { return nil }
-        if nodeId == req.rootIssueId, let url = Self.nonEmpty(req.rootIssueUrl) {
-            return url
-        }
-        if nodeId == req.issueId, let url = Self.nonEmpty(req.issueUrl) {
-            return url
-        }
-        guard let base = Self.nonEmpty(req.rootIssueUrl) ?? Self.nonEmpty(req.issueUrl),
-              let parsed = URL(string: base) else {
-            return nil
-        }
-        let last = parsed.lastPathComponent
-        guard !last.isEmpty, last != "/" else { return base }
-        return parsed.deletingLastPathComponent().appendingPathComponent(nodeId).absoluteString
+    static func formattedNodeLabel(_ node: MulticaIssueNode) -> String {
+        let shortTitle = compactNodeTitle(node.title)
+        let trimmedId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if shortTitle.isEmpty { return trimmedId }
+        if trimmedId.isEmpty { return shortTitle }
+        return "\(trimmedId) · \(shortTitle)"
     }
 }
 

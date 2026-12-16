@@ -1487,4 +1487,400 @@ describe('Phase 4B Harness Workshop Backend', () => {
       await server.stop();
     }
   });
+
+  it('12. suppresses re-recommendation after dismissing/disabling a recommended playbook across sync and refresh', async () => {
+    const home = await makeTempDir();
+    const dbPath = path.join(home, '.smartflow', 'trace.db');
+    const store = new SqliteTraceStore(dbPath);
+    store.close();
+
+    const registry = createTestRegistry(home);
+    await registry.applyControl({
+      sourceId: 'claude-code',
+      op: 'set_harness_playbook',
+      playbookId: 'checklist-anchoring',
+      enabled: true,
+    });
+    await registry.applyControl({
+      sourceId: 'claude-code',
+      op: 'set_harness_playbook',
+      playbookId: 'small-task-fast-path',
+      enabled: true,
+    });
+
+    const service = new HarnessWorkshopService({
+      dbPath,
+      minSamples: 5,
+      resolvePlaybooksForSource: (sourceId) => registry.getInstalledHarnessPlaybooks(sourceId),
+      auditRunner: async () => ({
+        durationMs: 8,
+        days: 30,
+        sinceMs: 0,
+        minSamples: 5,
+        scannedSessions: 6,
+        totalEpisodes: 6,
+        readOnlyEpisodes: 0,
+        mutatingEpisodes: 6,
+        scaleCounts: { S: 0, M: 6, L: 0 },
+        report: {
+          minSamples: 5,
+          matrix: [
+            {
+              agent: 'claude',
+              scale: 'M',
+              metrics: {
+                sampleCount: 6,
+                planUsageRate: 0,
+                subagentUsageRate: 0,
+                parallelizableRate: 0,
+                medianSpeedupOnParallelizable: null,
+                reworkRate: 0.5,
+                correctionRate: 0,
+                compactionRate: 0,
+                medianDurationPerFileMs: 1_000,
+                medianTokensPerFile: 500,
+                verifiedPassRate: 1,
+              },
+            },
+          ],
+          internalComparisons: [],
+          insights: [],
+        },
+        topParallelizableEpisodes: [],
+        topUnplannedReworkEpisodes: [],
+        topSmallTaskOverheadEpisodes: [],
+        topUnverifiedMutationEpisodes: [],
+      }),
+    });
+
+    const initialSnap = await service.refresh();
+    const claudeInitial = initialSnap.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'claude-code')!;
+    expect(claudeInitial.enabled).toBe(true);
+    expect(claudeInitial.recommended).toBe(true);
+    expect(initialSnap.recommendationCount).toBe(0);
+
+    // Disable/rollback the playbook on disk -> syncLocalPlaybookStates must strip recommended immediately
+    await registry.applyControl({
+      sourceId: 'claude-code',
+      op: 'set_harness_playbook',
+      playbookId: 'checklist-anchoring',
+      enabled: false,
+    });
+    const syncedSnap = service.syncLocalPlaybookStates();
+    const claudeSynced = syncedSnap.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'claude-code')!;
+    expect(claudeSynced.enabled).toBe(false);
+    expect(claudeSynced.recommended).toBeUndefined();
+    expect('recommended' in claudeSynced).toBe(false);
+    expect('recommendReason' in claudeSynced).toBe(false);
+    expect(syncedSnap.recommendationCount).toBe(0);
+
+    // Subsequent refresh() must keep recommendation suppressed
+    const refreshedSnap = await service.refresh();
+    const claudeRefreshed = refreshedSnap.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'claude-code')!;
+    expect(claudeRefreshed.enabled).toBe(false);
+    expect(claudeRefreshed.recommended).toBeUndefined();
+    expect('recommended' in claudeRefreshed).toBe(false);
+    expect(refreshedSnap.recommendationCount).toBe(0);
+  });
+
+  it('13. never marks rollback_recommended playbooks as recommended even when disabled', async () => {
+    const home = await makeTempDir();
+    const dbPath = path.join(home, '.smartflow', 'trace.db');
+    const store = new SqliteTraceStore(dbPath);
+    store.close();
+
+    const makeAuditWithMatrix = (
+      abReport: AuditHarnessEfficacyResult['abReport'],
+    ): AuditHarnessEfficacyResult => ({
+      durationMs: 6,
+      days: 30,
+      sinceMs: 0,
+      minSamples: 5,
+      scannedSessions: 6,
+      totalEpisodes: 6,
+      readOnlyEpisodes: 0,
+      mutatingEpisodes: 6,
+      scaleCounts: { S: 0, M: 6, L: 0 },
+      report: {
+        minSamples: 5,
+        matrix: [
+          {
+            agent: 'codex',
+            scale: 'M',
+            metrics: {
+              sampleCount: 6,
+              planUsageRate: 0,
+              subagentUsageRate: 0,
+              parallelizableRate: 0,
+              medianSpeedupOnParallelizable: null,
+              reworkRate: 0.6,
+              correctionRate: 0,
+              compactionRate: 0,
+              medianDurationPerFileMs: 1_000,
+              medianTokensPerFile: 500,
+              verifiedPassRate: 1,
+            },
+          },
+        ],
+        internalComparisons: [],
+        insights: [],
+      },
+      topParallelizableEpisodes: [],
+      topUnplannedReworkEpisodes: [],
+      topSmallTaskOverheadEpisodes: [],
+      topUnverifiedMutationEpisodes: [],
+      abReport,
+    });
+
+    const service = new HarnessWorkshopService({
+      dbPath,
+      minSamples: 5,
+      resolvePlaybooksForSource: () => [],
+      auditRunner: async () =>
+        makeAuditWithMatrix({
+          minSamples: 5,
+          trackedAgents: 1,
+          activeAgents: 0,
+          events: [],
+          evaluations: [],
+          playbookEvaluations: [
+            {
+              agent: 'codex',
+              playbookId: 'checklist-anchoring',
+              isActive: false,
+              adoptedAt: 1000,
+              disabledAt: 2000,
+              status: 'evaluated',
+              verdict: 'rollback_recommended',
+              minSamples: 5,
+              afterSampleCount: 5,
+              beforeSampleCount: 5,
+              complianceRate: 0.7,
+              complianceDelta: 0.3,
+              netBenefitScore: -0.3,
+              warnings: ['开启后返工率上升'],
+              recommendation: '建议保持关闭',
+            },
+          ],
+        }),
+    });
+
+    const snap = await service.refresh();
+    const codexChecklist = snap.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'codex')!;
+    expect(codexChecklist.enabled).toBe(false);
+    expect(codexChecklist.abVerdict).toBe('rollback_recommended');
+    expect(codexChecklist.recommended).toBeUndefined();
+    expect('recommended' in codexChecklist).toBe(false);
+    expect('recommendReason' in codexChecklist).toBe(false);
+    expect(snap.recommendationCount).toBe(0);
+
+    // Legacy evaluation fallback also suppresses recommendation on rollback_recommended
+    const legacyService = new HarnessWorkshopService({
+      dbPath,
+      minSamples: 5,
+      resolvePlaybooksForSource: () => [],
+      auditRunner: async () =>
+        makeAuditWithMatrix({
+          minSamples: 5,
+          trackedAgents: 1,
+          activeAgents: 0,
+          events: [],
+          evaluations: [
+            {
+              agent: 'codex',
+              isActive: false,
+              adoptedAt: 1000,
+              disabledAt: 2000,
+              status: 'evaluated',
+              verdict: 'rollback_recommended',
+              minSamples: 5,
+              compliance: {
+                totalCheckedEpisodes: 5,
+                planComplianceRate: 0.7,
+                subagentComplianceRate: 0,
+                combinedComplianceRate: 0.7,
+              },
+              mlDelta: {
+                before: {
+                  sampleCount: 5,
+                  planUsageRate: 0,
+                  subagentUsageRate: 0,
+                  parallelizableRate: 0,
+                  medianSpeedupOnParallelizable: null,
+                  reworkRate: 0.2,
+                  correctionRate: 0,
+                  compactionRate: 0,
+                  medianDurationPerFileMs: 1_000,
+                  medianTokensPerFile: 500,
+                  verifiedPassRate: 1,
+                },
+                after: {
+                  sampleCount: 5,
+                  planUsageRate: 0.7,
+                  subagentUsageRate: 0,
+                  parallelizableRate: 0,
+                  medianSpeedupOnParallelizable: null,
+                  reworkRate: 0.6,
+                  correctionRate: 0,
+                  compactionRate: 0,
+                  medianDurationPerFileMs: 1_500,
+                  medianTokensPerFile: 700,
+                  verifiedPassRate: 0.8,
+                },
+                reworkDelta: 0.4,
+                correctionDelta: 0,
+                medianDurationDeltaRatio: 0.5,
+                medianTokensDeltaRatio: 0.4,
+              },
+              scaleDeltas: {
+                S: {
+                  beforeSampleCount: 0,
+                  afterSampleCount: 0,
+                  medianDurationDeltaRatio: null,
+                  reworkDelta: null,
+                },
+                M: {
+                  beforeSampleCount: 5,
+                  afterSampleCount: 5,
+                  medianDurationDeltaRatio: 0.5,
+                  reworkDelta: 0.4,
+                },
+                L: {
+                  beforeSampleCount: 0,
+                  afterSampleCount: 0,
+                  medianDurationDeltaRatio: null,
+                  reworkDelta: null,
+                },
+              },
+              netBenefitScore: -0.3,
+              warnings: ['开启后返工率上升'],
+              recommendation: '建议保持关闭',
+            },
+          ],
+          playbookEvaluations: [],
+        }),
+    });
+
+    const legacySnap = await legacyService.refresh();
+    const legacyCodex = legacySnap.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'codex')!;
+    expect(legacyCodex.abVerdict).toBe('rollback_recommended');
+    expect(legacyCodex.recommended).toBeUndefined();
+    expect(legacySnap.recommendationCount).toBe(0);
+  });
+
+  it('14. persists dismissedStatePath across service restarts and restores recommendations after clearPlaybookDismissed', async () => {
+    const home = await makeTempDir();
+    const dbPath = path.join(home, '.smartflow', 'trace.db');
+    const dismissedStatePath = path.join(home, '.smartflow', 'dismissed.json');
+    const store = new SqliteTraceStore(dbPath);
+    store.close();
+
+    const auditRunner = async (): Promise<AuditHarnessEfficacyResult> => ({
+      durationMs: 5,
+      days: 30,
+      sinceMs: 0,
+      minSamples: 5,
+      scannedSessions: 6,
+      totalEpisodes: 6,
+      readOnlyEpisodes: 0,
+      mutatingEpisodes: 6,
+      scaleCounts: { S: 0, M: 6, L: 0 },
+      report: {
+        minSamples: 5,
+        matrix: [
+          {
+            agent: 'codex',
+            scale: 'M',
+            metrics: {
+              sampleCount: 6,
+              planUsageRate: 0,
+              subagentUsageRate: 0,
+              parallelizableRate: 0,
+              medianSpeedupOnParallelizable: null,
+              reworkRate: 0.5,
+              correctionRate: 0,
+              compactionRate: 0,
+              medianDurationPerFileMs: 1_000,
+              medianTokensPerFile: 500,
+              verifiedPassRate: 1,
+            },
+          },
+        ],
+        internalComparisons: [],
+        insights: [],
+      },
+      topParallelizableEpisodes: [],
+      topUnplannedReworkEpisodes: [],
+      topSmallTaskOverheadEpisodes: [],
+      topUnverifiedMutationEpisodes: [],
+    });
+
+    const service1 = new HarnessWorkshopService({
+      dbPath,
+      dismissedStatePath,
+      minSamples: 5,
+      resolvePlaybooksForSource: () => [],
+      auditRunner,
+    });
+
+    const beforeDismiss = await service1.refresh();
+    expect(beforeDismiss.recommendationCount).toBe(1);
+    expect(
+      beforeDismiss.playbooks
+        .find((p) => p.id === 'checklist-anchoring')!
+        .agents.find((a) => a.sourceId === 'codex')?.recommended,
+    ).toBe(true);
+
+    service1.markPlaybookDismissed('codex', 'checklist-anchoring');
+    expect(existsSync(dismissedStatePath)).toBe(true);
+    const persistedJson = JSON.parse(await readFile(dismissedStatePath, 'utf8')) as {
+      dismissed: string[];
+    };
+    expect(persistedJson.dismissed).toContain('codex::checklist-anchoring');
+
+    const syncedAfterDismiss = service1.syncLocalPlaybookStates();
+    expect(syncedAfterDismiss.recommendationCount).toBe(0);
+
+    // Recreate service with the same dismissedStatePath -> dismissed record persists
+    const service2 = new HarnessWorkshopService({
+      dbPath,
+      dismissedStatePath,
+      minSamples: 5,
+      resolvePlaybooksForSource: () => [],
+      auditRunner,
+    });
+    const afterRestart = await service2.refresh();
+    const codexRestarted = afterRestart.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'codex')!;
+    expect(codexRestarted.recommended).toBeUndefined();
+    expect(afterRestart.recommendationCount).toBe(0);
+
+    // Clearing dismissal restores recommendation on next refresh
+    service2.clearPlaybookDismissed('codex', 'checklist-anchoring');
+    const afterClear = await service2.refresh();
+    const codexCleared = afterClear.playbooks
+      .find((p) => p.id === 'checklist-anchoring')!
+      .agents.find((a) => a.sourceId === 'codex')!;
+    expect(codexCleared.recommended).toBe(true);
+    expect(afterClear.recommendationCount).toBe(1);
+
+    // Pack-level mark/clear works without playbookId
+    service2.markPlaybookDismissed('codex');
+    const afterPackDismiss = await service2.refresh();
+    expect(afterPackDismiss.recommendationCount).toBe(0);
+    service2.clearPlaybookDismissed('codex');
+    const afterPackClear = await service2.refresh();
+    expect(afterPackClear.recommendationCount).toBe(1);
+  });
 });

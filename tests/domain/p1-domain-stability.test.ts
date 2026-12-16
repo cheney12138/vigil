@@ -8,6 +8,7 @@ import {
   buildWaveLiveTelemetry,
   buildWorkspaceSummaries,
   evaluateDeliveryReceipt,
+  evaluateWaveBudgetAlert,
   normalizeErrorFingerprint,
   verifyAnnotation,
 } from '../../src/domain/index.js';
@@ -867,7 +868,8 @@ describe('P1-5: wave-telemetry mixed-model context utilization ratio', () => {
     expect(live!.latestContextTokens).toBe(180_000);
     expect(live!.contextWindowTokens).toBe(200_000);
     expect(live!.model).toBe('anthropic/claude-sonnet-4');
-    expect(live!.budgetAlert?.severity).toBe('red');
+    expect(live!.budgetAlert).toBeUndefined();
+    expect(evaluateWaveBudgetAlert(live!.contextFillRatio)?.severity).toBe('red');
   });
 });
 

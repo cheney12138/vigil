@@ -17,6 +17,7 @@ final class AgentTopologyUITests: XCTestCase {
         status: AgentTopologyNodeStatus = .done,
         health: HealthLevel = .healthy,
         conflictingFiles: [String]? = nil,
+        stalledDetail: String? = nil,
         attribution: AgentTopologyNodeAttribution = AgentTopologyNodeAttribution(
             elapsedMs: 12_000,
             activeMs: 10_000,
@@ -51,6 +52,7 @@ final class AgentTopologyUITests: XCTestCase {
             errorCount: 0,
             touchedFiles: ["src/a.ts"],
             conflictingFiles: conflictingFiles,
+            stalledDetail: stalledDetail,
             attribution: attribution,
             reconciliation: reconciliation,
             remediationPrompt: remediationPrompt
@@ -687,5 +689,825 @@ final class AgentTopologyUITests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(host.frame.width, 420)
         XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+
+    // MARK: - 9. 方案 C：少量直显与唯一异常提取策略
+
+    func testShouldInlineSmallRunningPolicy() {
+        let oneChildRunning = AgentTopologyTree(
+            waveId: "w-1c",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator, status: .running),
+                makeNode(id: "c1", parentId: "root", depth: 1, status: .running),
+            ],
+            summary: AgentTopologySummary(totalNodes: 2, maxDepth: 1, runningNodes: 1)
+        )
+        XCTAssertTrue(WaveSubtasksSection.shouldInlineSmallRunning(oneChildRunning, waveIsRunning: true))
+        XCTAssertFalse(WaveSubtasksSection.shouldInlineSmallRunning(oneChildRunning, waveIsRunning: false))
+
+        let twoChildrenRunning = AgentTopologyTree(
+            waveId: "w-2c",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator, status: .running),
+                makeNode(id: "c1", parentId: "root", depth: 1, status: .running),
+                makeNode(id: "c2", parentId: "root", depth: 1, status: .done),
+            ],
+            summary: AgentTopologySummary(totalNodes: 3, maxDepth: 1, runningNodes: 1)
+        )
+        XCTAssertTrue(WaveSubtasksSection.shouldInlineSmallRunning(twoChildrenRunning, waveIsRunning: true))
+        XCTAssertFalse(WaveSubtasksSection.shouldInlineSmallRunning(twoChildrenRunning, waveIsRunning: false))
+
+        let threeChildrenRunning = AgentTopologyTree(
+            waveId: "w-3c",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator, status: .running),
+                makeNode(id: "c1", parentId: "root", depth: 1, status: .running),
+                makeNode(id: "c2", parentId: "root", depth: 1, status: .running),
+                makeNode(id: "c3", parentId: "root", depth: 1, status: .running),
+            ],
+            summary: AgentTopologySummary(totalNodes: 4, maxDepth: 1, runningNodes: 3)
+        )
+        XCTAssertFalse(WaveSubtasksSection.shouldInlineSmallRunning(threeChildrenRunning, waveIsRunning: true))
+
+        let nestedRunning = AgentTopologyTree(
+            waveId: "w-nested",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator, status: .running),
+                makeNode(id: "c1", parentId: "root", depth: 1, status: .running),
+                makeNode(id: "g1", parentId: "c1", depth: 2, kind: .inSessionSubagent, status: .running),
+            ],
+            summary: AgentTopologySummary(totalNodes: 3, maxDepth: 2, runningNodes: 2)
+        )
+        XCTAssertFalse(WaveSubtasksSection.shouldInlineSmallRunning(nestedRunning, waveIsRunning: true))
+
+        let staleSummaryNested = AgentTopologyTree(
+            waveId: "w-stale-nested",
+            rootNodeId: "root",
+            nodes: nestedRunning.nodes,
+            summary: AgentTopologySummary(totalNodes: 3, maxDepth: 1, runningNodes: 2)
+        )
+        XCTAssertFalse(WaveSubtasksSection.shouldInlineSmallRunning(staleSummaryNested, waveIsRunning: true))
+    }
+
+    func testPrimaryAnomalyNodePriorityAndShapeTag() {
+        let healthyTree = AgentTopologyTree(
+            waveId: "w-ok",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator, status: .done),
+                makeNode(id: "c1", parentId: "root", depth: 1, status: .done),
+                makeNode(id: "c2", parentId: "root", depth: 1, status: .running),
+            ],
+            summary: AgentTopologySummary(totalNodes: 3, maxDepth: 1)
+        )
+        XCTAssertNil(WaveSubtasksSection.primaryAnomalyNode(in: healthyTree))
+        XCTAssertEqual(WaveSubtasksSection.formatTopologyShapeTag(healthyTree), "1→2")
+
+        let waitingNode = makeNode(id: "w-wait", parentId: "root", depth: 1, status: .waitingUser)
+        let bottleneckNode = makeNode(
+            id: "w-slow",
+            parentId: "root",
+            depth: 1,
+            status: .slow,
+            attribution: AgentTopologyNodeAttribution(elapsedMs: 60_000, durationShare: 0.7, isCriticalPath: true, isBottleneck: true)
+        )
+        let unverifiedNode = makeNode(
+            id: "w-unver",
+            parentId: "root",
+            depth: 1,
+            status: .done,
+            reconciliation: SubagentReconciliationReport(verdict: .unverifiedClaim, summary: "未运行测试")
+        )
+        let conflictNode = makeNode(
+            id: "w-conf",
+            parentId: "root",
+            depth: 1,
+            status: .done,
+            conflictingFiles: ["ProtocolModels.swift"]
+        )
+
+        let tier4Only = AgentTopologyTree(
+            waveId: "t4",
+            rootNodeId: "root",
+            nodes: [makeNode(id: "root", depth: 0, kind: .orchestrator), waitingNode],
+            summary: AgentTopologySummary(totalNodes: 2, maxDepth: 1)
+        )
+        XCTAssertEqual(WaveSubtasksSection.primaryAnomalyNode(in: tier4Only)?.id, "w-wait")
+
+        let tier3Wins = AgentTopologyTree(
+            waveId: "t3",
+            rootNodeId: "root",
+            nodes: [makeNode(id: "root", depth: 0, kind: .orchestrator), waitingNode, bottleneckNode],
+            summary: AgentTopologySummary(totalNodes: 3, maxDepth: 1)
+        )
+        XCTAssertEqual(WaveSubtasksSection.primaryAnomalyNode(in: tier3Wins)?.id, "w-slow")
+
+        let tier2Wins = AgentTopologyTree(
+            waveId: "t2",
+            rootNodeId: "root",
+            nodes: [makeNode(id: "root", depth: 0, kind: .orchestrator), bottleneckNode, unverifiedNode],
+            summary: AgentTopologySummary(totalNodes: 3, maxDepth: 1)
+        )
+        XCTAssertEqual(WaveSubtasksSection.primaryAnomalyNode(in: tier2Wins)?.id, "w-unver")
+
+        let tier1Wins = AgentTopologyTree(
+            waveId: "t1",
+            rootNodeId: "root",
+            nodes: [makeNode(id: "root", depth: 0, kind: .orchestrator), unverifiedNode, bottleneckNode, conflictNode],
+            summary: AgentTopologySummary(totalNodes: 4, maxDepth: 2)
+        )
+        XCTAssertEqual(WaveSubtasksSection.primaryAnomalyNode(in: tier1Wins)?.id, "w-conf")
+        XCTAssertEqual(WaveSubtasksSection.formatTopologyShapeTag(tier1Wins), "1→3 嵌套")
+    }
+
+    // MARK: - 10. 紧凑树连续竖干与末节点几何计算
+
+    func testComputeTreeLineSpecsForThreeLevelNestedTree() {
+        let critAttr = AgentTopologyNodeAttribution(elapsedMs: 30_000, durationShare: 0.6, isCriticalPath: true, isBottleneck: false)
+        let normAttr = AgentTopologyNodeAttribution(elapsedMs: 12_000, durationShare: 0.2, isCriticalPath: false, isBottleneck: false)
+        let nodes = [
+            makeNode(id: "root", parentId: nil, depth: 0, kind: .orchestrator, attribution: critAttr),
+            makeNode(id: "c1", parentId: "root", depth: 1, kind: .worker, attribution: critAttr),
+            makeNode(id: "g1", parentId: "c1", depth: 2, kind: .inSessionSubagent, attribution: critAttr),
+            makeNode(id: "gg1", parentId: "g1", depth: 3, kind: .inSessionSubagent, attribution: normAttr),
+            makeNode(id: "g2", parentId: "c1", depth: 2, kind: .inSessionSubagent, attribution: normAttr),
+            makeNode(id: "c2", parentId: "root", depth: 1, kind: .worker, attribution: normAttr),
+        ]
+
+        let specs = TopologyTreeLineSpec.computeTreeLineSpecs(for: nodes)
+        XCTAssertEqual(specs.count, nodes.count)
+
+        let byId = Dictionary(uniqueKeysWithValues: specs.map { ($0.nodeId, $0) })
+        XCTAssertEqual(byId["root"]?.depth, 0)
+        XCTAssertEqual(byId["root"]?.continuingAncestorDepths, [])
+        XCTAssertEqual(byId["root"]?.isCriticalEdge, false)
+
+        // c1 有后续同级 c2 → isLastSibling = false
+        XCTAssertEqual(byId["c1"]?.isLastSibling, false)
+        XCTAssertEqual(byId["c1"]?.continuingAncestorDepths, [])
+        XCTAssertEqual(byId["c1"]?.isCriticalEdge, true)
+
+        // g1 有后续同级 g2，且祖先 c1 也有后续同级 c2 → continuing = [1], isLastSibling = false
+        XCTAssertEqual(byId["g1"]?.isLastSibling, false)
+        XCTAssertEqual(byId["g1"]?.continuingAncestorDepths, [1])
+        XCTAssertEqual(byId["g1"]?.isCriticalEdge, true)
+
+        // gg1 是 g1 唯一子节点，祖先 c1(1) 与 g1(2) 都有后续同级 → continuing = [1, 2], isLastSibling = true
+        XCTAssertEqual(byId["gg1"]?.isLastSibling, true)
+        XCTAssertEqual(byId["gg1"]?.continuingAncestorDepths, [1, 2])
+        XCTAssertEqual(byId["gg1"]?.isCriticalEdge, false)
+
+        // g2 是 c1 最后一个子节点 → isLastSibling = true，但祖先 c1(1) 仍在延续 → continuing = [1]
+        XCTAssertEqual(byId["g2"]?.isLastSibling, true)
+        XCTAssertEqual(byId["g2"]?.continuingAncestorDepths, [1])
+
+        // c2 是 root 最后一个子节点 → isLastSibling = true, continuing = []
+        XCTAssertEqual(byId["c2"]?.isLastSibling, true)
+        XCTAssertEqual(byId["c2"]?.continuingAncestorDepths, [])
+    }
+
+    // MARK: - 11. DAG 分层布局与无重叠连线校验
+
+    func testComputeDagLayoutTwoAndThreeLevelsHaveNoOverlaps() {
+        let twoLevel = AgentTopologyTree(
+            waveId: "dag-2",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator),
+                makeNode(id: "c1", parentId: "root", depth: 1),
+                makeNode(id: "c2", parentId: "root", depth: 1),
+            ],
+            summary: AgentTopologySummary(totalNodes: 3, maxDepth: 1)
+        )
+        let layout2 = TopologyDagLayout.computeDagLayout(for: twoLevel, availableWidth: 468)
+        XCTAssertEqual(layout2.nodes.count, 3)
+        XCTAssertEqual(layout2.edges.count, 2)
+        assertDagLayoutNonOverlapping(layout2)
+
+        let threeLevel = AgentTopologyTree(
+            waveId: "dag-3",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator),
+                makeNode(id: "c1", parentId: "root", depth: 1),
+                makeNode(id: "c2", parentId: "root", depth: 1),
+                makeNode(id: "c3", parentId: "root", depth: 1),
+                makeNode(id: "g1", parentId: "c2", depth: 2, kind: .inSessionSubagent),
+                makeNode(id: "g2", parentId: "c2", depth: 2, kind: .inSessionSubagent),
+            ],
+            summary: AgentTopologySummary(totalNodes: 6, maxDepth: 2)
+        )
+        let layout3 = TopologyDagLayout.computeDagLayout(for: threeLevel, availableWidth: 468)
+        XCTAssertEqual(layout3.nodes.count, 6)
+        XCTAssertEqual(layout3.edges.count, 5)
+        assertDagLayoutNonOverlapping(layout3)
+
+        let rootFrame = try! XCTUnwrap(layout3.nodes.first(where: { $0.id == "root" })?.frame)
+        let childFrame = try! XCTUnwrap(layout3.nodes.first(where: { $0.id == "c2" })?.frame)
+        let grandFrame = try! XCTUnwrap(layout3.nodes.first(where: { $0.id == "g1" })?.frame)
+        XCTAssertLessThan(rootFrame.maxX, childFrame.minX)
+        XCTAssertLessThan(childFrame.maxX, grandFrame.minX)
+    }
+
+    private func assertDagLayoutNonOverlapping(_ layout: TopologyDagLayout) {
+        for i in 0..<layout.nodes.count {
+            let f1 = layout.nodes[i].frame
+            XCTAssertGreaterThan(f1.width, 0)
+            XCTAssertGreaterThan(f1.height, 0)
+            XCTAssertGreaterThanOrEqual(f1.minX, 0)
+            XCTAssertGreaterThanOrEqual(f1.minY, 0)
+            XCTAssertLessThanOrEqual(f1.maxX, layout.contentSize.width + 0.5)
+            XCTAssertLessThanOrEqual(f1.maxY, layout.contentSize.height + 0.5)
+            for j in (i + 1)..<layout.nodes.count {
+                XCTAssertFalse(f1.intersects(layout.nodes[j].frame), "DAG 节点 \(layout.nodes[i].id) 与 \(layout.nodes[j].id) 发生重叠")
+            }
+        }
+        for edge in layout.edges {
+            XCTAssertLessThanOrEqual(edge.startPoint.x, edge.endPoint.x)
+        }
+    }
+
+    // MARK: - 12. 方案 C 三态主卡与双模式切面离屏渲染校验
+
+    @MainActor
+    func testWaveSubtasksSectionThreeMainCardStatesAndDrilldownModesRenderOffscreen() throws {
+        // 1) 少量运行中直显（1→2 运行中，无嵌套）
+        let smallRunningTree = AgentTopologyTree(
+            waveId: "w-small",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator, label: "主控", status: .running),
+                makeNode(id: "s1", parentId: "root", depth: 1, label: "TS 收口", status: .running),
+                makeNode(id: "s2", parentId: "root", depth: 1, label: "Swift 切面", status: .running),
+            ],
+            summary: AgentTopologySummary(totalNodes: 3, maxDepth: 1, runningNodes: 2)
+        )
+        let smallWave = try makeWave(isRunning: true, topology: smallRunningTree)
+
+        // 2) 嵌套 + 异常置顶（自动收口为点阵 + 1 行置顶异常）
+        let nestedAnomalyTree = AgentTopologyTree(
+            waveId: "w-nested-anom",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator, label: "主控", status: .running),
+                makeNode(id: "c1", parentId: "root", depth: 1, label: "TS 改造", status: .done),
+                makeNode(
+                    id: "c2",
+                    parentId: "root",
+                    depth: 1,
+                    label: "Swift 协议",
+                    status: .slow,
+                    health: .watch,
+                    conflictingFiles: ["ProtocolModels.swift"],
+                    attribution: AgentTopologyNodeAttribution(
+                        elapsedMs: 138_000,
+                        durationShare: 0.64,
+                        totalTokens: 92_000,
+                        estimatedCostUsd: 0.18,
+                        isCriticalPath: true,
+                        isBottleneck: true,
+                        bottleneckReason: "占关键路径 64% 且撞车 ProtocolModels.swift"
+                    ),
+                    reconciliation: SubagentReconciliationReport(
+                        verdict: .unverifiedClaim,
+                        summary: "未运行 swift test",
+                        traceId: "trace-anom"
+                    ),
+                    remediationPrompt: "请补跑 swift test 确认无冲突"
+                ),
+                makeNode(id: "g1", parentId: "c2", depth: 2, kind: .inSessionSubagent, label: "子验证", status: .running),
+            ],
+            summary: AgentTopologySummary(totalNodes: 4, maxDepth: 2, runningNodes: 1, discrepancyNodes: 1, bottleneckNodeId: "c2")
+        )
+        let nestedWave = try makeWave(isRunning: true, topology: nestedAnomalyTree)
+
+        // 3) 全健康收口（极简 1 行）
+        let healthySettledTree = AgentTopologyTree(
+            waveId: "w-healthy",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator, label: "主控", status: .done),
+                makeNode(id: "h1", parentId: "root", depth: 1, label: "测试 1", status: .done),
+                makeNode(id: "h2", parentId: "root", depth: 1, label: "测试 2", status: .done),
+                makeNode(id: "h3", parentId: "root", depth: 1, label: "测试 3", status: .done),
+            ],
+            summary: AgentTopologySummary(totalNodes: 4, maxDepth: 1)
+        )
+        let healthyWave = try makeWave(isRunning: false, topology: healthySettledTree)
+
+        var expanded: Bool? = nil
+        let binding = Binding(get: { expanded }, set: { expanded = $0 })
+
+        func measureSubtasksHeight(_ wave: WorkWave) -> CGFloat {
+            let view = WaveSubtasksSection(
+                wave: wave,
+                overrideExpanded: binding,
+                onCopyRemediation: { _ in },
+                onOpenTopologyDrilldown: { _ in }
+            )
+            .frame(width: 460)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 460, height: 320)
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize.height
+        }
+
+        let smallHeight = measureSubtasksHeight(smallWave)
+        let anomalyHeight = measureSubtasksHeight(nestedWave)
+        let healthyHeight = measureSubtasksHeight(healthyWave)
+        XCTAssertGreaterThan(healthyHeight, 0)
+        XCTAssertGreaterThan(smallHeight, healthyHeight)
+        XCTAssertGreaterThan(anomalyHeight, healthyHeight)
+
+        // 4) 岛内原地切面（紧凑树 & DAG 脉络）
+        for mode in [TopologyDrilldownMode.tree, TopologyDrilldownMode.dag] {
+            let drilldown = WaveTopologyDrilldownView(
+                topology: nestedAnomalyTree,
+                waveIsRunning: true,
+                initialFocusNodeId: "c2",
+                initialMode: mode,
+                onBack: {},
+                onCopyRemediation: { _ in },
+                traceDetailLookup: { _ in
+                    ImmuneTraceDetailDTO(
+                        traceId: "trace-anom",
+                        ruleId: "unverified_mutation",
+                        evidence: ImmuneTraceEvidenceDTO(summary: "改动 3 个 Swift 文件未验真", affectedFiles: ["ProtocolModels.swift"])
+                    )
+                },
+                traceFeedbackLookup: { _ in "none" },
+                onFetchTraceDetail: { _ in },
+                onSubmitTraceFeedback: { _, _ in }
+            )
+            .frame(width: 468)
+            .padding(12)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+
+            let host = NSHostingView(rootView: drilldown)
+            host.frame = NSRect(x: 0, y: 0, width: 492, height: 420)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 80, "Mode \(mode.rawValue) should render non-empty height")
+        }
+    }
+
+    func testTopologyDrilldownViewCompliesWithMacOS26AndButtonHygiene() throws {
+        let macosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let drilldownURL = macosRoot.appendingPathComponent("Sources/AgentPulseNotch/Views/WaveTopologyDrilldownView.swift")
+        let source = try String(contentsOf: drilldownURL, encoding: .utf8)
+        let codeLines = source
+            .components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+
+        for forbidden in [".blur(", ".compositingGroup()", ".transition(.move(edge: .top))", "matchedGeometryEffect", ".popover(", "Menu("] {
+            XCTAssertFalse(codeLines.contains(forbidden), "WaveTopologyDrilldownView 不得包含禁用 API \(forbidden)")
+        }
+        XCTAssertTrue(codeLines.contains(".buttonStyle(.plain)"))
+        XCTAssertTrue(codeLines.contains(".focusable(false)"))
+        XCTAssertTrue(codeLines.contains(".focusEffectDisabled()"))
+        XCTAssertTrue(codeLines.contains("accessibilityReduceMotion"))
+    }
+
+    // MARK: - 13. 高并发（12+ 并发 / 深层嵌套）3 条防崩护栏回归测试
+
+    func testHighConcurrencyBucketSummaryNeverDropsEleventhStalledNode() {
+        XCTAssertFalse(WaveSubtasksSection.shouldUseBucketSummary(for: 6))
+        XCTAssertTrue(WaveSubtasksSection.shouldUseBucketSummary(for: 7))
+        XCTAssertTrue(WaveSubtasksSection.shouldUseBucketSummary(for: 12))
+
+        var children: [AgentTopologyNode] = (1...10).map { idx in
+            makeNode(
+                id: "done-\(idx)",
+                parentId: "root",
+                depth: 1,
+                label: "健康子任务 \(idx)",
+                status: .done,
+                health: .healthy
+            )
+        }
+        let stalledEleventh = makeNode(
+            id: "node-11-stalled",
+            parentId: "root",
+            depth: 1,
+            label: "第 11 个卡住节点",
+            status: .stalled,
+            health: .alert,
+            stalledDetail: "等待子锁超时"
+        )
+        let runningTwelfth = makeNode(
+            id: "node-12-running",
+            parentId: "root",
+            depth: 1,
+            label: "第 12 个运行中节点",
+            status: .running,
+            health: .healthy
+        )
+        children.append(stalledEleventh)
+        children.append(runningTwelfth)
+
+        let summary = WaveSubtasksSection.summarizeNodeBuckets(for: children)
+        XCTAssertEqual(summary, WaveSubtasksSection.TopologyBucketSummary(anomalyCount: 1, runningCount: 1, doneCount: 10))
+
+        // 非异常 slow / waitingUser 归入运行中；被标记误报的 unverifiedClaim 归入完成
+        let slowNonBottleneck = makeNode(
+            id: "slow-ok",
+            parentId: "root",
+            depth: 1,
+            status: .slow,
+            health: .watch,
+            attribution: AgentTopologyNodeAttribution(elapsedMs: 20_000, isBottleneck: false)
+        )
+        let falsePositiveNode = makeNode(
+            id: "fp-done",
+            parentId: "root",
+            depth: 1,
+            status: .done,
+            health: .watch,
+            reconciliation: SubagentReconciliationReport(verdict: .unverifiedClaim, summary: "误报", traceId: "trace-fp")
+        )
+        let mixedSummary = WaveSubtasksSection.summarizeNodeBuckets(
+            for: [slowNonBottleneck, falsePositiveNode],
+            traceFeedbackLookup: { $0 == "trace-fp" ? "false_positive" : nil }
+        )
+        XCTAssertEqual(mixedSummary, WaveSubtasksSection.TopologyBucketSummary(anomalyCount: 0, runningCount: 1, doneCount: 1))
+    }
+
+    func testHighConcurrencyDagAggregatesHealthyLeavesAndCapsScrollHeight() {
+        XCTAssertEqual(WaveTopologyDrilldownView.dagMaxScrollHeight, 268)
+        XCTAssertEqual(TopologyDagLayout.dagMaxScrollHeight, 268)
+
+        var nodes: [AgentTopologyNode] = [
+            makeNode(
+                id: "root",
+                depth: 0,
+                kind: .orchestrator,
+                label: "主控",
+                status: .running,
+                attribution: AgentTopologyNodeAttribution(elapsedMs: 120_000, durationShare: 1.0, isCriticalPath: true)
+            )
+        ]
+        for idx in 1...10 {
+            nodes.append(
+                makeNode(
+                    id: "h-\(idx)",
+                    parentId: "root",
+                    depth: 1,
+                    label: "完成子任务 \(idx)",
+                    status: .done,
+                    health: .healthy,
+                    attribution: AgentTopologyNodeAttribution(
+                        elapsedMs: Double(8_000 + idx * 1_000),
+                        durationShare: 0.08,
+                        totalTokens: 5_000,
+                        isCriticalPath: false,
+                        isBottleneck: false
+                    )
+                )
+            )
+        }
+        nodes.append(
+            makeNode(
+                id: "stalled-11",
+                parentId: "root",
+                depth: 1,
+                label: "卡住节点 11",
+                status: .stalled,
+                health: .alert,
+                attribution: AgentTopologyNodeAttribution(elapsedMs: 95_000, durationShare: 0.79, isCriticalPath: true)
+            )
+        )
+        nodes.append(
+            makeNode(
+                id: "running-12",
+                parentId: "root",
+                depth: 1,
+                label: "运行节点 12",
+                status: .running,
+                health: .healthy,
+                attribution: AgentTopologyNodeAttribution(elapsedMs: 42_000, durationShare: 0.35, isCriticalPath: false)
+            )
+        )
+
+        let tree = AgentTopologyTree(
+            waveId: "w-12-dag",
+            rootNodeId: "root",
+            nodes: nodes,
+            summary: AgentTopologySummary(totalNodes: 13, maxDepth: 1, runningNodes: 1, stalledNodes: 1)
+        )
+
+        let layout = TopologyDagLayout.computeDagLayout(for: tree, availableWidth: 468)
+        // 1 root + 1 aggregated ("已完成 ×10") + 1 stalled + 1 running = 4 cards (< 13)
+        XCTAssertEqual(layout.nodes.count, 4)
+        XCTAssertEqual(layout.edges.count, 3)
+        assertDagLayoutNonOverlapping(layout)
+
+        let aggregatedFrame = try! XCTUnwrap(layout.nodes.first(where: { $0.isAggregatedGroup }))
+        XCTAssertEqual(aggregatedFrame.node.label, "已完成 ×10")
+        XCTAssertEqual(aggregatedFrame.aggregatedHealthyNodes.count, 10)
+        XCTAssertTrue(layout.nodes.contains(where: { $0.id == "stalled-11" }))
+        XCTAssertTrue(layout.nodes.contains(where: { $0.id == "running-12" }))
+    }
+
+    func testHighConcurrencyTreeFoldsHealthyLeavesExceptionFirstAndCapsDepthIndent() {
+        var nodes: [AgentTopologyNode] = [
+            makeNode(
+                id: "root",
+                depth: 0,
+                kind: .orchestrator,
+                label: "主控",
+                status: .running,
+                attribution: AgentTopologyNodeAttribution(elapsedMs: 120_000, durationShare: 1.0, isCriticalPath: true)
+            )
+        ]
+        for idx in 1...10 {
+            nodes.append(
+                makeNode(
+                    id: "h-\(idx)",
+                    parentId: "root",
+                    depth: 1,
+                    label: "完成任务 \(idx)",
+                    status: .done,
+                    health: .healthy,
+                    attribution: AgentTopologyNodeAttribution(elapsedMs: 10_000, durationShare: 0.08)
+                )
+            )
+        }
+        nodes.append(
+            makeNode(
+                id: "stalled-11",
+                parentId: "root",
+                depth: 1,
+                label: "异常卡住 11",
+                status: .stalled,
+                health: .alert,
+                attribution: AgentTopologyNodeAttribution(elapsedMs: 90_000, durationShare: 0.75, isCriticalPath: true)
+            )
+        )
+        nodes.append(
+            makeNode(
+                id: "running-12",
+                parentId: "root",
+                depth: 1,
+                label: "运行中 12",
+                status: .running,
+                health: .healthy,
+                attribution: AgentTopologyNodeAttribution(elapsedMs: 30_000, durationShare: 0.25)
+            )
+        )
+
+        let tree = AgentTopologyTree(
+            waveId: "w-12-tree",
+            rootNodeId: "root",
+            nodes: nodes,
+            summary: AgentTopologySummary(totalNodes: 13, maxDepth: 1, runningNodes: 1, stalledNodes: 1)
+        )
+
+        let collapsed = WaveTopologyDrilldownView.buildTreeDisplayItems(for: tree, showAllCompleted: false)
+        XCTAssertEqual(collapsed.foldedNodeCount, 10)
+        XCTAssertEqual(collapsed.items.count, 4)
+        XCTAssertEqual(collapsed.items[0].id, "root")
+        XCTAssertEqual(collapsed.items[1].id, "stalled-11")
+        XCTAssertEqual(collapsed.items[2].id, "running-12")
+        if case let .foldedCompletedGroup(_, parentId, depth, groupNodes, lineSpec) = collapsed.items[3] {
+            XCTAssertEqual(parentId, "root")
+            XCTAssertEqual(depth, 1)
+            XCTAssertEqual(groupNodes.count, 10)
+            XCTAssertTrue(lineSpec.isLastSibling)
+        } else {
+            XCTFail("期望第 4 项为折叠的健康已完成组")
+        }
+
+        let expanded = WaveTopologyDrilldownView.buildTreeDisplayItems(for: tree, showAllCompleted: true)
+        XCTAssertEqual(expanded.foldedNodeCount, 0)
+        XCTAssertEqual(expanded.items.count, 13)
+
+        // 深层缩进封顶 3 层（56pt：竖干对准根节点状态点中心 11pt + 2*16pt + 13pt）且 depth >= 4 展示 L{depth} 微标
+        XCTAssertEqual(TopologyTreeBranchGuide.clampedVisualDepth(for: 3), 3)
+        XCTAssertEqual(TopologyTreeBranchGuide.clampedVisualDepth(for: 5), 3)
+        XCTAssertEqual(TopologyTreeBranchGuide.guideWidth(for: 3), 56)
+        XCTAssertEqual(TopologyTreeBranchGuide.guideWidth(for: 5), 56)
+        XCTAssertNil(TopologyNodeVisuals.depthBadgeText(for: 3))
+        XCTAssertEqual(TopologyNodeVisuals.depthBadgeText(for: 4), "L4")
+        XCTAssertEqual(TopologyNodeVisuals.depthBadgeText(for: 5), "L5")
+    }
+
+    @MainActor
+    func testFifteenNodeDeepTopologyMainCardAndDrilldownRenderOffscreen() throws {
+        var nodes: [AgentTopologyNode] = [
+            makeNode(
+                id: "root",
+                depth: 0,
+                kind: .orchestrator,
+                label: "主控调度",
+                status: .running,
+                attribution: AgentTopologyNodeAttribution(elapsedMs: 180_000, durationShare: 1.0, isCriticalPath: true)
+            )
+        ]
+        for idx in 1...10 {
+            nodes.append(
+                makeNode(
+                    id: "leaf-\(idx)",
+                    parentId: "root",
+                    depth: 1,
+                    label: "完成模块 \(idx)",
+                    status: .done,
+                    health: .healthy,
+                    attribution: AgentTopologyNodeAttribution(elapsedMs: 12_000, durationShare: 0.07, totalTokens: 6_000)
+                )
+            )
+        }
+        nodes.append(makeNode(id: "d1", parentId: "root", depth: 1, label: "层 1", status: .running))
+        nodes.append(makeNode(id: "d2", parentId: "d1", depth: 2, kind: .inSessionSubagent, label: "层 2", status: .running))
+        nodes.append(makeNode(id: "d3", parentId: "d2", depth: 3, kind: .inSessionSubagent, label: "层 3", status: .running))
+        nodes.append(
+            makeNode(
+                id: "d5",
+                parentId: "d3",
+                depth: 5,
+                kind: .inSessionSubagent,
+                label: "深层 5 卡住节点",
+                status: .stalled,
+                health: .alert,
+                stalledDetail: "深层嵌套卡住",
+                attribution: AgentTopologyNodeAttribution(elapsedMs: 95_000, durationShare: 0.55, isCriticalPath: true)
+            )
+        )
+        XCTAssertEqual(nodes.count, 15)
+
+        let tree = AgentTopologyTree(
+            waveId: "w-15-deep",
+            rootNodeId: "root",
+            nodes: nodes,
+            summary: AgentTopologySummary(totalNodes: 15, maxDepth: 5, runningNodes: 3, stalledNodes: 1)
+        )
+        let wave = try makeWave(isRunning: true, topology: tree)
+
+        var expanded: Bool? = false
+        let binding = Binding(get: { expanded }, set: { expanded = $0 })
+        let mainCard = WaveSubtasksSection(
+            wave: wave,
+            overrideExpanded: binding,
+            onCopyRemediation: { _ in },
+            onOpenTopologyDrilldown: { _ in }
+        )
+        .frame(width: 460)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let cardHost = NSHostingView(rootView: mainCard)
+        cardHost.frame = NSRect(x: 0, y: 0, width: 460, height: 320)
+        cardHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(cardHost.fittingSize.height, 0)
+
+        for mode in [TopologyDrilldownMode.tree, TopologyDrilldownMode.dag] {
+            let drilldown = WaveTopologyDrilldownView(
+                topology: tree,
+                waveIsRunning: true,
+                initialFocusNodeId: "d5",
+                initialMode: mode,
+                onBack: {}
+            )
+            .frame(width: 468)
+            .padding(12)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+
+            let host = NSHostingView(rootView: drilldown)
+            host.frame = NSRect(x: 0, y: 0, width: 492, height: 480)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 80, "15-node mode \(mode.rawValue) should render cleanly")
+        }
+    }
+
+    @MainActor
+    func testExpandedHeightShrinkHoldPreventsImmediateHoverCollapseAfterDrilldown() {
+        let store = PulseStore(socketPath: "/tmp/nonexistent-topology-shrink-hold.sock")
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        store.setExpanded(true)
+        store.updateDesiredExpandedHeight(420, now: t0)
+        XCTAssertNil(store.expandedHeightShrinkHoldHeight)
+
+        // 点击底部「拓扑 >」后高度从 420 骤缩到 220，包络应暂留 420
+        store.updateDesiredExpandedHeight(220, now: t0.addingTimeInterval(0.1))
+        XCTAssertEqual(store.desiredExpandedHeight, 220)
+        XCTAssertEqual(store.expandedHeightShrinkHoldHeight, 420)
+
+        // 连续多帧动画继续微缩到 205，不应把包络冲小
+        store.updateDesiredExpandedHeight(205, now: t0.addingTimeInterval(0.2))
+        XCTAssertEqual(
+            store.resolveHoverExpandedHeight(mouseInsideActualRect: false, now: t0.addingTimeInterval(0.3)),
+            420
+        )
+
+        // 光标向上滑进新切面矩形后立即解除包络，恢复精确高度 205
+        XCTAssertEqual(
+            store.resolveHoverExpandedHeight(mouseInsideActualRect: true, now: t0.addingTimeInterval(0.4)),
+            205
+        )
+        XCTAssertNil(store.expandedHeightShrinkHoldHeight)
+
+        // 再次骤缩后超时到期也会自动释放
+        store.updateDesiredExpandedHeight(380, now: t0.addingTimeInterval(1.0))
+        store.updateDesiredExpandedHeight(210, now: t0.addingTimeInterval(1.1))
+        XCTAssertEqual(
+            store.resolveHoverExpandedHeight(mouseInsideActualRect: false, now: t0.addingTimeInterval(1.5)),
+            380
+        )
+        XCTAssertEqual(
+            store.resolveHoverExpandedHeight(mouseInsideActualRect: false, now: t0.addingTimeInterval(4.0)),
+            210
+        )
+
+        // 手动收起抽屉时同步清空包络
+        store.updateDesiredExpandedHeight(360, now: t0.addingTimeInterval(5.0))
+        store.updateDesiredExpandedHeight(220, now: t0.addingTimeInterval(5.1))
+        XCTAssertNotNil(store.expandedHeightShrinkHoldHeight)
+        store.setExpanded(false)
+        XCTAssertNil(store.expandedHeightShrinkHoldHeight)
+    }
+
+    // MARK: - 15. 拓扑状态点实时语义 + DAG 贝塞尔流动信号 + 去重指标回归测试
+
+    func testTopologyNodeRealStatusMotionAndAlertMapping() {
+        let running = makeNode(id: "r", parentId: "root", depth: 1, label: "运行子任务", status: .running, health: .healthy)
+        let failed = makeNode(id: "f", parentId: "root", depth: 1, label: "失败子任务", status: .failed, health: .alert)
+        let alertWhileRunning = makeNode(id: "a", parentId: "root", depth: 1, label: "运行中红灯", status: .running, health: .alert)
+        let slow = makeNode(id: "s", parentId: "root", depth: 1, label: "变慢子任务", status: .slow, health: .watch)
+        let done = makeNode(id: "d", parentId: "root", depth: 1, label: "已完成子任务", status: .done, health: .healthy)
+        let aborted = makeNode(id: "ab", parentId: "root", depth: 1, label: "已中止子任务", status: .aborted, health: .healthy)
+
+        XCTAssertEqual(TopologyNodeVisuals.motionMode(for: running), .runningPulse)
+        XCTAssertEqual(TopologyNodeVisuals.motionMode(for: failed), .urgentAlertPulse)
+        XCTAssertEqual(TopologyNodeVisuals.motionMode(for: alertWhileRunning), .urgentAlertPulse)
+        XCTAssertTrue(TopologyNodeVisuals.isSevereAlert(alertWhileRunning))
+        XCTAssertEqual(TopologyNodeVisuals.motionMode(for: slow), .warningPulse)
+        XCTAssertEqual(TopologyNodeVisuals.motionMode(for: done), .still, "已完成节点必须静止，不做无意义循环动效")
+        XCTAssertEqual(TopologyNodeVisuals.motionMode(for: aborted), .still)
+        XCTAssertEqual(TopologyNodeVisuals.shortStatusLabel(for: failed), "失败")
+        XCTAssertEqual(TopologyNodeVisuals.shortStatusLabel(for: done), "已完成")
+        XCTAssertEqual(TopologyNodeVisuals.shortStatusLabel(for: aborted), "已中止")
+    }
+
+    func testTopologyDagFlowingEdgeGatingBezierMathAndDeduplicatedInspectorMetrics() {
+        let start = CGPoint(x: 100, y: 50)
+        let c1 = CGPoint(x: 140, y: 50)
+        let c2 = CGPoint(x: 160, y: 110)
+        let end = CGPoint(x: 200, y: 110)
+
+        let p0 = TopologyNodeVisuals.cubicBezierPoint(t: 0, start: start, control1: c1, control2: c2, end: end)
+        let pMid = TopologyNodeVisuals.cubicBezierPoint(t: 0.5, start: start, control1: c1, control2: c2, end: end)
+        let p1 = TopologyNodeVisuals.cubicBezierPoint(t: 1, start: start, control1: c1, control2: c2, end: end)
+        XCTAssertEqual(p0.x, 100, accuracy: 0.01)
+        XCTAssertEqual(p0.y, 50, accuracy: 0.01)
+        XCTAssertEqual(pMid.x, 150, accuracy: 0.01)
+        XCTAssertEqual(pMid.y, 80, accuracy: 0.01)
+        XCTAssertEqual(p1.x, 200, accuracy: 0.01)
+        XCTAssertEqual(p1.y, 110, accuracy: 0.01)
+
+        let runningEdge = TopologyDagEdge(
+            fromNodeId: "root",
+            toNodeId: "c1",
+            startPoint: start,
+            endPoint: end,
+            controlPoint1: c1,
+            controlPoint2: c2,
+            isCriticalPath: false,
+            childStatus: .running
+        )
+        let doneEdge = TopologyDagEdge(
+            fromNodeId: "root",
+            toNodeId: "c2",
+            startPoint: start,
+            endPoint: end,
+            controlPoint1: c1,
+            controlPoint2: c2,
+            isCriticalPath: true,
+            childStatus: .done
+        )
+        XCTAssertTrue(TopologyNodeVisuals.shouldFlowEdge(runningEdge, childNode: nil))
+        XCTAssertFalse(TopologyNodeVisuals.shouldFlowEdge(doneEdge, childNode: nil))
+
+        let attr = AgentTopologyNodeAttribution(
+            elapsedMs: 115_000,
+            durationShare: 0.29,
+            totalTokens: 760_000,
+            estimatedCostUsd: 0.26,
+            isCriticalPath: false,
+            isBottleneck: false
+        )
+        let inspector = TopologyNodeVisuals.formatInspectorMetrics(attr, depth: 1)
+        XCTAssertEqual(inspector, "1m 55s · 29% · 760K · $0.26", "Inspector 费用不可重复拼接")
     }
 }

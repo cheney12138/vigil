@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import type { TerminalRoutingHint } from '../ports/index.js';
 
 const SUBPROCESS_TIMEOUT_MS = 80;
+const MAX_PPID_CLIMB_HOPS = 4;
 
 /** 已知桌面 GUI 客户端 Bundle ID（不应将继承的外层终端环境误判为 TUI 宿主）。 */
 export const DESKTOP_GUI_BUNDLE_IDS: ReadonlySet<string> = new Set([
@@ -97,18 +98,58 @@ function inferTermProgramFromEnv(env: NodeJS.ProcessEnv): string | undefined {
   return undefined;
 }
 
-function detectTtyFromPpid(ppid: number): string | undefined {
-  if (!Number.isFinite(ppid) || ppid <= 1) return undefined;
-  try {
-    const out = execFileSync('ps', ['-o', 'tty=', '-p', String(ppid)], {
-      encoding: 'utf8',
-      timeout: SUBPROCESS_TIMEOUT_MS,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return normalizeTty(out);
-  } catch {
-    return undefined;
+export function parsePsPpidTtyOutput(raw: string): { ppid?: number; tty?: string } {
+  const firstLine = raw
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (firstLine === undefined) return {};
+
+  const parts = firstLine.split(/\s+/u);
+  const ppidRaw = parts[0];
+  if (ppidRaw === undefined || !/^\d+$/u.test(ppidRaw)) {
+    return {};
   }
+
+  const parsedPpid = Number(ppidRaw);
+  const ppid = Number.isSafeInteger(parsedPpid) ? parsedPpid : undefined;
+  const tty = normalizeTty(parts[1]);
+
+  return {
+    ...(ppid === undefined ? {} : { ppid }),
+    ...(tty === undefined ? {} : { tty }),
+  };
+}
+
+function detectTtyFromPpid(ppid: number): string | undefined {
+  let currentPid = ppid;
+  const visited = new Set<number>();
+
+  for (let hop = 0; hop < MAX_PPID_CLIMB_HOPS; hop += 1) {
+    if (!Number.isInteger(currentPid) || currentPid <= 1 || visited.has(currentPid)) {
+      return undefined;
+    }
+    visited.add(currentPid);
+
+    try {
+      const out = execFileSync('ps', ['-o', 'ppid=,tty=', '-p', String(currentPid)], {
+        encoding: 'utf8',
+        timeout: SUBPROCESS_TIMEOUT_MS,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const parsed = parsePsPpidTtyOutput(out);
+      if (parsed.tty !== undefined) {
+        return parsed.tty;
+      }
+      if (parsed.ppid === undefined || parsed.ppid <= 1 || visited.has(parsed.ppid)) {
+        return undefined;
+      }
+      currentPid = parsed.ppid;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 function detectTmuxClientTty(tmuxPane: string, env: NodeJS.ProcessEnv): string | undefined {

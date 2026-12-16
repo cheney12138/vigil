@@ -131,7 +131,7 @@ describe('V4 Session Hygiene Signal Extraction across all 4 host adapters', () =
       expect(notes[0]?.cacheWriteTokens).toBeUndefined();
 
       expect(notes[1]?.outputTokens).toBe(80);
-      expect(notes[1]?.totalTokens).toBe(4080);
+      expect(notes[1]?.totalTokens).toBe(4330);
       expect(notes[1]?.uncachedInputTokens).toBe(650);
       expect(notes[1]?.cacheReadTokens).toBe(3600);
       expect(notes[1]?.cacheWriteTokens).toBe(250);
@@ -280,7 +280,7 @@ describe('V4 Session Hygiene Signal Extraction across all 4 host adapters', () =
       expect(notes[3]?.modelContextWindow).toBe(1_000_000);
     });
 
-    it('derives CHECKPOINT tokensBefore from input_tokens + cache_read_tokens when tokens_before is absent, and prefers explicit tokens_before', () => {
+    it('derives CHECKPOINT tokensBefore from input_tokens + cache_read_tokens when tokens_before is absent, prefers explicit tokens_before, and filters 0-token checkpoints', () => {
       const content = toJsonl([
         {
           step_index: 1,
@@ -309,7 +309,7 @@ describe('V4 Session Hygiene Signal Extraction across all 4 host adapters', () =
           type: 'CHECKPOINT',
           status: 'DONE',
           created_at: '2026-12-07T02:02:00Z',
-          content: 'Zero usage compaction',
+          content: 'Zero usage checkpoint',
           input_tokens: 0,
           cache_read_tokens: 0,
         },
@@ -320,10 +320,9 @@ describe('V4 Session Hygiene Signal Extraction across all 4 host adapters', () =
         cwd: '/work/demo',
       });
       const compactions = events.filter((e): e is CompactionFact => e.kind === 'compaction');
-      expect(compactions).toHaveLength(3);
+      expect(compactions).toHaveLength(2);
       expect(compactions[0]?.tokensBefore).toBe(49200);
       expect(compactions[1]?.tokensBefore).toBe(75000);
-      expect(compactions[2]?.tokensBefore).toBeUndefined();
     });
   });
 

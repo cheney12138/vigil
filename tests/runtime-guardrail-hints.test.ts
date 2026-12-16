@@ -352,6 +352,163 @@ describe('LiveDaemon runtime guardrail hints', () => {
     expect(noConflictWhenIdle).toBeUndefined();
   });
 
+  it('父会话 10 分钟前改过文件、父会话刚派发前改过文件不误报，父在子启动后再改则触发，且审批并发提示过滤长轮次过期文件', async () => {
+    let clock = BASE_TS;
+    const ingestion = new FakeIngestion();
+    const daemon = new LiveDaemon({
+      ingestion,
+      ipc: new NoopIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      now: () => clock,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    daemon.setRuntimeGuardrailHintsEnabled(true);
+
+    // 1) 父会话 10 分钟前修改 old.ts，之后一直只做只读活动（Read）
+    const parentEditTs = clock;
+    ingestion.emit({
+      sessionId: 'parent-long',
+      agentType: 'antigravity',
+      cwd: '/repo',
+      sourcePath: '/tmp/parent-long.jsonl',
+      events: [
+        {
+          kind: 'user_prompt',
+          id: 'p-prompt',
+          parentId: null,
+          ts: parentEditTs,
+          text: '长轮次父会话',
+        },
+        {
+          kind: 'action_started',
+          id: 'p-edit-old',
+          parentId: 'p-prompt',
+          ts: parentEditTs + 1000,
+          callId: 'c-old',
+          tool: 'Edit',
+          category: 'mutate',
+          targetPath: '/repo/src/old.ts',
+        },
+        {
+          kind: 'action_finished',
+          id: 'p-edit-old-end',
+          parentId: 'p-edit-old',
+          ts: parentEditTs + 2000,
+          callId: 'c-old',
+          tool: 'Edit',
+          isError: false,
+        },
+      ],
+    });
+    clock += 10 * 60 * 1000;
+    daemon.handleBeacon({
+      kind: 'tool_start',
+      agentType: 'antigravity',
+      sessionId: 'parent-long',
+      sessionPath: '/tmp/parent-long.jsonl',
+      cwd: '/repo',
+      ts: clock,
+      toolName: 'Read',
+      targetPath: '/repo/src/readme.txt',
+    });
+
+    // 子会话此时编辑 old.ts -> 不得因为父会话在同一个长 turn 中 10 分钟前改过 old.ts 而误报
+    const childOldEdit = daemon.handleBeacon({
+      kind: 'tool_start',
+      agentType: 'antigravity',
+      sessionId: 'child-after-10m',
+      parentSessionId: 'parent-long',
+      sessionPath: '/tmp/child-after-10m.jsonl',
+      cwd: '/repo',
+      ts: clock + 1000,
+      toolName: 'Edit',
+      targetPath: '/repo/src/old.ts',
+    });
+    expect(childOldEdit).toBeUndefined();
+
+    // 1.5) 审批前采集同工作区并发改动：也不得把 10 分钟前已过期的 old.ts 算作活跃并发冲突
+    const approvalPromise = daemon.handleInteractionRequest(
+      {
+        requestId: 'req-stale-check',
+        kind: 'permission',
+        agentType: 'antigravity',
+        sessionId: 'child-after-10m',
+        cwd: '/repo',
+        projectName: 'repo',
+        toolName: 'Edit',
+        command: '/repo/src/old.ts',
+        reason: 'Edit old.ts',
+        createdAt: clock + 1500,
+        expiresAt: clock + 61_500,
+      },
+      { hasSubscribers: true },
+    );
+    await Promise.resolve();
+    const pending = daemon.getPendingInteractions();
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.brief?.activeConflicts ?? []).toEqual([]);
+    daemon.handleInteractionResponse({ requestId: 'req-stale-check', action: 'allow' });
+    await approvalPromise;
+
+    // 2) 父会话在派发子会话前 10 秒刚修改 delegate.ts -> 属于顺序委派，子会话接手编辑不误报
+    clock += 10_000;
+    daemon.handleBeacon({
+      kind: 'tool_start',
+      agentType: 'antigravity',
+      sessionId: 'parent-long',
+      cwd: '/repo',
+      ts: clock,
+      toolName: 'Edit',
+      targetPath: '/repo/src/delegate.ts',
+    });
+    daemon.handleBeacon({
+      kind: 'tool_end',
+      agentType: 'antigravity',
+      sessionId: 'parent-long',
+      cwd: '/repo',
+      ts: clock + 500,
+      toolName: 'Edit',
+    });
+    clock += 10_000;
+    daemon.handleBeacon({
+      kind: 'session_start',
+      agentType: 'antigravity',
+      sessionId: 'child-seq',
+      parentSessionId: 'parent-long',
+      sessionPath: '/tmp/child-seq.jsonl',
+      cwd: '/repo',
+      ts: clock,
+    });
+    clock += 1000;
+    const childSeqEdit = daemon.handleBeacon({
+      kind: 'tool_start',
+      agentType: 'antigravity',
+      sessionId: 'child-seq',
+      parentSessionId: 'parent-long',
+      cwd: '/repo',
+      ts: clock,
+      toolName: 'Edit',
+      targetPath: '/repo/src/delegate.ts',
+    });
+    expect(childSeqEdit).toBeUndefined();
+
+    // 3) 若父会话在子会话已经启动并修改之后再次写入同一文件 -> 触发 file_conflict！
+    clock += 1000;
+    const parentAfterChild = daemon.handleBeacon({
+      kind: 'tool_start',
+      agentType: 'antigravity',
+      sessionId: 'parent-long',
+      cwd: '/repo',
+      ts: clock,
+      toolName: 'Edit',
+      targetPath: '/repo/src/delegate.ts',
+    });
+    expect(parentAfterChild?.kind).toBe('file_conflict');
+    expect(parentAfterChild?.message).toContain('delegate.ts');
+  });
+
   it('连续 2 次失败且存在历史避坑记录时触发 trap_recall，遵守 5 分钟冷却，且成功 tool_end 会清零连败计数', async () => {
     let clock = BASE_TS;
     const trapMatch: HistoricalTrapMatch = {

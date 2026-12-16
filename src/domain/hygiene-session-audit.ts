@@ -67,18 +67,23 @@ function median(values: readonly number[]): number | undefined {
 
 /**
  * Classifies a `hygiene` immune trace into one of three guidance tiers:
- * - `urgent_rollover`: compounded memory drift / severe degradation
- * - `compact_recoverable`: fresh window (`compactionCount < 2`) with only
- *   `multimodal_bloat` or `context_fill_high` and no unrecoverable degradation
- * - `rollover_recommended`: all other rollover alerts
+ * 1. Trusts the authoritative `trace.evidence.guidanceTier` recorded by SSOT when present.
+ * 2. For legacy historical traces lacking `guidanceTier`, derives tier purely from
+ *    objective structural failure signals (never using `compactionCount < 2`).
  */
 export function classifyHygieneTraceTier(trace: ImmuneTraceRecord): HygieneGuidanceTier {
+  const explicitTier = trace.evidence.guidanceTier;
+  if (
+    explicitTier === 'compact_recoverable' ||
+    explicitTier === 'rollover_recommended' ||
+    explicitTier === 'urgent_rollover'
+  ) {
+    return explicitTier;
+  }
+
   const metrics = trace.evidence.metrics;
   const reasonCodes = extractReasonCodes(metrics);
-  const compactionCount = getFiniteMetricNumber(metrics, 'compactionCount') ?? 0;
   const postCompactionFloorRatio = getFiniteMetricNumber(metrics, 'postCompactionFloorRatio');
-  const recentCacheHitRatio = getFiniteMetricNumber(metrics, 'recentCacheHitRatio');
-  const latencyDegradationRatio = getFiniteMetricNumber(metrics, 'latencyDegradationRatio');
 
   if (
     trace.ruleId === 'memory_drift_compounded' ||
@@ -87,26 +92,24 @@ export function classifyHygieneTraceTier(trace: ImmuneTraceRecord): HygieneGuida
     return 'urgent_rollover';
   }
 
-  const hasIrrecoverableReason =
+  const hasIrrecoverableSignal =
+    trace.ruleId === 'compaction_floor_high' ||
+    trace.ruleId === 'cache_thrashing' ||
     reasonCodes.includes('compaction_floor_high') ||
     reasonCodes.includes('cache_thrashing') ||
-    reasonCodes.includes('multi_watch_compounded') ||
-    reasonCodes.includes('memory_drift_compounded');
+    (postCompactionFloorRatio !== undefined && postCompactionFloorRatio >= 0.50);
+
+  if (hasIrrecoverableSignal) {
+    return 'rollover_recommended';
+  }
 
   const isRecoverableTrigger =
-    trace.ruleId === 'multimodal_bloat' || trace.ruleId === 'context_fill_high';
+    trace.ruleId === 'multimodal_bloat' ||
+    trace.ruleId === 'context_fill_high' ||
+    trace.ruleId === 'latency_degraded' ||
+    trace.ruleId === 'multi_watch_compounded';
 
-  const hasIrrecoverableMetric =
-    (postCompactionFloorRatio !== undefined && postCompactionFloorRatio >= 0.45) ||
-    (recentCacheHitRatio !== undefined && recentCacheHitRatio < 0.35) ||
-    (latencyDegradationRatio !== undefined && latencyDegradationRatio >= 3.0);
-
-  if (
-    compactionCount < 2 &&
-    isRecoverableTrigger &&
-    !hasIrrecoverableReason &&
-    !hasIrrecoverableMetric
-  ) {
+  if (isRecoverableTrigger) {
     return 'compact_recoverable';
   }
 
@@ -129,6 +132,7 @@ export function evaluateHygieneCounterfactual(
   if (afterFacts.some((fact) => fact.kind === 'compaction')) {
     return {
       status: 'confirmed_waste',
+      outcomeCode: 'adopted_compacted',
       evaluatedAt: nowMs,
       note: '用户采纳并执行了压缩（adopted_compacted）',
     };
@@ -144,6 +148,7 @@ export function evaluateHygieneCounterfactual(
   if (!hasUserOrWorkAfter && nowMs - trace.timestamp >= ROLLOVER_IDLE_CONFIRM_MS) {
     return {
       status: 'confirmed_waste',
+      outcomeCode: 'adopted_rolled_over',
       evaluatedAt: nowMs,
       note: '会话在提醒后结束或切换新窗（adopted_rolled_over）',
     };
@@ -160,9 +165,46 @@ export function evaluateHygieneCounterfactual(
   if (postNotes.length >= 2) {
     const durations: number[] = [];
     for (const entry of postNotes) {
+      if (entry.fact.stopReason === 'error') {
+        continue;
+      }
       const explicit = entry.fact.responseDurationMs;
       if (typeof explicit === 'number' && Number.isFinite(explicit) && explicit > 0) {
         durations.push(explicit);
+        continue;
+      }
+
+      if (entry.fact.timestampAnchor === 'start') {
+        // Start-anchored notes (e.g. Antigravity): NEVER measure backwards to the previous
+        // tool's completion timestamp. Only measure forward to this step's own tool handoff.
+        if (entry.fact.stopReason !== 'tool_use') {
+          continue;
+        }
+        for (let j = entry.index + 1; j < afterFacts.length; j += 1) {
+          const next = afterFacts[j];
+          if (next === undefined) {
+            continue;
+          }
+          if (
+            next.kind === 'user_prompt' ||
+            next.kind === 'compaction' ||
+            next.kind === 'assistant_note' ||
+            (next.kind === 'lifecycle' &&
+              (next.state === 'waiting_user' || next.state === 'compacting'))
+          ) {
+            break;
+          }
+          if (
+            (next.kind === 'lifecycle' && next.state === 'executing_tool') ||
+            next.kind === 'action_finished'
+          ) {
+            const delta = next.ts - entry.fact.ts;
+            if (delta >= MIN_STEP_LATENCY_MS && delta <= MAX_STEP_LATENCY_MS) {
+              durations.push(delta);
+            }
+            break;
+          }
+        }
         continue;
       }
 
@@ -170,6 +212,13 @@ export function evaluateHygieneCounterfactual(
         const prev = afterFacts[j];
         if (prev === undefined) {
           continue;
+        }
+        if (
+          prev.kind === 'compaction' ||
+          (prev.kind === 'lifecycle' &&
+            (prev.state === 'waiting_user' || prev.state === 'compacting'))
+        ) {
+          break;
         }
         if (prev.kind === 'user_prompt' || prev.kind === 'action_finished') {
           const delta = entry.fact.ts - prev.ts;
@@ -218,6 +267,7 @@ export function evaluateHygieneCounterfactual(
 
       return {
         status: 'confirmed_waste',
+        outcomeCode: 'ignored_degraded',
         evaluatedAt: nowMs,
         ...(extraWastedMs > 0 ? { extraWastedMs } : {}),
         note: '忽略后继续运行，响应进一步变慢或报错（ignored_degraded）',
@@ -226,6 +276,7 @@ export function evaluateHygieneCounterfactual(
 
     return {
       status: 'self_recovered',
+      outcomeCode: 'ignored_recovered',
       evaluatedAt: nowMs,
       note: '忽略后继续运行，响应保持平稳（ignored_recovered）',
     };
@@ -233,9 +284,27 @@ export function evaluateHygieneCounterfactual(
 
   return {
     status: 'pending',
+    outcomeCode: 'pending',
     evaluatedAt: nowMs,
     note: '观察后续会话走向中',
   };
+}
+
+function outcomeSummaryForCode(outcome: HygieneSessionOutcome): string {
+  switch (outcome) {
+    case 'adopted_compacted':
+      return '已采纳压缩';
+    case 'adopted_rolled_over':
+      return '已切新窗';
+    case 'ignored_degraded':
+      return '忽略后变慢或报错';
+    case 'ignored_recovered':
+      return '忽略后保持平稳';
+    case 'false_positive':
+      return '已标为误报';
+    case 'pending':
+      return '观察中';
+  }
 }
 
 function resolveSessionOutcome(events: readonly SessionHygieneAuditEvent[]): {
@@ -256,6 +325,19 @@ function resolveSessionOutcome(events: readonly SessionHygieneAuditEvent[]): {
     if (event === undefined) {
       continue;
     }
+
+    // 1. Prefer structured outcomeCode when present
+    if (event.outcomeCode !== undefined) {
+      if (event.outcomeCode === 'pending') {
+        continue;
+      }
+      return {
+        outcome: event.outcomeCode,
+        outcomeSummary: outcomeSummaryForCode(event.outcomeCode),
+      };
+    }
+
+    // 2. Legacy fallback for old traces persisted before outcomeCode existed
     const note = event.note ?? '';
     const hasExplicitNote =
       note.includes('adopted_compacted') ||
@@ -316,6 +398,7 @@ function mapTraceToAuditEvent(trace: ImmuneTraceRecord): SessionHygieneAuditEven
   const activeWindowImageCount = getFiniteMetricNumber(metrics, 'activeWindowImageCount');
   const extraWastedMs = trace.counterfactual.extraWastedMs;
   const note = trace.counterfactual.note;
+  const outcomeCode = trace.counterfactual.outcomeCode;
 
   return {
     traceId: trace.traceId,
@@ -329,6 +412,7 @@ function mapTraceToAuditEvent(trace: ImmuneTraceRecord): SessionHygieneAuditEven
     ...(activeWindowImageCount !== undefined ? { activeWindowImageCount } : {}),
     userFeedback: trace.userFeedback,
     counterfactualStatus: trace.counterfactual.status,
+    ...(outcomeCode !== undefined ? { outcomeCode } : {}),
     ...(typeof extraWastedMs === 'number' && Number.isFinite(extraWastedMs)
       ? { extraWastedMs }
       : {}),

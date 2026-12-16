@@ -326,5 +326,89 @@ final class Batch3SwiftUIConsolidationTests: XCTestCase {
                 isCollapseAnimationInFlight: false
             )
         )
+
+        // 4. Key-window order cycle & fullscreen sync must defer during collapse spring animation
+        XCTAssertTrue(
+            NotchPanelController.shouldDeferKeyWindowRelease(
+                isTransitioningToCollapsed: true,
+                isCollapseAnimationInFlight: false
+            )
+        )
+        XCTAssertTrue(
+            NotchPanelController.shouldDeferKeyWindowRelease(
+                isTransitioningToCollapsed: false,
+                isCollapseAnimationInFlight: true
+            )
+        )
+        XCTAssertFalse(
+            NotchPanelController.shouldDeferKeyWindowRelease(
+                isTransitioningToCollapsed: false,
+                isCollapseAnimationInFlight: false
+            )
+        )
+        XCTAssertTrue(
+            NotchPanelController.shouldDeferFullscreenVisibilitySync(
+                isTransitioningToCollapsed: true,
+                isCollapseAnimationInFlight: false
+            )
+        )
+        XCTAssertTrue(
+            NotchPanelController.shouldDeferFullscreenVisibilitySync(
+                isTransitioningToCollapsed: false,
+                isCollapseAnimationInFlight: true
+            )
+        )
+        XCTAssertFalse(
+            NotchPanelController.shouldDeferFullscreenVisibilitySync(
+                isTransitioningToCollapsed: false,
+                isCollapseAnimationInFlight: false
+            )
+        )
+
+        // 5. ExpandedDrawerView must freeze desired height on Frame 0 the instant isExpanded flips false
+        XCTAssertTrue(ExpandedDrawerView.shouldReportDesiredHeight(isExpanded: true))
+        XCTAssertFalse(ExpandedDrawerView.shouldReportDesiredHeight(isExpanded: false))
+
+        // 6. ExpandedDrawerView.displayedInteractions freezes pre-collapse snapshot when collapsing
+        let liveReq = InteractionRequest(
+            requestId: "req-live",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-1",
+            cwd: "/tmp/project",
+            projectName: "project",
+            toolName: "bash",
+            createdAt: 1000,
+            expiresAt: 0,
+            command: "echo live"
+        )
+        let frozenReq = InteractionRequest(
+            requestId: "req-frozen",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-1",
+            cwd: "/tmp/project",
+            projectName: "project",
+            toolName: "bash",
+            createdAt: 1000,
+            expiresAt: 0,
+            command: "echo frozen"
+        )
+        XCTAssertEqual(
+            ExpandedDrawerView.displayedInteractions(
+                liveAlive: [liveReq],
+                frozenForCollapse: [frozenReq],
+                isExpanded: true
+            ).map(\.requestId),
+            ["req-live"]
+        )
+        XCTAssertEqual(
+            ExpandedDrawerView.displayedInteractions(
+                liveAlive: [],
+                frozenForCollapse: [frozenReq],
+                isExpanded: false
+            ).map(\.requestId),
+            ["req-frozen"]
+        )
     }
 }

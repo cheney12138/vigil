@@ -601,6 +601,216 @@ final class TrackBDeliveryReviewTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fullFile.preview.lines.count, 150)
     }
 
+    func testApprovalGitDiffInspectorExplicitAddAndHeredocCommitExcludesNoiseAndOtherDirtyFiles() async throws {
+        let repoDir = try makeTempDir(prefix: "vigil-explicit-heredoc")
+        try runGitSync(in: repoDir, ["init"])
+        try runGitSync(in: repoDir, ["config", "user.email", "vigil@example.com"])
+        try runGitSync(in: repoDir, ["config", "user.name", "Vigil Test"])
+
+        let srcDir = repoDir.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        let serviceURL = srcDir.appendingPathComponent("Service.swift")
+        let otherURL = repoDir.appendingPathComponent("Other.swift")
+        try "let v = 1\n".write(to: serviceURL, atomically: true, encoding: .utf8)
+        try "let other = 1\n".write(to: otherURL, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["add", "."])
+        try runGitSync(in: repoDir, ["commit", "-m", "init"])
+
+        // 修改目标文件与另一个无关已追踪文件，同时制造 10 个隐藏目录/缓存噪声文件
+        try "let v = 2\n".write(to: serviceURL, atomically: true, encoding: .utf8)
+        try "let other = 2\n".write(to: otherURL, atomically: true, encoding: .utf8)
+
+        let claudeSkillsDir = repoDir.appendingPathComponent(".claude/skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeSkillsDir, withIntermediateDirectories: true)
+        for idx in 1...5 {
+            let url = claudeSkillsDir.appendingPathComponent("foo\(idx).jsonl")
+            try "{\"i\":\(idx)}\n".write(to: url, atomically: true, encoding: .utf8)
+        }
+        let pycacheDir = repoDir.appendingPathComponent("scripts/__pycache__", isDirectory: true)
+        try FileManager.default.createDirectory(at: pycacheDir, withIntermediateDirectories: true)
+        for idx in 1...5 {
+            let url = pycacheDir.appendingPathComponent("a\(idx).pyc")
+            try "pyc-\(idx)\n".write(to: url, atomically: true, encoding: .utf8)
+        }
+
+        let cmd = """
+        cd \(repoDir.path) && git add src/Service.swift && git commit -q -F - <<'EOF'
+        fix: mention git push in message
+        EOF
+        """
+        let target = try XCTUnwrap(
+            ApprovalGitDiffInspector.extractInspectableGitRepo(
+                command: cmd,
+                fallbackCwd: "/tmp"
+            )
+        )
+        XCTAssertEqual(target.actionKind, .commit, "heredoc 正文里的 git push 不应误判为 .push")
+        XCTAssertFalse(target.stagesAll)
+        XCTAssertFalse(target.includesPush)
+        XCTAssertTrue(target.includesWorkingTreeAction)
+        XCTAssertTrue(target.explicitPaths.contains(where: { $0.hasSuffix("/src/Service.swift") }))
+
+        let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(target: target, maxFiles: 40, maxLinesPerFile: 200)
+        XCTAssertEqual(snapshot.scopeLabel, "本次待提交改动")
+        XCTAssertEqual(snapshot.files.count, 1)
+        XCTAssertEqual(snapshot.totalFileCount, 1)
+        XCTAssertEqual(snapshot.hiddenNoiseFileCount, 0)
+        XCTAssertEqual(snapshot.files.first?.relativePath, "src/Service.swift")
+    }
+
+    func testApprovalGitDiffInspectorPurePushIgnoresDirtyWorktreeAndCacheNoise() async throws {
+        let remoteDir = try makeTempDir(prefix: "vigil-push-remote")
+        try runGitSync(in: remoteDir, ["init", "--bare"])
+
+        let repoDir = try makeTempDir(prefix: "vigil-push-repo")
+        try runGitSync(in: repoDir, ["init"])
+        try runGitSync(in: repoDir, ["config", "user.email", "vigil@example.com"])
+        try runGitSync(in: repoDir, ["config", "user.name", "Vigil Test"])
+
+        let committedURL = repoDir.appendingPathComponent("Feature.swift")
+        try "let step = 1\n".write(to: committedURL, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["add", "Feature.swift"])
+        try runGitSync(in: repoDir, ["commit", "-m", "init"])
+        try runGitSync(in: repoDir, ["remote", "add", "origin", remoteDir.path])
+        try runGitSync(in: repoDir, ["push", "-u", "origin", "HEAD"])
+
+        // 本地新提交待推送
+        try "let step = 2\n".write(to: committedURL, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["add", "Feature.swift"])
+        try runGitSync(in: repoDir, ["commit", "-m", "feat: ready to push"])
+
+        // 工作区同时存在脏修改与 __pycache__ 未追踪噪声
+        let dirtyURL = repoDir.appendingPathComponent("DirtyLocal.swift")
+        try "let dirty = true\n".write(to: dirtyURL, atomically: true, encoding: .utf8)
+        let pycacheDir = repoDir.appendingPathComponent("__pycache__", isDirectory: true)
+        try FileManager.default.createDirectory(at: pycacheDir, withIntermediateDirectories: true)
+        try "cache\n".write(to: pycacheDir.appendingPathComponent("x.pyc"), atomically: true, encoding: .utf8)
+
+        let pushTarget = try XCTUnwrap(
+            ApprovalGitDiffInspector.extractInspectableGitRepo(
+                command: "git push origin HEAD",
+                fallbackCwd: repoDir.path
+            )
+        )
+        XCTAssertEqual(pushTarget.actionKind, .push)
+        XCTAssertTrue(pushTarget.includesPush)
+        XCTAssertFalse(pushTarget.includesWorkingTreeAction)
+
+        let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(target: pushTarget)
+        XCTAssertEqual(snapshot.scopeLabel, "即将推送的提交改动")
+        XCTAssertEqual(snapshot.files.count, 1)
+        XCTAssertEqual(snapshot.totalFileCount, 1)
+        XCTAssertEqual(snapshot.files.first?.relativePath, "Feature.swift")
+        XCTAssertTrue(snapshot.commitSummary?.contains("feat: ready to push") == true)
+    }
+
+    func testApprovalGitDiffInspectorPureCommitShowsOnlyStagedWhenStagedExists() async throws {
+        let repoDir = try makeTempDir(prefix: "vigil-only-staged")
+        try runGitSync(in: repoDir, ["init"])
+        try runGitSync(in: repoDir, ["config", "user.email", "vigil@example.com"])
+        try runGitSync(in: repoDir, ["config", "user.name", "Vigil Test"])
+
+        let stagedURL = repoDir.appendingPathComponent("Staged.swift")
+        let unstagedURL = repoDir.appendingPathComponent("Unstaged.swift")
+        try "let a = 1\n".write(to: stagedURL, atomically: true, encoding: .utf8)
+        try "let b = 1\n".write(to: unstagedURL, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["add", "."])
+        try runGitSync(in: repoDir, ["commit", "-m", "init"])
+
+        try "let a = 2\n".write(to: stagedURL, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["add", "Staged.swift"])
+        try "let b = 2\n".write(to: unstagedURL, atomically: true, encoding: .utf8)
+
+        let claudeDir = repoDir.appendingPathComponent(".claude/skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        try "noise\n".write(to: claudeDir.appendingPathComponent("a.jsonl"), atomically: true, encoding: .utf8)
+
+        let commitTarget = try XCTUnwrap(
+            ApprovalGitDiffInspector.extractInspectableGitRepo(
+                command: "git commit -m \"only staged\"",
+                fallbackCwd: repoDir.path
+            )
+        )
+        XCTAssertEqual(commitTarget.actionKind, .commit)
+        XCTAssertFalse(commitTarget.stagesTrackedOnly)
+
+        let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(target: commitTarget)
+        XCTAssertEqual(snapshot.files.count, 1)
+        XCTAssertEqual(snapshot.totalFileCount, 1)
+        XCTAssertEqual(snapshot.files.first?.relativePath, "Staged.swift")
+    }
+
+    func testApprovalGitDiffInspectorCommitAMExcludesUntrackedFiles() async throws {
+        let repoDir = try makeTempDir(prefix: "vigil-commit-am")
+        try runGitSync(in: repoDir, ["init"])
+        try runGitSync(in: repoDir, ["config", "user.email", "vigil@example.com"])
+        try runGitSync(in: repoDir, ["config", "user.name", "Vigil Test"])
+
+        let trackedURL = repoDir.appendingPathComponent("Tracked.swift")
+        try "let t = 1\n".write(to: trackedURL, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["add", "Tracked.swift"])
+        try runGitSync(in: repoDir, ["commit", "-m", "init"])
+
+        try "let t = 2\n".write(to: trackedURL, atomically: true, encoding: .utf8)
+        try "let u = 1\n".write(to: repoDir.appendingPathComponent("NewUntracked.swift"), atomically: true, encoding: .utf8)
+        let pycacheDir = repoDir.appendingPathComponent("__pycache__", isDirectory: true)
+        try FileManager.default.createDirectory(at: pycacheDir, withIntermediateDirectories: true)
+        try "pyc\n".write(to: pycacheDir.appendingPathComponent("a.pyc"), atomically: true, encoding: .utf8)
+
+        let target = try XCTUnwrap(
+            ApprovalGitDiffInspector.extractInspectableGitRepo(
+                command: "git commit -am \"tracked only\"",
+                fallbackCwd: repoDir.path
+            )
+        )
+        XCTAssertEqual(target.actionKind, .commit)
+        XCTAssertTrue(target.stagesTrackedOnly)
+
+        let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(target: target)
+        XCTAssertEqual(snapshot.files.count, 1)
+        XCTAssertEqual(snapshot.totalFileCount, 1)
+        XCTAssertEqual(snapshot.files.first?.relativePath, "Tracked.swift")
+    }
+
+    func testApprovalGitDiffInspectorWildcardAddFiltersNoiseAndSortsTrackedBeforeUntracked() async throws {
+        let repoDir = try makeTempDir(prefix: "vigil-wildcard-noise")
+        try runGitSync(in: repoDir, ["init"])
+        try runGitSync(in: repoDir, ["config", "user.email", "vigil@example.com"])
+        try runGitSync(in: repoDir, ["config", "user.name", "Vigil Test"])
+
+        let realURL = repoDir.appendingPathComponent("Real.swift")
+        try "let r = 1\n".write(to: realURL, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["add", "Real.swift"])
+        try runGitSync(in: repoDir, ["commit", "-m", "init"])
+
+        // 故意先创建按字典序排在 Real.swift 前面的 NewFeature.swift，以验证 M 排在 ?? 之前
+        try "let feat = 1\n".write(to: repoDir.appendingPathComponent("NewFeature.swift"), atomically: true, encoding: .utf8)
+        try "let r = 2\n".write(to: realURL, atomically: true, encoding: .utf8)
+
+        let claudeDir = repoDir.appendingPathComponent(".claude/skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        try "skill\n".write(to: claudeDir.appendingPathComponent("x.jsonl"), atomically: true, encoding: .utf8)
+
+        let pycacheDir = repoDir.appendingPathComponent("scripts/__pycache__", isDirectory: true)
+        try FileManager.default.createDirectory(at: pycacheDir, withIntermediateDirectories: true)
+        try "pyc\n".write(to: pycacheDir.appendingPathComponent("y.pyc"), atomically: true, encoding: .utf8)
+
+        let target = try XCTUnwrap(
+            ApprovalGitDiffInspector.extractInspectableGitRepo(
+                command: "git add .",
+                fallbackCwd: repoDir.path
+            )
+        )
+        XCTAssertEqual(target.actionKind, .stageOrWrite)
+        XCTAssertTrue(target.stagesAll)
+
+        let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(target: target)
+        XCTAssertEqual(snapshot.files.map(\.relativePath), ["Real.swift", "NewFeature.swift"])
+        XCTAssertEqual(snapshot.files.map(\.statusCode), ["M", "??"])
+        XCTAssertEqual(snapshot.totalFileCount, 2)
+        XCTAssertEqual(snapshot.hiddenNoiseFileCount, 2)
+    }
+
     // MARK: - 7. ApprovalDiffReviewWindowController
 
     @MainActor

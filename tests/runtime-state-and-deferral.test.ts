@@ -14,7 +14,12 @@ import {
   DEFAULT_RUNTIME_STATE_MAX_AGE_MS,
   RuntimeStateStore,
 } from '../src/app/daemon/runtime-state-store.js';
-import { captureTerminalRoutingHint } from '../src/app/terminal-env.js';
+// @ts-expect-error -- JS/untyped Pi extension with @ts-nocheck
+import { captureTerminalHint } from '../extensions/pi/agent-pulse-beacon.ts';
+import {
+  captureTerminalRoutingHint,
+  parsePsPpidTtyOutput,
+} from '../src/app/terminal-env.js';
 import type { IpcServerMessage } from '../src/ports/index.js';
 
 const tempDirs: string[] = [];
@@ -354,5 +359,92 @@ describe('captureTerminalRoutingHint 边界与规范化', () => {
       { ppid: 4567, skipSubprocess: true, hostSource: 'workbuddy' },
     );
     expect(workbuddyNoTty).toEqual({ hostPid: 4567 });
+  });
+
+  it('parsePsPpidTtyOutput 解析父进程 PID 与 TTY 并过滤无效标记', () => {
+    expect(parsePsPpidTtyOutput('  1234 ttys005\n')).toEqual({
+      ppid: 1234,
+      tty: '/dev/ttys005',
+    });
+    expect(parsePsPpidTtyOutput('  42 /dev/ttys009\n')).toEqual({
+      ppid: 42,
+      tty: '/dev/ttys009',
+    });
+    expect(parsePsPpidTtyOutput('  99 pts/3\n')).toEqual({
+      ppid: 99,
+      tty: '/dev/pts/3',
+    });
+    expect(parsePsPpidTtyOutput('  1 ??\n')).toEqual({ ppid: 1 });
+    expect(parsePsPpidTtyOutput('  777 ?\n')).toEqual({ ppid: 777 });
+    expect(parsePsPpidTtyOutput('  555 /dev/tty\n')).toEqual({ ppid: 555 });
+    expect(parsePsPpidTtyOutput('   \n')).toEqual({});
+    expect(parsePsPpidTtyOutput('invalid ttys001')).toEqual({});
+  });
+
+  it('Pi beacon captureTerminalHint 规范化 TTY、推断 termProgram 并剥离 iTerm session ID', () => {
+    const ghostty = captureTerminalHint(
+      {
+        TERM: 'xterm-ghostty',
+        SSH_TTY: 'ttys012',
+      },
+      { skipSubprocess: true },
+    );
+    expect(ghostty).toMatchObject({
+      termProgram: 'ghostty',
+      tty: '/dev/ttys012',
+    });
+
+    const iterm = captureTerminalHint(
+      {
+        ITERM_SESSION_ID: 'w0t0p0:ABC-123-XYZ',
+        TTY: '/dev/ttys008',
+      },
+      { skipSubprocess: true },
+    );
+    expect(iterm).toMatchObject({
+      termProgram: 'iTerm.app',
+      itermSessionId: 'ABC-123-XYZ',
+      tty: '/dev/ttys008',
+    });
+
+    const invalidTty = captureTerminalHint(
+      {
+        TERM: 'xterm-kitty',
+        TTY: '??',
+        TMUX_PANE: '%4',
+      },
+      { skipSubprocess: true },
+    );
+    expect(invalidTty?.termProgram).toBe('kitty');
+    expect(invalidTty?.tmuxPane).toBe('%4');
+    expect(invalidTty?.tmuxClientTty).toBeUndefined();
+
+    const cmux = captureTerminalHint(
+      {
+        CMUX_WORKSPACE_ID: 'ws-1',
+        ZELLIJ_PANE_ID: 'plugin_1',
+      },
+      { skipSubprocess: true },
+    );
+    expect(cmux?.termProgram).toBe('cmux');
+    expect(cmux?.zellijPaneId).toBeUndefined();
+
+    const wezterm = captureTerminalHint(
+      {
+        WEZTERM_PANE: '2',
+        TERM_PROGRAM: 'WezTerm-nightly',
+      },
+      { skipSubprocess: true },
+    );
+    expect(wezterm?.termProgram).toBe('WezTerm-nightly');
+    expect(wezterm?.weztermPane).toBe('2');
+
+    const weztermInferred = captureTerminalHint(
+      {
+        WEZTERM_PANE: '3',
+      },
+      { skipSubprocess: true },
+    );
+    expect(weztermInferred?.termProgram).toBe('WezTerm');
   });
 });

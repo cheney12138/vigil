@@ -660,4 +660,214 @@ describe('SessionEngine turn projection wiring', () => {
     expect(projection.steeringGuidance!.relatedTurnId).toBe('turn-1');
     expect(projection.turns[0]!.evidenceLevel).toBe('unverified_mutation');
   });
+
+  it('drops subagent pre-launch schema/arg rejections without creating phantom failed nodes', () => {
+    const facts: FactEvent[] = [
+      { id: 'f1', parentId: null, ts: 1_000, kind: 'user_prompt', text: '并行调研问题' },
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: 2_000,
+        kind: 'action_started',
+        callId: 'call-bad-1',
+        tool: 'subagent',
+        category: 'other',
+        subagentName: 'scout',
+        subagentTask: '调研 turn-projector 噪声过滤',
+      },
+      {
+        id: 'f3',
+        parentId: 'f2',
+        ts: 2_200,
+        kind: 'action_finished',
+        callId: 'call-bad-1',
+        tool: 'subagent',
+        category: 'other',
+        isError: true,
+        outputSummary: 'failed',
+        errorSummary: 'No child was launched: args contain unsupported fields',
+      },
+      {
+        id: 'f4',
+        parentId: 'f3',
+        ts: 2_400,
+        kind: 'action_started',
+        callId: 'call-bad-2',
+        tool: 'subagent',
+        category: 'other',
+        subagentName: 'reviewer',
+        subagentTask: '审查关键变更并验证测试',
+      },
+      {
+        id: 'f5',
+        parentId: 'f4',
+        ts: 2_500,
+        kind: 'action_finished',
+        callId: 'call-bad-2',
+        tool: 'subagent',
+        category: 'other',
+        isError: true,
+        outputSummary: 'invalid parameter: missing required field tasks',
+      },
+      {
+        id: 'f6',
+        parentId: 'f5',
+        ts: 3_000,
+        kind: 'action_started',
+        callId: 'call-ok',
+        tool: 'subagent',
+        category: 'other',
+        subagentName: 'scout',
+        subagentTask: '调研 turn-projector 噪声过滤',
+      },
+      {
+        id: 'f7',
+        parentId: 'f6',
+        ts: 5_000,
+        kind: 'action_finished',
+        callId: 'call-ok',
+        tool: 'subagent',
+        category: 'other',
+        isError: false,
+        outputSummary: 'completed',
+      },
+    ];
+
+    const engine = new SessionEngine();
+    engine.appendAll(facts);
+    const subagents = engine.getProjection().turns[0]?.subagents ?? [];
+    expect(subagents).toHaveLength(1);
+    expect(subagents[0]).toMatchObject({
+      id: 'call-ok',
+      name: 'scout',
+      status: 'done',
+    });
+  });
+
+  it('collapses superseded failed subagent retries while keeping distinct or generic failures', () => {
+    const facts: FactEvent[] = [
+      { id: 'f1', parentId: null, ts: 1_000, kind: 'user_prompt', text: '重跑子代理任务' },
+      // 1) 同任务先失败后重跑成功 -> 失败条应被折叠
+      {
+        id: 'f2',
+        parentId: 'f1',
+        ts: 2_000,
+        kind: 'action_started',
+        callId: 'call-retry-fail',
+        tool: 'subagent',
+        category: 'other',
+        subagentName: 'worker',
+        subagentTask: '修复 prompt-cleaner 图片清洗逻辑',
+      },
+      {
+        id: 'f3',
+        parentId: 'f2',
+        ts: 3_000,
+        kind: 'action_finished',
+        callId: 'call-retry-fail',
+        tool: 'subagent',
+        category: 'other',
+        isError: true,
+        errorSummary: 'Child exited with code 1',
+      },
+      {
+        id: 'f4',
+        parentId: 'f3',
+        ts: 3_500,
+        kind: 'action_started',
+        callId: 'call-retry-ok',
+        tool: 'subagent',
+        category: 'other',
+        subagentName: 'worker',
+        subagentTask: '修复  prompt-cleaner  图片清洗逻辑',
+      },
+      {
+        id: 'f5',
+        parentId: 'f4',
+        ts: 5_000,
+        kind: 'action_finished',
+        callId: 'call-retry-ok',
+        tool: 'subagent',
+        category: 'other',
+        isError: false,
+        outputSummary: 'completed',
+      },
+      // 2) 不同任务的真实失败 -> 保留告警
+      {
+        id: 'f6',
+        parentId: 'f5',
+        ts: 6_000,
+        kind: 'action_started',
+        callId: 'call-distinct-fail',
+        tool: 'subagent',
+        category: 'other',
+        subagentName: 'tester',
+        subagentTask: '运行全量回归测试套件',
+      },
+      {
+        id: 'f7',
+        parentId: 'f6',
+        ts: 7_000,
+        kind: 'action_finished',
+        callId: 'call-distinct-fail',
+        tool: 'subagent',
+        category: 'other',
+        isError: true,
+        errorSummary: 'vitest failed with 2 errors',
+      },
+      // 3) 通用占位符（如 subagent）不折叠
+      {
+        id: 'f8',
+        parentId: 'f7',
+        ts: 8_000,
+        kind: 'action_started',
+        callId: 'call-generic-fail',
+        tool: 'subagent',
+        category: 'other',
+        subagentName: 'subagent',
+      },
+      {
+        id: 'f9',
+        parentId: 'f8',
+        ts: 8_500,
+        kind: 'action_finished',
+        callId: 'call-generic-fail',
+        tool: 'subagent',
+        category: 'other',
+        isError: true,
+        errorSummary: 'worker crashed',
+      },
+      {
+        id: 'f10',
+        parentId: 'f9',
+        ts: 9_000,
+        kind: 'action_started',
+        callId: 'call-generic-ok',
+        tool: 'subagent',
+        category: 'other',
+        subagentName: 'subagent',
+      },
+      {
+        id: 'f11',
+        parentId: 'f10',
+        ts: 9_500,
+        kind: 'action_finished',
+        callId: 'call-generic-ok',
+        tool: 'subagent',
+        category: 'other',
+        isError: false,
+        outputSummary: 'completed',
+      },
+    ];
+
+    const engine = new SessionEngine();
+    engine.appendAll(facts);
+    const subagents = engine.getProjection().turns[0]?.subagents ?? [];
+    expect(subagents.map((s) => `${s.id}:${s.status}`)).toEqual([
+      'call-retry-ok:done',
+      'call-distinct-fail:fail',
+      'call-generic-fail:fail',
+      'call-generic-ok:done',
+    ]);
+  });
 });

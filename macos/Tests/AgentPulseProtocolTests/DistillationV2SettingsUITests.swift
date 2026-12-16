@@ -1038,7 +1038,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
         }
         """
         let updateMessage = try JSONDecoder().decode(IpcServerMessage.self, from: Data(updateJson.utf8))
-        guard case let .assetCandidatesUpdate(_, _, _, _, _, _, _, _, _, decodedUpdateObs, _) = updateMessage else {
+        guard case let .assetCandidatesUpdate(_, _, _, _, _, _, _, _, _, _, decodedUpdateObs, _) = updateMessage else {
             return XCTFail("Expected .assetCandidatesUpdate")
         }
         let updateObs = try XCTUnwrap(decodedUpdateObs)
@@ -1361,5 +1361,159 @@ final class DistillationV2SettingsUITests: XCTestCase {
         let expandedRenderer = ImageRenderer(content: expandedSkillRow)
         expandedRenderer.scale = 1.0
         XCTAssertNotNil(expandedRenderer.cgImage)
+    }
+
+    func testFreshCandidatePartitioningTimestampFormattingAndOffscreenRendering() throws {
+        let baseNowMs = 1_760_000_000_000.0
+        let oldCandidate = AssetCandidate(
+            id: "cand-old",
+            fingerprint: "fp-old",
+            exportKind: .l1Rule,
+            scope: "project",
+            projectName: "agentBuild",
+            title: "存量文本提示",
+            draftContent: "- old",
+            targetPath: "/tmp/AGENTS.md",
+            displayTargetPath: "AGENTS.md",
+            latestAt: baseNowMs - 86_400_000 * 3
+        )
+        let freshEarlier = AssetCandidate(
+            id: "cand-fresh-1",
+            fingerprint: "fp-fresh-1",
+            exportKind: .l1Rule,
+            scope: "project",
+            projectName: "agentBuild",
+            title: "较早一条新规则",
+            draftContent: "- fresh 1",
+            targetPath: "/tmp/AGENTS.md",
+            displayTargetPath: "AGENTS.md",
+            latestAt: baseNowMs - 5 * 60_000
+        )
+        let freshNewest = AssetCandidate(
+            id: "cand-fresh-2",
+            fingerprint: "fp-fresh-2",
+            exportKind: .l3Hook,
+            scope: "global",
+            projectName: "global",
+            title: "最新一条新拦截",
+            draftContent: #"{"kind":"commandGuard","rule":{"id":"fresh","action":"deny","pattern":"rm -rf /","reason":"危险"}}"#,
+            targetPath: "/tmp/rules.json",
+            displayTargetPath: "~/.vigil/rules.json",
+            latestAt: baseNowMs - 30_000
+        )
+        let oldCandidateSecond = AssetCandidate(
+            id: "cand-old-2",
+            fingerprint: "fp-old-2",
+            exportKind: .l2Skill,
+            scope: "project",
+            projectName: "agentBuild",
+            title: "存量快捷脚本",
+            draftContent: "echo ok",
+            targetPath: "/tmp/run.sh",
+            displayTargetPath: "~/.vigil/skills/run.sh",
+            latestAt: baseNowMs - 7_200_000
+        )
+
+        let partitioned = ExperienceDistillView.partitionFreshAndRegularCandidates(
+            [oldCandidate, freshEarlier, oldCandidateSecond, freshNewest],
+            freshIds: Set(["cand-fresh-1", "cand-fresh-2"])
+        )
+        XCTAssertEqual(partitioned.fresh.map(\.id), ["cand-fresh-2", "cand-fresh-1"])
+        XCTAssertEqual(partitioned.regular.map(\.id), ["cand-old", "cand-old-2"])
+
+        XCTAssertNil(ExperienceDistillView.formatFreshTimestamp(0, nowMs: baseNowMs))
+        XCTAssertEqual(ExperienceDistillView.formatFreshTimestamp(baseNowMs - 30_000, nowMs: baseNowMs), "刚刚")
+        XCTAssertEqual(ExperienceDistillView.formatFreshTimestamp(baseNowMs - 15 * 60_000, nowMs: baseNowMs), "15 分钟前")
+        let calendar = Calendar.current
+        let noonToday = calendar.date(bySettingHour: 15, minute: 0, second: 0, of: Date()) ?? Date()
+        let todayNowMs = noonToday.timeIntervalSince1970 * 1000
+        let sameDayEarlierMs = todayNowMs - 2 * 60 * 60_000
+        let sameDayLabel = ExperienceDistillView.formatFreshTimestamp(sameDayEarlierMs, nowMs: todayNowMs)
+        XCTAssertNotNil(sameDayLabel)
+        XCTAssertTrue(sameDayLabel?.contains(":") == true)
+        let multiDayAgoMs = todayNowMs - 3 * 86_400_000
+        let olderDateLabel = ExperienceDistillView.formatFreshTimestamp(multiDayAgoMs, nowMs: todayNowMs)
+        XCTAssertNotNil(olderDateLabel)
+        XCTAssertTrue(olderDateLabel?.contains("-") == true)
+
+        let store = makeIsolatedStore()
+        store.applyAssetCandidatesUpdate(
+            [oldCandidate, freshEarlier, freshNewest, oldCandidateSecond],
+            unreadCandidateCount: 2,
+            unreadCandidateIds: ["cand-fresh-1", "cand-fresh-2"]
+        )
+
+        // 无复盘项目时，ExperienceDistillView 直接渲染「刚刚沉淀 · 2 条新」置顶分组与高亮行
+        let freshListView = ExperienceDistillView(store: store)
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+        let freshListRenderer = ImageRenderer(content: freshListView)
+        freshListRenderer.scale = 1.0
+        XCTAssertNotNil(freshListRenderer.cgImage)
+
+        // 带未读数的 ProjectRetrospectiveView 可正常渲染「+2 新」入口胶囊
+        let retroStore = makeIsolatedStore()
+        retroStore.applyAssetCandidatesUpdate(
+            [oldCandidate, freshEarlier, freshNewest, oldCandidateSecond],
+            unreadCandidateCount: 2,
+            unreadCandidateIds: ["cand-fresh-1", "cand-fresh-2"]
+        )
+        let retroSnapshot = ProjectRetrospectiveSnapshot(
+            projects: [
+                RetrospectiveProjectSummary(
+                    projectKey: "proj-1",
+                    projectName: "agentBuild",
+                    projectCwd: "/Users/dev/agentBuild",
+                    sessionCount: 3,
+                    debugEpisodeCount: 2,
+                    correctionCount: 1,
+                    pendingItemCount: 0,
+                    adoptedItemCount: 0
+                )
+            ],
+            reportsByProjectKey: [:]
+        )
+        retroStore.handle(.retrospectiveSnapshot(
+            snapshot: retroSnapshot,
+            lastActionMessage: nil,
+            lastActionOk: nil,
+            lastAdoptedAssetId: nil,
+            ts: baseNowMs
+        ))
+        XCTAssertEqual(retroStore.unreadDistillCandidateCount, 2)
+        let retroView = ProjectRetrospectiveView(
+            store: retroStore,
+            autoCaptureCount: 4,
+            onOpenAutoCapture: {}
+        )
+        .padding(24)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let retroRenderer = ImageRenderer(content: retroView)
+        retroRenderer.scale = 1.0
+        XCTAssertNotNil(retroRenderer.cgImage)
+
+        // 标记已读后进入 highlightedFreshCandidateIds 状态仍可高亮渲染
+        store.markDistillCandidatesSeen()
+        XCTAssertEqual(store.unreadDistillCandidateCount, 0)
+        XCTAssertEqual(store.highlightedFreshCandidateIds, Set(["cand-fresh-1", "cand-fresh-2"]))
+
+        let expandedFreshRow = ExperienceCandidateRow(
+            store: store,
+            candidate: freshNewest,
+            isExpanded: true,
+            isFresh: true,
+            onToggle: {}
+        )
+        .padding(16)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let freshRowRenderer = ImageRenderer(content: expandedFreshRow)
+        freshRowRenderer.scale = 1.0
+        XCTAssertNotNil(freshRowRenderer.cgImage)
     }
 }

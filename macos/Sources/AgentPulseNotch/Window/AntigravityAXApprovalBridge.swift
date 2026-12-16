@@ -10,6 +10,12 @@ public enum NativeAxApprovalChoice: String, Sendable {
     case openPanel
 }
 
+public enum NativeAxDirectClickOutcome: Equatable, Sendable {
+    case succeeded
+    case cardAlreadyGone
+    case fellBackToHostWindow
+}
+
 /// 显式追踪 Antigravity AX 探测健康度（权限丢失立即告警，连续 10 次活跃扫描空载降级，恢复即重置）。
 struct AntigravityAXHealthTracker: Sendable, Equatable {
     static let domMismatchThreshold = 10
@@ -231,12 +237,6 @@ final class AntigravityAXApprovalBridge {
         let codePreview: String?
         let radioTitles: [String]
         let webAreaURLs: [String]
-    }
-
-    enum NativeAxDirectClickOutcome: Equatable, Sendable {
-        case succeeded
-        case cardAlreadyGone
-        case fellBackToHostWindow
     }
 
     private struct DirectClickResult: Sendable {
@@ -1771,31 +1771,20 @@ final class AntigravityAXApprovalBridge {
         case .succeeded:
             traceData["outcome"] = "succeeded"
             AppTraceRecorder.shared.record("native_ax_direct_click", data: traceData)
-            let toastText: String
-            switch choice {
-            case .allowOnce:
-                toastText = "已静默放行 ✓"
-            case .allowAlways:
-                toastText = "已设为始终允许 ✓"
-            case .deny:
-                toastText = "已静默拒绝 ✓"
-            case .openPanel:
-                toastText = "已交回原窗口处理"
-            }
-            store?.showToast(toastText)
+            store?.handleNativeAxApprovalOutcome(requestId: requestId, choice: choice, outcome: .succeeded)
             triggerImmediateScan()
 
         case .cardAlreadyGone:
             traceData["outcome"] = "already_gone"
             AppTraceRecorder.shared.record("native_ax_direct_click", data: traceData)
-            store?.showToast("原确认卡已处理 ✓")
+            store?.handleNativeAxApprovalOutcome(requestId: requestId, choice: choice, outcome: .cardAlreadyGone)
             triggerImmediateScan()
 
         case .fellBackToHostWindow:
             traceData["outcome"] = "fallback_open_host"
             AppTraceRecorder.shared.record("native_ax_direct_click", data: traceData)
             recordOpenHostCooldown(for: requestId)
-            store?.showToast("后台点击未生效，已切回原窗口确认")
+            store?.handleNativeAxApprovalOutcome(requestId: requestId, choice: choice, outcome: .fellBackToHostWindow)
             activateFallbackPanel(for: handle, requestId: requestId)
         }
     }
@@ -3081,6 +3070,9 @@ final class AntigravityAXApprovalBridge {
         var standardWindows: [AXUIElement] = []
         var otherWindows: [AXUIElement] = []
         for window in windows {
+            guard axStringAttribute(window, kAXRoleAttribute as CFString) == "AXWindow" else {
+                continue
+            }
             if axStringAttribute(window, kAXSubroleAttribute as CFString) == "AXStandardWindow" {
                 standardWindows.append(window)
             } else {

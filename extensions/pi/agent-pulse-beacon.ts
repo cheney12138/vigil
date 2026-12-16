@@ -25,11 +25,14 @@
  *            → 等 {"type":"interaction_result","response":{...}}\n
  */
 
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   linkSync,
   lstatSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   statSync,
@@ -498,11 +501,57 @@ function steeringPathsForCwdAndSession(cwd, steeringDir, callerSessionId) {
   const sidHash = createHash('sha256').update(normSid).digest('hex').slice(0, 16);
   return {
     normSid,
+    sidHash,
     targetedPrimary: join(steeringDir, `${cwdHash}__sid_${sidHash}.json`),
     targetedSoft: join(steeringDir, `${cwdHash}__sid_${sidHash}.soft.json`),
     wildcardPrimary,
     wildcardSoft,
   };
+}
+
+function findCrossCwdSessionSteeringFilesSync(steeringDir, sidHash, excludedPaths) {
+  let entries;
+  try {
+    entries = readdirSync(steeringDir);
+  } catch {
+    return { primaryFiles: [], softFiles: [] };
+  }
+
+  const primarySuffix = `__sid_${sidHash}.json`;
+  const softSuffix = `__sid_${sidHash}.soft.json`;
+  const exactPrimary = `sid_${sidHash}.json`;
+  const exactSoft = `sid_${sidHash}.soft.json`;
+  const primaryFiles = [];
+  const softFiles = [];
+
+  for (const entry of entries) {
+    if (
+      entry.startsWith('.') ||
+      entry.includes('.claiming-') ||
+      entry.endsWith('.lock') ||
+      entry.endsWith('.tmp')
+    ) {
+      continue;
+    }
+    const isSoft = entry.endsWith(softSuffix) || entry === exactSoft;
+    const isPrimary = !isSoft && (entry.endsWith(primarySuffix) || entry === exactPrimary);
+    if (!isSoft && !isPrimary) {
+      continue;
+    }
+    const fullPath = join(steeringDir, entry);
+    if (excludedPaths.has(fullPath)) {
+      continue;
+    }
+    if (isSoft) {
+      softFiles.push(fullPath);
+    } else {
+      primaryFiles.push(fullPath);
+    }
+  }
+
+  primaryFiles.sort();
+  softFiles.sort();
+  return { primaryFiles, softFiles };
 }
 
 function parseValidSteeringPayload(raw) {
@@ -591,15 +640,26 @@ function readHeadlessSteeringFileSync(cwd, sessionIdOrOptions, maybeOptions, con
       return undefined;
     }
 
-    const candidates =
-      paths.normSid !== undefined
-        ? [
-            paths.targetedPrimary,
-            paths.wildcardPrimary,
-            paths.targetedSoft,
-            paths.wildcardSoft,
-          ]
-        : [paths.wildcardPrimary, paths.wildcardSoft];
+    let candidates;
+    if (paths.normSid !== undefined) {
+      const excluded = new Set([
+        paths.targetedPrimary,
+        paths.targetedSoft,
+        paths.wildcardPrimary,
+        paths.wildcardSoft,
+      ]);
+      const crossCwd = findCrossCwdSessionSteeringFilesSync(steeringDir, paths.sidHash, excluded);
+      candidates = [
+        paths.targetedPrimary,
+        ...crossCwd.primaryFiles,
+        paths.wildcardPrimary,
+        paths.targetedSoft,
+        ...crossCwd.softFiles,
+        paths.wildcardSoft,
+      ];
+    } else {
+      candidates = [paths.wildcardPrimary, paths.wildcardSoft];
+    }
     const nowMs = options?.nowMs ?? Date.now();
 
     for (const filePath of candidates) {
@@ -3079,36 +3139,211 @@ function parentSessionIdOf() {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-function captureTerminalHint() {
+const TERMINAL_SUBPROCESS_TIMEOUT_MS = 80;
+let cachedDetectedTtyLoaded = false;
+let cachedDetectedTty = undefined;
+const cachedTmuxClientTtyByPane = new Map();
+
+function nonEmptyBeaconEnv(env, key) {
+  const raw = env?.[key];
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeBeaconTty(raw) {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed === '?' ||
+    trimmed === '??' ||
+    trimmed === 'tty' ||
+    trimmed === '/dev/tty'
+  ) {
+    return undefined;
+  }
+  return trimmed.startsWith('/') ? trimmed : `/dev/${trimmed}`;
+}
+
+function detectBeaconFdTty() {
+  for (const fdPath of ['/dev/fd/0', '/dev/fd/1', '/dev/fd/2']) {
+    try {
+      const target = readlinkSync(fdPath).trim();
+      if (
+        target !== '/dev/tty' &&
+        (target.startsWith('/dev/tty') || target.startsWith('/dev/pts/'))
+      ) {
+        return target;
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return undefined;
+}
+
+function detectBeaconProcessTty(skipSubprocess) {
+  if (skipSubprocess) {
+    return detectBeaconFdTty();
+  }
+  if (cachedDetectedTtyLoaded) {
+    return cachedDetectedTty;
+  }
+  let tty = detectBeaconFdTty();
+  if (tty === undefined && typeof process.pid === 'number' && process.pid > 0) {
+    try {
+      const out = execFileSync('ps', ['-o', 'tty=', '-p', String(process.pid)], {
+        encoding: 'utf8',
+        timeout: TERMINAL_SUBPROCESS_TIMEOUT_MS,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      tty = normalizeBeaconTty(out);
+    } catch {
+      tty = undefined;
+    }
+  }
+  cachedDetectedTtyLoaded = true;
+  cachedDetectedTty = tty;
+  return tty;
+}
+
+function detectBeaconTmuxClientTty(tmuxPane, env) {
+  const tmuxEnv = nonEmptyBeaconEnv(env, 'TMUX');
+  const cacheKey = `${tmuxPane}\0${tmuxEnv ?? ''}`;
+  if (cachedTmuxClientTtyByPane.has(cacheKey)) {
+    return cachedTmuxClientTtyByPane.get(cacheKey);
+  }
+  let clientTty = undefined;
   try {
-    const env = process.env ?? {};
+    const out = execFileSync(
+      'tmux',
+      ['display-message', '-p', '-t', tmuxPane, '-F', '#{client_tty}'],
+      {
+        encoding: 'utf8',
+        timeout: TERMINAL_SUBPROCESS_TIMEOUT_MS,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        ...(tmuxEnv === undefined ? {} : { env: { ...process.env, TMUX: tmuxEnv } }),
+      },
+    );
+    clientTty = normalizeBeaconTty(out);
+  } catch {
+    clientTty = undefined;
+  }
+  if (cachedTmuxClientTtyByPane.size >= 32) {
+    cachedTmuxClientTtyByPane.clear();
+  }
+  cachedTmuxClientTtyByPane.set(cacheKey, clientTty);
+  return clientTty;
+}
+
+function inferBeaconTermProgramFromEnv(env) {
+  if (
+    nonEmptyBeaconEnv(env, 'CMUX_SURFACE_ID') !== undefined ||
+    nonEmptyBeaconEnv(env, 'CMUX_WORKSPACE_ID') !== undefined
+  ) {
+    return 'cmux';
+  }
+  if (nonEmptyBeaconEnv(env, 'KITTY_WINDOW_ID') !== undefined) {
+    return 'kitty';
+  }
+  if (nonEmptyBeaconEnv(env, 'WEZTERM_PANE') !== undefined) {
+    return 'WezTerm';
+  }
+  if (nonEmptyBeaconEnv(env, 'ITERM_SESSION_ID') !== undefined) {
+    return 'iTerm.app';
+  }
+  const term = nonEmptyBeaconEnv(env, 'TERM')?.toLowerCase();
+  if (term === 'xterm-ghostty') {
+    return 'ghostty';
+  }
+  if (term === 'xterm-kitty') {
+    return 'kitty';
+  }
+  return undefined;
+}
+
+function extractBeaconItermSessionId(raw) {
+  if (raw === undefined) return undefined;
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx >= 0 && colonIdx + 1 < raw.length) {
+    const guid = raw.slice(colonIdx + 1).trim();
+    if (guid.length > 0) return guid;
+  }
+  return raw;
+}
+
+function normalizeBeaconZellijPaneId(raw) {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('plugin_')) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function captureTerminalHint(env = process.env, opts = {}) {
+  try {
+    const resolvedEnv = env ?? {};
+    const skipSubprocess = opts?.skipSubprocess === true;
     const out = {};
-    if (typeof env.TERM_PROGRAM === 'string' && env.TERM_PROGRAM.trim()) {
-      out.termProgram = env.TERM_PROGRAM.trim();
+
+    const termProgram =
+      nonEmptyBeaconEnv(resolvedEnv, 'TERM_PROGRAM') ?? inferBeaconTermProgramFromEnv(resolvedEnv);
+    if (termProgram !== undefined) {
+      out.termProgram = termProgram;
     }
-    if (typeof env.__CFBundleIdentifier === 'string' && env.__CFBundleIdentifier.trim()) {
-      out.termBundleId = env.__CFBundleIdentifier.trim();
+
+    const termBundleId = nonEmptyBeaconEnv(resolvedEnv, '__CFBundleIdentifier');
+    if (termBundleId !== undefined) {
+      out.termBundleId = termBundleId;
     }
-    if (typeof env.TMUX_PANE === 'string' && env.TMUX_PANE.trim()) {
-      out.tmuxPane = env.TMUX_PANE.trim();
+
+    const tty =
+      normalizeBeaconTty(nonEmptyBeaconEnv(resolvedEnv, 'SSH_TTY') ?? nonEmptyBeaconEnv(resolvedEnv, 'TTY')) ??
+      detectBeaconProcessTty(skipSubprocess);
+    if (tty !== undefined) {
+      out.tty = tty;
     }
-    if (typeof env.ITERM_SESSION_ID === 'string' && env.ITERM_SESSION_ID.trim()) {
-      const raw = env.ITERM_SESSION_ID.trim();
-      const colon = raw.indexOf(':');
-      out.itermSessionId = colon >= 0 ? raw.slice(colon + 1) : raw;
+
+    const tmuxPane = nonEmptyBeaconEnv(resolvedEnv, 'TMUX_PANE');
+    if (tmuxPane !== undefined) {
+      out.tmuxPane = tmuxPane;
+      if (!skipSubprocess) {
+        const tmuxClientTty = detectBeaconTmuxClientTty(tmuxPane, resolvedEnv);
+        if (tmuxClientTty !== undefined) {
+          out.tmuxClientTty = tmuxClientTty;
+        }
+      }
     }
-    if (typeof env.WEZTERM_PANE === 'string' && env.WEZTERM_PANE.trim()) {
-      out.weztermPane = env.WEZTERM_PANE.trim();
+
+    const itermSessionId = extractBeaconItermSessionId(
+      nonEmptyBeaconEnv(resolvedEnv, 'ITERM_SESSION_ID'),
+    );
+    if (itermSessionId !== undefined) {
+      out.itermSessionId = itermSessionId;
     }
-    if (typeof env.KITTY_WINDOW_ID === 'string' && env.KITTY_WINDOW_ID.trim()) {
-      out.kittyWindowId = env.KITTY_WINDOW_ID.trim();
+
+    const weztermPane = nonEmptyBeaconEnv(resolvedEnv, 'WEZTERM_PANE');
+    if (weztermPane !== undefined) {
+      out.weztermPane = weztermPane;
     }
-    if (typeof env.ZELLIJ_PANE_ID === 'string' && env.ZELLIJ_PANE_ID.trim()) {
-      out.zellijPaneId = env.ZELLIJ_PANE_ID.trim();
+
+    const kittyWindowId = nonEmptyBeaconEnv(resolvedEnv, 'KITTY_WINDOW_ID');
+    if (kittyWindowId !== undefined) {
+      out.kittyWindowId = kittyWindowId;
     }
-    if (typeof env.CMUX_SURFACE_ID === 'string' && env.CMUX_SURFACE_ID.trim()) {
-      out.cmuxSurfaceId = env.CMUX_SURFACE_ID.trim();
+
+    const zellijPaneId = normalizeBeaconZellijPaneId(nonEmptyBeaconEnv(resolvedEnv, 'ZELLIJ_PANE_ID'));
+    if (zellijPaneId !== undefined) {
+      out.zellijPaneId = zellijPaneId;
     }
+
+    const cmuxSurfaceId = nonEmptyBeaconEnv(resolvedEnv, 'CMUX_SURFACE_ID');
+    if (cmuxSurfaceId !== undefined) {
+      out.cmuxSurfaceId = cmuxSurfaceId;
+    }
+
     if (typeof process.pid === 'number' && process.pid > 0) {
       out.hostPid = process.pid;
     }
@@ -4471,7 +4706,98 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       ? { configPath: pluginOptions.guardConfigPath.trim() }
       : {}),
   };
+  const steeringBaseOptions = {
+    ...(nonEmptyTrimmed(pluginOptions?.homeDir) ? { homeDir: pluginOptions.homeDir.trim() } : {}),
+    ...(nonEmptyTrimmed(pluginOptions?.steeringDir)
+      ? { steeringDir: pluginOptions.steeringDir.trim() }
+      : {}),
+  };
+  const steeringPollIntervalMs =
+    typeof pluginOptions?.steeringPollIntervalMs === 'number'
+      ? pluginOptions.steeringPollIntervalMs
+      : 750;
   const nowMsFn = typeof pluginOptions?.now === 'function' ? pluginOptions.now : () => Date.now();
+  const activeSteeringPollers = new Map();
+
+  const sendSoftPiMessage = (customType, content, sendOptions) => {
+    if (typeof pi.sendMessage !== 'function') return false;
+    try {
+      if (sendOptions !== undefined) {
+        pi.sendMessage(
+          {
+            customType,
+            content,
+            display: false,
+          },
+          sendOptions,
+        );
+      } else {
+        pi.sendMessage({
+          customType,
+          content,
+          display: false,
+        });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const stopSteeringPoller = (sid) => {
+    try {
+      if (!sid) return;
+      const timer = activeSteeringPollers.get(sid);
+      if (timer !== undefined) {
+        clearInterval(timer);
+        activeSteeringPollers.delete(sid);
+      }
+    } catch {
+      /* fail-open */
+    }
+  };
+
+  const tryFlushSoftSteeringLive = (ctx) => {
+    try {
+      if (typeof pi.sendMessage !== 'function') return false;
+      const cwd = cwdOf(ctx);
+      const sid = sessionIdOf(ctx);
+      if (!cwd) return false;
+      const consumed = consumeHeadlessSteeringSync(cwd, {
+        ...steeringBaseOptions,
+        callerSessionId: sid,
+        modes: ['soft_inject'],
+        nowMs: nowMsFn(),
+      });
+      if (!consumed) return false;
+      return sendSoftPiMessage('vigil-headless-steering', consumed.formattedHookMessage, {
+        deliverAs: 'steer',
+      });
+    } catch {
+      return false;
+    }
+  };
+
+  const startSteeringPoller = (ctx) => {
+    try {
+      if (
+        typeof pi.sendMessage !== 'function' ||
+        !(Number.isFinite(steeringPollIntervalMs) && steeringPollIntervalMs > 0)
+      ) {
+        return;
+      }
+      const sid = sessionIdOf(ctx);
+      stopSteeringPoller(sid);
+      tryFlushSoftSteeringLive(ctx);
+      const timer = setInterval(() => {
+        tryFlushSoftSteeringLive(ctx);
+      }, steeringPollIntervalMs);
+      timer.unref?.();
+      activeSteeringPollers.set(sid, timer);
+    } catch {
+      /* fail-open */
+    }
+  };
 
   if (typeof pi.registerTool === 'function') {
     try {
@@ -4514,6 +4840,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
 
   safeOn(pi, 'before_agent_start', (event, ctx) => {
     const sid = sessionIdOf(ctx);
+    startSteeringPoller(ctx);
     if (parentSessionIdOf() !== undefined) {
       const detected = extractPiSubagentType(event?.systemPrompt);
       if (detected !== undefined) {
@@ -4547,31 +4874,6 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     }
     return undefined;
   });
-
-  const sendSoftPiMessage = (customType, content, sendOptions) => {
-    if (typeof pi.sendMessage !== 'function') return false;
-    try {
-      if (sendOptions !== undefined) {
-        pi.sendMessage(
-          {
-            customType,
-            content,
-            display: false,
-          },
-          sendOptions,
-        );
-      } else {
-        pi.sendMessage({
-          customType,
-          content,
-          display: false,
-        });
-      }
-      return true;
-    } catch {
-      return false;
-    }
-  };
 
   safeOn(pi, 'tool_execution_start', async (event, ctx) => {
     const toolName = clip(event?.toolName);
@@ -4659,14 +4961,15 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       } catch {
         /* fail-open */
       }
-      return;
+    } else {
+      emitBeacon('tool_end', ctx, {
+        toolName,
+        toolCallId,
+        isError,
+        ...argsExtra,
+      });
     }
-    emitBeacon('tool_end', ctx, {
-      toolName,
-      toolCallId,
-      isError,
-      ...argsExtra,
-    });
+    tryFlushSoftSteeringLive(ctx);
   });
 
   // v0.9+ 阻塞式交互：`ask` 问答转发灵动岛；`bash` 对接 .agentpulse/rules.json 门禁 + 内置高危命令。
@@ -4684,8 +4987,10 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       const hasSendMessage = typeof pi.sendMessage === 'function';
 
       const hardBrakeConsumed = consumeHeadlessSteeringSync(cwd, {
+        ...steeringBaseOptions,
         callerSessionId: sessionId,
         modes: ['hard_brake'],
+        nowMs: nowMsFn(),
       });
       if (hardBrakeConsumed?.mode === 'hard_brake') {
         return { block: true, reason: hardBrakeConsumed.formattedHookMessage };
@@ -4695,8 +5000,10 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       // 通过非阻塞 steer 自定义消息注入；缺少 `pi.sendMessage`（老版本或测试桩）时回退 `{ block: true, reason }`。
       if (!hasSendMessage) {
         const softFallbackConsumed = consumeHeadlessSteeringSync(cwd, {
+          ...steeringBaseOptions,
           callerSessionId: sessionId,
           modes: ['soft_inject'],
+          nowMs: nowMsFn(),
         });
         if (softFallbackConsumed) {
           return { block: true, reason: softFallbackConsumed.formattedHookMessage };
@@ -4706,8 +5013,10 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       const flushSoftSteeringIfReady = () => {
         if (!hasSendMessage) return;
         const consumed = consumeHeadlessSteeringSync(cwd, {
+          ...steeringBaseOptions,
           callerSessionId: sessionId,
           modes: ['soft_inject'],
+          nowMs: nowMsFn(),
         });
         if (consumed) {
           sendSoftPiMessage('vigil-headless-steering', consumed.formattedHookMessage, {
@@ -4995,12 +5304,14 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   });
 
   safeOn(pi, 'agent_end', (event, ctx) => {
+    stopSteeringPoller(sessionIdOf(ctx));
     emitBeacon('agent_settled', ctx, {
       stopReason: event?.aborted === true ? 'aborted' : 'settled',
     });
   });
 
   safeOn(pi, 'agent_settled', (event, ctx) => {
+    stopSteeringPoller(sessionIdOf(ctx));
     emitBeacon('agent_settled', ctx, {
       stopReason: event?.aborted === true ? 'aborted' : 'settled',
     });
@@ -5008,6 +5319,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
 
   safeOn(pi, 'session_shutdown', (event, ctx) => {
     const sid = sessionIdOf(ctx);
+    stopSteeringPoller(sid);
     emitBeacon('session_end', ctx, {
       stopReason: clip(event?.reason),
     });

@@ -120,7 +120,7 @@ describe('detectFileConflicts & buildFileConflictGuardrail', () => {
       {
         sessionId: 's-3',
         label: '任务 C',
-        isRunning: false,
+        isRunning: true,
         mutatedFiles: ['src/hot-core.swift'],
       },
       {
@@ -222,6 +222,225 @@ describe('detectFileConflicts & buildFileConflictGuardrail', () => {
     ]);
 
     expect(conflicts).toEqual([]);
+  });
+
+  it('已结束会话（isRunning: false）不混入正在碰撞的 sessionIds 与 agentLabels', () => {
+    const conflicts = detectFileConflicts([
+      {
+        sessionId: 'run-1',
+        label: '并发任务 1',
+        isRunning: true,
+        mutatedFiles: ['src/core.ts'],
+        fileLastMutatedAt: { 'src/core.ts': TS + 10_000 },
+      },
+      {
+        sessionId: 'run-2',
+        label: '并发任务 2',
+        isRunning: true,
+        mutatedFiles: ['src/core.ts'],
+        fileLastMutatedAt: { 'src/core.ts': TS + 15_000 },
+      },
+      {
+        sessionId: 'done-3',
+        label: '已结束任务',
+        isRunning: false,
+        mutatedFiles: ['src/core.ts'],
+        fileLastMutatedAt: { 'src/core.ts': TS + 12_000 },
+      },
+    ]);
+
+    expect(conflicts).toEqual([
+      {
+        filePath: 'src/core.ts',
+        fileName: 'core.ts',
+        sessionIds: ['run-1', 'run-2'],
+        agentLabels: ['并发任务 1', '并发任务 2'],
+      },
+    ]);
+  });
+
+  it('父会话在派发子任务前修改同一文件（tParent < child.startedAt）属于顺序委派，不误报冲突', () => {
+    const conflicts = detectFileConflicts(
+      [
+        {
+          sessionId: 'parent-1',
+          label: 'Antigravity 主控',
+          isRunning: true,
+          startedAt: TS,
+          mutatedFiles: ['Sources/Pin/PinContentView.swift'],
+          fileLastMutatedAt: { 'Sources/Pin/PinContentView.swift': TS + 60_000 },
+        },
+        {
+          sessionId: 'child-1',
+          parentSessionId: 'parent-1',
+          label: 'Antigravity 子任务 · Snapcut Phase 4',
+          isRunning: true,
+          startedAt: TS + 120_000,
+          mutatedFiles: ['Sources/Pin/PinContentView.swift'],
+          fileLastMutatedAt: { 'Sources/Pin/PinContentView.swift': TS + 150_000 },
+        },
+      ],
+      '/work/snapcut',
+    );
+
+    expect(conflicts).toEqual([]);
+  });
+
+  it('父会话在子任务启动后再次修改同一文件（tParent >= child.startedAt）仍精准报警', () => {
+    const conflicts = detectFileConflicts(
+      [
+        {
+          sessionId: 'parent-1',
+          label: 'Antigravity 主控',
+          isRunning: true,
+          startedAt: TS,
+          mutatedFiles: ['Sources/Pin/PinContentView.swift'],
+          fileLastMutatedAt: { 'Sources/Pin/PinContentView.swift': TS + 140_000 },
+        },
+        {
+          sessionId: 'child-1',
+          parentSessionId: 'parent-1',
+          label: 'Antigravity 子任务 · Snapcut Phase 4',
+          isRunning: true,
+          startedAt: TS + 120_000,
+          mutatedFiles: ['Sources/Pin/PinContentView.swift'],
+          fileLastMutatedAt: { 'Sources/Pin/PinContentView.swift': TS + 150_000 },
+        },
+      ],
+      '/work/snapcut',
+    );
+
+    expect(conflicts).toEqual([
+      {
+        filePath: 'Sources/Pin/PinContentView.swift',
+        fileName: 'PinContentView.swift',
+        sessionIds: ['parent-1', 'child-1'],
+        agentLabels: ['Antigravity 主控', 'Antigravity 子任务 · Snapcut Phase 4'],
+      },
+    ]);
+  });
+
+  it('兄弟子任务并发修改同一文件时精准报警，且不牵连此前改过该文件的无辜父会话', () => {
+    const conflicts = detectFileConflicts(
+      [
+        {
+          sessionId: 'parent-1',
+          label: 'Antigravity 主控',
+          isRunning: true,
+          startedAt: TS,
+          mutatedFiles: ['src/shared.ts'],
+          fileLastMutatedAt: { 'src/shared.ts': TS + 10_000 },
+        },
+        {
+          sessionId: 'child-1',
+          parentSessionId: 'parent-1',
+          label: 'Antigravity 子任务 · 模块 A',
+          isRunning: true,
+          startedAt: TS + 60_000,
+          mutatedFiles: ['src/shared.ts'],
+          fileLastMutatedAt: { 'src/shared.ts': TS + 90_000 },
+        },
+        {
+          sessionId: 'child-2',
+          parentSessionId: 'parent-1',
+          label: 'Antigravity 子任务 · 模块 B',
+          isRunning: true,
+          startedAt: TS + 65_000,
+          mutatedFiles: ['src/shared.ts'],
+          fileLastMutatedAt: { 'src/shared.ts': TS + 110_000 },
+        },
+      ],
+      '/work/repo',
+    );
+
+    expect(conflicts).toEqual([
+      {
+        filePath: 'src/shared.ts',
+        fileName: 'shared.ts',
+        sessionIds: ['child-1', 'child-2'],
+        agentLabels: ['Antigravity 子任务 · 模块 A', 'Antigravity 子任务 · 模块 B'],
+      },
+    ]);
+  });
+
+  it('两个长独立会话先后修改同一文件间隔 38 分钟（> 5 分钟）时不误报冲突', () => {
+    const conflicts = detectFileConflicts([
+      {
+        sessionId: 'ind-1',
+        label: '会话 A',
+        isRunning: true,
+        startedAt: TS,
+        mutatedFiles: ['src/long.ts'],
+        fileLastMutatedAt: { 'src/long.ts': TS + 60_000 },
+      },
+      {
+        sessionId: 'ind-2',
+        label: '会话 B',
+        isRunning: true,
+        startedAt: TS + 38 * 60 * 1000,
+        mutatedFiles: ['src/long.ts'],
+        fileLastMutatedAt: { 'src/long.ts': TS + 39 * 60 * 1000 },
+      },
+    ]);
+
+    expect(conflicts).toEqual([]);
+  });
+
+  it('位于不同 worktree cwd 的两个会话修改同名相对路径 src/foo.ts 时不误报冲突', () => {
+    const conflicts = detectFileConflicts(
+      [
+        {
+          sessionId: 'wt-1',
+          label: 'Worktree 1',
+          isRunning: true,
+          cwd: '/repo-wt-1',
+          mutatedFiles: ['src/foo.ts'],
+        },
+        {
+          sessionId: 'wt-2',
+          label: 'Worktree 2',
+          isRunning: true,
+          cwd: '/repo-wt-2',
+          mutatedFiles: ['./src/foo.ts'],
+        },
+      ],
+      '/repo',
+    );
+
+    expect(conflicts).toEqual([]);
+  });
+
+  it('父目录与子目录会话分别以绝对路径与相对路径修改同一物理文件时精准对齐并检出冲突', () => {
+    const conflicts = detectFileConflicts(
+      [
+        {
+          sessionId: 'root-sess',
+          label: '根工作区会话',
+          isRunning: true,
+          cwd: '/work/root',
+          mutatedFiles: ['/work/root/sub/PinContentView.swift'],
+          fileLastMutatedAt: { '/work/root/sub/PinContentView.swift': TS + 10_000 },
+        },
+        {
+          sessionId: 'sub-sess',
+          label: '子目录会话',
+          isRunning: true,
+          cwd: '/work/root/sub',
+          mutatedFiles: ['./PinContentView.swift'],
+          fileLastMutatedAt: { './PinContentView.swift': TS + 20_000 },
+        },
+      ],
+      '/work/root',
+    );
+
+    expect(conflicts).toEqual([
+      {
+        filePath: 'sub/PinContentView.swift',
+        fileName: 'PinContentView.swift',
+        sessionIds: ['root-sess', 'sub-sess'],
+        agentLabels: ['根工作区会话', '子目录会话'],
+      },
+    ]);
   });
 });
 

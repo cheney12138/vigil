@@ -5,7 +5,9 @@ import {
   aggregateTurnTelemetry,
   buildWaveLiveTelemetry,
   buildWorkspaceSummaries,
+  evaluateWaveBudgetAlert,
   lookupModelSpec,
+  resolveEffectiveContextWindow,
 } from '../../src/domain/index.js';
 import type { WorkWaveSessionInput } from '../../src/domain/work-wave.js';
 import type { FactEvent, TurnProjection } from '../../src/domain/types.js';
@@ -478,7 +480,7 @@ describe('buildWaveLiveTelemetry', () => {
     });
     expect(knownOverride && 'budgetAlert' in knownOverride).toBe(false);
 
-    // 2. Custom unknown model with explicit modelContextWindow computes context ratio & alert without fabricating cost
+    // 2. Custom unknown model with explicit modelContextWindow computes context ratio without fabricating cost or budgetAlert
     const customModel = buildWaveLiveTelemetry([
       makeTurn({
         telemetry: {
@@ -501,17 +503,12 @@ describe('buildWaveLiveTelemetry', () => {
       contextWindowTokens: 64_000,
       contextFillRatio: 0.75,
       model: 'my-private-llama-v2',
-      budgetAlert: {
-        severity: 'amber',
-        reason: '上下文水位已达 75%',
-        suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
-      },
     });
     expect(customModel && 'estimatedCostUsd' in customModel).toBe(false);
+    expect(customModel && 'budgetAlert' in customModel).toBe(false);
   });
 
-  it('enforces amber/red guardrail thresholds and red-over-amber priority', () => {
-    // 1. Context amber at exactly 72% (144_000 / 200_000) with low cost
+  it('omits budgetAlert from buildWaveLiveTelemetry (pure objective telemetry) while preserving evaluateWaveBudgetAlert export', () => {
     const ctxAmber = buildWaveLiveTelemetry([
       makeTurn({
         telemetry: {
@@ -524,13 +521,9 @@ describe('buildWaveLiveTelemetry', () => {
         },
       }),
     ]);
-    expect(ctxAmber?.budgetAlert).toEqual({
-      severity: 'amber',
-      reason: '上下文水位已达 72%',
-      suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
-    });
+    expect(ctxAmber?.contextFillRatio).toBe(0.72);
+    expect(ctxAmber && 'budgetAlert' in ctxAmber).toBe(false);
 
-    // 2. Context red at >= 85% (170_000 / 200_000 = 0.85)
     const ctxRed = buildWaveLiveTelemetry([
       makeTurn({
         telemetry: {
@@ -543,14 +536,23 @@ describe('buildWaveLiveTelemetry', () => {
         },
       }),
     ]);
-    expect(ctxRed?.budgetAlert).toEqual({
+    expect(ctxRed?.contextFillRatio).toBe(0.85);
+    expect(ctxRed && 'budgetAlert' in ctxRed).toBe(false);
+
+    // Compatibility export evaluateWaveBudgetAlert remains pure and deterministic
+    expect(evaluateWaveBudgetAlert(0.72)).toEqual({
+      severity: 'amber',
+      reason: '上下文水位已达 72%',
+      suggestion: '接近压缩阈值，本轮收口后可按需 /compact',
+    });
+    expect(evaluateWaveBudgetAlert(0.85)).toEqual({
       severity: 'red',
       reason: '上下文水位已达 85%',
-      suggestion: '继续对话易失忆或触发频繁压缩，建议复制止损交接包切新会话',
+      suggestion: '接近上限，本轮收口后可先 /compact 释放空间',
     });
+    expect(evaluateWaveBudgetAlert(0.5)).toBeUndefined();
 
-    // 3. High estimated cost alone NEVER triggers a warning alert (estimates vary by plan/cache)
-    // Gemini 2.5 Pro ($1.25 / $10, 1M ctx): 400_000 in ($0.50) + 50_000 out ($0.50) = $1.00
+    // High estimated cost alone remains objective
     const costOnly = buildWaveLiveTelemetry([
       makeTurn({
         telemetry: {
@@ -566,29 +568,7 @@ describe('buildWaveLiveTelemetry', () => {
     expect(costOnly?.estimatedCostUsd).toBe(1);
     expect(costOnly?.budgetAlert).toBeUndefined();
 
-    // 4. High estimated cost ($3.00) does NOT escalate Context amber (75% = 150_000 / 200_000) to red
-    // Claude Opus 4 ($15 / $75, 200k ctx): 150_000 in ($2.25) + 10_000 out ($0.75) = $3.00
-    const amberCtxWithHighCost = buildWaveLiveTelemetry([
-      makeTurn({
-        telemetry: {
-          inputTokens: 150_000,
-          outputTokens: 10_000,
-          totalTokens: 160_000,
-          llmCalls: 2,
-          latestContextTokens: 150_000,
-          latestModel: 'claude-opus-4',
-        },
-      }),
-    ]);
-    expect(amberCtxWithHighCost?.contextFillRatio).toBe(0.75);
-    expect(amberCtxWithHighCost?.estimatedCostUsd).toBe(3);
-    expect(amberCtxWithHighCost?.budgetAlert).toEqual({
-      severity: 'amber',
-      reason: '上下文水位已达 75%',
-      suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
-    });
-
-    // 5. Caps contextFillRatio at 1 when context exceeds nominal window
+    // Caps contextFillRatio at 1 and ensures effective window >= latestContextTokens
     const capped = buildWaveLiveTelemetry([
       makeTurn({
         telemetry: {
@@ -602,8 +582,128 @@ describe('buildWaveLiveTelemetry', () => {
       }),
     ]);
     expect(capped?.contextFillRatio).toBe(1);
-    expect(capped?.budgetAlert?.severity).toBe('red');
-    expect(capped?.budgetAlert?.reason).toBe('上下文水位已达 100%');
+    expect(capped?.contextWindowTokens).toBe(250_000);
+    expect(capped?.budgetAlert).toBeUndefined();
+  });
+
+  it('auto-lifts Claude 4.5/4.6 without explicit window above 200K to 1M and tracks latest non-error active turn', () => {
+    expect(
+      resolveEffectiveContextWindow({
+        model: 'claude-sonnet-4-6',
+        observedContextTokens: 240_000,
+      }),
+    ).toBe(1_000_000);
+    expect(
+      resolveEffectiveContextWindow({
+        model: 'anthropic/claude-opus-4-5',
+        observedContextTokens: 205_000,
+      }),
+    ).toBe(1_000_000);
+
+    // 1) Claude 4.6 exceeding 200K without [1m] resolves to 1M window (24% instead of 100%)
+    const lifted = buildWaveLiveTelemetry([
+      makeTurn({
+        telemetry: {
+          inputTokens: 240_000,
+          outputTokens: 2_000,
+          totalTokens: 242_000,
+          llmCalls: 1,
+          latestContextTokens: 240_000,
+          latestModel: 'claude-sonnet-4-6',
+        },
+      }),
+    ]);
+    expect(lifted?.contextWindowTokens).toBe(1_000_000);
+    expect(lifted?.contextFillRatio).toBe(0.24);
+
+    // 2) Sequential turns after compaction drop from 180K -> 48K, and trailing error turn is skipped
+    const preCompactTurn = makeTurn({
+      id: 'turn-pre',
+      turnIndex: 0,
+      startedAt: TS,
+      endedAt: TS + 10_000,
+      telemetry: {
+        inputTokens: 180_000,
+        outputTokens: 1_000,
+        totalTokens: 181_000,
+        llmCalls: 1,
+        latestContextTokens: 180_000,
+        latestModel: 'claude-sonnet-4',
+      },
+    });
+    const postCompactTurn = makeTurn({
+      id: 'turn-post',
+      turnIndex: 1,
+      startedAt: TS + 15_000,
+      endedAt: TS + 25_000,
+      telemetry: {
+        inputTokens: 48_000,
+        outputTokens: 500,
+        totalTokens: 48_500,
+        llmCalls: 1,
+        latestContextTokens: 48_000,
+        latestModel: 'claude-sonnet-4',
+      },
+    });
+    const erroredTurn = makeTurn({
+      id: 'turn-err',
+      turnIndex: 2,
+      startedAt: TS + 30_000,
+      endedAt: TS + 31_000,
+      stopAttribution: {
+        kind: 'llm_api_error',
+        blame: 'llm',
+        severity: 'red',
+        label: 'API Error',
+        reason: 'Overloaded',
+        stopReason: 'error',
+      },
+      telemetry: {
+        inputTokens: 300,
+        outputTokens: 0,
+        totalTokens: 300,
+        llmCalls: 1,
+        latestContextTokens: 300,
+        latestModel: 'claude-sonnet-4',
+      },
+    });
+
+    const liveAfterCompactAndErr = buildWaveLiveTelemetry([
+      preCompactTurn,
+      postCompactTurn,
+      erroredTurn,
+    ]);
+    expect(liveAfterCompactAndErr?.latestContextTokens).toBe(48_000);
+    expect(liveAfterCompactAndErr?.contextFillRatio).toBe(0.24);
+
+    // 3) aggregateTurnTelemetry skips stopReason='error' when tracking latestContextTokens
+    const turnWithTrailingError = aggregateTurnTelemetry([
+      {
+        id: 'f-ok',
+        parentId: null,
+        ts: TS,
+        kind: 'assistant_note',
+        text: 'working',
+        hasThinking: false,
+        stopReason: 'tool_use',
+        model: 'claude-sonnet-4',
+        outputTokens: 1_000,
+        totalTokens: 121_000,
+      },
+      {
+        id: 'f-err',
+        parentId: 'f-ok',
+        ts: TS + 1_000,
+        kind: 'assistant_note',
+        text: '',
+        hasThinking: false,
+        stopReason: 'error',
+        model: 'claude-sonnet-4',
+        outputTokens: 10,
+        totalTokens: 310,
+      },
+    ]);
+    expect(turnWithTrailingError?.latestContextTokens).toBe(120_000);
   });
 });
 
@@ -695,12 +795,8 @@ describe('End-to-end SessionEngine -> buildWorkspaceSummaries', () => {
       contextWindowTokens: 200_000,
       contextFillRatio: 0.75,
       model: 'anthropic/claude-sonnet-4',
-      budgetAlert: {
-        severity: 'amber',
-        reason: '上下文水位已达 75%',
-        suggestion: '接近压缩阈值，任务收尾前可提前备好交接包',
-      },
     });
+    expect(singleWave?.liveTelemetry?.budgetAlert).toBeUndefined();
 
     // Second parallel worker in the same wave window
     const engine2 = new SessionEngine();
@@ -780,12 +876,8 @@ describe('End-to-end SessionEngine -> buildWorkspaceSummaries', () => {
       contextWindowTokens: 200_000,
       contextFillRatio: 0.9,
       model: 'anthropic/claude-sonnet-4',
-      budgetAlert: {
-        severity: 'red',
-        reason: '上下文水位已达 90%',
-        suggestion: '继续对话易失忆或触发频繁压缩，建议复制止损交接包切新会话',
-      },
     });
+    expect(parallelWave?.liveTelemetry?.budgetAlert).toBeUndefined();
   });
 
   it('omits telemetry and liveTelemetry keys when turns have no token data', () => {

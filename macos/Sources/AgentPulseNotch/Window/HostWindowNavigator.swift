@@ -164,6 +164,7 @@ public enum HostWindowNavigator {
 
             let pid = antigravityApp.processIdentifier
             await activateApp(antigravityApp)
+            await waitUntilFrontmost(pid: pid)
 
             if await findAndPressAntigravityConversation(
                 pid: pid,
@@ -215,9 +216,65 @@ public enum HostWindowNavigator {
             || normalizedAgent.contains("work-buddy")
         let codexApps = isCodexLike ? codexDesktopApps(from: runningApps) : []
         let workbuddyApps = isWorkBuddyLike ? workbuddyDesktopApps(from: runningApps) : []
-        let hintedTerminalApp = terminal.flatMap { resolveTerminalApp(for: $0, from: runningApps) }
+        let initialHintedTerminalApp = terminal.flatMap { resolveTerminalApp(for: $0, from: runningApps) }
         let terminalApps = terminalAndIdeApps(from: runningApps)
-        let hasCliTerminalHint = hasExplicitCliTerminalContext(terminal)
+
+        let effectiveTerminal: TerminalRoutingHint?
+        let hintedTerminalApp: NSRunningApplication?
+        let needsLiveProcessEnrichment: Bool = {
+            if initialHintedTerminalApp == nil { return true }
+            let missingTty = terminal?.tty?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+            let hasTmuxClientTty = !(terminal?.tmuxClientTty?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            return missingTty && !hasTmuxClientTty
+        }()
+
+        if needsLiveProcessEnrichment, !terminalApps.isEmpty {
+            let desktopExclusionPids = Set((codexApps + workbuddyApps).map(\.processIdentifier))
+            let candidateAppPids: Set<pid_t>
+            if let initialHintedTerminalApp {
+                candidateAppPids = [initialHintedTerminalApp.processIdentifier]
+            } else {
+                candidateAppPids = Set(
+                    terminalApps
+                        .map(\.processIdentifier)
+                        .filter { !desktopExclusionPids.contains($0) }
+                )
+            }
+            let rawHostPid = terminal?.hostPid.flatMap { $0 > 0 ? pid_t($0) : nil }
+            let resolvedLive = await Task.detached(priority: .userInitiated) {
+                LiveTerminalProcessResolver.resolve(
+                    hostPid: rawHostPid,
+                    cwd: cwd,
+                    agentType: agentType,
+                    terminalAppPids: candidateAppPids
+                )
+            }.value
+
+            if let resolvedLive {
+                let desktopAppRunning = (isCodexLike && !codexApps.isEmpty)
+                    || (isWorkBuddyLike && !workbuddyApps.isEmpty)
+                let shouldAdoptWithoutHint = terminal != nil
+                    || resolvedLive.isAgentProcess
+                    || !desktopAppRunning
+                if shouldAdoptWithoutHint {
+                    let merged = mergeTerminalHint(terminal, with: resolvedLive, preferResolvedHostPid: initialHintedTerminalApp == nil)
+                    effectiveTerminal = merged
+                    hintedTerminalApp = initialHintedTerminalApp
+                        ?? runningApps.first(where: { $0.processIdentifier == resolvedLive.appPid })
+                } else {
+                    effectiveTerminal = terminal
+                    hintedTerminalApp = initialHintedTerminalApp
+                }
+            } else {
+                effectiveTerminal = terminal
+                hintedTerminalApp = initialHintedTerminalApp
+            }
+        } else {
+            effectiveTerminal = terminal
+            hintedTerminalApp = initialHintedTerminalApp
+        }
+
+        let hasCliTerminalHint = hasExplicitCliTerminalContext(effectiveTerminal)
 
         guard AXIsProcessTrusted() else {
             guard let fallbackApp = hintedTerminalApp
@@ -228,7 +285,7 @@ public enum HostWindowNavigator {
             }
             let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
-            await activateAppSafely(fallbackApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+            await activateAppSafely(fallbackApp, projectName: trimmedProject, cwd: cwd, terminal: effectiveTerminal)
             return .needsAccessibilityPermission
         }
 
@@ -240,13 +297,26 @@ public enum HostWindowNavigator {
             let targetAppName = hintedTerminalApp.localizedName
             let tabSwitched = await Task.detached(priority: .userInitiated) {
                 await TerminalTabActivator.activateTabIfApplicable(
-                    terminal: terminal,
+                    terminal: effectiveTerminal,
                     bundleId: targetBundleId,
                     appName: targetAppName,
+                    appPid: pid,
                     cwd: cwd,
-                    projectName: trimmedProject
+                    projectName: trimmedProject,
+                    agentType: agentType
                 )
             }.value
+
+            if tabSwitched {
+                await activateAppSafely(
+                    hintedTerminalApp,
+                    projectName: trimmedProject,
+                    cwd: cwd,
+                    terminal: effectiveTerminal,
+                    skipTabSwitch: true
+                )
+                return .switchedPanel
+            }
 
             let matchedWindow = await runOnNavigationQueue {
                 let appElem = AXUIElementCreateApplication(pid)
@@ -256,11 +326,23 @@ public enum HostWindowNavigator {
             }
             if let matchedWindow {
                 await raiseAndFocusWindow(matchedWindow.element)
-                await activateAppSafely(hintedTerminalApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+                await activateAppSafely(
+                    hintedTerminalApp,
+                    projectName: trimmedProject,
+                    cwd: cwd,
+                    terminal: effectiveTerminal,
+                    skipTabSwitch: true
+                )
                 return .switchedPanel
             }
-            await activateAppSafely(hintedTerminalApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
-            return (didActivateMultiplexer || tabSwitched) ? .switchedPanel : .activatedWindow
+            await activateAppSafely(
+                hintedTerminalApp,
+                projectName: trimmedProject,
+                cwd: cwd,
+                terminal: effectiveTerminal,
+                skipTabSwitch: true
+            )
+            return didActivateMultiplexer ? .switchedPanel : .activatedWindow
         }
 
         // 1) WorkBuddy 桌面客户端（未走终端 CLI 时）：匹配项目窗口并前置。
@@ -278,11 +360,11 @@ public enum HostWindowNavigator {
             if let matchedWorkBuddy,
                let workbuddyApp = workbuddyApps.first(where: { $0.processIdentifier == matchedWorkBuddy.pid }) {
                 await raiseAndFocusWindow(matchedWorkBuddy.window.element)
-                await activateAppSafely(workbuddyApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+                await activateAppSafely(workbuddyApp, projectName: trimmedProject, cwd: cwd, terminal: effectiveTerminal)
                 return .switchedPanel
             }
             if let workbuddyApp = workbuddyApps.first {
-                await activateAppSafely(workbuddyApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+                await activateAppSafely(workbuddyApp, projectName: trimmedProject, cwd: cwd, terminal: effectiveTerminal)
                 return .activatedWindow
             }
         }
@@ -302,18 +384,46 @@ public enum HostWindowNavigator {
             if let matchedCodex,
                let codexApp = codexApps.first(where: { $0.processIdentifier == matchedCodex.pid }) {
                 await raiseAndFocusWindow(matchedCodex.window.element)
-                await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+                await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: effectiveTerminal)
                 return .switchedPanel
             }
             if let codexApp = codexApps.first {
-                await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+                await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: effectiveTerminal)
                 return .activatedWindow
             }
         }
 
-        // 2) 优先在运行中的终端 / IDE 窗口里寻找显式匹配 cwd / projectName 的窗口
-        //    （涵盖 Ghostty / iTerm2 / Warp / WezTerm / Kitty / cmux / Terminal / Zed / Cursor / Trae / Qoder / OpenCode / VS Code 等）。
+        // 2) 优先在运行中的终端 / IDE 窗口里寻找显式匹配 cwd / projectName 的窗口或后台 Tab
+        //    （涵盖 Ghostty / iTerm2 / Terminal / Warp / WezTerm / Kitty / cmux / Zed / Cursor / Trae / Qoder / OpenCode / VS Code 等）。
         if !terminalApps.isEmpty {
+            let mainstreamTerminals = terminalApps.filter { isMainstreamTabTerminal($0) }
+            for terminalApp in mainstreamTerminals {
+                let pid = terminalApp.processIdentifier
+                let targetBundleId = terminalApp.bundleIdentifier
+                let targetAppName = terminalApp.localizedName
+                let tabSwitched = await Task.detached(priority: .userInitiated) {
+                    await TerminalTabActivator.activateTabIfApplicable(
+                        terminal: effectiveTerminal,
+                        bundleId: targetBundleId,
+                        appName: targetAppName,
+                        appPid: pid,
+                        cwd: cwd,
+                        projectName: trimmedProject,
+                        agentType: agentType
+                    )
+                }.value
+                if tabSwitched {
+                    await activateAppSafely(
+                        terminalApp,
+                        projectName: trimmedProject,
+                        cwd: cwd,
+                        terminal: effectiveTerminal,
+                        skipTabSwitch: true
+                    )
+                    return .switchedPanel
+                }
+            }
+
             let terminalPids = terminalApps.map(\.processIdentifier)
             let matchedTerminal: (pid: pid_t, window: AXElementBox)? = await runOnNavigationQueue {
                 for pid in terminalPids {
@@ -328,17 +438,25 @@ public enum HostWindowNavigator {
                let matchedApp = terminalApps.first(where: { $0.processIdentifier == matchedTerminal.pid }) {
                 let targetBundleId = matchedApp.bundleIdentifier
                 let targetAppName = matchedApp.localizedName
-                _ = await Task.detached(priority: .userInitiated) {
+                let tabSwitched = await Task.detached(priority: .userInitiated) {
                     await TerminalTabActivator.activateTabIfApplicable(
-                        terminal: terminal,
+                        terminal: effectiveTerminal,
                         bundleId: targetBundleId,
                         appName: targetAppName,
+                        appPid: matchedTerminal.pid,
                         cwd: cwd,
-                        projectName: trimmedProject
+                        projectName: trimmedProject,
+                        agentType: agentType
                     )
                 }.value
                 await raiseAndFocusWindow(matchedTerminal.window.element)
-                await activateAppSafely(matchedApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+                await activateAppSafely(
+                    matchedApp,
+                    projectName: trimmedProject,
+                    cwd: cwd,
+                    terminal: effectiveTerminal,
+                    skipTabSwitch: tabSwitched || isMainstreamTabTerminal(matchedApp)
+                )
                 return .switchedPanel
             }
         }
@@ -358,11 +476,11 @@ public enum HostWindowNavigator {
             if let matchedCodex,
                let codexApp = codexApps.first(where: { $0.processIdentifier == matchedCodex.pid }) {
                 await raiseAndFocusWindow(matchedCodex.window.element)
-                await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+                await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: effectiveTerminal)
                 return .switchedPanel
             }
             if let codexApp = codexApps.first {
-                await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+                await activateAppSafely(codexApp, projectName: trimmedProject, cwd: cwd, terminal: effectiveTerminal)
                 return .activatedWindow
             }
         }
@@ -380,7 +498,7 @@ public enum HostWindowNavigator {
         if let matchedWindow {
             await raiseAndFocusWindow(matchedWindow.element)
         }
-        await activateAppSafely(targetApp, projectName: trimmedProject, cwd: cwd, terminal: terminal)
+        await activateAppSafely(targetApp, projectName: trimmedProject, cwd: cwd, terminal: effectiveTerminal)
         return (matchedWindow != nil || didActivateMultiplexer) ? .switchedPanel : .activatedWindow
     }
 
@@ -741,6 +859,7 @@ public enum HostWindowNavigator {
         var links: [AntigravityLinkHit] = []
         var exactProjectButton: (element: AXUIElement, window: AXUIElement)?
         var fallbackProjectButton: (element: AXUIElement, window: AXUIElement)?
+        var sidebarTopAnchor: (element: AXUIElement, window: AXUIElement)?
 
         var effectiveMatchedLink: AntigravityLinkHit? {
             matchedLink ?? fallbackMatchedLink
@@ -751,12 +870,81 @@ public enum HostWindowNavigator {
         }
     }
 
+    private static func waitUntilFrontmost(pid: pid_t, timeoutMs: Int = 320) async {
+        guard !isRunningUnderXCTest else { return }
+        let stepMs = 25
+        let maxAttempts = max(1, timeoutMs / stepMs)
+        for _ in 0..<maxAttempts {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                return
+            }
+            try? await Task.sleep(nanoseconds: UInt64(stepMs) * 1_000_000)
+        }
+    }
+
+    /// Antigravity 2.40.1+ 本地 Web 容器路由判定：允许 `/c/`、`http(s)://127.0.0.1` / `localhost`、`vscode-file://`、`file://`，
+    /// 屏蔽 `data:` 预加载空白 WebArea 与无关外部 URL。
+    nonisolated static func isRelevantAntigravityWebAreaURL(_ rawURL: String) -> Bool {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("data:") || lower.hasPrefix("about:") {
+            return false
+        }
+        return trimmed.contains("/c/")
+            || lower.hasPrefix("http://127.0.0.1:")
+            || lower.hasPrefix("http://127.0.0.1/")
+            || lower.hasPrefix("https://127.0.0.1:")
+            || lower.hasPrefix("https://127.0.0.1/")
+            || lower.hasPrefix("http://localhost:")
+            || lower.hasPrefix("http://localhost/")
+            || lower.hasPrefix("https://localhost:")
+            || lower.hasPrefix("https://localhost/")
+            || lower.hasPrefix("vscode-file://")
+            || lower.hasPrefix("file://")
+    }
+
+    /// 校验当前焦点元素是否精确命中目标会话的 `AXLink`，作为发送 Return 键前的硬性安全门禁，
+    /// 严防焦点停留在聊天输入框（`AXTextArea`）时误提交草稿。
+    nonisolated static func isVerifiedFocusedConversationLink(
+        focusedRole: String?,
+        focusedURL: String?,
+        isSameElement: Bool,
+        targetSessionIds: [String]
+    ) -> Bool {
+        guard focusedRole == "AXLink" else { return false }
+        if isSameElement { return true }
+        guard let focusedURL, !focusedURL.isEmpty else { return false }
+        return targetSessionIds.contains { focusedURL.contains("/c/\($0)") }
+    }
+
     private static func findAndPressAntigravityConversation(
         pid: pid_t,
         sessionIds: [String],
         projectName: String,
         raiseWindow: Bool = true
     ) async -> Bool {
+        // 第 0 优先级短路：目标会话已在某个 Antigravity 窗口挂载激活，直接置前窗口即可。
+        if !sessionIds.isEmpty {
+            let alreadyMountedWindow: AXElementBox? = await runAXWork(interactive: raiseWindow) {
+                let appElem = AXUIElementCreateApplication(pid)
+                ensureManualAccessibility(appElem: appElem, pid: pid)
+                for window in axWindows(of: appElem) {
+                    if let activeId = findActiveConversationId(in: window),
+                       sessionIds.contains(activeId) {
+                        return AXElementBox(element: window)
+                    }
+                }
+                return nil
+            }
+            if let alreadyMountedWindow {
+                if raiseWindow {
+                    await raiseAndFocusWindow(alreadyMountedWindow.element)
+                }
+                return true
+            }
+        }
+
         var snapshot = await runAXWork(interactive: raiseWindow) {
             let appElem = AXUIElementCreateApplication(pid)
             ensureManualAccessibility(appElem: appElem, pid: pid)
@@ -767,10 +955,45 @@ public enum HostWindowNavigator {
             )
         }
 
-        // 首次开启 AXManualAccessibility 时 Electron 需要异步构建 DOM AX 树
+        // 首次开启 AXManualAccessibility 或从后台刚激活恢复时，Electron 需要短暂时间重建 AXWindow / DOM AX 树
         if snapshot.effectiveMatchedLink == nil && snapshot.links.isEmpty {
-            try? await Task.sleep(nanoseconds: initialTreeBuildDelayNs)
-            snapshot = await runAXWork(interactive: raiseWindow) {
+            let retryDelaysNs: [UInt64] = [80_000_000, 100_000_000, 120_000_000]
+            for delayNs in retryDelaysNs {
+                try? await Task.sleep(nanoseconds: delayNs)
+                snapshot = await runAXWork(interactive: raiseWindow) {
+                    let appElem = AXUIElementCreateApplication(pid)
+                    return scanAntigravityTree(
+                        appElem: appElem,
+                        targetSessionIds: sessionIds,
+                        projectName: projectName
+                    )
+                }
+                if snapshot.effectiveMatchedLink != nil || !snapshot.links.isEmpty {
+                    break
+                }
+            }
+        }
+
+        if let targetHit = snapshot.effectiveMatchedLink ?? matchingLink(sessionIds: sessionIds, in: snapshot.links) {
+            return await activateAntigravityLink(
+                pid: pid,
+                hit: targetHit,
+                targetSessionIds: sessionIds,
+                projectName: projectName,
+                raiseWindow: raiseWindow
+            )
+        }
+
+        // 第 1.5 优先级兜底：Antigravity 2.40.1 侧栏采用虚拟列表（约 25 条），向下滚过时顶部近期会话会被卸载；
+        // 先将侧栏顶部锚点（Pinned / Recent / New Conversation）滚回可视区再重扫一次。
+        if !sessionIds.isEmpty, let topAnchor = snapshot.sidebarTopAnchor {
+            let anchorBox = AXElementBox(element: topAnchor.element)
+            await runAXWork(interactive: raiseWindow) {
+                _ = AXUIElementPerformAction(anchorBox.element, "AXScrollToVisible" as CFString)
+            }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+
+            let topSnapshot = await runAXWork(interactive: raiseWindow) {
                 let appElem = AXUIElementCreateApplication(pid)
                 return scanAntigravityTree(
                     appElem: appElem,
@@ -778,18 +1001,18 @@ public enum HostWindowNavigator {
                     projectName: projectName
                 )
             }
-        }
-
-        if let matchedLink = snapshot.effectiveMatchedLink {
-            if await pressLinkAsync(matchedLink, raiseWindow: raiseWindow) {
-                return true
+            if let targetHit = topSnapshot.effectiveMatchedLink ?? matchingLink(sessionIds: sessionIds, in: topSnapshot.links) {
+                return await activateAntigravityLink(
+                    pid: pid,
+                    hit: targetHit,
+                    targetSessionIds: sessionIds,
+                    projectName: projectName,
+                    raiseWindow: raiseWindow
+                )
             }
-        }
-
-        if !sessionIds.isEmpty,
-           let candidateHit = matchingLink(sessionIds: sessionIds, in: snapshot.links) {
-            if await pressLinkAsync(candidateHit, raiseWindow: raiseWindow) {
-                return true
+            if snapshot.projectButton == nil {
+                snapshot.exactProjectButton = topSnapshot.exactProjectButton
+                snapshot.fallbackProjectButton = topSnapshot.fallbackProjectButton
             }
         }
 
@@ -812,26 +1035,190 @@ public enum HostWindowNavigator {
                     projectName: projectName
                 )
             }
-            if let matchedLink = expandedSnapshot.effectiveMatchedLink,
-               await pressLinkAsync(matchedLink, raiseWindow: raiseWindow) {
-                return true
-            }
-            if let candidateHit = matchingLink(sessionIds: sessionIds, in: expandedSnapshot.links),
-               await pressLinkAsync(candidateHit, raiseWindow: raiseWindow) {
-                return true
+            if let targetHit = expandedSnapshot.effectiveMatchedLink ?? matchingLink(sessionIds: sessionIds, in: expandedSnapshot.links) {
+                return await activateAntigravityLink(
+                    pid: pid,
+                    hit: targetHit,
+                    targetSessionIds: sessionIds,
+                    projectName: projectName,
+                    raiseWindow: raiseWindow
+                )
             }
         }
 
         return false
     }
 
-    private static func pressLinkAsync(_ hit: AntigravityLinkHit, raiseWindow: Bool = true) async -> Bool {
+    /// 实证式触发 Antigravity 侧栏会话切换：
+    /// - 前台交互跳转（`raiseWindow == true`）：优先用「滚动可见 → `AXFocused` → 严格校验 `kAXFocusedUIElementAttribute` 为目标 `AXLink` → `CGEvent.postToPid(Return)`」适配 Antigravity 2.40.1，并轮询确认路由真实切入；
+    /// - 兜底 / 后台静默切换：尝试 `AXScrollToVisible + kAXPressAction` 并轮询确认路由真实切入，不再盲信 `AXPress == .success`。
+    private static func activateAntigravityLink(
+        pid: pid_t,
+        hit: AntigravityLinkHit,
+        targetSessionIds: [String],
+        projectName: String,
+        raiseWindow: Bool
+    ) async -> Bool {
+        if !targetSessionIds.isEmpty {
+            let alreadyActive = await runAXWork(interactive: raiseWindow) {
+                let appElem = AXUIElementCreateApplication(pid)
+                if let activeId = findActiveConversationId(inApp: appElem) {
+                    return targetSessionIds.contains(activeId)
+                }
+                return false
+            }
+            if alreadyActive {
+                if raiseWindow {
+                    await raiseAndFocusWindow(hit.window)
+                }
+                return true
+            }
+        }
+
+        var activeHit = hit
         if raiseWindow {
-            await raiseAndFocusWindow(hit.window)
+            await raiseAndFocusWindow(activeHit.window)
+            await waitUntilFrontmost(pid: pid, timeoutMs: 250)
         }
-        return await runAXWork(interactive: raiseWindow) {
-            AXUIElementPerformAction(hit.element, kAXPressAction as CFString) == .success
+
+        if !activeHit.isVisible {
+            let elemBox = AXElementBox(element: activeHit.element)
+            await runAXWork(interactive: raiseWindow) {
+                _ = AXUIElementPerformAction(elemBox.element, "AXScrollToVisible" as CFString)
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
         }
+
+        // 前台模式主路径：AXFocused + 严格焦点安全门禁 + CGEvent.postToPid(Return)（Antigravity 2.40.1 实测 ~100ms 稳健切换）
+        if raiseWindow, !targetSessionIds.isEmpty {
+            var didTriggerReturn = await tryFocusAndPostReturn(
+                pid: pid,
+                element: activeHit.element,
+                targetSessionIds: targetSessionIds
+            )
+            // 若滚动或激活导致节点句柄过期，重扫一次获取最新句柄后再试一次
+            if !didTriggerReturn {
+                let refreshedHit: AntigravityLinkHit? = await runAXWork(interactive: true) {
+                    let appElem = AXUIElementCreateApplication(pid)
+                    let freshSnapshot = scanAntigravityTree(
+                        appElem: appElem,
+                        targetSessionIds: targetSessionIds,
+                        projectName: projectName
+                    )
+                    return freshSnapshot.effectiveMatchedLink
+                        ?? matchingLink(sessionIds: targetSessionIds, in: freshSnapshot.links)
+                }
+                if let refreshedHit {
+                    activeHit = refreshedHit
+                    if !refreshedHit.isVisible {
+                        let box = AXElementBox(element: refreshedHit.element)
+                        await runAXWork(interactive: true) {
+                            _ = AXUIElementPerformAction(box.element, "AXScrollToVisible" as CFString)
+                        }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    didTriggerReturn = await tryFocusAndPostReturn(
+                        pid: pid,
+                        element: refreshedHit.element,
+                        targetSessionIds: targetSessionIds
+                    )
+                }
+            }
+
+            if didTriggerReturn {
+                if await waitForActiveConversation(
+                    pid: pid,
+                    targetSessionIds: targetSessionIds,
+                    interactive: true,
+                    attempts: 12,
+                    intervalNs: 45_000_000
+                ) {
+                    return true
+                }
+            }
+        }
+
+        // 兜底 / 旧版 Antigravity / 后台静默路径：AXScrollToVisible + kAXPressAction 并实证路由切换
+        let pressBox = AXElementBox(element: activeHit.element)
+        let didPress = await runAXWork(interactive: raiseWindow) {
+            _ = AXUIElementPerformAction(pressBox.element, "AXScrollToVisible" as CFString)
+            return AXUIElementPerformAction(pressBox.element, kAXPressAction as CFString) == .success
+        }
+        guard didPress else { return false }
+        if targetSessionIds.isEmpty {
+            return true
+        }
+        return await waitForActiveConversation(
+            pid: pid,
+            targetSessionIds: targetSessionIds,
+            interactive: raiseWindow,
+            attempts: 8,
+            intervalNs: 45_000_000
+        )
+    }
+
+    private static func tryFocusAndPostReturn(
+        pid: pid_t,
+        element: AXUIElement,
+        targetSessionIds: [String]
+    ) async -> Bool {
+        let box = AXElementBox(element: element)
+        let focusSet = await runAXWork(interactive: true) {
+            AXUIElementSetAttributeValue(box.element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+        }
+        guard focusSet else { return false }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        return await runAXWork(interactive: true) {
+            let appElem = AXUIElementCreateApplication(pid)
+            var focusedValue: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute as CFString, &focusedValue) == .success,
+                  let focusedValue,
+                  CFGetTypeID(focusedValue) == AXUIElementGetTypeID() else {
+                return false
+            }
+            let focusedElem = unsafeBitCast(focusedValue, to: AXUIElement.self)
+            let focusedRole = axStringAttribute(focusedElem, kAXRoleAttribute as CFString)
+            let focusedURL = axURLString(focusedElem)
+            let isSame = CFEqual(focusedElem, box.element)
+            guard isVerifiedFocusedConversationLink(
+                focusedRole: focusedRole,
+                focusedURL: focusedURL,
+                isSameElement: isSame,
+                targetSessionIds: targetSessionIds
+            ) else {
+                return false
+            }
+            guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) else {
+                return false
+            }
+            keyDown.postToPid(pid)
+            keyUp.postToPid(pid)
+            return true
+        }
+    }
+
+    private static func waitForActiveConversation(
+        pid: pid_t,
+        targetSessionIds: [String],
+        interactive: Bool,
+        attempts: Int,
+        intervalNs: UInt64
+    ) async -> Bool {
+        for _ in 0..<attempts {
+            try? await Task.sleep(nanoseconds: intervalNs)
+            let matched = await runAXWork(interactive: interactive) {
+                let appElem = AXUIElementCreateApplication(pid)
+                if let activeId = findActiveConversationId(inApp: appElem) {
+                    return targetSessionIds.contains(activeId)
+                }
+                return false
+            }
+            if matched {
+                return true
+            }
+        }
+        return false
     }
 
     nonisolated private static func matchingLink(
@@ -889,44 +1276,55 @@ public enum HostWindowNavigator {
         visitedNodes += 1
 
         if let role = axStringAttribute(element, kAXRoleAttribute as CFString) {
+            if depth > 0, role == "AXApplication" {
+                return
+            }
             if role == "AXWebArea",
                let rawURL = axURLString(element)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rawURL.isEmpty {
-                let lowerURL = rawURL.lowercased()
-                let isRelevant = rawURL.contains("/c/")
-                    || lowerURL.hasPrefix("vscode-file://")
-                    || lowerURL.hasPrefix("file://")
-                if !isRelevant {
+                if !isRelevantAntigravityWebAreaURL(rawURL) {
                     return
                 }
-            } else if role == "AXLink",
-                      let urlString = axURLString(element),
-                      urlString.contains("/c/") {
-                let isVisible = isElementVisibleSize(element)
-                let hit = AntigravityLinkHit(
-                    element: element,
-                    urlString: urlString,
-                    window: owningWindow,
-                    isVisible: isVisible
-                )
-                snapshot.links.append(hit)
-                if targetSessionIds.contains(where: { urlString.contains("/c/\($0)") }) {
-                    if isVisible {
-                        snapshot.matchedLink = hit
-                        return
-                    } else if snapshot.fallbackMatchedLink == nil {
-                        snapshot.fallbackMatchedLink = hit
+            } else if role == "AXLink" {
+                if let urlString = axURLString(element),
+                   urlString.contains("/c/") {
+                    let isVisible = isElementVisibleSize(element)
+                    let hit = AntigravityLinkHit(
+                        element: element,
+                        urlString: urlString,
+                        window: owningWindow,
+                        isVisible: isVisible
+                    )
+                    snapshot.links.append(hit)
+                    if targetSessionIds.contains(where: { urlString.contains("/c/\($0)") }) {
+                        if isVisible {
+                            snapshot.matchedLink = hit
+                            return
+                        } else if snapshot.fallbackMatchedLink == nil {
+                            snapshot.fallbackMatchedLink = hit
+                        }
                     }
+                } else if snapshot.sidebarTopAnchor == nil,
+                          let desc = axStringAttribute(element, kAXDescriptionAttribute as CFString)?
+                              .trimmingCharacters(in: .whitespacesAndNewlines),
+                          desc.caseInsensitiveCompare("New Conversation") == .orderedSame {
+                    snapshot.sidebarTopAnchor = (element, owningWindow)
                 }
             } else if role == "AXButton",
-                      !projectName.isEmpty,
                       let rawTitle = axStringAttribute(element, kAXTitleAttribute as CFString) {
                 let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                if snapshot.exactProjectButton == nil, title == projectName {
-                    snapshot.exactProjectButton = (element, owningWindow)
-                } else if snapshot.fallbackProjectButton == nil,
-                          title.caseInsensitiveCompare(projectName) == .orderedSame {
-                    snapshot.fallbackProjectButton = (element, owningWindow)
+                if snapshot.sidebarTopAnchor == nil,
+                   title.caseInsensitiveCompare("Pinned") == .orderedSame
+                    || title.caseInsensitiveCompare("Recent") == .orderedSame {
+                    snapshot.sidebarTopAnchor = (element, owningWindow)
+                }
+                if !projectName.isEmpty {
+                    if snapshot.exactProjectButton == nil, title == projectName {
+                        snapshot.exactProjectButton = (element, owningWindow)
+                    } else if snapshot.fallbackProjectButton == nil,
+                              title.caseInsensitiveCompare(projectName) == .orderedSame {
+                        snapshot.fallbackProjectButton = (element, owningWindow)
+                    }
                 }
             }
         }
@@ -1228,17 +1626,66 @@ public enum HostWindowNavigator {
         return bundleId == "com.mitchellh.ghostty" || name == "ghostty"
     }
 
+    private static func isMainstreamTabTerminal(_ app: NSRunningApplication) -> Bool {
+        let bundleId = app.bundleIdentifier?.lowercased() ?? ""
+        let name = app.localizedName?.lowercased() ?? ""
+        return bundleId == "com.mitchellh.ghostty"
+            || name == "ghostty"
+            || bundleId.contains("iterm")
+            || name.contains("iterm")
+            || bundleId == "com.apple.terminal"
+            || name == "terminal"
+    }
+
+    private static func mergeTerminalHint(
+        _ base: TerminalRoutingHint?,
+        with resolved: LiveTerminalProcessResolver.ResolvedLiveTerminal,
+        preferResolvedHostPid: Bool
+    ) -> TerminalRoutingHint {
+        let existingTty = base?.tty?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mergedTty = (existingTty?.isEmpty == false) ? existingTty : resolved.tty
+        let mergedHostPid: Int? = {
+            if preferResolvedHostPid {
+                return Int(resolved.appPid)
+            }
+            if let existingHostPid = base?.hostPid, existingHostPid > 0 {
+                return existingHostPid
+            }
+            return Int(resolved.appPid)
+        }()
+        return TerminalRoutingHint(
+            termProgram: base?.termProgram,
+            termBundleId: base?.termBundleId,
+            tty: mergedTty,
+            tmuxPane: base?.tmuxPane,
+            tmuxClientTty: base?.tmuxClientTty,
+            itermSessionId: base?.itermSessionId,
+            weztermPane: base?.weztermPane,
+            kittyWindowId: base?.kittyWindowId,
+            zellijPaneId: base?.zellijPaneId,
+            cmuxSurfaceId: base?.cmuxSurfaceId,
+            hostPid: mergedHostPid
+        )
+    }
+
     /// 统一宿主激活入口：对 Ghostty 严禁直接调 `app.activate()` 触发 Quick Terminal，
     /// 而是优先通过 AXUIElement 提升/解最小化普通窗口并用 `openApplication` 无感置前。
     private static func activateAppSafely(
         _ app: NSRunningApplication,
         projectName: String,
         cwd: String,
-        terminal: TerminalRoutingHint?
+        terminal: TerminalRoutingHint?,
+        skipTabSwitch: Bool = false
     ) async {
         guard !isRunningUnderXCTest else { return }
         if isGhosttyApp(app) {
-            await activateGhosttySafely(app: app, projectName: projectName, cwd: cwd, terminal: terminal)
+            await activateGhosttySafely(
+                app: app,
+                projectName: projectName,
+                cwd: cwd,
+                terminal: terminal,
+                skipTabSwitch: skipTabSwitch
+            )
             return
         }
         if app.isHidden {
@@ -1251,51 +1698,55 @@ public enum HostWindowNavigator {
         app: NSRunningApplication,
         projectName: String,
         cwd: String,
-        terminal: TerminalRoutingHint?
+        terminal: TerminalRoutingHint?,
+        skipTabSwitch: Bool = false
     ) async {
         if app.isHidden {
             app.unhide()
         }
 
-        let pid = app.processIdentifier
-        let axResult: (hasNormalWindow: Bool, targetWindow: AXElementBox?) = await runOnNavigationQueue {
-            guard AXIsProcessTrusted() else { return (false, nil) }
-            let appElem = AXUIElementCreateApplication(pid)
-            let allWindows = axWindows(of: appElem)
-            let normalWindows = allWindows.filter { window in
-                let subrole = axStringAttribute(window, kAXSubroleAttribute as CFString)
-                if subrole == "AXStandardWindow" { return true }
-                if subrole == "AXFloatingWindow" || subrole == "AXSystemDialog" { return false }
-                let title = axStringAttribute(window, kAXTitleAttribute as CFString) ?? ""
-                return !title.isEmpty
-            }
-            guard !normalWindows.isEmpty else { return (false, nil) }
-
-            let targetWindow = findMatchingWindow(in: normalWindows, projectName: projectName, cwd: cwd)
-                ?? normalWindows.first
-            if let targetWindow {
-                var minValue: CFTypeRef?
-                if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minValue) == .success,
-                   let minimized = minValue as? Bool,
-                   minimized {
-                    _ = AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        var hasNormalWindow = skipTabSwitch
+        if !skipTabSwitch {
+            let pid = app.processIdentifier
+            let axResult: (hasNormalWindow: Bool, targetWindow: AXElementBox?) = await runOnNavigationQueue {
+                guard AXIsProcessTrusted() else { return (false, nil) }
+                let appElem = AXUIElementCreateApplication(pid)
+                let allWindows = axWindows(of: appElem)
+                let normalWindows = allWindows.filter { window in
+                    let subrole = axStringAttribute(window, kAXSubroleAttribute as CFString)
+                    if subrole == "AXStandardWindow" { return true }
+                    if subrole == "AXFloatingWindow" || subrole == "AXSystemDialog" { return false }
+                    let title = axStringAttribute(window, kAXTitleAttribute as CFString) ?? ""
+                    return !title.isEmpty
                 }
-            }
-            return (true, targetWindow.map(AXElementBox.init))
-        }
-        let hasNormalWindow = axResult.hasNormalWindow
-        if let targetWindowBox = axResult.targetWindow {
-            await raiseAndFocusWindow(targetWindowBox.element)
-        }
+                guard !normalWindows.isEmpty else { return (false, nil) }
 
-        _ = await Task.detached(priority: .userInitiated) {
-            await TerminalTabActivator.activateGhosttyTab(
-                cwd: cwd,
-                projectName: projectName,
-                terminal: terminal,
-                allowAppleScriptActivate: hasNormalWindow
-            )
-        }.value
+                let targetWindow = findMatchingWindow(in: normalWindows, projectName: projectName, cwd: cwd)
+                    ?? normalWindows.first
+                if let targetWindow {
+                    var minValue: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minValue) == .success,
+                       let minimized = minValue as? Bool,
+                       minimized {
+                        _ = AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    }
+                }
+                return (true, targetWindow.map(AXElementBox.init))
+            }
+            hasNormalWindow = axResult.hasNormalWindow
+            if let targetWindowBox = axResult.targetWindow {
+                await raiseAndFocusWindow(targetWindowBox.element)
+            }
+
+            _ = await Task.detached(priority: .userInitiated) {
+                await TerminalTabActivator.activateGhosttyTab(
+                    cwd: cwd,
+                    projectName: projectName,
+                    terminal: terminal,
+                    allowAppleScriptActivate: hasNormalWindow
+                )
+            }.value
+        }
 
         if let bundleURL = app.bundleURL
             ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mitchellh.ghostty") {
@@ -1319,7 +1770,7 @@ public enum HostWindowNavigator {
         if #available(macOS 14.0, *), NSApp.isActive {
             NSApp.yieldActivation(to: app)
         }
-        _ = app.activate(options: [.activateIgnoringOtherApps])
+        _ = app.activate()
         let pid = app.processIdentifier
         await runOnNavigationQueue {
             guard AXIsProcessTrusted() else { return }
@@ -1329,7 +1780,8 @@ public enum HostWindowNavigator {
         // macOS 14+ 协同激活机制下，后台 LSUIElement / 非激活面板调用 `app.activate()`
         // 常被系统静默忽略且仍返回 true；若目标 App 仍未置前，必须通过 LaunchServices
         // `NSWorkspace.openApplication` 显式激活（跨 Space 有效且不依赖辅助功能权限）。
-        if !app.isActive, let bundleURL = app.bundleURL {
+        let isAlreadyFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        if (!app.isActive || !isAlreadyFrontmost), let bundleURL = app.bundleURL {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             _ = try? await NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
@@ -1337,6 +1789,15 @@ public enum HostWindowNavigator {
     }
 
     // MARK: - AX 属性读取工具
+
+    nonisolated private static func findActiveConversationId(inApp appElem: AXUIElement) -> String? {
+        for window in axWindows(of: appElem) {
+            if let activeId = findActiveConversationId(in: window) {
+                return activeId
+            }
+        }
+        return nil
+    }
 
     nonisolated private static func findActiveConversationId(in window: AXUIElement) -> String? {
         findActiveWebAreaAndId(in: window, matchingConversationId: nil)?.conversationId
@@ -1370,6 +1831,9 @@ public enum HostWindowNavigator {
             visitedNodes += 1
 
             let role = axStringAttribute(element, kAXRoleAttribute as CFString)
+            if depth > 0, role == "AXApplication" {
+                continue
+            }
             if role == "AXWebArea" {
                 if let rawURL = axURLString(element)?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !rawURL.isEmpty {
@@ -1379,9 +1843,7 @@ public enum HostWindowNavigator {
                         }
                         continue
                     }
-                    let lowerURL = rawURL.lowercased()
-                    let isRelevantContainer = lowerURL.hasPrefix("vscode-file://") || lowerURL.hasPrefix("file://")
-                    if !isRelevantContainer {
+                    if !isRelevantAntigravityWebAreaURL(rawURL) {
                         continue
                     }
                 }
@@ -1455,7 +1917,7 @@ public enum HostWindowNavigator {
         return size.width > 1 && size.height > 1
     }
 
-    nonisolated private static func axWindows(of appElem: AXUIElement) -> [AXUIElement] {
+    nonisolated fileprivate static func axWindows(of appElem: AXUIElement) -> [AXUIElement] {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &value) == .success,
               let windows = value as? [AXUIElement] else {
@@ -1464,6 +1926,9 @@ public enum HostWindowNavigator {
         var standardWindows: [AXUIElement] = []
         var otherWindows: [AXUIElement] = []
         for window in windows {
+            guard axStringAttribute(window, kAXRoleAttribute as CFString) == "AXWindow" else {
+                continue
+            }
             if axStringAttribute(window, kAXSubroleAttribute as CFString) == "AXStandardWindow" {
                 standardWindows.append(window)
             } else {
@@ -1473,7 +1938,7 @@ public enum HostWindowNavigator {
         return standardWindows + otherWindows
     }
 
-    nonisolated private static func axChildren(_ elem: AXUIElement) -> [AXUIElement] {
+    nonisolated fileprivate static func axChildren(_ elem: AXUIElement) -> [AXUIElement] {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute as CFString, &value) == .success,
               let children = value as? [AXUIElement] else {
@@ -1482,7 +1947,7 @@ public enum HostWindowNavigator {
         return children
     }
 
-    nonisolated private static func axStringAttribute(_ elem: AXUIElement, _ attribute: CFString) -> String? {
+    nonisolated fileprivate static func axStringAttribute(_ elem: AXUIElement, _ attribute: CFString) -> String? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(elem, attribute, &value) == .success,
               let str = value as? String else {
@@ -2760,9 +3225,363 @@ private enum TerminalMultiplexerActivator {
     }
 }
 
-// MARK: - 原生终端 Tab/Session 精准切换（iTerm2 / Terminal.app / Ghostty via osascript 子进程）
+// MARK: - Darwin libproc 进程-TTY 实时解析（零子进程）
 
-private enum TerminalTabActivator {
+internal enum LiveTerminalProcessResolver {
+    struct ResolvedLiveTerminal: Equatable, Sendable {
+        let appPid: pid_t
+        let tty: String
+        let processPid: pid_t
+        let isAgentProcess: Bool
+    }
+
+    private static let devnameLock = NSLock()
+
+    private static let knownCodingAgentKeywords = [
+        "claude", "claude-code", "codex", "pi", "pi-coding-agent",
+        "opencode", "gemini", "copilot", "dsh", "deepseek",
+        "aider", "goose", "kiro", "cursor-agent",
+    ]
+
+    private static let knownShellKeywords = [
+        "zsh", "bash", "fish", "sh", "nu", "pwsh", "elvish", "xonsh",
+    ]
+
+    static func resolve(
+        hostPid: pid_t?,
+        cwd: String,
+        agentType: String,
+        terminalAppPids: Set<pid_t>
+    ) -> ResolvedLiveTerminal? {
+        guard !terminalAppPids.isEmpty else { return nil }
+
+        // Step 1: If hostPid is a live CLI process with a real TTY and an ancestor in terminalAppPids,
+        // return exact (appPid, tty, hostPid) immediately.
+        if let hostPid, hostPid > 0, let hostBsd = readBSDInfo(pid: hostPid),
+           let hostTty = ttyPath(for: hostBsd.e_tdev) {
+            if let appPid = findTerminalAncestor(
+                startingAt: hostPid,
+                initialParent: pid_t(hostBsd.pbi_ppid),
+                terminalAppPids: terminalAppPids,
+                ppidCache: [:]
+            ) {
+                let comm = readComm(from: hostBsd)
+                let args = readProcessArgs(pid: hostPid)
+                let isAgent = isKnownAgentProcess(comm: comm, args: args, agentType: agentType)
+                return ResolvedLiveTerminal(
+                    appPid: appPid,
+                    tty: hostTty,
+                    processPid: hostPid,
+                    isAgentProcess: isAgent
+                )
+            }
+        }
+
+        // Step 2: Scan live processes via proc_listallpids and match by ancestor + cwd + cmdline.
+        let trimmedCwd = stripTrailingSlashes(cwd.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard !trimmedCwd.isEmpty else { return nil }
+
+        let estimatedCount = proc_listallpids(nil, 0)
+        guard estimatedCount > 0 else { return nil }
+        let capacity = Int(estimatedCount) + 64
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let actualCount = pids.withUnsafeMutableBytes { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return 0 }
+            return proc_listallpids(base, Int32(buffer.count))
+        }
+        guard actualCount > 0 else { return nil }
+
+        var bsdByPid: [pid_t: proc_bsdinfo] = [:]
+        var ppidByPid: [pid_t: pid_t] = [:]
+        var ttyCandidates: [(pid: pid_t, bsd: proc_bsdinfo, tty: String)] = []
+
+        for pid in pids.prefix(Int(actualCount)) where pid > 0 {
+            guard let bsd = readBSDInfo(pid: pid) else { continue }
+            bsdByPid[pid] = bsd
+            ppidByPid[pid] = pid_t(bsd.pbi_ppid)
+            if let tty = ttyPath(for: bsd.e_tdev) {
+                ttyCandidates.append((pid, bsd, tty))
+            }
+        }
+
+        var bestCandidate: (score: Int, resolved: ResolvedLiveTerminal)?
+        for candidate in ttyCandidates {
+            guard let appPid = findTerminalAncestor(
+                startingAt: candidate.pid,
+                initialParent: pid_t(candidate.bsd.pbi_ppid),
+                terminalAppPids: terminalAppPids,
+                ppidCache: ppidByPid
+            ) else {
+                continue
+            }
+            guard let processCwd = readProcessCwd(pid: candidate.pid) else { continue }
+            let comm = readComm(from: candidate.bsd)
+            let args = readProcessArgs(pid: candidate.pid)
+            let score = scoreLiveProcessCandidate(
+                processCwd: processCwd,
+                targetCwd: trimmedCwd,
+                comm: comm,
+                args: args,
+                agentType: agentType
+            )
+            guard score > 0 else { continue }
+
+            let isAgent = isKnownAgentProcess(comm: comm, args: args, agentType: agentType)
+            let resolved = ResolvedLiveTerminal(
+                appPid: appPid,
+                tty: candidate.tty,
+                processPid: candidate.pid,
+                isAgentProcess: isAgent
+            )
+
+            if let currentBest = bestCandidate {
+                let isBetter: Bool
+                if score != currentBest.score {
+                    isBetter = score > currentBest.score
+                } else if isAgent != currentBest.resolved.isAgentProcess {
+                    isBetter = isAgent
+                } else {
+                    isBetter = resolved.processPid > currentBest.resolved.processPid
+                }
+                if isBetter {
+                    bestCandidate = (score, resolved)
+                }
+            } else {
+                bestCandidate = (score, resolved)
+            }
+        }
+
+        return bestCandidate?.resolved
+    }
+
+    internal static func scoreLiveProcessCandidate(
+        processCwd: String,
+        targetCwd: String,
+        comm: String,
+        args: String,
+        agentType: String
+    ) -> Int {
+        let normProcess = normalizePath(processCwd)
+        let normTarget = normalizePath(targetCwd)
+        guard !normProcess.isEmpty, !normTarget.isEmpty else { return 0 }
+
+        let home = normalizePath(NSHomeDirectory())
+        let isExactCwd = normProcess == normTarget
+        let isSubdir: Bool = {
+            if isExactCwd { return false }
+            guard normProcess != "/", normTarget != "/", normProcess != home, normTarget != home else {
+                return false
+            }
+            return normProcess.hasPrefix(normTarget + "/") || normTarget.hasPrefix(normProcess + "/")
+        }()
+
+        guard isExactCwd || isSubdir else { return 0 }
+
+        let agentKeywords = TerminalTabActivator.agentMatchKeywords(for: agentType)
+        let combinedProc = "\(comm) \(args)"
+        let matchesTargetAgent = !agentKeywords.isEmpty && matchesProcessTokens(combinedProc, tokens: agentKeywords)
+        let matchesKnownAgent = matchesProcessTokens(combinedProc, tokens: knownCodingAgentKeywords)
+        let matchesShell = isShellProcess(comm: comm, args: args)
+
+        if isExactCwd {
+            if matchesTargetAgent { return 120 }
+            if matchesKnownAgent { return 95 }
+            if matchesShell { return 70 }
+            return 50
+        } else {
+            if matchesTargetAgent { return 85 }
+            if matchesKnownAgent { return 55 }
+            if matchesShell { return 45 }
+            return 25
+        }
+    }
+
+    private static func isKnownAgentProcess(comm: String, args: String, agentType: String) -> Bool {
+        let combined = "\(comm) \(args)"
+        let targetKeywords = TerminalTabActivator.agentMatchKeywords(for: agentType)
+        if !targetKeywords.isEmpty && matchesProcessTokens(combined, tokens: targetKeywords) {
+            return true
+        }
+        return matchesProcessTokens(combined, tokens: knownCodingAgentKeywords)
+    }
+
+    private static func isShellProcess(comm: String, args: String) -> Bool {
+        let cleanComm = stripLeadingDash(comm.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        if knownShellKeywords.contains(cleanComm) {
+            return true
+        }
+        let firstArg = args
+            .split(omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+            .first
+            .map { stripLeadingDash((String($0) as NSString).lastPathComponent.lowercased()) } ?? ""
+        return !firstArg.isEmpty && knownShellKeywords.contains(firstArg)
+    }
+
+    private static func stripLeadingDash(_ s: String) -> String {
+        s.hasPrefix("-") ? String(s.dropFirst()) : s
+    }
+
+    private static func matchesProcessTokens(_ combined: String, tokens: [String]) -> Bool {
+        if tokens.contains(where: { TerminalTabActivator.containsBoundaryToken(combined, token: $0) }) {
+            return true
+        }
+        // Also check basenames of command tokens (e.g. "/opt/homebrew/bin/pi" -> "pi")
+        let parts = combined.split(omittingEmptySubsequences: true, whereSeparator: { $0 == " " || $0 == "\t" })
+        for part in parts {
+            let base = stripLeadingDash((String(part) as NSString).lastPathComponent.lowercased())
+            if tokens.contains(base) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func findTerminalAncestor(
+        startingAt pid: pid_t,
+        initialParent: pid_t,
+        terminalAppPids: Set<pid_t>,
+        ppidCache: [pid_t: pid_t]
+    ) -> pid_t? {
+        if terminalAppPids.contains(pid) {
+            return pid
+        }
+        var current = initialParent
+        var visited: Set<pid_t> = [pid]
+        for _ in 0..<24 {
+            guard current > 1, visited.insert(current).inserted else {
+                return nil
+            }
+            if terminalAppPids.contains(current) {
+                return current
+            }
+            let nextParent: pid_t
+            if let cached = ppidCache[current] {
+                nextParent = cached
+            } else if let bsd = readBSDInfo(pid: current) {
+                nextParent = pid_t(bsd.pbi_ppid)
+            } else {
+                return nil
+            }
+            if nextParent == current {
+                return nil
+            }
+            current = nextParent
+        }
+        return nil
+    }
+
+    private static func readBSDInfo(pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let res = withUnsafeMutablePointer(to: &info) { ptr in
+            proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ptr, size)
+        }
+        guard res == size else { return nil }
+        return info
+    }
+
+    private static func ttyPath(for e_tdev: UInt32) -> String? {
+        guard e_tdev != 0 && e_tdev != UInt32.max else { return nil }
+        devnameLock.lock()
+        defer { devnameLock.unlock() }
+        guard let cStr = devname(dev_t(bitPattern: e_tdev), S_IFCHR) else { return nil }
+        let name = String(cString: cStr).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != "??", !name.contains("?") else { return nil }
+        return name.hasPrefix("/dev/") ? name : "/dev/\(name)"
+    }
+
+    private static func readProcessCwd(pid: pid_t) -> String? {
+        var vnode = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.stride)
+        let res = withUnsafeMutablePointer(to: &vnode) { ptr in
+            proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, ptr, size)
+        }
+        guard res == size else { return nil }
+        return withUnsafePointer(to: &vnode.pvi_cdir.vip_path) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { cStrPtr in
+                let path = String(cString: cStrPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+                return path.isEmpty ? nil : path
+            }
+        }
+    }
+
+    private static func readComm(from bsd: proc_bsdinfo) -> String {
+        var comm = bsd.pbi_comm
+        return withUnsafePointer(to: &comm) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN)) { cStrPtr in
+                String(cString: cStrPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+    }
+
+    private static func readProcessArgs(pid: pid_t) -> String {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var argMaxSize = 0
+        guard sysctl(&mib, 3, nil, &argMaxSize, nil, 0) == 0, argMaxSize > 4 else {
+            return ""
+        }
+        let cappedSize = min(argMaxSize, 16 * 1024)
+        var buffer = [UInt8](repeating: 0, count: cappedSize)
+        var actualSize = cappedSize
+        guard sysctl(&mib, 3, &buffer, &actualSize, nil, 0) == 0, actualSize > 4 else {
+            return ""
+        }
+        let data = buffer.prefix(actualSize)
+        let argc: Int32 = data.withUnsafeBytes { raw in
+            raw.load(as: Int32.self)
+        }
+        guard argc > 0 else { return "" }
+
+        var index = 4
+        while index < data.count && data[index] != 0 {
+            index += 1
+        }
+        while index < data.count && data[index] == 0 {
+            index += 1
+        }
+
+        var args: [String] = []
+        args.reserveCapacity(min(Int(argc), 24))
+        while index < data.count && args.count < Int(argc) && args.count < 24 {
+            let start = index
+            while index < data.count && data[index] != 0 {
+                index += 1
+            }
+            if index > start,
+               let arg = String(bytes: data[start..<index], encoding: .utf8),
+               !arg.isEmpty {
+                args.append(arg)
+            }
+            index += 1
+        }
+        return args.joined(separator: " ")
+    }
+
+    private static func normalizePath(_ raw: String) -> String {
+        var path = stripTrailingSlashes(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+        if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") || path == "/private/tmp" {
+            // Leave non-existent test paths consistent unless symlink resolution maps cleanly
+            if FileManager.default.fileExists(atPath: path) {
+                path = stripTrailingSlashes(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
+            }
+        } else if !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            path = stripTrailingSlashes(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
+        }
+        return path
+    }
+
+    private static func stripTrailingSlashes(_ path: String) -> String {
+        var result = path
+        while result.count > 1, result.hasSuffix("/") {
+            result.removeLast()
+        }
+        return result
+    }
+}
+
+// MARK: - 原生终端 Tab/Session 精准切换（iTerm2 / Terminal.app / Ghostty via osascript + AXTabGroup 兜底）
+
+internal enum TerminalTabActivator {
     private static let osascriptPath = "/usr/bin/osascript"
     private static let scriptTimeoutSeconds: TimeInterval = 1.5
 
@@ -2770,8 +3589,10 @@ private enum TerminalTabActivator {
         terminal: TerminalRoutingHint?,
         bundleId: String?,
         appName: String?,
+        appPid: pid_t? = nil,
         cwd: String,
-        projectName: String
+        projectName: String,
+        agentType: String = ""
     ) async -> Bool {
         let lowerBundle = bundleId?.lowercased() ?? ""
         let lowerName = appName?.lowercased() ?? ""
@@ -2781,39 +3602,840 @@ private enum TerminalTabActivator {
         let effectiveTty = inTmux ? terminal?.tmuxClientTty : terminal?.tty
 
         if lowerBundle.contains("iterm") || lowerName.contains("iterm") || lowerProgram.contains("iterm") {
-            return await activateITerm(
+            if await activateITerm(
                 sessionId: terminal?.itermSessionId,
                 tty: effectiveTty,
                 cwd: cwd,
-                projectName: projectName
-            )
+                projectName: projectName,
+                agentType: agentType
+            ) {
+                return true
+            }
+            if let appPid, appPid > 0 {
+                return await activateNativeAXTab(
+                    pid: appPid,
+                    cwd: cwd,
+                    projectName: projectName,
+                    agentType: agentType
+                )
+            }
+            return false
         }
 
         if lowerBundle == "com.apple.terminal"
+            || lowerName == "terminal"
             || (lowerBundle.isEmpty && (lowerName == "terminal" || lowerProgram == "apple_terminal")) {
-            return await activateTerminalApp(
+            if await activateTerminalApp(
                 tty: effectiveTty,
                 cwd: cwd,
-                projectName: projectName
-            )
+                projectName: projectName,
+                agentType: agentType
+            ) {
+                return true
+            }
+            if let appPid, appPid > 0 {
+                return await activateNativeAXTab(
+                    pid: appPid,
+                    cwd: cwd,
+                    projectName: projectName,
+                    agentType: agentType
+                )
+            }
+            return false
         }
 
         if lowerBundle == "com.mitchellh.ghostty" || lowerName == "ghostty" || lowerProgram == "ghostty" {
-            return await activateGhosttyTab(
+            if await activateGhosttyTab(
                 cwd: cwd,
                 projectName: projectName,
+                agentType: agentType,
                 terminal: terminal,
-                allowAppleScriptActivate: false
-            )
+                allowAppleScriptActivate: true
+            ) {
+                return true
+            }
+            if let appPid, appPid > 0 {
+                return await activateNativeAXTab(
+                    pid: appPid,
+                    cwd: cwd,
+                    projectName: projectName,
+                    agentType: agentType
+                )
+            }
+            return false
         }
 
         return false
     }
 
+    // MARK: Pure Matching & Script Builder Helpers
+
+    internal static func agentMatchKeywords(for agentType: String) -> [String] {
+        let normalized = agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return [] }
+
+        switch normalized {
+        case "claude", "claude-code", "claudecode":
+            return ["claude", "claude-code"]
+        case "codex", "openai":
+            return ["codex"]
+        case "pi", "pi-agent", "pi-coding-agent":
+            return ["pi", "pi-coding-agent"]
+        case "opencode":
+            return ["opencode"]
+        case "gemini", "gemini-cli":
+            return ["gemini"]
+        case "copilot", "github-copilot", "github_copilot", "gh-copilot":
+            return ["copilot"]
+        case "dsh", "deepseek", "deepseek-harness", "deepseek_harness":
+            return ["dsh", "deepseek"]
+        case "aider":
+            return ["aider"]
+        case "goose":
+            return ["goose"]
+        case "kiro":
+            return ["kiro"]
+        case "cursor", "cursor-agent":
+            return ["cursor-agent", "cursor"]
+        default:
+            return [normalized]
+        }
+    }
+
+    internal static func containsBoundaryToken(_ haystack: String, token: String) -> Bool {
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedToken.isEmpty, !haystack.isEmpty else { return false }
+
+        let lowerHaystack = haystack.lowercased()
+        let lowerToken = trimmedToken.lowercased()
+
+        var searchStart = lowerHaystack.startIndex
+        while searchStart < lowerHaystack.endIndex,
+              let range = lowerHaystack.range(of: lowerToken, range: searchStart..<lowerHaystack.endIndex) {
+            let beforeOK: Bool
+            if range.lowerBound == lowerHaystack.startIndex {
+                beforeOK = true
+            } else {
+                let beforeChar = lowerHaystack[lowerHaystack.index(before: range.lowerBound)]
+                beforeOK = isBoundaryCharacter(beforeChar)
+            }
+
+            let afterOK: Bool
+            if range.upperBound == lowerHaystack.endIndex {
+                afterOK = true
+            } else {
+                let afterChar = lowerHaystack[range.upperBound]
+                afterOK = isBoundaryCharacter(afterChar)
+            }
+
+            if beforeOK && afterOK {
+                return true
+            }
+            searchStart = lowerHaystack.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    private static func isBoundaryCharacter(_ ch: Character) -> Bool {
+        !(ch.isLetter || ch.isNumber || ch == "_" || ch == "-")
+    }
+
+    internal static func scoreTabTitle(
+        _ title: String,
+        cwd: String,
+        projectName: String,
+        agentType: String
+    ) -> Int {
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty else { return 0 }
+
+        let trimmedCwd = stripTrailingSlashes(cwd.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmedProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirName = trimmedCwd.isEmpty ? trimmedProject : (trimmedCwd as NSString).lastPathComponent
+        let home = stripTrailingSlashes(NSHomeDirectory())
+        let tildeCwd = makeTildePath(cwd: trimmedCwd, home: home)
+
+        let matchesFullPath =
+            (!trimmedCwd.isEmpty && trimmedCwd != "/" && trimmedCwd != home && containsBoundaryToken(trimmedTitle, token: trimmedCwd))
+            || (!tildeCwd.isEmpty && tildeCwd != "~" && containsBoundaryToken(trimmedTitle, token: tildeCwd))
+
+        let matchesDirOrProject =
+            (!dirName.isEmpty && dirName != "/" && dirName != "~" && containsBoundaryToken(trimmedTitle, token: dirName))
+            || (!trimmedProject.isEmpty && trimmedProject != "/" && trimmedProject != "~" && containsBoundaryToken(trimmedTitle, token: trimmedProject))
+
+        guard matchesFullPath || matchesDirOrProject else { return 0 }
+
+        let keywords = agentMatchKeywords(for: agentType)
+        let hasAgentKeyword = keywords.contains { containsBoundaryToken(trimmedTitle, token: $0) }
+
+        if matchesFullPath {
+            return hasAgentKeyword ? 120 : 95
+        }
+        return hasAgentKeyword ? 85 : 60
+    }
+
+    internal static func buildTerminalAppScript(
+        tty: String,
+        cwd: String,
+        projectName: String,
+        agentKeywords: [String]
+    ) -> String {
+        let trimmedTty = tty.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullTty = trimmedTty.isEmpty ? "" : (trimmedTty.hasPrefix("/dev/") ? trimmedTty : "/dev/\(trimmedTty)")
+        let trimmedCwd = stripTrailingSlashes(cwd.trimmingCharacters(in: .whitespacesAndNewlines))
+        let resolvedCwd = trimmedCwd.isEmpty
+            ? ""
+            : stripTrailingSlashes(URL(fileURLWithPath: trimmedCwd).resolvingSymlinksInPath().path)
+        let trimmedProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirName = trimmedCwd.isEmpty ? trimmedProject : (trimmedCwd as NSString).lastPathComponent
+        let home = stripTrailingSlashes(NSHomeDirectory())
+        let tildeCwd = makeTildePath(cwd: trimmedCwd, home: home)
+
+        let keywordListLiteral = appleScriptStringListLiteral(agentKeywords)
+
+        return """
+        \(appleScriptBoundaryHelpers())
+
+        tell application "Terminal"
+            set targetTty to "\(escapeAppleScript(fullTty))"
+            set cwd1 to "\(escapeAppleScript(trimmedCwd))"
+            set cwd2 to "\(escapeAppleScript(resolvedCwd))"
+            set tildeCwd to "\(escapeAppleScript(tildeCwd))"
+            set targetDir to "\(escapeAppleScript(dirName))"
+            set targetProject to "\(escapeAppleScript(trimmedProject))"
+            set agentKeywords to \(keywordListLiteral)
+
+            if targetTty is not "" then
+                repeat with w in windows
+                    try
+                        repeat with t in tabs of w
+                            try
+                                if tty of t is targetTty then
+                                    try
+                                        if miniaturized of w then set miniaturized of w to false
+                                    end try
+                                    set selected tab of w to t
+                                    try
+                                        set frontmost of w to true
+                                    end try
+                                    set index of w to 1
+                                    return "ok"
+                                end if
+                            end try
+                        end repeat
+                    end try
+                end repeat
+            end if
+
+            set bestScore to 0
+            set bestWin to missing value
+            set bestTab to missing value
+
+            repeat with w in windows
+                try
+                    set winTitle to ""
+                    try
+                        set winTitle to (name of w as text)
+                    end try
+                    repeat with t in tabs of w
+                        try
+                            set customTitle to ""
+                            try
+                                set customTitle to (custom title of t as text)
+                            end try
+                            set isSelectedTab to false
+                            try
+                                set isSelectedTab to (selected of t as boolean)
+                            end try
+                            set procText to ""
+                            try
+                                set procList to processes of t
+                                set AppleScript's text item delimiters to " "
+                                set procText to procList as text
+                                set AppleScript's text item delimiters to ""
+                            end try
+
+                            set tabTitle to customTitle
+                            if isSelectedTab and winTitle is not "" then
+                                set tabTitle to (customTitle & " " & winTitle)
+                            end if
+                            set combinedMeta to (tabTitle & " " & procText)
+
+                            set hasCwdMatch to false
+                            if cwd1 is not "" and cwd1 is not "/" then
+                                if my hasBoundaryToken(tabTitle, cwd1) then set hasCwdMatch to true
+                            end if
+                            if not hasCwdMatch and cwd2 is not "" and cwd2 is not "/" and cwd2 is not cwd1 then
+                                if my hasBoundaryToken(tabTitle, cwd2) then set hasCwdMatch to true
+                            end if
+                            if not hasCwdMatch and tildeCwd is not "" and tildeCwd is not "~" then
+                                if my hasBoundaryToken(tabTitle, tildeCwd) then set hasCwdMatch to true
+                            end if
+
+                            set hasDirMatch to false
+                            if targetDir is not "" and targetDir is not "/" and targetDir is not "~" then
+                                if my hasBoundaryToken(tabTitle, targetDir) then set hasDirMatch to true
+                            end if
+                            if not hasDirMatch and targetProject is not "" and targetProject is not "/" and targetProject is not "~" then
+                                if my hasBoundaryToken(tabTitle, targetProject) then set hasDirMatch to true
+                            end if
+
+                            if hasCwdMatch or hasDirMatch then
+                                set hasAgentMatch to false
+                                repeat with kw in agentKeywords
+                                    if my hasBoundaryToken(combinedMeta, (kw as text)) then
+                                        set hasAgentMatch to true
+                                        exit repeat
+                                    end if
+                                end repeat
+
+                                set tabScore to 0
+                                if hasCwdMatch then
+                                    if hasAgentMatch then
+                                        set tabScore to 120
+                                    else
+                                        set tabScore to 95
+                                    end if
+                                else if hasDirMatch then
+                                    if hasAgentMatch then
+                                        set tabScore to 85
+                                    else
+                                        set tabScore to 60
+                                    end if
+                                end if
+
+                                if tabScore > bestScore then
+                                    set bestScore to tabScore
+                                    set bestWin to w
+                                    set bestTab to t
+                                end if
+                            end if
+                        end try
+                    end repeat
+                end try
+            end repeat
+
+            if bestScore > 0 and bestWin is not missing value and bestTab is not missing value then
+                try
+                    if miniaturized of bestWin then set miniaturized of bestWin to false
+                end try
+                set selected tab of bestWin to bestTab
+                try
+                    set frontmost of bestWin to true
+                end try
+                set index of bestWin to 1
+                return "ok"
+            end if
+        end tell
+        return "none"
+        """
+    }
+
+    internal static func buildITermScript(
+        sessionId: String?,
+        tty: String?,
+        cwd: String,
+        projectName: String,
+        agentKeywords: [String]
+    ) -> String {
+        let trimmedSid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedTty = tty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fullTty = trimmedTty.isEmpty ? "" : (trimmedTty.hasPrefix("/dev/") ? trimmedTty : "/dev/\(trimmedTty)")
+        let trimmedCwd = stripTrailingSlashes(cwd.trimmingCharacters(in: .whitespacesAndNewlines))
+        let resolvedCwd = trimmedCwd.isEmpty
+            ? ""
+            : stripTrailingSlashes(URL(fileURLWithPath: trimmedCwd).resolvingSymlinksInPath().path)
+        let trimmedProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirName = trimmedCwd.isEmpty ? trimmedProject : (trimmedCwd as NSString).lastPathComponent
+        let home = stripTrailingSlashes(NSHomeDirectory())
+        let tildeCwd = makeTildePath(cwd: trimmedCwd, home: home)
+
+        let keywordListLiteral = appleScriptStringListLiteral(agentKeywords)
+
+        return """
+        \(appleScriptBoundaryHelpers())
+
+        try
+            tell application "iTerm2"
+                set targetSid to "\(escapeAppleScript(trimmedSid))"
+                set targetTty to "\(escapeAppleScript(fullTty))"
+                set cwd1 to "\(escapeAppleScript(trimmedCwd))"
+                set cwd2 to "\(escapeAppleScript(resolvedCwd))"
+                set tildeCwd to "\(escapeAppleScript(tildeCwd))"
+                set homeDir to "\(escapeAppleScript(home))"
+                set targetDir to "\(escapeAppleScript(dirName))"
+                set targetProject to "\(escapeAppleScript(trimmedProject))"
+                set agentKeywords to \(keywordListLiteral)
+
+                if targetSid is not "" then
+                    repeat with aWindow in windows
+                        repeat with aTab in tabs of aWindow
+                            repeat with aSession in sessions of aTab
+                                try
+                                    set uid to (unique ID of aSession as text)
+                                    if uid is targetSid or targetSid ends with (":" & uid) or uid ends with (":" & targetSid) then
+                                        try
+                                            if miniaturized of aWindow then set miniaturized of aWindow to false
+                                        end try
+                                        try
+                                            select aWindow
+                                        end try
+                                        select aTab
+                                        select aSession
+                                        set index of aWindow to 1
+                                        return "ok"
+                                    end if
+                                end try
+                            end repeat
+                        end repeat
+                    end repeat
+                end if
+
+                if targetTty is not "" then
+                    repeat with aWindow in windows
+                        repeat with aTab in tabs of aWindow
+                            repeat with aSession in sessions of aTab
+                                try
+                                    if tty of aSession is targetTty then
+                                        try
+                                            if miniaturized of aWindow then set miniaturized of aWindow to false
+                                        end try
+                                        try
+                                            select aWindow
+                                        end try
+                                        select aTab
+                                        select aSession
+                                        set index of aWindow to 1
+                                        return "ok"
+                                    end if
+                                end try
+                            end repeat
+                        end repeat
+                    end repeat
+                end if
+
+                set bestScore to 0
+                set bestWin to missing value
+                set bestTab to missing value
+                set bestSess to missing value
+
+                repeat with aWindow in windows
+                    repeat with aTab in tabs of aWindow
+                        repeat with aSession in sessions of aTab
+                            try
+                                set sessName to ""
+                                try
+                                    set sessName to (name of aSession as text)
+                                end try
+                                set sessPath to ""
+                                tell aSession
+                                    try
+                                        set sessPath to (variable named "path" as text)
+                                    end try
+                                end tell
+                                set sessPath to my trimTrailingSlash(sessPath)
+
+                                set hasAgentMatch to false
+                                repeat with kw in agentKeywords
+                                    if my hasBoundaryToken(sessName, (kw as text)) then
+                                        set hasAgentMatch to true
+                                        exit repeat
+                                    end if
+                                end repeat
+
+                                set sessScore to 0
+                                set exactPathMatch to false
+                                if sessPath is not "" then
+                                    if (cwd1 is not "" and sessPath is cwd1) or (cwd2 is not "" and sessPath is cwd2) then
+                                        set exactPathMatch to true
+                                    end if
+                                end if
+
+                                if exactPathMatch then
+                                    if hasAgentMatch then
+                                        set sessScore to 120
+                                    else
+                                        set sessScore to 100
+                                    end if
+                                else
+                                    set prefixPathMatch to false
+                                    if sessPath is not "" and sessPath is not "/" and sessPath is not homeDir then
+                                        if cwd1 is not "" and cwd1 is not "/" and cwd1 is not homeDir then
+                                            if (sessPath starts with (cwd1 & "/")) or (cwd1 starts with (sessPath & "/")) then
+                                                set prefixPathMatch to true
+                                            end if
+                                        end if
+                                        if not prefixPathMatch and cwd2 is not "" and cwd2 is not "/" and cwd2 is not homeDir then
+                                            if (sessPath starts with (cwd2 & "/")) or (cwd2 starts with (sessPath & "/")) then
+                                                set prefixPathMatch to true
+                                            end if
+                                        end if
+                                    end if
+
+                                    if prefixPathMatch then
+                                        if hasAgentMatch then
+                                            set sessScore to 85
+                                        else
+                                            set sessScore to 70
+                                        end if
+                                    else
+                                        set titleCwdMatch to false
+                                        if cwd1 is not "" and cwd1 is not "/" and my hasBoundaryToken(sessName, cwd1) then set titleCwdMatch to true
+                                        if not titleCwdMatch and tildeCwd is not "" and tildeCwd is not "~" and my hasBoundaryToken(sessName, tildeCwd) then set titleCwdMatch to true
+
+                                        set titleDirMatch to false
+                                        if targetDir is not "" and targetDir is not "/" and targetDir is not "~" and my hasBoundaryToken(sessName, targetDir) then set titleDirMatch to true
+                                        if not titleDirMatch and targetProject is not "" and targetProject is not "/" and targetProject is not "~" and my hasBoundaryToken(sessName, targetProject) then set titleDirMatch to true
+
+                                        if titleCwdMatch then
+                                            if hasAgentMatch then
+                                                set sessScore to 60
+                                            else
+                                                set sessScore to 35
+                                            end if
+                                        else if titleDirMatch then
+                                            if hasAgentMatch then
+                                                set sessScore to 45
+                                            else
+                                                set sessScore to 25
+                                            end if
+                                        end if
+                                    end if
+                                end if
+
+                                if sessScore > bestScore then
+                                    set bestScore to sessScore
+                                    set bestWin to aWindow
+                                    set bestTab to aTab
+                                    set bestSess to aSession
+                                end if
+                            end try
+                        end repeat
+                    end repeat
+                end repeat
+
+                if bestScore > 0 and bestWin is not missing value and bestTab is not missing value and bestSess is not missing value then
+                    try
+                        if miniaturized of bestWin then set miniaturized of bestWin to false
+                    end try
+                    try
+                        select bestWin
+                    end try
+                    select bestTab
+                    select bestSess
+                    set index of bestWin to 1
+                    return "ok"
+                end if
+            end tell
+        end try
+        return "none"
+        """
+    }
+
+    internal static func buildGhosttyScript(
+        cwd: String,
+        resolvedCwd: String,
+        tildeCwd: String,
+        dirName: String,
+        agentKeywords: [String],
+        allowAppleScriptActivate: Bool
+    ) -> String {
+        let home = stripTrailingSlashes(NSHomeDirectory())
+        let keywordListLiteral = appleScriptStringListLiteral(agentKeywords)
+        let activateWindowLine = allowAppleScriptActivate
+            ? """
+                        try
+                            activate window bestWin
+                        end try
+            """
+            : ""
+
+        return """
+        \(appleScriptBoundaryHelpers())
+
+        try
+            tell application "Ghostty"
+                set cwd1 to "\(escapeAppleScript(cwd))"
+                set cwd2 to "\(escapeAppleScript(resolvedCwd))"
+                set tildeCwd to "\(escapeAppleScript(tildeCwd))"
+                set homeDir to "\(escapeAppleScript(home))"
+                set dirName to "\(escapeAppleScript(dirName))"
+                set agentKeywords to \(keywordListLiteral)
+
+                set bestScore to 0
+                set bestWin to missing value
+                set bestTab to missing value
+                set bestTerm to missing value
+
+                repeat with w in windows
+                    try
+                        repeat with tb in tabs of w
+                            try
+                                set tabTitle to ""
+                                try
+                                    set tabTitle to (name of tb as text)
+                                end try
+                                repeat with tm in terminals of tb
+                                    try
+                                        set termDir to ""
+                                        try
+                                            set termDir to (working directory of tm as text)
+                                        end try
+                                        set termDir to my trimTrailingSlash(termDir)
+
+                                        set termTitle to ""
+                                        try
+                                            set termTitle to (name of tm as text)
+                                        end try
+                                        set combinedTitle to (termTitle & " " & tabTitle)
+
+                                        set hasAgentMatch to false
+                                        repeat with kw in agentKeywords
+                                            if my hasBoundaryToken(combinedTitle, (kw as text)) then
+                                                set hasAgentMatch to true
+                                                exit repeat
+                                            end if
+                                        end repeat
+
+                                        set termScore to 0
+                                        set exactDirMatch to false
+                                        if termDir is not "" then
+                                            if (cwd1 is not "" and termDir is cwd1) or (cwd2 is not "" and termDir is cwd2) then
+                                                set exactDirMatch to true
+                                            end if
+                                        end if
+
+                                        if exactDirMatch then
+                                            if hasAgentMatch then
+                                                set termScore to 120
+                                            else
+                                                set termScore to 100
+                                            end if
+                                        else
+                                            set subdirMatch to false
+                                            if termDir is not "" and termDir is not "/" and termDir is not homeDir then
+                                                if cwd1 is not "" and cwd1 is not "/" and cwd1 is not homeDir then
+                                                    if (termDir starts with (cwd1 & "/")) or (cwd1 starts with (termDir & "/")) then
+                                                        set subdirMatch to true
+                                                    end if
+                                                end if
+                                                if not subdirMatch and cwd2 is not "" and cwd2 is not "/" and cwd2 is not homeDir then
+                                                    if (termDir starts with (cwd2 & "/")) or (cwd2 starts with (termDir & "/")) then
+                                                        set subdirMatch to true
+                                                    end if
+                                                end if
+                                            end if
+
+                                            if subdirMatch then
+                                                if hasAgentMatch then
+                                                    set termScore to 80
+                                                else
+                                                    set termScore to 70
+                                                end if
+                                            else
+                                                set titleCwdMatch to false
+                                                if cwd1 is not "" and cwd1 is not "/" and my hasBoundaryToken(combinedTitle, cwd1) then set titleCwdMatch to true
+                                                if not titleCwdMatch and tildeCwd is not "" and tildeCwd is not "~" and my hasBoundaryToken(combinedTitle, tildeCwd) then set titleCwdMatch to true
+
+                                                set titleDirMatch to false
+                                                if dirName is not "" and dirName is not "/" and dirName is not "~" and my hasBoundaryToken(combinedTitle, dirName) then set titleDirMatch to true
+
+                                                if titleCwdMatch then
+                                                    if hasAgentMatch then
+                                                        set termScore to 60
+                                                    else
+                                                        set termScore to 50
+                                                    end if
+                                                else if titleDirMatch then
+                                                    if hasAgentMatch then
+                                                        set termScore to 45
+                                                    else
+                                                        set termScore to 25
+                                                    end if
+                                                end if
+                                            end if
+                                        end if
+
+                                        if termScore > bestScore then
+                                            set bestScore to termScore
+                                            set bestWin to w
+                                            set bestTab to tb
+                                            set bestTerm to tm
+                                        end if
+                                    end try
+                                end repeat
+                            end try
+                        end repeat
+                    end try
+                end repeat
+
+                if bestScore > 0 and bestWin is not missing value and bestTab is not missing value and bestTerm is not missing value then
+                    try
+                        select tab bestTab
+                    end try
+                    try
+                        focus bestTerm
+                    end try
+        \(activateWindowLine)
+                    return "ok"
+                end if
+            end tell
+        end try
+        return "none"
+        """
+    }
+
+    // MARK: Native AXTabGroup -> AXRadioButton Fallback
+
+    static func activateNativeAXTab(
+        pid: pid_t,
+        cwd: String,
+        projectName: String,
+        agentType: String
+    ) async -> Bool {
+        guard pid > 0, AXIsProcessTrusted() else { return false }
+        let trimmedCwd = stripTrailingSlashes(cwd.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmedProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty || !trimmedProject.isEmpty else { return false }
+
+        return await withCheckedContinuation { continuation in
+            HostWindowNavigator.navigationQueue.async {
+                let appElem = AXUIElementCreateApplication(pid)
+                let windows = HostWindowNavigator.axWindows(of: appElem).filter { window in
+                    let subrole = HostWindowNavigator.axStringAttribute(window, kAXSubroleAttribute as CFString)
+                    return subrole != "AXFloatingWindow" && subrole != "AXSystemDialog"
+                }
+
+                var bestScore = 0
+                var bestWindow: AXUIElement?
+                var bestButton: AXUIElement?
+
+                for window in windows {
+                    let tabGroups = findAXTabGroups(in: window, maxDepth: 6, maxVisitedNodes: 400)
+                    for tabGroup in tabGroups {
+                        let buttons = collectAXRadioButtons(in: tabGroup, maxDepth: 2)
+                        for button in buttons {
+                            let labelParts = [
+                                HostWindowNavigator.axStringAttribute(button, kAXTitleAttribute as CFString),
+                                HostWindowNavigator.axStringAttribute(button, kAXDescriptionAttribute as CFString),
+                                HostWindowNavigator.axStringAttribute(button, kAXHelpAttribute as CFString),
+                            ].compactMap { raw -> String? in
+                                let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                return trimmed.isEmpty ? nil : trimmed
+                            }
+                            let combinedLabel = labelParts.joined(separator: " ")
+                            let score = scoreTabTitle(
+                                combinedLabel,
+                                cwd: trimmedCwd,
+                                projectName: trimmedProject,
+                                agentType: agentType
+                            )
+                            if score > bestScore {
+                                bestScore = score
+                                bestWindow = window
+                                bestButton = button
+                            }
+                        }
+                    }
+                }
+
+                guard bestScore > 0, let bestWindow, let bestButton else {
+                    continuation.resume(returning: false)
+                    return
+                }
+
+                var minValue: CFTypeRef?
+                if AXUIElementCopyAttributeValue(bestWindow, kAXMinimizedAttribute as CFString, &minValue) == .success,
+                   let minimized = minValue as? Bool,
+                   minimized {
+                    _ = AXUIElementSetAttributeValue(bestWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                }
+                _ = AXUIElementPerformAction(bestWindow, kAXRaiseAction as CFString)
+                _ = AXUIElementSetAttributeValue(bestWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
+
+                let pressed = AXUIElementPerformAction(bestButton, kAXPressAction as CFString) == .success
+                var alreadySelected = false
+                var valRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(bestButton, kAXValueAttribute as CFString, &valRef) == .success {
+                    if let num = valRef as? Int {
+                        alreadySelected = (num == 1)
+                    } else if let flag = valRef as? Bool {
+                        alreadySelected = flag
+                    }
+                }
+
+                continuation.resume(returning: pressed || alreadySelected)
+            }
+        }
+    }
+
+    nonisolated private static func findAXTabGroups(
+        in root: AXUIElement,
+        maxDepth: Int,
+        maxVisitedNodes: Int
+    ) -> [AXUIElement] {
+        var result: [AXUIElement] = []
+        var queue: [(element: AXUIElement, depth: Int)] = [(root, 0)]
+        var head = 0
+        var visited = 0
+
+        while head < queue.count, visited < maxVisitedNodes {
+            let (elem, depth) = queue[head]
+            head += 1
+            guard depth <= maxDepth else { continue }
+            visited += 1
+
+            let role = HostWindowNavigator.axStringAttribute(elem, kAXRoleAttribute as CFString)
+            if role == "AXTabGroup" {
+                result.append(elem)
+                continue
+            }
+            if depth < maxDepth {
+                for child in HostWindowNavigator.axChildren(elem) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return result
+    }
+
+    nonisolated private static func collectAXRadioButtons(
+        in tabGroup: AXUIElement,
+        maxDepth: Int
+    ) -> [AXUIElement] {
+        var buttons: [AXUIElement] = []
+        var queue: [(element: AXUIElement, depth: Int)] = [(tabGroup, 0)]
+        var head = 0
+        var visited = 0
+
+        while head < queue.count, visited < 120 {
+            let (elem, depth) = queue[head]
+            head += 1
+            visited += 1
+
+            if depth > 0 {
+                let role = HostWindowNavigator.axStringAttribute(elem, kAXRoleAttribute as CFString)
+                if role == "AXRadioButton" {
+                    buttons.append(elem)
+                    continue
+                }
+            }
+            if depth < maxDepth {
+                for child in HostWindowNavigator.axChildren(elem) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+        return buttons
+    }
+
+    // MARK: AppleScript Execution
+
     @discardableResult
     static func activateGhosttyTab(
         cwd: String,
         projectName: String,
+        agentType: String = "",
         terminal: TerminalRoutingHint?,
         allowAppleScriptActivate: Bool
     ) async -> Bool {
@@ -2825,52 +4447,18 @@ private enum TerminalTabActivator {
             ? ""
             : stripTrailingSlashes(URL(fileURLWithPath: trimmedCwd).resolvingSymlinksInPath().path)
         let dirName = trimmedCwd.isEmpty ? trimmedProject : (trimmedCwd as NSString).lastPathComponent
-        let home = NSHomeDirectory()
-        let tildeCwd: String = {
-            guard !trimmedCwd.isEmpty else { return "" }
-            if trimmedCwd == home { return "~" }
-            if trimmedCwd.hasPrefix(home + "/") { return "~" + String(trimmedCwd.dropFirst(home.count)) }
-            return ""
-        }()
+        let home = stripTrailingSlashes(NSHomeDirectory())
+        let tildeCwd = makeTildePath(cwd: trimmedCwd, home: home)
+        let keywords = agentMatchKeywords(for: agentType)
 
-        let activateLine = allowAppleScriptActivate ? "activate" : ""
-        let script = """
-        tell application "Ghostty"
-            set allTerms to terminals
-            set cwd1 to "\(escapeAppleScript(trimmedCwd))"
-            set cwd2 to "\(escapeAppleScript(resolvedCwd))"
-            set tildeCwd to "\(escapeAppleScript(tildeCwd))"
-            set dirName to "\(escapeAppleScript(dirName))"
-            set matches to {}
-
-            if cwd1 is not "" then
-                try
-                    set matches to (every terminal whose working directory is cwd1)
-                end try
-            end if
-            if (count of matches) = 0 and cwd2 is not "" and cwd2 is not cwd1 then
-                try
-                    set matches to (every terminal whose working directory is cwd2)
-                end try
-            end if
-            if (count of matches) = 0 then
-                repeat with t in allTerms
-                    try
-                        set tname to (name of t as text)
-                        if (tildeCwd is not "" and tname contains tildeCwd) or (cwd1 is not "" and tname contains cwd1) or (dirName is not "" and tname contains dirName) then
-                            set end of matches to t
-                        end if
-                    end try
-                end repeat
-            end if
-            if (count of matches) > 0 then
-                focus (item 1 of matches)
-                \(activateLine)
-                return "ok"
-            end if
-        end tell
-        return "none"
-        """
+        let script = buildGhosttyScript(
+            cwd: trimmedCwd,
+            resolvedCwd: resolvedCwd,
+            tildeCwd: tildeCwd,
+            dirName: dirName,
+            agentKeywords: keywords,
+            allowAppleScriptActivate: allowAppleScriptActivate
+        )
         return await runOsascriptBool(script)
     }
 
@@ -2878,162 +4466,46 @@ private enum TerminalTabActivator {
         sessionId: String?,
         tty: String?,
         cwd: String,
-        projectName: String
+        projectName: String,
+        agentType: String
     ) async -> Bool {
-        if let sid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
-            let escapedSid = escapeAppleScript(sid)
-            let script = """
-            try
-                tell application "iTerm2"
-                    repeat with aWindow in windows
-                        repeat with aTab in tabs of aWindow
-                            repeat with aSession in sessions of aTab
-                                try
-                                    set uid to (unique ID of aSession as text)
-                                    if uid is "\(escapedSid)" or "\(escapedSid)" ends with (":" & uid) or uid ends with (":" & "\(escapedSid)") then
-                                        if miniaturized of aWindow then set miniaturized of aWindow to false
-                                        try
-                                            select aWindow
-                                        end try
-                                        select aTab
-                                        select aSession
-                                        set index of aWindow to 1
-                                        return "ok"
-                                    end if
-                                end try
-                            end repeat
-                        end repeat
-                    end repeat
-                end tell
-            end try
-            return "none"
-            """
-            if await runOsascriptBool(script) {
-                return true
-            }
+        let trimmedSid = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedTty = tty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedCwd = stripTrailingSlashes(cwd.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmedProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSid.isEmpty || !trimmedTty.isEmpty || !trimmedCwd.isEmpty || !trimmedProject.isEmpty else {
+            return false
         }
 
-        if let rawTty = tty?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTty.isEmpty {
-            let fullTty = rawTty.hasPrefix("/dev/") ? rawTty : "/dev/\(rawTty)"
-            let escapedTty = escapeAppleScript(fullTty)
-            let script = """
-            try
-                tell application "iTerm2"
-                    repeat with aWindow in windows
-                        repeat with aTab in tabs of aWindow
-                            repeat with aSession in sessions of aTab
-                                try
-                                    if tty of aSession is "\(escapedTty)" then
-                                        if miniaturized of aWindow then set miniaturized of aWindow to false
-                                        try
-                                            select aWindow
-                                        end try
-                                        select aTab
-                                        select aSession
-                                        set index of aWindow to 1
-                                        return "ok"
-                                    end if
-                                end try
-                            end repeat
-                        end repeat
-                    end repeat
-                end tell
-            end try
-            return "none"
-            """
-            if await runOsascriptBool(script) {
-                return true
-            }
-        }
-
-        let dirName = cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-            : (cwd as NSString).lastPathComponent
-        guard !dirName.isEmpty else { return false }
-        let escapedDir = escapeAppleScript(dirName)
-        let script = """
-        try
-            tell application "iTerm2"
-                repeat with aWindow in windows
-                    repeat with aTab in tabs of aWindow
-                        repeat with aSession in sessions of aTab
-                            try
-                                if name of aSession contains "\(escapedDir)" or path of aSession contains "\(escapedDir)" then
-                                    if miniaturized of aWindow then set miniaturized of aWindow to false
-                                    try
-                                        select aWindow
-                                    end try
-                                    select aTab
-                                    select aSession
-                                    set index of aWindow to 1
-                                    return "ok"
-                                end if
-                            end try
-                        end repeat
-                    end repeat
-                end repeat
-            end tell
-        end try
-        return "none"
-        """
+        let script = buildITermScript(
+            sessionId: trimmedSid.isEmpty ? nil : trimmedSid,
+            tty: trimmedTty.isEmpty ? nil : trimmedTty,
+            cwd: trimmedCwd,
+            projectName: trimmedProject,
+            agentKeywords: agentMatchKeywords(for: agentType)
+        )
         return await runOsascriptBool(script)
     }
 
     private static func activateTerminalApp(
         tty: String?,
         cwd: String,
-        projectName: String
+        projectName: String,
+        agentType: String
     ) async -> Bool {
-        let fullTty: String = {
-            guard let raw = tty?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return "" }
-            return raw.hasPrefix("/dev/") ? raw : "/dev/\(raw)"
-        }()
-        let dirName = cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-            : (cwd as NSString).lastPathComponent
-        guard !fullTty.isEmpty || !dirName.isEmpty else { return false }
+        let trimmedTty = tty?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedCwd = stripTrailingSlashes(cwd.trimmingCharacters(in: .whitespacesAndNewlines))
+        let trimmedProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTty.isEmpty || !trimmedCwd.isEmpty || !trimmedProject.isEmpty else {
+            return false
+        }
 
-        let escapedTty = escapeAppleScript(fullTty)
-        let escapedDir = escapeAppleScript(dirName)
-        let script = """
-        tell application "Terminal"
-            set targetTty to "\(escapedTty)"
-            set targetDir to "\(escapedDir)"
-            if targetTty is not "" then
-                repeat with w in windows
-                    try
-                        repeat with t in tabs of w
-                            try
-                                if tty of t is targetTty then
-                                    if miniaturized of w then set miniaturized of w to false
-                                    set selected tab of w to t
-                                    set index of w to 1
-                                    return "ok"
-                                end if
-                            end try
-                        end repeat
-                    end try
-                end repeat
-            end if
-            if targetDir is not "" then
-                repeat with w in windows
-                    try
-                        repeat with t in tabs of w
-                            try
-                                if ((name of t as text) contains targetDir) or (custom title of t contains targetDir) then
-                                    if miniaturized of w then set miniaturized of w to false
-                                    set selected tab of w to t
-                                    set index of w to 1
-                                    return "ok"
-                                end if
-                            end try
-                        end repeat
-                    end try
-                end repeat
-            end if
-        end tell
-        return "none"
-        """
+        let script = buildTerminalAppScript(
+            tty: trimmedTty,
+            cwd: trimmedCwd,
+            projectName: trimmedProject,
+            agentKeywords: agentMatchKeywords(for: agentType)
+        )
         return await runOsascriptBool(script)
     }
 
@@ -3047,6 +4519,56 @@ private enum TerminalTabActivator {
         }
         let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return text == "ok"
+    }
+
+    private static func makeTildePath(cwd: String, home: String) -> String {
+        guard !cwd.isEmpty else { return "" }
+        if cwd == home { return "~" }
+        if !home.isEmpty && cwd.hasPrefix(home + "/") {
+            return "~" + String(cwd.dropFirst(home.count))
+        }
+        return ""
+    }
+
+    private static func appleScriptStringListLiteral(_ items: [String]) -> String {
+        if items.isEmpty { return "{}" }
+        let quoted = items.map { "\"\(escapeAppleScript($0))\"" }
+        return "{\(quoted.joined(separator: ", "))}"
+    }
+
+    private static func appleScriptBoundaryHelpers() -> String {
+        """
+        on trimTrailingSlash(p)
+            set s to p
+            repeat while (length of s) > 1 and s ends with "/"
+                set s to text 1 thru -2 of s
+            end repeat
+            return s
+        end trimTrailingSlash
+
+        on isBoundaryChar(ch)
+            if ch is "" then return true
+            return ("abcdefghijklmnopqrstuvwxyz0123456789_-" does not contain ch)
+        end isBoundaryChar
+
+        on hasBoundaryToken(haystackText, tokenText)
+            if tokenText is "" or haystackText is "" then return false
+            set searchText to haystackText
+            set tokenLen to length of tokenText
+            repeat
+                set pos to offset of tokenText in searchText
+                if pos = 0 then return false
+                set beforeChar to ""
+                if pos > 1 then set beforeChar to character (pos - 1) of searchText
+                set afterPos to pos + tokenLen
+                set afterChar to ""
+                if afterPos <= (length of searchText) then set afterChar to character afterPos of searchText
+                if my isBoundaryChar(beforeChar) and my isBoundaryChar(afterChar) then return true
+                if (length of searchText) <= pos then return false
+                set searchText to text (pos + 1) thru -1 of searchText
+            end repeat
+        end hasBoundaryToken
+        """
     }
 
     private static func stripTrailingSlashes(_ path: String) -> String {

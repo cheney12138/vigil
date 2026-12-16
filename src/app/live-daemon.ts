@@ -80,6 +80,7 @@ import {
   FileRemoteNotifyConfigStore,
   defaultNotifyConfigPath,
 } from '../adapters/notifier/notify-config-store.js';
+import { HygieneSnoozeStore } from '../adapters/hygiene/hygiene-snooze-store.js';
 import type { WebSocketFactory } from '../adapters/notifier/dingtalk-stream-bridge.js';
 import { WebhookOutboundNotifier } from '../adapters/notifier/webhook-notifier.js';
 import type {
@@ -140,6 +141,8 @@ import type {
   HandbookStorePort,
   HarnessWorkshopSnapshot,
   HeadlessControlActionResult,
+  HygieneSnoozeMode,
+  HygieneSnoozeStorePort,
   ImmuneTraceStorePort,
   InteractionRequest,
   InteractionResponse,
@@ -791,6 +794,10 @@ export interface LiveDaemonOptions {
   readonly runtimeStateStore?: RuntimeStateStore | null;
   /** Optional file path to create a RuntimeStateStore when `runtimeStateStore` is not passed. */
   readonly runtimeStateFilePath?: string;
+  /** Optional persistent hygiene snooze/suppression store (`null` forces memory-only). */
+  readonly hygieneSnoozeStore?: HygieneSnoozeStorePort | null;
+  /** Optional file path for the hygiene snooze store when `hygieneSnoozeStore` is not passed. */
+  readonly hygieneSnoozeFilePath?: string;
   /** Optional SourceRegistry for periodic `verifyAndRepairHooks()` checks. */
   readonly sourceRegistry?: Pick<SourceRegistry, 'verifyAndRepairHooks'>;
   /** Optional override for periodic hook verification interval in ms (defaults to 5 minutes). */
@@ -1144,6 +1151,7 @@ export class LiveDaemon {
   private readonly records = new Map<string, SessionRecord>();
   private readonly bySessionId = new Map<string, string>();
   private readonly bySourcePath = new Map<string, string>();
+  private readonly beaconFirstSeenAt = new Map<string, number>();
   private readonly stallTimeoutMs: number;
   private readonly thinkingStallTimeoutMs: number;
   private readonly useCommandSlo: boolean;
@@ -1165,6 +1173,7 @@ export class LiveDaemon {
   private readonly trapTracker: TrapLookupTracker | undefined;
   private readonly immuneTraceCoordinator: ImmuneTraceCoordinator;
   private readonly footprintTracker: SessionFootprintTracker;
+  private readonly hygieneSnoozeStore: HygieneSnoozeStorePort;
   private readonly runtimeStateStore: RuntimeStateStore | undefined;
   private readonly restoredRuntimeSessions = new Map<string, PersistedRuntimeSessionEntry>();
   private readonly codexDesktopThreadsByKey = new Map<string, CodexDesktopThreadRecord>();
@@ -1624,6 +1633,38 @@ export class LiveDaemon {
       onLog: (message) => this.log(message),
     });
 
+    if (options.hygieneSnoozeStore === null) {
+      this.hygieneSnoozeStore = new HygieneSnoozeStore({
+        memoryOnly: true,
+        now: () => this.now(),
+      });
+    } else if (options.hygieneSnoozeStore !== undefined) {
+      this.hygieneSnoozeStore = options.hygieneSnoozeStore;
+    } else if (nonEmpty(options.hygieneSnoozeFilePath) !== undefined) {
+      this.hygieneSnoozeStore = new HygieneSnoozeStore({
+        filePath: nonEmpty(options.hygieneSnoozeFilePath)!,
+        now: () => this.now(),
+        onError: (error) => this.log(`hygieneSnoozeStore error: ${errorMessage(error)}`),
+      });
+    } else if (nonEmpty(options.homeDir) !== undefined) {
+      this.hygieneSnoozeStore = new HygieneSnoozeStore({
+        homeDir: nonEmpty(options.homeDir)!,
+        now: () => this.now(),
+        onError: (error) => this.log(`hygieneSnoozeStore error: ${errorMessage(error)}`),
+      });
+    } else if (nonEmpty(options.vigilRoot) !== undefined) {
+      this.hygieneSnoozeStore = new HygieneSnoozeStore({
+        filePath: join(nonEmpty(options.vigilRoot)!, 'hygiene-snooze.json'),
+        now: () => this.now(),
+        onError: (error) => this.log(`hygieneSnoozeStore error: ${errorMessage(error)}`),
+      });
+    } else {
+      this.hygieneSnoozeStore = new HygieneSnoozeStore({
+        now: () => this.now(),
+        onError: (error) => this.log(`hygieneSnoozeStore error: ${errorMessage(error)}`),
+      });
+    }
+
     if (options.runtimeStateStore === null) {
       this.runtimeStateStore = undefined;
     } else if (options.runtimeStateStore !== undefined) {
@@ -1960,8 +2001,25 @@ export class LiveDaemon {
       },
       onOrchestratorPostComment: (req) => this.handleOrchestratorPostComment(req),
       onImmuneTraceGet: (req) => this.immuneTraceCoordinator.getTrace(req.traceId),
-      onImmuneTraceFeedback: (req) =>
-        this.immuneTraceCoordinator.submitFeedback(req.traceId, req.feedback, req.note),
+      onImmuneTraceFeedback: (req) => {
+        const res = this.immuneTraceCoordinator.submitFeedback(
+          req.traceId,
+          req.feedback,
+          req.note,
+        );
+        if (res.ok && req.feedback === 'false_positive') {
+          const trace = this.immuneTraceCoordinator.getTrace(req.traceId);
+          const targetSessionId =
+            trace?.category === 'hygiene' ? nonEmpty(trace.sessionId) : undefined;
+          if (targetSessionId !== undefined) {
+            this.persistHygieneSuppressionForSession(targetSessionId, {
+              mode: 'false_positive',
+            });
+            this.broadcastSnapshot();
+          }
+        }
+        return res;
+      },
       onImmuneAuditSummary: (req) => this.immuneTraceCoordinator.getAuditSummary(req.sinceDays),
       onContextAblationScan: ({ windowDays }) =>
         this.contextAblationAdapter.scan({
@@ -1973,6 +2031,7 @@ export class LiveDaemon {
         this.contextAblationAdapter.restoreAsset(assetId),
       onHygieneSessionAudit: ({ sinceDays }) =>
         this.immuneTraceCoordinator.getHygieneSessionAudit(sinceDays),
+      onHygieneSnooze: (req) => this.handleHygieneSnooze(req),
       onFlightTimelineList: async (req) => {
         if (this.checkpointTracker === undefined) {
           return assembleFlightTimeline({
@@ -2699,6 +2758,9 @@ export class LiveDaemon {
             idleBudgetStatus: snap.idleBudgetStatus,
             liveDistillPrompts: snap.livePrompts,
             unreadCandidateCount: snap.unreadCandidateCount,
+            ...(snap.unreadCandidateIds === undefined
+              ? {}
+              : { unreadCandidateIds: snap.unreadCandidateIds }),
             ...(snap.observability === undefined
               ? {}
               : { distilledObservability: snap.observability }),
@@ -2951,9 +3013,117 @@ export class LiveDaemon {
     const workspaces = this.immuneTraceCoordinator.decorateWorkspacesWithTopologyTraces(
       hygieneDecorated,
     );
+    this.recordShownHygieneCompletionPeeks(workspaces);
     this.recordWorkspaceTraces(workspaces);
     this.observeOutboundNotifySignals(workspaces);
     return workspaces;
+  }
+
+  private handleHygieneSnooze(req: {
+    readonly sessionId: string;
+    readonly mode: HygieneSnoozeMode;
+    readonly turns?: number;
+    readonly durationMs?: number;
+    readonly contextFillRatio?: number;
+    readonly traceId?: string;
+  }): { readonly ok: boolean; readonly error?: string } {
+    const sessionId = nonEmpty(req.sessionId);
+    if (sessionId === undefined) {
+      return { ok: false, error: '缺少有效的 sessionId' };
+    }
+
+    if (req.mode === 'clear') {
+      this.hygieneSnoozeStore.clear(sessionId);
+      this.broadcastSnapshot();
+      return { ok: true };
+    }
+
+    this.persistHygieneSuppressionForSession(sessionId, {
+      mode: req.mode,
+      ...(req.turns === undefined ? {} : { turns: req.turns }),
+      ...(req.durationMs === undefined ? {} : { durationMs: req.durationMs }),
+      ...(req.contextFillRatio === undefined ? {} : { contextFillRatio: req.contextFillRatio }),
+    });
+
+    const cleanTraceId = nonEmpty(req.traceId);
+    if (req.mode === 'false_positive' && cleanTraceId !== undefined) {
+      this.immuneTraceCoordinator.submitFeedback(cleanTraceId, 'false_positive');
+    }
+
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  private persistHygieneSuppressionForSession(
+    sessionId: string,
+    opts: {
+      readonly mode: 'session' | 'false_positive' | 'cooldown';
+      readonly turns?: number;
+      readonly durationMs?: number;
+      readonly contextFillRatio?: number;
+    },
+  ): void {
+    const nowMs = this.now();
+    const record = this.findRecord(sessionId);
+    const projection = record?.engine.getProjection();
+    const telemetry = projection?.hygieneTelemetry;
+    const turnCount = telemetry?.turnCount ?? projection?.summary.totalTurns ?? 0;
+    const compactionCount = telemetry?.compactionCount ?? projection?.summary.compactionCount ?? 0;
+    const contextFillRatio = opts.contextFillRatio ?? telemetry?.contextFillRatio;
+
+    if (opts.mode === 'cooldown') {
+      const turns =
+        opts.turns !== undefined && Number.isFinite(opts.turns) && opts.turns > 0
+          ? Math.trunc(opts.turns)
+          : 10;
+      const durationMs =
+        opts.durationMs !== undefined && Number.isFinite(opts.durationMs) && opts.durationMs > 0
+          ? Math.trunc(opts.durationMs)
+          : 1_800_000;
+      this.hygieneSnoozeStore.setSnooze(sessionId, {
+        mode: 'cooldown',
+        suppressedAt: nowMs,
+        suppressedAtTurn: turnCount,
+        ...(contextFillRatio === undefined ? {} : { suppressedContextRatio: contextFillRatio }),
+        untilTurn: turnCount + turns,
+        untilTs: nowMs + durationMs,
+        compactionCountAtSuppression: compactionCount,
+      });
+      return;
+    }
+
+    this.hygieneSnoozeStore.setSnooze(sessionId, {
+      mode: opts.mode,
+      suppressedAt: nowMs,
+      suppressedAtTurn: turnCount,
+      ...(contextFillRatio === undefined ? {} : { suppressedContextRatio: contextFillRatio }),
+      compactionCountAtSuppression: compactionCount,
+    });
+  }
+
+  private recordShownHygieneCompletionPeeks(workspaces: readonly WorkspaceSummary[]): void {
+    for (const workspace of workspaces) {
+      if (!this.isWorkspaceFocused(workspace)) {
+        continue;
+      }
+      for (const wave of workspace.waves) {
+        const hygiene = wave.sessionHygiene;
+        if (hygiene?.decision?.surfaces.completionPeek !== true) {
+          continue;
+        }
+        const existing = this.hygieneSnoozeStore.get(hygiene.sessionId);
+        if ((existing?.completionPeekShownCount ?? 0) >= 1) {
+          continue;
+        }
+        this.hygieneSnoozeStore.recordCompletionPeekShown(hygiene.sessionId, {
+          turnCount: hygiene.turnCount,
+          compactionCount: hygiene.compactionCount,
+          ...(hygiene.contextFillRatio !== undefined
+            ? { contextFillRatio: hygiene.contextFillRatio }
+            : {}),
+        });
+      }
+    }
   }
 
   private buildVisibleWorkspaces(limitToCap: boolean): readonly WorkspaceSummary[] {
@@ -2985,6 +3155,7 @@ export class LiveDaemon {
         ? {}
         : { historicalTrapByCwd: this.trapTracker.getHistoricalTrapMap() }),
       sessionFootprintBySessionId: this.footprintTracker.getFootprintMap(),
+      hygieneSuppressionMap: this.hygieneSnoozeStore.getMap(),
       ...this.getEffectivePendingSteeringMaps(),
       coldCacheAlertEnabled: this.coldCacheAlertEnabled,
     });
@@ -3468,9 +3639,11 @@ export class LiveDaemon {
     return this.collectPeerSessionMutations({
       cwd: request.cwd,
       ...(requestSessionId !== undefined ? { excludeSessionIds: [requestSessionId] } : {}),
+      ...(requestSessionId !== undefined ? { requestSessionId } : {}),
       includeRecentNonRunning: false,
       excludeChildSessions: false,
       resolveRelativeAgainstCwd: false,
+      onlyRecentMutations: true,
     });
   }
 
@@ -3486,6 +3659,7 @@ export class LiveDaemon {
       includeRecentNonRunning: true,
       excludeChildSessions: true,
       resolveRelativeAgainstCwd: true,
+      onlyRecentMutations: false,
     });
     const siblingPaths =
       this.checkpointTracker?.collectSiblingObservedFiles({
@@ -3513,9 +3687,11 @@ export class LiveDaemon {
   private collectPeerSessionMutations(params: {
     readonly cwd: string;
     readonly excludeSessionIds?: readonly string[];
+    readonly requestSessionId?: string;
     readonly includeRecentNonRunning: boolean;
     readonly excludeChildSessions: boolean;
     readonly resolveRelativeAgainstCwd: boolean;
+    readonly onlyRecentMutations?: boolean;
   }): readonly ActivePeerMutation[] {
     const now = this.now();
     const requestCwdKey = normalizeCwdKey(params.cwd);
@@ -3524,6 +3700,11 @@ export class LiveDaemon {
         .map((id) => nonEmpty(id))
         .filter((id): id is string => id !== undefined),
     );
+    const onlyRecent = params.onlyRecentMutations === true;
+    const requestRecord =
+      params.requestSessionId !== undefined ? this.findRecord(params.requestSessionId) : undefined;
+    const requestStartedAt =
+      requestRecord !== undefined ? this.sessionStartedAt(requestRecord) : undefined;
     const peers: ActivePeerMutation[] = [];
 
     for (const record of this.records.values()) {
@@ -3571,10 +3752,47 @@ export class LiveDaemon {
         continue;
       }
 
+      const isAncestorOfRequester =
+        onlyRecent && requestRecord !== undefined && this.isSessionAncestor(record, requestRecord);
+      const shouldIncludeRecentFile = (rawPath: string | undefined): boolean => {
+        if (!onlyRecent) {
+          return true;
+        }
+        const normKey = normalizePathKey(record.cwd, rawPath);
+        if (normKey === undefined) {
+          return false;
+        }
+        const mutatedAt = this.latestFileMutationTs(record, normKey);
+        if (mutatedAt !== undefined) {
+          if (now - mutatedAt > FILE_CONFLICT_WINDOW_MS) {
+            return false;
+          }
+          if (
+            isAncestorOfRequester &&
+            requestStartedAt !== undefined &&
+            mutatedAt < requestStartedAt
+          ) {
+            return false;
+          }
+          return true;
+        }
+        if (
+          isAncestorOfRequester &&
+          requestStartedAt !== undefined &&
+          record.lastActivityAt < requestStartedAt
+        ) {
+          return false;
+        }
+        return latestTurn?.isRunning === true || now - record.lastActivityAt <= FILE_CONFLICT_WINDOW_MS;
+      };
+
       const mutatedFiles: string[] = [];
-      const addMutatedFile = (rawPath: string | undefined): void => {
+      const addMutatedFile = (rawPath: string | undefined, enforceRecency = true): void => {
         const trimmed = nonEmpty(rawPath);
         if (trimmed === undefined) {
+          return;
+        }
+        if (enforceRecency && !shouldIncludeRecentFile(trimmed)) {
           return;
         }
         const normalized =
@@ -3604,11 +3822,11 @@ export class LiveDaemon {
       }
 
       if (record.activeTool !== undefined && isMutatingFileTool(record.activeTool.toolName)) {
-        addMutatedFile(resolvePendingTargetPath(record) ?? record.activeTool.detail);
+        addMutatedFile(resolvePendingTargetPath(record) ?? record.activeTool.detail, false);
       }
       for (const fact of record.pendingToolCalls.values()) {
         if (fact.category === 'mutate' || isMutatingFileTool(fact.tool)) {
-          addMutatedFile(fact.targetPath);
+          addMutatedFile(fact.targetPath, false);
         }
       }
       for (const [pathKey, touches] of this.recentFileTouches) {
@@ -3616,10 +3834,13 @@ export class LiveDaemon {
           touches.some(
             (entry) =>
               now - entry.ts <= FILE_CONFLICT_WINDOW_MS &&
-              (entry.sessionId === record.sessionId || record.aliases.has(entry.sessionId)),
+              (entry.sessionId === record.sessionId || record.aliases.has(entry.sessionId)) &&
+              (!isAncestorOfRequester ||
+                requestStartedAt === undefined ||
+                entry.ts >= requestStartedAt),
           )
         ) {
-          addMutatedFile(pathKey);
+          addMutatedFile(pathKey, false);
         }
       }
 
@@ -5106,13 +5327,127 @@ export class LiveDaemon {
     this.recentFileTouches.set(normPath, updated);
   }
 
+  private isSessionAncestor(ancestor: SessionRecord, descendant: SessionRecord): boolean {
+    if (
+      ancestor.key === descendant.key ||
+      ancestor.sessionId === descendant.sessionId ||
+      ancestor.aliases.has(descendant.sessionId)
+    ) {
+      return false;
+    }
+    const visited = new Set<string>([descendant.key]);
+    let current: SessionRecord | undefined = descendant;
+    for (let depth = 0; depth < 16 && current !== undefined; depth += 1) {
+      const parentId = nonEmpty(current.parentSessionId);
+      if (parentId === undefined) {
+        return false;
+      }
+      if (parentId === ancestor.sessionId || ancestor.aliases.has(parentId)) {
+        return true;
+      }
+      const parent = this.findRecord(parentId);
+      if (parent === undefined) {
+        return false;
+      }
+      if (parent.key === ancestor.key) {
+        return true;
+      }
+      if (visited.has(parent.key)) {
+        return false;
+      }
+      visited.add(parent.key);
+      current = parent;
+    }
+    return false;
+  }
+
+  private sessionStartedAt(record: SessionRecord): number | undefined {
+    const projection = record.engine.getProjection();
+    let earliest: number | undefined;
+    const consider = (ts: number | undefined): void => {
+      if (ts !== undefined && Number.isFinite(ts)) {
+        earliest = earliest === undefined ? ts : Math.min(earliest, ts);
+      }
+    };
+    for (const turn of projection.turns ?? []) {
+      consider(turn.startedAt);
+    }
+    for (const episode of projection.episodes) {
+      consider(episode.startedAt);
+    }
+    consider(record.activeTool?.startedAt);
+    for (const fact of record.pendingToolCalls.values()) {
+      consider(fact.ts);
+    }
+    consider(this.beaconFirstSeenAt.get(record.key));
+    return earliest;
+  }
+
+  private latestFileMutationTs(record: SessionRecord, normPath: string): number | undefined {
+    let latest: number | undefined;
+    const consider = (ts: number | undefined): void => {
+      if (ts !== undefined && Number.isFinite(ts)) {
+        latest = latest === undefined ? ts : Math.max(latest, ts);
+      }
+    };
+
+    const touches = this.recentFileTouches.get(normPath);
+    if (touches !== undefined) {
+      for (const entry of touches) {
+        if (entry.sessionId === record.sessionId || record.aliases.has(entry.sessionId)) {
+          consider(entry.ts);
+        }
+      }
+    }
+
+    if (record.activeTool !== undefined && isMutatingFileTool(record.activeTool.toolName)) {
+      const activeTarget = resolvePendingTargetPath(record) ?? record.activeTool.detail;
+      if (activeTarget !== undefined && normalizePathKey(record.cwd, activeTarget) === normPath) {
+        consider(record.activeTool.startedAt);
+      }
+    }
+
+    for (const fact of record.pendingToolCalls.values()) {
+      if (
+        (fact.category === 'mutate' || isMutatingFileTool(fact.tool)) &&
+        fact.targetPath !== undefined &&
+        normalizePathKey(record.cwd, fact.targetPath) === normPath
+      ) {
+        consider(fact.ts);
+      }
+    }
+
+    const projection = record.engine.getProjection();
+    const turns = projection.turns ?? [];
+    const latestTurn = turns.length > 0 ? turns[turns.length - 1] : undefined;
+    if (latestTurn?.fileLastMutatedAt !== undefined) {
+      for (const [rawPath, ts] of Object.entries(latestTurn.fileLastMutatedAt)) {
+        if (normalizePathKey(record.cwd, rawPath) === normPath) {
+          consider(ts);
+        }
+      }
+    } else if (latestTurn === undefined && projection.episodes.length > 0) {
+      for (const episode of projection.episodes) {
+        if (episode.fileLastMutatedAt !== undefined) {
+          for (const [rawPath, ts] of Object.entries(episode.fileLastMutatedAt)) {
+            if (normalizePathKey(record.cwd, rawPath) === normPath) {
+              consider(ts);
+            }
+          }
+        }
+      }
+    }
+
+    return latest;
+  }
+
   private findConflictingBusySession(
     currentRecord: SessionRecord,
     currentSessionId: string,
     normPath: string,
     now: number,
   ): SessionRecord | undefined {
-    const touches = this.recentFileTouches.get(normPath);
+    const currentStartedAt = this.sessionStartedAt(currentRecord);
     for (const other of this.records.values()) {
       if (
         other.key === currentRecord.key ||
@@ -5124,38 +5459,18 @@ export class LiveDaemon {
       if (!isBusyState(other.liveState)) {
         continue;
       }
-      if (
-        touches !== undefined &&
-        touches.some(
-          (entry) =>
-            now - entry.ts <= FILE_CONFLICT_WINDOW_MS &&
-            (entry.sessionId === other.sessionId || other.aliases.has(entry.sessionId)),
-        )
-      ) {
-        return other;
+      const otherFileMutatedAt = this.latestFileMutationTs(other, normPath);
+      if (otherFileMutatedAt === undefined || now - otherFileMutatedAt > FILE_CONFLICT_WINDOW_MS) {
+        continue;
       }
       if (
-        other.activeTool !== undefined &&
-        now - other.activeTool.startedAt <= FILE_CONFLICT_WINDOW_MS
+        this.isSessionAncestor(other, currentRecord) &&
+        currentStartedAt !== undefined &&
+        otherFileMutatedAt < currentStartedAt
       ) {
-        const activeTarget = resolvePendingTargetPath(other);
-        if (
-          activeTarget !== undefined &&
-          normalizePathKey(other.cwd, activeTarget) === normPath
-        ) {
-          return other;
-        }
+        continue;
       }
-      if (now - other.lastActivityAt <= FILE_CONFLICT_WINDOW_MS) {
-        const touchedFiles = other.engine.getProjection().summary.uniqueTouchedFiles;
-        if (
-          touchedFiles.some(
-            (filePath) => normalizePathKey(other.cwd, filePath) === normPath,
-          )
-        ) {
-          return other;
-        }
-      }
+      return other;
     }
     return undefined;
   }
@@ -6371,6 +6686,7 @@ export class LiveDaemon {
     }
     this.pendingBroadcastRecords.delete(record.key);
     this.lastBroadcastLiveStateByKey.delete(record.key);
+    this.beaconFirstSeenAt.delete(record.key);
     this.probeSeqByKey.delete(record.key);
     this.probeMetaByKey.delete(record.key);
     this.interactions.clearSessionAlwaysAllowed(record.sessionId);
@@ -6475,6 +6791,12 @@ export class LiveDaemon {
       event.sessionId,
       isSubagentBeaconOnParent && record.sourcePath !== undefined ? undefined : sessionPath,
     );
+    if (!isSubagentBeaconOnParent && Number.isFinite(event.ts) && event.ts > 0) {
+      const prevSeen = this.beaconFirstSeenAt.get(record.key);
+      if (prevSeen === undefined || event.ts < prevSeen) {
+        this.beaconFirstSeenAt.set(record.key, event.ts);
+      }
+    }
     this.hydrateRecordMetadata(record, event.sessionId);
     return record;
   }
@@ -6621,6 +6943,7 @@ export class LiveDaemon {
             checkpointInputByWaveId: this.checkpointTracker.getCheckpointInputByWaveIdMap(),
           }),
       sessionFootprintBySessionId: this.footprintTracker.getFootprintMap(),
+      hygieneSuppressionMap: this.hygieneSnoozeStore.getMap(),
     });
   }
 

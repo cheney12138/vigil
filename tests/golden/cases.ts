@@ -1233,10 +1233,10 @@ export const GOLDEN_CASES: readonly GoldenCase[] = [
     },
   },
 
-  // 14. Hygiene V4 high compaction count with clean 9.5% floor -> watch (NOT rollover_recommended)
+  // 14. Hygiene SSOT high compaction count with clean 9.5% floor -> healthy (NOT watch or rollover_recommended)
   {
     id: 'hygiene-v4-high-compaction-clean-floor',
-    title: 'High compaction (12x, 170 turns) with clean 9.5% floor and 98.6% cache stays at watch',
+    title: 'High compaction (12x, 170 turns) with clean 9.5% floor and 98.6% cache stays healthy',
     category: 'telemetry_hygiene',
     run: () => {
       const footprint: SessionDiskFootprint = {
@@ -1280,14 +1280,14 @@ export const GOLDEN_CASES: readonly GoldenCase[] = [
       };
     },
     expect: {
-      hygieneLevel: 'watch',
+      hygieneLevel: 'healthy',
     },
   },
 
-  // 15. Hygiene V4 multi-watch compound escalation (>250K ctx + >2.5x near-15s latency + >10 compactions + >50MB log) -> rollover_recommended
+  // 15. Hygiene SSOT orthogonal causal closure (280K/1M = 28% fill + 5.2% floor + 96% cache + 11 compactions + 58MB log) -> stays healthy (no multi_watch_compounded false positive)
   {
     id: 'hygiene-v4-multi-watch-compound-rollover',
-    title: 'Converged multi-watch session (>250K ctx + 2.7x 14.6s latency + 11 compactions + 58MB log) escalates cleanly to rollover_recommended',
+    title: 'Low-fill 1M session (28% fill, 5.2% floor, 96% cache, 11 compactions, 58MB log) stays healthy without multi-watch compound escalation',
     category: 'telemetry_hygiene',
     run: () => {
       const footprint: SessionDiskFootprint = {
@@ -1331,7 +1331,7 @@ export const GOLDEN_CASES: readonly GoldenCase[] = [
       };
     },
     expect: {
-      hygieneLevel: 'rollover_recommended',
+      hygieneLevel: 'healthy',
     },
   },
 

@@ -141,9 +141,11 @@ struct StatusBarPopoverActions {
 struct StatusBarPopoverView: View {
     let store: PulseStore
     let actions: StatusBarPopoverActions
+    let resourceMonitor: VigilResourceMonitor?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isMaintenanceExpanded: Bool
+    @State private var isResourceBreakdownExpanded: Bool
     @State private var isUpdateHovered = false
     @State private var isBannerHovered = false
     @State private var hoveredRowId: String?
@@ -151,16 +153,20 @@ struct StatusBarPopoverView: View {
     init(
         store: PulseStore,
         actions: StatusBarPopoverActions = StatusBarPopoverActions(),
-        initialMaintenanceExpanded: Bool = false
+        resourceMonitor: VigilResourceMonitor? = nil,
+        initialMaintenanceExpanded: Bool = false,
+        initialResourceExpanded: Bool = false
     ) {
         self.store = store
         self.actions = actions
+        self.resourceMonitor = resourceMonitor
         _isMaintenanceExpanded = State(initialValue: initialMaintenanceExpanded)
+        _isResourceBreakdownExpanded = State(initialValue: initialResourceExpanded)
     }
 
     // MARK: - Pure State Resolution (SSOT for UI & Unit Tests)
 
-    static func resolveLiveBanner(for store: PulseStore) -> StatusBarLiveBanner {
+    static func resolveLiveBanner(for store: PulseStore) -> StatusBarLiveBanner? {
         if !store.isConnected {
             return StatusBarLiveBanner(
                 title: "后台服务未连接",
@@ -180,114 +186,7 @@ struct StatusBarPopoverView: View {
             )
         }
 
-        if store.unreadDistillCandidateCount > 0 {
-            return StatusBarLiveBanner(
-                title: "经验提取发现 \(store.unreadDistillCandidateCount) 条新规则",
-                actionLabel: "去查看 ↗",
-                tone: .accent,
-                action: .openExperience
-            )
-        }
-
-        if !store.legacyAssetAuditFindings.isEmpty {
-            return StatusBarLiveBanner(
-                title: "\(store.legacyAssetAuditFindings.count) 条存量规则待复检",
-                actionLabel: "去查看 ↗",
-                tone: .warning,
-                action: .openLegacyAudit
-            )
-        }
-
-        if !store.assetCandidates.isEmpty {
-            return StatusBarLiveBanner(
-                title: "经验提取 · \(store.assetCandidates.count) 条待审规则",
-                actionLabel: "去审阅",
-                tone: .accentSubtle,
-                action: .openExperience
-            )
-        }
-
-        let busyWorkspaces = store.workspaces.filter {
-            $0.isBusy || $0.waves.contains(where: \.isRunning)
-        }
-        let redWorkspaces = busyWorkspaces.filter(\.hasVisibleRedAlert)
-        if !redWorkspaces.isEmpty {
-            return StatusBarLiveBanner(
-                title: "需关注 · \(redWorkspaces.count) 个项目异常",
-                actionLabel: "去查看 ↗",
-                tone: .alertRed,
-                action: .expandNotch
-            )
-        }
-
-        if !busyWorkspaces.isEmpty {
-            return StatusBarLiveBanner(
-                title: "运行中 · \(busyWorkspaces.count) 个项目",
-                actionLabel: "灵动岛 ↗",
-                tone: .healthy,
-                action: .expandNotch
-            )
-        }
-
-        let immuneReadyCount = store.immuneReadyCount
-        if immuneReadyCount > 0 && !store.isJitTriggerSnoozed(.immuneReady) {
-            return StatusBarLiveBanner(
-                title: "有 \(immuneReadyCount) 条保护规则已观察达标，可开启自动拦截",
-                actionLabel: "查看",
-                tone: .accentSubtle,
-                action: .openImmuneReady,
-                snoozeKind: .immuneReady
-            )
-        }
-
-        if let ablation = store.contextAblationSnapshot, !store.isJitTriggerSnoozed(.unusedRules) {
-            if ablation.zombieCount >= 3 && ablation.zombieEstimatedTokens >= 5_000 {
-                let formattedK = formatTokenShortK(ablation.zombieEstimatedTokens)
-                return StatusBarLiveBanner(
-                    title: "发现 \(ablation.zombieCount) 个长期未用指令文件，可省约 \(formattedK) Token",
-                    actionLabel: "查看",
-                    tone: .accentSubtle,
-                    action: .openUnusedRulesCleanup(.unused),
-                    snoozeKind: .unusedRules
-                )
-            }
-            if ablation.mechanicalCandidateCount >= 2 {
-                return StatusBarLiveBanner(
-                    title: "发现 \(ablation.mechanicalCandidateCount) 条可转为自动拦截的规则",
-                    actionLabel: "查看",
-                    tone: .accentSubtle,
-                    action: .openUnusedRulesCleanup(.convertible),
-                    snoozeKind: .unusedRules
-                )
-            }
-        }
-
-        let readySources = store.agentSources.filter {
-            $0.monitoringEnabled && ($0.detectedOnDisk || $0.activeSessionCount > 0)
-        }.count
-        if readySources > 0 {
-            return StatusBarLiveBanner(
-                title: "运行中 · 监听 \(readySources) 个工具",
-                actionLabel: "实时",
-                tone: .idle,
-                action: .none
-            )
-        }
-
-        return StatusBarLiveBanner(
-            title: "Vigil 就绪 · 等待任务",
-            actionLabel: "待命",
-            tone: .idle,
-            action: .none
-        )
-    }
-
-    private static func formatTokenShortK(_ tokens: Int) -> String {
-        let k = Double(max(0, tokens)) / 1000.0
-        if k >= 10 || abs(k - k.rounded()) < 0.05 {
-            return "\(Int(k.rounded()))k"
-        }
-        return String(format: "%.1fk", k)
+        return nil
     }
 
     // MARK: - Derived View State
@@ -577,44 +476,209 @@ struct StatusBarPopoverView: View {
         }
     }
 
-    // MARK: - Zone 2: 动态状态 / 新发现提示条
+    // MARK: - Zone 2: 关键状态提示条 / 实时系统资源监控
 
+    @ViewBuilder
     private var liveBannerZone: some View {
-        let banner = Self.resolveLiveBanner(for: store)
-        let style = bannerStyle(for: banner.tone)
-        let isInteractive = banner.action != .none
-        let shape = RoundedRectangle(cornerRadius: StatusBarPopoverLayout.bannerCornerRadius, style: .continuous)
+        if let banner = Self.resolveLiveBanner(for: store) {
+            let style = bannerStyle(for: banner.tone)
+            let isInteractive = banner.action != .none
+            let shape = RoundedRectangle(cornerRadius: StatusBarPopoverLayout.bannerCornerRadius, style: .continuous)
 
-        return Group {
-            if let snoozeKind = banner.snoozeKind, isInteractive {
-                jitSnoozableBannerContent(
-                    banner: banner,
-                    style: style,
-                    snoozeKind: snoozeKind,
-                    isHovered: isBannerHovered
-                )
-            } else if isInteractive {
-                Button {
-                    triggerBannerAction(banner.action)
-                } label: {
-                    liveBannerRowContent(banner: banner, style: style, isHovered: isBannerHovered)
+            Group {
+                if isInteractive {
+                    Button {
+                        triggerBannerAction(banner.action)
+                    } label: {
+                        liveBannerRowContent(banner: banner, style: style, isHovered: isBannerHovered)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .onHover { hovering in
+                        isBannerHovered = hovering
+                    }
+                } else {
+                    liveBannerRowContent(banner: banner, style: style, isHovered: false)
                 }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
-                .onHover { hovering in
-                    isBannerHovered = hovering
+            }
+            .background(
+                shape.fill(isBannerHovered && isInteractive ? style.hoverFill : style.fill)
+            )
+            .overlay(
+                shape.stroke(isBannerHovered && isInteractive ? style.hoverBorder : style.border, lineWidth: 1)
+            )
+        } else {
+            resourceMonitorBannerContent
+        }
+    }
+
+    private var resourceMonitorBannerContent: some View {
+        let snap = resourceMonitor?.snapshot
+        let shape = RoundedRectangle(cornerRadius: StatusBarPopoverLayout.bannerCornerRadius, style: .continuous)
+        let dotColor: Color = {
+            switch snap?.loadLevel {
+            case .light:
+                return PulsePalette.emerald
+            case .moderate:
+                return PulsePalette.amber
+            case .heavy:
+                return PulsePalette.coral
+            case nil:
+                return PulsePalette.secondaryText
+            }
+        }()
+        let cpuTint: Color = {
+            switch snap?.loadLevel {
+            case .moderate:
+                return PulsePalette.amber
+            case .heavy:
+                return PulsePalette.coral
+            case .light, nil:
+                return PulsePalette.secondaryText
+            }
+        }()
+        let memText = snap.map { VigilResourceSnapshot.formatMemory($0.totalMemoryBytes) } ?? "—"
+        let cpuText = snap.map { VigilResourceSnapshot.formatCpu($0.totalCpuPercent, hasSample: $0.hasCpuSample) } ?? "—"
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                    isResourceBreakdownExpanded.toggle()
                 }
-            } else {
-                liveBannerRowContent(banner: banner, style: style, isHovered: false)
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(dotColor.opacity(0.22))
+                            .frame(width: 12, height: 12)
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 6, height: 6)
+                    }
+
+                    Text(snap?.statusLabel ?? "后台轻载")
+                        .font(NotchTypography.rowPrimaryStrong)
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 4) {
+                        Text("内存 \(memText)")
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .lineLimit(1)
+
+                        Text("·")
+                            .font(NotchTypography.rowSecondaryMono)
+                            .foregroundStyle(PulsePalette.metaText)
+
+                        Text("CPU \(cpuText)")
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(cpuTint)
+                            .lineLimit(1)
+
+                        Image(systemName: isResourceBreakdownExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(PulsePalette.tertiaryText)
+                            .padding(.leading, 2)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .onHover { hovering in
+                isBannerHovered = hovering
+            }
+
+            if isResourceBreakdownExpanded {
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 0.5)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    resourceBreakdownRow(
+                        label: "灵动岛界面 (App)",
+                        memoryText: snap.map { VigilResourceSnapshot.formatMemory($0.app.memoryBytes) } ?? "—",
+                        cpuText: snap.map { VigilResourceSnapshot.formatCpu($0.app.cpuPercent, hasSample: $0.hasCpuSample) } ?? "—"
+                    )
+
+                    if let daemon = snap?.daemon {
+                        resourceBreakdownRow(
+                            label: "后台守护进程 (Daemon)",
+                            memoryText: VigilResourceSnapshot.formatMemory(daemon.memoryBytes),
+                            cpuText: VigilResourceSnapshot.formatCpu(daemon.cpuPercent, hasSample: snap?.hasCpuSample ?? false)
+                        )
+                    } else {
+                        HStack(spacing: 6) {
+                            Text("后台守护进程 (Daemon)")
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 6)
+
+                            Text("未连接")
+                                .font(NotchTypography.rowSecondaryMono)
+                                .foregroundStyle(PulsePalette.metaText)
+                        }
+                    }
+
+                    Text("活动监视器同口径 · 仅打开面板时采样")
+                        .font(NotchTypography.microBadge)
+                        .foregroundStyle(PulsePalette.metaText)
+                        .padding(.top, 1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
             }
         }
         .background(
-            shape.fill(isBannerHovered && isInteractive ? style.hoverFill : style.fill)
+            shape.fill(Color.white.opacity(isBannerHovered ? 0.065 : 0.04))
         )
         .overlay(
-            shape.stroke(isBannerHovered && isInteractive ? style.hoverBorder : style.border, lineWidth: 1)
+            shape.stroke(Color.white.opacity(isBannerHovered ? 0.14 : 0.085), lineWidth: 1)
         )
+    }
+
+    private func resourceBreakdownRow(
+        label: String,
+        memoryText: String,
+        cpuText: String
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            HStack(spacing: 4) {
+                Text(memoryText)
+                    .font(NotchTypography.rowSecondaryMonoStrong)
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.bodyText)
+
+                Text("·")
+                    .font(NotchTypography.rowSecondaryMono)
+                    .foregroundStyle(PulsePalette.metaText)
+
+                Text(cpuText)
+                    .font(NotchTypography.rowSecondaryMono)
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.secondaryText)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
     }
 
     private func liveBannerRowContent(
@@ -657,90 +721,6 @@ struct StatusBarPopoverView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .contentShape(Rectangle())
-    }
-
-    private func jitSnoozableBannerContent(
-        banner: StatusBarLiveBanner,
-        style: (dot: Color, fill: Color, hoverFill: Color, border: Color, hoverBorder: Color, pillText: Color, pillFill: Color),
-        snoozeKind: JitTriggerKind,
-        isHovered: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                triggerBannerAction(banner.action)
-            } label: {
-                HStack(alignment: .top, spacing: 8) {
-                    ZStack {
-                        Circle()
-                            .fill(style.dot.opacity(0.22))
-                            .frame(width: 12, height: 12)
-                        Circle()
-                            .fill(style.dot)
-                            .frame(width: 6, height: 6)
-                    }
-                    .padding(.top, 3)
-
-                    Text(banner.title)
-                        .font(NotchTypography.rowPrimaryStrong)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.primaryText)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .focusEffectDisabled()
-            .onHover { hovering in
-                isBannerHovered = hovering
-            }
-
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-
-                Button {
-                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                        store.dismissJitTrigger(snoozeKind)
-                    }
-                } label: {
-                    Text("忽略 7 天")
-                        .font(NotchTypography.microBadge)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.06))
-                        )
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
-
-                Button {
-                    triggerBannerAction(banner.action)
-                } label: {
-                    Text(banner.actionLabel ?? "查看")
-                        .font(NotchTypography.rowSecondaryStrong)
-                        .foregroundStyle(isHovered ? PulsePalette.primaryText : style.pillText)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule()
-                                .fill(style.pillFill)
-                        )
-                        .fixedSize()
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
     }
 
     private func triggerBannerAction(_ action: StatusBarBannerAction) {

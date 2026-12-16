@@ -10,7 +10,7 @@
 // ============================================================================
 
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,6 +51,7 @@ import { normalizeSmartflowAgent } from './harness-adoption-recorder.js';
 
 export interface HarnessWorkshopServiceOptions {
   readonly dbPath?: string;
+  readonly dismissedStatePath?: string;
   readonly days?: number;
   readonly minSamples?: number;
   readonly cliPath?: string;
@@ -1071,6 +1072,8 @@ export class HarnessWorkshopService {
   private readonly resolveRulePinnedToTop: (
     sourceId: HarnessPackSourceId,
   ) => boolean;
+  private readonly dismissedStatePath: string | undefined;
+  private readonly dismissedKeys = new Set<string>();
   private snapshot: HarnessWorkshopSnapshot;
   private inFlightRefresh: Promise<HarnessWorkshopSnapshot> | undefined;
 
@@ -1083,7 +1086,49 @@ export class HarnessWorkshopService {
       options.resolvePlaybooksForSource ?? defaultResolvePlaybooksForSource;
     this.resolveRulePinnedToTop =
       options.resolveRulePinnedToTopForSource ?? defaultResolveRulePinnedToTopForSource;
+    this.dismissedStatePath = this.resolveDismissedStatePath();
+    this.loadDismissedKeys();
     this.snapshot = this.buildEmptySnapshot('idle', this.defaultDays);
+  }
+
+  markPlaybookDismissed(
+    sourceId: HarnessPackSourceId,
+    playbookId?: HarnessPlaybookId,
+  ): void {
+    const targets =
+      playbookId !== undefined
+        ? [playbookId]
+        : HARNESS_PLAYBOOK_CATALOG.map((meta) => meta.id);
+    let changed = false;
+    for (const id of targets) {
+      const key = this.dismissedKey(sourceId, id);
+      if (!this.dismissedKeys.has(key)) {
+        this.dismissedKeys.add(key);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persistDismissedKeys();
+    }
+  }
+
+  clearPlaybookDismissed(
+    sourceId: HarnessPackSourceId,
+    playbookId?: HarnessPlaybookId,
+  ): void {
+    const targets =
+      playbookId !== undefined
+        ? [playbookId]
+        : HARNESS_PLAYBOOK_CATALOG.map((meta) => meta.id);
+    let changed = false;
+    for (const id of targets) {
+      if (this.dismissedKeys.delete(this.dismissedKey(sourceId, id))) {
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persistDismissedKeys();
+    }
   }
 
   getSnapshot(): HarnessWorkshopSnapshot {
@@ -1308,6 +1353,78 @@ export class HarnessWorkshopService {
     return join(homedir(), '.smartflow', 'trace.db');
   }
 
+  private resolveDismissedStatePath(): string | undefined {
+    const explicit = this.options.dismissedStatePath?.trim();
+    if (explicit !== undefined && explicit.length > 0) {
+      return explicit;
+    }
+    if (this.options.auditRunner !== undefined) {
+      return undefined;
+    }
+    return join(dirname(this.resolveDbPath()), 'harness-dismissed-playbooks.json');
+  }
+
+  private dismissedKey(
+    sourceId: HarnessPackSourceId,
+    playbookId: HarnessPlaybookId,
+  ): string {
+    return `${sourceId}::${playbookId}`;
+  }
+
+  private isPlaybookDismissed(
+    sourceId: HarnessPackSourceId,
+    playbookId: HarnessPlaybookId,
+  ): boolean {
+    return this.dismissedKeys.has(this.dismissedKey(sourceId, playbookId));
+  }
+
+  private loadDismissedKeys(): void {
+    if (this.dismissedStatePath === undefined || !existsSync(this.dismissedStatePath)) {
+      return;
+    }
+    try {
+      const raw = readFileSync(this.dismissedStatePath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      const entries = Array.isArray(parsed)
+        ? parsed
+        : parsed !== null &&
+            typeof parsed === 'object' &&
+            Array.isArray((parsed as { dismissed?: unknown }).dismissed)
+          ? (parsed as { dismissed: unknown[] }).dismissed
+          : [];
+      for (const entry of entries) {
+        if (typeof entry === 'string' && entry.includes('::')) {
+          this.dismissedKeys.add(entry);
+        }
+      }
+    } catch (error) {
+      this.options.onLog?.(
+        `HarnessWorkshop 读取撤回记录失败（已忽略）：${errorMessage(error)}`,
+      );
+    }
+  }
+
+  private persistDismissedKeys(): void {
+    if (this.dismissedStatePath === undefined) {
+      return;
+    }
+    try {
+      mkdirSync(dirname(this.dismissedStatePath), { recursive: true });
+      const payload = `${JSON.stringify(
+        { version: 1, dismissed: [...this.dismissedKeys].sort() },
+        null,
+        2,
+      )}\n`;
+      const tmpPath = `${this.dismissedStatePath}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmpPath, payload, 'utf8');
+      renameSync(tmpPath, this.dismissedStatePath);
+    } catch (error) {
+      this.options.onLog?.(
+        `HarnessWorkshop 持久化撤回记录失败：${errorMessage(error)}`,
+      );
+    }
+  }
+
   private readEnabledMap(): Map<HarnessPackSourceId, ReadonlySet<HarnessPlaybookId>> {
     const enabledBySource = new Map<HarnessPackSourceId, ReadonlySet<HarnessPlaybookId>>();
     for (const sourceId of HARNESS_PACK_SUPPORTED_SOURCES) {
@@ -1338,16 +1455,45 @@ export class HarnessWorkshopService {
         const sourceId = agentState.sourceId as HarnessPackSourceId;
         const enabled = enabledBySource.get(sourceId)?.has(item.id) ?? false;
         const nextPinned = enabled ? (pinnedBySource.get(sourceId) ?? false) : undefined;
-        if (enabled === agentState.enabled && nextPinned === agentState.rulePinnedToTop) {
+        if (agentState.enabled && !enabled) {
+          this.markPlaybookDismissed(sourceId, item.id);
+        }
+        const shouldSuppressRecommend =
+          this.isPlaybookDismissed(sourceId, item.id) ||
+          agentState.abVerdict === 'rollback_recommended';
+        const hasRecommendFields =
+          agentState.recommended === true || agentState.recommendReason !== undefined;
+        const suppressChanged = shouldSuppressRecommend && hasRecommendFields;
+
+        if (
+          enabled === agentState.enabled &&
+          nextPinned === agentState.rulePinnedToTop &&
+          !suppressChanged
+        ) {
           return agentState;
         }
         itemChanged = true;
         changed = true;
-        const { rulePinnedToTop: _prevPinned, ...rest } = agentState;
+        const {
+          rulePinnedToTop: _prevPinned,
+          recommended: _prevRecommended,
+          recommendReason: _prevRecommendReason,
+          ...rest
+        } = agentState;
         return {
           ...rest,
           enabled,
           ...(nextPinned !== undefined ? { rulePinnedToTop: nextPinned } : {}),
+          ...(shouldSuppressRecommend
+            ? {}
+            : {
+                ...(agentState.recommended !== undefined
+                  ? { recommended: agentState.recommended }
+                  : {}),
+                ...(agentState.recommendReason !== undefined
+                  ? { recommendReason: agentState.recommendReason }
+                  : {}),
+              }),
         };
       });
       return itemChanged ? { ...item, agents: nextAgents } : item;
@@ -1403,8 +1549,12 @@ export class HarnessWorkshopService {
       const pbEv = playbookEvalByKey.get(`${normAgent}::${playbookId}`);
       const legacyEv = useLegacyFallback ? legacyEvaluationByAgent.get(normAgent) : undefined;
       const rec = recommendBySource?.get(sourceId);
+      const suppressRecommend =
+        this.isPlaybookDismissed(sourceId, playbookId) ||
+        pbEv?.verdict === 'rollback_recommended' ||
+        (pbEv === undefined && legacyEv?.verdict === 'rollback_recommended');
       const recFields =
-        rec?.recommended === true
+        !suppressRecommend && rec?.recommended === true
           ? {
               recommended: true,
               ...(rec.recommendReason !== undefined

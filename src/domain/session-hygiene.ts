@@ -2,31 +2,40 @@ import type {
   ArchivedHygieneBaseline,
   ArchivedHygieneCacheSample,
   FactEvent,
+  HygieneDecisionSeverity,
+  HygieneGuidanceTier,
+  HygieneRecommendedAction,
+  HygieneSuppressedReason,
   RuleAlert,
   SessionDiskFootprint,
+  SessionHygieneCopy,
+  SessionHygieneDecision,
+  SessionHygieneEvidenceLine,
   SessionHygieneLevel,
   SessionHygieneReason,
   SessionHygieneReasonCode,
   SessionHygieneReport,
+  SessionHygieneSuppressionInput,
+  SessionHygieneSurfaceFlags,
   SessionHygieneTelemetry,
   TurnProjection,
 } from './types.js';
-import { lookupModelSpec } from './wave-telemetry.js';
+import { resolveEffectiveContextWindow } from './wave-telemetry.js';
 
 /**
- * Pure 0-token Evidence-First V4 Session Hygiene domain engine (Layer 2).
+ * Pure 0-token Orthogonal Causal Session Hygiene SSOT engine (Layer 2).
  *
  * Strictly pure: no Node I/O, no clocks, no adapters, no LLMs, no agent-specific branching.
  *
- * Core principle:
- * - Tier A (Hard Rollover Triggers -> `alert` / `rollover_recommended`): only objective
- *   communication/payload/latency degradations that opening `/new` actually fixes.
- * - Tier B (Soft Diagnostics -> `watch` max): subjective longevity/size proxies
- *   (`compaction_count_high`, `disk_footprint_bloat`) NEVER emit standalone `rollover_recommended`.
- * - Multi-Watch Compound Escalation (`multi_watch_compounded`): when multiple active
- *   degradation `watch` signals converge (anchored by objective Tier A signals and excluding
- *   passive `idle_cache_cold`), escalate smoothly to `rollover_recommended` to prevent
- *   single-metric boundary flickering (e.g. latency hovering 0.4s below the 15s hard cutoff).
+ * Core Causal Closure Axiom:
+ * - Reversible payload pressure (D1: context fill / active images -> `/compact`) can NEVER
+ *   escalate across categories into `new_session`, regardless of how many collinear symptoms
+ *   or historical `compactionCount` ticks accumulate.
+ * - Only physical `/compact` failure (D2: unshrinkable floor saturation, D3a: intra-burst
+ *   prefix cache destruction with high floor / post-compaction recurrence, D3b: high-context
+ *   or post-compaction unresolved error loop) can recommend `new_session`.
+ * - Disk footprint (`SessionDiskFootprint`) is passed through solely for temp-file cleanup
+ *   and NEVER alters context `/compact` vs `new_session` decisions.
  */
 
 export interface SessionHygieneThresholds {
@@ -50,10 +59,10 @@ export interface SessionHygieneThresholds {
 export const DEFAULT_SESSION_HYGIENE_THRESHOLDS: SessionHygieneThresholds = {
   watchCompactionCount: 4,
   rolloverCompactionCountWithFloor: 3,
-  watchPostCompactionFloorRatio: 0.35,
-  rolloverPostCompactionFloorRatio: 0.45,
+  watchPostCompactionFloorRatio: 0.40,
+  rolloverPostCompactionFloorRatio: 0.50,
   watchContextFillRatio: 0.80,
-  rolloverContextFillRatio: 0.90,
+  rolloverContextFillRatio: 0.85,
   watchFootprintBytes: 80 * 1024 * 1024,
   rolloverFootprintBytesHard: 140 * 1024 * 1024,
   rolloverFootprintBytesWithTurns: 65 * 1024 * 1024,
@@ -69,63 +78,60 @@ const DEFAULT_WINDOW_TOKENS = 200_000;
 const LIGHTWEIGHT_CHECKPOINT_MAX_TOKENS = 40_000;
 const LIGHTWEIGHT_CHECKPOINT_MAX_RATIO = 0.20;
 
-const CACHE_IDLE_TTL_MS = 10 * 60 * 1000;
+// Strictly < Anthropic 5-minute ephemeral prompt-cache TTL
+const CACHE_IDLE_TTL_MS = 240_000;
 const CACHE_THRASHING_MIN_CTX_TOKENS = 80_000;
 const CACHE_MISS_HIT_RATIO_THRESHOLD = 0.35;
-const CACHE_ALERT_STREAK = 3;
-const CACHE_WATCH_STREAK = 2;
-const CACHE_ALERT_UNCACHED_TOKENS = 400_000;
-const CACHE_ALERT_MAX_HIT_RATIO = 0.45;
-const CACHE_WATCH_UNCACHED_TOKENS = 250_000;
-const CACHE_WATCH_MAX_HIT_RATIO = 0.50;
+
+const PREFIX_MIN_PREV_CTX_TOKENS = 100_000;
+const PREFIX_MISS_RETENTION_THRESHOLD = 0.30;
+const PREFIX_ALERT_STREAK = 3;
+const PREFIX_THRASH_MIN_FLOOR_TOKENS = 100_000;
 
 const MAX_LATENCY_RAW_MS = 180_000;
 const LATENCY_OUTPUT_STREAM_TPS = 150;
 const LATENCY_MAX_OUTPUT_TOKENS = 1_500;
 const LATENCY_MAX_THINKING_LENGTH = 3_000;
 const LATENCY_BASELINE_FLOOR_MS = 1_500;
-const LATENCY_LOCAL_CAUSE_MIN_TOKENS = 150_000;
-const LATENCY_LOCAL_CAUSE_MIN_FILL = 0.65;
-const LATENCY_LOCAL_CAUSE_MIN_IMAGES = 6;
-const LATENCY_LOCAL_CAUSE_MAX_CACHE_HIT = 0.50;
-
-const MULTIMODAL_WATCH_IMAGES = 6;
-const MULTIMODAL_ALERT_IMAGES = 12;
-const MULTIMODAL_EXTREME_IMAGES = 20;
-const MULTIMODAL_COMPOUND_MAX_CACHE_HIT = 0.50;
-
-const COMPOUND_CONTEXT_FILL_ROLLOVER_RATIO = 0.85;
-const LARGE_WINDOW_MIN_TOKENS = 300_000;
-const LARGE_WINDOW_WATCH_TOKENS = 250_000;
-const LARGE_WINDOW_COMPOUND_ALERT_TOKENS = 350_000;
-const LARGE_WINDOW_UNSHRINKABLE_ROLLOVER_TOKENS = 450_000;
-const LARGE_WINDOW_HARD_CEILING_TOKENS = 650_000;
-const MEMORY_DRIFT_DIRECT_MIN_TOKENS = 180_000;
-
-const WATCH_DISK_WITH_TURNS_BYTES = 50 * 1024 * 1024;
-const WATCH_DISK_MIN_TURNS = 40;
-const TOKENLESS_MIN_TURNS = 60;
-const TOKENLESS_MIN_AGE_HOURS = 3.0;
-
-const TIER_A_WATCH_CODES: ReadonlySet<SessionHygieneReasonCode> = new Set([
-  'cache_thrashing',
-  'compaction_floor_high',
-  'context_fill_high',
-  'multimodal_bloat',
-  'latency_degraded',
-]);
-const TIER_B_WATCH_CODES: ReadonlySet<SessionHygieneReasonCode> = new Set([
-  'compaction_count_high',
-  'disk_footprint_bloat',
-]);
-const COMPOUND_WATCH_MIN_TIER_A = 2;
-const COMPOUND_WATCH_TOTAL_ESCALATION = 4;
-const COMPOUND_WATCH_TIER_A_ESCALATION = 3;
-const COMPOUND_WATCH_HIGH_PRESSURE_TOTAL = 3;
-const COMPOUND_WATCH_SEVERE_COMPACTION_COUNT = 10;
-const COMPOUND_WATCH_NEAR_ROLLOVER_LATENCY_RATIO = 0.8;
 
 const IMAGE_FILE_EXTENSION_PATTERN = /\.(?:png|jpe?g|webp|gif|heic)$/i;
+const IMAGE_READ_TOOLS: ReadonlySet<string> = new Set([
+  'read_file',
+  'view_file',
+  'read',
+  'view_image',
+]);
+
+// Orthogonal causal model thresholds
+const DRIFT_MIN_FILL_RATIO = 0.65;
+const DRIFT_MIN_CONTEXT_TOKENS = 180_000;
+const DRIFT_POST_COMPACTION_GRACE_TURNS = 2;
+
+const FLOOR_ROLLOVER_RATIO = 0.50;
+const FLOOR_ROLLOVER_MIN_FILL_RATIO = 0.80;
+const FLOOR_RETENTION_MIN_FLOOR_RATIO = 0.38;
+const FLOOR_RETENTION_MIN_RATIO = 0.75;
+const FLOOR_RETENTION_MIN_FILL_RATIO = 0.85;
+const FLOOR_WATCH_RATIO = 0.40;
+const FLOOR_WATCH_MIN_FILL_RATIO = 0.75;
+
+const COMPACT_MIN_RECLAIM_RATIO = 0.25;
+const COMPACT_MIN_RECLAIM_TOKENS = 80_000;
+const COMPACT_FILL_RATIO = 0.85;
+const COMPACT_IMAGE_COUNT = 12;
+const COMPACT_IMAGE_MIN_FILL_RATIO = 0.70;
+
+const WATCH_FILL_RATIO = 0.80;
+const WATCH_IMAGE_COUNT = 8;
+const WATCH_IMAGE_MIN_FILL_RATIO = 0.60;
+
+const POST_COMPACTION_GRACE_TURNS = 3;
+const SNOOZE_BREAKOUT_FILL_RATIO = 0.92;
+const SNOOZE_BREAKOUT_DELTA_RATIO = 0.20;
+
+const IDLE_COLD_MIN_CONTEXT_TOKENS = 120_000;
+const IDLE_COLD_MIN_MS = 10 * 60_000;
+const IDLE_COLD_MAX_MS = 8 * 3_600_000;
 
 interface HygieneAccumulatorState {
   firstTs: number | undefined;
@@ -134,13 +140,26 @@ interface HygieneAccumulatorState {
   awaitingPostCompactionSample: boolean;
   latestContextTokens: number | undefined;
   postCompactionFloorTokens: number | undefined;
+  lastPreCompactionTokens: number | undefined;
+  compactionRetentionRatio: number | undefined;
+  promptCount: number;
+  turnCountAtLastCompaction: number | undefined;
   latestModel: string | undefined;
   latestModelContextWindow: number | undefined;
   lastCompactionTs: number | undefined;
-  activeWindowImageCount: number;
+  activeWindowPromptImageCount: number;
+  activeWindowImagePaths: Set<string>;
+  confirmedImagePaths: Set<string>;
+  pendingImageCalls: Map<string, string>;
   archivedPreCompactionImageCount: number;
   awaitingCacheColdStart: boolean;
   lastCacheActivityTs: number | undefined;
+  lastLlmStepTs: number | undefined;
+  lastStepContextTokens: number | undefined;
+  prefixRetentionRatio: number | undefined;
+  trailingPrefixMissStreak: number;
+  hadPrefixThrashBeforeCompaction: boolean;
+  hadPrefixThrashInWindow: boolean;
   recentCacheSamples: ArchivedHygieneCacheSample[];
   totalCacheSamplesCount: number;
   trailingCacheMissStreak: number;
@@ -150,6 +169,7 @@ interface HygieneAccumulatorState {
   earlyLatencySamples: number[];
   recentLatencySamples: number[];
   latencySampleCount: number;
+  explicitLatencySampleCount: number;
   archivedTotalFacts: number;
   archivedTurnCount: number;
   skipFactId: string | undefined;
@@ -161,8 +181,17 @@ function createHygieneState(baseline?: ArchivedHygieneBaseline): HygieneAccumula
   const recentLatency = [...(baseline?.recentLatencySamples ?? earlyLatency)].slice(-4);
   const recentCache = [...(baseline?.recentCacheSamples ?? [])].slice(-4);
   const preCompactionImages = baseline?.archivedPreCompactionImageCount ?? 0;
-  const activeImages =
-    baseline?.activeWindowImageCount ?? (compactionCount === 0 ? preCompactionImages : 0);
+  const imagePaths = new Set<string>(baseline?.activeWindowImagePaths ?? []);
+  const confirmedPaths = new Set<string>(baseline?.confirmedImagePaths ?? []);
+  const pendingImageCalls = new Map<string, string>();
+  for (const entry of baseline?.pendingImageCalls ?? []) {
+    pendingImageCalls.set(entry.callId, entry.path);
+  }
+  const activePromptImages =
+    baseline?.activeWindowPromptImageCount ??
+    (baseline?.activeWindowImagePaths === undefined
+      ? (baseline?.activeWindowImageCount ?? (compactionCount === 0 ? preCompactionImages : 0))
+      : 0);
 
   return {
     firstTs: baseline?.firstTs,
@@ -171,13 +200,26 @@ function createHygieneState(baseline?: ArchivedHygieneBaseline): HygieneAccumula
     awaitingPostCompactionSample: baseline?.awaitingPostCompactionSample ?? false,
     latestContextTokens: baseline?.latestContextTokens,
     postCompactionFloorTokens: baseline?.postCompactionFloorTokens,
+    lastPreCompactionTokens: baseline?.lastPreCompactionTokens,
+    compactionRetentionRatio: baseline?.compactionRetentionRatio,
+    promptCount: baseline?.promptCount ?? 0,
+    turnCountAtLastCompaction: baseline?.turnCountAtLastCompaction,
     latestModel: baseline?.latestModel,
     latestModelContextWindow: baseline?.latestModelContextWindow,
     lastCompactionTs: baseline?.lastCompactionTs,
-    activeWindowImageCount: activeImages,
+    activeWindowPromptImageCount: activePromptImages,
+    activeWindowImagePaths: imagePaths,
+    confirmedImagePaths: confirmedPaths,
+    pendingImageCalls,
     archivedPreCompactionImageCount: preCompactionImages,
     awaitingCacheColdStart: baseline?.awaitingCacheColdStart ?? true,
     lastCacheActivityTs: baseline?.lastCacheActivityTs,
+    lastLlmStepTs: baseline?.lastLlmStepTs,
+    lastStepContextTokens: baseline?.lastStepContextTokens,
+    prefixRetentionRatio: baseline?.prefixRetentionRatio,
+    trailingPrefixMissStreak: baseline?.trailingPrefixMissStreak ?? 0,
+    hadPrefixThrashBeforeCompaction: baseline?.hadPrefixThrashBeforeCompaction ?? false,
+    hadPrefixThrashInWindow: baseline?.hadPrefixThrashInWindow ?? false,
     recentCacheSamples: recentCache,
     totalCacheSamplesCount: baseline?.totalCacheSamplesCount ?? recentCache.length,
     trailingCacheMissStreak: baseline?.trailingCacheMissStreak ?? 0,
@@ -187,6 +229,7 @@ function createHygieneState(baseline?: ArchivedHygieneBaseline): HygieneAccumula
     earlyLatencySamples: earlyLatency,
     recentLatencySamples: recentLatency,
     latencySampleCount: baseline?.latencySampleCount ?? earlyLatency.length,
+    explicitLatencySampleCount: baseline?.explicitLatencySampleCount ?? 0,
     archivedTotalFacts: baseline?.archivedTotalFacts ?? 0,
     archivedTurnCount: baseline?.archivedTurnCount ?? 0,
     skipFactId: baseline?.skipFactId,
@@ -197,6 +240,7 @@ function pushNormalizedLatencySample(
   rawMs: number,
   out: number,
   state: HygieneAccumulatorState,
+  isExplicitDuration = false,
 ): void {
   if (!Number.isFinite(rawMs) || rawMs <= 0 || rawMs > MAX_LATENCY_RAW_MS) {
     return;
@@ -211,6 +255,9 @@ function pushNormalizedLatencySample(
     state.recentLatencySamples.shift();
   }
   state.latencySampleCount += 1;
+  if (isExplicitDuration) {
+    state.explicitLatencySampleCount += 1;
+  }
 }
 
 function pushCacheSample(sample: ArchivedHygieneCacheSample, state: HygieneAccumulatorState): void {
@@ -227,6 +274,22 @@ function pushCacheSample(sample: ArchivedHygieneCacheSample, state: HygieneAccum
   } else {
     state.trailingCacheMissStreak = 0;
   }
+}
+
+function activeImageCountOf(state: HygieneAccumulatorState): number {
+  return state.activeWindowPromptImageCount + state.activeWindowImagePaths.size;
+}
+
+function hasPendingImageCallForPath(
+  pendingImageCalls: ReadonlyMap<string, string>,
+  targetPath: string,
+): boolean {
+  for (const path of pendingImageCalls.values()) {
+    if (path === targetPath) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function stepHygieneState(
@@ -253,10 +316,11 @@ function stepHygieneState(
         break;
       }
       case 'user_prompt': {
+        state.promptCount += 1;
         const imgDelta = toNonNegativeInt(fact.imageCount);
-        state.activeWindowImageCount += imgDelta;
+        state.activeWindowPromptImageCount += imgDelta;
         if (state.compactionCount === 0) {
-          state.archivedPreCompactionImageCount += imgDelta;
+          state.archivedPreCompactionImageCount = activeImageCountOf(state);
         }
         state.pendingStartAnchoredNote = undefined;
         if (state.pendingToolCalls.size === 0 && Number.isFinite(fact.ts)) {
@@ -269,10 +333,16 @@ function stepHygieneState(
           state.pendingToolCalls.add(fact.callId);
         }
         state.lastTurnAnchorTs = undefined;
-        if (isImageReadAction(fact.tool, fact.targetPath)) {
-          state.activeWindowImageCount += 1;
-          if (state.compactionCount === 0) {
-            state.archivedPreCompactionImageCount += 1;
+        if (isImageReadAction(fact.tool, fact.targetPath) && fact.targetPath !== undefined) {
+          const normalizedPath = fact.targetPath.trim();
+          if (normalizedPath.length > 0) {
+            if (typeof fact.callId === 'string' && fact.callId.length > 0) {
+              state.pendingImageCalls.set(fact.callId, normalizedPath);
+            }
+            state.activeWindowImagePaths.add(normalizedPath);
+            if (state.compactionCount === 0) {
+              state.archivedPreCompactionImageCount = activeImageCountOf(state);
+            }
           }
         }
         break;
@@ -280,12 +350,29 @@ function stepHygieneState(
       case 'action_finished': {
         if (typeof fact.callId === 'string' && fact.callId.length > 0) {
           state.pendingToolCalls.delete(fact.callId);
+          const pendingImgPath = state.pendingImageCalls.get(fact.callId);
+          if (pendingImgPath !== undefined) {
+            state.pendingImageCalls.delete(fact.callId);
+            if (fact.isError) {
+              if (
+                !state.confirmedImagePaths.has(pendingImgPath) &&
+                !hasPendingImageCallForPath(state.pendingImageCalls, pendingImgPath)
+              ) {
+                state.activeWindowImagePaths.delete(pendingImgPath);
+              }
+            } else {
+              state.confirmedImagePaths.add(pendingImgPath);
+            }
+            if (state.compactionCount === 0) {
+              state.archivedPreCompactionImageCount = activeImageCountOf(state);
+            }
+          }
         }
         if (Number.isFinite(fact.ts)) {
           if (state.pendingStartAnchoredNote !== undefined) {
             const pending = state.pendingStartAnchoredNote;
             state.pendingStartAnchoredNote = undefined;
-            pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, state);
+            pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, state, false);
           }
           state.lastCacheActivityTs = fact.ts;
           if (state.pendingToolCalls.size === 0) {
@@ -305,7 +392,7 @@ function stepHygieneState(
         ) {
           const pending = state.pendingStartAnchoredNote;
           state.pendingStartAnchoredNote = undefined;
-          pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, state);
+          pushNormalizedLatencySample(fact.ts - pending.startTs, pending.out, state, false);
         }
         break;
       }
@@ -318,27 +405,58 @@ function stepHygieneState(
         if (
           fact.tokensBefore !== undefined &&
           Number.isFinite(fact.tokensBefore) &&
-          fact.tokensBefore > 0
+          fact.tokensBefore >= 0
         ) {
           const estimatedWindow =
-            state.latestModelContextWindow ??
-            (state.latestModel !== undefined ? lookupModelSpec(state.latestModel)?.contextWindow : undefined) ??
-            DEFAULT_WINDOW_TOKENS;
+            resolveEffectiveContextWindow({
+              ...(state.latestModel === undefined ? {} : { model: state.latestModel }),
+              ...(state.latestModelContextWindow === undefined
+                ? {}
+                : { explicitWindow: state.latestModelContextWindow }),
+              ...(state.latestContextTokens === undefined
+                ? {}
+                : { observedContextTokens: state.latestContextTokens }),
+            }) ?? DEFAULT_WINDOW_TOKENS;
           if (
             fact.tokensBefore <
-            Math.min(LIGHTWEIGHT_CHECKPOINT_MAX_TOKENS, estimatedWindow * LIGHTWEIGHT_CHECKPOINT_MAX_RATIO)
+            Math.min(
+              LIGHTWEIGHT_CHECKPOINT_MAX_TOKENS,
+              estimatedWindow * LIGHTWEIGHT_CHECKPOINT_MAX_RATIO,
+            )
           ) {
             break;
           }
         }
+        const preCompaction =
+          fact.tokensBefore !== undefined &&
+          Number.isFinite(fact.tokensBefore) &&
+          fact.tokensBefore > 0
+            ? Math.round(fact.tokensBefore)
+            : state.latestContextTokens;
+        if (preCompaction !== undefined && preCompaction > 0) {
+          state.lastPreCompactionTokens = preCompaction;
+        }
+        if (state.hadPrefixThrashInWindow) {
+          state.hadPrefixThrashBeforeCompaction = true;
+        }
         state.compactionCount += 1;
+        state.turnCountAtLastCompaction = state.promptCount;
         state.awaitingPostCompactionSample = true;
+        state.compactionRetentionRatio = undefined;
         state.latestContextTokens = undefined;
-        state.activeWindowImageCount = 0;
+        state.activeWindowPromptImageCount = 0;
+        state.activeWindowImagePaths.clear();
+        state.confirmedImagePaths.clear();
+        state.pendingImageCalls.clear();
         state.awaitingCacheColdStart = true;
         state.recentCacheSamples = [];
         state.totalCacheSamplesCount = 0;
         state.trailingCacheMissStreak = 0;
+        state.lastStepContextTokens = undefined;
+        state.prefixRetentionRatio = undefined;
+        state.trailingPrefixMissStreak = 0;
+        state.hadPrefixThrashInWindow = false;
+        state.recentLatencySamples = [];
         state.lastTurnAnchorTs = undefined;
         state.pendingStartAnchoredNote = undefined;
         state.pendingToolCalls.clear();
@@ -361,9 +479,15 @@ function stepHygieneState(
           state.recentCacheSamples = [];
           state.totalCacheSamplesCount = 0;
           state.trailingCacheMissStreak = 0;
+          state.lastStepContextTokens = undefined;
+          state.lastLlmStepTs = undefined;
+          state.prefixRetentionRatio = undefined;
+          state.trailingPrefixMissStreak = 0;
+          state.hadPrefixThrashInWindow = false;
           state.earlyLatencySamples = [];
           state.recentLatencySamples = [];
           state.latencySampleCount = 0;
+          state.explicitLatencySampleCount = 0;
           state.lastTurnAnchorTs = undefined;
         }
         if (
@@ -390,13 +514,24 @@ function stepHygieneState(
         const cacheRead = toNonNegativeInt(fact.cacheReadTokens);
         const rawCacheCtx = uncached + cacheRead;
         const contextTok =
-          stepInput > 0 ? stepInput : (tot > 0 ? tot : (hasCacheSplit && rawCacheCtx > 0 ? rawCacheCtx : 0));
+          stepInput > 0
+            ? stepInput
+            : tot > 0
+              ? tot
+              : hasCacheSplit && rawCacheCtx > 0
+                ? rawCacheCtx
+                : 0;
 
         if (contextTok > 0) {
           state.latestContextTokens = contextTok;
           if (state.awaitingPostCompactionSample) {
             state.postCompactionFloorTokens = contextTok;
             state.awaitingPostCompactionSample = false;
+            if (state.lastPreCompactionTokens !== undefined && state.lastPreCompactionTokens > 0) {
+              state.compactionRetentionRatio = clampRatio(
+                contextTok / state.lastPreCompactionTokens,
+              );
+            }
           }
         }
 
@@ -418,15 +553,46 @@ function stepHygieneState(
             state,
           );
         }
+
+        const isPrefixIdleGap =
+          state.lastLlmStepTs !== undefined &&
+          Number.isFinite(fact.ts) &&
+          fact.ts - state.lastLlmStepTs > CACHE_IDLE_TTL_MS;
+        if (isPrefixIdleGap) {
+          state.trailingPrefixMissStreak = 0;
+        }
+        if (
+          hasCacheSplit &&
+          !state.awaitingCacheColdStart &&
+          !isPrefixIdleGap &&
+          state.lastStepContextTokens !== undefined &&
+          state.lastStepContextTokens >= PREFIX_MIN_PREV_CTX_TOKENS
+        ) {
+          const rho = clampRatio(cacheRead / state.lastStepContextTokens);
+          state.prefixRetentionRatio = rho;
+          if (rho < PREFIX_MISS_RETENTION_THRESHOLD) {
+            state.trailingPrefixMissStreak += 1;
+            if (state.trailingPrefixMissStreak >= PREFIX_ALERT_STREAK) {
+              state.hadPrefixThrashInWindow = true;
+            }
+          } else {
+            state.trailingPrefixMissStreak = 0;
+          }
+        }
+
+        if (contextTok > 0) {
+          state.lastStepContextTokens = contextTok;
+        }
         state.awaitingCacheColdStart = false;
         if (Number.isFinite(fact.ts)) {
           state.lastCacheActivityTs = fact.ts;
+          state.lastLlmStepTs = fact.ts;
         }
 
         const thinkingLen = toNonNegativeInt(fact.thinkingLength);
         if (fact.responseDurationMs !== undefined && Number.isFinite(fact.responseDurationMs)) {
           if (out <= LATENCY_MAX_OUTPUT_TOKENS && thinkingLen <= LATENCY_MAX_THINKING_LENGTH) {
-            pushNormalizedLatencySample(fact.responseDurationMs, out, state);
+            pushNormalizedLatencySample(fact.responseDurationMs, out, state, true);
           }
         } else if (fact.timestampAnchor === 'start') {
           if (
@@ -444,7 +610,7 @@ function stepHygieneState(
         ) {
           const rawMs = fact.ts - state.lastTurnAnchorTs;
           if (out <= LATENCY_MAX_OUTPUT_TOKENS && thinkingLen <= LATENCY_MAX_THINKING_LENGTH) {
-            pushNormalizedLatencySample(rawMs, out, state);
+            pushNormalizedLatencySample(rawMs, out, state, false);
           }
         }
         state.lastTurnAnchorTs = undefined;
@@ -470,6 +636,10 @@ export function foldHygieneBaseline(
   stepHygieneState(state, evictedFacts, true);
   const effectiveArchivedTurnCount = options?.archivedTurnCount ?? state.archivedTurnCount;
   const effectiveSkipFactId = options?.skipFactId ?? state.skipFactId;
+  const activeImages = activeImageCountOf(state);
+  const pendingImageCallsList = Array.from(state.pendingImageCalls.entries()).map(
+    ([callId, path]) => ({ callId, path }),
+  );
 
   return {
     ...(state.firstTs === undefined ? {} : { firstTs: state.firstTs }),
@@ -484,6 +654,16 @@ export function foldHygieneBaseline(
     ...(state.latestContextTokens === undefined
       ? {}
       : { latestContextTokens: state.latestContextTokens }),
+    ...(state.lastPreCompactionTokens === undefined
+      ? {}
+      : { lastPreCompactionTokens: state.lastPreCompactionTokens }),
+    ...(state.compactionRetentionRatio === undefined
+      ? {}
+      : { compactionRetentionRatio: state.compactionRetentionRatio }),
+    promptCount: state.promptCount,
+    ...(state.turnCountAtLastCompaction === undefined
+      ? {}
+      : { turnCountAtLastCompaction: state.turnCountAtLastCompaction }),
     ...(state.latestModel === undefined ? {} : { latestModel: state.latestModel }),
     ...(state.latestModelContextWindow === undefined
       ? {}
@@ -491,13 +671,28 @@ export function foldHygieneBaseline(
     earlyLatencySamples: [...state.earlyLatencySamples],
     recentLatencySamples: [...state.recentLatencySamples],
     latencySampleCount: state.latencySampleCount,
+    explicitLatencySampleCount: state.explicitLatencySampleCount,
     archivedTotalFacts: state.archivedTotalFacts,
     archivedPreCompactionImageCount: state.archivedPreCompactionImageCount,
-    activeWindowImageCount: state.activeWindowImageCount,
+    activeWindowImageCount: activeImages,
+    activeWindowPromptImageCount: state.activeWindowPromptImageCount,
+    activeWindowImagePaths: [...state.activeWindowImagePaths],
+    confirmedImagePaths: [...state.confirmedImagePaths],
+    pendingImageCalls: pendingImageCallsList,
     awaitingCacheColdStart: state.awaitingCacheColdStart,
     ...(state.lastCacheActivityTs === undefined
       ? {}
       : { lastCacheActivityTs: state.lastCacheActivityTs }),
+    ...(state.lastLlmStepTs === undefined ? {} : { lastLlmStepTs: state.lastLlmStepTs }),
+    ...(state.lastStepContextTokens === undefined
+      ? {}
+      : { lastStepContextTokens: state.lastStepContextTokens }),
+    ...(state.prefixRetentionRatio === undefined
+      ? {}
+      : { prefixRetentionRatio: state.prefixRetentionRatio }),
+    trailingPrefixMissStreak: state.trailingPrefixMissStreak,
+    hadPrefixThrashBeforeCompaction: state.hadPrefixThrashBeforeCompaction,
+    hadPrefixThrashInWindow: state.hadPrefixThrashInWindow,
     recentCacheSamples: [...state.recentCacheSamples],
     totalCacheSamplesCount: state.totalCacheSamplesCount,
     trailingCacheMissStreak: state.trailingCacheMissStreak,
@@ -552,7 +747,7 @@ function isImageReadAction(tool: string, targetPath: string | undefined): boolea
     return false;
   }
   const normalizedTool = tool.trim().toLowerCase();
-  if (normalizedTool !== 'read_file' && normalizedTool !== 'view_file') {
+  if (!IMAGE_READ_TOOLS.has(normalizedTool)) {
     return false;
   }
   return IMAGE_FILE_EXTENSION_PATTERN.test(targetPath.trim());
@@ -584,7 +779,7 @@ export function formatCompactBytes(bytes: number): string {
 }
 
 /**
- * Extract pure session longevity, compaction floor, context fill, prompt-cache thrashing,
+ * Extract pure session longevity, compaction floor, context fill, prefix retention,
  * active-window image count, token-normalized prefill latency, and current-turn error-loop
  * telemetry from Layer 1 facts, turns, and alerts.
  */
@@ -604,19 +799,38 @@ export function extractSessionHygieneTelemetry(input: {
     compactionCount,
     latestContextTokens,
     postCompactionFloorTokens,
+    lastPreCompactionTokens,
+    compactionRetentionRatio,
     latestModel,
     latestModelContextWindow,
     lastCompactionTs,
-    activeWindowImageCount,
     lastCacheActivityTs,
+    lastStepContextTokens,
+    prefixRetentionRatio,
+    trailingPrefixMissStreak,
+    hadPrefixThrashBeforeCompaction,
     recentCacheSamples,
     totalCacheSamplesCount,
     trailingCacheMissStreak,
     earlyLatencySamples,
     recentLatencySamples,
     latencySampleCount,
+    explicitLatencySampleCount,
     archivedTurnCount,
   } = state;
+
+  const activeWindowImageCount = activeImageCountOf(state);
+  const totalTurnCount = archivedTurnCount + input.turns.length;
+
+  let effectiveTurnCountAtLastCompaction: number | undefined;
+  if (compactionCount > 0 && state.turnCountAtLastCompaction !== undefined) {
+    if (state.promptCount > 0) {
+      const promptsSinceCompaction = Math.max(0, state.promptCount - state.turnCountAtLastCompaction);
+      effectiveTurnCountAtLastCompaction = Math.max(0, totalTurnCount - promptsSinceCompaction);
+    } else {
+      effectiveTurnCountAtLastCompaction = totalTurnCount;
+    }
+  }
 
   let sessionAgeHours = 0;
   if (firstTs !== undefined && lastTs !== undefined) {
@@ -626,8 +840,12 @@ export function extractSessionHygieneTelemetry(input: {
     sessionAgeHours = Math.max(0, Number(((endTs - firstTs) / 3_600_000).toFixed(2)));
   }
 
-  const spec = latestModel === undefined ? undefined : lookupModelSpec(latestModel);
-  const contextWindowTokens = latestModelContextWindow ?? spec?.contextWindow;
+  const contextWindowTokens = resolveEffectiveContextWindow({
+    ...(latestModel === undefined ? {} : { model: latestModel }),
+    ...(latestModelContextWindow === undefined ? {} : { explicitWindow: latestModelContextWindow }),
+    ...(latestContextTokens === undefined ? {} : { observedContextTokens: latestContextTokens }),
+  });
+
   const contextFillRatio =
     latestContextTokens !== undefined &&
     latestContextTokens > 0 &&
@@ -659,7 +877,11 @@ export function extractSessionHygieneTelemetry(input: {
   let earlyMedianLatencyMs: number | undefined;
   let recentMedianLatencyMs: number | undefined;
   let latencyDegradationRatio: number | undefined;
-  if (latencySampleCount >= DEFAULT_SESSION_HYGIENE_THRESHOLDS.minLatencySamples) {
+  if (
+    latencySampleCount >= DEFAULT_SESSION_HYGIENE_THRESHOLDS.minLatencySamples &&
+    earlyLatencySamples.length > 0 &&
+    recentLatencySamples.length > 0
+  ) {
     earlyMedianLatencyMs = Math.round(median(earlyLatencySamples));
     recentMedianLatencyMs = Math.round(median(recentLatencySamples));
     const effectiveBaselineMs = Math.max(earlyMedianLatencyMs, LATENCY_BASELINE_FLOOR_MS);
@@ -687,12 +909,22 @@ export function extractSessionHygieneTelemetry(input: {
     ...(contextFillRatio === undefined ? {} : { contextFillRatio }),
     ...(postCompactionFloorTokens === undefined ? {} : { postCompactionFloorTokens }),
     ...(postCompactionFloorRatio === undefined ? {} : { postCompactionFloorRatio }),
+    ...(lastPreCompactionTokens === undefined ? {} : { lastPreCompactionTokens }),
+    ...(compactionRetentionRatio === undefined ? {} : { compactionRetentionRatio }),
+    ...(effectiveTurnCountAtLastCompaction === undefined
+      ? {}
+      : { turnCountAtLastCompaction: effectiveTurnCountAtLastCompaction }),
+    ...(lastStepContextTokens === undefined ? {} : { lastStepContextTokens }),
+    ...(prefixRetentionRatio === undefined ? {} : { prefixRetentionRatio }),
+    ...(trailingPrefixMissStreak > 0 ? { trailingPrefixMissStreak } : {}),
+    ...(hadPrefixThrashBeforeCompaction ? { hadPrefixThrashBeforeCompaction: true } : {}),
+    ...(explicitLatencySampleCount > 0 ? { explicitLatencySampleCount } : {}),
     ...(recentCacheHitRatio === undefined ? {} : { recentCacheHitRatio }),
     ...(recentUncachedTokens === undefined ? {} : { recentUncachedTokens }),
     ...(cacheMissStreak === undefined ? {} : { cacheMissStreak }),
     ...(activeWindowImageCount > 0 ? { activeWindowImageCount } : {}),
     sessionAgeHours,
-    turnCount: archivedTurnCount + input.turns.length,
+    turnCount: totalTurnCount,
     ...(earlyMedianLatencyMs === undefined ? {} : { earlyMedianLatencyMs }),
     ...(recentMedianLatencyMs === undefined ? {} : { recentMedianLatencyMs }),
     ...(latencyDegradationRatio === undefined ? {} : { latencyDegradationRatio }),
@@ -700,55 +932,6 @@ export function extractSessionHygieneTelemetry(input: {
     hasMemoryDriftAlert,
     ...(latestModel === undefined ? {} : { model: latestModel }),
     ...(lastCacheActivityTs === undefined ? {} : { lastCacheActivityTs }),
-  };
-}
-
-function mergeThresholds(
-  overrides: Partial<SessionHygieneThresholds> | undefined,
-): SessionHygieneThresholds {
-  if (overrides === undefined) {
-    return DEFAULT_SESSION_HYGIENE_THRESHOLDS;
-  }
-  return {
-    watchCompactionCount:
-      overrides.watchCompactionCount ?? DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchCompactionCount,
-    rolloverCompactionCountWithFloor:
-      overrides.rolloverCompactionCountWithFloor ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverCompactionCountWithFloor,
-    watchPostCompactionFloorRatio:
-      overrides.watchPostCompactionFloorRatio ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchPostCompactionFloorRatio,
-    rolloverPostCompactionFloorRatio:
-      overrides.rolloverPostCompactionFloorRatio ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverPostCompactionFloorRatio,
-    watchContextFillRatio:
-      overrides.watchContextFillRatio ?? DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchContextFillRatio,
-    rolloverContextFillRatio:
-      overrides.rolloverContextFillRatio ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverContextFillRatio,
-    watchFootprintBytes:
-      overrides.watchFootprintBytes ?? DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchFootprintBytes,
-    rolloverFootprintBytesHard:
-      overrides.rolloverFootprintBytesHard ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverFootprintBytesHard,
-    rolloverFootprintBytesWithTurns:
-      overrides.rolloverFootprintBytesWithTurns ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverFootprintBytesWithTurns,
-    rolloverFootprintMinTurns:
-      overrides.rolloverFootprintMinTurns ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverFootprintMinTurns,
-    minLatencySamples:
-      overrides.minLatencySamples ?? DEFAULT_SESSION_HYGIENE_THRESHOLDS.minLatencySamples,
-    watchLatencyRatio:
-      overrides.watchLatencyRatio ?? DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchLatencyRatio,
-    watchLatencyMinRecentMs:
-      overrides.watchLatencyMinRecentMs ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchLatencyMinRecentMs,
-    rolloverLatencyRatio:
-      overrides.rolloverLatencyRatio ?? DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverLatencyRatio,
-    rolloverLatencyMinRecentMs:
-      overrides.rolloverLatencyMinRecentMs ??
-      DEFAULT_SESSION_HYGIENE_THRESHOLDS.rolloverLatencyMinRecentMs,
   };
 }
 
@@ -765,160 +948,340 @@ function formatCompactTokens(tokens: number): string {
   return `${Math.round(tokens)}`;
 }
 
-function buildHygieneSummary(params: {
-  readonly reasons: readonly SessionHygieneReason[];
-  readonly compactionCount: number;
-  readonly postCompactionFloorRatio?: number;
-  readonly contextFillRatio?: number;
+function formatContextFillText(params: {
   readonly latestContextTokens?: number;
-  readonly contextWindowTokens?: number;
-  readonly recentCacheHitRatio?: number;
-  readonly recentUncachedTokens?: number;
-  readonly activeWindowImageCount?: number;
-  readonly recentMedianLatencyMs?: number;
-  readonly irreversibleBytes?: number;
-  readonly turnCount: number;
-  readonly idleMinutes?: number;
+  readonly effectiveWindowTokens?: number;
+  readonly contextFillRatio?: number;
 }): string {
-  const parts: string[] = [];
-  let addedCompaction = false;
-  let addedContextSize = false;
-  const hasIdleColdReason = params.reasons.some((reason) => reason.code === 'idle_cache_cold');
-
-  for (const reason of params.reasons) {
-    if (parts.length >= 3) {
-      break;
-    }
-    switch (reason.code) {
-      case 'cache_thrashing': {
-        if (
-          params.recentUncachedTokens !== undefined &&
-          params.recentCacheHitRatio !== undefined
-        ) {
-          parts.push(
-            `未命中 ${formatCompactTokens(params.recentUncachedTokens)} (缓存 ${Math.round(params.recentCacheHitRatio * 100)}%)`,
-          );
-        } else if (params.recentCacheHitRatio !== undefined) {
-          parts.push(`缓存命中 ${Math.round(params.recentCacheHitRatio * 100)}%`);
-        } else {
-          parts.push('缓存持续未命中');
-        }
-        break;
-      }
-      case 'compaction_floor_high': {
-        if (addedCompaction) {
-          break;
-        }
-        addedCompaction = true;
-        if (params.postCompactionFloorRatio !== undefined) {
-          const pct = Math.round(params.postCompactionFloorRatio * 100);
-          parts.push(`历史冗余 ${pct}% (压缩 ${params.compactionCount} 次)`);
-        } else {
-          parts.push(`已压缩 ${params.compactionCount} 次`);
-        }
-        break;
-      }
-      case 'compaction_count_high': {
-        if (addedCompaction || hasIdleColdReason) {
-          break;
-        }
-        addedCompaction = true;
-        parts.push(`已压缩 ${params.compactionCount} 次 · 细节易失真`);
-        break;
-      }
-      case 'context_fill_high': {
-        if (addedContextSize) {
-          break;
-        }
-        const isLargeWindowCap =
-          params.latestContextTokens !== undefined &&
-          params.contextWindowTokens !== undefined &&
-          params.contextWindowTokens > LARGE_WINDOW_MIN_TOKENS &&
-          params.latestContextTokens >= LARGE_WINDOW_WATCH_TOKENS &&
-          (params.contextFillRatio ?? 0) < DEFAULT_SESSION_HYGIENE_THRESHOLDS.watchContextFillRatio;
-        if (isLargeWindowCap && params.latestContextTokens !== undefined) {
-          parts.push(`上下文 ${formatCompactTokens(params.latestContextTokens)}`);
-          addedContextSize = true;
-        } else if (params.contextFillRatio !== undefined) {
-          parts.push(`上下文 ${Math.round(params.contextFillRatio * 100)}%`);
-          addedContextSize = true;
-        }
-        break;
-      }
-      case 'multimodal_bloat': {
-        parts.push(
-          params.activeWindowImageCount !== undefined
-            ? `携带 ${params.activeWindowImageCount} 张图片`
-            : '活跃图片偏多',
-        );
-        break;
-      }
-      case 'latency_degraded': {
-        parts.push(
-          params.recentMedianLatencyMs !== undefined
-            ? `响应 ${(params.recentMedianLatencyMs / 1000).toFixed(1)}s`
-            : '响应明显变慢',
-        );
-        break;
-      }
-      case 'disk_footprint_bloat': {
-        parts.push(
-          params.irreversibleBytes !== undefined && params.irreversibleBytes > 0
-            ? `日志 ${formatCompactBytes(params.irreversibleBytes)}`
-            : `已推进 ${params.turnCount} 轮`,
-        );
-        break;
-      }
-      case 'memory_drift_compounded': {
-        parts.push('高水位叠加报错循环');
-        break;
-      }
-      case 'multi_watch_compounded': {
-        const activeWatchCount = params.reasons.filter(
-          (r) =>
-            r.severity === 'watch' &&
-            (TIER_A_WATCH_CODES.has(r.code) || TIER_B_WATCH_CODES.has(r.code)),
-        ).length;
-        parts.push(activeWatchCount > 0 ? `${activeWatchCount} 项预警叠加` : '多项预警叠加');
-        break;
-      }
-      case 'idle_cache_cold': {
-        if (params.idleMinutes !== undefined && params.latestContextTokens !== undefined) {
-          if (addedContextSize) {
-            parts.push(`已闲置 ${params.idleMinutes} 分钟`);
-          } else {
-            parts.push(
-              `已闲置 ${params.idleMinutes} 分钟 · 上下文 ${formatCompactTokens(params.latestContextTokens)}`,
-            );
-            addedContextSize = true;
-          }
-        } else {
-          parts.push('对话闲置变重');
-        }
-        break;
-      }
-    }
+  const { latestContextTokens, effectiveWindowTokens, contextFillRatio } = params;
+  if (
+    latestContextTokens !== undefined &&
+    effectiveWindowTokens !== undefined &&
+    contextFillRatio !== undefined
+  ) {
+    return `${formatCompactTokens(latestContextTokens)}/${formatCompactTokens(effectiveWindowTokens)} (${Math.round(contextFillRatio * 100)}%)`;
   }
-
-  if (parts.length > 0) {
-    return parts.slice(0, 3).join(' · ');
+  if (contextFillRatio !== undefined) {
+    return `${Math.round(contextFillRatio * 100)}%`;
   }
-
-  const healthyParts: string[] = [];
-  if (params.turnCount > 0) {
-    healthyParts.push(`${params.turnCount} 轮`);
+  if (latestContextTokens !== undefined) {
+    return formatCompactTokens(latestContextTokens);
   }
+  return '未知';
+}
+
+function formatFloorText(params: {
+  readonly postCompactionFloorTokens?: number;
+  readonly postCompactionFloorRatio?: number;
+}): string | undefined {
+  if (params.postCompactionFloorTokens !== undefined && params.postCompactionFloorRatio !== undefined) {
+    return `${formatCompactTokens(params.postCompactionFloorTokens)} (${Math.round(params.postCompactionFloorRatio * 100)}%)`;
+  }
+  if (params.postCompactionFloorRatio !== undefined) {
+    return `${Math.round(params.postCompactionFloorRatio * 100)}%`;
+  }
+  if (params.postCompactionFloorTokens !== undefined) {
+    return formatCompactTokens(params.postCompactionFloorTokens);
+  }
+  return undefined;
+}
+
+type CandidateTier = 'P0' | 'P1_floor' | 'P1_cache' | 'P2' | 'P3_idle' | 'P3_watch' | 'P4';
+
+function buildEvidenceLines(params: {
+  readonly candidateTier: CandidateTier;
+  readonly fillText: string;
+  readonly contextFillRatio?: number;
+  readonly compactionCount: number;
+  readonly postCompactionFloorTokens?: number;
+  readonly postCompactionFloorRatio?: number;
+  readonly compactionRetentionRatio?: number;
+  readonly reclaimableTokens?: number;
+  readonly calcWindow?: number;
+  readonly hasReclaimableSpace: boolean;
+  readonly imageCount: number;
+  readonly prefixRetentionRatio?: number;
+  readonly recentCacheHitRatio?: number;
+  readonly trailingPrefixMissStreak: number;
+  readonly hasMemoryDriftAlert: boolean;
+}): readonly SessionHygieneEvidenceLine[] {
+  const lines: SessionHygieneEvidenceLine[] = [];
+
   if (params.contextFillRatio !== undefined) {
-    healthyParts.push(`上下文 ${Math.round(params.contextFillRatio * 100)}%`);
+    const threshold =
+      params.candidateTier === 'P0'
+        ? '>= 65%'
+        : params.candidateTier === 'P1_floor'
+          ? '>= 80%'
+          : '>= 85%';
+    const triggered =
+      params.candidateTier === 'P0'
+        ? params.contextFillRatio >= DRIFT_MIN_FILL_RATIO
+        : params.candidateTier === 'P1_floor'
+          ? params.contextFillRatio >= FLOOR_ROLLOVER_MIN_FILL_RATIO
+          : params.contextFillRatio >= COMPACT_FILL_RATIO;
+    lines.push({
+      label: '当前占用',
+      current: params.fillText,
+      threshold,
+      triggered,
+    });
   }
-  if (params.irreversibleBytes !== undefined && params.irreversibleBytes > 0) {
-    healthyParts.push(`日志 ${formatCompactBytes(params.irreversibleBytes)}`);
+
+  if (params.compactionCount >= 1 && params.postCompactionFloorRatio !== undefined) {
+    const floorCurrent =
+      formatFloorText({
+        postCompactionFloorTokens: params.postCompactionFloorTokens,
+        postCompactionFloorRatio: params.postCompactionFloorRatio,
+      }) ?? `${Math.round(params.postCompactionFloorRatio * 100)}%`;
+    const isFloorTriggered =
+      params.postCompactionFloorRatio >= FLOOR_ROLLOVER_RATIO ||
+      (params.postCompactionFloorRatio >= FLOOR_RETENTION_MIN_FLOOR_RATIO &&
+        (params.compactionRetentionRatio ?? 0) >= FLOOR_RETENTION_MIN_RATIO);
+    lines.push({
+      label: '上次压缩底噪',
+      current: floorCurrent,
+      threshold: '>= 50%',
+      triggered: isFloorTriggered,
+    });
   }
-  return healthyParts.length > 0 ? healthyParts.slice(0, 3).join(' · ') : '上下文与磁盘体量正常';
+
+  if (params.compactionRetentionRatio !== undefined) {
+    lines.push({
+      label: '末次压缩留存率',
+      current: `${Math.round(params.compactionRetentionRatio * 100)}%`,
+      threshold: '>= 75% (且底噪 >= 38%)',
+      triggered:
+        params.compactionRetentionRatio >= FLOOR_RETENTION_MIN_RATIO &&
+        (params.postCompactionFloorRatio ?? 0) >= FLOOR_RETENTION_MIN_FLOOR_RATIO,
+    });
+  }
+
+  if (params.reclaimableTokens !== undefined) {
+    lines.push({
+      label: '预计可回收空间',
+      current: formatCompactTokens(params.reclaimableTokens),
+      threshold: params.calcWindow !== undefined ? '>= 25% 或 >= 80K' : '>= 80K',
+      triggered: params.hasReclaimableSpace,
+    });
+  }
+
+  if (params.imageCount > 0) {
+    lines.push({
+      label: '活跃图片数',
+      current: `${params.imageCount} 张`,
+      threshold: '>= 12 张 (且占用 >= 70%)',
+      triggered:
+        params.imageCount >= COMPACT_IMAGE_COUNT &&
+        (params.contextFillRatio ?? 0) >= COMPACT_IMAGE_MIN_FILL_RATIO,
+    });
+  }
+
+  const displayCacheRatio = params.prefixRetentionRatio ?? params.recentCacheHitRatio;
+  if (displayCacheRatio !== undefined) {
+    lines.push({
+      label: '前缀缓存留存',
+      current: `${Math.round(displayCacheRatio * 100)}%`,
+      threshold: '连续 3 步 < 30%',
+      triggered: params.trailingPrefixMissStreak >= PREFIX_ALERT_STREAK,
+    });
+  }
+
+  if (params.hasMemoryDriftAlert) {
+    lines.push({
+      label: '当轮报错循环',
+      current: '未解决',
+      threshold: '高水位/刚压缩仍循环',
+      triggered: params.candidateTier === 'P0',
+    });
+  }
+
+  return lines;
+}
+
+function buildCopyForDecision(params: {
+  readonly candidateTier: CandidateTier;
+  readonly suppressedReason?: HygieneSuppressedReason;
+  readonly fillText: string;
+  readonly floorText?: string;
+  readonly reclaimableTokens?: number;
+  readonly imageCount: number;
+  readonly idleMinutes?: number;
+  readonly turnsSinceCompaction?: number;
+  readonly compactionCount: number;
+  readonly compactionRetentionRatio?: number;
+  readonly postCompactionFloorRatio?: number;
+  readonly prefixRetentionRatio?: number;
+  readonly trailingPrefixMissStreak: number;
+  readonly latestContextTokens?: number;
+  readonly effectiveWindowTokens?: number;
+  readonly evidenceLines: readonly SessionHygieneEvidenceLine[];
+}): SessionHygieneCopy {
+  const reclaimText =
+    params.reclaimableTokens !== undefined && params.reclaimableTokens > 0
+      ? `~${formatCompactTokens(params.reclaimableTokens)}`
+      : '充足空间';
+  const cleanFloorPhrase =
+    params.floorText !== undefined ? `底噪仅 ${params.floorText}` : '无不可压缩底噪';
+
+  if (
+    params.suppressedReason === 'false_positive_muted' ||
+    params.suppressedReason === 'snoozed_by_user' ||
+    params.suppressedReason === 'post_compaction_grace'
+  ) {
+    const explanation =
+      params.suppressedReason === 'false_positive_muted'
+        ? '已标为误报并永久静默本会话水位提醒。'
+        : params.suppressedReason === 'snoozed_by_user'
+          ? '已按你的偏好静默本会话水位提醒。'
+          : '刚完成压缩，处于 3 轮观察保护期内。';
+    return {
+      badgeTitle: '状态轻快',
+      cardTitle: '上下文状态轻快',
+      compactTitle:
+        params.latestContextTokens !== undefined && params.effectiveWindowTokens !== undefined
+          ? params.fillText
+          : '状态轻快',
+      explanation,
+      primaryActionTitle: '复制 /compact',
+      evidenceLines: params.evidenceLines,
+    };
+  }
+
+  switch (params.candidateTier) {
+    case 'P0': {
+      const recentCompact =
+        params.compactionCount >= 1 &&
+        params.turnsSinceCompaction !== undefined &&
+        params.turnsSinceCompaction <= DRIFT_POST_COMPACTION_GRACE_TURNS;
+      const explanation = recentCompact
+        ? `压缩后 ${params.turnsSinceCompaction} 轮内仍陷报错循环（当前 ${params.fillText}），上下文已受污染，建议直接切新窗。`
+        : `当前占用 ${params.fillText} 且当轮出现未解决的报错死循环，压缩会把错误轨迹带入摘要，建议直接切新窗。`;
+      return {
+        badgeTitle: '报错循环 · 建议切新窗',
+        cardTitle: '高水位叠加报错循环，建议切新窗止损',
+        compactTitle: '报错循环 · 建议切新窗',
+        explanation,
+        primaryActionTitle: '复制交接包',
+        secondaryActionTitle: '仍试 /compact',
+        evidenceLines: params.evidenceLines,
+      };
+    }
+    case 'P1_floor': {
+      const floorDisplay = params.floorText ?? '较高比例';
+      const isRetentionCollapse =
+        (params.postCompactionFloorRatio ?? 0) < FLOOR_ROLLOVER_RATIO &&
+        (params.compactionRetentionRatio ?? 0) >= FLOOR_RETENTION_MIN_RATIO;
+      const explanation = isRetentionCollapse
+        ? `上次 /compact 留存率达 ${Math.round((params.compactionRetentionRatio ?? 0) * 100)}%（底噪 ${floorDisplay}），当前 ${params.fillText}，再压缩难以腾出空间，建议开新窗。`
+        : `上次 /compact 后仍残留 ${floorDisplay} 不可压缩底噪，当前 ${params.fillText}（再压缩仅能释放 ${reclaimText}），建议开新窗。`;
+      const floorPct = Math.round((params.postCompactionFloorRatio ?? 0) * 100);
+      return {
+        badgeTitle: '底噪饱和 · 建议切新窗',
+        cardTitle: '压缩后底噪已饱和，建议开新窗',
+        compactTitle: `底噪 ${floorPct}% · 建议开新窗`,
+        explanation,
+        primaryActionTitle: '复制交接包',
+        secondaryActionTitle: '仍试 /compact',
+        evidenceLines: params.evidenceLines,
+      };
+    }
+    case 'P1_cache': {
+      const rhoPct = Math.round((params.prefixRetentionRatio ?? 0) * 100);
+      const floorDisplay = params.floorText ?? '>= 100K';
+      return {
+        badgeTitle: '缓存连续失效 · 建议切新窗',
+        cardTitle: '同轮前缀缓存连续失效，建议开新窗',
+        compactTitle: `前缀留存 ${rhoPct}% · 建议开新窗`,
+        explanation: `连续 ${params.trailingPrefixMissStreak} 步前缀缓存留存仅 ${rhoPct}%（当前 ${params.fillText}，底噪 ${floorDisplay}），每步重算整段前缀开销过高，建议开新窗。`,
+        primaryActionTitle: '复制交接包',
+        secondaryActionTitle: '仍试 /compact',
+        evidenceLines: params.evidenceLines,
+      };
+    }
+    case 'P2': {
+      const hasImages = params.imageCount > 0;
+      const cardTitle =
+        params.imageCount >= COMPACT_IMAGE_COUNT
+          ? `活跃携带 ${params.imageCount} 张图，建议 /compact 清理`
+          : '上下文水位偏高，建议 /compact 减负';
+      const compactTitle = hasImages
+        ? `占用 ${params.fillText} · 可 /compact 清 ${params.imageCount} 张图`
+        : `占用 ${params.fillText} · 建议 /compact`;
+      const explanation = hasImages
+        ? `当前占用 ${params.fillText}（含 ${params.imageCount} 张图），${cleanFloorPhrase}，执行 /compact 预计可释放 ${reclaimText} 并清零图片负载。`
+        : `当前占用 ${params.fillText}，${cleanFloorPhrase}，执行 /compact 预计可释放 ${reclaimText}，无需重新建窗。`;
+      return {
+        badgeTitle: '可 /compact 减负',
+        cardTitle,
+        compactTitle,
+        explanation,
+        primaryActionTitle: '复制 /compact',
+        secondaryActionTitle: '复制交接包',
+        evidenceLines: params.evidenceLines,
+      };
+    }
+    case 'P3_idle': {
+      const idleMins = params.idleMinutes ?? 10;
+      return {
+        badgeTitle: '对话已闲置 · 开新窗更快',
+        cardTitle: '对话已闲置，开新窗可避开冷重算',
+        compactTitle: `已闲置 ${idleMins} 分钟 · 开新窗更快`,
+        explanation: `当前占用 ${params.fillText}，已闲置 ${idleMins} 分钟，前缀缓存已过期；继续追问需重算整段历史，建议复制交接包开新对话。`,
+        primaryActionTitle: '复制交接包',
+        evidenceLines: params.evidenceLines,
+      };
+    }
+    case 'P3_watch': {
+      const hasImages = params.imageCount > 0;
+      const compactTitle =
+        params.imageCount >= WATCH_IMAGE_COUNT
+          ? `占用 ${params.fillText} · 含 ${params.imageCount} 张图`
+          : `占用 ${params.fillText}`;
+      let explanation: string;
+      if (params.imageCount >= WATCH_IMAGE_COUNT) {
+        explanation = `当前占用 ${params.fillText}（含 ${params.imageCount} 张图），${cleanFloorPhrase}，后续可按需 /compact 释放 ${reclaimText}。`;
+      } else if (params.compactionCount >= 1 && (params.postCompactionFloorRatio ?? 0) >= FLOOR_WATCH_RATIO) {
+        explanation = `上次压缩底噪 ${params.floorText ?? ''}，当前占用 ${params.fillText}，后续可留意交接新窗。`;
+      } else {
+        explanation = hasImages
+          ? `当前占用 ${params.fillText}（含 ${params.imageCount} 张图），${cleanFloorPhrase}，接近压缩阈值，暂无需立即干预。`
+          : `当前占用 ${params.fillText}，${cleanFloorPhrase}，接近压缩阈值，暂无需立即干预。`;
+      }
+      return {
+        badgeTitle: '水位留意',
+        cardTitle: '上下文负载留意中',
+        compactTitle,
+        explanation,
+        primaryActionTitle:
+          (params.postCompactionFloorRatio ?? 0) >= FLOOR_WATCH_RATIO ? '复制交接包' : '复制 /compact',
+        evidenceLines: params.evidenceLines,
+      };
+    }
+    case 'P4': {
+      const explanation =
+        params.suppressedReason === 'global_network_congestion'
+          ? '检测到其他轻会话同步变慢，判定为全局网络波动而非上下文膨胀。'
+          : params.latestContextTokens !== undefined
+            ? `当前占用 ${params.fillText}，上下文与缓存状态正常。`
+            : '当前会话负载轻快，暂无需压缩或切换新窗。';
+      return {
+        badgeTitle: '状态轻快',
+        cardTitle: '上下文状态轻快',
+        compactTitle:
+          params.latestContextTokens !== undefined && params.effectiveWindowTokens !== undefined
+            ? params.fillText
+            : '状态轻快',
+        explanation,
+        primaryActionTitle: '复制 /compact',
+        evidenceLines: params.evidenceLines,
+      };
+    }
+  }
 }
 
 /**
- * Evaluate pure 0-token Evidence-First V4 Session Hygiene from telemetry and optional disk footprint.
+ * Evaluate pure 0-token Orthogonal Causal Session Hygiene SSOT decision from telemetry and optional disk footprint.
  * Gracefully degrades when token telemetry or disk footprint is absent.
  */
 export function evaluateSessionHygiene(input: {
@@ -929,417 +1292,599 @@ export function evaluateSessionHygiene(input: {
   readonly globalNetworkCongestionDetected?: boolean;
   readonly nowMs?: number;
   readonly isRunning?: boolean;
+  readonly isHeadlessSurface?: boolean;
+  readonly suppression?: SessionHygieneSuppressionInput;
   readonly coldCacheAlertEnabled?: boolean;
 }): SessionHygieneReport {
-  const t = mergeThresholds(input.thresholds);
   const telemetry = input.telemetry;
   const footprint = input.footprint;
 
   const compactionCount = telemetry?.compactionCount ?? 0;
-  const contextFillRatio = telemetry?.contextFillRatio;
-  const latestContextTokens = telemetry?.latestContextTokens;
-  const postCompactionFloorRatio = telemetry?.postCompactionFloorRatio;
-  const postCompactionFloorTokens = telemetry?.postCompactionFloorTokens;
-  const recentCacheHitRatio = telemetry?.recentCacheHitRatio;
-  const recentUncachedTokens = telemetry?.recentUncachedTokens;
-  const cacheMissStreak = telemetry?.cacheMissStreak ?? 0;
-  const activeWindowImageCount = telemetry?.activeWindowImageCount;
-  const sessionAgeHours = telemetry?.sessionAgeHours ?? 0;
-  const turnCount = telemetry?.turnCount ?? 0;
-  const hasMemoryDriftAlert = telemetry?.hasMemoryDriftAlert ?? false;
-  const latencySampleCount = telemetry?.latencySampleCount ?? 0;
-  const recentMedianLatencyMs = telemetry?.recentMedianLatencyMs;
-  const latencyDegradationRatio = telemetry?.latencyDegradationRatio;
-  const irreversibleBytes =
-    footprint !== undefined ? Math.max(0, footprint.totalBytes - footprint.tempFileBytes) : undefined;
-  const effectiveIrreversible = irreversibleBytes ?? 0;
+  const rawLatestTokens =
+    telemetry?.latestContextTokens !== undefined &&
+    Number.isFinite(telemetry.latestContextTokens) &&
+    telemetry.latestContextTokens > 0
+      ? Math.round(telemetry.latestContextTokens)
+      : undefined;
 
-  const rawWindowTokens =
+  const explicitReportedWindow =
     telemetry?.contextWindowTokens !== undefined &&
     Number.isFinite(telemetry.contextWindowTokens) &&
     telemetry.contextWindowTokens > 0
-      ? telemetry.contextWindowTokens
+      ? Math.round(telemetry.contextWindowTokens)
       : undefined;
-  const windowTokens = rawWindowTokens ?? DEFAULT_WINDOW_TOKENS;
 
-  const floorWatchRatio = Math.min(0.35, 220_000 / windowTokens);
-  const floorRolloverRatio = Math.min(0.45, 300_000 / windowTokens);
-  const floorElevatedRatio = Math.min(0.22, 180_000 / windowTokens);
+  const effectiveWindowTokens = resolveEffectiveContextWindow({
+    ...(telemetry?.model === undefined ? {} : { model: telemetry.model }),
+    ...(explicitReportedWindow === undefined ? {} : { explicitWindow: explicitReportedWindow }),
+    ...(rawLatestTokens === undefined ? {} : { observedContextTokens: rawLatestTokens }),
+  });
 
-  const effectiveFloorWatch =
-    input.thresholds?.watchPostCompactionFloorRatio ?? floorWatchRatio;
-  const effectiveFloorRollover =
-    input.thresholds?.rolloverPostCompactionFloorRatio ?? floorRolloverRatio;
+  // Only synthesize calcWindow for ratio-only synthetic inputs where neither tokens nor window are given
+  const hasTokenOrWindowData =
+    rawLatestTokens !== undefined || effectiveWindowTokens !== undefined;
+  const rawRatioFallback =
+    telemetry?.contextFillRatio !== undefined && Number.isFinite(telemetry.contextFillRatio)
+      ? clampRatio(telemetry.contextFillRatio)
+      : undefined;
 
-  const isTokenlessAgent =
-    contextFillRatio === undefined &&
-    postCompactionFloorRatio === undefined &&
-    latestContextTokens === undefined &&
-    recentCacheHitRatio === undefined &&
-    compactionCount === 0;
+  const calcWindow =
+    effectiveWindowTokens ??
+    (rawLatestTokens === undefined && rawRatioFallback !== undefined
+      ? DEFAULT_WINDOW_TOKENS
+      : undefined);
 
-  const reasons: SessionHygieneReason[] = [];
+  const effectiveContextTokens =
+    rawLatestTokens ??
+    (rawRatioFallback !== undefined && calcWindow !== undefined
+      ? Math.round(rawRatioFallback * calcWindow)
+      : undefined);
 
-  // --------------------------------------------------------------------------
-  // Tier A.1: cache_thrashing (Objective prompt-cache thrashing / uncached prefill)
-  // --------------------------------------------------------------------------
-  const hasCacheAlert =
-    cacheMissStreak >= CACHE_ALERT_STREAK ||
-    ((recentUncachedTokens ?? 0) >= CACHE_ALERT_UNCACHED_TOKENS &&
-      (recentCacheHitRatio ?? 1) < CACHE_ALERT_MAX_HIT_RATIO);
-  const hasCacheWatch =
-    !hasCacheAlert &&
-    (cacheMissStreak === CACHE_WATCH_STREAK ||
-      ((recentUncachedTokens ?? 0) >= CACHE_WATCH_UNCACHED_TOKENS &&
-        (recentCacheHitRatio ?? 1) < CACHE_WATCH_MAX_HIT_RATIO));
+  const contextFillRatio =
+    rawLatestTokens !== undefined && effectiveWindowTokens !== undefined
+      ? clampRatio(rawLatestTokens / effectiveWindowTokens)
+      : rawLatestTokens !== undefined && effectiveWindowTokens === undefined
+        ? undefined
+        : rawRatioFallback;
 
-  if (hasCacheAlert || hasCacheWatch) {
-    const hitPct = recentCacheHitRatio !== undefined ? Math.round(recentCacheHitRatio * 100) : 0;
-    const detail =
-      recentUncachedTokens !== undefined && recentCacheHitRatio !== undefined
-        ? `近 3 步未命中缓存 ${formatCompactTokens(recentUncachedTokens)}（命中率 ${hitPct}%），每轮重算严重拖慢响应`
-        : `连续 ${cacheMissStreak} 步缓存命中率仅 ${hitPct}%，每轮重算严重拖慢响应`;
-    reasons.push({
-      code: 'cache_thrashing',
-      severity: hasCacheAlert ? 'alert' : 'watch',
-      label: '缓存持续未命中',
-      detail,
-    });
-  }
+  const postCompactionFloorTokens =
+    telemetry?.postCompactionFloorTokens !== undefined &&
+    Number.isFinite(telemetry.postCompactionFloorTokens) &&
+    telemetry.postCompactionFloorTokens > 0
+      ? Math.round(telemetry.postCompactionFloorTokens)
+      : undefined;
 
-  // --------------------------------------------------------------------------
-  // Tier A.5 pre-evaluation: latency_degraded (with Hard Guard 1 & Hard Guard 2)
-  // --------------------------------------------------------------------------
-  const hasLocalContextCause =
-    (latestContextTokens ?? 0) >= LATENCY_LOCAL_CAUSE_MIN_TOKENS ||
-    (contextFillRatio ?? 0) >= LATENCY_LOCAL_CAUSE_MIN_FILL ||
-    (activeWindowImageCount ?? 0) >= LATENCY_LOCAL_CAUSE_MIN_IMAGES ||
-    (recentCacheHitRatio ?? 1) < LATENCY_LOCAL_CAUSE_MAX_CACHE_HIT ||
-    (postCompactionFloorRatio ?? 0) >= effectiveFloorWatch;
+  const postCompactionFloorRatio =
+    compactionCount >= 1
+      ? postCompactionFloorTokens !== undefined && calcWindow !== undefined
+        ? clampRatio(postCompactionFloorTokens / calcWindow)
+        : telemetry?.postCompactionFloorRatio !== undefined &&
+            Number.isFinite(telemetry.postCompactionFloorRatio)
+          ? clampRatio(telemetry.postCompactionFloorRatio)
+          : undefined
+      : undefined;
 
-  const canEvaluateLatency =
-    input.globalNetworkCongestionDetected !== true &&
-    hasLocalContextCause &&
-    latencySampleCount >= t.minLatencySamples &&
-    recentMedianLatencyMs !== undefined &&
-    latencyDegradationRatio !== undefined;
+  const lastPreCompactionTokens =
+    telemetry?.lastPreCompactionTokens !== undefined &&
+    Number.isFinite(telemetry.lastPreCompactionTokens) &&
+    telemetry.lastPreCompactionTokens > 0
+      ? Math.round(telemetry.lastPreCompactionTokens)
+      : undefined;
 
-  const hasLatencyAlert =
-    canEvaluateLatency &&
-    recentMedianLatencyMs >= t.rolloverLatencyMinRecentMs &&
-    latencyDegradationRatio >= t.rolloverLatencyRatio;
-  const hasLatencyWatch =
-    canEvaluateLatency &&
-    !hasLatencyAlert &&
-    recentMedianLatencyMs >= t.watchLatencyMinRecentMs &&
-    latencyDegradationRatio >= t.watchLatencyRatio;
+  const compactionRetentionRatio =
+    telemetry?.compactionRetentionRatio !== undefined &&
+    Number.isFinite(telemetry.compactionRetentionRatio)
+      ? clampRatio(telemetry.compactionRetentionRatio)
+      : postCompactionFloorTokens !== undefined && lastPreCompactionTokens !== undefined
+        ? clampRatio(postCompactionFloorTokens / lastPreCompactionTokens)
+        : undefined;
 
-  // --------------------------------------------------------------------------
-  // Tier A.2: compaction_floor_high (Unshrinkable post-compaction payload floor)
-  // --------------------------------------------------------------------------
-  let hasCompactionFloorReason = false;
-  if (postCompactionFloorRatio !== undefined) {
-    const floorPct = Math.round(postCompactionFloorRatio * 100);
-    if (
-      (compactionCount >= 2 && postCompactionFloorRatio >= effectiveFloorRollover) ||
-      (compactionCount >= t.rolloverCompactionCountWithFloor &&
-        postCompactionFloorRatio >= effectiveFloorWatch)
-    ) {
-      hasCompactionFloorReason = true;
-      reasons.push({
-        code: 'compaction_floor_high',
-        severity: 'alert',
-        label: '压缩后历史冗余偏高',
-        detail: `已压缩 ${compactionCount} 次，压缩后残留上下文仍占 ${floorPct}%`,
-      });
-    } else if (compactionCount >= 1 && postCompactionFloorRatio >= effectiveFloorWatch) {
-      hasCompactionFloorReason = true;
-      reasons.push({
-        code: 'compaction_floor_high',
-        severity: 'watch',
-        label: '压缩后历史冗余偏高',
-        detail: `已压缩 ${compactionCount} 次，压缩后残留上下文占 ${floorPct}%`,
-      });
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // Tier A.3: context_fill_high (True active context payload ceiling)
-  // --------------------------------------------------------------------------
-  const isLargeWindow = windowTokens > LARGE_WINDOW_MIN_TOKENS;
-  const hasLargeWindowAlert =
-    isLargeWindow &&
-    latestContextTokens !== undefined &&
-    (latestContextTokens >= LARGE_WINDOW_HARD_CEILING_TOKENS ||
-      (latestContextTokens >= LARGE_WINDOW_UNSHRINKABLE_ROLLOVER_TOKENS &&
-        compactionCount >= 2 &&
-        (postCompactionFloorRatio ?? 0) >= floorElevatedRatio) ||
-      (latestContextTokens >= LARGE_WINDOW_COMPOUND_ALERT_TOKENS &&
-        (hasCacheAlert || hasLatencyAlert || hasMemoryDriftAlert)));
-  const hasLargeWindowWatch =
-    isLargeWindow &&
-    latestContextTokens !== undefined &&
-    latestContextTokens >= LARGE_WINDOW_WATCH_TOKENS;
-
-  if (contextFillRatio !== undefined || hasLargeWindowWatch || hasLargeWindowAlert) {
-    const fillPct = contextFillRatio !== undefined ? Math.round(contextFillRatio * 100) : 0;
-    const ratioAlert =
-      contextFillRatio !== undefined &&
-      (contextFillRatio >= t.rolloverContextFillRatio ||
-        (contextFillRatio >= COMPOUND_CONTEXT_FILL_ROLLOVER_RATIO &&
-          compactionCount >= 2 &&
-          (postCompactionFloorRatio ?? 0) >= floorElevatedRatio));
-    const ratioWatch = contextFillRatio !== undefined && contextFillRatio >= t.watchContextFillRatio;
-
-    if (ratioAlert || hasLargeWindowAlert) {
-      const detail =
-        !ratioAlert && latestContextTokens !== undefined
-          ? `当前上下文已达 ${formatCompactTokens(latestContextTokens)} tokens（占大窗口 ${fillPct}%），注意衰减与延迟上升`
-          : `当前上下文水位已达 ${fillPct}%`;
-      reasons.push({
-        code: 'context_fill_high',
-        severity: 'alert',
-        label: '上下文窗口接近上限',
-        detail,
-      });
-    } else if (ratioWatch || hasLargeWindowWatch) {
-      const detail =
-        !ratioWatch && latestContextTokens !== undefined
-          ? (postCompactionFloorRatio ?? 0) < floorElevatedRatio
-            ? `当前上下文已达 ${formatCompactTokens(latestContextTokens)} tokens（占大窗口 ${fillPct}%），可先 /compact 减负`
-            : `当前上下文已达 ${formatCompactTokens(latestContextTokens)} tokens（占大窗口 ${fillPct}%），长上下文易稀释注意力`
-          : `当前上下文水位已达 ${fillPct}%`;
-      reasons.push({
-        code: 'context_fill_high',
-        severity: 'watch',
-        label: '上下文水位偏高',
-        detail,
-      });
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // Tier A.4: multimodal_bloat (Active-window images since last compaction)
-  // Active-window images are cleanly cleared by /compact, so healthy-cache,
-  // low-latency sessions with 6–11 images stay `watch` (suggest /compact) and
-  // only escalate to `alert` when objective degradation or extreme overload hits.
-  // --------------------------------------------------------------------------
+  const recentCacheHitRatio = telemetry?.recentCacheHitRatio;
+  const recentUncachedTokens = telemetry?.recentUncachedTokens;
+  const prefixRetentionRatio = telemetry?.prefixRetentionRatio;
+  const trailingPrefixMissStreak = telemetry?.trailingPrefixMissStreak ?? 0;
+  const activeWindowImageCount = telemetry?.activeWindowImageCount;
   const imageCount = activeWindowImageCount ?? 0;
-  if (imageCount >= MULTIMODAL_WATCH_IMAGES) {
-    const hasChronicHeavyImages =
-      compactionCount >= t.watchCompactionCount &&
-      ((latestContextTokens ?? 0) >= LATENCY_LOCAL_CAUSE_MIN_TOKENS ||
-        (input.globalNetworkCongestionDetected !== true &&
-          (recentMedianLatencyMs ?? 0) >= t.watchLatencyMinRecentMs));
-    const hasHeavyImageCompound =
-      imageCount >= MULTIMODAL_ALERT_IMAGES &&
-      (hasLatencyWatch ||
-        (postCompactionFloorRatio ?? 0) >= floorElevatedRatio ||
-        (contextFillRatio ?? 0) >= t.watchContextFillRatio ||
-        hasChronicHeavyImages);
-    const isMultimodalAlert =
-      imageCount >= MULTIMODAL_EXTREME_IMAGES ||
-      hasLatencyAlert ||
-      hasCacheAlert ||
-      (recentCacheHitRatio ?? 1) < MULTIMODAL_COMPOUND_MAX_CACHE_HIT ||
-      hasHeavyImageCompound;
-    reasons.push({
-      code: 'multimodal_bloat',
-      severity: isMultimodalAlert ? 'alert' : 'watch',
-      label: '活跃窗口图片偏多',
-      detail: isMultimodalAlert
-        ? hasChronicHeavyImages && !hasLatencyAlert && !hasLatencyWatch && !hasCacheAlert
-          ? `当前上下文仍携带 ${imageCount} 张图片且会话已累计压缩 ${compactionCount} 次，建议切换新会话`
-          : `当前上下文仍携带 ${imageCount} 张图片且已引发缓存/延迟退化，建议切换新会话`
-        : `当前上下文仍携带 ${imageCount} 张图片，可先 /compact 清理避免缓存失效与 TTFT 飙升`,
-    });
+  const sessionAgeHours = telemetry?.sessionAgeHours ?? 0;
+  const turnCount = telemetry?.turnCount ?? 0;
+  const hasMemoryDriftAlert = telemetry?.hasMemoryDriftAlert ?? false;
+  const recentMedianLatencyMs = telemetry?.recentMedianLatencyMs;
+  const latencyDegradationRatio = telemetry?.latencyDegradationRatio;
+
+  const turnsSinceCompaction =
+    compactionCount >= 1 && telemetry?.turnCountAtLastCompaction !== undefined
+      ? Math.max(0, turnCount - telemetry.turnCountAtLastCompaction)
+      : undefined;
+
+  // Reclaimable space R_t = max(0, C_t - F_base)
+  let reclaimableTokens: number | undefined;
+  if (effectiveContextTokens !== undefined) {
+    let floorBaselineTokens: number;
+    if (compactionCount >= 1 && postCompactionFloorTokens !== undefined) {
+      floorBaselineTokens = postCompactionFloorTokens;
+    } else if (compactionCount >= 1 && postCompactionFloorRatio !== undefined && calcWindow !== undefined) {
+      floorBaselineTokens = Math.round(postCompactionFloorRatio * calcWindow);
+    } else {
+      floorBaselineTokens =
+        calcWindow !== undefined
+          ? Math.min(effectiveContextTokens, Math.round(0.15 * calcWindow))
+          : Math.round(0.15 * effectiveContextTokens);
+    }
+    reclaimableTokens = Math.max(0, effectiveContextTokens - floorBaselineTokens);
   }
 
-  // --------------------------------------------------------------------------
-  // Tier A.5: latency_degraded (Corroborated, network-jitter-immune TTFT degradation)
-  // --------------------------------------------------------------------------
-  if (
-    (hasLatencyAlert || hasLatencyWatch) &&
-    recentMedianLatencyMs !== undefined &&
-    latencyDegradationRatio !== undefined
-  ) {
-    reasons.push({
-      code: 'latency_degraded',
-      severity: hasLatencyAlert ? 'alert' : 'watch',
-      label: '首字响应明显变慢',
-      detail: `近 4 步首字响应中位数 ${(recentMedianLatencyMs / 1000).toFixed(1)}s（较早期放大 ${latencyDegradationRatio.toFixed(1)}x）`,
-    });
-  }
+  const hasReclaimableSpace =
+    reclaimableTokens !== undefined &&
+    ((calcWindow !== undefined && reclaimableTokens / calcWindow >= COMPACT_MIN_RECLAIM_RATIO) ||
+      reclaimableTokens >= COMPACT_MIN_RECLAIM_TOKENS);
 
-  // --------------------------------------------------------------------------
-  // Tier A.6: memory_drift_compounded (Only amplifies with Tier A context condition)
-  // --------------------------------------------------------------------------
-  const hasTierAContextCondition =
-    reasons.some(
-      (r) =>
-        r.code === 'compaction_floor_high' ||
-        r.code === 'cache_thrashing' ||
-        r.code === 'multimodal_bloat' ||
-        r.code === 'context_fill_high',
-    ) || (latestContextTokens ?? 0) >= MEMORY_DRIFT_DIRECT_MIN_TOKENS;
-  if (hasMemoryDriftAlert && hasTierAContextCondition) {
-    reasons.push({
-      code: 'memory_drift_compounded',
-      severity: 'alert',
-      label: '高水位叠加报错循环',
-      detail: '重会话当轮出现持续报错循环，建议直接切换新会话止损',
-    });
-  }
-
-  // --------------------------------------------------------------------------
-  // Tier B.0: idle_cache_cold (Opt-in proactive efficiency hint; strictly `watch`
-  // so an idle completed conversation never flashes a red error box)
-  // --------------------------------------------------------------------------
+  // Idle cold-cache detection (opt-in)
   let idleMinutes: number | undefined;
+  let hasIdleColdCondition = false;
   if (
-    input.coldCacheAlertEnabled === true &&
     input.isRunning !== true &&
-    latestContextTokens !== undefined &&
-    latestContextTokens >= 120_000 &&
+    rawLatestTokens !== undefined &&
+    rawLatestTokens >= IDLE_COLD_MIN_CONTEXT_TOKENS &&
     telemetry?.lastCacheActivityTs !== undefined &&
     input.nowMs !== undefined &&
     Number.isFinite(input.nowMs)
   ) {
     const idleMs = input.nowMs - telemetry.lastCacheActivityTs;
-    if (idleMs >= 10 * 60_000 && idleMs <= 8 * 3_600_000) {
+    if (idleMs >= IDLE_COLD_MIN_MS && idleMs <= IDLE_COLD_MAX_MS) {
+      hasIdleColdCondition = true;
       idleMinutes = Math.max(10, Math.round(idleMs / 60_000));
+    }
+  }
+  const isOptInIdleCold = hasIdleColdCondition && input.coldCacheAlertEnabled === true;
+
+  // --------------------------------------------------------------------------
+  // Step 1: Orthogonal Causal Classification (P0..P4)
+  // --------------------------------------------------------------------------
+  const isP0 =
+    hasMemoryDriftAlert &&
+    ((contextFillRatio ?? 0) >= DRIFT_MIN_FILL_RATIO ||
+      (effectiveContextTokens ?? 0) >= DRIFT_MIN_CONTEXT_TOKENS ||
+      (compactionCount >= 1 &&
+        turnsSinceCompaction !== undefined &&
+        turnsSinceCompaction <= DRIFT_POST_COMPACTION_GRACE_TURNS));
+
+  const isD2Rollover =
+    compactionCount >= 1 &&
+    postCompactionFloorRatio !== undefined &&
+    contextFillRatio !== undefined &&
+    ((postCompactionFloorRatio >= FLOOR_ROLLOVER_RATIO &&
+      contextFillRatio >= FLOOR_ROLLOVER_MIN_FILL_RATIO) ||
+      (postCompactionFloorRatio >= FLOOR_RETENTION_MIN_FLOOR_RATIO &&
+        (compactionRetentionRatio ?? 0) >= FLOOR_RETENTION_MIN_RATIO &&
+        contextFillRatio >= FLOOR_RETENTION_MIN_FILL_RATIO));
+
+  const isD3aRollover =
+    trailingPrefixMissStreak >= PREFIX_ALERT_STREAK &&
+    compactionCount >= 1 &&
+    ((postCompactionFloorTokens ?? 0) >= PREFIX_THRASH_MIN_FLOOR_TOKENS ||
+      telemetry?.hadPrefixThrashBeforeCompaction === true);
+
+  const isP1 = !isP0 && (isD2Rollover || isD3aRollover);
+
+  const isP2 =
+    !isP0 &&
+    !isP1 &&
+    hasReclaimableSpace &&
+    ((contextFillRatio ?? 0) >= COMPACT_FILL_RATIO ||
+      (imageCount >= COMPACT_IMAGE_COUNT && (contextFillRatio ?? 0) >= COMPACT_IMAGE_MIN_FILL_RATIO));
+
+  const isP3WatchFill = !isP0 && !isP1 && !isP2 && (contextFillRatio ?? 0) >= WATCH_FILL_RATIO;
+  const isP3WatchImages =
+    !isP0 &&
+    !isP1 &&
+    !isP2 &&
+    imageCount >= WATCH_IMAGE_COUNT &&
+    (contextFillRatio ?? 0) >= WATCH_IMAGE_MIN_FILL_RATIO;
+  const isP3WatchFloor =
+    !isP0 &&
+    !isP1 &&
+    !isP2 &&
+    compactionCount >= 1 &&
+    (postCompactionFloorRatio ?? 0) >= FLOOR_WATCH_RATIO &&
+    (contextFillRatio ?? 0) >= FLOOR_WATCH_MIN_FILL_RATIO;
+
+  const isP3Idle = !isP0 && !isP1 && !isP2 && isOptInIdleCold;
+  const isP3Watch = !isP0 && !isP1 && !isP2 && !isP3Idle && (isP3WatchFill || isP3WatchImages || isP3WatchFloor);
+
+  let candidateTier: CandidateTier = 'P4';
+  if (isP0) {
+    candidateTier = 'P0';
+  } else if (isP1) {
+    candidateTier = isD2Rollover ? 'P1_floor' : 'P1_cache';
+  } else if (isP2) {
+    candidateTier = 'P2';
+  } else if (isP3Idle) {
+    candidateTier = 'P3_idle';
+  } else if (isP3Watch) {
+    candidateTier = 'P3_watch';
+  }
+
+  let recommendedAction: HygieneRecommendedAction = 'none';
+  let severity: HygieneDecisionSeverity = 'none';
+  let guidanceTier: HygieneGuidanceTier | undefined;
+  let primaryReasonCode: SessionHygieneReasonCode | undefined;
+
+  if (candidateTier === 'P0') {
+    recommendedAction = 'new_session';
+    severity = 'urgent';
+    guidanceTier = 'urgent_rollover';
+    primaryReasonCode = 'memory_drift_compounded';
+  } else if (candidateTier === 'P1_floor') {
+    recommendedAction = 'new_session';
+    severity = 'advisory';
+    guidanceTier = 'rollover_recommended';
+    primaryReasonCode = 'compaction_floor_high';
+  } else if (candidateTier === 'P1_cache') {
+    recommendedAction = 'new_session';
+    severity = 'advisory';
+    guidanceTier = 'rollover_recommended';
+    primaryReasonCode = 'cache_thrashing';
+  } else if (candidateTier === 'P2') {
+    recommendedAction = 'compact';
+    severity = 'gentle';
+    guidanceTier = 'compact_recoverable';
+    primaryReasonCode =
+      (contextFillRatio ?? 0) >= COMPACT_FILL_RATIO ? 'context_fill_high' : 'multimodal_bloat';
+  } else if (candidateTier === 'P3_idle') {
+    recommendedAction = 'new_session';
+    severity = 'gentle';
+    primaryReasonCode = 'idle_cache_cold';
+  } else if (candidateTier === 'P3_watch') {
+    recommendedAction = 'none';
+    severity = 'passive';
+    primaryReasonCode = isP3WatchFloor
+      ? 'compaction_floor_high'
+      : isP3WatchFill
+        ? 'context_fill_high'
+        : 'multimodal_bloat';
+  }
+
+  // --------------------------------------------------------------------------
+  // Step 2: Suppression & Restraint Guardrails
+  // --------------------------------------------------------------------------
+  const suppression = input.suppression;
+  let suppressedReason: HygieneSuppressedReason | undefined;
+  let mutedOut = false;
+
+  if (suppression?.mode === 'false_positive') {
+    suppressedReason = 'false_positive_muted';
+    mutedOut = true;
+  } else if (
+    candidateTier !== 'P0' &&
+    compactionCount >= 1 &&
+    turnsSinceCompaction !== undefined &&
+    turnsSinceCompaction <= POST_COMPACTION_GRACE_TURNS &&
+    candidateTier !== 'P4'
+  ) {
+    suppressedReason = 'post_compaction_grace';
+    mutedOut = true;
+  } else if (suppression !== undefined && (suppression.mode === 'session' || suppression.mode === 'cooldown')) {
+    const compactionInvalidated =
+      suppression.compactionCountAtSuppression !== undefined &&
+      compactionCount > suppression.compactionCountAtSuppression;
+
+    if (!compactionInvalidated) {
+      if (suppression.mode === 'session') {
+        const breakoutP0 = candidateTier === 'P0';
+        const breakoutSurge =
+          contextFillRatio !== undefined &&
+          contextFillRatio >= SNOOZE_BREAKOUT_FILL_RATIO &&
+          contextFillRatio >= (suppression.suppressedContextRatio ?? 0) + SNOOZE_BREAKOUT_DELTA_RATIO;
+        if (!breakoutP0 && !breakoutSurge && candidateTier !== 'P4') {
+          suppressedReason = 'snoozed_by_user';
+          mutedOut = true;
+        }
+      } else if (suppression.mode === 'cooldown') {
+        const turnActive =
+          suppression.untilTurn !== undefined ? turnCount < suppression.untilTurn : true;
+        const timeActive =
+          suppression.untilTs !== undefined && input.nowMs !== undefined && Number.isFinite(input.nowMs)
+            ? input.nowMs < suppression.untilTs
+            : true;
+        const hasBound =
+          suppression.untilTurn !== undefined ||
+          (suppression.untilTs !== undefined && input.nowMs !== undefined && Number.isFinite(input.nowMs));
+        if (hasBound && turnActive && timeActive && candidateTier !== 'P4') {
+          suppressedReason = 'snoozed_by_user';
+          mutedOut = true;
+        }
+      }
+    }
+  }
+
+  if (mutedOut) {
+    recommendedAction = 'none';
+    severity = 'none';
+    guidanceTier = undefined;
+    primaryReasonCode = undefined;
+  }
+
+  const hasActionableCandidate =
+    !mutedOut &&
+    (candidateTier === 'P0' ||
+      candidateTier === 'P1_floor' ||
+      candidateTier === 'P1_cache' ||
+      candidateTier === 'P2' ||
+      candidateTier === 'P3_idle');
+
+  if (!mutedOut) {
+    if (input.isHeadlessSurface === true && (hasActionableCandidate || candidateTier === 'P3_watch')) {
+      suppressedReason = 'headless_surface';
+    } else if (input.isRunning === true && hasActionableCandidate) {
+      suppressedReason = 'running_silent';
+    } else if (candidateTier === 'P4') {
+      const hasSubThresholdSignal =
+        hasMemoryDriftAlert ||
+        ((contextFillRatio ?? 0) >= COMPACT_FILL_RATIO && !hasReclaimableSpace) ||
+        (trailingPrefixMissStreak >= PREFIX_ALERT_STREAK && !isD3aRollover);
+      if (
+        input.globalNetworkCongestionDetected === true &&
+        (recentMedianLatencyMs ?? 0) >= 8_000 &&
+        (latencyDegradationRatio ?? 0) >= 2.0
+      ) {
+        suppressedReason = 'global_network_congestion';
+      } else if (hasIdleColdCondition && input.coldCacheAlertEnabled !== true) {
+        suppressedReason = 'cold_cache_disabled';
+      } else if (hasSubThresholdSignal) {
+        suppressedReason = 'below_threshold';
+      } else {
+        suppressedReason = 'healthy';
+      }
+    }
+  }
+
+  const isSurfaceSuppressed =
+    mutedOut || input.isRunning === true || input.isHeadlessSurface === true;
+
+  const peekShownCount = suppression?.completionPeekShownCount ?? 0;
+  const surfaces: SessionHygieneSurfaceFlags = {
+    collapsedPill: false,
+    runningCardStrip: false,
+    completionPeek:
+      !isSurfaceSuppressed && (candidateTier === 'P0' || candidateTier === 'P1_floor' || candidateTier === 'P1_cache') && peekShownCount < 1,
+    settledCardCallout:
+      !isSurfaceSuppressed &&
+      (candidateTier === 'P0' ||
+        candidateTier === 'P1_floor' ||
+        candidateTier === 'P1_cache' ||
+        candidateTier === 'P2' ||
+        candidateTier === 'P3_idle'),
+  };
+
+  // --------------------------------------------------------------------------
+  // Step 3: Build High-Information-Scent Copy, Evidence & Legacy Compat Fields
+  // --------------------------------------------------------------------------
+  const fillText = formatContextFillText({
+    ...(rawLatestTokens === undefined ? {} : { latestContextTokens: rawLatestTokens }),
+    ...(effectiveWindowTokens === undefined ? {} : { effectiveWindowTokens }),
+    ...(contextFillRatio === undefined ? {} : { contextFillRatio }),
+  });
+  const floorText = formatFloorText({
+    ...(postCompactionFloorTokens === undefined ? {} : { postCompactionFloorTokens }),
+    ...(postCompactionFloorRatio === undefined ? {} : { postCompactionFloorRatio }),
+  });
+
+  const evidenceLines = buildEvidenceLines({
+    candidateTier,
+    fillText,
+    ...(contextFillRatio === undefined ? {} : { contextFillRatio }),
+    compactionCount,
+    ...(postCompactionFloorTokens === undefined ? {} : { postCompactionFloorTokens }),
+    ...(postCompactionFloorRatio === undefined ? {} : { postCompactionFloorRatio }),
+    ...(compactionRetentionRatio === undefined ? {} : { compactionRetentionRatio }),
+    ...(reclaimableTokens === undefined ? {} : { reclaimableTokens }),
+    ...(calcWindow === undefined ? {} : { calcWindow }),
+    hasReclaimableSpace,
+    imageCount,
+    ...(prefixRetentionRatio === undefined ? {} : { prefixRetentionRatio }),
+    ...(recentCacheHitRatio === undefined ? {} : { recentCacheHitRatio }),
+    trailingPrefixMissStreak,
+    hasMemoryDriftAlert,
+  });
+
+  const copy = buildCopyForDecision({
+    candidateTier,
+    ...(suppressedReason === undefined ? {} : { suppressedReason }),
+    fillText,
+    ...(floorText === undefined ? {} : { floorText }),
+    ...(reclaimableTokens === undefined ? {} : { reclaimableTokens }),
+    imageCount,
+    ...(idleMinutes === undefined ? {} : { idleMinutes }),
+    ...(turnsSinceCompaction === undefined ? {} : { turnsSinceCompaction }),
+    compactionCount,
+    ...(compactionRetentionRatio === undefined ? {} : { compactionRetentionRatio }),
+    ...(postCompactionFloorRatio === undefined ? {} : { postCompactionFloorRatio }),
+    ...(prefixRetentionRatio === undefined ? {} : { prefixRetentionRatio }),
+    trailingPrefixMissStreak,
+    ...(rawLatestTokens === undefined ? {} : { latestContextTokens: rawLatestTokens }),
+    ...(effectiveWindowTokens === undefined ? {} : { effectiveWindowTokens }),
+    evidenceLines,
+  });
+
+  const evidenceMetrics: Record<string, number> = {
+    compactionCount,
+    turnCount,
+    hasMemoryDriftAlert: hasMemoryDriftAlert ? 1 : 0,
+  };
+  if (rawLatestTokens !== undefined) evidenceMetrics.latestContextTokens = rawLatestTokens;
+  if (effectiveWindowTokens !== undefined) {
+    evidenceMetrics.effectiveWindowTokens = effectiveWindowTokens;
+  }
+  if (contextFillRatio !== undefined) evidenceMetrics.contextFillRatio = contextFillRatio;
+  if (postCompactionFloorTokens !== undefined) {
+    evidenceMetrics.postCompactionFloorTokens = postCompactionFloorTokens;
+  }
+  if (postCompactionFloorRatio !== undefined) {
+    evidenceMetrics.postCompactionFloorRatio = postCompactionFloorRatio;
+  }
+  if (compactionRetentionRatio !== undefined) {
+    evidenceMetrics.compactionRetentionRatio = compactionRetentionRatio;
+  }
+  if (reclaimableTokens !== undefined) evidenceMetrics.reclaimableTokens = reclaimableTokens;
+  if (imageCount > 0) evidenceMetrics.activeWindowImageCount = imageCount;
+  if (prefixRetentionRatio !== undefined) {
+    evidenceMetrics.prefixRetentionRatio = prefixRetentionRatio;
+  }
+  if (recentCacheHitRatio !== undefined) {
+    evidenceMetrics.recentCacheHitRatio = recentCacheHitRatio;
+  }
+  if (trailingPrefixMissStreak > 0) {
+    evidenceMetrics.trailingPrefixMissStreak = trailingPrefixMissStreak;
+  }
+  if (recentMedianLatencyMs !== undefined) {
+    evidenceMetrics.recentMedianLatencyMs = recentMedianLatencyMs;
+  }
+  if (latencyDegradationRatio !== undefined) {
+    evidenceMetrics.latencyDegradationRatio = latencyDegradationRatio;
+  }
+  if (turnsSinceCompaction !== undefined) {
+    evidenceMetrics.turnsSinceCompaction = turnsSinceCompaction;
+  }
+
+  const evidenceThresholds: Record<string, number> = {
+    watchFillRatio: WATCH_FILL_RATIO,
+    compactFillRatio: COMPACT_FILL_RATIO,
+    compactImageCount: COMPACT_IMAGE_COUNT,
+    compactImageFillRatio: COMPACT_IMAGE_MIN_FILL_RATIO,
+    rolloverFloorRatio: FLOOR_ROLLOVER_RATIO,
+    rolloverFillRatio: FLOOR_ROLLOVER_MIN_FILL_RATIO,
+    rolloverRetentionFloorRatio: FLOOR_RETENTION_MIN_FLOOR_RATIO,
+    rolloverRetentionRatio: FLOOR_RETENTION_MIN_RATIO,
+    prefixRetentionThreshold: PREFIX_MISS_RETENTION_THRESHOLD,
+    prefixMissStreakThreshold: PREFIX_ALERT_STREAK,
+    urgentDriftFillRatio: DRIFT_MIN_FILL_RATIO,
+    urgentDriftTokens: DRIFT_MIN_CONTEXT_TOKENS,
+  };
+
+  const decision: SessionHygieneDecision = {
+    decisionVersion: 1,
+    recommendedAction,
+    severity,
+    ...(guidanceTier === undefined ? {} : { guidanceTier }),
+    ...(primaryReasonCode === undefined ? {} : { primaryReasonCode }),
+    ...(suppressedReason === undefined ? {} : { suppressedReason }),
+    ...(reclaimableTokens === undefined ? {} : { reclaimableTokens }),
+    ...(effectiveWindowTokens === undefined ? {} : { effectiveWindowTokens }),
+    ...(compactionRetentionRatio === undefined ? {} : { compactionRetentionRatio }),
+    surfaces,
+    copy,
+    evidence: {
+      metrics: evidenceMetrics,
+      thresholds: evidenceThresholds,
+    },
+  };
+
+  // Legacy-compatible `reasons` and `level` strictly derived from `decision`
+  const reasons: SessionHygieneReason[] = [];
+  if (!mutedOut) {
+    if (candidateTier === 'P0') {
+      reasons.push({
+        code: 'memory_drift_compounded',
+        severity: 'alert',
+        label: copy.badgeTitle,
+        detail: copy.explanation,
+      });
+    } else if (candidateTier === 'P1_floor') {
+      reasons.push({
+        code: 'compaction_floor_high',
+        severity: 'alert',
+        label: copy.badgeTitle,
+        detail: copy.explanation,
+      });
+    } else if (candidateTier === 'P1_cache') {
+      reasons.push({
+        code: 'cache_thrashing',
+        severity: 'alert',
+        label: copy.badgeTitle,
+        detail: copy.explanation,
+      });
+    } else if (candidateTier === 'P2') {
+      if ((contextFillRatio ?? 0) >= COMPACT_FILL_RATIO) {
+        reasons.push({
+          code: 'context_fill_high',
+          severity: 'watch',
+          label: copy.badgeTitle,
+          detail: copy.explanation,
+        });
+      }
+      if (imageCount >= COMPACT_IMAGE_COUNT && (contextFillRatio ?? 0) >= COMPACT_IMAGE_MIN_FILL_RATIO) {
+        reasons.push({
+          code: 'multimodal_bloat',
+          severity: 'watch',
+          label: `活跃携带 ${imageCount} 张图`,
+          detail: copy.explanation,
+        });
+      }
+    } else if (candidateTier === 'P3_idle') {
       reasons.push({
         code: 'idle_cache_cold',
         severity: 'watch',
-        label: '对话已闲置，开新窗更快',
-        detail: `当前对话约 ${formatCompactTokens(latestContextTokens)}，已闲置 ${idleMinutes} 分钟。继续追问会从头重算整段历史导致明显变慢，建议复制摘要开新对话。`,
+        label: copy.badgeTitle,
+        detail: copy.explanation,
       });
+      if (isP3WatchFill) {
+        reasons.push({
+          code: 'context_fill_high',
+          severity: 'watch',
+          label: '上下文水位偏高',
+          detail: copy.explanation,
+        });
+      }
+    } else if (candidateTier === 'P3_watch') {
+      if (isP3WatchFloor) {
+        reasons.push({
+          code: 'compaction_floor_high',
+          severity: 'watch',
+          label: '压缩后底噪偏高',
+          detail: copy.explanation,
+        });
+      }
+      if (isP3WatchFill) {
+        reasons.push({
+          code: 'context_fill_high',
+          severity: 'watch',
+          label: '上下文水位偏高',
+          detail: copy.explanation,
+        });
+      }
+      if (isP3WatchImages) {
+        reasons.push({
+          code: 'multimodal_bloat',
+          severity: 'watch',
+          label: `活跃携带 ${imageCount} 张图`,
+          detail: copy.explanation,
+        });
+      }
     }
   }
-
-  // --------------------------------------------------------------------------
-  // Tier B — Soft Diagnostic Indicators (STRICTLY `severity: 'watch'` MAX!)
-  // --------------------------------------------------------------------------
-  if (compactionCount >= t.watchCompactionCount && !hasCompactionFloorReason) {
-    reasons.push({
-      code: 'compaction_count_high',
-      severity: 'watch',
-      label: '上下文多次压缩',
-      detail: `会话已累计压缩 ${compactionCount} 次，留意信息丢失`,
-    });
-  }
-
-  const tempCount = footprint?.tempFileCount ?? 0;
-  const tempBytes = footprint?.tempFileBytes ?? 0;
-  const diskDetail =
-    tempCount > 0
-      ? `不可逆会话日志 ${formatCompactBytes(effectiveIrreversible)}（另有 ${tempCount} 个可清理临时文件 ${formatCompactBytes(tempBytes)}）`
-      : `不可逆会话日志占用 ${formatCompactBytes(effectiveIrreversible)}`;
-
-  const hasDiskWatch =
-    effectiveIrreversible >= t.watchFootprintBytes ||
-    (effectiveIrreversible >= WATCH_DISK_WITH_TURNS_BYTES && turnCount >= WATCH_DISK_MIN_TURNS);
-  const hasTokenlessLongevityWatch =
-    isTokenlessAgent && turnCount >= TOKENLESS_MIN_TURNS && sessionAgeHours >= TOKENLESS_MIN_AGE_HOURS;
-
-  if (hasDiskWatch || hasTokenlessLongevityWatch) {
-    reasons.push({
-      code: 'disk_footprint_bloat',
-      severity: 'watch',
-      label: hasDiskWatch ? '会话磁盘产物偏大' : '长会话持续推进',
-      detail: hasDiskWatch
-        ? diskDetail
-        : `长会话已推进 ${turnCount} 轮 (${sessionAgeHours.toFixed(1)}h)`,
-    });
-  }
-
-  // --------------------------------------------------------------------------
-  // Multi-Watch Compound Escalation (Anti-flicker convergence across active watches)
-  // Excludes passive `idle_cache_cold` and NEVER triggers from Tier B proxies alone.
-  // --------------------------------------------------------------------------
-  const hasAlertAlready = reasons.some((reason) => reason.severity === 'alert');
-  if (!hasAlertAlready) {
-    const tierAWatches = reasons.filter(
-      (reason) => reason.severity === 'watch' && TIER_A_WATCH_CODES.has(reason.code),
-    );
-    const tierBWatches = reasons.filter(
-      (reason) => reason.severity === 'watch' && TIER_B_WATCH_CODES.has(reason.code),
-    );
-    const activeWatchReasons = [...tierAWatches, ...tierBWatches];
-
-    const nearRolloverLatencyMinMs = Math.max(
-      t.watchLatencyMinRecentMs,
-      Math.round(t.rolloverLatencyMinRecentMs * COMPOUND_WATCH_NEAR_ROLLOVER_LATENCY_RATIO),
-    );
-    const hasNearRolloverLatencyWatch =
-      hasLatencyWatch &&
-      recentMedianLatencyMs !== undefined &&
-      latencyDegradationRatio !== undefined &&
-      latencyDegradationRatio >= t.rolloverLatencyRatio &&
-      recentMedianLatencyMs >= nearRolloverLatencyMinMs;
-    const hasSevereCompactionPressure =
-      compactionCount >= COMPOUND_WATCH_SEVERE_COMPACTION_COUNT;
-    const hasCacheAndLatencyPressure = hasCacheWatch && hasLatencyWatch;
-
-    const shouldEscalateMultiWatch =
-      tierAWatches.length >= COMPOUND_WATCH_TIER_A_ESCALATION ||
-      (tierAWatches.length >= COMPOUND_WATCH_MIN_TIER_A &&
-        activeWatchReasons.length >= COMPOUND_WATCH_TOTAL_ESCALATION) ||
-      (hasNearRolloverLatencyWatch &&
-        activeWatchReasons.length >= COMPOUND_WATCH_HIGH_PRESSURE_TOTAL) ||
-      (tierAWatches.length >= COMPOUND_WATCH_MIN_TIER_A &&
-        activeWatchReasons.length >= COMPOUND_WATCH_HIGH_PRESSURE_TOTAL &&
-        (hasSevereCompactionPressure || hasCacheAndLatencyPressure));
-
-    if (shouldEscalateMultiWatch) {
-      const watchLabels = activeWatchReasons.map((reason) => reason.label).join('、');
-      reasons.push({
-        code: 'multi_watch_compounded',
-        severity: 'alert',
-        label: '多项预警复合升级',
-        detail: `同时命中 ${activeWatchReasons.length} 项会话退化信号（${watchLabels}），综合负载已高，建议直接切换新会话`,
-      });
-    }
-  }
-
-  // Sort: alert first, then watch (stable relative order by code evaluation priority)
-  const orderedReasons = [
-    ...reasons.filter((reason) => reason.severity === 'alert'),
-    ...reasons.filter((reason) => reason.severity === 'watch'),
-  ];
 
   let level: SessionHygieneLevel = 'healthy';
-  if (orderedReasons.some((reason) => reason.severity === 'alert')) {
+  if (!mutedOut && (candidateTier === 'P0' || candidateTier === 'P1_floor' || candidateTier === 'P1_cache')) {
     level = 'rollover_recommended';
-  } else if (orderedReasons.length > 0) {
+  } else if (!mutedOut && (candidateTier === 'P2' || candidateTier === 'P3_idle' || candidateTier === 'P3_watch')) {
     level = 'watch';
   }
 
-  let headline =
+  const headline =
     level === 'rollover_recommended'
       ? '建议切换新会话'
       : level === 'watch'
-        ? '长会话留意收口'
+        ? copy.cardTitle
         : '会话状态轻快';
-  if (orderedReasons.some((reason) => reason.code === 'idle_cache_cold') && level === 'watch') {
-    headline = '对话已闲置，开新窗更快';
-  }
 
-  const summary = buildHygieneSummary({
-    reasons: orderedReasons,
-    compactionCount,
-    postCompactionFloorRatio,
-    contextFillRatio,
-    latestContextTokens,
-    contextWindowTokens: rawWindowTokens,
-    recentCacheHitRatio,
-    recentUncachedTokens,
-    activeWindowImageCount,
-    recentMedianLatencyMs,
-    irreversibleBytes,
-    turnCount,
-    ...(idleMinutes === undefined ? {} : { idleMinutes }),
-  });
+  const summary =
+    level === 'healthy'
+      ? (hasTokenOrWindowData && contextFillRatio !== undefined
+          ? `上下文 ${fillText}`
+          : turnCount > 0
+            ? `${turnCount} 轮`
+            : '上下文与磁盘体量正常')
+      : copy.compactTitle;
 
   const inspectPath = nonEmptyText(footprint?.inspectPath);
   const trashablePaths =
@@ -1347,24 +1892,31 @@ export function evaluateSessionHygiene(input: {
       ? [...footprint.trashablePaths]
       : undefined;
 
+  const outputWindowTokens = effectiveWindowTokens;
+
   return {
     sessionId: input.sessionId,
     level,
     headline,
     summary,
-    reasons: orderedReasons,
+    reasons,
     compactionCount,
-    ...(latestContextTokens === undefined ? {} : { latestContextTokens }),
-    ...(rawWindowTokens === undefined ? {} : { contextWindowTokens: rawWindowTokens }),
+    ...(rawLatestTokens === undefined ? {} : { latestContextTokens: rawLatestTokens }),
+    ...(outputWindowTokens === undefined ? {} : { contextWindowTokens: outputWindowTokens }),
     ...(contextFillRatio === undefined ? {} : { contextFillRatio }),
     ...(postCompactionFloorRatio === undefined ? {} : { postCompactionFloorRatio }),
     ...(postCompactionFloorTokens === undefined ? {} : { postCompactionFloorTokens }),
+    ...(lastPreCompactionTokens === undefined ? {} : { lastPreCompactionTokens }),
+    ...(compactionRetentionRatio === undefined ? {} : { compactionRetentionRatio }),
+    ...(prefixRetentionRatio === undefined ? {} : { prefixRetentionRatio }),
     ...(recentCacheHitRatio === undefined ? {} : { recentCacheHitRatio }),
     ...(recentUncachedTokens === undefined ? {} : { recentUncachedTokens }),
     ...(activeWindowImageCount === undefined ? {} : { activeWindowImageCount }),
     sessionAgeHours,
     turnCount,
-    ...(latencyDegradationRatio === undefined ? {} : { latencyDegradationRatio }),
+    ...(telemetry?.latencyDegradationRatio === undefined
+      ? {}
+      : { latencyDegradationRatio: telemetry.latencyDegradationRatio }),
     ...(recentMedianLatencyMs === undefined ? {} : { recentMedianLatencyMs }),
     ...(footprint === undefined
       ? {}
@@ -1375,6 +1927,7 @@ export function evaluateSessionHygiene(input: {
         }),
     ...(inspectPath === undefined ? {} : { inspectPath }),
     ...(trashablePaths === undefined ? {} : { trashablePaths }),
-    ...(idleMinutes === undefined ? {} : { idleMinutes }),
+    ...(isOptInIdleCold && !mutedOut && idleMinutes !== undefined ? { idleMinutes } : {}),
+    decision,
   };
 }

@@ -957,15 +957,30 @@ public struct ApprovalGitDiffTarget: Equatable, Sendable {
     public let repoPath: String
     public let repoDisplayName: String
     public let actionKind: ApprovalGitActionKind
+    public let explicitPaths: [String]
+    public let stagesAll: Bool
+    public let stagesTrackedOnly: Bool
+    public let includesWorkingTreeAction: Bool
+    public let includesPush: Bool
 
     public init(
         repoPath: String,
         repoDisplayName: String,
-        actionKind: ApprovalGitActionKind
+        actionKind: ApprovalGitActionKind,
+        explicitPaths: [String] = [],
+        stagesAll: Bool = false,
+        stagesTrackedOnly: Bool = false,
+        includesWorkingTreeAction: Bool = true,
+        includesPush: Bool = false
     ) {
         self.repoPath = repoPath
         self.repoDisplayName = repoDisplayName
         self.actionKind = actionKind
+        self.explicitPaths = explicitPaths
+        self.stagesAll = stagesAll
+        self.stagesTrackedOnly = stagesTrackedOnly
+        self.includesWorkingTreeAction = includesWorkingTreeAction
+        self.includesPush = includesPush
     }
 }
 
@@ -1001,6 +1016,7 @@ public struct ApprovalRepoDiffSnapshot: Equatable, Sendable {
     public let emptyReason: String?
     public let totalFileCount: Int
     public let maxLinesPerFileLimit: Int
+    public let hiddenNoiseFileCount: Int
 
     public var hasTruncatedFiles: Bool {
         totalFileCount > files.count
@@ -1014,7 +1030,8 @@ public struct ApprovalRepoDiffSnapshot: Equatable, Sendable {
         files: [ApprovalChangedFileItem],
         emptyReason: String?,
         totalFileCount: Int? = nil,
-        maxLinesPerFileLimit: Int = 80
+        maxLinesPerFileLimit: Int = 80,
+        hiddenNoiseFileCount: Int = 0
     ) {
         self.repoPath = repoPath
         self.repoDisplayName = repoDisplayName
@@ -1024,6 +1041,7 @@ public struct ApprovalRepoDiffSnapshot: Equatable, Sendable {
         self.emptyReason = emptyReason
         self.totalFileCount = max(files.count, totalFileCount ?? files.count)
         self.maxLinesPerFileLimit = max(1, maxLinesPerFileLimit)
+        self.hiddenNoiseFileCount = max(0, hiddenNoiseFileCount)
     }
 }
 
@@ -1037,6 +1055,72 @@ public enum ApprovalGitDiffInspector {
         "cherry-pick",
         "reset",
     ]
+
+    private static let noiseDirectoryNames: Set<String> = [
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".claude",
+        ".agents",
+        ".codex",
+        ".gemini",
+        ".pi",
+        ".workbuddy",
+        ".cursor",
+        ".agentpulse",
+        ".idea",
+        ".vscode",
+        "node_modules",
+        ".turbo",
+        ".next",
+        ".nuxt",
+        ".swiftpm",
+        ".build",
+        "deriveddata",
+        "target",
+        "dist",
+        "build",
+        "coverage",
+        ".gradle",
+        ".venv",
+        "venv",
+    ]
+
+    private static let noiseFileExtensions: Set<String> = [
+        "pyc", "pyo", "pyd", "class", "o", "obj", "dylib", "so", "a", "swp", "swo",
+    ]
+
+    public static func isNoiseUntrackedPath(_ relativePath: String) -> Bool {
+        let normalized = relativePath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        guard !normalized.isEmpty else { return false }
+
+        let components = normalized
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+        guard let basename = components.last else { return false }
+
+        for component in components {
+            if noiseDirectoryNames.contains(component.lowercased()) {
+                return true
+            }
+        }
+
+        let lowerBasename = basename.lowercased()
+        if lowerBasename == ".ds_store" || lowerBasename == "thumbs.db" || lowerBasename.hasSuffix("~") {
+            return true
+        }
+
+        if let dotIndex = lowerBasename.lastIndex(of: "."), dotIndex != lowerBasename.startIndex {
+            let ext = String(lowerBasename[lowerBasename.index(after: dotIndex)...])
+            if noiseFileExtensions.contains(ext) {
+                return true
+            }
+        }
+        return false
+    }
 
     public static func extractInspectableGitRepo(
         command: String?,
@@ -1052,6 +1136,11 @@ public enum ApprovalGitDiffInspector {
         var lastCdPath: String? = nil
         var matchedActionKind: ApprovalGitActionKind? = nil
         var matchedRepoPath: String? = nil
+        var explicitPaths: [String] = []
+        var stagesAll = false
+        var stagesTrackedOnly = false
+        var includesWorkingTreeAction = false
+        var includesPush = false
 
         for segment in segments {
             let tokens = tokenizeShellWords(segment)
@@ -1067,14 +1156,34 @@ public enum ApprovalGitDiffInspector {
 
             if let gitCommand = parseGitCommand(tokens: tokens, baseDir: lastCdPath ?? trimmedFallback),
                writeSubcommands.contains(gitCommand.subcommand) {
+                let activeDir = gitCommand.explicitDirectory ?? lastCdPath ?? trimmedFallback
                 let kind: ApprovalGitActionKind
                 switch gitCommand.subcommand {
                 case "push":
                     kind = .push
+                    includesPush = true
                 case "commit":
                     kind = .commit
+                    includesWorkingTreeAction = true
+                    parseGitCommitArgs(
+                        gitCommand.subcommandArgs,
+                        baseDir: activeDir,
+                        stagesTrackedOnly: &stagesTrackedOnly,
+                        explicitPaths: &explicitPaths
+                    )
+                case "add":
+                    kind = .stageOrWrite
+                    includesWorkingTreeAction = true
+                    parseGitAddArgs(
+                        gitCommand.subcommandArgs,
+                        baseDir: activeDir,
+                        stagesAll: &stagesAll,
+                        stagesTrackedOnly: &stagesTrackedOnly,
+                        explicitPaths: &explicitPaths
+                    )
                 default:
                     kind = .stageOrWrite
+                    includesWorkingTreeAction = true
                 }
                 if let current = matchedActionKind {
                     if actionPriority(kind) > actionPriority(current) {
@@ -1091,7 +1200,7 @@ public enum ApprovalGitDiffInspector {
             }
         }
 
-        guard let actionKind = matchedActionKind else {
+        guard let parsedActionKind = matchedActionKind else {
             return nil
         }
 
@@ -1100,10 +1209,34 @@ public enum ApprovalGitDiffInspector {
             return nil
         }
 
+        var deduplicatedPaths: [String] = []
+        var seenPaths: Set<String> = []
+        for path in explicitPaths where seenPaths.insert(path).inserted {
+            deduplicatedPaths.append(path)
+        }
+
+        let finalActionKind: ApprovalGitActionKind
+        let finalIncludesWorkingTree: Bool
+        let finalIncludesPush: Bool
+        if includesPush && !includesWorkingTreeAction {
+            finalActionKind = .push
+            finalIncludesWorkingTree = false
+            finalIncludesPush = true
+        } else {
+            finalActionKind = parsedActionKind
+            finalIncludesWorkingTree = includesWorkingTreeAction
+            finalIncludesPush = includesPush
+        }
+
         return ApprovalGitDiffTarget(
             repoPath: resolvedRepo,
             repoDisplayName: meaningfulRepoDisplayName(from: resolvedRepo),
-            actionKind: actionKind
+            actionKind: finalActionKind,
+            explicitPaths: deduplicatedPaths,
+            stagesAll: stagesAll,
+            stagesTrackedOnly: stagesTrackedOnly,
+            includesWorkingTreeAction: finalIncludesWorkingTree,
+            includesPush: finalIncludesPush
         )
     }
 
@@ -1115,6 +1248,14 @@ public enum ApprovalGitDiffInspector {
         await Task.detached(priority: .userInitiated) {
             let fileLimit = max(1, maxFiles)
             let lineLimit = max(1, maxLinesPerFile)
+            let scopeLabel: String
+            if target.includesPush && !target.includesWorkingTreeAction {
+                scopeLabel = "即将推送的提交改动"
+            } else if target.includesPush && target.includesWorkingTreeAction {
+                scopeLabel = "本次提交并推送改动"
+            } else {
+                scopeLabel = "本次待提交改动"
+            }
 
             let topLevelResult = await FileDiffReader.runGit(
                 cwd: target.repoPath,
@@ -1127,140 +1268,161 @@ public enum ApprovalGitDiffInspector {
                 return ApprovalRepoDiffSnapshot(
                     repoPath: target.repoPath,
                     repoDisplayName: target.repoDisplayName,
-                    scopeLabel: target.actionKind == .push ? "即将推送的提交改动" : "本次待提交改动",
+                    scopeLabel: scopeLabel,
                     commitSummary: nil,
                     files: [],
                     emptyReason: reason,
                     totalFileCount: 0,
-                    maxLinesPerFileLimit: lineLimit
+                    maxLinesPerFileLimit: lineLimit,
+                    hiddenNoiseFileCount: 0
                 )
             }
 
             let rawTopLevel = topLevelResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             let repoRoot = rawTopLevel.isEmpty ? target.repoPath : rawTopLevel
 
-            let statusResult = await FileDiffReader.runGit(
-                cwd: repoRoot,
-                arguments: ["-c", "core.quotePath=false", "status", "--porcelain", "-uall"]
-            )
-
-            if statusResult.exitCode == 0 {
-                let entries = parsePorcelainEntries(statusResult.stdout)
-                if !entries.isEmpty {
-                    var items: [ApprovalChangedFileItem] = []
-                    items.reserveCapacity(min(entries.count, fileLimit))
-
-                    for entry in entries.prefix(fileLimit) {
-                        let preview: FileDiffPreview
-                        if entry.statusCode == "??" {
-                            let fileURL = URL(fileURLWithPath: repoRoot).appendingPathComponent(entry.relativePath)
-                            preview = FileDiffReader.buildUntrackedPreview(
-                                fileURL: fileURL,
-                                relativePath: entry.relativePath,
-                                maxLines: lineLimit,
-                                treatAsUntracked: true
-                            )
-                        } else {
-                            let diffOutput = await loadTrackedFileDiff(
-                                repoRoot: repoRoot,
-                                relativePath: entry.relativePath
-                            )
-                            preview = GitDiffParser.parse(
-                                diffOutput,
-                                relativePath: entry.relativePath,
-                                maxLines: lineLimit
-                            )
-                        }
-                        items.append(
-                            ApprovalChangedFileItem(
-                                relativePath: entry.relativePath,
-                                statusCode: entry.statusCode,
-                                addedCount: preview.addedCount,
-                                removedCount: preview.removedCount,
-                                preview: preview
-                            )
-                        )
-                    }
-
-                    return ApprovalRepoDiffSnapshot(
-                        repoPath: repoRoot,
-                        repoDisplayName: target.repoDisplayName,
-                        scopeLabel: "本次待提交改动",
-                        commitSummary: nil,
-                        files: items,
-                        emptyReason: items.isEmpty ? "工作区暂无可预览的文本改动" : nil,
-                        totalFileCount: entries.count,
-                        maxLinesPerFileLimit: lineLimit
-                    )
-                }
-            }
-
-            if target.actionKind == .push {
-                let upstreamLog = await FileDiffReader.runGit(
-                    cwd: repoRoot,
-                    arguments: ["log", "--oneline", "-n", "5", "@{u}..HEAD"]
+            // Case 1: Pure `git push` — always inspect @{u}..HEAD (or HEAD fallback), never dirty worktree noise.
+            if target.includesPush && !target.includesWorkingTreeAction {
+                let pushResult = await loadPendingPushSections(repoRoot: repoRoot)
+                let items = buildPushItems(
+                    sections: Array(pushResult.sections.prefix(fileLimit)),
+                    lineLimit: lineLimit
                 )
-                let hasUpstream = upstreamLog.exitCode == 0
-
-                let commitSummary: String?
-                let rawMultiDiff: String
-                if hasUpstream {
-                    commitSummary = nonEmptyTrimmed(upstreamLog.stdout)
-                    let diffRes = await FileDiffReader.runGit(
-                        cwd: repoRoot,
-                        arguments: ["-c", "core.quotePath=false", "diff", "--no-color", "-U3", "@{u}..HEAD"]
-                    )
-                    rawMultiDiff = diffRes.exitCode == 0 ? diffRes.stdout : ""
-                } else {
-                    let headLog = await FileDiffReader.runGit(
-                        cwd: repoRoot,
-                        arguments: ["log", "--oneline", "-n", "3", "HEAD"]
-                    )
-                    commitSummary = headLog.exitCode == 0 ? nonEmptyTrimmed(headLog.stdout) : nil
-                    let showRes = await FileDiffReader.runGit(
-                        cwd: repoRoot,
-                        arguments: ["-c", "core.quotePath=false", "show", "--no-color", "-U3", "--format=", "HEAD"]
-                    )
-                    rawMultiDiff = showRes.exitCode == 0 ? showRes.stdout : ""
-                }
-
-                let sections = splitMultiFileUnifiedDiff(rawMultiDiff)
-                let items: [ApprovalChangedFileItem] = sections.prefix(fileLimit).map { section in
-                    let preview = GitDiffParser.parse(
-                        section.rawSection,
-                        relativePath: section.relativePath,
-                        maxLines: lineLimit
-                    )
-                    return ApprovalChangedFileItem(
-                        relativePath: section.relativePath,
-                        statusCode: section.statusCode,
-                        addedCount: preview.addedCount,
-                        removedCount: preview.removedCount,
-                        preview: preview
-                    )
-                }
-
                 return ApprovalRepoDiffSnapshot(
                     repoPath: repoRoot,
                     repoDisplayName: target.repoDisplayName,
                     scopeLabel: "即将推送的提交改动",
-                    commitSummary: commitSummary,
+                    commitSummary: pushResult.commitSummary,
                     files: items,
                     emptyReason: items.isEmpty ? "当前分支暂无待推送的文件改动" : nil,
-                    totalFileCount: sections.count,
-                    maxLinesPerFileLimit: lineLimit
+                    totalFileCount: pushResult.sections.count,
+                    maxLinesPerFileLimit: lineLimit,
+                    hiddenNoiseFileCount: 0
                 )
+            }
+
+            let statusResult = await FileDiffReader.runGit(
+                cwd: repoRoot,
+                arguments: ["-c", "core.quotePath=false", "status", "--porcelain", "-uall"]
+            )
+            let entries = statusResult.exitCode == 0 ? parsePorcelainEntries(statusResult.stdout) : []
+
+            let selectedEntries: [PorcelainEntry]
+            let hiddenNoiseFileCount: Int
+            let preferCachedDiff: Bool
+
+            if !target.explicitPaths.isEmpty && !target.stagesAll {
+                // Case 2: Explicit pathspecs
+                let normalizedExplicit = target.explicitPaths.compactMap {
+                    normalizeRepoRelativePath($0, targetRepoPath: target.repoPath, repoRoot: repoRoot)
+                }
+                let includeStaged = target.actionKind == .commit || target.includesPush
+                let matched = entries.filter { entry in
+                    if includeStaged && entry.isStaged {
+                        return true
+                    }
+                    return normalizedExplicit.contains { explicit in
+                        entry.relativePath == explicit || entry.relativePath.hasPrefix(explicit + "/")
+                    }
+                }
+                selectedEntries = sortTrackedBeforeUntracked(matched)
+                hiddenNoiseFileCount = 0
+                preferCachedDiff = false
+            } else if target.stagesTrackedOnly && !target.stagesAll {
+                // Case 3: Tracked-only (`git commit -am` / `git add -u`)
+                selectedEntries = entries.filter(\.isTracked)
+                hiddenNoiseFileCount = 0
+                preferCachedDiff = false
+            } else if !target.stagesAll && (target.actionKind == .commit || target.includesPush) {
+                // Case 4: `git commit` (or `git commit && git push`) with no explicit paths / stagesAll / stagesTrackedOnly
+                let stagedEntries = entries.filter(\.isStaged)
+                if !stagedEntries.isEmpty {
+                    selectedEntries = stagedEntries
+                    hiddenNoiseFileCount = 0
+                    preferCachedDiff = true
+                } else {
+                    var noiseCount = 0
+                    let filtered = entries.filter { entry in
+                        if entry.isUntracked && isNoiseUntrackedPath(entry.relativePath) {
+                            noiseCount += 1
+                            return false
+                        }
+                        return true
+                    }
+                    selectedEntries = sortTrackedBeforeUntracked(filtered)
+                    hiddenNoiseFileCount = noiseCount
+                    preferCachedDiff = false
+                }
+            } else {
+                // Case 5: Wildcard staging (`git add .` / `-A`) or other write subcommands
+                var noiseCount = 0
+                let filtered = entries.filter { entry in
+                    if entry.isUntracked && isNoiseUntrackedPath(entry.relativePath) {
+                        noiseCount += 1
+                        return false
+                    }
+                    return true
+                }
+                selectedEntries = sortTrackedBeforeUntracked(filtered)
+                hiddenNoiseFileCount = noiseCount
+                preferCachedDiff = false
+            }
+
+            var items = await buildWorkingTreeItems(
+                entries: Array(selectedEntries.prefix(fileLimit)),
+                repoRoot: repoRoot,
+                lineLimit: lineLimit,
+                preferCachedDiff: preferCachedDiff
+            )
+            var totalCount = selectedEntries.count
+            var commitSummary: String? = nil
+
+            if target.includesPush || (target.actionKind == .push && selectedEntries.isEmpty) {
+                let pushResult = await loadPendingPushSections(repoRoot: repoRoot)
+                commitSummary = pushResult.commitSummary
+                let existingPaths = Set(selectedEntries.map(\.relativePath))
+                let extraSections = pushResult.sections.filter { !existingPaths.contains($0.relativePath) }
+                totalCount += extraSections.count
+                if items.count < fileLimit && !extraSections.isEmpty {
+                    let remaining = fileLimit - items.count
+                    let pushItems = buildPushItems(
+                        sections: Array(extraSections.prefix(remaining)),
+                        lineLimit: lineLimit
+                    )
+                    items.append(contentsOf: pushItems)
+                }
+            }
+
+            let effectiveScopeLabel: String
+            if target.actionKind == .push && !target.includesPush && selectedEntries.isEmpty {
+                effectiveScopeLabel = "即将推送的提交改动"
+            } else {
+                effectiveScopeLabel = scopeLabel
+            }
+
+            let emptyReason: String?
+            if items.isEmpty {
+                if target.includesPush {
+                    emptyReason = "暂无待提交或待推送的文件改动"
+                } else if target.actionKind == .push && !target.includesPush {
+                    emptyReason = "当前分支暂无待推送的文件改动"
+                } else {
+                    emptyReason = "工作区干净，暂无未提交的代码改动"
+                }
+            } else {
+                emptyReason = nil
             }
 
             return ApprovalRepoDiffSnapshot(
                 repoPath: repoRoot,
                 repoDisplayName: target.repoDisplayName,
-                scopeLabel: "本次待提交改动",
-                commitSummary: nil,
-                files: [],
-                emptyReason: "工作区干净，暂无未提交的代码改动",
-                totalFileCount: 0,
-                maxLinesPerFileLimit: lineLimit
+                scopeLabel: effectiveScopeLabel,
+                commitSummary: commitSummary,
+                files: items,
+                emptyReason: emptyReason,
+                totalFileCount: totalCount,
+                maxLinesPerFileLimit: lineLimit,
+                hiddenNoiseFileCount: hiddenNoiseFileCount
             )
         }.value
     }
@@ -1317,15 +1479,219 @@ public enum ApprovalGitDiffInspector {
             .path
     }
 
+    private struct PorcelainEntry {
+        let indexStatus: Character
+        let workTreeStatus: Character
+        let statusCode: String
+        let relativePath: String
+
+        var isUntracked: Bool {
+            indexStatus == "?" && workTreeStatus == "?"
+        }
+
+        var isStaged: Bool {
+            indexStatus != " " && indexStatus != "?"
+        }
+
+        var isTracked: Bool {
+            !isUntracked
+        }
+    }
+
+    private static func sortTrackedBeforeUntracked(_ entries: [PorcelainEntry]) -> [PorcelainEntry] {
+        entries.filter(\.isTracked) + entries.filter(\.isUntracked)
+    }
+
+    private static func canonicalPathForPrefixComparison(_ rawPath: String) -> String {
+        let normalized = normalizePath(rawPath)
+        guard !normalized.isEmpty else { return "" }
+        let resolved = URL(fileURLWithPath: normalized)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+        if resolved.hasPrefix("/private/var/") {
+            return "/var/" + resolved.dropFirst("/private/var/".count)
+        }
+        if resolved == "/private/var" {
+            return "/var"
+        }
+        if resolved.hasPrefix("/private/tmp/") {
+            return "/tmp/" + resolved.dropFirst("/private/tmp/".count)
+        }
+        if resolved == "/private/tmp" {
+            return "/tmp"
+        }
+        return resolved
+    }
+
+    private static func normalizeRepoRelativePath(
+        _ rawPath: String,
+        targetRepoPath: String,
+        repoRoot: String
+    ) -> String? {
+        var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        while trimmed.hasPrefix("./") {
+            trimmed.removeFirst(2)
+        }
+        while trimmed.count > 1 && trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        guard !trimmed.isEmpty else { return nil }
+
+        let resolvedAbs = resolvePath(trimmed, base: targetRepoPath)
+        let canonTarget = canonicalPathForPrefixComparison(resolvedAbs)
+        let canonRoot = canonicalPathForPrefixComparison(repoRoot)
+
+        var relative: String?
+        if canonTarget == canonRoot {
+            relative = ""
+        } else if canonTarget.hasPrefix(canonRoot + "/") {
+            relative = String(canonTarget.dropFirst(canonRoot.count + 1))
+        } else if !trimmed.hasPrefix("/") {
+            relative = trimmed
+        }
+
+        guard var result = relative else { return nil }
+        while result.hasPrefix("./") {
+            result.removeFirst(2)
+        }
+        while result.hasSuffix("/") {
+            result.removeLast()
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    private static func buildWorkingTreeItems(
+        entries: [PorcelainEntry],
+        repoRoot: String,
+        lineLimit: Int,
+        preferCachedDiff: Bool
+    ) async -> [ApprovalChangedFileItem] {
+        var items: [ApprovalChangedFileItem] = []
+        items.reserveCapacity(entries.count)
+
+        for entry in entries {
+            let preview: FileDiffPreview
+            if entry.isUntracked {
+                let fileURL = URL(fileURLWithPath: repoRoot).appendingPathComponent(entry.relativePath)
+                preview = FileDiffReader.buildUntrackedPreview(
+                    fileURL: fileURL,
+                    relativePath: entry.relativePath,
+                    maxLines: lineLimit,
+                    treatAsUntracked: true
+                )
+            } else {
+                let diffOutput = await loadTrackedFileDiff(
+                    repoRoot: repoRoot,
+                    relativePath: entry.relativePath,
+                    cachedOnly: preferCachedDiff
+                )
+                preview = GitDiffParser.parse(
+                    diffOutput,
+                    relativePath: entry.relativePath,
+                    maxLines: lineLimit
+                )
+            }
+            items.append(
+                ApprovalChangedFileItem(
+                    relativePath: entry.relativePath,
+                    statusCode: entry.statusCode,
+                    addedCount: preview.addedCount,
+                    removedCount: preview.removedCount,
+                    preview: preview
+                )
+            )
+        }
+        return items
+    }
+
+    private static func buildPushItems(
+        sections: [(relativePath: String, statusCode: String, rawSection: String)],
+        lineLimit: Int
+    ) -> [ApprovalChangedFileItem] {
+        sections.map { section in
+            let preview = GitDiffParser.parse(
+                section.rawSection,
+                relativePath: section.relativePath,
+                maxLines: lineLimit
+            )
+            return ApprovalChangedFileItem(
+                relativePath: section.relativePath,
+                statusCode: section.statusCode,
+                addedCount: preview.addedCount,
+                removedCount: preview.removedCount,
+                preview: preview
+            )
+        }
+    }
+
+    private static func loadPendingPushSections(
+        repoRoot: String
+    ) async -> (commitSummary: String?, sections: [(relativePath: String, statusCode: String, rawSection: String)]) {
+        let upstreamLog = await FileDiffReader.runGit(
+            cwd: repoRoot,
+            arguments: ["log", "--oneline", "-n", "5", "@{u}..HEAD"]
+        )
+        let hasUpstream = upstreamLog.exitCode == 0
+
+        let commitSummary: String?
+        let rawMultiDiff: String
+        if hasUpstream {
+            commitSummary = nonEmptyTrimmed(upstreamLog.stdout)
+            let diffRes = await FileDiffReader.runGit(
+                cwd: repoRoot,
+                arguments: ["-c", "core.quotePath=false", "diff", "--no-color", "-U3", "@{u}..HEAD"]
+            )
+            rawMultiDiff = diffRes.exitCode == 0 ? diffRes.stdout : ""
+        } else {
+            let headLog = await FileDiffReader.runGit(
+                cwd: repoRoot,
+                arguments: ["log", "--oneline", "-n", "3", "HEAD"]
+            )
+            commitSummary = headLog.exitCode == 0 ? nonEmptyTrimmed(headLog.stdout) : nil
+            let showRes = await FileDiffReader.runGit(
+                cwd: repoRoot,
+                arguments: ["-c", "core.quotePath=false", "show", "--no-color", "-U3", "--format=", "HEAD"]
+            )
+            rawMultiDiff = showRes.exitCode == 0 ? showRes.stdout : ""
+        }
+
+        let sections = splitMultiFileUnifiedDiff(rawMultiDiff)
+        return (commitSummary, sections)
+    }
+
     private static func splitShellSegments(_ command: String) -> [String] {
+        let normalized = command.replacingOccurrences(of: "\r\n", with: "\n")
         var segments: [String] = []
         var current = ""
         var quote: Character? = nil
         var escaped = false
-        let chars = Array(command)
+        var pendingHeredocs: [String] = []
+        var skippingHeredocBody = false
+        let chars = Array(normalized)
         var i = 0
 
         while i < chars.count {
+            if skippingHeredocBody {
+                var line = ""
+                while i < chars.count && chars[i] != "\n" {
+                    line.append(chars[i])
+                    i += 1
+                }
+                if i < chars.count && chars[i] == "\n" {
+                    i += 1
+                }
+                let trimmedLine = line.trimmingCharacters(in: .whitespaces)
+                if let expectedDelimiter = pendingHeredocs.first, trimmedLine == expectedDelimiter {
+                    pendingHeredocs.removeFirst()
+                    if pendingHeredocs.isEmpty {
+                        skippingHeredocBody = false
+                    }
+                }
+                continue
+            }
+
             let ch = chars[i]
             if escaped {
                 current.append(ch)
@@ -1353,10 +1719,30 @@ public enum ApprovalGitDiffInspector {
                 i += 1
                 continue
             }
-            if ch == ";" || ch == "\n" {
+            if ch == "<",
+               i + 1 < chars.count,
+               chars[i + 1] == "<",
+               !(i + 2 < chars.count && chars[i + 2] == "<") {
+                if let delimiter = parseHeredocDelimiter(chars: chars, startIndex: i + 2) {
+                    pendingHeredocs.append(delimiter)
+                }
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == ";" {
                 segments.append(current)
                 current = ""
                 i += 1
+                continue
+            }
+            if ch == "\n" {
+                segments.append(current)
+                current = ""
+                i += 1
+                if !pendingHeredocs.isEmpty {
+                    skippingHeredocBody = true
+                }
                 continue
             }
             if ch == "&" || ch == "|" {
@@ -1380,6 +1766,53 @@ public enum ApprovalGitDiffInspector {
             segments.append(current)
         }
         return segments
+    }
+
+    private static func parseHeredocDelimiter(chars: [Character], startIndex: Int) -> String? {
+        var j = startIndex
+        if j < chars.count && chars[j] == "-" {
+            j += 1
+        }
+        while j < chars.count && (chars[j] == " " || chars[j] == "\t") {
+            j += 1
+        }
+        var delimiter = ""
+        var quote: Character? = nil
+        var escaped = false
+        while j < chars.count {
+            let ch = chars[j]
+            if escaped {
+                delimiter.append(ch)
+                escaped = false
+                j += 1
+                continue
+            }
+            if ch == "\\", quote != "'" {
+                escaped = true
+                j += 1
+                continue
+            }
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                } else {
+                    delimiter.append(ch)
+                }
+                j += 1
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                quote = ch
+                j += 1
+                continue
+            }
+            if ch.isWhitespace || ch == ";" || ch == "&" || ch == "|" || ch == "<" || ch == ">" || ch == "(" || ch == ")" {
+                break
+            }
+            delimiter.append(ch)
+            j += 1
+        }
+        return delimiter.isEmpty ? nil : delimiter
     }
 
     private static func tokenizeShellWords(_ segment: String) -> [String] {
@@ -1435,7 +1868,7 @@ public enum ApprovalGitDiffInspector {
     private static func parseGitCommand(
         tokens: [String],
         baseDir: String
-    ) -> (subcommand: String, explicitDirectory: String?)? {
+    ) -> (subcommand: String, explicitDirectory: String?, subcommandArgs: [String])? {
         var idx = 0
         while idx < tokens.count {
             let tok = tokens[idx]
@@ -1482,16 +1915,177 @@ public enum ApprovalGitDiffInspector {
                 idx += 1
                 continue
             }
-            return (tok.lowercased(), explicitDirectory)
+            return (tok.lowercased(), explicitDirectory, Array(tokens[(idx + 1)...]))
         }
         return nil
     }
 
+    private static func skipShellRedirection(args: [String], index: Int) -> Int? {
+        let tok = args[index]
+        let standaloneOperators: Set<String> = [
+            ">", ">>", "<", "<<", "<<-", "<<<", ">&", "<&", "&>", "&>>",
+            "0<", "1>", "1>>", "2>", "2>>",
+        ]
+        if standaloneOperators.contains(tok) {
+            return min(args.count, index + 2)
+        }
+        let inlinePrefixes = [
+            "<<-", "<<<", "<<", "&>>", "&>", ">>", ">&", "<&",
+            "0<", "1>>", "1>", "2>>", "2>", ">", "<",
+        ]
+        for prefix in inlinePrefixes {
+            if tok.hasPrefix(prefix), tok.count > prefix.count {
+                return index + 1
+            }
+        }
+        return nil
+    }
+
+    private static func parseGitAddArgs(
+        _ args: [String],
+        baseDir: String,
+        stagesAll: inout Bool,
+        stagesTrackedOnly: inout Bool,
+        explicitPaths: inout [String]
+    ) {
+        let valueFlags: Set<String> = ["--pathspec-from-file", "--chmod"]
+        var afterDoubleDash = false
+        var i = 0
+        while i < args.count {
+            let tok = args[i]
+            if let nextIdx = skipShellRedirection(args: args, index: i) {
+                i = nextIdx
+                continue
+            }
+            if !afterDoubleDash && tok == "--" {
+                afterDoubleDash = true
+                i += 1
+                continue
+            }
+            if !afterDoubleDash && tok.hasPrefix("-") {
+                if tok == "-A" || tok == "--all" {
+                    stagesAll = true
+                    i += 1
+                    continue
+                }
+                if tok == "-u" || tok == "--update" {
+                    stagesTrackedOnly = true
+                    i += 1
+                    continue
+                }
+                if valueFlags.contains(tok) {
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("--") {
+                    i += 1
+                    continue
+                }
+                for ch in tok.dropFirst() {
+                    if ch == "A" {
+                        stagesAll = true
+                    } else if ch == "u" {
+                        stagesTrackedOnly = true
+                    }
+                }
+                i += 1
+                continue
+            }
+
+            if tok == "." || tok == "./" || tok == ":/" {
+                stagesAll = true
+            } else {
+                let resolved = resolvePath(tok, base: baseDir)
+                if !resolved.isEmpty {
+                    explicitPaths.append(resolved)
+                }
+            }
+            i += 1
+        }
+    }
+
+    private static func parseGitCommitArgs(
+        _ args: [String],
+        baseDir: String,
+        stagesTrackedOnly: inout Bool,
+        explicitPaths: inout [String]
+    ) {
+        let valueFlags: Set<String> = [
+            "-m", "-F", "-C", "-c", "-t",
+            "--message", "--file", "--author", "--date",
+            "--fixup", "--squash", "--cleanup", "--trailer",
+            "--pathspec-from-file", "--reuse-message", "--reedit-message",
+            "--template", "--untracked-files",
+        ]
+        let clusterValueChars: Set<Character> = ["m", "F", "C", "c", "t"]
+        var afterDoubleDash = false
+        var i = 0
+        while i < args.count {
+            let tok = args[i]
+            if let nextIdx = skipShellRedirection(args: args, index: i) {
+                i = nextIdx
+                continue
+            }
+            if !afterDoubleDash && tok == "--" {
+                afterDoubleDash = true
+                i += 1
+                continue
+            }
+            if !afterDoubleDash && tok.hasPrefix("-") {
+                if tok == "-a" || tok == "--all" {
+                    stagesTrackedOnly = true
+                    i += 1
+                    continue
+                }
+                if tok == "-u" {
+                    if i + 1 < args.count, ["no", "normal", "all"].contains(args[i + 1]) {
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                    continue
+                }
+                if valueFlags.contains(tok) {
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("--") {
+                    i += 1
+                    continue
+                }
+                let scalars = Array(tok.dropFirst())
+                var consumedNextToken = false
+                for (offset, ch) in scalars.enumerated() {
+                    if ch == "a" {
+                        stagesTrackedOnly = true
+                    } else if clusterValueChars.contains(ch) {
+                        if offset == scalars.count - 1 {
+                            consumedNextToken = true
+                        }
+                        break
+                    }
+                }
+                i += consumedNextToken ? 2 : 1
+                continue
+            }
+
+            if tok == "." || tok == "./" || tok == ":/" {
+                stagesTrackedOnly = true
+            } else {
+                let resolved = resolvePath(tok, base: baseDir)
+                if !resolved.isEmpty {
+                    explicitPaths.append(resolved)
+                }
+            }
+            i += 1
+        }
+    }
+
     private static func parsePorcelainEntries(
         _ stdout: String
-    ) -> [(statusCode: String, relativePath: String)] {
+    ) -> [PorcelainEntry] {
         let lines = stdout.split(separator: "\n", omittingEmptySubsequences: true)
-        var result: [(statusCode: String, relativePath: String)] = []
+        var result: [PorcelainEntry] = []
 
         for rawLine in lines {
             let cleanLine = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : String(rawLine)
@@ -1519,15 +2113,32 @@ public enum ApprovalGitDiffInspector {
             } else {
                 statusCode = "M"
             }
-            result.append((statusCode, rawPath))
+            result.append(
+                PorcelainEntry(
+                    indexStatus: x,
+                    workTreeStatus: y,
+                    statusCode: statusCode,
+                    relativePath: rawPath
+                )
+            )
         }
         return result
     }
 
     private static func loadTrackedFileDiff(
         repoRoot: String,
-        relativePath: String
+        relativePath: String,
+        cachedOnly: Bool = false
     ) async -> String {
+        if cachedOnly {
+            let cachedDiff = await FileDiffReader.runGit(
+                cwd: repoRoot,
+                arguments: ["diff", "--no-color", "-U3", "--cached", "--", relativePath]
+            )
+            if cachedDiff.exitCode == 0 {
+                return cachedDiff.stdout
+            }
+        }
         let headDiff = await FileDiffReader.runGit(
             cwd: repoRoot,
             arguments: ["diff", "--no-color", "-U3", "HEAD", "--", relativePath]
@@ -1751,22 +2362,21 @@ public enum CompletionPeekFormatter {
     }
 }
 
-// MARK: - SessionHygieneRolloverCopy
+// MARK: - SessionHygieneRolloverCopy (纯展示映射，零阈值)
 
-/// 会话体检提醒的轻重分级：
-/// - `.compactRecoverable`：窗口较新、主因是活跃图片堆叠导致变慢，`/compact` 清图即可恢复，不必强制废弃窗口；
-/// - `.rolloverRecommended`：已达换窗水位（高底噪 / 缓存持续失效 / 多项指标复合超标等），显眼提醒但色调克制；
-/// - `.urgentRollover`：高水位叠加报错循环等真正非切不可的严重劣化，才启用高优先级珊瑚红标。
+/// 会话体检提醒的轻重分级（纯展示映射自 TS `SessionHygieneDecision`）。
 public enum SessionHygieneGuidanceTier: String, Equatable, Sendable {
     case compactRecoverable
     case rolloverRecommended
     case urgentRollover
 }
 
-/// 换窗/减负提醒文案解析：明确区分「可先 `/compact` 清图恢复」与「建议开新窗」，
-/// 在保证一眼看清原因与指标的前提下，克制用色、轻重分明。
+/// 换窗/减负提醒文案纯映射辅助：直接读取 `SessionHygieneReport.decision`，
+/// 若旧版 daemon 未下发 `decision`，全部委托给隔离适配器 `LegacyHygieneAdapter`。
 public struct SessionHygieneRolloverCopy: Equatable, Sendable {
     public let tier: SessionHygieneGuidanceTier
+    public let recommendedAction: HygieneRecommendedAction
+    public let severity: HygieneDecisionSeverity
     public let badgeTitle: String
     public let cardTitle: String
     public let peekTitle: String
@@ -1775,177 +2385,113 @@ public struct SessionHygieneRolloverCopy: Equatable, Sendable {
     public let primaryActionTitle: String
     public let compactActionTitle: String
     public let secondaryHandoffTitle: String?
+    public let evidenceLines: [SessionHygieneEvidenceLine]
+    public let surfaces: SessionHygieneSurfaceFlags
     public let copiedToast: String
     public let handoffCopiedToast: String
 
     public var isCompactRecoverable: Bool {
-        tier == .compactRecoverable
+        recommendedAction == .compact || tier == .compactRecoverable
     }
 
-    public static func resolve(for hygiene: SessionHygieneReport) -> SessionHygieneRolloverCopy {
-        let alertCodes = Set(
-            hygiene.reasons
-                .filter { $0.severity == "alert" }
-                .map(\.reasonCode)
+    public static func resolvedDecision(
+        for hygiene: SessionHygieneReport,
+        isRunning: Bool = false,
+        isHeadlessOrchestrated: Bool = false,
+        coldCacheAlertEnabled: Bool = true
+    ) -> SessionHygieneDecision {
+        if let decision = hygiene.decision {
+            return decision
+        }
+        return LegacyHygieneAdapter.synthesizeDecision(
+            for: hygiene,
+            isRunning: isRunning,
+            isHeadlessOrchestrated: isHeadlessOrchestrated,
+            coldCacheAlertEnabled: coldCacheAlertEnabled
         )
-        let allCodes = Set(hygiene.reasons.map(\.reasonCode))
-        let primaryCode = hygiene.reasons.first(where: { $0.severity == "alert" })?.reasonCode
-            ?? hygiene.reasons.first?.reasonCode
-            ?? .unknown
+    }
 
-        // 判定是否属于「新窗尚未反复压缩（< 2 次），可先 /compact 释放空间恢复」：
-        // 1) 活跃多模态图片过载（清图提速）；
-        // 2) 纯上下文打满（contextFillHigh）且无报错循环 / 高残留底噪 / 缓存崩坏 / 多项复合恶化。
-        let hasActiveImageLoad = allCodes.contains(.multimodalBloat) || (hygiene.activeWindowImageCount ?? 0) >= 6
-        let hasUnrecoverableSignal = alertCodes.contains(.memoryDriftCompounded)
-            || alertCodes.contains(.compactionFloorHigh)
-            || alertCodes.contains(.cacheThrashing)
-            || alertCodes.contains(.multiWatchCompounded)
-            || allCodes.contains(.compactionFloorHigh)
-        let isFreshCompactRecoverableContext = alertCodes.contains(.contextFillHigh)
-            && hygiene.compactionCount < 2
-            && !hasUnrecoverableSignal
-        let isFreshCompactRecoverableImages = hasActiveImageLoad
-            && !isFreshCompactRecoverableContext
-            && hygiene.compactionCount < 2
-            && !hasUnrecoverableSignal
-        let isFreshCompactRecoverable = isFreshCompactRecoverableContext || isFreshCompactRecoverableImages
+    public static func resolve(
+        for hygiene: SessionHygieneReport,
+        isRunning: Bool = false,
+        isHeadlessOrchestrated: Bool = false,
+        coldCacheAlertEnabled: Bool = true
+    ) -> SessionHygieneRolloverCopy {
+        let decision = resolvedDecision(
+            for: hygiene,
+            isRunning: isRunning,
+            isHeadlessOrchestrated: isHeadlessOrchestrated,
+            coldCacheAlertEnabled: coldCacheAlertEnabled
+        )
 
-        let tier: SessionHygieneGuidanceTier
-        if alertCodes.contains(.memoryDriftCompounded) {
-            tier = .urgentRollover
-        } else if isFreshCompactRecoverable {
-            tier = .compactRecoverable
-        } else {
-            tier = .rolloverRecommended
-        }
-
-        let badgeTitle: String
-        let cardTitle: String
-        let peekTitle: String
-        switch tier {
-        case .compactRecoverable:
-            badgeTitle = "可先 /compact"
-            if isFreshCompactRecoverableContext {
-                if let ratio = hygiene.contextFillRatio, ratio > 0 {
-                    let pct = Int((min(1.0, ratio) * 100).rounded())
-                    cardTitle = "上下文已达 \(pct)% · 尚未反复压缩，可先 /compact 释放空间"
-                    peekTitle = "上下文已达 \(pct)% · 可先 /compact"
-                } else {
-                    cardTitle = "上下文接近上限 · 尚未反复压缩，可先 /compact 释放空间"
-                    peekTitle = "上下文接近上限 · 可先 /compact"
+        let tier: SessionHygieneGuidanceTier = {
+            if let guidanceTier = decision.guidanceTier {
+                switch guidanceTier {
+                case .compactRecoverable: return .compactRecoverable
+                case .rolloverRecommended: return .rolloverRecommended
+                case .urgentRollover: return .urgentRollover
+                case .unknown: break
                 }
-            } else {
-                cardTitle = "活跃图片较多 · 已拖慢响应，建议先 /compact 清图"
-                peekTitle = "活跃图片较多 · 已拖慢响应"
             }
-        case .urgentRollover:
-            badgeTitle = "立即开新窗"
-            cardTitle = "高水位叠加报错循环 · 效率骤降，建议立即开新窗"
-            peekTitle = "高水位报错循环 · 建议立即开新窗"
-        case .rolloverRecommended:
-            badgeTitle = "建议开新窗"
-            switch primaryCode {
-            case .multiWatchCompounded:
-                cardTitle = "上下文与响应已超水位 · 运行效率明显下降，建议开新窗"
-                peekTitle = "上下文与响应超水位 · 建议开新窗"
-            case .contextFillHigh:
-                if hygiene.compactionCount >= 2 {
-                    cardTitle = "已压缩 \(hygiene.compactionCount) 次且上下文达高水位 · 再压易失真，建议开新窗"
-                    peekTitle = "已压缩 \(hygiene.compactionCount) 次且近上限 · 建议开新窗"
-                } else {
-                    cardTitle = "上下文已达高水位 · 易失真变慢，建议开新窗"
-                    peekTitle = "上下文达高水位 · 建议开新窗"
-                }
-            case .latencyDegraded:
-                cardTitle = "响应明显变慢 · 会话偏重影响效率，建议开新窗"
-                peekTitle = "响应明显变慢 · 建议开新窗"
-            case .cacheThrashing:
-                cardTitle = "缓存持续未命中 · 每轮重算拖慢响应，建议开新窗"
-                peekTitle = "缓存持续未命中 · 建议开新窗"
-            case .compactionFloorHigh:
-                cardTitle = "压缩后残留仍高 · 越聊越重，建议开新窗"
-                peekTitle = "压缩残留过高 · 建议开新窗"
-            case .multimodalBloat:
-                if hygiene.compactionCount >= 2 {
-                    cardTitle = "已压缩 \(hygiene.compactionCount) 次且图片偏重 · 再压易失真，建议开新窗"
-                    peekTitle = "已压缩 \(hygiene.compactionCount) 次且图片偏重 · 建议开新窗"
-                } else {
-                    cardTitle = "图片负载过重且已拖慢 · 建议收口后开新窗"
-                    peekTitle = "图片负载过重 · 建议开新窗"
-                }
-            case .memoryDriftCompounded:
-                cardTitle = "高水位叠加报错循环 · 建议立即开新窗"
-                peekTitle = "高水位报错循环 · 建议立即开新窗"
-            case .compactionCountHigh, .diskFootprintBloat, .unknown:
-                cardTitle = "会话已达换窗水位 · 影响运行效率，建议开新窗"
-                peekTitle = "会话已达换窗水位 · 建议开新窗"
+            switch decision.severity {
+            case .urgent:
+                return .urgentRollover
+            case .none, .passive, .gentle, .advisory, .unknown:
+                return decision.recommendedAction == .compact ? .compactRecoverable : .rolloverRecommended
             }
-        }
-
-        let trimmedSummary = hygiene.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        var cardParts: [String] = []
-        if !trimmedSummary.isEmpty {
-            cardParts.append(trimmedSummary)
-        }
-        if hygiene.compactionCount >= 4, !trimmedSummary.contains("压缩") {
-            cardParts.append("已压缩 \(hygiene.compactionCount) 次")
-        }
-        if let totalBytes = hygiene.totalFootprintBytes {
-            let irreversible = max(0, totalBytes - (hygiene.tempFileBytes ?? 0))
-            if irreversible >= 50 * 1024 * 1024, !trimmedSummary.contains("日志") {
-                cardParts.append("日志 \(SessionHygieneCleaner.formatBytes(irreversible))")
-            }
-        }
-
-        let metricsLine: String = {
-            if !cardParts.isEmpty {
-                return cardParts.joined(separator: " · ")
-            }
-            if let tokens = hygiene.latestContextTokens, tokens > 0 {
-                return "当前上下文约 \(WaveTelemetryFormatter.compactTokenLabel(tokens))"
-            }
-            return tier == .compactRecoverable
-                ? (isFreshCompactRecoverableContext
-                    ? "压缩历史上下文可快速释放窗口空间，继续在当前窗口推进"
-                    : "压缩后会把历史原图转为纯文本摘要，响应速度可立刻恢复")
-                : "新建对话窗口可清空历史负载并恢复响应速度"
         }()
 
-        let compactMetrics = !trimmedSummary.isEmpty ? trimmedSummary : metricsLine
-        let handoffToast = "交接摘要已复制 ✓ 请直接新建对话窗口粘贴继续"
+        let badgeTitle = nonEmpty(decision.copy.badgeTitle) ?? {
+            switch tier {
+            case .compactRecoverable: return "可先 /compact"
+            case .urgentRollover: return "立即开新窗"
+            case .rolloverRecommended: return "建议开新窗"
+            }
+        }()
 
-        if tier == .compactRecoverable {
-            return SessionHygieneRolloverCopy(
-                tier: tier,
-                badgeTitle: badgeTitle,
-                cardTitle: cardTitle,
-                peekTitle: peekTitle,
-                metricsLine: metricsLine,
-                compactMetrics: compactMetrics,
-                primaryActionTitle: "复制 /compact",
-                compactActionTitle: "复制 /compact",
-                secondaryHandoffTitle: "开新窗摘要",
-                copiedToast: isFreshCompactRecoverableContext
-                    ? "已复制 /compact ✓ 贴入当前对话即可压缩释放空间"
-                    : "已复制 /compact ✓ 贴入当前对话即可清理历史图片提速",
-                handoffCopiedToast: handoffToast
-            )
-        }
+        let cardTitle = nonEmpty(decision.copy.cardTitle)
+            ?? nonEmpty(hygiene.headline)
+            ?? (tier == .compactRecoverable ? "可先 /compact 释放空间" : "建议切换新会话")
+
+        let peekTitle = nonEmpty(decision.copy.compactTitle)
+            ?? cardTitle
+
+        let metricsLine = nonEmpty(decision.copy.explanation)
+            ?? nonEmpty(hygiene.summary)
+            ?? cardTitle
+
+        let primaryActionTitle = nonEmpty(decision.copy.primaryActionTitle)
+            ?? (decision.recommendedAction == .compact ? "复制 /compact" : "复制交接包")
+
+        let secondaryTitle = nonEmpty(decision.copy.secondaryActionTitle)
+        let handoffToast = "交接摘要已复制 ✓ 请直接新建对话窗口粘贴继续"
+        let compactToast = "已复制 /compact ✓ 贴入当前对话即可压缩释放空间"
 
         return SessionHygieneRolloverCopy(
             tier: tier,
+            recommendedAction: decision.recommendedAction,
+            severity: decision.severity,
             badgeTitle: badgeTitle,
             cardTitle: cardTitle,
             peekTitle: peekTitle,
             metricsLine: metricsLine,
-            compactMetrics: compactMetrics,
-            primaryActionTitle: "复制摘要 · 开新窗",
-            compactActionTitle: "复制摘要·开新窗",
-            secondaryHandoffTitle: nil,
-            copiedToast: handoffToast,
+            compactMetrics: metricsLine,
+            primaryActionTitle: primaryActionTitle,
+            compactActionTitle: primaryActionTitle,
+            secondaryHandoffTitle: secondaryTitle,
+            evidenceLines: decision.copy.evidenceLines,
+            surfaces: decision.surfaces,
+            copiedToast: decision.recommendedAction == .compact ? compactToast : handoffToast,
             handoffCopiedToast: handoffToast
         )
+    }
+
+    private static func nonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }
 
@@ -1963,6 +2509,38 @@ public enum WaveTelemetryFormatter {
             return String(format: "%.1fK tok", locale: posixLocale, Double(clamped) / 1_000.0)
         }
         return String(format: "%.2fM tok", locale: posixLocale, Double(clamped) / 1_000_000.0)
+    }
+
+    /// 紧凑无小数数字标签（供安静数字油表 `380K/512K (74%)` 使用）。
+    public static func compactWindowTokenCount(_ totalTokens: Int) -> String {
+        let clamped = max(0, totalTokens)
+        if clamped >= 1_000_000 {
+            if clamped % 1_000_000 == 0 {
+                return "\(clamped / 1_000_000)M"
+            }
+            return String(format: "%.1fM", locale: posixLocale, Double(clamped) / 1_000_000.0)
+        }
+        if clamped >= 1_000 {
+            return "\(Int(round(Double(clamped) / 1_000.0)))K"
+        }
+        return "\(clamped)"
+    }
+
+    /// 安静中性色数字油表：`380K/512K (74%)`（零警报色调）。
+    public static func compactContextGauge(
+        usedTokens: Int,
+        windowTokens: Int,
+        ratio: Double? = nil
+    ) -> String? {
+        guard usedTokens > 0, windowTokens > 0 else { return nil }
+        let resolvedRatio: Double = {
+            if let ratio, ratio.isFinite {
+                return max(0, min(1, ratio))
+            }
+            return max(0, min(1, Double(usedTokens) / Double(windowTokens)))
+        }()
+        let pct = Int(round(resolvedRatio * 100.0))
+        return "\(compactWindowTokenCount(usedTokens))/\(compactWindowTokenCount(windowTokens)) (\(pct)%)"
     }
 
     public static func compactCostLabel(_ usd: Double?) -> String? {
@@ -1983,33 +2561,76 @@ public enum WaveTelemetryFormatter {
     }
 
     public static func tooltipText(_ telemetry: WaveLiveTelemetry) -> String {
+        tooltipText(telemetry: telemetry, hygiene: nil)
+    }
+
+    public static func tooltipText(
+        telemetry: WaveLiveTelemetry?,
+        hygiene: SessionHygieneReport?
+    ) -> String {
         var lines: [String] = []
-        var ioLine = "输入 \(compactTokenLabel(telemetry.inputTokens)) / 输出 \(compactTokenLabel(telemetry.outputTokens))"
-        if telemetry.llmCalls > 0 {
-            ioLine += " · \(telemetry.llmCalls) 次调用"
-        }
-        lines.append(ioLine)
+        if let telemetry {
+            var ioLine = "输入 \(compactTokenLabel(telemetry.inputTokens)) / 输出 \(compactTokenLabel(telemetry.outputTokens))"
+            if telemetry.llmCalls > 0 {
+                ioLine += " · \(telemetry.llmCalls) 次调用"
+            }
+            lines.append(ioLine)
 
-        if let model = telemetry.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
-            lines.append("模型：\(model)")
-        }
+            if let model = telemetry.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+                lines.append("模型：\(model)")
+            }
 
-        if let latest = telemetry.latestContextTokens, latest > 0 {
+            if let latest = telemetry.latestContextTokens, latest > 0 {
+                var ctxLine = "上下文占用：\(compactTokenLabel(latest))"
+                if let window = telemetry.contextWindowTokens, window > 0 {
+                    ctxLine += " / \(compactTokenLabel(window))"
+                }
+                if let ratio = telemetry.contextFillRatio, ratio.isFinite {
+                    ctxLine += "（\(Int(round(ratio * 100)))%）"
+                }
+                lines.append(ctxLine)
+            } else if let ratio = telemetry.contextFillRatio, ratio.isFinite, ratio > 0 {
+                lines.append("上下文占用：\(Int(round(ratio * 100)))%")
+            }
+
+            if let cost = compactCostLabel(telemetry.estimatedCostUsd) {
+                lines.append("估算费用：\(cost)")
+            }
+        } else if let hygiene,
+                  let latest = hygiene.latestContextTokens,
+                  latest > 0 {
             var ctxLine = "上下文占用：\(compactTokenLabel(latest))"
-            if let window = telemetry.contextWindowTokens, window > 0 {
+            if let window = hygiene.contextWindowTokens, window > 0 {
                 ctxLine += " / \(compactTokenLabel(window))"
             }
-            if let ratio = telemetry.contextFillRatio, ratio.isFinite {
+            if let ratio = hygiene.contextFillRatio, ratio.isFinite {
                 ctxLine += "（\(Int(round(ratio * 100)))%）"
             }
             lines.append(ctxLine)
-        } else if let ratio = telemetry.contextFillRatio, ratio.isFinite, ratio > 0 {
-            lines.append("上下文占用：\(Int(round(ratio * 100)))%")
         }
 
-        if let cost = compactCostLabel(telemetry.estimatedCostUsd) {
-            lines.append("估算费用：\(cost)")
+        if let hygiene {
+            if let cacheHit = hygiene.recentCacheHitRatio, cacheHit.isFinite {
+                let pct = Int(round(max(0, min(1, cacheHit)) * 100.0))
+                lines.append("缓存命中率：\(pct)%")
+            }
+            if let images = hygiene.activeWindowImageCount, images > 0 {
+                lines.append("活跃图片：\(images) 张")
+            }
+            if hygiene.compactionCount > 0 {
+                if let floorRatio = hygiene.postCompactionFloorRatio, floorRatio.isFinite {
+                    let floorPct = Int(round(max(0, min(1, floorRatio)) * 100.0))
+                    if let floorTokens = hygiene.postCompactionFloorTokens, floorTokens > 0 {
+                        lines.append("上次压缩底噪：\(compactWindowTokenCount(floorTokens))（\(floorPct)% · 已压缩 \(hygiene.compactionCount) 次）")
+                    } else {
+                        lines.append("上次压缩底噪：\(floorPct)%（已压缩 \(hygiene.compactionCount) 次）")
+                    }
+                } else {
+                    lines.append("已压缩：\(hygiene.compactionCount) 次")
+                }
+            }
         }
+
         return lines.joined(separator: "\n")
     }
 }
@@ -2045,7 +2666,7 @@ public enum CrossAgentHandoffBuilder {
     public static func buildCleanRolloverHandoff(
         wave: WorkWave,
         workspace: WorkspaceSummary?,
-        hygiene: SessionHygieneReport,
+        hygiene: SessionHygieneReport? = nil,
         sessions: [LiveSessionSnapshot] = [],
         probeDisk: Bool = true,
         homeDirectory: String = NSHomeDirectory(),
@@ -2085,8 +2706,30 @@ public enum CrossAgentHandoffBuilder {
         }
 
         // Section 1: 换窗原因（已体检）
-        let hygieneSummary = nonEmptyTrimmed(hygiene.summary)
-            ?? nonEmptyTrimmed(hygiene.headline)
+        let telemetrySummary: String? = {
+            guard let telemetry = wave.liveTelemetry else { return nil }
+            var parts: [String] = []
+            if let summary = WaveTelemetryFormatter.compactSummary(telemetry) {
+                parts.append(summary)
+            }
+            if let latest = telemetry.latestContextTokens,
+               let window = telemetry.contextWindowTokens,
+               let gauge = WaveTelemetryFormatter.compactContextGauge(
+                   usedTokens: latest,
+                   windowTokens: window,
+                   ratio: telemetry.contextFillRatio
+               ) {
+                parts.append("上下文水位 \(gauge)")
+            }
+            if let model = nonEmptyTrimmed(telemetry.model) {
+                parts.append("模型 `\(model)`")
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }()
+        let hygieneSummary = nonEmptyTrimmed(hygiene?.decision?.copy.explanation)
+            ?? nonEmptyTrimmed(hygiene?.summary)
+            ?? nonEmptyTrimmed(hygiene?.headline)
+            ?? telemetrySummary
             ?? "长会话上下文或体积偏重，建议切换新会话保持高响应"
         lines.append("")
         lines.append("## 换窗原因（已体检）")
@@ -2152,69 +2795,6 @@ public enum CrossAgentHandoffBuilder {
         }
 
         return lines.joined(separator: "\n")
-    }
-
-    public static func buildStopLossHandoff(
-        wave: WorkWave,
-        workspaceName: String? = nil,
-        workspaceCwd: String? = nil,
-        sessions: [LiveSessionSnapshot] = [],
-        probeDisk: Bool = true,
-        homeDirectory: String = NSHomeDirectory(),
-        environment: [String: String] = ProcessInfo.processInfo.environment,
-        fileManager: FileManager = .default
-    ) -> String {
-        var intro: [String] = [
-            "> **上下文/预算止损接力说明**",
-        ]
-
-        if let telemetry = wave.liveTelemetry {
-            var telemetryParts: [String] = []
-            if let summary = WaveTelemetryFormatter.compactSummary(telemetry) {
-                telemetryParts.append(summary)
-            }
-            if let ratio = telemetry.contextFillRatio, ratio.isFinite, ratio > 0 {
-                let pct = Int(round(ratio * 100))
-                if let latest = telemetry.latestContextTokens,
-                   let window = telemetry.contextWindowTokens,
-                   latest > 0, window > 0 {
-                    telemetryParts.append("上下文水位 \(pct)%（\(WaveTelemetryFormatter.compactTokenLabel(latest)) / \(WaveTelemetryFormatter.compactTokenLabel(window))）")
-                } else if ratio < 0.65 {
-                    telemetryParts.append("上下文水位 \(pct)%")
-                }
-            }
-            if let model = nonEmptyTrimmed(telemetry.model) {
-                telemetryParts.append("模型 `\(model)`")
-            }
-            if !telemetryParts.isEmpty {
-                intro.append("> - **本波消耗**：\(telemetryParts.joined(separator: " · "))")
-            }
-
-            if let alert = telemetry.budgetAlert {
-                let reason = nonEmptyTrimmed(alert.reason)
-                let suggestion = nonEmptyTrimmed(alert.suggestion)
-                if let reason, let suggestion {
-                    intro.append("> - **止损原因**：\(singleLine(reason))（\(singleLine(suggestion))）")
-                } else if let detail = reason ?? suggestion {
-                    intro.append("> - **止损原因**：\(singleLine(detail))")
-                }
-            }
-        }
-
-        intro.append("> - **接力指令**：请直接基于当前工作区现状继续收尾，**不要重复探索已读文件或从头重做**。")
-
-        let body = buildBody(
-            wave: wave,
-            workspaceName: workspaceName,
-            workspaceCwd: workspaceCwd,
-            workspaceHeadline: nil,
-            sessions: sessions,
-            probeDisk: probeDisk,
-            homeDirectory: homeDirectory,
-            environment: environment,
-            fileManager: fileManager
-        )
-        return intro.joined(separator: "\n") + "\n\n" + body
     }
 
     public static func buildWorktreeIsolationHandoff(

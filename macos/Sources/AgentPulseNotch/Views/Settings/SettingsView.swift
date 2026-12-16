@@ -1325,7 +1325,7 @@ private struct IslandScreenSettingsTab: View {
     }
 
     private var advancedDisplaySummary: String {
-        "留存 \(store.completedTabRetentionPreset.title) · 上限 \(store.maxWorkspaceTabsPreset.title)"
+        "留存 \(store.completedTabRetentionPreset.title) · 上限 \(store.maxWorkspaceTabsPreset.title) · \(store.showInlinePulseMonitor ? "示波开" : "示波关")"
     }
 
     var body: some View {
@@ -1467,6 +1467,20 @@ private struct IslandScreenSettingsTab: View {
                             triggerPreview()
                         }
                     }
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "上下文过载时附带换窗建议",
+                description: "仅在压缩难腾出空间或连续报错时，于完成条底部附带建议，每会话最多一次"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: store.hygieneOverloadPeekEnabled,
+                    accessibilityTitle: "上下文过载时附带换窗建议"
+                ) { enabled in
+                    store.setHygieneOverloadPeekEnabled(enabled)
                 }
             }
         }
@@ -1644,8 +1658,22 @@ private struct IslandScreenSettingsTab: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
+                title: "卡片显示实时示波",
+                description: "运行中或待确认时在状态栏展示动态波形，关闭后仅留状态点与耗时"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: store.showInlinePulseMonitor,
+                    accessibilityTitle: "卡片显示实时示波"
+                ) { enabled in
+                    store.setShowInlinePulseMonitor(enabled)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
                 title: "卡片显示会话 Token 消耗",
-                tooltip: "在灵动岛任务卡片状态栏展示当前会话的累计 Token 与估算费用。"
+                description: "在状态栏展示当前会话的累计 Token 与估算费用"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.showSessionTokenUsage,

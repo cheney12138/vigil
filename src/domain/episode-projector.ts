@@ -38,6 +38,7 @@ interface EpisodeDraft {
   readonly toolsUsed: Map<string, number>;
   readonly touchedFiles: string[];
   readonly inspectedFiles: string[];
+  readonly fileLastMutatedAt: Record<string, number>;
   probeCount: number;
   verifyPassCount: number;
   verifyFailCount: number;
@@ -294,6 +295,9 @@ export class EpisodeProjector {
             if (event.targetPath !== undefined) {
               addUnique(draft.touchedFiles, event.targetPath);
               addUnique(this.touchedFilesAll, event.targetPath);
+              const prevTs = draft.fileLastMutatedAt[event.targetPath];
+              draft.fileLastMutatedAt[event.targetPath] =
+                prevTs === undefined ? event.ts : Math.max(prevTs, event.ts);
             }
           } else if (category === 'probe') {
             draft.probeCount += 1;
@@ -491,6 +495,7 @@ export class EpisodeProjector {
       toolsUsed: new Map<string, number>(),
       touchedFiles: [],
       inspectedFiles: [],
+      fileLastMutatedAt: {},
       probeCount: 0,
       verifyPassCount: 0,
       verifyFailCount: 0,
@@ -587,6 +592,9 @@ export class EpisodeProjector {
       evidenceLevel: computeEvidenceLevel(draft),
       touchedFiles: [...draft.touchedFiles],
       inspectedFiles: [...draft.inspectedFiles],
+      ...(Object.keys(draft.fileLastMutatedAt).length > 0
+        ? { fileLastMutatedAt: { ...draft.fileLastMutatedAt } }
+        : {}),
       probeCount: draft.probeCount,
       verifyPassCount: draft.verifyPassCount,
       verifyFailCount: draft.verifyFailCount,

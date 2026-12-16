@@ -4743,4 +4743,153 @@ private enum Fixtures {
       "ts": 1759260405000
     }
     """
+
+    func testHygieneDecisionAndSnoozeProtocolCodingRoundTripAndTolerantFallbacks() throws {
+        let json = """
+        {
+          "sessionId": "sess-ssot-1",
+          "level": "watch",
+          "headline": "上下文水位偏高，建议 /compact 减负",
+          "summary": "占用 456K/512K (89%)",
+          "reasons": [
+            {
+              "code": "idle_cache_cold",
+              "severity": "watch",
+              "label": "长对话变冷",
+              "detail": "缓存已冷"
+            },
+            {
+              "code": "future_reason_xyz",
+              "severity": "watch",
+              "label": "未知原因",
+              "detail": "未来新增原因"
+            }
+          ],
+          "compactionCount": 4,
+          "contextFillRatio": 0.89,
+          "postCompactionFloorRatio": 0.10,
+          "postCompactionFloorTokens": 49800,
+          "sessionAgeHours": 4.8,
+          "turnCount": 42,
+          "lastPreCompactionTokens": 440000,
+          "compactionRetentionRatio": 0.113,
+          "prefixRetentionRatio": 0.994,
+          "decision": {
+            "decisionVersion": 1,
+            "recommendedAction": "compact",
+            "severity": "gentle",
+            "guidanceTier": "compact_recoverable",
+            "primaryReasonCode": "context_fill_high",
+            "suppressedReason": "healthy",
+            "reclaimableTokens": 405880,
+            "effectiveWindowTokens": 512000,
+            "compactionRetentionRatio": 0.113,
+            "surfaces": {
+              "collapsedPill": false,
+              "completionPeek": false,
+              "runningCardStrip": false,
+              "settledCardCallout": true
+            },
+            "copy": {
+              "badgeTitle": "可 /compact 减负",
+              "cardTitle": "上下文水位偏高，建议 /compact 减负",
+              "compactTitle": "占用 456K/512K (89%)",
+              "explanation": "底噪仅 50K (10%)，建议先 /compact。",
+              "primaryActionTitle": "复制 /compact",
+              "secondaryActionTitle": "复制交接包",
+              "evidenceLines": [
+                {
+                  "label": "当前占用",
+                  "current": "456K/512K (89%)",
+                  "threshold": ">= 85%",
+                  "triggered": true
+                }
+              ]
+            },
+            "evidence": {
+              "metrics": {
+                "contextFillRatio": 0.89,
+                "postCompactionFloorRatio": 0.0973,
+                "futureBadType": "ignored_gracefully"
+              },
+              "thresholds": {
+                "compactFillRatio": 0.85
+              }
+            }
+          }
+        }
+        """
+
+        let decoder = JSONDecoder()
+        let report = try decoder.decode(SessionHygieneReport.self, from: Data(json.utf8))
+        XCTAssertEqual(report.reasons[0].reasonCode, .idleCacheCold)
+        XCTAssertEqual(report.reasons[1].reasonCode, .unknown)
+        XCTAssertEqual(report.lastPreCompactionTokens, 440_000)
+        XCTAssertEqual(report.compactionRetentionRatio ?? -1, 0.113, accuracy: 0.0001)
+        XCTAssertEqual(report.prefixRetentionRatio ?? -1, 0.994, accuracy: 0.0001)
+
+        let decision = try XCTUnwrap(report.decision)
+        XCTAssertEqual(decision.decisionVersion, 1)
+        XCTAssertEqual(decision.recommendedAction, .compact)
+        XCTAssertEqual(decision.severity, .gentle)
+        XCTAssertEqual(decision.guidanceTier, .compactRecoverable)
+        XCTAssertEqual(decision.primaryReasonCode, .contextFillHigh)
+        XCTAssertEqual(decision.suppressedReason, .healthy)
+        XCTAssertEqual(decision.reclaimableTokens, 405_880)
+        XCTAssertEqual(decision.effectiveWindowTokens, 512_000)
+        XCTAssertEqual(decision.compactionRetentionRatio ?? -1, 0.113, accuracy: 0.0001)
+        XCTAssertFalse(decision.surfaces.collapsedPill)
+        XCTAssertFalse(decision.surfaces.completionPeek)
+        XCTAssertFalse(decision.surfaces.runningCardStrip)
+        XCTAssertTrue(decision.surfaces.settledCardCallout)
+        XCTAssertEqual(decision.copy.primaryActionTitle, "复制 /compact")
+        XCTAssertEqual(decision.copy.secondaryActionTitle, "复制交接包")
+        XCTAssertEqual(decision.copy.evidenceLines.count, 1)
+        XCTAssertEqual(decision.evidence.metrics["contextFillRatio"] ?? -1, 0.89, accuracy: 0.0001)
+        XCTAssertNil(decision.evidence.metrics["futureBadType"])
+
+        // Unknown future enum values fall back to .unknown safely
+        XCTAssertEqual(try decoder.decode(HygieneRecommendedAction.self, from: Data("\"auto_reset\"".utf8)), .unknown)
+        XCTAssertEqual(try decoder.decode(HygieneDecisionSeverity.self, from: Data("\"critical_v9\"".utf8)), .unknown)
+        XCTAssertEqual(try decoder.decode(HygieneSuppressedReason.self, from: Data("\"future_policy\"".utf8)), .unknown)
+        XCTAssertEqual(try decoder.decode(SessionHygieneReasonCode.self, from: Data("\"idle_cache_cold\"".utf8)), .idleCacheCold)
+
+        // IpcClientMessage.hygieneSnooze encodes exact wire payload
+        let snoozeMsg = IpcClientMessage.hygieneSnooze(
+            requestId: "req-snz-1",
+            sessionId: "sess-ssot-1",
+            mode: "session",
+            turns: nil,
+            durationMs: nil,
+            contextFillRatio: 0.89,
+            traceId: "tr-1"
+        )
+        let snoozeData = try JSONEncoder().encode(snoozeMsg)
+        let snoozeObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: snoozeData) as? [String: Any])
+        XCTAssertEqual(snoozeObj["type"] as? String, "hygiene_snooze")
+        XCTAssertEqual(snoozeObj["requestId"] as? String, "req-snz-1")
+        XCTAssertEqual(snoozeObj["sessionId"] as? String, "sess-ssot-1")
+        XCTAssertEqual(snoozeObj["mode"] as? String, "session")
+        XCTAssertEqual(snoozeObj["traceId"] as? String, "tr-1")
+
+        // IpcServerMessage.hygieneSnoozeResult decodes accurately
+        let resultJson = """
+        {
+          "type": "hygiene_snooze_result",
+          "requestId": "req-snz-1",
+          "ok": true,
+          "sessionId": "sess-ssot-1",
+          "mode": "session"
+        }
+        """
+        let serverMsg = try decoder.decode(IpcServerMessage.self, from: Data(resultJson.utf8))
+        guard case let .hygieneSnoozeResult(reqId, ok, sessId, mode, error) = serverMsg else {
+            return XCTFail("Expected hygieneSnoozeResult, got \(serverMsg)")
+        }
+        XCTAssertEqual(reqId, "req-snz-1")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(sessId, "sess-ssot-1")
+        XCTAssertEqual(mode, "session")
+        XCTAssertNil(error)
+    }
 }

@@ -304,4 +304,46 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         XCTAssertTrue(source.contains("builtInPreGateSection\n        ImmuneGraduationSection(store: store)"))
         XCTAssertEqual(ApprovalRulesSubtab.allCases.count, 3)
     }
+
+    func testImmuneGraduationSectionExpandedInfoCardRendersOffscreen() throws {
+        let suiteName = "M7ImmuneGraduationUITests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+        }
+
+        let store = PulseStore(
+            socketPath: "/tmp/nonexistent-immune-ui-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+
+        let expandedView = ImmuneGraduationSection(
+            store: store,
+            initialExpandedInfoRuleIds: [.shadowLoopBreaker, .shadowEvidenceTamper]
+        )
+        .padding(24)
+        .frame(width: 760, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: expandedView)
+        renderer.scale = 2.0
+        let cgImage = try XCTUnwrap(renderer.cgImage)
+        XCTAssertEqual(cgImage.width, 760 * 2)
+        XCTAssertGreaterThan(cgImage.height, 0)
+
+        let allExpandedView = ImmuneGraduationSection(
+            store: store,
+            initialExpandedInfoRuleIds: Set(GraduatableImmuneRuleId.allCases)
+        )
+        .padding(24)
+        .frame(width: 760, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let allExpandedRenderer = ImageRenderer(content: allExpandedView)
+        allExpandedRenderer.scale = 2.0
+        XCTAssertNotNil(allExpandedRenderer.cgImage)
+    }
 }

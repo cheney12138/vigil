@@ -647,4 +647,180 @@ final class Phase6WorktreeTests: XCTestCase {
         conflictHost.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(conflictHost.fittingSize.height, 0)
     }
+
+    @MainActor
+    func testFileConflictBannerFocusModesAndSuppressedWaveCardRenderCleanly() {
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(userDefaults: defaults)
+        store.isExpanded = true
+        store.visualExpanded = true
+
+        let conflicts = [
+            FileConflictDetail(
+                filePath: "src/auth.ts",
+                fileName: "auth.ts",
+                sessionIds: ["s1", "s2"],
+                agentLabels: ["Antigravity 主控", "Snapcut Phase 4 Wave"]
+            )
+        ]
+
+        // 1. Plain metadata mode (`focusableSessionIds: []`)
+        let plainBanner = FileConflictBanner(
+            conflicts: conflicts,
+            activeConflictPrompt: "请先协调",
+            workspaceCwd: "/Users/dev/work/agentBuild",
+            onCopyPrompt: { _ in },
+            onFocusSession: { _ in },
+            focusableSessionIds: [],
+            onIsolateWorktree: {},
+            isIsolatingWorktree: false
+        )
+        .frame(width: 560)
+        .environment(\.colorScheme, .dark)
+        let plainHost = NSHostingView(rootView: plainBanner)
+        plainHost.frame = NSRect(x: 0, y: 0, width: 560, height: 100)
+        plainHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(plainHost.fittingSize.height, 0)
+
+        // 2. Cross-window focusable mode (`focusableSessionIds: ["s1", "s2"]`)
+        let focusableBanner = FileConflictBanner(
+            conflicts: conflicts,
+            activeConflictPrompt: "请先协调",
+            workspaceCwd: "/Users/dev/work/agentBuild",
+            onCopyPrompt: { _ in },
+            onFocusSession: { _ in },
+            focusableSessionIds: Set(["s1", "s2"]),
+            onIsolateWorktree: {},
+            isIsolatingWorktree: false
+        )
+        .frame(width: 560)
+        .environment(\.colorScheme, .dark)
+        let focusableHost = NSHostingView(rootView: focusableBanner)
+        focusableHost.frame = NSRect(x: 0, y: 0, width: 560, height: 100)
+        focusableHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(focusableHost.fittingSize.height, 0)
+
+        // 3. Suppressed guardrail wave card omits duplicate isolation strip
+        let runningConflictWave = makeWave(
+            id: "wave-wt-suppressed",
+            isRunning: true,
+            fileConflicts: conflicts
+        )
+        let workspace = WorkspaceSummary(
+            id: "ws-suppressed",
+            projectName: "Vigil",
+            cwd: "/Users/dev/work/agentBuild",
+            agentTypes: ["antigravity"],
+            primarySessionId: "s1",
+            isBusy: true,
+            waves: [runningConflictWave],
+            fileConflicts: conflicts
+        )
+        store.applySnapshot(sessions: [], workspaces: [workspace])
+
+        let suppressedCard = WaveCard(
+            store: store,
+            wave: runningConflictWave,
+            isFocusCard: true,
+            workspaceFileConflicts: conflicts,
+            workspaceConflictPrompt: "请先协调",
+            suppressFileConflictGuardrail: true
+        )
+        .frame(width: 580)
+        .environment(\.colorScheme, .dark)
+        let suppressedHost = NSHostingView(rootView: suppressedCard)
+        suppressedHost.frame = NSRect(x: 0, y: 0, width: 580, height: 360)
+        suppressedHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(suppressedHost.fittingSize.height, 0)
+
+        let unsuppressedCard = WaveCard(
+            store: store,
+            wave: runningConflictWave,
+            isFocusCard: true,
+            workspaceFileConflicts: conflicts,
+            workspaceConflictPrompt: "请先协调",
+            suppressFileConflictGuardrail: false
+        )
+        .frame(width: 580)
+        .environment(\.colorScheme, .dark)
+        let unsuppressedHost = NSHostingView(rootView: unsuppressedCard)
+        unsuppressedHost.frame = NSRect(x: 0, y: 0, width: 580, height: 360)
+        unsuppressedHost.layoutSubtreeIfNeeded()
+        XCTAssertLessThan(suppressedHost.fittingSize.height, unsuppressedHost.fittingSize.height)
+    }
+
+    func testFocusableConflictSessionIdsDeduplicatesSameHostAndSubagents() {
+        let makeSession: (String, String, String?, TerminalRoutingHint?) -> LiveSessionSnapshot = {
+            sid, agentType, parentId, terminal in
+            LiveSessionSnapshot(
+                sessionId: sid,
+                agentType: agentType,
+                cwd: "/Users/dev/work/agentBuild",
+                projectName: "Vigil",
+                parentSessionId: parentId,
+                isActive: true,
+                lastActivityAt: 1_759_260_000_000,
+                liveState: .executingTool,
+                headline: "working",
+                terminal: terminal,
+                projection: .empty(sessionId: sid, agentType: agentType, cwd: "/Users/dev/work/agentBuild")
+            )
+        }
+
+        // Case A: Host + in-host subagent -> 1 window -> empty set (plain text)
+        let agMain = makeSession("ag-main", "antigravity", nil, nil)
+        let agSub = makeSession("ag-sub", "antigravity", "ag-main", nil)
+        let inHostConflict = [
+            FileConflictDetail(
+                filePath: "src/a.ts",
+                fileName: "a.ts",
+                sessionIds: ["ag-main", "ag-sub"],
+                agentLabels: ["Antigravity 主控", "Snapcut Phase 4 Wave"]
+            )
+        ]
+        XCTAssertEqual(
+            FileConflictBanner.focusableSessionIds(for: inHostConflict, in: nil, sessions: [agMain, agSub]),
+            []
+        )
+
+        // Case B: Distinct terminal hosts -> both focusable
+        let claudeTerm = makeSession(
+            "cc-1",
+            "claude-code",
+            nil,
+            TerminalRoutingHint(termProgram: "iTerm.app", tty: "/dev/ttys001", hostPid: 101)
+        )
+        let codexTerm = makeSession(
+            "cx-1",
+            "codex",
+            nil,
+            TerminalRoutingHint(termProgram: "ghostty", tty: "/dev/ttys002", hostPid: 202)
+        )
+        let crossTermConflict = [
+            FileConflictDetail(
+                filePath: "src/a.ts",
+                fileName: "a.ts",
+                sessionIds: ["cc-1", "cx-1"],
+                agentLabels: ["Claude Code", "Codex"]
+            )
+        ]
+        XCTAssertEqual(
+            FileConflictBanner.focusableSessionIds(for: crossTermConflict, in: nil, sessions: [claudeTerm, codexTerm]),
+            Set(["cc-1", "cx-1"])
+        )
+
+        // Case C: Same host GUI + subagent + distinct Codex terminal -> main & Codex focusable, subagent excluded
+        let mixedConflict = [
+            FileConflictDetail(
+                filePath: "src/a.ts",
+                fileName: "a.ts",
+                sessionIds: ["ag-main", "ag-sub", "cx-1"],
+                agentLabels: ["Antigravity 主控", "Snapcut Phase 4 Wave", "Codex"]
+            )
+        ]
+        XCTAssertEqual(
+            FileConflictBanner.focusableSessionIds(for: mixedConflict, in: nil, sessions: [agMain, agSub, codexTerm]),
+            Set(["ag-main", "cx-1"])
+        )
+    }
 }

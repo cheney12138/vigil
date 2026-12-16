@@ -17,3 +17,6 @@
    - 全程 TypeScript `strict: true`，ESM（`NodeNext` 相对路径带 `.js` 扩展名）。
    - 严禁擅自执行 `git commit` 或 `git push`。
    - 改动完成后必须通过 `npm run typecheck` 和对应 `npx vitest run`。
+4. **发版与 Sparkle 更新日志规范**：
+   - 每次发版前必须先在仓库根目录 `CHANGELOG.md` 归档对应版本的 `## [<版本号>] — YYYY-MM-DD（简短主题）` 章节（写明新增与修复内容），再在 `macos/` 目录执行 `mcak release <版本号>`。
+   - `mcak release` 默认强制校验并内嵌 `<description>` 到 `appcast.xml`（缺日志直接报错中止）；发版后需同时确认线上 `appcast.xml` 包含 `edSignature` 与 `<description>`。

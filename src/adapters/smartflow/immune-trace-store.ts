@@ -15,6 +15,8 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import type {
+  HygieneGuidanceTier,
+  HygieneSessionOutcome,
   ImmuneCounterfactualResult,
   ImmuneCounterfactualStatus,
   ImmuneMetricScalar,
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS immune_traces (
   mode                   TEXT NOT NULL,
   evidence_json          TEXT NOT NULL,
   cf_status              TEXT NOT NULL DEFAULT 'pending',
+  cf_outcome_code        TEXT,
   cf_evaluated_at        INTEGER,
   cf_extra_failure_steps INTEGER,
   cf_extra_wasted_ms     INTEGER,
@@ -71,6 +74,27 @@ CREATE INDEX IF NOT EXISTS idx_immune_traces_cf_status
   ON immune_traces(cf_status, timestamp ASC);
 `;
 
+const SELECT_LEGACY_TRACE_COLUMNS = `
+  trace_id,
+  timestamp,
+  session_id,
+  wave_id,
+  agent,
+  project_key,
+  rule_id,
+  category,
+  mode,
+  evidence_json,
+  cf_status,
+  cf_evaluated_at,
+  cf_extra_failure_steps,
+  cf_extra_wasted_ms,
+  cf_note,
+  user_feedback,
+  feedback_note,
+  feedback_at
+`;
+
 const SELECT_TRACE_COLUMNS = `
   trace_id,
   timestamp,
@@ -83,6 +107,7 @@ const SELECT_TRACE_COLUMNS = `
   mode,
   evidence_json,
   cf_status,
+  cf_outcome_code,
   cf_evaluated_at,
   cf_extra_failure_steps,
   cf_extra_wasted_ms,
@@ -104,6 +129,7 @@ interface RawImmuneTraceRow {
   readonly mode?: unknown;
   readonly evidence_json?: unknown;
   readonly cf_status?: unknown;
+  readonly cf_outcome_code?: unknown;
   readonly cf_evaluated_at?: unknown;
   readonly cf_extra_failure_steps?: unknown;
   readonly cf_extra_wasted_ms?: unknown;
@@ -184,6 +210,7 @@ interface MutableEvidencePayload {
   summary: string;
   metrics?: Record<string, ImmuneMetricScalar>;
   thresholds?: Record<string, ImmuneMetricScalar>;
+  guidanceTier?: HygieneGuidanceTier;
   errorFingerprint?: string;
   commandNormalized?: string;
   affectedFiles?: string[];
@@ -236,6 +263,11 @@ function serializeEvidence(evidence: ImmuneTraceEvidence): string {
   const thresholds = sanitizeScalarRecord(evidence.thresholds);
   if (thresholds !== undefined) {
     payload.thresholds = thresholds;
+  }
+
+  const guidanceTier = asGuidanceTier(evidence.guidanceTier);
+  if (guidanceTier !== undefined) {
+    payload.guidanceTier = guidanceTier;
   }
 
   if (typeof evidence.errorFingerprint === 'string' && evidence.errorFingerprint.length > 0) {
@@ -344,6 +376,7 @@ function deserializeEvidence(rawJson: unknown): ImmuneTraceEvidence {
     const summary = typeof parsed['summary'] === 'string' ? parsed['summary'] : '';
     const metrics = parseScalarRecord(parsed['metrics']);
     const thresholds = parseScalarRecord(parsed['thresholds']);
+    const guidanceTier = asGuidanceTier(parsed['guidanceTier']);
     const errorFingerprint =
       typeof parsed['errorFingerprint'] === 'string' ? parsed['errorFingerprint'] : undefined;
     const commandNormalized =
@@ -357,6 +390,7 @@ function deserializeEvidence(rawJson: unknown): ImmuneTraceEvidence {
       summary,
       ...(metrics !== undefined ? { metrics } : {}),
       ...(thresholds !== undefined ? { thresholds } : {}),
+      ...(guidanceTier !== undefined ? { guidanceTier } : {}),
       ...(errorFingerprint !== undefined ? { errorFingerprint } : {}),
       ...(commandNormalized !== undefined ? { commandNormalized } : {}),
       ...(affectedFiles !== undefined ? { affectedFiles } : {}),
@@ -401,6 +435,31 @@ function asCounterfactualStatus(value: unknown): ImmuneCounterfactualStatus {
   }
 }
 
+function asGuidanceTier(value: unknown): HygieneGuidanceTier | undefined {
+  switch (value) {
+    case 'compact_recoverable':
+    case 'rollover_recommended':
+    case 'urgent_rollover':
+      return value;
+    default:
+      return undefined;
+  }
+}
+
+function asOutcomeCode(value: unknown): HygieneSessionOutcome | undefined {
+  switch (value) {
+    case 'adopted_compacted':
+    case 'adopted_rolled_over':
+    case 'ignored_degraded':
+    case 'ignored_recovered':
+    case 'false_positive':
+    case 'pending':
+      return value;
+    default:
+      return undefined;
+  }
+}
+
 function asUserFeedback(value: unknown): ImmuneUserFeedback {
   switch (value) {
     case 'none':
@@ -423,6 +482,7 @@ function asOptionalString(value: unknown): string | undefined {
 
 function rowToRecord(row: RawImmuneTraceRow): ImmuneTraceRecord {
   const cfStatus = asCounterfactualStatus(row.cf_status);
+  const cfOutcomeCode = asOutcomeCode(row.cf_outcome_code);
   const cfEvaluatedAt = asOptionalFiniteNumber(row.cf_evaluated_at);
   const cfExtraFailureSteps = asOptionalFiniteNumber(row.cf_extra_failure_steps);
   const cfExtraWastedMs = asOptionalFiniteNumber(row.cf_extra_wasted_ms);
@@ -430,6 +490,7 @@ function rowToRecord(row: RawImmuneTraceRow): ImmuneTraceRecord {
 
   const counterfactual: ImmuneCounterfactualResult = {
     status: cfStatus,
+    ...(cfOutcomeCode !== undefined ? { outcomeCode: cfOutcomeCode } : {}),
     ...(cfEvaluatedAt !== undefined ? { evaluatedAt: cfEvaluatedAt } : {}),
     ...(cfExtraFailureSteps !== undefined ? { extraFailureSteps: cfExtraFailureSteps } : {}),
     ...(cfExtraWastedMs !== undefined ? { extraWastedMs: cfExtraWastedMs } : {}),
@@ -478,6 +539,7 @@ function insertTraceRow(db: DatabaseSync, entry: ImmuneTraceRecord): void {
        mode,
        evidence_json,
        cf_status,
+       cf_outcome_code,
        cf_evaluated_at,
        cf_extra_failure_steps,
        cf_extra_wasted_ms,
@@ -485,7 +547,7 @@ function insertTraceRow(db: DatabaseSync, entry: ImmuneTraceRecord): void {
        user_feedback,
        feedback_note,
        feedback_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     entry.traceId.trim(),
     timestamp,
@@ -498,6 +560,7 @@ function insertTraceRow(db: DatabaseSync, entry: ImmuneTraceRecord): void {
     entry.mode,
     serializeEvidence(entry.evidence),
     entry.counterfactual.status,
+    asOutcomeCode(entry.counterfactual.outcomeCode) ?? null,
     normalizeFiniteInt(entry.counterfactual.evaluatedAt),
     normalizeFiniteInt(entry.counterfactual.extraFailureSteps),
     normalizeFiniteInt(entry.counterfactual.extraWastedMs),
@@ -513,6 +576,28 @@ function hasImmuneTracesTable(db: DatabaseSync): boolean {
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'immune_traces' LIMIT 1")
     .get() as { readonly name?: unknown } | undefined;
   return row?.name === 'immune_traces';
+}
+
+function hasOutcomeCodeColumn(db: DatabaseSync): boolean {
+  const cols = db.prepare('PRAGMA table_info(immune_traces)').all() as ReadonlyArray<{
+    readonly name?: unknown;
+  }>;
+  return cols.some((col) => col.name === 'cf_outcome_code');
+}
+
+function selectTraceColumns(db: DatabaseSync): string {
+  return hasOutcomeCodeColumn(db) ? SELECT_TRACE_COLUMNS : SELECT_LEGACY_TRACE_COLUMNS;
+}
+
+function ensureOutcomeCodeColumn(db: DatabaseSync): void {
+  if (!hasOutcomeCodeColumn(db)) {
+    db.exec('ALTER TABLE immune_traces ADD COLUMN cf_outcome_code TEXT;');
+  }
+}
+
+function ensureImmuneTracesSchema(db: DatabaseSync): void {
+  db.exec(IMMUNE_TRACES_DDL);
+  ensureOutcomeCodeColumn(db);
 }
 
 function clampLimit(limit: number | undefined): number {
@@ -553,7 +638,7 @@ export function recordImmuneTraceBestEffort(
 
     db = new DatabaseSync(resolvedDbPath);
     db.exec('PRAGMA busy_timeout = 500;');
-    db.exec(IMMUNE_TRACES_DDL);
+    ensureImmuneTracesSchema(db);
     insertTraceRow(db, entry);
   } catch {
     // Fail-open: never block or throw inside hook / evaluator pipelines
@@ -591,7 +676,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
     const db = new DatabaseSync(this.dbPath);
     try {
       db.exec('PRAGMA busy_timeout = 500;');
-      db.exec(IMMUNE_TRACES_DDL);
+      ensureImmuneTracesSchema(db);
       insertTraceRow(db, entry);
     } finally {
       db.close();
@@ -610,8 +695,9 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
         return undefined;
       }
 
+      const cols = selectTraceColumns(db);
       const row = db
-        .prepare(`SELECT ${SELECT_TRACE_COLUMNS} FROM immune_traces WHERE trace_id = ? LIMIT 1`)
+        .prepare(`SELECT ${cols} FROM immune_traces WHERE trace_id = ? LIMIT 1`)
         .get(traceId) as RawImmuneTraceRow | undefined;
 
       return row !== undefined ? rowToRecord(row) : undefined;
@@ -659,9 +745,10 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
         return [];
       }
 
+      const cols = selectTraceColumns(db);
       const rows = db
         .prepare(
-          `SELECT ${SELECT_TRACE_COLUMNS}
+          `SELECT ${cols}
            FROM immune_traces
            ${whereClause}
            ORDER BY timestamp DESC, rowid DESC
@@ -705,9 +792,10 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
         return [];
       }
 
+      const cols = selectTraceColumns(db);
       const rows = db
         .prepare(
-          `SELECT ${SELECT_TRACE_COLUMNS}
+          `SELECT ${cols}
            FROM immune_traces
            WHERE ${conditions.join(' AND ')}
            ORDER BY timestamp ASC, rowid ASC
@@ -732,11 +820,13 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
       if (!hasImmuneTracesTable(db)) {
         return false;
       }
+      ensureOutcomeCodeColumn(db);
 
       const info = db
         .prepare(
           `UPDATE immune_traces
            SET cf_status = ?,
+               cf_outcome_code = ?,
                cf_evaluated_at = ?,
                cf_extra_failure_steps = ?,
                cf_extra_wasted_ms = ?,
@@ -745,6 +835,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
         )
         .run(
           result.status,
+          asOutcomeCode(result.outcomeCode) ?? null,
           normalizeFiniteInt(result.evaluatedAt),
           normalizeFiniteInt(result.extraFailureSteps),
           normalizeFiniteInt(result.extraWastedMs),

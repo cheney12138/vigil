@@ -648,11 +648,266 @@ public enum SessionHygieneReasonCode: String, Codable, Equatable, Sendable {
     case latencyDegraded = "latency_degraded"
     case memoryDriftCompounded = "memory_drift_compounded"
     case multiWatchCompounded = "multi_watch_compounded"
+    case idleCacheCold = "idle_cache_cold"
     case unknown
 
     public init(from decoder: Decoder) throws {
         let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
         self = SessionHygieneReasonCode(rawValue: raw) ?? .unknown
+    }
+}
+
+/// 会话健康裁决推荐动作（SSOT，对齐 TS HygieneRecommendedAction）。
+public enum HygieneRecommendedAction: String, Codable, Equatable, Hashable, Sendable {
+    case none = "none"
+    case compact = "compact"
+    case newSession = "new_session"
+    case unknown = "unknown"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = HygieneRecommendedAction(rawValue: raw) ?? .unknown
+    }
+}
+
+/// 会话健康裁决严重度（SSOT，对齐 TS HygieneDecisionSeverity）。
+public enum HygieneDecisionSeverity: String, Codable, Equatable, Hashable, Sendable {
+    case none = "none"
+    case passive = "passive"
+    case gentle = "gentle"
+    case advisory = "advisory"
+    case urgent = "urgent"
+    case unknown = "unknown"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = HygieneDecisionSeverity(rawValue: raw) ?? .unknown
+    }
+}
+
+/// 会话健康裁决抑制原因（SSOT，对齐 TS HygieneSuppressedReason）。
+public enum HygieneSuppressedReason: String, Codable, Equatable, Hashable, Sendable {
+    case healthy = "healthy"
+    case runningSilent = "running_silent"
+    case belowThreshold = "below_threshold"
+    case headlessSurface = "headless_surface"
+    case snoozedByUser = "snoozed_by_user"
+    case falsePositiveMuted = "false_positive_muted"
+    case postCompactionGrace = "post_compaction_grace"
+    case globalNetworkCongestion = "global_network_congestion"
+    case coldCacheDisabled = "cold_cache_disabled"
+    case unknown = "unknown"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = HygieneSuppressedReason(rawValue: raw) ?? .unknown
+    }
+}
+
+/// 各端视图展示门控布尔开关（SSOT 由 TS 唯一计算，Swift 零阈值纯渲染）。
+public struct SessionHygieneSurfaceFlags: Codable, Equatable, Sendable {
+    public let collapsedPill: Bool
+    public let completionPeek: Bool
+    public let runningCardStrip: Bool
+    public let settledCardCallout: Bool
+
+    public init(
+        collapsedPill: Bool = false,
+        completionPeek: Bool = false,
+        runningCardStrip: Bool = false,
+        settledCardCallout: Bool = false
+    ) {
+        self.collapsedPill = collapsedPill
+        self.completionPeek = completionPeek
+        self.runningCardStrip = runningCardStrip
+        self.settledCardCallout = settledCardCallout
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case collapsedPill, completionPeek, runningCardStrip, settledCardCallout
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        collapsedPill = container.tolerant(Bool.self, forKey: .collapsedPill) ?? false
+        completionPeek = container.tolerant(Bool.self, forKey: .completionPeek) ?? false
+        runningCardStrip = container.tolerant(Bool.self, forKey: .runningCardStrip) ?? false
+        settledCardCallout = container.tolerant(Bool.self, forKey: .settledCardCallout) ?? false
+    }
+}
+
+/// 依据抽屉单行「指标当前值 vs 触发线」人类可读条目。
+public struct SessionHygieneEvidenceLine: Codable, Equatable, Sendable {
+    public let label: String
+    public let current: String
+    public let threshold: String
+    public let triggered: Bool
+
+    public init(
+        label: String = "",
+        current: String = "",
+        threshold: String = "",
+        triggered: Bool = false
+    ) {
+        self.label = label
+        self.current = current
+        self.threshold = threshold
+        self.triggered = triggered
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case label, current, threshold, triggered
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        label = container.tolerant(String.self, forKey: .label) ?? ""
+        current = container.tolerant(String.self, forKey: .current) ?? ""
+        threshold = container.tolerant(String.self, forKey: .threshold) ?? ""
+        triggered = container.tolerant(Bool.self, forKey: .triggered) ?? false
+    }
+}
+
+/// TS 领域层预组装的自解释中文展示文案（Swift 直接绑定）。
+public struct SessionHygieneCopy: Codable, Equatable, Sendable {
+    public let badgeTitle: String
+    public let cardTitle: String
+    public let compactTitle: String
+    public let explanation: String
+    public let primaryActionTitle: String
+    public let secondaryActionTitle: String?
+    public let evidenceLines: [SessionHygieneEvidenceLine]
+
+    public init(
+        badgeTitle: String = "",
+        cardTitle: String = "",
+        compactTitle: String = "",
+        explanation: String = "",
+        primaryActionTitle: String = "",
+        secondaryActionTitle: String? = nil,
+        evidenceLines: [SessionHygieneEvidenceLine] = []
+    ) {
+        self.badgeTitle = badgeTitle
+        self.cardTitle = cardTitle
+        self.compactTitle = compactTitle
+        self.explanation = explanation
+        self.primaryActionTitle = primaryActionTitle
+        self.secondaryActionTitle = secondaryActionTitle
+        self.evidenceLines = evidenceLines
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case badgeTitle, cardTitle, compactTitle, explanation
+        case primaryActionTitle, secondaryActionTitle, evidenceLines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        badgeTitle = container.tolerant(String.self, forKey: .badgeTitle) ?? ""
+        cardTitle = container.tolerant(String.self, forKey: .cardTitle) ?? ""
+        compactTitle = container.tolerant(String.self, forKey: .compactTitle) ?? ""
+        explanation = container.tolerant(String.self, forKey: .explanation) ?? ""
+        primaryActionTitle = container.tolerant(String.self, forKey: .primaryActionTitle) ?? ""
+        secondaryActionTitle = container.tolerant(String.self, forKey: .secondaryActionTitle)
+        evidenceLines = container.lossyArray(SessionHygieneEvidenceLine.self, forKey: .evidenceLines)
+    }
+}
+
+/// 规范裁决所采信的实测值与动态生效阈值快照。
+public struct SessionHygieneDecisionEvidence: Codable, Equatable, Sendable {
+    public let metrics: [String: Double]
+    public let thresholds: [String: Double]
+
+    public init(
+        metrics: [String: Double] = [:],
+        thresholds: [String: Double] = [:]
+    ) {
+        self.metrics = metrics
+        self.thresholds = thresholds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case metrics, thresholds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawMetrics = container.tolerant([String: LossyDecodableElement<Double>].self, forKey: .metrics) ?? [:]
+        metrics = rawMetrics.compactMapValues { element in
+            guard let val = element.value, val.isFinite else { return nil }
+            return val
+        }
+        let rawThresholds = container.tolerant([String: LossyDecodableElement<Double>].self, forKey: .thresholds) ?? [:]
+        thresholds = rawThresholds.compactMapValues { element in
+            guard let val = element.value, val.isFinite else { return nil }
+            return val
+        }
+    }
+}
+
+/// TS 领域层唯一权威裁决对象（SSOT，对齐 TS SessionHygieneDecision）。
+public struct SessionHygieneDecision: Codable, Equatable, Sendable {
+    public let decisionVersion: Int
+    public let recommendedAction: HygieneRecommendedAction
+    public let severity: HygieneDecisionSeverity
+    public let guidanceTier: HygieneGuidanceTier?
+    public let primaryReasonCode: SessionHygieneReasonCode?
+    public let suppressedReason: HygieneSuppressedReason?
+    public let reclaimableTokens: Int?
+    public let effectiveWindowTokens: Int?
+    public let compactionRetentionRatio: Double?
+    public let surfaces: SessionHygieneSurfaceFlags
+    public let copy: SessionHygieneCopy
+    public let evidence: SessionHygieneDecisionEvidence
+
+    public init(
+        decisionVersion: Int = 1,
+        recommendedAction: HygieneRecommendedAction = .none,
+        severity: HygieneDecisionSeverity = .none,
+        guidanceTier: HygieneGuidanceTier? = nil,
+        primaryReasonCode: SessionHygieneReasonCode? = nil,
+        suppressedReason: HygieneSuppressedReason? = nil,
+        reclaimableTokens: Int? = nil,
+        effectiveWindowTokens: Int? = nil,
+        compactionRetentionRatio: Double? = nil,
+        surfaces: SessionHygieneSurfaceFlags = SessionHygieneSurfaceFlags(),
+        copy: SessionHygieneCopy = SessionHygieneCopy(),
+        evidence: SessionHygieneDecisionEvidence = SessionHygieneDecisionEvidence()
+    ) {
+        self.decisionVersion = decisionVersion
+        self.recommendedAction = recommendedAction
+        self.severity = severity
+        self.guidanceTier = guidanceTier
+        self.primaryReasonCode = primaryReasonCode
+        self.suppressedReason = suppressedReason
+        self.reclaimableTokens = reclaimableTokens
+        self.effectiveWindowTokens = effectiveWindowTokens
+        self.compactionRetentionRatio = compactionRetentionRatio
+        self.surfaces = surfaces
+        self.copy = copy
+        self.evidence = evidence
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case decisionVersion, recommendedAction, severity, guidanceTier
+        case primaryReasonCode, suppressedReason, reclaimableTokens
+        case effectiveWindowTokens, compactionRetentionRatio, surfaces, copy, evidence
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        decisionVersion = container.tolerant(Int.self, forKey: .decisionVersion) ?? 1
+        recommendedAction = container.tolerant(HygieneRecommendedAction.self, forKey: .recommendedAction) ?? .none
+        severity = container.tolerant(HygieneDecisionSeverity.self, forKey: .severity) ?? .none
+        guidanceTier = container.tolerant(HygieneGuidanceTier.self, forKey: .guidanceTier)
+        primaryReasonCode = container.tolerant(SessionHygieneReasonCode.self, forKey: .primaryReasonCode)
+        suppressedReason = container.tolerant(HygieneSuppressedReason.self, forKey: .suppressedReason)
+        reclaimableTokens = container.tolerant(Int.self, forKey: .reclaimableTokens)
+        effectiveWindowTokens = container.tolerant(Int.self, forKey: .effectiveWindowTokens)
+        compactionRetentionRatio = container.tolerant(Double.self, forKey: .compactionRetentionRatio)
+        surfaces = container.tolerant(SessionHygieneSurfaceFlags.self, forKey: .surfaces) ?? SessionHygieneSurfaceFlags()
+        copy = container.tolerant(SessionHygieneCopy.self, forKey: .copy) ?? SessionHygieneCopy()
+        evidence = container.tolerant(SessionHygieneDecisionEvidence.self, forKey: .evidence) ?? SessionHygieneDecisionEvidence()
     }
 }
 
@@ -729,6 +984,10 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
     public let activeWindowImageCount: Int?
     public let idleMinutes: Int?
     public let traceId: String?
+    public let decision: SessionHygieneDecision?
+    public let lastPreCompactionTokens: Int?
+    public let compactionRetentionRatio: Double?
+    public let prefixRetentionRatio: Double?
 
     public var isRolloverRecommended: Bool { level == "rollover_recommended" }
     public var isWatch: Bool { level == "watch" }
@@ -758,7 +1017,11 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         recentUncachedTokens: Int? = nil,
         activeWindowImageCount: Int? = nil,
         idleMinutes: Int? = nil,
-        traceId: String? = nil
+        traceId: String? = nil,
+        decision: SessionHygieneDecision? = nil,
+        lastPreCompactionTokens: Int? = nil,
+        compactionRetentionRatio: Double? = nil,
+        prefixRetentionRatio: Double? = nil
     ) {
         self.sessionId = sessionId
         self.level = level
@@ -785,6 +1048,10 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         self.activeWindowImageCount = activeWindowImageCount
         self.idleMinutes = idleMinutes
         self.traceId = traceId
+        self.decision = decision
+        self.lastPreCompactionTokens = lastPreCompactionTokens
+        self.compactionRetentionRatio = compactionRetentionRatio
+        self.prefixRetentionRatio = prefixRetentionRatio
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -794,6 +1061,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         case totalFootprintBytes, tempFileCount, tempFileBytes, inspectPath, trashablePaths
         case latestContextTokens, contextWindowTokens, recentCacheHitRatio, recentUncachedTokens, activeWindowImageCount
         case idleMinutes, traceId
+        case decision, lastPreCompactionTokens, compactionRetentionRatio, prefixRetentionRatio
     }
 
     public init(from decoder: Decoder) throws {
@@ -823,6 +1091,10 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         activeWindowImageCount = container.tolerant(Int.self, forKey: .activeWindowImageCount)
         idleMinutes = container.tolerant(Int.self, forKey: .idleMinutes)
         traceId = try container.decodeIfPresent(String.self, forKey: .traceId)
+        decision = container.tolerant(SessionHygieneDecision.self, forKey: .decision)
+        lastPreCompactionTokens = container.tolerant(Int.self, forKey: .lastPreCompactionTokens)
+        compactionRetentionRatio = container.tolerant(Double.self, forKey: .compactionRetentionRatio)
+        prefixRetentionRatio = container.tolerant(Double.self, forKey: .prefixRetentionRatio)
     }
 }
 
@@ -900,6 +1172,7 @@ public struct ImmuneTraceEvidenceDTO: Codable, Equatable, Sendable {
     public let errorFingerprint: String?
     public let commandNormalized: String?
     public let affectedFiles: [String]?
+    public let guidanceTier: HygieneGuidanceTier?
 
     public init(
         citedFactIds: [String] = [],
@@ -908,7 +1181,8 @@ public struct ImmuneTraceEvidenceDTO: Codable, Equatable, Sendable {
         thresholds: [String: ImmuneMetricValue]? = nil,
         errorFingerprint: String? = nil,
         commandNormalized: String? = nil,
-        affectedFiles: [String]? = nil
+        affectedFiles: [String]? = nil,
+        guidanceTier: HygieneGuidanceTier? = nil
     ) {
         self.citedFactIds = citedFactIds
         self.summary = summary
@@ -917,11 +1191,12 @@ public struct ImmuneTraceEvidenceDTO: Codable, Equatable, Sendable {
         self.errorFingerprint = errorFingerprint
         self.commandNormalized = commandNormalized
         self.affectedFiles = affectedFiles
+        self.guidanceTier = guidanceTier
     }
 
     private enum CodingKeys: String, CodingKey {
         case citedFactIds, summary, metrics, thresholds
-        case errorFingerprint, commandNormalized, affectedFiles
+        case errorFingerprint, commandNormalized, affectedFiles, guidanceTier
     }
 
     public init(from decoder: Decoder) throws {
@@ -933,6 +1208,7 @@ public struct ImmuneTraceEvidenceDTO: Codable, Equatable, Sendable {
         errorFingerprint = container.tolerant(String.self, forKey: .errorFingerprint)
         commandNormalized = container.tolerant(String.self, forKey: .commandNormalized)
         affectedFiles = container.lossyOptionalArray(String.self, forKey: .affectedFiles)
+        guidanceTier = container.tolerant(HygieneGuidanceTier.self, forKey: .guidanceTier)
     }
 }
 
@@ -943,23 +1219,26 @@ public struct ImmuneCounterfactualDTO: Codable, Equatable, Sendable {
     public let extraFailureSteps: Int?
     public let extraWastedMs: Double?
     public let note: String?
+    public let outcomeCode: HygieneSessionOutcome?
 
     public init(
         status: String = "pending",
         evaluatedAt: Double? = nil,
         extraFailureSteps: Int? = nil,
         extraWastedMs: Double? = nil,
-        note: String? = nil
+        note: String? = nil,
+        outcomeCode: HygieneSessionOutcome? = nil
     ) {
         self.status = status
         self.evaluatedAt = evaluatedAt
         self.extraFailureSteps = extraFailureSteps
         self.extraWastedMs = extraWastedMs
         self.note = note
+        self.outcomeCode = outcomeCode
     }
 
     private enum CodingKeys: String, CodingKey {
-        case status, evaluatedAt, extraFailureSteps, extraWastedMs, note
+        case status, evaluatedAt, extraFailureSteps, extraWastedMs, note, outcomeCode
     }
 
     public init(from decoder: Decoder) throws {
@@ -969,6 +1248,7 @@ public struct ImmuneCounterfactualDTO: Codable, Equatable, Sendable {
         extraFailureSteps = container.tolerant(Int.self, forKey: .extraFailureSteps)
         extraWastedMs = container.tolerant(Double.self, forKey: .extraWastedMs)
         note = container.tolerant(String.self, forKey: .note)
+        outcomeCode = container.tolerant(HygieneSessionOutcome.self, forKey: .outcomeCode)
     }
 }
 
@@ -4489,7 +4769,14 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             if activeGuardrail?.isRed == true { return true }
             return false
         }
-        if activeGuardrail?.code == "stalled" { return true }
+        let hasHardStalledState = health == .alert
+            && (workers.contains(where: \.isHardStalled)
+                || (workers.map(\.liveState).contains(.stalled) && !workers.contains(where: \.isSoftSlow)))
+        if activeGuardrail?.code == "stalled"
+            && activeGuardrail?.isRed == true
+            && hasHardStalledState {
+            return true
+        }
         if deliveryReceipt?.isFailingExit == true { return true }
         if let attr = stopAttribution, attr.isLlmFault && attr.isRed { return true }
         return false
@@ -12464,6 +12751,7 @@ public enum IpcServerMessage: Sendable, Equatable {
         idleBudgetStatus: DistillIdleBudgetStatus? = nil,
         liveDistillPrompts: [LiveDistillPrompt]? = nil,
         unreadCandidateCount: Int? = nil,
+        unreadCandidateIds: [String]? = nil,
         distilledObservability: DistilledObservabilitySnapshot? = nil,
         ts: Double
     )
@@ -12601,6 +12889,14 @@ public enum IpcServerMessage: Sendable, Equatable {
         summary: ImmuneAuditSummarySnapshotDTO,
         ts: Double? = nil
     )
+    /// 会话健康提示静默 / 误报冷却下沉回执。
+    case hygieneSnoozeResult(
+        requestId: String? = nil,
+        ok: Bool,
+        sessionId: String,
+        mode: String,
+        error: String? = nil
+    )
 }
 
 extension IpcServerMessage: Decodable {
@@ -12609,7 +12905,7 @@ extension IpcServerMessage: Decodable {
         case workspaces, pendingInteractions, notch, request, requestId, action, response
         case assetCandidates, lastDecision, agentSources, lastResult
         case rejectedCandidates, distillPolicy, migrationNotice
-        case legacyAuditFindings, idleBudgetStatus, liveDistillPrompts, unreadCandidateCount
+        case legacyAuditFindings, idleBudgetStatus, liveDistillPrompts, unreadCandidateCount, unreadCandidateIds
         case distilledObservability, projectRetrospective
         case candidateId, review, error
         case harnessWorkshop, workshop
@@ -12617,7 +12913,7 @@ extension IpcServerMessage: Decodable {
         case llmConfig, result
         case approvalAudit, audit, lastRuleNotice
         case config, presenceState, summary, results, payload, notification
-        case traceId, trace, feedback
+        case traceId, trace, feedback, mode
         case diff, timeline
     }
 
@@ -12704,6 +13000,7 @@ extension IpcServerMessage: Decodable {
             let idleBudgetStatus = container.tolerant(DistillIdleBudgetStatus.self, forKey: .idleBudgetStatus)
             let liveDistillPrompts = container.lossyOptionalArray(LiveDistillPrompt.self, forKey: .liveDistillPrompts)
             let unreadCandidateCount = container.tolerant(Int.self, forKey: .unreadCandidateCount)
+            let unreadCandidateIds = container.lossyOptionalArray(String.self, forKey: .unreadCandidateIds)
             let distilledObservability = (try? container.decodeIfPresent(DistilledObservabilitySnapshot.self, forKey: .distilledObservability)) ?? nil
             self = .assetCandidatesUpdate(
                 assetCandidates: candidates,
@@ -12715,6 +13012,7 @@ extension IpcServerMessage: Decodable {
                 idleBudgetStatus: idleBudgetStatus,
                 liveDistillPrompts: liveDistillPrompts,
                 unreadCandidateCount: unreadCandidateCount,
+                unreadCandidateIds: unreadCandidateIds,
                 distilledObservability: distilledObservability,
                 ts: ts
             )
@@ -12962,6 +13260,19 @@ extension IpcServerMessage: Decodable {
                 ok: ok,
                 summary: summary,
                 ts: optionalTs
+            )
+        case "hygiene_snooze_result":
+            let requestId = container.tolerant(String.self, forKey: .requestId)
+            let ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+            let sessionId = container.tolerant(String.self, forKey: .sessionId) ?? ""
+            let mode = container.tolerant(String.self, forKey: .mode) ?? "session"
+            let error = container.tolerant(String.self, forKey: .error)
+            self = .hygieneSnoozeResult(
+                requestId: requestId,
+                ok: ok,
+                sessionId: sessionId,
+                mode: mode,
+                error: error
             )
         default:
             throw DecodingError.dataCorruptedError(
@@ -13228,6 +13539,16 @@ public enum IpcClientMessage: Sendable, Encodable {
         reason: String? = nil,
         allowPeerOverlap: Bool? = nil
     )
+    /// 将用户对上下文健康提醒的忽略 / 冷却 / 误报反馈同步至 daemon。
+    case hygieneSnooze(
+        requestId: String? = nil,
+        sessionId: String,
+        mode: String,
+        turns: Int? = nil,
+        durationMs: Int? = nil,
+        contextFillRatio: Double? = nil,
+        traceId: String? = nil
+    )
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -13254,6 +13575,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case limit
         case traceId, feedback, note
         case windowDays, sinceDays
+        case turns, durationMs, contextFillRatio
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -13621,6 +13943,15 @@ public enum IpcClientMessage: Sendable, Encodable {
                 try container.encode(trimmedReason, forKey: .reason)
             }
             try container.encodeIfPresent(allowPeerOverlap, forKey: .allowPeerOverlap)
+        case let .hygieneSnooze(requestId, sessionId, mode, turns, durationMs, contextFillRatio, traceId):
+            try container.encode("hygiene_snooze", forKey: .type)
+            try container.encodeIfPresent(requestId, forKey: .requestId)
+            try container.encode(sessionId, forKey: .sessionId)
+            try container.encode(mode, forKey: .mode)
+            try container.encodeIfPresent(turns, forKey: .turns)
+            try container.encodeIfPresent(durationMs, forKey: .durationMs)
+            try container.encodeIfPresent(contextFillRatio, forKey: .contextFillRatio)
+            try container.encodeIfPresent(traceId, forKey: .traceId)
         }
     }
 }

@@ -117,8 +117,19 @@ function buildHygieneMetrics(
     turnCount: hygiene.turnCount,
     sessionAgeHours: Number(hygiene.sessionAgeHours.toFixed(2)),
   };
+  if (hygiene.decision !== undefined) {
+    metrics.recommendedAction = hygiene.decision.recommendedAction;
+    if (
+      typeof hygiene.decision.effectiveWindowTokens === 'number' &&
+      Number.isFinite(hygiene.decision.effectiveWindowTokens)
+    ) {
+      metrics.effectiveWindowTokens = hygiene.decision.effectiveWindowTokens;
+    }
+  }
   if (hygiene.reasons.length > 0) {
     metrics.reasonCodes = hygiene.reasons.map((r) => r.code).join(',');
+  } else if (hygiene.decision?.primaryReasonCode !== undefined) {
+    metrics.reasonCodes = hygiene.decision.primaryReasonCode;
   }
   if (typeof hygiene.latestContextTokens === 'number' && Number.isFinite(hygiene.latestContextTokens)) {
     metrics.latestContextTokens = hygiene.latestContextTokens;
@@ -140,6 +151,15 @@ function buildHygieneMetrics(
     Number.isFinite(hygiene.postCompactionFloorRatio)
   ) {
     metrics.postCompactionFloorRatio = Number(hygiene.postCompactionFloorRatio.toFixed(4));
+  }
+  if (
+    typeof hygiene.compactionRetentionRatio === 'number' &&
+    Number.isFinite(hygiene.compactionRetentionRatio)
+  ) {
+    metrics.compactionRetentionRatio = Number(hygiene.compactionRetentionRatio.toFixed(4));
+  }
+  if (typeof hygiene.prefixRetentionRatio === 'number' && Number.isFinite(hygiene.prefixRetentionRatio)) {
+    metrics.prefixRetentionRatio = Number(hygiene.prefixRetentionRatio.toFixed(4));
   }
   if (typeof hygiene.recentCacheHitRatio === 'number' && Number.isFinite(hygiene.recentCacheHitRatio)) {
     metrics.recentCacheHitRatio = Number(hygiene.recentCacheHitRatio.toFixed(4));
@@ -298,8 +318,9 @@ export class ImmuneTraceCoordinator {
   }
 
   /**
-   * Records deterministic `hygiene` traces when `wave.sessionHygiene.level === 'rollover_recommended'`
-   * on first sight and mounts `traceId` onto `wave.sessionHygiene`.
+   * Records deterministic `hygiene` traces when `decision` yields an unsuppressed
+   * actionable recommendation (`recommendedAction !== 'none' && !suppressedReason`),
+   * falling back to `level === 'rollover_recommended'` for legacy reports without `decision`.
    */
   decorateWorkspacesWithHygieneTraces(
     workspaces: readonly WorkspaceSummary[],
@@ -315,10 +336,21 @@ export class ImmuneTraceCoordinator {
       let anyWaveChanged = false;
       const nextWaves: WorkWave[] = workspace.waves.map((wave) => {
         const hygiene = wave.sessionHygiene;
-        if (hygiene === undefined || hygiene.level !== 'rollover_recommended') {
+        if (hygiene === undefined) {
           return wave;
         }
-        const primaryCode = hygiene.reasons[0]?.code ?? 'session_hygiene_rollover';
+        const decision = hygiene.decision;
+        const shouldRecord =
+          decision !== undefined
+            ? decision.recommendedAction !== 'none' && !decision.suppressedReason
+            : hygiene.level === 'rollover_recommended';
+        if (!shouldRecord) {
+          return wave;
+        }
+        const primaryCode =
+          decision?.primaryReasonCode ??
+          hygiene.reasons[0]?.code ??
+          'session_hygiene_rollover';
         const traceId =
           nonEmpty(hygiene.traceId) ??
           buildDeterministicTraceId([
@@ -344,7 +376,16 @@ export class ImmuneTraceCoordinator {
             nonEmpty(workspace.agentTypes[0]) ??
             'unknown';
           const projectKey = nonEmpty(workspace.cwd);
-          const summary = nonEmpty(hygiene.summary) ?? nonEmpty(hygiene.headline) ?? primaryCode;
+          const summary =
+            nonEmpty(decision?.copy.explanation) ??
+            nonEmpty(hygiene.summary) ??
+            nonEmpty(hygiene.headline) ??
+            primaryCode;
+          const guidanceTier = decision?.guidanceTier;
+          const thresholds: Readonly<Record<string, ImmuneMetricScalar>> =
+            decision?.evidence.thresholds !== undefined
+              ? { ...decision.evidence.thresholds }
+              : buildHygieneThresholds(hygiene);
 
           this.safeRecord({
             traceId,
@@ -360,10 +401,12 @@ export class ImmuneTraceCoordinator {
               citedFactIds: [],
               summary,
               metrics: buildHygieneMetrics(hygiene),
-              thresholds: buildHygieneThresholds(hygiene),
+              thresholds,
+              ...(guidanceTier !== undefined ? { guidanceTier } : {}),
             },
             counterfactual: {
               status: 'pending',
+              outcomeCode: 'pending',
             },
             userFeedback: 'none',
           });
@@ -741,6 +784,7 @@ export class ImmuneTraceCoordinator {
               if (
                 this.store.updateCounterfactual(trace.traceId, {
                   status: 'inconclusive',
+                  outcomeCode: 'pending',
                   evaluatedAt: nowMs,
                   note: '会话已结束或离线，无后续验证事实，自动归档为无法判定',
                 })
@@ -789,6 +833,7 @@ export class ImmuneTraceCoordinator {
           if (
             this.store.updateCounterfactual(trace.traceId, {
               status: 'inconclusive',
+              ...(trace.category === 'hygiene' ? { outcomeCode: 'pending' as const } : {}),
               evaluatedAt: nowMs,
               note: '会话已结束或离线，无后续验证事实，自动归档为无法判定',
             })
@@ -944,6 +989,17 @@ export class ImmuneTraceCoordinator {
         return { ok: false, message: '缺少有效的 traceId' };
       }
       const updated = this.store.updateUserFeedback(cleanId, feedback, note, this.now());
+      if (updated && feedback === 'false_positive') {
+        const trace = this.store.getById(cleanId);
+        if (trace?.category === 'hygiene' && trace.counterfactual.status === 'pending') {
+          this.store.updateCounterfactual(cleanId, {
+            status: 'inconclusive',
+            outcomeCode: 'false_positive',
+            evaluatedAt: this.now(),
+            note: '用户标为误报（false_positive）',
+          });
+        }
+      }
       return updated
         ? { ok: true, message: '已保存免疫追溯反馈' }
         : { ok: false, message: `未找到对应的免疫追溯记录：${cleanId}` };

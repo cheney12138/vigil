@@ -644,4 +644,84 @@ describe('Phase 6A Steering V2：双粒度槽位与能力矩阵', () => {
       }),
     ).toBeUndefined();
   });
+
+  it('8. 跨 CWD 同一 sessionId 可被 peek / consume / clear 发现，不同 sessionId 严格隔离', async () => {
+    const dir = await makeTempDir();
+    const steeringDir = path.join(dir, 'steering');
+    const repoCwd = '/work/project/train_mrn_app_grabticket';
+    const workdirCwd = '/multica_workspaces/ws1/49b9b99e/workdir';
+
+    const soft = enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'sess-multica-1',
+      mode: 'soft_inject',
+      message: '请使用项目内已有的缓存工具',
+      nowMs: 5_000,
+      steeringDir,
+    });
+
+    // 不同 sessionId 在 workdirCwd 下严禁 peek / consume / clear
+    expect(
+      peekHeadlessSteeringSync(workdirCwd, {
+        sessionId: 'sess-multica-2',
+        nowMs: 5_100,
+        steeringDir,
+      }),
+    ).toBeUndefined();
+    expect(
+      consumeHeadlessSteeringSync(workdirCwd, {
+        callerSessionId: 'sess-multica-2',
+        nowMs: 5_100,
+        steeringDir,
+      }),
+    ).toBeUndefined();
+    expect(
+      clearHeadlessSteeringSync(workdirCwd, {
+        sessionId: 'sess-multica-2',
+        steeringDir,
+      }),
+    ).toBe(false);
+
+    // 同一 sessionId 在 workdirCwd 下可跨目录 peek & consume
+    expect(
+      peekHeadlessSteeringSync(workdirCwd, {
+        sessionId: 'sess-multica-1',
+        fallbackToCwdWildcard: false,
+        nowMs: 5_150,
+        steeringDir,
+      })?.id,
+    ).toBe(soft.id);
+
+    const consumed = consumeHeadlessSteeringSync(workdirCwd, {
+      callerSessionId: 'sess-multica-1',
+      nowMs: 5_200,
+      steeringDir,
+    });
+    expect(consumed?.id).toBe(soft.id);
+    expect(consumed?.message).toBe('请使用项目内已有的缓存工具');
+
+    // 再次写入后从 workdirCwd 调用 clearHeadlessSteeringSync 应精确清理
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'sess-multica-1',
+      mode: 'hard_brake',
+      message: '停止当前改动',
+      nowMs: 5_300,
+      steeringDir,
+    });
+    expect(
+      clearHeadlessSteeringSync(workdirCwd, {
+        sessionId: 'sess-multica-1',
+        steeringDir,
+      }),
+    ).toBe(true);
+    expect(
+      peekHeadlessSteeringSync(repoCwd, {
+        sessionId: 'sess-multica-1',
+        fallbackToCwdWildcard: false,
+        nowMs: 5_400,
+        steeringDir,
+      }),
+    ).toBeUndefined();
+  });
 });
