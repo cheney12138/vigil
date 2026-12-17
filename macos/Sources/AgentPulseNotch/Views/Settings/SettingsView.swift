@@ -3032,31 +3032,6 @@ private struct DataSourcesSettingsTab: View {
     @State private var diagnosticCopyResetTask: Task<Void, Never>?
     @State private var isContextPolicyHighlighted = false
 
-    @AppStorage(VigilPreferenceKeys.claudeMascotVariant)
-    private var claudeVariantRaw: String = ClaudeMascotVariant.auto.rawValue
-    @AppStorage(VigilPreferenceKeys.piMascotVariant)
-    private var piVariantRaw: String = PiMascotVariant.triColor.rawValue
-    @AppStorage(VigilPreferenceKeys.dshMascotVariant)
-    private var dshVariantRaw: String = DshMascotVariant.whale.rawValue
-    @AppStorage(VigilPreferenceKeys.copilotMascotVariant)
-    private var copilotVariantRaw: String = CopilotMascotVariant.auto.rawValue
-
-    private var claudeVariant: ClaudeMascotVariant {
-        ClaudeMascotVariant(rawValue: claudeVariantRaw) ?? .auto
-    }
-
-    private var piVariant: PiMascotVariant {
-        PiMascotVariant(rawValue: piVariantRaw) ?? .triColor
-    }
-
-    private var dshVariant: DshMascotVariant {
-        DshMascotVariant(rawValue: dshVariantRaw) ?? .whale
-    }
-
-    private var copilotVariant: CopilotMascotVariant {
-        CopilotMascotVariant(rawValue: copilotVariantRaw) ?? .auto
-    }
-
     var body: some View {
         SettingsPageHeader(title: "工具与运行")
             .monospacedDigit()
@@ -3320,67 +3295,6 @@ private struct DataSourcesSettingsTab: View {
             return ("已就绪", Color.white.opacity(0.68))
         }
         return ("未安装", VigilSettingsTheme.metaText)
-    }
-
-    private func variantTitle(for brand: AgentBrand) -> String? {
-        switch brand {
-        case .claude:
-            // 展示台仅展示两款真实可见造型，点击一次即切换一款，避免 3 态轮转出现“点了没变”的困惑。
-            return claudeVariant == .lamp ? ClaudeMascotVariant.lamp.title : ClaudeMascotVariant.classic.title
-        case .pi:
-            return piVariant.title
-        case .dsh:
-            return dshVariant.title
-        case .copilot:
-            return copilotVariant == .hover ? CopilotMascotVariant.hover.title : CopilotMascotVariant.classic.title
-        case .gemini, .codex, .workbuddy:
-            return nil
-        }
-    }
-
-    private func cycleMascotVariant(for brand: AgentBrand) {
-        switch brand {
-        case .claude:
-            claudeVariantRaw = (claudeVariant == .lamp ? ClaudeMascotVariant.classic : ClaudeMascotVariant.lamp).rawValue
-        case .pi:
-            piVariantRaw = piVariant.next.rawValue
-        case .dsh:
-            dshVariantRaw = dshVariant.next.rawValue
-        case .copilot:
-            copilotVariantRaw = (copilotVariant == .hover ? CopilotMascotVariant.classic : CopilotMascotVariant.hover).rawValue
-        case .gemini, .codex, .workbuddy:
-            break
-        }
-    }
-
-    @ViewBuilder
-    private func mascotVariantPill(for brand: AgentBrand) -> some View {
-        if let title = variantTitle(for: brand) {
-            let supportsAutoMode = (brand == .claude || brand == .copilot)
-            let tooltip = supportsAutoMode
-                ? "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型（右键可设自动态），当前为 \(title)"
-                : "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型，当前为 \(title)"
-            MascotVariantSwitchButton(
-                title: title,
-                tooltip: tooltip,
-                onToggle: {
-                    withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
-                        cycleMascotVariant(for: brand)
-                    }
-                }
-            )
-            .contextMenu {
-                if brand == .claude {
-                    Button(claudeVariant == .auto ? "✓ 运行时自动亮灯" : "运行时自动亮灯（空闲灵动 / 运行台灯）") {
-                        claudeVariantRaw = ClaudeMascotVariant.auto.rawValue
-                    }
-                } else if brand == .copilot {
-                    Button(copilotVariant == .auto ? "✓ 运行时自动浮空" : "运行时自动浮空（空闲平视 / 运行仰视）") {
-                        copilotVariantRaw = CopilotMascotVariant.auto.rawValue
-                    }
-                }
-            }
-        }
     }
 
     // MARK: - 顶部全员用量总览条 + 2 列等大展示台网格
@@ -4179,51 +4093,15 @@ private struct DataSourcesSettingsTab: View {
             }
             .allowsHitTesting(false)
 
-            // 绝对 C 位：90pt 大尺寸 3D 手办（面积为原 64pt 的 2 倍；支持换肤的品牌点击手办本身也能切换）
-            Group {
-                if let currentVariantTitle = variantTitle(for: brand) {
-                    let supportsAutoMode = (brand == .claude || brand == .copilot)
-                    let mascotTooltip = supportsAutoMode
-                        ? "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型（右键可设自动态），当前为 \(currentVariantTitle)"
-                        : "在灵动岛上点击 AI 图标触发 AI 解读；在此处点击可切换造型，当前为 \(currentVariantTitle)"
-                    Button {
-                        withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
-                            cycleMascotVariant(for: brand)
-                        }
-                    } label: {
-                        AgentLogoView(
-                            agentType: source.id,
-                            isProcessing: isProcessing,
-                            size: 90,
-                            isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .contextMenu {
-                        if brand == .claude {
-                            Button(claudeVariant == .auto ? "✓ 运行时自动亮灯" : "运行时自动亮灯（空闲灵动 / 运行台灯）") {
-                                claudeVariantRaw = ClaudeMascotVariant.auto.rawValue
-                            }
-                        } else if brand == .copilot {
-                            Button(copilotVariant == .auto ? "✓ 运行时自动浮空" : "运行时自动浮空（空闲平视 / 运行仰视）") {
-                                copilotVariantRaw = CopilotMascotVariant.auto.rawValue
-                            }
-                        }
-                    }
-                    .help(mascotTooltip)
-                } else {
-                    AgentLogoView(
-                        agentType: source.id,
-                        isProcessing: isProcessing,
-                        size: 90,
-                        isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime
-                    )
-                    .help("在灵动岛上点击 AI 图标触发 AI 解读")
-                }
-            }
+            // 绝对 C 位：90pt 大尺寸 3D「玉守」手办（灵动岛常态为 64×64 双态像素循环动画）
+            AgentLogoView(
+                agentType: source.id,
+                isProcessing: isProcessing,
+                size: 90,
+                isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime,
+                presentationStyle: .showcase3D
+            )
+            .help("玉守 3D 展示手办（灵动岛常态为 64×64 双态像素循环动画）")
             .padding(.top, 8)
 
             // 左上无框极轻状态微标（不画笨重灰胶囊，绝不抢手办主角位；状态异常时切换为琥珀色胶囊提示）
@@ -4270,11 +4148,6 @@ private struct DataSourcesSettingsTab: View {
                 .padding(.top, 10)
                 .padding(.leading, 11)
             }
-
-            mascotVariantPill(for: brand)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .padding(.top, 8)
-                .padding(.trailing, 9)
 
             if let instructionSpec = AgentInstructionFileResolver.resolve(
                 sourceId: source.id,
@@ -5424,58 +5297,6 @@ private struct DiagnosticBundlePreviewSheet: View {
             savedStatusText = nil
             saveErrorText = "保存失败：\(error.localizedDescription)"
         }
-    }
-}
-
-private struct MascotVariantSwitchButton: View {
-    let title: String
-    let tooltip: String
-    let onToggle: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: onToggle) {
-            HStack(spacing: 4) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(VigilSettingsTypography.captionStrong)
-                Text(title)
-                    .font(VigilSettingsTypography.captionMedium)
-            }
-            .foregroundStyle(Color.white.opacity(isHovered ? 0.92 : 0.62))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(isHovered ? 0.11 : 0.045))
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .stroke(Color.white.opacity(isHovered ? 0.24 : 0.10), lineWidth: 0.75)
-                    )
-            )
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .onHover { hovering in
-            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
-                isHovered = hovering
-            }
-            if hovering {
-                NSCursor.pointingHand.set()
-            } else {
-                NSCursor.arrow.set()
-            }
-        }
-        .onDisappear {
-            if isHovered {
-                isHovered = false
-                NSCursor.arrow.set()
-            }
-        }
-        .help(tooltip)
     }
 }
 

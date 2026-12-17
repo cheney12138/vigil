@@ -277,6 +277,72 @@ final class StatusBarPopoverTests: XCTestCase {
         XCTAssertEqual(leftClamped.maxY, leftButtonFrame.minY - 6, accuracy: 0.01)
     }
 
+    func testResolveAnchorCorrectsStaleRightEdgeAndMultiDisplayStatusBarWindowFrames() {
+        let externalScreen = StatusBarPopoverController.ScreenGeometry(
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1920, height: 1050)
+        )
+        let builtInScreen = StatusBarPopoverController.ScreenGeometry(
+            frame: CGRect(x: -1728, y: -37, width: 1728, height: 1117),
+            visibleFrame: CGRect(x: -1728, y: -37, width: 1728, height: 1085)
+        )
+        let screens = [externalScreen, builtInScreen]
+
+        // 1. macOS 26 控制中心导致 button.window.frame 滞留在右边缘 (x=1880, minY=1053)，
+        //    而真实点击位于外接屏 x=1406 的 Vigil 图标处 → 必须校准到 x=1406 正下方（不得飘到 1596）
+        let staleRightAnchor = StatusBarPopoverController.resolveAnchor(
+            buttonFrameInScreen: CGRect(x: 1880, y: 1053, width: 34, height: 27),
+            buttonScreenGeometry: externalScreen,
+            mouseLocation: CGPoint(x: 1406, y: 1065),
+            screens: screens,
+            buttonWidth: 34
+        )
+        XCTAssertEqual(staleRightAnchor.screenVisibleFrame, externalScreen.visibleFrame)
+        XCTAssertEqual(staleRightAnchor.buttonFrameInScreen.midX, 1406, accuracy: 0.01)
+        XCTAssertEqual(staleRightAnchor.buttonFrameInScreen.minY, 1050, accuracy: 0.01)
+        let popoverFromStale = StatusBarPopoverController.computePopoverFrame(
+            buttonFrameInScreen: staleRightAnchor.buttonFrameInScreen,
+            screenVisibleFrame: staleRightAnchor.screenVisibleFrame,
+            contentHeight: 378
+        )
+        XCTAssertEqual(popoverFromStale.midX, 1406, accuracy: 0.01)
+        XCTAssertEqual(popoverFromStale.maxY, 1044, accuracy: 0.01)
+
+        // 2. 双屏场景：用户在内建 Retina 屏 (-512, 1064) 点击，而 button.window.frame 仍指着外接屏 1389
+        let secondaryClickAnchor = StatusBarPopoverController.resolveAnchor(
+            buttonFrameInScreen: CGRect(x: 1389, y: 1050, width: 34, height: 30),
+            buttonScreenGeometry: externalScreen,
+            mouseLocation: CGPoint(x: -512, y: 1064),
+            screens: screens,
+            buttonWidth: 34
+        )
+        XCTAssertEqual(secondaryClickAnchor.screenVisibleFrame, builtInScreen.visibleFrame)
+        XCTAssertEqual(secondaryClickAnchor.buttonFrameInScreen.midX, -512, accuracy: 0.01)
+        XCTAssertEqual(secondaryClickAnchor.buttonFrameInScreen.minY, 1048, accuracy: 0.01)
+
+        // 3. button.window 为 nil 时，若点击在菜单栏内仍精准落在点击点下方（绝不回落到 maxX - 80）
+        let nilWindowAnchor = StatusBarPopoverController.resolveAnchor(
+            buttonFrameInScreen: nil,
+            buttonScreenGeometry: nil,
+            mouseLocation: CGPoint(x: 1406, y: 1062),
+            screens: screens,
+            buttonWidth: 34
+        )
+        XCTAssertEqual(nilWindowAnchor.buttonFrameInScreen.midX, 1406, accuracy: 0.01)
+        XCTAssertEqual(nilWindowAnchor.screenVisibleFrame, externalScreen.visibleFrame)
+
+        // 4. 正常一致场景：保留精确图标中点，并将略偏高的 minY 钳制到菜单栏底沿 visibleFrame.maxY
+        let accurateAnchor = StatusBarPopoverController.resolveAnchor(
+            buttonFrameInScreen: CGRect(x: 1389, y: 1053, width: 34, height: 27),
+            buttonScreenGeometry: externalScreen,
+            mouseLocation: CGPoint(x: 1402, y: 1065),
+            screens: screens,
+            buttonWidth: 34
+        )
+        XCTAssertEqual(accurateAnchor.buttonFrameInScreen.midX, 1406, accuracy: 0.01)
+        XCTAssertEqual(accurateAnchor.buttonFrameInScreen.minY, 1050, accuracy: 0.01)
+    }
+
     func testStatusBarPopoverSpringCurveHasCrispBounceAndSettlesCleanly() {
         XCTAssertEqual(StatusBarPopoverMotion.springProgress(elapsed: 0), 0, accuracy: 0.0001)
         XCTAssertEqual(

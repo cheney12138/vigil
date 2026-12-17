@@ -205,6 +205,126 @@ final class StatusBarPopoverController: NSObject {
         }
     }
 
+    struct ScreenGeometry: Equatable {
+        let frame: NSRect
+        let visibleFrame: NSRect
+    }
+
+    struct ResolvedAnchor: Equatable {
+        let buttonFrameInScreen: NSRect
+        let screenVisibleFrame: NSRect
+    }
+
+    /// 针对 macOS 26 控制中心跨进程托管 `NSStatusItem` 及双屏菜单栏副本的定位校准：
+    /// - 当点击确实发生在某块屏的顶部菜单栏区域内时，用真实 `mouseLocation` 交叉验证 `button.window?.frame`；
+    /// - 若 `buttonWindowFrame` 为空、落在另一块屏、或横向偏离点击点超过图标容差（如卡在屏幕最右边缘），
+    ///   立刻以 `mouseLocation.x` + 该屏菜单栏下沿 `visibleFrame.maxY` 合成精确锚点，杜绝面板飘到最右侧；
+    /// - 同时将锚点底边钳制到 `<= visibleFrame.maxY`，保证面板顶边与菜单栏之间始终有清晰 6pt 间距。
+    static func resolveAnchor(
+        buttonFrameInScreen: NSRect?,
+        buttonScreenGeometry: ScreenGeometry?,
+        mouseLocation: NSPoint?,
+        screens: [ScreenGeometry],
+        buttonWidth: CGFloat = 30.0
+    ) -> ResolvedAnchor {
+        let safeButtonWidth = max(24.0, buttonWidth)
+        let validButtonFrame: NSRect? = {
+            guard let frame = buttonFrameInScreen,
+                  frame.width > 0,
+                  frame.height > 0,
+                  frame.origin.x.isFinite,
+                  frame.origin.y.isFinite else {
+                return nil
+            }
+            return frame
+        }()
+
+        // 1. 若当前鼠标确实位于某块屏幕的顶部菜单栏带内（真实点击状态栏图标场景），以点击屏为准
+        if let mouse = mouseLocation,
+           let mouseScreen = screens.first(where: { $0.frame.contains(mouse) }) {
+            let menuBarBottomY = mouseScreen.visibleFrame.maxY
+            let menuBarTopY = mouseScreen.frame.maxY
+            let isInMenuBarBand = mouse.y >= (menuBarBottomY - 6.0) && mouse.y <= (menuBarTopY + 2.0)
+
+            if isInMenuBarBand {
+                let tolerance = max(safeButtonWidth, 36.0)
+                if let btnFrame = validButtonFrame,
+                   mouseScreen.frame.minX - 4.0 <= btnFrame.midX,
+                   btnFrame.midX <= mouseScreen.frame.maxX + 4.0,
+                   abs(btnFrame.midX - mouse.x) <= tolerance {
+                    let clampedMinY = min(btnFrame.minY, menuBarBottomY)
+                    let normalized = NSRect(
+                        x: btnFrame.origin.x,
+                        y: clampedMinY,
+                        width: btnFrame.width,
+                        height: max(btnFrame.height, menuBarTopY - clampedMinY)
+                    )
+                    return ResolvedAnchor(
+                        buttonFrameInScreen: normalized,
+                        screenVisibleFrame: mouseScreen.visibleFrame
+                    )
+                }
+
+                // button.window?.frame 缺失、滞后卡在右侧、或指向了双屏中的另一块屏 → 精准锚定到真实点击位置
+                let barHeight = max(22.0, menuBarTopY - menuBarBottomY)
+                let synthesized = NSRect(
+                    x: mouse.x - safeButtonWidth / 2.0,
+                    y: menuBarBottomY,
+                    width: safeButtonWidth,
+                    height: barHeight
+                )
+                return ResolvedAnchor(
+                    buttonFrameInScreen: synthesized,
+                    screenVisibleFrame: mouseScreen.visibleFrame
+                )
+            }
+        }
+
+        // 2. 非鼠标点击菜单栏触发（如单测或代码/快捷键唤起）：优先采用有效的 buttonWindowFrame
+        if let btnFrame = validButtonFrame {
+            let matchedScreen = buttonScreenGeometry
+                ?? screens.first(where: { $0.frame.intersects(btnFrame) })
+                ?? screens.first
+            let visible = matchedScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let clampedMinY = min(btnFrame.minY, visible.maxY)
+            let normalized = NSRect(
+                x: btnFrame.origin.x,
+                y: clampedMinY,
+                width: btnFrame.width,
+                height: btnFrame.height
+            )
+            return ResolvedAnchor(
+                buttonFrameInScreen: normalized,
+                screenVisibleFrame: visible
+            )
+        }
+
+        // 3. 兜底回落
+        let fallbackVisible = buttonScreenGeometry?.visibleFrame
+            ?? screens.first?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return ResolvedAnchor(
+            buttonFrameInScreen: NSRect(x: fallbackVisible.maxX - 80, y: fallbackVisible.maxY, width: safeButtonWidth, height: 24),
+            screenVisibleFrame: fallbackVisible
+        )
+    }
+
+    private func captureAnchor(relativeTo button: NSStatusBarButton?, useMouseLocation: Bool) {
+        let screens = NSScreen.screens.map { ScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let buttonWindow = button?.window
+        let buttonScreenGeom = buttonWindow?.screen.map { ScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+            ?? NSScreen.main.map { ScreenGeometry(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let resolved = Self.resolveAnchor(
+            buttonFrameInScreen: buttonWindow?.frame,
+            buttonScreenGeometry: buttonScreenGeom,
+            mouseLocation: useMouseLocation ? NSEvent.mouseLocation : nil,
+            screens: screens,
+            buttonWidth: button?.bounds.width ?? 30.0
+        )
+        lastAnchorButtonFrame = resolved.buttonFrameInScreen
+        lastAnchorScreenFrame = resolved.screenVisibleFrame
+    }
+
     // MARK: - Public Lifecycle
 
     /// 启动后静默预热：提前完成 SwiftUI 首帧建树、精准高度测量、Metal 着色器与 WindowServer 阴影缓存，
@@ -214,16 +334,7 @@ final class StatusBarPopoverController: NSObject {
         hasPrewarmed = true
 
         let targetPanel = ensurePanel()
-        if let button, let buttonWindow = button.window {
-            lastAnchorButtonFrame = buttonWindow.frame
-            lastAnchorScreenFrame = buttonWindow.screen?.visibleFrame
-                ?? NSScreen.screens.first(where: { $0.frame.intersects(buttonWindow.frame) })?.visibleFrame
-                ?? NSScreen.main?.visibleFrame
-        } else if let fallbackScreen = NSScreen.main ?? NSScreen.screens.first {
-            let visible = fallbackScreen.visibleFrame
-            lastAnchorButtonFrame = NSRect(x: visible.maxX - 80, y: visible.maxY, width: 28, height: 24)
-            lastAnchorScreenFrame = visible
-        }
+        captureAnchor(relativeTo: button, useMouseLocation: false)
 
         hostingView?.layoutSubtreeIfNeeded()
         if let fitHeight = hostingView?.fittingSize.height, fitHeight >= 200 {
@@ -273,19 +384,7 @@ final class StatusBarPopoverController: NSObject {
         stopWindowAnimation()
         presentationGeneration &+= 1
         anchorButton = button
-
-        if let buttonWindow = button.window {
-            lastAnchorButtonFrame = buttonWindow.frame
-            let targetScreen = buttonWindow.screen
-                ?? NSScreen.screens.first(where: { $0.frame.intersects(buttonWindow.frame) })
-                ?? NSScreen.main
-                ?? NSScreen.screens.first
-            lastAnchorScreenFrame = targetScreen?.visibleFrame
-        } else if let fallbackScreen = NSScreen.main ?? NSScreen.screens.first {
-            let visible = fallbackScreen.visibleFrame
-            lastAnchorButtonFrame = NSRect(x: visible.maxX - 80, y: visible.maxY, width: 28, height: 24)
-            lastAnchorScreenFrame = visible
-        }
+        captureAnchor(relativeTo: button, useMouseLocation: !Self.isRunningTests)
 
         if !Self.isRunningTests {
             resourceMonitor.startSampling { [weak self] in
@@ -497,16 +596,17 @@ final class StatusBarPopoverController: NSObject {
     }
 
     private func currentTargetFrame(contentHeight: CGFloat) -> NSRect {
-        let liveButtonFrame = anchorButton?.window?.frame ?? lastAnchorButtonFrame
+        // 严格沿用本次 show() 已通过 mouseLocation 交叉校验并冻结的锚点与屏幕，
+        // 避免高度回测时再次读取 macOS 26 脏掉的 anchorButton?.window?.frame 导致面板跳回右边缘。
+        let anchorFrame: NSRect = lastAnchorButtonFrame != .zero
+            ? lastAnchorButtonFrame
+            : (anchorButton?.window?.frame ?? .zero)
         let screenVisibleFrame: NSRect = {
-            if let screen = anchorButton?.window?.screen {
-                return screen.visibleFrame
-            }
-            if let matched = NSScreen.screens.first(where: { $0.frame.intersects(liveButtonFrame) }) {
-                return matched.visibleFrame
-            }
             if let lastAnchorScreenFrame {
                 return lastAnchorScreenFrame
+            }
+            if let matched = NSScreen.screens.first(where: { $0.frame.intersects(anchorFrame) }) {
+                return matched.visibleFrame
             }
             return NSScreen.main?.visibleFrame
                 ?? NSScreen.screens.first?.visibleFrame
@@ -514,7 +614,7 @@ final class StatusBarPopoverController: NSObject {
         }()
 
         return Self.computePopoverFrame(
-            buttonFrameInScreen: liveButtonFrame,
+            buttonFrameInScreen: anchorFrame,
             screenVisibleFrame: screenVisibleFrame,
             contentHeight: contentHeight
         )
@@ -621,8 +721,12 @@ final class StatusBarPopoverController: NSObject {
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.isShown else { return }
+                    let clickPoint = NSEvent.mouseLocation
+                    if self.lastAnchorButtonFrame.insetBy(dx: -8, dy: -4).contains(clickPoint) {
+                        return
+                    }
                     if let buttonFrame = self.anchorButton?.window?.frame,
-                       buttonFrame.contains(NSEvent.mouseLocation) {
+                       buttonFrame.contains(clickPoint) {
                         return
                     }
                     self.close()

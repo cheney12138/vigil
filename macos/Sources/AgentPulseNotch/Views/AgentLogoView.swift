@@ -508,6 +508,14 @@ struct LogoPose: Equatable {
     var energyPulse: Double = 0
 }
 
+// MARK: - 形态分层策略
+
+public enum AgentMascotPresentationStyle: Equatable, Sendable {
+    case auto
+    case pixelSprite
+    case showcase3D
+}
+
 // MARK: - AgentLogoView
 
 public struct AgentLogoView: View {
@@ -515,26 +523,31 @@ public struct AgentLogoView: View {
     public let isProcessing: Bool
     public var size: CGFloat = 15
     public var isVisible: Bool = true
+    public let presentationStyle: AgentMascotPresentationStyle
 
     public static let mascotSizeThreshold: CGFloat = 20
+    public static let showcase3DSizeThreshold: CGFloat = 72
+    public static let fallbackMascotResourceName = "agent_mascot_base"
+
+    public static let pixelSpriteFrameCount: Int = 8
+    public static let pixelWorkingFPS: Double = 7.5
+    public static let pixelIdleFPS: Double = 2.5
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilDrawerVisible) private var drawerVisible
 
-    @AppStorage(VigilPreferenceKeys.claudeMascotVariant)
-    private var claudeVariantRaw: String = ClaudeMascotVariant.auto.rawValue
-    @AppStorage(VigilPreferenceKeys.piMascotVariant)
-    private var piVariantRaw: String = PiMascotVariant.triColor.rawValue
-    @AppStorage(VigilPreferenceKeys.dshMascotVariant)
-    private var dshVariantRaw: String = DshMascotVariant.whale.rawValue
-    @AppStorage(VigilPreferenceKeys.copilotMascotVariant)
-    private var copilotVariantRaw: String = CopilotMascotVariant.auto.rawValue
-
-    public init(agentType: String, isProcessing: Bool, size: CGFloat = 15, isVisible: Bool = true) {
+    public init(
+        agentType: String,
+        isProcessing: Bool,
+        size: CGFloat = 15,
+        isVisible: Bool = true,
+        presentationStyle: AgentMascotPresentationStyle = .auto
+    ) {
         self.agentType = agentType
         self.isProcessing = isProcessing
         self.size = size
         self.isVisible = isVisible
+        self.presentationStyle = presentationStyle
     }
 
     public static func shouldAnimate(
@@ -572,21 +585,87 @@ public struct AgentLogoView: View {
     private static let epoch = Date(timeIntervalSinceReferenceDate: 0)
 
     private var brand: AgentBrand { AgentBrand(agentType: agentType) }
-    private var claudeVariant: ClaudeMascotVariant {
-        ClaudeMascotVariant(rawValue: claudeVariantRaw) ?? .auto
-    }
-    private var piVariant: PiMascotVariant {
-        PiMascotVariant(rawValue: piVariantRaw) ?? .triColor
-    }
-    private var dshVariant: DshMascotVariant {
-        DshMascotVariant(rawValue: dshVariantRaw) ?? .whale
-    }
-    private var copilotVariant: CopilotMascotVariant {
-        CopilotMascotVariant(rawValue: copilotVariantRaw) ?? .auto
-    }
 
     public static func shouldUseMascot(forSize size: CGFloat) -> Bool {
         size >= mascotSizeThreshold
+    }
+
+    public static func shouldUsePixelSprite(
+        forSize size: CGFloat,
+        style: AgentMascotPresentationStyle = .auto
+    ) -> Bool {
+        switch style {
+        case .pixelSprite:
+            return size >= mascotSizeThreshold
+        case .showcase3D:
+            return false
+        case .auto:
+            return size >= mascotSizeThreshold && size < showcase3DSizeThreshold
+        }
+    }
+
+    public static func canonicalMascotResourceName(for brand: AgentBrand) -> String {
+        switch brand {
+        case .gemini:
+            return "agent_mascot_antigravity"
+        case .claude:
+            return "agent_mascot_claude-code"
+        case .codex:
+            return "agent_mascot_codex"
+        case .pi:
+            return "agent_mascot_pi"
+        case .workbuddy:
+            return "agent_mascot_workbuddy"
+        case .dsh:
+            return "agent_mascot_dsh"
+        case .copilot:
+            return "agent_mascot_copilot"
+        }
+    }
+
+    public static func pixelSpriteStripName(for brand: AgentBrand, isProcessing: Bool) -> String {
+        let slug: String
+        switch brand {
+        case .gemini:
+            slug = "antigravity"
+        case .claude:
+            slug = "claude-code"
+        case .codex:
+            slug = "codex"
+        case .pi:
+            slug = "pi"
+        case .workbuddy:
+            slug = "workbuddy"
+        case .dsh:
+            slug = "dsh"
+        case .copilot:
+            slug = "copilot"
+        }
+        return "agent_pixel_\(slug)_\(isProcessing ? "work" : "idle")"
+    }
+
+    public static func pixelSpriteFrameInterval(isProcessing: Bool) -> TimeInterval {
+        isProcessing ? (1.0 / pixelWorkingFPS) : (1.0 / pixelIdleFPS)
+    }
+
+    public static func pixelFrameIndex(at date: Date, isProcessing: Bool) -> Int {
+        let elapsed = date.timeIntervalSince(epoch)
+        guard elapsed.isFinite else { return 0 }
+        let fps = isProcessing ? pixelWorkingFPS : pixelIdleFPS
+        let rawStep = floor(elapsed * fps + 1e-9)
+        var mod = Int(rawStep.truncatingRemainder(dividingBy: Double(pixelSpriteFrameCount)))
+        if mod < 0 {
+            mod += pixelSpriteFrameCount
+        }
+        return mod
+    }
+
+    public static func shouldAnimatePixelSprite(
+        isVisible: Bool = true,
+        drawerVisible: Bool = true,
+        reduceMotion: Bool
+    ) -> Bool {
+        isVisible && drawerVisible && !reduceMotion
     }
 
     public static func mascotResourceName(
@@ -651,26 +730,63 @@ public struct AgentLogoView: View {
             drawerVisible: drawerVisible,
             reduceMotion: reduceMotion
         )
-        // 仅在真正需要动效时才挂载 TimelineView（60fps 手办 / 30fps 紧凑标）；
+        let pixelFrames = Self.resolvedPixelSpriteFrames(
+            for: brand,
+            isProcessing: isProcessing,
+            size: size,
+            style: presentationStyle
+        )
+        // 仅在真正需要动效时才挂载 TimelineView（像素态 7.5/2.5 FPS，3D 手办 60fps / 紧凑标 30fps）；
         // 空闲、隐藏、收起或减动效时直接渲染静态内容，彻底消除 CVDisplayLink / 120Hz 空转。
         Group {
-            if shouldAnimate {
-                TimelineView(
-                    .animation(
-                        minimumInterval: Self.animationFrameInterval(forSize: size),
-                        paused: false
-                    )
-                ) { context in
-                    let pose = Self.pose(at: context.date, processing: true, brand: brand, size: size)
-                    logoContent(pose: pose, animated: true)
+            if let frames = pixelFrames, !frames.isEmpty {
+                let shouldAnimatePixel = Self.shouldAnimatePixelSprite(
+                    isVisible: isVisible,
+                    drawerVisible: drawerVisible,
+                    reduceMotion: reduceMotion
+                )
+                if shouldAnimatePixel {
+                    TimelineView(
+                        .periodic(
+                            from: Self.epoch,
+                            by: Self.pixelSpriteFrameInterval(isProcessing: isProcessing)
+                        )
+                    ) { context in
+                        let idx = Self.pixelFrameIndex(at: context.date, isProcessing: isProcessing)
+                        let frameImage = frames[idx < frames.count ? idx : 0]
+                        pixelSpriteImage(frameImage)
+                    }
+                } else {
+                    pixelSpriteImage(frames[0])
                 }
             } else {
-                logoContent(pose: LogoPose(), animated: false)
+                if shouldAnimate {
+                    TimelineView(
+                        .animation(
+                            minimumInterval: Self.animationFrameInterval(forSize: size),
+                            paused: false
+                        )
+                    ) { context in
+                        let pose = Self.pose(at: context.date, processing: true, brand: brand, size: size)
+                        logoContent(pose: pose, animated: true)
+                    }
+                } else {
+                    logoContent(pose: LogoPose(), animated: false)
+                }
             }
         }
         .frame(width: canvasWidth, height: canvasHeight, alignment: .center)
         .accessibilityHidden(true)
         .allowsHitTesting(false)
+    }
+
+    private func pixelSpriteImage(_ frameImage: NSImage) -> some View {
+        Image(nsImage: frameImage)
+            .resizable()
+            .interpolation(.none)
+            .antialiased(false)
+            .aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
     }
 
     @ViewBuilder
@@ -722,6 +838,7 @@ public struct AgentLogoView: View {
 
     private static let mascotImageCache: [String: NSImage] = {
         let resourceNames = [
+            "agent_mascot_base",
             "agent_mascot_antigravity",
             "agent_mascot_claude-code",
             "agent_mascot_claude-code_lamp",
@@ -747,20 +864,88 @@ public struct AgentLogoView: View {
         mascotImageCache[name]
     }
 
+    private static let pixelSpriteStripNames: [String] = [
+        "agent_pixel_base_work",
+        "agent_pixel_base_idle",
+        "agent_pixel_antigravity_work",
+        "agent_pixel_antigravity_idle",
+        "agent_pixel_claude-code_work",
+        "agent_pixel_claude-code_idle",
+        "agent_pixel_codex_work",
+        "agent_pixel_codex_idle",
+        "agent_pixel_pi_work",
+        "agent_pixel_pi_idle",
+        "agent_pixel_workbuddy_work",
+        "agent_pixel_workbuddy_idle",
+        "agent_pixel_dsh_work",
+        "agent_pixel_dsh_idle",
+        "agent_pixel_copilot_work",
+        "agent_pixel_copilot_idle",
+    ]
+
+    private static let pixelSpriteFramesCache: [String: [NSImage]] = {
+        var cache: [String: [NSImage]] = [:]
+        for stripName in pixelSpriteStripNames {
+            guard let stripImage = loadBundledLogoImage(named: stripName),
+                  let cgImage = stripImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                continue
+            }
+            let frameHeight = cgImage.height
+            guard frameHeight > 0, cgImage.width == frameHeight * pixelSpriteFrameCount else {
+                continue
+            }
+            var frames: [NSImage] = []
+            frames.reserveCapacity(pixelSpriteFrameCount)
+            for idx in 0..<pixelSpriteFrameCount {
+                let cropRect = CGRect(
+                    x: idx * frameHeight,
+                    y: 0,
+                    width: frameHeight,
+                    height: frameHeight
+                )
+                guard let cropped = cgImage.cropping(to: cropRect) else {
+                    frames.removeAll()
+                    break
+                }
+                frames.append(
+                    NSImage(
+                        cgImage: cropped,
+                        size: NSSize(width: frameHeight, height: frameHeight)
+                    )
+                )
+            }
+            if frames.count == pixelSpriteFrameCount {
+                cache[stripName] = frames
+            }
+        }
+        return cache
+    }()
+
+    public static func bundledPixelSpriteFrames(named stripName: String) -> [NSImage]? {
+        pixelSpriteFramesCache[stripName]
+    }
+
+    private static func resolvedPixelSpriteFrames(
+        for brand: AgentBrand,
+        isProcessing: Bool,
+        size: CGFloat,
+        style: AgentMascotPresentationStyle
+    ) -> [NSImage]? {
+        guard shouldUsePixelSprite(forSize: size, style: style) else {
+            return nil
+        }
+        return bundledPixelSpriteFrames(named: pixelSpriteStripName(for: brand, isProcessing: isProcessing))
+            ?? bundledPixelSpriteFrames(named: isProcessing ? "agent_pixel_base_work" : "agent_pixel_base_idle")
+    }
+
     // MARK: 品牌官方图像 / 3D 手办 / 矢量兜底
 
     @ViewBuilder
     private var mark: some View {
-        let mascotName = Self.mascotResourceName(
-            for: brand,
-            isProcessing: isProcessing,
-            claudeVariant: claudeVariant,
-            piVariant: piVariant,
-            dshVariant: dshVariant,
-            copilotVariant: copilotVariant
-        )
+        let mascotName = Self.canonicalMascotResourceName(for: brand)
         if Self.shouldUseMascot(forSize: size),
-           let mascotImage = Self.bundledMascotImage(named: mascotName) {
+           let mascotImage = Self.bundledMascotImage(named: mascotName)
+            ?? Self.bundledMascotImage(named: Self.fallbackMascotResourceName) {
             Image(nsImage: mascotImage)
                 .resizable()
                 .interpolation(.high)
