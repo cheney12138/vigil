@@ -18,6 +18,7 @@ import {
   type ClaudeHookResult,
   type InstallClaudeHookResult,
 } from './claude-hook.js';
+import { registerDefaultExternalTaskProviders } from './external-task-providers.js';
 
 export const WORKBUDDY_HOOK_AGENT_TYPE = 'workbuddy';
 
@@ -63,6 +64,7 @@ export async function handleWorkBuddyHook(
   payload: unknown,
   deps: WorkBuddyHookDeps = {},
 ): Promise<WorkBuddyHookResult> {
+  registerDefaultExternalTaskProviders(deps.env === undefined ? undefined : { env: deps.env });
   return handleClaudeCompatibleHook(payload, deps, WORKBUDDY_HOOK_PROFILE);
 }
 

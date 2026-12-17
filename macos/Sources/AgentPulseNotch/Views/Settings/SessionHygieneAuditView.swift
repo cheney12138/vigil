@@ -14,6 +14,7 @@ struct SessionHygieneAuditView: View {
     var showHeaderControls: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilSettingsNavigation) private var navigation
     @State private var expandedSessionIds: Set<String> = []
     @State private var hoveredSessionId: String? = nil
     @State private var isRefreshHovered: Bool = false
@@ -32,6 +33,8 @@ struct SessionHygieneAuditView: View {
         VStack(alignment: .leading, spacing: 12) {
             if showHeaderControls {
                 compactControlsRow
+            } else {
+                embeddedContextPolicyBar
             }
 
             if let snapshot {
@@ -54,12 +57,49 @@ struct SessionHygieneAuditView: View {
 
     // MARK: - 独立挂载时的轻量时间窗工具条（嵌在父级 Tab 栏时隐藏）
 
+    private var contextPolicySettingsLinkButton: some View {
+        VigilGhostLinkButton(
+            title: "自动整理设置",
+            icon: "slider.horizontal.3"
+        ) {
+            if let navigation {
+                navigation.openContextPolicySettings()
+            } else {
+                store.requestOpenContextPolicySettings()
+            }
+        }
+        .help("前往「工具与运行」设置各工具的上下文容量与自动整理")
+    }
+
+    private var embeddedContextPolicyBar: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Text("调整各工具上下文容量与自动整理策略")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+
+            Spacer(minLength: 8)
+
+            contextPolicySettingsLinkButton
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.groupBackground)
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+                )
+        )
+    }
+
     private var compactControlsRow: some View {
         HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "info.circle")
-                .font(VigilSettingsTypography.caption)
-                .foregroundStyle(Color.white.opacity(0.38))
-                .help("按会话追踪每次上下文压缩与开新窗建议的实际效果，校准提醒阈值并识别误报。")
+            VigilSettingsInfoTipButton(
+                text: "按会话追踪每次上下文压缩与开新窗建议的实际效果，校准提醒阈值并识别误报。"
+            )
+
+            contextPolicySettingsLinkButton
 
             Spacer(minLength: 8)
 
@@ -168,15 +208,13 @@ struct SessionHygieneAuditView: View {
         tooltip: String
     ) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Text(title)
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .lineLimit(1)
 
-                Image(systemName: "info.circle")
-                    .font(.system(size: 10, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.32))
+                VigilSettingsInfoTipButton(text: tooltip, compact: true)
             }
 
             Text(value)

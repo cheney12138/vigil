@@ -1360,7 +1360,8 @@ function buildTurn(
   const note = turnAssistantNotes?.get(group.turnIndex);
   const assistantSummary = note === undefined ? '' : summarizeAssistantNote(note);
   const rawProgressNote = turnProgressNotes?.get(group.turnIndex);
-  const liveProgressNote = rawProgressNote === undefined ? '' : summarizeAssistantNote(rawProgressNote);
+  const liveProgressNote =
+    rawProgressNote === undefined ? '' : summarizeAssistantNote(rawProgressNote, 180);
   const planSteps = turnPlanSteps?.get(group.turnIndex);
 
   // --- 0 Token 细节投影（全部来自 Layer 1 事实） -------------------------
@@ -1593,7 +1594,8 @@ function buildZeroActionTurn(
   const note = turnAssistantNotes?.get(turnIndex);
   const assistantSummary = note === undefined ? '' : summarizeAssistantNote(note);
   const rawProgressNote = turnProgressNotes?.get(turnIndex);
-  const liveProgressNote = rawProgressNote === undefined ? '' : summarizeAssistantNote(rawProgressNote);
+  const liveProgressNote =
+    rawProgressNote === undefined ? '' : summarizeAssistantNote(rawProgressNote, 180);
   const timelineResult = buildTimeline(
     [],
     isRunning,

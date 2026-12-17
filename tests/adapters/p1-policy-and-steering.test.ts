@@ -506,6 +506,62 @@ describe('P1-14: fs-steering-store atomic claim, unknown rejection, and hard_bra
     expect(results).toHaveLength(1);
     expect(results[0]?.id).toBe(item.id);
   });
+
+  it('persists and consumes steering attachments, caps at 8, defaults empty message, and appends path hints', () => {
+    const dir = makeTempDirSync('vigil-p1-att-');
+    const rawAttachments = [
+      '  /tmp/img-1.png  ',
+      '/tmp/img-1.png',
+      '',
+      '   ',
+      '/tmp/img-2.jpg',
+      '/tmp/img-3.png',
+      '/tmp/img-4.png',
+      '/tmp/img-5.png',
+      '/tmp/img-6.png',
+      '/tmp/img-7.png',
+      '/tmp/img-8.png',
+      '/tmp/img-9.png',
+    ];
+
+    const enqueued = enqueueHeadlessSteeringSync({
+      cwd,
+      sessionId: 'sess-img-only',
+      mode: 'soft_inject',
+      message: '   ',
+      attachments: rawAttachments,
+      nowMs: 6_000,
+      steeringDir: dir,
+    });
+
+    expect(enqueued.message).toBe('（见附图）');
+    expect(peekHeadlessSteeringSync(cwd, { sessionId: 'sess-img-only', nowMs: 6_050, steeringDir: dir })?.message).toBe(
+      '（见附图）',
+    );
+
+    const consumed = consumeHeadlessSteeringSync(cwd, {
+      sessionId: 'sess-img-only',
+      nowMs: 6_100,
+      steeringDir: dir,
+    });
+    expect(consumed).toBeDefined();
+    expect(consumed?.message).toBe('（见附图）');
+    expect(consumed?.attachments).toEqual([
+      '/tmp/img-1.png',
+      '/tmp/img-2.jpg',
+      '/tmp/img-3.png',
+      '/tmp/img-4.png',
+      '/tmp/img-5.png',
+      '/tmp/img-6.png',
+      '/tmp/img-7.png',
+      '/tmp/img-8.png',
+    ]);
+    expect(consumed?.formattedHookMessage).toContain('（见附图）');
+    expect(consumed?.formattedHookMessage).toContain('[用户附图路径（可用读图工具查看）：');
+    expect(consumed?.formattedHookMessage).toContain('- /tmp/img-1.png');
+    expect(consumed?.formattedHookMessage).toContain('- /tmp/img-8.png');
+    expect(consumed?.formattedHookMessage).not.toContain('/tmp/img-9.png');
+  });
 });
 
 // ============================================================================

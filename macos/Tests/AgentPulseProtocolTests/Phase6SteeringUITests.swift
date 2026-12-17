@@ -62,7 +62,7 @@ final class Phase6SteeringUITests: XCTestCase {
         executionSurface: ExecutionSurface? = .interactive,
         pendingHeadlessSteering: PendingHeadlessSteeringSummary? = nil,
         steeringCapabilities: WaveSteeringCapabilities? = nil,
-        multicaIssue: MulticaIssueContext? = nil
+        externalTask: ExternalTaskContext? = nil
     ) -> WorkWave {
         WorkWave(
             id: id,
@@ -109,7 +109,7 @@ final class Phase6SteeringUITests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: multicaIssue,
+            externalTask: externalTask,
             hasAiNarrative: nil,
             executionSurface: executionSurface,
             pendingHeadlessSteering: pendingHeadlessSteering,
@@ -555,39 +555,39 @@ final class Phase6SteeringUITests: XCTestCase {
     // MARK: - 6. Multica Deduplication & Unified Live Steering / Settled Rework Rules
 
     func testMulticaBannerMatchingAndCardDedupeRules() {
-        let issue = MulticaIssueContext(
+        let issue = ExternalTaskContext(
             issueId: "issue-123",
             identifier: "VIG-42",
             title: "修复灵动岛重复编号与标题"
         )
 
-        // matchesMulticaBanner: case-insensitive + trimmed identifier match
+        // matchesExternalTaskBanner: case-insensitive + trimmed identifier match
         XCTAssertTrue(
-            WaveCard.matchesMulticaBanner(
-                issue: issue,
+            WaveCard.matchesExternalTaskBanner(
+                task: issue,
                 bannerIdentifier: " vig-42 ",
                 bannerTitle: "其他标题"
             )
         )
-        // matchesMulticaBanner: fallback to exact trimmed title match
+        // matchesExternalTaskBanner: fallback to exact trimmed title match
         XCTAssertTrue(
-            WaveCard.matchesMulticaBanner(
-                issue: issue,
+            WaveCard.matchesExternalTaskBanner(
+                task: issue,
                 bannerIdentifier: "VIG-99",
                 bannerTitle: " 修复灵动岛重复编号与标题 "
             )
         )
-        // matchesMulticaBanner: mismatch or nil issue -> false
+        // matchesExternalTaskBanner: mismatch or nil issue -> false
         XCTAssertFalse(
-            WaveCard.matchesMulticaBanner(
-                issue: issue,
+            WaveCard.matchesExternalTaskBanner(
+                task: issue,
                 bannerIdentifier: "VIG-99",
                 bannerTitle: "完全不相关标题"
             )
         )
         XCTAssertFalse(
-            WaveCard.matchesMulticaBanner(
-                issue: nil,
+            WaveCard.matchesExternalTaskBanner(
+                task: nil,
                 bannerIdentifier: "VIG-42",
                 bannerTitle: "修复灵动岛重复编号与标题"
             )
@@ -598,25 +598,25 @@ final class Phase6SteeringUITests: XCTestCase {
             id: "wave-hl-jump",
             isRunning: true,
             executionSurface: .headlessOrchestrated,
-            multicaIssue: issue
+            externalTask: issue
         )
         let interactiveWave = makeWave(
             id: "wave-int-jump",
             isRunning: true,
             executionSurface: .interactive,
-            multicaIssue: nil
+            externalTask: nil
         )
-        XCTAssertFalse(WaveCard.shouldShowJumpToHostButton(wave: headlessWave, matchesMulticaBanner: true))
-        XCTAssertTrue(WaveCard.shouldShowJumpToHostButton(wave: headlessWave, matchesMulticaBanner: false))
-        XCTAssertTrue(WaveCard.shouldShowJumpToHostButton(wave: interactiveWave, matchesMulticaBanner: true))
-        XCTAssertTrue(WaveCard.shouldShowJumpToHostButton(wave: interactiveWave, matchesMulticaBanner: false))
+        XCTAssertFalse(WaveCard.shouldShowJumpToHostButton(wave: headlessWave, matchesExternalTaskBanner: true))
+        XCTAssertTrue(WaveCard.shouldShowJumpToHostButton(wave: headlessWave, matchesExternalTaskBanner: false))
+        XCTAssertTrue(WaveCard.shouldShowJumpToHostButton(wave: interactiveWave, matchesExternalTaskBanner: true))
+        XCTAssertTrue(WaveCard.shouldShowJumpToHostButton(wave: interactiveWave, matchesExternalTaskBanner: false))
 
         // shouldShowMulticaIdentifierBadge: hides duplicate identifier (case-insensitive)
-        XCTAssertFalse(WaveCard.shouldShowMulticaIdentifierBadge(issue: issue, bannerIdentifier: "vig-42 "))
-        XCTAssertTrue(WaveCard.shouldShowMulticaIdentifierBadge(issue: issue, bannerIdentifier: "VIG-10"))
-        XCTAssertTrue(WaveCard.shouldShowMulticaIdentifierBadge(issue: issue, bannerIdentifier: nil))
-        let blankIdIssue = MulticaIssueContext(issueId: "issue-blank", identifier: "  ", title: "无编号")
-        XCTAssertFalse(WaveCard.shouldShowMulticaIdentifierBadge(issue: blankIdIssue, bannerIdentifier: nil))
+        XCTAssertFalse(WaveCard.shouldShowExternalTaskIdentifierBadge(task: issue, bannerIdentifier: "vig-42 "))
+        XCTAssertTrue(WaveCard.shouldShowExternalTaskIdentifierBadge(task: issue, bannerIdentifier: "VIG-10"))
+        XCTAssertTrue(WaveCard.shouldShowExternalTaskIdentifierBadge(task: issue, bannerIdentifier: nil))
+        let blankIdIssue = ExternalTaskContext(issueId: "issue-blank", identifier: "  ", title: "无编号")
+        XCTAssertFalse(WaveCard.shouldShowExternalTaskIdentifierBadge(task: blankIdIssue, bannerIdentifier: nil))
 
         // shouldHideHeadlineAsDuplicate: case-insensitive trimmed equality
         XCTAssertTrue(
@@ -644,7 +644,7 @@ final class Phase6SteeringUITests: XCTestCase {
             createdAt: 1_759_260_005_000,
             sessionId: "sess-1"
         )
-        let issue = MulticaIssueContext(issueId: "issue-rework-1", identifier: "VIG-77", title: "重构")
+        let issue = ExternalTaskContext(issueId: "issue-rework-1", identifier: "VIG-77", title: "重构")
 
         // Running headless & interactive waves both show unified live steering pills when no pending steering
         let runningHeadless = makeWave(
@@ -653,7 +653,7 @@ final class Phase6SteeringUITests: XCTestCase {
             executionSurface: .headlessOrchestrated,
             pendingHeadlessSteering: nil,
             steeringCapabilities: caps,
-            multicaIssue: issue
+            externalTask: issue
         )
         let runningInteractive = makeWave(
             id: "w-int-run",
@@ -661,7 +661,7 @@ final class Phase6SteeringUITests: XCTestCase {
             executionSurface: .interactive,
             pendingHeadlessSteering: nil,
             steeringCapabilities: caps,
-            multicaIssue: issue
+            externalTask: issue
         )
         XCTAssertTrue(WaveCard.shouldShowUnifiedLiveSteeringTriggers(for: runningHeadless))
         XCTAssertTrue(WaveCard.shouldShowUnifiedLiveSteeringTriggers(for: runningInteractive))
@@ -673,7 +673,7 @@ final class Phase6SteeringUITests: XCTestCase {
             executionSurface: .headlessOrchestrated,
             pendingHeadlessSteering: pending,
             steeringCapabilities: caps,
-            multicaIssue: issue
+            externalTask: issue
         )
         let runningUnsupported = makeWave(
             id: "w-unsup",
@@ -681,7 +681,7 @@ final class Phase6SteeringUITests: XCTestCase {
             executionSurface: .interactive,
             pendingHeadlessSteering: nil,
             steeringCapabilities: WaveSteeringCapabilities(canSoftInject: false, canHardBrake: false),
-            multicaIssue: issue
+            externalTask: issue
         )
         let settledHeadless = makeWave(
             id: "w-hl-done",
@@ -689,7 +689,7 @@ final class Phase6SteeringUITests: XCTestCase {
             executionSurface: .headlessOrchestrated,
             pendingHeadlessSteering: nil,
             steeringCapabilities: caps,
-            multicaIssue: issue
+            externalTask: issue
         )
         XCTAssertFalse(WaveCard.shouldShowUnifiedLiveSteeringTriggers(for: runningHeadlessPending))
         XCTAssertFalse(WaveCard.shouldShowUnifiedLiveSteeringTriggers(for: runningUnsupported))
@@ -700,25 +700,25 @@ final class Phase6SteeringUITests: XCTestCase {
             id: "w-int-done",
             isRunning: false,
             executionSurface: .interactive,
-            multicaIssue: nil
+            externalTask: nil
         )
         let settledHeadlessBlankIssue = makeWave(
             id: "w-hl-blank",
             isRunning: false,
             executionSurface: .headlessOrchestrated,
-            multicaIssue: MulticaIssueContext(issueId: "   ", identifier: "VIG-78", title: "空白")
+            externalTask: ExternalTaskContext(issueId: "   ", identifier: "VIG-78", title: "空白")
         )
         let settledHeadlessNoIssue = makeWave(
             id: "w-hl-no-issue",
             isRunning: false,
             executionSurface: .headlessOrchestrated,
-            multicaIssue: nil
+            externalTask: nil
         )
-        XCTAssertTrue(WaveCard.shouldShowSettledMulticaReworkTrigger(for: settledHeadless))
-        XCTAssertFalse(WaveCard.shouldShowSettledMulticaReworkTrigger(for: runningHeadless))
-        XCTAssertFalse(WaveCard.shouldShowSettledMulticaReworkTrigger(for: settledInteractive))
-        XCTAssertFalse(WaveCard.shouldShowSettledMulticaReworkTrigger(for: settledHeadlessBlankIssue))
-        XCTAssertFalse(WaveCard.shouldShowSettledMulticaReworkTrigger(for: settledHeadlessNoIssue))
+        XCTAssertTrue(WaveCard.shouldShowSettledExternalTaskReworkTrigger(for: settledHeadless))
+        XCTAssertFalse(WaveCard.shouldShowSettledExternalTaskReworkTrigger(for: runningHeadless))
+        XCTAssertFalse(WaveCard.shouldShowSettledExternalTaskReworkTrigger(for: settledInteractive))
+        XCTAssertFalse(WaveCard.shouldShowSettledExternalTaskReworkTrigger(for: settledHeadlessBlankIssue))
+        XCTAssertFalse(WaveCard.shouldShowSettledExternalTaskReworkTrigger(for: settledHeadlessNoIssue))
     }
 
     @MainActor
@@ -728,7 +728,7 @@ final class Phase6SteeringUITests: XCTestCase {
         store.isExpanded = true
         store.visualExpanded = true
 
-        let issue = MulticaIssueContext(
+        let issue = ExternalTaskContext(
             issueId: "issue-render-1",
             identifier: "VIG-88",
             title: "消除冗余蓝条与重复标识",
@@ -741,13 +741,13 @@ final class Phase6SteeringUITests: XCTestCase {
             isRunning: true,
             executionSurface: .headlessOrchestrated,
             steeringCapabilities: WaveSteeringCapabilities(canSoftInject: true, canHardBrake: true),
-            multicaIssue: issue
+            externalTask: issue
         )
         let settledHeadless = makeWave(
             id: "w-render-hl-done",
             isRunning: false,
             executionSurface: .headlessOrchestrated,
-            multicaIssue: issue
+            externalTask: issue
         )
 
         for wave in [runningHeadless, settledHeadless] {
@@ -755,8 +755,8 @@ final class Phase6SteeringUITests: XCTestCase {
                 store: store,
                 wave: wave,
                 isFocusCard: true,
-                multicaBannerIdentifier: "VIG-88",
-                multicaBannerTitle: "消除冗余蓝条与重复标识"
+                externalTaskBannerIdentifier: "VIG-88",
+                externalTaskBannerTitle: "消除冗余蓝条与重复标识"
             )
             .frame(width: 580)
             .environment(\.colorScheme, .dark)
@@ -794,45 +794,45 @@ final class Phase6SteeringUITests: XCTestCase {
 
         // Scheme A 无外框子单分段条 + 诚实进度摘要 + 标题归卡渲染测试
         XCTAssertEqual(
-            MulticaRequirementStrip.compactNodeTitle("执行：抢票前端 (train_mrn_app_grabticket)"),
+            ExternalTaskRequirementStrip.compactNodeTitle("执行：抢票前端 (train_mrn_app_grabticket)"),
             "抢票前端"
         )
         XCTAssertEqual(
-            MulticaRequirementStrip.compactNodeTitle("执行：train-server"),
+            ExternalTaskRequirementStrip.compactNodeTitle("执行：train-server"),
             "train-server"
         )
-        let nodeA = MulticaIssueNode(id: "id-1850", identifier: "TRA-1850", title: "执行：train-server", status: "in_progress", statusCategory: "started", depth: 1)
-        let nodeB = MulticaIssueNode(id: "id-1851", identifier: "TRA-1851", title: "执行：抢票前端 (train_mrn_app_grabticket)", status: "in_progress", statusCategory: "started", depth: 1)
+        let nodeA = ExternalTaskNode(id: "id-1850", identifier: "TRA-1850", title: "执行：train-server", status: "in_progress", statusCategory: "started", depth: 1)
+        let nodeB = ExternalTaskNode(id: "id-1851", identifier: "TRA-1851", title: "执行：抢票前端 (train_mrn_app_grabticket)", status: "in_progress", statusCategory: "started", depth: 1)
         let doneWaveA = makeWave(
             id: "w-1850",
             isRunning: false,
             executionSurface: .headlessOrchestrated,
-            multicaIssue: MulticaIssueContext(issueId: "id-1850", identifier: "TRA-1850", title: "执行：train-server")
+            externalTask: ExternalTaskContext(issueId: "id-1850", identifier: "TRA-1850", title: "执行：train-server")
         )
         let doneWaveB = makeWave(
             id: "w-1851",
             isRunning: false,
             executionSurface: .headlessOrchestrated,
-            multicaIssue: MulticaIssueContext(issueId: "id-1851", identifier: "TRA-1851", title: "执行：抢票前端 (train_mrn_app_grabticket)")
+            externalTask: ExternalTaskContext(issueId: "id-1851", identifier: "TRA-1851", title: "执行：抢票前端 (train_mrn_app_grabticket)")
         )
         XCTAssertEqual(
-            MulticaRequirementStrip.progressSummaryText(visibleTree: [nodeA, nodeB], waves: [doneWaveA, doneWaveB]),
+            ExternalTaskRequirementStrip.progressSummaryText(visibleTree: [nodeA, nodeB], waves: [doneWaveA, doneWaveB]),
             "2/2 待验收"
         )
         XCTAssertFalse(
-            WaveCard.shouldShowMulticaHeaderStatusText(
+            WaveCard.shouldShowExternalTaskHeaderStatusText(
                 hasDeliveryReceipt: true,
                 statusKind: .unverifiedMutation
             )
         )
         XCTAssertTrue(
-            WaveCard.shouldShowMulticaHeaderStatusText(
+            WaveCard.shouldShowExternalTaskHeaderStatusText(
                 hasDeliveryReceipt: false,
                 statusKind: .unverifiedMutation
             )
         )
 
-        let stripReq = MulticaIssueContext(
+        let stripReq = ExternalTaskContext(
             issueId: "id-1851",
             identifier: "TRA-1851",
             title: "执行：抢票前端 (train_mrn_app_grabticket)",
@@ -843,16 +843,16 @@ final class Phase6SteeringUITests: XCTestCase {
             issueTree: [nodeA, nodeB]
         )
         XCTAssertEqual(
-            MulticaRequirementStrip.resolvedTopRightURL(req: stripReq, activeNode: nodeB, displayedWave: doneWaveB),
+            ExternalTaskRequirementStrip.resolvedTopRightURL(req: stripReq, activeNode: nodeB, displayedWave: doneWaveB),
             "https://multica.example/issues/id-1851",
             "选中具体子单时右上角唯一入口应直达该子单"
         )
         XCTAssertEqual(
-            MulticaRequirementStrip.resolvedTopRightURL(req: stripReq, activeNode: nil, displayedWave: nil),
+            ExternalTaskRequirementStrip.resolvedTopRightURL(req: stripReq, activeNode: nil, displayedWave: nil),
             "https://multica.example/issues/id-1847",
             "并行概览态时右上角入口应打开父需求看板"
         )
-        let stripView = MulticaRequirementStrip(
+        let stripView = ExternalTaskRequirementStrip(
             req: stripReq,
             waves: [doneWaveA, doneWaveB],
             visibleTree: [nodeA, nodeB],
@@ -936,7 +936,7 @@ final class Phase6SteeringUITests: XCTestCase {
         store.isExpanded = true
         store.visualExpanded = true
 
-        let issue = MulticaIssueContext(
+        let issue = ExternalTaskContext(
             issueId: "issue-subagent-1",
             identifier: "VIG-99",
             title: "子任务运行中升级急停测试",
@@ -970,7 +970,7 @@ final class Phase6SteeringUITests: XCTestCase {
             touchedFiles: [],
             inspectedFiles: [],
             steeringGuidance: nil,
-            multicaIssue: nil
+            externalTask: nil
         )
         let pendingSoft = PendingHeadlessSteeringSummary(
             id: "steer-sub-soft",
@@ -989,7 +989,7 @@ final class Phase6SteeringUITests: XCTestCase {
             executionSurface: .headlessOrchestrated,
             pendingHeadlessSteering: pendingSoft,
             steeringCapabilities: WaveSteeringCapabilities(canSoftInject: true, canHardBrake: true),
-            multicaIssue: issue
+            externalTask: issue
         )
         let workspace = WorkspaceSummary(
             id: "ws-multica-sub",
@@ -1011,8 +1011,8 @@ final class Phase6SteeringUITests: XCTestCase {
             store: store,
             wave: wave,
             isFocusCard: true,
-            multicaBannerIdentifier: "VIG-99",
-            multicaBannerTitle: "子任务运行中升级急停测试"
+            externalTaskBannerIdentifier: "VIG-99",
+            externalTaskBannerTitle: "子任务运行中升级急停测试"
         )
         .frame(width: 580)
         .environment(\.colorScheme, .dark)

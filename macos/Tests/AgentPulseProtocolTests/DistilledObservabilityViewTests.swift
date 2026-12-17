@@ -310,8 +310,10 @@ final class DistilledObservabilityViewTests: XCTestCase {
     }
 
     func testWorkshopSubtabIncludesActiveRulesAndRendersOffscreen() {
-        XCTAssertEqual(HarnessWorkshopSubtab.allCases, [.strategies, .experience, .activeRules])
-        XCTAssertEqual(HarnessWorkshopSubtab.activeRules.title, "规则资产与清理")
+        XCTAssertEqual(HarnessWorkshopSubtab.allCases, [.costAndHygiene, .hygieneAudit, .rulesAndCleanup])
+        XCTAssertEqual(HarnessWorkshopSubtab.costAndHygiene.title, "消耗分析")
+        XCTAssertEqual(HarnessWorkshopSubtab.hygieneAudit.title, "换窗记录")
+        XCTAssertEqual(HarnessWorkshopSubtab.rulesAndCleanup.title, "规则与清理")
 
         let store = makeIsolatedStore()
         let emptyView = DistilledObservabilityView(store: store, onJumpToExperience: {})
@@ -1059,7 +1061,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         XCTAssertFalse(store.isNewlyEnabledDistilledAssetHighlighted("cand-guard-3"))
 
         // 4. 分段器 +2 气泡离屏渲染
-        let nav = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .experience)
+        let nav = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
         let workshopView = HarnessWorkshopView(store: store, navigation: nav)
             .padding(24)
             .frame(width: 780, alignment: .topLeading)
@@ -1457,19 +1459,19 @@ final class DistilledObservabilityViewTests: XCTestCase {
     func testNavigationOpenRulesCleanupAndSelectRulesSubtabRouting() {
         let nav = SettingsNavigationModel(initialTab: .islandScreen)
         nav.openRulesCleanup(filter: .unused)
-        XCTAssertEqual(nav.selectedTab, .assets)
-        XCTAssertEqual(nav.workshopSubtab, .activeRules)
+        XCTAssertEqual(nav.selectedTab, .savingsAndCleanup)
+        XCTAssertEqual(nav.workshopSubtab, .rulesAndCleanup)
         XCTAssertEqual(nav.consumePendingRulesCleanupFilter(), .unused)
         XCTAssertNil(nav.consumePendingRulesCleanupFilter())
 
         nav.openRulesCleanup(filter: .convertible)
-        XCTAssertEqual(nav.selectedTab, .assets)
-        XCTAssertEqual(nav.workshopSubtab, .activeRules)
+        XCTAssertEqual(nav.selectedTab, .savingsAndCleanup)
+        XCTAssertEqual(nav.workshopSubtab, .rulesAndCleanup)
         XCTAssertEqual(nav.consumePendingRulesCleanupFilter(), .convertible)
 
-        nav.selectRulesSubtab(.vigilPreGate)
+        nav.selectRulesSubtab(.autoGuards)
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(nav.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(nav.rulesSubtab, .autoGuards)
 
         let store = makeIsolatedStore()
         let embeddedView = DistilledObservabilityView(store: store, navigation: nav)
@@ -1480,5 +1482,83 @@ final class DistilledObservabilityViewTests: XCTestCase {
         let renderer = ImageRenderer(content: embeddedView)
         renderer.scale = 1.0
         XCTAssertNotNil(renderer.cgImage)
+    }
+
+    func testHarnessWorkshopViewTwoSubtabsSoftHabitsCustomRuleAndRetrospectiveRenderOffscreen() throws {
+        let store = makeIsolatedStore()
+        let playbooks = [
+            HarnessPlaybookItem(
+                id: "small-task-fast-path",
+                title: "小活直改",
+                subtitle: "1~2 个文件的小改动直接原地完成，不额外建清单或派子任务",
+                agents: [
+                    HarnessPlaybookAgentState(
+                        sourceId: "claude-code",
+                        enabled: true,
+                        targetPath: "~/.claude/CLAUDE.md"
+                    ),
+                    HarnessPlaybookAgentState(
+                        sourceId: "codex",
+                        enabled: false,
+                        targetPath: "~/.codex/AGENTS.md",
+                        recommended: true,
+                        customRuleDetected: true,
+                        customRuleExcerpt: "1~2 files: edit directly without plans"
+                    ),
+                    HarnessPlaybookAgentState(
+                        sourceId: "pi",
+                        enabled: false,
+                        targetPath: "~/.pi/agent/AGENTS.md"
+                    ),
+                ]
+            ),
+            HarnessPlaybookItem(
+                id: "disjoint-parallel-subagents",
+                title: "子任务分工",
+                subtitle: "多模块独立改动并行派发子任务，各自负责不重叠文件",
+                agents: [
+                    HarnessPlaybookAgentState(
+                        sourceId: "claude-code",
+                        enabled: false,
+                        targetPath: "~/.claude/CLAUDE.md"
+                    ),
+                ]
+            ),
+        ]
+        store.handle(.harnessWorkshopUpdate(
+            workshop: HarnessWorkshopSnapshot(status: .ready, playbooks: playbooks),
+            ts: 1_760_000_000_000
+        ))
+
+        let costNav = SettingsNavigationModel(
+            initialTab: .savingsAndCleanup,
+            initialWorkshopSubtab: .costAndHygiene
+        )
+        let costView = HarnessWorkshopView(store: store, navigation: costNav)
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+        let costRenderer = ImageRenderer(content: costView)
+        costRenderer.scale = 1.0
+        XCTAssertNotNil(costRenderer.cgImage)
+
+        let cleanupNav = SettingsNavigationModel(
+            initialTab: .savingsAndCleanup,
+            initialWorkshopSubtab: .rulesAndCleanup
+        )
+        let cleanupView = HarnessWorkshopView(
+            store: store,
+            navigation: cleanupNav,
+            initialSoftHabitsExpanded: true,
+            initialRetrospectiveExpanded: true
+        )
+        .padding(24)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let cleanupRenderer = ImageRenderer(content: cleanupView)
+        cleanupRenderer.scale = 1.0
+        XCTAssertNotNil(cleanupRenderer.cgImage)
     }
 }

@@ -308,6 +308,16 @@ final class Batch3SwiftUIConsolidationTests: XCTestCase {
                 isWithinAutoExpandGracePeriod: false
             )
         )
+        // 2b. Vigil 内置强制门禁审批（如 git push）期间，即使过了保护期，点击屏幕外部也绝不能自动收起
+        XCTAssertFalse(
+            NotchPanelController.shouldCollapseOnOutsideClick(
+                clickedInsidePanel: false,
+                isExpanded: true,
+                isPinned: false,
+                isWithinAutoExpandGracePeriod: false,
+                hasMandatoryPendingInteraction: true
+            )
+        )
 
         // 3. windowDidMove must not hard-snap frame mid-collapse spring animation
         XCTAssertFalse(

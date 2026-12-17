@@ -1,7 +1,7 @@
 // @ts-nocheck
-// vigil-pi-beacon-version: 2
+// vigil-pi-beacon-version: 3
 /**
- * AgentPulse Beacon —— Pi 心跳 + 阻塞式确认与问答扩展（零依赖单文件，可直接安装）
+ * AgentPulse Beacon —— Pi 心跳 + 阻塞式确认与问答 + 无头自动整理扩展（零依赖单文件，可直接安装）
  *
  * 安装方式（不需要任何 repo 内文件）：
  *     cp extensions/pi/agent-pulse-beacon.ts ~/.pi/agent/extensions/
@@ -30,6 +30,7 @@ import {
   existsSync,
   linkSync,
   lstatSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -37,17 +38,20 @@ import {
   renameSync,
   statSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep as pathSep } from 'node:path';
 import process from 'node:process';
 
-export const PI_BEACON_VERSION = 2;
+export const PI_BEACON_VERSION = 3;
 
 /** 命令/路径摘要截断上限（与 Daemon 侧存档策略一致）。 */
 const MAX_SNIPPET_LENGTH = 512;
+const MAX_STEERING_ATTACHMENTS = 8;
+const MAX_STEERING_IMAGE_BYTES = 20 * 1024 * 1024;
 /** 连接 + 写入的整体超时；到期无条件放弃，不影响 Pi 主流程。 */
 const CONNECT_TIMEOUT_MS = 500;
 /** 运行时并发/避坑软提醒 ACK 的最大等待上限（严格 <= 120ms，超时 fail-open）。 */
@@ -554,17 +558,36 @@ function findCrossCwdSessionSteeringFilesSync(steeringDir, sidHash, excludedPath
   return { primaryFiles, softFiles };
 }
 
+function normalizePiSteeringAttachments(raw) {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set();
+  const items = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    items.push(trimmed);
+    if (items.length >= MAX_STEERING_ATTACHMENTS) break;
+  }
+  return items.length > 0 ? items : undefined;
+}
+
 function parseValidSteeringPayload(raw) {
   const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return undefined;
+  }
+  const attachments = normalizePiSteeringAttachments(parsed.attachments);
+  const rawMessage = typeof parsed.message === 'string' ? parsed.message.trim() : '';
+  const effectiveMessage =
+    rawMessage.length > 0 ? rawMessage : attachments !== undefined ? '（见附图）' : '';
   if (
-    !parsed ||
-    typeof parsed !== 'object' ||
-    Array.isArray(parsed) ||
     typeof parsed.id !== 'string' ||
     parsed.id.length === 0 ||
     (parsed.mode !== 'soft_inject' && parsed.mode !== 'hard_brake') ||
     typeof parsed.message !== 'string' ||
-    parsed.message.trim().length === 0 ||
+    effectiveMessage.length === 0 ||
     typeof parsed.createdAt !== 'number' ||
     !Number.isFinite(parsed.createdAt) ||
     typeof parsed.expiresAt !== 'number' ||
@@ -572,7 +595,16 @@ function parseValidSteeringPayload(raw) {
   ) {
     return undefined;
   }
-  return parsed;
+  return {
+    id: parsed.id,
+    mode: parsed.mode,
+    message: effectiveMessage,
+    createdAt: parsed.createdAt,
+    expiresAt: parsed.expiresAt,
+    ...(typeof parsed.cwd === 'string' ? { cwd: parsed.cwd } : {}),
+    ...(typeof parsed.sessionId === 'string' ? { sessionId: parsed.sessionId } : {}),
+    ...(attachments !== undefined ? { attachments } : {}),
+  };
 }
 
 function restoreClaimedSteeringFileSafe(claimPath, originalPath) {
@@ -590,17 +622,95 @@ function restoreClaimedSteeringFileSafe(claimPath, originalPath) {
 
 function formatPiSteeringDirective(parsed) {
   const msg = parsed.message.trim();
-  const formattedHookMessage =
+  const baseMessage =
     parsed.mode === 'hard_brake'
       ? `【Vigil 人类紧急叫停】请立即停止当前方向的改动，严禁继续执行 git commit / git push！人类指令：${msg}。请先汇报当前进度并等待下一步指示。`
       : `【Vigil 人类实时纠偏】请立刻采纳以下约束并调整当前执行方案：${msg}`;
+  const attachments = normalizePiSteeringAttachments(parsed.attachments);
+  const formattedHookMessage =
+    attachments !== undefined
+      ? `${baseMessage}\n[用户附图路径（可用读图工具查看）：\n${attachments.map((p) => `- ${p}`).join('\n')}]`
+      : baseMessage;
   return {
     id: parsed.id,
     mode: parsed.mode,
     message: msg,
     createdAt: parsed.createdAt,
+    ...(attachments !== undefined ? { attachments } : {}),
     formattedHookMessage,
   };
+}
+
+function mapSteeringImageMimeType(filePath) {
+  const ext = extname(filePath).toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.gif') return 'image/gif';
+  return 'image/png';
+}
+
+function buildSteeringPiMessageParts(formattedText, attachments) {
+  const normalizedPaths = normalizePiSteeringAttachments(attachments);
+  if (normalizedPaths === undefined) {
+    return { content: formattedText, loadedAttachmentPaths: [] };
+  }
+  const imageBlocks = [];
+  const loadedAttachmentPaths = [];
+  for (const rawPath of normalizedPaths) {
+    try {
+      const resolvedPath = resolve(rawPath);
+      if (!existsSync(resolvedPath)) continue;
+      const st = statSync(resolvedPath);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_STEERING_IMAGE_BYTES) continue;
+      const buf = readFileSync(resolvedPath);
+      if (!buf || buf.length === 0 || buf.length > MAX_STEERING_IMAGE_BYTES) continue;
+      imageBlocks.push({
+        type: 'image',
+        data: buf.toString('base64'),
+        mimeType: mapSteeringImageMimeType(resolvedPath),
+      });
+      loadedAttachmentPaths.push(resolvedPath);
+    } catch {
+      /* 单张图片读取失败时静默跳过，降级保留文本与其他有效图片 */
+    }
+  }
+  if (imageBlocks.length === 0) {
+    return { content: formattedText, loadedAttachmentPaths: [] };
+  }
+  return {
+    content: [{ type: 'text', text: formattedText }, ...imageBlocks],
+    loadedAttachmentPaths,
+  };
+}
+
+export function buildSteeringPiMessageContent(formattedText, attachments) {
+  return buildSteeringPiMessageParts(formattedText, attachments).content;
+}
+
+function cleanupManagedSteeringAttachments(filePaths, extraHomeDir) {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return;
+  const roots = [resolve(homedir(), '.agentpulse', 'comment-attachments')];
+  if (typeof extraHomeDir === 'string' && extraHomeDir.trim().length > 0) {
+    const customRoot = resolve(extraHomeDir.trim(), '.agentpulse', 'comment-attachments');
+    if (!roots.includes(customRoot)) {
+      roots.push(customRoot);
+    }
+  }
+  const prefixes = roots.map((root) => `${root}${pathSep}`);
+  for (const filePath of filePaths) {
+    if (typeof filePath !== 'string' || filePath.trim().length === 0) continue;
+    try {
+      const resolved = resolve(filePath);
+      if (!prefixes.some((prefix) => resolved.startsWith(prefix))) {
+        continue;
+      }
+      const st = lstatSync(resolved);
+      if (st.isDirectory()) continue;
+      unlinkSync(resolved);
+    } catch {
+      /* ignore cleanup errors */
+    }
+  }
 }
 
 function resolveSteeringCallArgs(sessionIdOrOptions, maybeOptions) {
@@ -3129,6 +3239,7 @@ function cwdOf(ctx) {
   return (
     callSoft(ctx?.sessionManager, 'getCwd') ??
     callSoft(ctx, 'getCwd') ??
+    nonEmptyTrimmed(ctx?.cwd) ??
     callSoft(ctx, 'cwd') ??
     (typeof process.cwd === 'function' ? process.cwd() : undefined)
   );
@@ -4695,6 +4806,900 @@ function safeOn(pi, eventName, handler) {
 }
 
 // ============================================================================
+// 自包含上下文策略与无头自动整理门控引擎 (v3，与 src/domain/context-policy.ts 100% 对齐)
+// ============================================================================
+
+// 大上下文（460K~700K+）摘要总结在思考模式下通常需 40~90s，且此时本轮回复已发完，
+// 放宽至 120s 避免把即将完成的压缩活活掐断；支持 VIGIL_AUTO_COMPACT_TIMEOUT_MS 覆盖。
+export const AUTO_COMPACT_TIMEOUT_MS = 120_000;
+const AUTO_COMPACT_STATE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const AUTO_COMPACT_STATE_MAX_ENTRIES = 256;
+
+const DEFAULT_CONTEXT_COMPACT_FLOOR_TOKENS = 120_000;
+const PI_DEFAULT_RESERVE_TOKENS = 16_384;
+
+const AUTO_COMPACT_COOLDOWN_TURNS = 3;
+const AUTO_COMPACT_COOLDOWN_MS = 60_000;
+const AUTO_COMPACT_MIN_GROWTH_TOKENS = 40_000;
+const AUTO_COMPACT_MIN_GROWTH_RATIO = 0.15;
+const AUTO_COMPACT_MIN_RECLAIM_RATIO = 0.25;
+const AUTO_COMPACT_MIN_RECLAIM_TOKENS = 80_000;
+const AUTO_COMPACT_LOW_YIELD_BACKOFF_TURNS = 6;
+const AUTO_COMPACT_FLOOR_SATURATION_RATIO = 0.80;
+const AUTO_COMPACT_FAILURE_BACKOFF_TURNS = [2, 4, 8];
+const AUTO_COMPACT_MAX_CONSECUTIVE_FAILURES = 3;
+
+export const HEADLESS_AUTO_COMPACT_INSTRUCTIONS =
+  '保留4类精确事实（早期探索从简）：1.红线与否决项：禁改文件/接口、已否决方案与仓库禁令；2.环境锚点：工作目录、Git分支、工单/PR号与范围；3.进展与死胡同：已改文件路径/符号、末次校验报错原文与失败尝试；4.下一步具体待办。';
+
+export const CONTEXT_COMPACT_PRESETS = {
+  native_default: {
+    mode: 'native_default',
+    preset: 'native_default',
+  },
+  compact: {
+    mode: 'managed',
+    preset: 'compact',
+    triggerRatio: 0.65,
+    triggerCapTokens: 300_000,
+    floorTokens: DEFAULT_CONTEXT_COMPACT_FLOOR_TOKENS,
+  },
+  balanced: {
+    mode: 'managed',
+    preset: 'balanced',
+    triggerRatio: 0.75,
+    triggerCapTokens: 460_000,
+    floorTokens: DEFAULT_CONTEXT_COMPACT_FLOOR_TOKENS,
+  },
+  spacious: {
+    mode: 'managed',
+    preset: 'spacious',
+    triggerRatio: 0.85,
+    triggerCapTokens: 640_000,
+    floorTokens: DEFAULT_CONTEXT_COMPACT_FLOOR_TOKENS,
+  },
+};
+
+export const DEFAULT_CONTEXT_POLICY_CONFIG = {
+  schemaVersion: 1,
+  updatedAt: 0,
+  surfaces: {
+    headless_orchestrated: CONTEXT_COMPACT_PRESETS.balanced,
+    interactive: CONTEXT_COMPACT_PRESETS.native_default,
+  },
+  agentOverrides: {},
+};
+
+function createDefaultContextPolicyConfig(updatedAt = 0) {
+  return {
+    schemaVersion: 1,
+    updatedAt,
+    surfaces: {
+      headless_orchestrated: { ...CONTEXT_COMPACT_PRESETS.balanced },
+      interactive: { ...CONTEXT_COMPACT_PRESETS.native_default },
+    },
+    agentOverrides: {},
+  };
+}
+
+function toPolicyPositiveInt(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return undefined;
+  }
+  return Math.round(value);
+}
+
+function toPolicyNonNegativeInt(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return Math.round(value);
+}
+
+function clampPolicyInt(value, min, max) {
+  const lo = Math.min(min, max);
+  const hi = Math.max(min, max);
+  return Math.min(hi, Math.max(lo, Math.round(value)));
+}
+
+function minPolicyDefined(a, b) {
+  if (a !== undefined && b !== undefined) {
+    return Math.min(a, b);
+  }
+  return a ?? b;
+}
+
+const contextPolicyFileCache = new Map();
+
+export function clearContextPolicyCache() {
+  contextPolicyFileCache.clear();
+}
+
+export function resolveContextPolicyPath(options = {}) {
+  const env = options?.env ?? process.env;
+  const explicit =
+    nonEmptyTrimmed(options?.contextPolicyPath) ??
+    nonEmptyTrimmed(env?.VIGIL_CONTEXT_POLICY_PATH);
+  if (explicit !== undefined) return explicit;
+  const explicitHome = nonEmptyTrimmed(options?.homeDir);
+  if (explicitHome !== undefined) {
+    return join(explicitHome, '.agentpulse', 'context-policy.json');
+  }
+  const stateDir = nonEmptyTrimmed(env?.AGENT_PULSE_STATE_DIR);
+  if (stateDir !== undefined) {
+    return join(stateDir, 'context-policy.json');
+  }
+  if (env?.VITEST === 'true' || env?.NODE_ENV === 'test') {
+    return undefined;
+  }
+  return join(homedir(), '.agentpulse', 'context-policy.json');
+}
+
+export function resolveAutoCompactStatePath(options = {}) {
+  const env = options?.env ?? process.env;
+  const explicit =
+    nonEmptyTrimmed(options?.autoCompactStatePath) ??
+    nonEmptyTrimmed(env?.VIGIL_AUTO_COMPACT_STATE_PATH);
+  if (explicit !== undefined) return explicit;
+  const explicitHome = nonEmptyTrimmed(options?.homeDir);
+  if (explicitHome !== undefined) {
+    return join(explicitHome, '.agentpulse', 'auto-compact-state.json');
+  }
+  const stateDir = nonEmptyTrimmed(env?.AGENT_PULSE_STATE_DIR);
+  if (stateDir !== undefined) {
+    return join(stateDir, 'auto-compact-state.json');
+  }
+  if (env?.VITEST === 'true' || env?.NODE_ENV === 'test') {
+    return undefined;
+  }
+  return join(homedir(), '.agentpulse', 'auto-compact-state.json');
+}
+
+function normalizeCompactThresholdSpec(raw, fallbackSpec) {
+  const obj = asPlainObject(raw);
+  if (!obj) return { ...fallbackSpec };
+  const rawPreset = typeof obj.preset === 'string' ? obj.preset.trim() : undefined;
+  const preset =
+    rawPreset === 'native_default' ||
+    rawPreset === 'compact' ||
+    rawPreset === 'balanced' ||
+    rawPreset === 'spacious'
+      ? rawPreset
+      : fallbackSpec.preset;
+  const basePreset = CONTEXT_COMPACT_PRESETS[preset] ?? fallbackSpec;
+  const mode =
+    obj.mode === 'native_default' || obj.mode === 'managed'
+      ? obj.mode
+      : basePreset.mode;
+  if (mode === 'native_default') {
+    return { mode: 'native_default', preset: preset === 'native_default' ? 'native_default' : preset };
+  }
+  const triggerRatio =
+    typeof obj.triggerRatio === 'number' &&
+    Number.isFinite(obj.triggerRatio) &&
+    obj.triggerRatio > 0 &&
+    obj.triggerRatio <= 1
+      ? obj.triggerRatio
+      : basePreset.triggerRatio;
+  const triggerCapTokens =
+    toPolicyPositiveInt(obj.triggerCapTokens) ?? basePreset.triggerCapTokens;
+  const floorTokens =
+    toPolicyPositiveInt(obj.floorTokens) ??
+    basePreset.floorTokens ??
+    DEFAULT_CONTEXT_COMPACT_FLOOR_TOKENS;
+  return {
+    mode: 'managed',
+    preset: preset === 'native_default' ? 'balanced' : preset,
+    ...(triggerRatio !== undefined ? { triggerRatio } : {}),
+    ...(triggerCapTokens !== undefined ? { triggerCapTokens } : {}),
+    floorTokens,
+  };
+}
+
+function normalizeContextPolicyPayload(raw) {
+  const obj = asPlainObject(raw);
+  if (!obj || obj.schemaVersion !== 1) {
+    return createDefaultContextPolicyConfig();
+  }
+  const surfacesObj = asPlainObject(obj.surfaces);
+  const headlessSpec = normalizeCompactThresholdSpec(
+    surfacesObj?.headless_orchestrated,
+    CONTEXT_COMPACT_PRESETS.balanced,
+  );
+  const interactiveSpec = normalizeCompactThresholdSpec(
+    surfacesObj?.interactive,
+    CONTEXT_COMPACT_PRESETS.native_default,
+  );
+  const overridesObj = asPlainObject(obj.agentOverrides);
+  const piRaw = asPlainObject(overridesObj?.pi ?? overridesObj?.['pi-agent']);
+  let piOverride;
+  if (piRaw) {
+    const rawPreset = typeof piRaw.preset === 'string' ? piRaw.preset.trim() : undefined;
+    const preset =
+      rawPreset === 'native_default' ||
+      rawPreset === 'compact' ||
+      rawPreset === 'balanced' ||
+      rawPreset === 'spacious'
+        ? rawPreset
+        : 'native_default';
+    piOverride = {
+      syncExternalConfig: piRaw.syncExternalConfig === true,
+      preset,
+      ...(piRaw.interactiveOverride !== undefined
+        ? {
+            interactiveOverride: normalizeCompactThresholdSpec(
+              piRaw.interactiveOverride,
+              CONTEXT_COMPACT_PRESETS[preset] ?? CONTEXT_COMPACT_PRESETS.native_default,
+            ),
+          }
+        : {}),
+      ...(piRaw.headlessOverride !== undefined
+        ? {
+            headlessOverride: normalizeCompactThresholdSpec(
+              piRaw.headlessOverride,
+              CONTEXT_COMPACT_PRESETS[preset] ?? CONTEXT_COMPACT_PRESETS.balanced,
+            ),
+          }
+        : {}),
+    };
+  }
+  return {
+    schemaVersion: 1,
+    updatedAt:
+      typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
+    surfaces: {
+      headless_orchestrated: headlessSpec,
+      interactive: interactiveSpec,
+    },
+    agentOverrides: piOverride !== undefined ? { pi: piOverride } : {},
+  };
+}
+
+export function readContextPolicySync(options = {}) {
+  const policyPath = resolveContextPolicyPath(options);
+  if (policyPath === undefined) {
+    return createDefaultContextPolicyConfig();
+  }
+  try {
+    const stats = statSync(policyPath);
+    if (!stats || typeof stats.mtimeMs !== 'number') {
+      return createDefaultContextPolicyConfig();
+    }
+    const cached = contextPolicyFileCache.get(policyPath);
+    if (
+      cached &&
+      cached.mtimeMs === stats.mtimeMs &&
+      cached.size === stats.size
+    ) {
+      return cached.policy;
+    }
+    if (typeof stats.size === 'number' && stats.size > MAX_POLICY_FILE_BYTES) {
+      return createDefaultContextPolicyConfig();
+    }
+    const raw = readFileSync(policyPath, 'utf8');
+    const policy = normalizeContextPolicyPayload(JSON.parse(raw));
+    contextPolicyFileCache.set(policyPath, {
+      mtimeMs: stats.mtimeMs,
+      size: stats.size,
+      policy,
+    });
+    return policy;
+  } catch {
+    contextPolicyFileCache.delete(policyPath);
+    return createDefaultContextPolicyConfig();
+  }
+}
+
+export function resolvePiExecutionSurface(ctx, env = process.env) {
+  const mode = typeof ctx?.mode === 'string' ? ctx.mode.trim().toLowerCase() : undefined;
+  if (mode === 'json' || mode === 'print') {
+    return 'headless_orchestrated';
+  }
+  if (mode === 'tui') {
+    return 'interactive';
+  }
+  const cwd = cwdOf(ctx);
+  if (isHeadlessOrchestratedCwd(cwd, env) && ctx?.hasUI !== true) {
+    return 'headless_orchestrated';
+  }
+  return 'interactive';
+}
+
+function selectPiCompactSpec(policy, executionSurface) {
+  const cfg = policy ?? DEFAULT_CONTEXT_POLICY_CONFIG;
+  const override = cfg.agentOverrides?.pi;
+  if (override !== undefined) {
+    if (executionSurface === 'headless_orchestrated') {
+      if (override.headlessOverride !== undefined) {
+        return override.headlessOverride;
+      }
+      if (override.syncExternalConfig) {
+        return CONTEXT_COMPACT_PRESETS[override.preset] ?? CONTEXT_COMPACT_PRESETS.balanced;
+      }
+      return cfg.surfaces.headless_orchestrated;
+    }
+    if (override.interactiveOverride !== undefined) {
+      return override.interactiveOverride;
+    }
+    if (override.syncExternalConfig) {
+      return CONTEXT_COMPACT_PRESETS[override.preset] ?? CONTEXT_COMPACT_PRESETS.native_default;
+    }
+    return cfg.surfaces.interactive;
+  }
+  return cfg.surfaces[executionSurface] ?? CONTEXT_COMPACT_PRESETS.native_default;
+}
+
+const ONE_M_WINDOW_RE = /\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i;
+
+function lookupPiFallbackModelWindow(modelName) {
+  if (typeof modelName !== 'string') return undefined;
+  const cleaned = modelName.trim().toLowerCase();
+  if (cleaned.length === 0) return undefined;
+  let baseWindow;
+  if (
+    (cleaned.includes('gemini') && (cleaned.includes('pro') || cleaned.includes('flash'))) ||
+    cleaned.includes('hydrogen') ||
+    cleaned.includes('carbon') ||
+    cleaned.includes('neon') ||
+    cleaned.includes('deepseek-v4') ||
+    cleaned.includes('deepseek v4')
+  ) {
+    baseWindow = 1_000_000;
+  } else if (cleaned.includes('gpt-5') || cleaned.includes('gpt 5') || /(?:^|[^a-z0-9])o3(?:$|[^a-z0-9])/u.test(cleaned)) {
+    baseWindow = 400_000;
+  } else if (cleaned.includes('opus') || cleaned.includes('sonnet') || cleaned.includes('haiku') || cleaned.includes('o4-mini') || cleaned.includes('o4 mini')) {
+    baseWindow = 200_000;
+  } else if (
+    cleaned.includes('gpt-4') ||
+    cleaned.includes('deepseek') ||
+    cleaned.includes('qwen') ||
+    cleaned.includes('glm') ||
+    cleaned.includes('kimi') ||
+    cleaned.includes('minimax')
+  ) {
+    baseWindow = 128_000;
+  }
+  if (baseWindow === undefined) return undefined;
+  if (baseWindow < 1_000_000 && ONE_M_WINDOW_RE.test(cleaned)) {
+    return 1_000_000;
+  }
+  return baseWindow;
+}
+
+export function resolvePiAutoCompactThreshold({ ctx, usage, policy, executionSurface, env = process.env }) {
+  const surface = executionSurface ?? resolvePiExecutionSurface(ctx, env);
+  const spec = selectPiCompactSpec(policy ?? DEFAULT_CONTEXT_POLICY_CONFIG, surface);
+  if (spec.mode !== 'managed') {
+    return {
+      executionSurface: surface,
+      spec,
+      isManaged: false,
+      contextWindow: undefined,
+      thresholdTokens: undefined,
+    };
+  }
+  const contextWindow =
+    toPolicyPositiveInt(usage?.contextWindow) ??
+    toPolicyPositiveInt(ctx?.model?.contextWindow) ??
+    lookupPiFallbackModelWindow(ctx?.model?.id ?? ctx?.model?.name);
+  if (contextWindow === undefined) {
+    return {
+      executionSurface: surface,
+      spec,
+      isManaged: true,
+      contextWindow: undefined,
+      thresholdTokens: undefined,
+    };
+  }
+  const safetyMarginTokens = PI_DEFAULT_RESERVE_TOKENS;
+  const nativeThreshold = Math.max(
+    Math.min(32_000, contextWindow),
+    contextWindow - safetyMarginTokens,
+  );
+  const upperBound =
+    contextWindow <= safetyMarginTokens
+      ? Math.max(1, contextWindow)
+      : nativeThreshold;
+  const requestedFloor = Math.max(
+    DEFAULT_CONTEXT_COMPACT_FLOOR_TOKENS,
+    toPolicyPositiveInt(spec.floorTokens) ?? DEFAULT_CONTEXT_COMPACT_FLOOR_TOKENS,
+  );
+  const effectiveFloor = Math.min(upperBound, requestedFloor);
+  const ratioTarget =
+    typeof spec.triggerRatio === 'number' && Number.isFinite(spec.triggerRatio)
+      ? Math.round(spec.triggerRatio * contextWindow)
+      : undefined;
+  const capTarget = toPolicyPositiveInt(spec.triggerCapTokens);
+  const rawTarget = minPolicyDefined(capTarget, ratioTarget) ?? nativeThreshold ?? upperBound;
+  const thresholdTokens = clampPolicyInt(rawTarget, effectiveFloor, upperBound);
+  return {
+    executionSurface: surface,
+    spec,
+    isManaged: true,
+    contextWindow,
+    thresholdTokens,
+  };
+}
+
+function normalizeSessionAutoCompactStatus(sessionId, raw) {
+  const obj = asPlainObject(raw);
+  if (!obj) return undefined;
+  const circuitState =
+    obj.circuitState === 'armed' ||
+    obj.circuitState === 'cooldown' ||
+    obj.circuitState === 'backoff' ||
+    obj.circuitState === 'circuit_broken'
+      ? obj.circuitState
+      : obj.circuitBroken === true
+        ? 'circuit_broken'
+        : 'armed';
+  const circuitReason =
+    obj.circuitReason === 'floor_saturated' || obj.circuitReason === 'repeated_failure'
+      ? obj.circuitReason
+      : undefined;
+  const updatedAt =
+    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0;
+  return {
+    sessionId: typeof obj.sessionId === 'string' && obj.sessionId.length > 0 ? obj.sessionId : sessionId,
+    circuitState,
+    ...(circuitReason !== undefined ? { circuitReason } : {}),
+    circuitBroken: obj.circuitBroken === true || circuitState === 'circuit_broken',
+    attemptCount: toPolicyNonNegativeInt(obj.attemptCount) ?? 0,
+    consecutiveLowYieldCount: toPolicyNonNegativeInt(obj.consecutiveLowYieldCount) ?? 0,
+    consecutiveFailureCount: toPolicyNonNegativeInt(obj.consecutiveFailureCount) ?? 0,
+    currentTurnIndex: toPolicyNonNegativeInt(obj.currentTurnIndex) ?? 0,
+    ...(toPolicyNonNegativeInt(obj.lastAttemptTurnIndex) !== undefined
+      ? { lastAttemptTurnIndex: toPolicyNonNegativeInt(obj.lastAttemptTurnIndex) }
+      : {}),
+    ...(typeof obj.lastAttemptAt === 'number' && Number.isFinite(obj.lastAttemptAt)
+      ? { lastAttemptAt: obj.lastAttemptAt }
+      : {}),
+    ...(typeof obj.lastSucceededAt === 'number' && Number.isFinite(obj.lastSucceededAt)
+      ? { lastSucceededAt: obj.lastSucceededAt }
+      : {}),
+    ...(toPolicyPositiveInt(obj.lastTokensBefore) !== undefined
+      ? { lastTokensBefore: toPolicyPositiveInt(obj.lastTokensBefore) }
+      : {}),
+    ...(toPolicyNonNegativeInt(obj.lastTokensAfter) !== undefined
+      ? { lastTokensAfter: toPolicyNonNegativeInt(obj.lastTokensAfter) }
+      : {}),
+    ...(toPolicyPositiveInt(obj.lastThresholdTokens) !== undefined
+      ? { lastThresholdTokens: toPolicyPositiveInt(obj.lastThresholdTokens) }
+      : {}),
+    ...(toPolicyNonNegativeInt(obj.backoffUntilTurn) !== undefined
+      ? { backoffUntilTurn: toPolicyNonNegativeInt(obj.backoffUntilTurn) }
+      : {}),
+    updatedAt,
+  };
+}
+
+export function readAutoCompactStateFileSync(statePath) {
+  const empty = { schemaVersion: 1, sessions: {} };
+  if (typeof statePath !== 'string' || statePath.length === 0) {
+    return empty;
+  }
+  try {
+    const raw = readFileSync(statePath, 'utf8');
+    const parsed = asPlainObject(JSON.parse(raw));
+    if (!parsed || parsed.schemaVersion !== 1) return empty;
+    const rawSessions = asPlainObject(parsed.sessions);
+    if (!rawSessions) return empty;
+    const sessions = {};
+    for (const [sid, entry] of Object.entries(rawSessions)) {
+      const normalized = normalizeSessionAutoCompactStatus(sid, entry);
+      if (normalized) {
+        sessions[sid] = normalized;
+      }
+    }
+    return { schemaVersion: 1, sessions };
+  } catch {
+    return empty;
+  }
+}
+
+export function pruneAutoCompactStateSessions(sessions, nowMs = Date.now()) {
+  const entries = Object.entries(sessions ?? {}).filter(([, status]) => {
+    if (!status || typeof status !== 'object') return false;
+    if (typeof status.updatedAt !== 'number' || !Number.isFinite(status.updatedAt)) return false;
+    return nowMs - status.updatedAt <= AUTO_COMPACT_STATE_TTL_MS;
+  });
+  entries.sort((a, b) => (b[1].updatedAt ?? 0) - (a[1].updatedAt ?? 0));
+  const kept = entries.slice(0, AUTO_COMPACT_STATE_MAX_ENTRIES);
+  const out = {};
+  for (const [sid, status] of kept) {
+    out[sid] = status;
+  }
+  return out;
+}
+
+export function writeAutoCompactStateFileSync(statePath, state, nowMs = Date.now()) {
+  if (typeof statePath !== 'string' || statePath.length === 0) return false;
+  const prunedSessions = pruneAutoCompactStateSessions(state?.sessions ?? {}, nowMs);
+  const payload = JSON.stringify(
+    { schemaVersion: 1, sessions: prunedSessions },
+    null,
+    2,
+  );
+  const tmpPath = `${statePath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    mkdirSync(dirname(statePath), { recursive: true });
+    writeFileSync(tmpPath, payload, 'utf8');
+    renameSync(tmpPath, statePath);
+    return true;
+  } catch {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      /* 忽略临时文件清理失败 */
+    }
+    return false;
+  }
+}
+
+export function inspectPiBranchForAutoCompact(ctx) {
+  let branch;
+  try {
+    if (typeof ctx?.sessionManager?.getBranch === 'function') {
+      branch = ctx.sessionManager.getBranch();
+    }
+  } catch {
+    branch = undefined;
+  }
+  if (!Array.isArray(branch)) {
+    return {
+      branchAvailable: false,
+      userTurns: 0,
+      hasTailCompaction: false,
+      lastCompactionTurn: undefined,
+      userTurnsAfterCompaction: 0,
+      lastCompactionAt: undefined,
+      lastEntryIsCompaction: false,
+    };
+  }
+  let userTurns = 0;
+  let lastCompactionIdx = -1;
+  let userTurnsAtLastCompaction = 0;
+  let lastCompactionAt;
+  for (let i = 0; i < branch.length; i += 1) {
+    const entry = branch[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const isUser =
+      (entry.type === 'message' && entry.message?.role === 'user') || entry.role === 'user';
+    if (isUser) {
+      userTurns += 1;
+    } else if (entry.type === 'compaction') {
+      lastCompactionIdx = i;
+      userTurnsAtLastCompaction = userTurns;
+      const parsedTs =
+        typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
+      lastCompactionAt = Number.isFinite(parsedTs) ? parsedTs : undefined;
+    }
+  }
+  const hasTailCompaction = lastCompactionIdx >= 0;
+  const lastEntryIsCompaction =
+    branch.length > 0 && branch[branch.length - 1]?.type === 'compaction';
+  return {
+    branchAvailable: true,
+    userTurns,
+    hasTailCompaction,
+    lastCompactionTurn: hasTailCompaction ? userTurnsAtLastCompaction : undefined,
+    userTurnsAfterCompaction: hasTailCompaction ? userTurns - userTurnsAtLastCompaction : 0,
+    lastCompactionAt,
+    lastEntryIsCompaction,
+  };
+}
+
+export function evaluateAutoCompactGate(input) {
+  const prevState = input.state;
+  const currentCircuit = prevState?.circuitState ?? 'armed';
+
+  // Gate 1: Lifecycle & re-entrancy safety check (only safe on non-aborted agent_settled)
+  if (
+    input.lifecyclePhase !== 'agent_settled' ||
+    input.aborted === true ||
+    input.stopReason === 'error' ||
+    input.inFlight === true
+  ) {
+    return {
+      allowed: false,
+      skipReason: 'unsafe_lifecycle_phase',
+      circuitState: currentCircuit,
+      detail: `生命周期阶段 ${input.lifecyclePhase} 不允许自动压缩`,
+    };
+  }
+
+  // Gate 4/5: Permanent session circuit breaker
+  if (prevState?.circuitState === 'circuit_broken' || prevState?.circuitBroken === true) {
+    const isFailureBreak = prevState.circuitReason === 'repeated_failure';
+    return {
+      allowed: false,
+      skipReason: isFailureBreak
+        ? 'circuit_broken_repeated_failure'
+        : 'circuit_broken_floor_saturated',
+      circuitState: 'circuit_broken',
+      detail: isFailureBreak
+        ? '连续自动压缩失败已触发熔断，本会话不再自动触发'
+        : '压缩后底噪已饱和，已触发熔断并交由换窗提醒接管',
+    };
+  }
+
+  // Gate 4/5: Active backoff turn window
+  if (
+    prevState?.backoffUntilTurn !== undefined &&
+    input.currentTurnIndex < prevState.backoffUntilTurn
+  ) {
+    return {
+      allowed: false,
+      skipReason: 'backoff_active',
+      circuitState: 'backoff',
+      detail: `处于退避保护期（至第 ${prevState.backoffUntilTurn} 轮）`,
+    };
+  }
+
+  const threshold = toPolicyPositiveInt(input.effectiveThresholdTokens);
+  const currentTokens = toPolicyPositiveInt(input.currentTokens);
+  if (threshold === undefined || currentTokens === undefined) {
+    return {
+      allowed: false,
+      skipReason: 'below_threshold',
+      circuitState: currentCircuit === 'circuit_broken' ? 'circuit_broken' : 'armed',
+      ...(threshold === undefined ? {} : { requiredTokens: threshold }),
+      detail: '缺少当前上下文水位或有效压缩阈值',
+    };
+  }
+
+  // Gate 2: Raw threshold & net growth above lastTokensAfter
+  if (currentTokens < threshold) {
+    return {
+      allowed: false,
+      skipReason: 'below_threshold',
+      circuitState: 'armed',
+      requiredTokens: threshold,
+      detail: `当前水位 ${currentTokens} 低于触发线 ${threshold}`,
+    };
+  }
+
+  if (prevState?.lastTokensAfter !== undefined && prevState.lastTokensAfter > 0) {
+    const minGrowth = Math.max(
+      AUTO_COMPACT_MIN_GROWTH_TOKENS,
+      Math.round(AUTO_COMPACT_MIN_GROWTH_RATIO * threshold),
+    );
+    const requiredTokens = Math.max(threshold, prevState.lastTokensAfter + minGrowth);
+    if (currentTokens < requiredTokens) {
+      return {
+        allowed: false,
+        skipReason: 'insufficient_growth_since_last_compact',
+        circuitState: currentCircuit === 'backoff' ? 'armed' : currentCircuit,
+        requiredTokens,
+        detail: `距上次压缩后水位 ${prevState.lastTokensAfter} 净增长不足（需达到 ${requiredTokens}）`,
+      };
+    }
+  }
+
+  const requiredTokens =
+    prevState?.lastTokensAfter !== undefined && prevState.lastTokensAfter > 0
+      ? Math.max(
+          threshold,
+          prevState.lastTokensAfter +
+            Math.max(
+              AUTO_COMPACT_MIN_GROWTH_TOKENS,
+              Math.round(AUTO_COMPACT_MIN_GROWTH_RATIO * threshold),
+            ),
+        )
+      : threshold;
+
+  // Gate 3: Dual-dimension cooldown (>= 3 turns since last non-failure attempt & >= 60s since last attempt)
+  const inFailureRetryRecovery = (prevState?.consecutiveFailureCount ?? 0) > 0;
+  if (
+    !inFailureRetryRecovery &&
+    prevState?.lastAttemptTurnIndex !== undefined &&
+    input.currentTurnIndex - prevState.lastAttemptTurnIndex < AUTO_COMPACT_COOLDOWN_TURNS
+  ) {
+    return {
+      allowed: false,
+      skipReason: 'turn_or_time_cooldown',
+      circuitState: 'cooldown',
+      requiredTokens,
+      detail: `轮次冷却中（需间隔至少 ${AUTO_COMPACT_COOLDOWN_TURNS} 轮）`,
+    };
+  }
+
+  if (
+    prevState?.lastAttemptAt !== undefined &&
+    Number.isFinite(input.nowMs) &&
+    input.nowMs - prevState.lastAttemptAt < AUTO_COMPACT_COOLDOWN_MS
+  ) {
+    return {
+      allowed: false,
+      skipReason: 'turn_or_time_cooldown',
+      circuitState: 'cooldown',
+      requiredTokens,
+      detail: '时间冷却中（距上次尝试不足 60 秒）',
+    };
+  }
+
+  return {
+    allowed: true,
+    circuitState: 'armed',
+    requiredTokens,
+    detail: `达到自动压缩门控条件（${currentTokens} >= ${requiredTokens}）`,
+  };
+}
+
+export function recordAutoCompactAttempt(input) {
+  const prev = input.previousState;
+  const attemptCount = (prev?.attemptCount ?? 0) + 1;
+
+  if (prev?.circuitState === 'circuit_broken' || prev?.circuitBroken === true) {
+    return {
+      ...prev,
+      sessionId: input.sessionId,
+      circuitState: 'circuit_broken',
+      circuitBroken: true,
+      attemptCount,
+      currentTurnIndex: input.currentTurnIndex,
+      lastAttemptTurnIndex: input.currentTurnIndex,
+      lastAttemptAt: input.nowMs,
+      updatedAt: input.nowMs,
+    };
+  }
+
+  if (input.outcome === 'failed') {
+    const consecutiveFailureCount = (prev?.consecutiveFailureCount ?? 0) + 1;
+    const isCircuitBroken = consecutiveFailureCount >= AUTO_COMPACT_MAX_CONSECUTIVE_FAILURES;
+    const backoffTurns =
+      AUTO_COMPACT_FAILURE_BACKOFF_TURNS[
+        Math.min(consecutiveFailureCount - 1, AUTO_COMPACT_FAILURE_BACKOFF_TURNS.length - 1)
+      ] ?? 8;
+
+    return {
+      sessionId: input.sessionId,
+      circuitState: isCircuitBroken ? 'circuit_broken' : 'backoff',
+      ...(isCircuitBroken ? { circuitReason: 'repeated_failure' } : {}),
+      circuitBroken: isCircuitBroken,
+      attemptCount,
+      consecutiveLowYieldCount: prev?.consecutiveLowYieldCount ?? 0,
+      consecutiveFailureCount,
+      currentTurnIndex: input.currentTurnIndex,
+      lastAttemptTurnIndex: input.currentTurnIndex,
+      lastAttemptAt: input.nowMs,
+      ...(prev?.lastSucceededAt === undefined ? {} : { lastSucceededAt: prev.lastSucceededAt }),
+      ...(prev?.lastTokensBefore === undefined ? {} : { lastTokensBefore: prev.lastTokensBefore }),
+      ...(prev?.lastTokensAfter === undefined ? {} : { lastTokensAfter: prev.lastTokensAfter }),
+      ...(input.thresholdTokens !== undefined
+        ? { lastThresholdTokens: Math.round(input.thresholdTokens) }
+        : prev?.lastThresholdTokens !== undefined
+          ? { lastThresholdTokens: prev.lastThresholdTokens }
+          : {}),
+      ...(isCircuitBroken ? {} : { backoffUntilTurn: input.currentTurnIndex + backoffTurns }),
+      updatedAt: input.nowMs,
+    };
+  }
+
+  const tokensBefore = toPolicyPositiveInt(input.tokensBefore);
+  const tokensAfter = toPolicyNonNegativeInt(input.tokensAfter);
+  const thresholdTokens = toPolicyPositiveInt(input.thresholdTokens) ?? prev?.lastThresholdTokens;
+
+  const reclaimed =
+    tokensBefore !== undefined && tokensAfter !== undefined
+      ? Math.max(0, tokensBefore - tokensAfter)
+      : undefined;
+  const reclaimRatio =
+    reclaimed !== undefined && tokensBefore !== undefined && tokensBefore > 0
+      ? reclaimed / tokensBefore
+      : undefined;
+
+  const isLowYield =
+    reclaimRatio !== undefined &&
+    reclaimed !== undefined &&
+    reclaimRatio < AUTO_COMPACT_MIN_RECLAIM_RATIO &&
+    reclaimed < AUTO_COMPACT_MIN_RECLAIM_TOKENS;
+
+  const isFloorAboveThresholdRatio =
+    tokensAfter !== undefined &&
+    thresholdTokens !== undefined &&
+    thresholdTokens > 0 &&
+    tokensAfter >= AUTO_COMPACT_FLOOR_SATURATION_RATIO * thresholdTokens;
+
+  let consecutiveLowYieldCount = 0;
+  let circuitState = 'cooldown';
+  let circuitReason;
+  let backoffUntilTurn;
+
+  if (isLowYield || isFloorAboveThresholdRatio) {
+    consecutiveLowYieldCount = (prev?.consecutiveLowYieldCount ?? 0) + 1;
+    if (isFloorAboveThresholdRatio || consecutiveLowYieldCount >= 2) {
+      circuitState = 'circuit_broken';
+      circuitReason = 'floor_saturated';
+    } else {
+      circuitState = 'backoff';
+      backoffUntilTurn = input.currentTurnIndex + AUTO_COMPACT_LOW_YIELD_BACKOFF_TURNS;
+    }
+  }
+
+  return {
+    sessionId: input.sessionId,
+    circuitState,
+    ...(circuitReason === undefined ? {} : { circuitReason }),
+    circuitBroken: circuitState === 'circuit_broken',
+    attemptCount,
+    consecutiveLowYieldCount,
+    consecutiveFailureCount: 0,
+    currentTurnIndex: input.currentTurnIndex,
+    lastAttemptTurnIndex: input.currentTurnIndex,
+    lastAttemptAt: input.nowMs,
+    lastSucceededAt: input.nowMs,
+    ...(tokensBefore === undefined ? {} : { lastTokensBefore: tokensBefore }),
+    ...(tokensAfter === undefined ? {} : { lastTokensAfter: tokensAfter }),
+    ...(thresholdTokens === undefined ? {} : { lastThresholdTokens: thresholdTokens }),
+    ...(backoffUntilTurn === undefined ? {} : { backoffUntilTurn }),
+    updatedAt: input.nowMs,
+  };
+}
+
+export function runPiCompactWithTimeout(
+  ctx,
+  customInstructions = HEADLESS_AUTO_COMPACT_INSTRUCTIONS,
+  timeoutMs = AUTO_COMPACT_TIMEOUT_MS,
+) {
+  return new Promise((resolve) => {
+    if (typeof ctx?.compact !== 'function') {
+      resolve({ ok: false, errorMessage: 'ctx.compact is not a function' });
+      return;
+    }
+    let settled = false;
+    let timer;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      resolve(outcome);
+    };
+    const effectiveTimeout =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : AUTO_COMPACT_TIMEOUT_MS;
+    timer = setTimeout(() => {
+      finish({
+        ok: false,
+        timedOut: true,
+        errorMessage: `auto-compact timed out after ${effectiveTimeout}ms`,
+      });
+    }, effectiveTimeout);
+    try {
+      const maybePromise = ctx.compact({
+        customInstructions,
+        onComplete: (result) => {
+          finish({ ok: true, result });
+        },
+        onError: (err) => {
+          finish({
+            ok: false,
+            errorMessage: err instanceof Error ? err.message : String(err),
+          });
+        },
+      });
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch((err) => {
+          finish({
+            ok: false,
+            errorMessage: err instanceof Error ? err.message : String(err),
+          });
+        });
+      }
+    } catch (err) {
+      finish({
+        ok: false,
+        errorMessage: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+}
+
+// ============================================================================
 // Pi 扩展入口：只注册监听，不注册工具、不改任何 Pi 行为
 // ============================================================================
 
@@ -4718,6 +5723,234 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       : 750;
   const nowMsFn = typeof pluginOptions?.now === 'function' ? pluginOptions.now : () => Date.now();
   const activeSteeringPollers = new Map();
+  const autoCompactInFlightSessions = new Set();
+  const autoCompactMemoryStates = new Map();
+  const autoCompactTurnCounts = new Map();
+  const autoCompactPendingTurnBump = new Set();
+  const autoCompactPolicyOptions = {
+    ...(nonEmptyTrimmed(pluginOptions?.homeDir) ? { homeDir: pluginOptions.homeDir.trim() } : {}),
+    ...(nonEmptyTrimmed(pluginOptions?.contextPolicyPath)
+      ? { contextPolicyPath: pluginOptions.contextPolicyPath.trim() }
+      : {}),
+    ...(pluginOptions?.env ? { env: pluginOptions.env } : {}),
+  };
+  const autoCompactStateOptions = {
+    ...(nonEmptyTrimmed(pluginOptions?.homeDir) ? { homeDir: pluginOptions.homeDir.trim() } : {}),
+    ...(nonEmptyTrimmed(pluginOptions?.autoCompactStatePath)
+      ? { autoCompactStatePath: pluginOptions.autoCompactStatePath.trim() }
+      : {}),
+    ...(pluginOptions?.env ? { env: pluginOptions.env } : {}),
+  };
+  const envTimeoutRaw = Number((pluginOptions?.env ?? process.env)?.VIGIL_AUTO_COMPACT_TIMEOUT_MS);
+  const autoCompactTimeoutMs =
+    typeof pluginOptions?.autoCompactTimeoutMs === 'number' &&
+    Number.isFinite(pluginOptions.autoCompactTimeoutMs) &&
+    pluginOptions.autoCompactTimeoutMs > 0
+      ? pluginOptions.autoCompactTimeoutMs
+      : Number.isFinite(envTimeoutRaw) && envTimeoutRaw >= 5_000
+        ? Math.floor(envTimeoutRaw)
+        : AUTO_COMPACT_TIMEOUT_MS;
+
+  const loadAutoCompactSessionStatus = (sid) => {
+    const statePath = resolveAutoCompactStatePath(autoCompactStateOptions);
+    if (statePath === undefined) {
+      return autoCompactMemoryStates.get(sid);
+    }
+    const ledger = readAutoCompactStateFileSync(statePath);
+    return ledger.sessions[sid];
+  };
+
+  const persistAutoCompactSessionStatus = (sid, nextStatus, nowMs) => {
+    const statePath = resolveAutoCompactStatePath(autoCompactStateOptions);
+    if (statePath === undefined) {
+      autoCompactMemoryStates.set(sid, nextStatus);
+      return;
+    }
+    const ledger = readAutoCompactStateFileSync(statePath);
+    const updatedSessions = { ...ledger.sessions, [sid]: nextStatus };
+    writeAutoCompactStateFileSync(statePath, { schemaVersion: 1, sessions: updatedSessions }, nowMs);
+  };
+
+  const maybeStartPiAutoCompact = (event, ctx) => {
+    try {
+      if (event?.aborted === true) return undefined;
+      if (typeof ctx?.compact !== 'function') return undefined;
+
+      const sid = sessionIdOf(ctx);
+      const env = pluginOptions?.env ?? process.env;
+      const executionSurface = resolvePiExecutionSurface(ctx, env);
+      const policy = readContextPolicySync(autoCompactPolicyOptions);
+      let usage;
+      try {
+        usage = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage() : undefined;
+      } catch {
+        usage = undefined;
+      }
+      const thresholdInfo = resolvePiAutoCompactThreshold({
+        ctx,
+        usage,
+        policy,
+        executionSurface,
+        env,
+      });
+      if (!thresholdInfo.isManaged || thresholdInfo.thresholdTokens === undefined) {
+        return undefined;
+      }
+
+      const currentTokens = toPolicyNonNegativeInt(usage?.tokens);
+      const nowMs = nowMsFn();
+      const prevState = loadAutoCompactSessionStatus(sid);
+      const branchInfo = inspectPiBranchForAutoCompact(ctx);
+
+      let currentTurnIndex;
+      if (branchInfo.branchAvailable && branchInfo.userTurns > 0) {
+        currentTurnIndex = branchInfo.userTurns;
+        autoCompactPendingTurnBump.delete(sid);
+      } else {
+        const baseTurn =
+          autoCompactTurnCounts.get(sid) ?? prevState?.currentTurnIndex ?? 0;
+        currentTurnIndex = baseTurn + 1;
+        autoCompactTurnCounts.set(sid, currentTurnIndex);
+        autoCompactPendingTurnBump.delete(sid);
+      }
+
+      // 若持久化账本暂无记录或落后于会话分支上的压缩节点，利用分支尾部最近一次 compaction 兜底防连环触发
+      let gateState = prevState;
+      if (
+        branchInfo.hasTailCompaction &&
+        branchInfo.lastCompactionTurn !== undefined &&
+        (prevState?.consecutiveFailureCount ?? 0) === 0
+      ) {
+        if (!prevState) {
+          if (branchInfo.userTurnsAfterCompaction < AUTO_COMPACT_COOLDOWN_TURNS) {
+            gateState = {
+              sessionId: sid,
+              circuitState: 'cooldown',
+              circuitBroken: false,
+              attemptCount: 1,
+              consecutiveLowYieldCount: 0,
+              consecutiveFailureCount: 0,
+              currentTurnIndex,
+              lastAttemptTurnIndex: branchInfo.lastCompactionTurn,
+              ...(branchInfo.lastCompactionAt !== undefined
+                ? { lastAttemptAt: branchInfo.lastCompactionAt }
+                : {}),
+              updatedAt: branchInfo.lastCompactionAt ?? nowMs,
+            };
+          }
+        } else if (
+          prevState.lastAttemptTurnIndex === undefined ||
+          branchInfo.lastCompactionTurn > prevState.lastAttemptTurnIndex
+        ) {
+          gateState = {
+            ...prevState,
+            lastAttemptTurnIndex: branchInfo.lastCompactionTurn,
+            ...(branchInfo.lastCompactionAt !== undefined
+              ? { lastAttemptAt: branchInfo.lastCompactionAt }
+              : {}),
+          };
+        }
+      }
+
+      const decision = evaluateAutoCompactGate({
+        sessionId: sid,
+        lifecyclePhase: 'agent_settled',
+        aborted: event?.aborted === true,
+        stopReason: clip(event?.stopReason),
+        inFlight: autoCompactInFlightSessions.has(sid),
+        currentTokens,
+        effectiveThresholdTokens: thresholdInfo.thresholdTokens,
+        currentTurnIndex,
+        nowMs,
+        state: gateState,
+      });
+
+      if (!decision.allowed) {
+        const shouldReportSkip =
+          decision.skipReason !== undefined &&
+          decision.skipReason !== 'below_threshold' &&
+          (decision.skipReason !== 'unsafe_lifecycle_phase' ||
+            autoCompactInFlightSessions.has(sid));
+        if (shouldReportSkip) {
+          emitBeacon('compact_skipped', ctx, {
+            compaction: {
+              triggerSource: 'vigil_auto',
+              outcome: decision.circuitState === 'circuit_broken' ? 'circuit_broken' : 'skipped',
+              skipReason: decision.skipReason,
+              ...(currentTokens !== undefined ? { tokensBefore: currentTokens } : {}),
+              thresholdTokens: thresholdInfo.thresholdTokens,
+            },
+          });
+        }
+        return undefined;
+      }
+
+      return (async () => {
+        autoCompactInFlightSessions.add(sid);
+        const startedAt = nowMsFn();
+        emitBeacon('compact_start', ctx, {
+          compaction: {
+            triggerSource: 'vigil_auto',
+            ...(currentTokens !== undefined ? { tokensBefore: currentTokens } : {}),
+            thresholdTokens: thresholdInfo.thresholdTokens,
+          },
+        });
+        try {
+          const compactRes = await runPiCompactWithTimeout(
+            ctx,
+            HEADLESS_AUTO_COMPACT_INSTRUCTIONS,
+            autoCompactTimeoutMs,
+          );
+          const finishedAt = nowMsFn();
+          const durationMs = Math.max(0, finishedAt - startedAt);
+          const tokensBefore =
+            toPolicyPositiveInt(compactRes.result?.tokensBefore) ?? currentTokens;
+          let tokensAfter =
+            toPolicyNonNegativeInt(compactRes.result?.estimatedTokensAfter) ??
+            toPolicyNonNegativeInt(compactRes.result?.tokensAfter);
+          if (tokensAfter === undefined && compactRes.ok) {
+            try {
+              tokensAfter = toPolicyNonNegativeInt(ctx?.getContextUsage?.()?.tokens);
+            } catch {
+              tokensAfter = undefined;
+            }
+          }
+          const nextStatus = recordAutoCompactAttempt({
+            sessionId: sid,
+            previousState: prevState,
+            outcome: compactRes.ok ? 'succeeded' : 'failed',
+            currentTurnIndex,
+            nowMs: finishedAt,
+            tokensBefore,
+            tokensAfter,
+            thresholdTokens: thresholdInfo.thresholdTokens,
+          });
+          persistAutoCompactSessionStatus(sid, nextStatus, finishedAt);
+          const outcome = compactRes.ok
+            ? 'succeeded'
+            : nextStatus.circuitBroken
+              ? 'circuit_broken'
+              : 'failed';
+          emitBeacon('compact_end', ctx, {
+            compaction: {
+              triggerSource: 'vigil_auto',
+              outcome,
+              ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+              ...(tokensAfter !== undefined ? { tokensAfter } : {}),
+              thresholdTokens: thresholdInfo.thresholdTokens,
+              durationMs,
+            },
+          });
+        } catch {
+          /* fail-open: 自动整理绝不阻断或弄挂已完成的无头回合 */
+        } finally {
+          autoCompactInFlightSessions.delete(sid);
+        }
+      })();
+    } catch {
+      return undefined;
+    }
+  };
 
   const sendSoftPiMessage = (customType, content, sendOptions) => {
     if (typeof pi.sendMessage !== 'function') return false;
@@ -4757,6 +5990,20 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     }
   };
 
+  const deliverSoftSteeringConsumed = (consumed) => {
+    const { content, loadedAttachmentPaths } = buildSteeringPiMessageParts(
+      consumed.formattedHookMessage,
+      consumed.attachments,
+    );
+    const sent = sendSoftPiMessage('vigil-headless-steering', content, {
+      deliverAs: 'steer',
+    });
+    if (sent && loadedAttachmentPaths.length > 0) {
+      cleanupManagedSteeringAttachments(loadedAttachmentPaths, steeringBaseOptions.homeDir);
+    }
+    return sent;
+  };
+
   const tryFlushSoftSteeringLive = (ctx) => {
     try {
       if (typeof pi.sendMessage !== 'function') return false;
@@ -4770,9 +6017,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
         nowMs: nowMsFn(),
       });
       if (!consumed) return false;
-      return sendSoftPiMessage('vigil-headless-steering', consumed.formattedHookMessage, {
-        deliverAs: 'steer',
-      });
+      return deliverSoftSteeringConsumed(consumed);
     } catch {
       return false;
     }
@@ -4840,6 +6085,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
 
   safeOn(pi, 'before_agent_start', (event, ctx) => {
     const sid = sessionIdOf(ctx);
+    autoCompactPendingTurnBump.add(sid);
     startSteeringPoller(ctx);
     if (parentSessionIdOf() !== undefined) {
       const detected = extractPiSubagentType(event?.systemPrompt);
@@ -5019,9 +6265,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
           nowMs: nowMsFn(),
         });
         if (consumed) {
-          sendSoftPiMessage('vigil-headless-steering', consumed.formattedHookMessage, {
-            deliverAs: 'steer',
-          });
+          deliverSoftSteeringConsumed(consumed);
         }
       };
 
@@ -5294,12 +6538,16 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   });
 
   safeOn(pi, 'session_before_compact', (event, ctx) => {
+    const sid = sessionIdOf(ctx);
+    if (autoCompactInFlightSessions.has(sid)) return;
     emitBeacon('compact_start', ctx, {
       stopReason: clip(event?.reason),
     });
   });
 
   safeOn(pi, 'session_compact', (_event, ctx) => {
+    const sid = sessionIdOf(ctx);
+    if (autoCompactInFlightSessions.has(sid)) return;
     emitBeacon('compact_end', ctx, {});
   });
 
@@ -5311,10 +6559,20 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   });
 
   safeOn(pi, 'agent_settled', (event, ctx) => {
-    stopSteeringPoller(sessionIdOf(ctx));
+    const sid = sessionIdOf(ctx);
+    stopSteeringPoller(sid);
+    const pendingCompact = maybeStartPiAutoCompact(event, ctx);
+    if (pendingCompact && typeof pendingCompact.then === 'function') {
+      return pendingCompact.finally(() => {
+        emitBeacon('agent_settled', ctx, {
+          stopReason: event?.aborted === true ? 'aborted' : 'settled',
+        });
+      });
+    }
     emitBeacon('agent_settled', ctx, {
       stopReason: event?.aborted === true ? 'aborted' : 'settled',
     });
+    return undefined;
   });
 
   safeOn(pi, 'session_shutdown', (event, ctx) => {
@@ -5328,5 +6586,9 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     sessionHandbookHinted.delete(sid);
     piLargeReadLedger.delete(sid);
     piErrorLoopState.delete(sid);
+    autoCompactInFlightSessions.delete(sid);
+    autoCompactMemoryStates.delete(sid);
+    autoCompactTurnCounts.delete(sid);
+    autoCompactPendingTurnBump.delete(sid);
   });
 }

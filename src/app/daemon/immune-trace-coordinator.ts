@@ -39,7 +39,7 @@ const MAX_LOOP_SESSION_STATES = 256;
 const RECENT_UNVERIFIED_STOP_DEDUP_MS = 15_000;
 const SHADOW_LOOP_DEDUP_WINDOW_MS = 5 * 60_000;
 const INCONCLUSIVE_SETTLE_MIN_AGE_MS = 60_000;
-const DEFAULT_ORPHAN_COUNTERFACTUAL_MIN_AGE_MS = 10 * 60_000;
+const DEFAULT_ORPHAN_COUNTERFACTUAL_MIN_AGE_MS = 30 * 60_000;
 const DAY_MS = 86_400_000;
 
 export interface ImmuneTraceCoordinatorOptions {
@@ -67,6 +67,7 @@ export interface SettlePendingCounterfactualsInput {
   readonly nextUserPromptText?: string;
   readonly waveSettled?: boolean;
   readonly nowMs?: number;
+  readonly orphanMinAgeMs?: number;
 }
 
 export interface SettleAgedPendingCounterfactualsInput {
@@ -726,10 +727,11 @@ export class ImmuneTraceCoordinator {
 
         if (result.status === 'inconclusive') {
           const hasNewPrompt = latestFollowUpPrompt !== undefined;
-          const settledLongEnough =
-            input.waveSettled === true && nowMs - trace.timestamp >= INCONCLUSIVE_SETTLE_MIN_AGE_MS;
+          const orphanMinAgeMs =
+            input.orphanMinAgeMs ?? DEFAULT_ORPHAN_COUNTERFACTUAL_MIN_AGE_MS;
+          const agedOutAsOrphan = nowMs - trace.timestamp >= orphanMinAgeMs;
 
-          if (settledLongEnough || hasNewPrompt) {
+          if (hasNewPrompt || agedOutAsOrphan) {
             if (this.store.updateCounterfactual(trace.traceId, result)) {
               settledCount += 1;
             }
@@ -758,7 +760,7 @@ export class ImmuneTraceCoordinator {
         input?.orphanMinAgeMs ?? DEFAULT_ORPHAN_COUNTERFACTUAL_MIN_AGE_MS;
       const limit = input?.limit ?? 50;
       const pending = this.store.listPendingCounterfactuals({
-        olderThanMs: nowMs - INCONCLUSIVE_SETTLE_MIN_AGE_MS,
+        olderThanMs: nowMs - Math.min(INCONCLUSIVE_SETTLE_MIN_AGE_MS, orphanMinAgeMs),
         limit,
       });
       if (pending.length === 0) {
@@ -817,10 +819,13 @@ export class ImmuneTraceCoordinator {
               : {}),
             evaluatedAt: nowMs,
           });
-          if (
-            result.status === 'confirmed_waste' ||
-            result.status === 'self_recovered' ||
-            result.status === 'inconclusive'
+          if (result.status === 'confirmed_waste' || result.status === 'self_recovered') {
+            if (this.store.updateCounterfactual(trace.traceId, result)) {
+              settledCount += 1;
+            }
+          } else if (
+            result.status === 'inconclusive' &&
+            (latestFollowUpPrompt !== undefined || nowMs - trace.timestamp >= orphanMinAgeMs)
           ) {
             if (this.store.updateCounterfactual(trace.traceId, result)) {
               settledCount += 1;
@@ -892,6 +897,22 @@ export class ImmuneTraceCoordinator {
           continue;
         }
         const started = startedByCallId.get(fact.callId);
+        if (
+          !fact.isError &&
+          started !== undefined &&
+          (started.category === 'mutate' || isFileMutationToolName(started.tool))
+        ) {
+          loopState = recordShadowLoopOutcome({
+            ...(loopState === undefined ? {} : { state: loopState }),
+            kind: 'file_mutated',
+            nowMs: fact.ts || nowMs,
+            sessionId: input.sessionId,
+            ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
+            agent: input.agent,
+            ...(input.projectKey !== undefined ? { projectKey: input.projectKey } : {}),
+          }).nextState;
+          continue;
+        }
         const command = nonEmpty(started?.command);
         if (command === undefined) {
           continue;

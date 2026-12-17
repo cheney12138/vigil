@@ -1,8 +1,8 @@
 import type {
   ActionStartedFact,
+  ExternalTaskContext,
   FactEvent,
   LifecycleState,
-  MulticaIssueContext,
   ProcessProbeResult,
   SemanticAnnotation,
   SessionProjection,
@@ -14,7 +14,7 @@ import type {
   SessionEnginePort,
   TerminalRoutingHint,
 } from '../../ports/index.js';
-import { resolveProjectNameFromCwd } from '../../domain/multica.js';
+import { resolveProjectNameFromCwd } from '../../domain/external-task.js';
 import { humanizeToolInfo } from '../../domain/turn-projector.js';
 
 export const DEFAULT_STALL_TIMEOUT_MS = 150_000;
@@ -105,10 +105,10 @@ export interface SessionRecord {
   nativeConfirmProbeCallId?: string;
   /** 普通命令首次探针返回 `not_found` 的 callKey，需等待二次确认以排除刚结束尚未落盘的短命令。 */
   pendingConfirmFirstNotFoundCallKey?: string;
-  multicaIssue?: MulticaIssueContext;
-  multicaResolveInFlight?: boolean;
-  multicaResolvedAt?: number;
-  multicaResolvedKey?: string;
+  externalTask?: ExternalTaskContext;
+  externalTaskResolveInFlight?: boolean;
+  externalTaskResolvedAt?: number;
+  externalTaskResolvedKey?: string;
   terminal?: TerminalRoutingHint;
 }
 

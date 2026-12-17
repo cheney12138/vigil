@@ -1,24 +1,27 @@
 import type {
   AgentTopologyTree,
+  AutoCompactReceipt,
   DeliveryReceipt,
   DeliveryVerdict,
   EpisodePhase,
   EvidenceLevel,
+  ExternalTaskContext,
+  ExternalTaskNode,
   FileChangeSummary,
   FileConflictDetail,
   GuardrailAlert,
   GuardrailCode,
   HealthLevel,
   LifecycleState,
-  MulticaIssueContext,
-  MulticaIssueNode,
   NotchDotTone,
   NotchPillState,
   PendingHeadlessSteeringSummary,
   PlanStepItem,
+  ResolvedContextBudget,
   RuleAlert,
   RuleAlertCode,
   SemanticAnnotation,
+  SessionAutoCompactStatus,
   SessionDiskFootprint,
   SessionHygieneReport,
   SessionHygieneSuppressionInput,
@@ -47,17 +50,22 @@ import type {
 } from './types.js';
 import {
   cleanPromptText,
+  clipText,
   extractWorkerRoleTitle,
   sanitizeWorkerDisplayTitle,
 } from './prompt-cleaner.js';
 import {
-  deriveMulticaContextFromFacts,
-  extractMulticaWorkspaceRefFromText,
+  deriveExternalTaskContextFromFacts,
+  extractExternalTaskWorkspaceRefFromText,
+  formatExternalTaskWorkspaceId,
+  isExternalTaskWorkspaceId,
+  isGenericExternalTaskPromptSummary,
   isNoiseProjectSegment,
-  parseMulticaWorkdirPath,
+  listExternalTaskProviders,
+  parseExternalTaskWorkdirPath,
   resolveProjectNameFromCwd,
   resolveWorkspaceOwnership,
-} from './multica.js';
+} from './external-task.js';
 import { humanizeToolInfo, stripLeadingCdPrefix } from './turn-projector.js';
 import { detectExecutionSurface, resolveWaveSteeringCapabilities } from './headless-control.js';
 import { isNoiseFilePath } from './code-change-analyzer.js';
@@ -128,7 +136,7 @@ export interface WorkWaveSessionInput {
   readonly activeTool?: WorkWaveActiveToolInput;
   readonly waitingPrompt?: string;
   readonly stalledDiagnosis?: StalledCommandDiagnosis;
-  readonly multicaIssue?: MulticaIssueContext;
+  readonly externalTask?: ExternalTaskContext;
   readonly projection: SessionProjection;
 }
 
@@ -152,6 +160,8 @@ export interface WorkWaveOptions {
   readonly idleWindowMs?: number;
   /** 顶层工作区数量上限（忙碌工作区不裁剪），默认 4。 */
   readonly maxWorkspaces?: number;
+  /** 可选：用户固定（Pin）的工作区 ID 集合（永不被空闲窗口或数量上限裁剪）。 */
+  readonly pinnedWorkspaceIds?: ReadonlySet<string>;
   /** 可选：由外部只读适配器采样注入的按 cwd 归类的 Git 工作区真值（纯数据，无 I/O）。 */
   readonly gitTruthByCwd?: ReadonlyMap<string, WorkspaceGitInput>;
   /** 可选：由外部策略适配器评估注入的按 cwd 归类的声明式仓库红线与交付契约结果（纯数据，无 I/O）。 */
@@ -174,6 +184,14 @@ export interface WorkWaveOptions {
   readonly coldCacheAlertEnabled?: boolean;
   /** 可选：按 sessionId 归类的用户静默/误报/冷却输入（纯数据，无 I/O）。 */
   readonly hygieneSuppressionMap?: ReadonlyMap<string, SessionHygieneSuppressionInput>;
+  /** 可选：按 waveId 归类的自动整理回执（纯数据，无 I/O）。 */
+  readonly autoCompactReceiptByWaveId?: ReadonlyMap<string, AutoCompactReceipt>;
+  /** 可选：按 sessionId 归类的最新自动整理回执（纯数据，无 I/O）。 */
+  readonly autoCompactReceiptBySessionId?: ReadonlyMap<string, AutoCompactReceipt>;
+  /** 可选：按 sessionId 归类的上下文预算解析结果（纯数据，无 I/O）。 */
+  readonly contextBudgetBySessionId?: ReadonlyMap<string, ResolvedContextBudget>;
+  /** 可选：按 sessionId 归类的自动整理熔断状态快照（纯数据，无 I/O）。 */
+  readonly autoCompactStatusBySessionId?: ReadonlyMap<string, SessionAutoCompactStatus>;
 }
 
 const DEFAULT_WAVE_GAP_MS = 5 * 60 * 1000;
@@ -322,7 +340,7 @@ function mergeEvidenceLevels(levels: readonly EvidenceLevel[]): EvidenceLevel {
   return 'static_only';
 }
 
-function scoreIssueNodeOwnership(node: MulticaIssueNode): number {
+function scoreIssueNodeOwnership(node: ExternalTaskNode): number {
   let score = 0;
   if (node.ownership === 'mine' || node.ownership === 'others') {
     score += 4;
@@ -335,13 +353,13 @@ function scoreIssueNodeOwnership(node: MulticaIssueNode): number {
 }
 
 function mergeIssueTreeNodes(
-  baseTree: readonly MulticaIssueNode[] | undefined,
-  contexts: readonly (MulticaIssueContext | undefined)[],
-): readonly MulticaIssueNode[] | undefined {
+  baseTree: readonly ExternalTaskNode[] | undefined,
+  contexts: readonly (ExternalTaskContext | undefined)[],
+): readonly ExternalTaskNode[] | undefined {
   if (baseTree === undefined || baseTree.length === 0) {
     return baseTree;
   }
-  const candidatesByNodeId = new Map<string, MulticaIssueNode[]>();
+  const candidatesByNodeId = new Map<string, ExternalTaskNode[]>();
   for (const ctx of contexts) {
     if (ctx?.issueTree === undefined) continue;
     for (const node of ctx.issueTree) {
@@ -397,7 +415,7 @@ function mergeIssueTreeNodes(
   return changed ? merged : baseTree;
 }
 
-function scoreMulticaContext(ctx: MulticaIssueContext): number {
+function scoreExternalTaskContext(ctx: ExternalTaskContext): number {
   let score = 0;
   if (ctx.issueTree !== undefined && ctx.issueTree.length > 0) {
     score += 1000 + ctx.issueTree.length * 10;
@@ -415,14 +433,14 @@ function scoreMulticaContext(ctx: MulticaIssueContext): number {
   return score;
 }
 
-function pickBestMulticaContext(
-  contexts: readonly (MulticaIssueContext | undefined)[],
-): MulticaIssueContext | undefined {
-  let best: MulticaIssueContext | undefined;
+function pickBestExternalTaskContext(
+  contexts: readonly (ExternalTaskContext | undefined)[],
+): ExternalTaskContext | undefined {
+  let best: ExternalTaskContext | undefined;
   let bestScore = -1;
   for (const ctx of contexts) {
     if (ctx === undefined) continue;
-    const score = scoreMulticaContext(ctx);
+    const score = scoreExternalTaskContext(ctx);
     if (best === undefined || score > bestScore) {
       best = ctx;
       bestScore = score;
@@ -467,12 +485,12 @@ function pickBestMulticaContext(
   };
 }
 
-function resolveSessionMulticaContext(
+function resolveSessionExternalTaskContext(
   session: WorkWaveSessionInput,
-): MulticaIssueContext | undefined {
-  const existing = session.multicaIssue;
+): ExternalTaskContext | undefined {
+  const existing = session.externalTask;
   if (existing !== undefined && nonEmpty(existing.triggerSummary) !== undefined) {
-    return deriveMulticaContextFromFacts(session.cwd, [], existing);
+    return deriveExternalTaskContextFromFacts(session.cwd, [], existing);
   }
   const promptFacts: UserPromptFact[] = [];
   const turns = session.projection.turns ?? [];
@@ -497,7 +515,7 @@ function resolveSessionMulticaContext(
       text: session.projection.currentTurnPrompt!,
     });
   }
-  return deriveMulticaContextFromFacts(session.cwd, promptFacts, existing);
+  return deriveExternalTaskContextFromFacts(session.cwd, promptFacts, existing);
 }
 
 function isTodoOrBacklogValue(value: string | undefined): boolean {
@@ -512,16 +530,16 @@ function isTodoOrBacklogValue(value: string | undefined): boolean {
 }
 
 function applyLiveIssueTreeStatus(
-  requirement: MulticaIssueContext,
+  requirement: ExternalTaskContext,
   sessions: readonly WorkWaveSessionInput[],
-): MulticaIssueContext {
+): ExternalTaskContext {
   const liveIssueIds = new Set<string>();
   const liveIdentifiers = new Set<string>();
   for (const session of sessions) {
     if (!isRunningState(session.liveState)) continue;
-    const issueId = nonEmpty(session.multicaIssue?.issueId);
+    const issueId = nonEmpty(session.externalTask?.issueId);
     if (issueId !== undefined) liveIssueIds.add(issueId);
-    const identifier = nonEmpty(session.multicaIssue?.identifier);
+    const identifier = nonEmpty(session.externalTask?.identifier);
     if (identifier !== undefined) liveIdentifiers.add(identifier);
   }
   if (liveIssueIds.size === 0 && liveIdentifiers.size === 0) {
@@ -569,19 +587,10 @@ function applyLiveIssueTreeStatus(
   };
 }
 
-function isGenericMulticaPrompt(text: string): boolean {
-  const trimmed = text.trim();
+function externalTaskSubIssueKey(session: WorkWaveSessionInput): string {
   return (
-    trimmed === '处理新指派 Issue 任务' ||
-    trimmed === '处理收件箱里的消息' ||
-    trimmed === '执行 Multica 任务'
-  );
-}
-
-function multicaSubIssueKey(session: WorkWaveSessionInput): string {
-  return (
-    nonEmpty(session.multicaIssue?.issueId) ??
-    nonEmpty(session.multicaIssue?.identifier) ??
+    nonEmpty(session.externalTask?.issueId) ??
+    nonEmpty(session.externalTask?.identifier) ??
     normalizeWorkspaceId(session.cwd, session.sessionId)
   );
 }
@@ -590,7 +599,7 @@ function multicaSubIssueKey(session: WorkWaveSessionInput): string {
  * 同一子 Issue 内按任务目录（`taskShortId/workdir`）再分桶，保留显式 `parentSessionId`
  * 父子关联在同一桶内，避免把不同唤醒轮次揉成 `parallel_wave`。
  */
-function bucketMulticaSubIssueByWorkdir(
+function bucketExternalTaskSubIssueByWorkdir(
   subIssueSessions: readonly WorkWaveSessionInput[],
 ): WorkWaveSessionInput[][] {
   const byId = new Map<string, WorkWaveSessionInput>();
@@ -629,13 +638,13 @@ function bucketMulticaSubIssueByWorkdir(
   return [...buckets.values()];
 }
 
-function resolveMulticaWorkspaceProjectName(
-  requirement: MulticaIssueContext | undefined,
-  ownerIssue: MulticaIssueContext | undefined,
+function resolveExternalTaskWorkspaceProjectName(
+  requirement: ExternalTaskContext | undefined,
+  ownerTask: ExternalTaskContext | undefined,
   cwd: string,
 ): string {
-  const ctx = requirement ?? ownerIssue;
-  const pathInfo = parseMulticaWorkdirPath(cwd);
+  const ctx = requirement ?? ownerTask;
+  const pathInfo = parseExternalTaskWorkdirPath(cwd);
   const rootIdentifier = nonEmpty(ctx?.rootIdentifier);
   if (rootIdentifier !== undefined) return rootIdentifier;
   const identifier = nonEmpty(ctx?.identifier);
@@ -1129,7 +1138,7 @@ function buildWorker(
     inspectedFiles,
     ...(Object.keys(fileLastMutatedAt).length > 0 ? { fileLastMutatedAt } : {}),
     ...(steeringGuidance === undefined ? {} : { steeringGuidance }),
-    ...(session.multicaIssue === undefined ? {} : { multicaIssue: session.multicaIssue }),
+    ...(session.externalTask === undefined ? {} : { externalTask: session.externalTask }),
   };
   if (liveState !== 'stalled') {
     return baseWorker;
@@ -1199,6 +1208,31 @@ function resolveTopologyNowMs(entries: readonly WorkerEntry[], nowMs?: number): 
   return latest;
 }
 
+const TOPOLOGY_LABEL_MAX_CHARS = 40;
+
+function resolveTopologyWorkerLabel(entry: WorkerEntry): string {
+  if (entry.worker.role === 'orchestrator' && isOrchestratorAgent(entry.session.agentType)) {
+    return entry.worker.roleTitle;
+  }
+  const rawSubagentType = nonEmpty(entry.session.subagentType);
+  if (rawSubagentType !== undefined && !GENERIC_SUBAGENT_TYPES.has(rawSubagentType.toLowerCase())) {
+    return (
+      sanitizeWorkerDisplayTitle(rawSubagentType, TOPOLOGY_LABEL_MAX_CHARS) ||
+      clipText(rawSubagentType, TOPOLOGY_LABEL_MAX_CHARS)
+    );
+  }
+  const promptSource =
+    entry.turn?.userPrompt ?? entry.session.projection.currentTurnPrompt ?? '';
+  if (nonEmpty(promptSource) !== undefined || entry.worker.stageTitle !== undefined) {
+    return extractWorkerRoleTitle(
+      promptSource,
+      entry.worker.stageTitle,
+      TOPOLOGY_LABEL_MAX_CHARS,
+    );
+  }
+  return entry.worker.roleTitle;
+}
+
 function buildWaveTopology(input: BuildWaveTopologyInput): AgentTopologyTree | undefined {
   const workers: TopologyWorkerInput[] = input.entries.map((entry) => {
     const parentSessionId =
@@ -1209,7 +1243,7 @@ function buildWaveTopology(input: BuildWaveTopologyInput): AgentTopologyTree | u
       ...(parentSessionId === undefined ? {} : { parentSessionId }),
       ...(entry.worker.role === undefined ? {} : { role: entry.worker.role }),
       agentType: entry.worker.agentType,
-      label: entry.worker.roleTitle,
+      label: resolveTopologyWorkerLabel(entry),
       ...(taskSnippet === undefined ? {} : { taskSnippet }),
       liveState: entry.worker.liveState,
       isRunning: entry.worker.isRunning,
@@ -3016,14 +3050,14 @@ function buildParallelWave(
   const primaryTurn = primary?.turn;
   const primarySourcePath =
     primaryWorker?.sourcePath ?? validSourcePath(sessions[0]?.sourcePath);
-  const waveMultica =
-    primary?.session.multicaIssue ??
-    pickBestMulticaContext(entries.map((entry) => entry.session.multicaIssue));
+  const waveTask =
+    primary?.session.externalTask ??
+    pickBestExternalTaskContext(entries.map((entry) => entry.session.externalTask));
   const rawUserPrompt = primaryWorker?.promptSnippet ?? '';
-  const multicaTitle = nonEmpty(waveMultica?.title);
+  const taskTitle = nonEmpty(waveTask?.title);
   const title =
-    isGenericMulticaPrompt(rawUserPrompt) && multicaTitle !== undefined
-      ? clip(multicaTitle, 60)
+    isGenericExternalTaskPromptSummary(rawUserPrompt) && taskTitle !== undefined
+      ? clip(taskTitle, 60)
       : counts.isRunning
         ? buildRunningWaveTitle(counts.total, completed)
         : buildFinishedWaveTitle(workers);
@@ -3051,10 +3085,17 @@ function buildParallelWave(
         .map((entry) => entry.turn)
         .filter((entryTurn): entryTurn is TurnProjection => entryTurn !== undefined)
     : [];
-  const liveTelemetry = buildWaveLiveTelemetry(
-    parallelTurns,
-    activeParallelTurns.length > 0 ? { contextTurns: activeParallelTurns } : undefined,
-  );
+  const parallelAgentTypeByTurnId = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.turn !== undefined) {
+      parallelAgentTypeByTurnId.set(entry.turn.id, entry.session.agentType);
+    }
+  }
+  const liveTelemetry = buildWaveLiveTelemetry(parallelTurns, {
+    ...(activeParallelTurns.length > 0 ? { contextTurns: activeParallelTurns } : {}),
+    ...(primaryWorker?.agentType === undefined ? {} : { agentType: primaryWorker.agentType }),
+    ...(parallelAgentTypeByTurnId.size === 0 ? {} : { agentTypeByTurnId: parallelAgentTypeByTurnId }),
+  });
   // 已结束的波次不挂告警横幅：昨天的 red 告警不能冒泡到今天。
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     entries,
@@ -3124,7 +3165,7 @@ function buildParallelWave(
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
     ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
-    ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
+    ...(waveTask === undefined ? {} : { externalTask: waveTask }),
     ...(topology === undefined ? {} : { topology }),
   };
 }
@@ -3140,16 +3181,16 @@ function buildSingleTurnWave(
   const promptSnippet = nonEmpty(worker.promptSnippet);
   const stageTitle = nonEmpty(worker.stageTitle);
   const hasAiNarrative = workerHasNarrative(worker);
-  const waveMultica = session.multicaIssue;
-  const multicaTitle = nonEmpty(waveMultica?.title);
+  const waveTask = session.externalTask;
+  const taskTitle = nonEmpty(waveTask?.title);
   // 没有 AI 叙事时绝不复读 userPrompt（同一句话会在卡片内重复 4 次）；只剩「第 N 轮」兜底。
-  // 当 Multica prompt 只是唤醒模板词时，用 Issue title 充实波次 title。
+  // 当外部任务 prompt 只是唤醒模板词时，用任务 title 充实波次 title。
   const title =
     stageTitle ??
     (promptSnippet !== undefined &&
-    isGenericMulticaPrompt(promptSnippet) &&
-    multicaTitle !== undefined
-      ? clip(multicaTitle, 60)
+    isGenericExternalTaskPromptSummary(promptSnippet) &&
+    taskTitle !== undefined
+      ? clip(taskTitle, 60)
       : promptSnippet === undefined
         ? `第 ${turnNumber ?? 1} 轮`
         : '');
@@ -3170,7 +3211,10 @@ function buildSingleTurnWave(
   const planSteps = pickPlanSteps(turn);
   const deliveryReceipt = isStalledAndActive ? undefined : turn?.deliveryReceipt;
   const stopAttribution = isRunning || isStalledAndActive ? undefined : turn?.stopAttribution;
-  const liveTelemetry = turn === undefined ? undefined : buildWaveLiveTelemetry([turn]);
+  const liveTelemetry =
+    turn === undefined
+      ? undefined
+      : buildWaveLiveTelemetry([turn], { agentType: session.agentType });
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     [entry],
     isRunning,
@@ -3253,7 +3297,7 @@ function buildSingleTurnWave(
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
     ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
-    ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
+    ...(waveTask === undefined ? {} : { externalTask: waveTask }),
     ...(topology === undefined ? {} : { topology }),
   };
 }
@@ -3923,14 +3967,14 @@ function buildOrchestratedWave(
   const view = annotationViewFor(orchestrator.projection, turn);
   const cleanedPrompt = cleanPromptText(turn.userPrompt);
   const stageTitle = nonEmpty(view.stageTitle);
-  const waveMultica =
-    orchestrator.multicaIssue ??
-    pickBestMulticaContext(entries.map((entry) => entry.session.multicaIssue));
-  const multicaTitle = nonEmpty(waveMultica?.title);
+  const waveTask =
+    orchestrator.externalTask ??
+    pickBestExternalTaskContext(entries.map((entry) => entry.session.externalTask));
+  const taskTitle = nonEmpty(waveTask?.title);
   const title =
     stageTitle ??
-    (cleanedPrompt === '处理新指派 Issue 任务' && multicaTitle !== undefined
-      ? clip(multicaTitle, 60)
+    (isGenericExternalTaskPromptSummary(cleanedPrompt) && taskTitle !== undefined
+      ? clip(taskTitle, 60)
       : cleanedPrompt.length > 0
         ? clip(cleanedPrompt, MAX_WAVE_TITLE_CHARS)
         : `协作推进 ${childWorkers.length} 个子任务`);
@@ -3949,11 +3993,21 @@ function buildOrchestratedWave(
   const planSteps = pickPlanSteps(turn, entries);
   const deliveryReceipt = hasActiveStalled ? undefined : mergeDeliveryReceipts(entries);
   const stopAttribution = mergeStopAttribution(entries, isRunning, master);
+  const orchAgentTypeByTurnId = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.turn !== undefined) {
+      orchAgentTypeByTurnId.set(entry.turn.id, entry.session.agentType);
+    }
+  }
   const liveTelemetry = buildWaveLiveTelemetry(
     entries
       .map((entry) => entry.turn)
       .filter((entryTurn): entryTurn is TurnProjection => entryTurn !== undefined),
-    { contextTurns: master.turn === undefined ? [] : [master.turn] },
+    {
+      contextTurns: master.turn === undefined ? [] : [master.turn],
+      agentType: orchestrator.agentType,
+      ...(orchAgentTypeByTurnId.size === 0 ? {} : { agentTypeByTurnId: orchAgentTypeByTurnId }),
+    },
   );
   const { activeGuardrail, activeAlertBanner } = resolveWaveGuardrailAndBanner(
     entries,
@@ -4036,7 +4090,7 @@ function buildOrchestratedWave(
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
     ...(liveTelemetry === undefined ? {} : { liveTelemetry }),
-    ...(waveMultica === undefined ? {} : { multicaIssue: waveMultica }),
+    ...(waveTask === undefined ? {} : { externalTask: waveTask }),
     ...(topology === undefined ? {} : { topology }),
   };
 }
@@ -4466,18 +4520,18 @@ function compareWaves(left: WorkWave, right: WorkWave): number {
   return left.id.localeCompare(right.id);
 }
 
-function waveMulticaSubIssueKey(wave: WorkWave): string | undefined {
-  return nonEmpty(wave.multicaIssue?.issueId) ?? nonEmpty(wave.multicaIssue?.identifier);
+function waveExternalTaskSubIssueKey(wave: WorkWave): string | undefined {
+  return nonEmpty(wave.externalTask?.issueId) ?? nonEmpty(wave.externalTask?.identifier);
 }
 
 /**
- * Multica 工作区波次公平裁剪：
+ * 外部任务工作区波次公平裁剪：
  * 保留所有运行中波次，确保每个不同子 Issue 至少保留最新 2 条波次，剩余名额按全局排序补齐。
  */
-function trimMulticaWaves(waves: readonly WorkWave[], maxWaves: number): WorkWave[] {
+function trimExternalTaskWaves(waves: readonly WorkWave[], maxWaves: number): WorkWave[] {
   const distinctIssues = new Set<string>();
   for (const wave of waves) {
-    const key = waveMulticaSubIssueKey(wave);
+    const key = waveExternalTaskSubIssueKey(wave);
     if (key !== undefined) {
       distinctIssues.add(key);
     }
@@ -4492,7 +4546,7 @@ function trimMulticaWaves(waves: readonly WorkWave[], maxWaves: number): WorkWav
       continue;
     }
     keptIndices.add(i);
-    const key = waveMulticaSubIssueKey(wave);
+    const key = waveExternalTaskSubIssueKey(wave);
     if (key !== undefined) {
       issueCounts.set(key, (issueCounts.get(key) ?? 0) + 1);
     }
@@ -4507,7 +4561,7 @@ function trimMulticaWaves(waves: readonly WorkWave[], maxWaves: number): WorkWav
         continue;
       }
       const wave = waves[i]!;
-      const key = waveMulticaSubIssueKey(wave);
+      const key = waveExternalTaskSubIssueKey(wave);
       if (key === undefined) {
         continue;
       }
@@ -4721,12 +4775,16 @@ function buildWorkspaceSummary(
   pendingSteeringBySessionId?: ReadonlyMap<string, PendingHeadlessSteeringSummary>,
   coldCacheAlertEnabled?: boolean,
   hygieneSuppressionMap?: ReadonlyMap<string, SessionHygieneSuppressionInput>,
+  autoCompactReceiptByWaveId?: ReadonlyMap<string, AutoCompactReceipt>,
+  autoCompactReceiptBySessionId?: ReadonlyMap<string, AutoCompactReceipt>,
+  contextBudgetBySessionId?: ReadonlyMap<string, ResolvedContextBudget>,
+  autoCompactStatusBySessionId?: ReadonlyMap<string, SessionAutoCompactStatus>,
 ): WorkspaceSummary {
-  const isMulticaGroup =
-    workspaceId.startsWith('multica:') ||
+  const isExternalTaskGroup =
+    isExternalTaskWorkspaceId(workspaceId) ||
     sessions.some(
       (session) =>
-        session.multicaIssue !== undefined || parseMulticaWorkdirPath(session.cwd) !== undefined,
+        session.externalTask !== undefined || parseExternalTaskWorkdirPath(session.cwd) !== undefined,
     );
   const sessionById = new Map<string, WorkWaveSessionInput>(
     sessions.map((session) => [session.sessionId, session]),
@@ -4741,16 +4799,16 @@ function buildWorkspaceSummary(
   const isOrchestrator = (session: WorkWaveSessionInput): boolean =>
     nonEmpty(session.parentSessionId) === undefined &&
     (isOrchestratorAgent(session.agentType) ||
-      (!isMulticaGroup && parentIdsWithChildren.has(session.sessionId)));
+      (!isExternalTaskGroup && parentIdsWithChildren.has(session.sessionId)));
   const orchestrators = sessions.filter(isOrchestrator).sort(compareSessionPriority);
   const workers = sessions.filter((session) => !isOrchestrator(session));
 
   const waves: WorkWave[] = [];
   if (orchestrators.length === 0) {
-    if (isMulticaGroup) {
+    if (isExternalTaskGroup) {
       const subIssueBuckets = new Map<string, WorkWaveSessionInput[]>();
       for (const session of sessions) {
-        const key = multicaSubIssueKey(session);
+        const key = externalTaskSubIssueKey(session);
         const bucket = subIssueBuckets.get(key);
         if (bucket === undefined) {
           subIssueBuckets.set(key, [session]);
@@ -4759,7 +4817,7 @@ function buildWorkspaceSummary(
         }
       }
       for (const subIssueSessions of subIssueBuckets.values()) {
-        for (const workdirBucket of bucketMulticaSubIssueByWorkdir(subIssueSessions)) {
+        for (const workdirBucket of bucketExternalTaskSubIssueByWorkdir(subIssueSessions)) {
           for (const cluster of clusterByTime(workdirBucket, waveGapMs)) {
             waves.push(...buildWavesForCluster(cluster, maxWaves, nowMs));
           }
@@ -4804,8 +4862,8 @@ function buildWorkspaceSummary(
   waves.sort(compareWaves);
   const settledWaves = settleSupersededSameSessionWaves(waves);
 
-  const trimmedWaves = isMulticaGroup
-    ? trimMulticaWaves(settledWaves, maxWaves)
+  const trimmedWaves = isExternalTaskGroup
+    ? trimExternalTaskWaves(settledWaves, maxWaves)
     : settledWaves.slice(0, maxWaves);
   const initialRunningWaves = trimmedWaves.filter((wave) => wave.isRunning);
   const primary = primarySessionOf(sessions);
@@ -4900,7 +4958,7 @@ function buildWorkspaceSummary(
   });
 
   const gitInput = lookupByCwd(gitTruthByCwd, workspaceOwner.cwd, workspaceId);
-  if (isMulticaGroup) {
+  if (isExternalTaskGroup) {
     const reconciledCwds = new Set<string>();
     for (let i = 0; i < enrichedWaves.length; i += 1) {
       const wave = enrichedWaves[i]!;
@@ -5039,12 +5097,15 @@ function buildWorkspaceSummary(
   );
   const seenHygieneSessionIds = new Set<string>();
   const attachedSteeringCwds = new Set<string>();
+  const claimedReceiptSessionIds = new Set<string>();
   for (let i = 0; i < enrichedWaves.length; i += 1) {
     const wave = enrichedWaves[i]!;
     const waveCwd = sessionCwdById.get(wave.primarySessionId) ?? workspaceOwner.cwd;
     const surface = detectExecutionSurface({
       cwd: waveCwd,
-      hasMulticaIssue: wave.multicaIssue !== undefined,
+      hasExternalTask: wave.externalTask !== undefined,
+      externalTaskId: nonEmpty(wave.externalTask?.issueId),
+      orchestrator: nonEmpty(wave.externalTask?.provider),
     });
     const isHeadlessSurface = surface === 'headless_orchestrated';
 
@@ -5071,6 +5132,8 @@ function buildWorkspaceSummary(
       const hygieneTelemetry = hygieneSession?.projection.hygieneTelemetry;
       const footprint = sessionFootprintBySessionId?.get(hygieneSessionId);
       const suppression = hygieneSuppressionMap?.get(hygieneSessionId);
+      const contextBudget = contextBudgetBySessionId?.get(hygieneSessionId);
+      const autoCompactStatus = autoCompactStatusBySessionId?.get(hygieneSessionId);
       if (hygieneTelemetry !== undefined || footprint !== undefined) {
         const congestionRefNowMs =
           nowMs ??
@@ -5092,6 +5155,8 @@ function buildWorkspaceSummary(
           isHeadlessSurface,
           ...(suppression === undefined ? {} : { suppression }),
           coldCacheAlertEnabled: coldCacheAlertEnabled === true,
+          ...(contextBudget === undefined ? {} : { contextBudget }),
+          ...(autoCompactStatus === undefined ? {} : { autoCompactStatus }),
         });
         const suppressed = sessionHygiene.decision?.suppressedReason;
         if (
@@ -5099,9 +5164,22 @@ function buildWorkspaceSummary(
           (sessionHygiene.trashablePaths?.length ?? 0) > 0 ||
           suppressed === 'snoozed_by_user' ||
           suppressed === 'false_positive_muted' ||
-          suppressed === 'post_compaction_grace'
+          suppressed === 'post_compaction_grace' ||
+          suppressed === 'auto_compact_managed'
         ) {
           attachedSessionHygiene = sessionHygiene;
+        }
+      }
+    }
+
+    let attachedAutoCompactReceipt = autoCompactReceiptByWaveId?.get(wave.id);
+    if (attachedAutoCompactReceipt === undefined && autoCompactReceiptBySessionId !== undefined) {
+      const receiptSessionId = nonEmpty(wave.primarySessionId) ?? hygieneSessionId;
+      if (receiptSessionId !== undefined && !claimedReceiptSessionIds.has(receiptSessionId)) {
+        const candidateReceipt = autoCompactReceiptBySessionId.get(receiptSessionId);
+        if (candidateReceipt !== undefined && candidateReceipt.completedAt >= wave.startedAt) {
+          attachedAutoCompactReceipt = candidateReceipt;
+          claimedReceiptSessionIds.add(receiptSessionId);
         }
       }
     }
@@ -5134,6 +5212,9 @@ function buildWorkspaceSummary(
     enrichedWaves[i] = {
       ...wave,
       ...(attachedSessionHygiene === undefined ? {} : { sessionHygiene: attachedSessionHygiene }),
+      ...(attachedAutoCompactReceipt === undefined
+        ? {}
+        : { autoCompactReceipt: attachedAutoCompactReceipt }),
       ...(isHeadlessSurface ? { executionSurface: 'headless_orchestrated' as const } : {}),
       steeringCapabilities,
       ...(pendingHeadlessSteering === undefined ? {} : { pendingHeadlessSteering }),
@@ -5218,35 +5299,35 @@ function buildWorkspaceSummary(
   const steeringGuidance =
     attentionWaves.map((wave) => wave.steeringGuidance).find((value) => value !== undefined);
   const activeAlertBanner = pickWorkspaceBanner(attentionWaves);
-  const rawMulticaRequirement = pickBestMulticaContext(
-    sessions.map((session) => session.multicaIssue),
+  const rawExternalTaskRequirement = pickBestExternalTaskContext(
+    sessions.map((session) => session.externalTask),
   );
-  const multicaRequirement =
-    rawMulticaRequirement === undefined
+  const externalTaskRequirement =
+    rawExternalTaskRequirement === undefined
       ? undefined
-      : applyLiveIssueTreeStatus(rawMulticaRequirement, sessions);
-  const isMulticaWorkspace =
-    workspaceId.startsWith('multica:') ||
-    multicaRequirement !== undefined ||
-    parseMulticaWorkdirPath(workspaceOwner.cwd) !== undefined;
+      : applyLiveIssueTreeStatus(rawExternalTaskRequirement, sessions);
+  const isExternalTaskWorkspace =
+    isExternalTaskWorkspaceId(workspaceId) ||
+    externalTaskRequirement !== undefined ||
+    parseExternalTaskWorkdirPath(workspaceOwner.cwd) !== undefined;
   const hasInteractiveWave = enrichedWaves.some(
     (wave) => wave.executionSurface !== 'headless_orchestrated',
   );
   const workspaceOwnership = resolveWorkspaceOwnership({
-    isMulticaWorkspace,
+    isExternalTaskWorkspace,
     hasInteractiveWave,
-    ...(multicaRequirement === undefined ? {} : { multicaRequirement }),
-    waveIssues: enrichedWaves.map((wave) => wave.multicaIssue),
+    ...(externalTaskRequirement === undefined ? {} : { externalTaskRequirement }),
+    waveTasks: enrichedWaves.map((wave) => wave.externalTask),
   });
   const rawOwnerProjectName = nonEmpty(workspaceOwner.projectName);
   const safeOwnerProjectName =
     rawOwnerProjectName !== undefined && !isNoiseProjectSegment(rawOwnerProjectName)
       ? rawOwnerProjectName
       : undefined;
-  const projectName = isMulticaWorkspace
-    ? resolveMulticaWorkspaceProjectName(
-        multicaRequirement,
-        workspaceOwner.multicaIssue,
+  const projectName = isExternalTaskWorkspace
+    ? resolveExternalTaskWorkspaceProjectName(
+        externalTaskRequirement,
+        workspaceOwner.externalTask,
         workspaceOwner.cwd,
       )
     : (safeOwnerProjectName ?? projectNameOf(workspaceOwner.cwd));
@@ -5272,7 +5353,7 @@ function buildWorkspaceSummary(
       : { activeConflictPrompt: workspaceConflictGuardrail.steeringPrompt }),
     ...(gitSummary === undefined ? {} : { gitSummary }),
     ...(baseWorktreeMeta === undefined ? {} : { worktreeMeta: baseWorktreeMeta }),
-    ...(multicaRequirement === undefined ? {} : { multicaRequirement }),
+    ...(externalTaskRequirement === undefined ? {} : { externalTaskRequirement }),
     ownership: workspaceOwnership.ownership,
     ...(workspaceOwnership.ownerName === undefined
       ? {}
@@ -5359,29 +5440,30 @@ function isIdleEmptyShellSession(session: WorkWaveSessionInput): boolean {
 }
 
 /**
- * 顶部工作区收口：忙碌优先、最近活动降序，空闲窗口外的直接丢弃，
- * 再按 `maxWorkspaces` 截断（忙碌工作区永不被裁剪）。
+ * 顶部工作区收口：忙碌/固定优先、最近活动降序，未固定且在空闲窗口外的直接丢弃，
+ * 再按 `maxWorkspaces` 截断（忙碌工作区与固定工作区永不被裁剪）。
  *
- * 全部都过期且没有忙碌项时，保留最新 1 个避免顶部空白。
+ * 全部都过期且没有忙碌/固定项时，保留最新 1 个避免顶部空白。
  */
 function trimWorkspaces(
   summaries: readonly WorkspaceSummary[],
   nowMs: number,
   idleWindowMs: number,
   maxWorkspaces: number,
+  pinnedWorkspaceIds?: ReadonlySet<string>,
 ): WorkspaceSummary[] {
   const cutoff = nowMs - idleWindowMs;
-  const busy: WorkspaceSummary[] = [];
+  const protectedList: WorkspaceSummary[] = [];
   const idle: WorkspaceSummary[] = [];
   for (const summary of summaries) {
-    if (summary.isBusy) {
-      busy.push(summary);
+    if (summary.isBusy || pinnedWorkspaceIds?.has(summary.id) === true) {
+      protectedList.push(summary);
     } else if (summary.lastActivityAt >= cutoff) {
       idle.push(summary);
     }
   }
-  const budget = Math.max(0, maxWorkspaces - busy.length);
-  const kept = [...busy, ...idle.slice(0, budget)];
+  const budget = Math.max(0, maxWorkspaces - protectedList.length);
+  const kept = [...protectedList, ...idle.slice(0, budget)];
   if (kept.length > 0) {
     return kept;
   }
@@ -5564,10 +5646,9 @@ function attachWorktreeRelations(
   });
 }
 
-const SUBAGENT_DELEGATION_SIGNAL_RE =
-  /你是子代理|不碰\s*Multica|\bsubagent\b|子代理任务/iu;
-const MULTICA_REF_ADOPT_WINDOW_MS = 2 * 60 * 60 * 1000;
-const MULTICA_REF_START_TOLERANCE_MS = 60_000;
+const SUBAGENT_DELEGATION_SIGNAL_RE = /你是子代理|\bsubagent\b|子代理任务/iu;
+const EXTERNAL_TASK_REF_ADOPT_WINDOW_MS = 2 * 60 * 60 * 1000;
+const EXTERNAL_TASK_REF_START_TOLERANCE_MS = 60_000;
 const SYSTEM_REPO_DIR_EXCLUSIONS: ReadonlySet<string> = new Set([
   'users',
   'home',
@@ -5585,9 +5666,9 @@ const SYSTEM_REPO_DIR_EXCLUSIONS: ReadonlySet<string> = new Set([
   'unknown',
 ]);
 
-interface MulticaParentIndexEntry {
+interface ExternalTaskParentIndexEntry {
   readonly sessionId: string;
-  readonly multicaIssue: MulticaIssueContext;
+  readonly externalTask: ExternalTaskContext;
   readonly workspaceId?: string;
   readonly taskShortId?: string;
   readonly startedAt: number;
@@ -5596,9 +5677,36 @@ interface MulticaParentIndexEntry {
   readonly isRoot: boolean;
 }
 
-function isPreferredMulticaParent(
-  candidate: MulticaParentIndexEntry,
-  existing: MulticaParentIndexEntry,
+function textMentionsOpaqueWorkdirSegment(text: string): boolean {
+  const lower = text.toLowerCase();
+  for (const parser of listExternalTaskProviders()) {
+    for (const seg of parser.opaqueWorkdirSegments ?? []) {
+      if (seg.length > 0 && lower.includes(seg.toLowerCase())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function textMentionsProviderExclusion(text: string): boolean {
+  const lower = text.toLowerCase();
+  for (const parser of listExternalTaskProviders()) {
+    const label = parser.providerLabel.trim().toLowerCase();
+    const pid = parser.provider.trim().toLowerCase();
+    if (
+      (label.length > 0 && (lower.includes(`不碰 ${label}`) || lower.includes(`不碰${label}`))) ||
+      (pid.length > 0 && (lower.includes(`不碰 ${pid}`) || lower.includes(`不碰${pid}`)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPreferredExternalTaskParent(
+  candidate: ExternalTaskParentIndexEntry,
+  existing: ExternalTaskParentIndexEntry,
 ): boolean {
   if (candidate.isRoot !== existing.isRoot) {
     return candidate.isRoot;
@@ -5627,14 +5735,14 @@ function extractRepoDirNameFromCwd(cwd: string): string | undefined {
 }
 
 function findUniquePrefixMatch(
-  entries: readonly MulticaParentIndexEntry[],
+  entries: readonly ExternalTaskParentIndexEntry[],
   refTaskShortId: string,
-): MulticaParentIndexEntry | undefined {
+): ExternalTaskParentIndexEntry | undefined {
   if (refTaskShortId.length < 6) {
     return undefined;
   }
   const matchedTaskIds = new Set<string>();
-  let winner: MulticaParentIndexEntry | undefined;
+  let winner: ExternalTaskParentIndexEntry | undefined;
   for (const entry of entries) {
     const entryTaskId = entry.taskShortId;
     if (entryTaskId === undefined) {
@@ -5642,7 +5750,7 @@ function findUniquePrefixMatch(
     }
     if (entryTaskId.startsWith(refTaskShortId) || refTaskShortId.startsWith(entryTaskId)) {
       matchedTaskIds.add(entryTaskId);
-      if (winner === undefined || isPreferredMulticaParent(entry, winner)) {
+      if (winner === undefined || isPreferredExternalTaskParent(entry, winner)) {
         winner = entry;
       }
     }
@@ -5650,37 +5758,41 @@ function findUniquePrefixMatch(
   return matchedTaskIds.size === 1 ? winner : undefined;
 }
 
-function adoptMulticaWorkspaceRefSubagents(
+function adoptExternalTaskWorkspaceRefSubagents(
   sessions: readonly WorkWaveSessionInput[],
 ): WorkWaveSessionInput[] {
-  const parentEntries: MulticaParentIndexEntry[] = [];
-  const byPairKey = new Map<string, MulticaParentIndexEntry>();
-  const byTaskShortId = new Map<string, MulticaParentIndexEntry>();
-  const entriesByWorkspaceId = new Map<string, MulticaParentIndexEntry[]>();
+  const parentEntries: ExternalTaskParentIndexEntry[] = [];
+  const byPairKey = new Map<string, ExternalTaskParentIndexEntry>();
+  const byTaskShortId = new Map<string, ExternalTaskParentIndexEntry>();
+  const entriesByWorkspaceId = new Map<string, ExternalTaskParentIndexEntry[]>();
 
   for (const session of sessions) {
-    const pathInfo = parseMulticaWorkdirPath(session.cwd);
-    if (session.multicaIssue === undefined && pathInfo === undefined) {
+    const pathInfo = parseExternalTaskWorkdirPath(session.cwd);
+    if (session.externalTask === undefined && pathInfo === undefined) {
       continue;
     }
-    const multicaIssue: MulticaIssueContext | undefined =
-      session.multicaIssue ??
+    const externalTask: ExternalTaskContext | undefined =
+      session.externalTask ??
       (pathInfo === undefined
         ? undefined
         : {
+            provider: pathInfo.provider,
+            ...(pathInfo.providerLabel === undefined
+              ? {}
+              : { providerLabel: pathInfo.providerLabel }),
             workspaceId: pathInfo.workspaceId,
             taskShortId: pathInfo.taskShortId,
             issueId: '',
             ...(pathInfo.subRepo === undefined ? {} : { targetRepo: pathInfo.subRepo }),
           });
-    if (multicaIssue === undefined) {
+    if (externalTask === undefined) {
       continue;
     }
-    const workspaceId = (nonEmpty(multicaIssue.workspaceId) ?? pathInfo?.workspaceId)?.toLowerCase();
-    const taskShortId = (nonEmpty(multicaIssue.taskShortId) ?? pathInfo?.taskShortId)?.toLowerCase();
-    const entry: MulticaParentIndexEntry = {
+    const workspaceId = (nonEmpty(externalTask.workspaceId) ?? pathInfo?.workspaceId)?.toLowerCase();
+    const taskShortId = (nonEmpty(externalTask.taskShortId) ?? pathInfo?.taskShortId)?.toLowerCase();
+    const entry: ExternalTaskParentIndexEntry = {
       sessionId: session.sessionId,
-      multicaIssue,
+      externalTask,
       ...(workspaceId === undefined ? {} : { workspaceId }),
       ...(taskShortId === undefined ? {} : { taskShortId }),
       startedAt: session.projection.turns[0]?.startedAt ?? session.lastActivityAt,
@@ -5693,13 +5805,13 @@ function adoptMulticaWorkspaceRefSubagents(
     if (workspaceId !== undefined && taskShortId !== undefined) {
       const pairKey = `${workspaceId}/${taskShortId}`;
       const prev = byPairKey.get(pairKey);
-      if (prev === undefined || isPreferredMulticaParent(entry, prev)) {
+      if (prev === undefined || isPreferredExternalTaskParent(entry, prev)) {
         byPairKey.set(pairKey, entry);
       }
     }
     if (taskShortId !== undefined) {
       const prev = byTaskShortId.get(taskShortId);
-      if (prev === undefined || isPreferredMulticaParent(entry, prev)) {
+      if (prev === undefined || isPreferredExternalTaskParent(entry, prev)) {
         byTaskShortId.set(taskShortId, entry);
       }
     }
@@ -5717,7 +5829,7 @@ function adoptMulticaWorkspaceRefSubagents(
     return [...sessions];
   }
 
-  const byWorkspaceId = new Map<string, MulticaParentIndexEntry>();
+  const byWorkspaceId = new Map<string, ExternalTaskParentIndexEntry>();
   for (const [wsId, entries] of entriesByWorkspaceId) {
     const busyEntries = entries.filter((entry) => entry.isBusy);
     const pool = busyEntries.length > 0 ? busyEntries : entries;
@@ -5727,7 +5839,7 @@ function adoptMulticaWorkspaceRefSubagents(
     }
     let winner = pool[0]!;
     for (let i = 1; i < pool.length; i += 1) {
-      if (isPreferredMulticaParent(pool[i]!, winner)) {
+      if (isPreferredExternalTaskParent(pool[i]!, winner)) {
         winner = pool[i]!;
       }
     }
@@ -5735,7 +5847,7 @@ function adoptMulticaWorkspaceRefSubagents(
   }
 
   return sessions.map((session) => {
-    if (session.multicaIssue !== undefined || parseMulticaWorkdirPath(session.cwd) !== undefined) {
+    if (session.externalTask !== undefined || parseExternalTaskWorkdirPath(session.cwd) !== undefined) {
       return session;
     }
 
@@ -5762,9 +5874,9 @@ function adoptMulticaWorkspaceRefSubagents(
       candidateTexts.push(filePath);
     }
 
-    let matchedParent: MulticaParentIndexEntry | undefined;
+    let matchedParent: ExternalTaskParentIndexEntry | undefined;
     for (const text of candidateTexts) {
-      const ref = extractMulticaWorkspaceRefFromText(text);
+      const ref = extractExternalTaskWorkspaceRefFromText(text);
       if (ref === undefined) {
         continue;
       }
@@ -5793,35 +5905,42 @@ function adoptMulticaWorkspaceRefSubagents(
     const allPromptText = promptSegments.join('\n');
     const hasSubagentSignal =
       SUBAGENT_DELEGATION_SIGNAL_RE.test(allPromptText) ||
+      textMentionsProviderExclusion(allPromptText) ||
       nonEmpty(session.subagentType) !== undefined;
 
     const sessionStartedAt = turns[0]?.startedAt ?? session.lastActivityAt;
     const isTimeAligned =
-      sessionStartedAt >= matchedParent.startedAt - MULTICA_REF_START_TOLERANCE_MS &&
-      Math.abs(session.lastActivityAt - matchedParent.lastActivityAt) <= MULTICA_REF_ADOPT_WINDOW_MS;
+      sessionStartedAt >= matchedParent.startedAt - EXTERNAL_TASK_REF_START_TOLERANCE_MS &&
+      Math.abs(session.lastActivityAt - matchedParent.lastActivityAt) <=
+        EXTERNAL_TASK_REF_ADOPT_WINDOW_MS;
     const hasCompactCommand = /(?:^|\s)\/compact(?:\s|$)/iu.test(allPromptText);
     const hasMultiTurnUnrelated =
       turns.length >= 3 &&
-      !turns.every((turn) => /multica_workspaces|子代理|subagent/iu.test(turn.userPrompt));
+      !turns.every(
+        (turn) =>
+          extractExternalTaskWorkspaceRefFromText(turn.userPrompt) !== undefined ||
+          textMentionsOpaqueWorkdirSegment(turn.userPrompt) ||
+          /子代理|subagent/iu.test(turn.userPrompt),
+      );
     const isFreshDelegatedSession = isTimeAligned && !hasCompactCommand && !hasMultiTurnUnrelated;
 
     if (!hasSubagentSignal && !isFreshDelegatedSession) {
       return session;
     }
 
-    const parentTargetRepo = nonEmpty(matchedParent.multicaIssue.targetRepo);
+    const parentTargetRepo = nonEmpty(matchedParent.externalTask.targetRepo);
     const validParentTargetRepo =
       parentTargetRepo !== undefined && !isNoiseProjectSegment(parentTargetRepo)
         ? parentTargetRepo
         : undefined;
     const inheritedTargetRepo = validParentTargetRepo ?? extractRepoDirNameFromCwd(session.cwd);
-    const inheritedIssue: MulticaIssueContext = {
-      ...matchedParent.multicaIssue,
+    const inheritedTask: ExternalTaskContext = {
+      ...matchedParent.externalTask,
       ...(inheritedTargetRepo === undefined ? {} : { targetRepo: inheritedTargetRepo }),
     };
     return {
       ...session,
-      multicaIssue: inheritedIssue,
+      externalTask: inheritedTask,
       parentSessionId: nonEmpty(session.parentSessionId) ?? matchedParent.sessionId,
     };
   });
@@ -5879,10 +5998,10 @@ export function buildWorkspaceSummaries(
     filteredSessions = sessions;
   }
   const rawEnrichedSessions = filteredSessions.map((session) => {
-    const multicaCtx = resolveSessionMulticaContext(session);
-    return multicaCtx === undefined ? session : { ...session, multicaIssue: multicaCtx };
+    const taskCtx = resolveSessionExternalTaskContext(session);
+    return taskCtx === undefined ? session : { ...session, externalTask: taskCtx };
   });
-  const enrichedSessions = adoptMulticaWorkspaceRefSubagents(rawEnrichedSessions);
+  const enrichedSessions = adoptExternalTaskWorkspaceRefSubagents(rawEnrichedSessions);
   const sessionById = new Map<string, WorkWaveSessionInput>(
     enrichedSessions.map((session) => [session.sessionId, session]),
   );
@@ -5893,17 +6012,17 @@ export function buildWorkspaceSummaries(
 
   const workspaceIdBySessionId = new Map<string, string>();
   const computeOwnWorkspaceId = (session: WorkWaveSessionInput): string => {
-    const multicaCtx = session.multicaIssue;
-    const pathInfo = parseMulticaWorkdirPath(session.cwd);
-    if (multicaCtx !== undefined || pathInfo !== undefined) {
+    const taskCtx = session.externalTask;
+    const pathInfo = parseExternalTaskWorkdirPath(session.cwd);
+    if (taskCtx !== undefined || pathInfo !== undefined) {
       const rootKey =
-        nonEmpty(multicaCtx?.rootIdentifier) ??
-        nonEmpty(multicaCtx?.rootIssueId) ??
-        nonEmpty(multicaCtx?.identifier) ??
-        nonEmpty(multicaCtx?.issueId) ??
+        nonEmpty(taskCtx?.rootIdentifier) ??
+        nonEmpty(taskCtx?.rootIssueId) ??
+        nonEmpty(taskCtx?.identifier) ??
+        nonEmpty(taskCtx?.issueId) ??
         pathInfo?.taskShortId ??
         session.sessionId;
-      return `multica:${rootKey}`;
+      return formatExternalTaskWorkspaceId(taskCtx?.provider ?? pathInfo?.provider, rootKey);
     }
     return (
       findParentOrchestratorWorkspaceId(session, windowsByCwd, sortedOrchCwds, sessionById) ??
@@ -5956,6 +6075,10 @@ export function buildWorkspaceSummaries(
         options?.pendingSteeringBySessionId,
         options?.coldCacheAlertEnabled,
         options?.hygieneSuppressionMap,
+        options?.autoCompactReceiptByWaveId,
+        options?.autoCompactReceiptBySessionId,
+        options?.contextBudgetBySessionId,
+        options?.autoCompactStatusBySessionId,
       ),
     );
   }
@@ -5973,7 +6096,7 @@ export function buildWorkspaceSummaries(
   const finalSummaries =
     nowMs === undefined
       ? summaries
-      : trimWorkspaces(summaries, nowMs, idleWindowMs, maxWorkspaces);
+      : trimWorkspaces(summaries, nowMs, idleWindowMs, maxWorkspaces, options?.pinnedWorkspaceIds);
 
   return attachWorktreeRelations(finalSummaries, options?.gitTruthByCwd);
 }

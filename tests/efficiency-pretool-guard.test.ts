@@ -19,6 +19,10 @@ import {
   isSlicedRead,
   recordEfficiencyToolOutcomeSync,
 } from '../src/app/efficiency-pretool-guard.js';
+import {
+  runUnifiedPostToolPipeline,
+  runUnifiedPreToolPipeline,
+} from '../src/app/hooks/unified-hook-pipeline.js';
 // @ts-expect-error -- JS/untyped Pi extension with @ts-nocheck
 import agentPulseBeacon, {
   isPreventRepeatLargeReadEnabledSync as isPiRepeatReadEnabledSync,
@@ -296,85 +300,121 @@ describe('evaluateEfficiencyPreToolGuard — 慢命令与大文件 cat 拦截', 
 });
 
 // ============================================================================
-// 3. 重复报错死循环刹车
+// 3. 慢命令收敛与重复报错统一收口至 shadow_loop_breaker
 // ============================================================================
 
-describe('evaluateEfficiencyPreToolGuard — 重复报错死循环刹车', () => {
-  it('连续失败 2 次后拦停第 3 次并复位逃生舱（第 4 次放行）；中间改文件会重置计数', async () => {
+describe('evaluateEfficiencyPreToolGuard — 重复报错统一收口至 shadow_loop_breaker', () => {
+  it('evaluateEfficiencyPreToolGuard 不再拦截重复报错（收敛为纯慢搜索/大文件），由 unified pipeline 的 shadow_loop_breaker 统一拦截并提供逃生舱与改码重置', async () => {
     const dir = await makeTempDir();
     const stateDir = path.join(dir, 'state');
+    const homeDir = path.join(dir, 'home');
+    const dbPath = path.join(dir, 'trace.db');
+    const emptyPolicy: AgentPulsePolicy = { version: 1, commandGuards: [], codeRules: [] };
 
-    const baseOpts = {
+    const effOpts = {
       agent: 'claude-code',
-      sessionId: 'sess-loop',
+      sessionId: 'sess-loop-eff-noop',
       cwd: dir,
       guardStateDir: stateDir,
       preventRunawayCommandEnabled: true,
     };
 
-    // 连续失败 2 次
+    // evaluateEfficiencyPreToolGuard 本身不再记录或拦截 errorLoop
     recordEfficiencyToolOutcomeSync({
-      ...baseOpts,
+      ...effOpts,
       toolName: 'bash',
       toolInput: { command: 'npm test' },
       isError: true,
       nowMs: 2_000_000,
     });
     recordEfficiencyToolOutcomeSync({
-      ...baseOpts,
+      ...effOpts,
       toolName: 'bash',
       toolInput: { command: 'npm test' },
       isError: true,
       nowMs: 2_005_000,
     });
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...effOpts,
+        toolName: 'bash',
+        toolInput: { command: 'npm test' },
+        nowMs: 2_010_000,
+      }).decision,
+    ).toBe('allow');
 
-    // 第 3 次被刹车
-    const third = evaluateEfficiencyPreToolGuard({
-      ...baseOpts,
+    // 通过 unified pipeline 由 shadow_loop_breaker 统一执行未改代码 2 次后拦停第 3 次 + 逃生舱放行第 4 次
+    const pipelineOpts = {
+      agent: 'claude-code',
+      sessionId: 'sess-loop-unified',
+      cwd: dir,
+      homeDir,
+      guardStateDir: stateDir,
+      dbPath,
+      policy: emptyPolicy,
+      dangerousCommandGuardEnabled: false,
+      preventRepeatLargeReadEnabled: false,
+      preventRunawayCommandEnabled: true,
+    };
+
+    for (let i = 0; i < 2; i += 1) {
+      runUnifiedPostToolPipeline({
+        ...pipelineOpts,
+        toolName: 'bash',
+        toolInput: { command: 'npm test' },
+        isError: true,
+        nowMs: 2_000_000 + i * 5000,
+      });
+    }
+
+    const third = runUnifiedPreToolPipeline({
+      ...pipelineOpts,
       toolName: 'bash',
       toolInput: { command: 'npm test' },
+      command: 'npm test',
       nowMs: 2_010_000,
     });
     expect(third.decision).toBe('deny');
-    expect(third.ruleId).toBe('efficiency_error_loop_brake');
+    expect(third.denyRuleId).toBe('shadow_loop_breaker');
 
     // 第 4 次逃生舱放行
-    const fourth = evaluateEfficiencyPreToolGuard({
-      ...baseOpts,
+    const fourth = runUnifiedPreToolPipeline({
+      ...pipelineOpts,
       toolName: 'bash',
       toolInput: { command: 'npm test' },
+      command: 'npm test',
       nowMs: 2_015_000,
     });
     expect(fourth.decision).toBe('allow');
 
-    // 重新连错 2 次，然后调用写文件工具，后续执行放行
-    recordEfficiencyToolOutcomeSync({
-      ...baseOpts,
+    // 重新连错 2 次后修改文件，未改代码计数被重置，后续执行放行
+    runUnifiedPostToolPipeline({
+      ...pipelineOpts,
       toolName: 'bash',
-      toolInput: { command: 'npm run build' },
+      toolInput: { command: 'npm run check' },
       isError: true,
       nowMs: 2_020_000,
     });
-    recordEfficiencyToolOutcomeSync({
-      ...baseOpts,
+    runUnifiedPostToolPipeline({
+      ...pipelineOpts,
       toolName: 'bash',
-      toolInput: { command: 'npm run build' },
+      toolInput: { command: 'npm run check' },
       isError: true,
       nowMs: 2_025_000,
     });
+    runUnifiedPostToolPipeline({
+      ...pipelineOpts,
+      toolName: 'edit_file',
+      toolInput: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' },
+      isError: false,
+      nowMs: 2_026_000,
+    });
     expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'edit_file',
-        toolInput: { file_path: 'src/a.ts', content: 'fixed' },
-        nowMs: 2_026_000,
-      }).decision,
-    ).toBe('allow');
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
+      runUnifiedPreToolPipeline({
+        ...pipelineOpts,
         toolName: 'bash',
-        toolInput: { command: 'npm run build' },
+        toolInput: { command: 'npm run check' },
+        command: 'npm run check',
         nowMs: 2_027_000,
       }).decision,
     ).toBe('allow');

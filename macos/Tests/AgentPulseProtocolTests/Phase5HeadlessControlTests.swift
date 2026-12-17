@@ -219,7 +219,7 @@ final class Phase5HeadlessControlTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: MulticaIssueContext(issueId: "issue-123", identifier: "MUL-42", title: "修复问题"),
+            externalTask: ExternalTaskContext(issueId: "issue-123", identifier: "MUL-42", title: "修复问题"),
             hasAiNarrative: nil
         )
         XCTAssertTrue(multicaWave.isHeadlessOrchestrated)

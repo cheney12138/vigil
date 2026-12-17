@@ -1330,4 +1330,58 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
         XCTAssertEqual(WaveCard.resolveStatusKind(for: settledWithStaleAmberGuardrail), .verifiedPass)
         XCTAssertFalse(WaveCard.shouldShowUnifiedRunningAlerts(for: settledWithStaleAmberGuardrail))
     }
+
+    @MainActor
+    func testMoreActionsMenuExposesManualAiDiagnosisAndDismissedNarrativeState() throws {
+        let settledWithAction = try decodeWave("""
+        {
+          "id": "w-settled-diagnose",
+          "mode": "single_turn",
+          "isRunning": false,
+          "actionCount": 3,
+          "summary": "旧缓存结论：完成了重构",
+          "decisionNote": "旧关注点：记得补测",
+          "hasRealAiNarrative": true,
+          "agentTypes": ["antigravity"]
+        }
+        """)
+        let settledEmpty = try decodeWave("""
+        {
+          "id": "w-settled-empty",
+          "mode": "single_turn",
+          "isRunning": false,
+          "actionCount": 0,
+          "agentTypes": ["antigravity"]
+        }
+        """)
+
+        // 已结束且可解读的波次也应展示 `···` 入口以承载按需 AI 解读；无动作且无干预能力时不展示
+        XCTAssertTrue(WaveCard.shouldShowMoreActionsTrigger(for: settledWithAction, canDiagnose: true))
+        XCTAssertFalse(WaveCard.shouldShowMoreActionsTrigger(for: settledEmpty, canDiagnose: false))
+
+        let store = PulseStore()
+        XCTAssertFalse(store.isAiNarrativeDismissed(for: settledWithAction))
+
+        store.dismissAiNarrative(for: settledWithAction)
+        XCTAssertTrue(store.isAiNarrativeDismissed(for: settledWithAction))
+
+        // 当用户主动重新解读产出新文案（签名变化）时，自动重新展示
+        let refreshedWave = try decodeWave("""
+        {
+          "id": "w-settled-diagnose",
+          "mode": "single_turn",
+          "isRunning": false,
+          "actionCount": 4,
+          "summary": "新解读：校验已全部通过",
+          "decisionNote": "可直接验收",
+          "hasRealAiNarrative": true,
+          "agentTypes": ["antigravity"]
+        }
+        """)
+        XCTAssertFalse(store.isAiNarrativeDismissed(for: refreshedWave))
+
+        // 手动清除隐藏标记也能重新显示原解读
+        store.clearDismissedAiNarrative(for: settledWithAction.id)
+        XCTAssertFalse(store.isAiNarrativeDismissed(for: settledWithAction))
+    }
 }

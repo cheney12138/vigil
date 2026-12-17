@@ -74,7 +74,7 @@ final class SessionHygieneTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: nil,
             sessionHygiene: sessionHygiene
@@ -952,7 +952,7 @@ final class SessionHygieneTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: nil,
             sessionHygiene: hygiene
@@ -1249,7 +1249,7 @@ final class SessionHygieneTests: XCTestCase {
                 policyViolations: nil,
                 historicalTrap: nil,
                 stopAttribution: nil,
-                multicaIssue: nil,
+                externalTask: nil,
                 hasAiNarrative: false,
                 liveTelemetry: nil,
                 sessionHygiene: hygiene
@@ -1725,7 +1725,7 @@ final class SessionHygieneTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: highTelemetry,
             sessionHygiene: runningHygiene

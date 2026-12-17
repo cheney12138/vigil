@@ -21,7 +21,7 @@
  *   d) 收敛空行与多余空白。
  */
 
-import { parseMulticaPromptMeta } from './multica.js';
+import { parseExternalTaskPromptMeta } from './external-task.js';
 
 const MAX_CLEAN_CHARS = 400;
 /** 角色标题的显示上限（字）；超过就退化到首句截断。 */
@@ -83,7 +83,9 @@ const ROLE_SENTENCE_PATTERN =
 const LOCATION_ROLE_PATTERN = /^你在[\s\S]{0,240}?(?:负责|担任|承担)[：:，,]?\s*([^\n]{2,160})/u;
 const ROLE_KEYWORD_PATTERN =
   /(?:实现者|实施者|适配者|优化者|修复者|测试者|工程师|负责人|专家|审查者|审阅者|开发者|助手|执行者|代理者)/u;
-const PUNCT_EDGE_PATTERN = /^[\s,，、:：;；。.…\-—–|>》*#]+|[\s,，、:：;；。.…\-—–|]+$/gu;
+const PUNCT_EDGE_PATTERN = /^[\s,，、:：;；。.…\-—–|>》*#]+|[\s,，、:：;；。.\-—–|]+$/gu;
+const ASCII_WORD_CHAR_PATTERN = /[A-Za-z0-9]/u;
+const CLIP_TRAILING_SEPARATOR_PATTERN = /[\s,，、:：;；\-—–|·]+$/u;
 /** 编号/项目符号前缀：`1.` `2、` `- ` `• ` `## ` —— 展示时只是噪声。 */
 const LIST_PREFIX_PATTERN = /^\s*(?:\d+[.)、]|[-*•·]|#+)\s*/u;
 const ASSIGNMENT_PREFIX_PATTERN = /^(?:你是|请你作为|你负责|请负责)\s*(?:[:：,，]\s*)?/u;
@@ -109,27 +111,75 @@ function collapseWhitespace(text: string): string {
   return text.replace(/\s+/gu, ' ').trim();
 }
 
-/** 按「字」截断（不做 CJK 宽度换算：这两处上限都是给人眼的粗略护栏）。 */
-function clipText(text: string, max: number): string {
+/**
+ * 按「字」截断，并在落点处于 ASCII 字母/数字单词内部时回退到词边界再补 `…`
+ * （仅当回退后仍保留有意义长度时回退，避免把整行削空）。
+ */
+export function clipText(text: string, max: number): string {
   const trimmed = text.trim();
+  if (max <= 0) {
+    return '';
+  }
   if (trimmed.length <= max) {
     return trimmed;
   }
-  return `${trimmed.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+  const cutIndex = Math.max(0, max - 1);
+  if (cutIndex === 0) {
+    return '…';
+  }
+  const leftChar = trimmed[cutIndex - 1] ?? '';
+  const rightChar = trimmed[cutIndex] ?? '';
+  if (ASCII_WORD_CHAR_PATTERN.test(leftChar) && ASCII_WORD_CHAR_PATTERN.test(rightChar)) {
+    let wordStart = cutIndex - 1;
+    while (wordStart > 0 && ASCII_WORD_CHAR_PATTERN.test(trimmed[wordStart - 1] ?? '')) {
+      wordStart -= 1;
+    }
+    const rolledBack = trimmed
+      .slice(0, wordStart)
+      .replace(CLIP_TRAILING_SEPARATOR_PATTERN, '')
+      .trimEnd();
+    const minKeep = CJK_PATTERN.test(rolledBack)
+      ? 2
+      : Math.min(4, Math.max(2, Math.floor(cutIndex / 3)));
+    if (rolledBack.length >= minKeep) {
+      return `${rolledBack}…`;
+    }
+  }
+  const rawHead = trimmed.slice(0, cutIndex);
+  const cleanHead = rawHead.replace(CLIP_TRAILING_SEPARATOR_PATTERN, '').trimEnd();
+  return `${cleanHead.length > 0 ? cleanHead : rawHead.trimEnd()}…`;
 }
 
 /** 英文按词边界截断，避免出现 `Implement the WaveWor…` 这种断词。 */
 function clipWords(text: string, max: number): string {
   const trimmed = text.trim();
+  if (max <= 0) {
+    return '';
+  }
   if (trimmed.length <= max) {
     return trimmed;
   }
-  const head = trimmed.slice(0, Math.max(0, max - 1));
-  const lastSpace = head.lastIndexOf(' ');
-  if (lastSpace >= 8) {
-    return `${head.slice(0, lastSpace).trimEnd()}…`;
+  const cutIndex = Math.max(0, max - 1);
+  if (cutIndex === 0) {
+    return '…';
   }
-  return `${head.trimEnd()}…`;
+  const head = trimmed.slice(0, cutIndex);
+  const leftChar = trimmed[cutIndex - 1] ?? '';
+  const rightChar = trimmed[cutIndex] ?? '';
+  if (!/\s/u.test(leftChar) && !/\s/u.test(rightChar)) {
+    const lastSpace = head.lastIndexOf(' ');
+    if (lastSpace >= 8) {
+      const clean = head
+        .slice(0, lastSpace)
+        .replace(CLIP_TRAILING_SEPARATOR_PATTERN, '')
+        .trimEnd();
+      if (clean.length >= 6) {
+        return `${clean}…`;
+      }
+    }
+  }
+  const cleanHead = head.replace(CLIP_TRAILING_SEPARATOR_PATTERN, '').trimEnd();
+  return `${cleanHead.length > 0 ? cleanHead : head.trimEnd()}…`;
 }
 
 function stripListPrefix(text: string): string {
@@ -443,9 +493,9 @@ export function cleanPromptText(raw: string): string {
   if (stripped.trim().length === 0) {
     return '';
   }
-  const multica = parseMulticaPromptMeta(stripped);
-  if (multica?.triggerSummary !== undefined && multica.triggerSummary.length > 0) {
-    return clipText(sanitizePromptImages(multica.triggerSummary), MAX_CLEAN_CHARS);
+  const externalTask = parseExternalTaskPromptMeta(stripped);
+  if (externalTask?.triggerSummary !== undefined && externalTask.triggerSummary.length > 0) {
+    return clipText(sanitizePromptImages(externalTask.triggerSummary), MAX_CLEAN_CHARS);
   }
   const framed = stripSystemFraming(stripped);
   const role = framed.trim().length > 0
@@ -537,23 +587,28 @@ export function sanitizeWorkerDisplayTitle(title: string, maxChars = 24): string
  * 优先级：已通过内核校验的 L2 `stageTitle`（本来就是人写的短标题）> prompt 里的中文角色使命
  * > prompt 首句 > 兜底「并行子任务」。
  */
-export function extractWorkerRoleTitle(prompt: string, stageTitle?: string): string {
+export function extractWorkerRoleTitle(
+  prompt: string,
+  stageTitle?: string,
+  maxChars = MAX_ROLE_CHARS,
+): string {
+  const limit = maxChars > 0 ? maxChars : MAX_ROLE_CHARS;
   const stage = collapseWhitespace(stageTitle ?? '').replace(PUNCT_EDGE_PATTERN, '');
-  if (stage.length >= 2 && stage.length <= MAX_ROLE_CHARS) {
-    const sanitizedStage = sanitizeWorkerDisplayTitle(stage, MAX_ROLE_CHARS);
+  if (stage.length >= 2 && stage.length <= limit) {
+    const sanitizedStage = sanitizeWorkerDisplayTitle(stage, limit);
     return sanitizedStage.length > 0 ? sanitizedStage : FALLBACK_ROLE_TITLE;
   }
 
   const cleaned = cleanPromptText(prompt);
   if (cleaned.length === 0) {
     if (stage.length > 0) {
-      const sanitizedStage = sanitizeWorkerDisplayTitle(stage, MAX_ROLE_CHARS);
+      const sanitizedStage = sanitizeWorkerDisplayTitle(stage, limit);
       return sanitizedStage.length > 0 ? normalizeRole(sanitizedStage) : FALLBACK_ROLE_TITLE;
     }
     return FALLBACK_ROLE_TITLE;
   }
-  if (cleaned.length <= MAX_ROLE_CHARS) {
-    const sanitized = sanitizeWorkerDisplayTitle(cleaned, MAX_ROLE_CHARS);
+  if (cleaned.length <= limit) {
+    const sanitized = sanitizeWorkerDisplayTitle(cleaned, limit);
     return normalizeRole(sanitized.length > 0 ? sanitized : cleaned);
   }
 
@@ -563,13 +618,13 @@ export function extractWorkerRoleTitle(prompt: string, stageTitle?: string): str
     extractLocationRoleCore(prompt) ??
     extractLocationRoleCore(cleaned);
   if (role !== undefined && role.length > 0) {
-    return normalizeRole(sanitizeWorkerDisplayTitle(role, MAX_ROLE_CHARS));
+    return normalizeRole(sanitizeWorkerDisplayTitle(role, limit));
   }
 
   const joined = stripListPrefix(cleaned);
   const clause = stripListPrefix(takeFirstSentence(joined));
   const candidate = clause.length > 0 ? clause : joined;
-  return normalizeRole(sanitizeWorkerDisplayTitle(candidate, MAX_ROLE_CHARS));
+  return normalizeRole(sanitizeWorkerDisplayTitle(candidate, limit));
 }
 
 /** 标题首尾不带标点（`📎 [截图]. 样式没做好.` => `📎 [截图]. 样式没做好`）。 */
@@ -614,7 +669,10 @@ function stripInlineMarkdown(line: string): string {
  * 纯确定性字符串手术：链接还原成文本、剥 Markdown 装饰、过滤空行，
  * 取前 1~2 行有效人话用 `；` 衔接，最多 110 字。没有有效内容返回空串。
  */
-export function summarizeAssistantNote(raw: string): string {
+export function summarizeAssistantNote(
+  raw: string,
+  maxChars: number = MAX_ASSISTANT_SUMMARY_CHARS,
+): string {
   const source = typeof raw === 'string' ? raw : '';
   if (source.trim().length === 0) {
     return '';
@@ -649,5 +707,5 @@ export function summarizeAssistantNote(raw: string): string {
   if (lines.length === 0) {
     return '';
   }
-  return clipText(lines.join('；'), MAX_ASSISTANT_SUMMARY_CHARS);
+  return clipText(lines.join('；'), maxChars);
 }

@@ -678,7 +678,7 @@ final class Phase7NotifyTests: XCTestCase {
             store: store,
             accessibilityMonitor: accessibilityMonitor,
             loginItemModel: loginItemModel,
-            initialTab: .automation
+            initialTab: .islandScreen
         )
         .frame(width: 900, height: 720)
         .environment(\.colorScheme, .dark)
@@ -835,7 +835,7 @@ final class Phase7NotifyTests: XCTestCase {
             store: store,
             accessibilityMonitor: AccessibilityTrustMonitor(),
             loginItemModel: LoginItemStatusModel(),
-            initialTab: .automation
+            initialTab: .islandScreen
         )
         .frame(width: 900, height: 960)
         .environment(\.colorScheme, .dark)

@@ -149,6 +149,9 @@ final class StatusBarPopoverController: NSObject {
     private var measuredContentHeight: CGFloat = 432
     private var currentSettledFrame: NSRect = .zero
     private var presentationGeneration: UInt64 = 0
+    private var hasPrewarmed: Bool = false
+    private var prewarmDismissTask: Task<Void, Never>?
+    private var needsShadowInvalidationOnOpenEnd: Bool = false
 
     private var activeAnimation: WindowAnimationKind?
     private var animationStartTimestamp: CFTimeInterval?
@@ -181,6 +184,7 @@ final class StatusBarPopoverController: NSObject {
 
     deinit {
         displayLink?.invalidate()
+        prewarmDismissTask?.cancel()
         if let globalClickMonitor {
             NSEvent.removeMonitor(globalClickMonitor)
         }
@@ -203,6 +207,45 @@ final class StatusBarPopoverController: NSObject {
 
     // MARK: - Public Lifecycle
 
+    /// 启动后静默预热：提前完成 SwiftUI 首帧建树、精准高度测量、Metal 着色器与 WindowServer 阴影缓存，
+    /// 随后立即 `orderOut`，消除重启后第一次点开菜单栏面板时的冷启动掉帧。
+    func prewarm(relativeTo button: NSStatusBarButton? = nil) {
+        guard !Self.isRunningTests, !hasPrewarmed, !isShown else { return }
+        hasPrewarmed = true
+
+        let targetPanel = ensurePanel()
+        if let button, let buttonWindow = button.window {
+            lastAnchorButtonFrame = buttonWindow.frame
+            lastAnchorScreenFrame = buttonWindow.screen?.visibleFrame
+                ?? NSScreen.screens.first(where: { $0.frame.intersects(buttonWindow.frame) })?.visibleFrame
+                ?? NSScreen.main?.visibleFrame
+        } else if let fallbackScreen = NSScreen.main ?? NSScreen.screens.first {
+            let visible = fallbackScreen.visibleFrame
+            lastAnchorButtonFrame = NSRect(x: visible.maxX - 80, y: visible.maxY, width: 28, height: 24)
+            lastAnchorScreenFrame = visible
+        }
+
+        hostingView?.layoutSubtreeIfNeeded()
+        if let fitHeight = hostingView?.fittingSize.height, fitHeight >= 200 {
+            measuredContentHeight = fitHeight
+        }
+
+        let warmupFrame = currentTargetFrame(contentHeight: measuredContentHeight)
+        targetPanel.ignoresMouseEvents = true
+        targetPanel.alphaValue = 0.0
+        targetPanel.setFrame(warmupFrame, display: true)
+        targetPanel.orderFrontRegardless()
+        targetPanel.displayIfNeeded()
+
+        prewarmDismissTask?.cancel()
+        prewarmDismissTask = Task { @MainActor [weak self, weak targetPanel] in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard let self, let targetPanel, !Task.isCancelled, !self.isShown else { return }
+            targetPanel.orderOut(nil)
+            targetPanel.alphaValue = 1.0
+        }
+    }
+
     func toggle(relativeTo button: NSStatusBarButton) {
         if isShown {
             close()
@@ -212,6 +255,11 @@ final class StatusBarPopoverController: NSObject {
     }
 
     func show(relativeTo button: NSStatusBarButton) {
+        prewarmDismissTask?.cancel()
+        prewarmDismissTask = nil
+        hasPrewarmed = true
+        needsShadowInvalidationOnOpenEnd = false
+
         let targetPanel = ensurePanel()
         let wasClosingVisible: Bool = {
             if case .closing = activeAnimation, targetPanel.isVisible {
@@ -285,6 +333,7 @@ final class StatusBarPopoverController: NSObject {
             initialFrame.origin.y += startOffsetY
             targetPanel.alphaValue = startAlpha
             targetPanel.setFrame(initialFrame, display: true)
+            targetPanel.displayIfNeeded()
             targetPanel.invalidateShadow()
             targetPanel.orderFrontRegardless()
 
@@ -395,6 +444,10 @@ final class StatusBarPopoverController: NSObject {
             if elapsed >= StatusBarPopoverMotion.openTotalDuration {
                 panel.alphaValue = 1.0
                 panel.setFrameOrigin(currentSettledFrame.origin)
+                if needsShadowInvalidationOnOpenEnd {
+                    needsShadowInvalidationOnOpenEnd = false
+                    panel.invalidateShadow()
+                }
                 stopWindowAnimation()
             }
 
@@ -481,13 +534,13 @@ final class StatusBarPopoverController: NSObject {
             return
         }
 
-        // 若正在播入场微弹动画，保留当前弹性偏移并立即同步高度，避免与动画打架。
+        // 若正在播入场微弹动画，保留当前弹性偏移并静默同步高度，把阴影重算推迟到落定帧避免中途掉帧。
         if case .opening = activeAnimation {
             let currentOffsetY = panel.frame.origin.y - previousSettled.origin.y
             var adjusted = targetFrame
             adjusted.origin.y += currentOffsetY
-            panel.setFrame(adjusted, display: true)
-            panel.invalidateShadow()
+            panel.setFrame(adjusted, display: false)
+            needsShadowInvalidationOnOpenEnd = true
             return
         }
 

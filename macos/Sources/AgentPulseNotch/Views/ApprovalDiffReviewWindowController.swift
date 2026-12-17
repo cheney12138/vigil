@@ -45,11 +45,11 @@ enum ApprovalProjectNameSanitizer {
             if !ownerName.isEmpty, ownerName.lowercased() != "workdir" {
                 return ownerName
             }
-            if let rootId = owner.multicaRequirement?.rootIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let rootId = owner.externalTaskRequirement?.rootIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rootId.isEmpty {
                 return rootId
             }
-            if let id = owner.multicaRequirement?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let id = owner.externalTaskRequirement?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
                !id.isEmpty {
                 return id
             }
@@ -98,6 +98,7 @@ final class ApprovalDiffReviewSession {
     var target: ApprovalGitDiffTarget?
     var snapshot: ApprovalRepoDiffSnapshot?
     var originalPathByDisplayPath: [String: String] = [:]
+    var waveTargetRepo: String? = nil
     var isLoading: Bool = false
     var selectedFilePath: String?
     var feedbackDraft: String = ""
@@ -306,6 +307,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         session.request = request
         session.target = target
         session.originalPathByDisplayPath = [:]
+        session.waveTargetRepo = nil
         session.isSubmitting = false
         session.isWindowVisible = true
 
@@ -352,6 +354,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         silentRisk: SilentRiskReport? = nil,
         initialSelectedPath: String? = nil,
         waveStartedAt: Double? = nil,
+        targetRepo: String? = nil,
         store: PulseStore,
         onCopyHandoff: (() -> Void)? = nil
     ) {
@@ -380,6 +383,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         session.request = nil
         session.target = nil
         session.originalPathByDisplayPath = [:]
+        session.waveTargetRepo = targetRepo?.trimmingCharacters(in: .whitespacesAndNewlines)
         session.feedbackDraft = ""
         session.isFeedbackComposerVisible = false
         session.isCommandExpanded = false
@@ -424,7 +428,12 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         case .approval(let request, let target):
             loadApprovalSnapshot(requestId: request.requestId, target: target)
         case .waveReview(_, _, let workspaceCwd, let changes, _, _, let waveStartedAt, _):
-            loadWaveDiffSnapshot(workspaceCwd: workspaceCwd, changes: changes, waveStartedAt: waveStartedAt)
+            loadWaveDiffSnapshot(
+                workspaceCwd: workspaceCwd,
+                changes: changes,
+                waveStartedAt: waveStartedAt,
+                targetRepo: session.waveTargetRepo
+            )
         case nil:
             if let target = session.target, let requestId = session.request?.requestId {
                 loadApprovalSnapshot(requestId: requestId, target: target)
@@ -464,7 +473,8 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
     private func loadWaveDiffSnapshot(
         workspaceCwd: String,
         changes: [FileChangeSummary],
-        waveStartedAt: Double? = nil
+        waveStartedAt: Double? = nil,
+        targetRepo: String? = nil
     ) {
         loadTask?.cancel()
         loadGeneration += 1
@@ -474,7 +484,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         let repoDisplayName = Self.meaningfulRepoDisplayName(from: trimmedCwd)
         let filteredChanges = changes.filter { !WaveCodeChangesSection.isTemporaryPath($0.path) }
 
-        guard !trimmedCwd.isEmpty, !filteredChanges.isEmpty else {
+        guard !trimmedCwd.isEmpty, (!filteredChanges.isEmpty || waveStartedAt != nil) else {
             session.originalPathByDisplayPath = [:]
             session.selectedFilePath = nil
             session.snapshot = ApprovalRepoDiffSnapshot(
@@ -496,43 +506,48 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         session.isLoading = true
 
         loadTask = Task { @MainActor [weak self] in
-            let loadedEntries: [(index: Int, originalPath: String, item: ApprovalChangedFileItem)] = await withTaskGroup(
-                of: (Int, String, ApprovalChangedFileItem).self
-            ) { group in
-                for (index, change) in cappedChanges.enumerated() {
-                    group.addTask {
-                        let preview = await FileDiffReader.loadDiff(
-                            cwd: trimmedCwd,
-                            filePath: change.path,
-                            maxLines: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile,
-                            committedAfterEpochMs: waveStartedAt
-                        )
-                        let resolvedPath = preview.relativePath.isEmpty ? change.path : preview.relativePath
-                        let isReadOnlyPreview = !preview.isUntracked
-                            && preview.addedCount == 0
-                            && preview.removedCount == 0
-                            && preview.lines.first?.kind == .meta
-                            && (preview.lines.first?.text.contains("只读内容预览") == true)
-                        let addedCount = isReadOnlyPreview ? max(0, change.addedLines) : preview.addedCount
-                        let removedCount = isReadOnlyPreview ? max(0, change.removedLines) : preview.removedCount
-                        let statusCode = isReadOnlyPreview ? "P" : (preview.isUntracked ? "??" : "M")
-                        let item = ApprovalChangedFileItem(
-                            relativePath: resolvedPath,
-                            statusCode: statusCode,
-                            addedCount: addedCount,
-                            removedCount: removedCount,
-                            preview: preview
-                        )
-                        return (index, change.path, item)
+            let loadedEntries: [(index: Int, originalPath: String, item: ApprovalChangedFileItem)]
+            if cappedChanges.isEmpty {
+                loadedEntries = []
+            } else {
+                loadedEntries = await withTaskGroup(
+                    of: (Int, String, ApprovalChangedFileItem).self
+                ) { group in
+                    for (index, change) in cappedChanges.enumerated() {
+                        group.addTask {
+                            let preview = await FileDiffReader.loadDiff(
+                                cwd: trimmedCwd,
+                                filePath: change.path,
+                                maxLines: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile,
+                                committedAfterEpochMs: waveStartedAt
+                            )
+                            let resolvedPath = preview.relativePath.isEmpty ? change.path : preview.relativePath
+                            let isReadOnlyPreview = !preview.isUntracked
+                                && preview.addedCount == 0
+                                && preview.removedCount == 0
+                                && preview.lines.first?.kind == .meta
+                                && (preview.lines.first?.text.contains("只读内容预览") == true)
+                            let addedCount = isReadOnlyPreview ? max(0, change.addedLines) : preview.addedCount
+                            let removedCount = isReadOnlyPreview ? max(0, change.removedLines) : preview.removedCount
+                            let statusCode = isReadOnlyPreview ? "P" : (preview.isUntracked ? "??" : "M")
+                            let item = ApprovalChangedFileItem(
+                                relativePath: resolvedPath,
+                                statusCode: statusCode,
+                                addedCount: addedCount,
+                                removedCount: removedCount,
+                                preview: preview
+                            )
+                            return (index, change.path, item)
+                        }
                     }
-                }
 
-                var collected: [(Int, String, ApprovalChangedFileItem)] = []
-                collected.reserveCapacity(cappedChanges.count)
-                for await entry in group {
-                    collected.append(entry)
+                    var collected: [(Int, String, ApprovalChangedFileItem)] = []
+                    collected.reserveCapacity(cappedChanges.count)
+                    for await entry in group {
+                        collected.append(entry)
+                    }
+                    return collected.sorted { $0.0 < $1.0 }
                 }
-                return collected.sorted { $0.0 < $1.0 }
             }
 
             guard !Task.isCancelled,
@@ -543,48 +558,113 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
 
             let activeEntries = loadedEntries.filter { !$0.item.preview.lines.isEmpty }
             let activeItems = activeEntries.map(\.item)
-            var originalPathMap: [String: String] = [:]
-            originalPathMap.reserveCapacity(activeEntries.count)
-            for entry in activeEntries {
-                originalPathMap[entry.item.relativePath] = entry.originalPath
+            if !activeItems.isEmpty {
+                var originalPathMap: [String: String] = [:]
+                originalPathMap.reserveCapacity(activeEntries.count)
+                for entry in activeEntries {
+                    originalPathMap[entry.item.relativePath] = entry.originalPath
+                }
+                self.session.originalPathByDisplayPath = originalPathMap
+
+                let omittedCount = loadedEntries.count - activeEntries.count
+                let adjustedTotalFileCount = filteredChanges.count > cappedChanges.count
+                    ? max(activeItems.count, totalCount - omittedCount)
+                    : activeItems.count
+
+                let snapshot = ApprovalRepoDiffSnapshot(
+                    repoPath: trimmedCwd,
+                    repoDisplayName: repoDisplayName,
+                    scopeLabel: "本轮代码改动",
+                    commitSummary: nil,
+                    files: activeItems,
+                    emptyReason: nil,
+                    totalFileCount: adjustedTotalFileCount,
+                    maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+                )
+                self.session.snapshot = snapshot
+                self.session.selectedFilePath = Self.resolveSelectedWaveFilePath(
+                    requestedInitialPath: requestedInitialPath,
+                    items: activeItems,
+                    originalPathByDisplayPath: originalPathMap
+                )
+                self.session.isLoading = false
+                return
             }
-            self.session.originalPathByDisplayPath = originalPathMap
 
-            let omittedCount = loadedEntries.count - activeEntries.count
-            let adjustedTotalFileCount = filteredChanges.count > cappedChanges.count
-                ? max(activeItems.count, totalCount - omittedCount)
-                : activeItems.count
+            let fallback = await FileDiffReader.loadWaveRepoDiffFallback(
+                workspaceCwd: trimmedCwd,
+                targetRepo: targetRepo,
+                committedAfterEpochMs: waveStartedAt,
+                maxFiles: ApprovalDiffReviewSession.fullLoadMaxFiles,
+                maxLinesPerFile: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+            )
 
-            let snapshot = ApprovalRepoDiffSnapshot(
+            guard !Task.isCancelled,
+                  self.loadGeneration == capturedGeneration else {
+                return
+            }
+
+            if let fallback, !fallback.files.isEmpty {
+                self.session.originalPathByDisplayPath = fallback.fullPathsByDisplayPath
+                let snapshot = ApprovalRepoDiffSnapshot(
+                    repoPath: fallback.repoRoot,
+                    repoDisplayName: Self.meaningfulRepoDisplayName(from: fallback.repoRoot),
+                    scopeLabel: fallback.scopeLabel,
+                    commitSummary: fallback.commitSummary,
+                    files: fallback.files,
+                    emptyReason: nil,
+                    totalFileCount: fallback.files.count,
+                    maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+                )
+                self.session.snapshot = snapshot
+                self.session.selectedFilePath = Self.resolveSelectedWaveFilePath(
+                    requestedInitialPath: requestedInitialPath,
+                    items: fallback.files,
+                    originalPathByDisplayPath: fallback.fullPathsByDisplayPath
+                )
+                self.session.isLoading = false
+                return
+            }
+
+            self.session.originalPathByDisplayPath = [:]
+            let emptyReason = filteredChanges.isEmpty
+                ? "本轮未检测到可展示的 Git 代码差异（改动可能已清理或未修改仓库文件）"
+                : "当前工作区无有效代码差异（改动可能已还原）"
+            self.session.snapshot = ApprovalRepoDiffSnapshot(
                 repoPath: trimmedCwd,
                 repoDisplayName: repoDisplayName,
                 scopeLabel: "本轮代码改动",
                 commitSummary: nil,
-                files: activeItems,
-                emptyReason: activeItems.isEmpty ? "当前工作区无有效代码差异（改动可能已还原）" : nil,
-                totalFileCount: adjustedTotalFileCount,
+                files: [],
+                emptyReason: emptyReason,
+                totalFileCount: 0,
                 maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
             )
-            self.session.snapshot = snapshot
-
-            if let requested = requestedInitialPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !requested.isEmpty {
-                let normRequested = SilentRiskReviewBucketer.normalizePath(requested)
-                if let matchedEntry = activeEntries.first(where: { entry in
-                    entry.item.relativePath == requested
-                        || entry.originalPath == requested
-                        || SilentRiskReviewBucketer.normalizePath(entry.item.relativePath) == normRequested
-                        || SilentRiskReviewBucketer.normalizePath(entry.originalPath) == normRequested
-                }) {
-                    self.session.selectedFilePath = matchedEntry.item.relativePath
-                } else {
-                    self.session.selectedFilePath = activeItems.first?.relativePath
-                }
-            } else {
-                self.session.selectedFilePath = activeItems.first?.relativePath
-            }
+            self.session.selectedFilePath = nil
             self.session.isLoading = false
         }
+    }
+
+    private static func resolveSelectedWaveFilePath(
+        requestedInitialPath: String?,
+        items: [ApprovalChangedFileItem],
+        originalPathByDisplayPath: [String: String]
+    ) -> String? {
+        guard let requested = requestedInitialPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !requested.isEmpty else {
+            return items.first?.relativePath
+        }
+        let normRequested = SilentRiskReviewBucketer.normalizePath(requested)
+        if let matched = items.first(where: { item in
+            let mappedOriginal = originalPathByDisplayPath[item.relativePath]
+            return item.relativePath == requested
+                || mappedOriginal == requested
+                || SilentRiskReviewBucketer.normalizePath(item.relativePath) == normRequested
+                || (mappedOriginal.map { SilentRiskReviewBucketer.normalizePath($0) == normRequested } ?? false)
+        }) {
+            return matched.relativePath
+        }
+        return items.first?.relativePath
     }
 
     private static func meaningfulRepoDisplayName(from cwd: String) -> String {
@@ -1068,6 +1148,9 @@ struct ApprovalDiffReviewView: View {
         if isApprovalMode {
             return "待提交"
         }
+        if scopeTitle.contains("已提交") {
+            return "已提交"
+        }
         return "本轮改动"
     }
 
@@ -1091,7 +1174,8 @@ struct ApprovalDiffReviewView: View {
                 .fill(PulsePalette.hairline)
                 .frame(height: 1)
 
-            if isApprovalMode {
+            let hasCommitSummary = !(session.snapshot?.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if isApprovalMode || hasCommitSummary {
                 commandAndCommitStrip
 
                 Rectangle()

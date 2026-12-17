@@ -32,7 +32,6 @@ import type {
 } from '../../domain/types.js';
 import {
   evaluateEfficiencyPreToolGuard,
-  recordEfficiencyToolOutcomeSync,
   type EfficiencyPreToolGuardResult,
 } from '../efficiency-pretool-guard.js';
 import {
@@ -802,9 +801,10 @@ export function runUnifiedPreToolPipeline(
 
 /**
  * 统一 PostToolUse 确定性管线：
- * - 命令结果记录（仅 !isError 标记通过，isError 清除旧通过态）与效率报错状态更新；
+ * - 命令结果记录（仅 !isError 标记通过，isError 清除旧通过态）；
  * - 文件改动后登记/失效 skill-runtime 状态（!isError 时）；
- * - 两段式宿主（fileHintsMode: 'stage'）暂存文件触达纸条。
+ * - 两段式宿主（fileHintsMode: 'stage'）暂存文件触达纸条；
+ * - 推进 `immune-shadow-hook` 状态机（shell 结果与文件修改重置未改代码计数）。
  */
 export function runUnifiedPostToolPipeline(
   input: UnifiedPostToolPipelineInput,
@@ -813,24 +813,6 @@ export function runUnifiedPostToolPipeline(
   const ctx = resolveUnifiedHookContext(input);
   const effectiveCwd =
     ctx.canonicalProjectRoot.length > 0 ? ctx.canonicalProjectRoot : ctx.rawCwd;
-
-  if (options.recordEfficiency !== false) {
-    recordEfficiencyToolOutcomeSync({
-      sessionId: ctx.sessionId,
-      cwd: effectiveCwd,
-      toolName: ctx.toolName,
-      toolInput: options.efficiencyToolInput ?? ctx.toolInput,
-      ...(ctx.command === undefined ? {} : { commandOverride: ctx.command }),
-      isError: input.isError,
-      nowMs: ctx.nowMs,
-      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
-      ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
-      ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
-      ...(ctx.preventRunawayCommandEnabled === undefined
-        ? {}
-        : { preventRunawayCommandEnabled: ctx.preventRunawayCommandEnabled }),
-    });
-  }
 
   let skillOutcomeRecorded = false;
   if (effectiveCwd.length > 0) {

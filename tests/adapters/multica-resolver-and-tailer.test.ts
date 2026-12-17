@@ -3,13 +3,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AntigravityLiveTailer } from '../../src/adapters/antigravity/live-tailer.js';
 import { MulticaIssueResolver } from '../../src/adapters/multica/issue-resolver.js';
+import { multicaExternalTaskProvider } from '../../src/adapters/multica/provider.js';
 import { PiLiveTailer } from '../../src/adapters/pi-jsonl/live-tailer.js';
 import { parsePsOutput, probeEntriesForCommand } from '../../src/adapters/process-probe/index.js';
 import { LiveDaemon } from '../../src/app/live-daemon.js';
+import { registerExternalTaskProvider } from '../../src/domain/external-task.js';
 import type {
   FactEvent,
   L2DiagnosisRequest,
@@ -17,15 +19,19 @@ import type {
   SessionProjection,
 } from '../../src/domain/types.js';
 import type {
+  ExternalTaskResolverPort,
   IpcServerHandlers,
   IpcServerMessage,
   IpcServerPort,
   LiveFactsBatch,
   LiveIngestionPort,
-  MulticaIssueResolverPort,
   SemanticDiagnoserPort,
   SessionEnginePort,
 } from '../../src/ports/index.js';
+
+beforeEach(() => {
+  registerExternalTaskProvider(multicaExternalTaskProvider);
+});
 
 const tmpDirs: string[] = [];
 
@@ -368,8 +374,8 @@ describe('MulticaIssueResolver · 只读 CLI 与本地兜底解析', () => {
 
     const resolver = new MulticaIssueResolver({ configPath, execCli });
     const [ctx1, ctx2] = await Promise.all([
-      resolver.resolveIssueContext({ cwd: workdir }),
-      resolver.resolveIssueContext({ cwd: workdir }),
+      resolver.resolveTaskContext({ cwd: workdir }),
+      resolver.resolveTaskContext({ cwd: workdir }),
     ]);
 
     expect(ctx1).toBeDefined();
@@ -427,7 +433,7 @@ describe('MulticaIssueResolver · 只读 CLI 与本地兜底解析', () => {
     });
 
     const resolver = new MulticaIssueResolver({ configPath, execCli: nestedExec });
-    const ctx = await resolver.resolveIssueContext({
+    const ctx = await resolver.resolveTaskContext({
       cwd: `/Users/dev/multica_workspaces/${WS_ID}/abc123def/workdir`,
       issueId: ROOT_ID,
     });
@@ -444,7 +450,7 @@ describe('MulticaIssueResolver · 只读 CLI 与本地兜底解析', () => {
         throw new Error('ENOENT multica');
       },
     });
-    const failed = await failingResolver.resolveIssueContext({
+    const failed = await failingResolver.resolveTaskContext({
       cwd: `/Users/dev/multica_workspaces/${WS_ID}/abc123def/workdir`,
       issueId: ROOT_ID,
     });
@@ -558,10 +564,14 @@ describe('LiveDaemon · Multica 异步解析与实时广播', () => {
       };
     };
 
-    const multicaResolver: MulticaIssueResolverPort = {
-      async resolveIssueContext(input) {
+    const externalTaskResolver: ExternalTaskResolverPort = {
+      provider: 'multica',
+      providerLabel: 'Multica',
+      async resolveTaskContext(input) {
         expect(input.issueId).toBe(ISSUE_ID);
         return {
+          provider: 'multica',
+          providerLabel: 'Multica',
           workspaceId: WS_ID,
           workspaceSlug: 'demo-ws',
           taskShortId: 'abc123def',
@@ -592,7 +602,7 @@ describe('LiveDaemon · Multica 异步解析与实时广播', () => {
       ipc,
       diagnoser,
       createEngine,
-      multicaResolver,
+      externalTaskResolvers: [externalTaskResolver],
       enableCommandSlo: false,
     });
 
@@ -631,10 +641,10 @@ describe('LiveDaemon · Multica 异步解析与实时广播', () => {
     expect(updates.length).toBeGreaterThanOrEqual(2);
     const last = updates[updates.length - 1]!;
     expect(last.session.projectName).toBe('TRA-100');
-    expect(last.session.multicaIssue?.rootIdentifier).toBe('TRA-100');
+    expect(last.session.externalTask?.rootIdentifier).toBe('TRA-100');
     expect(last.workspaces?.[0]?.id).toBe('multica:TRA-100');
     expect(last.workspaces?.[0]?.projectName).toBe('TRA-100');
-    expect(last.workspaces?.[0]?.multicaRequirement?.rootTitle).toBe('Vigil 需求视图');
+    expect(last.workspaces?.[0]?.externalTaskRequirement?.rootTitle).toBe('Vigil 需求视图');
     expect(last.workspaces?.[0]?.waves[0]?.title).toBe('实现 Multica 需求聚合');
   });
 });

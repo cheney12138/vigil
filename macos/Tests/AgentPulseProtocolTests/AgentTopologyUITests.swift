@@ -108,7 +108,7 @@ final class AgentTopologyUITests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             topology: topology
         )
@@ -501,9 +501,9 @@ final class AgentTopologyUITests: XCTestCase {
         )
         XCTAssertFalse(WaveSubtasksSection.shouldAutoExpandTopology(bottleneckTree, waveIsRunning: false))
 
-        // 代码改动默认收起；执行步骤仅在运行中默认展开，结束后默认收起
+        // Silk Horizon：代码改动与执行步骤默认收起（运行中收为单行活体轨道，点击展开历史）
         XCTAssertFalse(WaveCodeChangesSection.defaultExpanded())
-        XCTAssertTrue(WaveTimelineSection.defaultSectionExpanded(isWaveRunning: true))
+        XCTAssertFalse(WaveTimelineSection.defaultSectionExpanded(isWaveRunning: true))
         XCTAssertFalse(WaveTimelineSection.defaultSectionExpanded(isWaveRunning: false))
     }
 
@@ -1509,5 +1509,42 @@ final class AgentTopologyUITests: XCTestCase {
         )
         let inspector = TopologyNodeVisuals.formatInspectorMetrics(attr, depth: 1)
         XCTAssertEqual(inspector, "1m 55s · 29% · 760K · $0.26", "Inspector 费用不可重复拼接")
+    }
+
+    // MARK: - 14. Silk Horizon Single-Line Live Step Rail
+
+    @MainActor
+    func testSilkLiveStepRailRendersRunningStateCollapsedByDefault() {
+        XCTAssertFalse(WaveTimelineSection.defaultSectionExpanded(isWaveRunning: true))
+
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        let steps = [
+            TurnTimelineStep(id: "s1", ts: nowMs - 8_000, kind: "read", label: "阅读 NotchShape.swift", status: "done"),
+            TurnTimelineStep(id: "s2", ts: nowMs - 2_000, kind: "edit", label: "正在编辑 WaveCardView.swift", status: "running")
+        ]
+        var expanded = false
+        let binding = Binding(get: { expanded }, set: { expanded = $0 })
+
+        let view = WaveTimelineSection(
+            allSteps: steps,
+            isWaveRunning: true,
+            waveStartedAtMs: nowMs - 10_000,
+            liveStepStartedAtMs: nowMs - 2_000,
+            sourceChanges: [FileChangeSummary(path: "WaveCardView.swift", addedLines: 14, removedLines: 6)],
+            isDrawerVisible: true,
+            defaultCollapsedWhenSettled: true,
+            isExpanded: binding
+        )
+        .frame(width: 420)
+        .padding(8)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 120)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 420)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+        XCTAssertLessThan(host.fittingSize.height, 64, "运行中默认单行活体轨道应保持紧凑单行高度")
     }
 }

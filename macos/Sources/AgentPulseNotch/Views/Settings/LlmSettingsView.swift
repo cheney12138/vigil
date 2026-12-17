@@ -474,16 +474,14 @@ struct LlmSettingsView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 6) {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                HStack(alignment: .center, spacing: 4) {
                     Text("异常自动分析每日上限")
                         .font(VigilSettingsTypography.rowTitleStrong)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    Image(systemName: "info.circle")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(Color.white.opacity(0.38))
+                    VigilSettingsInfoTipButton(
+                        text: "仅限制后台自动异常分析的每日次数；达上限后当天自动暂停，次日恢复，不影响手动点击解读与项目复盘。"
+                    )
                 }
-                .contentShape(Rectangle())
-                .help("仅限制后台自动异常分析的每日次数；达上限后当天自动暂停，次日恢复，不影响手动点击解读与项目复盘。")
 
                 Spacer(minLength: 8)
 
@@ -1364,19 +1362,17 @@ struct LlmSettingsView: View {
     private var providerManagementSection: some View {
         VigilSettingsSection("模型渠道") {
             HStack(alignment: .center, spacing: 10) {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                HStack(alignment: .center, spacing: 4) {
                     Text("自定义渠道 \(customProfiles.count) 个 · 自动读取本机模型 \(autoDiscoveredProfiles.count) 个")
                         .font(VigilSettingsTypography.rowTitle)
                         .monospacedDigit()
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
 
-                    Image(systemName: "info.circle")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(Color.white.opacity(0.38))
+                    VigilSettingsInfoTipButton(
+                        text: "自动读取 ~/.pi/agent/models.json、Claude Code、Codex、CC Switch 与环境变量；自定义渠道保存在 ~/.vigil/models.json。"
+                    )
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .help("自动读取 ~/.pi/agent/models.json、Claude Code、Codex、CC Switch 与环境变量；自定义渠道保存在 ~/.vigil/models.json。")
 
                 HStack(spacing: 8) {
                     VigilActionButton(

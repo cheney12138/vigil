@@ -29,11 +29,68 @@ public struct NotchRootView: View {
     @State private var isHovered = false
     /// 缓存最近一次微展内容，确保 1.85s 到期收回的弹簧过程中底栏平滑上滑淡出而非首帧瞬时卸载。
     @State private var displayedPeek: PulseStore.CompletionPeekState?
+    @State private var horizonSweepProgress: CGFloat = 0
+    @State private var isHorizonSweeping = false
+    @State private var horizonSweepTask: Task<Void, Never>?
 
     private enum IslandVisualState: Equatable {
         case collapsed
         case peeking
         case expanded
+    }
+
+    private enum HorizonRimTone: Equatable {
+        case clear
+        case peekSuccess
+        case peekWarn
+        case peekFailed
+        case peekDefault
+        case expandedAlert
+        case expandedWaiting
+        case expandedWarn
+        case expandedRunning
+        case expandedSettled
+
+        var color: Color {
+            switch self {
+            case .clear: return Color.clear
+            case .peekSuccess: return PulsePalette.emerald
+            case .peekWarn: return PulsePalette.warn
+            case .peekFailed: return PulsePalette.coral
+            case .peekDefault: return PulsePalette.sky
+            case .expandedAlert: return PulsePalette.coral
+            case .expandedWaiting: return PulsePalette.amber
+            case .expandedWarn: return PulsePalette.warn
+            case .expandedRunning: return PulsePalette.sky
+            case .expandedSettled: return Color(agentPulseHex: 0xE2EAF8)
+            }
+        }
+
+        var restingOpacity: Double {
+            switch self {
+            case .clear, .expandedSettled:
+                return 0.0
+            case .expandedRunning:
+                return 0.18
+            case .expandedWaiting, .expandedAlert, .peekFailed:
+                return 0.32
+            case .expandedWarn, .peekWarn:
+                return 0.24
+            case .peekSuccess:
+                return 0.28
+            case .peekDefault:
+                return 0.22
+            }
+        }
+
+        var isExpandedTone: Bool {
+            switch self {
+            case .expandedAlert, .expandedWaiting, .expandedWarn, .expandedRunning, .expandedSettled:
+                return true
+            case .clear, .peekSuccess, .peekWarn, .peekFailed, .peekDefault:
+                return false
+            }
+        }
     }
 
     public init(store: PulseStore, metrics: NotchMetrics, onToggleExpanded: @escaping () -> Void) {
@@ -64,6 +121,7 @@ public struct NotchRootView: View {
             bottomRadius: expanded ? NotchShape.expandedCornerRadius : (peeking ? 16 : NotchShape.collapsedCornerRadius)
         )
         let visualState: IslandVisualState = expanded ? .expanded : (peeking ? .peeking : .collapsed)
+        let rimTone = horizonRimTone(expanded: expanded, peeking: peeking)
         let islandAnimation: Animation? = {
             guard !reduceMotion else { return nil }
             switch visualState {
@@ -81,10 +139,12 @@ public struct NotchRootView: View {
             Color.clear
                 .allowsHitTesting(false)
 
-            island(shape: shape, size: islandSize, expanded: expanded, peeking: peeking, peekSize: peekSize)
+            island(shape: shape, size: islandSize, expanded: expanded, peeking: peeking, peekSize: peekSize, rimTone: rimTone)
                 .animation(islandAnimation, value: visualState)
                 .animation(
-                    (!reduceMotion && expanded && store.isExpanded) ? NotchMotion.contentResize : nil,
+                    (!reduceMotion && expanded && store.isExpanded && !store.isAnimatingExpansion)
+                        ? NotchMotion.contentResize
+                        : nil,
                     value: expandedHeight
                 )
         }
@@ -101,20 +161,121 @@ public struct NotchRootView: View {
                 displayedPeek = next
             }
         }
+        .onChange(of: expanded) { oldValue, newValue in
+            if !oldValue && newValue {
+                triggerHorizonSweep()
+            } else if !newValue && !peeking {
+                cancelHorizonSweep()
+            }
+        }
+        .onChange(of: peeking) { oldValue, newValue in
+            if !oldValue && newValue && !expanded {
+                triggerHorizonSweep()
+            } else if !newValue && !expanded {
+                cancelHorizonSweep()
+            }
+        }
+        .onChange(of: rimTone) { oldTone, newTone in
+            if expanded && oldTone.isExpandedTone && oldTone != newTone
+                && (newTone == .expandedWaiting || newTone == .expandedAlert) {
+                triggerHorizonSweep()
+            }
+        }
+        .onDisappear {
+            cancelHorizonSweep()
+        }
     }
 
     // MARK: - 物理岛体
 
     /// 岛体载体：几何随 `visualExpanded` 插值（宽高 / 底圆角 / 外耳都由 NotchShape 的
     /// `animatableData` 平滑过渡），阴影只加在底层纯黑形状上，收起态恒为 0 —— 零矩形灰边。
+    private func horizonRimTone(expanded: Bool, peeking: Bool) -> HorizonRimTone {
+        if expanded {
+            guard store.isConnected else { return .clear }
+            if store.workspaces.contains(where: { $0.hasActiveFileConflict || $0.hasVisibleRedAlert }) {
+                return .expandedAlert
+            }
+            if !store.pendingInteractions.isEmpty || store.selectedWorkspace?.hasWaitingUser == true {
+                return .expandedWaiting
+            }
+            if store.selectedWorkspace?.hasVisibleAmberAlert == true {
+                return .expandedWarn
+            }
+            if store.selectedWorkspace?.isBusy == true
+                || store.workspaces.contains(where: { $0.isBusy && $0.waves.contains(where: \.isRunning) }) {
+                return .expandedRunning
+            }
+            return .expandedSettled
+        }
+        if peeking {
+            switch store.completionPeek?.tone {
+            case .failed: return .peekFailed
+            case .warn: return .peekWarn
+            case .success: return .peekSuccess
+            case nil: return .peekDefault
+            }
+        }
+        return .clear
+    }
+
+    private func triggerHorizonSweep() {
+        horizonSweepTask?.cancel()
+        horizonSweepTask = nil
+        guard !reduceMotion else {
+            isHorizonSweeping = false
+            horizonSweepProgress = 0
+            return
+        }
+        var resetTx = Transaction()
+        resetTx.disablesAnimations = true
+        withTransaction(resetTx) {
+            isHorizonSweeping = true
+            horizonSweepProgress = 0
+        }
+        horizonSweepTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.52)) {
+                horizonSweepProgress = 1
+            }
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard !Task.isCancelled else { return }
+            var settleTx = Transaction()
+            settleTx.disablesAnimations = true
+            withTransaction(settleTx) {
+                isHorizonSweeping = false
+                horizonSweepProgress = 0
+            }
+            horizonSweepTask = nil
+        }
+    }
+
+    private func cancelHorizonSweep() {
+        horizonSweepTask?.cancel()
+        horizonSweepTask = nil
+        var resetTx = Transaction()
+        resetTx.disablesAnimations = true
+        withTransaction(resetTx) {
+            isHorizonSweeping = false
+            horizonSweepProgress = 0
+        }
+    }
+
     private func island(
         shape: NotchShape,
         size: CGSize,
         expanded: Bool,
         peeking: Bool,
-        peekSize: CGSize
+        peekSize: CGSize,
+        rimTone: HorizonRimTone
     ) -> some View {
-        ZStack(alignment: .top) {
+        let showRim = expanded || peeking
+        let isSweepingRim = showRim && isHorizonSweeping
+        let activeSweep = isSweepingRim ? horizonSweepProgress : 0
+        let shouldRenderRimStroke = showRim && (rimTone.restingOpacity > 0.001 || isSweepingRim)
+
+        return ZStack(alignment: .top) {
             // 物理刘海底色（贴身柔影仅挂在纯黑形状上，与内部 ScrollView 裁切解耦）
             shape.fill(PulsePalette.island)
                 .shadow(
@@ -124,17 +285,17 @@ public struct NotchRootView: View {
                     y: expanded ? 3 : (peeking ? 2 : 0)
                 )
 
-            // 极淡的顶部微光，制造磨砂玻璃的「有厚度」错觉（不用 blur）
+            // 极淡的顶部微光，保持纯黑底座深邃通透（不用 blur）
             shape.fill(
                 LinearGradient(
-                    colors: [Color.white.opacity(0.045), Color.white.opacity(0.012)],
+                    colors: [Color(agentPulseHex: 0xEBF2FF).opacity(0.026), Color.clear],
                     startPoint: .top,
-                    endPoint: .bottom
+                    endPoint: .init(x: 0.5, y: 0.35)
                 )
             )
 
             // 悬停微亮（仅折叠态/微展态，只局部作用在此高光层）
-            shape.fill(Color.white.opacity(isHovered && !expanded ? 0.05 : 0))
+            shape.fill(Color(agentPulseHex: 0xEBF2FF).opacity(isHovered && !expanded ? 0.04 : 0))
                 .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
 
             // 内容被水滴形状严密裁切，超出的部分（展开抽屉在折叠尺寸下）绝不外溢
@@ -142,8 +303,35 @@ public struct NotchRootView: View {
                 .frame(width: size.width, height: size.height, alignment: .top)
                 .clipShape(shape)
 
-            // 1px 细腻描边（画在裁切之外，保证描边不被切掉一半；收起态绝不画红线）
-            shape.stroke(Color.white.opacity(0.09), lineWidth: 1)
+            // 紧贴底边内侧极薄 2.0pt 纵向渐变反射（仅瞬态扫光期间挂载，常态零层零额外矢量裁切）
+            if isSweepingRim {
+                HorizonRimInnerReflectionLayer(
+                    rimColor: rimTone.color,
+                    horizontalPadding: expanded ? 18 : 12,
+                    sweepProgress: activeSweep
+                )
+                .frame(width: size.width, height: size.height, alignment: .bottom)
+                .clipShape(shape)
+            }
+
+            // 0.75px 细腻冷调外框描边（收起态绝不画红线）
+            shape.stroke(
+                PulsePalette.silkShellBorder.opacity(expanded ? 1.0 : (peeking ? 0.92 : 0.72)),
+                lineWidth: 0.75
+            )
+
+            // Silk Horizon 签名底缘 1.0pt 镜面扫光与静态留韵（静置归零时完全卸载，避免高度伸缩每帧重算贝塞尔）
+            if shouldRenderRimStroke {
+                HorizonRimStrokeLayer(
+                    topEarWidth: shape.topEarWidth,
+                    bottomRadius: shape.bottomRadius,
+                    rimColor: rimTone.color,
+                    restingOpacity: rimTone.restingOpacity,
+                    sweepProgress: activeSweep
+                )
+                .frame(width: size.width, height: size.height, alignment: .top)
+                .animation(reduceMotion ? nil : NotchMotion.stateChange, value: rimTone)
+            }
         }
         .frame(width: size.width, height: size.height, alignment: .top)
         .contentShape(shape)
@@ -164,15 +352,17 @@ public struct NotchRootView: View {
         let collapsedOrPeekHeight = peeking ? peekSize.height : metrics.collapsedSize.height
 
         return ZStack(alignment: .top) {
-            // 展开抽屉：固定 610 宽排版，随水滴下滴轻微下滑 + 放大显现；收起时内容略快于外壳轮廓先淡出，消除裁切边缘残留
+            // 展开抽屉：固定 610 宽排版，内部视口一步到位（不随外框高度逐帧重排 NSScrollView），
+            // 由外层 NotchShape + clipShape 在 GPU 侧丝滑伸缩揭露/收回。
             ExpandedDrawerView(
                 store: store,
                 metrics: metrics,
                 onCollapse: toggleExpanded
             )
             .frame(width: metrics.expandedSize.width, height: drawerHeight, alignment: .top)
-            .offset(y: (expanded || reduceMotion) ? 0 : -10)
-            .scaleEffect((expanded || reduceMotion) ? 1 : 0.97, anchor: .top)
+            .animation(nil, value: drawerHeight)
+            .offset(y: (expanded || reduceMotion) ? 0 : -6)
+            .scaleEffect((expanded || reduceMotion) ? 1 : 0.988, anchor: .top)
             .animation(
                 reduceMotion ? nil : (expanded ? NotchMotion.panelExpand : NotchMotion.panelCollapse),
                 value: expanded
@@ -348,12 +538,31 @@ struct CompletionPeekBarView: View {
         return resolvedRolloverCopy?.severity ?? .advisory
     }
 
+    static func autoCompactSubtitleSuffix(for receipt: AutoCompactReceipt) -> String? {
+        guard receipt.tokensBefore > 0 else { return nil }
+        let before = WaveTelemetryFormatter.compactWindowTokenCount(receipt.tokensBefore)
+        let after = WaveTelemetryFormatter.compactWindowTokenCount(receipt.tokensAfter)
+        return "已自动整理 \(before)→\(after)"
+    }
+
+    static func formattedSubtitle(for peek: PulseStore.CompletionPeekState) -> String {
+        let base = peek.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard peek.kind != .actionReceipt,
+              peek.completedCount <= 1,
+              let receipt = peek.autoCompactReceipt,
+              let suffix = autoCompactSubtitleSuffix(for: receipt) else {
+            return peek.subtitle
+        }
+        if base.isEmpty {
+            return suffix
+        }
+        return "\(base) · \(suffix)"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            Rectangle()
-                .fill(Color.white.opacity(0.06))
-                .frame(height: 0.75)
-                .padding(.horizontal, 18)
+            Hairline()
+                .padding(.horizontal, 20)
 
             if peek.kind == .actionReceipt {
                 actionReceiptBody
@@ -362,10 +571,8 @@ struct CompletionPeekBarView: View {
                     standardCompletionBody
                         .frame(height: NotchGeometry.completionPeekShelfHeight)
 
-                    Rectangle()
-                        .fill(Color.white.opacity(0.06))
-                        .frame(height: 0.5)
-                        .padding(.horizontal, 18)
+                    Hairline()
+                        .padding(.horizontal, 20)
 
                     hygieneSuggestionAttachmentBar
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -430,14 +637,10 @@ struct CompletionPeekBarView: View {
                     .padding(.horizontal, 8)
                     .frame(height: 22)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(accentColor.opacity(0.14))
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(accentColor.opacity(0.12))
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(accentColor.opacity(0.28), lineWidth: 0.5)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .fixedSize()
                 }
                 .buttonStyle(.plain)
@@ -453,10 +656,10 @@ struct CompletionPeekBarView: View {
                         .foregroundStyle(PulsePalette.metaText)
                         .frame(width: 22, height: 22)
                         .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.white.opacity(0.05))
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color(agentPulseHex: 0xEBF2FF).opacity(0.075))
                         )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .focusable(false)
@@ -486,19 +689,8 @@ struct CompletionPeekBarView: View {
 
     private var actionReceiptBody: some View {
         HStack(alignment: .center, spacing: 10) {
-            ZStack(alignment: .bottomTrailing) {
-                AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 32)
-                    .fixedSize()
-
-                Image(systemName: peek.receiptSymbolName ?? "checkmark.circle.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(statusColor)
-                    .frame(width: 14, height: 14)
-                    .background(Circle().fill(PulsePalette.island))
-                    .offset(x: 3, y: 2)
-            }
-            .frame(width: 34, height: 34)
-            .fixedSize()
+            AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 32)
+                .fixedSize()
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .center, spacing: 6) {
@@ -534,10 +726,10 @@ struct CompletionPeekBarView: View {
                     title: jumpActionTitle,
                     systemImage: "arrow.up.forward",
                     foreground: PulsePalette.coral,
-                    fill: PulsePalette.coral.opacity(0.14),
-                    stroke: PulsePalette.coral.opacity(0.28),
+                    fill: PulsePalette.coral.opacity(0.12),
+                    stroke: .clear,
                     horizontalPadding: 11,
-                    height: 28,
+                    height: 26,
                     cornerRadius: 7,
                     font: NotchTypography.rowPrimaryStrong,
                     action: { onJumpToHost?() }
@@ -585,8 +777,9 @@ struct CompletionPeekBarView: View {
                     }
                 }
 
-                Text(peek.subtitle)
+                Text(Self.formattedSubtitle(for: peek))
                     .font(NotchTypography.rowSecondary)
+                    .monospacedDigit()
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -601,10 +794,10 @@ struct CompletionPeekBarView: View {
                         compactPeekButton(
                             title: "复制追问",
                             foreground: followUpTint,
-                            fill: followUpTint.opacity(0.14),
-                            stroke: followUpTint.opacity(0.28),
+                            fill: followUpTint.opacity(0.12),
+                            stroke: .clear,
                             horizontalPadding: 11,
-                            height: 28,
+                            height: 26,
                             cornerRadius: 7,
                             font: NotchTypography.rowPrimaryStrong,
                             action: { onCopyFollowUp?() }
@@ -613,10 +806,10 @@ struct CompletionPeekBarView: View {
                             title: jumpActionTitle,
                             systemImage: "arrow.up.forward",
                             foreground: PulsePalette.primaryText.opacity(0.92),
-                            fill: Color.white.opacity(0.09),
-                            stroke: Color.white.opacity(0.16),
+                            fill: Color(agentPulseHex: 0xEBF2FF).opacity(0.075),
+                            stroke: .clear,
                             horizontalPadding: 12,
-                            height: 28,
+                            height: 26,
                             cornerRadius: 7,
                             font: NotchTypography.rowPrimaryStrong,
                             action: { onJumpToHost?() }
@@ -627,10 +820,10 @@ struct CompletionPeekBarView: View {
                             title: jumpActionTitle,
                             systemImage: "arrow.up.forward",
                             foreground: PulsePalette.primaryText.opacity(0.95),
-                            fill: Color.white.opacity(0.10),
-                            stroke: Color.white.opacity(0.18),
+                            fill: Color(agentPulseHex: 0xEBF2FF).opacity(0.075),
+                            stroke: .clear,
                             horizontalPadding: 14,
-                            height: 28,
+                            height: 26,
                             cornerRadius: 7,
                             font: NotchTypography.compactTitle,
                             minWidth: 76,
@@ -652,9 +845,9 @@ struct CompletionPeekBarView: View {
         systemImage: String? = nil,
         foreground: Color,
         fill: Color,
-        stroke: Color,
+        stroke: Color = .clear,
         horizontalPadding: CGFloat = 10,
-        height: CGFloat = 28,
+        height: CGFloat = 26,
         cornerRadius: CGFloat = 7,
         font: Font = NotchTypography.rowSecondaryStrong,
         minWidth: CGFloat? = nil,
@@ -679,7 +872,7 @@ struct CompletionPeekBarView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(stroke, lineWidth: 0.75)
+                    .stroke(stroke, lineWidth: 0.5)
             )
             .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .fixedSize()
@@ -687,5 +880,99 @@ struct CompletionPeekBarView: View {
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
+    }
+}
+
+private struct HorizonRimStrokeLayer: View, Animatable {
+    var topEarWidth: CGFloat
+    var bottomRadius: CGFloat
+    var rimColor: Color
+    var restingOpacity: Double
+    var sweepProgress: CGFloat
+
+    var animatableData: CGFloat {
+        get { sweepProgress }
+        set { sweepProgress = newValue }
+    }
+
+    var body: some View {
+        let rimShape = NotchBottomRimShape(topEarWidth: topEarWidth, bottomRadius: bottomRadius)
+        let p = min(max(sweepProgress, 0), 1)
+        let isSweeping = p > 0.001 && p < 0.999
+
+        ZStack {
+            if restingOpacity > 0.001 {
+                rimShape
+                    .stroke(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: rimColor.opacity(restingOpacity * 0.72), location: 0.14),
+                                .init(color: rimColor.opacity(restingOpacity), location: 0.5),
+                                .init(color: rimColor.opacity(restingOpacity * 0.72), location: 0.86),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        style: StrokeStyle(lineWidth: 1.0, lineCap: .round)
+                    )
+            }
+
+            if isSweeping {
+                let wave = sin(.pi * pow(Double(p), 0.72))
+                let peakAlpha = 0.55 * wave
+                let halfSpan = 0.5 * (1.0 - pow(1.0 - p, 2.0))
+                rimShape
+                    .trim(from: max(0, 0.5 - halfSpan), to: min(1, 0.5 + halfSpan))
+                    .stroke(
+                        LinearGradient(
+                            stops: [
+                                .init(color: rimColor.opacity(peakAlpha * 0.20), location: 0.0),
+                                .init(color: rimColor.opacity(peakAlpha), location: 0.5),
+                                .init(color: rimColor.opacity(peakAlpha * 0.20), location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        style: StrokeStyle(lineWidth: 1.0, lineCap: .round)
+                    )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct HorizonRimInnerReflectionLayer: View, Animatable {
+    var rimColor: Color
+    var horizontalPadding: CGFloat
+    var sweepProgress: CGFloat
+
+    var animatableData: CGFloat {
+        get { sweepProgress }
+        set { sweepProgress = newValue }
+    }
+
+    var body: some View {
+        let p = min(max(sweepProgress, 0), 1)
+        let wave = (p > 0.001 && p < 0.999) ? sin(.pi * pow(Double(p), 0.72)) : 0
+        let reflectionAlpha = 0.04 * wave
+
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            if reflectionAlpha > 0.0005 {
+                Rectangle()
+                    .fill(
+                        LinearGradient(
+                            colors: [.clear, rimColor.opacity(reflectionAlpha)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(height: 2)
+                    .padding(.horizontal, horizontalPadding)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }

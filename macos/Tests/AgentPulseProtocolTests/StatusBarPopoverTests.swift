@@ -710,6 +710,34 @@ final class StatusBarPopoverTests: XCTestCase {
         store.dismissJitTrigger(.workflowRecommendation, snoozeDays: 7)
         XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "已同步")
     }
+
+    func testDoNotDisturbToggleCollapsesNotchAndRendersMenuCard() {
+        let store = makeIsolatedStore(connected: true)
+
+        store.setExpanded(true)
+        XCTAssertTrue(store.isExpanded)
+        XCTAssertFalse(store.isDoNotDisturbEnabled)
+
+        store.toggleDoNotDisturb()
+        XCTAssertTrue(store.isDoNotDisturbEnabled)
+        XCTAssertFalse(store.isExpanded, "开启免打扰时应自动收起已展开的灵动岛")
+
+        // 免打扰模式下渲染菜单栏卡片不应崩溃
+        let dndPopover = StatusBarPopoverView(store: store, actions: StatusBarPopoverActions())
+        let renderer = ImageRenderer(content: dndPopover)
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.cgImage)
+
+        store.toggleDoNotDisturb()
+        XCTAssertFalse(store.isDoNotDisturbEnabled)
+    }
+
+    func testPopoverPrewarmIsSafeNoOpUnderTestsAndKeepsClosedState() {
+        let store = makeIsolatedStore(connected: true)
+        let controller = StatusBarPopoverController(store: store, actions: StatusBarPopoverActions())
+        controller.prewarm()
+        XCTAssertFalse(controller.isShown)
+    }
 }
 
 private final class MutableSendableBox<Value>: @unchecked Sendable {

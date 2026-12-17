@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 
 import { isHeadlessOrchestratedWorkdir } from '../../domain/headless-control.js';
+import { isMulticaHeadlessWorkdir } from '../../adapters/multica/provider.js';
 import { isUserAway } from '../../domain/remote-notify.js';
 import type {
   ClientFocusState,
@@ -530,7 +531,10 @@ export async function evaluateForegroundDeferral(
     return { defer: false, reason: 'explicit_policy_guard' };
   }
 
-  if (isHeadlessOrchestratedWorkdir(request.cwd)) {
+  if (
+    isHeadlessOrchestratedWorkdir(request.cwd) ||
+    (process.env['VIGIL_DISABLE_MULTICA_ADAPTER'] !== '1' && isMulticaHeadlessWorkdir(request.cwd))
+  ) {
     return { defer: false, reason: 'headless_orchestrated_workdir' };
   }
 

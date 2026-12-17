@@ -1,16 +1,20 @@
 import { execFile } from 'node:child_process';
+import { rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 import { isHeadlessOrchestratedWorkdir } from '../../domain/headless-control.js';
-import { parseMulticaWorkdirPath } from '../../domain/multica.js';
 import type {
   OrchestratorBridgePort,
   OrchestratorCommentRequest,
   OrchestratorCommentResult,
 } from '../../ports/index.js';
+import { isMulticaHeadlessWorkdir, parseMulticaWorkdirPath } from '../multica/provider.js';
 
 const VALID_ISSUE_ID_RE = /^(?:[0-9a-fA-F]{8}-[0-9a-fA-F-]{8,}|[A-Z][A-Z0-9]+-\d+)$/u;
 const VALID_WORKSPACE_ID_RE = /^[0-9a-zA-Z_-]{8,64}$/u;
 const MAX_COMMENT_CHARS = 4000;
+const MAX_COMMENT_ATTACHMENTS = 8;
 const DEFAULT_CLI_TIMEOUT_MS = 10_000;
 
 export type MulticaCliExecutor = (
@@ -145,8 +149,15 @@ export class MulticaOrchestratorBridge implements OrchestratorBridgePort {
         : DEFAULT_CLI_TIMEOUT_MS;
   }
 
-  canHandle(input: { readonly cwd?: string; readonly issueId?: string }): boolean {
-    return Boolean(input.issueId?.trim()) || isHeadlessOrchestratedWorkdir(input.cwd);
+  canHandle(input: { readonly provider?: string; readonly cwd?: string; readonly issueId?: string }): boolean {
+    if (input.provider !== undefined && input.provider.trim().toLowerCase() !== 'multica') {
+      return false;
+    }
+    return (
+      Boolean(input.issueId?.trim()) ||
+      isMulticaHeadlessWorkdir(input.cwd) ||
+      isHeadlessOrchestratedWorkdir(input.cwd)
+    );
   }
 
   async postFollowUpComment(
@@ -163,8 +174,21 @@ export class MulticaOrchestratorBridge implements OrchestratorBridgePort {
       };
     }
 
+    const attachments: string[] = [];
+    if (Array.isArray(request.attachments)) {
+      const seen = new Set<string>();
+      for (const rawPath of request.attachments) {
+        if (typeof rawPath !== 'string') continue;
+        const trimmedPath = rawPath.trim();
+        if (trimmedPath.length === 0 || seen.has(trimmedPath)) continue;
+        seen.add(trimmedPath);
+        attachments.push(trimmedPath);
+        if (attachments.length >= MAX_COMMENT_ATTACHMENTS) break;
+      }
+    }
+
     const trimmedContent = request.content.trim();
-    if (trimmedContent.length === 0) {
+    if (trimmedContent.length === 0 && attachments.length === 0) {
       return {
         ok: false,
         provider: this.provider,
@@ -174,7 +198,8 @@ export class MulticaOrchestratorBridge implements OrchestratorBridgePort {
       };
     }
 
-    const content = truncateCodepoints(trimmedContent, MAX_COMMENT_CHARS);
+    const effectiveContent = trimmedContent.length > 0 ? trimmedContent : '（见附图）';
+    const content = truncateCodepoints(effectiveContent, MAX_COMMENT_CHARS);
     const trimmedCwd = request.cwd?.trim();
     const cwd = trimmedCwd !== undefined && trimmedCwd.length > 0 ? trimmedCwd : undefined;
     const rawWorkspaceId =
@@ -187,6 +212,9 @@ export class MulticaOrchestratorBridge implements OrchestratorBridgePort {
     const cliArgs = ['issue', 'comment', 'add', issueId];
     if (workspaceId !== undefined) {
       cliArgs.push('--workspace-id', workspaceId);
+    }
+    for (const attachmentPath of attachments) {
+      cliArgs.push('--attachment', attachmentPath);
     }
     cliArgs.push('--content-stdin', '--output', 'json');
 
@@ -222,6 +250,17 @@ export class MulticaOrchestratorBridge implements OrchestratorBridgePort {
         summary: '回写 Multica 评论失败',
         error: message,
       };
+    } finally {
+      if (attachments.length > 0) {
+        const tempAttachmentRoot = path.resolve(os.homedir(), '.agentpulse', 'comment-attachments');
+        const tempAttachmentPrefix = `${tempAttachmentRoot}${path.sep}`;
+        for (const attachmentPath of attachments) {
+          const resolved = path.resolve(attachmentPath);
+          if (resolved.startsWith(tempAttachmentPrefix)) {
+            await rm(resolved, { force: true }).catch(() => undefined);
+          }
+        }
+      }
     }
   }
 }

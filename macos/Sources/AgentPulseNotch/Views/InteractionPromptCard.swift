@@ -296,6 +296,16 @@ private struct InteractionCardBody: View {
         return min(max(0, questionIndex), questions.count - 1)
     }
 
+    private var cardAccentColor: Color {
+        if isQuestionMode || isPlanReviewMode {
+            return PulsePalette.sky
+        }
+        if effectiveBrief?.riskLevel == .high {
+            return PulsePalette.coral
+        }
+        return PulsePalette.amber
+    }
+
     // MARK: - Body
 
     var body: some View {
@@ -308,17 +318,18 @@ private struct InteractionCardBody: View {
                 permissionSection
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(0.06))
+                .fill(PulsePalette.silkElevatedFill)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                .strokeBorder(cardAccentColor.opacity(0.22), lineWidth: 0.5)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .animation(reduceMotion ? nil : NotchMotion.stateChange, value: clampedQuestionIndex)
         .onAppear {
             axProcessTrusted = AXIsProcessTrusted()
@@ -337,24 +348,24 @@ private struct InteractionCardBody: View {
 
     // MARK: - ① 头部（26pt 静态 3D 手办 + 状态点 + 项目名 + 来源徽标 + 状态说明 + 翻页/倒计时/去原窗口）
 
-    private var originBadgeSpec: (symbol: String, title: String, tint: Color) {
+    private var originBadgeSpec: (title: String, tint: Color) {
         switch pipeline.origin {
         case .vigilPolicyHook:
-            return ("shield.lefthalf.filled", "安全拦截", PulsePalette.amber)
+            return ("安全拦截", PulsePalette.amber)
         case .hostNativePrompt:
             switch pipeline.transport {
             case .protocolHook:
-                return ("terminal", "\(hostDisplayName) 原生", PulsePalette.sky)
+                return ("\(hostDisplayName) 原生", PulsePalette.sky)
             case .axMirror:
-                return ("macwindow", "\(hostShortName) 原生", PulsePalette.sky)
+                return ("\(hostShortName) 原生", PulsePalette.sky)
             case .backgroundHint:
                 if pipeline.mode == .openHostOnly {
                     if axProcessTrusted {
-                        return ("macwindow.on.rectangle", "\(hostShortName) 后台待确认", PulsePalette.sky)
+                        return ("\(hostShortName) 后台待确认", PulsePalette.sky)
                     }
-                    return ("exclamationmark.bubble", "\(hostShortName) 疑似待确认", PulsePalette.amber)
+                    return ("\(hostShortName) 疑似待确认", PulsePalette.amber)
                 }
-                return ("macwindow.on.rectangle", "\(hostShortName) 后台面板", PulsePalette.sky)
+                return ("\(hostShortName) 后台面板", PulsePalette.sky)
             }
         }
     }
@@ -378,50 +389,34 @@ private struct InteractionCardBody: View {
 
     private var originBadgePill: some View {
         let spec = originBadgeSpec
-        return HStack(spacing: 4) {
-            Image(systemName: spec.symbol)
-                .font(.system(size: 9, weight: .semibold))
-            Text(spec.title)
-                .font(NotchTypography.microBadge)
-                .lineLimit(1)
-        }
-        .foregroundStyle(spec.tint)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            Capsule(style: .continuous)
-                .fill(spec.tint.opacity(0.13))
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(spec.tint.opacity(0.32), lineWidth: 0.5)
-        )
-        .fixedSize()
+        return Text(spec.title)
+            .font(NotchTypography.microBadge)
+            .lineLimit(1)
+            .foregroundStyle(spec.tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(spec.tint.opacity(0.12))
+            )
+            .fixedSize()
     }
 
     private func remoteNotifiedBadgePill(_ payload: InteractionRemoteNotifiedPayload) -> some View {
         let spec = InteractionPromptCard.remoteNotifiedBadgeSpec(for: payload)
         let tint = payload.supportsRemoteDecision ? PulsePalette.emerald : PulsePalette.sky
-        return HStack(spacing: 4) {
-            Image(systemName: "iphone.radiowaves.left.and.right")
-                .font(.system(size: 9, weight: .semibold))
-            Text(spec.title)
-                .font(NotchTypography.microBadge)
-                .lineLimit(1)
-        }
-        .foregroundStyle(tint)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(
-            Capsule(style: .continuous)
-                .fill(tint.opacity(0.13))
-        )
-        .overlay(
-            Capsule(style: .continuous)
-                .stroke(tint.opacity(0.32), lineWidth: 0.5)
-        )
-        .fixedSize()
-        .help(spec.helpText)
+        return Text(spec.title)
+            .font(NotchTypography.microBadge)
+            .lineLimit(1)
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(tint.opacity(0.12))
+            )
+            .fixedSize()
+            .help(spec.helpText)
     }
 
     private var header: some View {
@@ -429,8 +424,6 @@ private struct InteractionCardBody: View {
             AgentLogoView(agentType: request.agentType, isProcessing: false, size: 30)
 
             HStack(alignment: .center, spacing: 5) {
-                StatusDot(color: PulsePalette.amber, size: 6, glowing: false)
-
                 Text(resolvedProjectDisplayName)
                     .font(NotchTypography.rowPrimaryStrong)
                     .foregroundStyle(PulsePalette.primaryText)
@@ -623,9 +616,10 @@ private struct InteractionCardBody: View {
                         isQuiet: true
                     ) {
                         isMoreActionsExpanded = false
+                        SettingsNavigationModel.requestPendingRulesSubtab(.customRules)
                         SettingsWindowController.open(tab: .rulesAndAudit, store: store)
                     }
-                    .help("打开 Vigil「审批与门禁」")
+                    .help("打开 Vigil「安全与防浪费拦截」自定义规则")
                 }
 
                 if InteractionPromptCard.shouldShowTopFallbackButton(origin: pipeline.origin, mode: pipeline.mode) {
@@ -1004,33 +998,22 @@ private struct InteractionCardBody: View {
     }
 
     private func reasonRow(_ reason: String) -> some View {
-        HStack(alignment: .top, spacing: 5) {
-            Image(systemName: "info.circle")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(PulsePalette.secondaryText)
-                .padding(.top, 2)
-            Text(reason)
-                .font(NotchTypography.rowSecondaryRegular)
-                .lineSpacing(2)
-                .foregroundStyle(PulsePalette.secondaryText)
-                .lineLimit(nil)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        Text(reason)
+            .font(NotchTypography.rowSecondaryRegular)
+            .lineSpacing(2)
+            .foregroundStyle(PulsePalette.secondaryText)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// `ExitPlanMode` 专属计划预览框：随外层抽屉统一滚动，不内嵌垂直 ScrollView。
     private func planPreviewBlock(_ planText: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: "doc.text")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(PulsePalette.sky.opacity(0.85))
-                Text("执行计划预览")
-                    .font(NotchTypography.rowSecondaryStrong)
-                    .foregroundStyle(PulsePalette.secondaryText)
-                Spacer(minLength: 0)
-            }
+            Text("执行计划预览")
+                .font(NotchTypography.rowSecondaryStrong)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(planText)
                 .font(NotchTypography.rowPrimaryRegular)
@@ -1042,15 +1025,15 @@ private struct InteractionCardBody: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.black.opacity(0.42))
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(PulsePalette.silkInk.opacity(0.72))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .stroke(PulsePalette.hairline, lineWidth: 0.5)
         )
     }
@@ -1327,9 +1310,7 @@ private struct InteractionCardBody: View {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(Array(excerpt.segments.enumerated()), id: \.offset) { index, segment in
                         if index > 0 {
-                            Rectangle()
-                                .fill(Color.white.opacity(0.07))
-                                .frame(height: 1)
+                            Hairline()
                         }
                         HStack(alignment: .top, spacing: 6) {
                             if hasMixedKinds {
@@ -1421,15 +1402,15 @@ private struct InteractionCardBody: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.black.opacity(0.45))
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(PulsePalette.silkInk.opacity(0.72))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .stroke(PulsePalette.hairline, lineWidth: 0.5)
         )
     }
@@ -1701,11 +1682,7 @@ private struct InteractionCardBody: View {
             .padding(.vertical, 2)
             .background(
                 Capsule(style: .continuous)
-                    .fill(tint.opacity(0.14))
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .stroke(tint.opacity(0.32), lineWidth: 0.5)
+                    .fill(tint.opacity(0.12))
             )
             .fixedSize()
     }
@@ -1753,85 +1730,13 @@ private struct InteractionCardBody: View {
         let split = Self.splitRecommendation(raw)
         let selected = isSelected(optionIndex: optionIndex, item: item, questionIndex: questionIndex)
 
-        return Button {
+        return InteractionOptionRow(
+            text: split.text,
+            isRecommended: split.isRecommended,
+            isSelected: selected,
+            isMultiSelect: item.isMultiSelect
+        ) {
             toggle(optionIndex: optionIndex, item: item, questionIndex: questionIndex)
-        } label: {
-            HStack(alignment: .top, spacing: 8) {
-                marker(isSelected: selected, isMultiSelect: item.isMultiSelect)
-                    .padding(.top, 2)
-
-                Text(split.text)
-                    .font(selected ? NotchTypography.rowPrimary : NotchTypography.rowPrimaryRegular)
-                    .lineSpacing(2)
-                    .foregroundStyle(selected ? PulsePalette.primaryText : PulsePalette.bodyText)
-                    .lineLimit(nil)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if split.isRecommended {
-                    Text("推荐")
-                        .font(NotchTypography.microBadge)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.09))
-                        )
-                        .fixedSize()
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(selected ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.035))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(
-                        selected ? PulsePalette.sky.opacity(0.5) : Color.white.opacity(0.08),
-                        lineWidth: 1
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private func marker(isSelected: Bool, isMultiSelect: Bool) -> some View {
-        if isMultiSelect {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(isSelected ? PulsePalette.sky : Color.white.opacity(0.04))
-                .frame(width: 14, height: 14)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .stroke(isSelected ? PulsePalette.sky : PulsePalette.secondaryText.opacity(0.5), lineWidth: 1.2)
-                )
-                .overlay(
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(PulsePalette.darkButtonLabel)
-                        .opacity(isSelected ? 1 : 0)
-                )
-        } else {
-            ZStack {
-                Circle()
-                    .fill(isSelected ? PulsePalette.sky.opacity(0.18) : Color.clear)
-                    .frame(width: 14, height: 14)
-                Circle()
-                    .stroke(isSelected ? PulsePalette.sky : PulsePalette.secondaryText.opacity(0.5), lineWidth: 1.25)
-                    .frame(width: 14, height: 14)
-                if isSelected {
-                    Circle()
-                        .fill(PulsePalette.sky)
-                        .frame(width: 6, height: 6)
-                }
-            }
-            .frame(width: 14, height: 14)
         }
     }
 
@@ -1930,9 +1835,10 @@ private struct InteractionCardBody: View {
             verticalPadding: 0,
             fixedHeight: 22
         ) {
+            SettingsNavigationModel.requestPendingRulesSubtab(.customRules)
             SettingsWindowController.open(tab: .rulesAndAudit, store: store)
         }
-        .help("打开 Vigil「审批与门禁」")
+        .help("打开 Vigil「安全与防浪费拦截」自定义规则")
     }
 
     /// 一键退让：把这条请求交回原窗口处理，并立即直达对应终端或宿主应用窗口。
@@ -2260,17 +2166,17 @@ struct InteractionActionButton: View {
                 }
             }
             .foregroundStyle(foreground)
-            .padding(.horizontal, style == .quiet ? 8 : 10)
-            .frame(height: 26)
+            .padding(.horizontal, style == .quiet ? 8 : 11)
+            .frame(height: 27)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(background)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .stroke(stroke, lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(stroke, lineWidth: strokeLineWidth)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .fixedSize()
         }
         .buttonStyle(InteractionZeroShiftButtonStyle())
@@ -2333,36 +2239,144 @@ struct InteractionActionButton: View {
         case .filled:
             return tint.opacity(activeHover ? 0.96 : 0.86)
         case .primaryWhite:
-            return Color.white.opacity(activeHover ? 1.0 : 0.92)
+            return activeHover ? Color.white : PulsePalette.primaryText
         case .outline:
             return tint.opacity(activeHover ? 0.14 : 0.08)
         case .subtle:
             return tint.opacity(activeHover ? 0.16 : 0.10)
         case .neutral:
-            return Color.white.opacity(activeHover ? 0.13 : 0.065)
+            return activeHover ? PulsePalette.silkSubFillHover : Color.clear
         case .quiet:
-            return Color.white.opacity(activeHover ? 0.065 : 0.0)
+            return activeHover ? PulsePalette.silkSubFillHover : Color.clear
         case .ghostDestructive:
-            return activeHover ? PulsePalette.coral.opacity(0.10) : Color.white.opacity(0.0)
+            return activeHover ? PulsePalette.coral.opacity(0.10) : Color.clear
         }
     }
 
     private var stroke: Color {
         switch style {
-        case .filled:
-            return Color.white.opacity(activeHover ? 0.22 : 0.12)
-        case .primaryWhite:
-            return Color.white.opacity(activeHover ? 0.24 : 0.12)
+        case .filled, .primaryWhite, .quiet:
+            return Color.clear
         case .outline:
             return tint.opacity(activeHover ? 0.36 : 0.24)
         case .subtle:
             return tint.opacity(activeHover ? 0.28 : 0.18)
         case .neutral:
-            return Color.white.opacity(activeHover ? 0.20 : 0.11)
-        case .quiet:
-            return Color.clear
+            return PulsePalette.hairline
         case .ghostDestructive:
-            return activeHover ? PulsePalette.coral.opacity(0.22) : Color.clear
+            return activeHover ? PulsePalette.coral.opacity(0.24) : PulsePalette.hairline
+        }
+    }
+
+    private var strokeLineWidth: CGFloat {
+        switch style {
+        case .neutral, .ghostDestructive:
+            return 0.75
+        default:
+            return 0.5
+        }
+    }
+}
+
+private struct InteractionOptionRow: View {
+    let text: String
+    let isRecommended: Bool
+    let isSelected: Bool
+    let isMultiSelect: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 8) {
+                marker
+                    .padding(.top, 2)
+
+                Text(text)
+                    .font(isSelected ? NotchTypography.rowPrimary : NotchTypography.rowPrimaryRegular)
+                    .lineSpacing(2)
+                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.bodyText)
+                    .lineLimit(nil)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if isRecommended {
+                    Text("推荐")
+                        .font(NotchTypography.microBadge)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(PulsePalette.silkSliderFill)
+                        )
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        isSelected
+                            ? PulsePalette.sky.opacity(0.10)
+                            : (isHovered ? PulsePalette.silkSubFillHover : PulsePalette.silkSubFill)
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(
+                        isSelected ? PulsePalette.sky.opacity(0.32) : Color.clear,
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            withAnimation(reduceMotion ? nil : NotchMotion.hover) {
+                isHovered = hovering
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var marker: some View {
+        if isMultiSelect {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(isSelected ? PulsePalette.sky : Color.white.opacity(0.04))
+                .frame(width: 14, height: 14)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .stroke(isSelected ? PulsePalette.sky : PulsePalette.secondaryText.opacity(0.5), lineWidth: 1.2)
+                )
+                .overlay(
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(PulsePalette.darkButtonLabel)
+                        .opacity(isSelected ? 1 : 0)
+                )
+        } else {
+            ZStack {
+                Circle()
+                    .fill(isSelected ? PulsePalette.sky.opacity(0.18) : Color.clear)
+                    .frame(width: 14, height: 14)
+                Circle()
+                    .stroke(isSelected ? PulsePalette.sky : PulsePalette.secondaryText.opacity(0.5), lineWidth: 1.25)
+                    .frame(width: 14, height: 14)
+                if isSelected {
+                    Circle()
+                        .fill(PulsePalette.sky)
+                        .frame(width: 6, height: 6)
+                }
+            }
+            .frame(width: 14, height: 14)
         }
     }
 }

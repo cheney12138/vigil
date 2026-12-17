@@ -2,25 +2,31 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect } from 'node:net';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { UnixSocketServer } from '../../src/adapters/ipc/unix-socket-server.js';
 import { MulticaIssueResolver } from '../../src/adapters/multica/issue-resolver.js';
+import { multicaExternalTaskProvider } from '../../src/adapters/multica/provider.js';
 import { LiveDaemon } from '../../src/app/live-daemon.js';
 import {
-  deriveMulticaContextFromFacts,
-  resolveMulticaIssueOwnership,
+  deriveExternalTaskContextFromFacts,
+  registerExternalTaskProvider,
+  resolveExternalTaskOwnership,
   resolveWorkspaceOwnership,
-} from '../../src/domain/multica.js';
+} from '../../src/domain/external-task.js';
 import { SessionEngine } from '../../src/domain/session-engine.js';
 import { buildWorkspaceSummaries, type WorkWaveSessionInput } from '../../src/domain/work-wave.js';
 import type {
+  ExternalTaskContext,
   FactEvent,
-  MulticaIssueContext,
   SessionProjection,
   TurnProjection,
   WorkspaceSummary,
 } from '../../src/domain/types.js';
+
+beforeEach(() => {
+  registerExternalTaskProvider(multicaExternalTaskProvider);
+});
 import type {
   IpcServerHandlers,
   IpcServerMessage,
@@ -102,10 +108,10 @@ async function flushMicrotasks(rounds = 8): Promise<void> {
 }
 
 describe('Multica 通用归属推导与工作区聚合', () => {
-  it('resolveMulticaIssueOwnership 按责任人 > 发起人 > 成员指派人 > 成员创建者 > 别名/标签优先级判定', () => {
+  it('resolveExternalTaskOwnership 按责任人 > 发起人 > 成员指派人 > 成员创建者 > 别名/标签优先级判定', () => {
     // 1. responsibleUserId 优先于其他所有字段
     expect(
-      resolveMulticaIssueOwnership({
+      resolveExternalTaskOwnership({
         currentUserId: 'u-me',
         responsibleUserId: 'u-other',
         initiatorUserId: 'u-me',
@@ -117,7 +123,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
     ).toEqual({ ownership: 'others', ownerUserId: 'u-other' });
 
     expect(
-      resolveMulticaIssueOwnership({
+      resolveExternalTaskOwnership({
         currentUserId: 'u-me',
         responsibleUserId: 'u-me',
         initiatorUserId: 'u-other',
@@ -126,7 +132,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
 
     // 2. initiatorUserId 次之
     expect(
-      resolveMulticaIssueOwnership({
+      resolveExternalTaskOwnership({
         currentUserId: 'u-me',
         initiatorUserId: 'u-me',
         assigneeType: 'member',
@@ -136,7 +142,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
 
     // 3. assigneeType === 'member' && assigneeId
     expect(
-      resolveMulticaIssueOwnership({
+      resolveExternalTaskOwnership({
         currentUserId: 'u-me',
         assigneeType: 'member',
         assigneeId: 'u-other',
@@ -147,7 +153,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
 
     // 非 member（如 agent）跳过，回落到 creatorType === 'member'
     expect(
-      resolveMulticaIssueOwnership({
+      resolveExternalTaskOwnership({
         currentUserId: 'u-me',
         assigneeType: 'agent',
         assigneeId: 'agent-1',
@@ -158,7 +164,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
 
     // 5. 无成员 ID（或无 currentUserId）时，通过 identityAliases / currentUserName / currentUserEmail 前缀匹配 assigneeName 或 labels
     expect(
-      resolveMulticaIssueOwnership({
+      resolveExternalTaskOwnership({
         currentUserEmail: 'alice.chen@example.com',
         assigneeType: 'agent',
         assigneeId: 'agent-1',
@@ -167,7 +173,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
     ).toEqual({ ownership: 'mine' });
 
     expect(
-      resolveMulticaIssueOwnership({
+      resolveExternalTaskOwnership({
         currentUserName: 'Bob',
         identityAliases: ['bob-dev'],
         assigneeName: 'BOB-DEV',
@@ -176,7 +182,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
 
     // 6. 均未命中返回 unknown（若存在成员 ID 仍透传 ownerUserId）
     expect(
-      resolveMulticaIssueOwnership({
+      resolveExternalTaskOwnership({
         responsibleUserId: 'u-someone',
         currentUserName: 'Alice',
         labels: ['urgent'],
@@ -184,39 +190,39 @@ describe('Multica 通用归属推导与工作区聚合', () => {
     ).toEqual({ ownership: 'unknown', ownerUserId: 'u-someone' });
   });
 
-  it('resolveWorkspaceOwnership、deriveMulticaContextFromFacts 与 buildWorkspaceSummaries 透传归属元数据', () => {
+  it('resolveWorkspaceOwnership、deriveExternalTaskContextFromFacts 与 buildWorkspaceSummaries 透传归属元数据', () => {
     expect(
       resolveWorkspaceOwnership({
-        isMulticaWorkspace: false,
+        isExternalTaskWorkspace: false,
         hasInteractiveWave: false,
-        waveIssues: [],
+        waveTasks: [],
       }),
     ).toEqual({ ownership: 'mine' });
 
     expect(
       resolveWorkspaceOwnership({
-        isMulticaWorkspace: true,
+        isExternalTaskWorkspace: true,
         hasInteractiveWave: true,
-        multicaRequirement: { issueId: CHILD_ID, ownership: 'others', ownerName: 'Colleague' },
-        waveIssues: [],
+        externalTaskRequirement: { issueId: CHILD_ID, ownership: 'others', ownerName: 'Colleague' },
+        waveTasks: [],
       }),
     ).toEqual({ ownership: 'mine' });
 
     expect(
       resolveWorkspaceOwnership({
-        isMulticaWorkspace: true,
+        isExternalTaskWorkspace: true,
         hasInteractiveWave: false,
-        multicaRequirement: { issueId: CHILD_ID, ownership: 'others', ownerName: 'Alice' },
-        waveIssues: [{ issueId: ROOT_ID, ownership: 'mine', ownerName: 'Me' }],
+        externalTaskRequirement: { issueId: CHILD_ID, ownership: 'others', ownerName: 'Alice' },
+        waveTasks: [{ issueId: ROOT_ID, ownership: 'mine', ownerName: 'Me' }],
       }),
     ).toEqual({ ownership: 'mine', ownerName: 'Alice' });
 
     expect(
       resolveWorkspaceOwnership({
-        isMulticaWorkspace: true,
+        isExternalTaskWorkspace: true,
         hasInteractiveWave: false,
-        multicaRequirement: { issueId: CHILD_ID, ownership: 'others', ownerName: 'Colleague' },
-        waveIssues: [],
+        externalTaskRequirement: { issueId: CHILD_ID, ownership: 'others', ownerName: 'Colleague' },
+        waveTasks: [],
       }),
     ).toEqual({ ownership: 'others', ownerName: 'Colleague' });
 
@@ -230,7 +236,9 @@ describe('Multica 通用归属推导与工作区聚合', () => {
         text: `You are running as a local coding agent for a Multica workspace.\nYour assigned issue ID is: ${CHILD_ID}`,
       },
     ];
-    const existing: MulticaIssueContext = {
+    const existing: ExternalTaskContext = {
+      provider: 'multica',
+      providerLabel: 'Multica',
       issueId: CHILD_ID,
       identifier: 'TRA-101',
       rootIssueId: ROOT_ID,
@@ -239,7 +247,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
       ownerUserId: 'u-colleague',
       ownerName: 'Colleague',
     };
-    const merged = deriveMulticaContextFromFacts(cwd, events, existing);
+    const merged = deriveExternalTaskContextFromFacts(cwd, events, existing);
     expect(merged?.ownership).toBe('others');
     expect(merged?.ownerUserId).toBe('u-colleague');
     expect(merged?.ownerName).toBe('Colleague');
@@ -252,7 +260,7 @@ describe('Multica 通用归属推导与工作区聚合', () => {
       liveState: 'executing_tool',
       lastActivityAt: TS,
       headline: '工作中',
-      multicaIssue: merged,
+      externalTask: merged,
       projection: makeProjection({
         sessionId: 'sess-others',
         lifecycleState: 'executing_tool',
@@ -330,14 +338,14 @@ describe('MulticaIssueResolver · 身份与成员归属解析 + 30 分钟缓存'
     });
 
     const cwd = `/Users/dev/multica_workspaces/${WS_ID}/abc123def/workdir`;
-    const ctx1 = await resolver.resolveIssueContext({ cwd, issueId: CHILD_ID });
+    const ctx1 = await resolver.resolveTaskContext({ cwd, issueId: CHILD_ID });
     expect(ctx1?.ownership).toBe('others');
     expect(ctx1?.ownerUserId).toBe('u-bob');
     expect(ctx1?.ownerName).toBe('Bob');
 
     // Issue TTL 为 90s，推进 120s 后会重新查 issue，但 auth/members 仍命中 30 分钟缓存
     nowMs += 120_000;
-    await resolver.resolveIssueContext({ cwd, issueId: CHILD_ID });
+    await resolver.resolveTaskContext({ cwd, issueId: CHILD_ID });
     const authCalls = execCli.mock.calls.filter((c) => c[0][0] === 'auth');
     const memberCalls = execCli.mock.calls.filter(
       (c) => c[0][0] === 'workspace' && c[0][1] === 'member',
@@ -374,7 +382,7 @@ describe('MulticaIssueResolver · 身份与成员归属解析 + 30 分钟缓存'
       configPath: join(tmp, 'missing.json'),
       execCli,
     });
-    const ctx = await resolver.resolveIssueContext({
+    const ctx = await resolver.resolveTaskContext({
       cwd: `/Users/dev/multica_workspaces/${WS_ID}/def456abc/workdir`,
       issueId: ROOT_ID,
     });
@@ -479,7 +487,7 @@ describe('MulticaIssueResolver · 身份与成员归属解析 + 30 分钟缓存'
       configPath: join(tmp, 'missing.json'),
       execCli,
     });
-    const ctx = await resolver.resolveIssueContext({
+    const ctx = await resolver.resolveTaskContext({
       cwd: `/Users/dev/multica_workspaces/${WS_ID}/1851aaaa/workdir`,
       issueId: child1851Id,
     });
@@ -531,7 +539,9 @@ describe('MulticaIssueResolver · 身份与成员归属解析 + 30 分钟缓存'
       liveState: 'idle',
       lastActivityAt: TS,
       headline: '已完成',
-      multicaIssue: {
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         workspaceId: WS_ID,
         issueId: child1854Id,
         identifier: 'TRA-1854',
@@ -557,7 +567,7 @@ describe('MulticaIssueResolver · 身份与成员归属解析 + 30 分钟缓存'
       liveState: 'executing_tool',
       lastActivityAt: TS + 10_000,
       headline: '进行中',
-      multicaIssue: ctx!,
+      externalTask: ctx!,
       projection: makeProjection({
         sessionId: 'sess-1851',
         lifecycleState: 'executing_tool',
@@ -567,7 +577,7 @@ describe('MulticaIssueResolver · 身份与成员归属解析 + 30 分钟缓存'
     const summaries = buildWorkspaceSummaries([sessWithoutNodeOwnership, sessWithNodeOwnership]);
     expect(summaries).toHaveLength(1);
     const mergedTree = new Map(
-      (summaries[0]?.multicaRequirement?.issueTree ?? []).map((node) => [node.identifier, node]),
+      (summaries[0]?.externalTaskRequirement?.issueTree ?? []).map((node) => [node.identifier, node]),
     );
     expect(mergedTree.get('TRA-1847')?.ownership).toBe('others');
     expect(mergedTree.get('TRA-1847')?.ownerName).toBe('Bob');
@@ -653,10 +663,14 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
     mkdirSync(othersCwd, { recursive: true });
     mkdirSync(mineCwd, { recursive: true });
 
-    const multicaResolver = {
-      resolveIssueContext: async (input: { readonly issueId?: string; readonly cwd: string }) => {
+    const externalTaskResolver = {
+      provider: 'multica',
+      providerLabel: 'Multica',
+      resolveTaskContext: async (input: { readonly issueId?: string; readonly cwd: string }) => {
         if (input.issueId === othersIssueId || input.cwd === othersCwd) {
           return {
+            provider: 'multica',
+            providerLabel: 'Multica',
             workspaceId: WS_ID,
             issueId: othersIssueId,
             identifier: 'TRA-301',
@@ -669,6 +683,8 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
           };
         }
         return {
+          provider: 'multica',
+          providerLabel: 'Multica',
           workspaceId: WS_ID,
           issueId: mineIssueId,
           identifier: 'TRA-302',
@@ -688,7 +704,7 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
       ipc: ipcServer,
       diagnoser,
       createEngine: () => new SessionEngine(),
-      multicaResolver,
+      externalTaskResolvers: [externalTaskResolver],
       homeDir,
       vigilRoot,
       notifyConfigStore,
@@ -869,7 +885,9 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
       lastActivityAt: nowMs,
       headline: '空波次 Multica',
       waves: [],
-      multicaRequirement: {
+      externalTaskRequirement: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         issueId: mineIssueId,
         identifier: 'TRA-302',
         ownership: 'mine',

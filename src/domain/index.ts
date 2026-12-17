@@ -7,6 +7,7 @@
  */
 
 export * from './types.js';
+export * from './external-task.js';
 export {
   classifyAction,
   hasHardCompileOrSyntaxError,
@@ -102,4 +103,5 @@ export * from './subagent-reconciler.js';
 export * from './context-ablation.js';
 export * from './hygiene-session-audit.js';
 export * from './flight-recorder.js';
+export * from './context-policy.js';
 export * from './distillation/index.js';

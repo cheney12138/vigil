@@ -77,8 +77,14 @@ const EMPTY_POLICY: AgentPulsePolicy = {
 };
 
 describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
-  it('defaults all immuneRuleModes to shadow on missing/empty/corrupt config and causes zero blocking', () => {
+  it('defaults shadow_loop_breaker to soft_block while keeping other rules shadow, and falls back to shadow when legacy preventRunawayCommandEnabled=false', () => {
     const env = setupIsolatedEnv();
+
+    expect(DEFAULT_IMMUNE_RULE_MODES).toEqual({
+      shadow_loop_breaker: 'soft_block',
+      shadow_unverified_stop: 'shadow',
+      shadow_evidence_tamper: 'shadow',
+    });
 
     // Missing config
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual(
@@ -86,7 +92,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     );
     expect(readImmuneRuleModesSync()).toEqual(DEFAULT_IMMUNE_RULE_MODES);
 
-    // Corrupt config & invalid mode values safely normalize to 'shadow'
+    // Corrupt config & invalid mode values safely normalize to defaults
     mkdirSync(path.dirname(env.guardConfigPath), { recursive: true });
     writeFileSync(env.guardConfigPath, '{not-valid-json', 'utf8');
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual(
@@ -106,6 +112,73 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     );
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual(
       DEFAULT_IMMUNE_RULE_MODES,
+    );
+
+    // Legacy migration: missing immuneRuleModes.shadow_loop_breaker + preventRunawayCommandEnabled: false -> 'shadow'
+    writeFileSync(
+      env.guardConfigPath,
+      JSON.stringify({ preventRunawayCommandEnabled: false }),
+      'utf8',
+    );
+    expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
+      shadow_loop_breaker: 'shadow',
+      shadow_unverified_stop: 'shadow',
+      shadow_evidence_tamper: 'shadow',
+    });
+
+    // Legacy migration: preventRunawayCommandEnabled: true + missing immuneRuleModes.shadow_loop_breaker -> 'soft_block'
+    writeFileSync(
+      env.guardConfigPath,
+      JSON.stringify({ preventRunawayCommandEnabled: true }),
+      'utf8',
+    );
+    expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
+      shadow_loop_breaker: 'soft_block',
+      shadow_unverified_stop: 'shadow',
+      shadow_evidence_tamper: 'shadow',
+    });
+
+    // Explicit shadow_loop_breaker: 'shadow' overrides even if preventRunawayCommandEnabled is true
+    writeFileSync(
+      env.guardConfigPath,
+      JSON.stringify({
+        preventRunawayCommandEnabled: true,
+        immuneRuleModes: { shadow_loop_breaker: 'shadow' },
+      }),
+      'utf8',
+    );
+    expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
+      shadow_loop_breaker: 'shadow',
+      shadow_unverified_stop: 'shadow',
+      shadow_evidence_tamper: 'shadow',
+    });
+
+    // Explicit shadow_loop_breaker: 'soft_block' overrides even if preventRunawayCommandEnabled is false
+    writeFileSync(
+      env.guardConfigPath,
+      JSON.stringify({
+        preventRunawayCommandEnabled: false,
+        immuneRuleModes: { shadow_loop_breaker: 'soft_block' },
+      }),
+      'utf8',
+    );
+    expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
+      shadow_loop_breaker: 'soft_block',
+      shadow_unverified_stop: 'shadow',
+      shadow_evidence_tamper: 'shadow',
+    });
+
+    // Explicit shadow mode for all three rules -> zero softBlock
+    writeFileSync(
+      env.guardConfigPath,
+      JSON.stringify({
+        immuneRuleModes: {
+          shadow_loop_breaker: 'shadow',
+          shadow_unverified_stop: 'shadow',
+          shadow_evidence_tamper: 'shadow',
+        },
+      }),
+      'utf8',
     );
 
     // Tamper in shadow mode -> zero softBlock
@@ -239,7 +312,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     });
   });
 
-  it('shadow_loop_breaker = soft_block denies 4th retry with fingerprint & excerpt and upgrades unified pipeline allow -> deny', () => {
+  it('shadow_loop_breaker = soft_block enforces Tier 1 (unchanged >= 2 -> deny 3rd + escape hatch 4th) and Tier 2 (same fingerprint >= 3 across edits -> deny 4th)', () => {
     const env = setupIsolatedEnv();
     const store = createImmuneTraceStore({ dbPath: env.dbPath });
     persistGuardConfigFieldsSync(
@@ -252,7 +325,86 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     const errorOutput =
       "src/app.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.";
 
-    // 3 iterations of Pre + Post failure: 1st, 2nd, 3rd Pre must all allow
+    // --- Tier 1: no code edits between failures -> denies 3rd retry and allows 4th via escape hatch ---
+    for (let i = 0; i < 2; i += 1) {
+      const pre = runUnifiedPreToolPipeline({
+        agent: 'claude-code',
+        cwd: env.repoDir,
+        sessionId: 'loop-tier1-1',
+        toolName: 'Bash',
+        toolInput: { command: 'npm test' },
+        command: 'npm test',
+        homeDir: env.homeDir,
+        guardStateDir: env.guardStateDir,
+        guardConfigPath: env.guardConfigPath,
+        dbPath: env.dbPath,
+        policy: EMPTY_POLICY,
+        dangerousCommandGuardEnabled: false,
+        preventRepeatLargeReadEnabled: false,
+        preventRunawayCommandEnabled: false,
+        nowMs: baseMs + i * 5000,
+      });
+      expect(pre.decision).toBe('allow');
+
+      runUnifiedPostToolPipeline({
+        agent: 'claude-code',
+        cwd: env.repoDir,
+        sessionId: 'loop-tier1-1',
+        toolName: 'Bash',
+        toolInput: { command: 'npm test' },
+        command: 'npm test',
+        isError: true,
+        homeDir: env.homeDir,
+        guardStateDir: env.guardStateDir,
+        guardConfigPath: env.guardConfigPath,
+        dbPath: env.dbPath,
+        preventRunawayCommandEnabled: false,
+        nowMs: baseMs + i * 5000 + 1000,
+      });
+    }
+
+    const tier1Third = runUnifiedPreToolPipeline({
+      agent: 'claude-code',
+      cwd: env.repoDir,
+      sessionId: 'loop-tier1-1',
+      toolName: 'Bash',
+      toolInput: { command: 'npm test' },
+      command: 'npm test',
+      homeDir: env.homeDir,
+      guardStateDir: env.guardStateDir,
+      guardConfigPath: env.guardConfigPath,
+      dbPath: env.dbPath,
+      policy: EMPTY_POLICY,
+      dangerousCommandGuardEnabled: false,
+      preventRepeatLargeReadEnabled: false,
+      preventRunawayCommandEnabled: false,
+      nowMs: baseMs + 12_000,
+    });
+    expect(tier1Third.decision).toBe('deny');
+    expect(tier1Third.denySource).toBe('immune_guard');
+    expect(tier1Third.denyRuleId).toBe('shadow_loop_breaker');
+    expect(tier1Third.blockReason).toContain('未修改任何代码');
+
+    const tier1FourthEscape = runUnifiedPreToolPipeline({
+      agent: 'claude-code',
+      cwd: env.repoDir,
+      sessionId: 'loop-tier1-1',
+      toolName: 'Bash',
+      toolInput: { command: 'npm test' },
+      command: 'npm test',
+      homeDir: env.homeDir,
+      guardStateDir: env.guardStateDir,
+      guardConfigPath: env.guardConfigPath,
+      dbPath: env.dbPath,
+      policy: EMPTY_POLICY,
+      dangerousCommandGuardEnabled: false,
+      preventRepeatLargeReadEnabled: false,
+      preventRunawayCommandEnabled: false,
+      nowMs: baseMs + 14_000,
+    });
+    expect(tier1FourthEscape.decision).toBe('allow');
+
+    // --- Tier 2: intermediate edit_file resets Tier 1; 3 identical fingerprint failures deny 4th retry ---
     for (let i = 0; i < 3; i += 1) {
       const pre = runUnifiedPreToolPipeline({
         agent: 'claude-code',
@@ -289,6 +441,25 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
         preventRunawayCommandEnabled: false,
         nowMs: baseMs + i * 5000 + 1000,
       });
+
+      runUnifiedPostToolPipeline({
+        agent: 'claude-code',
+        cwd: env.repoDir,
+        sessionId: 'loop-soft-1',
+        toolName: 'edit_file',
+        toolInput: {
+          file_path: 'src/app.ts',
+          old_string: `v${i}`,
+          new_string: `v${i + 1}`,
+        },
+        isError: false,
+        homeDir: env.homeDir,
+        guardStateDir: env.guardStateDir,
+        guardConfigPath: env.guardConfigPath,
+        dbPath: env.dbPath,
+        preventRunawayCommandEnabled: false,
+        nowMs: baseMs + i * 5000 + 2000,
+      });
     }
 
     // 4th retry -> softBlock deny + active trace persisted
@@ -320,6 +491,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(preFourth.blockReason).toContain("Type 'string' is not assignable to type 'number'");
 
     const activeTraces = store.listRecent({
+      sessionId: 'loop-soft-1',
       ruleId: 'shadow_loop_breaker',
       category: 'immune_active',
     });

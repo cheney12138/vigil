@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
+
+import { multicaExternalTaskProvider } from '../../src/adapters/multica/provider.js';
+import { registerExternalTaskProvider } from '../../src/domain/external-task.js';
 
 import type {
   ActionCategory,
@@ -21,6 +24,10 @@ import {
   humanizeStallError,
 } from '../../src/domain/work-wave.js';
 import type { WorkWaveSessionInput } from '../../src/domain/work-wave.js';
+
+beforeEach(() => {
+  registerExternalTaskProvider(multicaExternalTaskProvider);
+});
 
 /**
  * 纯领域单测：WorkWave 聚合 + prompt 净化。零 I/O、零 LLM、零时钟。
@@ -198,8 +205,24 @@ describe('extractWorkerRoleTitle', () => {
 
   it('英文任务按词边界截断，不把单词切成两半', () => {
     const role = extractWorkerRoleTitle('Implement the WaveWorkerSummary aggregation.');
-    expect(role).toBe('Implement the');
+    expect(role).toBe('Implement the…');
     expect(role).not.toContain('WaveWor');
+  });
+
+  it('混排 CJK+英文文本截断时不在英文单词内部腰斩并保留截断省略号', () => {
+    const prompt = 'Theme C · Silk Horizon 顶栏滑块与交互细节优化';
+    const compact = extractWorkerRoleTitle(prompt);
+    expect(compact).toBe('Theme C · Silk…');
+    expect(compact).not.toContain('Horizo');
+    expect(compact.endsWith('…')).toBe(true);
+
+    const wide = extractWorkerRoleTitle(prompt, undefined, 40);
+    expect(wide).toBe('Theme C · Silk Horizon 顶栏滑块与交互细节优化');
+
+    // 单个超长英文单词在行首时回退不会把整行削空
+    const longHead = extractWorkerRoleTitle('Supercalifragilisticexpialidocious 中文任务');
+    expect(longHead.length).toBeGreaterThan(10);
+    expect(longHead.endsWith('…')).toBe(true);
   });
 
   it('剥离「你在 `/Users/...` 执行」路径起手式，直接保留任务主体', () => {
@@ -3975,6 +3998,8 @@ describe('buildWorkspaceSummaries · v1.3 Git 真值对账集成', () => {
 describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对齐', () => {
   it('同一需求树下不同子 Issue 即使时间重叠也绝不揉进同一个 parallel_wave', () => {
     const rootIssue = {
+      provider: 'multica',
+      providerLabel: 'Multica',
       rootIssueId: 'root-100',
       rootIdentifier: 'PROJ-100',
       rootTitle: '统一平台架构改造',
@@ -3986,7 +4011,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
         projectName: 'workdir',
         liveState: 'executing_tool',
         lastActivityAt: TS + 90_000,
-        multicaIssue: {
+        externalTask: {
           ...rootIssue,
           issueId: 'issue-101',
           identifier: 'PROJ-101',
@@ -4013,7 +4038,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
         projectName: 'workdir',
         liveState: 'idle',
         lastActivityAt: TS + 60_000,
-        multicaIssue: {
+        externalTask: {
           ...rootIssue,
           issueId: 'issue-102',
           identifier: 'PROJ-102',
@@ -4042,14 +4067,16 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
     expect(ws.id).toBe('multica:PROJ-100');
     expect(ws.waves).toHaveLength(2);
     expect(ws.waves.every((w) => w.mode === 'single_turn')).toBe(true);
-    expect(ws.waves[0]?.multicaIssue?.identifier).toBe('PROJ-101');
+    expect(ws.waves[0]?.externalTask?.identifier).toBe('PROJ-101');
     expect(ws.waves[0]?.title).toBe('研发：service-alpha 接入');
-    expect(ws.waves[1]?.multicaIssue?.identifier).toBe('PROJ-102');
+    expect(ws.waves[1]?.externalTask?.identifier).toBe('PROJ-102');
     expect(ws.waves[1]?.title).toBe('执行：service-beta 联调');
   });
 
   it('同一子 Issue 不同 taskShortId/workdir 独立成波，同 workdir 内带 parentSessionId 的子代理正常聚合 parallel_wave', () => {
     const issue101 = {
+      provider: 'multica',
+      providerLabel: 'Multica',
       rootIssueId: 'root-100',
       rootIdentifier: 'PROJ-100',
       issueId: 'issue-101',
@@ -4062,7 +4089,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
         cwd: '/tmp/multica/service-alpha/task-aaa/workdir',
         liveState: 'idle',
         lastActivityAt: TS + 30_000,
-        multicaIssue: issue101,
+        externalTask: issue101,
         projection: makeProjection({
           sessionId: 'wake-1-parent',
           cwd: '/tmp/multica/service-alpha/task-aaa/workdir',
@@ -4082,7 +4109,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
         cwd: '/tmp/multica/service-alpha/task-aaa/workdir/sub',
         liveState: 'idle',
         lastActivityAt: TS + 25_000,
-        multicaIssue: issue101,
+        externalTask: issue101,
         projection: makeProjection({
           sessionId: 'wake-1-child',
           cwd: '/tmp/multica/service-alpha/task-aaa/workdir/sub',
@@ -4094,7 +4121,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
         cwd: '/tmp/multica/service-alpha/task-bbb/workdir',
         liveState: 'idle',
         lastActivityAt: TS + 50_000,
-        multicaIssue: issue101,
+        externalTask: issue101,
         projection: makeProjection({
           sessionId: 'wake-2',
           cwd: '/tmp/multica/service-alpha/task-bbb/workdir',
@@ -4125,7 +4152,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
   });
 
   it('trimMulticaWaves 公平保留每个子 Issue 至少最新 2 条波次与全部运行中波次', () => {
-    const rootIssue = { rootIssueId: 'root-100', rootIdentifier: 'PROJ-100' };
+    const rootIssue = { provider: 'multica', providerLabel: 'Multica', rootIssueId: 'root-100', rootIdentifier: 'PROJ-100' };
     const sessions: WorkWaveSessionInput[] = [
       // PROJ-101：6 个较新轮次
       ...Array.from({ length: 6 }, (_, i) =>
@@ -4134,7 +4161,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
           cwd: `/tmp/multica/service-alpha/task-101-${i}/workdir`,
           liveState: i === 5 ? 'thinking' : 'idle',
           lastActivityAt: TS + (100 + i) * 10_000,
-          multicaIssue: {
+          externalTask: {
             ...rootIssue,
             issueId: 'issue-101',
             identifier: 'PROJ-101',
@@ -4161,7 +4188,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
           cwd: `/tmp/multica/service-beta/task-102-${i}/workdir`,
           liveState: 'idle',
           lastActivityAt: TS + (10 + i) * 10_000,
-          multicaIssue: {
+          externalTask: {
             ...rootIssue,
             issueId: 'issue-102',
             identifier: 'PROJ-102',
@@ -4186,7 +4213,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
           cwd: `/tmp/multica/service-gamma/task-103-${i}/workdir`,
           liveState: 'idle',
           lastActivityAt: TS + i * 10_000,
-          multicaIssue: {
+          externalTask: {
             ...rootIssue,
             issueId: 'issue-103',
             identifier: 'PROJ-103',
@@ -4209,13 +4236,13 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
     const ws = buildWorkspaceSummaries(sessions, { maxWavesPerWorkspace: 6 })[0]!;
     expect(ws.waves).toHaveLength(6);
     expect(ws.waves[0]?.isRunning).toBe(true);
-    expect(ws.waves.filter((w) => w.multicaIssue?.identifier === 'PROJ-101')).toHaveLength(2);
-    expect(ws.waves.filter((w) => w.multicaIssue?.identifier === 'PROJ-102')).toHaveLength(2);
-    expect(ws.waves.filter((w) => w.multicaIssue?.identifier === 'PROJ-103')).toHaveLength(2);
+    expect(ws.waves.filter((w) => w.externalTask?.identifier === 'PROJ-101')).toHaveLength(2);
+    expect(ws.waves.filter((w) => w.externalTask?.identifier === 'PROJ-102')).toHaveLength(2);
+    expect(ws.waves.filter((w) => w.externalTask?.identifier === 'PROJ-103')).toHaveLength(2);
   });
 
   it('按每个波次自身的 waveCwd 分别对齐 Git 真值，绝不把 service-alpha 的改动贴到 service-beta 上', () => {
-    const rootIssue = { rootIssueId: 'root-100', rootIdentifier: 'PROJ-100' };
+    const rootIssue = { provider: 'multica', providerLabel: 'Multica', rootIssueId: 'root-100', rootIdentifier: 'PROJ-100' };
     const cwdAlpha = '/tmp/multica/service-alpha/task-1/workdir';
     const cwdBeta = '/tmp/multica/service-beta/task-2/workdir';
 
@@ -4224,7 +4251,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
         sessionId: 'sess-alpha',
         cwd: cwdAlpha,
         lastActivityAt: TS + 20_000,
-        multicaIssue: { ...rootIssue, issueId: 'issue-101', identifier: 'PROJ-101', title: 'Alpha' },
+        externalTask: { ...rootIssue, issueId: 'issue-101', identifier: 'PROJ-101', title: 'Alpha' },
         projection: makeProjection({
           sessionId: 'sess-alpha',
           cwd: cwdAlpha,
@@ -4245,7 +4272,7 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
         sessionId: 'sess-beta',
         cwd: cwdBeta,
         lastActivityAt: TS + 10_000,
-        multicaIssue: { ...rootIssue, issueId: 'issue-102', identifier: 'PROJ-102', title: 'Beta' },
+        externalTask: { ...rootIssue, issueId: 'issue-102', identifier: 'PROJ-102', title: 'Beta' },
         projection: makeProjection({
           sessionId: 'sess-beta',
           cwd: cwdBeta,
@@ -6097,7 +6124,9 @@ describe('buildWorkspaceSummaries · P0 止血回归（thinking 防孤儿覆盖 
       projectName: 'workdir',
       liveState: 'idle',
       lastActivityAt: TS + 10_000,
-      multicaIssue: {
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         workspaceId: uuid,
         issueId: 'aaaa1111-bbbb-2222-cccc-333333333101',
         identifier: 'TRA-301',
@@ -6199,7 +6228,9 @@ describe('buildWorkspaceSummaries · P0 止血回归（thinking 防孤儿覆盖 
       liveState: 'thinking',
       isActive: true,
       lastActivityAt: TS + 20_000,
-      multicaIssue: {
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         workspaceId: wsUuid,
         taskShortId,
         issueId: 'issue-1851',
@@ -6291,11 +6322,11 @@ describe('buildWorkspaceSummaries · P0 止血回归（thinking 防孤儿覆盖 
         wave.workers.some(
           (worker) =>
             worker.sessionId === 'sess-checkout-sub' &&
-            worker.multicaIssue?.targetRepo === 'web_app_checkout',
+            worker.externalTask?.targetRepo === 'web_app_checkout',
         ),
       ),
     ).toBe(true);
-    expect(multicaWs?.multicaRequirement?.targetRepo).toBe('web_app_checkout');
+    expect(multicaWs?.externalTaskRequirement?.targetRepo).toBe('web_app_checkout');
     expect(
       manualWs?.waves.every((wave) =>
         wave.workers.every((worker) => worker.sessionId === 'sess-old-manual'),
@@ -6617,5 +6648,82 @@ describe('buildWorkspaceSummaries · 已完成/非活跃/历史波次绝不产�
     expect(ws.steeringGuidance).toBeUndefined();
     expect(ws.activeAlertBanner).toBeUndefined();
     expect(ws.health).toBe('healthy');
+  });
+
+  it('3 个同前缀并行子任务构建拓扑后各节点 label 展示差异化后缀且不腰斩单词', () => {
+    const orch = makeAgySession({
+      sessionId: 'agy-orch-theme-c',
+      liveState: 'thinking',
+      lastActivityAt: TS + 30_000,
+      projection: makeProjection({
+        sessionId: 'agy-orch-theme-c',
+        agentType: AGY,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'orch-t1',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '并行推进 Theme C · Silk Horizon 三个子任务',
+          }),
+        ],
+      }),
+    });
+
+    const childSpecs = [
+      {
+        id: 'child-track-1',
+        prompt: 'Theme C · Silk Horizon · Track 1 · 顶栏滑块与按钮交互实现',
+      },
+      {
+        id: 'child-track-2',
+        prompt: 'Theme C · Silk Horizon · Track 2 · 外壳流光与动效优化',
+      },
+      {
+        id: 'child-track-3',
+        prompt: 'Theme C · Silk Horizon · Track 3 · 面板布局与响应式适配',
+      },
+    ];
+
+    const children = childSpecs.map((spec, index) =>
+      makeSession({
+        sessionId: spec.id,
+        parentSessionId: 'agy-orch-theme-c',
+        subagentType: 'Theme C · Silk Horizon',
+        liveState: 'executing_tool',
+        lastActivityAt: TS + 10_000 + index * 1_000,
+        projection: makeProjection({
+          sessionId: spec.id,
+          lifecycleState: 'executing_tool',
+          turns: [
+            makeTurn({
+              id: `${spec.id}-t1`,
+              startedAt: TS + 2_000 + index * 1_000,
+              endedAt: undefined,
+              isRunning: true,
+              userPrompt: spec.prompt,
+            }),
+          ],
+        }),
+      }),
+    );
+
+    const ws = buildWorkspaceSummaries([orch, ...children], { nowMs: TS + 40_000 })[0]!;
+    const wave = ws.waves[0]!;
+    const childNodes = (wave.topology?.nodes ?? []).filter((n) => n.kind === 'worker');
+
+    expect(childNodes).toHaveLength(3);
+    const labels = childNodes.map((n) => n.label);
+    expect(new Set(labels).size).toBe(3);
+    expect(labels.every((label) => !label.includes('Horizo') || label.includes('Horizon'))).toBe(true);
+    expect(labels.every((label) => label.length <= 40)).toBe(true);
+    expect(labels[0]).toContain('Track 1');
+    expect(labels[0]).toContain('顶栏滑块');
+    expect(labels[1]).toContain('Track 2');
+    expect(labels[1]).toContain('外壳流光与动效优化');
+    expect(labels[2]).toContain('Track 3');
+    expect(labels[2]).toContain('面板布局');
   });
 });

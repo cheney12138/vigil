@@ -2,6 +2,7 @@ import {
   ALL_HARNESS_PLAYBOOK_IDS,
   LEGACY_HARNESS_PACK_END,
   VIGIL_MANAGED_END,
+  normalizeHarnessPlaybooks,
 } from './harness-playbooks.js';
 import type { HarnessPlaybookId } from './types.js';
 
@@ -191,6 +192,216 @@ export function promoteManagedFenceToTop(existing: string): string {
   const body = remainder.replace(/^(?:\r?\n)+/u, '');
   const normalizedBody = body.endsWith('\n') ? body : `${body}\n`;
   return `${block}\n\n${normalizedBody}`;
+}
+
+// ============================================================================
+// Outside-Fence Custom Habit Detection & Legacy Retired Playbook Migration
+// ============================================================================
+
+export interface OutsideFenceCustomHabitResult {
+  readonly detected: boolean;
+  readonly excerpt?: string;
+}
+
+const SMALL_TASK_CUSTOM_PATTERNS: readonly RegExp[] = [
+  /小活直改/u,
+  /1\s*[~～\-–—]\s*2\s*个?文件.*直接/u,
+  /1\s*[~～\-–—]\s*3\s*行.*(?:小修|直接)/u,
+  /简单.*直接原地/u,
+  /不建清单.*不派子/u,
+  /(?:无需|不用|不要|不)\s*派.*子任务/u,
+  /直接(?:改|修改|处理).*避免.*多余往返/u,
+  /避免.*多余往返/u,
+  /\bsmall[- ]task\b.*\bfast[- ]path\b/iu,
+  /\b1\s*[-~]\s*2\s+files?\b.*\bdirect(?:ly)?\b/iu,
+  /\btrivial\b.*\bin[- ]place\b/iu,
+  /\bskip\b.*\b(?:checklist|plan)\b.*\bsubagent\b/iu,
+];
+
+const DISJOINT_PARALLEL_CUSTOM_PATTERNS: readonly RegExp[] = [
+  /文件所有权.*互斥/u,
+  /文件互斥.*并行/u,
+  /互斥.*并行.*子任务/u,
+  /并行.*文件互斥/u,
+  /只允许改哪些文件.*禁止碰/u,
+  /严格互斥.*子任务/u,
+  /独占.*文件.*(?:并行|子任务|不重叠)/u,
+  /不重叠.*文件.*(?:并行|子任务)/u,
+  /子任务分工.*(?:并行|互斥|不重叠)/u,
+  /\bdisjoint\b.*\bsubagent/iu,
+  /\bdisjoint\b.*\bparallel/iu,
+  /\bmutually\s+exclusive\s+files?\b.*\bsubagent/iu,
+];
+
+function stripAllManagedFences(content: string): string {
+  let current = content;
+  for (let i = 0; i < 8; i += 1) {
+    const next = removeManagedFence(current);
+    if (next === undefined) {
+      break;
+    }
+    current = next;
+  }
+  return current;
+}
+
+function formatCustomRuleExcerpt(rawLine: string): string {
+  const withoutComments = rawLine.replace(/<!--[\s\S]*?-->/gu, '').trim();
+  const withoutPrefix = withoutComments
+    .replace(/^>+\s*/u, '')
+    .replace(/^#{1,6}\s+/u, '')
+    .replace(/^(?:[-*+·]|\d+\.)\s+/u, '');
+  const withoutMarkdown = withoutPrefix
+    .replace(/\[([^\]]+)\]\([^)]*\)/gu, '$1')
+    .replace(/\*\*([^*]+)\*\*/gu, '$1')
+    .replace(/__([^_]+)__/gu, '$1')
+    .replace(/`([^`]+)`/gu, '$1')
+    .replace(/[*_`]/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  const base = withoutMarkdown.length > 0 ? withoutMarkdown : rawLine.trim();
+  if (base.length <= 60) {
+    return base;
+  }
+  return `${base.slice(0, 59)}…`;
+}
+
+/**
+ * 扫描受管围栏（`<!-- vigil-managed:start -->` 与旧 `vigil-harness-pack`）之外的用户自定义规则正文，
+ * 检测是否已包含等价工作流约定，避免重复推荐。
+ */
+export function detectOutsideFenceCustomHabit(
+  content: string,
+  playbookId: HarnessPlaybookId,
+): OutsideFenceCustomHabitResult {
+  const patterns =
+    playbookId === 'small-task-fast-path'
+      ? SMALL_TASK_CUSTOM_PATTERNS
+      : playbookId === 'disjoint-parallel-subagents'
+        ? DISJOINT_PARALLEL_CUSTOM_PATTERNS
+        : undefined;
+  if (patterns === undefined) {
+    return { detected: false };
+  }
+
+  const outsideContent = stripAllManagedFences(content);
+  if (outsideContent.trim().length === 0) {
+    return { detected: false };
+  }
+
+  const lines = outsideContent.split(/\r?\n/u);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || /^<!--[\s\S]*-->$/u.test(trimmed)) {
+      continue;
+    }
+    if (patterns.some((re) => re.test(trimmed))) {
+      return {
+        detected: true,
+        excerpt: formatCustomRuleExcerpt(trimmed),
+      };
+    }
+  }
+
+  return { detected: false };
+}
+
+export interface MigrateLegacyFenceResult {
+  readonly changed: boolean;
+  readonly nextContent: string;
+  readonly removedIds: readonly HarnessPlaybookId[];
+}
+
+function isRuleLineForPlaybook(line: string, playbookId: HarnessPlaybookId): boolean {
+  const trimmed = line.trim();
+  switch (playbookId) {
+    case 'checklist-anchoring':
+      return /^[-*+]\s*(?:\*\*)?(?:阶段清单|阶段清单锚定)(?:\*\*)?[：:]/u.test(trimmed);
+    case 'targeted-verify-first':
+      return /^[-*+]\s*(?:\*\*)?(?:校验前移|精准校验(?:前移)?)(?:\*\*)?[：:]/u.test(trimmed);
+    case 'small-task-fast-path':
+      return /^[-*+]\s*(?:\*\*)?小活直改(?:防过度仪式感)?(?:\*\*)?[：:]/u.test(trimmed);
+    case 'disjoint-parallel-subagents':
+      return /^[-*+]\s*(?:\*\*)?(?:文件互斥并行|子任务分工)(?:\*\*)?[：:]/u.test(trimmed);
+  }
+}
+
+function updateFenceStartTagPlaybooks(
+  startLine: string,
+  remainingPlaybooks: readonly HarnessPlaybookId[],
+): string {
+  const attrValue = remainingPlaybooks.join(',');
+  if (/\bplaybooks=[a-z0-9,+-]+/u.test(startLine)) {
+    return startLine.replace(/\bplaybooks=[a-z0-9,+-]+/u, `playbooks=${attrValue}`);
+  }
+  return startLine.replace(/\s*-->/u, ` playbooks=${attrValue} -->`);
+}
+
+/**
+ * 仅从 Vigil 受管区块内静默剥离已淘汰的 playbook（默认 `['checklist-anchoring']`）：
+ * - 若移除后区块内无剩余 playbook，直接移除整个受管区块并清理多余空行；
+ * - 严格保证受管区块之外的用户文本逐字原样保留，不改动任意字节。
+ */
+export function migrateLegacyFenceStripRetiredPlaybooks(
+  content: string,
+  retiredIds: readonly HarnessPlaybookId[] = ['checklist-anchoring'],
+): MigrateLegacyFenceResult {
+  if (retiredIds.length === 0) {
+    return { changed: false, nextContent: content, removedIds: [] };
+  }
+
+  const span = findManagedFenceSpan(content);
+  if (span === undefined) {
+    return { changed: false, nextContent: content, removedIds: [] };
+  }
+
+  const currentPlaybooks = parsePlaybooksFromFenceContent(content);
+  const retiredSet = new Set<HarnessPlaybookId>(retiredIds);
+  const removedIds = currentPlaybooks.filter((id) => retiredSet.has(id));
+  if (removedIds.length === 0) {
+    return { changed: false, nextContent: content, removedIds: [] };
+  }
+
+  const remainingPlaybooks = normalizeHarnessPlaybooks(
+    currentPlaybooks.filter((id) => !retiredSet.has(id)),
+  );
+
+  if (remainingPlaybooks.length === 0) {
+    const stripped = removeManagedFence(content) ?? content;
+    return {
+      changed: stripped !== content,
+      nextContent: stripped,
+      removedIds,
+    };
+  }
+
+  const blockStart = span.startIdx;
+  const blockEnd = span.endIdx + span.endMarkerLength;
+  const rawBlock = content.slice(blockStart, blockEnd);
+  const blockEol = rawBlock.includes('\r\n') ? '\r\n' : '\n';
+  const blockLines = rawBlock.split(/\r?\n/u);
+
+  const nextBlockLines: string[] = [];
+  for (let idx = 0; idx < blockLines.length; idx += 1) {
+    const line = blockLines[idx]!;
+    if (idx === 0) {
+      nextBlockLines.push(updateFenceStartTagPlaybooks(line, remainingPlaybooks));
+      continue;
+    }
+    const isRetiredLine = removedIds.some((id) => isRuleLineForPlaybook(line, id));
+    if (isRetiredLine) {
+      continue;
+    }
+    nextBlockLines.push(line);
+  }
+
+  const nextBlock = nextBlockLines.join(blockEol);
+  const nextContent = `${content.slice(0, blockStart)}${nextBlock}${content.slice(blockEnd)}`;
+  return {
+    changed: nextContent !== content,
+    nextContent,
+    removedIds,
+  };
 }
 
 // ============================================================================

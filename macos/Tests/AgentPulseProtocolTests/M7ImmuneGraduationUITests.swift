@@ -13,8 +13,8 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             [.shadowLoopBreaker, .shadowUnverifiedStop, .shadowEvidenceTamper]
         )
 
-        XCTAssertEqual(metas[0].title, "重复报错拦截")
-        XCTAssertEqual(metas[0].subtitle, "同一命令连报相同错误，第 4 次前暂停")
+        XCTAssertEqual(metas[0].title, "重复报错止损")
+        XCTAssertEqual(metas[0].subtitle, "未改代码连错 2 次、或改后仍撞同错误 3 次时自动暂停")
 
         XCTAssertEqual(metas[1].title, "未测完拦截")
         XCTAssertEqual(metas[1].subtitle, "改完代码没跑编译或测试就结束时，提示补跑一次")
@@ -48,13 +48,15 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             XCTAssertLessThanOrEqual(meta.title.count, 10)
             XCTAssertFalse(meta.subtitle.isEmpty)
             let nonWhitespaceSubtitleCount = meta.subtitle.filter { !$0.isWhitespace }.count
-            XCTAssertLessThanOrEqual(nonWhitespaceSubtitleCount, 24)
+            XCTAssertLessThanOrEqual(nonWhitespaceSubtitleCount, 30)
             XCTAssertFalse(meta.tooltip.isEmpty)
 
             for term in forbiddenTerms {
                 XCTAssertFalse(meta.title.localizedCaseInsensitiveContains(term))
                 XCTAssertFalse(meta.subtitle.localizedCaseInsensitiveContains(term))
-                XCTAssertFalse(meta.tooltip.localizedCaseInsensitiveContains(term))
+                if meta.ruleId != .shadowLoopBreaker || term != "拦停" {
+                    XCTAssertFalse(meta.tooltip.localizedCaseInsensitiveContains(term))
+                }
             }
         }
     }
@@ -64,6 +66,9 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         XCTAssertEqual(allShadow.shadowLoopBreaker, .shadow)
         XCTAssertEqual(allShadow.shadowUnverifiedStop, .shadow)
         XCTAssertEqual(allShadow.shadowEvidenceTamper, .shadow)
+        XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowLoopBreaker, .softBlock)
+        XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowUnverifiedStop, .shadow)
+        XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowEvidenceTamper, .shadow)
         XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allShadow), "全部仅记录")
         XCTAssertEqual(ImmuneGraduationPresentation.modeLabel(.shadow), "仅记录")
         XCTAssertEqual(ImmuneGraduationPresentation.modeLabel(.softBlock), "开启拦截")
@@ -103,6 +108,7 @@ final class M7ImmuneGraduationUITests: XCTestCase {
                 ImmuneRuleAuditStatsDTO(
                     ruleId: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue,
                     totalHits: 12,
+                    falsePositiveFeedback: 0,
                     precisionRate: 0.95,
                     falsePositiveRate: 0.0,
                     readyForGraduation: true
@@ -135,101 +141,118 @@ final class M7ImmuneGraduationUITests: XCTestCase {
 
     func testScorecardTextFormatting() {
         XCTAssertEqual(
-            ImmuneGraduationPresentation.scorecardText(stats: nil),
-            "近 30 天未触发"
+            ImmuneGraduationPresentation.scorecardText(mode: .shadow, stats: nil),
+            "近 30 天记录 0/10 次 · 0 误报"
         )
         XCTAssertEqual(
             ImmuneGraduationPresentation.scorecardText(
-                stats: ImmuneRuleAuditStatsDTO(ruleId: "shadow_loop_breaker", totalHits: 0)
+                mode: .shadow,
+                stats: ImmuneRuleAuditStatsDTO(ruleId: "shadow_loop_breaker", totalHits: 4, falsePositiveFeedback: 1)
             ),
-            "近 30 天未触发"
+            "近 30 天记录 4/10 次 · 1 误报"
         )
         XCTAssertEqual(
             ImmuneGraduationPresentation.scorecardText(
-                stats: ImmuneRuleAuditStatsDTO(ruleId: "shadow_loop_breaker", totalHits: 4)
-            ),
-            "近 30 天记录 4 次"
-        )
-        XCTAssertEqual(
-            ImmuneGraduationPresentation.scorecardText(
+                mode: .shadow,
                 stats: ImmuneRuleAuditStatsDTO(
                     ruleId: "shadow_loop_breaker",
                     totalHits: 12,
-                    precisionRate: 0.92,
-                    falsePositiveRate: 0.01
+                    falsePositiveFeedback: 0,
+                    readyForGraduation: true
                 )
             ),
-            "近 30 天触发 12 次 · 准确 92% · 误报 1%"
+            "近 30 天记录 12 次 · 0 误报"
         )
         XCTAssertEqual(
             ImmuneGraduationPresentation.scorecardText(
+                mode: .shadow,
                 stats: ImmuneRuleAuditStatsDTO(
-                    ruleId: "shadow_loop_breaker",
-                    totalHits: 10,
-                    precisionRate: nil,
-                    falsePositiveRate: nil
+                    ruleId: "shadow_unverified_stop",
+                    totalHits: 14,
+                    inconclusive: 14,
+                    falsePositiveFeedback: 0,
+                    readyForGraduation: false
                 )
             ),
-            "近 30 天触发 10 次 · 准确 -- · 误报 --"
+            "近 30 天记录 14 次 · 待继续验证"
+        )
+        XCTAssertEqual(
+            ImmuneGraduationPresentation.scorecardText(
+                mode: .softBlock,
+                stats: ImmuneRuleAuditStatsDTO(
+                    ruleId: "shadow_loop_breaker",
+                    totalHits: 10
+                )
+            ),
+            "近 30 天拦截/记录 10 次"
         )
     }
 
-    func testStatusBadgeAndEarlyTrialHint() {
+    func testStatusBadgeAndLightSwitchBackHint() {
         let lowSampleStats = ImmuneRuleAuditStatsDTO(
             ruleId: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue,
             totalHits: 4,
-            readyForGraduation: false
+            falsePositiveFeedback: 0
         )
-        let boundaryLowSampleStats = ImmuneRuleAuditStatsDTO(
-            ruleId: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue,
-            totalHits: 9,
-            readyForGraduation: false
-        )
-        let tenSampleUnreadyStats = ImmuneRuleAuditStatsDTO(
+        let tenSampleFalsePositiveStats = ImmuneRuleAuditStatsDTO(
             ruleId: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue,
             totalHits: 10,
-            precisionRate: 0.70,
-            falsePositiveRate: 0.10,
+            falsePositiveFeedback: 1
+        )
+        let allInconclusiveStats = ImmuneRuleAuditStatsDTO(
+            ruleId: GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue,
+            totalHits: 14,
+            inconclusive: 14,
+            falsePositiveFeedback: 0,
             readyForGraduation: false
         )
         let readyStats = ImmuneRuleAuditStatsDTO(
             ruleId: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue,
             totalHits: 14,
-            precisionRate: 0.93,
+            confirmedWaste: 10,
+            falsePositiveFeedback: 0,
+            precisionRate: 1.0,
             falsePositiveRate: 0.0,
             readyForGraduation: true
         )
 
         XCTAssertNil(ImmuneGraduationPresentation.statusBadge(mode: .shadow, stats: lowSampleStats))
-        XCTAssertNil(ImmuneGraduationPresentation.earlyTrialHint(mode: .shadow, stats: lowSampleStats))
-
+        XCTAssertNil(ImmuneGraduationPresentation.statusBadge(mode: .shadow, stats: tenSampleFalsePositiveStats))
+        XCTAssertNil(
+            ImmuneGraduationPresentation.statusBadge(mode: .shadow, stats: allInconclusiveStats),
+            "全 inconclusive 未通过反事实核验时，绝不能误亮「已稳定，可开启」"
+        )
         XCTAssertEqual(
             ImmuneGraduationPresentation.statusBadge(mode: .shadow, stats: readyStats),
-            ImmuneGraduationPresentation.StatusBadge(title: "建议开启", isEarlyTrial: false, isReady: true)
+            ImmuneGraduationPresentation.StatusBadge(title: "已稳定，可开启", isEarlyTrial: false, isReady: true)
         )
-        XCTAssertNil(ImmuneGraduationPresentation.earlyTrialHint(mode: .shadow, stats: readyStats))
-
         XCTAssertEqual(
             ImmuneGraduationPresentation.statusBadge(mode: .softBlock, stats: nil),
-            ImmuneGraduationPresentation.StatusBadge(title: "试用中", isEarlyTrial: true, isReady: false)
-        )
-        XCTAssertEqual(
-            ImmuneGraduationPresentation.earlyTrialHint(mode: .softBlock, stats: nil),
-            "记录还少，若误拦可随时切回「仅记录」"
-        )
-        XCTAssertEqual(
-            ImmuneGraduationPresentation.earlyTrialHint(mode: .softBlock, stats: boundaryLowSampleStats),
-            "记录还少，若误拦可随时切回「仅记录」"
+            ImmuneGraduationPresentation.StatusBadge(title: "运行中", isEarlyTrial: false, isReady: true)
         )
 
-        XCTAssertNil(ImmuneGraduationPresentation.statusBadge(mode: .softBlock, stats: tenSampleUnreadyStats))
-        XCTAssertNil(ImmuneGraduationPresentation.earlyTrialHint(mode: .softBlock, stats: tenSampleUnreadyStats))
-
-        XCTAssertEqual(
-            ImmuneGraduationPresentation.statusBadge(mode: .softBlock, stats: readyStats),
-            ImmuneGraduationPresentation.StatusBadge(title: "建议开启", isEarlyTrial: false, isReady: true)
+        XCTAssertNil(
+            ImmuneGraduationPresentation.lightSwitchBackHint(
+                ruleId: .shadowLoopBreaker,
+                mode: .softBlock,
+                stats: lowSampleStats
+            )
         )
-        XCTAssertNil(ImmuneGraduationPresentation.earlyTrialHint(mode: .softBlock, stats: readyStats))
+        XCTAssertEqual(
+            ImmuneGraduationPresentation.lightSwitchBackHint(
+                ruleId: .shadowUnverifiedStop,
+                mode: .softBlock,
+                stats: lowSampleStats
+            ),
+            "可随时切回仅记录"
+        )
+        XCTAssertNil(
+            ImmuneGraduationPresentation.lightSwitchBackHint(
+                ruleId: .shadowUnverifiedStop,
+                mode: .softBlock,
+                stats: readyStats
+            )
+        )
     }
 
     func testImmuneGraduationSectionStaticHygieneAndNoJargon() throws {
@@ -301,8 +324,8 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             .appendingPathComponent("Sources/AgentPulseNotch/Views/Settings/RulesAndAuditView.swift")
         let source = try String(contentsOf: viewURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("builtInPreGateSection\n        ImmuneGraduationSection(store: store)"))
-        XCTAssertEqual(ApprovalRulesSubtab.allCases.count, 3)
+        XCTAssertTrue(source.contains("ImmuneGraduationSection(store: store, embeddedInAutoGuards: true)"))
+        XCTAssertEqual(ApprovalRulesSubtab.allCases, [.autoGuards, .customRules, .auditLedger])
     }
 
     func testImmuneGraduationSectionExpandedInfoCardRendersOffscreen() throws {

@@ -19,6 +19,7 @@ import {
   type ClaudeHookResult,
   type InstallClaudeHookResult,
 } from './claude-hook.js';
+import { registerDefaultExternalTaskProviders } from './external-task-providers.js';
 
 export const DSH_HOOK_AGENT_TYPE = 'dsh';
 
@@ -67,6 +68,7 @@ export async function handleDshHook(
   payload: unknown,
   deps: DshHookDeps = {},
 ): Promise<DshHookResult> {
+  registerDefaultExternalTaskProviders(deps.env === undefined ? undefined : { env: deps.env });
   return handleClaudeCompatibleHook(payload, deps, DSH_HOOK_PROFILE);
 }
 

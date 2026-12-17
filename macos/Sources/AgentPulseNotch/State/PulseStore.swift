@@ -6,6 +6,7 @@ extension VigilPreferenceKeys {
     public static let preventRepeatLargeReadEnabled = "vigil.guard.preventRepeatLargeRead"
     public static let preventRunawayCommandEnabled = "vigil.guard.preventRunawayCommand"
     public static let coldCacheAlertEnabled = "vigil.guard.coldCacheAlert"
+    public static let pinnedWorkspaceIds = "vigil.pinnedWorkspaceIds"
 }
 
 // ============================================================================
@@ -80,7 +81,30 @@ struct PendingSettingsOpenRequest: Equatable, Sendable {
     let rulesCleanupFilter: RulesCleanupTopFilter?
     let scrollTargetId: String?
     let focusPlaybookId: String?
+    let expandRetrospective: Bool
     let nonce: Int
+
+    init(
+        tab: SettingsTab,
+        dataSourcesSubtab: DataSourcesSubtab? = nil,
+        workshopSubtab: HarnessWorkshopSubtab? = nil,
+        rulesSubtab: ApprovalRulesSubtab? = nil,
+        rulesCleanupFilter: RulesCleanupTopFilter? = nil,
+        scrollTargetId: String? = nil,
+        focusPlaybookId: String? = nil,
+        expandRetrospective: Bool = false,
+        nonce: Int
+    ) {
+        self.tab = tab
+        self.dataSourcesSubtab = dataSourcesSubtab
+        self.workshopSubtab = workshopSubtab
+        self.rulesSubtab = rulesSubtab
+        self.rulesCleanupFilter = rulesCleanupFilter
+        self.scrollTargetId = scrollTargetId
+        self.focusPlaybookId = focusPlaybookId
+        self.expandRetrospective = expandRetrospective
+        self.nonce = nonce
+    }
 }
 
 public struct DistillObservabilityNotice: Equatable, Sendable {
@@ -174,7 +198,7 @@ public final class PulseStore {
     public struct CompletionPeekState: Equatable, Sendable {
         public let id: String
         public let workspaceId: String
-        public let multicaIssueId: String?
+        public let externalTaskId: String?
         public let agentType: String
         public let title: String
         public let subtitle: String
@@ -187,7 +211,7 @@ public final class PulseStore {
         public let sessionId: String
         public let projectName: String
         public let terminal: TerminalRoutingHint?
-        /// 无头外部任务（如 Multica）的浏览器直达链接；非空时微展主跳转打开浏览器而非切本地窗口。
+        /// 无头外部任务（如 Multica / Linear / GitHub）的浏览器直达链接；非空时微展主跳转打开浏览器而非切本地窗口。
         public let externalUrl: String?
         /// 达到换窗水位线时附带的体检报告（驱动手办右侧强提示对话气泡与稳态驻留）。
         public let rolloverHygiene: SessionHygieneReport?
@@ -204,11 +228,12 @@ public final class PulseStore {
         public let receiptBadgeText: String?
         public let receiptSymbolName: String?
         public let customLingerSeconds: TimeInterval?
+        public let autoCompactReceipt: AutoCompactReceipt?
 
         public init(
             id: String,
             workspaceId: String,
-            multicaIssueId: String?,
+            externalTaskId: String?,
             agentType: String,
             title: String,
             subtitle: String,
@@ -234,11 +259,12 @@ public final class PulseStore {
             actionRequestId: String? = nil,
             receiptBadgeText: String? = nil,
             receiptSymbolName: String? = nil,
-            customLingerSeconds: TimeInterval? = nil
+            customLingerSeconds: TimeInterval? = nil,
+            autoCompactReceipt: AutoCompactReceipt? = nil
         ) {
             self.id = id
             self.workspaceId = workspaceId
-            self.multicaIssueId = multicaIssueId
+            self.externalTaskId = externalTaskId
             self.agentType = agentType
             self.title = title
             self.subtitle = subtitle
@@ -265,13 +291,14 @@ public final class PulseStore {
             self.receiptBadgeText = receiptBadgeText
             self.receiptSymbolName = receiptSymbolName
             self.customLingerSeconds = customLingerSeconds
+            self.autoCompactReceipt = autoCompactReceipt
         }
 
         public func withoutHygieneAttachment() -> CompletionPeekState {
             CompletionPeekState(
                 id: id,
                 workspaceId: workspaceId,
-                multicaIssueId: multicaIssueId,
+                externalTaskId: externalTaskId,
                 agentType: agentType,
                 title: title,
                 subtitle: subtitle,
@@ -297,7 +324,8 @@ public final class PulseStore {
                 actionRequestId: actionRequestId,
                 receiptBadgeText: receiptBadgeText,
                 receiptSymbolName: receiptSymbolName,
-                customLingerSeconds: customLingerSeconds
+                customLingerSeconds: customLingerSeconds,
+                autoCompactReceipt: autoCompactReceipt
             )
         }
     }
@@ -306,8 +334,8 @@ public final class PulseStore {
     public var completionPeek: CompletionPeekState?
     /// 视觉微展态：由 `NotchPanelController` 在 NSPanel 静默扩窗后的下一帧驱动。
     public var visualPeek: Bool = false
-    /// 点击或悬停展开某个 Multica 子任务微展提示时，供 `ExpandedDrawerView` 自动切到对应子 Issue pill。
-    public var pendingMulticaIssueFocusId: String?
+    /// 点击或悬停展开某个外部子任务微展提示时，供 `ExpandedDrawerView` 自动切到对应子任务 pill。
+    public var pendingExternalTaskFocusId: String?
     /// 完成微展提示的悬停停留时长（秒）。
     public static let completionPeekLingerSeconds: Double = 1.85
 
@@ -335,6 +363,8 @@ public final class PulseStore {
     public var hoverExpandDelayPreset: HoverDelayPreset
     /// 开发调试常驻开关：开启后点击窗口外部不会自动收起。
     public var isPinned: Bool
+    /// 菜单栏一键免打扰：开启后暂隐灵动岛、静默常规完成/告警微展与音效，但仍保留高危审批唤醒。
+    public var isDoNotDisturbEnabled: Bool = false
     public var autoExpandOnApproval: Bool
     public var completionPeekEnabled: Bool
     public var completionPeekDurationPreset: PeekDurationPreset
@@ -353,6 +383,8 @@ public final class PulseStore {
     public var foregroundDeferralMode: ForegroundDeferralMode
     public var completedTabRetentionPreset: CompletedTabRetentionPreset
     public var maxWorkspaceTabsPreset: MaxWorkspaceTabsPreset
+    /// 用户手动固定的工作区 ID 集合（持久化至 UserDefaults，不被「清已结束」或自动收起清理）。
+    public var pinnedWorkspaceIds: Set<String>
     /// 运行时轻量护栏提醒开关（撞文件 / 历史踩坑，默认关闭）。
     public var runtimeGuardrailHintsEnabled: Bool
     /// 高危终端命令二次确认开关（默认关闭）。
@@ -373,6 +405,7 @@ public final class PulseStore {
     public var showInlinePulseMonitor: Bool
     @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
     @ObservationIgnored public var onExpandedIntentChanged: (() -> Void)?
+    @ObservationIgnored public var onMandatoryApprovalAttentionRequested: (() -> Void)?
     @ObservationIgnored public var onWindowPreferencesChanged: (() -> Void)?
     /// 展开态内容自适应高度：由 `ExpandedDrawerView` 实测内容自然高度后回调，
     /// 面板与岛体据此伸缩底边（顶边永远贴死屏幕顶部）。初始取紧凑下限，避免短内容先撑高再回缩。
@@ -442,6 +475,8 @@ public final class PulseStore {
     public var isLocalDistillRefreshing: Bool { isDistillScanning && !distillScanIncludedAi }
     public var isAiDistillRunning: Bool { isDistillScanning && distillScanIncludedAi }
     /// 首次展开 3 步微型气泡引导当前步骤（nil 表示未激活）。
+    /// 用户主动关闭的缓存 AI 解读内容签名（按 waveId 索引，内容未变前跨收起/展开持续隐藏）。
+    public private(set) var dismissedAiNarrativeSignatures: [String: String] = [:]
     public var activeOnboardingStep: OnboardingGuideStep? = nil
 
     /// 七源（Claude Code / Codex / WorkBuddy / Antigravity / Pi / DeepSeek Harness / Copilot）监听开关、Hook 与效能增强包状态。
@@ -657,6 +692,13 @@ public final class PulseStore {
     public private(set) var isHygieneSessionAuditLoading: Bool = false
     public var hygieneSessionAuditWindowDays: Int = 14
 
+    /// 上下文容量与自动整理策略（由后台 SSOT 计算与同步）。
+    public private(set) var contextPolicy: ContextPolicySnapshot?
+    public private(set) var isContextPolicyLoading: Bool = false
+    public private(set) var inFlightContextPolicyKeys: Set<String> = []
+    public private(set) var contextPolicyFeedbackMessage: String?
+    public private(set) var contextPolicyFeedbackIsError: Bool = false
+
     /// M7: 多锚点飞行记录仪状态与免疫规则晋升运行模式（缓存上限受控）。
     public var flightTimelinesByKey: [String: FlightTimelineSnapshot] = [:]
     public var flightAnchorDiffsById: [String: FlightAnchorDiffResult] = [:]
@@ -664,7 +706,8 @@ public final class PulseStore {
     public var flightLastFeedbackMessage: String?
     public var pendingFlightPeerConflict: PendingFlightPeerConflict? = nil
     public var immuneAuditSummary: ImmuneAuditSummarySnapshotDTO?
-    public var immuneRuleModes: ImmuneRuleModeMapDTO = .allShadow
+    public var immuneRuleModes: ImmuneRuleModeMapDTO = .default
+    public var pendingExpandRetrospectiveSection: Bool = false
 
     /// Phase 1.4: 情境轻提示 7 天静默状态与后台节流预水合时间戳。
     public private(set) var jitSnoozeUntilByKind: [JitTriggerKind: TimeInterval] = [:]
@@ -733,6 +776,7 @@ public final class PulseStore {
     @ObservationIgnored private var headlessControlTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var headlessControlBusyKeyByRequestId: [String: String] = [:]
     @ObservationIgnored private var headlessControlCwdByRequestId: [String: String] = [:]
+    @ObservationIgnored private var headlessSteerAttachmentMetaByRequestId: [String: (attachmentCount: Int, isImageOnly: Bool)] = [:]
     @ObservationIgnored private var previousPendingSteeringByWaveKey: [String: PendingSteeringSnapshot] = [:]
     @ObservationIgnored private var userClearedSteeringUntilByKey: [String: Date] = [:]
     @ObservationIgnored private var managedArtifactsActionTimeoutTask: Task<Void, Never>?
@@ -756,6 +800,9 @@ public final class PulseStore {
     @ObservationIgnored private var contextAblationTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var contextAblationActionTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var hygieneSessionAuditTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var contextPolicyRefreshTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var contextPolicyActionTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var contextPolicyFeedbackTask: Task<Void, Never>?
     @ObservationIgnored private var flightTimelineCacheOrder: [String] = []
     @ObservationIgnored private var flightDiffCacheOrder: [String] = []
     @ObservationIgnored private var flightRollbackCallbacksByRequestId: [String: (WaveCheckpointRollbackResultDTO) -> Void] = [:]
@@ -817,9 +864,9 @@ public final class PulseStore {
     private struct ObservedRunningUnit: Equatable {
         let unitKey: String
         let workspaceId: String
-        let multicaIssueKey: String?
-        let multicaIssueId: String?
-        let multicaIssueTitle: String?
+        let externalTaskKey: String?
+        let externalTaskId: String?
+        let externalTaskTitle: String?
     }
 
     private struct PendingSteeringSnapshot: Equatable {
@@ -852,6 +899,12 @@ public final class PulseStore {
     /// 应用启动基准时间戳（毫秒），避免对重启前早已失败的历史旧会话误触发自动重试。
     @ObservationIgnored public let appStartedAtMs: Double = Date().timeIntervalSince1970 * 1000
     public nonisolated static let nativeAxRequestPrefix = "agy-ax:"
+
+    /// 当前是否存在必须由用户在 Vigil 中显式拍板的内置门禁审批（如 `git push` / 高危命令 / 仓库门禁）。
+    /// 只要存在此类待确认请求，灵动岛绝不能因外部点击、切去查代码或自动隐藏而静默消失。
+    public var hasMandatoryPendingInteraction: Bool {
+        pendingInteractions.contains(where: \.requiresMandatoryConfirmation)
+    }
 
     /// 是否处于自动弹出后的保护窗口（1.6 秒内屏蔽意外的外部点击收起）。
     public var isWithinAutoExpandGracePeriod: Bool {
@@ -969,6 +1022,12 @@ public final class PulseStore {
             from: userDefaults,
             forKey: VigilPreferenceKeys.maxWorkspaceTabs,
             defaultValue: .four
+        )
+        let savedPinnedWorkspaceIds = userDefaults.stringArray(forKey: VigilPreferenceKeys.pinnedWorkspaceIds) ?? []
+        self.pinnedWorkspaceIds = Set(
+            savedPinnedWorkspaceIds
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
         )
         self.runtimeGuardrailHintsEnabled = Self.readBool(
             from: userDefaults,
@@ -1299,6 +1358,27 @@ public final class PulseStore {
         onExpandedIntentChanged?()
     }
 
+    /// 计算当前波次 AI 解读内容的稳定签名，用于「关闭此条解读」后防复现，同时在用户主动重新解读出新内容时自动放行。
+    public nonisolated static func aiNarrativeSignature(for wave: WorkWave) -> String {
+        "\(wave.summary)|\(wave.decisionNote ?? "")"
+    }
+
+    public func isAiNarrativeDismissed(for wave: WorkWave) -> Bool {
+        guard let dismissed = dismissedAiNarrativeSignatures[wave.id] else { return false }
+        return dismissed == Self.aiNarrativeSignature(for: wave)
+    }
+
+    public func dismissAiNarrative(for wave: WorkWave) {
+        if dismissedAiNarrativeSignatures.count > 120 {
+            dismissedAiNarrativeSignatures.removeAll(keepingCapacity: true)
+        }
+        dismissedAiNarrativeSignatures[wave.id] = Self.aiNarrativeSignature(for: wave)
+    }
+
+    public func clearDismissedAiNarrative(for waveId: String) {
+        dismissedAiNarrativeSignatures.removeValue(forKey: waveId)
+    }
+
     // MARK: - 首次展开 3 步气泡引导状态机
 
     public func triggerOnboardingIfEligible(hasWaveCard: Bool, defaults: UserDefaults? = nil) {
@@ -1527,7 +1607,31 @@ public final class PulseStore {
         }
     }
 
+    public func setDoNotDisturbEnabled(_ enabled: Bool) {
+        guard isDoNotDisturbEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_do_not_disturb", "enabled": enabled ? "true" : "false"]
+        )
+        isDoNotDisturbEnabled = enabled
+        if enabled {
+            if isExpanded && !hasMandatoryPendingInteraction {
+                setExpanded(false)
+            }
+            if completionPeek?.kind != .actionReceipt {
+                dismissCompletionPeek()
+            }
+        }
+    }
+
+    public func toggleDoNotDisturb() {
+        setDoNotDisturbEnabled(!isDoNotDisturbEnabled)
+    }
+
     private func playSoundIfAllowed(_ event: VigilSoundEvent) {
+        if isDoNotDisturbEnabled && event != .approval {
+            return
+        }
         if Self.isRunningUnderXCTest && soundManager.playSink == nil {
             return
         }
@@ -1652,7 +1756,7 @@ public final class PulseStore {
         let previewState = CompletionPeekState(
             id: "preview:\(UUID().uuidString)",
             workspaceId: workspace?.id ?? "",
-            multicaIssueId: nil,
+            externalTaskId: nil,
             agentType: agentType,
             title: workspace?.projectName ?? "Vigil 演练",
             subtitle: "改 3 文件 +84 -19 · 校验通过",
@@ -1690,6 +1794,13 @@ public final class PulseStore {
         )
         alertBannerDurationPreset = preset
         userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.alertBannerDurationPreset)
+    }
+
+    /// 当前是否有组件正在展示原生模态文件选择器（如 `NSOpenPanel`），避免期间面板失焦自动收起。
+    public private(set) var isPresentingModalPicker: Bool = false
+
+    public func setModalPickerPresenting(_ presenting: Bool) {
+        isPresentingModalPicker = presenting
     }
 
     public func setInlineInputActive(id: String, active: Bool) {
@@ -1888,8 +1999,49 @@ public final class PulseStore {
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
     }
 
+    public func isWorkspacePinned(_ workspaceId: String) -> Bool {
+        pinnedWorkspaceIds.contains(workspaceId)
+    }
+
+    public func toggleWorkspacePin(_ workspaceId: String) {
+        let normalizedId = workspaceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedId.isEmpty else { return }
+
+        let nextPinned: Bool
+        if pinnedWorkspaceIds.contains(normalizedId) {
+            pinnedWorkspaceIds.remove(normalizedId)
+            nextPinned = false
+        } else {
+            pinnedWorkspaceIds.insert(normalizedId)
+            nextPinned = true
+        }
+
+        let sortedIds = pinnedWorkspaceIds.sorted()
+        userDefaults.set(sortedIds, forKey: VigilPreferenceKeys.pinnedWorkspaceIds)
+
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "toggle_workspace_pin",
+                "workspaceId": normalizedId,
+                "pinned": nextPinned ? "true" : "false",
+            ]
+        )
+
+        pushWorkspaceDisplayConfig(force: true)
+
+        let workspaceName = workspaces.first(where: { $0.id == normalizedId })?.projectName
+            ?? rawWorkspaces.first(where: { $0.id == normalizedId })?.projectName
+            ?? normalizedId
+        if nextPinned {
+            showToast("已固定「\(workspaceName)」，不会被清理或自动隐藏")
+        } else {
+            showToast("已取消固定「\(workspaceName)」")
+        }
+    }
+
     public var clearableCompletedWorkspaceCount: Int {
-        workspaces.filter { !$0.isBusy }.count
+        workspaces.filter { !$0.isBusy && !pinnedWorkspaceIds.contains($0.id) }.count
     }
 
     public var hasClearableCompletedWorkspaces: Bool {
@@ -1903,8 +2055,8 @@ public final class PulseStore {
             "user_action",
             data: ["action": "clear_completed_workspaces", "count": "\(clearableCount)"]
         )
-        rawWorkspaces = rawWorkspaces.filter(\.isBusy)
-        workspaces = workspaces.filter(\.isBusy)
+        rawWorkspaces = rawWorkspaces.filter { $0.isBusy || self.pinnedWorkspaceIds.contains($0.id) }
+        workspaces = workspaces.filter { $0.isBusy || self.pinnedWorkspaceIds.contains($0.id) }
         let remainingStabilityKeys = Set(workspaces.map(Self.workspaceStabilityKey(for:)))
         stableWorkspaceOrderKeys.removeAll { !remainingStabilityKeys.contains($0) }
 
@@ -2013,25 +2165,52 @@ public final class PulseStore {
         }
     }
 
-    // MARK: - 严格 Multica 可见性过滤（非 owner 或无本机执行记录均不展示）
+    // MARK: - 严格外部无头任务可见性过滤（非 owner 或无本机执行记录均不展示）
 
-    /// 判断单个执行波次是否应当展示：本机交互波次始终可见；Multica 无头托管波次仅在归属自己时展示。
+    private func waveHasPendingInteraction(_ wave: WorkWave) -> Bool {
+        pendingInteractions.contains { req in
+            guard !req.isExpired() else { return false }
+            let sid = req.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sid.isEmpty, sid.lowercased() != "unknown" {
+                if wave.primarySessionId == sid || wave.workers.contains(where: { $0.sessionId == sid }) {
+                    return true
+                }
+            }
+            if let waveTask = wave.externalTask,
+               let externalWorkdir = Self.extractExternalWorkdirKey(req.cwd.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return Self.externalTaskContext(
+                    waveTask,
+                    matchesPathWorkspaceId: externalWorkdir.workspaceId,
+                    taskShortId: externalWorkdir.taskShortId
+                )
+            }
+            return false
+        }
+    }
+
+    /// 判断单个执行波次是否应当展示：本机交互波次始终可见；外部无头托管波次仅在归属自己、已固定或挂起本机待审批时展示。
     public func isWaveFocused(_ wave: WorkWave, in workspace: WorkspaceSummary? = nil) -> Bool {
-        guard wave.isHeadlessOrchestrated, let issue = wave.multicaIssue else {
+        guard wave.isHeadlessOrchestrated, let task = wave.externalTask else {
             return true
         }
-        let owner = issue.ownership ?? workspace?.ownership ?? workspace?.multicaRequirement?.ownership
+        if let workspace, pinnedWorkspaceIds.contains(workspace.id) {
+            return true
+        }
+        if waveHasPendingInteraction(wave) {
+            return true
+        }
+        let owner = task.ownership ?? workspace?.ownership ?? workspace?.externalTaskRequirement?.ownership
         return owner == .mine
     }
 
-    /// 判断某个 Multica 子单节点是否应当展示：必须存在匹配的本机本人波次，且节点自身归属不为他人/未知。
+    /// 判断某个外部子单节点是否应当展示：必须存在匹配的本机本人波次，且节点自身归属不为他人/未知。
     public func isIssueNodeFocused(
-        _ node: MulticaIssueNode,
+        _ node: ExternalTaskNode,
         in waves: [WorkWave],
         workspace: WorkspaceSummary? = nil
     ) -> Bool {
         let hasMatchingMineWave = waves.contains { wave in
-            MulticaIssueWaveMatcher.wave(wave, matches: node) && isWaveFocused(wave, in: workspace)
+            ExternalTaskWaveMatcher.wave(wave, matches: node) && isWaveFocused(wave, in: workspace)
         }
         guard hasMatchingMineWave else {
             return false
@@ -2042,22 +2221,25 @@ public final class PulseStore {
         return true
     }
 
-    /// 判断工作区是否应当展示：非 Multica 本地工作区始终可见；Multica 工作区必须至少有一条本人本机运行波次。
+    /// 判断工作区是否应当展示：非外部无头工作区始终可见；外部任务工作区若已固定、存在本机待审批或有本人运行波次均可见。
     public func isWorkspaceFocused(_ workspace: WorkspaceSummary) -> Bool {
-        if !workspace.isMulticaWorkspace {
+        if !workspace.isExternalTaskWorkspace {
+            return true
+        }
+        if pinnedWorkspaceIds.contains(workspace.id) || workspaceHasPendingInteraction(workspace) {
             return true
         }
         return workspace.waves.contains { isWaveFocused($0, in: workspace) }
     }
 
     private static func workspaceStabilityKey(for workspace: WorkspaceSummary) -> String {
-        if workspace.isMulticaWorkspace {
+        if workspace.isExternalTaskWorkspace {
             return workspace.id
         }
         return workspace.projectName.isEmpty ? workspace.cwd : workspace.projectName
     }
 
-    /// 全量去重后的项目工作区列表（与 DrawerHeaderView 同源去重：同名项目只留一个 Tab，Multica 需求按 id 独立保留）。
+    /// 全量去重后的项目工作区列表（与 DrawerHeaderView 同源去重：同名项目只留一个 Tab，外部任务需求按 id 独立保留）。
     public var allDeduplicatedWorkspaces: [WorkspaceSummary] {
         var seen = Set<String>()
         var unique: [WorkspaceSummary] = []
@@ -2070,13 +2252,13 @@ public final class PulseStore {
         return unique
     }
 
-    /// 顶栏实际展示的项目工作区列表（无条件过滤掉非本人或无本机记录的 Multica 工作区）。
+    /// 顶栏实际展示的项目工作区列表（无条件过滤掉非本人或无本机记录的外部任务工作区）。
     public var displayWorkspaces: [WorkspaceSummary] {
         allDeduplicatedWorkspaces.filter { isWorkspaceFocused($0) }
     }
 
-    public var hasAnyMulticaWorkspace: Bool {
-        allDeduplicatedWorkspaces.contains(where: \.isMulticaWorkspace)
+    public var hasAnyExternalTaskWorkspace: Bool {
+        allDeduplicatedWorkspaces.contains(where: \.isExternalTaskWorkspace)
     }
 
     /// 向 Daemon 同步锁定「仅看本人」聚焦模式，保持协议兼容。
@@ -2503,7 +2685,7 @@ public final class PulseStore {
             })?.terminal
 
         let startedAt = CFAbsoluteTimeGetCurrent()
-        if !isPinned {
+        if !isPinned && !hasMandatoryPendingInteraction {
             setExpanded(false)
         }
 
@@ -2554,7 +2736,9 @@ public final class PulseStore {
     public func openExternalURL(_ urlString: String, toastMessage: String? = nil) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        setExpanded(false)
+        if !hasMandatoryPendingInteraction {
+            setExpanded(false)
+        }
         if externalURLOpener(trimmed) {
             if let toastMessage, !toastMessage.isEmpty {
                 showToast(toastMessage)
@@ -2562,10 +2746,10 @@ public final class PulseStore {
         }
     }
 
-    /// 解析无头外部任务（如 Multica）的浏览器直达链接：
+    /// 解析无头外部任务（Multica / Linear / GitHub 等）的浏览器直达链接：
     /// 优先取当前子任务自己的 `issueUrl` 或按 `issueTree` 节点 ID 推导子单页 URL，最后回落主需求页 URL。
-    /// 仅在工作目录属于无头托管目录（`/multica_workspaces/` 或 `/workdir`）或 `multica:` 外部工作区且无本地终端路由时生效，
-    /// 确保本地终端 / IDE 会话依然优先跳转原生窗口。
+    /// 仅在工作目录属于无头托管目录（`/multica_workspaces/` 或 `/workdir`）、外部任务工作区、无头托管波次
+    /// 或波次携带外部链接且无本地终端路由时生效，确保本地终端 / IDE 会话依然优先跳转原生窗口。
     func resolvedExternalTaskURL(
         for wave: WorkWave?,
         in workspace: WorkspaceSummary?,
@@ -2579,18 +2763,22 @@ public final class PulseStore {
         let isHeadlessWorkdir = !cleanCwds.isEmpty && cleanCwds.allSatisfy {
             $0.contains("/multica_workspaces/") || $0.hasSuffix("/workdir")
         }
-        let isExternalWorkspace = workspace?.id.hasPrefix("multica:") == true
-        guard isHeadlessWorkdir || (isExternalWorkspace && terminal == nil) else {
+        let hasExternalTaskLink = nonEmptyTrimmed(wave?.externalTask?.issueUrl) != nil
+            || nonEmptyTrimmed(wave?.externalTask?.rootIssueUrl) != nil
+        let isExternalContext = workspace?.isExternalTaskWorkspace == true
+            || wave?.isHeadlessOrchestrated == true
+            || hasExternalTaskLink
+        guard isHeadlessWorkdir || (isExternalContext && terminal == nil) else {
             return nil
         }
 
-        if let directUrl = nonEmptyTrimmed(wave?.multicaIssue?.issueUrl) {
+        if let directUrl = nonEmptyTrimmed(wave?.externalTask?.issueUrl) {
             return directUrl
         }
 
-        let req = workspace?.multicaRequirement ?? wave?.multicaIssue
+        let req = workspace?.externalTaskRequirement ?? wave?.externalTask
         if let req {
-            let targetNode: MulticaIssueNode? = {
+            let targetNode: ExternalTaskNode? = {
                 if let wave, let workspace, let node = resolvedNode(for: wave, in: workspace) {
                     return node
                 }
@@ -2608,12 +2796,12 @@ public final class PulseStore {
             }
         }
 
-        return nonEmptyTrimmed(wave?.multicaIssue?.rootIssueUrl)
-            ?? nonEmptyTrimmed(workspace?.multicaRequirement?.issueUrl)
-            ?? nonEmptyTrimmed(workspace?.multicaRequirement?.rootIssueUrl)
+        return nonEmptyTrimmed(wave?.externalTask?.rootIssueUrl)
+            ?? nonEmptyTrimmed(workspace?.externalTaskRequirement?.issueUrl)
+            ?? nonEmptyTrimmed(workspace?.externalTaskRequirement?.rootIssueUrl)
     }
 
-    private static func derivedExternalNodeURL(nodeId: String, in req: MulticaIssueContext) -> String? {
+    private static func derivedExternalNodeURL(nodeId: String, in req: ExternalTaskContext) -> String? {
         let trimmedNodeId = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedNodeId.isEmpty else { return nil }
         if trimmedNodeId == req.rootIssueId,
@@ -3588,7 +3776,8 @@ public final class PulseStore {
         rulesSubtab: ApprovalRulesSubtab? = nil,
         rulesCleanupFilter: RulesCleanupTopFilter? = nil,
         scrollTargetId: String? = nil,
-        focusPlaybookId: String? = nil
+        focusPlaybookId: String? = nil,
+        expandRetrospective: Bool = false
     ) {
         AppTraceRecorder.shared.record(
             "user_action",
@@ -3616,6 +3805,10 @@ public final class PulseStore {
         if let scrollTargetId, !scrollTargetId.isEmpty {
             SettingsNavigationModel.requestPendingScrollTarget(scrollTargetId)
         }
+        if expandRetrospective {
+            pendingExpandRetrospectiveSection = true
+            SettingsNavigationModel.requestPendingExpandRetrospective()
+        }
         settingsOpenRequestNonce &+= 1
         let request = PendingSettingsOpenRequest(
             tab: tab,
@@ -3625,6 +3818,7 @@ public final class PulseStore {
             rulesCleanupFilter: rulesCleanupFilter,
             scrollTargetId: scrollTargetId,
             focusPlaybookId: focusPlaybookId,
+            expandRetrospective: expandRetrospective,
             nonce: settingsOpenRequestNonce
         )
         pendingSettingsOpenRequest = request
@@ -3633,6 +3827,11 @@ public final class PulseStore {
         } else {
             SettingsWindowController.open(tab: tab, store: self)
         }
+    }
+
+    public func consumePendingExpandRetrospectiveSection() -> Bool {
+        defer { pendingExpandRetrospectiveSection = false }
+        return pendingExpandRetrospectiveSection
     }
 
     func consumePendingSettingsOpenRequest(nonce: Int) {
@@ -3661,7 +3860,18 @@ public final class PulseStore {
         SettingsNavigationModel.requestPendingDataSourcesSubtab(.models)
         SettingsNavigationModel.requestPendingScrollTarget(SettingsNavigationModel.aiUsageAuditAnchorId)
         SettingsNavigationModel.requestPendingAiUsageAuditHighlight()
-        SettingsWindowController.open(tab: .dataSources, store: self)
+        SettingsWindowController.open(tab: .toolsAndRuntime, store: self)
+    }
+
+    func requestOpenContextPolicySettings() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "request_open_context_policy_settings"]
+        )
+        SettingsNavigationModel.requestPendingDataSourcesSubtab(.agents)
+        SettingsNavigationModel.requestPendingScrollTarget(SettingsNavigationModel.contextPolicyAnchorId)
+        SettingsNavigationModel.requestPendingContextPolicyHighlight()
+        SettingsWindowController.open(tab: .toolsAndRuntime, store: self)
     }
 
     public func rescueRejectedCandidate(fingerprint: String) {
@@ -4790,12 +5000,17 @@ public final class PulseStore {
         guard isConnected else { return }
         let retention = completedTabRetentionPreset.rawValue
         let maxTabs = maxWorkspaceTabsPreset.rawValue
-        let signature = "\(retention)|\(maxTabs)"
+        let sortedPinnedIds = pinnedWorkspaceIds.sorted()
+        let signature = "\(retention)|\(maxTabs)|\(sortedPinnedIds.joined(separator: "\n"))"
         if !force, lastSentWorkspaceDisplayConfigSignature == signature {
             return
         }
         lastSentWorkspaceDisplayConfigSignature = signature
-        client.sendWorkspaceDisplayConfig(idleRetentionMinutes: retention, maxWorkspaces: maxTabs)
+        client.sendWorkspaceDisplayConfig(
+            idleRetentionMinutes: retention,
+            maxWorkspaces: maxTabs,
+            pinnedWorkspaceIds: sortedPinnedIds
+        )
     }
 
     public func pushRuntimeGuardrailConfig(force: Bool = false) {
@@ -4832,11 +5047,33 @@ public final class PulseStore {
     public static func readImmuneRuleModes(from fileURL: URL?) -> ImmuneRuleModeMapDTO {
         guard let fileURL,
               let data = try? Data(contentsOf: fileURL),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let modesObj = root["immuneRuleModes"] as? [String: Any] else {
-            return .allShadow
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return .default
         }
-        return ImmuneRuleModeMapDTO(fromWireObject: modesObj)
+        let runawayEnabled = root["preventRunawayCommandEnabled"] as? Bool
+        let defaultLoopBreaker: ImmuneRuleExecutionMode = (runawayEnabled == false) ? .shadow : .softBlock
+
+        guard let modesObj = root["immuneRuleModes"] as? [String: Any] else {
+            return ImmuneRuleModeMapDTO(
+                shadowLoopBreaker: defaultLoopBreaker,
+                shadowUnverifiedStop: .shadow,
+                shadowEvidenceTamper: .shadow
+            )
+        }
+
+        func parseMode(_ key: String, fallback: ImmuneRuleExecutionMode) -> ImmuneRuleExecutionMode {
+            guard let raw = modesObj[key] as? String,
+                  let parsed = ImmuneRuleExecutionMode(rawValue: raw) else {
+                return fallback
+            }
+            return parsed
+        }
+
+        return ImmuneRuleModeMapDTO(
+            shadowLoopBreaker: parseMode(GraduatableImmuneRuleId.shadowLoopBreaker.rawValue, fallback: defaultLoopBreaker),
+            shadowUnverifiedStop: parseMode(GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue, fallback: .shadow),
+            shadowEvidenceTamper: parseMode(GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .shadow)
+        )
     }
 
     private func resolvedGuardConfigURL() -> URL? {
@@ -4913,6 +5150,8 @@ public final class PulseStore {
         pendingBatchHookInstallSourceIds.removeAll()
         batchHookInstallTimeoutTask?.cancel()
         batchHookInstallTimeoutTask = nil
+
+        clearInFlightContextPolicyRequests()
     }
 
     private func clearInFlightPlaybooks(forSourceId sourceId: String? = nil) {
@@ -5520,15 +5759,26 @@ public final class PulseStore {
         return false
     }
 
+    private static func normalizedImageAttachments(_ attachments: [String]) -> [String] {
+        Array(
+            attachments
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .prefix(CommentImageAttachmentStore.maxAttachments)
+        )
+    }
+
     public func enqueueHeadlessSteering(
         cwd: String,
         sessionId: String?,
         mode: HeadlessSteeringMode,
-        message: String
+        message: String,
+        attachments: [String] = []
     ) {
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedCwd.isEmpty, !trimmedMessage.isEmpty else { return }
+        let normalizedAttachments = Self.normalizedImageAttachments(attachments)
+        guard !trimmedCwd.isEmpty, (!trimmedMessage.isEmpty || !normalizedAttachments.isEmpty) else { return }
 
         let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSessionId = (trimmedSessionId?.isEmpty == false) ? trimmedSessionId : nil
@@ -5536,6 +5786,7 @@ public final class PulseStore {
         guard !steeringBusyKeys.contains(busyKey) else { return }
 
         let requestId = UUID().uuidString
+        let resolvedMessage = trimmedMessage.isEmpty ? "（见附图）" : trimmedMessage
 
         var traceData: [String: String] = [
             "action": "headless_steer_enqueue",
@@ -5544,6 +5795,9 @@ public final class PulseStore {
         ]
         if let resolvedSessionId {
             traceData["sessionId"] = resolvedSessionId
+        }
+        if !normalizedAttachments.isEmpty {
+            traceData["attachmentCount"] = "\(normalizedAttachments.count)"
         }
         AppTraceRecorder.shared.record("user_action", data: traceData)
 
@@ -5555,6 +5809,17 @@ public final class PulseStore {
         headlessControlBusyCwds.insert(trimmedCwd)
         headlessControlBusyKeyByRequestId[requestId] = busyKey
         headlessControlCwdByRequestId[requestId] = trimmedCwd
+        if !normalizedAttachments.isEmpty {
+            headlessSteerAttachmentMetaByRequestId[requestId] = (
+                attachmentCount: normalizedAttachments.count,
+                isImageOnly: trimmedMessage.isEmpty
+            )
+            if trimmedMessage.isEmpty {
+                showToast("已排队 \(normalizedAttachments.count) 张图片")
+            } else {
+                showToast("已排队（含 \(normalizedAttachments.count) 张图片）")
+            }
+        }
         scheduleHeadlessControlTimeout(
             for: busyKey,
             cwd: trimmedCwd,
@@ -5567,7 +5832,8 @@ public final class PulseStore {
                 cwd: trimmedCwd,
                 sessionId: resolvedSessionId,
                 mode: mode,
-                message: trimmedMessage
+                message: resolvedMessage,
+                attachments: normalizedAttachments.isEmpty ? nil : normalizedAttachments
             )
         )
     }
@@ -5617,18 +5883,33 @@ public final class PulseStore {
     }
 
     public func postOrchestratorComment(
-        provider: String = "multica",
+        provider: String? = nil,
         issueId: String,
         cwd: String?,
-        content: String
+        content: String,
+        attachments: [String] = [],
+        wave: WorkWave? = nil,
+        workspace: WorkspaceSummary? = nil
     ) {
-        let trimmedProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedProvider = trimmedProvider.isEmpty ? "multica" : trimmedProvider
+        let explicitProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedProvider: String = {
+            if let explicitProvider, !explicitProvider.isEmpty {
+                return explicitProvider
+            }
+            if let waveProvider = wave?.externalTask?.resolvedProvider {
+                return waveProvider
+            }
+            if let wsProvider = workspace?.externalTaskProvider {
+                return wsProvider
+            }
+            return "external"
+        }()
         let trimmedIssueId = issueId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedContent = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedAttachments = Self.normalizedImageAttachments(attachments)
         let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCwd = (trimmedCwd?.isEmpty == false) ? trimmedCwd : nil
-        guard !trimmedIssueId.isEmpty, !trimmedContent.isEmpty else { return }
+        guard !trimmedIssueId.isEmpty, (!trimmedContent.isEmpty || !normalizedAttachments.isEmpty) else { return }
 
         let busyKey = resolvedCwd ?? trimmedIssueId
         guard !headlessControlBusyCwds.contains(busyKey) else { return }
@@ -5640,6 +5921,7 @@ public final class PulseStore {
                 "action": "orchestrator_post_comment",
                 "provider": resolvedProvider,
                 "issueId": trimmedIssueId,
+                "attachmentCount": "\(normalizedAttachments.count)",
             ]
         )
 
@@ -5658,7 +5940,8 @@ public final class PulseStore {
                 provider: resolvedProvider,
                 issueId: trimmedIssueId,
                 cwd: resolvedCwd,
-                content: trimmedContent
+                content: trimmedContent,
+                attachments: normalizedAttachments.isEmpty ? nil : normalizedAttachments
             )
         )
     }
@@ -5675,6 +5958,7 @@ public final class PulseStore {
             guard !Task.isCancelled, let self else { return }
             self.headlessControlBusyKeyByRequestId.removeValue(forKey: requestId)
             self.headlessControlCwdByRequestId.removeValue(forKey: requestId)
+            self.headlessSteerAttachmentMetaByRequestId.removeValue(forKey: requestId)
             let removedSteering = self.steeringBusyKeys.remove(key) != nil
             let removedLegacy = self.headlessControlBusyCwds.contains(cwd)
             self.releaseLegacyHeadlessBusyCwdIfIdle(cwd)
@@ -5760,7 +6044,7 @@ public final class PulseStore {
         let workspaceId: String
         let cwd: String
         let sessionId: String
-        let multicaIssueId: String?
+        let externalTaskId: String?
         let externalUrl: String?
     }
 
@@ -5781,14 +6065,14 @@ public final class PulseStore {
                }) {
                 return bySid
             }
-            if let reqCwd, let multicaPath = parseMulticaWorkdirPath(reqCwd) {
+            if let reqCwd, let externalWorkdir = extractExternalWorkdirKey(reqCwd) {
                 if let byPath = waves.first(where: { wave in
-                    guard let waveIssue = wave.multicaIssue else { return false }
-                    return multicaContext(
-                        waveIssue,
-                        matchesPathWorkspaceId: multicaPath.workspaceId,
-                        taskShortId: multicaPath.taskShortId,
-                        fallbackWorkspaceId: workspace?.multicaRequirement?.workspaceId
+                    guard let waveTask = wave.externalTask else { return false }
+                    return externalTaskContext(
+                        waveTask,
+                        matchesPathWorkspaceId: externalWorkdir.workspaceId,
+                        taskShortId: externalWorkdir.taskShortId,
+                        fallbackWorkspaceId: workspace?.externalTaskRequirement?.workspaceId
                     )
                 }) {
                     return byPath
@@ -5797,28 +6081,28 @@ public final class PulseStore {
             return waves.count == 1 ? waves.first : nil
         }()
 
-        let matchedTreeNode: MulticaIssueNode? = {
-            guard let tree = workspace?.multicaRequirement?.issueTree, !tree.isEmpty else { return nil }
-            if let waveIssueId = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.issueId),
-               let node = tree.first(where: { $0.id == waveIssueId }) {
+        let matchedTreeNode: ExternalTaskNode? = {
+            guard let tree = workspace?.externalTaskRequirement?.issueTree, !tree.isEmpty else { return nil }
+            if let waveTaskId = nonEmptyTrimmedStatic(matchedWave?.externalTask?.issueId),
+               let node = tree.first(where: { $0.id == waveTaskId }) {
                 return node
             }
-            if let waveIdent = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.identifier),
+            if let waveIdent = nonEmptyTrimmedStatic(matchedWave?.externalTask?.identifier),
                let node = tree.first(where: { $0.identifier.caseInsensitiveCompare(waveIdent) == .orderedSame }) {
                 return node
             }
-            if let reqCwd, let multicaPath = parseMulticaWorkdirPath(reqCwd) {
-                return tree.first(where: { matchesTaskToken(multicaPath.taskShortId, againstIssueId: $0.id) })
+            if let reqCwd, let externalWorkdir = extractExternalWorkdirKey(reqCwd) {
+                return tree.first(where: { matchesTaskToken(externalWorkdir.taskShortId, againstIssueId: $0.id) })
             }
             return nil
         }()
 
-        let multicaIssueId = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.issueId)
+        let externalTaskId = nonEmptyTrimmedStatic(matchedWave?.externalTask?.issueId)
             ?? matchedTreeNode.flatMap { nonEmptyTrimmedStatic($0.id) }
-            ?? nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.identifier)
-            ?? (workspace?.waves.count ?? 0 <= 1 ? nonEmptyTrimmedStatic(workspace?.multicaRequirement?.issueId) : nil)
+            ?? nonEmptyTrimmedStatic(matchedWave?.externalTask?.identifier)
+            ?? (workspace?.waves.count ?? 0 <= 1 ? nonEmptyTrimmedStatic(workspace?.externalTaskRequirement?.issueId) : nil)
 
-        let matchedIdentifier = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.identifier)
+        let matchedIdentifier = nonEmptyTrimmedStatic(matchedWave?.externalTask?.identifier)
             ?? matchedTreeNode.flatMap { nonEmptyTrimmedStatic($0.identifier) }
 
         let targetName: String = {
@@ -5829,7 +6113,7 @@ public final class PulseStore {
                reqProject.lowercased() != "workdir" {
                 return reqProject
             }
-            return nonEmptyTrimmedStatic(workspace?.multicaRequirement?.identifier)
+            return nonEmptyTrimmedStatic(workspace?.externalTaskRequirement?.identifier)
                 ?? nonEmptyTrimmedStatic(workspace?.projectName)
                 ?? nonEmptyTrimmedStatic(request?.projectName)
                 ?? "Agent"
@@ -5845,22 +6129,25 @@ public final class PulseStore {
             ?? nonEmptyTrimmedStatic(workspace?.primarySessionId)
             ?? ""
 
-        let isHeadless = (workspace?.id.hasPrefix("multica:") == true && request?.terminal == nil)
+        let hasExternalWave = matchedWave?.isHeadlessOrchestrated == true
+            || nonEmptyTrimmedStatic(matchedWave?.externalTask?.issueUrl) != nil
+        let isExternalWorkspace = workspace?.isExternalTaskWorkspace == true
+        let isHeadless = ((isExternalWorkspace || hasExternalWave) && request?.terminal == nil)
             || cwd.contains("/multica_workspaces/")
             || cwd.hasSuffix("/workdir")
         let externalUrl: String? = {
             guard isHeadless else { return nil }
-            if let direct = nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.issueUrl) {
+            if let direct = nonEmptyTrimmedStatic(matchedWave?.externalTask?.issueUrl) {
                 return direct
             }
-            if let req = workspace?.multicaRequirement ?? matchedWave?.multicaIssue,
-               let nodeId = multicaIssueId,
+            if let req = workspace?.externalTaskRequirement ?? matchedWave?.externalTask,
+               let nodeId = externalTaskId,
                let derived = derivedExternalNodeURL(nodeId: nodeId, in: req) {
                 return derived
             }
-            return nonEmptyTrimmedStatic(matchedWave?.multicaIssue?.rootIssueUrl)
-                ?? nonEmptyTrimmedStatic(workspace?.multicaRequirement?.issueUrl)
-                ?? nonEmptyTrimmedStatic(workspace?.multicaRequirement?.rootIssueUrl)
+            return nonEmptyTrimmedStatic(matchedWave?.externalTask?.rootIssueUrl)
+                ?? nonEmptyTrimmedStatic(workspace?.externalTaskRequirement?.issueUrl)
+                ?? nonEmptyTrimmedStatic(workspace?.externalTaskRequirement?.rootIssueUrl)
         }()
 
         return ResolvedReceiptContext(
@@ -5869,7 +6156,7 @@ public final class PulseStore {
             workspaceId: workspaceId,
             cwd: cwd,
             sessionId: sessionId,
-            multicaIssueId: multicaIssueId,
+            externalTaskId: externalTaskId,
             externalUrl: externalUrl
         )
     }
@@ -5948,7 +6235,7 @@ public final class PulseStore {
         return CompletionPeekState(
             id: "receipt:\(response.requestId):\(UUID().uuidString)",
             workspaceId: ctx.workspaceId,
-            multicaIssueId: ctx.multicaIssueId,
+            externalTaskId: ctx.externalTaskId,
             agentType: ctx.agentType,
             title: title,
             subtitle: subtitle,
@@ -6012,7 +6299,7 @@ public final class PulseStore {
         return CompletionPeekState(
             id: "ax-receipt:\(request?.requestId ?? UUID().uuidString):\(UUID().uuidString)",
             workspaceId: ctx.workspaceId,
-            multicaIssueId: ctx.multicaIssueId,
+            externalTaskId: ctx.externalTaskId,
             agentType: ctx.agentType,
             title: title,
             subtitle: subtitle,
@@ -6410,7 +6697,7 @@ public final class PulseStore {
                 let warnPeek = CompletionPeekState(
                     id: "ax-fallback:\(requestId):\(UUID().uuidString)",
                     workspaceId: base?.workspaceId ?? "",
-                    multicaIssueId: base?.multicaIssueId,
+                    externalTaskId: base?.externalTaskId,
                     agentType: base?.agentType ?? "antigravity",
                     title: "请原窗口确认 · \(target)",
                     subtitle: "后台点击未生效，已为你切回原窗口",
@@ -6607,7 +6894,9 @@ public final class PulseStore {
             playSoundIfAllowed(.approval)
         }
 
-        if autoExpandOnApproval {
+        let hasMandatoryFresh = fresh.contains(where: \.requiresMandatoryConfirmation)
+        // Vigil 内置门禁在宿主内不存在原生弹窗，即便关闭了常规「审批自动展开」也必须强制弹出等待确认。
+        if autoExpandOnApproval || hasMandatoryFresh {
             if drawerMode != .runtime {
                 drawerMode = .runtime
             }
@@ -6620,6 +6909,9 @@ public final class PulseStore {
                 // 操作完审批后立刻一步回缩，避免先删卡再等 daemon 清 waitingUser 才二次收起。
                 autoExpandedForInteraction = true
                 autoExpandedForWaitingUser = false
+            }
+            if hasMandatoryFresh {
+                onMandatoryApprovalAttentionRequested?()
             }
         }
     }
@@ -6740,12 +7032,23 @@ public final class PulseStore {
 
     /// 常驻交互冒泡：不设 6 秒自动清除，一直滴到用户处理或请求过期。
     private func presentInteractionBanner(for request: InteractionRequest) {
+        let isMandatory = request.requiresMandatoryConfirmation
+        let mandatoryLabel: String = {
+            if let rule = request.policyRuleLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rule.isEmpty {
+                return "🔒 需确认 · \(rule)"
+            }
+            return "🔒 需确认 · 门禁拦截"
+        }()
+        let message = isMandatory
+            ? mandatoryLabel
+            : (request.kind == .permission ? "✋ 权限确认" : "✋ 等待选择")
         let banner = AlertBannerState(
             id: "interaction:\(request.requestId)",
             workspaceId: workspaceId(for: request),
             projectName: request.displayProjectName,
-            message: request.kind == .permission ? "✋ 权限确认" : "✋ 等待选择",
-            isCritical: false,
+            message: message,
+            isCritical: isMandatory,
             isInteraction: true,
             requestId: request.requestId
         )
@@ -6757,7 +7060,7 @@ public final class PulseStore {
         transientAlertBanner = banner
     }
 
-    /// 请求归属的项目：按 sessionId / cwd（含 Multica 工作目录）/ 项目名与 Issue 树对齐。
+    /// 请求归属的项目：按 sessionId / cwd（含外部无头托管工作目录）/ 项目名与子任务树对齐。
     public func owningWorkspace(for request: InteractionRequest) -> WorkspaceSummary? {
         if let visible = displayWorkspaces.first(where: { Self.interaction(request, belongsTo: $0) }) {
             return visible
@@ -6771,7 +7074,7 @@ public final class PulseStore {
     }
 
     static func interaction(_ request: InteractionRequest, belongsTo workspace: WorkspaceSummary) -> Bool {
-        // 1. 按 sessionId 精准匹配（解决 Multica 多子任务如 TRA-1851 挂在 TRA-1847 下的归属）
+        // 1. 按 sessionId 精准匹配（解决多子任务如 TRA-1851 挂在 TRA-1847 下的归属）
         let sid = request.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
         if !sid.isEmpty, sid.lowercased() != "unknown" {
             if workspace.primarySessionId == sid {
@@ -6784,29 +7087,29 @@ public final class PulseStore {
             }
         }
 
-        // 2. 按 cwd 匹配（含 multica_workspaces/<ws>/<task> 路径映射）
+        // 2. 按 cwd 匹配（含托管工作区 <ws>/<task> 路径映射）
         let reqCwd = request.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         let wsCwd = workspace.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         if !reqCwd.isEmpty {
             if !wsCwd.isEmpty, reqCwd == wsCwd {
                 return true
             }
-            if let multicaPath = parseMulticaWorkdirPath(reqCwd) {
-                if let reqCtx = workspace.multicaRequirement,
-                   multicaContext(
+            if let externalWorkdir = extractExternalWorkdirKey(reqCwd) {
+                if let reqCtx = workspace.externalTaskRequirement,
+                   externalTaskContext(
                     reqCtx,
-                    matchesPathWorkspaceId: multicaPath.workspaceId,
-                    taskShortId: multicaPath.taskShortId
+                    matchesPathWorkspaceId: externalWorkdir.workspaceId,
+                    taskShortId: externalWorkdir.taskShortId
                    ) {
                     return true
                 }
                 if workspace.waves.contains(where: { wave in
-                    guard let waveIssue = wave.multicaIssue else { return false }
-                    return multicaContext(
-                        waveIssue,
-                        matchesPathWorkspaceId: multicaPath.workspaceId,
-                        taskShortId: multicaPath.taskShortId,
-                        fallbackWorkspaceId: workspace.multicaRequirement?.workspaceId
+                    guard let waveTask = wave.externalTask else { return false }
+                    return externalTaskContext(
+                        waveTask,
+                        matchesPathWorkspaceId: externalWorkdir.workspaceId,
+                        taskShortId: externalWorkdir.taskShortId,
+                        fallbackWorkspaceId: workspace.externalTaskRequirement?.workspaceId
                     )
                 }) {
                     return true
@@ -6814,22 +7117,22 @@ public final class PulseStore {
             }
         }
 
-        // 3. 按项目名 / Issue 编号匹配（过滤 workdir 噪声）
+        // 3. 按项目名 / 任务编号匹配（过滤 workdir 噪声）
         let project = request.displayProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
         if !project.isEmpty, project.lowercased() != "workdir" {
             if project == workspace.projectName {
                 return true
             }
             var identifiers: [String] = []
-            if let rootId = workspace.multicaRequirement?.rootIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let rootId = workspace.externalTaskRequirement?.rootIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
                !rootId.isEmpty {
                 identifiers.append(rootId)
             }
-            if let id = workspace.multicaRequirement?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+            if let id = workspace.externalTaskRequirement?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
                !id.isEmpty {
                 identifiers.append(id)
             }
-            if let tree = workspace.multicaRequirement?.issueTree {
+            if let tree = workspace.externalTaskRequirement?.issueTree {
                 for node in tree {
                     let nodeId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !nodeId.isEmpty {
@@ -6838,10 +7141,10 @@ public final class PulseStore {
                 }
             }
             for wave in workspace.waves {
-                if let id = wave.multicaIssue?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
+                if let id = wave.externalTask?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
                     identifiers.append(id)
                 }
-                if let rootId = wave.multicaIssue?.rootIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !rootId.isEmpty {
+                if let rootId = wave.externalTask?.rootIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !rootId.isEmpty {
                     identifiers.append(rootId)
                 }
             }
@@ -6853,7 +7156,7 @@ public final class PulseStore {
         return false
     }
 
-    private static func parseMulticaWorkdirPath(_ cwd: String) -> (workspaceId: String, taskShortId: String)? {
+    private static func extractExternalWorkdirKey(_ cwd: String) -> (workspaceId: String, taskShortId: String)? {
         let components = cwd.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard let markerIdx = components.firstIndex(where: { $0.lowercased() == "multica_workspaces" }),
               markerIdx + 2 < components.count else {
@@ -6867,8 +7170,8 @@ public final class PulseStore {
         return (wsId, task)
     }
 
-    private static func multicaContext(
-        _ ctx: MulticaIssueContext,
+    private static func externalTaskContext(
+        _ ctx: ExternalTaskContext,
         matchesPathWorkspaceId pathWsId: String,
         taskShortId pathTask: String,
         fallbackWorkspaceId: String? = nil
@@ -6988,7 +7291,7 @@ public final class PulseStore {
 
     public func handle(_ message: IpcServerMessage) {
         switch message {
-        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, incomingDistilledObservability, incomingProjectRetrospective, _):
+        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, incomingDistilledObservability, incomingProjectRetrospective, incomingContextPolicy, _):
             if !hasSyncedFocusFilterOnSnapshot {
                 syncFocusFilterToDaemon(force: false)
             }
@@ -7003,7 +7306,8 @@ public final class PulseStore {
                 managedArtifacts: incomingManagedArtifacts,
                 approvalAudit: incomingApprovalAudit,
                 distilledObservability: incomingDistilledObservability,
-                projectRetrospective: incomingProjectRetrospective
+                projectRetrospective: incomingProjectRetrospective,
+                contextPolicy: incomingContextPolicy
             )
 
         case let .sessionUpdate(session, incomingWorkspaces, usage, incomingNotch, _):
@@ -7232,6 +7536,7 @@ public final class PulseStore {
         case let .headlessControlResult(result):
             let trackedKey = headlessControlBusyKeyByRequestId.removeValue(forKey: result.requestId)
             let trackedCwd = headlessControlCwdByRequestId.removeValue(forKey: result.requestId)
+            let attachmentMeta = headlessSteerAttachmentMetaByRequestId.removeValue(forKey: result.requestId)
             let trimmedCwd = result.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
             if let trackedKey {
                 headlessControlTimeoutTasks.removeValue(forKey: trackedKey)?.cancel()
@@ -7282,7 +7587,25 @@ public final class PulseStore {
             }
             if result.ok {
                 let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                showToast(summary.isEmpty ? "操作已生效" : summary)
+                if let attachmentMeta, attachmentMeta.attachmentCount > 0 {
+                    if attachmentMeta.isImageOnly {
+                        if summary.isEmpty || summary == "已排队实时纠偏" || summary == "操作已生效" {
+                            showToast("已排队 \(attachmentMeta.attachmentCount) 张图片")
+                        } else if summary.contains("图") {
+                            showToast(summary)
+                        } else {
+                            showToast("\(summary)（\(attachmentMeta.attachmentCount) 张图片）")
+                        }
+                    } else if summary.isEmpty {
+                        showToast("已排队（含 \(attachmentMeta.attachmentCount) 张图片）")
+                    } else if summary.contains("图") {
+                        showToast(summary)
+                    } else {
+                        showToast("\(summary)（含 \(attachmentMeta.attachmentCount) 张图片）")
+                    }
+                } else {
+                    showToast(summary.isEmpty ? "操作已生效" : summary)
+                }
             } else {
                 let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
                 showToast("操作失败：\(detail.isEmpty ? "未知错误" : detail)")
@@ -7604,6 +7927,9 @@ public final class PulseStore {
                 }
             }
 
+        case let .contextPolicySnapshot(snapshot):
+            applyContextPolicySnapshot(snapshot)
+
         case let .ack(requestType, ok, detail, _):
             let trimmedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             switch requestType {
@@ -7728,7 +8054,7 @@ public final class PulseStore {
                     let failedReceipt = CompletionPeekState(
                         id: "receipt-failed:\(base?.actionRequestId ?? UUID().uuidString):\(UUID().uuidString)",
                         workspaceId: base?.workspaceId ?? "",
-                        multicaIssueId: base?.multicaIssueId,
+                        externalTaskId: base?.externalTaskId,
                         agentType: base?.agentType ?? "agent",
                         title: "未送达 · \(target)",
                         subtitle: subtitle,
@@ -7753,6 +8079,25 @@ public final class PulseStore {
                         showToast("未送达：\(failedReceipt.subtitle)")
                     }
                 }
+            case "context_policy_get":
+                isContextPolicyLoading = false
+                contextPolicyRefreshTimeoutTask?.cancel()
+                contextPolicyRefreshTimeoutTask = nil
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "读取自动整理配置失败，请稍后重试" : trimmedDetail
+                    showContextPolicyFeedback(msg, isError: true)
+                    showToast(msg)
+                }
+            case "context_policy_update", "context_policy_reset_agent", "context_policy_adopt_external":
+                clearInFlightContextPolicyActionRequests()
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "自动整理配置更新失败，请稍后重试" : trimmedDetail
+                    showContextPolicyFeedback(msg, isError: true)
+                    showToast(msg)
+                } else if !trimmedDetail.isEmpty {
+                    showContextPolicyFeedback(trimmedDetail, isError: false)
+                    showToast(trimmedDetail)
+                }
             default:
                 break
             }
@@ -7773,7 +8118,8 @@ public final class PulseStore {
         llmConfig incomingLlmConfig: LlmConfigSnapshot? = nil,
         approvalAudit incomingApprovalAudit: ApprovalAuditSnapshot? = nil,
         distilledObservability incomingDistilledObservability: DistilledObservabilitySnapshot? = nil,
-        projectRetrospective incomingProjectRetrospective: ProjectRetrospectiveSnapshot? = nil
+        projectRetrospective incomingProjectRetrospective: ProjectRetrospectiveSnapshot? = nil,
+        contextPolicy incomingContextPolicy: ContextPolicySnapshot? = nil
     ) {
         rawSessions = Self.sortedByRecency(incoming)
         if let incomingWorkspaces { rawWorkspaces = incomingWorkspaces }
@@ -7806,6 +8152,9 @@ public final class PulseStore {
         }
         if let incomingProjectRetrospective {
             applyProjectRetrospectiveSnapshot(incomingProjectRetrospective)
+        }
+        if let incomingContextPolicy {
+            applyContextPolicySnapshot(incomingContextPolicy)
         }
         // v0.9：daemon 主动下发待处理队列时以它为准（重连 / 重放后的唯一真源）；
         // 旧版 daemon 不发该字段 → 保留本地队列，只做一次过期清扫。
@@ -8017,7 +8366,7 @@ public final class PulseStore {
                 fileConflicts: workspace.fileConflicts,
                 activeConflictPrompt: workspace.activeConflictPrompt,
                 gitSummary: workspace.gitSummary,
-                multicaRequirement: workspace.multicaRequirement,
+                externalTaskRequirement: workspace.externalTaskRequirement,
                 worktreeMeta: workspace.worktreeMeta,
                 siblingWorktreeOverlaps: workspace.siblingWorktreeOverlaps,
                 ownership: workspace.ownership,
@@ -8673,15 +9022,15 @@ public final class PulseStore {
     public func activateCompletionPeek() {
         guard let peek = completionPeek else { return }
         let wsId = peek.workspaceId
-        let issueId = peek.multicaIssueId
+        let taskId = peek.externalTaskId
         dismissCompletionPeek()
         if !wsId.isEmpty {
             selectWorkspace(wsId)
         }
-        if let issueId, !issueId.isEmpty {
-            pendingMulticaIssueFocusId = issueId
+        if let taskId, !taskId.isEmpty {
+            pendingExternalTaskFocusId = taskId
         } else {
-            pendingMulticaIssueFocusId = nil
+            pendingExternalTaskFocusId = nil
         }
         drawerMode = .runtime
         setExpanded(true, autoFocusActiveWorkspace: false)
@@ -8705,10 +9054,10 @@ public final class PulseStore {
         var resolvedTerminal = peek.terminal
         if let workspace = workspaces.first(where: { $0.id == peek.workspaceId }) {
             let matchedWave: WorkWave? = {
-                if let issueId = nonEmptyTrimmed(peek.multicaIssueId) {
+                if let taskId = nonEmptyTrimmed(peek.externalTaskId) {
                     return workspace.waves.first(where: {
-                        resolvedWaveMulticaIssueId($0, in: workspace) == issueId
-                            || waveIssueKey($0)?.caseInsensitiveCompare(issueId) == .orderedSame
+                        resolvedWaveExternalTaskId($0, in: workspace) == taskId
+                            || waveIssueKey($0)?.caseInsensitiveCompare(taskId) == .orderedSame
                     })
                 }
                 return workspace.waves.first(where: { !$0.isRunning }) ?? workspace.waves.first
@@ -8717,7 +9066,7 @@ public final class PulseStore {
                 for: matchedWave,
                 in: workspace,
                 candidateCwds: [peek.cwd, workspace.cwd].filter { !$0.isEmpty },
-                issueIdHint: peek.multicaIssueId,
+                issueIdHint: peek.externalTaskId,
                 terminal: peek.terminal
             ) {
                 openExternalURL(fallbackUrl)
@@ -8832,7 +9181,7 @@ public final class PulseStore {
 
     public func acknowledgeCompletedWave() {
         dismissCompletionPeek()
-        if !isPinned {
+        if !isPinned && !hasMandatoryPendingInteraction {
             setExpanded(false)
         }
     }
@@ -8846,7 +9195,7 @@ public final class PulseStore {
     private struct CompletionCandidate {
         let signature: String
         let workspaceId: String
-        let multicaIssueId: String?
+        let externalTaskId: String?
         let agentType: String
         let title: String
         let subtitle: String
@@ -8867,6 +9216,7 @@ public final class PulseStore {
         let rolloverRecommendedAction: HygieneRecommendedAction?
         let rolloverSeverity: HygieneDecisionSeverity?
         let isPersistentRollover: Bool
+        let autoCompactReceipt: AutoCompactReceipt?
     }
 
     private var currentRemainingBusyCount: Int {
@@ -8903,8 +9253,8 @@ public final class PulseStore {
             guard let workspace = workspaceById[prevUnit.workspaceId] else { continue }
             guard isWorkspaceFocused(workspace) else { continue }
             let finishedWave: WorkWave?
-            if let issueKey = prevUnit.multicaIssueKey {
-                finishedWave = workspace.waves.first(where: { !$0.isRunning && waveIssueKey($0) == issueKey })
+            if let taskKey = prevUnit.externalTaskKey {
+                finishedWave = workspace.waves.first(where: { !$0.isRunning && waveIssueKey($0) == taskKey })
             } else {
                 finishedWave = workspace.waves.first(where: { !$0.isRunning })
             }
@@ -8958,7 +9308,7 @@ public final class PulseStore {
             let nextState = CompletionPeekState(
                 id: totalCompleted > 1 ? "\(latest.signature)#\(totalCompleted)" : latest.signature,
                 workspaceId: latest.workspaceId,
-                multicaIssueId: latest.multicaIssueId,
+                externalTaskId: latest.externalTaskId,
                 agentType: latest.agentType,
                 title: latest.title,
                 subtitle: resolvedSubtitle,
@@ -8979,7 +9329,8 @@ public final class PulseStore {
                 rolloverActionTitle: latest.rolloverActionTitle,
                 rolloverRecommendedAction: latest.rolloverRecommendedAction,
                 rolloverSeverity: latest.rolloverSeverity,
-                isPersistentRollover: latest.isPersistentRollover
+                isPersistentRollover: latest.isPersistentRollover,
+                autoCompactReceipt: latest.autoCompactReceipt
             )
             presentCompletionPeek(nextState)
             playSoundIfAllowed(.completion)
@@ -8997,12 +9348,12 @@ public final class PulseStore {
                 dismissCompletionPeek()
                 return
             }
-            // 若刚刚提示完工的工作区/子 Issue 已被主控唤醒继续执行下一步，立即收回微展条，绝不悬挂旧完工提示。
+            // 若刚刚提示完工的工作区/子任务已被主控唤醒继续执行下一步，立即收回微展条，绝不悬挂旧完工提示。
             let peekResumed: Bool = {
-                if let issueId = nonEmptyTrimmed(currentPeek.multicaIssueId) {
+                if let taskId = nonEmptyTrimmed(currentPeek.externalTaskId) {
                     return currentUnits.values.contains {
                         $0.workspaceId == currentPeek.workspaceId
-                            && ($0.multicaIssueId == issueId || $0.multicaIssueKey == issueId)
+                            && ($0.externalTaskId == taskId || $0.externalTaskKey == taskId)
                     }
                 }
                 return currentUnits["ws:\(currentPeek.workspaceId)"] != nil
@@ -9015,7 +9366,7 @@ public final class PulseStore {
                 completionPeek = CompletionPeekState(
                     id: currentPeek.id,
                     workspaceId: currentPeek.workspaceId,
-                    multicaIssueId: currentPeek.multicaIssueId,
+                    externalTaskId: currentPeek.externalTaskId,
                     agentType: currentPeek.agentType,
                     title: currentPeek.title,
                     subtitle: currentPeek.subtitle,
@@ -9036,7 +9387,8 @@ public final class PulseStore {
                     rolloverActionTitle: currentPeek.rolloverActionTitle,
                     rolloverRecommendedAction: currentPeek.rolloverRecommendedAction,
                     rolloverSeverity: currentPeek.rolloverSeverity,
-                    isPersistentRollover: currentPeek.isPersistentRollover
+                    isPersistentRollover: currentPeek.isPersistentRollover,
+                    autoCompactReceipt: currentPeek.autoCompactReceipt
                 )
             }
         }
@@ -9045,17 +9397,17 @@ public final class PulseStore {
     private func collectRunningUnits(from workspaces: [WorkspaceSummary]) -> [String: ObservedRunningUnit] {
         var units: [String: ObservedRunningUnit] = [:]
         for workspace in workspaces {
-            if workspace.multicaRequirement != nil {
+            if workspace.externalTaskRequirement != nil {
                 for wave in workspace.waves where wave.isRunning {
-                    let issueKey = waveIssueKey(wave)
-                    let unitKey = issueKey.map { "multica:\(workspace.id):\($0)" } ?? "ws:\(workspace.id)"
+                    let taskKey = waveIssueKey(wave)
+                    let unitKey = taskKey.map { "ext:\(workspace.id):\($0)" } ?? "ws:\(workspace.id)"
                     if units[unitKey] == nil {
                         units[unitKey] = ObservedRunningUnit(
                             unitKey: unitKey,
                             workspaceId: workspace.id,
-                            multicaIssueKey: issueKey,
-                            multicaIssueId: resolvedWaveMulticaIssueId(wave, in: workspace),
-                            multicaIssueTitle: resolvedWaveMulticaIssueTitle(wave, in: workspace)
+                            externalTaskKey: taskKey,
+                            externalTaskId: resolvedWaveExternalTaskId(wave, in: workspace),
+                            externalTaskTitle: resolvedWaveExternalTaskTitle(wave, in: workspace)
                         )
                     }
                 }
@@ -9066,9 +9418,9 @@ public final class PulseStore {
                 units[unitKey] = ObservedRunningUnit(
                     unitKey: unitKey,
                     workspaceId: workspace.id,
-                    multicaIssueKey: nil,
-                    multicaIssueId: nil,
-                    multicaIssueTitle: nil
+                    externalTaskKey: nil,
+                    externalTaskId: nil,
+                    externalTaskTitle: nil
                 )
             }
         }
@@ -9153,36 +9505,36 @@ public final class PulseStore {
     }
 
     private func waveIssueKey(_ wave: WorkWave) -> String? {
-        if let ident = nonEmptyTrimmed(wave.multicaIssue?.identifier) { return ident }
-        if let issueId = nonEmptyTrimmed(wave.multicaIssue?.issueId) { return issueId }
+        if let ident = nonEmptyTrimmed(wave.externalTask?.identifier) { return ident }
+        if let issueId = nonEmptyTrimmed(wave.externalTask?.issueId) { return issueId }
         return nil
     }
 
-    private func resolvedNode(for wave: WorkWave, in workspace: WorkspaceSummary) -> MulticaIssueNode? {
-        guard let tree = workspace.multicaRequirement?.issueTree, !tree.isEmpty else { return nil }
-        if let issueId = nonEmptyTrimmed(wave.multicaIssue?.issueId),
+    private func resolvedNode(for wave: WorkWave, in workspace: WorkspaceSummary) -> ExternalTaskNode? {
+        guard let tree = workspace.externalTaskRequirement?.issueTree, !tree.isEmpty else { return nil }
+        if let issueId = nonEmptyTrimmed(wave.externalTask?.issueId),
            let match = tree.first(where: { $0.id == issueId }) {
             return match
         }
-        if let ident = nonEmptyTrimmed(wave.multicaIssue?.identifier),
+        if let ident = nonEmptyTrimmed(wave.externalTask?.identifier),
            let match = tree.first(where: { $0.identifier.caseInsensitiveCompare(ident) == .orderedSame }) {
             return match
         }
         return nil
     }
 
-    private func resolvedWaveMulticaIssueId(_ wave: WorkWave, in workspace: WorkspaceSummary) -> String? {
-        if let issueId = nonEmptyTrimmed(wave.multicaIssue?.issueId) {
+    private func resolvedWaveExternalTaskId(_ wave: WorkWave, in workspace: WorkspaceSummary) -> String? {
+        if let issueId = nonEmptyTrimmed(wave.externalTask?.issueId) {
             return issueId
         }
         if let node = resolvedNode(for: wave, in: workspace) {
             return node.id
         }
-        return nonEmptyTrimmed(wave.multicaIssue?.identifier)
+        return nonEmptyTrimmed(wave.externalTask?.identifier)
     }
 
-    private func resolvedWaveMulticaIssueTitle(_ wave: WorkWave, in workspace: WorkspaceSummary) -> String? {
-        if let title = nonEmptyTrimmed(wave.multicaIssue?.title) {
+    private func resolvedWaveExternalTaskTitle(_ wave: WorkWave, in workspace: WorkspaceSummary) -> String? {
+        if let title = nonEmptyTrimmed(wave.externalTask?.title) {
             return title
         }
         return resolvedNode(for: wave, in: workspace).flatMap { nonEmptyTrimmed($0.title) }
@@ -9220,10 +9572,10 @@ public final class PulseStore {
         wave: WorkWave
     ) -> CompletionCandidate {
         let title: String = {
-            if let ident = nonEmptyTrimmed(wave.multicaIssue?.identifier)
+            if let ident = nonEmptyTrimmed(wave.externalTask?.identifier)
                 ?? resolvedNode(for: wave, in: workspace).flatMap({ nonEmptyTrimmed($0.identifier) }),
-               let rawIssueTitle = resolvedWaveMulticaIssueTitle(wave, in: workspace)
-                ?? nonEmptyTrimmed(unit.multicaIssueTitle) {
+               let rawIssueTitle = resolvedWaveExternalTaskTitle(wave, in: workspace)
+                ?? nonEmptyTrimmed(unit.externalTaskTitle) {
                 let singleLine = rawIssueTitle
                     .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -9265,7 +9617,7 @@ public final class PulseStore {
             ?? workspace.agentTypes.compactMap(nonEmptyTrimmed).first
             ?? "pi"
 
-        let multicaIssueId = resolvedWaveMulticaIssueId(wave, in: workspace) ?? unit.multicaIssueId
+        let externalTaskId = resolvedWaveExternalTaskId(wave, in: workspace) ?? unit.externalTaskId
         let snapshotSessions = rawSessions
         let candidateSessionIds = [wave.primarySessionId] + wave.workers.map(\.sessionId) + [workspace.primarySessionId]
         let resolvedTerminal = candidateSessionIds.lazy
@@ -9284,7 +9636,7 @@ public final class PulseStore {
             for: wave,
             in: workspace,
             candidateCwds: candidateCwds,
-            issueIdHint: multicaIssueId,
+            issueIdHint: externalTaskId,
             terminal: resolvedTerminal
         )
 
@@ -9339,7 +9691,7 @@ public final class PulseStore {
         return CompletionCandidate(
             signature: signature,
             workspaceId: workspace.id,
-            multicaIssueId: multicaIssueId,
+            externalTaskId: externalTaskId,
             agentType: agentType,
             title: title,
             subtitle: subtitle,
@@ -9359,7 +9711,8 @@ public final class PulseStore {
             rolloverActionTitle: rolloverCopy?.primaryActionTitle,
             rolloverRecommendedAction: activeRolloverDecision?.recommendedAction,
             rolloverSeverity: activeRolloverDecision?.severity,
-            isPersistentRollover: activeRolloverHygiene != nil
+            isPersistentRollover: activeRolloverHygiene != nil,
+            autoCompactReceipt: wave.autoCompactReceipt
         )
     }
 
@@ -9367,6 +9720,9 @@ public final class PulseStore {
     public static let rolloverCompletionPeekLingerSeconds: TimeInterval = 8.0
 
     private func presentCompletionPeek(_ state: CompletionPeekState) {
+        if isDoNotDisturbEnabled && state.kind != .actionReceipt {
+            return
+        }
         if state.isPersistentRollover, let sessionId = state.rolloverHygiene?.sessionId, !sessionId.isEmpty {
             hygieneCompletionPeekShownSessionIds.insert(sessionId)
             persistHygieneCompletionPeekShownSessionIds()
@@ -9803,6 +10159,167 @@ public final class PulseStore {
 
     public func dismissContextAblationBanner() {
         contextAblationBannerMessage = nil
+    }
+
+    // MARK: - 上下文容量与自动整理策略（Context Policy）
+
+    public func refreshContextPolicy() {
+        isContextPolicyLoading = true
+        contextPolicyRefreshTimeoutTask?.cancel()
+        contextPolicyRefreshTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.isContextPolicyLoading {
+                self.isContextPolicyLoading = false
+                self.contextPolicyRefreshTimeoutTask = nil
+            }
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "context_policy_get"]
+        )
+        client.send(.contextPolicyGet)
+    }
+
+    public func updateHeadlessDefaultContextPreset(_ preset: ContextCompactPresetId) {
+        let actionKey = "headless_default"
+        guard !inFlightContextPolicyKeys.contains(actionKey) else { return }
+        contextPolicyFeedbackMessage = nil
+        contextPolicyFeedbackIsError = false
+        inFlightContextPolicyKeys.insert(actionKey)
+        scheduleContextPolicyActionTimeout(for: actionKey)
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "context_policy_update",
+                "target": "headless_default",
+                "preset": preset.rawValue,
+            ]
+        )
+        client.send(.contextPolicyUpdate(
+            target: "headless_default",
+            sourceId: nil,
+            preset: preset,
+            forceTakeover: nil
+        ))
+    }
+
+    public func updateAgentContextPreset(
+        sourceId: String,
+        preset: ContextCompactPresetId,
+        forceTakeover: Bool? = nil
+    ) {
+        let trimmed = sourceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !inFlightContextPolicyKeys.contains(trimmed) else { return }
+        contextPolicyFeedbackMessage = nil
+        contextPolicyFeedbackIsError = false
+        inFlightContextPolicyKeys.insert(trimmed)
+        scheduleContextPolicyActionTimeout(for: trimmed)
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "context_policy_update",
+                "target": "agent",
+                "sourceId": trimmed,
+                "preset": preset.rawValue,
+                "forceTakeover": forceTakeover.map(String.init) ?? "nil",
+            ]
+        )
+        client.send(.contextPolicyUpdate(
+            target: "agent",
+            sourceId: trimmed,
+            preset: preset,
+            forceTakeover: forceTakeover
+        ))
+    }
+
+    public func resetAgentContextPolicy(sourceId: String) {
+        let trimmed = sourceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !inFlightContextPolicyKeys.contains(trimmed) else { return }
+        contextPolicyFeedbackMessage = nil
+        contextPolicyFeedbackIsError = false
+        inFlightContextPolicyKeys.insert(trimmed)
+        scheduleContextPolicyActionTimeout(for: trimmed)
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "context_policy_reset_agent",
+                "sourceId": trimmed,
+            ]
+        )
+        client.send(.contextPolicyResetAgent(sourceId: trimmed))
+    }
+
+    public func adoptExternalAgentContextPolicy(sourceId: String) {
+        let trimmed = sourceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !inFlightContextPolicyKeys.contains(trimmed) else { return }
+        contextPolicyFeedbackMessage = nil
+        contextPolicyFeedbackIsError = false
+        inFlightContextPolicyKeys.insert(trimmed)
+        scheduleContextPolicyActionTimeout(for: trimmed)
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "context_policy_adopt_external",
+                "sourceId": trimmed,
+            ]
+        )
+        client.send(.contextPolicyAdoptExternal(sourceId: trimmed))
+    }
+
+    public func dismissContextPolicyFeedback() {
+        contextPolicyFeedbackTask?.cancel()
+        contextPolicyFeedbackTask = nil
+        contextPolicyFeedbackMessage = nil
+        contextPolicyFeedbackIsError = false
+    }
+
+    private func applyContextPolicySnapshot(_ snapshot: ContextPolicySnapshot) {
+        contextPolicy = snapshot
+        isContextPolicyLoading = false
+        contextPolicyRefreshTimeoutTask?.cancel()
+        contextPolicyRefreshTimeoutTask = nil
+        clearInFlightContextPolicyActionRequests()
+    }
+
+    private func showContextPolicyFeedback(_ message: String, isError: Bool) {
+        contextPolicyFeedbackTask?.cancel()
+        contextPolicyFeedbackMessage = message
+        contextPolicyFeedbackIsError = isError
+        contextPolicyFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: isError ? 6_000_000_000 : 3_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.contextPolicyFeedbackMessage = nil
+            self.contextPolicyFeedbackIsError = false
+            self.contextPolicyFeedbackTask = nil
+        }
+    }
+
+    private func scheduleContextPolicyActionTimeout(for key: String) {
+        contextPolicyActionTimeoutTasks[key]?.cancel()
+        contextPolicyActionTimeoutTasks[key] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.inFlightContextPolicyKeys.remove(key) != nil {
+                self.contextPolicyActionTimeoutTasks.removeValue(forKey: key)
+                self.showContextPolicyFeedback("自动整理配置同步超时，请稍后重试", isError: true)
+            }
+        }
+    }
+
+    private func clearInFlightContextPolicyActionRequests() {
+        inFlightContextPolicyKeys.removeAll()
+        for task in contextPolicyActionTimeoutTasks.values {
+            task.cancel()
+        }
+        contextPolicyActionTimeoutTasks.removeAll()
+    }
+
+    private func clearInFlightContextPolicyRequests() {
+        isContextPolicyLoading = false
+        contextPolicyRefreshTimeoutTask?.cancel()
+        contextPolicyRefreshTimeoutTask = nil
+        clearInFlightContextPolicyActionRequests()
     }
 
     private func reconcileHygieneSessionAuditFeedback(traceId: String, feedback: ImmuneUserFeedback) {

@@ -677,15 +677,15 @@ struct ExperienceDistillView: View {
                         if let onOpenModelSettings {
                             onOpenModelSettings()
                         } else {
-                            store.requestOpenSettings(tab: .dataSources, dataSourcesSubtab: .models)
+                            store.requestOpenSettings(tab: .toolsAndRuntime, dataSourcesSubtab: .models)
                         }
                     },
                     onOpenActiveRules: {
                         if let onOpenActiveRules {
                             onOpenActiveRules()
                         } else {
-                            SettingsNavigationModel.requestPendingWorkshopSubtab(.activeRules)
-                            store.requestOpenSettings(tab: .assets)
+                            SettingsNavigationModel.requestPendingWorkshopSubtab(.rulesAndCleanup)
+                            store.requestOpenSettings(tab: .savingsAndCleanup)
                         }
                     }
                 )
@@ -1601,7 +1601,7 @@ struct ExperienceDistillView: View {
                 Spacer(minLength: 8)
 
                 Button {
-                    store.requestOpenSettings(tab: .dataSources, dataSourcesSubtab: .models)
+                    store.requestOpenSettings(tab: .toolsAndRuntime, dataSourcesSubtab: .models)
                 } label: {
                     HStack(spacing: 4) {
                         Text(isLlmEnabled ? "切换模型" : "去配置")

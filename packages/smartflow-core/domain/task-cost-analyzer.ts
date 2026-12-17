@@ -1432,6 +1432,10 @@ const SLICED_READ_ARGS_PATTERN =
 const MEDIA_FILE_EXT_PATTERN = /\.(?:png|jpe?g|webp|gif|pdf|svg|mp4|mp3)$/i;
 const REPEAT_READ_WINDOW_MS = 15 * 60_000;
 const REPEAT_READ_MIN_BYTES = 12_288;
+const REPEAT_READ_HOOK_UNSUPPORTED_AGENTS: ReadonlySet<string> = new Set([
+  "antigravity",
+  "agy",
+]);
 const RETRY_LOOP_WINDOW_MS = 5 * 60_000;
 const SCOPED_SOURCE_DIR_PATTERN =
   /^(?:\.\/)?(?:(?:src|tests?|lib|docs|scripts|Sources|Tests|app|cmd|internal)\/[^\s;|&]*|(?:macos|ios|android|packages\/[^/\s;|&]+|apps\/[^/\s;|&]+)\/(?:src|Sources|tests?|Tests)\/[^\s;|&]*|[^\s;|&]+\.[a-zA-Z0-9]{1,8})$/;
@@ -1777,6 +1781,9 @@ export function buildGuardrailOpportunities(
 
   for (const entry of sessions) {
     const sid = entry.session.sessionId;
+    const supportsRepeatReadHook = !REPEAT_READ_HOOK_UNSUPPORTED_AGENTS.has(
+      entry.session.agent.trim().toLowerCase(),
+    );
     const sortedInvs = [...entry.invocations].sort(
       (a, b) => a.seq - b.seq || a.timestamp - b.timestamp,
     );
@@ -1809,6 +1816,7 @@ export function buildGuardrailOpportunities(
         failedCmdKey = null;
         consecutiveFailures = 0;
       } else if (
+        supportsRepeatReadHook &&
         inv.actionKind === "file_read" &&
         !isSlicedReadInvocation(inv) &&
         (inv.resultBytes == null || inv.resultBytes >= REPEAT_READ_MIN_BYTES)

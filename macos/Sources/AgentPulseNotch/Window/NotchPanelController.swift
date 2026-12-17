@@ -260,6 +260,11 @@ final class NotchPanelController {
                 self?.syncPresentationStateIfNeeded()
             }
         }
+        store.onMandatoryApprovalAttentionRequested = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.ensureMandatoryApprovalVisibleOnTop()
+            }
+        }
     }
 
     private var currentPresentation: PresentationState {
@@ -433,9 +438,14 @@ final class NotchPanelController {
         clickedInsidePanel: Bool,
         isExpanded: Bool,
         isPinned: Bool,
-        isWithinAutoExpandGracePeriod: Bool
+        isWithinAutoExpandGracePeriod: Bool,
+        hasMandatoryPendingInteraction: Bool = false
     ) -> Bool {
-        !clickedInsidePanel && isExpanded && !isPinned && !isWithinAutoExpandGracePeriod
+        !clickedInsidePanel
+            && isExpanded
+            && !isPinned
+            && !isWithinAutoExpandGracePeriod
+            && !hasMandatoryPendingInteraction
     }
 
     nonisolated static func shouldSnapPanelFrameOnMove(
@@ -533,8 +543,28 @@ final class NotchPanelController {
             collapseWindowTask = nil
             store.visualPeek = false
 
+            // 若从折叠/隐藏态展开且处于「跟随鼠标屏幕」，展开前先把面板对齐到用户当前注视的屏幕，
+            // 避免强制审批弹到另一块未注视的副屏。
+            if previous != .expanded,
+               store.screenPlacementMode == .followMouse,
+               NSScreen.screens.count > 1,
+               let targetScreen = NotchGeometry.screenContainingMouse() {
+                let nextMetrics = NotchGeometry.metrics(for: targetScreen)
+                if nextMetrics != metrics {
+                    metrics = nextMetrics
+                    horizontalAvoidanceOffset = Self.recalculateHorizontalAvoidanceOffset(for: nextMetrics)
+                    hostingView.rootView = Self.makeRootView(store: store, metrics: nextMetrics)
+                }
+            }
+
             installOutsideClickMonitors()
+            // 必须先解除全屏/免打扰隐藏并显式 orderFrontRegardless()，确保下一帧 `panel.isVisible == true`，
+            // 防止全屏/隐藏态自动弹出审批时因 `panel.isVisible == false` 被跳过 `visualExpanded = true`。
+            if isHiddenForFullscreen {
+                isHiddenForFullscreen = false
+            }
             applyPanelFrame(for: .expanded)
+            panel.orderFrontRegardless()
 
             // 下一帧再开动画：先让窗口尺寸落地，避免 resize 与弹簧在同一帧内互相抢帧。
             DispatchQueue.main.async { [weak self] in
@@ -647,7 +677,7 @@ final class NotchPanelController {
                     }
                 }
                 animationSettledWorkItem = settledItem
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: settledItem)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.33, execute: settledItem)
 
                 if NotchGeometry.collapsedHitRect(
                     for: metrics,
@@ -658,7 +688,7 @@ final class NotchPanelController {
                 }
             }
 
-            let shrinkDelayNs: UInt64 = wasExpanded ? 280_000_000 : 240_000_000
+            let shrinkDelayNs: UInt64 = wasExpanded ? 330_000_000 : 280_000_000
             collapseWindowTask?.cancel()
             collapseWindowTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: shrinkDelayNs)
@@ -719,7 +749,8 @@ final class NotchPanelController {
         let shouldAllowKey = store.isExpanded
             && (!store.pendingInteractions.isEmpty || store.isInlineInputActive)
         panel.allowsKeyWindow = shouldAllowKey
-        if shouldAllowKey && store.isInlineInputActive && !panel.isKeyWindow {
+        let isModalPickerOpen = store.isPresentingModalPicker || NSApp.keyWindow is NSOpenPanel
+        if shouldAllowKey && store.isInlineInputActive && !panel.isKeyWindow && !isModalPickerOpen {
             panel.makeKey()
         } else if !shouldAllowKey && panel.isKeyWindow {
             panel.makeFirstResponder(nil)
@@ -780,9 +811,12 @@ final class NotchPanelController {
         withObservationTracking {
             let isExpanded = self.store.isExpanded
             _ = self.store.isPinned
+            _ = self.store.isDoNotDisturbEnabled
             _ = self.store.completionPeek != nil
             _ = self.store.completionPeek?.isPersistentRollover
             _ = self.store.pendingInteractions.isEmpty
+            _ = self.store.pendingInteractions.count
+            _ = self.store.hasMandatoryPendingInteraction
             _ = self.store.isInlineInputActive
             if isExpanded {
                 _ = self.store.workspaces.count
@@ -797,9 +831,34 @@ final class NotchPanelController {
         }
     }
 
+    /// 强制门禁审批（如无窗 `git push` / 高危命令）到达时，立即打断任何正在进行的收起动画、
+    /// 解除全屏/免打扰隐藏并将面板提至最前，确保即使用户此刻已展开或刚滑出也不会丢掉弹窗。
+    private func ensureMandatoryApprovalVisibleOnTop() {
+        guard isVisible, store.isRunning, store.isExpanded else { return }
+        hoverCollapseTask?.cancel()
+        hoverCollapseTask = nil
+        collapseWindowTask?.cancel()
+        collapseWindowTask = nil
+        if isHiddenForFullscreen {
+            isHiddenForFullscreen = false
+        }
+        if observedPresentation != .expanded {
+            syncPresentationStateIfNeeded()
+            return
+        }
+        applyPanelFrame(for: .expanded)
+        panel.orderFrontRegardless()
+        if !store.visualExpanded {
+            store.visualExpanded = true
+        }
+        syncKeyWindowEligibility(deferOrderCycle: false)
+    }
+
     // MARK: Outside click auto-collapse
 
     /// 展开态挂全局 monitor：点屏幕任何其他区域（含其他 App、菜单栏）自动收起。
+    /// 但只要存在 Vigil 内置强制门禁审批（如 `git push` / 高危门禁），外部点击一律不自动收起，
+    /// 防止用户专注工作时无意点了一下鼠标就把没有原生弹窗兜底的门禁关掉导致后台卡死。
     private func installOutsideClickMonitors() {
         guard globalClickMonitor == nil else { return }
 
@@ -808,10 +867,17 @@ final class NotchPanelController {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self,
-                      self.store.isExpanded,
-                      !self.store.isPinned,
-                      !self.store.isWithinAutoExpandGracePeriod else { return }
-                self.store.setExpanded(false)
+                      !self.store.isPresentingModalPicker,
+                      !(NSApp.keyWindow is NSOpenPanel) else { return }
+                if Self.shouldCollapseOnOutsideClick(
+                    clickedInsidePanel: false,
+                    isExpanded: self.store.isExpanded,
+                    isPinned: self.store.isPinned,
+                    isWithinAutoExpandGracePeriod: self.store.isWithinAutoExpandGracePeriod,
+                    hasMandatoryPendingInteraction: self.store.hasMandatoryPendingInteraction
+                ) {
+                    self.store.setExpanded(false)
+                }
             }
         }
 
@@ -823,11 +889,14 @@ final class NotchPanelController {
             guard let self else { return event }
             MainActor.assumeIsolated {
                 let clickedInsidePanel = event.window === self.panel
+                    || event.window is NSOpenPanel
+                    || self.store.isPresentingModalPicker
                 if Self.shouldCollapseOnOutsideClick(
                     clickedInsidePanel: clickedInsidePanel,
                     isExpanded: self.store.isExpanded,
                     isPinned: self.store.isPinned,
-                    isWithinAutoExpandGracePeriod: self.store.isWithinAutoExpandGracePeriod
+                    isWithinAutoExpandGracePeriod: self.store.isWithinAutoExpandGracePeriod,
+                    hasMandatoryPendingInteraction: self.store.hasMandatoryPendingInteraction
                 ) {
                     self.store.setExpanded(false)
                 }
@@ -916,6 +985,7 @@ final class NotchPanelController {
         if store.isPinned { return true }
         if !store.pendingInteractions.isEmpty { return true }
         if store.isInlineInputActive { return true }
+        if store.isPresentingModalPicker { return true }
         if store.shouldHoldForAutoExpandedAttention { return true }
         if NSEvent.pressedMouseButtons != 0 { return true }
         if panel.isKeyWindow && panel.firstResponder is NSTextView { return true }
@@ -1250,16 +1320,7 @@ final class NotchPanelController {
     private func syncFullscreenVisibility(force: Bool = false) {
         guard isVisible else { return }
 
-        guard VigilWindowPreferenceKeys.isHideInFullscreenEnabled() else {
-            if isHiddenForFullscreen {
-                isHiddenForFullscreen = false
-                applyPanelFrame(for: currentPresentation)
-                panel.orderFrontRegardless()
-            }
-            return
-        }
-
-        // 已展开或存在待处理审批/问答时，保持可见并立即唤醒。
+        // 已展开或存在待处理审批/问答时，保持可见并立即唤醒（免打扰模式也保留高危审批唤醒）。
         if store.isExpanded || !store.pendingInteractions.isEmpty {
             if isHiddenForFullscreen {
                 isHiddenForFullscreen = false
@@ -1269,10 +1330,32 @@ final class NotchPanelController {
             return
         }
 
-        // 收起弹簧进行中不执行全屏探测与隐藏切出，交由 collapseWindowTask 落稳后统一收尾。
+        // 收起弹簧进行中不执行隐藏切出，交由 collapseWindowTask 落稳后统一收尾。
         let isCollapseAnimationInFlight = (collapseWindowTask != nil)
             || (currentPresentation == .collapsed && store.isAnimatingExpansion)
         if !isHiddenForFullscreen && isCollapseAnimationInFlight {
+            return
+        }
+
+        // 菜单栏一键免打扰：无待处理审批且未手动展开时立即暂隐灵动岛。
+        if store.isDoNotDisturbEnabled {
+            if !isHiddenForFullscreen {
+                isHiddenForFullscreen = true
+                hoverExpandTask?.cancel()
+                hoverExpandTask = nil
+                hoverCollapseTask?.cancel()
+                hoverCollapseTask = nil
+                panel.orderOut(nil)
+            }
+            return
+        }
+
+        guard VigilWindowPreferenceKeys.isHideInFullscreenEnabled() else {
+            if isHiddenForFullscreen {
+                isHiddenForFullscreen = false
+                applyPanelFrame(for: currentPresentation)
+                panel.orderFrontRegardless()
+            }
             return
         }
 

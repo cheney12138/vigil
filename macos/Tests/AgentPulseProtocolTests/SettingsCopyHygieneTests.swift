@@ -69,13 +69,27 @@ final class SettingsCopyHygieneTests: XCTestCase {
     }
 
     func testTopLevelSettingsTabTitlesAndBrandSloganPreserved() throws {
-        XCTAssertEqual(SettingsTab.assets.title, "规则与经验")
-        XCTAssertEqual(SettingsTab.automation.title, "自动化与通知")
-        XCTAssertEqual(SettingsTab.costAudit.title, "省时防浪费")
-        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全拦截")
+        XCTAssertEqual(
+            SettingsTab.primaryTabs,
+            [.islandScreen, .rulesAndAudit, .savingsAndCleanup, .toolsAndRuntime]
+        )
         XCTAssertEqual(SettingsTab.islandScreen.title, "灵动岛与提醒")
-        XCTAssertEqual(SettingsTab.dataSources.title, "AI 工具与模型")
-        XCTAssertEqual(SettingsTab.about.title, "已装文件与卸载")
+        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全与防浪费拦截")
+        XCTAssertEqual(SettingsTab.savingsAndCleanup.title, "省时与规则清理")
+        XCTAssertEqual(SettingsTab.toolsAndRuntime.title, "工具与运行")
+        XCTAssertEqual(SettingsTab.about.title, "关于与卸载")
+
+        let settingsViewURL = try settingsViewsDirectoryURL()
+            .appendingPathComponent("SettingsView.swift")
+        let settingsSource = try String(contentsOf: settingsViewURL, encoding: .utf8)
+        XCTAssertFalse(
+            settingsSource.contains("historyNavigationBar"),
+            "SettingsView.swift 必须彻底移除顶部历史导航栏"
+        )
+        XCTAssertFalse(
+            settingsSource.contains("backStack"),
+            "SettingsView.swift 必须移除 backStack 历史状态"
+        )
 
         let schematicsURL = try settingsViewsDirectoryURL()
             .appendingPathComponent("SettingsSchematics.swift")

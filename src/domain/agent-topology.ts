@@ -1,4 +1,9 @@
 import { formatCompactDuration } from './command-slo.js';
+import {
+  cleanPromptText,
+  clipText,
+  sanitizeWorkerDisplayTitle,
+} from './prompt-cleaner.js';
 import type {
   AgentTopologyNode,
   AgentTopologyNodeAttribution,
@@ -87,6 +92,9 @@ const UUID_36_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const OUTLIER_MIN_ELAPSED_MS = 60_000;
 const OUTLIER_MIN_DURATION_SHARE = 0.45;
 const OUTLIER_MIN_MEDIAN_RATIO = 1.8;
+const MAX_TOPOLOGY_NODE_LABEL_CHARS = 40;
+const MIN_COLLISION_PREFIX_CHARS = 10;
+const ASCII_WORD_CHAR_RE = /[A-Za-z0-9]/u;
 
 function nonEmptyText(value: string | undefined): string | undefined {
   if (value === undefined) {
@@ -317,7 +325,7 @@ interface RawTopologyItem {
   readonly kind: AgentTopologyNodeKind;
   readonly sessionId?: string;
   readonly agentType: string;
-  readonly label: string;
+  label: string;
   readonly taskSnippet?: string;
   readonly status: AgentTopologyNodeStatus;
   readonly phase: EpisodePhase;
@@ -342,6 +350,269 @@ function compareRawItems(left: RawTopologyItem, right: RawTopologyItem): number 
     return left.startedAt - right.startedAt;
   }
   return left.id.localeCompare(right.id);
+}
+
+function normalizeLabelForCompare(label: string): string {
+  return label.replace(/…+$/u, '').replace(/\s+/gu, ' ').trim();
+}
+
+function stripLeadingSeparators(text: string): string {
+  return text.replace(/^[\s·•:：,，、;；\-—–|>》]+/u, '').trim();
+}
+
+function stripTrailingSeparators(text: string): string {
+  return text.replace(/[\s·•:：,，、;；\-—–|>》…]+$/u, '').trim();
+}
+
+function commonPrefixLength(left: string, right: string): number {
+  const limit = Math.min(left.length, right.length);
+  let idx = 0;
+  while (idx < limit) {
+    const lc = left[idx];
+    const rc = right[idx];
+    if (lc === undefined || rc === undefined || lc.toLowerCase() !== rc.toLowerCase()) {
+      break;
+    }
+    idx += 1;
+  }
+  return idx;
+}
+
+function hasSiblingLabelCollision(left: string, right: string): boolean {
+  if (left.length === 0 || right.length === 0) {
+    return false;
+  }
+  if (left.toLowerCase() === right.toLowerCase()) {
+    return true;
+  }
+  const rawLen = commonPrefixLength(left, right);
+  if (rawLen < MIN_COLLISION_PREFIX_CHARS) {
+    return false;
+  }
+  const trimmedPrefix = stripTrailingSeparators(left.slice(0, rawLen));
+  return trimmedPrefix.length >= MIN_COLLISION_PREFIX_CHARS;
+}
+
+function findBoundaryCommonPrefix(strings: readonly string[]): string {
+  if (strings.length < 2) {
+    return '';
+  }
+  const first = strings[0];
+  if (first === undefined || first.length === 0) {
+    return '';
+  }
+  let rawLen = first.length;
+  for (let i = 1; i < strings.length; i += 1) {
+    const current = strings[i];
+    if (current === undefined) {
+      return '';
+    }
+    rawLen = Math.min(rawLen, commonPrefixLength(first, current));
+    if (rawLen === 0) {
+      return '';
+    }
+  }
+
+  let prefix = first.slice(0, rawLen);
+  const lastChar = prefix[rawLen - 1] ?? '';
+  const splitsAsciiWord =
+    rawLen > 0 &&
+    ASCII_WORD_CHAR_RE.test(lastChar) &&
+    strings.some((s) => s.length > rawLen && ASCII_WORD_CHAR_RE.test(s[rawLen] ?? ''));
+  if (splitsAsciiWord) {
+    while (rawLen > 0 && ASCII_WORD_CHAR_RE.test(prefix[rawLen - 1] ?? '')) {
+      rawLen -= 1;
+    }
+    prefix = first.slice(0, rawLen);
+  } else if (
+    /[A-Za-z]+\s+$/u.test(prefix) &&
+    strings.some((s) => /^(?:\d+(?:\b|\s|[·•:：.\-]|$)|[A-Z](?:\s|[·•:：.\-]|$))/u.test(s.slice(rawLen)))
+  ) {
+    rawLen = prefix.replace(/[A-Za-z]+\s+$/u, '').length;
+    prefix = first.slice(0, rawLen);
+  } else if (
+    prefix.endsWith('第') &&
+    strings.some((s) => /^\d/u.test(s.slice(rawLen)))
+  ) {
+    rawLen -= 1;
+    prefix = first.slice(0, rawLen);
+  }
+  return prefix;
+}
+
+function extractShortPrefixTag(prefix: string): string | undefined {
+  const parts = prefix.split(/\s*(?:·|•|:|：|—|–|\||\/)\s*/u);
+  const first = parts[0]?.trim() ?? '';
+  if (first.length >= 2 && first.length <= 16 && first !== prefix) {
+    return first;
+  }
+  return undefined;
+}
+
+function formatTopologyNodeLabel(text: string): string {
+  const sanitized = sanitizeWorkerDisplayTitle(text, MAX_TOPOLOGY_NODE_LABEL_CHARS);
+  if (sanitized.length > 0) {
+    return sanitized;
+  }
+  return clipText(text, MAX_TOPOLOGY_NODE_LABEL_CHARS);
+}
+
+function disambiguateSiblingCluster(
+  items: readonly RawTopologyItem[],
+  clusterIndices: readonly number[],
+): void {
+  const labelKeys = clusterIndices.map((idx) => normalizeLabelForCompare(items[idx]?.label ?? ''));
+  const sharedLabelBase = stripTrailingSeparators(findBoundaryCommonPrefix(labelKeys));
+
+  const cleanedSnippetByIdx = new Map<number, string>();
+  for (const idx of clusterIndices) {
+    const rawSnippet = nonEmptyText(items[idx]?.taskSnippet);
+    if (rawSnippet === undefined) {
+      continue;
+    }
+    const cleaned = nonEmptyText(cleanPromptText(rawSnippet)) ?? rawSnippet.replace(/\s+/gu, ' ').trim();
+    if (cleaned.length > 0) {
+      cleanedSnippetByIdx.set(idx, cleaned);
+    }
+  }
+  if (cleanedSnippetByIdx.size === 0) {
+    return;
+  }
+
+  const allAlreadyDistinct =
+    new Set(labelKeys.map((key) => key.toLowerCase())).size === clusterIndices.length &&
+    clusterIndices.every((idx) => {
+      const item = items[idx];
+      if (item === undefined || item.label.endsWith('…')) {
+        return false;
+      }
+      const snippet = cleanedSnippetByIdx.get(idx);
+      return snippet === undefined || snippet === item.label;
+    });
+  if (allAlreadyDistinct) {
+    return;
+  }
+
+  const snippetValues = [...cleanedSnippetByIdx.values()];
+  const snippetCommon = snippetValues.length >= 2 ? findBoundaryCommonPrefix(snippetValues) : '';
+
+  const diffByIdx = new Map<number, string>();
+  for (const [idx, snippet] of cleanedSnippetByIdx.entries()) {
+    let rawDiff: string;
+    if (snippetCommon.length > 0) {
+      rawDiff = snippet.slice(snippetCommon.length);
+    } else if (
+      sharedLabelBase.length >= 4 &&
+      snippet.toLowerCase().startsWith(sharedLabelBase.toLowerCase())
+    ) {
+      rawDiff = snippet.slice(sharedLabelBase.length);
+    } else {
+      rawDiff = snippet;
+    }
+    const diff = stripLeadingSeparators(rawDiff);
+    if (diff.length > 0) {
+      diffByIdx.set(idx, diff);
+    }
+  }
+
+  if (diffByIdx.size === 0) {
+    return;
+  }
+  const uniqueDiffCount = new Set([...diffByIdx.values()].map((d) => d.toLowerCase())).size;
+  if (diffByIdx.size === clusterIndices.length && uniqueDiffCount <= 1) {
+    return;
+  }
+
+  const prefixSource = stripTrailingSeparators(
+    snippetCommon.length > 0 ? snippetCommon : sharedLabelBase,
+  );
+  const isGenericPrefix =
+    prefixSource.length === 0 || GENERIC_SUBAGENT_NAMES.has(prefixSource);
+  const maxDiffLen = Math.max(...[...diffByIdx.values()].map((d) => d.length));
+
+  let prefixToUse = '';
+  if (!isGenericPrefix) {
+    if (prefixSource.length + 3 + maxDiffLen <= MAX_TOPOLOGY_NODE_LABEL_CHARS) {
+      prefixToUse = prefixSource;
+    } else {
+      const shortTag = extractShortPrefixTag(prefixSource);
+      if (
+        shortTag !== undefined &&
+        (shortTag.length + 3 + maxDiffLen <= MAX_TOPOLOGY_NODE_LABEL_CHARS ||
+          MAX_TOPOLOGY_NODE_LABEL_CHARS - shortTag.length - 3 >= 18)
+      ) {
+        prefixToUse = shortTag;
+      } else if (
+        prefixSource.length <= 14 &&
+        MAX_TOPOLOGY_NODE_LABEL_CHARS - prefixSource.length - 3 >= 18
+      ) {
+        prefixToUse = prefixSource;
+      }
+    }
+  }
+
+  for (const idx of clusterIndices) {
+    const item = items[idx];
+    const diff = diffByIdx.get(idx);
+    if (item === undefined || diff === undefined || diff.length === 0) {
+      continue;
+    }
+    const candidate = prefixToUse.length > 0 ? `${prefixToUse} · ${diff}` : diff;
+    const formatted = formatTopologyNodeLabel(candidate);
+    if (formatted.length > 0) {
+      item.label = formatted;
+    }
+  }
+}
+
+function disambiguateSiblingLabels(items: readonly RawTopologyItem[]): void {
+  const buckets = new Map<string, number[]>();
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx];
+    if (item === undefined) continue;
+    const key = item.parentId ?? '__root__';
+    let bucket = buckets.get(key);
+    if (bucket === undefined) {
+      bucket = [];
+      buckets.set(key, bucket);
+    }
+    bucket.push(idx);
+  }
+
+  for (const bucket of buckets.values()) {
+    if (bucket.length < 2) {
+      continue;
+    }
+    const keys = bucket.map((idx) => normalizeLabelForCompare(items[idx]?.label ?? ''));
+    const visited = new Set<number>();
+    for (let i = 0; i < bucket.length; i += 1) {
+      if (visited.has(i)) {
+        continue;
+      }
+      const clusterPos: number[] = [i];
+      visited.add(i);
+      const queue: number[] = [i];
+      while (queue.length > 0) {
+        const current = queue.shift();
+        if (current === undefined) continue;
+        const currentKey = keys[current] ?? '';
+        for (let j = 0; j < bucket.length; j += 1) {
+          if (visited.has(j)) continue;
+          if (hasSiblingLabelCollision(currentKey, keys[j] ?? '')) {
+            visited.add(j);
+            clusterPos.push(j);
+            queue.push(j);
+          }
+        }
+      }
+      if (clusterPos.length >= 2) {
+        const clusterIndices = clusterPos
+          .map((pos) => bucket[pos])
+          .filter((idx): idx is number => idx !== undefined);
+        disambiguateSiblingCluster(items, clusterIndices);
+      }
+    }
+  }
 }
 
 function computeBlockedMs(
@@ -828,6 +1099,7 @@ export function buildAgentTopologyTree(
   }
 
   // Deterministic pre-order traversal (children sorted by startedAt asc, id asc).
+  disambiguateSiblingLabels(rawItems);
   const childrenMap = new Map<string | undefined, RawTopologyItem[]>();
   for (const item of rawItems) {
     const key = item.parentId;

@@ -8,6 +8,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { UnixSocketServer } from '../src/adapters/ipc/index.js';
 import { LiveDaemon } from '../src/app/live-daemon.js';
+import {
+  buildWorkspaceSummaries,
+  SessionEngine,
+  type WorkWaveSessionInput,
+} from '../src/domain/index.js';
 import type {
   Episode,
   FactEvent,
@@ -180,7 +185,14 @@ class MockDiagnoser implements SemanticDiagnoserPort {
   }
 }
 
-function createDaemonHarness(initialNow = BASE_TS) {
+function createDaemonHarness(
+  initialNow = BASE_TS,
+  options?: {
+    readonly runtimeStateFilePath?: string;
+    readonly evictIdleAfterMs?: number;
+    readonly maxInactiveRecords?: number;
+  },
+) {
   const ingestion = new MockIngestion();
   const ipc = new MockIpc();
   const diagnoser = new MockDiagnoser();
@@ -192,6 +204,15 @@ function createDaemonHarness(initialNow = BASE_TS) {
     diagnoser,
     createEngine: () => new MockEngine(),
     enableCommandSlo: false,
+    ...(options?.runtimeStateFilePath !== undefined
+      ? { runtimeStateFilePath: options.runtimeStateFilePath }
+      : { runtimeStateStore: null }),
+    ...(options?.evictIdleAfterMs !== undefined
+      ? { evictIdleAfterMs: options.evictIdleAfterMs }
+      : {}),
+    ...(options?.maxInactiveRecords !== undefined
+      ? { maxInactiveRecords: options.maxInactiveRecords }
+      : {}),
     now: () => currentNow,
   });
 
@@ -756,5 +777,290 @@ describe('workspace tab controls', () => {
     expect(resurrected).toHaveLength(1);
     expect(resurrected[0]?.cwd).toBe(homeCwd);
     expect(resurrected[0]?.isBusy).toBe(true);
+  });
+
+  it('buildWorkspaceSummaries keeps pinned workspaces beyond idleWindowMs and maxWorkspaces', () => {
+    const now = BASE_TS + 5 * 60 * 60 * 1000;
+    const makeProjection = (sessionId: string, cwd: string, ts: number): WorkWaveSessionInput => {
+      const engine = new SessionEngine();
+      engine.appendAll([
+        {
+          id: `${sessionId}-meta`,
+          parentId: null,
+          ts,
+          kind: 'session_meta',
+          sessionId,
+          cwd,
+          agentType: 'pi',
+        },
+        {
+          id: `${sessionId}-prompt`,
+          parentId: `${sessionId}-meta`,
+          ts: ts + 100,
+          kind: 'user_prompt',
+          text: `Task in ${path.basename(cwd)}`,
+        },
+        {
+          id: `${sessionId}-idle`,
+          parentId: `${sessionId}-prompt`,
+          ts: ts + 200,
+          kind: 'lifecycle',
+          state: 'idle',
+        },
+      ]);
+      return {
+        sessionId,
+        agentType: 'pi',
+        cwd,
+        projectName: path.basename(cwd),
+        isActive: false,
+        lastActivityAt: ts + 200,
+        liveState: 'idle',
+        headline: '空闲',
+        projection: engine.getProjection(),
+      };
+    };
+
+    const sessions = [
+      // Expired (3h old > 2h idleWindowMs) and would be outside maxWorkspaces = 2
+      makeProjection('s-pin-old', '/Users/dev/ws-pin-old', now - 3 * 60 * 60 * 1000),
+      makeProjection('s-unpinned-1', '/Users/dev/ws-unpinned-1', now - 10 * 60 * 1000),
+      makeProjection('s-unpinned-2', '/Users/dev/ws-unpinned-2', now - 5 * 60 * 1000),
+      makeProjection('s-unpinned-3', '/Users/dev/ws-unpinned-3', now - 1 * 60 * 1000),
+    ];
+
+    const summaries = buildWorkspaceSummaries(sessions, {
+      nowMs: now,
+      idleWindowMs: 2 * 60 * 60 * 1000,
+      maxWorkspaces: 2,
+      pinnedWorkspaceIds: new Set(['/Users/dev/ws-pin-old']),
+    });
+
+    // Protected pinned workspace + remaining budget (2 - 1 = 1) for newest unpinned idle workspace
+    expect(summaries.map((ws) => ws.id)).toEqual([
+      '/Users/dev/ws-pin-old',
+      '/Users/dev/ws-unpinned-3',
+    ]);
+
+    // When pinned workspaces exceed maxWorkspaces, all pinned workspaces still remain
+    const manyPinned = buildWorkspaceSummaries(sessions, {
+      nowMs: now,
+      idleWindowMs: 2 * 60 * 60 * 1000,
+      maxWorkspaces: 2,
+      pinnedWorkspaceIds: new Set([
+        '/Users/dev/ws-pin-old',
+        '/Users/dev/ws-unpinned-1',
+        '/Users/dev/ws-unpinned-2',
+      ]),
+    });
+    expect(manyPinned.map((ws) => ws.id)).toEqual([
+      '/Users/dev/ws-unpinned-2',
+      '/Users/dev/ws-unpinned-1',
+      '/Users/dev/ws-pin-old',
+    ]);
+  });
+
+  it('UnixSocketServer parses and sanitizes pinnedWorkspaceIds in workspace_display_config', async () => {
+    const socketPath = await tempSocketPath();
+    const configs: Array<{
+      readonly idleRetentionMinutes?: number;
+      readonly maxWorkspaces?: number;
+      readonly pinnedWorkspaceIds?: readonly string[];
+    }> = [];
+
+    const server = new UnixSocketServer({
+      socketPath,
+      onWorkspaceDisplayConfig: (config) => {
+        configs.push(config);
+      },
+    });
+    servers.push(server);
+
+    await server.start({
+      getSnapshot: () => [],
+      onBeacon: () => {},
+    });
+
+    const client = await connectRawClient(socketPath);
+    client.send({
+      type: 'workspace_display_config',
+      maxWorkspaces: 4,
+      pinnedWorkspaceIds: ['  /Users/dev/proj-a  ', '', 'ext:TRA-1847', '/Users/dev/proj-a', 42],
+    });
+    client.send({
+      type: 'workspace_display_config',
+      pinnedWorkspaceIds: 'not-an-array',
+      maxWorkspaces: 3,
+    });
+    client.send({
+      type: 'workspace_display_config',
+      pinnedWorkspaceIds: [],
+    });
+
+    await waitFor(
+      () => client.messages.filter((msg) => msg.type === 'ack').length === 3,
+      'acks for pinnedWorkspaceIds config',
+    );
+
+    expect(configs).toEqual([
+      { maxWorkspaces: 4, pinnedWorkspaceIds: ['/Users/dev/proj-a', 'ext:TRA-1847'] },
+      { maxWorkspaces: 3 },
+      { pinnedWorkspaceIds: [] },
+    ]);
+  });
+
+  it('LiveDaemon protects pinned workspaces across clearCompletedWorkspaces, checkStalled eviction/LRU, unpin, and restart', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'agentpulse-pin-state-'));
+    tempDirs.push(dir);
+    const stateFilePath = path.join(dir, 'runtime-sessions.json');
+
+    const harness = createDaemonHarness(BASE_TS, {
+      runtimeStateFilePath: stateFilePath,
+      evictIdleAfterMs: 45 * 60 * 1000,
+      maxInactiveRecords: 2,
+    });
+    daemons.push(harness.daemon);
+    await harness.daemon.start();
+
+    // Seed normal completed workspace + external-task completed workspace + 3 newer unpinned completed workspaces
+    harness.seedSession({
+      sessionId: 'sess-pin-cwd',
+      cwd: '/Users/dev/proj-pinned',
+      ts: BASE_TS + 1_000,
+    });
+
+    // Seed an external-task workspace (task:TRA-1847)
+    const extCwd = '/Users/dev/workspaces/tra-1847';
+    harness.ingestion.emit({
+      sessionId: 'sess-pin-ext',
+      agentType: 'pi',
+      cwd: extCwd,
+      sourcePath: `${extCwd}/.pi/sess-pin-ext.jsonl`,
+      events: [
+        {
+          id: 'ext-meta',
+          parentId: null,
+          ts: BASE_TS + 2_000,
+          kind: 'session_meta',
+          sessionId: 'sess-pin-ext',
+          cwd: extCwd,
+          agentType: 'pi',
+        },
+        {
+          id: 'ext-prompt',
+          parentId: 'ext-meta',
+          ts: BASE_TS + 2_100,
+          kind: 'user_prompt',
+          text: 'TRA-1847 fix background worker',
+        },
+        {
+          id: 'ext-idle',
+          parentId: 'ext-prompt',
+          ts: BASE_TS + 2_500,
+          kind: 'lifecycle',
+          state: 'idle',
+        },
+      ],
+      warnings: [],
+    });
+    harness.ipc.handlers?.onBeacon({
+      kind: 'agent_settled',
+      agentType: 'pi',
+      sessionId: 'sess-pin-ext',
+      sessionPath: `${extCwd}/.pi/sess-pin-ext.jsonl`,
+      cwd: extCwd,
+      ts: BASE_TS + 2_600,
+    });
+    // Attach externalTask metadata on the SessionRecord and resolve its workspace id
+    const recordsMap = (
+      harness.daemon as unknown as {
+        records: Map<string, { sessionId: string; externalTask?: unknown }>;
+      }
+    ).records;
+    const extRecord = [...recordsMap.values()].find((r) => r.sessionId === 'sess-pin-ext');
+    expect(extRecord).toBeDefined();
+    extRecord!.externalTask = {
+      provider: 'ext',
+      issueId: 'issue-1847',
+      identifier: 'TRA-1847',
+      title: 'Fix background worker',
+    };
+
+    for (let i = 1; i <= 3; i += 1) {
+      harness.seedSession({
+        sessionId: `sess-unpinned-${i}`,
+        cwd: `/Users/dev/proj-unpinned-${i}`,
+        ts: BASE_TS + 10_000 + i * 1_000,
+      });
+    }
+
+    // Dismiss proj-pinned first, then pin both proj-pinned and ext:TRA-1847 -> proj-pinned must resurrect immediately
+    harness.daemon.clearCompletedWorkspaces();
+    expect(harness.daemon.getWorkspaces()).toEqual([]);
+
+    harness.daemon.updateWorkspaceDisplayConfig({
+      pinnedWorkspaceIds: ['/Users/dev/proj-pinned', 'ext:TRA-1847'],
+    });
+    const afterPin = harness.daemon.getWorkspaces();
+    expect(afterPin.map((ws) => ws.id)).toEqual(['ext:TRA-1847', '/Users/dev/proj-pinned']);
+
+    // Reseed an unpinned completed workspace and click clearCompletedWorkspaces -> pinned ones remain
+    harness.seedSession({
+      sessionId: 'sess-unpinned-4',
+      cwd: '/Users/dev/proj-unpinned-4',
+      ts: BASE_TS + 20_000,
+    });
+    const clearedCount = harness.daemon.clearCompletedWorkspaces();
+    expect(clearedCount).toBe(1);
+    expect(harness.daemon.getWorkspaces().map((ws) => ws.id)).toEqual([
+      'ext:TRA-1847',
+      '/Users/dev/proj-pinned',
+    ]);
+
+    // Advance 3 hours (> 2h idleWindowMs and > 45m evictIdleAfterMs) + run checkStalled()
+    // First pass retires idle records to isActive = false; second pass enforces evictIdleAfterMs & LRU cap.
+    const threeHoursLater = BASE_TS + 3 * 60 * 60 * 1000;
+    harness.setNow(threeHoursLater);
+    harness.daemon.checkStalled();
+    harness.daemon.checkStalled();
+
+    // Unpinned records are evicted, pinned records (including ext:TRA-1847) survive both evictIdleAfterMs and LRU cap
+    const survivingSessionIds = new Set(harness.daemon.getSnapshots().map((s) => s.sessionId));
+    expect(survivingSessionIds.has('sess-pin-cwd')).toBe(true);
+    expect(survivingSessionIds.has('sess-pin-ext')).toBe(true);
+    expect(survivingSessionIds.has('sess-unpinned-4')).toBe(false);
+    expect(harness.daemon.getWorkspaces().map((ws) => ws.id)).toEqual([
+      'ext:TRA-1847',
+      '/Users/dev/proj-pinned',
+    ]);
+
+    // Stop daemon and verify pinnedWorkspaceIds persisted to runtime-sessions.json, then restart 2h later (> 30m maxAge)
+    await harness.daemon.stop();
+    const restartNow = threeHoursLater + 2 * 60 * 60 * 1000;
+    const harness2 = createDaemonHarness(restartNow, {
+      runtimeStateFilePath: stateFilePath,
+      evictIdleAfterMs: 45 * 60 * 1000,
+      maxInactiveRecords: 2,
+    });
+    daemons.push(harness2.daemon);
+    await harness2.daemon.start();
+
+    // Replay the old pinned session (5h old, past idleWindowMs): must still show up because pinnedWorkspaceIds restored!
+    harness2.seedSession({
+      sessionId: 'sess-pin-cwd',
+      cwd: '/Users/dev/proj-pinned',
+      ts: BASE_TS + 1_000,
+    });
+    harness2.setNow(restartNow);
+    expect(harness2.daemon.getWorkspaces().map((ws) => ws.id)).toEqual(['/Users/dev/proj-pinned']);
+
+    // Unpinning allows normal clearing and eviction
+    harness2.daemon.updateWorkspaceDisplayConfig({ pinnedWorkspaceIds: [] });
+    expect(harness2.daemon.clearCompletedWorkspaces()).toBe(1);
+    expect(harness2.daemon.getWorkspaces()).toEqual([]);
+
+    harness2.daemon.checkStalled();
+    harness2.daemon.checkStalled();
+    expect(harness2.daemon.getSnapshots().some((s) => s.sessionId === 'sess-pin-cwd')).toBe(false);
   });
 });

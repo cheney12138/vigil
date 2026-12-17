@@ -19,6 +19,7 @@ struct WavePlanStepsSection: View {
     let steps: [PlanStepItem]
     @Binding var isExpanded: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilDrawerVisible) private var drawerVisible
 
     var body: some View {
         if !steps.isEmpty {
@@ -26,13 +27,8 @@ struct WavePlanStepsSection: View {
             let allDone = doneCount == steps.count
             let inProgressStep = steps.first(where: \.isInProgress)
             let ratio = max(0.0, min(1.0, Double(doneCount) / Double(steps.count)))
-            let iconTint: Color = allDone
-                ? PulsePalette.emerald.opacity(0.85)
-                : (inProgressStep != nil ? PulsePalette.sky : PulsePalette.secondaryText)
 
-            WaveDisclosureCard(
-                icon: allDone ? "checkmark.circle" : "checklist",
-                iconTint: iconTint,
+            SilkSectionRow(
                 isExpanded: isExpanded,
                 showTopDivider: false,
                 helpText: isExpanded ? "收起清单进度" : "展开清单进度",
@@ -44,20 +40,20 @@ struct WavePlanStepsSection: View {
             ) {
                 HStack(spacing: 5) {
                     Text("清单进度")
-                        .font(NotchTypography.sectionHeader)
-                        .foregroundStyle(Color.white.opacity(0.84))
+                        .font(allDone ? NotchTypography.rowPrimary : NotchTypography.sectionHeader)
+                        .foregroundStyle(allDone ? Color.white.opacity(0.76) : Color.white.opacity(0.84))
                         .fixedSize()
 
                     Text("\(doneCount)/\(steps.count)")
                         .font(NotchTypography.microBadgeMonoStrong)
                         .monospacedDigit()
-                        .foregroundStyle(PulsePalette.secondaryText)
+                        .foregroundStyle(PulsePalette.metaText)
                         .fixedSize()
 
                     if allDone {
                         Text("· 已完成")
                             .font(NotchTypography.microBadge)
-                            .foregroundStyle(PulsePalette.emerald.opacity(0.85))
+                            .foregroundStyle(PulsePalette.metaText)
                             .lineLimit(1)
                     } else {
                         ZStack(alignment: .leading) {
@@ -94,22 +90,28 @@ struct WavePlanStepsSection: View {
         HStack(spacing: 6) {
             Group {
                 if step.isDone {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(PulsePalette.emerald.opacity(0.85))
+                    Circle()
+                        .fill(PulsePalette.metaText)
+                        .frame(width: 5, height: 5)
                 } else if step.isInProgress {
-                    StatusDot(color: PulsePalette.sky, size: 6, glowing: false)
+                    TopologyPulseIndicator(
+                        color: PulsePalette.sky,
+                        coreDiameter: 5,
+                        maxRingDiameter: 10,
+                        motionMode: .runningPulse,
+                        animated: drawerVisible && !reduceMotion
+                    )
                 } else if step.isFailed {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(PulsePalette.coral)
+                    Circle()
+                        .fill(PulsePalette.coral)
+                        .frame(width: 5, height: 5)
                 } else {
-                    Image(systemName: "circle")
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(PulsePalette.tertiaryText)
+                    Circle()
+                        .stroke(PulsePalette.tertiaryText, lineWidth: 1)
+                        .frame(width: 5, height: 5)
                 }
             }
-            .frame(width: 10, alignment: .center)
+            .frame(width: 8, alignment: .center)
 
             Text(step.title)
                 .font(step.isInProgress ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
@@ -143,11 +145,11 @@ struct WaveTimelineSection: View {
 
     private static let runningTimelineLimit = 3
     private static let finishedTimelineLimit = 3
-    @State private var isRunningSectionCollapsed = false
+    @State private var isRunningSectionExpanded = false
 
     static func defaultSectionExpanded(isWaveRunning: Bool, defaultCollapsedWhenSettled: Bool = true) -> Bool {
         if isWaveRunning {
-            return true
+            return false
         }
         return !defaultCollapsedWhenSettled
     }
@@ -218,7 +220,7 @@ struct WaveTimelineSection: View {
 
     private var isSectionExpanded: Bool {
         if isWaveRunning {
-            return !isRunningSectionCollapsed
+            return isRunningSectionExpanded
         }
         if defaultCollapsedWhenSettled {
             return isExpanded
@@ -230,58 +232,102 @@ struct WaveTimelineSection: View {
         isWaveRunning && cleanedSteps.contains(where: \.isRunning)
     }
 
-    private var activeStepHeadline: String? {
-        guard isWaveRunning, let liveStep = cleanedSteps.last(where: \.isRunning) ?? cleanedSteps.last else {
-            return nil
-        }
-        return timelineLabel(liveStep)
-    }
-
     var body: some View {
         let steps = cleanedSteps
         if !steps.isEmpty {
-            WaveDisclosureCard(
-                icon: "clock",
-                iconTint: hasActiveRunningStep ? PulsePalette.sky.opacity(0.85) : PulsePalette.secondaryText,
+            let liveStep = steps.last(where: \.isRunning) ?? steps.last
+            let isCollapsedRunning = isWaveRunning && !isSectionExpanded
+            let isHealthySettled = !isWaveRunning && !steps.contains(where: \.isFailed)
+
+            SilkSectionRow(
                 isExpanded: isSectionExpanded,
                 showTopDivider: false,
-                helpText: isSectionExpanded ? "收起执行步骤" : "展开执行步骤",
+                helpText: isSectionExpanded
+                    ? "收起执行步骤"
+                    : (isCollapsedRunning ? "展开查看全部 \(steps.count) 个执行步骤" : "展开执行步骤"),
                 onToggle: {
-                    let toggleAction = {
-                        if isWaveRunning {
-                            isRunningSectionCollapsed.toggle()
-                        } else {
-                            isExpanded.toggle()
-                        }
-                    }
-                    if reduceMotion {
-                        toggleAction()
-                    } else {
-                        withAnimation(NotchMotion.contentResize) {
-                            toggleAction()
-                        }
-                    }
+                    toggleTimelineExpansion()
                 }
             ) {
-                HStack(spacing: 5) {
-                    Text("执行步骤")
-                        .font(NotchTypography.sectionHeader)
-                        .foregroundStyle(Color.white.opacity(0.84))
-                        .fixedSize()
-
-                    if isWaveRunning && !isSectionExpanded, let headline = activeStepHeadline {
-                        Text("· \(headline)")
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.secondaryText)
+                if isCollapsedRunning, let liveStep {
+                    HStack(alignment: .center, spacing: 5) {
+                        Text(timelineLabel(liveStep))
+                            .font(NotchTypography.sectionHeader)
+                            .foregroundStyle(PulsePalette.primaryText)
                             .lineLimit(1)
-                            .truncationMode(.tail)
-                    } else {
+                            .truncationMode(.middle)
+                            .contentTransition(.opacity)
+
+                        if let change = matchingChange(liveStep) {
+                            if let added = LineDeltaText.added(change.addedLines) {
+                                Text(added)
+                                    .font(NotchTypography.microBadgeMonoStrong)
+                                    .monospacedDigit()
+                                    .foregroundStyle(PulsePalette.emerald)
+                            }
+                            if let removed = LineDeltaText.removed(change.removedLines) {
+                                Text(removed)
+                                    .font(NotchTypography.microBadgeMonoStrong)
+                                    .monospacedDigit()
+                                    .foregroundStyle(PulsePalette.coral)
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        Text("执行步骤")
+                            .font(isHealthySettled ? NotchTypography.rowPrimary : NotchTypography.sectionHeader)
+                            .foregroundStyle(isHealthySettled ? Color.white.opacity(0.76) : Color.white.opacity(0.84))
+                            .fixedSize()
+                            .contentTransition(.opacity)
+
                         Text("· \(steps.count) 步")
                             .font(NotchTypography.rowSecondary)
                             .monospacedDigit()
-                            .foregroundStyle(PulsePalette.secondaryText)
+                            .foregroundStyle(isHealthySettled ? PulsePalette.metaText : PulsePalette.secondaryText)
                             .fixedSize()
                     }
+                }
+            } trailing: {
+                if isCollapsedRunning, let liveStep {
+                    let startedAt = liveStep.ts > 0 ? liveStep.ts : liveStepStartedAtMs
+                    let dotColor = timelineTint(liveStep)
+                    let motionMode: TopologyNodeVisuals.NodeMotionMode = liveStep.isFailed
+                        ? .urgentAlertPulse
+                        : (liveStep.isRunning ? .runningPulse : (liveStep.kind == "alert" ? .warningPulse : .still))
+
+                    HStack(alignment: .center, spacing: 4) {
+                        if liveStep.isRunning || liveStep.isFailed || liveStep.kind == "alert" {
+                            TopologyPulseIndicator(
+                                color: dotColor,
+                                coreDiameter: 5.5,
+                                maxRingDiameter: 11.5,
+                                motionMode: motionMode,
+                                animated: isDrawerVisible && drawerVisible && !reduceMotion
+                            )
+                        }
+
+                        if liveStep.isRunning, startedAt > 0 {
+                            LiveElapsedText(
+                                startedAtMs: startedAt,
+                                tint: PulsePalette.metaText,
+                                waveStartedAtMs: waveStartedAtMs > 0 ? waveStartedAtMs : nil,
+                                isPaused: !isDrawerVisible
+                            )
+                            Text("· \(steps.count) 步")
+                                .font(NotchTypography.microBadgeMono)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.metaText)
+                                .fixedSize()
+                        } else {
+                            Text("\(steps.count) 步")
+                                .font(NotchTypography.microBadgeMono)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.metaText)
+                                .fixedSize()
+                        }
+                    }
+                    .fixedSize()
                 }
             } content: {
                 let shownSteps = (defaultCollapsedWhenSettled && !isWaveRunning) ? steps : visibleSteps
@@ -297,13 +343,28 @@ struct WaveTimelineSection: View {
             }
             .onChange(of: isDrawerVisible) { _, visible in
                 if !visible {
-                    isRunningSectionCollapsed = false
+                    isRunningSectionExpanded = false
                 }
             }
-            .onChange(of: drawerVisible) { _, visible in
-                if !visible {
-                    isRunningSectionCollapsed = false
-                }
+            .onDisappear {
+                isRunningSectionExpanded = false
+            }
+        }
+    }
+
+    private func toggleTimelineExpansion() {
+        let toggleAction = {
+            if isWaveRunning {
+                isRunningSectionExpanded.toggle()
+            } else {
+                isExpanded.toggle()
+            }
+        }
+        if reduceMotion {
+            toggleAction()
+        } else {
+            withAnimation(NotchMotion.contentResize) {
+                toggleAction()
             }
         }
     }
@@ -318,10 +379,30 @@ struct WaveTimelineSection: View {
 
         return VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .center, spacing: 6) {
-                Image(systemName: timelineIcon(step))
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .frame(width: 12, alignment: .center)
+                Group {
+                    if step.isFailed {
+                        Circle()
+                            .fill(PulsePalette.coral)
+                            .frame(width: 5, height: 5)
+                    } else if step.isRunning {
+                        TopologyPulseIndicator(
+                            color: PulsePalette.sky,
+                            coreDiameter: 5,
+                            maxRingDiameter: 10,
+                            motionMode: .runningPulse,
+                            animated: isDrawerVisible && drawerVisible && !reduceMotion
+                        )
+                    } else if step.kind == "alert" {
+                        Circle()
+                            .fill(PulsePalette.warn)
+                            .frame(width: 5, height: 5)
+                    } else {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 5, height: 5)
+                    }
+                }
+                .frame(width: 8, alignment: .center)
 
                 HStack(alignment: .center, spacing: 5) {
                     Text(timelineLabel(step))
@@ -347,14 +428,10 @@ struct WaveTimelineSection: View {
                     }
 
                     if let times = repeatCount(step) {
-                        let badgeTint = step.isFailed ? PulsePalette.coral : PulsePalette.secondaryText
                         Text("×\(times)")
-                            .font(NotchTypography.microBadgeBold)
+                            .font(NotchTypography.microBadgeMonoStrong)
                             .monospacedDigit()
-                            .foregroundStyle(badgeTint)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Capsule(style: .continuous).fill(badgeTint.opacity(step.isFailed ? 0.18 : 0.14)))
+                            .foregroundStyle(step.isFailed ? PulsePalette.coral : PulsePalette.metaText)
                             .fixedSize()
                     }
 
@@ -377,7 +454,7 @@ struct WaveTimelineSection: View {
                     .foregroundStyle(PulsePalette.metaText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .padding(.leading, 18)
+                    .padding(.leading, 14)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -387,7 +464,6 @@ struct WaveTimelineSection: View {
         let limit = isWaveRunning ? Self.runningTimelineLimit : Self.finishedTimelineLimit
         let hiddenCount = max(0, cleanedSteps.count - limit)
         return WaveSubDisclosureBar(
-            icon: "clock.arrow.circlepath",
             title: isExpanded ? "收起更早节点" : "更早的 \(hiddenCount) 个节点",
             tint: PulsePalette.metaText,
             isExpanded: isExpanded
@@ -398,34 +474,11 @@ struct WaveTimelineSection: View {
         }
     }
 
-    /// 思考类节点：后端 kind 偶尔会错标成 command，但文案里明确写着「思考」——
-    /// 一律按紫色星芒渲染，绝不让终端图标出现在思考上。
-    private func isThinkingStep(_ step: TurnTimelineStep) -> Bool {
-        if step.kind == "thinking" { return true }
-        guard step.kind == "command" else { return false }
-        let text = singleLinePrompt(step.label).lowercased()
-        return text.contains("思考") || text.contains("thinking")
-    }
-
-    private func timelineIcon(_ step: TurnTimelineStep) -> String {
-        if step.isFailed { return "xmark.octagon.fill" }
-        if isThinkingStep(step) { return "ellipsis.bubble" }
-        switch step.kind {
-        case "edit": return "pencil"
-        case "verify": return "checkmark.seal.fill"
-        case "command": return "terminal"
-        case "thinking": return "ellipsis.bubble"
-        case "subagent": return "person.2.fill"
-        case "alert": return "exclamationmark.triangle.fill"
-        default: return "circle.dashed"
-        }
-    }
-
     private func timelineTint(_ step: TurnTimelineStep) -> Color {
         if step.isFailed { return PulsePalette.coral }
         if step.isRunning { return PulsePalette.sky }
         if step.kind == "alert" { return PulsePalette.warn }
-        return Color.white.opacity(0.44)
+        return Color.white.opacity(0.36)
     }
 
     private func timelineLabel(_ step: TurnTimelineStep) -> String {
@@ -610,6 +663,7 @@ struct WaveCodeChangesSection: View {
     var onRequestRiskFix: (([SilentRiskFinding]) -> Void)? = nil
     var riskFixButtonLabel: String = "复制修复指令"
     var onOpenFileDiff: ((String) -> Void)? = nil
+    var isDrawerSettledVisible: Bool? = nil
 
     @State private var internalSelectedDiffPath: String? = nil
     @State private var diffCache: [String: FileDiffPreview] = [:]
@@ -724,10 +778,13 @@ struct WaveCodeChangesSection: View {
         if !sourceChanges.isEmpty {
             let partitioned = partitionedChanges
             let hasStratifiedBuckets = !partitioned.focusFiles.isEmpty || !partitioned.unverifiedFiles.isEmpty
+            let isHealthySettled = !isWaveRunning
+                && !(silentRisk?.hasFindings == true)
+                && !isSandboxBlocked
+                && partitioned.focusFiles.isEmpty
+                && partitioned.unverifiedFiles.isEmpty
 
-            WaveDisclosureCard(
-                icon: "doc.text",
-                iconTint: PulsePalette.secondaryText,
+            SilkSectionRow(
                 isExpanded: isExpanded,
                 helpText: isExpanded ? "收起代码改动明细" : "展开代码改动明细",
                 onToggle: {
@@ -743,14 +800,14 @@ struct WaveCodeChangesSection: View {
             ) {
                 HStack(alignment: .center, spacing: 5) {
                     Text("代码改动")
-                        .font(NotchTypography.sectionHeader)
-                        .foregroundStyle(Color.white.opacity(0.84))
+                        .font(isHealthySettled ? NotchTypography.rowPrimary : NotchTypography.sectionHeader)
+                        .foregroundStyle(isHealthySettled ? Color.white.opacity(0.76) : Color.white.opacity(0.84))
                         .fixedSize()
 
                     Text("· \(sourceChanges.count) 文件")
                         .font(NotchTypography.rowSecondary)
                         .monospacedDigit()
-                        .foregroundStyle(PulsePalette.secondaryText)
+                        .foregroundStyle(isHealthySettled ? PulsePalette.metaText : PulsePalette.secondaryText)
                         .fixedSize()
 
                     // 汇总行同样不摆 +0 / -0：没有增行就不亮绿，没有删行就不亮红。
@@ -789,7 +846,7 @@ struct WaveCodeChangesSection: View {
                     }
                 }
             }
-            .onChange(of: drawerVisible) { _, visible in
+            .onChange(of: isDrawerSettledVisible ?? drawerVisible) { _, visible in
                 if !visible {
                     unverifiedBucketExpanded = false
                     routineBucketExpanded = false
@@ -852,22 +909,18 @@ struct WaveCodeChangesSection: View {
             let tint = hasFocusHigh ? PulsePalette.coral : PulsePalette.warn
 
             HStack(spacing: 4) {
-                HStack(spacing: 3) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 9, weight: .bold))
-                    Text("\(partitioned.focusFiles.count) 扫出隐患")
-                        .font(NotchTypography.microBadge)
-                        .monospacedDigit()
-                }
-                .foregroundStyle(tint)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(tint.opacity(0.14))
-                )
-                .fixedSize()
-                .help(helpSummary.isEmpty ? "扫描出高风险代码隐患，建议确认" : helpSummary)
+                Text("\(partitioned.focusFiles.count) 扫出隐患")
+                    .font(NotchTypography.microBadge)
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(tint.opacity(0.14))
+                    )
+                    .fixedSize()
+                    .help(helpSummary.isEmpty ? "扫描出高风险代码隐患，建议确认" : helpSummary)
 
                 if !partitioned.unverifiedFiles.isEmpty {
                     Text("· \(partitioned.unverifiedFiles.count) \(unverifiedNoun)")
@@ -879,24 +932,19 @@ struct WaveCodeChangesSection: View {
             }
         } else if !partitioned.unverifiedFiles.isEmpty && !suppressUnverifiedBadge {
             let tint = PulsePalette.warn
-            let iconName = isSandbox ? "lock.shield.fill" : "clock.badge.questionmark"
 
-            HStack(spacing: 3) {
-                Image(systemName: iconName)
-                    .font(.system(size: 9, weight: .semibold))
-                Text("\(partitioned.unverifiedFiles.count) \(unverifiedNoun)")
-                    .font(NotchTypography.microBadge)
-                    .monospacedDigit()
-            }
-            .foregroundStyle(tint)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(tint.opacity(0.11))
-            )
-            .fixedSize()
-            .help(helpSummary.isEmpty ? "仅含改动后未跑测试的文件，未发现高风险隐患" : helpSummary)
+            Text("\(partitioned.unverifiedFiles.count) \(unverifiedNoun)")
+                .font(NotchTypography.microBadge)
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(tint.opacity(0.11))
+                )
+                .fixedSize()
+                .help(helpSummary.isEmpty ? "仅含改动后未跑测试的文件，未发现高风险隐患" : helpSummary)
         }
     }
 
@@ -939,7 +987,6 @@ struct WaveCodeChangesSection: View {
 
                 if !partitioned.unverifiedFiles.isEmpty {
                     WaveSubDisclosureBar(
-                        icon: isSandbox ? "lock.shield.fill" : "clock.badge.questionmark",
                         title: "\(unverifiedTitle) · \(partitioned.unverifiedFiles.count) 个文件",
                         tint: PulsePalette.warn.opacity(0.9),
                         isExpanded: unverifiedBucketExpanded
@@ -967,10 +1014,10 @@ struct WaveCodeChangesSection: View {
             } else if !partitioned.unverifiedFiles.isEmpty {
                 let visibleUnverifiedFiles = Array(partitioned.unverifiedFiles.prefix(Self.maxCodeChangeRows))
 
-                HStack(spacing: 4) {
-                    Image(systemName: isSandbox ? "lock.shield.fill" : "clock.badge.questionmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(PulsePalette.warn)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(PulsePalette.warn)
+                        .frame(width: 5, height: 5)
                     Text("\(unverifiedTitle) · \(partitioned.unverifiedFiles.count)")
                         .font(NotchTypography.rowSecondaryStrong)
                         .monospacedDigit()
@@ -993,13 +1040,11 @@ struct WaveCodeChangesSection: View {
             }
 
             if !partitioned.routineFiles.isEmpty {
-                let routineIcon = isVerifiedDelivery ? "checkmark.circle" : "doc.on.doc"
                 let routineLabel = isVerifiedDelivery
                     ? "已通过测试 · \(partitioned.routineFiles.count) 个文件"
                     : "其他改动 · \(partitioned.routineFiles.count) 个文件"
 
                 WaveSubDisclosureBar(
-                    icon: routineIcon,
                     title: routineLabel,
                     tint: PulsePalette.metaText,
                     isExpanded: routineBucketExpanded
@@ -1029,7 +1074,6 @@ struct WaveCodeChangesSection: View {
     /// 焦点卡下方那行「展开其余 M 个文件」（最多放到 8 个）。
     private func expandRemainingChangesButton(_ remaining: Int) -> some View {
         WaveSubDisclosureBar(
-            icon: "ellipsis.circle",
             title: "其余 \(remaining) 个文件",
             tint: PulsePalette.metaText,
             isExpanded: false
@@ -1097,7 +1141,7 @@ struct WaveCodeChangesSection: View {
     ) -> some View {
         let usesExternalDiffWindow = onOpenFileDiff != nil
         let isRowExpanded = !usesExternalDiffWindow && canInspectDiff && activeDiffPath == change.path
-        let safeURL = existingFileURL(for: change.path)
+        let safeURL: URL? = usesExternalDiffWindow ? nil : existingFileURL(for: change.path)
         let isHovered = hoveredPath == change.path
         let showOpenButton = safeURL != nil && (isHovered || isRowExpanded)
         let isRollbackEligible = Self.isFileRollbackEligible(
@@ -1136,18 +1180,11 @@ struct WaveCodeChangesSection: View {
                 }
             } label: {
                 HStack(alignment: .center, spacing: 6) {
-                    if canInspectDiff {
-                        if usesExternalDiffWindow {
-                            Image(systemName: "doc.text")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(isHovered ? PulsePalette.primaryText.opacity(0.9) : PulsePalette.tertiaryText)
-                                .frame(width: 10, alignment: .center)
-                        } else {
-                            Image(systemName: isRowExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(isRowExpanded ? PulsePalette.sky : PulsePalette.tertiaryText)
-                                .frame(width: 10, alignment: .center)
-                        }
+                    if canInspectDiff && !usesExternalDiffWindow {
+                        Image(systemName: isRowExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(isRowExpanded ? PulsePalette.sky : PulsePalette.tertiaryText)
+                            .frame(width: 10, alignment: .center)
                     }
 
                     Text(fileName(change.path))
@@ -1262,7 +1299,7 @@ struct WaveCodeChangesSection: View {
                 .fill(isRowExpanded ? Color.white.opacity(0.065) : (isHovered ? Color.white.opacity(0.04) : Color.clear))
         )
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .padding(.horizontal, -6)
+        .padding(.leading, -6)
         .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
         .onHover { hovering in
             if hovering {
@@ -1347,12 +1384,12 @@ struct WaveCodeChangesSection: View {
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.black.opacity(0.32))
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(PulsePalette.silkElevatedFill)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(PulsePalette.amber.opacity(0.22), lineWidth: 0.5)
         )
     }
 
@@ -1414,12 +1451,12 @@ struct WaveCodeChangesSection: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(Color.black.opacity(0.42))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(PulsePalette.silkInk.opacity(0.72))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .stroke(Color.white.opacity(0.09), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(PulsePalette.hairline, lineWidth: 0.5)
         )
     }
 
@@ -1512,7 +1549,7 @@ struct WaveCodeChangesSection: View {
                     .fixedSize()
                 }
                 .buttonStyle(.plain)
-                .help(isCommentAction ? "带入该文件隐患说明并展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑" : "复制该文件代码隐患修复指令")
+                .help(isCommentAction ? "带入该文件隐患说明并展开评论框，发送后将公开发表到外部任务工单并唤醒 AI 重跑" : "复制该文件代码隐患修复指令")
             }
         }
         .padding(.horizontal, 8)
@@ -1638,12 +1675,27 @@ struct WaveCodeChangesSection: View {
         }
     }
 
+    @MainActor
+    private static var existingFileURLMemo: [String: (url: URL?, expiresAt: CFAbsoluteTime)] = [:]
+
     private func existingFileURL(for path: String) -> URL? {
-        guard let target = FileDiffReader.resolveInspectableFileURL(cwd: trimmedCwd, filePath: path),
-              FileManager.default.fileExists(atPath: target.url.path) else {
-            return nil
+        let key = "\(trimmedCwd)\0\(path)"
+        let now = CFAbsoluteTimeGetCurrent()
+        if let cached = Self.existingFileURLMemo[key], now < cached.expiresAt {
+            return cached.url
         }
-        return target.url
+        let resolved: URL?
+        if let target = FileDiffReader.resolveInspectableFileURL(cwd: trimmedCwd, filePath: path),
+           FileManager.default.fileExists(atPath: target.url.path) {
+            resolved = target.url
+        } else {
+            resolved = nil
+        }
+        if Self.existingFileURLMemo.count > 256 {
+            Self.existingFileURLMemo.removeAll(keepingCapacity: true)
+        }
+        Self.existingFileURLMemo[key] = (resolved, now + 10.0)
+        return resolved
     }
 
     private func openFile(_ url: URL, line: Int? = nil) {
@@ -2156,54 +2208,38 @@ struct WaveSubtasksSection: View {
             )
 
             if inlineSmall {
-                Rectangle()
-                    .fill(PulsePalette.hairline)
-                    .frame(height: 0.5)
-
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(displayDots) { node in
-                        inlineSmallRunningRow(node: node, spec: specById[node.id])
+                SilkSpineChildContainer {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(displayDots) { node in
+                            inlineSmallRunningRow(node: node, spec: specById[node.id])
+                        }
                     }
                 }
-                .padding(.vertical, 3)
             } else if let anomaly = activeAnomaly {
-                Rectangle()
-                    .fill(PulsePalette.hairline)
-                    .frame(height: 0.5)
-
-                pinnedAnomalyRow(anomaly)
+                SilkSpineChildContainer {
+                    pinnedAnomalyRow(anomaly)
+                }
             }
 
             if onOpenTopologyDrilldown == nil && isExpanded {
-                Rectangle()
-                    .fill(PulsePalette.hairline)
-                    .frame(height: 0.5)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(topology.nodes) { node in
-                        WaveTopologyNodeRowView(
-                            node: node,
-                            onCopyRemediation: onCopyRemediation,
-                            traceDetailLookup: traceDetailLookup,
-                            traceLoadingLookup: traceLoadingLookup,
-                            traceFeedbackLookup: traceFeedbackLookup,
-                            onFetchTraceDetail: onFetchTraceDetail,
-                            onSubmitTraceFeedback: onSubmitTraceFeedback
-                        )
+                SilkSpineChildContainer {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(topology.nodes) { node in
+                            WaveTopologyNodeRowView(
+                                node: node,
+                                onCopyRemediation: onCopyRemediation,
+                                traceDetailLookup: traceDetailLookup,
+                                traceLoadingLookup: traceLoadingLookup,
+                                traceFeedbackLookup: traceFeedbackLookup,
+                                onFetchTraceDetail: onFetchTraceDetail,
+                                onSubmitTraceFeedback: onSubmitTraceFeedback
+                            )
+                        }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
+                .clipped()
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(0.032))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.075), lineWidth: 0.5)
-        )
         .onChange(of: drawerVisible) { _, visible in
             if !visible {
                 hoveredDotNodeId = nil
@@ -2226,22 +2262,25 @@ struct WaveSubtasksSection: View {
         let runningCount = displayDots.filter {
             $0.status == .running || $0.status == .slow || $0.status == .waitingUser
         }.count
-        let iconTint: Color = {
-            if let activeAnomaly {
-                return TopologyNodeVisuals.accentColor(for: activeAnomaly)
-            }
-            if wave.isRunning || runningCount > 0 {
-                return PulsePalette.sky
-            }
-            return PulsePalette.mutedSage
-        }()
+        let hasNodeProblem = displayDots.contains { node in
+            let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
+                node,
+                traceFeedbackLookup: traceFeedbackLookup
+            )
+            return TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isFP)
+                || TopologyNodeVisuals.isWarning(node, markedFalsePositive: isFP)
+        }
+        let isHealthySettled = !wave.isRunning
+            && activeAnomaly == nil
+            && runningCount == 0
+            && !hasNodeProblem
 
         return ZStack {
             Button {
                 triggerOpenDrilldown(focusNodeId: activeAnomaly?.id)
             } label: {
                 Color.clear
-                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .frame(maxWidth: .infinity, minHeight: 26)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2255,26 +2294,15 @@ struct WaveSubtasksSection: View {
             .help("在卡片内查看因果拓扑详情")
 
             HStack(alignment: .center, spacing: 6) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(iconTint)
-                    .frame(width: 12, alignment: .center)
-
                 Text("子任务拓扑")
-                    .font(NotchTypography.sectionHeader)
-                    .foregroundStyle(PulsePalette.primaryText)
+                    .font(isHealthySettled ? NotchTypography.rowPrimary : NotchTypography.sectionHeader)
+                    .foregroundStyle(isHealthySettled ? Color.white.opacity(0.76) : PulsePalette.primaryText)
                     .fixedSize()
 
                 Text(shapeTag)
                     .font(NotchTypography.microBadgeMono)
                     .monospacedDigit()
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
-                    )
+                    .foregroundStyle(PulsePalette.metaText)
                     .fixedSize()
 
                 if Self.shouldUseBucketSummary(for: displayDots.count) {
@@ -2325,32 +2353,36 @@ struct WaveSubtasksSection: View {
                         Text(liveLabel)
                             .font(NotchTypography.rowSecondary)
                             .monospacedDigit()
-                            .foregroundStyle(runningCount > 0 ? PulsePalette.sky : PulsePalette.mutedSage)
+                            .foregroundStyle(runningCount > 0 ? PulsePalette.sky : PulsePalette.metaText)
                             .lineLimit(1)
                     } else {
                         Text("全部已验真")
                             .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.mutedSage)
+                            .foregroundStyle(PulsePalette.metaText)
                             .lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .allowsHitTesting(false)
 
-                HStack(spacing: 2) {
-                    Text(inlineSmall ? "拓扑" : "详情")
-                        .font(NotchTypography.rowSecondary)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                }
-                .foregroundStyle(PulsePalette.sky)
-                .fixedSize()
-                .allowsHitTesting(false)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isTopRowHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .rotationEffect(.degrees((onOpenTopologyDrilldown == nil && isExpanded) ? 90 : 0))
+                    .frame(width: 14, height: 14, alignment: .center)
+                    .fixedSize()
+                    .allowsHitTesting(false)
             }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 34, maxHeight: 34)
         }
-        .background(Color.white.opacity(isTopRowHovered ? 0.045 : 0.0))
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isTopRowHovered ? PulsePalette.silkSubFillHover : Color.clear)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, -8)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: isTopRowHovered)
     }
 
     private func bucketSummaryStrip(
@@ -2388,10 +2420,13 @@ struct WaveSubtasksSection: View {
                 )
             }
             if summary.doneCount > 0 {
+                let doneTint = (!wave.isRunning && summary.anomalyCount == 0 && summary.runningCount == 0)
+                    ? PulsePalette.metaText
+                    : PulsePalette.mutedSage.opacity(0.75)
                 bucketSummaryCapsule(
                     count: summary.doneCount,
                     label: "完成",
-                    tint: PulsePalette.mutedSage,
+                    tint: doneTint,
                     focusNodeId: activeAnomaly?.id
                 )
             }
@@ -2423,10 +2458,6 @@ struct WaveSubtasksSection: View {
                 Capsule(style: .continuous)
                     .fill(tint.opacity(0.13))
             )
-            .overlay(
-                Capsule(style: .continuous)
-                    .stroke(tint.opacity(0.24), lineWidth: 0.5)
-            )
             .contentShape(Capsule(style: .continuous))
             .fixedSize()
         }
@@ -2438,39 +2469,20 @@ struct WaveSubtasksSection: View {
     private func miniDotStrip(nodes: [AgentTopologyNode]) -> some View {
         let visibleNodes = Array(nodes.prefix(10))
         let overflowCount = max(0, nodes.count - visibleNodes.count)
-        let hasAnimatedNode = visibleNodes.contains { node in
-            let isFP = TopologyNodeVisuals.isMarkedFalsePositive(
-                node,
-                traceFeedbackLookup: traceFeedbackLookup
-            )
-            return TopologyNodeVisuals.motionMode(for: node, markedFalsePositive: isFP) != .still
-        }
-        let shouldAnimateStrip = drawerVisible && !reduceMotion && hasAnimatedNode
+        let shouldAnimatePulse = drawerVisible && !reduceMotion
 
-        return Group {
-            if shouldAnimateStrip {
-                TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
-                    miniDotStripContent(
-                        visibleNodes: visibleNodes,
-                        overflowCount: overflowCount,
-                        pulseTime: timeline.date.timeIntervalSinceReferenceDate
-                    )
-                }
-            } else {
-                miniDotStripContent(
-                    visibleNodes: visibleNodes,
-                    overflowCount: overflowCount,
-                    pulseTime: nil
-                )
-            }
-        }
+        return miniDotStripContent(
+            visibleNodes: visibleNodes,
+            overflowCount: overflowCount,
+            animated: shouldAnimatePulse
+        )
         .fixedSize()
     }
 
     private func miniDotStripContent(
         visibleNodes: [AgentTopologyNode],
         overflowCount: Int,
-        pulseTime: TimeInterval?
+        animated: Bool
     ) -> some View {
         HStack(spacing: 3) {
             ForEach(Array(visibleNodes.enumerated()), id: \.element.id) { index, node in
@@ -2478,7 +2490,13 @@ struct WaveSubtasksSection: View {
                     node,
                     traceFeedbackLookup: traceFeedbackLookup
                 )
-                let dotColor = TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isFP)
+                let isSettledHealthyDot = !wave.isRunning
+                    && node.status == .done
+                    && !TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isFP)
+                    && !TopologyNodeVisuals.isWarning(node, markedFalsePositive: isFP)
+                let dotColor = isSettledHealthyDot
+                    ? PulsePalette.mutedSage.opacity(0.65)
+                    : TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isFP)
                 let motion = TopologyNodeVisuals.motionMode(for: node, markedFalsePositive: isFP)
                 let statusText = TopologyNodeVisuals.shortStatusLabel(for: node, markedFalsePositive: isFP)
                 let isDotHovered = hoveredDotNodeId == node.id
@@ -2497,7 +2515,7 @@ struct WaveSubtasksSection: View {
                             coreDiameter: motion == .urgentAlertPulse ? 6.0 : 5.5,
                             maxRingDiameter: 12.5,
                             motionMode: motion,
-                            time: pulseTime,
+                            animated: animated,
                             phaseOffset: Double(index) * 0.27,
                             hollow: node.status == .aborted
                         )
@@ -2528,24 +2546,16 @@ struct WaveSubtasksSection: View {
                     .padding(.leading, 2)
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 4)
         .padding(.vertical, 2)
         .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.white.opacity(0.032))
-                if visibleNodes.count > 1 {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.09))
-                        .frame(height: 1)
-                        .padding(.horizontal, 12)
-                }
+            if visibleNodes.count > 1 {
+                Rectangle()
+                    .fill(Color.white.opacity(0.10))
+                    .frame(height: 1)
+                    .padding(.horizontal, 10)
             }
         }
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(PulsePalette.hairline, lineWidth: 0.5)
-        )
     }
 
     @ViewBuilder
@@ -2627,8 +2637,7 @@ struct WaveSubtasksSection: View {
                 }
                 .fixedSize()
             }
-            .padding(.horizontal, 10)
-            .frame(height: 28)
+            .frame(height: 26)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2683,8 +2692,10 @@ struct WaveSubtasksSection: View {
                     triggerCopyAnomalyPrompt(prompt)
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: copiedAnomalyPrompt ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 9, weight: .semibold))
+                        if copiedAnomalyPrompt {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
                         Text(copiedAnomalyPrompt ? "已复制" : "复制纠偏")
                             .font(NotchTypography.microBadgeMedium)
                     }
@@ -2704,9 +2715,7 @@ struct WaveSubtasksSection: View {
                 .help("复制纠偏指令，贴给主控精准处理")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.white.opacity(0.025))
+        .padding(.vertical, 3)
     }
 
     private func triggerOpenDrilldown(focusNodeId: String?) {
@@ -2754,15 +2763,12 @@ struct WaveSubtasksSection: View {
         if !rows.isEmpty {
             let counts = Self.summarizeRows(rows)
             let doneCount = counts.done
-            let iconTint: Color = counts.hardStalled > 0
-                ? PulsePalette.coral
-                : (counts.softSlow > 0
-                    ? PulsePalette.amber
-                    : (counts.running > 0 ? PulsePalette.sky : PulsePalette.secondaryText))
+            let isHealthySettled = !wave.isRunning
+                && counts.hardStalled == 0
+                && counts.softSlow == 0
+                && counts.running == 0
 
-            WaveDisclosureCard(
-                icon: "square.stack.3d.up",
-                iconTint: iconTint,
+            SilkSectionRow(
                 isExpanded: isExpanded,
                 helpText: isExpanded ? "收起子任务列表" : "展开子任务列表",
                 onToggle: {
@@ -2773,8 +2779,8 @@ struct WaveSubtasksSection: View {
             ) {
                 HStack(spacing: 5) {
                     Text("子任务")
-                        .font(NotchTypography.sectionHeader)
-                        .foregroundStyle(Color.white.opacity(0.84))
+                        .font(isHealthySettled ? NotchTypography.rowPrimary : NotchTypography.sectionHeader)
+                        .foregroundStyle(isHealthySettled ? Color.white.opacity(0.76) : Color.white.opacity(0.84))
                         .fixedSize()
 
                     if counts.hardStalled > 0 {
@@ -2824,7 +2830,7 @@ struct WaveSubtasksSection: View {
                         Text("· \(doneCount) 已完成")
                             .font(NotchTypography.rowSecondary)
                             .monospacedDigit()
-                            .foregroundStyle(PulsePalette.secondaryText)
+                            .foregroundStyle(PulsePalette.metaText)
                             .fixedSize()
                     }
                 }
@@ -2973,8 +2979,10 @@ private struct WaveTopologyNodeRowView: View {
                                 triggerCopyRemediation(prompt)
                             } label: {
                                 HStack(spacing: 3) {
-                                    Image(systemName: copiedRemediation ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 9, weight: .semibold))
+                                    if copiedRemediation {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 9, weight: .semibold))
+                                    }
                                     Text(copiedRemediation ? "已复制" : "复制纠偏")
                                         .font(NotchTypography.microBadgeMedium)
                                 }
@@ -3044,7 +3052,7 @@ private struct WaveTopologyNodeRowView: View {
                 .fill(Color.white.opacity(isHovered ? 0.05 : 0.0))
         )
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .padding(.horizontal, -6)
+        .padding(.leading, -6)
         .onHover { hovering in
             withAnimation(reduceMotion ? nil : NotchMotion.hover) {
                 isHovered = hovering
@@ -3345,7 +3353,7 @@ private struct WaveSubtaskRowView: View {
                 .fill(Color.white.opacity(isHovered ? 0.05 : 0.0))
         )
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .padding(.horizontal, -6)
+        .padding(.leading, -6)
         .onHover { hovering in
             withAnimation(reduceMotion ? nil : NotchMotion.hover) {
                 isHovered = hovering
@@ -3360,66 +3368,51 @@ struct WaveConclusionSection: View {
     let promptText: String?
     let activeDeliveryReceipt: DeliveryReceipt?
     var suppressDeliveryLine: Bool = false
+    var isNarrativeDismissed: Bool = false
+    var onDismissNarrative: (() -> Void)? = nil
+
+    private struct NarrativeItem {
+        let shortLabel: String
+        let text: String
+        let tint: Color
+    }
 
     var body: some View {
         let prompt = promptText ?? ""
         let summary = readableWaveText(wave.summary)
         let decision = readableWaveText(wave.decisionNote ?? "")
+        let hasSubtasks = (wave.topology?.nodes.count ?? 0) >= 2
+            || wave.mode == .parallelWave
+            || !(wave.subagents ?? []).isEmpty
 
         if wave.hasRealAiNarrative {
-            let change = summary.flatMap { isDuplicateText($0, of: prompt) ? nil : $0 }
-            let tradeoff = decision.flatMap { candidate in
-                isDuplicateText(candidate, of: prompt) || isDuplicateText(candidate, of: change ?? "")
-                    ? nil
-                    : candidate
-            }
-            if change != nil || tradeoff != nil {
-                let styles = narrativeLensStyles
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "doc.text.magnifyingglass")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text("AI 解读")
-                            .font(NotchTypography.microBadge)
+            if !isNarrativeDismissed {
+                let rawChange = summary.flatMap { isDuplicateText($0, of: prompt) ? nil : $0 }
+                let change: String? = {
+                    guard let rawChange else { return nil }
+                    // 上方已有子任务拓扑卡片时，不再复读“N 个子任务并行中 / 子任务已完成”。
+                    if hasSubtasks && (rawChange.contains("子任务并行") || rawChange.contains("子任务已完成")) {
+                        return nil
                     }
-                    .foregroundStyle(PulsePalette.sky.opacity(0.92))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.sky.opacity(0.12))
-                    )
-                    .fixedSize()
-
-                    if let change {
-                        conclusionNarrativeLine(
-                            icon: styles.primary.icon,
-                            label: styles.primary.label,
-                            text: change,
-                            tint: styles.primary.tint,
-                            lineLimit: 2
-                        )
-                    }
-                    if let tradeoff {
-                        conclusionNarrativeLine(
-                            icon: styles.secondary.icon,
-                            label: styles.secondary.label,
-                            text: tradeoff,
-                            tint: styles.secondary.tint,
-                            lineLimit: 2
-                        )
-                    }
+                    return rawChange
+                }()
+                let tradeoff = decision.flatMap { candidate in
+                    isDuplicateText(candidate, of: prompt)
+                        || isDuplicateText(candidate, of: rawChange ?? "")
+                        ? nil
+                        : candidate
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                let items = buildNarrativeItems(change: change, tradeoff: tradeoff)
+                if !items.isEmpty {
+                    aiNarrativeCard(items: items)
+                }
             }
         } else if !wave.isRunning,
                   !suppressDeliveryLine,
                   activeDeliveryReceipt == nil,
                   let summary,
                   !isDuplicateText(summary, of: prompt) {
-            let hasSubtasks = (wave.topology?.nodes.count ?? 0) >= 2
-                || wave.mode == .parallelWave
-                || !(wave.subagents ?? []).isEmpty
             let isRedundantSubtaskSummary = hasSubtasks
                 && (summary.contains("子任务并行") || summary.contains("子任务已完成"))
             // 0-Token 模式的交付结论：一行干净的绿色 ✓，绝不复读用户提问或上方已列出的子任务计数。
@@ -3429,130 +3422,249 @@ struct WaveConclusionSection: View {
         }
     }
 
-    private var narrativeLensStyles: (
-        primary: (icon: String, label: String, tint: Color),
-        secondary: (icon: String, label: String, tint: Color)
-    ) {
-        let isIncident = wave.health == .alert
+    private var isIncidentWave: Bool {
+        wave.health == .alert
             || wave.evidenceLevel == .failingLoop
             || (wave.verifyFailCount > 0 && wave.verifyPassCount == 0)
-        if isIncident {
-            return (
-                primary: ("exclamationmark.triangle.fill", "异常归因", PulsePalette.coral),
-                secondary: ("wrench.and.screwdriver.fill", "救场建议", PulsePalette.amber)
-            )
+    }
+
+    private func buildNarrativeItems(change: String?, tradeoff: String?) -> [NarrativeItem] {
+        var result: [NarrativeItem] = []
+        if isIncidentWave {
+            if let change {
+                result.append(NarrativeItem(shortLabel: "归因", text: change, tint: PulsePalette.coral))
+            }
+            if let tradeoff {
+                result.append(NarrativeItem(shortLabel: "建议", text: tradeoff, tint: PulsePalette.amber))
+            }
+        } else if wave.isRunning {
+            if let change {
+                result.append(NarrativeItem(shortLabel: "态势", text: change, tint: PulsePalette.sky))
+            }
+            if let tradeoff {
+                result.append(NarrativeItem(shortLabel: "关注", text: tradeoff, tint: PulsePalette.amber))
+            }
+        } else {
+            if let change {
+                result.append(NarrativeItem(shortLabel: "结论", text: change, tint: PulsePalette.emerald))
+            }
+            if let tradeoff {
+                result.append(NarrativeItem(shortLabel: "关注", text: tradeoff, tint: PulsePalette.amber))
+            }
         }
-        if wave.isRunning {
-            return (
-                primary: ("scope", "当前态势", PulsePalette.sky),
-                secondary: ("arrow.triangle.branch", "关注点", PulsePalette.violet)
-            )
+        return result
+    }
+
+    private func aiNarrativeCard(items: [NarrativeItem]) -> some View {
+        let fillColor = isIncidentWave
+            ? PulsePalette.coral.opacity(0.065)
+            : PulsePalette.silkSubFill
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Text("AI 解读")
+                    .font(NotchTypography.rowSecondaryStrong)
+                    .foregroundStyle(PulsePalette.secondaryText)
+
+                if items.count == 1, let only = items.first {
+                    Text("·")
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.metaText)
+                    Text(only.shortLabel)
+                        .font(NotchTypography.microBadgeMedium)
+                        .foregroundStyle(only.tint.opacity(0.88))
+                }
+
+                Spacer(minLength: 0)
+
+                if let onDismissNarrative {
+                    Button(action: onDismissNarrative) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(PulsePalette.metaText)
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("关闭此条 AI 解读")
+                    .accessibilityLabel("关闭 AI 解读")
+                }
+            }
+
+            if items.count == 1, let only = items.first {
+                Text(only.text)
+                    .font(NotchTypography.rowPrimary)
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineSpacing(2.5)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                        conclusionNarrativeLine(item)
+                    }
+                }
+            }
         }
-        return (
-            primary: ("checkmark.seal.fill", "验收结论", PulsePalette.emerald),
-            secondary: ("eye.fill", "AI 建议关注", PulsePalette.violet)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(fillColor)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    isIncidentWave ? PulsePalette.coral.opacity(0.24) : Color.white.opacity(0.08),
+                    lineWidth: 0.5
+                )
         )
     }
 
-    private func conclusionNarrativeLine(
-        icon: String,
-        label: String,
-        text: String,
-        tint: Color,
-        lineLimit: Int? = 2
-    ) -> some View {
-        HStack(alignment: .top, spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(tint.opacity(0.84))
-                .frame(width: 11, alignment: .center)
-                .padding(.top, 2)
-            Text(label)
-                .font(NotchTypography.rowSecondaryStrong)
-                .foregroundStyle(tint.opacity(0.84))
-                .padding(.top, 2)
+    private func conclusionNarrativeLine(_ item: NarrativeItem) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text(item.shortLabel)
+                .font(NotchTypography.microBadgeMedium)
+                .foregroundStyle(item.tint.opacity(0.90))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(item.tint.opacity(0.11))
+                )
+                .padding(.top, 1)
                 .fixedSize()
-            Text(text)
-                .font(NotchTypography.rowPrimary)
-                .foregroundStyle(PulsePalette.bodyText)
-                .lineSpacing(2)
-                .lineLimit(lineLimit)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
 
-    private func deliveryLine(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 5) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(PulsePalette.emerald)
-                .padding(.top, 2)
-            Text(text)
+            Text(item.text)
                 .font(NotchTypography.rowPrimary)
                 .foregroundStyle(PulsePalette.bodyText)
                 .lineSpacing(2)
                 .lineLimit(2)
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
+
             Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func deliveryLine(_ text: String) -> some View {
+        Text(text)
+            .font(NotchTypography.rowPrimary)
+            .foregroundStyle(PulsePalette.bodyText)
+            .lineSpacing(2)
+            .lineLimit(2)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
 // MARK: - 统一轻盈手风琴与次级折叠栏
 
-/// 一级可展开手风琴栏（清单进度 / 代码改动 / 执行步骤 / 子任务统一容器）。
-private struct WaveDisclosureCard<Header: View, Content: View>: View {
-    let icon: String
-    var iconTint: Color = PulsePalette.secondaryText
+/// 展开子行统一容器：`12pt` 左缩进 + 左侧 `1px` `hairline` 竖向导引线（无实心灰盒）。
+private struct SilkSpineChildContainer<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .padding(.leading, 12)
+            .padding(.top, 4)
+            .padding(.bottom, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(width: 1)
+                    .padding(.vertical, 4)
+            }
+    }
+}
+
+/// 统一无框可展开行头原语（清单进度 / 代码改动 / 执行步骤 / 子任务共用单一左轴线 `x = 0` 与 `trailing = 0`）。
+private struct SilkSectionRow<Header: View, Trailing: View, Content: View>: View {
     let isExpanded: Bool
     var showTopDivider: Bool = false
     var helpText: String? = nil
     let onToggle: () -> Void
     @ViewBuilder let header: () -> Header
+    @ViewBuilder let trailing: () -> Trailing
     @ViewBuilder let content: () -> Content
 
     @State private var isHeaderHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    init(
+        isExpanded: Bool,
+        showTopDivider: Bool = false,
+        helpText: String? = nil,
+        onToggle: @escaping () -> Void,
+        @ViewBuilder header: @escaping () -> Header,
+        @ViewBuilder trailing: @escaping () -> Trailing,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isExpanded = isExpanded
+        self.showTopDivider = showTopDivider
+        self.helpText = helpText
+        self.onToggle = onToggle
+        self.header = header
+        self.trailing = trailing
+        self.content = content
+    }
+
+    init(
+        isExpanded: Bool,
+        showTopDivider: Bool = false,
+        helpText: String? = nil,
+        onToggle: @escaping () -> Void,
+        @ViewBuilder header: @escaping () -> Header,
+        @ViewBuilder content: @escaping () -> Content
+    ) where Trailing == EmptyView {
+        self.init(
+            isExpanded: isExpanded,
+            showTopDivider: showTopDivider,
+            helpText: helpText,
+            onToggle: onToggle,
+            header: header,
+            trailing: { EmptyView() },
+            content: content
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showTopDivider {
-                Rectangle()
-                    .fill(Color.white.opacity(0.06))
-                    .frame(height: 0.5)
+                Hairline()
                     .padding(.bottom, 5)
             }
 
             Button(action: onToggle) {
                 HStack(alignment: .center, spacing: 6) {
-                    Image(systemName: icon)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(isHeaderHovered ? PulsePalette.primaryText : iconTint)
-                        .frame(width: 12, alignment: .center)
-
                     header()
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Spacer(minLength: 8)
+                    trailing()
 
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(isHeaderHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                        .frame(width: 16, height: 16, alignment: .center)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 14, height: 14, alignment: .center)
                         .fixedSize()
                 }
-                .padding(.vertical, 5)
-                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 8)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(isHeaderHovered ? 0.055 : 0.0))
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isHeaderHovered ? PulsePalette.silkSubFillHover : Color.clear)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .padding(.horizontal, -6)
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, -8)
             }
             .buttonStyle(.plain)
             .focusable(false)
@@ -3565,20 +3677,20 @@ private struct WaveDisclosureCard<Header: View, Content: View>: View {
             .help(helpText ?? (isExpanded ? "点击收起" : "点击展开"))
 
             if isExpanded {
-                content()
-                    .padding(.leading, 18)
-                    .padding(.top, 4)
-                    .padding(.bottom, 4)
+                SilkSpineChildContainer {
+                    content()
+                }
+                .transition(.opacity)
+                .clipped()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .animation(reduceMotion ? nil : NotchMotion.hover, value: isHeaderHovered)
     }
 }
 
 /// 次级轻量折叠行（更早时间线节点 / 改动文件分桶 / 展开其余文件），内联紧跟文字箭头，常态无框仅悬停胶囊微亮。
 private struct WaveSubDisclosureBar: View {
-    let icon: String
+    var icon: String? = nil
     let title: String
     var tint: Color = PulsePalette.metaText
     let isExpanded: Bool
@@ -3592,8 +3704,10 @@ private struct WaveSubDisclosureBar: View {
 
         Button(action: onToggle) {
             HStack(alignment: .center, spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 9, weight: .semibold))
+                if let icon, !icon.isEmpty {
+                    Image(systemName: icon)
+                        .font(.system(size: 9, weight: .semibold))
+                }
 
                 Text(title)
                     .font(NotchTypography.rowSecondary)
@@ -3616,7 +3730,7 @@ private struct WaveSubDisclosureBar: View {
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
-        .padding(.horizontal, -6)
+        .padding(.leading, -6)
         .onHover { hovering in
             withAnimation(reduceMotion ? nil : NotchMotion.hover) {
                 isHovered = hovering

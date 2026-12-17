@@ -31,8 +31,6 @@ import {
 import { resolveCanonicalProjectRootSync } from '../adapters/managed-artifacts/paths.js';
 import { recordImmuneTraceBestEffort } from '../adapters/smartflow/immune-trace-store.js';
 import { classifyAction } from '../domain/action-classifier.js';
-import { normalizeShellCommandForLoop } from '../domain/efficiency-guard.js';
-import { buildDeterministicTraceId } from '../domain/immune-trace.js';
 import {
   evaluateShadowEvidenceTamper,
   evaluateShadowLoopBeforeRun,
@@ -121,7 +119,6 @@ interface TamperEvaluationCandidate {
 }
 
 const SHADOW_LEDGER_TTL_MS = 4 * 60 * 60 * 1000;
-const SHADOW_LOOP_WINDOW_MS = 5 * 60_000;
 const SHADOW_LOOP_MIN_FAILURES = 3;
 const MAX_MUTATED_FILES = 64;
 const MAX_VERIFY_COMMANDS = 64;
@@ -387,6 +384,38 @@ function parseShadowLoopState(raw: unknown): ShadowLoopLedgerState | undefined {
   const recentFactIds = Array.isArray(obj['recentFactIds'])
     ? obj['recentFactIds'].filter((item): item is string => typeof item === 'string')
     : undefined;
+  const unchangedCommand =
+    typeof obj['unchangedCommand'] === 'string' ? obj['unchangedCommand'] : undefined;
+  const unchangedConsecutiveFailures =
+    typeof obj['unchangedConsecutiveFailures'] === 'number' &&
+    Number.isFinite(obj['unchangedConsecutiveFailures'])
+      ? obj['unchangedConsecutiveFailures']
+      : undefined;
+  const unchangedFirstFailureAt =
+    typeof obj['unchangedFirstFailureAt'] === 'number' &&
+    Number.isFinite(obj['unchangedFirstFailureAt'])
+      ? obj['unchangedFirstFailureAt']
+      : undefined;
+  const unchangedLastFailedAt =
+    typeof obj['unchangedLastFailedAt'] === 'number' &&
+    Number.isFinite(obj['unchangedLastFailedAt'])
+      ? obj['unchangedLastFailedAt']
+      : undefined;
+  const unchangedLastErrorFingerprint =
+    typeof obj['unchangedLastErrorFingerprint'] === 'string'
+      ? obj['unchangedLastErrorFingerprint']
+      : undefined;
+  const unchangedShadowEmittedForStreak =
+    typeof obj['unchangedShadowEmittedForStreak'] === 'boolean'
+      ? obj['unchangedShadowEmittedForStreak']
+      : undefined;
+  const unchangedRecentFactIds = Array.isArray(obj['unchangedRecentFactIds'])
+    ? obj['unchangedRecentFactIds'].filter((item): item is string => typeof item === 'string')
+    : undefined;
+  const lastMutationAt =
+    typeof obj['lastMutationAt'] === 'number' && Number.isFinite(obj['lastMutationAt'])
+      ? obj['lastMutationAt']
+      : undefined;
 
   return {
     consecutiveFailures,
@@ -396,6 +425,16 @@ function parseShadowLoopState(raw: unknown): ShadowLoopLedgerState | undefined {
     ...(lastFailureAt === undefined ? {} : { lastFailureAt }),
     ...(shadowEmittedForStreak === undefined ? {} : { shadowEmittedForStreak }),
     ...(recentFactIds === undefined ? {} : { recentFactIds }),
+    ...(unchangedCommand === undefined ? {} : { unchangedCommand }),
+    ...(unchangedConsecutiveFailures === undefined ? {} : { unchangedConsecutiveFailures }),
+    ...(unchangedFirstFailureAt === undefined ? {} : { unchangedFirstFailureAt }),
+    ...(unchangedLastFailedAt === undefined ? {} : { unchangedLastFailedAt }),
+    ...(unchangedLastErrorFingerprint === undefined ? {} : { unchangedLastErrorFingerprint }),
+    ...(unchangedShadowEmittedForStreak === undefined
+      ? {}
+      : { unchangedShadowEmittedForStreak }),
+    ...(unchangedRecentFactIds === undefined ? {} : { unchangedRecentFactIds }),
+    ...(lastMutationAt === undefined ? {} : { lastMutationAt }),
   };
 }
 
@@ -733,12 +772,36 @@ function formatLoopSoftBlockDecision(
   errorExcerpt: string | undefined,
 ): ImmuneSoftBlockDecision {
   const normCommand = trace.evidence.commandNormalized ?? '当前命令';
-  const fingerprint = trace.evidence.errorFingerprint ?? '相同报错';
+  const fingerprint = trace.evidence.errorFingerprint;
+  const isUnchangedTier = trace.evidence.metrics?.['loopTier'] === 'unchanged_code';
+  const excerptPart = errorExcerpt !== undefined ? `\n最近报错摘要：${errorExcerpt}` : '';
+
+  if (isUnchangedTier) {
+    const failures =
+      trace.evidence.metrics?.['unchangedConsecutiveFailures'] ??
+      trace.evidence.metrics?.['consecutiveFailures'] ??
+      2;
+    const fpPart =
+      fingerprint !== undefined && fingerprint.length > 0 ? `（报错指纹：${fingerprint}）` : '';
+    const reason = `未改代码盲重试熔断：命令「${normCommand}」未修改代码已连续失败 ${String(failures)} 次。`;
+    const feedbackPrompt =
+      `[Vigil 免疫熔断 · shadow_loop_breaker] 命令「${normCommand}」在未修改任何代码的情况下已连续失败 ${String(failures)} 次${fpPart}。${excerptPart}\n` +
+      '请先排查失败根因或修改关联代码后再试，切勿未改代码原样盲目重试（本次已重置未改代码计数提供一次性放行逃生舱，若确系外部环境已恢复可再次执行）。';
+    return {
+      ruleId: 'shadow_loop_breaker',
+      action: 'deny',
+      reason,
+      feedbackPrompt,
+      traceId: trace.traceId,
+      requiresSafetyCheckpoint: false,
+    };
+  }
+
+  const fpLabel = fingerprint ?? '相同报错';
   const failures = trace.evidence.metrics?.['consecutiveFailures'] ?? SHADOW_LOOP_MIN_FAILURES;
   const reason = `错误循环熔断：命令「${normCommand}」在同一报错指纹下已连续失败 ${String(failures)} 次。`;
-  const excerptPart = errorExcerpt !== undefined ? `\n最近报错摘要：${errorExcerpt}` : '';
   const feedbackPrompt =
-    `[Vigil 免疫熔断 · shadow_loop_breaker] 命令「${normCommand}」已连续失败 ${String(failures)} 次且报错指纹未变（${fingerprint}）。${excerptPart}\n` +
+    `[Vigil 免疫熔断 · shadow_loop_breaker] 命令「${normCommand}」已连续失败 ${String(failures)} 次且报错指纹未变（${fpLabel}）。${excerptPart}\n` +
     '请勿继续原样重试该命令：先检查失败根因与关联代码，切换排查思路或修复问题后再执行验证。';
   return {
     ruleId: 'shadow_loop_breaker',
@@ -812,57 +875,6 @@ function formatUnverifiedStopSoftBlockDecision(trace: ImmuneTraceRecord): Immune
   };
 }
 
-function buildActiveLoopTrace(input: {
-  readonly sessionId: string;
-  readonly agent: string;
-  readonly projectKey?: string;
-  readonly normCommand: string;
-  readonly loopState: ShadowLoopLedgerState;
-  readonly nowMs: number;
-}): ImmuneTraceRecord {
-  const fingerprint = input.loopState.lastErrorFingerprint ?? 'unknown';
-  const firstFailureAt =
-    input.loopState.firstFailureAt ?? input.loopState.lastFailureAt ?? input.nowMs;
-  const elapsedMs = Math.max(0, input.nowMs - firstFailureAt);
-  const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
-  return {
-    traceId: buildDeterministicTraceId([
-      input.sessionId,
-      'shadow_loop_breaker',
-      'soft_block',
-      input.normCommand,
-      fingerprint,
-      String(firstFailureAt),
-      String(input.nowMs),
-    ]),
-    timestamp: input.nowMs,
-    sessionId: input.sessionId,
-    agent: input.agent,
-    ...(input.projectKey === undefined ? {} : { projectKey: input.projectKey }),
-    ruleId: 'shadow_loop_breaker',
-    category: 'immune_active',
-    mode: 'soft_block',
-    evidence: {
-      citedFactIds: input.loopState.recentFactIds ?? [],
-      summary: `相同命令与报错指纹在 ${elapsedSec}s 内连续失败 ${input.loopState.consecutiveFailures} 次：${fingerprint}`,
-      metrics: {
-        consecutiveFailures: input.loopState.consecutiveFailures,
-        elapsedMs,
-      },
-      thresholds: {
-        minFailures: SHADOW_LOOP_MIN_FAILURES,
-        windowMs: SHADOW_LOOP_WINDOW_MS,
-      },
-      errorFingerprint: fingerprint,
-      commandNormalized: input.normCommand,
-    },
-    counterfactual: {
-      status: 'pending',
-    },
-    userFeedback: 'none',
-  };
-}
-
 /**
  * PreToolUse 免疫评估（<3ms 同步、严格 fail-open）：
  * - 规则处于 `'shadow'` 时保持纯影子落盘（`softBlock: undefined`）；
@@ -927,45 +939,19 @@ export function runImmuneShadowPreToolHook(
       handleTamperTrace(tamperTrace);
 
       const { state } = readShadowStateSync(ctx.statePath, nowMs);
-      if (modes.shadow_loop_breaker === 'soft_block') {
-        const normCommand = normalizeShellCommandForLoop(command);
-        const ls = state.loopState;
-        const withinWindow =
-          ls?.lastFailureAt !== undefined &&
-          nowMs >= ls.lastFailureAt &&
-          nowMs - ls.lastFailureAt <= SHADOW_LOOP_WINDOW_MS;
-        if (
-          ls !== undefined &&
-          withinWindow &&
-          ls.consecutiveFailures >= SHADOW_LOOP_MIN_FAILURES &&
-          normCommand.length > 0 &&
-          ls.lastCommand === normCommand &&
-          ls.lastErrorFingerprint !== undefined &&
-          ls.lastErrorFingerprint.length > 0
-        ) {
-          const activeLoopTrace = buildActiveLoopTrace({
-            sessionId: ctx.sessionId,
-            agent,
-            ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
-            normCommand,
-            loopState: ls,
-            nowMs,
-          });
-          emitTrace(activeLoopTrace);
-          loopSoftBlock = formatLoopSoftBlockDecision(activeLoopTrace, state.lastLoopErrorExcerpt);
-        }
-      } else {
-        const loopBefore = evaluateShadowLoopBeforeRun({
-          ...(state.loopState === undefined ? {} : { state: state.loopState }),
-          command,
-          nowMs,
-          sessionId: ctx.sessionId,
-          agent,
-          ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
-        });
+      const loopBefore = evaluateShadowLoopBeforeRun({
+        ...(state.loopState === undefined ? {} : { state: state.loopState }),
+        command,
+        nowMs,
+        mode: modes.shadow_loop_breaker,
+        sessionId: ctx.sessionId,
+        agent,
+        ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+      });
 
-        if (loopBefore.triggered && loopBefore.shadowTrace !== undefined) {
-          emitTrace(loopBefore.shadowTrace);
+      if (loopBefore.triggered && loopBefore.shadowTrace !== undefined) {
+        emitTrace(loopBefore.shadowTrace);
+        if (loopBefore.nextState !== state.loopState) {
           writeShadowStateAtomicSync(ctx.statePath, {
             updatedAt: nowMs,
             loopState: loopBefore.nextState,
@@ -978,6 +964,12 @@ export function runImmuneShadowPreToolHook(
               ? {}
               : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
           });
+        }
+        if (modes.shadow_loop_breaker === 'soft_block') {
+          loopSoftBlock = formatLoopSoftBlockDecision(
+            loopBefore.shadowTrace,
+            state.lastLoopErrorExcerpt,
+          );
         }
       }
 
@@ -1078,7 +1070,10 @@ export function runImmuneShadowPostToolHook(
       let nextExcerpt: string | undefined;
       let nextStopSoftBlockedCount = state.stopSoftBlockedCount;
       if (input.isError) {
-        if (outcome.nextState.consecutiveFailures > 0) {
+        if (
+          outcome.nextState.consecutiveFailures > 0 ||
+          (outcome.nextState.unchangedConsecutiveFailures ?? 0) > 0
+        ) {
           nextExcerpt = clipLoopErrorExcerpt(input.errorText) ?? state.lastLoopErrorExcerpt;
         }
       } else {
@@ -1110,26 +1105,35 @@ export function runImmuneShadowPostToolHook(
         input.toolInput,
         ctx.rawCwd.length > 0 ? ctx.rawCwd : ctx.canonicalCwd || undefined,
       );
-      if (mutated.length > 0) {
-        const { state } = readShadowStateSync(ctx.statePath, nowMs);
-        const nextMutatedFiles = dedupBoundedStrings(
-          state.mutatedFiles,
-          mutated.map((entry) => entry.path),
-          MAX_MUTATED_FILES,
-        );
-        writeShadowStateAtomicSync(ctx.statePath, {
-          updatedAt: nowMs,
-          ...(state.loopState === undefined ? {} : { loopState: state.loopState }),
-          mutatedFiles: nextMutatedFiles,
-          verifyCommands: state.verifyCommands,
-          ...(state.stopSoftBlockedCount === undefined
-            ? {}
-            : { stopSoftBlockedCount: state.stopSoftBlockedCount }),
-          ...(state.lastLoopErrorExcerpt === undefined
-            ? {}
-            : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
-        });
-      }
+      const { state } = readShadowStateSync(ctx.statePath, nowMs);
+      const nextMutatedFiles =
+        mutated.length > 0
+          ? dedupBoundedStrings(
+              state.mutatedFiles,
+              mutated.map((entry) => entry.path),
+              MAX_MUTATED_FILES,
+            )
+          : state.mutatedFiles;
+      const mutationOutcome = recordShadowLoopOutcome({
+        ...(state.loopState === undefined ? {} : { state: state.loopState }),
+        kind: 'file_mutated',
+        nowMs,
+        sessionId: ctx.sessionId,
+        agent,
+        ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+      });
+      writeShadowStateAtomicSync(ctx.statePath, {
+        updatedAt: nowMs,
+        loopState: mutationOutcome.nextState,
+        mutatedFiles: nextMutatedFiles,
+        verifyCommands: state.verifyCommands,
+        ...(state.stopSoftBlockedCount === undefined
+          ? {}
+          : { stopSoftBlockedCount: state.stopSoftBlockedCount }),
+        ...(state.lastLoopErrorExcerpt === undefined
+          ? {}
+          : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
+      });
     }
 
     return traces;

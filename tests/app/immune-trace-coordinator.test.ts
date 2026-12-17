@@ -572,7 +572,7 @@ describe('ImmuneTraceCoordinator', () => {
     expect(recSettled).toBe(1);
     expect(store.getById('it_loop_rec')?.counterfactual.status).toBe('self_recovered');
 
-    // 3. inconclusive guard: waveSettled=true before 60s -> stays pending
+    // 3. inconclusive guard: waveSettled=true at 90s without new user prompt -> stays pending (NOT killed at 60s)
     const earlyInconclusive = coordinator.settlePendingCounterfactuals({
       sessionId: 'sess-cf-inc',
       facts: [],
@@ -582,15 +582,149 @@ describe('ImmuneTraceCoordinator', () => {
     expect(earlyInconclusive).toBe(0);
     expect(store.getById('it_unv_inc')?.counterfactual.status).toBe('pending');
 
-    // After 60s with waveSettled=true -> settles as inconclusive
+    const at90sWithoutPrompt = coordinator.settlePendingCounterfactuals({
+      sessionId: 'sess-cf-inc',
+      facts: [],
+      waveSettled: true,
+      nowMs: clock + 90_000,
+    });
+    expect(at90sWithoutPrompt).toBe(0);
+    expect(store.getById('it_unv_inc')?.counterfactual.status).toBe('pending');
+
+    // After exceeding orphanMinAgeMs (30m) with zero interaction -> archives as inconclusive
     const lateInconclusive = coordinator.settlePendingCounterfactuals({
       sessionId: 'sess-cf-inc',
       facts: [],
       waveSettled: true,
-      nowMs: clock + 65_000,
+      nowMs: clock + 31 * 60_000,
     });
     expect(lateInconclusive).toBe(1);
     expect(store.getById('it_unv_inc')?.counterfactual.status).toBe('inconclusive');
+  });
+
+  it('keeps shadow_unverified_stop pending after 90s without prompt, settles confirmed_waste at 5m on rework/error prompt, and archives inconclusive after 30m orphan window', () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'trace.db');
+    const store = createImmuneTraceStore({ dbPath });
+    const baseMs = 1_736_000_250_000;
+    const coordinator = new ImmuneTraceCoordinator({
+      store,
+      now: () => baseMs,
+    });
+
+    const recordStop = (traceId: string, sessionId: string, filePath: string): void => {
+      store.record({
+        traceId,
+        timestamp: baseMs,
+        sessionId,
+        agent: 'antigravity',
+        ruleId: 'shadow_unverified_stop',
+        category: 'immune_shadow',
+        mode: 'shadow',
+        evidence: {
+          citedFactIds: [],
+          summary: 'unverified stop',
+          affectedFiles: [filePath],
+        },
+        counterfactual: { status: 'pending' },
+        userFeedback: 'none',
+      });
+    };
+
+    // Case 1: 90s without new prompt -> remains pending in both settlePendingCounterfactuals and settleAgedPendingCounterfactuals
+    recordStop('it_90s_pending', 'sess-wait-user', 'src/feature.ts');
+    expect(
+      coordinator.settlePendingCounterfactuals({
+        sessionId: 'sess-wait-user',
+        facts: [],
+        waveSettled: true,
+        nowMs: baseMs + 90_000,
+      }),
+    ).toBe(0);
+    expect(
+      coordinator.settleAgedPendingCounterfactuals({
+        factsBySessionId: new Map([['sess-wait-user', []]]),
+        nowMs: baseMs + 90_000,
+      }),
+    ).toBe(0);
+    expect(store.getById('it_90s_pending')?.counterfactual.status).toBe('pending');
+
+    // Case 2A: 5 minutes later user sends "报错了，没编译过" -> confirmed_waste
+    const promptWasteSettled = coordinator.settlePendingCounterfactuals({
+      sessionId: 'sess-wait-user',
+      facts: [],
+      nextUserPromptText: '报错了，没编译过',
+      nowMs: baseMs + 5 * 60_000,
+    });
+    expect(promptWasteSettled).toBe(1);
+    expect(store.getById('it_90s_pending')?.counterfactual.status).toBe('confirmed_waste');
+
+    // Case 2B: 5 minutes later agent reworks same affected file -> confirmed_waste
+    recordStop('it_rework_waste', 'sess-rework-user', 'src/rework.ts');
+    expect(
+      coordinator.settleAgedPendingCounterfactuals({
+        factsBySessionId: new Map([['sess-rework-user', []]]),
+        nowMs: baseMs + 90_000,
+      }),
+    ).toBe(0);
+    expect(store.getById('it_rework_waste')?.counterfactual.status).toBe('pending');
+
+    const reworkSettled = coordinator.settlePendingCounterfactuals({
+      sessionId: 'sess-rework-user',
+      facts: [
+        {
+          id: 'rw-1',
+          parentId: null,
+          ts: baseMs + 5 * 60_000,
+          kind: 'action_started',
+          callId: 'c-rw-1',
+          tool: 'edit_file',
+          category: 'mutate',
+          targetPath: 'src/rework.ts',
+        },
+        {
+          id: 'rw-2',
+          parentId: 'rw-1',
+          ts: baseMs + 5 * 60_000 + 2000,
+          kind: 'action_finished',
+          callId: 'c-rw-1',
+          tool: 'edit_file',
+          isError: false,
+          durationMs: 2000,
+        },
+      ],
+      nowMs: baseMs + 5 * 60_000 + 3000,
+    });
+    expect(reworkSettled).toBe(1);
+    expect(store.getById('it_rework_waste')?.counterfactual.status).toBe('confirmed_waste');
+
+    // Case 3: Over 30m (default orphanMinAgeMs) with no interaction -> archived as inconclusive; custom orphanMinAgeMs overrides threshold
+    recordStop('it_30m_orphan', 'sess-silent-30m', 'src/silent.ts');
+    expect(
+      coordinator.settleAgedPendingCounterfactuals({
+        factsBySessionId: new Map([['sess-silent-30m', []]]),
+        nowMs: baseMs + 25 * 60_000,
+      }),
+    ).toBe(0);
+    expect(store.getById('it_30m_orphan')?.counterfactual.status).toBe('pending');
+
+    expect(
+      coordinator.settleAgedPendingCounterfactuals({
+        factsBySessionId: new Map([['sess-silent-30m', []]]),
+        nowMs: baseMs + 31 * 60_000,
+      }),
+    ).toBe(1);
+    expect(store.getById('it_30m_orphan')?.counterfactual.status).toBe('inconclusive');
+
+    recordStop('it_custom_orphan', 'sess-custom-orphan', 'src/custom.ts');
+    expect(
+      coordinator.settleAgedPendingCounterfactuals({
+        factsBySessionId: new Map([['sess-custom-orphan', []]]),
+        nowMs: baseMs + 120_000,
+        orphanMinAgeMs: 120_000,
+      }),
+    ).toBe(1);
+    expect(store.getById('it_custom_orphan')?.counterfactual.status).toBe('inconclusive');
   });
 
   it('routes immune_trace_get, immune_trace_feedback, and immune_audit_summary over LiveDaemon IPC', async () => {
@@ -810,7 +944,7 @@ describe('ImmuneTraceCoordinator', () => {
       userFeedback: 'none',
     });
 
-    // 2. Idle session aged > 60s with no subsequent facts -> settled as inconclusive
+    // 2. Idle session aged 90s with no subsequent facts -> stays pending (NOT killed at 60s)
     store.record({
       traceId: 'it_idle_aged',
       timestamp: nowMs - 90_000,
@@ -843,10 +977,10 @@ describe('ImmuneTraceCoordinator', () => {
       userFeedback: 'none',
     });
 
-    // 4. Orphan trace (no session in memory) < 10 min -> remains pending; >= 10 min -> inconclusive
+    // 4. Orphan trace (no session in memory) < 30 min -> remains pending; >= 30 min -> inconclusive
     store.record({
       traceId: 'it_orphan_young',
-      timestamp: nowMs - 180_000,
+      timestamp: nowMs - 15 * 60_000,
       sessionId: 'sess-orphan-young',
       agent: 'codex',
       ruleId: 'shadow_unverified_stop',
@@ -858,7 +992,7 @@ describe('ImmuneTraceCoordinator', () => {
     });
     store.record({
       traceId: 'it_orphan_old',
-      timestamp: nowMs - 11 * 60_000,
+      timestamp: nowMs - 31 * 60_000,
       sessionId: 'sess-orphan-old',
       agent: 'codex',
       ruleId: 'shadow_unverified_stop',
@@ -904,9 +1038,9 @@ describe('ImmuneTraceCoordinator', () => {
       nowMs,
     });
 
-    expect(settled).toBe(3);
+    expect(settled).toBe(2);
     expect(store.getById('it_busy_aged')?.counterfactual.status).toBe('pending');
-    expect(store.getById('it_idle_aged')?.counterfactual.status).toBe('inconclusive');
+    expect(store.getById('it_idle_aged')?.counterfactual.status).toBe('pending');
     expect(store.getById('it_idle_recovered')?.counterfactual.status).toBe('self_recovered');
     expect(store.getById('it_orphan_young')?.counterfactual.status).toBe('pending');
     expect(store.getById('it_orphan_old')?.counterfactual.status).toBe('inconclusive');

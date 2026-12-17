@@ -3,25 +3,24 @@ import { readFile, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
-import {
-  parseMulticaWorkdirPath,
-  resolveMulticaIssueOwnership,
-} from '../../domain/multica.js';
+import { resolveExternalTaskOwnership } from '../../domain/external-task.js';
 import type {
-  MulticaIssueContext,
-  MulticaIssueNode,
-  MulticaOwnership,
+  ExternalTaskContext,
+  ExternalTaskNode,
+  ExternalTaskOwnership,
 } from '../../domain/types.js';
-import type { MulticaIssueLookupInput, MulticaIssueResolverPort } from '../../ports/live.js';
+import type { ExternalTaskLookupInput, ExternalTaskResolverPort } from '../../ports/live.js';
+import { parseMulticaWorkdirPath } from './provider.js';
 
-const DEFAULT_CLI_TIMEOUT_MS = 3500;
+const DEFAULT_CLI_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_CONCURRENCY = 2;
 const DEFAULT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const WORKSPACE_LIST_TTL_MS = 10 * 60 * 1000;
 const IDENTITY_TTL_MS = 30 * 60 * 1000;
 const ISSUE_ACTIVE_TTL_MS = 90 * 1000;
 const ISSUE_DONE_TTL_MS = 15 * 60 * 1000;
-const NEGATIVE_TTL_MS = 45 * 1000;
+const NEGATIVE_TTL_MS = 15 * 1000;
+const DEGRADED_CONTEXT_TTL_MS = 10 * 1000;
 const MAX_PARENT_DEPTH = 4;
 const MAX_TREE_OWNERSHIP_NODES = 20;
 
@@ -333,7 +332,7 @@ interface OwnershipResolutionContext {
 }
 
 interface ResolvedOwnershipFields {
-  readonly ownership: MulticaOwnership;
+  readonly ownership: ExternalTaskOwnership;
   readonly ownerUserId?: string;
   readonly ownerName?: string;
 }
@@ -348,7 +347,7 @@ function resolveRecordOwnershipFields(
 ): ResolvedOwnershipFields {
   const responsibleUserId = record.responsibleUserId ?? fallbacks?.responsibleUserId;
   const initiatorUserId = record.initiatorUserId ?? fallbacks?.initiatorUserId;
-  const resolved = resolveMulticaIssueOwnership({
+  const resolved = resolveExternalTaskOwnership({
     ...(ctx.currentUserId === undefined ? {} : { currentUserId: ctx.currentUserId }),
     ...(ctx.authIdentity?.email === undefined ? {} : { currentUserEmail: ctx.authIdentity.email }),
     ...(ctx.authIdentity?.name === undefined ? {} : { currentUserName: ctx.authIdentity.name }),
@@ -421,7 +420,7 @@ function parseWorkspaceListPayload(parsedJson: unknown): Map<string, string> {
   return map;
 }
 
-function sortIssueTree(nodes: readonly MulticaIssueNode[]): MulticaIssueNode[] {
+function sortIssueTree(nodes: readonly ExternalTaskNode[]): ExternalTaskNode[] {
   return [...nodes].sort(
     (left, right) =>
       left.depth - right.depth ||
@@ -433,8 +432,8 @@ function sortIssueTree(nodes: readonly MulticaIssueNode[]): MulticaIssueNode[] {
 function parseIssueTreePayload(
   parsedJson: unknown,
   rootIssue: ParsedIssueRecord,
-): readonly MulticaIssueNode[] {
-  const byId = new Map<string, MulticaIssueNode>();
+): readonly ExternalTaskNode[] {
+  const byId = new Map<string, ExternalTaskNode>();
   const flatCandidates: { record: ParsedIssueRecord; depth?: number }[] = [];
 
   const collectNested = (rawNode: unknown, depth: number, visited: Set<string>): void => {
@@ -606,12 +605,15 @@ function defaultExecCli(args: readonly string[], timeoutMs: number): Promise<str
 }
 
 /**
- * 只读 Multica Issue & 需求树解析适配器（实现 MulticaIssueResolverPort）。
+ * 只读 Multica Issue & 需求树解析适配器（实现 ExternalTaskResolverPort）。
  *
  * - 严禁写入任何外部状态或泄露 ~/.multica/config.json 中的 token；
  * - 所有本地文件缺失、CLI 未安装、超时或解析失败均优雅降级返回 undefined。
  */
-export class MulticaIssueResolver implements MulticaIssueResolverPort {
+export class MulticaIssueResolver implements ExternalTaskResolverPort {
+  readonly provider = 'multica';
+  readonly providerLabel = 'Multica';
+
   private readonly configPath: string;
   private readonly execCli: MulticaCliExecutor;
   private readonly timeoutMs: number;
@@ -637,11 +639,11 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
   private readonly issueCache = new Map<string, CacheEntry<ParsedIssueRecord | null>>();
   private readonly issueInFlight = new Map<string, Promise<ParsedIssueRecord | null>>();
 
-  private readonly treeCache = new Map<string, CacheEntry<readonly MulticaIssueNode[] | null>>();
-  private readonly treeInFlight = new Map<string, Promise<readonly MulticaIssueNode[] | null>>();
+  private readonly treeCache = new Map<string, CacheEntry<readonly ExternalTaskNode[] | null>>();
+  private readonly treeInFlight = new Map<string, Promise<readonly ExternalTaskNode[] | null>>();
 
-  private readonly contextCache = new Map<string, CacheEntry<MulticaIssueContext | null>>();
-  private readonly contextInFlight = new Map<string, Promise<MulticaIssueContext | undefined>>();
+  private readonly contextCache = new Map<string, CacheEntry<ExternalTaskContext | null>>();
+  private readonly contextInFlight = new Map<string, Promise<ExternalTaskContext | undefined>>();
 
   private activeCliCount = 0;
   private readonly waitQueue: (() => void)[] = [];
@@ -661,9 +663,23 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
     this.now = options?.now ?? (() => Date.now());
   }
 
-  async resolveIssueContext(
-    input: MulticaIssueLookupInput,
-  ): Promise<MulticaIssueContext | undefined> {
+  canResolve(input: ExternalTaskLookupInput): boolean {
+    if (input.provider !== undefined && input.provider.trim().toLowerCase() !== 'multica') {
+      return false;
+    }
+    return (
+      parseMulticaWorkdirPath(input.cwd) !== undefined ||
+      input.provider?.trim().toLowerCase() === 'multica' ||
+      (Boolean(input.issueId?.trim()) && input.provider === undefined)
+    );
+  }
+
+  async resolveTaskContext(
+    input: ExternalTaskLookupInput,
+  ): Promise<ExternalTaskContext | undefined> {
+    if (input.provider !== undefined && input.provider.trim().toLowerCase() !== 'multica') {
+      return undefined;
+    }
     try {
       const pathInfo = parseMulticaWorkdirPath(input.cwd);
       const localMeta = await this.readLocalFallbacks(input.cwd, pathInfo?.subRepo !== undefined);
@@ -724,11 +740,17 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
     }
   }
 
+  async resolveIssueContext(
+    input: ExternalTaskLookupInput,
+  ): Promise<ExternalTaskContext | undefined> {
+    return this.resolveTaskContext(input);
+  }
+
   private withCallerHints(
-    ctx: MulticaIssueContext,
+    ctx: ExternalTaskContext,
     taskShortId: string | undefined,
     subRepo: string | undefined,
-  ): MulticaIssueContext {
+  ): ExternalTaskContext {
     const nextTaskShortId = ctx.taskShortId ?? taskShortId;
     const nextTargetRepo = ctx.targetRepo ?? subRepo;
     if (nextTaskShortId === ctx.taskShortId && nextTargetRepo === ctx.targetRepo) {
@@ -749,7 +771,7 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
     appUrl: string | undefined,
     cacheKey: string,
     identityAliases?: readonly string[],
-  ): Promise<MulticaIssueContext | undefined> {
+  ): Promise<ExternalTaskContext | undefined> {
     const [workspaceSlugs, currentIssue] = await Promise.all([
       this.getWorkspaceSlugMap(),
       this.getIssue(issueId, workspaceId),
@@ -788,11 +810,16 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
     let issueTree = rawIssueTree;
 
     let ownershipFields: {
-      readonly ownership?: MulticaIssueContext['ownership'];
+      readonly ownership?: ExternalTaskContext['ownership'];
       readonly ownerUserId?: string;
       readonly ownerName?: string;
     } = {};
-    if (hasOwnershipResolutionSignals(currentIssue, rootIssue, identityAliases)) {
+    const hasOwnershipSignals = hasOwnershipResolutionSignals(
+      currentIssue,
+      rootIssue,
+      identityAliases,
+    );
+    if (hasOwnershipSignals) {
       const [authIdentity, membersByUserId] = await Promise.all([
         this.getCurrentAuthIdentity(),
         effectiveWorkspaceId !== undefined
@@ -832,7 +859,9 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
       ? `${baseAppUrl}/${workspaceSlug}/issues/${rootIssue.id}`
       : undefined;
 
-    const context: MulticaIssueContext = {
+    const context: ExternalTaskContext = {
+      provider: 'multica',
+      providerLabel: 'Multica',
       ...(effectiveWorkspaceId === undefined ? {} : { workspaceId: effectiveWorkspaceId }),
       ...(workspaceSlug === undefined ? {} : { workspaceSlug }),
       ...(taskShortId === undefined ? {} : { taskShortId }),
@@ -854,19 +883,25 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
       ...(issueTree === null || issueTree.length === 0 ? {} : { issueTree }),
     };
 
-    const ttl = isCompletedIssue(currentIssue.status, currentIssue.statusCategory)
-      ? ISSUE_DONE_TTL_MS
-      : ISSUE_ACTIVE_TTL_MS;
+    const parentClimbIncomplete =
+      currentIssue.parentIssueId !== undefined && rootIssue.id === currentIssue.id;
+    const ownershipDegraded = hasOwnershipSignals && context.ownership === 'unknown';
+    const ttl =
+      parentClimbIncomplete || ownershipDegraded
+        ? DEGRADED_CONTEXT_TTL_MS
+        : isCompletedIssue(currentIssue.status, currentIssue.statusCategory)
+          ? ISSUE_DONE_TTL_MS
+          : ISSUE_ACTIVE_TTL_MS;
     this.setCached(this.contextCache, cacheKey, context, ttl);
     return context;
   }
 
   private async enrichIssueTreeOwnership(
-    issueTree: readonly MulticaIssueNode[] | null,
+    issueTree: readonly ExternalTaskNode[] | null,
     knownIssues: ReadonlyMap<string, ParsedIssueRecord>,
     effectiveWorkspaceId: string | undefined,
     ctx: OwnershipResolutionContext,
-  ): Promise<readonly MulticaIssueNode[] | null> {
+  ): Promise<readonly ExternalTaskNode[] | null> {
     if (issueTree === null || issueTree.length === 0) {
       return issueTree;
     }
@@ -1142,7 +1177,7 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
   private async getIssueTree(
     rootIssue: ParsedIssueRecord,
     workspaceId: string | undefined,
-  ): Promise<readonly MulticaIssueNode[] | null> {
+  ): Promise<readonly ExternalTaskNode[] | null> {
     const key = `${workspaceId ?? ''}::${rootIssue.id}`;
     const cached = this.getCached(this.treeCache, key);
     if (cached !== undefined) {
@@ -1153,7 +1188,7 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
       return await existing;
     }
 
-    const promise = (async (): Promise<readonly MulticaIssueNode[] | null> => {
+    const promise = (async (): Promise<readonly ExternalTaskNode[] | null> => {
       try {
         const args = ['issue', 'tree', rootIssue.id];
         if (workspaceId !== undefined) {
@@ -1239,6 +1274,6 @@ export class MulticaIssueResolver implements MulticaIssueResolverPort {
 
 export function createMulticaIssueResolver(
   options?: MulticaIssueResolverOptions,
-): MulticaIssueResolverPort {
+): ExternalTaskResolverPort {
   return new MulticaIssueResolver(options);
 }

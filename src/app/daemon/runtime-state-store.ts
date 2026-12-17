@@ -30,6 +30,7 @@ export interface RuntimeStateSnapshot {
   readonly savedAt: number;
   readonly sessions: Record<string, PersistedRuntimeSessionEntry>;
   readonly dismissedCompletedWorkspaces: Record<string, number>;
+  readonly pinnedWorkspaceIds?: readonly string[];
 }
 
 export interface RuntimeStateInput {
@@ -37,6 +38,7 @@ export interface RuntimeStateInput {
   readonly savedAt?: number;
   readonly sessions: Readonly<Record<string, PersistedRuntimeSessionEntry>>;
   readonly dismissedCompletedWorkspaces: Readonly<Record<string, number>>;
+  readonly pinnedWorkspaceIds?: readonly string[];
 }
 
 export interface RuntimeStateStoreOptions {
@@ -70,6 +72,23 @@ function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function sanitizePinnedWorkspaceIds(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const entry of raw) {
+    const clean = nonEmptyString(entry);
+    if (clean === undefined || seen.has(clean)) {
+      continue;
+    }
+    seen.add(clean);
+    ids.push(clean);
+  }
+  return ids.length > 0 ? ids : undefined;
 }
 
 function sanitizeTerminalHint(raw: unknown): TerminalRoutingHint | undefined {
@@ -263,6 +282,8 @@ export class RuntimeStateStore {
       }
     }
 
+    const pinnedWorkspaceIds = sanitizePinnedWorkspaceIds(root.pinnedWorkspaceIds);
+
     const savedAt =
       typeof root.savedAt === 'number' && Number.isFinite(root.savedAt) ? root.savedAt : 0;
 
@@ -271,6 +292,7 @@ export class RuntimeStateStore {
       savedAt,
       sessions,
       dismissedCompletedWorkspaces,
+      ...(pinnedWorkspaceIds === undefined ? {} : { pinnedWorkspaceIds }),
     };
   }
 
@@ -290,6 +312,8 @@ export class RuntimeStateStore {
       }
     }
 
+    const pinnedWorkspaceIds = sanitizePinnedWorkspaceIds(input.pinnedWorkspaceIds);
+
     const savedAt =
       typeof input.savedAt === 'number' && Number.isFinite(input.savedAt)
         ? input.savedAt
@@ -300,6 +324,7 @@ export class RuntimeStateStore {
       savedAt,
       sessions,
       dismissedCompletedWorkspaces,
+      ...(pinnedWorkspaceIds === undefined ? {} : { pinnedWorkspaceIds }),
     };
   }
 

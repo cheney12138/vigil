@@ -462,32 +462,75 @@ function countAgyImageMedia(rawMedia: unknown): number {
   return count;
 }
 
+const MESSAGE_BLOCK_START_RE = /(?:^|\r?\n)\[Message\]\s+([^\r\n]*?)\bcontent=/gu;
+const SWARM_ASSIGNMENT_HEADER_RE =
+  /^\s*(?:You have just started\.\s*)?Your assignment\s*\(recorded on the board as #\d+\s+for\s+@([^\s):]+)\)\s*:\s*/iu;
+
+interface ParentWakeupDetail {
+  readonly text: string;
+  readonly workerName?: string;
+}
+
+function stripSwarmAssignmentHeader(text: string): {
+  readonly workerName?: string;
+  readonly body: string;
+} {
+  const match = SWARM_ASSIGNMENT_HEADER_RE.exec(text);
+  if (match === null) {
+    return { body: text };
+  }
+  const workerName = match[1]?.trim();
+  const body = text.slice(match[0].length).trimStart();
+  return {
+    ...(workerName !== undefined && workerName.length > 0 ? { workerName } : {}),
+    body,
+  };
+}
+
+function extractParentWakeupDetail(
+  content: string,
+  expectedParentId: string,
+): ParentWakeupDetail | undefined {
+  const parentId = expectedParentId.trim();
+  if (parentId.length === 0) return undefined;
+  if (extractFinishedBackgroundTaskId(content) !== undefined) return undefined;
+
+  for (const match of content.matchAll(MESSAGE_BLOCK_START_RE)) {
+    const header = match[1] ?? '';
+    const senderMatch = /\bsender=([^\s\r\n]+)/u.exec(header);
+    const sender = senderMatch?.[1]?.trim();
+    if (sender === undefined || sender !== parentId) continue;
+
+    const bodyStart = (match.index ?? 0) + match[0].length;
+    const rawBody = content.slice(bodyStart);
+    const closeIdx = rawBody.search(
+      /(?:\r?\n)?<\/SYSTEM_MESSAGE>\s*(?=$|The following is a <SYSTEM_MESSAGE>|<SYSTEM_MESSAGE>)/iu,
+    );
+    const unwrapped = closeIdx >= 0 ? rawBody.slice(0, closeIdx) : rawBody;
+    const cleaned = cleanAgyUserContent(unwrapped);
+    const stripped = stripSwarmAssignmentHeader(cleaned);
+    const body = stripped.body.trim();
+    if (isNoisePrompt(body)) continue;
+    return {
+      text: body,
+      ...(stripped.workerName === undefined ? {} : { workerName: stripped.workerName }),
+    };
+  }
+  return undefined;
+}
+
 /**
  * 从子代理的 `SYSTEM_MESSAGE` 中提取父会话 `send_message` 唤醒正文：
  * 格式为 `[Message] ... sender=<id> ... content=<body...>`。
  * 严格门禁：仅当 `sender === expectedParentId` 时返回清洗后的正文，防止主控或无关来源被误切为新轮次。
+ * 若正文为 Swarm 注入样板（`You have just started. Your assignment (recorded on the board as #N for @<name>):`），
+ * 自动剥离固定样板前缀并返回真实任务描述首行。
  */
 export function extractParentWakeupMessage(
   content: string,
   expectedParentId: string,
 ): string | undefined {
-  const parentId = expectedParentId.trim();
-  if (parentId.length === 0) return undefined;
-  if (extractFinishedBackgroundTaskId(content) !== undefined) return undefined;
-  const match = /(?:^|\r?\n)\[Message\]\s+([^\r\n]*?)\bcontent=([\s\S]*)/u.exec(content);
-  if (match === null) return undefined;
-  const header = match[1] ?? '';
-  const senderMatch = /\bsender=([^\s\r\n]+)/u.exec(header);
-  const sender = senderMatch?.[1]?.trim();
-  if (sender === undefined || sender !== parentId) return undefined;
-
-  const rawBody = match[2] ?? '';
-  const closeIdx = rawBody.search(
-    /(?:\r?\n)?<\/SYSTEM_MESSAGE>\s*(?=$|The following is a <SYSTEM_MESSAGE>|<SYSTEM_MESSAGE>)/iu,
-  );
-  const unwrapped = closeIdx >= 0 ? rawBody.slice(0, closeIdx) : rawBody;
-  const cleaned = cleanAgyUserContent(unwrapped);
-  return isNoisePrompt(cleaned) ? undefined : cleaned;
+  return extractParentWakeupDetail(content, expectedParentId)?.text;
 }
 
 // ============================================================================
@@ -563,6 +606,7 @@ export class AntigravityTranscriptParser {
 
   private sessionId: string;
   private parentSessionId: string | undefined;
+  private swarmWorkerName: string | undefined;
   private cwd: string;
   private previousFactId: string | null = null;
   private lastTs = 0;
@@ -587,6 +631,10 @@ export class AntigravityTranscriptParser {
 
   get knownCwd(): string {
     return this.cwd;
+  }
+
+  get detectedWorkerName(): string | undefined {
+    return this.swarmWorkerName;
   }
 
   get lastTimestamp(): number {
@@ -816,9 +864,12 @@ export class AntigravityTranscriptParser {
           return { events, warnings };
         }
         if (this.parentSessionId !== undefined) {
-          const wakeupText = extractParentWakeupMessage(content, this.parentSessionId);
-          if (wakeupText !== undefined) {
-            this.emitUserPrompt(stepBase, ts, wakeupText, events);
+          const wakeup = extractParentWakeupDetail(content, this.parentSessionId);
+          if (wakeup !== undefined) {
+            if (wakeup.workerName !== undefined && this.swarmWorkerName === undefined) {
+              this.swarmWorkerName = wakeup.workerName;
+            }
+            this.emitUserPrompt(stepBase, ts, wakeup.text, events);
           }
         }
         return { events, warnings };

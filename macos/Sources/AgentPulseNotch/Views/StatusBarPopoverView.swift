@@ -73,6 +73,7 @@ struct StatusBarLiveBanner: Equatable, Sendable {
 
 struct StatusBarPopoverActions {
     var onToggleNotch: () -> Void
+    var onToggleDoNotDisturb: () -> Void
     var onOpenExperience: () -> Void
     var onOpenLegacyAudit: () -> Void
     var onOpenImmuneReady: () -> Void
@@ -95,6 +96,7 @@ struct StatusBarPopoverActions {
 
     init(
         onToggleNotch: @escaping () -> Void = {},
+        onToggleDoNotDisturb: @escaping () -> Void = {},
         onOpenExperience: @escaping () -> Void = {},
         onOpenLegacyAudit: @escaping () -> Void = {},
         onOpenImmuneReady: @escaping () -> Void = {},
@@ -116,6 +118,7 @@ struct StatusBarPopoverActions {
         onQuit: @escaping () -> Void = {}
     ) {
         self.onToggleNotch = onToggleNotch
+        self.onToggleDoNotDisturb = onToggleDoNotDisturb
         self.onOpenExperience = onOpenExperience
         self.onOpenLegacyAudit = onOpenLegacyAudit
         self.onOpenImmuneReady = onOpenImmuneReady
@@ -208,7 +211,7 @@ struct StatusBarPopoverView: View {
     }
 
     private var completedWorkspaceCount: Int {
-        store.workspaces.filter { !$0.isBusy }.count
+        store.clearableCompletedWorkspaceCount
     }
 
     private var activePendingCount: Int {
@@ -228,9 +231,16 @@ struct StatusBarPopoverView: View {
     }
 
     static func resolveExperienceBadge(for store: PulseStore) -> (text: String, tint: Color, fill: Color) {
-        if store.retrospectivePendingItemCount > 0 {
+        if let ablation = store.contextAblationSnapshot, ablation.zombieCount > 0 {
             return (
-                "\(store.retrospectivePendingItemCount) 待审",
+                "\(ablation.zombieCount) 项闲置",
+                PulsePalette.amber,
+                PulsePalette.amber.opacity(0.16)
+            )
+        }
+        if let ablation = store.contextAblationSnapshot, ablation.mechanicalCandidateCount > 0 {
+            return (
+                "\(ablation.mechanicalCandidateCount) 条可转",
                 PulsePalette.sky,
                 PulsePalette.sky.opacity(0.16)
             )
@@ -297,22 +307,25 @@ struct StatusBarPopoverView: View {
     }
 
     private var experienceSubtitle: String {
-        if store.retrospectivePendingItemCount > 0 {
-            return "项目复盘 · \(store.retrospectivePendingItemCount) 条待审"
+        if let ablation = store.contextAblationSnapshot, ablation.zombieCount > 0 {
+            return "长期未用技能可归档"
+        }
+        if let ablation = store.contextAblationSnapshot, ablation.mechanicalCandidateCount > 0 {
+            return "文档条款可转为硬拦截"
         }
         if store.unreadDistillCandidateCount > 0 {
             return "有新规则待审阅"
         }
-        if !store.assetCandidates.isEmpty {
-            return "经验提取 · \(store.assetCandidates.count) 条待审"
+        if !store.legacyAssetAuditFindings.isEmpty {
+            return "冗余规则 · 建议复检清理"
         }
         if !store.pendingWorkflowRecommendations.isEmpty && !store.isJitTriggerSnoozed(.workflowRecommendation) {
-            return "工作流建议 · 点击查看"
+            return "协作习惯 · 点击查看"
         }
         if store.activeDistilledRuleCount > 0 {
-            return "项目复盘 · 已启用 \(store.activeDistilledRuleCount) 条"
+            return "已启用 \(store.activeDistilledRuleCount) 条 · 冗余清理"
         }
-        return "项目深度复盘 · 已启用规则"
+        return "冗余技能清理与已启用规则"
     }
 
     private var safetyBadge: (text: String, tint: Color, fill: Color) {
@@ -821,31 +834,34 @@ struct StatusBarPopoverView: View {
         let guardBadge = safetyBadge
         let auditBadge = costAuditBadge
 
-        let notchSubtitle: String = {
-            if store.isExpanded {
-                return "已展开"
+        let isDnd = store.isDoNotDisturbEnabled
+        let dndSubtitle: String = {
+            if isDnd {
+                return "已暂隐 · 仍保留审批"
             }
             if busyWorkspaceCount > 0 {
                 return "运行中 · \(busyWorkspaceCount) 个项目"
             }
-            return "当前空闲"
+            return "灵动岛正常显示"
         }()
 
         return LazyVGrid(columns: columns, spacing: 8) {
             StatusBarQuickCard(
-                icon: "macwindow.on.rectangle",
-                iconTint: PulsePalette.sky,
-                title: store.isExpanded ? "收起灵动岛" : "展开灵动岛",
-                subtitle: notchSubtitle,
-                badgeText: toggleNotchShortcutLabel,
-                badgeTint: PulsePalette.sky,
-                badgeFill: PulsePalette.sky.opacity(0.14),
-                isPrimaryAccent: true,
-                isMonospaceBadge: true,
-                action: actions.onToggleNotch
+                icon: isDnd ? "moon.fill" : "moon",
+                iconTint: isDnd ? PulsePalette.amber : PulsePalette.secondaryText,
+                title: isDnd ? "免打扰中" : "免打扰",
+                subtitle: dndSubtitle,
+                badgeText: isDnd ? "已开启" : "未开启",
+                badgeTint: isDnd ? PulsePalette.amber : PulsePalette.metaText,
+                badgeFill: isDnd ? PulsePalette.amber.opacity(0.16) : Color.white.opacity(0.055),
+                isPrimaryAccent: isDnd,
+                accentColor: PulsePalette.amber,
+                isMonospaceBadge: false,
+                action: actions.onToggleDoNotDisturb
             )
 
-            let hasPendingWorkflowRec = store.retrospectivePendingItemCount == 0
+            let hasPendingWorkflowRec = (store.contextAblationSnapshot?.zombieCount ?? 0) == 0
+                && (store.contextAblationSnapshot?.mechanicalCandidateCount ?? 0) == 0
                 && store.unreadDistillCandidateCount == 0
                 && store.assetCandidates.isEmpty
                 && store.legacyAssetAuditFindings.isEmpty
@@ -859,7 +875,7 @@ struct StatusBarPopoverView: View {
                 iconTint: (store.unreadDistillCandidateCount > 0 || firstRecommendedPlaybookId != nil)
                     ? PulsePalette.sky
                     : PulsePalette.bodyText,
-                title: "规则与经验",
+                title: "规则与清理",
                 subtitle: experienceSubtitle,
                 badgeText: expBadge.text,
                 badgeTint: expBadge.tint,
@@ -879,7 +895,7 @@ struct StatusBarPopoverView: View {
                 icon: "checkmark.shield",
                 iconTint: activePendingCount > 0 ? PulsePalette.amber : (isSafetyGuardActive ? PulsePalette.emerald : PulsePalette.secondaryText),
                 title: "安全拦截",
-                subtitle: "命令拦截与审批记录",
+                subtitle: "防浪费与命令拦截",
                 badgeText: guardBadge.text,
                 badgeTint: guardBadge.tint,
                 badgeFill: guardBadge.fill,
@@ -891,7 +907,7 @@ struct StatusBarPopoverView: View {
             StatusBarQuickCard(
                 icon: "flame",
                 iconTint: PulsePalette.warn,
-                title: "省时防浪费",
+                title: "耗能与换窗",
                 subtitle: "Token 消耗与耗时",
                 badgeText: auditBadge.text,
                 badgeTint: auditBadge.tint,
@@ -933,11 +949,11 @@ struct StatusBarPopoverView: View {
                 action: actions.onClearCompleted
             )
 
-            // 2. AI 工具接入
+            // 2. 工具与运行
             StatusBarMenuRow(
                 id: "data_sources",
                 icon: "cable.connector",
-                title: "AI 工具接入",
+                title: "工具与运行",
                 isDisabled: false,
                 hoveredRowId: $hoveredRowId,
                 trailing: {
@@ -1155,6 +1171,7 @@ private struct StatusBarQuickCard: View {
     let badgeTint: Color
     let badgeFill: Color
     let isPrimaryAccent: Bool
+    var accentColor: Color = PulsePalette.sky
     let isMonospaceBadge: Bool
     let action: () -> Void
 
@@ -1163,10 +1180,10 @@ private struct StatusBarQuickCard: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: StatusBarPopoverLayout.cardCornerRadius, style: .continuous)
         let baseFill = isPrimaryAccent
-            ? PulsePalette.sky.opacity(isHovered ? 0.16 : 0.10)
+            ? accentColor.opacity(isHovered ? 0.16 : 0.10)
             : Color.white.opacity(isHovered ? 0.085 : 0.045)
         let borderColor = isPrimaryAccent
-            ? PulsePalette.sky.opacity(isHovered ? 0.38 : 0.24)
+            ? accentColor.opacity(isHovered ? 0.38 : 0.24)
             : Color.white.opacity(isHovered ? 0.16 : 0.085)
 
         Button(action: action) {

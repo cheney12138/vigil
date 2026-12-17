@@ -89,57 +89,152 @@ public struct NotchShape: Shape {
     }
 }
 
-// MARK: - Palette（深黑磨砂物理刘海感）
+/// 精确截取 `NotchShape` 底部左右超椭圆弯角半腰之间的底缘轮廓，整体上移 `0.5pt` 置于外轮廓内侧，
+/// 供 `NotchRootView` 直接 `.stroke(..., style: StrokeStyle(lineWidth: 1.0, lineCap: .round))`，零 `.mask` / 零 `.blur`。
+public struct NotchBottomRimShape: Shape {
+    public var topEarWidth: CGFloat
+    public var bottomRadius: CGFloat
+
+    public init(
+        topEarWidth: CGFloat = NotchShape.collapsedEarWidth,
+        bottomRadius: CGFloat = NotchShape.collapsedCornerRadius
+    ) {
+        self.topEarWidth = topEarWidth
+        self.bottomRadius = bottomRadius
+    }
+
+    public var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(topEarWidth, bottomRadius) }
+        set {
+            topEarWidth = newValue.first
+            bottomRadius = newValue.second
+        }
+    }
+
+    public func path(in rect: CGRect) -> Path {
+        let width = max(rect.width, 0.001)
+        let height = max(rect.height, 0.001)
+        let ear = min(max(topEarWidth, 0), width / 4, height / 2)
+        let radius = min(max(bottomRadius, 0), max(0, (width - ear * 2) / 2), max(0, height - ear))
+        let cornerK: CGFloat = 0.62
+        let baseY = rect.maxY - min(0.5, height * 0.25)
+
+        var path = Path()
+        guard radius > 0.5 else {
+            path.move(to: CGPoint(x: rect.minX + ear, y: baseY))
+            path.addLine(to: CGPoint(x: rect.maxX - ear, y: baseY))
+            return path
+        }
+
+        // De Casteljau 细分：t = 0.345 时恰好落在 x ≈ topEarWidth + bottomRadius * 0.45 弯角半腰
+        let tSplit: CGFloat = 0.345
+        let leftCurve = Self.splitCubicBezier(
+            p0: CGPoint(x: rect.minX + ear + radius, y: baseY),
+            p1: CGPoint(x: rect.minX + ear + radius * (1 - cornerK), y: baseY),
+            p2: CGPoint(x: rect.minX + ear, y: baseY - radius * (1 - cornerK)),
+            p3: CGPoint(x: rect.minX + ear, y: baseY - radius),
+            t: tSplit
+        )
+        let rightCurve = Self.splitCubicBezier(
+            p0: CGPoint(x: rect.maxX - ear - radius, y: baseY),
+            p1: CGPoint(x: rect.maxX - ear - radius * (1 - cornerK), y: baseY),
+            p2: CGPoint(x: rect.maxX - ear, y: baseY - radius * (1 - cornerK)),
+            p3: CGPoint(x: rect.maxX - ear, y: baseY - radius),
+            t: tSplit
+        )
+
+        path.move(to: leftCurve.p3)
+        path.addCurve(to: leftCurve.p0, control1: leftCurve.p2, control2: leftCurve.p1)
+        path.addLine(to: rightCurve.p0)
+        path.addCurve(to: rightCurve.p3, control1: rightCurve.p1, control2: rightCurve.p2)
+        return path
+    }
+
+    private static func splitCubicBezier(
+        p0: CGPoint,
+        p1: CGPoint,
+        p2: CGPoint,
+        p3: CGPoint,
+        t: CGFloat
+    ) -> (p0: CGPoint, p1: CGPoint, p2: CGPoint, p3: CGPoint) {
+        let q0 = lerp(p0, p1, t)
+        let q1 = lerp(p1, p2, t)
+        let q2 = lerp(p2, p3, t)
+        let r0 = lerp(q0, q1, t)
+        let r1 = lerp(q1, q2, t)
+        let s0 = lerp(r0, r1, t)
+        return (p0, q0, r0, s0)
+    }
+
+    private static func lerp(_ a: CGPoint, _ b: CGPoint, _ t: CGFloat) -> CGPoint {
+        CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+    }
+}
+
+// MARK: - Palette（C · Silk Horizon 绸光浮层：物理纯黑底座 + 冷调空气微面）
 
 enum PulsePalette {
-    /// 健康：Apple systemGreen dark（克制高对比，不刺眼）
-    static let emerald = Color(agentPulseHex: 0x30D158)
+    /// 健康：清润翡翠绿（低刺眼度，与冷调绸光融合）
+    static let emerald = Color(agentPulseHex: 0x34D399)
     /// 待确认暖金（去掉刺眼荧光橙感，专用于等待用户确认授权/回答问题）
     static let amber = Color(agentPulseHex: 0xE8B04B)
     /// 温和提示色（低饱和暖香槟/柔沙金，专用于未跑编译/测试、轻度关注等温和提示）
-    static let warn = Color(agentPulseHex: 0xCEB682)
+    static let warn = Color(agentPulseHex: 0xD1B884)
     /// 告警：Apple systemRed dark（利落珊瑚红）
     static let coral = Color(agentPulseHex: 0xFF6961)
-    /// 次要强调：Apple systemCyan/Blue dark
-    static let sky = Color(agentPulseHex: 0x64D2FF)
-    /// 次要强调：Apple systemPurple dark
-    static let violet = Color(agentPulseHex: 0xBF5AF2)
+    /// 次要强调：Silk Horizon 空气冰蓝（比高饱和荧光蓝更轻盈耐看）
+    static let sky = Color(agentPulseHex: 0x7DD3FC)
+    /// 次要强调：柔雾淡紫（降低刺眼荧光感）
+    static let violet = Color(agentPulseHex: 0xB794F6)
 
-    /// 主底色（与物理刘海同色，保证融合）
+    /// 主底色（与 MacBook 物理刘海同色，保证 XDR 屏无缝融合）
     static let island = Color.black
-    /// 一级可读白字（仅用于卡片主标题 / 选中 Tab 等第一焦点）
-    static let primaryText = Color.white.opacity(0.96)
-    /// 正文与列表主行（克制退后，不与主标题 0.96 争抢亮度）
-    static let bodyText = Color.white.opacity(0.84)
+    /// 一级可读白字（微冷调象牙白，仅用于主标题与选中 Tab）
+    static let primaryText = Color(agentPulseHex: 0xF2F5FA)
+    /// 正文与列表主行（与主标题拉开清晰灰阶层级，减少压迫感）
+    static let bodyText = Color(agentPulseHex: 0xEBF0F8).opacity(0.78)
     /// 次级灰（分区头 / 副行 / 标签）
-    static let secondaryText = Color.white.opacity(0.60)
+    static let secondaryText = Color(agentPulseHex: 0xDCE4F2).opacity(0.56)
     /// 可读元数据底线（OLED 纯黑底保证可读对比度）
-    static let metaText = Color.white.opacity(0.52)
+    static let metaText = Color(agentPulseHex: 0xDCE4F2).opacity(0.46)
     /// 三级灰（仅用于 `·` 分隔符与装饰性小图标，勿用于可读文案）
-    static let tertiaryText = Color.white.opacity(0.36)
-    /// 1px 细腻描边
-    static let hairline = Color.white.opacity(0.085)
-    /// 卡片填充（沉稳深曜石层）
-    static let cardFill = Color.white.opacity(0.042)
+    static let tertiaryText = Color(agentPulseHex: 0xDCE4F2).opacity(0.30)
+    /// 1px 细腻描边（冷调轻雾）
+    static let hairline = Color(agentPulseHex: 0xE2EAF8).opacity(0.07)
+    /// 卡片填充（无框轻空气浮面）
+    static let cardFill = Color(agentPulseHex: 0xEBF2FF).opacity(0.026)
+    /// 运行中主卡浮面（比静态稍亮一点点，不靠硬边框区分）
+    static let cardFillRunning = Color(agentPulseHex: 0xEBF2FF).opacity(0.036)
     /// 卡片填充（选中 / 悬停）
-    static let cardFillStrong = Color.white.opacity(0.09)
+    static let cardFillStrong = Color(agentPulseHex: 0xEBF2FF).opacity(0.08)
+    /// Silk 子区极轻空气面（默认 2.4%，悬停微亮至 4.6%，零硬描边）
+    static let silkSubFill = Color(agentPulseHex: 0xEBF2FF).opacity(0.024)
+    static let silkSubFillHover = Color(agentPulseHex: 0xEBF2FF).opacity(0.048)
+    /// Silk 轻浮抬面（审批卡 / 顶部轻横幅，配合左侧 2pt 语义竖线取代整圈硬框）
+    static let silkElevatedFill = Color(agentPulseHex: 0xEBF2FF).opacity(0.036)
+    /// Silk 顶栏无框空气滑块胶囊
+    static let silkSliderFill = Color(agentPulseHex: 0xEBF2FF).opacity(0.082)
+    /// Silk 外壳极细冷调轻边
+    static let silkShellBorder = Color(agentPulseHex: 0xE2EAF8).opacity(0.075)
+    /// Silk 深墨底（DAG 节点 / 代码命令块）
+    static let silkInk = Color(agentPulseHex: 0x0C0E13)
     /// 素白主按钮上的深墨前景色（统一替代零散的 0x0B0D12 / 0x071018 / 0x0A1018）
     static let darkButtonLabel = Color(agentPulseHex: 0x0B0D12)
     /// 柔和灰绿（用于已验真/已审阅类低干扰提示，替代各文件重复定义）
     static let mutedSage = Color(agentPulseHex: 0x7FA896)
     /// 浮层 / 引导气泡 / Toast 中性暗曜石底
-    static let elevatedSurface = Color(agentPulseHex: 0x12151C)
+    static let elevatedSurface = Color(agentPulseHex: 0x11141B)
 }
 
-/// 全灵动岛统一动效 Token（收口散落的 12+ 套 spring 与多档 easeOut 参数）。
+/// 全灵动岛统一动效 Token（C · Silk Horizon：轻羽空气缓出，190ms 利落回吸，零拖泥带水）。
 enum NotchMotion {
-    static let hover: Animation = .easeOut(duration: 0.14)
-    static let press: Animation = .spring(response: 0.18, dampingFraction: 0.84)
-    static let stateChange: Animation = .spring(response: 0.24, dampingFraction: 0.88)
-    static let panelExpand: Animation = .spring(response: 0.36, dampingFraction: 0.84)
-    static let panelCollapse: Animation = .spring(response: 0.20, dampingFraction: 0.92)
-    static let drawerCollapseFade: Animation = .easeOut(duration: 0.10)
-    static let contentResize: Animation = .spring(response: 0.22, dampingFraction: 0.92)
+    static let hover: Animation = .easeOut(duration: 0.15)
+    static let press: Animation = .spring(response: 0.16, dampingFraction: 0.84)
+    static let stateChange: Animation = .spring(response: 0.28, dampingFraction: 0.88)
+    static let panelExpand: Animation = .spring(response: 0.40, dampingFraction: 0.86)
+    static let panelCollapse: Animation = .spring(response: 0.19, dampingFraction: 0.94)
+    static let drawerCollapseFade: Animation = .easeOut(duration: 0.09)
+    static let contentResize: Animation = .spring(response: 0.26, dampingFraction: 0.90)
 }
 
 /// 灵动岛统一 6 级整数 pt 字阶（彻底消除 `.5pt` 碎片与 `<= 8pt` 不可读文字）。
@@ -313,35 +408,47 @@ struct BreathingDot: View {
             }
         }
         .frame(width: halo, height: halo)
-        .onAppear {
-            updateBreathing(style: effectiveStyle)
-        }
-        .onChange(of: effectiveStyle) { _, newStyle in
-            updateBreathing(style: newStyle)
-        }
-        .onChange(of: reduceMotion) { _, _ in
-            updateBreathing(style: effectiveStyle)
+        .task(id: effectiveStyle) {
+            var resetTx = Transaction()
+            resetTx.disablesAnimations = true
+            withTransaction(resetTx) {
+                breathing = false
+            }
+            guard effectiveStyle == .calmBreath || effectiveStyle == .urgentBreath else {
+                return
+            }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            let duration = effectiveStyle == .urgentBreath ? 1.25 : 2.2
+            withAnimation(.easeOut(duration: duration).repeatForever(autoreverses: false)) {
+                breathing = true
+            }
         }
     }
 
     private func breathingDot(halo: CGFloat) -> some View {
         let isUrgent = effectiveStyle == .urgentBreath
-        let haloOpacityMin = isUrgent ? 0.14 : 0.18
-        let haloOpacityMax = isUrgent ? 0.95 : 0.85
-        let coreScaleMax: CGFloat = isUrgent ? 1.15 : 1.08
-        let coreScaleMin: CGFloat = isUrgent ? 0.84 : 0.88
-        let staticHaloOpacity = showsCalmStaticHalo ? 0.24 : 0
+        let staticHaloOpacity = showsCalmStaticHalo ? 0.28 : 0
 
         return ZStack {
-            Circle()
-                .fill(color.opacity(isUrgent ? 0.38 : 0.30))
-                .frame(width: halo, height: halo)
-                .scaleEffect(effectiveStyle == .still ? (showsCalmStaticHalo ? 0.78 : 0.42) : (breathing ? 1.04 : 0.42))
-                .opacity(effectiveStyle == .still ? staticHaloOpacity : (breathing ? haloOpacityMin : haloOpacityMax))
+            if effectiveStyle == .still {
+                Circle()
+                    .stroke(color.opacity(staticHaloOpacity), lineWidth: 1.0)
+                    .frame(width: halo * 0.84, height: halo * 0.84)
+            } else {
+                // C · Silk Horizon 细腻同心呼吸环：纯 1pt 细线外扩消隐（零 blur / 零糊团光晕）
+                Circle()
+                    .stroke(color, lineWidth: isUrgent ? 1.1 : 1.0)
+                    .frame(width: halo, height: halo)
+                    .scaleEffect(breathing ? 1.18 : 0.42)
+                    .opacity(breathing ? 0.0 : (isUrgent ? 0.68 : 0.52))
+                    .id(effectiveStyle)
+            }
+
             Circle()
                 .fill(color)
                 .frame(width: diameter, height: diameter)
-                .scaleEffect(effectiveStyle == .still ? 1.0 : (breathing ? coreScaleMax : coreScaleMin))
+                .scaleEffect(1.0)
         }
     }
 
@@ -385,38 +492,27 @@ struct BreathingDot: View {
         let opacity = peakOpacity * (1.0 - eased)
         return (scale, opacity)
     }
-
-    private func updateBreathing(style: MotionStyle) {
-        guard !reduceMotion else {
-            withAnimation(.linear(duration: 0)) {
-                breathing = false
-            }
-            return
-        }
-        switch style {
-        case .calmBreath:
-            breathing = false
-            withAnimation(.easeInOut(duration: 1.20).repeatForever(autoreverses: true)) {
-                breathing = true
-            }
-        case .urgentBreath:
-            breathing = false
-            withAnimation(.easeInOut(duration: 0.52).repeatForever(autoreverses: true)) {
-                breathing = true
-            }
-        case .still, .bounce:
-            withAnimation(.linear(duration: 0)) {
-                breathing = false
-            }
-        }
-    }
 }
 
-/// 1px 细腻分隔线。
+/// 两侧渐隐发丝线（C · Silk Horizon：替代整条死硬灰线，视觉重量骤降）。
 struct Hairline: View {
+    var opacity: Double = 1.0
+    var height: CGFloat = 0.75
+
     var body: some View {
         Rectangle()
-            .fill(PulsePalette.hairline)
-            .frame(height: 0.75)
+            .fill(
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0.0),
+                        .init(color: PulsePalette.hairline.opacity(opacity), location: 0.12),
+                        .init(color: PulsePalette.hairline.opacity(opacity), location: 0.88),
+                        .init(color: .clear, location: 1.0),
+                    ],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+            .frame(height: height)
     }
 }

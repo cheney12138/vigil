@@ -436,7 +436,11 @@ describe('Phase 4B Harness Workshop Backend', () => {
 
     const initial = service.getSnapshot();
     expect(initial.status).toBe('idle');
-    expect(initial.playbooks).toHaveLength(4);
+    expect(initial.playbooks).toHaveLength(2);
+    expect(initial.playbooks.map((p) => p.id)).toEqual([
+      'small-task-fast-path',
+      'disjoint-parallel-subagents',
+    ]);
     expect(initial.playbooks[0]?.agents).toHaveLength(7);
     expect(initial.playbooks[0]?.agents.some((ag) => ag.sourceId === 'antigravity')).toBe(true);
     expect(initial.playbooks[0]?.agents[0]?.rulePreview.length).toBeGreaterThan(0);
@@ -447,7 +451,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(ready.status).toBe('ready');
     expect(ready.scannedSessions).toBe(0);
     expect(ready.errorMessage).toBeUndefined();
-    expect(ready.playbooks).toHaveLength(4);
+    expect(ready.playbooks).toHaveLength(2);
     for (const pb of ready.playbooks) {
       expect(pb.evidenceReady).toBe(false);
       expect(pb.agents).toHaveLength(7);
@@ -505,11 +509,11 @@ describe('Phase 4B Harness Workshop Backend', () => {
     const recorder = new SqliteHarnessAdoptionRecorder({ dbPath });
     const registry = createTestRegistry(home, { adoptionRecorder: recorder });
 
-    // Enable claude-code pack so disk state + adoption event exist
+    // Enable claude-code disjoint-parallel-subagents so disk state + adoption event exist
     const enableRes = await registry.applyControl({
       sourceId: 'claude-code',
       op: 'set_harness_playbook',
-      playbookId: 'checklist-anchoring',
+      playbookId: 'disjoint-parallel-subagents',
       enabled: true,
     });
     expect(enableRes.ok).toBe(true);
@@ -546,11 +550,12 @@ describe('Phase 4B Harness Workshop Backend', () => {
         inputTokens: 30_000,
       });
 
-      // Seed 2 M-scale episodes AFTER adoption (planned, no rework, verified pass, faster)
+      // Seed 2 M-scale episodes AFTER adoption (disjoint subagent, no rework, verified pass, faster)
       seedEpisode(store, 'after-m1', adoptedAt + 10_000, {
         agent: 'claude',
         files: ['/repo/src/d1.ts', '/repo/src/d2.ts', '/repo/src/d3.ts'],
         planned: true,
+        usedSubagent: true,
         rework: false,
         verifiedPass: true,
         durationMs: 36_000,
@@ -560,6 +565,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
         agent: 'claude',
         files: ['/repo/src/e1.ts', '/repo/src/e2.ts', '/repo/src/e3.ts'],
         planned: true,
+        usedSubagent: true,
         rework: false,
         verifiedPass: true,
         durationMs: 36_000,
@@ -606,61 +612,45 @@ describe('Phase 4B Harness Workshop Backend', () => {
     const claudeMRow = snapshot.matrix.find((r) => r.agent === 'claude' && r.scale === 'M');
     expect(claudeMRow).toBeDefined();
     expect(claudeMRow?.sampleCount).toBe(5);
-    expect(claudeMRow?.parallelizableRate).toBe(1);
+    expect(claudeMRow?.parallelizableRate).toBeCloseTo(0.6, 5);
     expect(claudeMRow?.medianSpeedup).toBeGreaterThan(1.5);
     expect(claudeMRow?.medianTokensPerFile).toBe(10_000);
     expect(claudeMRow?.verifiedPassRate).toBeCloseTo(0.4, 5);
 
-    // Playbook evidence & human-readable copy checks
-    const checklistPb = snapshot.playbooks.find((p) => p.id === 'checklist-anchoring')!;
-    expect(checklistPb.evidenceReady).toBe(true);
-    expect(checklistPb.evidenceSummary).toContain('先列清单');
-    expect(checklistPb.evidenceSummary).toContain('返工率');
-    expect(checklistPb.painPointHeadline).toContain('返工率可从 100% 降至 0%');
-    expect(checklistPb.whyRecommended).toContain('Claude Code');
-    expect(checklistPb.whyRecommended).not.toMatch(/M\/L|DAG|S 桶/);
-    expect(checklistPb.cases).toHaveLength(3);
-    expect(checklistPb.cases?.[0]?.projectName).toBe('demo');
-    expect(checklistPb.cases?.[0]?.highlightTag).toContain('返工');
-    expect(JSON.stringify(checklistPb.cases)).not.toContain('/repo/src/');
+    // Playbook evidence & human-readable copy checks (converged to 2 pure soft habits)
+    expect(snapshot.playbooks).toHaveLength(2);
 
     const parallelPb = snapshot.playbooks.find((p) => p.id === 'disjoint-parallel-subagents')!;
     expect(parallelPb.evidenceReady).toBe(true);
     expect(parallelPb.evidenceSummary).toContain('互不相干的文件');
     expect(parallelPb.evidenceSummary).toContain('提速');
     expect(parallelPb.painPointHeadline).toContain('彼此无依赖');
-    expect(parallelPb.whyRecommended).not.toMatch(/DAG|M\/L 桶/);
+    expect(parallelPb.whyRecommended).not.toMatch(/DAG|M\/L|S\s*桶|Playbook/i);
     expect(parallelPb.cases).toHaveLength(3);
     expect(parallelPb.cases?.[0]?.fileGroups?.length).toBeGreaterThanOrEqual(2);
     expect(parallelPb.cases?.[0]?.fileGroups?.flat().every((f) => !f.includes('/'))).toBe(true);
     expect(parallelPb.cases?.[0]?.estimatedSavedLabel).toMatch(/^预计可省 \d+(\.\d+)?[sm]$/);
     expect(JSON.stringify(snapshot.playbooks)).not.toMatch(/\d+ms/);
+    expect(JSON.stringify(snapshot.playbooks)).not.toMatch(/S\s*规模|S\s*桶|M\/L|Playbook/i);
 
     const smallPb = snapshot.playbooks.find((p) => p.id === 'small-task-fast-path')!;
     expect(smallPb.evidenceReady).toBe(true);
-    expect(smallPb.evidenceSummary).toContain('1~2 文件小改');
+    expect(smallPb.evidenceSummary).toContain('1~2 个文件的小改');
     expect(smallPb.painPointHeadline).toContain('1~2 个文件');
 
-    const verifyPb = snapshot.playbooks.find((p) => p.id === 'targeted-verify-first')!;
-    expect(verifyPb.evidenceReady).toBe(true);
-    expect(verifyPb.evidenceSummary).toContain('验真通过率 40%');
-    expect(verifyPb.painPointHeadline).toContain('仅 40% 有通过的验证记录');
-    expect(verifyPb.cases).toHaveLength(3);
-    expect(verifyPb.cases?.[0]?.highlightTag).toContain('未验真');
-    expect(JSON.stringify(verifyPb.cases)).not.toContain('/repo/src/');
-
     // claude-code -> claude A/B evaluation attached accurately
-    const claudeChecklistState = checklistPb.agents.find((a) => a.sourceId === 'claude-code')!;
-    expect(claudeChecklistState.enabled).toBe(true);
-    expect(claudeChecklistState.abStatus).toBe('evaluated');
-    expect(claudeChecklistState.abVerdict).toBe('effective');
-    expect(claudeChecklistState.abSampleProgress).toBe('2/2');
-    expect(claudeChecklistState.abComplianceRate).toBe(1);
-    expect(claudeChecklistState.abNetBenefitScore).toBeGreaterThan(0.3);
-    expect(claudeChecklistState.abRecommendation).toBeTruthy();
+    const claudeParallelState = parallelPb.agents.find((a) => a.sourceId === 'claude-code')!;
+    expect(claudeParallelState.enabled).toBe(true);
+    expect(claudeParallelState.abStatus).toBe('evaluated');
+    expect(claudeParallelState.abVerdict).toBe('effective');
+    expect(claudeParallelState.abSampleProgress).toBe('2/2');
+    expect(claudeParallelState.abComplianceRate).toBe(1);
+    expect(claudeParallelState.abNetBenefitScore).toBeGreaterThan(0.3);
+    expect(claudeParallelState.abRecommendation).toBeTruthy();
+    expect(claudeParallelState.abRecommendation).not.toMatch(/M\/L|S\s*桶|Playbook/i);
 
     // Untracked agent stays untracked
-    const codexState = checklistPb.agents.find((a) => a.sourceId === 'codex')!;
+    const codexState = parallelPb.agents.find((a) => a.sourceId === 'codex')!;
     expect(codexState.enabled).toBe(false);
     expect(codexState.abStatus).toBe('untracked');
 
@@ -768,22 +758,15 @@ describe('Phase 4B Harness Workshop Backend', () => {
     });
 
     const snapshot = await service.refresh();
-    expect(snapshot.playbooks).toHaveLength(4);
-    expect(snapshot.recommendationCount).toBe(4);
-
-    const checklistPb = snapshot.playbooks.find((p) => p.id === 'checklist-anchoring')!;
-    expect(checklistPb.whyRecommended).toContain('Antigravity');
-    expect(checklistPb.whyRecommended).toContain('Pi');
-    expect(checklistPb.whyRecommended).toContain('Claude Code');
-    expect(checklistPb.agents.find((a) => a.sourceId === 'pi')?.recommended).toBe(true);
-    expect(checklistPb.agents.find((a) => a.sourceId === 'claude-code')?.recommended).toBe(true);
-    expect(checklistPb.agents.find((a) => a.sourceId === 'codex')?.recommended).toBeUndefined();
+    expect(snapshot.playbooks).toHaveLength(2);
+    expect(snapshot.recommendationCount).toBe(2);
 
     const parallelPb = snapshot.playbooks.find((p) => p.id === 'disjoint-parallel-subagents')!;
     expect(parallelPb.whyRecommended).toContain('Pi');
     expect(parallelPb.whyRecommended).toContain('独占文件列表');
     expect(parallelPb.agents.find((a) => a.sourceId === 'pi')?.recommendReason).toContain('文件互斥约束');
     expect(parallelPb.agents.find((a) => a.sourceId === 'claude-code')?.recommended).toBe(true);
+    expect(parallelPb.agents.find((a) => a.sourceId === 'codex')?.recommended).toBeUndefined();
 
     const smallPb = snapshot.playbooks.find((p) => p.id === 'small-task-fast-path')!;
     expect(smallPb.whyRecommended).toContain('倍');
@@ -792,21 +775,12 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(smallPb.cases?.[0]?.summary).toContain('slow_');
     expect(smallPb.agents.find((a) => a.sourceId === 'claude-code')?.recommended).toBe(true);
 
-    const verifyPb = snapshot.playbooks.find((p) => p.id === 'targeted-verify-first')!;
-    expect(verifyPb.painPointHeadline).toContain('仅 0% 有通过的验证记录');
-    expect(verifyPb.agents.find((a) => a.sourceId === 'pi')?.recommended).toBe(true);
-    expect(verifyPb.agents.find((a) => a.sourceId === 'pi')?.recommendReason).toContain(
-      '仅 0% 有通过的验证记录',
-    );
-    expect(verifyPb.agents.find((a) => a.sourceId === 'claude-code')?.recommended).toBe(true);
-    expect(verifyPb.agents.find((a) => a.sourceId === 'codex')?.recommended).toBeUndefined();
-
     // Privacy: no user prompts and no local directory prefixes leaked in cases/snapshot
     const serialized = JSON.stringify(snapshot);
     expect(serialized).not.toContain('CONFIDENTIAL_PROMPT');
     expect(serialized).not.toContain('/Users/secret/');
 
-    // Enable small-task-fast-path for claude-code -> recommendationCount drops from 4 to 3
+    // Enable small-task-fast-path for claude-code -> recommendationCount drops from 2 to 1
     await registry.applyControl({
       sourceId: 'claude-code',
       op: 'set_harness_playbook',
@@ -814,7 +788,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
       enabled: true,
     });
     const synced = service.syncLocalPlaybookStates();
-    expect(synced.recommendationCount).toBe(3);
+    expect(synced.recommendationCount).toBe(1);
   });
 
   it('7. refresh({ forceSync: true }) invokes syncBeforeAudit before async auditRunner & CLI runner', async () => {
@@ -896,22 +870,22 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(cliSnapshot.scannedSessions).toBe(3);
   });
 
-  it('8. maps independent PlaybookAdoptionEvaluations without cross-playbook contamination, suppresses ghost warnings, and emits actionable warning fields', async () => {
+  it('8. maps independent PlaybookAdoptionEvaluations, suppresses negative-score rollback warnings & jargon, and emits actionable non-negative warnings', async () => {
     const home = await makeTempDir();
     const dbPath = path.join(home, '.smartflow', 'trace.db');
     const store = new SqliteTraceStore(dbPath);
     store.close();
 
     const enabledMap = new Map<string, HarnessPlaybookId[]>([
-      ['claude-code', ['checklist-anchoring']],
-      ['pi', ['checklist-anchoring', 'small-task-fast-path']],
-      ['codex', ['disjoint-parallel-subagents', 'targeted-verify-first']],
+      ['claude-code', ['disjoint-parallel-subagents']],
+      ['pi', ['disjoint-parallel-subagents', 'small-task-fast-path']],
+      ['codex', ['disjoint-parallel-subagents']],
     ]);
 
     const playbookEvaluations: PlaybookAdoptionEvaluation[] = [
       {
         agent: 'claude',
-        playbookId: 'checklist-anchoring',
+        playbookId: 'disjoint-parallel-subagents',
         isActive: true,
         adoptedAt: 1000,
         disabledAt: null,
@@ -922,43 +896,44 @@ describe('Phase 4B Harness Workshop Backend', () => {
         beforeSampleCount: 7,
         complianceRate: 0.8,
         complianceDelta: 0.4,
-        netBenefitScore: -0.25,
-        warnings: ['采纳后返工率上升'],
-        recommendation: '建议撤回阶段清单',
+        netBenefitScore: -0.0529,
+        evidenceSummary: '返工 +12%、单文件耗时 +15%',
+        warnings: ['Playbook disjoint-parallel-subagents M/L 净收益分为 -0.0529（<-0.05），采纳后返工/纠偏或耗时出现退化。'],
+        recommendation: 'M/L 净收益为负，建议调高触发门槛或回退/卸载该 Playbook。',
       },
       // Inactive in DB: must emit zero ghost warning
       {
         agent: 'codex',
-        playbookId: 'checklist-anchoring',
+        playbookId: 'disjoint-parallel-subagents',
         isActive: false,
         adoptedAt: 1000,
         disabledAt: 2000,
         status: 'evaluated',
-        verdict: 'rollback_recommended',
+        verdict: 'low_compliance',
         minSamples: 5,
         afterSampleCount: 6,
         beforeSampleCount: 7,
-        complianceRate: 0.7,
-        complianceDelta: 0.3,
-        netBenefitScore: -0.2,
+        complianceRate: 0.1,
+        complianceDelta: -0.1,
+        netBenefitScore: 0,
         warnings: ['已关闭规则的幽灵告警'],
         recommendation: '已关闭',
       },
       // Active in DB but not enabled on disk: must emit zero ghost warning
       {
         agent: 'workbuddy',
-        playbookId: 'checklist-anchoring',
+        playbookId: 'disjoint-parallel-subagents',
         isActive: true,
         adoptedAt: 1000,
         disabledAt: null,
         status: 'evaluated',
-        verdict: 'rollback_recommended',
+        verdict: 'low_compliance',
         minSamples: 5,
         afterSampleCount: 6,
         beforeSampleCount: 7,
-        complianceRate: 0.7,
-        complianceDelta: 0.3,
-        netBenefitScore: -0.2,
+        complianceRate: 0.1,
+        complianceDelta: -0.1,
+        netBenefitScore: 0,
         warnings: ['磁盘未开启规则的幽灵告警'],
         recommendation: '不应出现',
       },
@@ -978,7 +953,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
         complianceDelta: null,
         netBenefitScore: -0.1,
         warnings: ['S 桶单文件耗时上升 40%'],
-        recommendation: '建议开启小活护栏',
+        recommendation: '建议收紧 S 桶 1~2 文件复杂度下限，避免小活过度仪式感。',
       },
       // pi tighten_small_task_floor with small-task-fast-path ALREADY enabled -> rollback_playbook
       {
@@ -995,44 +970,26 @@ describe('Phase 4B Harness Workshop Backend', () => {
         complianceRate: 0.6,
         complianceDelta: null,
         netBenefitScore: -0.1,
-        warnings: ['已开护栏仍变慢'],
-        recommendation: '建议撤回',
+        warnings: ['S 桶已开护栏仍变慢'],
+        recommendation: 'S 桶单文件耗时出现退化，建议收紧小任务快车道阈值。',
       },
-      // active codex targeted-verify-first rollback_recommended -> emits warning with playbookId
+      // active codex low_compliance -> emits warning with playbookId
       {
         agent: 'codex',
-        playbookId: 'targeted-verify-first',
+        playbookId: 'disjoint-parallel-subagents',
         isActive: true,
         adoptedAt: 1000,
         disabledAt: null,
         status: 'evaluated',
-        verdict: 'rollback_recommended',
+        verdict: 'low_compliance',
         minSamples: 5,
         afterSampleCount: 5,
         beforeSampleCount: 5,
-        complianceRate: 0.4,
-        complianceDelta: 0.1,
-        netBenefitScore: -0.15,
-        warnings: ['采纳后仍未显著提升验真率'],
-        recommendation: '建议回退',
-      },
-      // inactive pi targeted-verify-first -> must be suppressed
-      {
-        agent: 'pi',
-        playbookId: 'targeted-verify-first',
-        isActive: false,
-        adoptedAt: 1000,
-        disabledAt: 2000,
-        status: 'evaluated',
-        verdict: 'rollback_recommended',
-        minSamples: 5,
-        afterSampleCount: 5,
-        beforeSampleCount: 5,
-        complianceRate: 0.2,
-        complianceDelta: null,
-        netBenefitScore: -0.2,
-        warnings: ['已关闭精准校验的幽灵告警'],
-        recommendation: '已关闭',
+        complianceRate: 0.15,
+        complianceDelta: -0.1,
+        netBenefitScore: 0,
+        warnings: ['Playbook disjoint-parallel-subagents 遵循率低'],
+        recommendation: 'M/L 规则遵循率低于阈值，建议精简规则位置。',
       },
     ];
 
@@ -1097,24 +1054,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
       ],
       topUnplannedReworkEpisodes: [],
       topSmallTaskOverheadEpisodes: [],
-      topUnverifiedMutationEpisodes: [
-        {
-          episodeId: 'ep-unverified-1',
-          sessionId: 'codex:ep-unverified-1',
-          agent: 'codex',
-          projectKey: 'vigil',
-          scale: 'M',
-          mutatedFileCount: 4,
-          reworkCount: 2,
-          durationMs: 12_500,
-          touchedFiles: [
-            '/Users/secret/work/a.ts',
-            '/Users/secret/work/b.ts',
-            '/Users/secret/work/c.ts',
-            '/Users/secret/work/d.ts',
-          ],
-        },
-      ],
+      topUnverifiedMutationEpisodes: [],
       abReport: {
         minSamples: 5,
         trackedAgents: 3,
@@ -1132,16 +1072,18 @@ describe('Phase 4B Harness Workshop Backend', () => {
     });
 
     const snapshot = await service.refresh();
+    expect(snapshot.playbooks).toHaveLength(2);
 
-    // Independent per-playbook A/B state (claude has checklist-anchoring evaluated, disjoint-parallel-subagents untracked!)
-    const checklistClaude = snapshot.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+    // Independent per-playbook A/B state
+    const parallelClaude = snapshot.playbooks
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'claude-code')!;
-    expect(checklistClaude.abStatus).toBe('evaluated');
-    expect(checklistClaude.abVerdict).toBe('rollback_recommended');
-    expect(checklistClaude.abSampleProgress).toBe('6/5');
-    expect(checklistClaude.abComplianceRate).toBe(0.8);
-    expect(checklistClaude.abBeforeComplianceRate).toBe(0.4);
+    expect(parallelClaude.abStatus).toBe('evaluated');
+    expect(parallelClaude.abVerdict).toBe('rollback_recommended');
+    expect(parallelClaude.abSampleProgress).toBe('6/5');
+    expect(parallelClaude.abComplianceRate).toBe(0.8);
+    expect(parallelClaude.abBeforeComplianceRate).toBe(0.4);
+    expect(parallelClaude.abRecommendation).not.toMatch(/M\/L|S\s*桶|Playbook|-0\.0529/i);
 
     // When complianceDelta is null (no baseline), abBeforeComplianceRate must be omitted
     const piFastPath = snapshot.playbooks
@@ -1150,6 +1092,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(piFastPath.abComplianceRate).toBe(0.6);
     expect(piFastPath.abBeforeComplianceRate).toBeUndefined();
     expect('abBeforeComplianceRate' in piFastPath).toBe(false);
+    expect(piFastPath.abRecommendation).not.toMatch(/S\s*桶|M\/L|Playbook/i);
 
     const parallelPbCases = snapshot.playbooks
       .find((p) => p.id === 'disjoint-parallel-subagents')!
@@ -1158,40 +1101,42 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(parallelPbCases[0]?.estimatedSavedLabel).toBe('预计可省 18.0s');
     expect(parallelPbCases[1]?.estimatedSavedLabel).toBeUndefined();
 
-    const parallelClaude = snapshot.playbooks
-      .find((p) => p.id === 'disjoint-parallel-subagents')!
-      .agents.find((a) => a.sourceId === 'claude-code')!;
-    expect(parallelClaude.abStatus).toBe('untracked');
+    const smallCodex = snapshot.playbooks
+      .find((p) => p.id === 'small-task-fast-path')!
+      .agents.find((a) => a.sourceId === 'codex')!;
+    expect(smallCodex.abStatus).toBe('untracked');
 
-    // Zero ghost warnings for inactive codex checklist-anchoring, inactive pi targeted-verify-first, or un-enabled workbuddy
+    // rollback_recommended (netBenefitScore < -0.05) must NOT generate ab_rollback_recommended warning insights
     const warnings = snapshot.insights.filter((i) => i.severity === 'warning');
-    expect(warnings.some((w) => w.agent === 'codex' && w.playbookId === 'checklist-anchoring')).toBe(false);
-    expect(warnings.some((w) => w.agent === 'pi' && w.playbookId === 'targeted-verify-first')).toBe(false);
+    expect(warnings.some((w) => w.kind === 'ab_rollback_recommended')).toBe(false);
+    expect(warnings.some((w) => w.agent === 'claude-code' && w.playbookId === 'disjoint-parallel-subagents')).toBe(false);
     expect(warnings.some((w) => w.agent === 'workbuddy')).toBe(false);
 
-    const codexVerifyRollback = warnings.find(
-      (w) => w.agent === 'codex' && w.playbookId === 'targeted-verify-first',
-    );
-    expect(codexVerifyRollback).toBeDefined();
-    expect(codexVerifyRollback?.actionType).toBe('rollback_playbook');
+    // Zero internal jargon across all user-facing copy fields in playbooks & insights
+    const userFacingTexts = [
+      ...snapshot.playbooks.flatMap((pb) => [
+        pb.title,
+        pb.subtitle,
+        pb.mechanism,
+        pb.evidenceSummary,
+        pb.painPointHeadline ?? '',
+        pb.whyRecommended ?? '',
+        ...pb.agents.flatMap((ag) => [
+          ag.recommendReason ?? '',
+          ag.abEvidenceSummary ?? '',
+          ag.abRecommendation ?? '',
+        ]),
+      ]),
+      ...snapshot.insights.flatMap((ins) => [ins.title, ins.summary]),
+    ];
+    for (const text of userFacingTexts) {
+      expect(text).not.toMatch(/S\s*桶|S\s*规模|M\/L|Playbook|-0\.0529/i);
+    }
 
-    const verifyCases = snapshot.playbooks
-      .find((p) => p.id === 'targeted-verify-first')!
-      .cases!;
-    expect(verifyCases).toHaveLength(1);
-    expect(verifyCases[0]?.summary).toContain('改了 4 个文件');
-    expect(verifyCases[0]?.summary).toContain('a.ts、b.ts、c.ts 等');
-    expect(verifyCases[0]?.summary).toContain('12.5s');
-    expect(JSON.stringify(verifyCases)).not.toContain('/Users/secret/');
-    expect(JSON.stringify(verifyCases)).not.toMatch(/\d+ms/);
-
-    // Note: claude small-task-fast-path wasn't enabled on disk, so only active+enabled insights appear
-    const claudeRollback = warnings.find(
-      (w) => w.agent === 'claude-code' && w.playbookId === 'checklist-anchoring',
+    const codexLowCompliance = warnings.find(
+      (w) => w.agent === 'codex' && w.playbookId === 'disjoint-parallel-subagents',
     );
-    expect(claudeRollback).toBeDefined();
-    expect(claudeRollback?.actionType).toBe('rollback_playbook');
-    expect(claudeRollback?.actionLabel).toBe('一键撤回');
+    expect(codexLowCompliance?.kind).toBe('ab_low_compliance');
 
     const piGuardAlreadyEnabled = warnings.find(
       (w) => w.agent === 'pi' && w.playbookId === 'small-task-fast-path',
@@ -1201,10 +1146,10 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(piGuardAlreadyEnabled?.actionLabel).toBe('一键撤回');
 
     // Now test tighten_small_task_floor on an active playbook when small-task-fast-path is NOT enabled on disk
-    enabledMap.set('claude-code', ['checklist-anchoring']);
+    enabledMap.set('claude-code', ['disjoint-parallel-subagents']);
     playbookEvaluations[3] = {
       ...playbookEvaluations[3]!,
-      playbookId: 'checklist-anchoring',
+      playbookId: 'disjoint-parallel-subagents',
       verdict: 'tighten_small_task_floor',
     };
     const snapshot2 = await service.refresh();
@@ -1214,11 +1159,11 @@ describe('Phase 4B Harness Workshop Backend', () => {
         w.kind === 'ab_tighten_small_task_floor',
     );
     expect(claudeTighten).toBeDefined();
-    expect(claudeTighten?.playbookId).toBe('checklist-anchoring');
+    expect(claudeTighten?.playbookId).toBe('disjoint-parallel-subagents');
     expect(claudeTighten?.actionType).toBe('enable_small_task_guard');
     expect(claudeTighten?.actionLabel).toBe('开启小活护栏');
 
-    // Disabling checklist-anchoring on disk immediately removes the warning on syncLocalPlaybookStates()
+    // Disabling disjoint-parallel-subagents on disk immediately removes the warning on syncLocalPlaybookStates()
     enabledMap.set('claude-code', []);
     const afterToggle = service.syncLocalPlaybookStates();
     expect(afterToggle.insights.some((w) => w.agent === 'claude-code')).toBe(false);
@@ -1324,11 +1269,11 @@ describe('Phase 4B Harness Workshop Backend', () => {
     });
     expect(failRes.ok).toBe(false);
 
-    // Enable checklist-anchoring -> appended to bottom, so pinned=false
+    // Enable disjoint-parallel-subagents -> appended to bottom, so pinned=false
     await registry.applyControl({
       sourceId: 'codex',
       op: 'set_harness_playbook',
-      playbookId: 'checklist-anchoring',
+      playbookId: 'disjoint-parallel-subagents',
       enabled: true,
     });
     expect(isHarnessPackPinnedToTopSync(codexPath)).toBe(false);
@@ -1369,7 +1314,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
           playbookEvaluations: [
             {
               agent: 'codex',
-              playbookId: 'checklist-anchoring',
+              playbookId: 'disjoint-parallel-subagents',
               isActive: true,
               adoptedAt: 1000,
               disabledAt: null,
@@ -1391,10 +1336,10 @@ describe('Phase 4B Harness Workshop Backend', () => {
 
     const snapBeforePromote = await service.refresh();
     const codexBefore = snapBeforePromote.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'codex')!;
     const piDisabled = snapBeforePromote.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'pi')!;
     expect(codexBefore.enabled).toBe(true);
     expect(codexBefore.rulePinnedToTop).toBe(false);
@@ -1460,7 +1405,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
       // Recorded adoption with note: 'promoted_to_top'
       expect(recorded.at(-1)).toEqual({
         agent: 'codex',
-        packVersion: 'v2:checklist-anchoring',
+        packVersion: 'v2:disjoint-parallel-subagents',
         action: 'enabled',
         targetPath: '~/.codex/AGENTS.md',
         note: 'promoted_to_top',
@@ -1469,7 +1414,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
       // HarnessWorkshopService synced rulePinnedToTop=true and broadcast update
       const lastSnap = broadcasts.at(-1)!;
       const codexAfter = lastSnap.playbooks
-        .find((p) => p.id === 'checklist-anchoring')!
+        .find((p) => p.id === 'disjoint-parallel-subagents')!
         .agents.find((a) => a.sourceId === 'codex')!;
       expect(codexAfter.rulePinnedToTop).toBe(true);
 
@@ -1498,7 +1443,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
     await registry.applyControl({
       sourceId: 'claude-code',
       op: 'set_harness_playbook',
-      playbookId: 'checklist-anchoring',
+      playbookId: 'disjoint-parallel-subagents',
       enabled: true,
     });
     await registry.applyControl({
@@ -1532,8 +1477,8 @@ describe('Phase 4B Harness Workshop Backend', () => {
                 sampleCount: 6,
                 planUsageRate: 0,
                 subagentUsageRate: 0,
-                parallelizableRate: 0,
-                medianSpeedupOnParallelizable: null,
+                parallelizableRate: 0.5,
+                medianSpeedupOnParallelizable: 1.5,
                 reworkRate: 0.5,
                 correctionRate: 0,
                 compactionRate: 0,
@@ -1555,7 +1500,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
 
     const initialSnap = await service.refresh();
     const claudeInitial = initialSnap.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'claude-code')!;
     expect(claudeInitial.enabled).toBe(true);
     expect(claudeInitial.recommended).toBe(true);
@@ -1565,12 +1510,12 @@ describe('Phase 4B Harness Workshop Backend', () => {
     await registry.applyControl({
       sourceId: 'claude-code',
       op: 'set_harness_playbook',
-      playbookId: 'checklist-anchoring',
+      playbookId: 'disjoint-parallel-subagents',
       enabled: false,
     });
     const syncedSnap = service.syncLocalPlaybookStates();
     const claudeSynced = syncedSnap.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'claude-code')!;
     expect(claudeSynced.enabled).toBe(false);
     expect(claudeSynced.recommended).toBeUndefined();
@@ -1581,7 +1526,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
     // Subsequent refresh() must keep recommendation suppressed
     const refreshedSnap = await service.refresh();
     const claudeRefreshed = refreshedSnap.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'claude-code')!;
     expect(claudeRefreshed.enabled).toBe(false);
     expect(claudeRefreshed.recommended).toBeUndefined();
@@ -1617,8 +1562,8 @@ describe('Phase 4B Harness Workshop Backend', () => {
               sampleCount: 6,
               planUsageRate: 0,
               subagentUsageRate: 0,
-              parallelizableRate: 0,
-              medianSpeedupOnParallelizable: null,
+              parallelizableRate: 0.5,
+              medianSpeedupOnParallelizable: 1.5,
               reworkRate: 0.6,
               correctionRate: 0,
               compactionRate: 0,
@@ -1652,7 +1597,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
           playbookEvaluations: [
             {
               agent: 'codex',
-              playbookId: 'checklist-anchoring',
+              playbookId: 'disjoint-parallel-subagents',
               isActive: false,
               adoptedAt: 1000,
               disabledAt: 2000,
@@ -1672,14 +1617,14 @@ describe('Phase 4B Harness Workshop Backend', () => {
     });
 
     const snap = await service.refresh();
-    const codexChecklist = snap.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+    const codexParallel = snap.playbooks
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'codex')!;
-    expect(codexChecklist.enabled).toBe(false);
-    expect(codexChecklist.abVerdict).toBe('rollback_recommended');
-    expect(codexChecklist.recommended).toBeUndefined();
-    expect('recommended' in codexChecklist).toBe(false);
-    expect('recommendReason' in codexChecklist).toBe(false);
+    expect(codexParallel.enabled).toBe(false);
+    expect(codexParallel.abVerdict).toBe('rollback_recommended');
+    expect(codexParallel.recommended).toBeUndefined();
+    expect('recommended' in codexParallel).toBe(false);
+    expect('recommendReason' in codexParallel).toBe(false);
     expect(snap.recommendationCount).toBe(0);
 
     // Legacy evaluation fallback also suppresses recommendation on rollback_recommended
@@ -1771,7 +1716,7 @@ describe('Phase 4B Harness Workshop Backend', () => {
 
     const legacySnap = await legacyService.refresh();
     const legacyCodex = legacySnap.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'codex')!;
     expect(legacyCodex.abVerdict).toBe('rollback_recommended');
     expect(legacyCodex.recommended).toBeUndefined();
@@ -1805,8 +1750,8 @@ describe('Phase 4B Harness Workshop Backend', () => {
               sampleCount: 6,
               planUsageRate: 0,
               subagentUsageRate: 0,
-              parallelizableRate: 0,
-              medianSpeedupOnParallelizable: null,
+              parallelizableRate: 0.5,
+              medianSpeedupOnParallelizable: 1.5,
               reworkRate: 0.5,
               correctionRate: 0,
               compactionRate: 0,
@@ -1837,16 +1782,16 @@ describe('Phase 4B Harness Workshop Backend', () => {
     expect(beforeDismiss.recommendationCount).toBe(1);
     expect(
       beforeDismiss.playbooks
-        .find((p) => p.id === 'checklist-anchoring')!
+        .find((p) => p.id === 'disjoint-parallel-subagents')!
         .agents.find((a) => a.sourceId === 'codex')?.recommended,
     ).toBe(true);
 
-    service1.markPlaybookDismissed('codex', 'checklist-anchoring');
+    service1.markPlaybookDismissed('codex', 'disjoint-parallel-subagents');
     expect(existsSync(dismissedStatePath)).toBe(true);
     const persistedJson = JSON.parse(await readFile(dismissedStatePath, 'utf8')) as {
       dismissed: string[];
     };
-    expect(persistedJson.dismissed).toContain('codex::checklist-anchoring');
+    expect(persistedJson.dismissed).toContain('codex::disjoint-parallel-subagents');
 
     const syncedAfterDismiss = service1.syncLocalPlaybookStates();
     expect(syncedAfterDismiss.recommendationCount).toBe(0);
@@ -1861,16 +1806,16 @@ describe('Phase 4B Harness Workshop Backend', () => {
     });
     const afterRestart = await service2.refresh();
     const codexRestarted = afterRestart.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'codex')!;
     expect(codexRestarted.recommended).toBeUndefined();
     expect(afterRestart.recommendationCount).toBe(0);
 
     // Clearing dismissal restores recommendation on next refresh
-    service2.clearPlaybookDismissed('codex', 'checklist-anchoring');
+    service2.clearPlaybookDismissed('codex', 'disjoint-parallel-subagents');
     const afterClear = await service2.refresh();
     const codexCleared = afterClear.playbooks
-      .find((p) => p.id === 'checklist-anchoring')!
+      .find((p) => p.id === 'disjoint-parallel-subagents')!
       .agents.find((a) => a.sourceId === 'codex')!;
     expect(codexCleared.recommended).toBe(true);
     expect(afterClear.recommendationCount).toBe(1);
@@ -1882,5 +1827,207 @@ describe('Phase 4B Harness Workshop Backend', () => {
     service2.clearPlaybookDismissed('codex');
     const afterPackClear = await service2.refresh();
     expect(afterPackClear.recommendationCount).toBe(1);
+  });
+
+  it('15. detects outside-fence custom rules, suppresses duplicate recommendations, and updates on syncLocalPlaybookStates', async () => {
+    const home = await makeTempDir('vigil-custom-dedup-');
+    const dbPath = path.join(home, '.smartflow', 'trace.db');
+    const store = new SqliteTraceStore(dbPath);
+    store.close();
+
+    const agyAgentsPath = defaultHarnessPackTargetPath('antigravity', { homeDir: home });
+    await mkdir(path.dirname(agyAgentsPath), { recursive: true });
+    await writeFile(
+      agyAgentsPath,
+      [
+        '# My Rules',
+        '',
+        '- **小活直改**：1~2 个文件确定性小改直接原地完成，不建清单、不派子任务。',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // Codex has only a vigil-managed fence (no outside-fence custom rule)
+    const codexAgentsPath = defaultHarnessPackTargetPath('codex', { homeDir: home });
+    await mkdir(path.dirname(codexAgentsPath), { recursive: true });
+    await writeFile(
+      codexAgentsPath,
+      '<!-- vigil-managed:start v=2 playbooks=disjoint-parallel-subagents -->\n- **子任务分工**：多模块独立改动用 `spawn_agent` 并行派发。\n<!-- vigil-managed:end -->\n',
+      'utf8',
+    );
+
+    const service = new HarnessWorkshopService({
+      dbPath,
+      homeDir: home,
+      minSamples: 5,
+      auditRunner: async () => ({
+        durationMs: 5,
+        days: 30,
+        sinceMs: 0,
+        minSamples: 5,
+        scannedSessions: 12,
+        totalEpisodes: 12,
+        readOnlyEpisodes: 0,
+        mutatingEpisodes: 12,
+        scaleCounts: { S: 12, M: 0, L: 0 },
+        report: {
+          minSamples: 5,
+          matrix: [
+            {
+              agent: 'antigravity',
+              scale: 'S',
+              metrics: {
+                sampleCount: 6,
+                planUsageRate: 0.4,
+                subagentUsageRate: 0,
+                parallelizableRate: 0,
+                medianSpeedupOnParallelizable: null,
+                reworkRate: 0,
+                correctionRate: 0,
+                compactionRate: 0,
+                medianDurationPerFileMs: 1_000,
+                medianTokensPerFile: 500,
+                verifiedPassRate: 1,
+              },
+            },
+            {
+              agent: 'codex',
+              scale: 'S',
+              metrics: {
+                sampleCount: 6,
+                planUsageRate: 0.4,
+                subagentUsageRate: 0,
+                parallelizableRate: 0,
+                medianSpeedupOnParallelizable: null,
+                reworkRate: 0,
+                correctionRate: 0,
+                compactionRate: 0,
+                medianDurationPerFileMs: 1_000,
+                medianTokensPerFile: 500,
+                verifiedPassRate: 1,
+              },
+            },
+          ],
+          internalComparisons: [],
+          insights: [],
+        },
+        topParallelizableEpisodes: [],
+        topUnplannedReworkEpisodes: [],
+        topSmallTaskOverheadEpisodes: [],
+        topUnverifiedMutationEpisodes: [],
+      }),
+    });
+
+    const snap = await service.refresh();
+    const smallPb = snap.playbooks.find((p) => p.id === 'small-task-fast-path')!;
+    const agySmall = smallPb.agents.find((a) => a.sourceId === 'antigravity')!;
+    const codexSmall = smallPb.agents.find((a) => a.sourceId === 'codex')!;
+
+    expect(agySmall.enabled).toBe(false);
+    expect(agySmall.customRuleDetected).toBe(true);
+    expect(agySmall.customRuleExcerpt).toContain('小活直改');
+    expect(agySmall.recommended).toBeUndefined();
+    expect(agySmall.recommendReason).toBeUndefined();
+
+    // Codex did not write custom rule outside fence -> still recommended
+    expect(codexSmall.customRuleDetected).toBeUndefined();
+    expect(codexSmall.recommended).toBe(true);
+    expect(snap.recommendationCount).toBe(1);
+
+    // User adds custom rule to codex AGENTS.md -> syncLocalPlaybookStates immediately suppresses recommendation
+    await writeFile(
+      codexAgentsPath,
+      [
+        '<!-- vigil-managed:start v=2 playbooks=disjoint-parallel-subagents -->',
+        '- **子任务分工**：多模块独立改动用 `spawn_agent` 并行派发。',
+        '<!-- vigil-managed:end -->',
+        '',
+        '- 简单改动直接原地处理，不派子任务。',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const synced = service.syncLocalPlaybookStates();
+    const codexSmallAfter = synced.playbooks
+      .find((p) => p.id === 'small-task-fast-path')!
+      .agents.find((a) => a.sourceId === 'codex')!;
+    expect(codexSmallAfter.customRuleDetected).toBe(true);
+    expect(codexSmallAfter.recommended).toBeUndefined();
+    expect(codexSmallAfter.recommendReason).toBeUndefined();
+    expect(synced.recommendationCount).toBe(0);
+  });
+
+  it('16. silently migrates legacy checklist-anchoring fences once per service instance inside injected homeDir and fails open on I/O errors', async () => {
+    const home = await makeTempDir('vigil-silent-migrate-');
+    const dbPath = path.join(home, '.smartflow', 'missing.db');
+
+    const codexPath = defaultHarnessPackTargetPath('codex', { homeDir: home });
+    const piPath = defaultHarnessPackTargetPath('pi', { homeDir: home });
+    const agyPath = defaultHarnessPackTargetPath('antigravity', { homeDir: home });
+
+    await mkdir(path.dirname(codexPath), { recursive: true });
+    await mkdir(path.dirname(piPath), { recursive: true });
+    await mkdir(path.dirname(agyPath), { recursive: true });
+
+    const userHeader = '# User Rules\n\n- Exact user line.\n\n';
+    const userFooter = '\n- Tail line untouched.\n';
+    await writeFile(
+      codexPath,
+      `${userHeader}<!-- vigil-managed:start v=2 playbooks=checklist-anchoring,small-task-fast-path -->\n## Vigil 效率约定\n\n- **小活直改**：1~2 文件直接原地完成。\n- **阶段清单**：≥3 步建清单。\n<!-- vigil-managed:end -->${userFooter}`,
+      'utf8',
+    );
+    await writeFile(
+      piPath,
+      `${userHeader}<!-- vigil-managed:start v=2 playbooks=checklist-anchoring -->\n## Vigil 效率约定\n\n- **阶段清单**：≥3 步建清单。\n<!-- vigil-managed:end -->\n`,
+      'utf8',
+    );
+    // Simulate I/O error on agyPath by making it a directory -> must fail-open without throwing
+    await mkdir(agyPath, { recursive: true });
+
+    const logs: string[] = [];
+    const service = new HarnessWorkshopService({
+      dbPath,
+      homeDir: home,
+      onLog: (msg) => logs.push(msg),
+    });
+
+    const snap = await service.refresh();
+    expect(snap.status).toBe('ready');
+    expect(logs.some((l) => l.includes('静默清理旧版清单规则失败'))).toBe(true);
+
+    // Codex fence stripped checklist-anchoring while preserving small-task-fast-path & exact user text
+    const nextCodex = await readFile(codexPath, 'utf8');
+    expect(nextCodex).toContain('playbooks=small-task-fast-path -->');
+    expect(nextCodex).not.toContain('checklist-anchoring');
+    expect(nextCodex).not.toContain('阶段清单');
+    expect(nextCodex).toContain('小活直改');
+    expect(nextCodex.startsWith(userHeader)).toBe(true);
+    expect(nextCodex.endsWith(userFooter)).toBe(true);
+
+    // Pi fence only had checklist-anchoring -> entire managed fence removed cleanly
+    const nextPi = await readFile(piPath, 'utf8');
+    expect(nextPi).toBe('# User Rules\n\n- Exact user line.\n');
+    expect(nextPi).not.toContain('vigil-managed');
+
+    // Legacy migration only runs once per instance: re-writing checklist-anchoring won't trigger a second migration on sync/refresh
+    await writeFile(
+      piPath,
+      '<!-- vigil-managed:start v=2 playbooks=checklist-anchoring -->\n- **阶段清单**：keep.\n<!-- vigil-managed:end -->\n',
+      'utf8',
+    );
+    await service.refresh();
+    expect(await readFile(piPath, 'utf8')).toContain('checklist-anchoring');
+
+    // Backward-compatible disable via setHarnessPlaybookEnabled still cleanly removes legacy checklist-anchoring
+    const disabled = await setHarnessPlaybookEnabled({
+      sourceId: 'pi',
+      playbookId: 'checklist-anchoring',
+      enabled: false,
+      targetPath: piPath,
+    });
+    expect(disabled.installed).toBe(false);
+    expect(disabled.changed).toBe(true);
+    expect(existsSync(piPath)).toBe(false);
   });
 });

@@ -209,6 +209,49 @@ describe('RuntimeStateStore 轻量持久化', () => {
       dismissedCompletedWorkspaces: {},
     });
   });
+
+  it('pinnedWorkspaceIds 持久化不受 maxAgeMs 过期清理，且兼容缺失该字段的旧状态文件', async () => {
+    const dir = await makeTempDir('agentpulse-runtime-pins-');
+    const filePath = path.join(dir, 'runtime-sessions.json');
+    let fakeNow = 1_760_000_000_000;
+    const store = new RuntimeStateStore({
+      filePath,
+      debounceMs: 20,
+      now: () => fakeNow,
+    });
+
+    store.flushSave({
+      sessions: {
+        'pi:old': {
+          source: 'pi',
+          lastActivityAt: fakeNow - DEFAULT_RUNTIME_STATE_MAX_AGE_MS - 60_000,
+        },
+      },
+      dismissedCompletedWorkspaces: {},
+      pinnedWorkspaceIds: [' /work/repo-a ', '', 'ext:TRA-1847', '/work/repo-a'],
+    });
+
+    // 即使推进 5 小时，pinnedWorkspaceIds 仍完整保留（不会像 session 一样 30 分钟过期）
+    fakeNow += 5 * 60 * 60 * 1000;
+    const loaded = store.loadFresh();
+    expect(loaded.sessions).toEqual({});
+    expect(loaded.pinnedWorkspaceIds).toEqual(['/work/repo-a', 'ext:TRA-1847']);
+
+    // 旧格式文件不含 pinnedWorkspaceIds 时兼容返回
+    await writeFile(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        savedAt: fakeNow,
+        sessions: {},
+        dismissedCompletedWorkspaces: {},
+      }),
+      'utf8',
+    );
+    const legacyLoaded = store.loadFresh();
+    expect(legacyLoaded.pinnedWorkspaceIds).toBeUndefined();
+    store.dispose();
+  });
 });
 
 describe('UnixSocketClient 健壮性（超长行截断防护 + 首次失败重连）', () => {

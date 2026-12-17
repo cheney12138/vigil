@@ -10,7 +10,18 @@
 // ============================================================================
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,12 +38,16 @@ import {
 import { SqliteTraceStore } from '@smartflow/adapters';
 
 import {
+  detectOutsideFenceCustomHabit,
   isManagedFencePinnedToTop,
+  migrateLegacyFenceStripRetiredPlaybooks,
   parsePlaybooksFromFenceContent,
 } from '../../domain/fence-codec.js';
 import {
+  ACTIVE_HARNESS_PLAYBOOK_IDS,
   HARNESS_PACK_SUPPORTED_SOURCES,
   HARNESS_PLAYBOOK_CATALOG,
+  RETIRED_HARNESS_PLAYBOOK_IDS,
   buildHarnessPlaybookRuleLine,
   harnessPackDisplayPath,
   type HarnessPackSourceId,
@@ -51,10 +66,14 @@ import { normalizeSmartflowAgent } from './harness-adoption-recorder.js';
 
 export interface HarnessWorkshopServiceOptions {
   readonly dbPath?: string;
+  readonly homeDir?: string;
   readonly dismissedStatePath?: string;
   readonly days?: number;
   readonly minSamples?: number;
   readonly cliPath?: string;
+  readonly resolveTargetFilePath?: (
+    sourceId: HarnessPackSourceId,
+  ) => string | undefined;
   readonly auditRunner?: (args: {
     readonly dbPath: string;
     readonly days: number;
@@ -188,9 +207,45 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function resolveDefaultTargetPathForSource(sourceId: HarnessPackSourceId): string {
-  const home = homedir();
+function sanitizeWorkshopCopy(text: string): string {
+  return text
+    .replace(/S\s*桶快车道/gu, '小活直改')
+    .replace(/S\s*桶/gu, '简单小改')
+    .replace(/S\s*规模/gu, '简单小改')
+    .replace(/M\/L\s*净收益/gu, '多文件改动效果')
+    .replace(/M\/L\s*规则/gu, '多文件改动规则')
+    .replace(/M\/L/gu, '多文件改动')
+    .replace(/\bPlaybook\s+[a-z0-9-]+/giu, '该规则')
+    .replace(/\bPlaybook\b/giu, '规则')
+    .replace(/净收益分为\s*-?\d+(?:\.\d+)?(?:\s*[（(][^）)]*[）)])?/gu, '部分指标出现波动')
+    .replace(/净收益为负/gu, '部分指标未达预期')
+    .replace(/正向净收益/gu, '正向效果')
+    .replace(/净收益/gu, '综合效果')
+    .replace(/(^|[^\d])-0\.\d{2,}/gu, '$1指标偏弱')
+    .replace(/[ \t]{2,}/gu, ' ')
+    .trim();
+}
+
+function formatAbRecommendation(
+  rawRecommendation: string,
+  verdict: string,
+  playbookId: HarnessPlaybookId,
+): string {
+  if (verdict === 'rollback_recommended') {
+    return playbookId === 'small-task-fast-path'
+      ? '近期简单小改指标未见明显改善，建议结合实际体验决定是否保留。'
+      : '近期多文件改动指标未见明显改善，建议结合实际体验决定是否保留。';
+  }
+  return sanitizeWorkshopCopy(rawRecommendation);
+}
+
+function resolveTargetPathInHome(
+  sourceId: HarnessPackSourceId,
+  home: string,
+  allowEnvOverrides: boolean,
+): string {
   const envVal = (key: string): string | undefined => {
+    if (!allowEnvOverrides) return undefined;
     const raw = process.env[key]?.trim();
     return raw !== undefined && raw.length > 0 ? raw : undefined;
   };
@@ -212,25 +267,84 @@ function resolveDefaultTargetPathForSource(sourceId: HarnessPackSourceId): strin
   }
 }
 
-function defaultResolvePlaybooksForSource(
-  sourceId: HarnessPackSourceId,
-): readonly HarnessPlaybookId[] {
+function readOptionalFileSync(filePath: string | undefined): string | undefined {
+  if (filePath === undefined || filePath.trim().length === 0) {
+    return undefined;
+  }
   try {
-    const content = readFileSync(resolveDefaultTargetPathForSource(sourceId), 'utf8');
-    return parsePlaybooksFromFenceContent(content);
+    return readFileSync(filePath, 'utf8');
   } catch {
-    return [];
+    return undefined;
   }
 }
 
-function defaultResolveRulePinnedToTopForSource(
-  sourceId: HarnessPackSourceId,
-): boolean {
+function resolveWriteTargetSync(filePath: string): string {
   try {
-    const content = readFileSync(resolveDefaultTargetPathForSource(sourceId), 'utf8');
-    return isManagedFencePinnedToTop(content);
+    const linkStat = lstatSync(filePath);
+    if (linkStat.isSymbolicLink()) {
+      try {
+        return realpathSync(filePath);
+      } catch {
+        const linkTarget = readlinkSync(filePath);
+        return resolve(dirname(filePath), linkTarget);
+      }
+    }
   } catch {
-    return false;
+    // Target does not exist yet
+  }
+  return filePath;
+}
+
+function atomicWriteOrRemovePreservingSymlinkSync(
+  filePath: string,
+  content: string,
+): void {
+  if (content.trim().length === 0) {
+    let isSymlink = false;
+    try {
+      isSymlink = lstatSync(filePath).isSymbolicLink();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return;
+      }
+      throw error;
+    }
+    if (!isSymlink) {
+      try {
+        unlinkSync(filePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw error;
+        }
+      }
+      return;
+    }
+  }
+
+  const targetPath = resolveWriteTargetSync(filePath);
+  mkdirSync(dirname(targetPath), { recursive: true });
+  let existingMode: number | undefined;
+  try {
+    existingMode = statSync(targetPath).mode & 0o777;
+  } catch {
+    // Use default mode
+  }
+
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    writeFileSync(
+      tmpPath,
+      content,
+      existingMode !== undefined ? { encoding: 'utf8', mode: existingMode } : { encoding: 'utf8' },
+    );
+    renameSync(tmpPath, targetPath);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw error;
   }
 }
 
@@ -282,179 +396,6 @@ function computeRecommendationCount(playbooks: readonly HarnessPlaybookItem[]): 
   ).length;
 }
 
-function buildChecklistPlaybookData(
-  audit: AuditHarnessEfficacyResult,
-  days: number,
-  mlByAgent: ReadonlyMap<string, AgentBucketAggregate>,
-): PlaybookDerivedData {
-  const mlCount = audit.scaleCounts.M + audit.scaleCounts.L;
-  const minSamples = audit.minSamples;
-  const sampleProgress = `${mlCount}/${minSamples}`;
-
-  const comparablePlanning = audit.report.internalComparisons.filter(
-    (c: InternalCohortComparison) =>
-      (c.scale === 'M' || c.scale === 'L') &&
-      c.dimension === 'planning' &&
-      c.status === 'comparable',
-  );
-
-  const mlAgents = [...mlByAgent.values()];
-  const overallPlanRate = weightedAgentRate(mlAgents, (a) => a.planUsageRate);
-  const overallReworkRate = weightedAgentRate(mlAgents, (a) => a.reworkRate);
-
-  const refCandidates = mlAgents
-    .filter((a) => a.sampleCount >= minSamples && a.planUsageRate >= 0.3)
-    .sort((a, b) => a.reworkRate - b.reworkRate || b.planUsageRate - a.planUsageRate);
-  const crossRef = refCandidates[0];
-
-  const targetAgents = mlAgents
-    .filter(
-      (a) =>
-        a.sampleCount >= minSamples &&
-        a.planUsageRate < 0.15 &&
-        (a.reworkRate >= 0.15 || a.correctionRate >= 0.25),
-    )
-    .sort((a, b) => b.reworkRate - a.reworkRate || b.correctionRate - a.correctionRate);
-
-  let painPointHeadline = '改 3 个以上文件时先列步骤清单，减少遗漏与返工';
-  let evidenceSummary = `改 3 个以上文件的样本积累中（${mlCount}/${minSamples}）`;
-  let evidenceReady = false;
-
-  if (comparablePlanning.length > 0) {
-    const treatCount = comparablePlanning.reduce((sum, c) => sum + c.treatment.sampleCount, 0);
-    const ctrlCount = comparablePlanning.reduce((sum, c) => sum + c.control.sampleCount, 0);
-    const treatRework =
-      comparablePlanning.reduce(
-        (sum, c) => sum + c.treatment.reworkRate * c.treatment.sampleCount,
-        0,
-      ) / Math.max(1, treatCount);
-    const ctrlRework =
-      comparablePlanning.reduce(
-        (sum, c) => sum + c.control.reworkRate * c.control.sampleCount,
-        0,
-      ) / Math.max(1, ctrlCount);
-    const treatCorr =
-      comparablePlanning.reduce(
-        (sum, c) => sum + c.treatment.correctionRate * c.treatment.sampleCount,
-        0,
-      ) / Math.max(1, treatCount);
-    const ctrlCorr =
-      comparablePlanning.reduce(
-        (sum, c) => sum + c.control.correctionRate * c.control.sampleCount,
-        0,
-      ) / Math.max(1, ctrlCount);
-
-    evidenceReady = true;
-    evidenceSummary = `先列清单（${treatCount} 次）对比直接开改（${ctrlCount} 次）：返工率 ${fmtPct(treatRework)} vs ${fmtPct(ctrlRework)}，纠偏率 ${fmtPct(treatCorr)} vs ${fmtPct(ctrlCorr)}`;
-    if (ctrlRework > treatRework) {
-      painPointHeadline = `多文件任务返工率可从 ${fmtPct(ctrlRework)} 降至 ${fmtPct(treatRework)}`;
-    } else if (ctrlCorr > treatCorr) {
-      painPointHeadline = `多文件任务中途纠偏率可从 ${fmtPct(ctrlCorr)} 降至 ${fmtPct(treatCorr)}`;
-    }
-  } else if (mlCount >= minSamples) {
-    evidenceReady = true;
-    if (crossRef !== undefined && targetAgents.length > 0) {
-      const targetAvgRework = weightedAgentRate(targetAgents, (a) => a.reworkRate);
-      const targetNames = targetAgents.map((a) => displayAgentLabel(a.agent)).join('、');
-      if (targetAvgRework > crossRef.reworkRate) {
-        painPointHeadline = `多文件任务返工率可从 ${fmtPct(targetAvgRework)} 降至 ${fmtPct(crossRef.reworkRate)}`;
-      }
-      evidenceSummary = `${displayAgentLabel(crossRef.agent)} 先列清单返工率 ${fmtPct(crossRef.reworkRate)}，而未列清单的 ${targetNames} 返工率达 ${fmtPct(targetAvgRework)}`;
-    } else {
-      evidenceSummary = `近 ${days} 天改 3 个以上文件共 ${mlCount} 次，清单使用率 ${fmtPct(overallPlanRate)}，返工率 ${fmtPct(overallReworkRate)}`;
-    }
-  }
-
-  let whyRecommended: string;
-  if (mlCount < minSamples) {
-    whyRecommended = `目前改 3 个以上文件的历史样本还较少（${mlCount}/${minSamples}），可先预览规则，继续正常使用后会自动补齐个人对比数据。`;
-  } else {
-    const internalRef = [...comparablePlanning]
-      .filter((c) => c.treatment.reworkRate <= c.control.reworkRate)
-      .sort(
-        (a, b) =>
-          b.control.reworkRate -
-          b.treatment.reworkRate -
-          (a.control.reworkRate - a.treatment.reworkRate),
-      )[0];
-
-    const clauses: string[] = [];
-    if (internalRef !== undefined) {
-      clauses.push(
-        `${displayAgentLabel(internalRef.agent)} 在改 3 个以上文件时先列清单，返工率仅 ${fmtPct(internalRef.treatment.reworkRate)}（不列清单时为 ${fmtPct(internalRef.control.reworkRate)}）`,
-      );
-    } else if (crossRef !== undefined) {
-      clauses.push(
-        `${displayAgentLabel(crossRef.agent)} 在改 3 个以上文件时常用清单（使用率 ${fmtPct(crossRef.planUsageRate)}），返工率仅 ${fmtPct(crossRef.reworkRate)}`,
-      );
-    }
-
-    if (targetAgents.length > 0) {
-      const targetNames = targetAgents.map((a) => displayAgentLabel(a.agent)).join('、');
-      const avgPlan = weightedAgentRate(targetAgents, (a) => a.planUsageRate);
-      const avgRework = weightedAgentRate(targetAgents, (a) => a.reworkRate);
-      const planPhrase = avgPlan < 0.005 ? '为 0%' : `仅 ${fmtPct(avgPlan)}`;
-      clauses.push(
-        `${targetNames} 目前在同类多文件任务中清单使用率${planPhrase}，返工率达到 ${fmtPct(avgRework)}`,
-      );
-    }
-
-    if (clauses.length > 0) {
-      whyRecommended = `${clauses.join('；而 ')}。先列清 3~8 步计划再动手，能显著减少改漏和半路返工。`;
-    } else {
-      whyRecommended = `近 ${days} 天改 3 个以上文件的任务共 ${mlCount} 次，当前整体清单使用率为 ${fmtPct(overallPlanRate)}、返工率 ${fmtPct(overallReworkRate)}。在多文件改动前先列步骤清单并实时更新进度，有助于稳住修改质量。`;
-    }
-  }
-
-  const cases: HarnessPlaybookCaseDto[] = audit.topUnplannedReworkEpisodes
-    .slice(0, 3)
-    .map((ep) => {
-      const reworkText =
-        ep.reworkCount > 0 ? `中途返工 ${ep.reworkCount} 次` : '中途被用户纠偏';
-      return {
-        id: ep.episodeId,
-        agent: displayAgentLabel(ep.agent),
-        projectName: displayProjectName(ep.projectKey),
-        occurredAt: ep.startedAt,
-        summary: `修改了 ${ep.uniqueMutatedFiles.length} 个文件（${summarizeFiles(ep.uniqueMutatedFiles)}），未先列步骤清单，${reworkText}`,
-        highlightTag: ep.reworkCount > 0 ? `返工 ${ep.reworkCount} 次` : '中途纠偏',
-      };
-    });
-
-  const recommendBySource = new Map<HarnessPackSourceId, AgentRecommendInfo>();
-  for (const sourceId of HARNESS_PACK_SUPPORTED_SOURCES) {
-    const stats = mlByAgent.get(normalizeSmartflowAgent(sourceId));
-    if (
-      stats !== undefined &&
-      stats.sampleCount >= minSamples &&
-      stats.planUsageRate < 0.15 &&
-      (stats.reworkRate >= 0.15 || stats.correctionRate >= 0.25)
-    ) {
-      const planText =
-        stats.planUsageRate < 0.005
-          ? '大活从未使用清单'
-          : `清单使用率 ${fmtPct(stats.planUsageRate)}`;
-      const issueText =
-        stats.reworkRate >= 0.15
-          ? `返工率 ${fmtPct(stats.reworkRate)}`
-          : `纠偏率 ${fmtPct(stats.correctionRate)}`;
-      recommendBySource.set(sourceId, {
-        recommended: true,
-        recommendReason: `${planText} · ${issueText}`,
-      });
-    }
-  }
-
-  return {
-    evidenceSummary,
-    evidenceReady,
-    sampleProgress,
-    painPointHeadline,
-    whyRecommended,
-    cases,
-    recommendBySource,
-  };
-}
 
 interface ParallelAnomalyInfo {
   readonly agent: string;
@@ -607,17 +548,17 @@ function buildParallelPlaybookData(
     ) {
       recommendBySource.set(sourceId, {
         recommended: true,
-        recommendReason: `${fmtPct(stats.parallelizableRate)} 大活可并行 · 当前并行率 ${fmtPct(stats.subagentUsageRate)}`,
+        recommendReason: `${fmtPct(stats.parallelizableRate)} 多文件改动可并行 · 当前并行率 ${fmtPct(stats.subagentUsageRate)}`,
       });
     }
   }
 
   return {
-    evidenceSummary,
+    evidenceSummary: sanitizeWorkshopCopy(evidenceSummary),
     evidenceReady,
     sampleProgress,
-    painPointHeadline,
-    whyRecommended,
+    painPointHeadline: sanitizeWorkshopCopy(painPointHeadline),
+    whyRecommended: sanitizeWorkshopCopy(whyRecommended),
     cases,
     recommendBySource,
   };
@@ -690,14 +631,14 @@ function buildSmallTaskPlaybookData(
   if (sCount < minSamples) {
     evidenceSummary =
       tightenAgents.length > 0
-        ? `改 1~2 个文件的小活样本积累中（${sCount}/${minSamples}，${tightenAgents.join('、')} 出现小活变慢预警）`
+        ? `改 1~2 个文件的小活样本积累中（${sCount}/${minSamples}，${tightenAgents.join('、')} 出现简单小改变慢预警）`
         : `改 1~2 个文件的小活样本积累中（${sCount}/${minSamples}）`;
   } else {
     evidenceReady = true;
     evidenceSummary =
       tightenAgents.length > 0
-        ? `近 ${days} 天共 ${sCount} 次 1~2 文件小改${durText}，${tightenAgents.join('、')} 出现过度列清单或派子任务导致变慢，建议开启防拖慢护栏`
-        : `近 ${days} 天共 ${sCount} 次 1~2 文件小改${durText}，保持直接原地完成可守住极速响应`;
+        ? `近 ${days} 天共 ${sCount} 次 1~2 个文件的小改${durText}，${tightenAgents.join('、')} 在简单小改时存在额外拆解步骤导致变慢，建议开启小活直改`
+        : `近 ${days} 天共 ${sCount} 次 1~2 个文件的小改${durText}，保持直接原地完成可守住极速响应`;
   }
 
   const overheadRatio = computeSmallTaskOverheadRatio(audit.report.internalComparisons);
@@ -705,13 +646,13 @@ function buildSmallTaskPlaybookData(
   if (overheadRatio !== null && overheadRatio >= 1.3) {
     whyRecommended = `实测改 1~2 个文件的小活时，如果额外建清单或派子任务，平均耗时反而高出约 ${overheadRatio.toFixed(1)} 倍；这条规则用于守住简单修改的极速响应。`;
   } else if (sCount < minSamples) {
-    whyRecommended = `目前 1~2 个文件的小改样本还较少（${sCount}/${minSamples}），建议在开启大活规则时同步启用本护栏，避免小改动也触发繁琐流程。`;
+    whyRecommended = `目前 1~2 个文件的小改样本还较少（${sCount}/${minSamples}），建议在开启多文件规则时同步启用本规则，避免小改动也触发繁琐流程。`;
   } else {
     whyRecommended =
-      '改 1~2 个文件的确定性小活如果也套用大活流程，会凭空多出建清单与派子任务的等待耗时；这条护栏规则让小改继续原地秒回。';
+      '改 1~2 个文件的确定性小活如果也套用复杂流程，会凭空多出建清单与派子任务的等待耗时；这条规则让小改继续原地秒回。';
   }
   if (tightenAgents.length > 0) {
-    whyRecommended += ` 另外，${tightenAgents.join('、')} 已触发小活变慢预警，建议保持或立即开启本护栏。`;
+    whyRecommended += ` 另外，${tightenAgents.join('、')} 已触发简单小改变慢预警，建议保持或立即开启小活直改。`;
   }
 
   const cases: HarnessPlaybookCaseDto[] = audit.topSmallTaskOverheadEpisodes
@@ -749,7 +690,7 @@ function buildSmallTaskPlaybookData(
     if (ev?.isActive && ev.verdict === 'tighten_small_task_floor') {
       recommendBySource.set(sourceId, {
         recommended: true,
-        recommendReason: '触发小活变慢预警 · 建议开启防过度仪式护栏',
+        recommendReason: '简单小改耗时偏高 · 建议开启小活直改',
       });
     } else if (
       sStats !== undefined &&
@@ -759,105 +700,22 @@ function buildSmallTaskPlaybookData(
       const rate = Math.min(1, sStats.planUsageRate + sStats.subagentUsageRate);
       recommendBySource.set(sourceId, {
         recommended: true,
-        recommendReason: `${fmtPct(rate)} 小活触发了大活流程 · 建议加护栏`,
+        recommendReason: `${fmtPct(rate)} 简单小改触发了复杂流程 · 建议开启小活直改`,
       });
     } else if (hasBigTask && !enabledSelf) {
       recommendBySource.set(sourceId, {
         recommended: true,
-        recommendReason: '已开启大活策略 · 建议配套护栏防小活变慢',
+        recommendReason: '已开启多文件策略 · 建议配套小活直改防变慢',
       });
     }
   }
 
   return {
-    evidenceSummary,
+    evidenceSummary: sanitizeWorkshopCopy(evidenceSummary),
     evidenceReady,
     sampleProgress,
-    painPointHeadline,
-    whyRecommended,
-    cases,
-    recommendBySource,
-  };
-}
-
-function deriveTargetedVerifyData(
-  audit: AuditHarnessEfficacyResult,
-  days: number,
-  mlByAgent: ReadonlyMap<string, AgentBucketAggregate>,
-): PlaybookDerivedData {
-  const mlCount = audit.scaleCounts.M + audit.scaleCounts.L;
-  const minSamples = audit.minSamples;
-  const sampleProgress = `${mlCount}/${minSamples}`;
-
-  const mlAgents = [...mlByAgent.values()];
-  const avgVerifiedPass = weightedAgentRate(mlAgents, (a) => a.verifiedPassRate);
-  const avgReworkRate = weightedAgentRate(mlAgents, (a) => a.reworkRate);
-  const evidenceReady = mlCount >= minSamples;
-
-  const painPointHeadline =
-    evidenceReady && avgVerifiedPass < 0.5
-      ? `多文件改完直接交差，近期仅 ${fmtPct(avgVerifiedPass)} 有通过的验证记录`
-      : '在多文件改动后把局部单测与类型检查前移，减少交付后返工';
-
-  const evidenceSummary = evidenceReady
-    ? `近 ${days} 天改 3 个以上文件共 ${mlCount} 次，改后验真通过率 ${fmtPct(avgVerifiedPass)}、返工率 ${fmtPct(avgReworkRate)}`
-    : `改 3 个以上文件的样本积累中（${mlCount}/${minSamples}）`;
-
-  const lowVerifyAgents = mlAgents
-    .filter((a) => a.sampleCount >= minSamples && a.verifiedPassRate < 0.35)
-    .sort((a, b) => a.verifiedPassRate - b.verifiedPassRate);
-
-  let whyRecommended: string;
-  if (!evidenceReady) {
-    whyRecommended = `目前改 3 个以上文件的历史样本还较少（${mlCount}/${minSamples}），可先预览规则，继续正常使用后会自动补齐验真对比数据。`;
-  } else if (lowVerifyAgents.length > 0) {
-    const lowNames = lowVerifyAgents.map((a) => displayAgentLabel(a.agent)).join('、');
-    whyRecommended = `${lowNames} 近期多文件改动后验真通过率偏低，开启后要求改完先跑局部测试或类型检查，能显著压低多轮返工。`;
-  } else if (avgVerifiedPass < 0.5) {
-    whyRecommended = `近 ${days} 天多文件改动后整体仅 ${fmtPct(avgVerifiedPass)} 有通过的验证记录，开启后把受影响模块的快速单测和类型检查前移，能提前拦截回归并压低多轮返工。`;
-  } else {
-    whyRecommended = `近 ${days} 天改 3 个以上文件共 ${mlCount} 次，当前改后验真通过率为 ${fmtPct(avgVerifiedPass)}。保持在末次改动后运行受影响模块的快速测试或类型检查，有助于稳住修改质量。`;
-  }
-
-  const cases: HarnessPlaybookCaseDto[] = (audit.topUnverifiedMutationEpisodes ?? [])
-    .slice(0, 3)
-    .map((ep) => {
-      const durText = formatDurationMs(ep.durationMs);
-      const reworkText = ep.reworkCount > 0 ? `，期间返工 ${ep.reworkCount} 次` : '';
-      return {
-        id: ep.episodeId,
-        agent: displayAgentLabel(ep.agent),
-        projectName: displayProjectName(ep.projectKey),
-        occurredAt: 0,
-        summary: `改了 ${ep.mutatedFileCount} 个文件（${summarizeFiles(ep.touchedFiles, 3)}）后未运行通过校验${reworkText}，总耗时 ${durText}`,
-        highlightTag:
-          ep.reworkCount > 0
-            ? `未验真 · 返工 ${ep.reworkCount} 次`
-            : `改 ${ep.mutatedFileCount} 文件未验真 · 耗时 ${durText}`,
-      };
-    });
-
-  const recommendBySource = new Map<HarnessPackSourceId, AgentRecommendInfo>();
-  for (const sourceId of HARNESS_PACK_SUPPORTED_SOURCES) {
-    const stats = mlByAgent.get(normalizeSmartflowAgent(sourceId));
-    if (
-      stats !== undefined &&
-      stats.sampleCount >= minSamples &&
-      stats.verifiedPassRate < 0.35
-    ) {
-      recommendBySource.set(sourceId, {
-        recommended: true,
-        recommendReason: `多文件改动后仅 ${fmtPct(stats.verifiedPassRate)} 有通过的验证记录`,
-      });
-    }
-  }
-
-  return {
-    evidenceSummary,
-    evidenceReady,
-    sampleProgress,
-    painPointHeadline,
-    whyRecommended,
+    painPointHeadline: sanitizeWorkshopCopy(painPointHeadline),
+    whyRecommended: sanitizeWorkshopCopy(whyRecommended),
     cases,
     recommendBySource,
   };
@@ -910,10 +768,20 @@ function buildInsightsFromPlaybooks(
   enabledBySource: ReadonlyMap<HarnessPackSourceId, ReadonlySet<HarnessPlaybookId>>,
 ): HarnessWorkshopInsightDto[] {
   const mapped: HarnessWorkshopInsightDto[] = [];
+  const activePlaybookSet = new Set<HarnessPlaybookId>(ACTIVE_HARNESS_PLAYBOOK_IDS);
 
   for (const ev of evaluations) {
     const sourceId = toVigilSourceId(ev.agent);
-    if (!ev.isActive || !isPlaybookEnabledForSource(enabledBySource, sourceId, ev.playbookId)) {
+    if (
+      !activePlaybookSet.has(ev.playbookId) ||
+      !ev.isActive ||
+      !isPlaybookEnabledForSource(enabledBySource, sourceId, ev.playbookId)
+    ) {
+      continue;
+    }
+
+    // 不再生成基于 netBenefitScore < -0.05 退化判定的 rollback_recommended 负净收益警告
+    if (ev.verdict === 'rollback_recommended') {
       continue;
     }
 
@@ -921,26 +789,7 @@ function buildInsightsFromPlaybooks(
     const pbTitle = playbookTitleOf(ev.playbookId);
     const scale = ev.playbookId === 'small-task-fast-path' ? 'S' : 'M/L';
 
-    if (ev.verdict === 'rollback_recommended') {
-      const actionFields = buildWarningActionFields(
-        ev.verdict,
-        sourceId,
-        ev.playbookId,
-        enabledBySource,
-      );
-      mapped.push({
-        id: `ab:${sourceId}:${ev.playbookId}:rollback_recommended`,
-        kind: 'ab_rollback_recommended',
-        scale,
-        agent: sourceId,
-        title: `${label} 开启「${pbTitle}」后效果下滑，建议回退或调整`,
-        summary:
-          ev.warnings[0] ??
-          '开启后多文件任务的返工、纠偏或耗时指标出现退化，建议先关闭相关规则或调高触发门槛。',
-        severity: 'warning',
-        ...actionFields,
-      });
-    } else if (ev.verdict === 'low_compliance') {
+    if (ev.verdict === 'low_compliance') {
       mapped.push({
         id: `ab:${sourceId}:${ev.playbookId}:low_compliance`,
         kind: 'ab_low_compliance',
@@ -968,11 +817,10 @@ function buildInsightsFromPlaybooks(
         kind: 'ab_tighten_small_task_floor',
         scale: 'S',
         agent: sourceId,
-        title: `${label} 处理 1~2 文件小改时存在过度流程耗时`,
+        title: `${label} 处理 1~2 个文件的小改时存在额外拆解耗时`,
         summary: smallGuardEnabled
-          ? '已开启小活护栏但小规模修改耗时仍偏高，建议先撤回当前规则或收紧触发门槛。'
-          : ev.warnings[0] ??
-            '开启策略后小规模修改耗时上升，建议开启「小活直改防过度仪式感」守住响应速度。',
+          ? '已开启小活直改但简单小改耗时仍偏高，建议先关闭当前规则或观察后续表现。'
+          : '开启策略后简单小改耗时上升，建议开启「小活直改」守住响应速度。',
         severity: 'warning',
         ...actionFields,
       });
@@ -1005,18 +853,13 @@ function buildInsightsFromLegacy(
       continue;
     }
 
-    const label = displayAgentLabel(sourceId);
+    // 不再生成基于 netBenefitScore < -0.05 退化判定的 rollback_recommended 负净收益警告
     if (ev.verdict === 'rollback_recommended') {
-      mapped.push({
-        id: `ab:${sourceId}:rollback_recommended`,
-        kind: 'ab_rollback_recommended',
-        scale: 'M/L',
-        agent: sourceId,
-        title: `${label} 开启效率策略后效果下滑，建议回退或调整`,
-        summary: '开启后多文件任务的返工、纠偏或耗时指标出现退化，建议先关闭相关规则或调高触发门槛。',
-        severity: 'warning',
-      });
-    } else if (ev.verdict === 'low_compliance') {
+      continue;
+    }
+
+    const label = displayAgentLabel(sourceId);
+    if (ev.verdict === 'low_compliance') {
       mapped.push({
         id: `ab:${sourceId}:low_compliance`,
         kind: 'ab_low_compliance',
@@ -1034,8 +877,8 @@ function buildInsightsFromLegacy(
         kind: 'ab_tighten_small_task_floor',
         scale: 'S',
         agent: sourceId,
-        title: `${label} 处理 1~2 文件小改时存在过度流程耗时`,
-        summary: `开启策略后小规模修改耗时上升约 ${fmtPct(sRise)}，建议开启「小活直改防过度仪式感」守住响应速度。`,
+        title: `${label} 处理 1~2 个文件的小改时存在额外拆解耗时`,
+        summary: `开启策略后简单小改耗时上升约 ${fmtPct(sRise)}，建议开启「小活直改」守住响应速度。`,
         severity: 'warning',
         ...(smallGuardEnabled
           ? {}
@@ -1074,6 +917,7 @@ export class HarnessWorkshopService {
   ) => boolean;
   private readonly dismissedStatePath: string | undefined;
   private readonly dismissedKeys = new Set<string>();
+  private legacyMigrationDone = false;
   private snapshot: HarnessWorkshopSnapshot;
   private inFlightRefresh: Promise<HarnessWorkshopSnapshot> | undefined;
 
@@ -1083,9 +927,17 @@ export class HarnessWorkshopService {
     this.minSamples = Math.max(1, Math.floor(options.minSamples ?? 5));
     this.now = options.now ?? (() => Date.now());
     this.resolvePlaybooks =
-      options.resolvePlaybooksForSource ?? defaultResolvePlaybooksForSource;
+      options.resolvePlaybooksForSource ??
+      ((sourceId) => {
+        const content = readOptionalFileSync(this.resolveTargetFilePath(sourceId));
+        return content !== undefined ? parsePlaybooksFromFenceContent(content) : [];
+      });
     this.resolveRulePinnedToTop =
-      options.resolveRulePinnedToTopForSource ?? defaultResolveRulePinnedToTopForSource;
+      options.resolveRulePinnedToTopForSource ??
+      ((sourceId) => {
+        const content = readOptionalFileSync(this.resolveTargetFilePath(sourceId));
+        return content !== undefined ? isManagedFencePinnedToTop(content) : false;
+      });
     this.dismissedStatePath = this.resolveDismissedStatePath();
     this.loadDismissedKeys();
     this.snapshot = this.buildEmptySnapshot('idle', this.defaultDays);
@@ -1425,6 +1277,64 @@ export class HarnessWorkshopService {
     }
   }
 
+  private resolveTargetFilePath(sourceId: HarnessPackSourceId): string | undefined {
+    if (this.options.resolveTargetFilePath !== undefined) {
+      return this.options.resolveTargetFilePath(sourceId);
+    }
+    if (this.options.homeDir !== undefined) {
+      return resolveTargetPathInHome(sourceId, this.options.homeDir, false);
+    }
+    // 测试注入了 dbPath 或 auditRunner 但未显式注入 homeDir/resolveTargetFilePath 时，绝不误碰真实 $HOME
+    if (this.options.dbPath !== undefined || this.options.auditRunner !== undefined) {
+      return undefined;
+    }
+    return resolveTargetPathInHome(sourceId, homedir(), true);
+  }
+
+  private ensureLegacyFencesMigratedOnce(): void {
+    if (this.legacyMigrationDone) {
+      return;
+    }
+    this.legacyMigrationDone = true;
+
+    for (const sourceId of HARNESS_PACK_SUPPORTED_SOURCES) {
+      const targetPath = this.resolveTargetFilePath(sourceId);
+      if (targetPath === undefined || targetPath.trim().length === 0) {
+        continue;
+      }
+      try {
+        if (!existsSync(targetPath)) {
+          continue;
+        }
+        const currentContent = readFileSync(targetPath, 'utf8');
+        const migrated = migrateLegacyFenceStripRetiredPlaybooks(
+          currentContent,
+          RETIRED_HARNESS_PLAYBOOK_IDS,
+        );
+        if (!migrated.changed) {
+          continue;
+        }
+        atomicWriteOrRemovePreservingSymlinkSync(targetPath, migrated.nextContent);
+      } catch (error) {
+        this.options.onLog?.(
+          `HarnessWorkshop 静默清理旧版清单规则失败（已忽略）：${errorMessage(error)}`,
+        );
+      }
+    }
+  }
+
+  private readTargetContentsMap(): Map<HarnessPackSourceId, string> {
+    const contents = new Map<HarnessPackSourceId, string>();
+    for (const sourceId of HARNESS_PACK_SUPPORTED_SOURCES) {
+      const targetPath = this.resolveTargetFilePath(sourceId);
+      const raw = readOptionalFileSync(targetPath);
+      if (raw !== undefined) {
+        contents.set(sourceId, raw);
+      }
+    }
+    return contents;
+  }
+
   private readEnabledMap(): Map<HarnessPackSourceId, ReadonlySet<HarnessPlaybookId>> {
     const enabledBySource = new Map<HarnessPackSourceId, ReadonlySet<HarnessPlaybookId>>();
     for (const sourceId of HARNESS_PACK_SUPPORTED_SOURCES) {
@@ -1445,8 +1355,10 @@ export class HarnessWorkshopService {
     readonly snapshot: HarnessWorkshopSnapshot;
     readonly changed: boolean;
   } {
+    this.ensureLegacyFencesMigratedOnce();
     const enabledBySource = this.readEnabledMap();
     const pinnedBySource = this.readPinnedMap();
+    const fileContentBySource = this.readTargetContentsMap();
     let changed = false;
 
     const nextPlaybooks = snapshot.playbooks.map((item) => {
@@ -1458,8 +1370,17 @@ export class HarnessWorkshopService {
         if (agentState.enabled && !enabled) {
           this.markPlaybookDismissed(sourceId, item.id);
         }
+        const fileContent = fileContentBySource.get(sourceId);
+        const customHabit =
+          fileContent !== undefined
+            ? detectOutsideFenceCustomHabit(fileContent, item.id)
+            : { detected: false };
+        const nextCustomDetected = customHabit.detected ? true : undefined;
+        const nextCustomExcerpt = customHabit.detected ? customHabit.excerpt : undefined;
+
         const shouldSuppressRecommend =
           this.isPlaybookDismissed(sourceId, item.id) ||
+          (customHabit.detected && !enabled) ||
           agentState.abVerdict === 'rollback_recommended';
         const hasRecommendFields =
           agentState.recommended === true || agentState.recommendReason !== undefined;
@@ -1468,6 +1389,8 @@ export class HarnessWorkshopService {
         if (
           enabled === agentState.enabled &&
           nextPinned === agentState.rulePinnedToTop &&
+          nextCustomDetected === agentState.customRuleDetected &&
+          nextCustomExcerpt === agentState.customRuleExcerpt &&
           !suppressChanged
         ) {
           return agentState;
@@ -1478,12 +1401,20 @@ export class HarnessWorkshopService {
           rulePinnedToTop: _prevPinned,
           recommended: _prevRecommended,
           recommendReason: _prevRecommendReason,
+          customRuleDetected: _prevCustomDetected,
+          customRuleExcerpt: _prevCustomExcerpt,
           ...rest
         } = agentState;
         return {
           ...rest,
           enabled,
           ...(nextPinned !== undefined ? { rulePinnedToTop: nextPinned } : {}),
+          ...(nextCustomDetected !== undefined
+            ? {
+                customRuleDetected: nextCustomDetected,
+                ...(nextCustomExcerpt !== undefined ? { customRuleExcerpt: nextCustomExcerpt } : {}),
+              }
+            : {}),
           ...(shouldSuppressRecommend
             ? {}
             : {
@@ -1535,6 +1466,7 @@ export class HarnessWorkshopService {
     playbookId: HarnessPlaybookId,
     enabledBySource: ReadonlyMap<HarnessPackSourceId, ReadonlySet<HarnessPlaybookId>>,
     pinnedBySource: ReadonlyMap<HarnessPackSourceId, boolean>,
+    fileContentBySource: ReadonlyMap<HarnessPackSourceId, string>,
     playbookEvalByKey: ReadonlyMap<string, PlaybookAdoptionEvaluation>,
     legacyEvaluationByAgent: ReadonlyMap<string, AgentAdoptionEvaluation>,
     useLegacyFallback: boolean,
@@ -1545,12 +1477,27 @@ export class HarnessWorkshopService {
       const rulePinnedToTop = enabled ? (pinnedBySource.get(sourceId) ?? false) : undefined;
       const targetPath = harnessPackDisplayPath(sourceId) ?? '';
       const rulePreview = buildHarnessPlaybookRuleLine(sourceId, playbookId);
+      const fileContent = fileContentBySource.get(sourceId);
+      const customHabit =
+        fileContent !== undefined
+          ? detectOutsideFenceCustomHabit(fileContent, playbookId)
+          : { detected: false };
+      const customFields = customHabit.detected
+        ? {
+            customRuleDetected: true,
+            ...(customHabit.excerpt !== undefined
+              ? { customRuleExcerpt: customHabit.excerpt }
+              : {}),
+          }
+        : {};
+
       const normAgent = normalizeSmartflowAgent(sourceId);
       const pbEv = playbookEvalByKey.get(`${normAgent}::${playbookId}`);
       const legacyEv = useLegacyFallback ? legacyEvaluationByAgent.get(normAgent) : undefined;
       const rec = recommendBySource?.get(sourceId);
       const suppressRecommend =
         this.isPlaybookDismissed(sourceId, playbookId) ||
+        (customHabit.detected && !enabled) ||
         pbEv?.verdict === 'rollback_recommended' ||
         (pbEv === undefined && legacyEv?.verdict === 'rollback_recommended');
       const recFields =
@@ -1558,7 +1505,7 @@ export class HarnessWorkshopService {
           ? {
               recommended: true,
               ...(rec.recommendReason !== undefined
-                ? { recommendReason: rec.recommendReason }
+                ? { recommendReason: sanitizeWorkshopCopy(rec.recommendReason) }
                 : {}),
             }
           : {};
@@ -1582,6 +1529,7 @@ export class HarnessWorkshopService {
           targetPath,
           rulePreview,
           ...pinnedFields,
+          ...customFields,
           ...recFields,
           abStatus: pbEv.status,
           abVerdict: pbEv.verdict,
@@ -1589,8 +1537,14 @@ export class HarnessWorkshopService {
           abComplianceRate: pbEv.complianceRate,
           ...(beforeRate !== undefined ? { abBeforeComplianceRate: beforeRate } : {}),
           ...(pbEv.netBenefitScore !== null ? { abNetBenefitScore: pbEv.netBenefitScore } : {}),
-          ...(pbEv.evidenceSummary !== undefined ? { abEvidenceSummary: pbEv.evidenceSummary } : {}),
-          abRecommendation: pbEv.recommendation,
+          ...(pbEv.evidenceSummary !== undefined
+            ? { abEvidenceSummary: sanitizeWorkshopCopy(pbEv.evidenceSummary) }
+            : {}),
+          abRecommendation: formatAbRecommendation(
+            pbEv.recommendation,
+            pbEv.verdict,
+            playbookId,
+          ),
         };
       }
 
@@ -1601,6 +1555,7 @@ export class HarnessWorkshopService {
           targetPath,
           rulePreview,
           ...pinnedFields,
+          ...customFields,
           ...recFields,
           abStatus: legacyEv.status,
           abVerdict: legacyEv.verdict,
@@ -1609,7 +1564,11 @@ export class HarnessWorkshopService {
           ...(legacyEv.netBenefitScore !== null
             ? { abNetBenefitScore: legacyEv.netBenefitScore }
             : {}),
-          abRecommendation: legacyEv.recommendation,
+          abRecommendation: formatAbRecommendation(
+            legacyEv.recommendation,
+            legacyEv.verdict,
+            playbookId,
+          ),
         };
       }
 
@@ -1619,6 +1578,7 @@ export class HarnessWorkshopService {
         targetPath,
         rulePreview,
         ...pinnedFields,
+        ...customFields,
         ...recFields,
         abStatus: 'untracked',
       };
@@ -1631,6 +1591,7 @@ export class HarnessWorkshopService {
   ): HarnessWorkshopSnapshot {
     const enabledBySource = this.readEnabledMap();
     const pinnedBySource = this.readPinnedMap();
+    const fileContentBySource = this.readTargetContentsMap();
     const emptyPlaybookMap = new Map<string, PlaybookAdoptionEvaluation>();
     const emptyEvalMap = new Map<string, AgentAdoptionEvaluation>();
 
@@ -1645,6 +1606,7 @@ export class HarnessWorkshopService {
         meta.id,
         enabledBySource,
         pinnedBySource,
+        fileContentBySource,
         emptyPlaybookMap,
         emptyEvalMap,
         false,
@@ -1671,8 +1633,10 @@ export class HarnessWorkshopService {
     analyzedAt: number,
     durationMs: number,
   ): HarnessWorkshopSnapshot {
+    this.ensureLegacyFencesMigratedOnce();
     const enabledBySource = this.readEnabledMap();
     const pinnedBySource = this.readPinnedMap();
+    const fileContentBySource = this.readTargetContentsMap();
     const emptyPlaybookMap = new Map<string, PlaybookAdoptionEvaluation>();
     const emptyEvalMap = new Map<string, AgentAdoptionEvaluation>();
     const progress = `0/${this.minSamples}`;
@@ -1709,6 +1673,7 @@ export class HarnessWorkshopService {
           meta.id,
           enabledBySource,
           pinnedBySource,
+          fileContentBySource,
           emptyPlaybookMap,
           emptyEvalMap,
           false,
@@ -1738,8 +1703,10 @@ export class HarnessWorkshopService {
     days: number,
     analyzedAt: number,
   ): HarnessWorkshopSnapshot {
+    this.ensureLegacyFencesMigratedOnce();
     const enabledBySource = this.readEnabledMap();
     const pinnedBySource = this.readPinnedMap();
+    const fileContentBySource = this.readTargetContentsMap();
     const rawPlaybookEvals = audit.abReport?.playbookEvaluations;
     const useLegacyFallback = rawPlaybookEvals === undefined || rawPlaybookEvals.length === 0;
 
@@ -1758,23 +1725,19 @@ export class HarnessWorkshopService {
     );
     const sByAgent = aggregateByAgent(audit.report.matrix.filter((r) => r.scale === 'S'));
 
-    const dataById: Record<HarnessPlaybookId, PlaybookDerivedData> = {
-      'checklist-anchoring': buildChecklistPlaybookData(audit, days, mlByAgent),
-      'disjoint-parallel-subagents': buildParallelPlaybookData(audit, days, mlByAgent),
-      'small-task-fast-path': buildSmallTaskPlaybookData(
-        audit,
-        days,
-        sByAgent,
-        enabledBySource,
-        playbookEvalByKey,
-        evaluationByAgent,
-        useLegacyFallback,
-      ),
-      'targeted-verify-first': deriveTargetedVerifyData(audit, days, mlByAgent),
-    };
+    const parallelData = buildParallelPlaybookData(audit, days, mlByAgent);
+    const smallTaskData = buildSmallTaskPlaybookData(
+      audit,
+      days,
+      sByAgent,
+      enabledBySource,
+      playbookEvalByKey,
+      evaluationByAgent,
+      useLegacyFallback,
+    );
 
     const playbooks: HarnessPlaybookItem[] = HARNESS_PLAYBOOK_CATALOG.map((meta) => {
-      const data = dataById[meta.id];
+      const data = meta.id === 'small-task-fast-path' ? smallTaskData : parallelData;
       return {
         id: meta.id,
         title: meta.title,
@@ -1790,6 +1753,7 @@ export class HarnessWorkshopService {
           meta.id,
           enabledBySource,
           pinnedBySource,
+          fileContentBySource,
           playbookEvalByKey,
           evaluationByAgent,
           useLegacyFallback,

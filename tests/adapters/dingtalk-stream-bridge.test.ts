@@ -1169,32 +1169,40 @@ describe('DingtalkStreamBridge & DingtalkCardActionStore', () => {
         vigilRoot,
         notifyConfigStore: notifyStore,
         orchestratorBridges: [orchestratorBridge],
-        multicaResolver: {
-          resolveIssueContext: async (input) => {
-            if (input.issueId === othersIssueId || input.cwd === othersCwd) {
+        externalTaskResolvers: [
+          {
+            provider: 'multica',
+            providerLabel: 'Multica',
+            resolveTaskContext: async (input) => {
+              if (input.issueId === othersIssueId || input.cwd === othersCwd) {
+                return {
+                  provider: 'multica',
+                  providerLabel: 'Multica',
+                  workspaceId: wsId,
+                  issueId: othersIssueId,
+                  identifier: 'TRA-1999',
+                  title: '同事任务',
+                  rootIssueId: othersIssueId,
+                  rootIdentifier: 'TRA-1999',
+                  ownership: 'others',
+                  ownerName: 'Colleague',
+                };
+              }
               return {
+                provider: 'multica',
+                providerLabel: 'Multica',
                 workspaceId: wsId,
-                issueId: othersIssueId,
-                identifier: 'TRA-1999',
-                title: '同事任务',
-                rootIssueId: othersIssueId,
-                rootIdentifier: 'TRA-1999',
-                ownership: 'others',
-                ownerName: 'Colleague',
+                issueId: mineIssueId,
+                identifier: 'TRA-1847',
+                title: '我的 Multica 任务',
+                rootIssueId: mineIssueId,
+                rootIdentifier: 'TRA-1847',
+                ownership: 'mine',
+                ownerName: 'Alice',
               };
-            }
-            return {
-              workspaceId: wsId,
-              issueId: mineIssueId,
-              identifier: 'TRA-1847',
-              title: '我的 Multica 任务',
-              rootIssueId: mineIssueId,
-              rootIdentifier: 'TRA-1847',
-              ownership: 'mine',
-              ownerName: 'Alice',
-            };
+            },
           },
-        },
+        ],
         runtimeStateStore: null,
         codexAppServerBridge: null,
         dingtalkBridgeFetchFn: mockFetch,

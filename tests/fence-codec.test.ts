@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  detectOutsideFenceCustomHabit,
   extractLegacySmartFlowEntries,
   findManagedFenceSpan,
   isManagedFencePinnedToTop,
+  migrateLegacyFenceStripRetiredPlaybooks,
   parsePlaybooksFromFenceContent,
   promoteManagedFenceToTop,
   removeLegacySmartFlowEntries,
@@ -11,8 +13,11 @@ import {
   upsertManagedFence,
 } from '../src/domain/fence-codec.js';
 import {
+  ACTIVE_HARNESS_PLAYBOOK_IDS,
   ALL_HARNESS_PLAYBOOK_IDS,
   HARNESS_PACK_SUPPORTED_SOURCES,
+  HARNESS_PLAYBOOK_CATALOG,
+  RETIRED_HARNESS_PLAYBOOK_IDS,
   buildClaudeStandaloneEfficiencyFile,
   buildHarnessPlaybookRuleLine,
   buildVigilManagedFenceBlock,
@@ -103,6 +108,25 @@ describe('domain/harness-playbooks L0 telegraphic rendering & packVersion', () =
       handbookPointerPath: '~/.vigil/handbook/SKILL.md',
     });
     expect(dshWithHandbook).toContain('`~/.vigil/handbook/SKILL.md`');
+  });
+
+  it('exposes converged 2-item active catalog with plain Chinese copy and zero internal jargon', () => {
+    expect(ACTIVE_HARNESS_PLAYBOOK_IDS).toEqual([
+      'small-task-fast-path',
+      'disjoint-parallel-subagents',
+    ]);
+    expect(RETIRED_HARNESS_PLAYBOOK_IDS).toEqual(['checklist-anchoring']);
+    expect(ALL_HARNESS_PLAYBOOK_IDS).toHaveLength(4);
+    expect(HARNESS_PLAYBOOK_CATALOG.map((item) => item.id)).toEqual([
+      'small-task-fast-path',
+      'disjoint-parallel-subagents',
+    ]);
+    expect(HARNESS_PLAYBOOK_CATALOG.map((item) => item.title)).toEqual([
+      '小活直改',
+      '子任务分工',
+    ]);
+    const serialized = JSON.stringify(HARNESS_PLAYBOOK_CATALOG);
+    expect(serialized).not.toMatch(/S\s*规模|S\s*桶|M\/L|Playbook/i);
   });
 });
 
@@ -367,5 +391,151 @@ describe('domain/fence-codec', () => {
     const hrBody = `# Title\n\n---\n\n${block}\n`;
     expect(isManagedFencePinnedToTop(hrBody)).toBe(false);
     expect(promoteManagedFenceToTop(hrBody)).toBe(`${block}\n\n# Title\n\n---\n`);
+  });
+
+  it('detectOutsideFenceCustomHabit ignores vigil-managed fences and detects user custom rules with <=60 char excerpts', () => {
+    const onlyManagedFence = `${buildVigilManagedFenceBlock({
+      sourceId: 'antigravity',
+      enabledPlaybooks: ['small-task-fast-path', 'disjoint-parallel-subagents'],
+    })}\n\n# User Rules\n- Always write unit tests.\n`;
+
+    expect(detectOutsideFenceCustomHabit(onlyManagedFence, 'small-task-fast-path')).toEqual({
+      detected: false,
+    });
+    expect(detectOutsideFenceCustomHabit(onlyManagedFence, 'disjoint-parallel-subagents')).toEqual({
+      detected: false,
+    });
+
+    const userWithLongRule = [
+      buildVigilManagedFenceBlock({
+        sourceId: 'antigravity',
+        enabledPlaybooks: ['small-task-fast-path'],
+      }),
+      '',
+      '## 个人协作习惯',
+      '- **小活直改**：1~2 个文件确定性小改直接原地完成，不要建清单也不要派多余子任务以降低往返延迟并保持节奏',
+      '1. **文件所有权严格互斥**：并行派发多个可写子任务时，在 brief 中明确写清每个子任务`只允许改哪些文件、禁止碰哪些文件`',
+      '',
+    ].join('\n');
+
+    const smallMatch = detectOutsideFenceCustomHabit(userWithLongRule, 'small-task-fast-path');
+    expect(smallMatch.detected).toBe(true);
+    expect(smallMatch.excerpt).toBeDefined();
+    expect(smallMatch.excerpt!).not.toContain('**');
+    expect(smallMatch.excerpt!.length).toBeLessThanOrEqual(60);
+    expect(smallMatch.excerpt!).toContain('小活直改');
+
+    const parallelMatch = detectOutsideFenceCustomHabit(
+      userWithLongRule,
+      'disjoint-parallel-subagents',
+    );
+    expect(parallelMatch.detected).toBe(true);
+    expect(parallelMatch.excerpt).toBeDefined();
+    expect(parallelMatch.excerpt!).not.toContain('`');
+    expect(parallelMatch.excerpt!).not.toContain('**');
+    expect(parallelMatch.excerpt!.length).toBeLessThanOrEqual(60);
+
+    const englishRules = [
+      '- For 1-2 files handle changes directly without checklist.',
+      '- Use disjoint subagents with mutually exclusive files for parallel modules.',
+    ].join('\n');
+    expect(detectOutsideFenceCustomHabit(englishRules, 'small-task-fast-path').detected).toBe(true);
+    expect(
+      detectOutsideFenceCustomHabit(englishRules, 'disjoint-parallel-subagents').detected,
+    ).toBe(true);
+    expect(detectOutsideFenceCustomHabit(englishRules, 'checklist-anchoring')).toEqual({
+      detected: false,
+    });
+  });
+
+  it('migrateLegacyFenceStripRetiredPlaybooks strips checklist-anchoring idempotently without touching user bytes', () => {
+    const plain = '# User Rules\n\n- Keep exact   spacing.\r\n';
+    expect(migrateLegacyFenceStripRetiredPlaybooks(plain)).toEqual({
+      changed: false,
+      nextContent: plain,
+      removedIds: [],
+    });
+
+    // Partial removal keeps remaining playbooks, handbook pointer, and exact outside bytes
+    const prefix = '---  \n# User Header\n\n- Exact   spaces kept.\n\n';
+    const suffix = '\n## Footer\n\n- Tail   kept verbatim.\n';
+    const mixedFence = buildVigilManagedFenceBlock({
+      sourceId: 'antigravity',
+      enabledPlaybooks: ['checklist-anchoring', 'small-task-fast-path'],
+      handbookPointerPath: '~/.vigil/handbook/SKILL.md',
+    });
+    const mixedDoc = `${prefix}${mixedFence}${suffix}`;
+
+    const strippedPartial = migrateLegacyFenceStripRetiredPlaybooks(mixedDoc);
+    expect(strippedPartial.changed).toBe(true);
+    expect(strippedPartial.removedIds).toEqual(['checklist-anchoring']);
+    expect(parsePlaybooksFromFenceContent(strippedPartial.nextContent)).toEqual([
+      'small-task-fast-path',
+    ]);
+    expect(strippedPartial.nextContent).toContain('`~/.vigil/handbook/SKILL.md`');
+    expect(strippedPartial.nextContent).not.toContain('update_steps');
+    expect(strippedPartial.nextContent.startsWith(prefix)).toBe(true);
+    expect(strippedPartial.nextContent.endsWith(suffix)).toBe(true);
+    expect(migrateLegacyFenceStripRetiredPlaybooks(strippedPartial.nextContent)).toEqual({
+      changed: false,
+      nextContent: strippedPartial.nextContent,
+      removedIds: [],
+    });
+
+    // Claude mode=import partial removal
+    const claudeImport = `${prefix}${buildVigilManagedFenceBlock({
+      sourceId: 'claude-code',
+      enabledPlaybooks: ['checklist-anchoring', 'disjoint-parallel-subagents'],
+      importPath: '~/.vigil/agents/claude-code.md',
+    })}${suffix}`;
+    const strippedImport = migrateLegacyFenceStripRetiredPlaybooks(claudeImport);
+    expect(strippedImport.changed).toBe(true);
+    expect(strippedImport.removedIds).toEqual(['checklist-anchoring']);
+    expect(parsePlaybooksFromFenceContent(strippedImport.nextContent)).toEqual([
+      'disjoint-parallel-subagents',
+    ]);
+    expect(strippedImport.nextContent).toContain('@~/.vigil/agents/claude-code.md');
+    expect(strippedImport.nextContent.startsWith(prefix)).toBe(true);
+    expect(strippedImport.nextContent.endsWith(suffix)).toBe(true);
+
+    // Removing the only playbook removes the entire managed fence & collapses extra blank lines
+    const onlyChecklist = [
+      '# User Header',
+      '',
+      '- Preserve me.',
+      '',
+      buildVigilManagedFenceBlock({
+        sourceId: 'codex',
+        enabledPlaybooks: ['checklist-anchoring'],
+      }),
+      '',
+    ].join('\n');
+    const strippedAll = migrateLegacyFenceStripRetiredPlaybooks(onlyChecklist);
+    expect(strippedAll.changed).toBe(true);
+    expect(strippedAll.removedIds).toEqual(['checklist-anchoring']);
+    expect(strippedAll.nextContent).toBe('# User Header\n\n- Preserve me.\n');
+    expect(findManagedFenceSpan(strippedAll.nextContent)).toBeUndefined();
+
+    // Legacy v1 fence without explicit playbooks attribute upgrades cleanly
+    const legacyV1 = [
+      '# User Intro',
+      '',
+      '<!-- vigil-harness-pack:start -->',
+      '## Vigil 工程效率约定',
+      '- **阶段清单**：≥3 步跨模块任务建清单。',
+      '- **小活直改**：1~2 文件直接改。',
+      '<!-- vigil-harness-pack:end -->',
+      '',
+    ].join('\n');
+    const strippedLegacyV1 = migrateLegacyFenceStripRetiredPlaybooks(legacyV1);
+    expect(strippedLegacyV1.changed).toBe(true);
+    expect(strippedLegacyV1.removedIds).toEqual(['checklist-anchoring']);
+    expect(parsePlaybooksFromFenceContent(strippedLegacyV1.nextContent)).toEqual([
+      'disjoint-parallel-subagents',
+      'small-task-fast-path',
+      'targeted-verify-first',
+    ]);
+    expect(strippedLegacyV1.nextContent).not.toContain('阶段清单');
+    expect(strippedLegacyV1.nextContent).toContain('小活直改');
   });
 });

@@ -62,6 +62,7 @@ import {
   DANGEROUS_COMMAND_RULE_LABEL,
 } from './guard-config.js';
 import { consumeStagedFileHints } from './file-hint-runtime-guard.js';
+import { registerDefaultExternalTaskProviders } from './external-task-providers.js';
 import { isFileMutationToolName } from './policy-pretool-guard.js';
 import {
   appendSkillRunCommandGuide,
@@ -1306,6 +1307,7 @@ export async function handleAgyPreToolUse(
   payload: unknown,
   deps: AgyHookDeps = {},
 ): Promise<AgyHookDecision> {
+  registerDefaultExternalTaskProviders();
   let parsed: ParsedToolCall;
   try {
     parsed = parseToolCall(payload);
@@ -1683,6 +1685,7 @@ export function handleAgyPostToolUse(
   payload: unknown,
   deps: AgyHookDeps = {},
 ): Record<string, unknown> {
+  registerDefaultExternalTaskProviders();
   try {
     const parsed = parseToolCall(payload);
     const toolName = parsed.name;
@@ -1758,6 +1761,7 @@ export function handleAgyPreInvocation(
   payload: unknown,
   deps: AgyHookDeps = {},
 ): Record<string, unknown> {
+  registerDefaultExternalTaskProviders();
   try {
     const sessionId = resolveSessionId(payload, deps);
     const cwd = resolveFileHintCwd(payload, {}, deps);

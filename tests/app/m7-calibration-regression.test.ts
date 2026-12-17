@@ -335,10 +335,10 @@ describe('M7 hook & daemon calibration regressions', () => {
       userFeedback: 'none',
     });
 
-    // Seed an aged orphan trace (evicted / from earlier daemon run) -> must sweep to inconclusive
+    // Seed an aged orphan trace (evicted / from earlier daemon run, > 30m) -> must sweep to inconclusive
     store.record({
       traceId: 'it_daemon_orphan_aged',
-      timestamp: clock - 11 * 60_000,
+      timestamp: clock - 31 * 60_000,
       sessionId: 'sess-evicted-earlier',
       agent: 'antigravity',
       ruleId: 'shadow_unverified_stop',

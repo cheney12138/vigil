@@ -3,7 +3,10 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { multicaExternalTaskProvider } from '../src/adapters/multica/provider.js';
+import { registerExternalTaskProvider } from '../src/domain/external-task.js';
 
 import {
   clearHeadlessSteeringSync,
@@ -47,6 +50,10 @@ const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
 const prevSocketEnv = process.env.AGENT_PULSE_SOCKET_PATH;
 const prevHomeEnv = process.env.HOME;
+
+beforeEach(() => {
+  registerExternalTaskProvider(multicaExternalTaskProvider);
+});
 
 const MULTICA_WORKDIR =
   '/Users/dev/multica_workspaces/019d57d5-a8b9-7e10-810e-a76f9eb2953c/a1b2c3d4/workdir';
@@ -171,7 +178,7 @@ describe('Phase 5 纯领域：detectExecutionSurface 与 matchHeadlessGitWriteGu
 
     expect(detectExecutionSurface({ cwd: MULTICA_WORKDIR })).toBe('headless_orchestrated');
     expect(detectExecutionSurface({ cwd: INTERACTIVE_REPO })).toBe('interactive');
-    expect(detectExecutionSurface({ cwd: INTERACTIVE_REPO, hasMulticaIssue: true })).toBe(
+    expect(detectExecutionSurface({ cwd: INTERACTIVE_REPO, hasExternalTask: true })).toBe(
       'headless_orchestrated',
     );
     expect(detectExecutionSurface({ cwd: INTERACTIVE_REPO, headlessEnvFlag: true })).toBe(
@@ -949,5 +956,78 @@ describe('Phase 5 IPC 路由：UnixSocketServer + LiveDaemon', () => {
       'runtime_guardrail_config ack',
     );
     expect(isHeadlessGitGuardEnabledSync(dir, guardConfigPath)).toBe(false);
+
+    // 5. headless_steer_enqueue 放行纯图附件、去重截断至 8 条，并拒绝空消息且无有效附件
+    received.length = 0;
+    client.send({
+      type: 'headless_steer_enqueue',
+      requestId: 'req-enqueue-empty-invalid',
+      cwd: MULTICA_WORKDIR,
+      mode: 'soft_inject',
+      message: '   ',
+      attachments: ['   ', 123 as unknown as string],
+    });
+    await waitFor(
+      () =>
+        received.some(
+          (m) =>
+            m.type === 'headless_control_result' &&
+            m.requestId === 'req-enqueue-empty-invalid' &&
+            m.action === 'steer_enqueue' &&
+            !m.ok,
+        ),
+      'invalid empty steer_enqueue rejected',
+    );
+
+    received.length = 0;
+    client.send({
+      type: 'headless_steer_enqueue',
+      requestId: 'req-enqueue-img-only',
+      cwd: MULTICA_WORKDIR,
+      sessionId: 'headless-ipc-1',
+      mode: 'soft_inject',
+      message: '   ',
+      attachments: [
+        ' /tmp/att-1.png ',
+        '/tmp/att-1.png',
+        '',
+        '/tmp/att-2.jpg',
+        '/tmp/att-3.webp',
+        '/tmp/att-4.gif',
+        '/tmp/att-5.png',
+        '/tmp/att-6.png',
+        '/tmp/att-7.png',
+        '/tmp/att-8.png',
+        '/tmp/att-9.png',
+      ],
+    });
+    await waitFor(
+      () =>
+        received.some(
+          (m) =>
+            m.type === 'headless_control_result' &&
+            m.requestId === 'req-enqueue-img-only' &&
+            m.action === 'steer_enqueue' &&
+            m.ok,
+        ),
+      'image-only steer_enqueue result',
+    );
+    const consumedImgOnly = consumeHeadlessSteeringSync(MULTICA_WORKDIR, {
+      sessionId: 'headless-ipc-1',
+      steeringDir,
+    });
+    expect(consumedImgOnly?.message).toBe('（见附图）');
+    expect(consumedImgOnly?.attachments).toEqual([
+      '/tmp/att-1.png',
+      '/tmp/att-2.jpg',
+      '/tmp/att-3.webp',
+      '/tmp/att-4.gif',
+      '/tmp/att-5.png',
+      '/tmp/att-6.png',
+      '/tmp/att-7.png',
+      '/tmp/att-8.png',
+    ]);
+    expect(consumedImgOnly?.formattedHookMessage).toContain('- /tmp/att-1.png');
+    expect(consumedImgOnly?.formattedHookMessage).not.toContain('/tmp/att-9.png');
   });
 });

@@ -594,8 +594,9 @@ struct VigilSettingsStackedRow<TrailingHeader: View, Control: View, Footer: View
 }
 
 /// 可悬停、可点击的设置项说明浮层触发器：替代在滚动设置页里无反应的静态 `.help` 图标。
-private struct VigilSettingsInfoTipButton: View {
+struct VigilSettingsInfoTipButton: View {
     let text: String
+    var compact: Bool = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
@@ -615,10 +616,10 @@ private struct VigilSettingsInfoTipButton: View {
                 isPopoverPresented = true
             }
         } label: {
-            Image(systemName: "info.circle")
-                .font(VigilSettingsTypography.caption)
-                .foregroundStyle(Color.white.opacity(isHovered || isPopoverPresented ? 0.86 : 0.42))
-                .frame(width: 18, height: 18)
+            Image(systemName: isPopoverPresented ? "info.circle.fill" : "info.circle")
+                .font(compact ? .system(size: 10, weight: .regular) : VigilSettingsTypography.caption)
+                .foregroundStyle(Color.white.opacity(isHovered || isPopoverPresented ? 0.88 : 0.42))
+                .frame(width: compact ? 15 : 18, height: compact ? 15 : 18)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

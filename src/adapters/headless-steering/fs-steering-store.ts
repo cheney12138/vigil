@@ -23,14 +23,16 @@ import {
   type PendingHeadlessSteeringSummary,
 } from '../../domain/headless-control.js';
 import type { ImmuneRuleExecutionMode, ImmuneRuleModeMap } from '../../domain/types.js';
+import { isMulticaHeadlessEnv, isMulticaHeadlessWorkdir } from '../multica/provider.js';
 
 export const DEFAULT_IMMUNE_RULE_MODES: ImmuneRuleModeMap = Object.freeze({
-  shadow_loop_breaker: 'shadow',
+  shadow_loop_breaker: 'soft_block',
   shadow_unverified_stop: 'shadow',
   shadow_evidence_tamper: 'shadow',
 });
 
 const DEFAULT_STEERING_TTL_MS = 15 * 60 * 1000;
+const MAX_STEERING_ATTACHMENTS = 8;
 
 interface StoredHeadlessSteering {
   readonly id: string;
@@ -38,6 +40,7 @@ interface StoredHeadlessSteering {
   readonly sessionId?: string;
   readonly mode: HeadlessSteeringMode;
   readonly message: string;
+  readonly attachments?: readonly string[];
   readonly createdAt: number;
   readonly expiresAt: number;
 }
@@ -149,6 +152,23 @@ function isHeadlessSteeringMode(value: unknown): value is HeadlessSteeringMode {
   return value === 'soft_inject' || value === 'hard_brake';
 }
 
+function normalizeSteeringAttachments(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const items: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    items.push(trimmed);
+    if (items.length >= MAX_STEERING_ATTACHMENTS) break;
+  }
+  return items.length > 0 ? items : undefined;
+}
+
 function readStoredSteeringSync(filePath: string): StoredHeadlessSteering | undefined {
   try {
     const raw = readFileSync(filePath, 'utf8');
@@ -157,13 +177,21 @@ function readStoredSteeringSync(filePath: string): StoredHeadlessSteering | unde
       return undefined;
     }
     const obj = parsed as Record<string, unknown>;
+    const attachments = normalizeSteeringAttachments(obj.attachments);
+    const trimmedMessage = typeof obj.message === 'string' ? obj.message.trim() : '';
+    const effectiveMessage =
+      trimmedMessage.length > 0
+        ? trimmedMessage
+        : attachments !== undefined
+          ? '（见附图）'
+          : '';
     if (
       typeof obj.id !== 'string' ||
       obj.id.length === 0 ||
       typeof obj.cwd !== 'string' ||
       !isHeadlessSteeringMode(obj.mode) ||
       typeof obj.message !== 'string' ||
-      obj.message.trim().length === 0 ||
+      effectiveMessage.length === 0 ||
       typeof obj.createdAt !== 'number' ||
       !Number.isFinite(obj.createdAt) ||
       typeof obj.expiresAt !== 'number' ||
@@ -178,7 +206,8 @@ function readStoredSteeringSync(filePath: string): StoredHeadlessSteering | unde
       cwd: obj.cwd,
       ...(sessionId === undefined ? {} : { sessionId }),
       mode: obj.mode,
-      message: obj.message.trim(),
+      message: effectiveMessage,
+      ...(attachments === undefined ? {} : { attachments }),
       createdAt: obj.createdAt,
       expiresAt: obj.expiresAt,
     };
@@ -336,13 +365,40 @@ function normalizeImmuneRuleExecutionMode(value: unknown): ImmuneRuleExecutionMo
   return value === 'soft_block' ? 'soft_block' : 'shadow';
 }
 
-function normalizeImmuneRuleModes(raw: unknown): ImmuneRuleModeMap {
+function resolveDefaultLoopBreakerMode(
+  preventRunawayCommandEnabled: unknown,
+): ImmuneRuleExecutionMode {
+  return preventRunawayCommandEnabled === false
+    ? 'shadow'
+    : DEFAULT_IMMUNE_RULE_MODES.shadow_loop_breaker;
+}
+
+function normalizeLoopBreakerExecutionMode(
+  value: unknown,
+  preventRunawayCommandEnabled: unknown,
+): ImmuneRuleExecutionMode {
+  if (value === 'soft_block' || value === 'shadow') {
+    return value;
+  }
+  return resolveDefaultLoopBreakerMode(preventRunawayCommandEnabled);
+}
+
+function normalizeImmuneRuleModes(
+  raw: unknown,
+  preventRunawayCommandEnabled?: unknown,
+): ImmuneRuleModeMap {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return DEFAULT_IMMUNE_RULE_MODES;
+    return {
+      ...DEFAULT_IMMUNE_RULE_MODES,
+      shadow_loop_breaker: resolveDefaultLoopBreakerMode(preventRunawayCommandEnabled),
+    };
   }
   const obj = raw as Record<string, unknown>;
   return {
-    shadow_loop_breaker: normalizeImmuneRuleExecutionMode(obj['shadow_loop_breaker']),
+    shadow_loop_breaker: normalizeLoopBreakerExecutionMode(
+      obj['shadow_loop_breaker'],
+      preventRunawayCommandEnabled,
+    ),
     shadow_unverified_stop: normalizeImmuneRuleExecutionMode(obj['shadow_unverified_stop']),
     shadow_evidence_tamper: normalizeImmuneRuleExecutionMode(obj['shadow_evidence_tamper']),
   };
@@ -350,7 +406,8 @@ function normalizeImmuneRuleModes(raw: unknown): ImmuneRuleModeMap {
 
 /**
  * 读取 `~/.agentpulse/guard-config.json` 的 `immuneRuleModes` 开关（<1ms 同步读、严格 fail-open）。
- * 缺失、损坏或非法枚举值均安全回退为 `'shadow'`。
+ * 缺失、损坏或非法枚举值均安全回退为默认模式（`shadow_loop_breaker` 默认 `'soft_block'`，
+ * 若老配置缺省 `immuneRuleModes.shadow_loop_breaker` 且显式关闭过 `preventRunawayCommandEnabled: false` 则保守回落 `'shadow'`）。
  */
 export function readImmuneRuleModesSync(
   options: { readonly homeDir?: string; readonly guardConfigPath?: string } = {},
@@ -367,10 +424,14 @@ export function readImmuneRuleModesSync(
     const raw = readFileSync(resolvedPath, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      return normalizeImmuneRuleModes((parsed as Record<string, unknown>)['immuneRuleModes']);
+      const obj = parsed as Record<string, unknown>;
+      return normalizeImmuneRuleModes(
+        obj['immuneRuleModes'],
+        obj['preventRunawayCommandEnabled'],
+      );
     }
   } catch {
-    /* 文件不存在或解析失败：全部免疫规则默认回退为 shadow */
+    /* 文件不存在或解析失败：回退为默认免疫规则模式 */
   }
   return DEFAULT_IMMUNE_RULE_MODES;
 }
@@ -409,12 +470,18 @@ export function persistGuardConfigFieldsSync(
 
   let mergedImmuneRuleModes: ImmuneRuleModeMap | undefined;
   if (patch.immuneRuleModes !== undefined) {
-    const existingModes = normalizeImmuneRuleModes(existing['immuneRuleModes']);
+    const existingModes = normalizeImmuneRuleModes(
+      existing['immuneRuleModes'],
+      patch.preventRunawayCommandEnabled ?? existing['preventRunawayCommandEnabled'],
+    );
     mergedImmuneRuleModes = {
       shadow_loop_breaker:
         patch.immuneRuleModes.shadow_loop_breaker === undefined
           ? existingModes.shadow_loop_breaker
-          : normalizeImmuneRuleExecutionMode(patch.immuneRuleModes.shadow_loop_breaker),
+          : normalizeLoopBreakerExecutionMode(
+              patch.immuneRuleModes.shadow_loop_breaker,
+              patch.preventRunawayCommandEnabled ?? existing['preventRunawayCommandEnabled'],
+            ),
       shadow_unverified_stop:
         patch.immuneRuleModes.shadow_unverified_stop === undefined
           ? existingModes.shadow_unverified_stop
@@ -583,6 +650,7 @@ export function enqueueHeadlessSteeringSync(input: {
   readonly sessionId?: string;
   readonly mode: HeadlessSteeringMode;
   readonly message: string;
+  readonly attachments?: readonly string[];
   readonly ttlMs?: number;
   readonly nowMs?: number;
   readonly steeringDir?: string;
@@ -599,13 +667,17 @@ export function enqueueHeadlessSteeringSync(input: {
     input.ttlMs !== undefined && Number.isFinite(input.ttlMs) && input.ttlMs > 0
       ? Math.floor(input.ttlMs)
       : DEFAULT_STEERING_TTL_MS;
-  const trimmedMessage = input.message.trim();
+  const attachments = normalizeSteeringAttachments(input.attachments);
+  const rawTrimmed = input.message.trim();
+  const trimmedMessage =
+    rawTrimmed.length > 0 ? rawTrimmed : attachments !== undefined ? '（见附图）' : '';
   const stored: StoredHeadlessSteering = {
     id: randomUUID(),
     cwd: normalizeCwdKey(input.cwd),
     ...(normSessionId === undefined ? {} : { sessionId: normSessionId }),
     mode: input.mode,
     message: trimmedMessage,
+    ...(attachments === undefined ? {} : { attachments }),
     createdAt,
     expiresAt: createdAt + ttlMs,
   };
@@ -794,12 +866,40 @@ function tryAtomicClaimAndConsume(
   return { status: 'consumed', stored };
 }
 
+function formatHookMessageWithAttachments(stored: StoredHeadlessSteering): string {
+  const base = formatHeadlessSteeringMessage({
+    mode: stored.mode,
+    message: stored.message,
+  });
+  if (stored.attachments === undefined || stored.attachments.length === 0) {
+    return base;
+  }
+  const lines = stored.attachments.map((p) => `- ${p}`).join('\n');
+  return `${base}\n[用户附图路径（可用读图工具查看）：\n${lines}]`;
+}
+
+function toConsumedSteeringResult(stored: StoredHeadlessSteering): PendingHeadlessSteeringSummary & {
+  readonly formattedHookMessage: string;
+  readonly attachments?: readonly string[];
+} {
+  return {
+    ...toSteeringSummary(stored),
+    ...(stored.attachments === undefined ? {} : { attachments: stored.attachments }),
+    formattedHookMessage: formatHookMessageWithAttachments(stored),
+  };
+}
+
 function consumeFromSlotSync(
   filePath: string,
   callerSessionId: string | undefined,
   nowMs: number,
   allowedModes: ReadonlySet<HeadlessSteeringMode>,
-): (PendingHeadlessSteeringSummary & { readonly formattedHookMessage: string }) | undefined {
+):
+  | (PendingHeadlessSteeringSummary & {
+      readonly formattedHookMessage: string;
+      readonly attachments?: readonly string[];
+    })
+  | undefined {
   const softPath = steeringSoftFilePath(filePath);
   if (!existsSync(filePath) && !existsSync(softPath)) {
     return undefined;
@@ -822,14 +922,7 @@ function consumeFromSlotSync(
           /* ignore promotion error */
         }
       }
-      const { stored } = primaryResult;
-      return {
-        ...toSteeringSummary(stored),
-        formattedHookMessage: formatHeadlessSteeringMessage({
-          mode: stored.mode,
-          message: stored.message,
-        }),
-      };
+      return toConsumedSteeringResult(primaryResult.stored);
     }
 
     const softResult = tryAtomicClaimAndConsume(
@@ -839,14 +932,7 @@ function consumeFromSlotSync(
       allowedModes,
     );
     if (softResult.status === 'consumed') {
-      const { stored } = softResult;
-      return {
-        ...toSteeringSummary(stored),
-        formattedHookMessage: formatHeadlessSteeringMessage({
-          mode: stored.mode,
-          message: stored.message,
-        }),
-      };
+      return toConsumedSteeringResult(softResult.stored);
     }
 
     return undefined;
@@ -867,7 +953,12 @@ export function consumeHeadlessSteeringSync(
     readonly steeringDir?: string;
     readonly modes?: readonly HeadlessSteeringMode[];
   } = {},
-): (PendingHeadlessSteeringSummary & { readonly formattedHookMessage: string }) | undefined {
+):
+  | (PendingHeadlessSteeringSummary & {
+      readonly formattedHookMessage: string;
+      readonly attachments?: readonly string[];
+    })
+  | undefined {
   try {
     if (typeof cwd !== 'string' || cwd.trim().length === 0) {
       return undefined;
@@ -1016,8 +1107,9 @@ export function isHeadlessRuntimeProcess(
 ): boolean {
   return (
     isHeadlessOrchestratedWorkdir(cwd) ||
+    isMulticaHeadlessWorkdir(cwd) ||
     env['VIGIL_HEADLESS_RUNTIME'] === '1' ||
-    Boolean(env['MULTICA_ISSUE_ID']?.trim()) ||
-    Boolean(env['MULTICA_WORKSPACE_ID']?.trim())
+    Boolean(env['VIGIL_EXTERNAL_TASK_ID']?.trim()) ||
+    isMulticaHeadlessEnv(env)
   );
 }

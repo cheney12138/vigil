@@ -108,7 +108,7 @@ final class HygieneArchitectureGuardTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: liveTelemetry,
             sessionHygiene: sessionHygiene,

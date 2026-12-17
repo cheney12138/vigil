@@ -347,4 +347,36 @@ final class P1SwiftUIHygieneTests: XCTestCase {
             XCTAssertEqual(dotHost.frame.width, 20)
         }
     }
+
+    func testSettingsViewsHaveNoUnclickableHelpOnlyInfoIcons() throws {
+        let settingsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/Settings")
+        let files = try FileManager.default.contentsOfDirectory(
+            at: settingsDir,
+            includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "swift" }
+
+        var violations: [String] = []
+        for file in files {
+            guard file.lastPathComponent != "SettingsComponents.swift" else { continue }
+            let lines = try String(contentsOf: file, encoding: .utf8)
+                .components(separatedBy: .newlines)
+            for (index, line) in lines.enumerated() where line.contains("Image(systemName: \"info.circle\")") {
+                let windowEnd = min(lines.count - 1, index + 6)
+                let window = lines[index...windowEnd].joined(separator: "\n")
+                let looksLikeDeadTooltipIcon = window.contains("Color.white.opacity(0.3")
+                    || window.contains(".help(")
+                if looksLikeDeadTooltipIcon {
+                    violations.append("\(file.lastPathComponent):\(index + 1)")
+                }
+            }
+        }
+        XCTAssertTrue(
+            violations.isEmpty,
+            "设置页禁止手写不可点击的静态 info.circle 提示图标，请统一使用 VigilSettingsInfoTipButton：\(violations)"
+        )
+    }
 }

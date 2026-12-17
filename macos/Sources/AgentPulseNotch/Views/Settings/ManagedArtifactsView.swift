@@ -251,6 +251,7 @@ struct ManagedArtifactsView: View {
                         return lhs.category == .handbookSkill
                     }
                 let policyItems = snapshot.items.filter { $0.category == .policyGuard }
+                let contextPolicyItems = snapshot.items.filter { $0.category == .contextPolicy }
                 let hookAndAgentItems = snapshot.items.filter {
                     $0.category == .hook || $0.category == .launchAgent
                 }
@@ -297,6 +298,15 @@ struct ManagedArtifactsView: View {
                         items: policyItems,
                         actionLabel: "移除",
                         categoryForBatchClear: .policyGuard
+                    )
+                }
+
+                if !contextPolicyItems.isEmpty {
+                    artifactSection(
+                        title: Self.categoryDisplayName(for: .contextPolicy),
+                        items: contextPolicyItems,
+                        actionLabel: "还原",
+                        categoryForBatchClear: .contextPolicy
                     )
                 }
 
@@ -437,6 +447,11 @@ struct ManagedArtifactsView: View {
                 HStack(alignment: .center, spacing: 7) {
                     if let sourceId = nonEmpty(item.sourceId) {
                         AgentLogoView(agentType: sourceId, isProcessing: false, size: 15)
+                    } else if item.category == .contextPolicy {
+                        Image(systemName: Self.categoryIcon(for: .contextPolicy))
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(PulsePalette.sky)
+                            .frame(width: 15, height: 15)
                     }
 
                     Text(item.title.isEmpty ? item.id : item.title)
@@ -444,6 +459,15 @@ struct ManagedArtifactsView: View {
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                         .lineLimit(1)
                         .truncationMode(.tail)
+
+                    if item.category == .contextPolicy {
+                        VigilSoftTag(
+                            title: Self.categoryDisplayName(for: .contextPolicy),
+                            tint: PulsePalette.sky,
+                            fillOpacity: 0.12,
+                            icon: Self.categoryIcon(for: .contextPolicy)
+                        )
+                    }
 
                     statusTag(for: item)
 
@@ -964,6 +988,32 @@ struct ManagedArtifactsView: View {
     }
 
     // MARK: - Helpers
+
+    static func categoryDisplayName(for category: ManagedArtifactCategory) -> String {
+        switch category {
+        case .hook: return "Hook 与后台服务"
+        case .efficiencyFence: return "全局规则文件"
+        case .handbookSkill: return "快捷脚本"
+        case .handbookRule: return "参考文档"
+        case .policyGuard: return "命令拦截规则"
+        case .launchAgent: return "后台服务"
+        case .contextPolicy: return "自动整理配置"
+        case .legacyRule: return "旧位置文件"
+        }
+    }
+
+    static func categoryIcon(for category: ManagedArtifactCategory) -> String {
+        switch category {
+        case .hook: return "point.3.connected.trianglepath.dotted"
+        case .efficiencyFence: return "doc.text"
+        case .handbookSkill: return "terminal"
+        case .handbookRule: return "book.closed"
+        case .policyGuard: return "shield.lefthalf.filled"
+        case .launchAgent: return "gearshape.2"
+        case .contextPolicy: return "slider.horizontal.3"
+        case .legacyRule: return "exclamationmark.triangle"
+        }
+    }
 
     static func directoryRoleAnnotation(for path: String) -> String? {
         let lower = path.lowercased()

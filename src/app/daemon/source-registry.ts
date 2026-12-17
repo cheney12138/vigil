@@ -96,6 +96,7 @@ export const MANAGED_SOURCE_IDS: readonly ManagedAgentSourceId[] = [
 
 export interface WatchableIngestionPort extends LiveIngestionPort {
   watchFile?(filePath: string): Promise<void> | void;
+  wake?(): void;
 }
 
 export interface SourceConfigEntry {
@@ -627,6 +628,14 @@ export class SourceRegistry implements LiveIngestionPort {
     if (tailer?.watchFile !== undefined) {
       await tailer.watchFile(filePath);
     }
+  }
+
+  wakeTailer(sourceId: ManagedAgentSourceId): void {
+    if (!this.isMonitoringEnabled(sourceId)) {
+      return;
+    }
+    const tailer = this.options.tailers[sourceId];
+    tailer?.wake?.();
   }
 
   getInstalledHarnessPlaybooks(sourceId: ManagedAgentSourceId): readonly HarnessPlaybookId[] {

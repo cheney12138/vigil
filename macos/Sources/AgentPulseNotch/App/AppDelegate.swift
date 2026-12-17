@@ -77,8 +77,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.settingsWindowController.show(
-                    tab: .assets,
-                    workshopSubtab: .experience
+                    tab: .savingsAndCleanup,
+                    workshopSubtab: .rulesAndCleanup,
+                    expandRetrospective: true
                 )
             }
         }
@@ -234,10 +235,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         statusItem = item
-        statusBarPopoverController = StatusBarPopoverController(
+        let popoverController = StatusBarPopoverController(
             store: store,
             actions: makeStatusBarPopoverActions()
         )
+        statusBarPopoverController = popoverController
+
+        // 启动空闲后静默预热菜单栏面板（alpha=0 测完首帧布局与阴影缓存后立即 orderOut），
+        // 消除重启后第一次点开面板的冷启动掉帧。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self, weak item] in
+            guard let self, let button = item?.button else { return }
+            self.statusBarPopoverController?.prewarm(relativeTo: button)
+        }
     }
 
     private func handleOpenSettingsRequest(_ request: PendingSettingsOpenRequest) {
@@ -246,7 +255,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tab: request.tab,
             workshopSubtab: request.workshopSubtab,
             rulesSubtab: request.rulesSubtab,
-            rulesCleanupFilter: request.rulesCleanupFilter
+            rulesCleanupFilter: request.rulesCleanupFilter,
+            expandRetrospective: request.expandRetrospective
         )
         if let dataSourcesSubtab = request.dataSourcesSubtab {
             settingsWindowController.navigation.selectDataSourcesSubtab(dataSourcesSubtab)
@@ -267,10 +277,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.statusBarPopoverController?.close()
                 self.store.toggleExpanded()
             },
+            onToggleDoNotDisturb: { [weak self] in
+                self?.store.toggleDoNotDisturb()
+            },
             onOpenExperience: { [weak self] in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
-                self.settingsWindowController.show(tab: .assets, workshopSubtab: .experience)
+                self.settingsWindowController.show(
+                    tab: .savingsAndCleanup,
+                    workshopSubtab: .rulesAndCleanup,
+                    expandRetrospective: self.store.unreadDistillCandidateCount > 0
+                )
             },
             onOpenLegacyAudit: { [weak self] in
                 guard let self else { return }
@@ -280,22 +297,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenImmuneReady: { [weak self] in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
-                self.settingsWindowController.show(tab: .rulesAndAudit, rulesSubtab: .vigilPreGate)
+                self.settingsWindowController.show(tab: .rulesAndAudit, rulesSubtab: .autoGuards)
                 self.settingsWindowController.navigation.requestScroll(to: "vigil-immune-graduation-section")
             },
             onOpenUnusedRulesCleanup: { [weak self] filter in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
                 self.settingsWindowController.show(
-                    tab: .assets,
-                    workshopSubtab: .activeRules,
+                    tab: .savingsAndCleanup,
+                    workshopSubtab: .rulesAndCleanup,
                     rulesCleanupFilter: filter
                 )
             },
             onOpenWorkflowRecommendation: { [weak self] playbookId in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
-                self.settingsWindowController.show(tab: .assets, workshopSubtab: .strategies)
+                self.settingsWindowController.show(tab: .savingsAndCleanup, workshopSubtab: .rulesAndCleanup)
                 self.settingsWindowController.navigation.focusPlaybook(playbookId)
             },
             onOpenRulesAndAudit: { [weak self] in
@@ -306,12 +323,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenCostAudit: { [weak self] in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
-                self.settingsWindowController.showWindow(tab: .costAudit)
+                self.settingsWindowController.show(tab: .savingsAndCleanup, workshopSubtab: .costAndHygiene)
             },
             onOpenDataSources: { [weak self] in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
-                self.settingsWindowController.showWindow(tab: .dataSources)
+                self.settingsWindowController.showWindow(tab: .toolsAndRuntime)
             },
             onOpenPreferences: { [weak self] in
                 guard let self else { return }

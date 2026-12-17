@@ -18,6 +18,7 @@ import type {
   GraduatableImmuneRuleId,
   ImmuneCounterfactualResult,
   ImmuneMetricScalar,
+  ImmuneRuleExecutionMode,
   ImmuneTraceEvidence,
   ImmuneTraceRecord,
   TechStack,
@@ -31,8 +32,17 @@ import type {
 
 const DEFAULT_SHADOW_LOOP_WINDOW_MS = 5 * 60_000;
 const DEFAULT_SHADOW_LOOP_MIN_FAILURES = 3;
+const DEFAULT_SHADOW_LOOP_UNCHANGED_MIN_FAILURES = 2;
 const MAX_FINGERPRINT_CHARS = 180;
 const MAX_RECENT_FACT_IDS = 12;
+const SEARCH_COMMANDS_BENIGN_EXIT_1: ReadonlySet<string> = new Set([
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+]);
+
+export type ShadowLoopTier = 'unchanged_code' | 'same_fingerprint';
 
 export interface ShadowLoopLedgerState {
   readonly lastCommand?: string;
@@ -42,6 +52,14 @@ export interface ShadowLoopLedgerState {
   readonly lastFailureAt?: number;
   readonly shadowEmittedForStreak?: boolean;
   readonly recentFactIds?: readonly string[];
+  readonly unchangedCommand?: string;
+  readonly unchangedConsecutiveFailures?: number;
+  readonly unchangedFirstFailureAt?: number;
+  readonly unchangedLastFailedAt?: number;
+  readonly unchangedLastErrorFingerprint?: string;
+  readonly unchangedShadowEmittedForStreak?: boolean;
+  readonly unchangedRecentFactIds?: readonly string[];
+  readonly lastMutationAt?: number;
 }
 
 export interface ShadowLoopOutcomeResult {
@@ -51,6 +69,7 @@ export interface ShadowLoopOutcomeResult {
 
 export interface ShadowLoopBeforeRunResult {
   readonly triggered: boolean;
+  readonly tier?: ShadowLoopTier;
   readonly nextState: ShadowLoopLedgerState;
   readonly shadowTrace?: ImmuneTraceRecord;
 }
@@ -191,13 +210,52 @@ function appendFactIdBounded(
   return base.slice(-MAX_RECENT_FACT_IDS);
 }
 
+function isSearchCommandOnly(normCommand: string): boolean {
+  const segments = splitShellSegments(normCommand);
+  if (segments.length === 0) {
+    return false;
+  }
+  const lastSeg = segments[segments.length - 1]!;
+  const stages = splitPipelineStages(lastSeg);
+  if (stages.length === 0) {
+    return false;
+  }
+  const firstTokens = tokenizeStage(stages[0]!);
+  const cmdIdx = unwrapCommandIndex(firstTokens);
+  if (cmdIdx >= firstTokens.length) {
+    return false;
+  }
+  return SEARCH_COMMANDS_BENIGN_EXIT_1.has(commandBasename(firstTokens[cmdIdx]!.value));
+}
+
+function clearUnchangedLoopFields(state: ShadowLoopLedgerState): ShadowLoopLedgerState {
+  return {
+    ...(state.lastCommand !== undefined ? { lastCommand: state.lastCommand } : {}),
+    ...(state.lastErrorFingerprint !== undefined
+      ? { lastErrorFingerprint: state.lastErrorFingerprint }
+      : {}),
+    consecutiveFailures: state.consecutiveFailures,
+    ...(state.firstFailureAt !== undefined ? { firstFailureAt: state.firstFailureAt } : {}),
+    ...(state.lastFailureAt !== undefined ? { lastFailureAt: state.lastFailureAt } : {}),
+    ...(state.shadowEmittedForStreak !== undefined
+      ? { shadowEmittedForStreak: state.shadowEmittedForStreak }
+      : {}),
+    ...(state.recentFactIds !== undefined ? { recentFactIds: state.recentFactIds } : {}),
+    unchangedConsecutiveFailures: 0,
+    unchangedShadowEmittedForStreak: false,
+    ...(state.lastMutationAt !== undefined ? { lastMutationAt: state.lastMutationAt } : {}),
+  };
+}
+
 function buildShadowLoopTrace(input: {
   readonly sessionId: string;
   readonly waveId?: string;
   readonly agent: string;
   readonly projectKey?: string;
   readonly normCommand: string;
-  readonly fingerprint: string;
+  readonly fingerprint?: string;
+  readonly tier: ShadowLoopTier;
+  readonly mode?: ImmuneRuleExecutionMode;
   readonly consecutiveFailures: number;
   readonly firstFailureAt: number;
   readonly nowMs: number;
@@ -205,36 +263,62 @@ function buildShadowLoopTrace(input: {
   readonly windowMs: number;
   readonly citedFactIds: readonly string[];
 }): ImmuneTraceRecord {
+  const mode: ImmuneRuleExecutionMode = input.mode ?? 'shadow';
+  const category = mode === 'soft_block' ? 'immune_active' : 'immune_shadow';
   const elapsedMs = Math.max(0, input.nowMs - input.firstFailureAt);
   const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+  const traceIdParts =
+    mode === 'soft_block'
+      ? [
+          input.sessionId,
+          'shadow_loop_breaker',
+          'soft_block',
+          input.tier,
+          input.normCommand,
+          input.fingerprint ?? 'no_fingerprint',
+          String(input.firstFailureAt),
+          String(input.nowMs),
+        ]
+      : [
+          input.sessionId,
+          'shadow_loop_breaker',
+          ...(input.tier === 'unchanged_code' ? ['unchanged_code'] : []),
+          input.normCommand,
+          input.fingerprint ?? 'no_fingerprint',
+          String(input.firstFailureAt),
+        ];
+
+  const summary =
+    input.tier === 'unchanged_code'
+      ? `未改代码下相同命令在 ${elapsedSec}s 内连续失败 ${input.consecutiveFailures} 次（${input.normCommand}）${input.fingerprint !== undefined ? `：${input.fingerprint}` : ''}`
+      : `相同命令与报错指纹在 ${elapsedSec}s 内连续失败 ${input.consecutiveFailures} 次：${input.fingerprint ?? '未知报错'}`;
+
   return {
-    traceId: buildDeterministicTraceId([
-      input.sessionId,
-      'shadow_loop_breaker',
-      input.normCommand,
-      input.fingerprint,
-      String(input.firstFailureAt),
-    ]),
+    traceId: buildDeterministicTraceId(traceIdParts),
     timestamp: input.nowMs,
     sessionId: input.sessionId,
     ...(input.waveId !== undefined ? { waveId: input.waveId } : {}),
     agent: input.agent,
     ...(input.projectKey !== undefined ? { projectKey: input.projectKey } : {}),
     ruleId: 'shadow_loop_breaker',
-    category: 'immune_shadow',
-    mode: 'shadow',
+    category,
+    mode,
     evidence: {
       citedFactIds: input.citedFactIds,
-      summary: `相同命令与报错指纹在 ${elapsedSec}s 内连续失败 ${input.consecutiveFailures} 次：${input.fingerprint}`,
+      summary,
       metrics: {
         consecutiveFailures: input.consecutiveFailures,
+        loopTier: input.tier,
+        ...(input.tier === 'unchanged_code'
+          ? { unchangedConsecutiveFailures: input.consecutiveFailures }
+          : {}),
         elapsedMs,
       },
       thresholds: {
         minFailures: input.minFailures,
         windowMs: input.windowMs,
       },
-      errorFingerprint: input.fingerprint,
+      ...(input.fingerprint !== undefined ? { errorFingerprint: input.fingerprint } : {}),
       commandNormalized: input.normCommand,
     },
     counterfactual: {
@@ -245,13 +329,14 @@ function buildShadowLoopTrace(input: {
 }
 
 /**
- * Advances the shadow error-fingerprint loop ledger on a completed shell outcome.
- * Unlike `error_loop_brake`, intermediate code edits do NOT reset the streak;
- * only command success, fingerprint change, or window expiry resets it.
+ * Advances the two-tier `shadow_loop_breaker` ledger:
+ * - `file_mutated`: resets Tier 1 (unchanged-code blind retry streak) while preserving Tier 2 (same-fingerprint streak).
+ * - `shell_success`: resets both Tier 1 and Tier 2.
+ * - `shell_error`: advances Tier 1 (same command without code edits) and Tier 2 (same command + same error fingerprint).
  */
 export function recordShadowLoopOutcome(input: {
   readonly state?: ShadowLoopLedgerState;
-  readonly kind: 'shell_error' | 'shell_success';
+  readonly kind: 'shell_error' | 'shell_success' | 'file_mutated';
   readonly command?: string;
   readonly errorText?: string;
   readonly factId?: string;
@@ -267,11 +352,24 @@ export function recordShadowLoopOutcome(input: {
   const minFailures = input.minFailures ?? DEFAULT_SHADOW_LOOP_MIN_FAILURES;
   const prev: ShadowLoopLedgerState = input.state ?? { consecutiveFailures: 0 };
 
+  if (input.kind === 'file_mutated') {
+    const cleared = clearUnchangedLoopFields(prev);
+    return {
+      nextState: {
+        ...cleared,
+        lastMutationAt: input.nowMs,
+      },
+    };
+  }
+
   if (input.kind === 'shell_success') {
     return {
       nextState: {
         consecutiveFailures: 0,
         shadowEmittedForStreak: false,
+        unchangedConsecutiveFailures: 0,
+        unchangedShadowEmittedForStreak: false,
+        ...(prev.lastMutationAt !== undefined ? { lastMutationAt: prev.lastMutationAt } : {}),
       },
     };
   }
@@ -279,11 +377,65 @@ export function recordShadowLoopOutcome(input: {
   const normCommand = normalizeShellCommandForLoop(input.command ?? '');
   const fingerprint = extractStableErrorFingerprint(input.errorText ?? '');
 
-  if (normCommand.length === 0 || fingerprint === undefined) {
+  if (normCommand.length === 0 || (fingerprint === undefined && isSearchCommandOnly(normCommand))) {
     return {
       nextState: {
         consecutiveFailures: 0,
         shadowEmittedForStreak: false,
+        unchangedConsecutiveFailures: 0,
+        unchangedShadowEmittedForStreak: false,
+        ...(prev.lastMutationAt !== undefined ? { lastMutationAt: prev.lastMutationAt } : {}),
+      },
+    };
+  }
+
+  // Tier 1: same normalized command without intervening file mutations
+  const unchangedWithinWindow =
+    prev.unchangedLastFailedAt !== undefined &&
+    input.nowMs >= prev.unchangedLastFailedAt &&
+    input.nowMs - prev.unchangedLastFailedAt <= windowMs;
+  const mutatedSinceUnchangedFailure =
+    prev.lastMutationAt !== undefined &&
+    prev.unchangedLastFailedAt !== undefined &&
+    prev.lastMutationAt >= prev.unchangedLastFailedAt;
+  const continuesUnchanged =
+    unchangedWithinWindow &&
+    !mutatedSinceUnchangedFailure &&
+    (prev.unchangedConsecutiveFailures ?? 0) > 0 &&
+    prev.unchangedCommand === normCommand;
+
+  const nextUnchangedFailures = continuesUnchanged
+    ? (prev.unchangedConsecutiveFailures ?? 0) + 1
+    : 1;
+  const unchangedFirstFailureAt = continuesUnchanged
+    ? (prev.unchangedFirstFailureAt ?? prev.unchangedLastFailedAt ?? input.nowMs)
+    : input.nowMs;
+  const unchangedRecentFactIds = appendFactIdBounded(
+    prev.unchangedRecentFactIds,
+    input.factId,
+    continuesUnchanged,
+  );
+  const unchangedLastErrorFingerprint =
+    fingerprint ?? (continuesUnchanged ? prev.unchangedLastErrorFingerprint : undefined);
+  const unchangedAlreadyEmitted =
+    continuesUnchanged && prev.unchangedShadowEmittedForStreak === true;
+
+  // Tier 2: same normalized command + same error fingerprint (survives code edits)
+  if (fingerprint === undefined) {
+    return {
+      nextState: {
+        consecutiveFailures: 0,
+        shadowEmittedForStreak: false,
+        unchangedCommand: normCommand,
+        unchangedConsecutiveFailures: nextUnchangedFailures,
+        unchangedFirstFailureAt,
+        unchangedLastFailedAt: input.nowMs,
+        ...(unchangedLastErrorFingerprint !== undefined
+          ? { unchangedLastErrorFingerprint }
+          : {}),
+        unchangedShadowEmittedForStreak: unchangedAlreadyEmitted,
+        unchangedRecentFactIds,
+        ...(prev.lastMutationAt !== undefined ? { lastMutationAt: prev.lastMutationAt } : {}),
       },
     };
   }
@@ -319,6 +471,8 @@ export function recordShadowLoopOutcome(input: {
         projectKey: input.projectKey,
         normCommand,
         fingerprint,
+        tier: 'same_fingerprint',
+        mode: 'shadow',
         consecutiveFailures: nextFailures,
         firstFailureAt,
         nowMs: input.nowMs,
@@ -337,15 +491,26 @@ export function recordShadowLoopOutcome(input: {
       lastFailureAt: input.nowMs,
       shadowEmittedForStreak: alreadyEmitted || shouldEmit,
       recentFactIds,
+      unchangedCommand: normCommand,
+      unchangedConsecutiveFailures: nextUnchangedFailures,
+      unchangedFirstFailureAt,
+      unchangedLastFailedAt: input.nowMs,
+      ...(unchangedLastErrorFingerprint !== undefined
+        ? { unchangedLastErrorFingerprint }
+        : {}),
+      unchangedShadowEmittedForStreak: unchangedAlreadyEmitted || shouldEmit,
+      unchangedRecentFactIds,
+      ...(prev.lastMutationAt !== undefined ? { lastMutationAt: prev.lastMutationAt } : {}),
     },
     ...(shadowTrace !== undefined ? { shadowTrace } : {}),
   };
 }
 
 /**
- * Evaluates a PreToolUse shell run against the shadow loop ledger.
- * Fires once per streak if the streak already reached `minFailures` without emitting
- * or if this impending retry reaches `minFailures`.
+ * Evaluates a PreToolUse shell run against the two-tier `shadow_loop_breaker` ledger:
+ * - Tier 2 (`same_fingerprint`): >= 3 consecutive failures with identical command + error fingerprint.
+ * - Tier 1 (`unchanged_code`): >= 2 consecutive failures with identical command and no code edits in between;
+ *   in `soft_block` mode, resets unchanged counters after triggering to provide a one-time escape hatch.
  */
 export function evaluateShadowLoopBeforeRun(input: {
   readonly state?: ShadowLoopLedgerState;
@@ -353,47 +518,51 @@ export function evaluateShadowLoopBeforeRun(input: {
   readonly nowMs: number;
   readonly windowMs?: number;
   readonly minFailures?: number;
+  readonly unchangedMinFailures?: number;
+  readonly mode?: ImmuneRuleExecutionMode;
   readonly sessionId: string;
   readonly waveId?: string;
   readonly agent: string;
   readonly projectKey?: string;
 }): ShadowLoopBeforeRunResult {
+  const mode: ImmuneRuleExecutionMode = input.mode ?? 'shadow';
   const windowMs = input.windowMs ?? DEFAULT_SHADOW_LOOP_WINDOW_MS;
   const minFailures = input.minFailures ?? DEFAULT_SHADOW_LOOP_MIN_FAILURES;
+  const unchangedMinFailures =
+    input.unchangedMinFailures ?? DEFAULT_SHADOW_LOOP_UNCHANGED_MIN_FAILURES;
   const currentState: ShadowLoopLedgerState = input.state ?? {
     consecutiveFailures: 0,
   };
   const normCommand = normalizeShellCommandForLoop(input.command);
 
-  const withinWindow =
+  if (normCommand.length === 0) {
+    return {
+      triggered: false,
+      nextState: currentState,
+    };
+  }
+
+  // Tier 2: same normalized command + same error fingerprint >= minFailures (3)
+  const tier2WithinWindow =
     currentState.lastFailureAt !== undefined &&
     input.nowMs >= currentState.lastFailureAt &&
     input.nowMs - currentState.lastFailureAt <= windowMs;
 
   const sameCommandAndFingerprint =
-    normCommand.length > 0 &&
     currentState.lastCommand === normCommand &&
-    currentState.lastErrorFingerprint !== undefined;
+    currentState.lastErrorFingerprint !== undefined &&
+    currentState.lastErrorFingerprint.length > 0;
 
-  const willHitThreshold =
-    currentState.consecutiveFailures >= minFailures ||
-    currentState.consecutiveFailures + 1 >= minFailures;
-
-  if (
-    withinWindow &&
+  const tier2Matches =
+    tier2WithinWindow &&
     sameCommandAndFingerprint &&
-    willHitThreshold &&
-    currentState.shadowEmittedForStreak !== true
-  ) {
+    currentState.consecutiveFailures >= minFailures &&
+    (mode === 'soft_block' || currentState.shadowEmittedForStreak !== true);
+
+  if (tier2Matches) {
     const fingerprint = currentState.lastErrorFingerprint!;
     const firstFailureAt =
       currentState.firstFailureAt ?? currentState.lastFailureAt ?? input.nowMs;
-    const predictedCount = Math.max(
-      minFailures,
-      currentState.consecutiveFailures >= minFailures
-        ? currentState.consecutiveFailures
-        : currentState.consecutiveFailures + 1,
-    );
     const shadowTrace = buildShadowLoopTrace({
       sessionId: input.sessionId,
       waveId: input.waveId,
@@ -401,19 +570,86 @@ export function evaluateShadowLoopBeforeRun(input: {
       projectKey: input.projectKey,
       normCommand,
       fingerprint,
-      consecutiveFailures: predictedCount,
+      tier: 'same_fingerprint',
+      mode,
+      consecutiveFailures: currentState.consecutiveFailures,
       firstFailureAt,
       nowMs: input.nowMs,
       minFailures,
       windowMs,
       citedFactIds: currentState.recentFactIds ?? [],
     });
+    const nextState: ShadowLoopLedgerState =
+      mode === 'shadow'
+        ? {
+            ...currentState,
+            shadowEmittedForStreak: true,
+            unchangedShadowEmittedForStreak: true,
+          }
+        : clearUnchangedLoopFields(currentState);
     return {
       triggered: true,
-      nextState: {
-        ...currentState,
-        shadowEmittedForStreak: true,
-      },
+      tier: 'same_fingerprint',
+      nextState,
+      shadowTrace,
+    };
+  }
+
+  // Tier 1: same normalized command >= unchangedMinFailures (2) without code edits
+  const unchangedCount = currentState.unchangedConsecutiveFailures ?? 0;
+  const tier1WithinWindow =
+    currentState.unchangedLastFailedAt !== undefined &&
+    input.nowMs >= currentState.unchangedLastFailedAt &&
+    input.nowMs - currentState.unchangedLastFailedAt <= windowMs;
+  const mutatedSinceUnchangedFailure =
+    currentState.lastMutationAt !== undefined &&
+    currentState.unchangedLastFailedAt !== undefined &&
+    currentState.lastMutationAt >= currentState.unchangedLastFailedAt;
+  const tier1Matches =
+    currentState.unchangedCommand === normCommand &&
+    tier1WithinWindow &&
+    !mutatedSinceUnchangedFailure &&
+    unchangedCount >= unchangedMinFailures &&
+    (mode === 'soft_block' || currentState.unchangedShadowEmittedForStreak !== true);
+
+  if (tier1Matches) {
+    const firstFailureAt =
+      currentState.unchangedFirstFailureAt ??
+      currentState.unchangedLastFailedAt ??
+      input.nowMs;
+    const fingerprint = currentState.unchangedLastErrorFingerprint;
+    const shadowTrace = buildShadowLoopTrace({
+      sessionId: input.sessionId,
+      waveId: input.waveId,
+      agent: input.agent,
+      projectKey: input.projectKey,
+      normCommand,
+      ...(fingerprint !== undefined ? { fingerprint } : {}),
+      tier: 'unchanged_code',
+      mode,
+      consecutiveFailures: unchangedCount,
+      firstFailureAt,
+      nowMs: input.nowMs,
+      minFailures: unchangedMinFailures,
+      windowMs,
+      citedFactIds: currentState.unchangedRecentFactIds ?? [],
+    });
+    const nextState: ShadowLoopLedgerState =
+      mode === 'soft_block'
+        ? clearUnchangedLoopFields(currentState)
+        : {
+            ...currentState,
+            unchangedShadowEmittedForStreak: true,
+            ...(sameCommandAndFingerprint &&
+            tier2WithinWindow &&
+            currentState.consecutiveFailures + 1 >= minFailures
+              ? { shadowEmittedForStreak: true }
+              : {}),
+          };
+    return {
+      triggered: true,
+      tier: 'unchanged_code',
+      nextState,
       shadowTrace,
     };
   }
@@ -1869,7 +2105,7 @@ export function buildImmuneSoftBlockFeedback(input: {
   switch (input.ruleId) {
     case 'shadow_loop_breaker': {
       const cmd = input.evidence.commandNormalized?.trim() || '当前命令';
-      const fp = input.evidence.errorFingerprint?.trim() || '重复报错指纹';
+      const fp = input.evidence.errorFingerprint?.trim();
       const excerptRaw = input.lastErrorExcerpt?.trim();
       const excerpt =
         excerptRaw !== undefined && excerptRaw.length > 0
@@ -1877,9 +2113,27 @@ export function buildImmuneSoftBlockFeedback(input: {
             ? `${excerptRaw.slice(0, 399)}…`
             : excerptRaw
           : undefined;
+      if (input.evidence.metrics?.loopTier === 'unchanged_code') {
+        const count =
+          input.evidence.metrics?.unchangedConsecutiveFailures ??
+          input.evidence.metrics?.consecutiveFailures ??
+          2;
+        const reason = `未改代码下命令（${cmd}）连续失败 ${String(count)} 次，已暂停盲目重试`;
+        const parts = [
+          `[未改代码止血] 命令 \`${cmd}\` 在未修改任何代码的情况下已连续失败 ${String(count)} 次。`,
+          ...(fp !== undefined && fp.length > 0 ? [`最近报错指纹：\`${fp}\``] : []),
+          ...(excerpt !== undefined ? [`最近一次错误摘要：${excerpt}`] : []),
+          '请先排查根因或修改相关代码后再重试，切勿未改代码原样盲目重复执行（本次已重置未改代码计数，如确认外部环境已恢复可再次执行放行）。',
+        ];
+        return {
+          reason,
+          feedbackPrompt: parts.join('\n'),
+        };
+      }
+      const fpLabel = fp && fp.length > 0 ? fp : '重复报错指纹';
       const reason = `相同命令（${cmd}）连续命中同一错误指纹，已暂停盲目重试`;
       const parts = [
-        `[死循环止血] 命令 \`${cmd}\` 已连续多次命中相同报错指纹：\`${fp}\`。`,
+        `[死循环止血] 命令 \`${cmd}\` 已连续多次命中相同报错指纹：\`${fpLabel}\`。`,
         ...(excerpt !== undefined ? [`最近一次错误摘要：${excerpt}`] : []),
         '请先阅读报错堆栈与相关源码定位根因并切换修复方案，禁止在未查因的情况下继续重复盲跑同一命令。',
       ];

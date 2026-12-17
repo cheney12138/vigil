@@ -590,16 +590,16 @@ final class Phase4RulesAndAuditTests: XCTestCase {
             [
                 .islandScreen,
                 .rulesAndAudit,
-                .assets,
-                .automation,
-                .dataSources,
-                .costAudit,
+                .savingsAndCleanup,
+                .toolsAndRuntime,
             ]
         )
         XCTAssertTrue(SettingsTab.primaryTabs.contains(.rulesAndAudit))
-        XCTAssertTrue(SettingsTab.primaryTabs.contains(.assets))
-        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全拦截")
-        XCTAssertEqual(SettingsTab.automation.title, "自动化与通知")
+        XCTAssertTrue(SettingsTab.primaryTabs.contains(.savingsAndCleanup))
+        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全与防浪费拦截")
+        XCTAssertEqual(SettingsTab.savingsAndCleanup.title, "省时与规则清理")
+        XCTAssertEqual(SettingsTab.toolsAndRuntime.title, "工具与运行")
+        XCTAssertEqual(SettingsTab.about.title, "关于与卸载")
     }
 
     @MainActor
@@ -1225,7 +1225,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
                 store: store,
                 navigation: nav,
                 accessibilityMonitor: monitor,
-                initialSubtab: .hostNativeForward
+                initialSubtab: .autoGuards
             )
             .padding(24)
         }
@@ -1240,95 +1240,50 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         XCTAssertEqual(cgImage.height, 640 * 2)
     }
 
-    // MARK: - 7. SettingsNavigationModel Back / Forward History
+    // MARK: - 7. SettingsNavigationModel Direct Route Switching & History Removal
 
     @MainActor
-    func testSettingsNavigationBackAndForwardPreservesRulesSubtab() {
+    func testSettingsNavigationDirectRouteSwitchingPreservesSubtabs() {
         let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
-        XCTAssertFalse(nav.canGoBack)
-        XCTAssertFalse(nav.canGoForward)
+        XCTAssertEqual(nav.rulesSubtab, .autoGuards)
 
-        nav.selectRulesSubtab(.hostNativeForward)
-        XCTAssertTrue(nav.canGoBack)
-        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · 命令与代码拦截")
+        nav.selectRulesSubtab(.customRules)
+        XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
+        XCTAssertEqual(nav.rulesSubtab, .customRules)
 
         nav.focusAgentSource("claude-code")
-        XCTAssertEqual(nav.selectedTab, .dataSources)
+        XCTAssertEqual(nav.selectedTab, .toolsAndRuntime)
         XCTAssertEqual(nav.dataSourcesSubtab, .agents)
         XCTAssertEqual(nav.focusedSourceId, "claude-code")
-        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · 窗口弹窗与 Hook")
 
-        nav.goBack()
-        XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(nav.rulesSubtab, .hostNativeForward)
+        nav.selectDataSourcesSubtab(.models)
+        XCTAssertEqual(nav.dataSourcesSubtab, .models)
         XCTAssertNil(nav.focusedSourceId)
-        XCTAssertTrue(nav.canGoForward)
-        XCTAssertEqual(nav.nextRouteLabel, "AI 工具与模型 · AI 工具接入")
-
-        nav.goForward()
-        XCTAssertEqual(nav.selectedTab, .dataSources)
-        XCTAssertEqual(nav.dataSourcesSubtab, .agents)
-        XCTAssertNil(nav.focusedSourceId)
-        XCTAssertFalse(nav.canGoForward)
     }
 
     @MainActor
-    func testSettingsNavigationNewRouteClearsForwardStack() {
+    func testSettingsNavigationExperienceDistillAndWorkshopRouting() {
         let nav = SettingsNavigationModel(initialTab: .islandScreen)
-        nav.navigate(to: .rulesAndAudit)
-        nav.navigate(to: .costAudit)
+        nav.openExperienceDistill()
+        XCTAssertEqual(nav.selectedTab, .savingsAndCleanup)
+        XCTAssertEqual(nav.workshopSubtab, .rulesAndCleanup)
+        XCTAssertTrue(nav.consumePendingExpandRetrospective())
+        XCTAssertFalse(nav.consumePendingExpandRetrospective())
 
-        nav.goBack()
-        XCTAssertTrue(nav.canGoForward)
-        XCTAssertEqual(nav.nextRouteLabel, "省时防浪费")
-
-        nav.navigate(to: .automation)
-        XCTAssertFalse(nav.canGoForward)
-        XCTAssertNil(nav.nextRouteLabel)
-        XCTAssertEqual(nav.previousRouteLabel, "安全拦截 · 命令与代码拦截")
+        nav.navigate(to: .savingsAndCleanup, workshopSubtab: .costAndHygiene)
+        XCTAssertEqual(nav.selectedTab, .savingsAndCleanup)
+        XCTAssertEqual(nav.workshopSubtab, .costAndHygiene)
     }
 
     @MainActor
-    func testSettingsNavigationSkipsDuplicateRouteEntries() {
-        let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
-        nav.navigate(to: .rulesAndAudit)
-        nav.selectRulesSubtab(.vigilPreGate)
-        XCTAssertFalse(nav.canGoBack)
-        XCTAssertEqual(nav.backStack.count, 0)
-
-        nav.selectRulesSubtab(.auditLedger)
-        XCTAssertEqual(nav.backStack.count, 1)
-
-        nav.selectRulesSubtab(.auditLedger)
-        XCTAssertEqual(nav.backStack.count, 1)
-    }
-
-    @MainActor
-    func testSettingsNavigationCapsHistoryAtMaxDepth() {
-        let nav = SettingsNavigationModel(initialTab: .islandScreen)
-        let tabs: [SettingsTab] = [.rulesAndAudit, .assets, .automation, .dataSources, .costAudit, .about, .islandScreen]
-        for index in 0..<60 {
-            nav.navigate(to: tabs[index % tabs.count])
-        }
-        XCTAssertEqual(nav.backStack.count, 40)
-
-        for _ in 0..<50 {
-            nav.goBack()
-        }
-        XCTAssertFalse(nav.canGoBack)
-        XCTAssertEqual(nav.forwardStack.count, 40)
-    }
-
-    @MainActor
-    func testSettingsViewWithHistoryNavigationBarRendersOffscreenCleanly() throws {
+    func testSettingsViewWithoutHistoryNavigationBarRendersOffscreenCleanly() throws {
         let store = PulseStore(
             socketPath: "/tmp/agent-pulse-phase4-history-bar-\(UUID().uuidString).sock",
             userDefaults: makeIsolatedDefaults()
         )
         let nav = SettingsNavigationModel(initialTab: .rulesAndAudit)
-        nav.selectRulesSubtab(.hostNativeForward)
+        nav.selectRulesSubtab(.customRules)
         nav.focusAgentSource("claude-code")
-        XCTAssertTrue(nav.canGoBack)
 
         let view = SettingsView(
             store: store,
@@ -1448,7 +1403,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
                 store: store,
                 navigation: nav,
                 accessibilityMonitor: monitor,
-                initialSubtab: .hostNativeForward
+                initialSubtab: .autoGuards
             )
             .padding(24)
         }
@@ -1741,7 +1696,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
                 store: store,
                 navigation: nav,
                 accessibilityMonitor: monitor,
-                initialSubtab: .hostNativeForward
+                initialSubtab: .autoGuards
             )
             .padding(24)
         }
@@ -1981,7 +1936,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
             store: store,
             accessibilityMonitor: AccessibilityTrustMonitor(),
             loginItemModel: LoginItemStatusModel(),
-            navigation: SettingsNavigationModel(initialTab: .dataSources)
+            navigation: SettingsNavigationModel(initialTab: .toolsAndRuntime)
         )
         .frame(width: 1040, height: 760)
         .environment(\.colorScheme, .dark)
@@ -1998,7 +1953,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
                 store: store,
                 navigation: SettingsNavigationModel(initialTab: .rulesAndAudit),
                 accessibilityMonitor: AccessibilityTrustMonitor(),
-                initialSubtab: .hostNativeForward
+                initialSubtab: .autoGuards
             )
             .padding(24)
         }

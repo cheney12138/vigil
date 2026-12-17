@@ -8,14 +8,31 @@ import Foundation
 // 内部 Logo 一律保持静止（isProcessing: false）。
 // ============================================================================
 
+enum WorkspaceTabIndicatorTone: Equatable {
+    case alert
+    case waitingUser
+    case watch
+    case running
+    case settled
+}
+
+struct WorkspaceTabIndicatorStyle: Equatable {
+    let tone: WorkspaceTabIndicatorTone
+    let dotColor: Color
+    let accentTint: Color?
+    let dotGlowing: Bool
+    let badgeColor: Color
+    let statusText: String
+}
+
 struct DrawerHeaderView: View {
     let store: PulseStore
     let onCollapse: () -> Void
 
     private var zoneDivider: some View {
         Rectangle()
-            .fill(Color.white.opacity(0.10))
-            .frame(width: 1, height: 12)
+            .fill(Color(agentPulseHex: 0xE2EAF8).opacity(0.08))
+            .frame(width: 0.75, height: 11)
     }
 
     var body: some View {
@@ -39,17 +56,21 @@ struct DrawerHeaderView: View {
             .fixedSize()
         }
         .frame(height: 28, alignment: .center)
-        .padding(.horizontal, NotchShape.expandedEarWidth + 10)
+        .padding(.horizontal, NotchShape.expandedEarWidth + 12)
     }
 
     private func openExperienceDistillSettings() {
         store.requestOpenAutoCaptureFeed()
         onCollapse()
         if NSApp?.delegate is AppDelegate {
+            store.pendingExpandRetrospectiveSection = true
             NotificationCenter.default.post(name: .vigilOpenExperienceWorkshop, object: nil)
         } else {
-            SettingsNavigationModel.requestPendingWorkshopSubtab(.experience)
-            SettingsWindowController.open(tab: .assets, store: store)
+            store.requestOpenSettings(
+                tab: .savingsAndCleanup,
+                workshopSubtab: .rulesAndCleanup,
+                expandRetrospective: true
+            )
         }
     }
 
@@ -94,49 +115,135 @@ struct DrawerHeaderView: View {
         store.displayWorkspaces
     }
 
-    private func workspaceTab(_ workspace: WorkspaceSummary) -> some View {
-        let isSelected = workspace.id == store.selectedWorkspaceId
+    static func workspaceTabIndicatorStyle(for workspace: WorkspaceSummary) -> WorkspaceTabIndicatorStyle {
         let isWorkspaceRunning = workspace.isBusy && workspace.waves.contains(where: \.isRunning)
         let running = isWorkspaceRunning ? workspace.liveWorkerCount : 0
         let isRed = workspace.hasVisibleRedAlert
         let isWaiting = workspace.hasWaitingUser
-        let dotColor: Color = if isRed {
-            PulsePalette.coral
-        } else if isWaiting {
-            PulsePalette.amber
-        } else if isWorkspaceRunning {
-            PulsePalette.emerald
-        } else {
-            Color.white.opacity(0.28)
+        let isWatching = workspace.hasVisibleAmberAlert
+
+        if isRed {
+            return WorkspaceTabIndicatorStyle(
+                tone: .alert,
+                dotColor: PulsePalette.coral,
+                accentTint: PulsePalette.coral,
+                dotGlowing: true,
+                badgeColor: PulsePalette.coral,
+                statusText: running > 1 ? "有告警需处理（\(running) 个 AI 并行运行中）" : "有告警或冲突需处理"
+            )
         }
-        let accentTint: Color? = if isRed {
-            PulsePalette.coral
-        } else if isWaiting {
-            PulsePalette.amber
-        } else {
-            nil
+        if isWaiting {
+            return WorkspaceTabIndicatorStyle(
+                tone: .waitingUser,
+                dotColor: PulsePalette.amber,
+                accentTint: PulsePalette.amber,
+                dotGlowing: true,
+                badgeColor: PulsePalette.sky,
+                statusText: "等待你的确认"
+            )
         }
-        let statusText: String = if isRed {
-            running > 1 ? "有告警需处理（\(running) 个 AI 并行运行中）" : "有告警或冲突需处理"
-        } else if isWaiting {
-            "等待你的确认"
-        } else if isWorkspaceRunning {
-            running > 1 ? "\(running) 个 AI 并行运行中" : "AI 任务运行中"
-        } else {
-            "已结束"
+        if isWatching {
+            return WorkspaceTabIndicatorStyle(
+                tone: .watch,
+                dotColor: PulsePalette.warn,
+                accentTint: PulsePalette.warn,
+                dotGlowing: true,
+                badgeColor: PulsePalette.sky,
+                statusText: running > 1 ? "有运行提示（\(running) 个 AI 并行运行中）" : "有运行提示"
+            )
         }
+        if isWorkspaceRunning {
+            return WorkspaceTabIndicatorStyle(
+                tone: .running,
+                dotColor: PulsePalette.emerald,
+                accentTint: nil,
+                dotGlowing: true,
+                badgeColor: PulsePalette.sky,
+                statusText: running > 1 ? "\(running) 个 AI 并行运行中" : "AI 任务运行中"
+            )
+        }
+        return WorkspaceTabIndicatorStyle(
+            tone: .settled,
+            dotColor: Color.white.opacity(0.28),
+            accentTint: nil,
+            dotGlowing: false,
+            badgeColor: PulsePalette.sky,
+            statusText: "已结束"
+        )
+    }
+
+    static func sessionTabIndicatorStyle(for session: LiveSessionSnapshot) -> WorkspaceTabIndicatorStyle {
+        if session.projection.health == .alert {
+            return WorkspaceTabIndicatorStyle(
+                tone: .alert,
+                dotColor: PulsePalette.coral,
+                accentTint: PulsePalette.coral,
+                dotGlowing: true,
+                badgeColor: PulsePalette.metaText,
+                statusText: "有告警或冲突需处理"
+            )
+        }
+        if session.liveState == .waitingUser {
+            return WorkspaceTabIndicatorStyle(
+                tone: .waitingUser,
+                dotColor: PulsePalette.amber,
+                accentTint: PulsePalette.amber,
+                dotGlowing: true,
+                badgeColor: PulsePalette.metaText,
+                statusText: "等待你的确认"
+            )
+        }
+        if session.projection.health == .watch {
+            return WorkspaceTabIndicatorStyle(
+                tone: .watch,
+                dotColor: PulsePalette.warn,
+                accentTint: PulsePalette.warn,
+                dotGlowing: true,
+                badgeColor: PulsePalette.metaText,
+                statusText: "有运行提示"
+            )
+        }
+        if session.liveState.isBusy {
+            return WorkspaceTabIndicatorStyle(
+                tone: .running,
+                dotColor: PulsePalette.emerald,
+                accentTint: nil,
+                dotGlowing: true,
+                badgeColor: PulsePalette.metaText,
+                statusText: "AI 任务运行中"
+            )
+        }
+        return WorkspaceTabIndicatorStyle(
+            tone: .settled,
+            dotColor: Color.white.opacity(0.28),
+            accentTint: nil,
+            dotGlowing: false,
+            badgeColor: PulsePalette.metaText,
+            statusText: "已结束"
+        )
+    }
+
+    private func workspaceTab(_ workspace: WorkspaceSummary) -> some View {
+        let isSelected = workspace.id == store.selectedWorkspaceId
+        let isPinned = store.isWorkspacePinned(workspace.id)
+        let style = Self.workspaceTabIndicatorStyle(for: workspace)
+        let pinHelpSuffix = isPinned ? " · 已固定" : ""
         return HeaderTabChip(
             title: workspace.projectName,
-            dotColor: dotColor,
+            dotColor: style.dotColor,
             dotSize: 5,
-            dotGlowing: isWorkspaceRunning || isRed || isWaiting,
-            badgeText: running > 1 ? "×\(running)" : nil,
-            badgeColor: isRed ? PulsePalette.coral : PulsePalette.sky,
+            dotGlowing: style.dotGlowing,
+            badgeText: nil,
+            badgeColor: style.badgeColor,
             isSelected: isSelected,
-            accentTint: accentTint,
-            helpText: "\(workspace.projectName) · \(statusText)\n\(abbreviateHome(workspace.cwd))",
+            isPinned: isPinned,
+            accentTint: style.accentTint,
+            helpText: "\(workspace.projectName) · \(style.statusText)\(pinHelpSuffix)\n\(abbreviateHome(workspace.cwd))",
             action: {
                 store.selectWorkspace(workspace.id)
+            },
+            onTogglePin: {
+                store.toggleWorkspacePin(workspace.id)
             }
         )
     }
@@ -234,23 +341,25 @@ struct DrawerHeaderView: View {
     private func sessionPill(_ session: LiveSessionSnapshot) -> some View {
         let isSelected = session.sessionId == store.selectedSessionId
         let childCount = store.childSessions(of: session.sessionId).count
-        let tint = healthColor(session.projection.health)
+        let style = Self.sessionTabIndicatorStyle(for: session)
         let title = pillTitle(for: session)
         let prettyPath = abbreviateHome(session.cwd)
 
         return HeaderTabChip(
             title: title,
-            dotColor: tint,
+            dotColor: style.dotColor,
             dotSize: 5,
-            dotGlowing: false,
+            dotGlowing: style.dotGlowing,
             badgeText: childCount > 0 ? "+\(childCount)" : nil,
-            badgeColor: PulsePalette.metaText,
+            badgeColor: style.badgeColor,
             isSelected: isSelected,
-            accentTint: session.projection.health == .alert ? PulsePalette.coral : nil,
-            helpText: "\(title)\n\(prettyPath)",
+            isPinned: false,
+            accentTint: style.accentTint,
+            helpText: "\(title) · \(style.statusText)\n\(prettyPath)",
             action: {
                 store.selectSession(session.sessionId)
-            }
+            },
+            onTogglePin: nil
         )
     }
 }
@@ -450,15 +559,12 @@ internal struct StageSpotlightCanvas: View, Animatable {
         }
     }
 
-    private static let obsidianActiveFill = Color.white.opacity(0.065)
-    private static let obsidianActiveBorder = Color.white.opacity(0.11)
-
     var body: some View {
         Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
             let width = max(1, size.width)
             let height = max(24, size.height)
             let pillHeight: CGFloat = 24
-            let pillRadius: CGFloat = 7
+            let pillRadius: CGFloat = 8
             let pillWidth = min(width, max(32, floorWidth))
 
             let rawX = floorX - pillWidth * 0.5
@@ -467,15 +573,7 @@ internal struct StageSpotlightCanvas: View, Animatable {
             let pillRect = CGRect(x: pillMinX, y: pillMinY, width: pillWidth, height: pillHeight)
             let pillPath = Path(roundedRect: pillRect, cornerRadius: pillRadius, style: .continuous)
 
-            context.fill(pillPath, with: .color(Self.obsidianActiveFill))
-
-            let strokeRect = pillRect.insetBy(dx: 0.5, dy: 0.5)
-            let strokePath = Path(
-                roundedRect: strokeRect,
-                cornerRadius: max(1, pillRadius - 0.5),
-                style: .continuous
-            )
-            context.stroke(strokePath, with: .color(Self.obsidianActiveBorder), lineWidth: 1.0)
+            context.fill(pillPath, with: .color(PulsePalette.silkSliderFill))
         }
     }
 }
@@ -490,6 +588,7 @@ private struct HeaderStageSpotlightTrack<Content: View>: View {
     @State private var floorX: CGFloat = 0
     @State private var floorWidth: CGFloat = 0
     @State private var hasPositioned = false
+    @State private var lastAnimatedSelectedId: String? = nil
 
     var body: some View {
         content()
@@ -510,9 +609,13 @@ private struct HeaderStageSpotlightTrack<Content: View>: View {
             }
             .onPreferenceChange(HeaderStageTabFramesKey.self) { nextFrames in
                 tabFrames = nextFrames
-                syncIndicator(animated: hasPositioned)
+                let selectionChanged = selectedId != lastAnimatedSelectedId
+                syncIndicator(animated: hasPositioned && selectionChanged)
             }
-            .onChange(of: selectedId) { _, _ in
+            .onChange(of: selectedId) { _, nextSelectedId in
+                if nextSelectedId == nil {
+                    lastAnimatedSelectedId = nil
+                }
                 syncIndicator(animated: true)
             }
     }
@@ -525,13 +628,19 @@ private struct HeaderStageSpotlightTrack<Content: View>: View {
         let targetW = rect.width
 
         if !hasPositioned || !animated || reduceMotion {
-            lampX = targetX
-            floorX = targetX
-            floorWidth = targetW
-            hasPositioned = true
+            var snapTx = Transaction()
+            snapTx.disablesAnimations = true
+            withTransaction(snapTx) {
+                lampX = targetX
+                floorX = targetX
+                floorWidth = targetW
+                hasPositioned = true
+            }
+            lastAnimatedSelectedId = selectedId
             return
         }
 
+        lastAnimatedSelectedId = selectedId
         // 单弹簧近临界阻尼滑移：干脆到位、零过冲、零闪烁
         withAnimation(NotchMotion.stateChange) {
             lampX = targetX
@@ -551,62 +660,113 @@ private struct HeaderTabChip: View {
     let badgeText: String?
     let badgeColor: Color
     let isSelected: Bool
+    let isPinned: Bool
     let accentTint: Color?
     let helpText: String
     let action: () -> Void
+    let onTogglePin: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
+    @State private var isPinHovered = false
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                tabStatusDot
+        HStack(spacing: 4) {
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    tabStatusDot
 
-                // 隐藏 semibold 撑宽，保证选中/未选中切换字重时整排 0px 抖动
-                ZStack(alignment: .leading) {
-                    Text(title)
-                        .font(NotchTypography.tabSelected)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                        .accessibilityHidden(true)
+                    // 隐藏 semibold 撑宽，保证选中/未选中切换字重时整排 0px 抖动
+                    ZStack(alignment: .leading) {
+                        Text(title)
+                            .font(NotchTypography.tabSelected)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .hidden()
+                            .accessibilityHidden(true)
 
-                    Text(title)
-                        .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
-                        .foregroundStyle(textColor)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                        Text(title)
+                            .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
+                            .foregroundStyle(textColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    if let badgeText {
+                        let resolvedBadgeColor = badgeColor == PulsePalette.coral
+                            ? PulsePalette.coral
+                            : PulsePalette.secondaryText
+                        Text(badgeText)
+                            .font(NotchTypography.microBadge)
+                            .monospacedDigit()
+                            .foregroundStyle(resolvedBadgeColor.opacity(isSelected ? 1.0 : 0.78))
+                            .fixedSize()
+                    }
                 }
-
-                if let badgeText {
-                    Text(badgeText)
-                        .font(NotchTypography.microBadge)
-                        .monospacedDigit()
-                        .foregroundStyle(badgeColor.opacity(isSelected ? 1.0 : 0.78))
-                        .fixedSize()
-                }
+                .frame(height: 24, alignment: .center)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 9)
-            .frame(height: 24, alignment: .center)
-            .background {
-                if !isSelected {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.white.opacity(isHovered ? 0.04 : 0.0))
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .help(helpText)
+
+            if let onTogglePin, isPinned || isSelected {
+                Button(action: onTogglePin) {
+                    Image(systemName: isPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .rotationEffect(.degrees(30))
+                        .foregroundStyle(pinColor)
+                        .frame(width: 14, height: 18, alignment: .center)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .onHover { hovering in
+                    isPinHovered = hovering
+                }
+                .animation(reduceMotion ? nil : NotchMotion.hover, value: isPinHovered)
+                .help(isPinned ? "已固定 · 点击取消固定" : "固定标签（不会被清理或自动隐藏）")
+                .accessibilityLabel(isPinned ? "取消固定标签" : "固定标签")
             }
-            .frame(height: 28, alignment: .center)
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
+        .padding(.horizontal, 9)
+        .frame(height: 24, alignment: .center)
+        .background {
+            if !isSelected {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHovered ? PulsePalette.silkSubFillHover : Color.clear)
+            }
+        }
+        .frame(height: 28, alignment: .center)
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .onHover { hovering in
             isHovered = hovering
         }
+        .contextMenu {
+            if let onTogglePin {
+                Button(isPinned ? "取消固定" : "固定此标签") {
+                    onTogglePin()
+                }
+            }
+        }
         .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
         .animation(reduceMotion ? nil : NotchMotion.stateChange, value: isSelected)
-        .help(helpText)
+        .animation(reduceMotion ? nil : NotchMotion.stateChange, value: isPinned)
+    }
+
+    private var pinColor: Color {
+        if isPinned {
+            if isPinHovered {
+                return PulsePalette.sky.opacity(1.0)
+            }
+            return isSelected ? PulsePalette.sky.opacity(0.92) : PulsePalette.sky.opacity(0.68)
+        }
+        if isPinHovered {
+            return Color.white.opacity(0.92)
+        }
+        return isHovered ? Color.white.opacity(0.50) : Color.white.opacity(0.28)
     }
 
     /// 光学等径状态点（固定 6×6 占位盒，核心 5pt；运行态仅极克制微环，绝不糊成发光球）。
@@ -615,7 +775,7 @@ private struct HeaderTabChip: View {
         return ZStack {
             if dotGlowing {
                 Circle()
-                    .fill(dotColor.opacity(0.20))
+                    .fill(dotColor.opacity(0.16))
                     .frame(width: core + 2.0, height: core + 2.0)
             }
             Circle()
@@ -649,10 +809,10 @@ private struct HeaderCollapseIconButton: View {
                 .foregroundStyle(isHovered ? PulsePalette.primaryText : Color.white.opacity(0.52))
                 .frame(width: 24, height: 24)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(isHovered ? 0.08 : 0.0))
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isHovered ? PulsePalette.silkSubFillHover : Color.clear)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -678,9 +838,10 @@ private struct DistillCandidateBadgeButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: "square.stack.3d.up")
-                    .font(.system(size: 9, weight: .semibold))
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(PulsePalette.sky)
+                    .frame(width: 5, height: 5)
                 Text(badgeText)
                     .font(NotchTypography.microBadge)
                     .monospacedDigit()
@@ -690,14 +851,10 @@ private struct DistillCandidateBadgeButton: View {
             .padding(.horizontal, 8)
             .frame(height: 24)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(PulsePalette.sky.opacity(isHovered ? 0.16 : 0.10))
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(PulsePalette.sky.opacity(isHovered ? 0.24 : 0.14), lineWidth: 0.5)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
@@ -729,21 +886,17 @@ private struct ClearCompletedWorkspacesButton: View {
                 }
             }
         } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "eraser")
-                    .font(.system(size: 10, weight: .medium))
-                Text("清已结束")
-                    .font(NotchTypography.rowSecondary)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(isHovered ? PulsePalette.primaryText : Color.white.opacity(0.48))
+            Text("清已结束")
+                .font(NotchTypography.rowSecondary)
+                .lineLimit(1)
+                .foregroundStyle(isHovered ? PulsePalette.primaryText : Color.white.opacity(0.48))
             .padding(.horizontal, 8)
             .frame(height: 24)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.white.opacity(isHovered ? 0.08 : 0.0))
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered ? PulsePalette.silkSubFillHover : Color.clear)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)

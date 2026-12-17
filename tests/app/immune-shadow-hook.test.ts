@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import type { AgentPulsePolicy } from '@agentpulse/policy';
 
+import { persistGuardConfigFieldsSync } from '../../src/adapters/headless-steering/fs-steering-store.js';
 import { createImmuneTraceStore } from '../../src/adapters/smartflow/immune-trace-store.js';
 import { handleClaudeHook } from '../../src/app/claude-hook.js';
 import { handleCodexHook } from '../../src/app/codex-hook.js';
@@ -198,6 +199,10 @@ describe('immune-shadow-hook', () => {
 
   it('PostToolUse triggers shadow_loop_breaker after 3 identical command+fingerprint failures even with intermediate edit_file, and suppresses duplicates', async () => {
     const env = await setupIsolatedEnv();
+    persistGuardConfigFieldsSync(
+      { immuneRuleModes: { shadow_loop_breaker: 'shadow' } },
+      env.homeDir,
+    );
     const store = createImmuneTraceStore({ dbPath: env.dbPath });
     const baseMs = 1_700_001_000_000;
     const errorOutput = "src/app.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.";

@@ -2,6 +2,7 @@
 // Layer 1: Immutable Atomic Facts (Append-only, 100% deterministic)
 // ============================================================================
 
+import type { AutoCompactReceipt } from './context-policy.js';
 import type {
   ExecutionSurface,
   HeadlessSteeringMode,
@@ -123,9 +124,15 @@ export interface ActionFinishedFact extends FactBase {
   readonly outputSummary?: string;
 }
 
+export type CompactionTriggerSource = 'manual' | 'harness_native' | 'vigil_auto';
+
 export interface CompactionFact extends FactBase {
   readonly kind: 'compaction';
   readonly tokensBefore?: number;
+  readonly tokensAfter?: number;
+  readonly triggerSource?: CompactionTriggerSource;
+  readonly thresholdTokens?: number;
+  readonly durationMs?: number;
   readonly summarySnippet?: string;
 }
 
@@ -476,6 +483,7 @@ export type HygieneSuppressedReason =
   | 'snoozed_by_user'
   | 'false_positive_muted'
   | 'post_compaction_grace'
+  | 'auto_compact_managed'
   | 'global_network_congestion'
   | 'cold_cache_disabled';
 
@@ -604,6 +612,8 @@ export interface ArchivedHygieneBaseline {
   readonly confirmedImagePaths?: readonly string[];
   readonly pendingImageCalls?: readonly { readonly callId: string; readonly path: string }[];
   readonly explicitLatencySampleCount?: number;
+  /** Session agent type observed on `session_meta` (e.g. `codex`, `claude-code`, `pi`). */
+  readonly sessionAgentType?: string;
   /** Fact ID of an opening prompt kept in ledger[0] after already being folded. */
   readonly skipFactId?: string;
 }
@@ -1003,7 +1013,7 @@ export interface WaveWorkerSummary {
   readonly inspectedFiles: readonly string[];
   readonly fileLastMutatedAt?: Readonly<Record<string, number>>;
   readonly steeringGuidance?: SteeringGuidance;
-  readonly multicaIssue?: MulticaIssueContext;
+  readonly externalTask?: ExternalTaskContext;
   readonly stalledDetail?: string;
   readonly stalledActionability?: StalledActionability;
 }
@@ -1083,10 +1093,12 @@ export interface WorkWave {
   readonly liveTelemetry?: WaveLiveTelemetry;
   /** Pure 0-token session longevity, compaction floor, disk bloat & latency hygiene report. */
   readonly sessionHygiene?: SessionHygieneReport;
+  /** Pure 0-token completion receipt emitted when Vigil or native host compacted context. */
+  readonly autoCompactReceipt?: AutoCompactReceipt;
   /** Pure 0-token silent diff risk radar & 20/80 focus-review bucket report. */
   readonly silentRisk?: SilentRiskReport;
   readonly checkpoint?: WaveCheckpointInfo;
-  readonly multicaIssue?: MulticaIssueContext;
+  readonly externalTask?: ExternalTaskContext;
   readonly executionSurface?: ExecutionSurface;
   readonly pendingHeadlessSteering?: PendingHeadlessSteeringSummary;
   readonly steeringCapabilities?: WaveSteeringCapabilities;
@@ -1096,9 +1108,11 @@ export interface WorkWave {
   readonly topology?: AgentTopologyTree;
 }
 
-export type MulticaTriggerKind = 'ownership' | 'comment' | 'wakeup' | 'run';
+export type ExternalTaskTriggerKind = 'ownership' | 'comment' | 'wakeup' | 'run';
 
-export interface MulticaIssueNode {
+export type ExternalTaskOwnership = 'mine' | 'others' | 'unknown';
+
+export interface ExternalTaskNode {
   readonly id: string;
   readonly identifier: string;
   readonly title: string;
@@ -1106,15 +1120,17 @@ export interface MulticaIssueNode {
   readonly statusCategory?: string;
   readonly parentIssueId?: string;
   readonly assignee?: string;
-  readonly ownership?: MulticaOwnership;
+  readonly ownership?: ExternalTaskOwnership;
   readonly ownerUserId?: string;
   readonly ownerName?: string;
   readonly depth: number;
 }
 
-export type MulticaOwnership = 'mine' | 'others' | 'unknown';
-
-export interface MulticaIssueContext {
+export interface ExternalTaskContext {
+  /** 外部任务平台标识，如 'linear' | 'github' | 'jira' | 'cron'。 */
+  readonly provider?: string;
+  /** 人类可读的平台展示名，如 'Linear' | 'GitHub' | 'Jira'。 */
+  readonly providerLabel?: string;
   readonly workspaceId?: string;
   readonly workspaceSlug?: string;
   readonly taskShortId?: string;
@@ -1124,10 +1140,10 @@ export interface MulticaIssueContext {
   readonly status?: string;
   readonly statusCategory?: string;
   readonly assignee?: string;
-  readonly ownership?: MulticaOwnership;
+  readonly ownership?: ExternalTaskOwnership;
   readonly ownerUserId?: string;
   readonly ownerName?: string;
-  readonly triggerKind?: MulticaTriggerKind;
+  readonly triggerKind?: ExternalTaskTriggerKind;
   readonly triggerSummary?: string;
   readonly targetRepo?: string;
   readonly issueUrl?: string;
@@ -1135,7 +1151,49 @@ export interface MulticaIssueContext {
   readonly rootIdentifier?: string;
   readonly rootTitle?: string;
   readonly rootIssueUrl?: string;
-  readonly issueTree?: readonly MulticaIssueNode[];
+  readonly issueTree?: readonly ExternalTaskNode[];
+}
+
+export interface ExternalTaskWorkdirInfo {
+  readonly provider: string;
+  readonly providerLabel?: string;
+  readonly workspaceId: string;
+  readonly taskShortId: string;
+  readonly subRepo?: string;
+}
+
+export interface ExternalTaskWorkspacePathRef {
+  readonly provider: string;
+  readonly workspaceId: string;
+  readonly taskShortId: string;
+}
+
+export interface ExternalTaskPromptMeta {
+  readonly provider: string;
+  readonly providerLabel?: string;
+  readonly issueId?: string;
+  readonly identifier?: string;
+  readonly triggerKind: ExternalTaskTriggerKind;
+  readonly triggerSummary?: string;
+}
+
+export interface ExternalTaskProviderParser {
+  readonly provider: string;
+  readonly providerLabel: string;
+  /** 若宿主 agentType 与 provider 同名，提供友好展示名（如 "Provider (Pi)"）。 */
+  readonly agentTypeDisplayLabel?: string;
+  /** workdir 无可读子仓名时的默认项目展示名（如 "外部任务工作区"）。 */
+  readonly defaultWorkdirProjectName?: string;
+  /** 该平台特有的占位/无意义路径段（小写）。 */
+  readonly opaqueWorkdirSegments?: readonly string[];
+  /** 提取目标仓库名时需要排除的平台保留路径段（小写）。 */
+  readonly excludedRepoSegments?: readonly string[];
+  parseWorkdirPath(cwd: string): ExternalTaskWorkdirInfo | undefined;
+  extractWorkspaceRefFromText(text: string): ExternalTaskWorkspacePathRef | undefined;
+  parsePromptMeta(rawPrompt: string): ExternalTaskPromptMeta | undefined;
+  isHeadlessWorkdir?(cwd: string): boolean;
+  matchesStructuredHeadlessPrompt?(prompt: string): boolean;
+  isGenericPromptSummary?(summary: string): boolean;
 }
 
 export interface WorkspaceSummary {
@@ -1162,8 +1220,8 @@ export interface WorkspaceSummary {
   readonly gitSummary?: WorkspaceGitSummary;
   readonly worktreeMeta?: WorktreeMeta;
   readonly siblingWorktreeOverlaps?: readonly SiblingWorktreeOverlap[];
-  readonly multicaRequirement?: MulticaIssueContext;
-  readonly ownership?: MulticaOwnership;
+  readonly externalTaskRequirement?: ExternalTaskContext;
+  readonly ownership?: ExternalTaskOwnership;
   readonly ownerName?: string;
 }
 
@@ -1485,6 +1543,7 @@ export type { DingtalkCardAction } from './dingtalk-card-action.js';
 export type * from './distillation/types.js';
 export type * from './distillation/retrospective-types.js';
 export type * from './managed-artifacts.js';
+export type * from './context-policy.js';
 export type * from './llm-config.js';
 export type {
   ActivePeerMutation,

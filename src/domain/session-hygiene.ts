@@ -6,7 +6,9 @@ import type {
   HygieneGuidanceTier,
   HygieneRecommendedAction,
   HygieneSuppressedReason,
+  ResolvedContextBudget,
   RuleAlert,
+  SessionAutoCompactStatus,
   SessionDiskFootprint,
   SessionHygieneCopy,
   SessionHygieneDecision,
@@ -105,6 +107,7 @@ const IMAGE_READ_TOOLS: ReadonlySet<string> = new Set([
 // Orthogonal causal model thresholds
 const DRIFT_MIN_FILL_RATIO = 0.65;
 const DRIFT_MIN_CONTEXT_TOKENS = 180_000;
+const DRIFT_SCALING_MIN_CEILING = 250_000;
 const DRIFT_POST_COMPACTION_GRACE_TURNS = 2;
 
 const FLOOR_ROLLOVER_RATIO = 0.50;
@@ -112,8 +115,12 @@ const FLOOR_ROLLOVER_MIN_FILL_RATIO = 0.80;
 const FLOOR_RETENTION_MIN_FLOOR_RATIO = 0.38;
 const FLOOR_RETENTION_MIN_RATIO = 0.75;
 const FLOOR_RETENTION_MIN_FILL_RATIO = 0.85;
+const BUDGET_FLOOR_ROLLOVER_RATIO = 0.65;
 const FLOOR_WATCH_RATIO = 0.40;
 const FLOOR_WATCH_MIN_FILL_RATIO = 0.75;
+
+const AUTO_COMPACT_MANAGED_CEILING_RATIO = 0.85;
+const AUTO_COMPACT_MANAGED_BUFFER_TOKENS = 32_000;
 
 const COMPACT_MIN_RECLAIM_RATIO = 0.25;
 const COMPACT_MIN_RECLAIM_TOKENS = 80_000;
@@ -172,6 +179,7 @@ interface HygieneAccumulatorState {
   explicitLatencySampleCount: number;
   archivedTotalFacts: number;
   archivedTurnCount: number;
+  sessionAgentType: string | undefined;
   skipFactId: string | undefined;
 }
 
@@ -232,6 +240,7 @@ function createHygieneState(baseline?: ArchivedHygieneBaseline): HygieneAccumula
     explicitLatencySampleCount: baseline?.explicitLatencySampleCount ?? 0,
     archivedTotalFacts: baseline?.archivedTotalFacts ?? 0,
     archivedTurnCount: baseline?.archivedTurnCount ?? 0,
+    sessionAgentType: baseline?.sessionAgentType,
     skipFactId: baseline?.skipFactId,
   };
 }
@@ -311,6 +320,7 @@ function stepHygieneState(
 
     switch (fact.kind) {
       case 'session_meta': {
+        state.sessionAgentType = nonEmptyText(fact.agentType) ?? state.sessionAgentType;
         state.awaitingCacheColdStart = true;
         state.pendingStartAnchoredNote = undefined;
         break;
@@ -416,6 +426,7 @@ function stepHygieneState(
               ...(state.latestContextTokens === undefined
                 ? {}
                 : { observedContextTokens: state.latestContextTokens }),
+              ...(state.sessionAgentType === undefined ? {} : { agentType: state.sessionAgentType }),
             }) ?? DEFAULT_WINDOW_TOKENS;
           if (
             fact.tokensBefore <
@@ -441,9 +452,28 @@ function stepHygieneState(
         }
         state.compactionCount += 1;
         state.turnCountAtLastCompaction = state.promptCount;
-        state.awaitingPostCompactionSample = true;
-        state.compactionRetentionRatio = undefined;
-        state.latestContextTokens = undefined;
+        const afterTokens =
+          fact.tokensAfter !== undefined &&
+          Number.isFinite(fact.tokensAfter) &&
+          fact.tokensAfter > 0
+            ? Math.round(fact.tokensAfter)
+            : undefined;
+        if (afterTokens !== undefined) {
+          state.latestContextTokens = afterTokens;
+          state.postCompactionFloorTokens = afterTokens;
+          state.awaitingPostCompactionSample = false;
+          state.lastStepContextTokens = afterTokens;
+          if (state.lastPreCompactionTokens !== undefined && state.lastPreCompactionTokens > 0) {
+            state.compactionRetentionRatio = clampRatio(
+              afterTokens / state.lastPreCompactionTokens,
+            );
+          }
+        } else {
+          state.awaitingPostCompactionSample = true;
+          state.compactionRetentionRatio = undefined;
+          state.latestContextTokens = undefined;
+          state.lastStepContextTokens = undefined;
+        }
         state.activeWindowPromptImageCount = 0;
         state.activeWindowImagePaths.clear();
         state.confirmedImagePaths.clear();
@@ -452,7 +482,6 @@ function stepHygieneState(
         state.recentCacheSamples = [];
         state.totalCacheSamplesCount = 0;
         state.trailingCacheMissStreak = 0;
-        state.lastStepContextTokens = undefined;
         state.prefixRetentionRatio = undefined;
         state.trailingPrefixMissStreak = 0;
         state.hadPrefixThrashInWindow = false;
@@ -701,6 +730,7 @@ export function foldHygieneBaseline(
     ...(state.pendingStartAnchoredNote === undefined
       ? {}
       : { pendingStartAnchoredNote: state.pendingStartAnchoredNote }),
+    ...(state.sessionAgentType === undefined ? {} : { sessionAgentType: state.sessionAgentType }),
     ...(effectiveSkipFactId === undefined ? {} : { skipFactId: effectiveSkipFactId }),
   };
 }
@@ -844,6 +874,7 @@ export function extractSessionHygieneTelemetry(input: {
     ...(latestModel === undefined ? {} : { model: latestModel }),
     ...(latestModelContextWindow === undefined ? {} : { explicitWindow: latestModelContextWindow }),
     ...(latestContextTokens === undefined ? {} : { observedContextTokens: latestContextTokens }),
+    ...(state.sessionAgentType === undefined ? {} : { agentType: state.sessionAgentType }),
   });
 
   const contextFillRatio =
@@ -1004,8 +1035,12 @@ function buildEvidenceLines(params: {
   readonly recentCacheHitRatio?: number;
   readonly trailingPrefixMissStreak: number;
   readonly hasMemoryDriftAlert: boolean;
+  readonly effectiveCompactFillRatio?: number;
+  readonly isBudgetFloorSaturated?: boolean;
+  readonly isAutoCompactFloorCircuitBroken?: boolean;
 }): readonly SessionHygieneEvidenceLine[] {
   const lines: SessionHygieneEvidenceLine[] = [];
+  const compactFillThreshold = params.effectiveCompactFillRatio ?? COMPACT_FILL_RATIO;
 
   if (params.contextFillRatio !== undefined) {
     const threshold =
@@ -1013,13 +1048,13 @@ function buildEvidenceLines(params: {
         ? '>= 65%'
         : params.candidateTier === 'P1_floor'
           ? '>= 80%'
-          : '>= 85%';
+          : `>= ${Math.round(compactFillThreshold * 100)}%`;
     const triggered =
       params.candidateTier === 'P0'
         ? params.contextFillRatio >= DRIFT_MIN_FILL_RATIO
         : params.candidateTier === 'P1_floor'
           ? params.contextFillRatio >= FLOOR_ROLLOVER_MIN_FILL_RATIO
-          : params.contextFillRatio >= COMPACT_FILL_RATIO;
+          : params.contextFillRatio >= compactFillThreshold;
     lines.push({
       label: '当前占用',
       current: params.fillText,
@@ -1035,6 +1070,7 @@ function buildEvidenceLines(params: {
         postCompactionFloorRatio: params.postCompactionFloorRatio,
       }) ?? `${Math.round(params.postCompactionFloorRatio * 100)}%`;
     const isFloorTriggered =
+      params.isBudgetFloorSaturated === true ||
       params.postCompactionFloorRatio >= FLOOR_ROLLOVER_RATIO ||
       (params.postCompactionFloorRatio >= FLOOR_RETENTION_MIN_FLOOR_RATIO &&
         (params.compactionRetentionRatio ?? 0) >= FLOOR_RETENTION_MIN_RATIO);
@@ -1043,6 +1079,13 @@ function buildEvidenceLines(params: {
       current: floorCurrent,
       threshold: '>= 50%',
       triggered: isFloorTriggered,
+    });
+  } else if (params.isAutoCompactFloorCircuitBroken === true) {
+    lines.push({
+      label: '自动整理状态',
+      current: '底噪饱和熔断',
+      threshold: '单次释放 >= 25% 或 80K',
+      triggered: true,
     });
   }
 
@@ -1053,7 +1096,8 @@ function buildEvidenceLines(params: {
       threshold: '>= 75% (且底噪 >= 38%)',
       triggered:
         params.compactionRetentionRatio >= FLOOR_RETENTION_MIN_RATIO &&
-        (params.postCompactionFloorRatio ?? 0) >= FLOOR_RETENTION_MIN_FLOOR_RATIO,
+        ((params.postCompactionFloorRatio ?? 0) >= FLOOR_RETENTION_MIN_FLOOR_RATIO ||
+          params.isBudgetFloorSaturated === true),
     });
   }
 
@@ -1127,21 +1171,27 @@ function buildCopyForDecision(params: {
   if (
     params.suppressedReason === 'false_positive_muted' ||
     params.suppressedReason === 'snoozed_by_user' ||
-    params.suppressedReason === 'post_compaction_grace'
+    params.suppressedReason === 'post_compaction_grace' ||
+    params.suppressedReason === 'auto_compact_managed'
   ) {
+    const isAutoManaged = params.suppressedReason === 'auto_compact_managed';
     const explanation =
       params.suppressedReason === 'false_positive_muted'
         ? '已标为误报并永久静默本会话水位提醒。'
         : params.suppressedReason === 'snoozed_by_user'
           ? '已按你的偏好静默本会话水位提醒。'
-          : '刚完成压缩，处于 3 轮观察保护期内。';
+          : isAutoManaged
+            ? '已启用自动整理策略，达到阈值或本轮收尾后将自动压缩上下文，暂无需手动 /compact。'
+            : '刚完成压缩，处于 3 轮观察保护期内。';
     return {
-      badgeTitle: '状态轻快',
-      cardTitle: '上下文状态轻快',
+      badgeTitle: isAutoManaged ? '已托管自动整理' : '状态轻快',
+      cardTitle: isAutoManaged ? '已启用自动整理上下文' : '上下文状态轻快',
       compactTitle:
         params.latestContextTokens !== undefined && params.effectiveWindowTokens !== undefined
           ? params.fillText
-          : '状态轻快',
+          : isAutoManaged
+            ? '已托管自动整理'
+            : '状态轻快',
       explanation,
       primaryActionTitle: '复制 /compact',
       evidenceLines: params.evidenceLines,
@@ -1175,11 +1225,14 @@ function buildCopyForDecision(params: {
       const explanation = isRetentionCollapse
         ? `上次 /compact 留存率达 ${Math.round((params.compactionRetentionRatio ?? 0) * 100)}%（底噪 ${floorDisplay}），当前 ${params.fillText}，再压缩难以腾出空间，建议开新窗。`
         : `上次 /compact 后仍残留 ${floorDisplay} 不可压缩底噪，当前 ${params.fillText}（再压缩仅能释放 ${reclaimText}），建议开新窗。`;
-      const floorPct = Math.round((params.postCompactionFloorRatio ?? 0) * 100);
+      const compactTitle =
+        params.postCompactionFloorRatio !== undefined
+          ? `底噪 ${Math.round(params.postCompactionFloorRatio * 100)}% · 建议开新窗`
+          : '底噪饱和 · 建议开新窗';
       return {
         badgeTitle: '底噪饱和 · 建议切新窗',
         cardTitle: '压缩后底噪已饱和，建议开新窗',
-        compactTitle: `底噪 ${floorPct}% · 建议开新窗`,
+        compactTitle,
         explanation,
         primaryActionTitle: '复制交接包',
         secondaryActionTitle: '仍试 /compact',
@@ -1295,6 +1348,8 @@ export function evaluateSessionHygiene(input: {
   readonly isHeadlessSurface?: boolean;
   readonly suppression?: SessionHygieneSuppressionInput;
   readonly coldCacheAlertEnabled?: boolean;
+  readonly contextBudget?: ResolvedContextBudget;
+  readonly autoCompactStatus?: SessionAutoCompactStatus;
 }): SessionHygieneReport {
   const telemetry = input.telemetry;
   const footprint = input.footprint;
@@ -1314,11 +1369,25 @@ export function evaluateSessionHygiene(input: {
       ? Math.round(telemetry.contextWindowTokens)
       : undefined;
 
-  const effectiveWindowTokens = resolveEffectiveContextWindow({
-    ...(telemetry?.model === undefined ? {} : { model: telemetry.model }),
-    ...(explicitReportedWindow === undefined ? {} : { explicitWindow: explicitReportedWindow }),
-    ...(rawLatestTokens === undefined ? {} : { observedContextTokens: rawLatestTokens }),
-  });
+  const rawBudgetWindow =
+    input.contextBudget?.displayWindowTokens ?? input.contextBudget?.configuredCeiling;
+  const budgetWindow =
+    rawBudgetWindow !== undefined && Number.isFinite(rawBudgetWindow) && rawBudgetWindow > 0
+      ? Math.round(rawBudgetWindow)
+      : undefined;
+
+  const effectiveWindowTokens =
+    budgetWindow !== undefined
+      ? rawLatestTokens !== undefined
+        ? Math.max(budgetWindow, rawLatestTokens)
+        : budgetWindow
+      : resolveEffectiveContextWindow({
+          ...(telemetry?.model === undefined ? {} : { model: telemetry.model }),
+          ...(explicitReportedWindow === undefined
+            ? {}
+            : { explicitWindow: explicitReportedWindow }),
+          ...(rawLatestTokens === undefined ? {} : { observedContextTokens: rawLatestTokens }),
+        });
 
   // Only synthesize calcWindow for ratio-only synthetic inputs where neither tokens nor window are given
   const hasTokenOrWindowData =
@@ -1440,23 +1509,67 @@ export function evaluateSessionHygiene(input: {
   // --------------------------------------------------------------------------
   // Step 1: Orthogonal Causal Classification (P0..P4)
   // --------------------------------------------------------------------------
+  const budgetCeiling =
+    input.contextBudget?.configuredCeiling !== undefined &&
+    Number.isFinite(input.contextBudget.configuredCeiling) &&
+    input.contextBudget.configuredCeiling > 0
+      ? Math.round(input.contextBudget.configuredCeiling)
+      : undefined;
+  const driftMinContextTokens =
+    budgetCeiling !== undefined && budgetCeiling > DRIFT_SCALING_MIN_CEILING
+      ? Math.max(DRIFT_MIN_CONTEXT_TOKENS, Math.round(DRIFT_MIN_FILL_RATIO * budgetCeiling))
+      : DRIFT_MIN_CONTEXT_TOKENS;
+
+  const isAutoCompactCircuitBroken =
+    input.autoCompactStatus?.circuitBroken === true ||
+    input.autoCompactStatus?.circuitState === 'circuit_broken';
+  const managedAutoCompactActive =
+    input.contextBudget?.isVigilManagedAutoCompact === true && !isAutoCompactCircuitBroken;
+  const budgetAutoCompactRatio = input.contextBudget?.effectiveAutoCompactRatio;
+  const effectiveWatchFillRatio =
+    managedAutoCompactActive && budgetAutoCompactRatio !== undefined
+      ? Math.max(WATCH_FILL_RATIO, budgetAutoCompactRatio)
+      : WATCH_FILL_RATIO;
+  const effectiveCompactFillRatio =
+    managedAutoCompactActive && budgetAutoCompactRatio !== undefined
+      ? Math.max(COMPACT_FILL_RATIO, budgetAutoCompactRatio)
+      : COMPACT_FILL_RATIO;
+
+  const wRef =
+    budgetCeiling !== undefined
+      ? Math.min(budgetCeiling, input.contextBudget?.effectiveAutoCompactTokens ?? budgetCeiling)
+      : input.contextBudget?.effectiveAutoCompactTokens;
+  const budgetFloorRatio =
+    postCompactionFloorTokens !== undefined && wRef !== undefined && wRef > 0
+      ? clampRatio(postCompactionFloorTokens / wRef)
+      : undefined;
+  const isAutoCompactFloorCircuitBroken =
+    isAutoCompactCircuitBroken && input.autoCompactStatus?.circuitReason === 'floor_saturated';
+  const isBudgetFloorSaturated =
+    (compactionCount >= 1 &&
+      budgetFloorRatio !== undefined &&
+      budgetFloorRatio >= BUDGET_FLOOR_ROLLOVER_RATIO &&
+      (compactionRetentionRatio ?? 0) >= FLOOR_RETENTION_MIN_RATIO) ||
+    isAutoCompactFloorCircuitBroken;
+
   const isP0 =
     hasMemoryDriftAlert &&
     ((contextFillRatio ?? 0) >= DRIFT_MIN_FILL_RATIO ||
-      (effectiveContextTokens ?? 0) >= DRIFT_MIN_CONTEXT_TOKENS ||
+      (effectiveContextTokens ?? 0) >= driftMinContextTokens ||
       (compactionCount >= 1 &&
         turnsSinceCompaction !== undefined &&
         turnsSinceCompaction <= DRIFT_POST_COMPACTION_GRACE_TURNS));
 
   const isD2Rollover =
-    compactionCount >= 1 &&
-    postCompactionFloorRatio !== undefined &&
-    contextFillRatio !== undefined &&
-    ((postCompactionFloorRatio >= FLOOR_ROLLOVER_RATIO &&
-      contextFillRatio >= FLOOR_ROLLOVER_MIN_FILL_RATIO) ||
-      (postCompactionFloorRatio >= FLOOR_RETENTION_MIN_FLOOR_RATIO &&
-        (compactionRetentionRatio ?? 0) >= FLOOR_RETENTION_MIN_RATIO &&
-        contextFillRatio >= FLOOR_RETENTION_MIN_FILL_RATIO));
+    (compactionCount >= 1 &&
+      postCompactionFloorRatio !== undefined &&
+      contextFillRatio !== undefined &&
+      ((postCompactionFloorRatio >= FLOOR_ROLLOVER_RATIO &&
+        contextFillRatio >= FLOOR_ROLLOVER_MIN_FILL_RATIO) ||
+        (postCompactionFloorRatio >= FLOOR_RETENTION_MIN_FLOOR_RATIO &&
+          (compactionRetentionRatio ?? 0) >= FLOOR_RETENTION_MIN_RATIO &&
+          contextFillRatio >= FLOOR_RETENTION_MIN_FILL_RATIO))) ||
+    isBudgetFloorSaturated;
 
   const isD3aRollover =
     trailingPrefixMissStreak >= PREFIX_ALERT_STREAK &&
@@ -1470,10 +1583,10 @@ export function evaluateSessionHygiene(input: {
     !isP0 &&
     !isP1 &&
     hasReclaimableSpace &&
-    ((contextFillRatio ?? 0) >= COMPACT_FILL_RATIO ||
+    ((contextFillRatio ?? 0) >= effectiveCompactFillRatio ||
       (imageCount >= COMPACT_IMAGE_COUNT && (contextFillRatio ?? 0) >= COMPACT_IMAGE_MIN_FILL_RATIO));
 
-  const isP3WatchFill = !isP0 && !isP1 && !isP2 && (contextFillRatio ?? 0) >= WATCH_FILL_RATIO;
+  const isP3WatchFill = !isP0 && !isP1 && !isP2 && (contextFillRatio ?? 0) >= effectiveWatchFillRatio;
   const isP3WatchImages =
     !isP0 &&
     !isP1 &&
@@ -1529,7 +1642,7 @@ export function evaluateSessionHygiene(input: {
     severity = 'gentle';
     guidanceTier = 'compact_recoverable';
     primaryReasonCode =
-      (contextFillRatio ?? 0) >= COMPACT_FILL_RATIO ? 'context_fill_high' : 'multimodal_bloat';
+      (contextFillRatio ?? 0) >= effectiveCompactFillRatio ? 'context_fill_high' : 'multimodal_bloat';
   } else if (candidateTier === 'P3_idle') {
     recommendedAction = 'new_session';
     severity = 'gentle';
@@ -1551,11 +1664,23 @@ export function evaluateSessionHygiene(input: {
   let suppressedReason: HygieneSuppressedReason | undefined;
   let mutedOut = false;
 
+  const managedSafetyCeilingRef = budgetCeiling ?? calcWindow;
+  const managedSafetyWaterline =
+    managedAutoCompactActive &&
+    managedSafetyCeilingRef !== undefined &&
+    input.contextBudget?.effectiveAutoCompactTokens !== undefined
+      ? Math.max(
+          Math.round(AUTO_COMPACT_MANAGED_CEILING_RATIO * managedSafetyCeilingRef),
+          input.contextBudget.effectiveAutoCompactTokens + AUTO_COMPACT_MANAGED_BUFFER_TOKENS,
+        )
+      : undefined;
+
   if (suppression?.mode === 'false_positive') {
     suppressedReason = 'false_positive_muted';
     mutedOut = true;
   } else if (
     candidateTier !== 'P0' &&
+    !isAutoCompactFloorCircuitBroken &&
     compactionCount >= 1 &&
     turnsSinceCompaction !== undefined &&
     turnsSinceCompaction <= POST_COMPACTION_GRACE_TURNS &&
@@ -1597,6 +1722,17 @@ export function evaluateSessionHygiene(input: {
     }
   }
 
+  if (
+    !mutedOut &&
+    (candidateTier === 'P2' || (candidateTier === 'P3_watch' && !isP3WatchFloor)) &&
+    managedSafetyWaterline !== undefined &&
+    effectiveContextTokens !== undefined &&
+    effectiveContextTokens < managedSafetyWaterline
+  ) {
+    suppressedReason = 'auto_compact_managed';
+    mutedOut = true;
+  }
+
   if (mutedOut) {
     recommendedAction = 'none';
     severity = 'none';
@@ -1620,7 +1756,7 @@ export function evaluateSessionHygiene(input: {
     } else if (candidateTier === 'P4') {
       const hasSubThresholdSignal =
         hasMemoryDriftAlert ||
-        ((contextFillRatio ?? 0) >= COMPACT_FILL_RATIO && !hasReclaimableSpace) ||
+        ((contextFillRatio ?? 0) >= effectiveCompactFillRatio && !hasReclaimableSpace) ||
         (trailingPrefixMissStreak >= PREFIX_ALERT_STREAK && !isD3aRollover);
       if (
         input.globalNetworkCongestionDetected === true &&
@@ -1685,6 +1821,9 @@ export function evaluateSessionHygiene(input: {
     ...(recentCacheHitRatio === undefined ? {} : { recentCacheHitRatio }),
     trailingPrefixMissStreak,
     hasMemoryDriftAlert,
+    ...(effectiveCompactFillRatio !== COMPACT_FILL_RATIO ? { effectiveCompactFillRatio } : {}),
+    ...(isBudgetFloorSaturated ? { isBudgetFloorSaturated } : {}),
+    ...(isAutoCompactFloorCircuitBroken ? { isAutoCompactFloorCircuitBroken } : {}),
   });
 
   const copy = buildCopyForDecision({
@@ -1747,8 +1886,8 @@ export function evaluateSessionHygiene(input: {
   }
 
   const evidenceThresholds: Record<string, number> = {
-    watchFillRatio: WATCH_FILL_RATIO,
-    compactFillRatio: COMPACT_FILL_RATIO,
+    watchFillRatio: effectiveWatchFillRatio,
+    compactFillRatio: effectiveCompactFillRatio,
     compactImageCount: COMPACT_IMAGE_COUNT,
     compactImageFillRatio: COMPACT_IMAGE_MIN_FILL_RATIO,
     rolloverFloorRatio: FLOOR_ROLLOVER_RATIO,
@@ -1758,7 +1897,7 @@ export function evaluateSessionHygiene(input: {
     prefixRetentionThreshold: PREFIX_MISS_RETENTION_THRESHOLD,
     prefixMissStreakThreshold: PREFIX_ALERT_STREAK,
     urgentDriftFillRatio: DRIFT_MIN_FILL_RATIO,
-    urgentDriftTokens: DRIFT_MIN_CONTEXT_TOKENS,
+    urgentDriftTokens: driftMinContextTokens,
   };
 
   const decision: SessionHygieneDecision = {
@@ -1804,7 +1943,7 @@ export function evaluateSessionHygiene(input: {
         detail: copy.explanation,
       });
     } else if (candidateTier === 'P2') {
-      if ((contextFillRatio ?? 0) >= COMPACT_FILL_RATIO) {
+      if ((contextFillRatio ?? 0) >= effectiveCompactFillRatio) {
         reasons.push({
           code: 'context_fill_high',
           severity: 'watch',

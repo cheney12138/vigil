@@ -743,4 +743,121 @@ describe('buildAgentTopologyTree', () => {
     expect(tree?.summary.criticalPathNodeIds).toEqual(['peer-1']);
     expect(tree?.summary.criticalPathMs).toBe(100_000);
   });
+
+  it('disambiguates colliding sibling labels with shared long prefixes while preserving non-colliding siblings and fallback when no diff exists', () => {
+    const nowMs = BASE_TS + 60_000;
+    const tree = buildAgentTopologyTree({
+      waveId: 'wave-sibling-disambig',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: 'Antigravity 主控',
+          startedAt: BASE_TS,
+          endedAt: nowMs,
+          touchedFiles: [],
+        }),
+        makeWorker({
+          sessionId: 'w-1',
+          role: 'worker',
+          label: 'Theme C · Silk Horizo',
+          taskSnippet: 'Theme C · Silk Horizon · Track 1 · 顶栏滑块与交互细节',
+          startedAt: BASE_TS + 1_000,
+          endedAt: BASE_TS + 20_000,
+        }),
+        makeWorker({
+          sessionId: 'w-2',
+          role: 'worker',
+          label: 'Theme C · Silk Horizo',
+          taskSnippet: 'Theme C · Silk Horizon · Track 2 · 外壳流光与动效',
+          startedAt: BASE_TS + 2_000,
+          endedAt: BASE_TS + 25_000,
+        }),
+        makeWorker({
+          sessionId: 'w-3',
+          role: 'worker',
+          label: 'Theme C · Silk Horizo',
+          taskSnippet: 'Theme C · Silk Horizon · Track 3 · 面板布局优化',
+          startedAt: BASE_TS + 3_000,
+          endedAt: BASE_TS + 30_000,
+        }),
+        makeWorker({
+          sessionId: 'w-other',
+          role: 'worker',
+          label: '单元测试回归',
+          taskSnippet: '运行全量 vitest 与 typecheck',
+          startedAt: BASE_TS + 4_000,
+          endedAt: BASE_TS + 35_000,
+        }),
+      ],
+      inSessionSubagents: [
+        {
+          id: 'sub-1',
+          name: 'Codebase Researcher',
+          taskSnippet: '分析 prompt-cleaner.ts 截断逻辑',
+          status: 'done',
+          startedAt: BASE_TS + 5_000,
+          endedAt: BASE_TS + 15_000,
+        },
+        {
+          id: 'sub-2',
+          name: 'Codebase Researcher',
+          taskSnippet: '检查 agent-topology.ts 节点渲染',
+          status: 'running',
+          startedAt: BASE_TS + 6_000,
+        },
+      ],
+    });
+
+    expect(tree).toBeDefined();
+    const labelOf = (id: string) => tree?.nodes.find((n) => n.id === id)?.label;
+
+    expect(labelOf('w-1')).toContain('Track 1 · 顶栏滑块');
+    expect(labelOf('w-2')).toContain('Track 2 · 外壳流光与动效');
+    expect(labelOf('w-3')).toContain('Track 3 · 面板布局优化');
+    expect(new Set([labelOf('w-1'), labelOf('w-2'), labelOf('w-3')]).size).toBe(3);
+    for (const id of ['w-1', 'w-2', 'w-3']) {
+      const lbl = labelOf(id) ?? '';
+      expect(lbl.length).toBeLessThanOrEqual(40);
+      expect(lbl).not.toContain('Horizo');
+    }
+    expect(labelOf('w-other')).toBe('单元测试回归');
+
+    expect(labelOf('subagent:sub-1')).not.toBe(labelOf('subagent:sub-2'));
+    expect(labelOf('subagent:sub-1')).toContain('prompt-cleaner.ts');
+    expect(labelOf('subagent:sub-2')).toContain('agent-topology.ts');
+
+    // When siblings have identical labels and no differentiating taskSnippet, preserve original labels.
+    const noDiffTree = buildAgentTopologyTree({
+      waveId: 'wave-no-diff',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: '主控',
+          startedAt: BASE_TS,
+          endedAt: nowMs,
+        }),
+        makeWorker({
+          sessionId: 'same-1',
+          role: 'worker',
+          label: 'Theme C · Silk Horizon',
+          taskSnippet: 'Theme C · Silk Horizon',
+          startedAt: BASE_TS + 1_000,
+        }),
+        makeWorker({
+          sessionId: 'same-2',
+          role: 'worker',
+          label: 'Theme C · Silk Horizon',
+          startedAt: BASE_TS + 2_000,
+        }),
+      ],
+    });
+    expect(noDiffTree?.nodes.find((n) => n.id === 'same-1')?.label).toBe('Theme C · Silk Horizon');
+    expect(noDiffTree?.nodes.find((n) => n.id === 'same-2')?.label).toBe('Theme C · Silk Horizon');
+  });
 });

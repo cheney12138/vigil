@@ -273,7 +273,7 @@ final class Phase7RemoteApprovalTests: XCTestCase {
             store: store,
             accessibilityMonitor: accessibilityMonitor,
             loginItemModel: loginItemModel,
-            initialTab: .automation
+            initialTab: .islandScreen
         )
         .frame(width: 900, height: 820)
         .environment(\.colorScheme, .dark)

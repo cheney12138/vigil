@@ -364,7 +364,7 @@ final class ProjectRetrospectiveProtocolTests: XCTestCase {
         """
 
         let withRetroMsg = try decodeServerMessage(withRetroJson)
-        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, decodedRetro, ts) = withRetroMsg else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, decodedRetro, _, ts) = withRetroMsg else {
             return XCTFail("Expected .snapshot with projectRetrospective")
         }
         XCTAssertEqual(ts, 1760000123000)
@@ -381,7 +381,7 @@ final class ProjectRetrospectiveProtocolTests: XCTestCase {
         """
 
         let legacyMsg = try decodeServerMessage(legacySnapshotJson)
-        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, legacyRetro, legacyTs) = legacyMsg else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, legacyRetro, _, legacyTs) = legacyMsg else {
             return XCTFail("Expected .snapshot without projectRetrospective")
         }
         XCTAssertEqual(legacyTs, 1760000124000)

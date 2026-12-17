@@ -11,6 +11,7 @@ export type ManagedArtifactCategory =
   | 'handbook_rule'
   | 'policy_guard'
   | 'launch_agent'
+  | 'context_policy'
   | 'legacy_rule';
 
 export type ManagedArtifactScope = 'global' | 'project';

@@ -129,11 +129,16 @@ public final class PulseSocketClient: @unchecked Sendable {
         }
     }
 
-    public func sendWorkspaceDisplayConfig(idleRetentionMinutes: Int, maxWorkspaces: Int) {
+    public func sendWorkspaceDisplayConfig(
+        idleRetentionMinutes: Int,
+        maxWorkspaces: Int,
+        pinnedWorkspaceIds: [String] = []
+    ) {
         sendRawEncodable(
             WorkspaceDisplayConfigPayload(
                 idleRetentionMinutes: idleRetentionMinutes,
-                maxWorkspaces: maxWorkspaces
+                maxWorkspaces: maxWorkspaces,
+                pinnedWorkspaceIds: pinnedWorkspaceIds
             )
         )
     }
@@ -482,11 +487,13 @@ private struct WorkspaceDisplayConfigPayload: Encodable {
     let type: String
     let idleRetentionMinutes: Int
     let maxWorkspaces: Int
+    let pinnedWorkspaceIds: [String]
 
-    init(idleRetentionMinutes: Int, maxWorkspaces: Int) {
+    init(idleRetentionMinutes: Int, maxWorkspaces: Int, pinnedWorkspaceIds: [String] = []) {
         self.type = "workspace_display_config"
         self.idleRetentionMinutes = idleRetentionMinutes
         self.maxWorkspaces = maxWorkspaces
+        self.pinnedWorkspaceIds = pinnedWorkspaceIds
     }
 }
 

@@ -839,7 +839,7 @@ struct ProjectRetrospectiveView: View {
                             if let onOpenModelSettings {
                                 onOpenModelSettings()
                             } else {
-                                store.requestOpenSettings(tab: .dataSources, dataSourcesSubtab: .models)
+                                store.requestOpenSettings(tab: .toolsAndRuntime, dataSourcesSubtab: .models)
                             }
                         }
                     } else if let report = selectedReport {

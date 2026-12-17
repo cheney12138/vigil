@@ -52,6 +52,7 @@ import {
   runUnifiedPreToolPipeline,
 } from './hooks/unified-hook-pipeline.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
+import { registerDefaultExternalTaskProviders } from './external-task-providers.js';
 
 export const COPILOT_HOOK_AGENT_TYPE = 'copilot';
 
@@ -481,6 +482,7 @@ export async function handleCopilotHook(
   payload: unknown,
   deps: CopilotHookDeps = {},
 ): Promise<CopilotHookResult> {
+  registerDefaultExternalTaskProviders(deps.env === undefined ? undefined : { env: deps.env });
   const root = asRecord(payload);
   const rawEventName =
     deps.eventName ??

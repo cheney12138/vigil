@@ -347,13 +347,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         tab: SettingsTab? = nil,
         workshopSubtab: HarnessWorkshopSubtab? = nil,
         rulesSubtab: ApprovalRulesSubtab? = nil,
-        rulesCleanupFilter: RulesCleanupTopFilter? = nil
+        rulesCleanupFilter: RulesCleanupTopFilter? = nil,
+        expandRetrospective: Bool = false
     ) {
         showWindow(
             tab: tab,
             workshopSubtab: workshopSubtab,
             rulesSubtab: rulesSubtab,
-            rulesCleanupFilter: rulesCleanupFilter
+            rulesCleanupFilter: rulesCleanupFilter,
+            expandRetrospective: expandRetrospective
         )
     }
 
@@ -362,6 +364,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         workshopSubtab: HarnessWorkshopSubtab? = nil,
         rulesSubtab: ApprovalRulesSubtab? = nil,
         rulesCleanupFilter: RulesCleanupTopFilter? = nil,
+        expandRetrospective: Bool = false,
         suppressAutoTour: Bool = false
     ) {
         _ = suppressAutoTour
@@ -392,10 +395,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                     navigation.rulesSubtab = rulesSubtab
                 }
                 if let rulesCleanupFilter {
-                    navigation.selectedTab = .assets
-                    navigation.workshopSubtab = .activeRules
+                    navigation.selectedTab = .savingsAndCleanup
+                    navigation.workshopSubtab = .rulesAndCleanup
                     navigation.stageRulesCleanupFilter(rulesCleanupFilter)
                 }
+            }
+            if expandRetrospective {
+                store.pendingExpandRetrospectiveSection = true
+                navigation.requestExpandRetrospective()
             }
         }
         let targetWindow = ensureWindow()

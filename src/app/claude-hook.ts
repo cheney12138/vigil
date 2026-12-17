@@ -54,6 +54,7 @@ import {
   writeTextFilePreservingSymlink,
 } from './config-file-editor.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
+import { registerDefaultExternalTaskProviders } from './external-task-providers.js';
 import { runImmuneShadowStopHook } from './immune-shadow-hook.js';
 import { isFileMutationToolName } from './policy-pretool-guard.js';
 import {
@@ -1134,6 +1135,7 @@ export async function handleClaudeCompatibleHook(
   deps: ClaudeHookDeps = {},
   profile: ClaudeCompatibleHookProfile = CLAUDE_HOOK_PROFILE,
 ): Promise<ClaudeHookResult> {
+  registerDefaultExternalTaskProviders(deps.env === undefined ? undefined : { env: deps.env });
   const root = asRecord(payload);
   if (root === undefined) return {};
 

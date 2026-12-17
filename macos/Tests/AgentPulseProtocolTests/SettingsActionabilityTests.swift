@@ -392,7 +392,7 @@ final class SettingsActionabilityTests: XCTestCase {
 
         navigation.openPolicyRuleDraft(draft)
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(navigation.rulesSubtab, .customRules)
         XCTAssertEqual(navigation.policyRuleHandoffNonce, 1)
         XCTAssertEqual(navigation.consumePendingPolicyRuleDraft(), draft)
         XCTAssertNil(navigation.consumePendingPolicyRuleDraft())
@@ -407,7 +407,7 @@ final class SettingsActionabilityTests: XCTestCase {
         )
         navigation.inspectPolicyGuardArtifact(guardItem)
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(navigation.rulesSubtab, .customRules)
         XCTAssertEqual(navigation.policyRuleHandoffNonce, 2)
         XCTAssertEqual(navigation.consumePendingInspectPolicyArtifact(), guardItem)
         XCTAssertNil(navigation.consumePendingInspectPolicyArtifact())

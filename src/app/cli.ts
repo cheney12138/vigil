@@ -10,6 +10,7 @@ import {
   buildFlightAnchorLabel,
   buildImmuneAuditSummarySnapshot,
   classifyAction,
+  normalizeContextAgentSource,
   normalizeErrorFingerprint,
 } from '../domain/index.js';
 import type {
@@ -84,7 +85,10 @@ import { SqliteAssetWorkbenchAdapter } from '../adapters/smartflow/asset-workben
 import { DistillPolicyStore } from '../adapters/smartflow/distill-policy-store.js';
 import { SqliteHarnessAdoptionRecorder } from '../adapters/smartflow/harness-adoption-recorder.js';
 import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
-import { createMulticaIssueResolver } from '../adapters/multica/issue-resolver.js';
+import {
+  createDefaultExternalTaskResolvers,
+  registerDefaultExternalTaskProviders,
+} from './external-task-providers.js';
 import { MacOsProcessProbeAdapter } from '../adapters/process-probe/index.js';
 import {
   FileTraceRecorder,
@@ -383,13 +387,14 @@ const VALID_ARTIFACT_CATEGORIES: ReadonlySet<string> = new Set([
   'policy_guard',
   'launch_agent',
   'legacy_rule',
+  'context_policy',
 ]);
 
 function parseArtifactCategory(raw: string | undefined): ManagedArtifactCategory {
   const value = parseNonEmpty('--category', raw);
   if (!VALID_ARTIFACT_CATEGORIES.has(value)) {
     throw new UsageError(
-      `--category 只支持 hook | efficiency_fence | handbook_skill | handbook_rule | policy_guard | launch_agent | legacy_rule，收到：${value}`,
+      `--category 只支持 hook | efficiency_fence | handbook_skill | handbook_rule | policy_guard | launch_agent | legacy_rule | context_policy，收到：${value}`,
     );
   }
   return value as ManagedArtifactCategory;
@@ -1750,7 +1755,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
   const commandBaselinesAdapter = new SqliteCommandBaselinesAdapter();
   const commandBaselines = commandBaselinesAdapter.loadBaselines();
   const processProbe = new MacOsProcessProbeAdapter();
-  const multicaResolver = createMulticaIssueResolver();
+  const externalTaskResolvers = createDefaultExternalTaskResolvers();
   const traceRecorder = new FileTraceRecorder({ source: 'daemon' });
   const runtimeStateStore = new RuntimeStateStore({
     onError: (error) =>
@@ -1811,7 +1816,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     },
     commandBaselines,
     processProbe,
-    multicaResolver,
+    externalTaskResolvers,
     enableCommandSlo: true,
     usageLedger,
     lookupCachedAnnotation: (sessionId, turnId, contentHash) =>
@@ -1834,6 +1839,12 @@ async function runDaemon(options: CliOptions): Promise<number> {
       harnessWorkshop.syncLocalPlaybookStates();
     },
     onWatchFile: (filePath) => sourceRegistry.watchFile(filePath),
+    onWakeTailer: (agentType) => {
+      const sourceId = normalizeContextAgentSource(agentType);
+      if (sourceId !== undefined) {
+        sourceRegistry.wakeTailer(sourceId);
+      }
+    },
     getAgentSources: () =>
       sourceRegistry.getStatuses(
         daemon.getActiveCountsBySource(),
@@ -2861,6 +2872,7 @@ async function runArtifacts(options: CliOptions): Promise<number> {
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
+  registerDefaultExternalTaskProviders();
   let options: CliOptions;
   try {
     options = parseArgs(argv);

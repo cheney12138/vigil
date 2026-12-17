@@ -567,8 +567,8 @@ final class M7FlightRecorderAndImmuneStoreTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: seed).write(to: guardConfigURL, options: .atomic)
 
         let (store, _, recorder) = makeIsolatedStore(guardConfigURL: guardConfigURL)
-        // Loaded existing mode from isolated guard-config.json
-        XCTAssertEqual(store.immuneRuleModes.shadowLoopBreaker, .shadow)
+        // Loaded existing mode from isolated guard-config.json (shadowLoopBreaker defaults to .softBlock)
+        XCTAssertEqual(store.immuneRuleModes.shadowLoopBreaker, .softBlock)
         XCTAssertEqual(store.immuneRuleModes.shadowUnverifiedStop, .shadow)
         XCTAssertEqual(store.immuneRuleModes.shadowEvidenceTamper, .softBlock)
 
@@ -819,16 +819,20 @@ final class M7FlightRecorderAndImmuneStoreTests: XCTestCase {
             captured = req
         }
         store.requestOpenSettings(
-            tab: .assets,
-            workshopSubtab: .activeRules,
+            tab: .savingsAndCleanup,
+            workshopSubtab: .rulesAndCleanup,
             rulesCleanupFilter: .unused,
             scrollTargetId: "target-1",
-            focusPlaybookId: "pb-1"
+            focusPlaybookId: "pb-1",
+            expandRetrospective: true
         )
-        XCTAssertEqual(captured?.tab, .assets)
-        XCTAssertEqual(captured?.workshopSubtab, .activeRules)
+        XCTAssertEqual(captured?.tab, .savingsAndCleanup)
+        XCTAssertEqual(captured?.workshopSubtab, .rulesAndCleanup)
         XCTAssertEqual(captured?.rulesCleanupFilter, .unused)
         XCTAssertEqual(captured?.scrollTargetId, "target-1")
         XCTAssertEqual(captured?.focusPlaybookId, "pb-1")
+        XCTAssertEqual(captured?.expandRetrospective, true)
+        XCTAssertTrue(store.consumePendingExpandRetrospectiveSection())
+        XCTAssertFalse(store.consumePendingExpandRetrospectiveSection())
     }
 }

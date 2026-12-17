@@ -998,11 +998,11 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertEqual(rmDraft.scope, .global)
         XCTAssertNil(rmDraft.workspaceCwd)
 
-        // Navigation handoff -> .rulesAndAudit / .vigilPreGate + pendingPolicyRuleDraft
-        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
+        // Navigation handoff -> .rulesAndAudit / .customRules + pendingPolicyRuleDraft
+        let navigation = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
         navigation.openPolicyRuleDraft(gitCommitPushDraft)
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(navigation.rulesSubtab, .customRules)
         XCTAssertEqual(navigation.pendingPolicyRuleDraft, gitCommitPushDraft)
         XCTAssertEqual(navigation.consumePendingPolicyRuleDraft(), gitCommitPushDraft)
         XCTAssertNil(navigation.pendingPolicyRuleDraft)
@@ -1096,10 +1096,10 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertTrue(disabledReport.matchedRules.isEmpty)
 
         // 4. 直达已有规则编辑链路
-        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
+        let navigation = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
         navigation.openPersistedPolicyRule("vigil-preset-confirm-git-push")
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(navigation.rulesSubtab, .customRules)
         XCTAssertNil(navigation.pendingPolicyRuleDraft)
         XCTAssertNil(navigation.pendingInspectPolicyArtifact)
         XCTAssertEqual(navigation.scrollTargetId, "policy-rule-vigil-preset-confirm-git-push")
@@ -1233,10 +1233,10 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertEqual(coveredReport.matchedRules.map(\.id), ["code-domain-node-io", "code-domain-protect"])
 
         // 4. 导航直达预填与查看已有红线
-        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
+        let navigation = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
         navigation.openCodeRuleDraft(domainDraft)
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(navigation.rulesSubtab, .customRules)
         XCTAssertEqual(navigation.pendingCodeRuleDraft, domainDraft)
         XCTAssertEqual(navigation.consumePendingCodeRuleDraft(), domainDraft)
         XCTAssertNil(navigation.pendingCodeRuleDraft)
@@ -1351,10 +1351,10 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertEqual(swiftDraft.requireVerify, [#"swift\s+test"#])
 
         // 5. 导航直达预填与查看已有契约
-        let navigation = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
+        let navigation = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
         navigation.openDeliveryContractDraft(partialDraft)
         XCTAssertEqual(navigation.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(navigation.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(navigation.rulesSubtab, .customRules)
         XCTAssertEqual(navigation.pendingDeliveryContractDraft, partialDraft)
         XCTAssertEqual(navigation.consumePendingDeliveryContractDraft(), partialDraft)
         XCTAssertNil(navigation.pendingDeliveryContractDraft)

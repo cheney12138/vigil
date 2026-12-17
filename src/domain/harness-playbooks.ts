@@ -31,6 +31,15 @@ export const ALL_HARNESS_PLAYBOOK_IDS: readonly HarnessPlaybookId[] = [
   'targeted-verify-first',
 ];
 
+export const ACTIVE_HARNESS_PLAYBOOK_IDS: readonly HarnessPlaybookId[] = [
+  'small-task-fast-path',
+  'disjoint-parallel-subagents',
+];
+
+export const RETIRED_HARNESS_PLAYBOOK_IDS: readonly HarnessPlaybookId[] = [
+  'checklist-anchoring',
+];
+
 export const HARNESS_PACK_SUPPORTED_SOURCES: readonly HarnessPackSourceId[] = [
   'pi',
   'antigravity',
@@ -50,32 +59,18 @@ export interface HarnessPlaybookMeta {
 
 export const HARNESS_PLAYBOOK_CATALOG: readonly HarnessPlaybookMeta[] = [
   {
-    id: 'checklist-anchoring',
-    title: '阶段清单锚定',
-    subtitle: '≥3 步跨模块任务自动建立阶段清单，实时同步进度到灵动岛',
+    id: 'small-task-fast-path',
+    title: '小活直改',
+    subtitle: '1~2 个文件的小改动直接原地完成，不额外建清单或派子任务',
     mechanism:
-      '在开工首轮并行建立 3~8 步清单并随阶段同步状态，减少多文件改动的遗漏、返工与中途纠偏。',
+      '简单确定性的改动与问答直接原地处理，减少无意义的步骤拆解与等待耗时。',
   },
   {
     id: 'disjoint-parallel-subagents',
-    title: '文件互斥并行子任务',
-    subtitle: '≥3 个独立模块按文件所有权互斥拆分子任务并行执行',
+    title: '子任务分工',
+    subtitle: '多模块独立改动并行派发子任务，各自负责不重叠文件，主控统一验收',
     mechanism:
-      '要求每个子任务独占不同文件集合与清晰接口契约，主控统一回读并执行全量编译与测试验收，缩短端到端墙钟耗时。',
-  },
-  {
-    id: 'small-task-fast-path',
-    title: '小活直改防过度仪式感',
-    subtitle: '1~2 文件确定性小改直接原地完成，不建清单、不派子代理',
-    mechanism:
-      '守住 S 规模（1~2 文件）任务响应速度下限，防止模型在简单修改上盲目建清单或派子任务造成额外延迟。',
-  },
-  {
-    id: 'targeted-verify-first',
-    title: '精准校验前移',
-    subtitle: '多文件改动先跑受影响模块单测 / 类型检查，交付前确保最后一次改动有通过的验证',
-    mechanism:
-      '跨文件修改完成后优先执行受影响模块的快速单测或类型校验，提前拦截编译与回归问题，交付前保证末次改动后有通过的验证记录，显著压低多轮返工。',
+      '将互不依赖的多模块改动拆分给并行子任务，明确各自独占文件范围，完成后由主控统一检查与验证。',
   },
 ];
 
@@ -181,11 +176,11 @@ export function buildHarnessPlaybookRuleLine(
   const profile = HARNESS_PACK_PROFILES[sourceId];
   switch (playbookId) {
     case 'small-task-fast-path':
-      return '- **小活直改**：1~2 文件确定性小改或单点问答直接原地完成，不建清单、不派子任务。';
+      return '- **小活直改**：1~2 个文件的小改动或单点问答直接原地完成，不额外建清单、不派子任务。';
+    case 'disjoint-parallel-subagents':
+      return `- **子任务分工**：多模块独立改动或大范围调研用 ${profile.subagentTool} 并行派发，各自负责不重叠文件，主控统一验收。`;
     case 'checklist-anchoring':
       return `- **阶段清单**：${profile.checklistRule}`;
-    case 'disjoint-parallel-subagents':
-      return `- **文件互斥并行**：≥3 独立模块或大范围调研用 ${profile.subagentTool} 并行派发，各子任务独占文件列表不重叠，主控统一验收。`;
     case 'targeted-verify-first':
       return '- **校验前移**：多文件改动先跑受影响模块单测或类型检查，交付前确保末次改码后有通过验证。';
   }
@@ -196,7 +191,7 @@ export function buildClaudeStandaloneEfficiencyFile(
 ): string {
   const ordered =
     enabledPlaybooks === undefined
-      ? [...ALL_HARNESS_PLAYBOOK_IDS]
+      ? [...ACTIVE_HARNESS_PLAYBOOK_IDS]
       : normalizeHarnessPlaybooks(enabledPlaybooks);
   if (ordered.length === 0) {
     throw new Error('enabledPlaybooks 不能为空');
@@ -232,7 +227,7 @@ export function buildVigilManagedFenceBlock(
 ): string {
   const ordered =
     options.enabledPlaybooks === undefined
-      ? [...ALL_HARNESS_PLAYBOOK_IDS]
+      ? [...ACTIVE_HARNESS_PLAYBOOK_IDS]
       : normalizeHarnessPlaybooks(options.enabledPlaybooks);
   if (ordered.length === 0) {
     throw new Error('enabledPlaybooks 不能为空');

@@ -417,7 +417,9 @@ describe('P1-1: work-wave stalled semantic isolation & subdir fallback', () => {
       projectName: 'monorepo',
       liveState: 'idle',
       lastActivityAt: TS + 90_000,
-      multicaIssue: {
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         issueId: 'issue-root',
         identifier: 'VIG-10',
         title: '根任务',
@@ -437,7 +439,9 @@ describe('P1-1: work-wave stalled semantic isolation & subdir fallback', () => {
       projectName: 'monorepo',
       liveState: 'idle',
       lastActivityAt: TS + 60_000,
-      multicaIssue: {
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         issueId: 'issue-sub',
         identifier: 'VIG-12',
         title: '修复工作树对账',

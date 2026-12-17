@@ -103,12 +103,12 @@ afterEach(async () => {
 
 describe('Pi beacon — 纯辅助函数与版本号', () => {
   it('保留版本标识与 SourceRegistry 必需指纹', async () => {
-    expect(PI_BEACON_VERSION).toBe(2);
+    expect(PI_BEACON_VERSION).toBe(3);
     const content = await readFile(
       path.resolve(process.cwd(), 'extensions/pi/agent-pulse-beacon.ts'),
       'utf8',
     );
-    expect(content).toContain('// vigil-pi-beacon-version: 2');
+    expect(content).toContain('// vigil-pi-beacon-version: 3');
     for (const marker of [
       'agentPulseBeacon',
       'UPDATE_STEPS_TOOL_NAME',

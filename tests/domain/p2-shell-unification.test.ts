@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
+import { multicaExternalTaskProvider } from '../../src/adapters/multica/provider.js';
+import { registerExternalTaskProvider } from '../../src/domain/external-task.js';
 import {
   analyzeApprovalRequest,
   detectExecutionSurface,
@@ -7,6 +9,10 @@ import {
   matchHeadlessGitWriteGuard,
   matchesAllowPattern,
 } from '../../src/domain/index.js';
+
+beforeEach(() => {
+  registerExternalTaskProvider(multicaExternalTaskProvider);
+});
 
 const REPO_CWD = '/Users/dev/agentBuild';
 
@@ -376,7 +382,7 @@ describe('P2-1: Headless orchestrated execution surface detection anti-false-pos
     expect(
       detectExecutionSurface({
         cwd: REPO_CWD,
-        hasMulticaIssue: true,
+        hasExternalTask: true,
       }),
     ).toBe('headless_orchestrated');
 
@@ -390,7 +396,7 @@ describe('P2-1: Headless orchestrated execution surface detection anti-false-pos
     expect(
       detectExecutionSurface({
         cwd: REPO_CWD,
-        multicaIssueId: '019d57d5-a8b9-7e10-810e-a76f9eb2953c',
+        externalTaskId: '019d57d5-a8b9-7e10-810e-a76f9eb2953c',
       }),
     ).toBe('headless_orchestrated');
 

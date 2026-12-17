@@ -44,7 +44,7 @@ final class SettingsTourTests: XCTestCase {
             .agentFleet: CGRect(x: 236, y: 92, width: 760, height: 220),
             .llmAssignment: CGRect(x: 236, y: 92, width: 760, height: 240),
             .rulesPreGate: CGRect(x: 236, y: 92, width: 760, height: 180),
-            .rulesNativeForward: CGRect(x: 236, y: 120, width: 760, height: 220),
+            .rulesCustomRules: CGRect(x: 236, y: 120, width: 760, height: 220),
             .islandPlacement: CGRect(x: 236, y: 92, width: 760, height: 190),
             .workshopSummary: CGRect(x: 236, y: 112, width: 760, height: 160),
             .costControls: CGRect(x: 236, y: 92, width: 760, height: 210),
@@ -80,8 +80,8 @@ final class SettingsTourTests: XCTestCase {
 
         let uniqueAnchors = Set(steps.map(\.anchorID))
         XCTAssertEqual(uniqueAnchors.count, steps.count, "10 个引导步骤应对应 10 个不重复的 anchorID")
-        XCTAssertEqual(SettingsTab.costAudit.title, "省时防浪费")
-        XCTAssertEqual(SettingsTourStep.costAudit.title, "省时防浪费")
+        XCTAssertEqual(SettingsTab.savingsAndCleanup.title, "省时与规则清理")
+        XCTAssertEqual(SettingsTourStep.costAudit.title, "耗能与换窗")
     }
 
     func testOnboardingGuideStepCopyAndContractPreserved() {
@@ -106,14 +106,9 @@ final class SettingsTourTests: XCTestCase {
 
         let nav = SettingsNavigationModel(initialTab: .islandScreen)
         nav.navigate(to: .rulesAndAudit)
-        nav.navigate(to: .costAudit)
-        nav.goBack()
+        nav.navigate(to: .savingsAndCleanup, workshopSubtab: .costAndHygiene)
 
         let initialRoute = nav.currentRoute
-        let expectedBackStack = nav.backStack
-        let expectedForwardStack = nav.forwardStack
-        XCTAssertFalse(expectedBackStack.isEmpty)
-        XCTAssertFalse(expectedForwardStack.isEmpty)
 
         // 1) 首次触发从 .welcomeMap 开始
         XCTAssertFalse(controller.hasCompletedTour())
@@ -126,8 +121,6 @@ final class SettingsTourTests: XCTestCase {
         XCTAssertEqual(controller.activeStep, .welcomeMap)
         XCTAssertEqual(controller.savedRouteBeforeTour, initialRoute)
         XCTAssertEqual(nav.currentRoute, SettingsTourStep.welcomeMap.route)
-        XCTAssertEqual(nav.backStack, expectedBackStack)
-        XCTAssertEqual(nav.forwardStack, expectedForwardStack)
 
         // 2) 下一步到 .agentSources；进行中再次 triggerIfEligible 不重置当前步
         controller.goToNext(navigation: nav)
@@ -146,13 +139,11 @@ final class SettingsTourTests: XCTestCase {
         controller.goToPrevious(navigation: nav)
         XCTAssertEqual(controller.activeStep, .welcomeMap)
 
-        // 4) 任意跳转每一步均同步路由且不污染 backStack / forwardStack
+        // 4) 任意跳转每一步均同步路由
         for step in SettingsTourStep.allCases {
             controller.jump(to: step, navigation: nav)
             XCTAssertEqual(controller.activeStep, step)
             XCTAssertEqual(nav.currentRoute, step.route)
-            XCTAssertEqual(nav.backStack, expectedBackStack)
-            XCTAssertEqual(nav.forwardStack, expectedForwardStack)
         }
 
         // 5) 最后一步调用 goToNext 自动完成、持久化并恢复原路由
@@ -163,8 +154,6 @@ final class SettingsTourTests: XCTestCase {
         XCTAssertTrue(controller.hasCompletedTour())
         XCTAssertTrue(defaults.bool(forKey: VigilPreferenceKeys.hasCompletedSettingsTour))
         XCTAssertEqual(nav.currentRoute, initialRoute)
-        XCTAssertEqual(nav.backStack, expectedBackStack)
-        XCTAssertEqual(nav.forwardStack, expectedForwardStack)
 
         // 已完成后不再自动触发
         XCTAssertFalse(controller.triggerIfEligible(navigation: nav))
@@ -184,8 +173,6 @@ final class SettingsTourTests: XCTestCase {
         XCTAssertTrue(controller.hasCompletedTour())
         XCTAssertTrue(defaults.bool(forKey: VigilPreferenceKeys.hasCompletedSettingsTour))
         XCTAssertEqual(nav.currentRoute, initialRoute)
-        XCTAssertEqual(nav.backStack, expectedBackStack)
-        XCTAssertEqual(nav.forwardStack, expectedForwardStack)
 
         // 7) complete(restorePreviousRoute: false) 停留在目标路由
         controller.start(navigation: nav, initialStep: .costAudit, resetCompletion: true)
@@ -193,8 +180,6 @@ final class SettingsTourTests: XCTestCase {
         XCTAssertFalse(controller.isActive)
         XCTAssertTrue(controller.hasCompletedTour())
         XCTAssertEqual(nav.currentRoute, SettingsTourStep.costAudit.route)
-        XCTAssertEqual(nav.backStack, expectedBackStack)
-        XCTAssertEqual(nav.forwardStack, expectedForwardStack)
     }
 
     // MARK: - 3. SettingsTourPlacementEngine 定位与聚光灯算法
@@ -447,14 +432,22 @@ final class SettingsTourTests: XCTestCase {
         XCTAssertTrue(controller.isWindowVisible)
         XCTAssertFalse(controller.tourController.isActive)
 
-        controller.show(tab: .rulesAndAudit, rulesSubtab: .hostNativeForward)
+        controller.show(tab: .rulesAndAudit, rulesSubtab: .customRules)
         XCTAssertEqual(controller.navigation.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(controller.navigation.rulesSubtab, .hostNativeForward)
+        XCTAssertEqual(controller.navigation.rulesSubtab, .customRules)
 
         controller.show(rulesCleanupFilter: .unused)
-        XCTAssertEqual(controller.navigation.selectedTab, .assets)
-        XCTAssertEqual(controller.navigation.workshopSubtab, .activeRules)
+        XCTAssertEqual(controller.navigation.selectedTab, .savingsAndCleanup)
+        XCTAssertEqual(controller.navigation.workshopSubtab, .rulesAndCleanup)
         XCTAssertEqual(controller.navigation.consumePendingRulesCleanupFilter(), .unused)
         XCTAssertNil(controller.navigation.consumePendingRulesCleanupFilter())
+
+        controller.show(
+            tab: .savingsAndCleanup,
+            workshopSubtab: .rulesAndCleanup,
+            expandRetrospective: true
+        )
+        XCTAssertTrue(store.consumePendingExpandRetrospectiveSection())
+        XCTAssertTrue(controller.navigation.consumePendingExpandRetrospective())
     }
 }

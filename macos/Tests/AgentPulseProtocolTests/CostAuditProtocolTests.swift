@@ -317,118 +317,6 @@ final class CostAuditProtocolTests: XCTestCase {
         XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "codex"), "Codex")
         XCTAssertEqual(HarnessWorkshopView.compactAgentName(for: "gemini"), "Gemini")
 
-        // 1b) 效率策略 A/B 效果文案：统一 %、无黑话、分好坏极性
-        let neutralAgent = HarnessPlaybookAgentState(
-            sourceId: "pi",
-            enabled: true,
-            abStatus: "evaluated",
-            abVerdict: "neutral",
-            abBeforeComplianceRate: 0.0,
-            abComplianceRate: 0.5,
-            abEvidenceSummary: "验证通过率 -17% · 返工 -9% · Token +44%"
-        )
-        let neutralPresentation = HarnessWorkshopView.abStatusPresentation(
-            for: neutralAgent,
-            playbookId: "checklist-anchoring"
-        )
-        XCTAssertEqual(neutralPresentation.message, "效果持平 · 先列步骤从 0% 升到 50%")
-        XCTAssertFalse(neutralPresentation.showRollbackButton)
-        XCTAssertEqual(neutralPresentation.metrics, [
-            HarnessWorkshopView.ABEvidenceMetric(text: "返工减少 9%", polarity: .positive),
-            HarnessWorkshopView.ABEvidenceMetric(text: "测试通过降低 17%", polarity: .negative),
-            HarnessWorkshopView.ABEvidenceMetric(text: "耗 Token 增加 44%", polarity: .negative),
-        ])
-
-        let rollbackAgent = HarnessPlaybookAgentState(
-            sourceId: "codex",
-            enabled: true,
-            abStatus: "evaluated",
-            abVerdict: "rollback_recommended",
-            abBeforeComplianceRate: 0.6,
-            abComplianceRate: 0.3,
-            abEvidenceSummary: "单文件耗时 +35% · 纠偏 +12%"
-        )
-        let rollbackPresentation = HarnessWorkshopView.abStatusPresentation(
-            for: rollbackAgent,
-            playbookId: "small-task-fast-path"
-        )
-        XCTAssertEqual(rollbackPresentation.message, "效果变差 · 简单改动直改从 60% 降到 30%，建议撤回")
-        XCTAssertFalse(rollbackPresentation.showPromoteButton)
-        XCTAssertTrue(rollbackPresentation.showRollbackButton)
-        XCTAssertEqual(rollbackPresentation.rollbackButtonTitle, "一键撤回")
-        XCTAssertTrue(rollbackPresentation.isNegativeVerdict)
-        XCTAssertEqual(rollbackPresentation.metrics, [
-            HarnessWorkshopView.ABEvidenceMetric(text: "单文件变慢 35%", polarity: .negative),
-            HarnessWorkshopView.ABEvidenceMetric(text: "手动打断增加 12%", polarity: .negative),
-        ])
-
-        let lowComplianceUnpinned = HarnessPlaybookAgentState(
-            sourceId: "claude-code",
-            enabled: true,
-            abStatus: "evaluated",
-            abVerdict: "low_compliance",
-            abBeforeComplianceRate: 0.1,
-            abComplianceRate: 0.0
-        )
-        let lowComplianceUnpinnedPresentation = HarnessWorkshopView.abStatusPresentation(
-            for: lowComplianceUnpinned,
-            playbookId: "disjoint-parallel-subagents"
-        )
-        XCTAssertEqual(lowComplianceUnpinnedPresentation.message, "模型很少遵守 · 并行处理从 10% 降到 0%")
-        XCTAssertTrue(lowComplianceUnpinnedPresentation.showPromoteButton)
-        XCTAssertTrue(lowComplianceUnpinnedPresentation.showRollbackButton)
-        XCTAssertEqual(lowComplianceUnpinnedPresentation.rollbackButtonTitle, "关闭")
-
-        let lowCompliancePinned = HarnessPlaybookAgentState(
-            sourceId: "claude-code",
-            enabled: true,
-            abStatus: "evaluated",
-            abVerdict: "low_compliance",
-            abBeforeComplianceRate: 0.1,
-            abComplianceRate: 0.0,
-            rulePinnedToTop: true
-        )
-        let lowCompliancePinnedPresentation = HarnessWorkshopView.abStatusPresentation(
-            for: lowCompliancePinned,
-            playbookId: "disjoint-parallel-subagents"
-        )
-        XCTAssertEqual(lowCompliancePinnedPresentation.message, "规则已置顶但模型仍很少遵守 · 并行处理从 10% 降到 0%")
-        XCTAssertFalse(lowCompliancePinnedPresentation.showPromoteButton)
-        XCTAssertTrue(lowCompliancePinnedPresentation.showRollbackButton)
-        XCTAssertEqual(lowCompliancePinnedPresentation.rollbackButtonTitle, "一键关闭")
-
-        let pendingParallel = HarnessPlaybookAgentState(
-            sourceId: "codex",
-            enabled: true,
-            abStatus: "insufficient_samples",
-            abVerdict: "insufficient_samples",
-            abSampleProgress: "2/5"
-        )
-        let pendingParallelPresentation = HarnessWorkshopView.abStatusPresentation(
-            for: pendingParallel,
-            playbookId: "disjoint-parallel-subagents"
-        )
-        XCTAssertEqual(pendingParallelPresentation.message, "观察中 · 已完成 2/5 个可并行任务，满 5 个后对比效果")
-        XCTAssertFalse(pendingParallelPresentation.showPromoteButton)
-        XCTAssertFalse(pendingParallelPresentation.showRollbackButton)
-
-        let effectiveMetrics = HarnessWorkshopView.parseEvidenceMetrics(
-            from: "验证通过率 +20% · 单文件耗时 -15% · Token -10%"
-        )
-        XCTAssertEqual(effectiveMetrics, [
-            HarnessWorkshopView.ABEvidenceMetric(text: "测试通过提高 20%", polarity: .positive),
-            HarnessWorkshopView.ABEvidenceMetric(text: "单文件变快 15%", polarity: .positive),
-            HarnessWorkshopView.ABEvidenceMetric(text: "耗 Token 减少 10%", polarity: .positive),
-        ])
-        XCTAssertEqual(
-            HarnessWorkshopView.complianceSummary(
-                beforeRate: 0.5,
-                afterRate: 0.5,
-                playbookId: "disjoint-parallel-subagents"
-            ),
-            "并行处理保持 50%"
-        )
-
         // 2) 耗能解剖品牌展示名：dsh -> DeepSeek, copilot -> Copilot
         XCTAssertEqual(CostAuditView.agentDisplayName(for: "dsh"), "DeepSeek")
         XCTAssertEqual(CostAuditView.agentDisplayName(for: "deepseek"), "DeepSeek")
@@ -609,7 +497,10 @@ final class CostAuditProtocolTests: XCTestCase {
             socketPath: "/tmp/cost-audit-render-\(UUID().uuidString).sock",
             userDefaults: defaults
         )
-        let nav = SettingsNavigationModel(initialTab: .costAudit)
+        let nav = SettingsNavigationModel(
+            initialTab: .savingsAndCleanup,
+            initialWorkshopSubtab: .costAndHygiene
+        )
 
         let snapshot = CostAuditSnapshot(
             status: .ready,

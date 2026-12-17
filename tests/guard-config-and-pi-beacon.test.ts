@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync, truncateSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import os from 'node:os';
@@ -31,6 +32,7 @@ import type {
 } from '../src/ports/index.js';
 // @ts-expect-error -- JS/untyped Pi extension with @ts-nocheck
 import agentPulseBeacon, {
+  buildSteeringPiMessageContent,
   consumeHeadlessSteeringSync as consumePiHeadlessSteeringSync,
   evaluatePiCommandGuards,
   HINT_BEACON_TIMEOUT_MS,
@@ -1220,5 +1222,177 @@ describe('Pi beacon — 跨 CWD 消费与活跃运行期实时 steering 注入',
         steeringDir,
       })?.message,
     ).toBe('结束后不应被轮询消费');
+  });
+
+  it('buildSteeringPiMessageContent 构造多模态图片内容、校验大小与 MIME 映射，并在无有效图片时回退纯文本', async () => {
+    const dir = await makeTempDir('vigil-pi-steer-content-');
+    const pngPath = path.join(dir, 'shot.png');
+    const jpgPath = path.join(dir, 'photo.JPEG');
+    const webpPath = path.join(dir, 'anim.webp');
+    const gifPath = path.join(dir, 'clip.gif');
+    const fallbackPath = path.join(dir, 'unknown.bmp');
+    const oversizedPath = path.join(dir, 'huge.png');
+    const missingPath = path.join(dir, 'does-not-exist.png');
+
+    await writeFile(pngPath, 'png-bytes', 'utf8');
+    await writeFile(jpgPath, 'jpg-bytes', 'utf8');
+    await writeFile(webpPath, 'webp-bytes', 'utf8');
+    await writeFile(gifPath, 'gif-bytes', 'utf8');
+    await writeFile(fallbackPath, 'bmp-bytes', 'utf8');
+    await writeFile(oversizedPath, '', 'utf8');
+    truncateSync(oversizedPath, 20 * 1024 * 1024 + 1);
+
+    // 无有效图片时直接返回字符串
+    expect(buildSteeringPiMessageContent('plain text', undefined)).toBe('plain text');
+    expect(buildSteeringPiMessageContent('plain text', [])).toBe('plain text');
+    expect(buildSteeringPiMessageContent('plain text', [missingPath, oversizedPath, dir])).toBe(
+      'plain text',
+    );
+
+    const content = buildSteeringPiMessageContent('请按截图修复', [
+      pngPath,
+      jpgPath,
+      webpPath,
+      gifPath,
+      fallbackPath,
+      missingPath,
+      oversizedPath,
+    ]);
+    expect(content).toEqual([
+      { type: 'text', text: '请按截图修复' },
+      { type: 'image', data: Buffer.from('png-bytes', 'utf8').toString('base64'), mimeType: 'image/png' },
+      { type: 'image', data: Buffer.from('jpg-bytes', 'utf8').toString('base64'), mimeType: 'image/jpeg' },
+      { type: 'image', data: Buffer.from('webp-bytes', 'utf8').toString('base64'), mimeType: 'image/webp' },
+      { type: 'image', data: Buffer.from('gif-bytes', 'utf8').toString('base64'), mimeType: 'image/gif' },
+      { type: 'image', data: Buffer.from('bmp-bytes', 'utf8').toString('base64'), mimeType: 'image/png' },
+    ]);
+  });
+
+  it('tryFlushSoftSteeringLive 消费带图 steering 时传入多模态内容，且仅安全清理托管临时附件', async () => {
+    const dir = await makeTempDir('vigil-pi-live-img-');
+    const steeringDir = path.join(dir, 'steering');
+    const repoCwd = '/work/project/train_mrn_app_grabticket';
+    const multicaWorkdir = path.join(dir, 'multica_workspaces', 'ws1', '49b9b99e', 'workdir');
+    await mkdir(multicaWorkdir, { recursive: true });
+    await mkdir(steeringDir, { recursive: true });
+
+    const managedTempDir = path.join(os.homedir(), '.agentpulse', 'comment-attachments');
+    await mkdir(managedTempDir, { recursive: true });
+    const managedTempImg = path.join(managedTempDir, `test-steer-${process.pid}-${Date.now()}.png`);
+    const traversalEscapedOutside = path.join(
+      managedTempDir,
+      '..',
+      `keep-outside-${process.pid}-${Date.now()}.png`,
+    );
+    const resolvedOutside = path.resolve(traversalEscapedOutside);
+    const externalUserImg = path.join(dir, 'user-screenshot.jpg');
+
+    await writeFile(managedTempImg, 'managed-png', 'utf8');
+    await writeFile(resolvedOutside, 'outside-png', 'utf8');
+    await writeFile(externalUserImg, 'user-jpg', 'utf8');
+
+    cleanups.push(async () => {
+      await rm(managedTempImg, { force: true });
+      await rm(resolvedOutside, { force: true });
+    });
+
+    const sentMessages: Array<{
+      msg: { customType?: string; content?: unknown; display?: boolean };
+      options?: { deliverAs?: string };
+    }> = [];
+    const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+    agentPulseBeacon(
+      {
+        on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => handlers.set(name, fn),
+        registerTool: () => undefined,
+        sendMessage: (
+          msg: { customType?: string; content?: unknown; display?: boolean },
+          options?: { deliverAs?: string },
+        ) => {
+          sentMessages.push({ msg, options });
+        },
+      },
+      {
+        steeringDir,
+        steeringPollIntervalMs: 30,
+      },
+    );
+
+    const ctx = {
+      sessionManager: {
+        getSessionId: () => 'pi-img-1',
+        getSessionFile: () => '/tmp/pi-img-1.jsonl',
+        getCwd: () => multicaWorkdir,
+      },
+    };
+    cleanups.push(() => {
+      handlers.get('agent_end')?.({ aborted: false }, ctx);
+    });
+
+    handlers.get('before_agent_start')?.({ prompt: '开始执行' }, ctx);
+
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'pi-img-1',
+      mode: 'soft_inject',
+      message: '   ',
+      attachments: [managedTempImg, externalUserImg, traversalEscapedOutside],
+      steeringDir,
+    });
+
+    await viWaitFor(() => sentMessages.length === 1, 'multimodal soft_inject flushed');
+    expect(sentMessages[0]?.msg.customType).toBe('vigil-headless-steering');
+    expect(sentMessages[0]?.msg.display).toBe(false);
+    expect(sentMessages[0]?.options).toEqual({ deliverAs: 'steer' });
+
+    const content = sentMessages[0]?.msg.content as Array<{
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+    }>;
+    expect(Array.isArray(content)).toBe(true);
+    expect(content[0]?.type).toBe('text');
+    expect(content[0]?.text).toContain('（见附图）');
+    expect(content.slice(1)).toEqual([
+      {
+        type: 'image',
+        data: Buffer.from('managed-png', 'utf8').toString('base64'),
+        mimeType: 'image/png',
+      },
+      {
+        type: 'image',
+        data: Buffer.from('user-jpg', 'utf8').toString('base64'),
+        mimeType: 'image/jpeg',
+      },
+      {
+        type: 'image',
+        data: Buffer.from('outside-png', 'utf8').toString('base64'),
+        mimeType: 'image/png',
+      },
+    ]);
+
+    // 托管临时目录下的文件被安全删除；目录穿越与外部原图绝不删除
+    expect(existsSync(managedTempImg)).toBe(false);
+    expect(existsSync(externalUserImg)).toBe(true);
+    expect(existsSync(resolvedOutside)).toBe(true);
+
+    // hard_brake 带图时 block reason 包含路径提示，且不删除外部原图
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'pi-img-1',
+      mode: 'hard_brake',
+      message: '按图回退',
+      attachments: [externalUserImg],
+      steeringDir,
+    });
+    const brakeResult = (await handlers.get('tool_call')?.(
+      { toolName: 'read', toolCallId: 'r-img-1', input: { path: 'README.md' } },
+      ctx,
+    )) as { block?: boolean; reason?: string } | undefined;
+    expect(brakeResult?.block).toBe(true);
+    expect(brakeResult?.reason).toContain('按图回退');
+    expect(brakeResult?.reason).toContain(externalUserImg);
+    expect(existsSync(externalUserImg)).toBe(true);
   });
 });

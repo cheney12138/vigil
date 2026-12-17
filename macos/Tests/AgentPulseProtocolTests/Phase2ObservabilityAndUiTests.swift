@@ -27,10 +27,13 @@ final class Phase2ObservabilityAndUiTests: XCTestCase {
         )
     }
 
-    // MARK: - 1. SettingsTab.assets 命名统一
+    // MARK: - 1. SettingsTab 4 主区标题统一
 
     func testSettingsTabAssetsTitleUnifiedToExperienceAssetLibrary() {
-        XCTAssertEqual(SettingsTab.assets.title, "规则与经验")
+        XCTAssertEqual(SettingsTab.savingsAndCleanup.title, "省时与规则清理")
+        XCTAssertEqual(SettingsTab.toolsAndRuntime.title, "工具与运行")
+        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全与防浪费拦截")
+        XCTAssertEqual(SettingsTab.about.title, "关于与卸载")
     }
 
     // MARK: - 2. 审计筛选补齐 .warned（「提醒」）
@@ -149,7 +152,13 @@ final class Phase2ObservabilityAndUiTests: XCTestCase {
 
         XCTAssertEqual(store.retrospectivePendingItemCount, 5)
         XCTAssertEqual(store.assetsPendingBadgeCount, 5)
-        XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "5 待审")
+        // 「规则与清理」角标优先展示实时新规则（"+4 新"），不再被已冻结的旧项目复盘待审数抢占
+        XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "+4 新")
+
+        // 当未读新规则清零且无待审候选时，已冻结的复盘待审数也不会冒充活跃角标
+        store.applyAssetCandidatesUpdate([], unreadCandidateCount: 0)
+        XCTAssertEqual(store.retrospectivePendingItemCount, 5)
+        XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "已同步")
     }
 
     // MARK: - 5. 「去升为硬拦截」预填与 Token 胶囊直达 AI 用量审计导航
@@ -178,21 +187,20 @@ final class Phase2ObservabilityAndUiTests: XCTestCase {
         XCTAssertEqual(draft.workspaceCwd, "/Users/dev/work/agentBuild")
         XCTAssertFalse(draft.reason.isEmpty)
 
-        let nav = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .activeRules)
+        let nav = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
         nav.openPolicyRuleDraft(draft)
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(nav.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(nav.rulesSubtab, .customRules)
         XCTAssertEqual(nav.scrollTargetId, "vigil-add-rule-form")
         XCTAssertEqual(nav.consumePendingPolicyRuleDraft(), draft)
 
         // 从项目深度复盘跳转至 AI 用量审计
-        let auditNav = SettingsNavigationModel(initialTab: .assets, initialWorkshopSubtab: .experience)
+        let auditNav = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
         auditNav.openAiUsageAudit()
-        XCTAssertEqual(auditNav.selectedTab, .dataSources)
+        XCTAssertEqual(auditNav.selectedTab, .toolsAndRuntime)
         XCTAssertEqual(auditNav.dataSourcesSubtab, .models)
         XCTAssertEqual(auditNav.scrollTargetId, SettingsNavigationModel.aiUsageAuditAnchorId)
         XCTAssertGreaterThan(auditNav.highlightedAiUsageAuditNonce, 0)
-        XCTAssertTrue(auditNav.canGoBack)
     }
 
     // MARK: - 6. 静态红线：确认降级入口已移除且无 macOS 26 禁用修饰符

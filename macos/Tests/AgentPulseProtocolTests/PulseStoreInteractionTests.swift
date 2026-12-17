@@ -991,14 +991,14 @@ final class PulseStoreInteractionTests: XCTestCase {
 
         let peek = try XCTUnwrap(store.completionPeek)
         XCTAssertEqual(peek.title, "TRA-1669 · 完成灵动岛轻量微展提示功…")
-        XCTAssertEqual(peek.multicaIssueId, "issue-1")
+        XCTAssertEqual(peek.externalTaskId, "issue-1")
         XCTAssertEqual(peek.remainingBusyCount, 1)
         XCTAssertEqual(peek.tone, .success)
 
         store.activateCompletionPeek()
         XCTAssertTrue(store.isExpanded)
         XCTAssertEqual(store.selectedWorkspaceId, "ws-multica")
-        XCTAssertEqual(store.pendingMulticaIssueFocusId, "issue-1")
+        XCTAssertEqual(store.pendingExternalTaskFocusId, "issue-1")
         XCTAssertNil(store.completionPeek)
     }
 
@@ -1127,6 +1127,68 @@ final class PulseStoreInteractionTests: XCTestCase {
         )
         store.applySnapshot(sessions: [waitingSession], workspaces: [ws], pendingInteractions: [req])
         XCTAssertFalse(store.isExpanded)
+    }
+
+    func testMandatoryVigilPolicyGateForceExpandsAndNeverAutoDismisses() throws {
+        let store = makeStore()
+        store.externalURLOpener = { _ in true }
+        let ws = try makeWorkspace(id: "ws-a", name: "projectA", cwd: "/Users/dev/projectA")
+        store.applySnapshot(sessions: [], workspaces: [ws])
+        // 即便关闭常规审批自动展开，Vigil 内置门禁（无宿主原生弹窗）仍必须强制展开
+        store.setAutoExpandOnApproval(false)
+
+        var attentionRequestedCount = 0
+        store.onMandatoryApprovalAttentionRequested = {
+            attentionRequestedCount += 1
+        }
+
+        let gitPushGate = InteractionRequest(
+            requestId: "req-git-push-gate-1",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-push-1",
+            cwd: "/Users/dev/projectA",
+            projectName: "projectA",
+            toolName: "bash",
+            createdAt: Date().timeIntervalSince1970 * 1000,
+            expiresAt: 0,
+            command: "git push origin main",
+            reason: "后台任务准备推送代码到远程",
+            origin: .vigilPolicyHook,
+            transport: .protocolHook,
+            presentationMode: .policyGate,
+            policyRuleLabel: "无窗防乱推护栏"
+        )
+        XCTAssertTrue(gitPushGate.requiresMandatoryConfirmation)
+
+        store.enqueueInteraction(gitPushGate)
+        XCTAssertTrue(store.isExpanded, "Vigil 内置门禁审批（git push）无宿主原生弹窗，必须强制展开")
+        XCTAssertTrue(store.hasMandatoryPendingInteraction)
+        XCTAssertEqual(attentionRequestedCount, 1)
+
+        // 顺手打开外链、开启免打扰、确认完成卡片均不能把强制门禁弹窗收起
+        store.openExternalURL("https://example.com/issue/1")
+        XCTAssertTrue(store.isExpanded, "存在强制门禁审批时打开外链不应自动收起弹窗")
+
+        store.setDoNotDisturbEnabled(true)
+        XCTAssertTrue(store.isExpanded, "存在强制门禁审批时切免打扰不应自动收起弹窗")
+        store.setDoNotDisturbEnabled(false)
+
+        store.acknowledgeCompletedWave()
+        XCTAssertTrue(store.isExpanded, "存在强制门禁审批时确认完成卡片不应自动收起弹窗")
+
+        // 用户仍可主动手动折叠，折叠后顶部必须挂出 isCritical 常驻关键提醒
+        store.toggleExpanded()
+        XCTAssertFalse(store.isExpanded)
+        let banner = try XCTUnwrap(store.transientAlertBanner)
+        XCTAssertTrue(banner.isInteraction)
+        XCTAssertTrue(banner.isCritical)
+        XCTAssertEqual(banner.message, "🔒 需确认 · 无窗防乱推护栏")
+
+        // 用户最终审批通过后，恢复正常自动收起状态
+        store.removeInteraction(gitPushGate.requestId)
+        XCTAssertFalse(store.hasMandatoryPendingInteraction)
+        XCTAssertNil(store.transientAlertBanner)
     }
 
     func testCompletionPeekDisabledSuppressesAutoPeekAndPreviewStillWorks() throws {
@@ -1389,7 +1451,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             store: store,
             accessibilityMonitor: AccessibilityTrustMonitor(),
             loginItemModel: LoginItemStatusModel(),
-            initialTab: .dataSources
+            initialTab: .toolsAndRuntime
         )
         .frame(width: 780, height: 820)
         .environment(\.colorScheme, .dark)
@@ -1429,7 +1491,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             store: store,
             accessibilityMonitor: AccessibilityTrustMonitor(),
             loginItemModel: LoginItemStatusModel(),
-            initialTab: .dataSources
+            initialTab: .toolsAndRuntime
         )
         .frame(width: 780, height: 920)
         .environment(\.colorScheme, .dark)
@@ -1443,42 +1505,42 @@ final class PulseStoreInteractionTests: XCTestCase {
     }
 
     func testMulticaIssuePillStatusFusesLocalWavesAndRemoteStatus() throws {
-        let runningNode = MulticaIssueNode(
+        let runningNode = ExternalTaskNode(
             id: "issue-run",
             identifier: "VIG-11",
             title: "运行中子任务",
             status: "in_progress",
             statusCategory: "started"
         )
-        let alertNode = MulticaIssueNode(
+        let alertNode = ExternalTaskNode(
             id: "issue-alert",
             identifier: "VIG-12",
             title: "异常告警子任务",
             status: "in_progress",
             statusCategory: "started"
         )
-        let waitingNode = MulticaIssueNode(
+        let waitingNode = ExternalTaskNode(
             id: "issue-wait",
             identifier: "VIG-13",
             title: "待确认子任务",
             status: "in_progress",
             statusCategory: "started"
         )
-        let localDoneNode = MulticaIssueNode(
+        let localDoneNode = ExternalTaskNode(
             id: "issue-local-done",
             identifier: "VIG-14",
             title: "本机跑完但远端未关单",
             status: "in_review",
             statusCategory: "started"
         )
-        let completedNode = MulticaIssueNode(
+        let completedNode = ExternalTaskNode(
             id: "issue-done",
             identifier: "VIG-15",
             title: "远端已关单",
             status: "done",
             statusCategory: "completed"
         )
-        let pendingRemoteInProgressNode = MulticaIssueNode(
+        let pendingRemoteInProgressNode = ExternalTaskNode(
             id: "issue-pending",
             identifier: "VIG-16",
             title: "远端进行中但本机未执行",
@@ -1556,27 +1618,27 @@ final class PulseStoreInteractionTests: XCTestCase {
         let waves = try JSONDecoder().decode([WorkWave].self, from: Data(wavesJson.utf8))
 
         XCTAssertEqual(
-            MulticaIssueWaveMatcher.status(for: runningNode, in: waves),
+            ExternalTaskWaveMatcher.status(for: runningNode, in: waves),
             .running(hasRedAlert: false, hasWaitingUser: false)
         )
         XCTAssertEqual(
-            MulticaIssueWaveMatcher.status(for: alertNode, in: waves),
+            ExternalTaskWaveMatcher.status(for: alertNode, in: waves),
             .running(hasRedAlert: true, hasWaitingUser: false)
         )
         XCTAssertEqual(
-            MulticaIssueWaveMatcher.status(for: waitingNode, in: waves),
+            ExternalTaskWaveMatcher.status(for: waitingNode, in: waves),
             .running(hasRedAlert: false, hasWaitingUser: true)
         )
         XCTAssertEqual(
-            MulticaIssueWaveMatcher.status(for: localDoneNode, in: waves),
+            ExternalTaskWaveMatcher.status(for: localDoneNode, in: waves),
             .localDone
         )
         XCTAssertEqual(
-            MulticaIssueWaveMatcher.status(for: completedNode, in: waves),
+            ExternalTaskWaveMatcher.status(for: completedNode, in: waves),
             .completed
         )
         XCTAssertEqual(
-            MulticaIssueWaveMatcher.status(for: pendingRemoteInProgressNode, in: waves),
+            ExternalTaskWaveMatcher.status(for: pendingRemoteInProgressNode, in: waves),
             .pending
         )
 
@@ -3917,8 +3979,8 @@ final class PulseStoreInteractionTests: XCTestCase {
             store: store,
             accessibilityMonitor: AccessibilityTrustMonitor(),
             loginItemModel: LoginItemStatusModel(),
-            initialTab: .assets,
-            initialWorkshopSubtab: .experience
+            initialTab: .savingsAndCleanup,
+            initialWorkshopSubtab: .rulesAndCleanup
         )
         .frame(width: 820, height: 860)
         .environment(\.colorScheme, .dark)
@@ -4746,7 +4808,7 @@ final class PulseStoreInteractionTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: nil,
             sessionHygiene: coldHygiene
@@ -5469,7 +5531,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         let warnReceipt = PulseStore.CompletionPeekState(
             id: "render-warn-receipt",
             workspaceId: "ws-1",
-            multicaIssueId: nil,
+            externalTaskId: nil,
             agentType: "codex",
             title: "已送达 · TRA-1850",
             subtitle: "修改意见：「请补充边界单测并再跑一次校验」",
@@ -5501,7 +5563,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         let failedReceipt = PulseStore.CompletionPeekState(
             id: "render-failed-receipt",
             workspaceId: "ws-1",
-            multicaIssueId: nil,
+            externalTaskId: nil,
             agentType: "claude-code",
             title: "未送达 · agentBuild",
             subtitle: "request expired",

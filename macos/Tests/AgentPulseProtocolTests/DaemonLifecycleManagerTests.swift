@@ -494,7 +494,7 @@ final class DaemonLifecycleManagerTests: XCTestCase {
         // 2) SettingsView（含守护与安全底线 Tab 与 Agent 接入 Tab 一键补齐 Hook）在 760pt 宽度下离屏布局
         let monitor = AccessibilityTrustMonitor()
         let loginModel = LoginItemStatusModel()
-        for tab in [SettingsTab.automation, SettingsTab.dataSources] {
+        for tab in [SettingsTab.islandScreen, SettingsTab.toolsAndRuntime] {
             let settingsView = SettingsView(
                 store: store,
                 accessibilityMonitor: monitor,

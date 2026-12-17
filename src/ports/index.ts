@@ -339,6 +339,7 @@ export interface OrchestratorCommentRequest {
   readonly content: string;
   readonly cwd?: string;
   readonly workspaceId?: string;
+  readonly attachments?: readonly string[];
 }
 
 export interface OrchestratorCommentResult {
@@ -351,7 +352,7 @@ export interface OrchestratorCommentResult {
 
 export interface OrchestratorBridgePort {
   readonly provider: string;
-  canHandle(input: { readonly cwd?: string; readonly issueId?: string }): boolean;
+  canHandle(input: { readonly provider?: string; readonly cwd?: string; readonly issueId?: string }): boolean;
   postFollowUpComment(request: OrchestratorCommentRequest): Promise<OrchestratorCommentResult>;
 }
 
@@ -412,3 +413,4 @@ export interface ContextAblationPort {
 
 export * from './live.js';
 export * from './managed-artifacts.js';
+export * from './context-policy.js';

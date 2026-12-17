@@ -230,17 +230,11 @@ struct CollapsedPillView: View {
                 .foregroundStyle(PulsePalette.coral)
                 .help("有文件修改冲突或高危告警 · 点击查看")
         } else if workerCount > 1 {
-            let badgeColor = isAlerting ? PulsePalette.coral : PulsePalette.sky
             Text("×\(workerCount)")
-                .font(NotchTypography.microBadgeRounded)
+                .font(NotchTypography.rowSecondaryMonoStrong)
                 .monospacedDigit()
-                .foregroundStyle(badgeColor)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(badgeColor.opacity(isAlerting ? 0.22 : 0.16))
-                )
+                .foregroundStyle(isAlerting ? PulsePalette.coral : Color(agentPulseHex: 0xEBF2FF).opacity(0.68))
+                .padding(.horizontal, 2)
                 .fixedSize()
                 .help(
                     isAlerting
@@ -253,15 +247,10 @@ struct CollapsedPillView: View {
                 .foregroundStyle(PulsePalette.coral)
                 .help("有文件修改冲突或高危告警 · 点击查看")
         } else if logoIsProcessing && isWaitingUser {
-            Image(systemName: "hand.raised.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PulsePalette.amber.opacity(0.95))
+            Circle()
+                .fill(PulsePalette.amber.opacity(0.92))
+                .frame(width: 5, height: 5)
                 .help("有待你确认的操作 · 点击审批")
-        } else if logoIsProcessing && isWatching {
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PulsePalette.warn.opacity(0.9))
-                .help("有代码改动尚未验证 · 点击查看")
         }
     }
 }

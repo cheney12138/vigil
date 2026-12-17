@@ -100,7 +100,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
             policyViolations: policyViolations,
             historicalTrap: nil,
             stopAttribution: stopAttribution,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: liveTelemetry
         )
@@ -484,7 +484,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         let legacyPeek = PulseStore.CompletionPeekState(
             id: "peek-1",
             workspaceId: "ws-1",
-            multicaIssueId: nil,
+            externalTaskId: nil,
             agentType: "pi",
             title: "Vigil",
             subtitle: "改 2 文件 +10 -2 · 校验通过",
@@ -558,7 +558,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false
         )
         let runningWorkspace = WorkspaceSummary(
@@ -851,7 +851,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         let cleanPeek = PulseStore.CompletionPeekState(
             id: "peek-clean",
             workspaceId: "ws-1",
-            multicaIssueId: nil,
+            externalTaskId: nil,
             agentType: "codex",
             title: "Vigil",
             subtitle: "改 3 文件 +84 -19 · 校验通过",
@@ -880,7 +880,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         let warnPeek = PulseStore.CompletionPeekState(
             id: "peek-warn",
             workspaceId: "ws-1",
-            multicaIssueId: nil,
+            externalTaskId: nil,
             agentType: "claude-code",
             title: "Vigil",
             subtitle: "改 2 文件 +18 -4 · 改动后未跑校验",
@@ -1228,7 +1228,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: WaveLiveTelemetry(
                 inputTokens: 38_000,
@@ -1565,7 +1565,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
                 touchedFiles: [],
                 inspectedFiles: [],
                 steeringGuidance: nil,
-                multicaIssue: nil
+                externalTask: nil
             ),
             WaveWorkerSummary(
                 sessionId: child1Id,
@@ -1593,7 +1593,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
                 touchedFiles: ["macos/Sources/AgentPulseNotch/Models/ProtocolModels.swift"],
                 inspectedFiles: [],
                 steeringGuidance: nil,
-                multicaIssue: nil
+                externalTask: nil
             ),
             WaveWorkerSummary(
                 sessionId: child2Id,
@@ -1621,7 +1621,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
                 touchedFiles: ["macos/Sources/AgentPulseNotch/State/AgentSessionLocator.swift"],
                 inspectedFiles: [],
                 steeringGuidance: nil,
-                multicaIssue: nil
+                externalTask: nil
             ),
         ]
 
@@ -1670,7 +1670,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: WaveLiveTelemetry(
                 inputTokens: 20_000,
@@ -1792,5 +1792,201 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         let decodedLegacy = try JSONDecoder().decode(WorkWave.self, from: Data(legacyJSON.utf8))
         XCTAssertNil(decodedLegacy.primarySourcePath)
         XCTAssertNil(decodedLegacy.workers.first?.sourcePath)
+    }
+
+    // MARK: - 9. Subrepo & Wave Repo Committed Diff Fallback
+
+    private func runGitSyncWithDate(in dir: URL, _ args: [String], isoDate: String) throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = ["-C", dir.path] + args
+        var env = ProcessInfo.processInfo.environment
+        env["GIT_OPTIONAL_LOCKS"] = "0"
+        env["GIT_AUTHOR_DATE"] = isoDate
+        env["GIT_COMMITTER_DATE"] = isoDate
+        proc.environment = env
+        let errPipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+        try proc.run()
+        proc.waitUntilExit()
+        if proc.terminationStatus != 0 {
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let errText = String(data: errData, encoding: .utf8) ?? ""
+            XCTFail("git \(args.joined(separator: " ")) failed (\(proc.terminationStatus)): \(errText)")
+        }
+    }
+
+    @MainActor
+    func testMulticaSubrepoLoadDiffAndWaveRepoFallbackRecoverCommittedChanges() async throws {
+        let workdir = try makeTempDir(prefix: "vigil-multica-workdir")
+        let subrepo = workdir.appendingPathComponent("train-server", isDirectory: true)
+        try FileManager.default.createDirectory(at: subrepo, withIntermediateDirectories: true)
+
+        try runGitSync(in: subrepo, ["init"])
+        try runGitSync(in: subrepo, ["config", "user.email", "vigil@example.com"])
+        try runGitSync(in: subrepo, ["config", "user.name", "Vigil Test"])
+
+        let pomURL = subrepo.appendingPathComponent("pom.xml")
+        try "<project><version>1.0.0</version></project>\n".write(to: pomURL, atomically: true, encoding: .utf8)
+        try runGitSyncWithDate(in: subrepo, ["add", "pom.xml"], isoDate: "2020-01-01T00:00:00Z")
+        try runGitSyncWithDate(in: subrepo, ["commit", "-m", "chore: init pom"], isoDate: "2020-01-01T00:00:00Z")
+
+        let waveStartedAt = Date().timeIntervalSince1970 * 1000.0
+        try "<project><version>1.0.1</version><artifactId>train-server</artifactId></project>\n".write(
+            to: pomURL,
+            atomically: true,
+            encoding: .utf8
+        )
+        try runGitSync(in: subrepo, ["add", "pom.xml"])
+        try runGitSync(in: subrepo, ["commit", "-m", "fix: bump train-server version"])
+
+        // 1) FileDiffReader.loadDiff 对 workdir/train-server/pom.xml 应探测到子仓库并展示已提交 diff
+        let filePreview = await FileDiffReader.loadDiff(
+            cwd: workdir.path,
+            filePath: "train-server/pom.xml",
+            committedAfterEpochMs: waveStartedAt
+        )
+        XCTAssertNil(filePreview.emptyReason)
+        XCTAssertEqual(filePreview.relativePath, "train-server/pom.xml")
+        XCTAssertEqual(filePreview.addedCount, 1)
+        XCTAssertEqual(filePreview.removedCount, 1)
+        XCTAssertEqual(filePreview.lines.first?.kind, .meta)
+        XCTAssertTrue(filePreview.lines.first?.text.contains("fix: bump train-server version") == true)
+        XCTAssertTrue(filePreview.lines.contains(where: { $0.kind == .added && $0.text.contains("1.0.1") }))
+
+        // 2) 当 codeChanges 只有已被删掉的非 Git 临时文件 reply.md 时，loadWaveRepoDiffFallback 兜底拉出子仓库已提交改动
+        let fallbackRaw = await FileDiffReader.loadWaveRepoDiffFallback(
+            workspaceCwd: workdir.path,
+            targetRepo: "train-server",
+            committedAfterEpochMs: waveStartedAt
+        )
+        let fallback = try XCTUnwrap(fallbackRaw)
+        XCTAssertEqual(fallback.repoRoot, subrepo.resolvingSymlinksInPath().path)
+        XCTAssertEqual(fallback.scopeLabel, "本轮已提交改动")
+        XCTAssertTrue(fallback.commitSummary?.contains("fix: bump train-server version") == true)
+        XCTAssertEqual(fallback.files.count, 1)
+        let fallbackItem = try XCTUnwrap(fallback.files.first)
+        XCTAssertEqual(fallbackItem.relativePath, "train-server/pom.xml")
+        XCTAssertEqual(fallbackItem.statusCode, "M")
+        XCTAssertEqual(fallbackItem.addedCount, 1)
+        XCTAssertEqual(fallbackItem.removedCount, 1)
+        XCTAssertEqual(
+            fallback.fullPathsByDisplayPath["train-server/pom.xml"],
+            pomURL.resolvingSymlinksInPath().path
+        )
+
+        // 3) 端到端验证 ApprovalDiffReviewWindowController.showWaveDiff 在 deleted reply.md 场景下不再全空
+        let suiteName = "DeliveryHandoffEngineTests.subrepoWindow.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let socketPath = "/tmp/agent-pulse-subrepo-\(UUID().uuidString).sock"
+        let store = PulseStore(
+            socketPath: socketPath,
+            client: PulseSocketClient(socketPath: socketPath),
+            userDefaults: defaults
+        )
+        let controller = ApprovalDiffReviewWindowController.shared
+        addTeardownBlock {
+            Task { @MainActor in
+                controller.close()
+            }
+        }
+        controller.showWaveDiff(
+            title: "TRA-1847 子仓库提交回退",
+            agentType: "pi",
+            workspaceCwd: workdir.path,
+            changes: [FileChangeSummary(path: "reply.md", addedLines: 5, removedLines: 0)],
+            initialSelectedPath: "reply.md",
+            waveStartedAt: waveStartedAt,
+            targetRepo: "train-server",
+            store: store
+        )
+
+        for _ in 0..<250 {
+            if !controller.session.isLoading && controller.session.snapshot != nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        let snapshot = try XCTUnwrap(controller.session.snapshot)
+        XCTAssertEqual(snapshot.scopeLabel, "本轮已提交改动")
+        XCTAssertTrue(snapshot.commitSummary?.contains("fix: bump train-server version") == true)
+        XCTAssertEqual(snapshot.files.map(\.relativePath), ["train-server/pom.xml"])
+        XCTAssertEqual(controller.session.selectedFilePath, "train-server/pom.xml")
+        XCTAssertEqual(
+            controller.session.originalPathByDisplayPath["train-server/pom.xml"],
+            pomURL.resolvingSymlinksInPath().path
+        )
+        controller.close()
+    }
+
+    func testSingleRepoMultiCommitWaveFallbackMergesCommitRangeDiff() async throws {
+        let repoDir = try makeTempDir(prefix: "vigil-multicommit-fallback")
+        try runGitSync(in: repoDir, ["init"])
+        try runGitSync(in: repoDir, ["config", "user.email", "vigil@example.com"])
+        try runGitSync(in: repoDir, ["config", "user.name", "Vigil Test"])
+
+        let fileA = repoDir.appendingPathComponent("ServiceA.swift")
+        let fileB = repoDir.appendingPathComponent("ServiceB.swift")
+        let fileC = repoDir.appendingPathComponent("LegacyC.swift")
+        try "let a = 1\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "let c = 1\n".write(to: fileC, atomically: true, encoding: .utf8)
+        try runGitSyncWithDate(in: repoDir, ["add", "."], isoDate: "2020-01-01T00:00:00Z")
+        try runGitSyncWithDate(in: repoDir, ["commit", "-m", "chore: baseline"], isoDate: "2020-01-01T00:00:00Z")
+
+        let waveStartedAt = Date().timeIntervalSince1970 * 1000.0
+
+        // 第 1 次波次提交：改 ServiceA + 新增 ServiceB
+        try "let a = 2\nlet aExtra = true\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try "struct ServiceB {\n    let ok = true\n}\n".write(to: fileB, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["add", "ServiceA.swift", "ServiceB.swift"])
+        try runGitSync(in: repoDir, ["commit", "-m", "feat: wave step 1"])
+
+        // 第 2 次波次提交：再改 ServiceA + 删除 LegacyC
+        try "let a = 3\nlet aExtra = true\nlet aFinal = 99\n".write(to: fileA, atomically: true, encoding: .utf8)
+        try runGitSync(in: repoDir, ["rm", "LegacyC.swift"])
+        try runGitSync(in: repoDir, ["add", "ServiceA.swift"])
+        try runGitSync(in: repoDir, ["commit", "-m", "feat: wave step 2"])
+
+        let fallbackRaw = await FileDiffReader.loadWaveRepoDiffFallback(
+            workspaceCwd: repoDir.path,
+            committedAfterEpochMs: waveStartedAt
+        )
+        let fallback = try XCTUnwrap(fallbackRaw)
+        XCTAssertEqual(fallback.repoRoot, repoDir.resolvingSymlinksInPath().path)
+        XCTAssertEqual(fallback.scopeLabel, "本轮已提交改动")
+        XCTAssertTrue(fallback.commitSummary?.hasPrefix("本轮 2 次提交 · 最新 ") == true)
+        XCTAssertTrue(fallback.commitSummary?.contains("feat: wave step 2") == true)
+
+        let byPath = Dictionary(uniqueKeysWithValues: fallback.files.map { ($0.relativePath, $0) })
+        XCTAssertEqual(Set(byPath.keys), ["LegacyC.swift", "ServiceA.swift", "ServiceB.swift"])
+        XCTAssertEqual(byPath["ServiceA.swift"]?.statusCode, "M")
+        XCTAssertEqual(byPath["ServiceB.swift"]?.statusCode, "A")
+        XCTAssertEqual(byPath["LegacyC.swift"]?.statusCode, "D")
+        XCTAssertEqual(byPath["ServiceA.swift"]?.addedCount, 3)
+        XCTAssertEqual(byPath["ServiceA.swift"]?.removedCount, 1)
+        XCTAssertTrue(
+            byPath["ServiceA.swift"]?.preview.lines.contains(where: { $0.kind == .added && $0.text == "+let a = 3" }) == true
+        )
+        XCTAssertTrue(
+            byPath["ServiceA.swift"]?.preview.lines.contains(where: { $0.kind == .added && $0.text == "+let aFinal = 99" }) == true
+        )
+
+        // 单文件 loadDiff 对同一波次内多次修改的 ServiceA.swift 也应展示完整合并范围
+        let singleFilePreview = await FileDiffReader.loadDiff(
+            cwd: repoDir.path,
+            filePath: "ServiceA.swift",
+            committedAfterEpochMs: waveStartedAt
+        )
+        XCTAssertNil(singleFilePreview.emptyReason)
+        XCTAssertEqual(singleFilePreview.addedCount, 3)
+        XCTAssertEqual(singleFilePreview.removedCount, 1)
+        XCTAssertTrue(singleFilePreview.lines.first?.text.contains("本轮 2 次提交") == true)
     }
 }

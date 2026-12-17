@@ -16,12 +16,17 @@ import {
   type AssetDismissReason,
   type AssetExportKind,
   type AssetWorkbenchSnapshot,
+  type AutoCompactSkipReason,
+  type CompactionTriggerSource,
   type ContextAblationActionResult,
   type ContextAblationSnapshot,
+  type ContextCompactPresetId,
+  type ContextPolicySnapshot,
   type DingtalkStreamConfig,
   type DistilledObservabilitySnapshot,
   type DistillIdleBudgetStatus,
   type DistillPolicyConfig,
+  type ExternalTaskContext,
   type FactEvent,
   type FlightAnchorDiffResult,
   type FlightTimelineSnapshot,
@@ -44,7 +49,6 @@ import {
   type ManagedAgentSourceId,
   type ManagedArtifactCategory,
   type ManagedArtifactsSnapshot,
-  type MulticaIssueContext,
   type NotchPillState,
   type OutboundChannelDispatchResult,
   type OutboundNotifyChannelConfig,
@@ -122,8 +126,19 @@ export type BeaconEventKind =
   | 'ui_prompt_end'
   | 'compact_start'
   | 'compact_end'
+  | 'compact_skipped'
   | 'agent_settled'
   | 'session_end';
+
+export interface BeaconCompactionPayload {
+  readonly triggerSource: CompactionTriggerSource;
+  readonly outcome: 'succeeded' | 'skipped' | 'failed' | 'circuit_broken';
+  readonly skipReason?: AutoCompactSkipReason;
+  readonly tokensBefore?: number;
+  readonly tokensAfter?: number;
+  readonly thresholdTokens?: number;
+  readonly durationMs?: number;
+}
 
 export interface BeaconEvent {
   readonly kind: BeaconEventKind;
@@ -144,6 +159,7 @@ export interface BeaconEvent {
   readonly agentId?: string;
   readonly terminal?: TerminalRoutingHint;
   readonly planSteps?: readonly PlanStepItem[];
+  readonly compaction?: BeaconCompactionPayload;
 }
 
 // ============================================================================
@@ -176,7 +192,7 @@ export interface LiveSessionSnapshot {
   readonly waitingPrompt?: string;
   /** Structured 4-layer diagnosis when a slow/runaway/hung command crosses its dynamic SLO. */
   readonly stalledDiagnosis?: StalledCommandDiagnosis;
-  readonly multicaIssue?: MulticaIssueContext;
+  readonly externalTask?: ExternalTaskContext;
   readonly terminal?: TerminalRoutingHint;
   readonly projection: SessionProjection;
 }
@@ -531,6 +547,8 @@ export interface HarnessPlaybookAgentState {
   readonly rulePinnedToTop?: boolean;
   readonly recommended?: boolean;
   readonly recommendReason?: string;
+  readonly customRuleDetected?: boolean;
+  readonly customRuleExcerpt?: string;
   readonly abStatus?: 'untracked' | 'insufficient_samples' | 'no_baseline' | 'evaluated';
   readonly abVerdict?: string;
   readonly abSampleProgress?: string;
@@ -902,6 +920,7 @@ export type IpcClientMessage =
       readonly type: 'workspace_display_config';
       readonly idleRetentionMinutes?: number;
       readonly maxWorkspaces?: number;
+      readonly pinnedWorkspaceIds?: readonly string[];
     }
   | {
       readonly type: 'clear_completed_workspaces';
@@ -1030,6 +1049,7 @@ export type IpcClientMessage =
       readonly sessionId?: string;
       readonly mode: HeadlessSteeringMode;
       readonly message: string;
+      readonly attachments?: readonly string[];
     }
   | {
       readonly type: 'headless_steer_clear';
@@ -1044,6 +1064,7 @@ export type IpcClientMessage =
       readonly issueId: string;
       readonly cwd?: string;
       readonly content: string;
+      readonly attachments?: readonly string[];
     }
   | { readonly type: 'notify_config_get'; readonly requestId: string }
   | {
@@ -1213,6 +1234,22 @@ export type IpcClientMessage =
       readonly filePaths?: readonly string[];
       readonly reason?: string;
       readonly allowPeerOverlap?: boolean;
+    }
+  | { readonly type: 'context_policy_get' }
+  | {
+      readonly type: 'context_policy_update';
+      readonly target: 'headless_default' | 'agent';
+      readonly sourceId?: ManagedAgentSourceId;
+      readonly preset: ContextCompactPresetId;
+      readonly forceTakeover?: boolean;
+    }
+  | {
+      readonly type: 'context_policy_reset_agent';
+      readonly sourceId: ManagedAgentSourceId;
+    }
+  | {
+      readonly type: 'context_policy_adopt_external';
+      readonly sourceId: ManagedAgentSourceId;
     };
 
 export type IpcServerMessage =
@@ -1231,6 +1268,7 @@ export type IpcServerMessage =
       readonly llmConfig?: LlmConfigSnapshot;
       readonly approvalAudit?: ApprovalAuditSnapshot;
       readonly projectRetrospective?: ProjectRetrospectiveSnapshot;
+      readonly contextPolicy?: ContextPolicySnapshot;
       readonly ts: number;
     }
   | {
@@ -1500,7 +1538,13 @@ export type IpcServerMessage =
       readonly bashUntrackedPaths?: readonly string[];
       readonly timeline?: FlightTimelineSnapshot;
       readonly ts: number;
+    }
+  | {
+      readonly type: 'context_policy_snapshot';
+      readonly snapshot: ContextPolicySnapshot;
     };
+
+export type LiveStateSnapshot = Extract<IpcServerMessage, { type: 'snapshot' }>;
 
 // ============================================================================
 // Live Ports (Hexagonal Boundaries for M3 Daemon)
@@ -1522,16 +1566,20 @@ export interface LiveIngestionPort {
   stop(): Promise<void>;
 }
 
-export interface MulticaIssueLookupInput {
+export interface ExternalTaskLookupInput {
   readonly cwd: string;
+  readonly provider?: string;
   readonly workspaceId?: string;
   readonly taskShortId?: string;
   readonly issueId?: string;
   readonly identityAliases?: readonly string[];
 }
 
-export interface MulticaIssueResolverPort {
-  resolveIssueContext(input: MulticaIssueLookupInput): Promise<MulticaIssueContext | undefined>;
+export interface ExternalTaskResolverPort {
+  readonly provider: string;
+  readonly providerLabel?: string;
+  canResolve?(input: ExternalTaskLookupInput): boolean;
+  resolveTaskContext(input: ExternalTaskLookupInput): Promise<ExternalTaskContext | undefined>;
 }
 
 // ============================================================================
@@ -1686,6 +1734,7 @@ export interface IpcServerHandlers {
   readonly onWorkspaceDisplayConfig?: (config: {
     readonly idleRetentionMinutes?: number;
     readonly maxWorkspaces?: number;
+    readonly pinnedWorkspaceIds?: readonly string[];
   }) => void;
   readonly onClearCompletedWorkspaces?: () => void;
   readonly onRuntimeGuardrailConfig?: (
@@ -1799,6 +1848,7 @@ export interface IpcServerHandlers {
     readonly sessionId?: string;
     readonly mode: HeadlessSteeringMode;
     readonly message: string;
+    readonly attachments?: readonly string[];
   }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
   readonly onHeadlessSteerClear?: (req: {
     readonly requestId: string;
@@ -1811,6 +1861,7 @@ export interface IpcServerHandlers {
     readonly issueId: string;
     readonly cwd?: string;
     readonly content: string;
+    readonly attachments?: readonly string[];
   }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
   readonly onNotifyConfigGet?: () => {
     readonly config: RemoteNotifyConfig;
@@ -2026,6 +2077,20 @@ export interface IpcServerHandlers {
         readonly result: WaveCheckpointRollbackResult;
         readonly timeline?: FlightTimelineSnapshot;
       };
+  readonly getContextPolicySnapshot?: () => ContextPolicySnapshot | undefined;
+  readonly onContextPolicyGet?: () => Promise<ContextPolicySnapshot> | ContextPolicySnapshot;
+  readonly onContextPolicyUpdate?: (req: {
+    readonly target: 'headless_default' | 'agent';
+    readonly sourceId?: ManagedAgentSourceId;
+    readonly preset: ContextCompactPresetId;
+    readonly forceTakeover?: boolean;
+  }) => Promise<ContextPolicySnapshot> | ContextPolicySnapshot;
+  readonly onContextPolicyResetAgent?: (req: {
+    readonly sourceId: ManagedAgentSourceId;
+  }) => Promise<ContextPolicySnapshot> | ContextPolicySnapshot;
+  readonly onContextPolicyAdoptExternal?: (req: {
+    readonly sourceId: ManagedAgentSourceId;
+  }) => Promise<ContextPolicySnapshot> | ContextPolicySnapshot;
 }
 
 export type HygieneSnoozeMode = 'session' | 'false_positive' | 'cooldown' | 'clear';

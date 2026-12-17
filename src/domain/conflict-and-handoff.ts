@@ -1,3 +1,4 @@
+import { getExternalTaskProviderAgentLabel } from './external-task.js';
 import { isExemptDocOrConfigPath } from './quality-guard.js';
 import type {
   FileChangeSummary,
@@ -702,8 +703,6 @@ function formatHandoffAgentLabel(agentType: string): string {
       return 'Codex';
     case 'pi':
       return 'Pi';
-    case 'multica':
-      return 'Multica (Pi)';
     case 'workbuddy':
     case 'codebuddy':
       return 'WorkBuddy';
@@ -715,7 +714,7 @@ function formatHandoffAgentLabel(agentType: string): string {
     case 'deepseek-harness':
       return 'DeepSeek Harness';
     default:
-      return trimmed;
+      return getExternalTaskProviderAgentLabel(trimmed) ?? trimmed;
   }
 }
 

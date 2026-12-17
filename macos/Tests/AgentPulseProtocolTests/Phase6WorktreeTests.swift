@@ -106,7 +106,7 @@ final class Phase6WorktreeTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: nil,
             worktreeMeta: worktreeMeta,
             siblingWorktreeOverlaps: siblingWorktreeOverlaps

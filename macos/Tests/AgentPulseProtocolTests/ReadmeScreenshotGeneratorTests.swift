@@ -283,7 +283,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
                     touchedFiles: [],
                     inspectedFiles: [],
                     steeringGuidance: nil,
-                    multicaIssue: nil
+                    externalTask: nil
                 ),
             ],
             steeringGuidance: nil,
@@ -308,7 +308,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false
         )
 
@@ -367,7 +367,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
                     touchedFiles: [],
                     inspectedFiles: [],
                     steeringGuidance: nil,
-                    multicaIssue: nil
+                    externalTask: nil
                 ),
             ],
             steeringGuidance: nil,
@@ -386,7 +386,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false
         )
 
@@ -440,7 +440,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false
         )
 
@@ -544,7 +544,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
 
         let nowMs = Date().timeIntervalSince1970 * 1000.0
 
-        let rootRequirement = MulticaIssueContext(
+        let rootRequirement = ExternalTaskContext(
             issueId: "issue-pay-42",
             identifier: "PAY-42",
             title: "结算网关韧性与测试加固",
@@ -606,7 +606,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: MulticaIssueContext(
+            externalTask: ExternalTaskContext(
                 issueId: "issue-pay-43",
                 identifier: "PAY-43",
                 title: "订单幂等重试与限流器单测"
@@ -692,7 +692,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: MulticaIssueContext(
+            externalTask: ExternalTaskContext(
                 issueId: "issue-pay-44",
                 identifier: "PAY-44",
                 title: "Webhook 签名验签中间件迁移"
@@ -713,7 +713,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             lastActivityAt: nowMs,
             headline: "改 4 文件 · 18/18 单测通过",
             waves: [settledPassWave, settledUnverifiedWave],
-            multicaRequirement: rootRequirement
+            externalTaskRequirement: rootRequirement
         )
 
         let wsInfra = WorkspaceSummary(
@@ -1128,7 +1128,8 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
                 store: store,
                 accessibilityMonitor: AccessibilityTrustMonitor(),
                 loginItemModel: LoginItemStatusModel(),
-                initialTab: .costAudit
+                initialTab: .savingsAndCleanup,
+                initialWorkshopSubtab: .costAndHygiene
             )
         }
 
@@ -1259,8 +1260,8 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
         store.applyAssetCandidatesUpdate([cand1, cand2, cand3])
 
         let navigation = SettingsNavigationModel(
-            initialTab: .assets,
-            initialWorkshopSubtab: .experience
+            initialTab: .savingsAndCleanup,
+            initialWorkshopSubtab: .rulesAndCleanup
         )
 
         let view = settingsPresentationStage(width: 940, height: 860) {

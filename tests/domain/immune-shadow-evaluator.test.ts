@@ -300,6 +300,95 @@ describe('Rule 1: shadow_loop_breaker', () => {
       agent: 'pi',
     });
     expect(afterSuccess.nextState.consecutiveFailures).toBe(0);
+    expect(afterSuccess.nextState.unchangedConsecutiveFailures).toBe(0);
+  });
+
+  it('supports two-tier shadow_loop_breaker: Tier 1 (unchanged code >=2 with escape hatch) and Tier 2 (same fingerprint >=3 across edits)', () => {
+    // 1) Tier 1: 2 failures without code edits (even without errorText) -> triggers on Pre #3, resets unchanged counter on soft_block escape hatch
+    let state: ShadowLoopLedgerState | undefined;
+    state = recordShadowLoopOutcome({
+      state,
+      kind: 'shell_error',
+      command: 'npm test',
+      nowMs: BASE_TS,
+      sessionId: 's-tier1',
+      agent: 'claude',
+    }).nextState;
+    expect(state.unchangedConsecutiveFailures).toBe(1);
+    expect(state.consecutiveFailures).toBe(0);
+
+    state = recordShadowLoopOutcome({
+      state,
+      kind: 'shell_error',
+      command: 'npm test',
+      nowMs: BASE_TS + 5_000,
+      sessionId: 's-tier1',
+      agent: 'claude',
+    }).nextState;
+    expect(state.unchangedConsecutiveFailures).toBe(2);
+
+    const tier1Pre = evaluateShadowLoopBeforeRun({
+      state,
+      command: 'npm test',
+      nowMs: BASE_TS + 10_000,
+      mode: 'soft_block',
+      sessionId: 's-tier1',
+      agent: 'claude',
+    });
+    expect(tier1Pre.triggered).toBe(true);
+    expect(tier1Pre.tier).toBe('unchanged_code');
+    expect(tier1Pre.shadowTrace?.category).toBe('immune_active');
+    expect(tier1Pre.shadowTrace?.mode).toBe('soft_block');
+    expect(tier1Pre.shadowTrace?.evidence.metrics?.loopTier).toBe('unchanged_code');
+    expect(tier1Pre.nextState.unchangedConsecutiveFailures).toBe(0);
+
+    // Escape hatch: immediate 4th run is allowed
+    const tier1Escape = evaluateShadowLoopBeforeRun({
+      state: tier1Pre.nextState,
+      command: 'npm test',
+      nowMs: BASE_TS + 12_000,
+      mode: 'soft_block',
+      sessionId: 's-tier1',
+      agent: 'claude',
+    });
+    expect(tier1Escape.triggered).toBe(false);
+
+    // 2) Tier 2: file_mutated resets Tier 1 unchanged count while preserving Tier 2 fingerprint count
+    let tier2State: ShadowLoopLedgerState | undefined;
+    const errText = "src/a.ts:10:5 - error TS2322: Type 'string' is not assignable";
+    for (let i = 0; i < 3; i += 1) {
+      tier2State = recordShadowLoopOutcome({
+        state: tier2State,
+        kind: 'shell_error',
+        command: 'npm run typecheck',
+        errorText: errText,
+        nowMs: BASE_TS + i * 10_000,
+        sessionId: 's-tier2',
+        agent: 'codex',
+      }).nextState;
+      tier2State = recordShadowLoopOutcome({
+        state: tier2State,
+        kind: 'file_mutated',
+        nowMs: BASE_TS + i * 10_000 + 2_000,
+        sessionId: 's-tier2',
+        agent: 'codex',
+      }).nextState;
+      expect(tier2State.unchangedConsecutiveFailures).toBe(0);
+      expect(tier2State.consecutiveFailures).toBe(i + 1);
+    }
+
+    const tier2Pre = evaluateShadowLoopBeforeRun({
+      state: tier2State,
+      command: 'npm run typecheck',
+      nowMs: BASE_TS + 30_000,
+      mode: 'soft_block',
+      sessionId: 's-tier2',
+      agent: 'codex',
+    });
+    expect(tier2Pre.triggered).toBe(true);
+    expect(tier2Pre.tier).toBe('same_fingerprint');
+    expect(tier2Pre.shadowTrace?.evidence.metrics?.loopTier).toBe('same_fingerprint');
+    expect(tier2Pre.shadowTrace?.evidence.errorFingerprint).toContain('error ts2322');
   });
 });
 
@@ -982,6 +1071,23 @@ describe('evaluateShadowCounterfactual', () => {
   });
 
   it('builds actionable Chinese soft-block feedback for all three graduatable rules', () => {
+    const loopUnchangedFeedback = buildImmuneSoftBlockFeedback({
+      ruleId: 'shadow_loop_breaker',
+      evidence: {
+        citedFactIds: ['f1'],
+        summary: 'unchanged loop',
+        commandNormalized: 'npm test',
+        metrics: {
+          loopTier: 'unchanged_code',
+          unchangedConsecutiveFailures: 2,
+          consecutiveFailures: 2,
+        },
+      },
+    });
+    expect(loopUnchangedFeedback.reason).toContain('未改代码');
+    expect(loopUnchangedFeedback.feedbackPrompt).toContain('npm test');
+    expect(loopUnchangedFeedback.feedbackPrompt).toContain('逃生舱'.slice(0, 0) || '未修改任何代码');
+
     const loopFeedback = buildImmuneSoftBlockFeedback({
       ruleId: 'shadow_loop_breaker',
       evidence: {

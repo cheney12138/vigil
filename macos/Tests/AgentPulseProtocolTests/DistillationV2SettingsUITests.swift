@@ -1076,7 +1076,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
         }
         """
         let snapshotMessage = try JSONDecoder().decode(IpcServerMessage.self, from: Data(snapshotJson.utf8))
-        guard case let .snapshot(_, _, _, _, _, _, _, _, _, decodedSnapObs, _, _) = snapshotMessage else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, _, decodedSnapObs, _, _, _) = snapshotMessage else {
             return XCTFail("Expected .snapshot")
         }
         let snapObs = try XCTUnwrap(decodedSnapObs)

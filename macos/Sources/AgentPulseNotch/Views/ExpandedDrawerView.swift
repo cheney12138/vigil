@@ -90,7 +90,7 @@ struct ExpandedDrawerView: View {
     @State private var measuredContentHeight: CGFloat = 0
     @State private var measuredHeaderHeight: CGFloat = drawerHeaderHeightFallback
     @State private var heightReportTask: Task<Void, Never>?
-    @State private var selectedMulticaIssueId: String? = nil
+    @State private var selectedExternalTaskId: String? = nil
     @State private var lastAppliedFocusWorkspaceId: String? = nil
     @State private var showManualDaemonCommand: Bool = false
     @State private var frozenInteractionsForCollapse: [InteractionRequest] = []
@@ -138,12 +138,7 @@ struct ExpandedDrawerView: View {
 
     private var smoothTopInsertTransition: AnyTransition {
         guard !reduceMotion else { return .opacity }
-        return .asymmetric(
-            insertion: .opacity.combined(with: .scale(scale: 0.985, anchor: .top)),
-            removal: .opacity
-                .combined(with: .move(edge: .top))
-                .combined(with: .scale(scale: 0.97, anchor: .top))
-        )
+        return .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
     }
 
     // MARK: - Body
@@ -160,7 +155,7 @@ struct ExpandedDrawerView: View {
                 drawerWidth: drawerWidth,
                 hideBottomPill: store.isExpanded && store.toastMessage != nil
             ) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     if let step = store.activeOnboardingStep,
                        step == .keyboardShortcuts || !hasVisibleFocusWaveCard {
                         OnboardingCoachmarkBubble(
@@ -213,11 +208,10 @@ struct ExpandedDrawerView: View {
                         emptyState
                     }
                 }
-                // NotchShape 左右外耳各占 expandedEarWidth(10pt)，这里用 10+10=20pt 与底边 10pt 保持视觉三边等距，
-                // 同时满足同心圆角：外框 22pt = 卡片 12pt + 10pt 内距。
-                .padding(.horizontal, NotchShape.expandedEarWidth + 10)
+                // NotchShape 左右外耳各占 expandedEarWidth(10pt)，这里用 10+12=22pt 与底边 12pt 保持视觉三边等距。
+                .padding(.horizontal, NotchShape.expandedEarWidth + 12)
                 .padding(.top, 8)
-                .padding(.bottom, 10)
+                .padding(.bottom, 12)
                 .frame(width: drawerWidth, alignment: .leading)
                 .clipped()
                 .animation(
@@ -247,7 +241,7 @@ struct ExpandedDrawerView: View {
             if store.isExpanded {
                 frozenInteractionsForCollapse = liveAliveInteractions
             }
-            consumePendingMulticaIssueFocus()
+            consumePendingExternalTaskFocus()
             triggerOnboardingIfNeeded()
         }
         .onChange(of: store.isExpanded) { _, expanded in
@@ -276,19 +270,19 @@ struct ExpandedDrawerView: View {
         .onChange(of: store.activeOnboardingStep) { _, _ in
             scheduleDesiredHeightReport()
         }
-        .onChange(of: store.pendingMulticaIssueFocusId) { _, newValue in
+        .onChange(of: store.pendingExternalTaskFocusId) { _, newValue in
             if newValue != nil {
-                consumePendingMulticaIssueFocus()
+                consumePendingExternalTaskFocus()
             }
         }
         .onChange(of: store.selectedWorkspaceId) { _, newWorkspaceId in
-            if store.pendingMulticaIssueFocusId != nil {
-                consumePendingMulticaIssueFocus()
+            if store.pendingExternalTaskFocusId != nil {
+                consumePendingExternalTaskFocus()
             } else if lastAppliedFocusWorkspaceId == newWorkspaceId {
                 lastAppliedFocusWorkspaceId = nil
             } else {
                 lastAppliedFocusWorkspaceId = nil
-                selectedMulticaIssueId = nil
+                selectedExternalTaskId = nil
             }
         }
         .onChange(of: store.isAnimatingExpansion) { _, animating in
@@ -315,43 +309,43 @@ struct ExpandedDrawerView: View {
         }
     }
 
-    private func consumePendingMulticaIssueFocus() {
-        guard let focusIssueId = store.pendingMulticaIssueFocusId else { return }
-        let trimmedFocus = focusIssueId.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func consumePendingExternalTaskFocus() {
+        guard let focusTaskId = store.pendingExternalTaskFocusId else { return }
+        let trimmedFocus = focusTaskId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedFocus.isEmpty else {
-            store.pendingMulticaIssueFocusId = nil
+            store.pendingExternalTaskFocusId = nil
             return
         }
         if let workspace = store.selectedWorkspace,
-           let tree = workspace.multicaRequirement?.issueTree {
+           let tree = workspace.externalTaskRequirement?.issueTree {
             let focusedWaves = workspace.waves.filter { store.isWaveFocused($0, in: workspace) }
             if let matched = tree.first(where: {
                 ($0.id == trimmedFocus || $0.identifier.caseInsensitiveCompare(trimmedFocus) == .orderedSame)
                     && store.isIssueNodeFocused($0, in: focusedWaves, workspace: workspace)
             }) {
-                selectedMulticaIssueId = matched.id
+                selectedExternalTaskId = matched.id
             } else {
-                selectedMulticaIssueId = nil
+                selectedExternalTaskId = nil
             }
         } else {
-            selectedMulticaIssueId = nil
+            selectedExternalTaskId = nil
         }
         lastAppliedFocusWorkspaceId = store.selectedWorkspaceId
-        store.pendingMulticaIssueFocusId = nil
+        store.pendingExternalTaskFocusId = nil
     }
 
     private var hasVisibleFocusWaveCard: Bool {
         guard let workspace = store.selectedWorkspace else {
             return false
         }
-        let focusedWaves = workspace.multicaRequirement != nil
+        let focusedWaves = workspace.externalTaskRequirement != nil
             ? workspace.waves.filter { store.isWaveFocused($0, in: workspace) }
             : workspace.waves
-        if let selectedId = selectedMulticaIssueId,
-           let tree = workspace.multicaRequirement?.issueTree,
+        if let selectedId = selectedExternalTaskId,
+           let tree = workspace.externalTaskRequirement?.issueTree,
            let activeIssueNode = tree.first(where: { $0.id == selectedId }),
            store.isIssueNodeFocused(activeIssueNode, in: focusedWaves, workspace: workspace) {
-            return focusedWaves.contains { MulticaIssueWaveMatcher.wave($0, matches: activeIssueNode) }
+            return focusedWaves.contains { ExternalTaskWaveMatcher.wave($0, matches: activeIssueNode) }
         }
         return !focusedWaves.isEmpty
     }
@@ -442,17 +436,19 @@ struct ExpandedDrawerView: View {
         _ alive: [InteractionRequest],
         selectedWorkspace: WorkspaceSummary
     ) -> (currentRequests: [InteractionRequest], otherRequests: [InteractionRequest]) {
+        let visibleWorkspaceIds = Set(store.displayWorkspaces.map(\.id))
         var currentRequests: [InteractionRequest] = []
         var otherRequests: [InteractionRequest] = []
         for req in alive {
-            if let owner = store.owningWorkspace(for: req) {
+            if let owner = store.owningWorkspace(for: req),
+               visibleWorkspaceIds.contains(owner.id) {
                 if owner.id == selectedWorkspace.id {
                     currentRequests.append(req)
                 } else {
                     otherRequests.append(req)
                 }
             } else {
-                // 找不到归属工作区的请求留在当前视图，避免遗漏任何审批。
+                // 找不到归属工作区或归属工作区当前不在顶栏展示时，留在当前视图直接弹出审批卡，避免遗漏或陷入死锁。
                 currentRequests.append(req)
             }
         }
@@ -490,11 +486,7 @@ struct ExpandedDrawerView: View {
                 .padding(.vertical, 3)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(PulsePalette.amber.opacity(0.16))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(PulsePalette.amber.opacity(0.26), lineWidth: 0.75)
+                        .fill(PulsePalette.amber.opacity(0.14))
                 )
                 .fixedSize()
             }
@@ -502,14 +494,14 @@ struct ExpandedDrawerView: View {
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(PulsePalette.amber.opacity(0.10))
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(PulsePalette.silkElevatedFill)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 0.75)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(PulsePalette.amber.opacity(0.22), lineWidth: 0.5)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -527,8 +519,8 @@ struct ExpandedDrawerView: View {
                 if !raw.isEmpty, raw.lowercased() != "workdir" {
                     candidate = raw
                 } else {
-                    candidate = Self.nonEmptyTrimmed(owner.multicaRequirement?.rootIdentifier)
-                        ?? Self.nonEmptyTrimmed(owner.multicaRequirement?.identifier)
+                    candidate = Self.nonEmptyTrimmed(owner.externalTaskRequirement?.rootIdentifier)
+                        ?? Self.nonEmptyTrimmed(owner.externalTaskRequirement?.identifier)
                         ?? "其他项目"
                 }
             } else {
@@ -550,19 +542,19 @@ struct ExpandedDrawerView: View {
         guard let targetWorkspace = store.owningWorkspace(for: request) else { return }
         guard store.displayWorkspaces.contains(where: { $0.id == targetWorkspace.id }) else { return }
         store.focusedInteractionRequestId = request.requestId
-        if let matchedIssueId = matchingMulticaIssueId(for: request, in: targetWorkspace) {
-            store.pendingMulticaIssueFocusId = matchedIssueId
+        if let matchedTaskId = matchingExternalTaskId(for: request, in: targetWorkspace) {
+            store.pendingExternalTaskFocusId = matchedTaskId
         } else {
-            selectedMulticaIssueId = nil
+            selectedExternalTaskId = nil
         }
         store.selectWorkspace(targetWorkspace.id)
     }
 
-    private func matchingMulticaIssueId(
+    private func matchingExternalTaskId(
         for request: InteractionRequest,
         in workspace: WorkspaceSummary
     ) -> String? {
-        guard let tree = workspace.multicaRequirement?.issueTree, !tree.isEmpty else {
+        guard let tree = workspace.externalTaskRequirement?.issueTree, !tree.isEmpty else {
             return nil
         }
         let sid = request.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -571,11 +563,11 @@ struct ExpandedDrawerView: View {
                 let matchesWave = wave.primarySessionId == sid
                     || wave.workers.contains(where: { $0.sessionId == sid })
                 if matchesWave,
-                   let issue = wave.multicaIssue,
+                   let task = wave.externalTask,
                    let node = tree.first(where: {
-                       $0.id == issue.issueId
-                           || (!((issue.identifier ?? "").isEmpty)
-                               && $0.identifier.caseInsensitiveCompare(issue.identifier ?? "") == .orderedSame)
+                       $0.id == task.issueId
+                           || (!((task.identifier ?? "").isEmpty)
+                               && $0.identifier.caseInsensitiveCompare(task.identifier ?? "") == .orderedSame)
                    }) {
                     return node.id
                 }
@@ -595,17 +587,17 @@ struct ExpandedDrawerView: View {
     /// - 有在跑任务时并列展示所有 `runningWaves`；
     /// - 全部空闲时只展示最新刚刚结束的那 1 张焦点卡（历史回放留给未来桌面 GUI）。
     private func wavesSection(for workspace: WorkspaceSummary) -> some View {
-        let issueTree = workspace.multicaRequirement?.issueTree ?? []
-        let focusedWaves = workspace.multicaRequirement != nil
+        let issueTree = workspace.externalTaskRequirement?.issueTree ?? []
+        let focusedWaves = workspace.externalTaskRequirement != nil
             ? workspace.waves.filter { store.isWaveFocused($0, in: workspace) }
             : workspace.waves
         let visibleTree = issueTree.filter { store.isIssueNodeFocused($0, in: focusedWaves, workspace: workspace) }
-        let activeIssueNode: MulticaIssueNode? = selectedMulticaIssueId.flatMap { selectedId in
+        let activeIssueNode: ExternalTaskNode? = selectedExternalTaskId.flatMap { selectedId in
             visibleTree.first(where: { $0.id == selectedId })
         }
         let primaryWaves: [WorkWave]
         if let activeIssueNode {
-            let matchedWaves = focusedWaves.filter { MulticaIssueWaveMatcher.wave($0, matches: activeIssueNode) }
+            let matchedWaves = focusedWaves.filter { ExternalTaskWaveMatcher.wave($0, matches: activeIssueNode) }
             let matchedRunning = matchedWaves.filter(\.isRunning)
             // 同一子任务同一时间只展示最新 1 张焦点卡：有在跑只看最新运行中，全结束只看最新 1 轮。
             primaryWaves = matchedRunning.isEmpty
@@ -614,9 +606,9 @@ struct ExpandedDrawerView: View {
         } else {
             let runningWaves = focusedWaves.filter(\.isRunning)
             if !runningWaves.isEmpty {
-                if workspace.multicaRequirement != nil {
-                    // Multica 需求聚合态：每个活跃子任务最多展示最新 1 张运行中卡片，避免同子单重复堆叠。
-                    primaryWaves = distinctMulticaFocusWaves(in: runningWaves, limit: runningWaves.count)
+                if workspace.externalTaskRequirement != nil {
+                    // 外部任务需求聚合态：每个活跃子任务最多展示最新 1 张运行中卡片，避免同子单重复堆叠。
+                    primaryWaves = distinctExternalTaskFocusWaves(in: runningWaves, limit: runningWaves.count)
                 } else {
                     primaryWaves = runningWaves
                 }
@@ -630,14 +622,14 @@ struct ExpandedDrawerView: View {
         // 同时通过 suppressFileConflictGuardrail 抑制卡片内重复提醒。
         let showWorkspaceConflictBanner = workspace.hasActiveFileConflict
 
-        return VStack(alignment: .leading, spacing: 8) {
-            if let req = workspace.multicaRequirement {
-                MulticaRequirementStrip(
+        return VStack(alignment: .leading, spacing: 10) {
+            if let req = workspace.externalTaskRequirement {
+                ExternalTaskRequirementStrip(
                     req: req,
                     waves: focusedWaves,
                     visibleTree: visibleTree,
                     displayedWave: primaryWaves.first,
-                    selectedIssueId: $selectedMulticaIssueId,
+                    selectedIssueId: $selectedExternalTaskId,
                     onOpenURL: { urlString in
                         store.openExternalURL(urlString)
                     }
@@ -686,8 +678,8 @@ struct ExpandedDrawerView: View {
             if primaryWaves.isEmpty {
                 emptyWavesHint
             } else {
-                let showsMulticaStrip = workspace.multicaRequirement != nil
-                    && (visibleTree.count > 1 || primaryWaves.first?.multicaIssue == nil)
+                let showsExternalTaskStrip = workspace.externalTaskRequirement != nil
+                    && (visibleTree.count > 1 || primaryWaves.first?.externalTask == nil)
                 ForEach(Array(primaryWaves.enumerated()), id: \.element.id) { item in
                     // 仅运行中的焦点卡才允许回落继承工作区级运行时告警 / 纠偏建议；
                     // 已确定性收口完成（!isRunning）的卡片绝不继承同工作区其他会话或残留的 stalled 告警。
@@ -706,9 +698,9 @@ struct ExpandedDrawerView: View {
                         workspaceConflictPrompt: workspace.isBusy ? workspace.activeConflictPrompt : nil,
                         suppressFileConflictGuardrail: showWorkspaceConflictBanner,
                         allowsOnboardingBubble: item.offset == 0,
-                        multicaBannerIdentifier: nil,
-                        multicaBannerTitle: nil,
-                        hasMulticaRequirementRail: showsMulticaStrip
+                        externalTaskBannerIdentifier: nil,
+                        externalTaskBannerTitle: nil,
+                        hasExternalTaskRequirementRail: showsExternalTaskStrip
                     )
                 }
             }
@@ -773,18 +765,18 @@ struct ExpandedDrawerView: View {
         )
     }
 
-    /// Multica 需求聚合工作区空闲态：按子 Issue 标识去重，展示最多 4 个不同子 Issue 的最新交付卡；
-    /// 同一子 Issue 的多次唤醒只保留最新一轮，兼顾需求全貌与灵动岛精简度。
-    private func distinctMulticaFocusWaves(in waves: [WorkWave], limit: Int) -> [WorkWave] {
+    /// 外部任务需求聚合工作区空闲态：按子任务标识去重，展示最多 4 个不同子任务的最新交付卡；
+    /// 同一子任务的多次唤醒只保留最新一轮，兼顾需求全貌与灵动岛精简度。
+    private func distinctExternalTaskFocusWaves(in waves: [WorkWave], limit: Int) -> [WorkWave] {
         guard !waves.isEmpty else { return [] }
-        var seenIssues = Set<String>()
+        var seenTasks = Set<String>()
         var picked: [WorkWave] = []
         for wave in waves {
-            let issueKey = wave.multicaIssue?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines)
-                ?? wave.multicaIssue?.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let taskKey = wave.externalTask?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? wave.externalTask?.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
                 ?? ""
-            let dedupKey = issueKey.isEmpty ? "single" : issueKey
-            if seenIssues.insert(dedupKey).inserted {
+            let dedupKey = taskKey.isEmpty ? "single" : taskKey
+            if seenTasks.insert(dedupKey).inserted {
                 picked.append(wave)
                 if picked.count >= limit { break }
             }
@@ -1164,17 +1156,17 @@ struct ExpandedDrawerView: View {
     }
 }
 
-// MARK: - Multica 需求概览条
+// MARK: - 外部任务需求概览条
 
-enum MulticaNodeLiveStatus: Equatable {
-    case running(hasRedAlert: Bool, hasWaitingUser: Bool)
+enum ExternalTaskNodeLiveStatus: Equatable {
+    case running(hasRedAlert: Bool, hasWaitingUser: Bool, hasWatchAlert: Bool = false)
     case localDone
     case completed
     case pending
 }
 
-enum MulticaIssueWaveMatcher {
-    static func multicaContext(_ ctx: MulticaIssueContext?, matches node: MulticaIssueNode) -> Bool {
+enum ExternalTaskWaveMatcher {
+    static func externalTaskContext(_ ctx: ExternalTaskContext?, matches node: ExternalTaskNode) -> Bool {
         guard let ctx else { return false }
         let nodeId = node.id.trimmingCharacters(in: .whitespacesAndNewlines)
         let ctxId = ctx.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1189,20 +1181,27 @@ enum MulticaIssueWaveMatcher {
         return false
     }
 
-    static func wave(_ wave: WorkWave, matches node: MulticaIssueNode) -> Bool {
-        if let waveIssue = wave.multicaIssue {
-            return multicaContext(waveIssue, matches: node)
+    static func wave(_ wave: WorkWave, matches node: ExternalTaskNode) -> Bool {
+        if let waveTask = wave.externalTask {
+            return externalTaskContext(waveTask, matches: node)
         }
-        return wave.workers.contains { multicaContext($0.multicaIssue, matches: node) }
+        return wave.workers.contains { externalTaskContext($0.externalTask, matches: node) }
     }
 
-    static func status(for node: MulticaIssueNode, in waves: [WorkWave]) -> MulticaNodeLiveStatus {
+    static func status(for node: ExternalTaskNode, in waves: [WorkWave]) -> ExternalTaskNodeLiveStatus {
         let matchedWaves = waves.filter { wave($0, matches: node) }
         let runningWaves = matchedWaves.filter(\.isRunning)
         if !runningWaves.isEmpty {
             let hasRedAlert = runningWaves.contains { $0.hasVisibleRedAlert() }
             let hasWaitingUser = runningWaves.contains(where: \.hasWaitingUser)
-            return .running(hasRedAlert: hasRedAlert, hasWaitingUser: hasWaitingUser)
+            let hasWatchAlert = !hasRedAlert
+                && !hasWaitingUser
+                && runningWaves.contains(where: \.hasVisibleAmberAlert)
+            return .running(
+                hasRedAlert: hasRedAlert,
+                hasWaitingUser: hasWaitingUser,
+                hasWatchAlert: hasWatchAlert
+            )
         }
         if node.isCompleted {
             return .completed
@@ -1214,10 +1213,10 @@ enum MulticaIssueWaveMatcher {
     }
 }
 
-struct MulticaRequirementStrip: View {
-    let req: MulticaIssueContext
+struct ExternalTaskRequirementStrip: View {
+    let req: ExternalTaskContext
     let waves: [WorkWave]
-    let visibleTree: [MulticaIssueNode]
+    let visibleTree: [ExternalTaskNode]
     let displayedWave: WorkWave?
     @Binding var selectedIssueId: String?
     let onOpenURL: (String) -> Void
@@ -1237,7 +1236,11 @@ struct MulticaRequirementStrip: View {
     }
 
     private var rootTitle: String {
-        Self.nonEmpty(req.rootTitle) ?? Self.nonEmpty(req.title) ?? "Multica 协作任务"
+        if let title = Self.nonEmpty(req.rootTitle) ?? Self.nonEmpty(req.title) {
+            return title
+        }
+        let providerName = req.displayProviderName
+        return providerName == "外部任务" ? "外部任务协作" : "\(providerName) 协作任务"
     }
 
     private var boardURL: String? {
@@ -1246,14 +1249,14 @@ struct MulticaRequirementStrip: View {
 
     /// 右上角唯一跳转链接：聚焦具体子单时直达该子单，处于并行概览或无子单链接时打开父看板。
     static func resolvedTopRightURL(
-        req: MulticaIssueContext,
-        activeNode: MulticaIssueNode?,
+        req: ExternalTaskContext,
+        activeNode: ExternalTaskNode?,
         displayedWave: WorkWave?
     ) -> String? {
         if let activeNode {
             if let displayedWave,
-               MulticaIssueWaveMatcher.wave(displayedWave, matches: activeNode),
-               let directUrl = Self.nonEmpty(displayedWave.multicaIssue?.issueUrl) {
+               ExternalTaskWaveMatcher.wave(displayedWave, matches: activeNode),
+               let directUrl = Self.nonEmpty(displayedWave.externalTask?.issueUrl) {
                 return directUrl
             }
             let nodeId = activeNode.id.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1292,14 +1295,14 @@ struct MulticaRequirementStrip: View {
     }
 
     /// 诚实的子单进度摘要：明确区分「已关单」与「本机跑完待验收」，杜绝双打钩却显示 0/2 完成的矛盾。
-    static func progressSummaryText(visibleTree: [MulticaIssueNode], waves: [WorkWave]) -> String {
+    static func progressSummaryText(visibleTree: [ExternalTaskNode], waves: [WorkWave]) -> String {
         let total = visibleTree.count
         guard total > 1 else { return "" }
         var runningCount = 0
         var closedCount = 0
         var localDoneCount = 0
         for node in visibleTree {
-            switch MulticaIssueWaveMatcher.status(for: node, in: waves) {
+            switch ExternalTaskWaveMatcher.status(for: node, in: waves) {
             case .running:
                 runningCount += 1
             case .completed:
@@ -1325,22 +1328,22 @@ struct MulticaRequirementStrip: View {
     }
 
     var body: some View {
-        let activeNode: MulticaIssueNode? = selectedIssueId.flatMap { id in
+        let activeNode: ExternalTaskNode? = selectedIssueId.flatMap { id in
             visibleTree.first(where: { $0.id == id })
         }
         let runningSubIssueCount = visibleTree.filter {
-            if case .running = MulticaIssueWaveMatcher.status(for: $0, in: waves) {
+            if case .running = ExternalTaskWaveMatcher.status(for: $0, in: waves) {
                 return true
             }
             return false
         }.count
         let showParallelOverviewPill = visibleTree.count > 1 && runningSubIssueCount >= 2
-        let autoHighlightedNode: MulticaIssueNode? = {
+        let autoHighlightedNode: ExternalTaskNode? = {
             guard activeNode == nil, !showParallelOverviewPill, let displayedWave else {
                 return nil
             }
             return visibleTree.first(where: {
-                MulticaIssueWaveMatcher.wave(displayedWave, matches: $0)
+                ExternalTaskWaveMatcher.wave(displayedWave, matches: $0)
             })
         }()
         let effectiveDisplayNode = activeNode ?? autoHighlightedNode
@@ -1358,15 +1361,6 @@ struct MulticaRequirementStrip: View {
                             issueNodeTab(node, isSelected: isHighlighted)
                         }
                     }
-                    .padding(2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color.white.opacity(0.035))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5)
-                    )
                 }
 
                 let topRightURL = Self.resolvedTopRightURL(
@@ -1402,11 +1396,11 @@ struct MulticaRequirementStrip: View {
                         }
                     }
                     .fixedSize()
-                    .help("在浏览器打开 \(effectiveDisplayNode?.identifier ?? rootIdentifier ?? "Multica")")
+                    .help("在浏览器打开 \(effectiveDisplayNode?.identifier ?? rootIdentifier ?? req.displayProviderName)")
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 28, alignment: .leading)
-        } else if displayedWave?.multicaIssue == nil {
+        } else if displayedWave?.externalTask == nil {
             // 无聚焦子任务卡时的兜底一行无框需求抬头（有聚焦卡时标题与链接已整合进主卡头部，不再重复占高）
             HStack(alignment: .center, spacing: 8) {
                 if let rootIdentifier {
@@ -1443,9 +1437,10 @@ struct MulticaRequirementStrip: View {
                         }
                     }
                     .fixedSize()
-                    .help("在浏览器打开 \(rootIdentifier ?? "Multica") 需求看板")
+                    .help("在浏览器打开 \(rootIdentifier ?? req.displayProviderName) 需求看板")
                 }
             }
+            .padding(.horizontal, 14)
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 24, alignment: .leading)
         }
     }
@@ -1459,9 +1454,6 @@ struct MulticaRequirementStrip: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
                 Text("全部")
                     .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
                     .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
@@ -1473,23 +1465,16 @@ struct MulticaRequirementStrip: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 8)
-            .frame(height: 26)
+            .frame(height: 25)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(
                         isSelected
-                            ? Color.white.opacity(0.11)
-                            : (isHovered ? Color.white.opacity(0.06) : Color.clear)
+                            ? PulsePalette.silkSliderFill
+                            : (isHovered ? PulsePalette.silkSubFillHover : Color.clear)
                     )
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.white.opacity(0.16) : Color.clear,
-                        lineWidth: 0.75
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
@@ -1503,8 +1488,8 @@ struct MulticaRequirementStrip: View {
         .help("切换为全部视图，同时查看 \(count) 个运行中的子任务")
     }
 
-    private func issueNodeTab(_ node: MulticaIssueNode, isSelected: Bool) -> some View {
-        let liveStatus = MulticaIssueWaveMatcher.status(for: node, in: waves)
+    private func issueNodeTab(_ node: ExternalTaskNode, isSelected: Bool) -> some View {
+        let liveStatus = ExternalTaskWaveMatcher.status(for: node, in: waves)
         let shortTitle = Self.compactNodeTitle(node.title)
         let trimmedId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         let nodeLabel = trimmedId.isEmpty ? node.title : trimmedId
@@ -1518,7 +1503,16 @@ struct MulticaRequirementStrip: View {
             : (isHovered ? PulsePalette.bodyText : PulsePalette.secondaryText)
         let statusTooltip: String = {
             switch liveStatus {
-            case .running:
+            case .running(let hasRedAlert, let hasWaitingUser, let hasWatchAlert):
+                if hasRedAlert {
+                    return "\(nodeLabel) · 有告警需处理"
+                }
+                if hasWaitingUser {
+                    return "\(nodeLabel) · 等待你的确认"
+                }
+                if hasWatchAlert {
+                    return "\(nodeLabel) · 有运行提示"
+                }
                 return "\(nodeLabel) · 本机运行中"
             case .localDone:
                 return "\(nodeLabel) · 本机已跑完（待验收 / 未关单）"
@@ -1559,23 +1553,16 @@ struct MulticaRequirementStrip: View {
                 }
             }
             .padding(.horizontal, 8)
-            .frame(height: 26)
+            .frame(height: 25)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(
                         isSelected
-                            ? Color.white.opacity(0.11)
-                            : (isHovered ? Color.white.opacity(0.06) : Color.clear)
+                            ? PulsePalette.silkSliderFill
+                            : (isHovered ? PulsePalette.silkSubFillHover : Color.clear)
                     )
             )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.white.opacity(0.16) : Color.clear,
-                        lineWidth: 0.75
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
@@ -1589,32 +1576,45 @@ struct MulticaRequirementStrip: View {
         .help(statusTooltip)
     }
 
+    static func runningIndicatorColor(
+        hasRedAlert: Bool,
+        hasWaitingUser: Bool,
+        hasWatchAlert: Bool
+    ) -> Color {
+        if hasRedAlert { return PulsePalette.coral }
+        if hasWaitingUser { return PulsePalette.amber }
+        if hasWatchAlert { return PulsePalette.warn }
+        return PulsePalette.emerald
+    }
+
     @ViewBuilder
-    private func issueNodeStatusIndicator(_ status: MulticaNodeLiveStatus) -> some View {
+    private func issueNodeStatusIndicator(_ status: ExternalTaskNodeLiveStatus) -> some View {
         switch status {
-        case .running(let hasRedAlert, let hasWaitingUser):
-            let dotColor: Color = hasRedAlert
-                ? PulsePalette.coral
-                : (hasWaitingUser ? PulsePalette.amber : PulsePalette.emerald)
+        case .running(let hasRedAlert, let hasWaitingUser, let hasWatchAlert):
+            let dotColor = Self.runningIndicatorColor(
+                hasRedAlert: hasRedAlert,
+                hasWaitingUser: hasWaitingUser,
+                hasWatchAlert: hasWatchAlert
+            )
             Circle()
                 .fill(dotColor)
-                .frame(width: 6, height: 6)
+                .frame(width: 5, height: 5)
         case .localDone:
-            Image(systemName: "circle")
-                .font(.system(size: 7, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.45))
+            Circle()
+                .stroke(Color.white.opacity(0.48), lineWidth: 1.0)
+                .frame(width: 5, height: 5)
         case .completed:
-            Image(systemName: "checkmark")
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(PulsePalette.emerald.opacity(0.88))
+            Circle()
+                .fill(PulsePalette.emerald.opacity(0.88))
+                .frame(width: 5, height: 5)
         case .pending:
             Circle()
                 .fill(Color.white.opacity(0.24))
-                .frame(width: 4, height: 4)
+                .frame(width: 5, height: 5)
         }
     }
 
-    static func formattedNodeLabel(_ node: MulticaIssueNode) -> String {
+    static func formattedNodeLabel(_ node: ExternalTaskNode) -> String {
         let shortTitle = compactNodeTitle(node.title)
         let trimmedId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         if shortTitle.isEmpty { return trimmedId }

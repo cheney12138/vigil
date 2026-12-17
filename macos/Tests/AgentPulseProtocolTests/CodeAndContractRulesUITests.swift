@@ -365,7 +365,7 @@ final class CodeAndContractRulesUITests: XCTestCase {
 
     @MainActor
     func testSettingsNavigationCodeAndContractHandoffsAreMutuallyExclusiveAndOneShot() {
-        let nav = SettingsNavigationModel(initialTab: .assets)
+        let nav = SettingsNavigationModel(initialTab: .savingsAndCleanup)
 
         let codeDraft = CodeRulePrefillDraft(
             scope: .privateProject,
@@ -376,7 +376,7 @@ final class CodeAndContractRulesUITests: XCTestCase {
         )
         nav.openCodeRuleDraft(codeDraft)
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(nav.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(nav.rulesSubtab, .customRules)
         XCTAssertEqual(nav.scrollTargetId, "vigil-add-code-rule-form")
         XCTAssertEqual(nav.pendingCodeRuleDraft, codeDraft)
         XCTAssertNil(nav.pendingPolicyRuleDraft)
@@ -391,7 +391,7 @@ final class CodeAndContractRulesUITests: XCTestCase {
 
         nav.openPersistedCodeRule("cr-existing-1")
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(nav.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(nav.rulesSubtab, .customRules)
         XCTAssertEqual(nav.scrollTargetId, "policy-code-rule-cr-existing-1")
         XCTAssertNil(nav.pendingCodeRuleDraft)
         XCTAssertEqual(nav.policyRuleHandoffNonce, nonceAfterCodeDraft + 1)
@@ -407,7 +407,7 @@ final class CodeAndContractRulesUITests: XCTestCase {
         )
         nav.openDeliveryContractDraft(contractDraft)
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(nav.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(nav.rulesSubtab, .customRules)
         XCTAssertEqual(nav.scrollTargetId, "vigil-add-delivery-contract-form")
         XCTAssertNil(nav.pendingInspectCodeRuleId)
         XCTAssertEqual(nav.pendingDeliveryContractDraft, contractDraft)
@@ -416,7 +416,7 @@ final class CodeAndContractRulesUITests: XCTestCase {
 
         nav.openPersistedDeliveryContract("dc-existing-1")
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
-        XCTAssertEqual(nav.rulesSubtab, .vigilPreGate)
+        XCTAssertEqual(nav.rulesSubtab, .customRules)
         XCTAssertEqual(nav.scrollTargetId, "policy-delivery-contract-dc-existing-1")
         XCTAssertNil(nav.pendingDeliveryContractDraft)
         XCTAssertEqual(nav.consumePendingInspectDeliveryContractId(), "dc-existing-1")
@@ -524,7 +524,7 @@ final class CodeAndContractRulesUITests: XCTestCase {
                 store: store,
                 navigation: nav,
                 accessibilityMonitor: monitor,
-                initialSubtab: .vigilPreGate
+                initialSubtab: .customRules
             )
             .padding(24)
         )

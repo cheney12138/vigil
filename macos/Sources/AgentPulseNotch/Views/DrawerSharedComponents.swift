@@ -71,7 +71,7 @@ struct CompactAlertStrip: View {
             if let prompt = steeringPrompt, !prompt.isEmpty {
                 capsuleButton(
                     label: "复制纠偏指令",
-                    icon: "doc.on.doc",
+                    icon: nil,
                     help: "把这条纠偏指令复制到剪贴板，直接粘给 Agent"
                 ) {
                     onCopy(prompt)
@@ -91,13 +91,14 @@ struct CompactAlertStrip: View {
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isCritical ? tint.opacity(0.08) : tint.opacity(0.045))
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(isCritical ? tint.opacity(0.075) : PulsePalette.silkElevatedFill)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(isCritical ? tint.opacity(0.22) : tint.opacity(0.16), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isCritical ? tint.opacity(0.24) : tint.opacity(0.18), lineWidth: 0.5)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     @ViewBuilder
@@ -300,16 +301,12 @@ struct FileConflictBanner: View {
                     Button {
                         onCopyPrompt(prompt)
                     } label: {
-                        HStack(alignment: .center, spacing: 3) {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 9, weight: .semibold))
-                            Text("复制避让指令")
-                                .font(NotchTypography.microBadge)
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(PulsePalette.coral)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
+                        Text("复制避让指令")
+                            .font(NotchTypography.microBadge)
+                            .lineLimit(1)
+                            .foregroundStyle(PulsePalette.coral)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(PulsePalette.coral.opacity(0.16))
@@ -365,13 +362,14 @@ struct FileConflictBanner: View {
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(PulsePalette.coral.opacity(0.08))
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(PulsePalette.coral.opacity(0.065))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(PulsePalette.coral.opacity(0.24), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(PulsePalette.coral.opacity(0.24), lineWidth: 0.5)
         )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     @ViewBuilder
@@ -659,7 +657,7 @@ struct DeliveryReceiptStrip: View {
     var onToggleDiff: (() -> Void)? = nil
     var onCopyFollowUp: (String) -> Void
     var followUpActionLabel: String = "复制追问"
-    var followUpActionIcon: String = "doc.on.doc"
+    var followUpActionIcon: String = ""
     var followUpActionHelp: String? = nil
     var onCopyHandoff: ((String) -> Void)? = nil
     var onAcknowledge: (() -> Void)? = nil
@@ -693,7 +691,7 @@ struct DeliveryReceiptStrip: View {
         onToggleDiff: (() -> Void)? = nil,
         onCopyFollowUp: @escaping (String) -> Void,
         followUpActionLabel: String = "复制追问",
-        followUpActionIcon: String = "doc.on.doc",
+        followUpActionIcon: String = "",
         followUpActionHelp: String? = nil,
         onCopyHandoff: ((String) -> Void)? = nil,
         onAcknowledge: (() -> Void)? = nil,
@@ -838,7 +836,7 @@ struct DeliveryReceiptStrip: View {
         if let receipt {
             let trimmed = receipt.summary.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                return Self.compactReceiptSummary(trimmed)
+                return Self.compactReceiptSummary(trimmed, forEmbeddedHeader: embeddedInHeader)
             }
         }
         if let checkpoint {
@@ -853,11 +851,21 @@ struct DeliveryReceiptStrip: View {
         return "已完成本轮代码改动"
     }
 
-    private static func compactReceiptSummary(_ raw: String) -> String {
+    private var fullSummaryHelpText: String? {
+        guard let raw = receipt?.summary.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              raw != summaryText else {
+            return nil
+        }
+        return raw
+    }
+
+    private static func compactReceiptSummary(_ raw: String, forEmbeddedHeader: Bool = false) -> String {
         var text = raw
             .replacingOccurrences(of: "Git 检测到源码改动但未跑编译/测试", with: "未跑编译/测试")
             .replacingOccurrences(of: "末次改动后未跑编译/测试", with: "未跑编译/测试")
             .replacingOccurrences(of: "校验因沙箱受限中断（待放行重跑）", with: "沙箱受限 · 待放行重跑")
+            .replacingOccurrences(of: "处高风险隐患待复核", with: "处高危隐患")
             .replacingOccurrences(of: "处高危静默风险", with: "处高危隐患")
             .replacingOccurrences(of: "处静默风险待复核", with: "处代码隐患")
             .replacingOccurrences(of: "含 ", with: "")
@@ -870,7 +878,28 @@ struct DeliveryReceiptStrip: View {
                 options: .regularExpression
             )
         }
+        if forEmbeddedHeader {
+            text = Self.collapseVerboseMissingVerificationClause(in: text)
+        }
         return text
+    }
+
+    /// 头部单行模式压缩「缺少项目验收: A、B」冗长工作流名，避免头部折成 3 行并与下方验收条重复。
+    private static func collapseVerboseMissingVerificationClause(in text: String) -> String {
+        let pattern = #"缺少项目验收[:：]\s*([^·]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let fullRange = Range(match.range, in: text),
+              let detailRange = Range(match.range(at: 1), in: text) else {
+            return text
+        }
+        let detail = String(text[detailRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = detail
+            .split(whereSeparator: { $0 == "、" || $0 == "," || $0 == "，" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let replacement = items.count > 1 ? "缺 \(items.count) 项验收" : "缺项目验收"
+        return text.replacingCharacters(in: fullRange, with: replacement)
     }
 
     private var summaryHasLineDelta: Bool {
@@ -938,20 +967,36 @@ struct DeliveryReceiptStrip: View {
     }
 
     @ViewBuilder
+    private var summaryLeadingGlyph: some View {
+        if receipt?.isFailingExit == true {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(tint)
+        } else if receipt?.isVerifiedPass == true && !hasHighSilentRisk && !hasSubstantiveSilentRisk {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(tint)
+        } else {
+            Circle()
+                .fill(tint)
+                .frame(width: 6, height: 6)
+        }
+    }
+
+    @ViewBuilder
     private func summaryRow(singleLine: Bool, includeDelta: Bool = true) -> some View {
         HStack(alignment: singleLine ? .center : .top, spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(tint)
-                .padding(.top, singleLine ? 0 : 2)
+            summaryLeadingGlyph
+                .padding(.top, singleLine ? 0 : 4)
 
             if singleLine {
                 Text(summaryText)
                     .font(NotchTypography.rowPrimary)
                     .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.86))
+                    .foregroundStyle(Color.white.opacity(0.88))
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: true)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: includeDelta, vertical: true)
 
                 if includeDelta {
                     lineDeltaBadges
@@ -963,7 +1008,7 @@ struct DeliveryReceiptStrip: View {
                         .monospacedDigit()
                         .lineSpacing(2)
                         .foregroundStyle(Color.white.opacity(0.86))
-                        .lineLimit(receipt?.hasUncoveredStacks == true ? 3 : 2)
+                        .lineLimit(2)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)
 
@@ -983,9 +1028,10 @@ struct DeliveryReceiptStrip: View {
                     HStack(alignment: .center, spacing: 8) {
                         ViewThatFits(in: .horizontal) {
                             summaryRow(singleLine: true, includeDelta: true)
-                            summaryRow(singleLine: false, includeDelta: true)
+                            summaryRow(singleLine: true, includeDelta: false)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(fullSummaryHelpText ?? summaryText)
 
                         HStack(alignment: .center, spacing: 6) {
                             if let duration = headerDurationText, !duration.isEmpty {
@@ -1034,17 +1080,27 @@ struct DeliveryReceiptStrip: View {
                         }
                     }
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isGentleWarn ? PulsePalette.warn.opacity(0.04) : tint.opacity(0.065))
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(
+                            (receipt?.isFailingExit == true || hasHighSilentRisk)
+                                ? tint.opacity(0.075)
+                                : (isRiskyDelivery ? PulsePalette.silkElevatedFill : PulsePalette.silkSubFill)
+                        )
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(isGentleWarn ? PulsePalette.warn.opacity(0.14) : tint.opacity(0.18), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            (receipt?.isFailingExit == true || hasHighSilentRisk)
+                                ? tint.opacity(0.24)
+                                : (isRiskyDelivery ? tint.opacity(0.18) : Color.white.opacity(0.08)),
+                            lineWidth: 0.5
+                        )
                 )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             if receipt != nil, let note = rolledBackStatusNote {
@@ -1085,20 +1141,20 @@ struct DeliveryReceiptStrip: View {
     private var actionButtonsRow: some View {
         let hasToggleDiff = onToggleDiff != nil
         let hasRiskFix = canRiskFix
-        let hasFollowUp = followUpPrompt != nil
+        // 严禁把「复制修复指令」与「复制追问」并排成两个彩色按钮：有隐患修复入口时收口为单一主操作。
+        let showSeparateFollowUp = !hasRiskFix && followUpPrompt != nil
         let hasHandoff = trimmedHandoff != nil && onCopyHandoff != nil
         let hasCheckpointAction = canRollback || canUndoRollback
         let showAcknowledge = onAcknowledge != nil
-            && ((hasToggleDiff ? 1 : 0) + (hasRiskFix ? 1 : 0) + (hasFollowUp ? 1 : 0) + (hasHandoff ? 1 : 0) + (hasCheckpointAction ? 1 : 0) < 4)
+            && ((hasToggleDiff ? 1 : 0) + (hasRiskFix ? 1 : 0) + (showSeparateFollowUp ? 1 : 0) + (hasHandoff ? 1 : 0) + (hasCheckpointAction ? 1 : 0) < 4)
 
-        if let onToggleDiff {
-            diffToggleButton(action: onToggleDiff)
-        }
         if let label = trimmedRiskFixLabel, let onRiskFix {
             riskFixButton(label: label, action: onRiskFix)
-        }
-        if let prompt = followUpPrompt {
+        } else if let prompt = followUpPrompt {
             followUpCopyButton(prompt)
+        }
+        if let onToggleDiff {
+            diffToggleButton(action: onToggleDiff)
         }
         if let handoff = trimmedHandoff, let onCopyHandoff {
             handoffCopyButton(handoff, action: onCopyHandoff)
@@ -1120,40 +1176,38 @@ struct DeliveryReceiptStrip: View {
     private func riskFixButton(label: String, action: @escaping () -> Void) -> some View {
         let buttonTint = hasHighSilentRisk ? PulsePalette.coral : PulsePalette.amber
         let isCommentAction = label.contains("发评论") || label.contains("评论") || label.contains("打回") || label.contains("回评")
-        let iconName = isCommentAction ? "arrow.uturn.forward" : "wrench.and.screwdriver"
+        let iconName: String? = isCommentAction ? "arrow.uturn.forward" : nil
         return ReceiptGhostActionButton(
             icon: iconName,
             iconSize: 9,
             title: label,
             foreground: buttonTint,
             hoverForeground: buttonTint,
-            defaultFill: buttonTint.opacity(0.15),
+            defaultFill: buttonTint.opacity(0.14),
             hoverFill: buttonTint.opacity(0.22),
-            strokeColor: buttonTint.opacity(0.26),
-            helpText: isCommentAction ? "带入代码隐患修复清单并展开评论框，发送后将公开发表到 Multica Issue 并唤醒 AI 重跑" : "复制代码隐患修复指令，直接粘贴给 Agent 修复",
+            strokeColor: nil,
+            helpText: isCommentAction ? "带入修复与验收清单并展开评论框，发送后将公开发表到外部任务工单并唤醒 AI 重跑" : "复制本轮问题修复与验收指令，直接粘贴给 Agent 执行",
             action: action
         )
     }
 
     private func rollbackButton() -> some View {
-        let highlightTint = receipt?.isFailingExit == true ? PulsePalette.coral : PulsePalette.amber
-        let isEmphasized = isConfirmingRollback || isRiskyDelivery
-        let accentColor = isConfirmingRollback ? PulsePalette.amber : highlightTint
-        let foreground = isEmphasized ? accentColor : PulsePalette.secondaryText
-        let hoverForeground = isEmphasized ? accentColor : PulsePalette.primaryText
-        let defaultFill = isEmphasized ? accentColor.opacity(0.14) : Color.clear
-        let hoverFill = isEmphasized ? accentColor.opacity(0.20) : Color.white.opacity(0.08)
-        let strokeColor: Color? = isEmphasized ? accentColor.opacity(0.26) : nil
+        // 撤销保持克制轻文字态，绝不与主操作争抢彩色描边胶囊；仅在点开二次确认时点亮琥珀态。
+        let isEmphasized = isConfirmingRollback
+        let foreground = isEmphasized ? PulsePalette.amber : PulsePalette.secondaryText
+        let hoverForeground = PulsePalette.amber
+        let defaultFill = isEmphasized ? PulsePalette.amber.opacity(0.14) : Color.clear
+        let hoverFill = isEmphasized ? PulsePalette.amber.opacity(0.20) : PulsePalette.silkSubFillHover
 
         return ReceiptGhostActionButton(
-            icon: "arrow.uturn.backward",
+            icon: nil,
             iconSize: 9,
             title: "撤销",
             foreground: foreground,
             hoverForeground: hoverForeground,
             defaultFill: defaultFill,
             hoverFill: hoverFill,
-            strokeColor: strokeColor,
+            strokeColor: nil,
             isLoading: isCheckpointBusy,
             isDisabled: isCheckpointBusy,
             helpText: "仅撤销本轮改动，不影响其他修改"
@@ -1169,14 +1223,14 @@ struct DeliveryReceiptStrip: View {
 
     private func undoRollbackButton() -> some View {
         ReceiptGhostActionButton(
-            icon: "arrow.uturn.forward",
+            icon: nil,
             iconSize: 9,
             title: "还原撤销",
             foreground: PulsePalette.amber,
             hoverForeground: PulsePalette.amber,
             defaultFill: PulsePalette.amber.opacity(0.14),
             hoverFill: PulsePalette.amber.opacity(0.20),
-            strokeColor: PulsePalette.amber.opacity(0.26),
+            strokeColor: nil,
             isLoading: isCheckpointBusy,
             isDisabled: isCheckpointBusy,
             helpText: "还原刚刚撤销的本轮改动"
@@ -1370,7 +1424,7 @@ struct DeliveryReceiptStrip: View {
                 .fixedSize()
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
@@ -1393,20 +1447,12 @@ struct DeliveryReceiptStrip: View {
             isDiffButtonHovered ? PulsePalette.primaryText : PulsePalette.secondaryText
         }
         let fill: Color = if isDiffActive {
-            PulsePalette.sky.opacity(0.14)
+            PulsePalette.sky.opacity(isDiffButtonHovered ? 0.22 : 0.14)
         } else if isDiffPrimary {
-            Color.white.opacity(isDiffButtonHovered ? 0.16 : 0.11)
+            isDiffButtonHovered ? Color.white.opacity(0.14) : PulsePalette.silkSliderFill
         } else {
-            Color.white.opacity(isDiffButtonHovered ? 0.08 : 0.0)
+            isDiffButtonHovered ? PulsePalette.silkSubFillHover : Color.clear
         }
-        let strokeColor: Color = if isDiffActive {
-            PulsePalette.sky.opacity(0.28)
-        } else if isDiffPrimary {
-            Color.white.opacity(isDiffButtonHovered ? 0.26 : 0.16)
-        } else {
-            Color.clear
-        }
-
         return Button(action: action) {
             Text(title)
                 .font(NotchTypography.rowSecondaryStrong)
@@ -1417,10 +1463,6 @@ struct DeliveryReceiptStrip: View {
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(fill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(strokeColor, lineWidth: 0.5)
                 )
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .fixedSize()
@@ -1442,13 +1484,13 @@ struct DeliveryReceiptStrip: View {
 
     private func handoffCopyButton(_ handoff: String, action: @escaping (String) -> Void) -> some View {
         ReceiptGhostActionButton(
-            icon: "doc.on.doc",
+            icon: nil,
             iconSize: 9,
             title: "接力",
             foreground: PulsePalette.secondaryText,
             hoverForeground: PulsePalette.primaryText,
             defaultFill: .clear,
-            hoverFill: Color.white.opacity(0.08),
+            hoverFill: PulsePalette.silkSubFillHover,
             strokeColor: nil,
             helpText: "复制接力摘要供新会话粘贴，不会关闭当前窗口"
         ) {
@@ -1462,14 +1504,14 @@ struct DeliveryReceiptStrip: View {
                 ? "复制放行重跑指令，直接粘给 Agent 在沙箱外补跑校验"
                 : "复制追问指令，直接粘给 Agent 补跑验证或修复报错")
         return ReceiptGhostActionButton(
-            icon: followUpActionIcon,
+            icon: followUpActionIcon.isEmpty ? nil : followUpActionIcon,
             iconSize: 9,
             title: followUpActionLabel,
             foreground: tint,
             hoverForeground: tint,
-            defaultFill: tint.opacity(isGentleWarn ? 0.10 : 0.18),
-            hoverFill: tint.opacity(isGentleWarn ? 0.16 : 0.24),
-            strokeColor: tint.opacity(isGentleWarn ? 0.22 : 0.28),
+            defaultFill: tint.opacity(isGentleWarn ? 0.11 : 0.15),
+            hoverFill: tint.opacity(isGentleWarn ? 0.18 : 0.23),
+            strokeColor: nil,
             helpText: resolvedHelp
         ) {
             onCopyFollowUp(prompt)
@@ -1638,14 +1680,10 @@ struct HistoricalTrapStrip: View {
         Button {
             onCopySuggestion(prompt)
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 9, weight: .semibold))
-                Text("复制参考指引")
-                    .font(NotchTypography.microBadge)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(PulsePalette.sky)
+            Text("复制参考指引")
+                .font(NotchTypography.microBadge)
+                .lineLimit(1)
+                .foregroundStyle(PulsePalette.sky)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule(style: .continuous).fill(PulsePalette.sky.opacity(0.16)))
@@ -1724,13 +1762,13 @@ struct UnifiedAlertPanel: View {
         resolvedActionLabelOverride ?? buttonLabel
     }
 
-    private var resolvedActionIcon: String {
-        guard resolvedActionLabelOverride != nil else { return "doc.on.doc" }
+    private var resolvedActionIcon: String? {
+        guard resolvedActionLabelOverride != nil else { return nil }
         if let icon = actionIconOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
            !icon.isEmpty {
             return icon
         }
-        return "doc.on.doc"
+        return nil
     }
 
     private var resolvedActionHelp: String {
@@ -1769,8 +1807,10 @@ struct UnifiedAlertPanel: View {
                         onCopyPrompt(prompt)
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: resolvedActionIcon)
-                                .font(.system(size: 9, weight: .semibold))
+                            if let icon = resolvedActionIcon {
+                                Image(systemName: icon)
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
                             Text(resolvedActionLabel)
                                 .font(NotchTypography.microBadge)
                                 .monospacedDigit()
@@ -1779,8 +1819,7 @@ struct UnifiedAlertPanel: View {
                         .foregroundStyle(tint)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.18)))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(tint.opacity(0.28), lineWidth: 1))
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.16)))
                         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .fixedSize()
                     }
@@ -1792,13 +1831,14 @@ struct UnifiedAlertPanel: View {
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(hasRed ? tint.opacity(0.08) : tint.opacity(0.045))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(hasRed ? PulsePalette.coral.opacity(0.07) : PulsePalette.silkElevatedFill)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(hasRed ? tint.opacity(0.24) : tint.opacity(0.16), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(hasRed ? PulsePalette.coral.opacity(0.24) : tint.opacity(0.18), lineWidth: 0.5)
             )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 
@@ -1882,20 +1922,20 @@ struct PolicyViolationsStrip: View {
                         .font(NotchTypography.rowSecondary)
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.metaText)
-                        .padding(.leading, 14)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(hasRed ? containerTint.opacity(0.08) : containerTint.opacity(0.045))
+                    .fill(hasRed ? containerTint.opacity(0.065) : PulsePalette.silkSubFill)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(hasRed ? containerTint.opacity(0.22) : containerTint.opacity(0.16), lineWidth: 1)
+                    .strokeBorder(hasRed ? containerTint.opacity(0.24) : containerTint.opacity(0.18), lineWidth: 0.5)
             )
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
@@ -1904,18 +1944,12 @@ struct PolicyViolationsStrip: View {
         let reasonText = stripRedundantLocationSuffix(item.reason, location: item.locationLabel)
         let trimmedFix = item.fixPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return HStack(alignment: .top, spacing: 5) {
-            Image(systemName: item.isRed ? "shield.slash.fill" : "exclamationmark.shield.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(itemTint)
-                .frame(width: 10, alignment: .center)
-                .padding(.top, 2)
-
+        return HStack(alignment: .top, spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
                 if let location = item.locationLabel {
                     Text(location)
                         .font(NotchTypography.microBadgeMonoStrong)
-                        .foregroundStyle(itemTint.opacity(0.95))
+                        .foregroundStyle(itemTint.opacity(0.92))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -1923,7 +1957,7 @@ struct PolicyViolationsStrip: View {
                 Text(reasonText.isEmpty ? item.ruleId : reasonText)
                     .font(NotchTypography.rowSecondary)
                     .lineSpacing(2)
-                    .foregroundStyle(PulsePalette.bodyText)
+                    .foregroundStyle(item.isRed ? PulsePalette.bodyText : PulsePalette.secondaryText)
                     .lineLimit(2)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1941,14 +1975,10 @@ struct PolicyViolationsStrip: View {
         Button {
             onCopyFix(prompt)
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "doc.on.doc")
-                    .font(.system(size: 9, weight: .semibold))
-                Text("复制修复指令")
-                    .font(NotchTypography.microBadge)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(tint)
+            Text("复制修复指令")
+                .font(NotchTypography.microBadge)
+                .lineLimit(1)
+                .foregroundStyle(tint)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Capsule(style: .continuous).fill(tint.opacity(0.16)))
@@ -2027,10 +2057,6 @@ struct LiveElapsedText: View {
 func drawerCardBackground(radius: CGFloat) -> some View {
     RoundedRectangle(cornerRadius: radius, style: .continuous)
         .fill(PulsePalette.cardFill)
-        .overlay(
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .stroke(PulsePalette.hairline, lineWidth: 1)
-        )
 }
 
 // ============================================================================

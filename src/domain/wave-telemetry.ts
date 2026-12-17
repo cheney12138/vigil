@@ -1,3 +1,12 @@
+import {
+  isClaude45Or46Model,
+  lookupModelSpec,
+  resolveContextBudget,
+  type ContextPolicyConfig,
+  type ModelSpec,
+  type ResolvedContextBudget,
+} from './context-policy.js';
+import type { ExecutionSurface } from './headless-control.js';
 import type {
   FactEvent,
   TurnProjection,
@@ -13,32 +22,7 @@ import type {
  * Strictly pure: no Node I/O, no clocks, no adapters, no LLMs.
  */
 
-export interface ModelSpec {
-  readonly inputPerM: number;
-  readonly outputPerM: number;
-  readonly contextWindow: number;
-}
-
-const MODEL_SPEC_CLAUDE_OPUS: ModelSpec = { inputPerM: 15, outputPerM: 75, contextWindow: 200_000 };
-const MODEL_SPEC_CLAUDE_SONNET: ModelSpec = { inputPerM: 3, outputPerM: 15, contextWindow: 200_000 };
-const MODEL_SPEC_CLAUDE_HAIKU: ModelSpec = { inputPerM: 0.8, outputPerM: 4, contextWindow: 200_000 };
-const MODEL_SPEC_OPENAI_MINI_REASONING: ModelSpec = {
-  inputPerM: 1.1,
-  outputPerM: 4.4,
-  contextWindow: 200_000,
-};
-const MODEL_SPEC_OPENAI_4_MINI: ModelSpec = { inputPerM: 0.4, outputPerM: 1.6, contextWindow: 128_000 };
-const MODEL_SPEC_GPT5_O3: ModelSpec = { inputPerM: 2.5, outputPerM: 10, contextWindow: 400_000 };
-const MODEL_SPEC_GPT4O_41: ModelSpec = { inputPerM: 2.5, outputPerM: 10, contextWindow: 128_000 };
-const MODEL_SPEC_GEMINI_PRO: ModelSpec = { inputPerM: 1.25, outputPerM: 10, contextWindow: 1_000_000 };
-const MODEL_SPEC_GEMINI_FLASH: ModelSpec = { inputPerM: 0.3, outputPerM: 2.5, contextWindow: 1_000_000 };
-const MODEL_SPEC_DEEPSEEK_V4: ModelSpec = { inputPerM: 0.55, outputPerM: 2.19, contextWindow: 1_000_000 };
-const MODEL_SPEC_DEEPSEEK: ModelSpec = { inputPerM: 0.55, outputPerM: 2.19, contextWindow: 128_000 };
-const MODEL_SPEC_CHINA_OPEN: ModelSpec = { inputPerM: 0.5, outputPerM: 2.0, contextWindow: 128_000 };
-
-const O3_WORD_PATTERN = /(?:^|[^a-z0-9])o3(?:$|[^a-z0-9])/u;
-const ONE_M_WINDOW_PATTERN = /\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i;
-const CLAUDE_45_46_VERSION_PATTERN = /(?:^|[^0-9])4[._-]?(?:5|6)(?:$|[^0-9])/u;
+export { isClaude45Or46Model, lookupModelSpec, type ModelSpec };
 
 function nonEmptyText(value: string | undefined): string | undefined {
   if (value === undefined) {
@@ -56,25 +40,10 @@ function toNonNegativeInt(value: number | undefined): number {
 }
 
 /**
- * Returns true for Claude 4.5/4.6 family models (Opus/Sonnet/Haiku) whose
- * extended 1M context window may not carry an explicit `[1m]` suffix.
- */
-export function isClaude45Or46Model(model: string | undefined): boolean {
-  const cleaned = nonEmptyText(model)?.toLowerCase();
-  if (cleaned === undefined) {
-    return false;
-  }
-  const isClaudeFamily =
-    cleaned.includes('claude') ||
-    cleaned.includes('opus') ||
-    cleaned.includes('sonnet') ||
-    cleaned.includes('haiku');
-  return isClaudeFamily && CLAUDE_45_46_VERSION_PATTERN.test(cleaned);
-}
-
-/**
- * Resolves the effective context window W_eff for a model & observed token watermark.
+ * Resolves the effective context window W_eff for a model, optional harness
+ * agentType (e.g. Codex 258,400 alignment), and observed token watermark.
  * - Honors explicit `explicitWindow` when present.
+ * - Aligns Codex / GPT-5 sessions without explicit window to 258,400.
  * - Automatically lifts Claude 4.5/4.6 without explicit window from 200K to 1M
  *   when observed context tokens exceed 200_000.
  * - Always guarantees W_eff >= observedContextTokens when both are known.
@@ -83,146 +52,23 @@ export function resolveEffectiveContextWindow(params: {
   readonly model?: string;
   readonly explicitWindow?: number;
   readonly observedContextTokens?: number;
+  readonly agentType?: string;
+  readonly executionSurface?: ExecutionSurface;
+  readonly policy?: ContextPolicyConfig;
 }): number | undefined {
-  const explicit =
-    params.explicitWindow !== undefined &&
-    Number.isFinite(params.explicitWindow) &&
-    params.explicitWindow > 0
-      ? Math.round(params.explicitWindow)
-      : undefined;
-  const specWindow =
-    params.model !== undefined ? lookupModelSpec(params.model)?.contextWindow : undefined;
-  const observed =
-    params.observedContextTokens !== undefined &&
-    Number.isFinite(params.observedContextTokens) &&
-    params.observedContextTokens > 0
-      ? Math.round(params.observedContextTokens)
-      : undefined;
-
-  let baseWindow = explicit ?? specWindow;
-  if (
-    explicit === undefined &&
-    isClaude45Or46Model(params.model) &&
-    observed !== undefined &&
-    observed > 200_000
-  ) {
-    baseWindow = Math.max(baseWindow ?? 0, 1_000_000);
-  }
-
-  if (baseWindow === undefined) {
-    return undefined;
-  }
-  return observed !== undefined ? Math.max(baseWindow, observed) : baseWindow;
-}
-
-function matchBaseModelSpec(normalized: string): ModelSpec | undefined {
-  // Anthropic Claude
-  if (normalized.includes('opus')) {
-    return MODEL_SPEC_CLAUDE_OPUS;
-  }
-  if (normalized.includes('sonnet')) {
-    return MODEL_SPEC_CLAUDE_SONNET;
-  }
-  if (normalized.includes('haiku')) {
-    return MODEL_SPEC_CLAUDE_HAIKU;
-  }
-
-  // OpenAI / Codex (specific mini variants first)
-  if (
-    normalized.includes('codex-mini') ||
-    normalized.includes('codex mini') ||
-    normalized.includes('o4-mini') ||
-    normalized.includes('o4 mini')
-  ) {
-    return MODEL_SPEC_OPENAI_MINI_REASONING;
-  }
-  if (
-    normalized.includes('gpt-4o-mini') ||
-    normalized.includes('gpt 4o mini') ||
-    normalized.includes('4o-mini') ||
-    normalized.includes('gpt-4.1-mini') ||
-    normalized.includes('gpt 4.1 mini') ||
-    normalized.includes('4.1-mini')
-  ) {
-    return MODEL_SPEC_OPENAI_4_MINI;
-  }
-  if (
-    normalized.includes('gpt-5') ||
-    normalized.includes('gpt 5') ||
-    normalized.includes('codex-5') ||
-    normalized.includes('codex 5') ||
-    O3_WORD_PATTERN.test(normalized)
-  ) {
-    return MODEL_SPEC_GPT5_O3;
-  }
-  if (
-    normalized.includes('gpt-4.1') ||
-    normalized.includes('gpt 4.1') ||
-    normalized.includes('gpt-4o') ||
-    normalized.includes('gpt 4o')
-  ) {
-    return MODEL_SPEC_GPT4O_41;
-  }
-
-  // Google Gemini / Antigravity aliases (require 'gemini' with flash/pro so
-  // unrelated models like `deepseek-v4.1-flash` do not collide)
-  if (
-    (normalized.includes('gemini') && normalized.includes('flash')) ||
-    normalized.includes('hydrogen')
-  ) {
-    return MODEL_SPEC_GEMINI_FLASH;
-  }
-  if (
-    (normalized.includes('gemini') && normalized.includes('pro')) ||
-    normalized.includes('carbon') ||
-    normalized.includes('neon')
-  ) {
-    return MODEL_SPEC_GEMINI_PRO;
-  }
-
-  // DeepSeek (v4 family uses 1M context; legacy v3/chat/reasoner stay 128k)
-  if (normalized.includes('deepseek')) {
-    if (normalized.includes('deepseek-v4') || normalized.includes('deepseek v4')) {
-      return MODEL_SPEC_DEEPSEEK_V4;
-    }
-    return MODEL_SPEC_DEEPSEEK;
-  }
-
-  // Qwen / GLM / Kimi / MiniMax
-  if (
-    normalized.includes('qwen') ||
-    normalized.includes('glm') ||
-    normalized.includes('kimi') ||
-    normalized.includes('minimax')
-  ) {
-    return MODEL_SPEC_CHINA_OPEN;
-  }
-
-  return undefined;
-}
-
-/**
- * Case-insensitive substring lookup for model pricing (USD per 1M tokens) and
- * default context window size. Specific/mini variants are matched before
- * broader family patterns. Recognizes explicit `[1m]` / `1m` context variants
- * and returns `undefined` for unknown models so we never fabricate cost estimates.
- */
-export function lookupModelSpec(model: string | undefined): ModelSpec | undefined {
-  const cleaned = nonEmptyText(model);
-  if (cleaned === undefined) {
-    return undefined;
-  }
-  const spec = matchBaseModelSpec(cleaned.toLowerCase());
-  if (spec === undefined) {
-    return undefined;
-  }
-  if (spec.contextWindow < 1_000_000 && ONE_M_WINDOW_PATTERN.test(cleaned)) {
-    return {
-      ...spec,
-      contextWindow: 1_000_000,
-    };
-  }
-  return spec;
+  const budget = resolveContextBudget({
+    ...(params.agentType === undefined ? {} : { agentSource: params.agentType }),
+    executionSurface: params.executionSurface ?? 'interactive',
+    ...(params.model === undefined ? {} : { model: params.model }),
+    ...(params.explicitWindow === undefined
+      ? {}
+      : { harnessEffectiveWindow: params.explicitWindow }),
+    ...(params.observedContextTokens === undefined
+      ? {}
+      : { observedContextTokens: params.observedContextTokens }),
+    ...(params.policy === undefined ? {} : { policy: params.policy }),
+  });
+  return budget.displayWindowTokens;
 }
 
 /**
@@ -241,7 +87,12 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
 
   for (const fact of facts) {
     if (fact.kind === 'compaction') {
-      latestContextTokens = undefined;
+      latestContextTokens =
+        fact.tokensAfter !== undefined &&
+        Number.isFinite(fact.tokensAfter) &&
+        fact.tokensAfter > 0
+          ? Math.round(fact.tokensAfter)
+          : undefined;
       continue;
     }
     if (fact.kind !== 'assistant_note') {
@@ -376,6 +227,14 @@ export interface BuildWaveLiveTelemetryOptions {
    * across all `turns`.
    */
   readonly contextTurns?: readonly TurnProjection[];
+  /** Optional host agent type (e.g. `'codex'` aligns GPT-5 to 258,400 effective ceiling). */
+  readonly agentType?: string;
+  /** Optional per-turn host agent type lookup for mixed parallel waves. */
+  readonly agentTypeByTurnId?: ReadonlyMap<string, string>;
+  /** Optional pre-resolved context budget override. */
+  readonly contextBudget?: ResolvedContextBudget;
+  readonly policy?: ContextPolicyConfig;
+  readonly executionSurface?: ExecutionSurface;
 }
 
 /**
@@ -491,12 +350,33 @@ export function buildWaveLiveTelemetry(
     }
   }
 
+  const explicitBudgetWindow =
+    options?.contextBudget?.displayWindowTokens ?? options?.contextBudget?.configuredCeiling;
   const fallbackWatermarkModel = hasExplicitContextScope ? contextLatestModel : latestModel;
-  const fallbackWatermarkWindow = resolveEffectiveContextWindow({
-    model: fallbackWatermarkModel,
-    explicitWindow: hasExplicitContextScope ? contextLatestModelWindow : latestModelContextWindow,
-    observedContextTokens: latestRawContextTokens,
-  });
+  const fallbackAgentType = options?.agentType;
+  const fallbackWatermarkWindow =
+    explicitBudgetWindow !== undefined
+      ? latestRawContextTokens !== undefined
+        ? Math.max(explicitBudgetWindow, latestRawContextTokens)
+        : explicitBudgetWindow
+      : resolveEffectiveContextWindow({
+          ...(fallbackWatermarkModel === undefined ? {} : { model: fallbackWatermarkModel }),
+          ...(hasExplicitContextScope
+            ? contextLatestModelWindow === undefined
+              ? {}
+              : { explicitWindow: contextLatestModelWindow }
+            : latestModelContextWindow === undefined
+              ? {}
+              : { explicitWindow: latestModelContextWindow }),
+          ...(latestRawContextTokens === undefined
+            ? {}
+            : { observedContextTokens: latestRawContextTokens }),
+          ...(fallbackAgentType === undefined ? {} : { agentType: fallbackAgentType }),
+          ...(options?.executionSurface === undefined
+            ? {}
+            : { executionSurface: options.executionSurface }),
+          ...(options?.policy === undefined ? {} : { policy: options.policy }),
+        });
 
   let bottleneck:
     | {
@@ -521,11 +401,22 @@ export function buildWaveLiveTelemetry(
         ? Math.round(telemetry.modelContextWindow)
         : undefined;
     const ctxTokens = telemetry.latestContextTokens;
-    const turnWindowTokens = resolveEffectiveContextWindow({
-      ...(turnModel === undefined ? {} : { model: turnModel }),
-      ...(explicitTurnWindow === undefined ? {} : { explicitWindow: explicitTurnWindow }),
-      ...(ctxTokens === undefined ? {} : { observedContextTokens: ctxTokens }),
-    });
+    const turnAgentType = options?.agentTypeByTurnId?.get(turn.id) ?? fallbackAgentType;
+    const turnWindowTokens =
+      explicitBudgetWindow !== undefined
+        ? ctxTokens !== undefined
+          ? Math.max(explicitBudgetWindow, ctxTokens)
+          : explicitBudgetWindow
+        : resolveEffectiveContextWindow({
+            ...(turnModel === undefined ? {} : { model: turnModel }),
+            ...(explicitTurnWindow === undefined ? {} : { explicitWindow: explicitTurnWindow }),
+            ...(ctxTokens === undefined ? {} : { observedContextTokens: ctxTokens }),
+            ...(turnAgentType === undefined ? {} : { agentType: turnAgentType }),
+            ...(options?.executionSurface === undefined
+              ? {}
+              : { executionSurface: options.executionSurface }),
+            ...(options?.policy === undefined ? {} : { policy: options.policy }),
+          });
     if (
       ctxTokens !== undefined &&
       ctxTokens > 0 &&

@@ -71,6 +71,9 @@ import {
   upsertManifestEntry,
   type VigilManifestFile,
 } from './manifest-store.js';
+import { FsAgentContextSync } from '../context-policy/agent-config-sync.js';
+import { FsHarnessWindowProbe } from '../context-policy/window-probe.js';
+import { readJsonProperty, readTomlRootIntegerKey } from '../shared/surgical-config-editor.js';
 import {
   formatDisplayPath,
   resolveVigilRoot,
@@ -113,6 +116,9 @@ export interface FsArtifactRegistryOptions {
   readonly upgradeEfficiencyFence?: (
     sourceId: HarnessPackSourceId,
     playbooks: readonly HarnessPlaybookId[],
+  ) => Promise<{ readonly ok: boolean; readonly message: string }>;
+  readonly rollbackContextPolicyAgent?: (
+    sourceId: ManagedAgentSourceId,
   ) => Promise<{ readonly ok: boolean; readonly message: string }>;
   readonly snapshotEnricher?: (snapshot: ManagedArtifactsSnapshot) => ManagedArtifactsSnapshot;
 }
@@ -603,6 +609,9 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
     // 7. Legacy Scattered Rules (`## SmartFlow 沉淀规范`)
     items.push(...(await this.scanLegacyRules(manifest)));
 
+    // 8. Context Auto-Compact Policy & External Sync
+    items.push(...(await this.scanContextPolicies(manifest)));
+
     // Reconcile manifest: prune ghost entries whose artifacts no longer exist on disk
     const scannedIds = new Set(items.map((item) => item.id));
     await this.reconcileManifest(manifest, scannedIds);
@@ -714,6 +723,7 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
       'efficiency_fence',
       'handbook_skill',
       'legacy_rule',
+      'context_policy',
     ]);
 
     const removedIds: string[] = [];
@@ -723,7 +733,10 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
       if (!externalCategories.has(item.category)) {
         continue;
       }
-      if (item.id.startsWith('managed-skill:') && mode === 'external_only') {
+      if (
+        mode === 'external_only' &&
+        (item.id.startsWith('managed-skill:') || item.id === 'context-policy:global')
+      ) {
         continue;
       }
       const res = await this.uninstallByIdInternal(item.id, session);
@@ -1495,6 +1508,166 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
     return items;
   }
 
+  private async scanContextPolicies(manifest: VigilManifestFile): Promise<ManagedArtifactItem[]> {
+    const items: ManagedArtifactItem[] = [];
+
+    const policyFilePath = join(this.agentPulseDir, 'context-policy.json');
+    const policyRaw = await readOptionalTextFile(policyFilePath);
+    if (policyRaw !== undefined && policyRaw.trim().length > 0 && policyRaw.trim() !== '{}') {
+      items.push({
+        id: 'context-policy:global',
+        category: 'context_policy',
+        scope: 'global',
+        title: '上下文自动整理策略 (context-policy.json)',
+        description: '~/.agentpulse/context-policy.json 全局与各 Agent 上下文整理档位配置',
+        origin: '上下文自动整理',
+        targetPath: policyFilePath,
+        displayPath: formatDisplayPath(policyFilePath, this.homeDir),
+        status: 'active',
+        removable: true,
+        lineCount: countLines(policyRaw),
+        preview: truncatePreview(policyRaw),
+      });
+    }
+
+    const ledgerPath = join(this.agentPulseDir, 'context-sync-ledger.json');
+    const ledgerRaw = await readOptionalTextFile(ledgerPath);
+    const ledgerEntries = new Map<
+      string,
+      {
+        readonly configPath?: string;
+        readonly keyDescription?: string;
+        readonly managed?: boolean;
+        readonly lastAppliedValue?: number;
+        readonly lastAppliedPiOverrides?: Readonly<Record<string, number>>;
+      }
+    >();
+    if (ledgerRaw !== undefined && ledgerRaw.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(ledgerRaw) as {
+          readonly schemaVersion?: unknown;
+          readonly entries?: unknown;
+        };
+        if (
+          parsed.schemaVersion === 1 &&
+          typeof parsed.entries === 'object' &&
+          parsed.entries !== null &&
+          !Array.isArray(parsed.entries)
+        ) {
+          for (const [k, v] of Object.entries(parsed.entries as Record<string, unknown>)) {
+            if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
+              const rec = v as Record<string, unknown>;
+              ledgerEntries.set(k, {
+                ...(typeof rec.configPath === 'string' ? { configPath: rec.configPath } : {}),
+                ...(typeof rec.keyDescription === 'string'
+                  ? { keyDescription: rec.keyDescription }
+                  : {}),
+                ...(typeof rec.managed === 'boolean' ? { managed: rec.managed } : {}),
+                ...(typeof rec.lastAppliedValue === 'number'
+                  ? { lastAppliedValue: rec.lastAppliedValue }
+                  : {}),
+                ...(typeof rec.lastAppliedPiOverrides === 'object' &&
+                rec.lastAppliedPiOverrides !== null &&
+                !Array.isArray(rec.lastAppliedPiOverrides)
+                  ? {
+                      lastAppliedPiOverrides: rec.lastAppliedPiOverrides as Record<string, number>,
+                    }
+                  : {}),
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore corrupt ledger JSON during inventory scan
+      }
+    }
+
+    const agentSpecs: Array<{
+      readonly sourceId: 'codex' | 'claude-code' | 'pi';
+      readonly title: string;
+      readonly description: string;
+      readonly defaultPath: string;
+      readonly defaultKey: string;
+    }> = [
+      {
+        sourceId: 'codex',
+        title: 'Codex 上下文自动整理对齐',
+        description: 'Vigil 写入 ~/.codex/config.toml 根表 model_auto_compact_token_limit（支持无痕还原）',
+        defaultPath: join(this.codexRoot, 'config.toml'),
+        defaultKey: 'model_auto_compact_token_limit',
+      },
+      {
+        sourceId: 'claude-code',
+        title: 'Claude Code 上下文自动整理对齐',
+        description: 'Vigil 写入 ~/.claude/settings.json 顶层 autoCompactWindow（支持无痕还原）',
+        defaultPath: join(this.claudeRoot, 'settings.json'),
+        defaultKey: 'autoCompactWindow',
+      },
+      {
+        sourceId: 'pi',
+        title: 'Pi 交互式上下文整理对齐',
+        description:
+          'Vigil 写入 ~/.pi/agent/settings.json 模型专属 compaction.modelOverrides（支持无痕还原）',
+        defaultPath: join(this.piDir, 'agent', 'settings.json'),
+        defaultKey: 'compaction.modelOverrides',
+      },
+    ];
+
+    for (const spec of agentSpecs) {
+      const artifactId = `context-policy:${spec.sourceId}`;
+      const manifestEntry = manifest.entries[artifactId];
+      const ledgerEntry = ledgerEntries.get(spec.sourceId);
+      const isManaged = ledgerEntry?.managed === true || manifestEntry !== undefined;
+      if (!isManaged) {
+        continue;
+      }
+
+      const targetPath = ledgerEntry?.configPath ?? manifestEntry?.targetPath ?? spec.defaultPath;
+      const content = await readOptionalTextFile(targetPath);
+      if (content === undefined) {
+        continue;
+      }
+
+      // Confirm Vigil's managed key is still present on disk (or fallback to ledger record)
+      let previewText = '';
+      if (spec.sourceId === 'codex') {
+        const val = readTomlRootIntegerKey(content, 'model_auto_compact_token_limit');
+        if (val === undefined && ledgerEntry?.managed !== true) continue;
+        previewText = `model_auto_compact_token_limit = ${val ?? ledgerEntry?.lastAppliedValue ?? '?'}`;
+      } else if (spec.sourceId === 'claude-code') {
+        const val = readJsonProperty(content, 'autoCompactWindow');
+        if (val === undefined && ledgerEntry?.managed !== true) continue;
+        previewText = `"autoCompactWindow": ${String(val ?? ledgerEntry?.lastAppliedValue ?? '?')}`;
+      } else {
+        const overrides = readJsonProperty(content, ['compaction', 'modelOverrides']);
+        if (overrides === undefined && ledgerEntry?.managed !== true) continue;
+        const appliedKeys = Object.keys(ledgerEntry?.lastAppliedPiOverrides ?? {});
+        previewText =
+          appliedKeys.length > 0
+            ? `compaction.modelOverrides[${appliedKeys.join(', ')}]`
+            : 'compaction.modelOverrides';
+      }
+
+      items.push({
+        id: artifactId,
+        category: 'context_policy',
+        scope: 'global',
+        sourceId: spec.sourceId,
+        title: spec.title,
+        description: spec.description,
+        origin: '上下文自动整理',
+        targetPath,
+        displayPath: formatDisplayPath(targetPath, this.homeDir),
+        status: 'active',
+        removable: true,
+        lineCount: 1,
+        preview: previewText,
+      });
+    }
+
+    return items;
+  }
+
   private async reconcileManifest(
     manifest: VigilManifestFile,
     scannedIds: ReadonlySet<string>,
@@ -1508,6 +1681,7 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
       'handbook-rule:',
       'policy:',
       'legacy-rule:',
+      'context-policy:',
     ];
     const staleIds = new Set<string>();
 
@@ -1888,6 +2062,100 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
       };
     }
 
+    // 8. `context-policy:*`
+    if (artifactId === 'context-policy:global') {
+      const policyPath = join(this.agentPulseDir, 'context-policy.json');
+      if (!existsSync(policyPath)) {
+        await removeManifestEntry(this.manifestPath, artifactId);
+        return {
+          ok: true,
+          removedIds: [],
+          skippedIds: [artifactId],
+          message: '全局上下文整理策略文件已不存在',
+        };
+      }
+      await this.backupOnce(session, policyPath);
+      await unlink(policyPath).catch((err) => {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      });
+      await removeManifestEntry(this.manifestPath, artifactId);
+      return {
+        ok: true,
+        removedIds: [artifactId],
+        skippedIds: [],
+        ...(session.backupDir !== undefined ? { backupDir: session.backupDir } : {}),
+        message: '已移除全局上下文整理策略 (~/.agentpulse/context-policy.json)',
+      };
+    }
+
+    if (artifactId.startsWith('context-policy:')) {
+      const rawSource = artifactId.slice('context-policy:'.length) as ManagedAgentSourceId;
+      if (rawSource !== 'codex' && rawSource !== 'claude-code' && rawSource !== 'pi') {
+        return {
+          ok: false,
+          removedIds: [],
+          skippedIds: [artifactId],
+          message: `不支持的上下文策略来源：${rawSource}`,
+        };
+      }
+      const targetPath =
+        rawSource === 'codex'
+          ? join(this.codexRoot, 'config.toml')
+          : rawSource === 'claude-code'
+            ? join(this.claudeRoot, 'settings.json')
+            : join(this.piDir, 'agent', 'settings.json');
+      await this.backupOnce(session, targetPath);
+
+      if (this.options.rollbackContextPolicyAgent !== undefined) {
+        const res = await this.options.rollbackContextPolicyAgent(rawSource);
+        if (!res.ok) {
+          return {
+            ok: false,
+            removedIds: [],
+            skippedIds: [artifactId],
+            ...(session.backupDir !== undefined ? { backupDir: session.backupDir } : {}),
+            message: res.message,
+          };
+        }
+      } else {
+        const probe = new FsHarnessWindowProbe({
+          homeDir: this.homeDir,
+          codexRoot: this.codexRoot,
+          claudeRoot: this.claudeRoot,
+          piDir: this.piDir,
+          ...(this.options.env === undefined ? {} : { env: this.options.env }),
+        });
+        const sync = new FsAgentContextSync({
+          homeDir: this.homeDir,
+          vigilRoot: this.vigilRoot,
+          codexRoot: this.codexRoot,
+          claudeRoot: this.claudeRoot,
+          piDir: this.piDir,
+          ...(this.options.env === undefined ? {} : { env: this.options.env }),
+          probe,
+        });
+        const res = await sync.resetAgentToBackup(rawSource);
+        if (!res.ok) {
+          return {
+            ok: false,
+            removedIds: [],
+            skippedIds: [artifactId],
+            ...(session.backupDir !== undefined ? { backupDir: session.backupDir } : {}),
+            message: res.message ?? `还原 ${rawSource} 原生上下文配置失败`,
+          };
+        }
+      }
+
+      await removeManifestEntry(this.manifestPath, artifactId);
+      return {
+        ok: true,
+        removedIds: [artifactId],
+        skippedIds: [],
+        ...(session.backupDir !== undefined ? { backupDir: session.backupDir } : {}),
+        message: `已无痕还原 ${rawSource} 原生上下文整理配置`,
+      };
+    }
+
     return {
       ok: false,
       removedIds: [],
@@ -2128,6 +2396,9 @@ export class FsArtifactRegistry implements ManagedArtifactRegistryPort {
 
     const safeFilesInHome = [
       join(this.agentPulseDir, 'rules.json'),
+      join(this.agentPulseDir, 'context-policy.json'),
+      join(this.agentPulseDir, 'context-sync-ledger.json'),
+      join(this.agentPulseDir, 'auto-compact-state.json'),
       join(this.agentPulseDir, 'runtime-sessions.json'),
       join(this.agentPulseDir, 'l2-cache.json'),
       join(this.agentPulseDir, 'usage-ledger.jsonl'),

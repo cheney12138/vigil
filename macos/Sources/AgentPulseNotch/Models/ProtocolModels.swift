@@ -3784,10 +3784,10 @@ public struct ActiveToolStatus: Codable, Sendable, Equatable {
 }
 
 // ============================================================================
-// Multica 需求上下文模型
+// 外部无头任务上下文模型（通用一等公民，支持 Multica / Linear / GitHub / Cron 等）
 // ============================================================================
 
-public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
+public struct ExternalTaskNode: Codable, Hashable, Sendable, Identifiable {
     public let id: String
     public let identifier: String
     public let title: String
@@ -3796,7 +3796,7 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
     public let parentIssueId: String?
     public let assignee: String?
     public let depth: Int
-    public let ownership: MulticaOwnership?
+    public let ownership: ExternalTaskOwnership?
     public let ownerUserId: String?
     public let ownerName: String?
 
@@ -3809,7 +3809,7 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
         parentIssueId: String? = nil,
         assignee: String? = nil,
         depth: Int = 0,
-        ownership: MulticaOwnership? = nil,
+        ownership: ExternalTaskOwnership? = nil,
         ownerUserId: String? = nil,
         ownerName: String? = nil
     ) {
@@ -3841,7 +3841,7 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
         parentIssueId = container.tolerant(String.self, forKey: .parentIssueId)
         assignee = container.tolerant(String.self, forKey: .assignee)
         depth = container.tolerant(Int.self, forKey: .depth) ?? 0
-        ownership = container.tolerant(MulticaOwnership.self, forKey: .ownership)
+        ownership = container.tolerant(ExternalTaskOwnership.self, forKey: .ownership)
         ownerUserId = container.tolerant(String.self, forKey: .ownerUserId)
         ownerName = container.tolerant(String.self, forKey: .ownerName)
     }
@@ -3859,18 +3859,20 @@ public struct MulticaIssueNode: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
-public enum MulticaOwnership: String, Codable, Hashable, Sendable {
+public enum ExternalTaskOwnership: String, Codable, Hashable, Sendable {
     case mine
     case others
     case unknown
 
     public init(from decoder: Decoder) throws {
         let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
-        self = MulticaOwnership(rawValue: raw) ?? .unknown
+        self = ExternalTaskOwnership(rawValue: raw) ?? .unknown
     }
 }
 
-public struct MulticaIssueContext: Codable, Hashable, Sendable {
+public struct ExternalTaskContext: Codable, Hashable, Sendable {
+    public let provider: String?
+    public let providerLabel: String?
     public let workspaceId: String?
     public let workspaceSlug: String?
     public let taskShortId: String?
@@ -3888,8 +3890,8 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
     public let rootIdentifier: String?
     public let rootTitle: String?
     public let rootIssueUrl: String?
-    public let issueTree: [MulticaIssueNode]?
-    public let ownership: MulticaOwnership?
+    public let issueTree: [ExternalTaskNode]?
+    public let ownership: ExternalTaskOwnership?
     public let ownerUserId: String?
     public let ownerName: String?
 
@@ -3911,11 +3913,15 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
         rootIdentifier: String? = nil,
         rootTitle: String? = nil,
         rootIssueUrl: String? = nil,
-        issueTree: [MulticaIssueNode]? = nil,
-        ownership: MulticaOwnership? = nil,
+        issueTree: [ExternalTaskNode]? = nil,
+        ownership: ExternalTaskOwnership? = nil,
         ownerUserId: String? = nil,
-        ownerName: String? = nil
+        ownerName: String? = nil,
+        provider: String? = nil,
+        providerLabel: String? = nil
     ) {
+        self.provider = provider
+        self.providerLabel = providerLabel
         self.workspaceId = workspaceId
         self.workspaceSlug = workspaceSlug
         self.taskShortId = taskShortId
@@ -3940,6 +3946,7 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case provider, providerLabel
         case workspaceId, workspaceSlug, taskShortId, issueId, identifier, title
         case status, statusCategory, assignee, triggerKind, triggerSummary, targetRepo
         case issueUrl, rootIssueId, rootIdentifier, rootTitle, rootIssueUrl, issueTree
@@ -3948,6 +3955,8 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        provider = container.tolerant(String.self, forKey: .provider)
+        providerLabel = container.tolerant(String.self, forKey: .providerLabel)
         workspaceId = container.tolerant(String.self, forKey: .workspaceId)
         workspaceSlug = container.tolerant(String.self, forKey: .workspaceSlug)
         taskShortId = container.tolerant(String.self, forKey: .taskShortId)
@@ -3965,10 +3974,51 @@ public struct MulticaIssueContext: Codable, Hashable, Sendable {
         rootIdentifier = container.tolerant(String.self, forKey: .rootIdentifier)
         rootTitle = container.tolerant(String.self, forKey: .rootTitle)
         rootIssueUrl = container.tolerant(String.self, forKey: .rootIssueUrl)
-        issueTree = container.tolerant([MulticaIssueNode].self, forKey: .issueTree)
-        ownership = container.tolerant(MulticaOwnership.self, forKey: .ownership)
+        issueTree = container.tolerant([ExternalTaskNode].self, forKey: .issueTree)
+        ownership = container.tolerant(ExternalTaskOwnership.self, forKey: .ownership)
         ownerUserId = container.tolerant(String.self, forKey: .ownerUserId)
         ownerName = container.tolerant(String.self, forKey: .ownerName)
+    }
+
+    public var resolvedProvider: String? {
+        if let raw = provider?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        let urls = [issueUrl, rootIssueUrl]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for rawUrl in urls {
+            if let host = URL(string: rawUrl)?.host?.lowercased() {
+                if host == "linear.app" || host.hasSuffix(".linear.app") {
+                    return "linear"
+                }
+                if host == "github.com" || host.hasSuffix(".github.com") {
+                    return "github"
+                }
+                if host.contains("multica") {
+                    return "multica"
+                }
+            }
+        }
+        return nil
+    }
+
+    public var displayProviderName: String {
+        if let label = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        if let rawProvider = resolvedProvider?.trimmingCharacters(in: .whitespacesAndNewlines), !rawProvider.isEmpty {
+            switch rawProvider.lowercased() {
+            case "multica": return "Multica"
+            case "linear": return "Linear"
+            case "github": return "GitHub"
+            case "jira": return "Jira"
+            case "cron": return "定时任务"
+            default:
+                return rawProvider.prefix(1).uppercased() + rawProvider.dropFirst()
+            }
+        }
+        return "外部任务"
     }
 
     public var triggerLabel: String? {
@@ -4154,7 +4204,7 @@ public struct LiveSessionSnapshot: Codable, Sendable, Identifiable, Equatable {
     public let activeTool: ActiveToolStatus?
     public let waitingPrompt: String?
     public let stalledDiagnosis: StalledCommandDiagnosis?
-    public let multicaIssue: MulticaIssueContext?
+    public let externalTask: ExternalTaskContext?
     public let terminal: TerminalRoutingHint?
     public let projection: SessionProjection
 
@@ -4173,7 +4223,7 @@ public struct LiveSessionSnapshot: Codable, Sendable, Identifiable, Equatable {
         activeTool: ActiveToolStatus? = nil,
         waitingPrompt: String? = nil,
         stalledDiagnosis: StalledCommandDiagnosis? = nil,
-        multicaIssue: MulticaIssueContext? = nil,
+        externalTask: ExternalTaskContext? = nil,
         terminal: TerminalRoutingHint? = nil,
         projection: SessionProjection
     ) {
@@ -4191,7 +4241,7 @@ public struct LiveSessionSnapshot: Codable, Sendable, Identifiable, Equatable {
         self.activeTool = activeTool
         self.waitingPrompt = waitingPrompt
         self.stalledDiagnosis = stalledDiagnosis
-        self.multicaIssue = multicaIssue
+        self.externalTask = externalTask
         self.terminal = terminal
         self.projection = projection
     }
@@ -4199,11 +4249,16 @@ public struct LiveSessionSnapshot: Codable, Sendable, Identifiable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case sessionId, agentType, cwd, projectName, sourcePath, parentSessionId, subagentType
         case isActive, lastActivityAt, liveState, headline, activeTool, waitingPrompt, stalledDiagnosis
-        case multicaIssue, terminal, projection
+        case externalTask, terminal, projection
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case multicaIssue
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyContainer = try? decoder.container(keyedBy: LegacyCodingKeys.self)
         sessionId = container.tolerant(String.self, forKey: .sessionId) ?? ""
         agentType = container.tolerant(String.self, forKey: .agentType) ?? "unknown"
         cwd = container.tolerant(String.self, forKey: .cwd) ?? ""
@@ -4218,7 +4273,8 @@ public struct LiveSessionSnapshot: Codable, Sendable, Identifiable, Equatable {
         activeTool = container.tolerant(ActiveToolStatus.self, forKey: .activeTool)
         waitingPrompt = container.tolerant(String.self, forKey: .waitingPrompt)
         stalledDiagnosis = container.tolerant(StalledCommandDiagnosis.self, forKey: .stalledDiagnosis)
-        multicaIssue = container.tolerant(MulticaIssueContext.self, forKey: .multicaIssue)
+        externalTask = container.tolerant(ExternalTaskContext.self, forKey: .externalTask)
+            ?? legacyContainer?.tolerant(ExternalTaskContext.self, forKey: .multicaIssue)
         terminal = container.tolerant(TerminalRoutingHint.self, forKey: .terminal)
         projection = container.tolerant(SessionProjection.self, forKey: .projection)
             ?? SessionProjection.empty(
@@ -4245,7 +4301,7 @@ public struct LiveSessionSnapshot: Codable, Sendable, Identifiable, Equatable {
             activeTool: activeTool,
             waitingPrompt: waitingPrompt,
             stalledDiagnosis: stalledDiagnosis,
-            multicaIssue: multicaIssue,
+            externalTask: externalTask,
             terminal: terminal,
             projection: projection.with(lifecycleState: liveState)
         )
@@ -4342,7 +4398,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
     public let touchedFiles: [String]
     public let inspectedFiles: [String]
     public let steeringGuidance: SteeringGuidance?
-    public let multicaIssue: MulticaIssueContext?
+    public let externalTask: ExternalTaskContext?
     public let stalledDetail: String?
     public let stalledActionability: String?
     public let sourcePath: String?
@@ -4353,12 +4409,17 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         case evidenceLevel, turnId, representativeEpisodeId, stageTitle, whatChanged
         case decisionNote, cacheHit, startedAt, endedAt, actionCount, mutationCount
         case verifyPassCount, verifyFailCount, microSteps, touchedFiles, inspectedFiles
-        case steeringGuidance, multicaIssue, stalledDetail, stalledActionability, sourcePath
+        case steeringGuidance, externalTask, stalledDetail, stalledActionability, sourcePath
         case parentSessionId
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case multicaIssue
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyContainer = try? decoder.container(keyedBy: LegacyCodingKeys.self)
         sessionId = container.tolerant(String.self, forKey: .sessionId) ?? ""
         agentType = container.tolerant(String.self, forKey: .agentType) ?? "pi"
         role = container.tolerant(String.self, forKey: .role)
@@ -4384,7 +4445,8 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         touchedFiles = container.tolerant([String].self, forKey: .touchedFiles) ?? []
         inspectedFiles = container.tolerant([String].self, forKey: .inspectedFiles) ?? []
         steeringGuidance = container.tolerant(SteeringGuidance.self, forKey: .steeringGuidance)
-        multicaIssue = container.tolerant(MulticaIssueContext.self, forKey: .multicaIssue)
+        externalTask = container.tolerant(ExternalTaskContext.self, forKey: .externalTask)
+            ?? legacyContainer?.tolerant(ExternalTaskContext.self, forKey: .multicaIssue)
         stalledDetail = container.tolerant(String.self, forKey: .stalledDetail)
         stalledActionability = container.tolerant(String.self, forKey: .stalledActionability)
         sourcePath = container.tolerant(String.self, forKey: .sourcePath)
@@ -4435,7 +4497,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
             touchedFiles: touchedFiles,
             inspectedFiles: inspectedFiles,
             steeringGuidance: steeringGuidance,
-            multicaIssue: multicaIssue,
+            externalTask: externalTask,
             stalledDetail: liveState == .stalled ? stalledDetail : nil,
             stalledActionability: liveState == .stalled ? stalledActionability : nil,
             sourcePath: sourcePath,
@@ -4469,7 +4531,7 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         touchedFiles: [String],
         inspectedFiles: [String],
         steeringGuidance: SteeringGuidance?,
-        multicaIssue: MulticaIssueContext?,
+        externalTask: ExternalTaskContext?,
         stalledDetail: String? = nil,
         stalledActionability: String? = nil,
         sourcePath: String? = nil,
@@ -4500,11 +4562,303 @@ public struct WaveWorkerSummary: Codable, Sendable, Identifiable, Equatable {
         self.touchedFiles = touchedFiles
         self.inspectedFiles = inspectedFiles
         self.steeringGuidance = steeringGuidance
-        self.multicaIssue = multicaIssue
+        self.externalTask = externalTask
         self.stalledDetail = stalledDetail
         self.stalledActionability = stalledActionability
         self.sourcePath = sourcePath
         self.parentSessionId = parentSessionId
+    }
+}
+
+// ============================================================================
+// Context Capacity & Auto-Compaction Policy (Zero-Jargon Cross-Agent SSOT)
+// ============================================================================
+
+public enum AgentContextCapabilityTier: String, Codable, Sendable, Equatable, CaseIterable {
+    case runtimeControllable = "runtime_controllable"
+    case nativeConfigManaged = "native_config_managed"
+    case observeOnly = "observe_only"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = AgentContextCapabilityTier(rawValue: raw) ?? .observeOnly
+    }
+}
+
+public enum ContextCompactPresetId: String, Codable, Sendable, Equatable, CaseIterable, Identifiable {
+    case nativeDefault = "native_default"
+    case compact = "compact"
+    case balanced = "balanced"
+    case spacious = "spacious"
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .nativeDefault: return "跟随默认"
+        case .compact: return "紧凑"
+        case .balanced: return "均衡"
+        case .spacious: return "宽裕"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = ContextCompactPresetId(rawValue: raw) ?? .nativeDefault
+    }
+}
+
+public enum ContextSyncStatus: String, Codable, Sendable, Equatable, CaseIterable {
+    case nativeDefault = "native_default"
+    case synced = "synced"
+    case pendingApply = "pending_apply"
+    case conflictPreexisting = "conflict_preexisting"
+    case driftedExternalEdit = "drifted_external_edit"
+    case envOverridden = "env_overridden"
+    case observeOnly = "observe_only"
+    case error = "error"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = ContextSyncStatus(rawValue: raw) ?? .nativeDefault
+    }
+}
+
+public enum CompactionTriggerSource: String, Codable, Sendable, Equatable, CaseIterable {
+    case manual = "manual"
+    case harnessNative = "harness_native"
+    case vigilAuto = "vigil_auto"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = CompactionTriggerSource(rawValue: raw) ?? .harnessNative
+    }
+}
+
+public struct AutoCompactReceipt: Codable, Sendable, Equatable {
+    public let triggerSource: CompactionTriggerSource
+    public let tokensBefore: Int
+    public let tokensAfter: Int
+    public let reclaimedTokens: Int
+    public let reclaimedRatio: Double
+    public let completedAt: Double
+
+    public init(
+        triggerSource: CompactionTriggerSource = .vigilAuto,
+        tokensBefore: Int = 0,
+        tokensAfter: Int = 0,
+        reclaimedTokens: Int? = nil,
+        reclaimedRatio: Double? = nil,
+        completedAt: Double = 0
+    ) {
+        self.triggerSource = triggerSource
+        self.tokensBefore = tokensBefore
+        self.tokensAfter = tokensAfter
+        let computedReclaimed = max(0, tokensBefore - tokensAfter)
+        self.reclaimedTokens = reclaimedTokens ?? computedReclaimed
+        self.reclaimedRatio = reclaimedRatio ?? (tokensBefore > 0 ? Double(computedReclaimed) / Double(tokensBefore) : 0)
+        self.completedAt = completedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case triggerSource, tokensBefore, tokensAfter, reclaimedTokens, reclaimedRatio, completedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        triggerSource = container.tolerant(CompactionTriggerSource.self, forKey: .triggerSource) ?? .vigilAuto
+        tokensBefore = container.tolerant(Int.self, forKey: .tokensBefore) ?? 0
+        tokensAfter = container.tolerant(Int.self, forKey: .tokensAfter) ?? 0
+        let computedReclaimed = max(0, tokensBefore - tokensAfter)
+        reclaimedTokens = container.tolerant(Int.self, forKey: .reclaimedTokens) ?? computedReclaimed
+        reclaimedRatio = container.tolerant(Double.self, forKey: .reclaimedRatio)
+            ?? (tokensBefore > 0 ? Double(computedReclaimed) / Double(tokensBefore) : 0)
+        completedAt = container.tolerant(Double.self, forKey: .completedAt) ?? 0
+    }
+}
+
+public struct ContextPolicyPresetPreview: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { preset.rawValue }
+    public let preset: ContextCompactPresetId
+    public let label: String
+    public let targetTokens: Int?
+    public let targetRatio: Double?
+    public let summary: String
+
+    public init(
+        preset: ContextCompactPresetId = .nativeDefault,
+        label: String? = nil,
+        targetTokens: Int? = nil,
+        targetRatio: Double? = nil,
+        summary: String = ""
+    ) {
+        self.preset = preset
+        self.label = label ?? preset.displayTitle
+        self.targetTokens = targetTokens
+        self.targetRatio = targetRatio
+        self.summary = summary
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case preset, label, targetTokens, targetRatio, summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedPreset = container.tolerant(ContextCompactPresetId.self, forKey: .preset) ?? .nativeDefault
+        preset = decodedPreset
+        label = container.tolerant(String.self, forKey: .label) ?? decodedPreset.displayTitle
+        targetTokens = container.tolerant(Int.self, forKey: .targetTokens)
+        targetRatio = container.tolerant(Double.self, forKey: .targetRatio)
+        summary = container.tolerant(String.self, forKey: .summary) ?? ""
+    }
+}
+
+public struct AgentContextPolicyView: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { sourceId }
+    public let sourceId: String
+    public let displayName: String
+    public let capabilityTier: AgentContextCapabilityTier
+    public let installed: Bool
+    public let selectedPreset: ContextCompactPresetId
+    public let headlessPreset: ContextCompactPresetId?
+    public let modelLabel: String?
+    public let modelPhysicalWindow: Int?
+    public let harnessEffectiveWindow: Int?
+    public let configuredCeiling: Int?
+    public let nativeAutoCompactTokens: Int?
+    public let effectiveAutoCompactTokens: Int?
+    public let effectiveAutoCompactRatio: Double?
+    public let headlessAutoCompactTokens: Int?
+    public let headlessAutoCompactRatio: Double?
+    public let syncStatus: ContextSyncStatus
+    public let configPath: String?
+    public let externalValueSummary: String?
+    public let canResetToBackup: Bool
+    public let statusNote: String?
+    public let limitExplanation: String?
+    public let presetPreviews: [ContextPolicyPresetPreview]
+
+    public init(
+        sourceId: String = "",
+        displayName: String = "",
+        capabilityTier: AgentContextCapabilityTier = .observeOnly,
+        installed: Bool = false,
+        selectedPreset: ContextCompactPresetId = .nativeDefault,
+        headlessPreset: ContextCompactPresetId? = nil,
+        modelLabel: String? = nil,
+        modelPhysicalWindow: Int? = nil,
+        harnessEffectiveWindow: Int? = nil,
+        configuredCeiling: Int? = nil,
+        nativeAutoCompactTokens: Int? = nil,
+        effectiveAutoCompactTokens: Int? = nil,
+        effectiveAutoCompactRatio: Double? = nil,
+        headlessAutoCompactTokens: Int? = nil,
+        headlessAutoCompactRatio: Double? = nil,
+        syncStatus: ContextSyncStatus = .nativeDefault,
+        configPath: String? = nil,
+        externalValueSummary: String? = nil,
+        canResetToBackup: Bool = false,
+        statusNote: String? = nil,
+        limitExplanation: String? = nil,
+        presetPreviews: [ContextPolicyPresetPreview] = []
+    ) {
+        self.sourceId = sourceId
+        self.displayName = displayName
+        self.capabilityTier = capabilityTier
+        self.installed = installed
+        self.selectedPreset = selectedPreset
+        self.headlessPreset = headlessPreset
+        self.modelLabel = modelLabel
+        self.modelPhysicalWindow = modelPhysicalWindow
+        self.harnessEffectiveWindow = harnessEffectiveWindow
+        self.configuredCeiling = configuredCeiling
+        self.nativeAutoCompactTokens = nativeAutoCompactTokens
+        self.effectiveAutoCompactTokens = effectiveAutoCompactTokens
+        self.effectiveAutoCompactRatio = effectiveAutoCompactRatio
+        self.headlessAutoCompactTokens = headlessAutoCompactTokens
+        self.headlessAutoCompactRatio = headlessAutoCompactRatio
+        self.syncStatus = syncStatus
+        self.configPath = configPath
+        self.externalValueSummary = externalValueSummary
+        self.canResetToBackup = canResetToBackup
+        self.statusNote = statusNote
+        self.limitExplanation = limitExplanation
+        self.presetPreviews = presetPreviews
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sourceId, displayName, capabilityTier, installed, selectedPreset, headlessPreset
+        case modelLabel, modelPhysicalWindow, harnessEffectiveWindow, configuredCeiling
+        case nativeAutoCompactTokens, effectiveAutoCompactTokens, effectiveAutoCompactRatio
+        case headlessAutoCompactTokens, headlessAutoCompactRatio
+        case syncStatus, configPath, externalValueSummary, canResetToBackup
+        case statusNote, limitExplanation, presetPreviews
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sourceId = container.tolerant(String.self, forKey: .sourceId) ?? ""
+        displayName = container.tolerant(String.self, forKey: .displayName) ?? sourceId
+        capabilityTier = container.tolerant(AgentContextCapabilityTier.self, forKey: .capabilityTier) ?? .observeOnly
+        installed = container.tolerant(Bool.self, forKey: .installed) ?? false
+        selectedPreset = container.tolerant(ContextCompactPresetId.self, forKey: .selectedPreset) ?? .nativeDefault
+        headlessPreset = container.tolerant(ContextCompactPresetId.self, forKey: .headlessPreset)
+        modelLabel = container.tolerant(String.self, forKey: .modelLabel)
+        modelPhysicalWindow = container.tolerant(Int.self, forKey: .modelPhysicalWindow)
+        harnessEffectiveWindow = container.tolerant(Int.self, forKey: .harnessEffectiveWindow)
+        configuredCeiling = container.tolerant(Int.self, forKey: .configuredCeiling)
+        nativeAutoCompactTokens = container.tolerant(Int.self, forKey: .nativeAutoCompactTokens)
+        effectiveAutoCompactTokens = container.tolerant(Int.self, forKey: .effectiveAutoCompactTokens)
+        effectiveAutoCompactRatio = container.tolerant(Double.self, forKey: .effectiveAutoCompactRatio)
+        headlessAutoCompactTokens = container.tolerant(Int.self, forKey: .headlessAutoCompactTokens)
+        headlessAutoCompactRatio = container.tolerant(Double.self, forKey: .headlessAutoCompactRatio)
+        syncStatus = container.tolerant(ContextSyncStatus.self, forKey: .syncStatus) ?? .nativeDefault
+        configPath = container.tolerant(String.self, forKey: .configPath)
+        externalValueSummary = container.tolerant(String.self, forKey: .externalValueSummary)
+        canResetToBackup = container.tolerant(Bool.self, forKey: .canResetToBackup) ?? false
+        statusNote = container.tolerant(String.self, forKey: .statusNote)
+        limitExplanation = container.tolerant(String.self, forKey: .limitExplanation)
+        presetPreviews = container.lossyArray(ContextPolicyPresetPreview.self, forKey: .presetPreviews)
+    }
+}
+
+public struct ContextPolicySnapshot: Codable, Sendable, Equatable {
+    public let schemaVersion: Int
+    public let updatedAt: Double
+    public let headlessDefaultPreset: ContextCompactPresetId
+    public let headlessDefaultSummary: String
+    public let agents: [AgentContextPolicyView]
+    public let observeOnlySourceIds: [String]
+
+    public init(
+        schemaVersion: Int = 1,
+        updatedAt: Double = 0,
+        headlessDefaultPreset: ContextCompactPresetId = .balanced,
+        headlessDefaultSummary: String = "",
+        agents: [AgentContextPolicyView] = [],
+        observeOnlySourceIds: [String] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.updatedAt = updatedAt
+        self.headlessDefaultPreset = headlessDefaultPreset
+        self.headlessDefaultSummary = headlessDefaultSummary
+        self.agents = agents
+        self.observeOnlySourceIds = observeOnlySourceIds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, updatedAt, headlessDefaultPreset, headlessDefaultSummary, agents, observeOnlySourceIds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = container.tolerant(Int.self, forKey: .schemaVersion) ?? 1
+        updatedAt = container.tolerant(Double.self, forKey: .updatedAt) ?? 0
+        headlessDefaultPreset = container.tolerant(ContextCompactPresetId.self, forKey: .headlessDefaultPreset) ?? .balanced
+        headlessDefaultSummary = container.tolerant(String.self, forKey: .headlessDefaultSummary) ?? ""
+        agents = container.lossyArray(AgentContextPolicyView.self, forKey: .agents)
+        observeOnlySourceIds = container.lossyArray(String.self, forKey: .observeOnlySourceIds)
     }
 }
 
@@ -4570,8 +4924,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let historicalTrap: HistoricalTrapMatch?
     /// 0-Token 异常/静默停机归因。旧版 daemon 或正常完成不发该字段 → nil。
     public let stopAttribution: StopAttribution?
-    /// Multica 需求上下文。旧版 daemon 不发该字段 → nil。
-    public let multicaIssue: MulticaIssueContext?
+    /// 外部无头任务上下文。旧版 daemon 不发该字段 → nil。
+    public let externalTask: ExternalTaskContext?
     /// 本波次是否已有「落地」的 AI 解读（DeepSeek 叙事）。
     /// - `true`：`title` / `summary` / `decisionNote` 是 AI 产出的真实解读；
     /// - `false` / `nil`：仍是 0-Token 本地模式（旧版 daemon 完全不发该字段），
@@ -4599,6 +4953,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let primarySourcePath: String?
     /// Milestone 6: 多导联因果拓扑树与跨 Agent 验真报告。旧版 daemon 不发该字段 → nil。
     public let topology: AgentTopologyTree?
+    /// 回合收尾自动整理上下文的减负回执（仅投影渲染，旧版 daemon 不发 → nil）。
+    public let autoCompactReceipt: AutoCompactReceipt?
 
     private enum CodingKeys: String, CodingKey {
         case id, mode, title, summary, decisionNote, userPrompt, agentTypes, orchestratorAgentType
@@ -4610,13 +4966,18 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         case timeline, codeChanges, subagents, currentStepStartedAt, currentStepLabel
         case activeAlertBanner, liveProgressNote, planSteps, deliveryReceipt, activeGuardrail
         case fileConflicts, handoffSummary, policyViolations, historicalTrap, stopAttribution
-        case multicaIssue, liveTelemetry, sessionHygiene, silentRisk, checkpoint
+        case externalTask, liveTelemetry, sessionHygiene, silentRisk, checkpoint
         case executionSurface, pendingHeadlessSteering, steeringCapabilities, worktreeMeta
-        case siblingWorktreeOverlaps, primarySourcePath, topology
+        case siblingWorktreeOverlaps, primarySourcePath, topology, autoCompactReceipt
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case multicaIssue
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyContainer = try? decoder.container(keyedBy: LegacyCodingKeys.self)
         id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
         mode = container.tolerant(WorkWaveMode.self, forKey: .mode) ?? .singleTurn
         title = container.tolerant(String.self, forKey: .title) ?? ""
@@ -4669,7 +5030,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         historicalTrap = container.tolerant(HistoricalTrapMatch.self, forKey: .historicalTrap)
         // 0-Token 异常/静默停机归因，旧版 daemon 或正常完成不发 → nil。
         stopAttribution = container.tolerant(StopAttribution.self, forKey: .stopAttribution)
-        multicaIssue = container.tolerant(MulticaIssueContext.self, forKey: .multicaIssue)
+        externalTask = container.tolerant(ExternalTaskContext.self, forKey: .externalTask)
+            ?? legacyContainer?.tolerant(ExternalTaskContext.self, forKey: .multicaIssue)
         liveTelemetry = container.tolerant(WaveLiveTelemetry.self, forKey: .liveTelemetry)
         sessionHygiene = container.tolerant(SessionHygieneReport.self, forKey: .sessionHygiene)
         silentRisk = container.tolerant(SilentRiskReport.self, forKey: .silentRisk)
@@ -4681,10 +5043,11 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         siblingWorktreeOverlaps = container.lossyOptionalArray(SiblingWorktreeOverlap.self, forKey: .siblingWorktreeOverlaps)
         primarySourcePath = container.tolerant(String.self, forKey: .primarySourcePath)
         topology = container.tolerant(AgentTopologyTree.self, forKey: .topology)
+        autoCompactReceipt = container.tolerant(AutoCompactReceipt.self, forKey: .autoCompactReceipt)
     }
 
     public var isHeadlessOrchestrated: Bool {
-        executionSurface == .headlessOrchestrated || multicaIssue != nil
+        executionSurface == .headlessOrchestrated || externalTask != nil
     }
 
     public var canSoftInjectSteering: Bool {
@@ -4841,7 +5204,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             policyViolations: policyViolations,
             historicalTrap: historicalTrap,
             stopAttribution: stopAttribution,
-            multicaIssue: multicaIssue,
+            externalTask: externalTask,
             hasAiNarrative: hasAiNarrative,
             liveTelemetry: liveTelemetry,
             sessionHygiene: sessionHygiene,
@@ -4853,7 +5216,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             worktreeMeta: worktreeMeta,
             siblingWorktreeOverlaps: siblingWorktreeOverlaps,
             primarySourcePath: primarySourcePath,
-            topology: topology
+            topology: topology,
+            autoCompactReceipt: autoCompactReceipt
         )
     }
 
@@ -4902,7 +5266,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         policyViolations: [PolicyViolationItem]?,
         historicalTrap: HistoricalTrapMatch?,
         stopAttribution: StopAttribution?,
-        multicaIssue: MulticaIssueContext?,
+        externalTask: ExternalTaskContext?,
         hasAiNarrative: Bool?,
         liveTelemetry: WaveLiveTelemetry? = nil,
         sessionHygiene: SessionHygieneReport? = nil,
@@ -4914,7 +5278,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         worktreeMeta: WorktreeMeta? = nil,
         siblingWorktreeOverlaps: [SiblingWorktreeOverlap]? = nil,
         primarySourcePath: String? = nil,
-        topology: AgentTopologyTree? = nil
+        topology: AgentTopologyTree? = nil,
+        autoCompactReceipt: AutoCompactReceipt? = nil
     ) {
         self.id = id
         self.mode = mode
@@ -4960,7 +5325,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         self.policyViolations = policyViolations
         self.historicalTrap = historicalTrap
         self.stopAttribution = stopAttribution
-        self.multicaIssue = multicaIssue
+        self.externalTask = externalTask
         self.hasAiNarrative = hasAiNarrative
         self.liveTelemetry = liveTelemetry
         self.sessionHygiene = sessionHygiene
@@ -4973,6 +5338,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         self.siblingWorktreeOverlaps = siblingWorktreeOverlaps
         self.primarySourcePath = primarySourcePath
         self.topology = topology
+        self.autoCompactReceipt = autoCompactReceipt
     }
 }
 
@@ -5476,15 +5842,15 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
     public let activeConflictPrompt: String?
     /// v1.3：工作区只读 Git 实况摘要。旧版 daemon 不发 → nil。
     public let gitSummary: WorkspaceGitSummary?
-    /// Multica 需求上下文。旧版 daemon 不发 → nil。
-    public let multicaRequirement: MulticaIssueContext?
+    /// 外部无头任务需求上下文。旧版 daemon 不发 → nil。
+    public let externalTaskRequirement: ExternalTaskContext?
     /// Phase 6B: Worktree 隔离元数据。旧版 daemon 不发 → nil。
     public let worktreeMeta: WorktreeMeta?
     /// Phase 6B: 同仓兄弟 Worktree 触及相同文件的柔和提示列表。旧版 daemon 不发 → nil。
     public let siblingWorktreeOverlaps: [SiblingWorktreeOverlap]?
-    /// Multica 任务归属视角。旧版 daemon 不发 → nil。
-    public let ownership: MulticaOwnership?
-    /// Multica 任务归属人展示名。旧版 daemon 不发 → nil。
+    /// 外部任务归属视角。旧版 daemon 不发 → nil。
+    public let ownership: ExternalTaskOwnership?
+    /// 外部任务归属人展示名。旧版 daemon 不发 → nil。
     public let ownerName: String?
 
     public init(
@@ -5505,10 +5871,10 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         fileConflicts: [FileConflictDetail]? = nil,
         activeConflictPrompt: String? = nil,
         gitSummary: WorkspaceGitSummary? = nil,
-        multicaRequirement: MulticaIssueContext? = nil,
+        externalTaskRequirement: ExternalTaskContext? = nil,
         worktreeMeta: WorktreeMeta? = nil,
         siblingWorktreeOverlaps: [SiblingWorktreeOverlap]? = nil,
-        ownership: MulticaOwnership? = nil,
+        ownership: ExternalTaskOwnership? = nil,
         ownerName: String? = nil
     ) {
         self.id = id
@@ -5528,7 +5894,7 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         self.fileConflicts = fileConflicts
         self.activeConflictPrompt = activeConflictPrompt
         self.gitSummary = gitSummary
-        self.multicaRequirement = multicaRequirement
+        self.externalTaskRequirement = externalTaskRequirement
         self.worktreeMeta = worktreeMeta
         self.siblingWorktreeOverlaps = siblingWorktreeOverlaps
         self.ownership = ownership
@@ -5539,12 +5905,17 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         case id, projectName, cwd, agentTypes, primarySessionId, isBusy, activeWorkerCount
         case totalSessionCount, health, lastActivityAt, headline, waves, steeringGuidance
         case activeAlertBanner, fileConflicts, activeConflictPrompt, gitSummary
-        case multicaRequirement, worktreeMeta, siblingWorktreeOverlaps
+        case externalTaskRequirement, worktreeMeta, siblingWorktreeOverlaps
         case ownership, ownerName
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case multicaRequirement
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyContainer = try? decoder.container(keyedBy: LegacyCodingKeys.self)
         let decodedCwd = container.tolerant(String.self, forKey: .cwd) ?? ""
         id = container.tolerant(String.self, forKey: .id) ?? decodedCwd
         cwd = decodedCwd
@@ -5564,15 +5935,51 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         fileConflicts = container.tolerant([FileConflictDetail].self, forKey: .fileConflicts)
         activeConflictPrompt = container.tolerant(String.self, forKey: .activeConflictPrompt)
         gitSummary = container.tolerant(WorkspaceGitSummary.self, forKey: .gitSummary)
-        multicaRequirement = container.tolerant(MulticaIssueContext.self, forKey: .multicaRequirement)
+        externalTaskRequirement = container.tolerant(ExternalTaskContext.self, forKey: .externalTaskRequirement)
+            ?? legacyContainer?.tolerant(ExternalTaskContext.self, forKey: .multicaRequirement)
         worktreeMeta = container.tolerant(WorktreeMeta.self, forKey: .worktreeMeta)
         siblingWorktreeOverlaps = container.lossyOptionalArray(SiblingWorktreeOverlap.self, forKey: .siblingWorktreeOverlaps)
-        ownership = container.tolerant(MulticaOwnership.self, forKey: .ownership)
+        ownership = container.tolerant(ExternalTaskOwnership.self, forKey: .ownership)
         ownerName = container.tolerant(String.self, forKey: .ownerName)
     }
 
-    public var isMulticaWorkspace: Bool {
-        id.hasPrefix("multica:") || multicaRequirement != nil
+    public static func isExternalTaskWorkspaceId(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("~"),
+              let colonIdx = trimmed.firstIndex(of: ":") else {
+            return false
+        }
+        let prefix = String(trimmed[..<colonIdx])
+        let rest = String(trimmed[trimmed.index(after: colonIdx)...])
+        guard !rest.isEmpty else { return false }
+        let reserved: Set<String> = ["session", "local", "file", "http", "https"]
+        guard !reserved.contains(prefix) else { return false }
+        guard (2...24).contains(prefix.count),
+              let first = prefix.first,
+              first.isASCII && first.isLowercase && first.isLetter else {
+            return false
+        }
+        return prefix.allSatisfy { ch in
+            ch.isASCII && ((ch.isLowercase && ch.isLetter) || ch.isNumber || ch == "-" || ch == "_")
+        }
+    }
+
+    public var externalTaskProvider: String? {
+        if let explicit = externalTaskRequirement?.resolvedProvider {
+            return explicit
+        }
+        guard Self.isExternalTaskWorkspaceId(id),
+              let colonIdx = id.firstIndex(of: ":") else {
+            return nil
+        }
+        let prefix = String(id[..<colonIdx])
+        return prefix == "task" ? nil : prefix
+    }
+
+    public var isExternalTaskWorkspace: Bool {
+        externalTaskRequirement != nil || Self.isExternalTaskWorkspaceId(id)
     }
 
     private static func fallbackProjectName(_ cwd: String) -> String {
@@ -6583,6 +6990,12 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         let deadline = expiresTimestampMs
         guard deadline > 0 else { return false }
         return now.timeIntervalSince1970 * 1000 >= deadline
+    }
+
+    /// 是否为 Vigil 内置门禁审批（如无窗 `git push`/`git commit` 防乱推护栏、高危命令/仓库规则门禁）：
+    /// 宿主原生界面里没有对应弹窗，必须由用户在 Vigil 中显式确认，绝不能因外部点击、失焦或免打扰自动消失。
+    public var requiresMandatoryConfirmation: Bool {
+        !isExpired() && (origin == .vigilPolicyHook || presentationMode == .policyGate)
     }
 
     /// 剩余可交互秒数（向上取整）；没有 expiresAt 时返回 nil。
@@ -9469,6 +9882,8 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
     public let abEvidenceSummary: String?
     public let abRecommendation: String?
     public let rulePinnedToTop: Bool?
+    public let customRuleDetected: Bool?
+    public let customRuleExcerpt: String?
 
     public init(
         sourceId: String,
@@ -9485,7 +9900,9 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         abRecommendation: String? = nil,
         recommended: Bool? = nil,
         recommendReason: String? = nil,
-        rulePinnedToTop: Bool? = nil
+        rulePinnedToTop: Bool? = nil,
+        customRuleDetected: Bool? = nil,
+        customRuleExcerpt: String? = nil
     ) {
         self.sourceId = sourceId
         self.enabled = enabled
@@ -9502,12 +9919,15 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         self.abEvidenceSummary = abEvidenceSummary
         self.abRecommendation = abRecommendation
         self.rulePinnedToTop = rulePinnedToTop
+        self.customRuleDetected = customRuleDetected
+        self.customRuleExcerpt = customRuleExcerpt
     }
 
     private enum CodingKeys: String, CodingKey {
         case sourceId, enabled, targetPath, rulePreview
         case recommended, recommendReason
         case abStatus, abVerdict, abSampleProgress, abBeforeComplianceRate, abComplianceRate, abNetBenefitScore, abEvidenceSummary, abRecommendation, rulePinnedToTop
+        case customRuleDetected, customRuleExcerpt
     }
 
     public init(from decoder: Decoder) throws {
@@ -9527,6 +9947,8 @@ public struct HarnessPlaybookAgentState: Codable, Sendable, Equatable, Identifia
         abEvidenceSummary = container.tolerant(String.self, forKey: .abEvidenceSummary)
         abRecommendation = container.tolerant(String.self, forKey: .abRecommendation)
         rulePinnedToTop = container.tolerant(Bool.self, forKey: .rulePinnedToTop)
+        customRuleDetected = container.tolerant(Bool.self, forKey: .customRuleDetected)
+        customRuleExcerpt = container.tolerant(String.self, forKey: .customRuleExcerpt)
     }
 }
 
@@ -9801,6 +10223,7 @@ public enum ManagedArtifactCategory: String, Codable, Sendable, Equatable, CaseI
     case handbookRule = "handbook_rule"
     case policyGuard = "policy_guard"
     case launchAgent = "launch_agent"
+    case contextPolicy = "context_policy"
     case legacyRule = "legacy_rule"
 
     public init(from decoder: Decoder) throws {
@@ -12502,7 +12925,7 @@ public enum GraduatableImmuneRuleId: String, Codable, Hashable, CaseIterable, Se
 
     public var displayTitle: String {
         switch self {
-        case .shadowLoopBreaker: return "重复报错拦截"
+        case .shadowLoopBreaker: return "重复报错止损"
         case .shadowUnverifiedStop: return "未测完拦截"
         case .shadowEvidenceTamper: return "危险改动确认"
         }
@@ -12515,7 +12938,12 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
     public var shadowUnverifiedStop: ImmuneRuleExecutionMode
     public var shadowEvidenceTamper: ImmuneRuleExecutionMode
 
-    public static let allShadow = ImmuneRuleModeMapDTO()
+    public static let `default` = ImmuneRuleModeMapDTO()
+    public static let allShadow = ImmuneRuleModeMapDTO(
+        shadowLoopBreaker: .shadow,
+        shadowUnverifiedStop: .shadow,
+        shadowEvidenceTamper: .shadow
+    )
 
     private enum CodingKeys: String, CodingKey {
         case shadowLoopBreaker = "shadow_loop_breaker"
@@ -12524,7 +12952,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
     }
 
     public init(
-        shadowLoopBreaker: ImmuneRuleExecutionMode = .shadow,
+        shadowLoopBreaker: ImmuneRuleExecutionMode = .softBlock,
         shadowUnverifiedStop: ImmuneRuleExecutionMode = .shadow,
         shadowEvidenceTamper: ImmuneRuleExecutionMode = .shadow
     ) {
@@ -12535,23 +12963,23 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        shadowLoopBreaker = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowLoopBreaker) ?? .shadow
+        shadowLoopBreaker = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowLoopBreaker) ?? .softBlock
         shadowUnverifiedStop = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowUnverifiedStop) ?? .shadow
         shadowEvidenceTamper = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowEvidenceTamper) ?? .shadow
     }
 
     public init(fromWireObject dict: [String: Any]) {
-        func mode(for key: String) -> ImmuneRuleExecutionMode {
+        func mode(for key: String, fallback: ImmuneRuleExecutionMode) -> ImmuneRuleExecutionMode {
             guard let raw = dict[key] as? String,
                   let parsed = ImmuneRuleExecutionMode(rawValue: raw) else {
-                return .shadow
+                return fallback
             }
             return parsed
         }
         self.init(
-            shadowLoopBreaker: mode(for: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue),
-            shadowUnverifiedStop: mode(for: GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue),
-            shadowEvidenceTamper: mode(for: GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue)
+            shadowLoopBreaker: mode(for: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue, fallback: .softBlock),
+            shadowUnverifiedStop: mode(for: GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue, fallback: .shadow),
+            shadowEvidenceTamper: mode(for: GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .shadow)
         )
     }
 
@@ -12718,6 +13146,7 @@ public enum IpcServerMessage: Sendable, Equatable {
         approvalAudit: ApprovalAuditSnapshot?,
         distilledObservability: DistilledObservabilitySnapshot? = nil,
         projectRetrospective: ProjectRetrospectiveSnapshot? = nil,
+        contextPolicy: ContextPolicySnapshot? = nil,
         ts: Double
     )
     case sessionUpdate(
@@ -12897,6 +13326,8 @@ public enum IpcServerMessage: Sendable, Equatable {
         mode: String,
         error: String? = nil
     )
+    /// 上下文容量与自动整理策略快照。
+    case contextPolicySnapshot(ContextPolicySnapshot)
 }
 
 extension IpcServerMessage: Decodable {
@@ -12906,7 +13337,7 @@ extension IpcServerMessage: Decodable {
         case assetCandidates, lastDecision, agentSources, lastResult
         case rejectedCandidates, distillPolicy, migrationNotice
         case legacyAuditFindings, idleBudgetStatus, liveDistillPrompts, unreadCandidateCount, unreadCandidateIds
-        case distilledObservability, projectRetrospective
+        case distilledObservability, projectRetrospective, contextPolicy
         case candidateId, review, error
         case harnessWorkshop, workshop
         case managedArtifacts, snapshot, lastActionMessage, lastActionOk, lastAdoptedAssetId
@@ -12936,6 +13367,7 @@ extension IpcServerMessage: Decodable {
             let approvalAudit = container.tolerant(ApprovalAuditSnapshot.self, forKey: .approvalAudit)
             let distilledObservability = (try? container.decodeIfPresent(DistilledObservabilitySnapshot.self, forKey: .distilledObservability)) ?? nil
             let projectRetrospective = container.tolerant(ProjectRetrospectiveSnapshot.self, forKey: .projectRetrospective)
+            let contextPolicy = container.tolerant(ContextPolicySnapshot.self, forKey: .contextPolicy)
             // Note: TS `snapshot` may also carry optional `assetCandidates` and `llmConfig`
             // (already pushed via dedicated `asset_candidates_update` / `llm_config_snapshot` messages).
             self = .snapshot(
@@ -12950,6 +13382,7 @@ extension IpcServerMessage: Decodable {
                 approvalAudit: approvalAudit,
                 distilledObservability: distilledObservability,
                 projectRetrospective: projectRetrospective,
+                contextPolicy: contextPolicy,
                 ts: ts
             )
         case "session_update":
@@ -13274,6 +13707,10 @@ extension IpcServerMessage: Decodable {
                 mode: mode,
                 error: error
             )
+        case "context_policy_snapshot":
+            let snapshot = container.tolerant(ContextPolicySnapshot.self, forKey: .snapshot)
+                ?? ContextPolicySnapshot()
+            self = .contextPolicySnapshot(snapshot)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -13339,23 +13776,25 @@ public enum IpcClientMessage: Sendable, Encodable {
         agyIslandQuestionReplyEnabled: Bool? = nil,
         immuneRuleModes: [String: String]? = nil
     )
-    /// Phase 5 (S4): 向无窗托管会话排队一条实时纠偏或急停指令。
+    /// Phase 5 (S4): 向无窗托管会话排队一条实时纠偏或急停指令（可选附带本地图片路径，最多 8 张）。
     case headlessSteerEnqueue(
         requestId: String,
         cwd: String,
         sessionId: String?,
         mode: HeadlessSteeringMode,
-        message: String
+        message: String,
+        attachments: [String]? = nil
     )
     /// Phase 5 (S4) / 6A: 撤回排队中的实时纠偏指令（可选按 sessionId 精准定位）。
     case headlessSteerClear(requestId: String, cwd: String, sessionId: String? = nil)
-    /// Phase 5 (S4): 任务结束后直接向外部编排平台回写评论唤醒重跑。
+    /// Phase 5 (S4): 任务结束后直接向外部编排平台回写评论唤醒重跑（可选附带本地图片路径，最多 8 张）。
     case orchestratorPostComment(
         requestId: String,
         provider: String,
         issueId: String,
         cwd: String?,
-        content: String
+        content: String,
+        attachments: [String]? = nil
     )
     /// 刷新审批决策审计记录与活跃会话同类放行规则。
     case approvalAuditRefresh
@@ -13549,6 +13988,19 @@ public enum IpcClientMessage: Sendable, Encodable {
         contextFillRatio: Double? = nil,
         traceId: String? = nil
     )
+    /// 查询上下文容量与自动整理策略快照。
+    case contextPolicyGet
+    /// 更新后台无头工单默认预设或指定工具的自动整理预设。
+    case contextPolicyUpdate(
+        target: String,
+        sourceId: String? = nil,
+        preset: ContextCompactPresetId,
+        forceTakeover: Bool? = nil
+    )
+    /// 将指定工具的上下文整理配置还原至接管前原值备份。
+    case contextPolicyResetAgent(sourceId: String)
+    /// 保留指定工具的外部手动修改值并重新对齐状态。
+    case contextPolicyAdoptExternal(sourceId: String)
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -13564,7 +14016,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case files, exclude, forbidPattern, protectPath, ignoreCommentLines, severity, fixHint
         case whenModified, requireVerify, label, verifyHint
         case kind, agent, projectName, title, detail, command
-        case message, provider, issueId, content
+        case message, provider, issueId, content, attachments
         case channelId
         case repoRoot, baseRef, branchSlug, targetDir, worktreePath, mainRepoRoot, branch, strategy
         case deleteBranch
@@ -13576,6 +14028,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case traceId, feedback, note
         case windowDays, sinceDays
         case turns, durationMs, contextFillRatio
+        case sourceId, preset, forceTakeover
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -13661,13 +14114,16 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(coldCacheAlertEnabled, forKey: .coldCacheAlertEnabled)
             try container.encodeIfPresent(agyIslandQuestionReplyEnabled, forKey: .agyIslandQuestionReplyEnabled)
             try container.encodeIfPresent(immuneRuleModes, forKey: .immuneRuleModes)
-        case let .headlessSteerEnqueue(requestId, cwd, sessionId, mode, message):
+        case let .headlessSteerEnqueue(requestId, cwd, sessionId, mode, message, attachments):
             try container.encode("headless_steer_enqueue", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(cwd, forKey: .cwd)
             try container.encodeIfPresent(sessionId, forKey: .sessionId)
             try container.encode(mode, forKey: .mode)
             try container.encode(message, forKey: .message)
+            if let attachments, !attachments.isEmpty {
+                try container.encode(attachments, forKey: .attachments)
+            }
         case let .headlessSteerClear(requestId, cwd, sessionId):
             try container.encode("headless_steer_clear", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
@@ -13676,13 +14132,16 @@ public enum IpcClientMessage: Sendable, Encodable {
                !trimmedSessionId.isEmpty {
                 try container.encode(trimmedSessionId, forKey: .sessionId)
             }
-        case let .orchestratorPostComment(requestId, provider, issueId, cwd, content):
+        case let .orchestratorPostComment(requestId, provider, issueId, cwd, content, attachments):
             try container.encode("orchestrator_post_comment", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(provider, forKey: .provider)
             try container.encode(issueId, forKey: .issueId)
             try container.encodeIfPresent(cwd, forKey: .cwd)
             try container.encode(content, forKey: .content)
+            if let attachments, !attachments.isEmpty {
+                try container.encode(attachments, forKey: .attachments)
+            }
         case .approvalAuditRefresh:
             try container.encode("approval_audit_refresh", forKey: .type)
         case let .revokeAlwaysAllowRule(sessionId, ruleKey, clearAll):
@@ -13952,6 +14411,20 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(durationMs, forKey: .durationMs)
             try container.encodeIfPresent(contextFillRatio, forKey: .contextFillRatio)
             try container.encodeIfPresent(traceId, forKey: .traceId)
+        case .contextPolicyGet:
+            try container.encode("context_policy_get", forKey: .type)
+        case let .contextPolicyUpdate(target, sourceId, preset, forceTakeover):
+            try container.encode("context_policy_update", forKey: .type)
+            try container.encode(target, forKey: .target)
+            try container.encodeIfPresent(sourceId, forKey: .sourceId)
+            try container.encode(preset, forKey: .preset)
+            try container.encodeIfPresent(forceTakeover, forKey: .forceTakeover)
+        case let .contextPolicyResetAgent(sourceId):
+            try container.encode("context_policy_reset_agent", forKey: .type)
+            try container.encode(sourceId, forKey: .sourceId)
+        case let .contextPolicyAdoptExternal(sourceId):
+            try container.encode("context_policy_adopt_external", forKey: .type)
+            try container.encode(sourceId, forKey: .sourceId)
         }
     }
 }

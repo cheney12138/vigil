@@ -38,6 +38,7 @@ const VALID_CATEGORIES: ReadonlySet<ManagedArtifactCategory> = new Set([
   'policy_guard',
   'launch_agent',
   'legacy_rule',
+  'context_policy',
 ]);
 
 export function createEmptyManifest(updatedAt = 0): VigilManifestFile {

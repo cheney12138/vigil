@@ -137,12 +137,12 @@ flowchart LR
 ### Milestone 8（v0.2.2 · 收口减法与实机验证）：极简 UI 瘦身 + 14 天影子免疫转正 + 无头任务去耦合
 **目标**：先做狠减法、稳住现有内核，不急于堆砌新面板；用真实 14 天影子账本跑通零误报免疫转正闭环。
 
-- [ ] **8.1 设置面板信息架构大瘦身（7 Tab → 4 直觉分区）**
-  - 移除重型浏览器前进/后退历史栏等过度设计，收拢为「灵动岛与提醒 / 安全拦截与撤销 / 省时与清理 / 工具接入」4 个直觉分区；已冻结的离线经验复盘工作台退居次级折叠入口。
-- [ ] **8.2 14 天实机影子账本验收与免疫转正**
-  - 基于 `v0.2.1.1` 校准后的词法扫描与报错指纹逻辑，在真实多宿主开发中验证 `loop_breaker`、`unverified_stop_gate`、`evidence_tamper_guard` 达到近零误报并开放平稳转正体验。
-- [ ] **8.3 无头任务接口通用化（去 Multica 硬编码）**
-  - 在领域层提炼通用 `ExternalTaskContext`（支持工单号、无头运行标识与审批回传），`Multica` 下沉为可选薄适配器，为后续接入 Linear / GitHub Issues / 定时自动化铺路。
+- [x] **8.1 设置面板信息架构大瘦身（7 Tab → 4 直觉分区）**
+  - 移除重型浏览器前进/后退历史栏等过度设计，收拢为「灵动岛与提醒 / 安全与防浪费拦截 / 省时与规则清理 / 工具与运行」4 个直觉分区与底栏「关于与卸载」；合并重复报错护栏、压平双层 Tab、补齐全部可点击说明气泡、已冻结的离线经验复盘工作台退居次级折叠入口。
+- [ ] **8.2 14 天实机影子账本验收与免疫转正**（代码收口已完成，14 天自然实机观察中）
+  - 已完成 `shadow_loop_breaker` 2-tier 双轨合并默认转正与 `shadow_unverified_stop` 60 秒过早定性 `inconclusive` 缺陷修复（延长至 30 分钟）；后续随日常多宿主开发持续沉淀 `unverified_stop_gate`、`evidence_tamper_guard` 近零误报样本并验收平稳转正体验。
+- [x] **8.3 无头任务接口通用化（去 Multica 硬编码）**
+  - 在领域层与端口层提炼完全平台无关的 `ExternalTaskContext`、`ExternalTaskProviderParser` 与 `ExternalTaskResolverPort`（`src/domain/` 与 `src/ports/` 实现 0 处 `Multica` 硬编码并由单测守卫锁死）；`Multica` 下沉为可选薄适配器（`src/adapters/multica/provider.ts` + `issue-resolver.ts` + `multica-bridge.ts`，支持 `VIGIL_DISABLE_MULTICA_ADAPTER=1` 关闭），macOS 客户端支持新旧协议双键解码、动态平台文案与外部任务评论 `⌘V` 图片附件透传。
 
 ---
 

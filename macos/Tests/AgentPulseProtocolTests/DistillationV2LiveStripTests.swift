@@ -111,7 +111,7 @@ final class DistillationV2LiveStripTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: nil,
             silentRisk: silentRisk,
             executionSurface: .interactive,

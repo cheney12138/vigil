@@ -33,6 +33,8 @@ export interface AntigravityConversationMeta {
   readonly isRunning: boolean;
   readonly lastModifiedAt: number;
   readonly parentConversationId?: string;
+  /** AGY Swarm / 具名代理角色名（来自 `agent_name` 列，旧版库缺失时为 undefined）。 */
+  readonly agentName?: string;
 }
 
 export interface AntigravityDbReaderOptions {
@@ -85,6 +87,7 @@ function asFiniteNumber(value: unknown): number | undefined {
  */
 export function parseAntigravityTimestamp(value: unknown): number {
   if (typeof value === 'number' && Number.isFinite(value)) {
+    if (value <= 0) return 0;
     return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
   }
   const text = asString(value)?.trim();
@@ -96,7 +99,7 @@ export function parseAntigravityTimestamp(value: unknown): number {
     .replace(/([+-]\d{2}:\d{2})$/, '$1');
   const withZone = /[Zz]$|[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : `${normalized}Z`;
   const parsed = Date.parse(withZone);
-  return Number.isFinite(parsed) ? parsed : 0;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 /**
@@ -156,6 +159,7 @@ function toMeta(row: SqlRow): AntigravityConversationMeta | undefined {
 
   const status = asString(row['status']) ?? '';
   const parentConversationId = asString(row['parent_conversation_id']) ?? '';
+  const agentName = asString(row['agent_name'])?.trim() ?? '';
   return {
     conversationId,
     title: asString(row['title']) ?? '',
@@ -164,6 +168,7 @@ function toMeta(row: SqlRow): AntigravityConversationMeta | undefined {
     isRunning: isAntigravityRunning(status, row['not_fully_idle']),
     lastModifiedAt: parseAntigravityTimestamp(row['last_modified_time']),
     ...(parentConversationId.length === 0 ? {} : { parentConversationId }),
+    ...(agentName.length === 0 ? {} : { agentName }),
   };
 }
 
@@ -204,13 +209,26 @@ export function readAntigravityConversations(
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
+    const tableInfo = db
+      .prepare('PRAGMA table_info(conversation_summaries)')
+      .all() as readonly SqlRow[];
+    const hasAgentName = tableInfo.some((col) => asString(col['name']) === 'agent_name');
+    const selectColumns = [
+      'conversation_id',
+      'title',
+      'status',
+      'not_fully_idle',
+      'last_modified_time',
+      'workspace_uris',
+      'parent_conversation_id',
+      ...(hasAgentName ? ['agent_name'] : []),
+    ].join(', ');
     const statement = db.prepare(
       [
-        'SELECT conversation_id, title, status, not_fully_idle, last_modified_time,',
-        '       workspace_uris, parent_conversation_id',
+        `SELECT ${selectColumns}`,
         'FROM conversation_summaries',
         'WHERE killed = 0',
-        'ORDER BY last_modified_time DESC',
+        "ORDER BY (CASE WHEN status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1 THEN 1 ELSE 0 END) DESC, last_modified_time DESC",
         'LIMIT ?',
       ].join(' '),
     );

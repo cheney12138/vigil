@@ -23,6 +23,12 @@ import {
   readCodexDesktopThreads,
   type CodexDesktopThreadRecord,
 } from '../adapters/codex/index.js';
+import {
+  FsAgentContextSync,
+  FsAutoCompactStateStore,
+  FsContextPolicyStore,
+  FsHarnessWindowProbe,
+} from '../adapters/context-policy/index.js';
 import type { ProjectRetrospectiveSnapshot } from '../domain/distillation/retrospective-types.js';
 import { assembleFlightTimeline, buildFlightAnchorLabel } from '../domain/flight-recorder.js';
 import type {
@@ -36,7 +42,13 @@ import type {
   AssetDecisionResult,
   AssetExportKind,
   AssetWorkbenchSnapshot,
+  AutoCompactReceipt,
   CommandBaselineStats,
+  CompactionFact,
+  ContextCompactPresetId,
+  ContextPolicySnapshot,
+  ExternalTaskContext,
+  ExternalTaskProviderParser,
   FactEvent,
   FlightAnchorFactRange,
   FlightAnchorKind,
@@ -52,7 +64,9 @@ import type {
   PendingHeadlessSteeringSummary,
   PlanUpdatedFact,
   ProcessProbeResult,
+  ResolvedContextBudget,
   SemanticAnnotation,
+  SessionAutoCompactStatus,
   SessionProjection,
   WorkWave,
   WorkspaceSummary,
@@ -60,12 +74,28 @@ import type {
 import { buildStalledCommandDiagnosis, evaluateCommandSlo } from '../domain/command-slo.js';
 import { isNoiseFilePath } from '../domain/code-change-analyzer.js';
 import {
-  deriveMulticaContextFromFacts,
+  deriveExternalTaskContextFromFacts,
+  extractExternalTaskProviderFromWorkspaceId,
+  formatExternalTaskWorkspaceId,
+  getExternalTaskProviderById,
+  isExternalTaskWorkspaceId,
   isNoiseProjectSegment,
-  parseMulticaWorkdirPath,
+  parseExternalTaskWorkdirPath,
+  resetExternalTaskProviders,
   resolveProjectNameFromCwd,
-} from '../domain/multica.js';
-import { isHeadlessOrchestratedWorkdir } from '../domain/headless-control.js';
+} from '../domain/external-task.js';
+import {
+  buildAutoCompactReceipt,
+  normalizeContextAgentSource,
+  presetSpecForId,
+  recordAutoCompactAttempt,
+  resolveContextBudget,
+} from '../domain/context-policy.js';
+import {
+  detectExecutionSurface,
+  isHeadlessOrchestratedWorkdir,
+} from '../domain/headless-control.js';
+import { buildDeterministicTraceId } from '../domain/immune-trace.js';
 import {
   buildNotchPillState,
   buildWorkspaceSummaries,
@@ -126,19 +156,29 @@ import {
   peekHeadlessSteeringSync,
   persistGuardConfigFieldsSync,
 } from '../adapters/headless-steering/fs-steering-store.js';
-import { MulticaOrchestratorBridge } from '../adapters/orchestrator/multica-bridge.js';
+import {
+  createDefaultOrchestratorBridges,
+  registerDefaultExternalTaskProviders,
+} from './external-task-providers.js';
 import type {
+  AgentContextSyncPort,
   AgentSourceStatus,
   AgentSourceUsage,
   AssetReviewerPort,
   AssetWorkbenchPort,
+  AutoCompactStateStorePort,
+  BeaconCompactionPayload,
   BeaconEvent,
   ClientFocusState,
   ContextAblationPort,
+  ContextPolicyStorePort,
   CostAuditSnapshot,
+  ExternalTaskLookupInput,
+  ExternalTaskResolverPort,
   GitWorktreePort,
   GroundTruthPort,
   HandbookStorePort,
+  HarnessWindowProbePort,
   HarnessWorkshopSnapshot,
   HeadlessControlActionResult,
   HygieneSnoozeMode,
@@ -159,7 +199,6 @@ import type {
   LlmUsageSummary,
   ManagedAgentSourceId,
   ManagedArtifactRegistryPort,
-  MulticaIssueResolverPort,
   OrchestratorBridgePort,
   ProcessProbePort,
   ProjectRetrospectiveSynthesizerPort,
@@ -287,8 +326,8 @@ const FILE_DEFAULT_APPROVAL_DELAY_MS = 3_600;
 const COMMAND_DEFAULT_FIRST_PROBE_DELAY_MS = 2_800;
 const COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS = 1_500;
 const NATIVE_CONFIRM_REPROBE_INTERVAL_MS = 2_500;
-const MULTICA_REFRESH_TTL_MS = 90_000;
-const MULTICA_RETRY_COOLDOWN_MS = 30_000;
+const EXTERNAL_TASK_REFRESH_TTL_MS = 90_000;
+const EXTERNAL_TASK_RETRY_COOLDOWN_MS = 30_000;
 /** 无挂起交互请求且确定性投影非等待态时，waiting_user 超过 3 分钟即视作僵尸态并自动恢复/收口。 */
 const WAITING_USER_ZOMBIE_TIMEOUT_MS = 3 * 60 * 1000;
 
@@ -338,7 +377,7 @@ function enrichInteractionRequest(
   record: SessionRecord | undefined,
 ): InteractionRequest {
   const repoFromCommand = extractRepoNameFromCdCommand(request.command);
-  const issue = record?.multicaIssue;
+  const issue = record?.externalTask;
   let nextProjectName = request.projectName;
 
   if (issue !== undefined) {
@@ -726,8 +765,10 @@ export interface LiveDaemonOptions {
   readonly semanticJudge?: SemanticJudgePort;
   /** Delay before one-time v1->v2 migration scan on startup (default 2000ms). */
   readonly v2MigrationDelayMs?: number;
-  /** Optional read-only Multica Issue & hierarchy resolver. */
-  readonly multicaResolver?: MulticaIssueResolverPort;
+  /** Optional read-only external task resolvers (multi-provider). */
+  readonly externalTaskResolvers?: readonly ExternalTaskResolverPort[];
+  /** Optional override for external task provider parsers (defaults to built-in providers). */
+  readonly externalTaskProviders?: readonly ExternalTaskProviderParser[];
   /**
    * Optional zero-cost local cache lookup so previously requested narratives survive
    * daemon restarts without issuing any remote LLM calls.
@@ -798,8 +839,16 @@ export interface LiveDaemonOptions {
   readonly hygieneSnoozeStore?: HygieneSnoozeStorePort | null;
   /** Optional file path for the hygiene snooze store when `hygieneSnoozeStore` is not passed. */
   readonly hygieneSnoozeFilePath?: string;
-  /** Optional SourceRegistry for periodic `verifyAndRepairHooks()` checks. */
-  readonly sourceRegistry?: Pick<SourceRegistry, 'verifyAndRepairHooks'>;
+  /** Optional SourceRegistry for periodic `verifyAndRepairHooks()` checks and tailer wakes. */
+  readonly sourceRegistry?: Pick<SourceRegistry, 'verifyAndRepairHooks'> & {
+    readonly wakeTailer?: (sourceId: ManagedAgentSourceId) => void;
+  };
+  /** Optional wake hook invoked when a Beacon event (e.g. compact_end) needs immediate tailer refresh. */
+  readonly onWakeTailer?: (agentType: string, sessionPath?: string) => void;
+  readonly contextPolicyStore?: ContextPolicyStorePort;
+  readonly harnessWindowProbe?: HarnessWindowProbePort;
+  readonly agentContextSync?: AgentContextSyncPort;
+  readonly autoCompactStateStore?: AutoCompactStateStorePort;
   /** Optional override for periodic hook verification interval in ms (defaults to 5 minutes). */
   readonly verifyHooksIntervalMs?: number;
   readonly homeDir?: string;
@@ -850,6 +899,9 @@ export interface ManagedArtifactServicesOptions {
     items: readonly ManagedArtifactItem[],
     mode: ArtifactUninstallMode,
   ) => void;
+  readonly rollbackContextPolicyAgent?: (
+    sourceId: ManagedAgentSourceId,
+  ) => Promise<{ readonly ok: boolean; readonly message: string }>;
   readonly snapshotEnricher?: (snapshot: ManagedArtifactsSnapshot) => ManagedArtifactsSnapshot;
 }
 
@@ -979,6 +1031,9 @@ export function createManagedArtifactServices(
     ...(options.onArtifactsUninstalled === undefined
       ? {}
       : { onArtifactsUninstalled: options.onArtifactsUninstalled }),
+    ...(options.rollbackContextPolicyAgent === undefined
+      ? {}
+      : { rollbackContextPolicyAgent: options.rollbackContextPolicyAgent }),
     snapshotEnricher: options.snapshotEnricher ?? createArtifactEffectivenessEnricher(),
     uninstallHook: async (sourceId, hookOptions) => {
       try {
@@ -1171,9 +1226,20 @@ export class LiveDaemon {
   private readonly checkpointTracker: WaveCheckpointTracker | undefined;
   private readonly worktreeManager: GitWorktreePort;
   private readonly trapTracker: TrapLookupTracker | undefined;
+  private readonly immuneTraceStore: ImmuneTraceStorePort;
   private readonly immuneTraceCoordinator: ImmuneTraceCoordinator;
   private readonly footprintTracker: SessionFootprintTracker;
   private readonly hygieneSnoozeStore: HygieneSnoozeStorePort;
+  private readonly contextPolicyStore: ContextPolicyStorePort;
+  private readonly autoCompactStateStore: AutoCompactStateStorePort;
+  private readonly harnessWindowProbe: HarnessWindowProbePort;
+  private readonly agentContextSync: AgentContextSyncPort;
+  private latestContextPolicySnapshot: ContextPolicySnapshot | undefined;
+  private readonly pendingCompactionEnrichments = new Map<
+    string,
+    Array<{ readonly beaconTs: number; readonly compaction: BeaconCompactionPayload }>
+  >();
+  private readonly autoCompactReceiptsBySessionId = new Map<string, AutoCompactReceipt>();
   private readonly runtimeStateStore: RuntimeStateStore | undefined;
   private readonly restoredRuntimeSessions = new Map<string, PersistedRuntimeSessionEntry>();
   private readonly codexDesktopThreadsByKey = new Map<string, CodexDesktopThreadRecord>();
@@ -1222,6 +1288,8 @@ export class LiveDaemon {
   private idleWorkspaceWindowMs = 2 * 60 * 60 * 1000;
   private maxWorkspaces = 4;
   private readonly dismissedCompletedWorkspaces = new Map<string, number>();
+  private readonly pinnedWorkspaceIds = new Set<string>();
+  private readonly pinnedWorkspaceSessionIds = new Set<string>();
   private runtimeGuardrailHintsEnabled: boolean;
   private coldCacheAlertEnabled: boolean;
   private readonly recentFileTouches = new Map<
@@ -1234,6 +1302,7 @@ export class LiveDaemon {
   private readonly recordedKillAllByParent = new Map<string, number>();
   private readonly recordedMergedSubagentIds = new Set<string>();
   private readonly recordedPreImmuneTraceIds = new Set<string>();
+  private readonly externalTaskResolvers: readonly ExternalTaskResolverPort[];
   private readonly orchestratorBridges: readonly OrchestratorBridgePort[];
   private readonly pendingSteeringByCwd = new Map<string, PendingHeadlessSteeringSummary>();
   private readonly pendingSteeringBySessionId = new Map<string, PendingHeadlessSteeringSummary>();
@@ -1247,6 +1316,11 @@ export class LiveDaemon {
 
   constructor(options: LiveDaemonOptions) {
     this.options = options;
+    if (options.externalTaskProviders !== undefined) {
+      resetExternalTaskProviders(options.externalTaskProviders);
+    } else {
+      registerDefaultExternalTaskProviders();
+    }
     this.focusFilter = this.loadFocusFilterSync();
     this.runtimeGuardrailHintsEnabled =
       options.runtimeGuardrailHintsEnabled ??
@@ -1254,7 +1328,8 @@ export class LiveDaemon {
     this.coldCacheAlertEnabled =
       options.coldCacheAlertEnabled ??
       isColdCacheAlertEnabledSync(options.homeDir, options.guardConfigPath);
-    this.orchestratorBridges = options.orchestratorBridges ?? [new MulticaOrchestratorBridge()];
+    this.externalTaskResolvers = options.externalTaskResolvers ?? [];
+    this.orchestratorBridges = options.orchestratorBridges ?? createDefaultOrchestratorBridges();
     this.commandBaselines = options.commandBaselines;
     const stall = options.stallTimeoutMs;
     this.stallTimeoutMs =
@@ -1286,12 +1361,14 @@ export class LiveDaemon {
 
     this.paneFocusProber = options.paneFocusProber ?? createDefaultPaneFocusProber();
     const immuneTraceDbPath = this.resolveSmartFlowTraceDbPath();
+    const immuneTraceStore =
+      options.immuneTraceStore ??
+      createImmuneTraceStore(
+        immuneTraceDbPath !== undefined ? { dbPath: immuneTraceDbPath } : undefined,
+      );
+    this.immuneTraceStore = immuneTraceStore;
     this.immuneTraceCoordinator = new ImmuneTraceCoordinator({
-      store:
-        options.immuneTraceStore ??
-        createImmuneTraceStore(
-          immuneTraceDbPath !== undefined ? { dbPath: immuneTraceDbPath } : undefined,
-        ),
+      store: immuneTraceStore,
       ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
       ...(options.guardConfigPath === undefined ? {} : { guardConfigPath: options.guardConfigPath }),
       now: () => this.now(),
@@ -1695,6 +1772,47 @@ export class LiveDaemon {
       this.codexBridge = undefined;
     }
 
+    this.contextPolicyStore =
+      options.contextPolicyStore ??
+      new FsContextPolicyStore({
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        now: () => this.now(),
+        onError: (error) => this.log(`contextPolicyStore error: ${errorMessage(error)}`),
+      });
+    this.autoCompactStateStore =
+      options.autoCompactStateStore ??
+      new FsAutoCompactStateStore({
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        now: () => this.now(),
+        onError: (error) => this.log(`autoCompactStateStore error: ${errorMessage(error)}`),
+      });
+    this.harnessWindowProbe =
+      options.harnessWindowProbe ??
+      new FsHarnessWindowProbe({
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
+        ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+        ...(options.piDir === undefined ? {} : { piDir: options.piDir }),
+        ...(options.workBuddyRoot === undefined ? {} : { workBuddyRoot: options.workBuddyRoot }),
+        ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
+        ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
+        ...(options.antigravityRoot === undefined ? {} : { antigravityRoot: options.antigravityRoot }),
+      });
+    this.agentContextSync =
+      options.agentContextSync ??
+      new FsAgentContextSync({
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        ...(options.vigilRoot === undefined ? {} : { vigilRoot: options.vigilRoot }),
+        ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
+        ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+        ...(options.piDir === undefined ? {} : { piDir: options.piDir }),
+        ...(this.harnessWindowProbe instanceof FsHarnessWindowProbe
+          ? { probe: this.harnessWindowProbe }
+          : {}),
+        now: () => this.now(),
+        onError: (error) => this.log(`agentContextSync error: ${errorMessage(error)}`),
+      });
+
     const artifactServices = createManagedArtifactServices({
       ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
       ...(options.vigilRoot === undefined ? {} : { vigilRoot: options.vigilRoot }),
@@ -1707,6 +1825,22 @@ export class LiveDaemon {
       ...(options.agyHooksJsonPath === undefined ? {} : { agyHooksJsonPath: options.agyHooksJsonPath }),
       ...(options.piBeaconTargetPath === undefined ? {} : { piBeaconTargetPath: options.piBeaconTargetPath }),
       knownProjectDirs: () => this.collectKnownProjectDirs(),
+      rollbackContextPolicyAgent: async (sourceId) => {
+        const res = await this.agentContextSync.resetAgentToBackup(sourceId);
+        const current = this.contextPolicyStore.getPolicy();
+        if (current.agentOverrides?.[sourceId] !== undefined) {
+          const nextOverrides = { ...current.agentOverrides };
+          delete nextOverrides[sourceId];
+          this.contextPolicyStore.savePolicy({
+            ...current,
+            agentOverrides: nextOverrides,
+            updatedAt: this.now(),
+          });
+        }
+        const snap = await this.refreshContextPolicySnapshot();
+        this.options.ipc.broadcast({ type: 'context_policy_snapshot', snapshot: snap });
+        return { ok: res.ok, message: res.message ?? '已还原原生上下文整理配置' };
+      },
       onArtifactsUninstalled: (items, mode) => {
         archiveWorkbenchAssetsForUninstalledItems(options.assetWorkbench, items, mode);
         if (this.started && options.assetWorkbench !== undefined) {
@@ -1811,6 +1945,12 @@ export class LiveDaemon {
       setImmuneRuleModes: (modes) => this.setImmuneRuleModes(modes),
       broadcastImmuneAuditSummary: () => this.broadcastImmuneAuditSummary(),
     });
+
+    try {
+      await this.refreshContextPolicySnapshot();
+    } catch (error) {
+      this.log(`initial contextPolicy probe failed: ${errorMessage(error)}`);
+    }
 
     await this.options.ipc.start({
       getSnapshot: () => this.getSnapshots().map((snapshot) => this.compactSnapshotForWire(snapshot)),
@@ -2139,6 +2279,11 @@ export class LiveDaemon {
         }
         return result;
       },
+      getContextPolicySnapshot: () => this.latestContextPolicySnapshot,
+      onContextPolicyGet: () => this.handleContextPolicyGet(),
+      onContextPolicyUpdate: (req) => this.handleContextPolicyUpdate(req),
+      onContextPolicyResetAgent: (req) => this.handleContextPolicyResetAgent(req),
+      onContextPolicyAdoptExternal: (req) => this.handleContextPolicyAdoptExternal(req),
     });
     await this.options.ingestion.start((batch) => this.handleBatch(batch));
     if (this.codexBridge !== undefined && (this.options.isSourceMonitoringEnabled?.('codex') ?? true)) {
@@ -2246,6 +2391,18 @@ export class LiveDaemon {
       lastActionOk: result.ok,
       syncRelated: true,
     });
+    if (
+      req.artifactId?.startsWith('context-policy:') === true ||
+      req.category === 'context_policy' ||
+      (req.artifactId === undefined && req.category === undefined)
+    ) {
+      try {
+        const snap = await this.refreshContextPolicySnapshot();
+        this.options.ipc.broadcast({ type: 'context_policy_snapshot', snapshot: snap });
+      } catch (error) {
+        this.log(`contextPolicy refresh after artifact uninstall failed: ${errorMessage(error)}`);
+      }
+    }
     return result;
   }
 
@@ -2943,13 +3100,15 @@ export class LiveDaemon {
   }
 
   /**
-   * 更新顶部工作区展示参数（空闲保留窗口与最大槽位数），变更后立即广播最新快照。
+   * 更新顶部工作区展示参数（空闲保留窗口、最大槽位数与固定工作区集合），变更后立即广播最新快照。
    */
   updateWorkspaceDisplayConfig(config: {
     readonly idleRetentionMinutes?: number;
     readonly maxWorkspaces?: number;
+    readonly pinnedWorkspaceIds?: readonly string[];
   }): void {
     let changed = false;
+    let pinnedChanged = false;
     if (
       config.idleRetentionMinutes !== undefined &&
       Number.isFinite(config.idleRetentionMinutes)
@@ -2974,19 +3133,50 @@ export class LiveDaemon {
         changed = true;
       }
     }
+    if (config.pinnedWorkspaceIds !== undefined) {
+      const nextPinned = new Set<string>();
+      for (const rawId of config.pinnedWorkspaceIds) {
+        const clean = nonEmpty(rawId);
+        if (clean !== undefined) {
+          nextPinned.add(clean);
+        }
+      }
+      const isSame =
+        nextPinned.size === this.pinnedWorkspaceIds.size &&
+        [...nextPinned].every((id) => this.pinnedWorkspaceIds.has(id));
+      if (!isSame) {
+        this.pinnedWorkspaceIds.clear();
+        for (const id of nextPinned) {
+          this.pinnedWorkspaceIds.add(id);
+          this.dismissedCompletedWorkspaces.delete(id);
+        }
+        changed = true;
+        pinnedChanged = true;
+      } else {
+        for (const id of this.pinnedWorkspaceIds) {
+          if (this.dismissedCompletedWorkspaces.delete(id)) {
+            changed = true;
+            pinnedChanged = true;
+          }
+        }
+      }
+    }
+    if (pinnedChanged) {
+      this.scheduleRuntimeStateSave();
+    }
     if (changed) {
       this.broadcastSnapshot();
     }
   }
 
   /**
-   * 一键清理当前所有已完成工作区（保留正在运行的工作区）；新活动会自动唤醒对应标签页。
+   * 一键清理当前所有已完成工作区（保留正在运行或用户固定的工作区）；新活动会自动唤醒对应标签页。
    */
   clearCompletedWorkspaces(): number {
     const candidates = this.buildVisibleWorkspaces(false);
     let cleared = 0;
     for (const ws of candidates) {
-      if (ws.isBusy) {
+      if (ws.isBusy || this.pinnedWorkspaceIds.has(ws.id)) {
         continue;
       }
       this.dismissedCompletedWorkspaces.set(ws.id, ws.lastActivityAt);
@@ -3131,11 +3321,14 @@ export class LiveDaemon {
     const candidateLimit = limitToCap
       ? this.maxWorkspaces + this.dismissedCompletedWorkspaces.size
       : MAX_SNAPSHOT_SESSIONS;
+    const { contextBudgetBySessionId, autoCompactStatusBySessionId } =
+      this.collectSessionContextPolicyMaps();
     const rawWorkspaces = buildWorkspaceSummaries(this.getSnapshots(), {
       filterUnknownWorkspaces: true,
       nowMs,
       idleWindowMs: this.idleWorkspaceWindowMs,
       maxWorkspaces: candidateLimit,
+      pinnedWorkspaceIds: this.pinnedWorkspaceIds,
       ...(this.gitTracker === undefined
         ? {}
         : { gitTruthByCwd: this.gitTracker.getGitTruthMap() }),
@@ -3156,25 +3349,32 @@ export class LiveDaemon {
         : { historicalTrapByCwd: this.trapTracker.getHistoricalTrapMap() }),
       sessionFootprintBySessionId: this.footprintTracker.getFootprintMap(),
       hygieneSuppressionMap: this.hygieneSnoozeStore.getMap(),
+      ...(contextBudgetBySessionId.size === 0 ? {} : { contextBudgetBySessionId }),
+      ...(autoCompactStatusBySessionId.size === 0 ? {} : { autoCompactStatusBySessionId }),
+      ...(this.autoCompactReceiptsBySessionId.size === 0
+        ? {}
+        : { autoCompactReceiptBySessionId: this.autoCompactReceiptsBySessionId }),
       ...this.getEffectivePendingSteeringMaps(),
       coldCacheAlertEnabled: this.coldCacheAlertEnabled,
     });
 
     if (this.dismissedCompletedWorkspaces.size === 0) {
+      this.updatePinnedWorkspaceSessionIds(rawWorkspaces);
       return rawWorkspaces;
     }
 
-    const busy: WorkspaceSummary[] = [];
+    const protectedList: WorkspaceSummary[] = [];
     const idle: WorkspaceSummary[] = [];
     let dismissedChanged = false;
     for (const ws of rawWorkspaces) {
       const dismissedAt = this.dismissedCompletedWorkspaces.get(ws.id);
-      if (ws.isBusy) {
+      const isProtected = ws.isBusy || this.pinnedWorkspaceIds.has(ws.id);
+      if (isProtected) {
         if (dismissedAt !== undefined) {
           this.dismissedCompletedWorkspaces.delete(ws.id);
           dismissedChanged = true;
         }
-        busy.push(ws);
+        protectedList.push(ws);
         continue;
       }
       if (dismissedAt !== undefined) {
@@ -3191,11 +3391,71 @@ export class LiveDaemon {
       this.scheduleRuntimeStateSave();
     }
 
-    if (!limitToCap) {
-      return [...busy, ...idle];
+    const visible = !limitToCap
+      ? [...protectedList, ...idle]
+      : [...protectedList, ...idle.slice(0, Math.max(0, this.maxWorkspaces - protectedList.length))];
+    this.updatePinnedWorkspaceSessionIds(visible);
+    return visible;
+  }
+
+  private updatePinnedWorkspaceSessionIds(workspaces: readonly WorkspaceSummary[]): void {
+    this.pinnedWorkspaceSessionIds.clear();
+    if (this.pinnedWorkspaceIds.size === 0) {
+      return;
     }
-    const budget = Math.max(0, this.maxWorkspaces - busy.length);
-    return [...busy, ...idle.slice(0, budget)];
+    for (const ws of workspaces) {
+      if (!this.pinnedWorkspaceIds.has(ws.id)) {
+        continue;
+      }
+      this.pinnedWorkspaceSessionIds.add(ws.primarySessionId);
+      for (const wave of ws.waves) {
+        this.pinnedWorkspaceSessionIds.add(wave.primarySessionId);
+        for (const worker of wave.workers) {
+          this.pinnedWorkspaceSessionIds.add(worker.sessionId);
+          if (worker.parentSessionId !== undefined) {
+            this.pinnedWorkspaceSessionIds.add(worker.parentSessionId);
+          }
+        }
+      }
+    }
+  }
+
+  private isRecordInPinnedWorkspace(record: SessionRecord): boolean {
+    if (this.pinnedWorkspaceIds.size === 0 && this.pinnedWorkspaceSessionIds.size === 0) {
+      return false;
+    }
+    if (
+      this.pinnedWorkspaceSessionIds.has(record.sessionId) ||
+      [...record.aliases].some((alias) => this.pinnedWorkspaceSessionIds.has(alias))
+    ) {
+      return true;
+    }
+    const cwdKey = normalizeCwdKey(record.cwd);
+    if (cwdKey.length > 0 && this.pinnedWorkspaceIds.has(cwdKey)) {
+      return true;
+    }
+    if (this.pinnedWorkspaceIds.has(`session:${record.sessionId}`)) {
+      return true;
+    }
+    const taskCtx = record.externalTask;
+    const pathInfo = parseExternalTaskWorkdirPath(record.cwd);
+    if (taskCtx !== undefined || pathInfo !== undefined) {
+      const provider = taskCtx?.provider ?? pathInfo?.provider;
+      const candidateKeys = [
+        nonEmpty(taskCtx?.rootIdentifier),
+        nonEmpty(taskCtx?.rootIssueId),
+        nonEmpty(taskCtx?.identifier),
+        nonEmpty(taskCtx?.issueId),
+        pathInfo?.taskShortId,
+        record.sessionId,
+      ];
+      for (const key of candidateKeys) {
+        if (key !== undefined && this.pinnedWorkspaceIds.has(formatExternalTaskWorkspaceId(provider, key))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   getNotchPillState(): NotchPillState {
@@ -3301,11 +3561,11 @@ export class LiveDaemon {
     if (aliasesChanged) {
       for (const record of this.records.values()) {
         if (
-          parseMulticaWorkdirPath(record.cwd) !== undefined ||
-          record.multicaIssue !== undefined
+          parseExternalTaskWorkdirPath(record.cwd) !== undefined ||
+          record.externalTask !== undefined
         ) {
-          record.multicaResolvedAt = undefined;
-          this.observeMulticaForRecord(record);
+          record.externalTaskResolvedAt = undefined;
+          this.observeExternalTaskForRecord(record);
         }
       }
     }
@@ -3313,9 +3573,9 @@ export class LiveDaemon {
   }
 
   private isWorkspaceFocused(workspace: WorkspaceSummary): boolean {
-    const isMultica =
-      workspace.multicaRequirement !== undefined || workspace.id.startsWith('multica:');
-    if (!isMultica) {
+    const isExternalTask =
+      workspace.externalTaskRequirement !== undefined || isExternalTaskWorkspaceId(workspace.id);
+    if (!isExternalTask) {
       return true;
     }
     if (workspace.waves.length === 0) {
@@ -3327,10 +3587,10 @@ export class LiveDaemon {
     const hasLocalMineWave =
       workspace.waves.some(
         (w) =>
-          w.executionSurface !== 'headless_orchestrated' || w.multicaIssue?.ownership === 'mine',
+          w.executionSurface !== 'headless_orchestrated' || w.externalTask?.ownership === 'mine',
       ) ||
       (workspace.ownership === 'mine' &&
-        workspace.waves.some((w) => w.multicaIssue?.ownership === undefined));
+        workspace.waves.some((w) => w.externalTask?.ownership === undefined));
     if (hasLocalMineWave) {
       return true;
     }
@@ -3340,10 +3600,10 @@ export class LiveDaemon {
       );
       const keyCandidates = [
         workspace.id,
-        workspace.multicaRequirement?.rootIssueId,
-        workspace.multicaRequirement?.issueId,
-        workspace.multicaRequirement?.identifier,
-        workspace.multicaRequirement?.rootIdentifier,
+        workspace.externalTaskRequirement?.rootIssueId,
+        workspace.externalTaskRequirement?.issueId,
+        workspace.externalTaskRequirement?.identifier,
+        workspace.externalTaskRequirement?.rootIdentifier,
       ];
       for (const candidate of keyCandidates) {
         const clean = nonEmpty(candidate);
@@ -3360,8 +3620,8 @@ export class LiveDaemon {
       );
       const nameCandidates = [
         workspace.ownerName,
-        workspace.multicaRequirement?.ownerName,
-        workspace.multicaRequirement?.assignee,
+        workspace.externalTaskRequirement?.ownerName,
+        workspace.externalTaskRequirement?.assignee,
         workspace.projectName,
       ];
       for (const candidate of nameCandidates) {
@@ -3399,9 +3659,9 @@ export class LiveDaemon {
     if (matched !== undefined) {
       return this.isWorkspaceFocused(matched);
     }
-    const isMultica =
-      parseMulticaWorkdirPath(record.cwd) !== undefined || record.multicaIssue !== undefined;
-    return !isMultica;
+    const isExternalTask =
+      parseExternalTaskWorkdirPath(record.cwd) !== undefined || record.externalTask !== undefined;
+    return !isExternalTask;
   }
 
   // --- interaction bus: hook ⇄ daemon ⇄ notch ------------------------------
@@ -3919,14 +4179,16 @@ export class LiveDaemon {
     const prevCommandDetail = resolveFullCommandDetail(record);
     const prevRequiresApprovalHint = record.activeTool?.requiresApprovalHint === true;
     const hasPendingInteraction = this.interactions.hasPendingForSession(record);
+    let effectiveBatchEvents: readonly FactEvent[] = batch.events;
     if (batch.events.length > 0) {
+      effectiveBatchEvents = this.enrichBatchCompactionEvents(record, batch.events);
       const mutableFacts = record.facts as FactEvent[];
-      for (const ev of batch.events) {
+      for (const ev of effectiveBatchEvents) {
         mutableFacts.push(ev);
       }
       record.hasSeenRealActivity = true;
     }
-    record.engine.appendAll(batch.events);
+    record.engine.appendAll(effectiveBatchEvents);
     this.l2.hydrateCachedTurnAnnotations(record);
     const projection = record.engine.getProjection();
     const lastEventTs = batch.events[batch.events.length - 1]?.ts;
@@ -4069,7 +4331,7 @@ export class LiveDaemon {
     }
     const observerWorkspaces = this.buildObserverWorkspacesForRecord(record, true);
     this.scheduleApprovalGateCheck(record);
-    this.syncMulticaContext(record);
+    this.syncExternalTaskContext(record);
     this.observeTrapForRecord(record, observerWorkspaces);
     this.broadcastUpdate(record);
     this.l2.schedule(record);
@@ -4080,7 +4342,7 @@ export class LiveDaemon {
     if (!wasBusy || isBusyState(record.liveState)) {
       this.observeFootprintForRecord(record, false);
     }
-    this.observeMulticaForRecord(record);
+    this.observeExternalTaskForRecord(record);
     this.notifySessionSettled(wasBusy, record);
     if (!isStaleReplayReset && batch.events.length > 0) {
       if (
@@ -4450,6 +4712,7 @@ export class LiveDaemon {
     readonly sessionId?: string;
     readonly mode: 'soft_inject' | 'hard_brake';
     readonly message: string;
+    readonly attachments?: readonly string[];
   }): void {
     const steeringDir = this.resolveSteeringDir();
     const normSid = normalizeSessionId(req.sessionId);
@@ -4458,6 +4721,9 @@ export class LiveDaemon {
       ...(normSid === undefined ? {} : { sessionId: normSid }),
       mode: req.mode,
       message: req.message,
+      ...(req.attachments !== undefined && req.attachments.length > 0
+        ? { attachments: req.attachments }
+        : {}),
       nowMs: this.now(),
       steeringDir,
     });
@@ -4471,7 +4737,7 @@ export class LiveDaemon {
     const sidRecord = normSid !== undefined ? this.records.get(normSid) : undefined;
     const best = sidRecord ?? (cwdKey.length > 0 ? this.findBestRecordForCwd(cwdKey) : undefined);
     const isHeadless =
-      isHeadlessOrchestratedWorkdir(req.cwd) || best?.multicaIssue !== undefined;
+      isHeadlessOrchestratedWorkdir(req.cwd) || best?.externalTask !== undefined;
     recordLiveCorrectionBestEffort(
       {
         kind: 'manual_interrupt',
@@ -4485,7 +4751,7 @@ export class LiveDaemon {
           : req.mode === 'hard_brake'
             ? '紧急叫停'
             : '实时纠偏',
-        reason: req.message,
+        reason: summary.message,
         ...(normSid !== undefined
           ? { sessionId: normSid }
           : best?.sessionId !== undefined
@@ -4495,7 +4761,7 @@ export class LiveDaemon {
       this.resolveSmartFlowTraceDbPath(),
     );
     this.scheduleAsyncAssetCandidatesRefresh();
-    if (nonEmpty(req.message) !== undefined) {
+    if (nonEmpty(summary.message) !== undefined) {
       this.scheduleDebouncedLiveSemanticJudge();
     }
     this.broadcastSnapshot();
@@ -4531,12 +4797,14 @@ export class LiveDaemon {
     readonly issueId: string;
     readonly cwd?: string;
     readonly content: string;
+    readonly attachments?: readonly string[];
   }): Promise<HeadlessControlActionResult> {
     const bridge =
       this.orchestratorBridges.find(
         (candidate) =>
           candidate.provider === req.provider &&
           candidate.canHandle({
+            provider: req.provider,
             ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
             issueId: req.issueId,
           }),
@@ -4548,13 +4816,16 @@ export class LiveDaemon {
         error: 'UNSUPPORTED_PROVIDER',
       };
     }
-    const workspaceId = this.resolveMulticaWorkspaceIdForComment(req.issueId, req.cwd);
+    const workspaceId = this.resolveExternalTaskWorkspaceIdForComment(req.issueId, req.cwd);
     const result = await bridge.postFollowUpComment({
       provider: req.provider,
       issueId: req.issueId,
       content: req.content,
       ...(req.cwd === undefined ? {} : { cwd: req.cwd }),
       ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(req.attachments === undefined || req.attachments.length === 0
+        ? {}
+        : { attachments: req.attachments }),
     });
     if (result.ok) {
       const cwdKey = req.cwd !== undefined ? normalizeCwdKey(req.cwd) : '';
@@ -4583,8 +4854,11 @@ export class LiveDaemon {
     };
   }
 
-  private resolveMulticaWorkspaceIdForComment(issueId: string, cwd?: string): string | undefined {
-    const fromCwd = cwd !== undefined ? parseMulticaWorkdirPath(cwd)?.workspaceId : undefined;
+  private resolveExternalTaskWorkspaceIdForComment(
+    issueId: string,
+    cwd?: string,
+  ): string | undefined {
+    const fromCwd = cwd !== undefined ? parseExternalTaskWorkdirPath(cwd)?.workspaceId : undefined;
     if (fromCwd !== undefined && fromCwd.length > 0) {
       return fromCwd;
     }
@@ -4593,7 +4867,7 @@ export class LiveDaemon {
       return undefined;
     }
     for (const record of this.records.values()) {
-      const issue = record.multicaIssue;
+      const issue = record.externalTask;
       if (issue === undefined) {
         continue;
       }
@@ -4610,7 +4884,7 @@ export class LiveDaemon {
       if (matches) {
         const wsId =
           nonEmpty(issue.workspaceId) ??
-          nonEmpty(parseMulticaWorkdirPath(record.cwd)?.workspaceId);
+          nonEmpty(parseExternalTaskWorkdirPath(record.cwd)?.workspaceId);
         if (wsId !== undefined) {
           return wsId;
         }
@@ -4624,10 +4898,31 @@ export class LiveDaemon {
     return nonEmpty(waveRecord?.cwd) ?? nonEmpty(ws.cwd);
   }
 
-  private resolveMulticaCommentTargetByIdentifier(
+  private resolveExternalTaskProviderMeta(
+    task: ExternalTaskContext | undefined,
+    workspaceId: string,
+  ): { readonly provider: string; readonly providerLabel: string } {
+    const provider =
+      nonEmpty(task?.provider) ?? extractExternalTaskProviderFromWorkspaceId(workspaceId) ?? 'external';
+    const providerLabel =
+      nonEmpty(task?.providerLabel) ??
+      nonEmpty(getExternalTaskProviderById(provider)?.providerLabel) ??
+      '外部任务';
+    return { provider, providerLabel };
+  }
+
+  private resolveExternalTaskCommentTargetByIdentifier(
     identifier: string,
     workspaces: readonly WorkspaceSummary[],
-  ): { readonly issueId: string; readonly displayIdentifier: string; readonly cwd?: string } | undefined {
+  ):
+    | {
+        readonly provider: string;
+        readonly providerLabel: string;
+        readonly issueId: string;
+        readonly displayIdentifier: string;
+        readonly cwd?: string;
+      }
+    | undefined {
     const targetLower = identifier.trim().toLowerCase();
     const targetUpper = identifier.trim().toUpperCase();
     const ordered = [
@@ -4637,20 +4932,24 @@ export class LiveDaemon {
 
     for (const ws of ordered) {
       for (const wave of ws.waves) {
-        const waveIssue = wave.multicaIssue;
-        if (waveIssue?.identifier?.trim().toLowerCase() === targetLower) {
+        const waveTask = wave.externalTask;
+        if (waveTask?.identifier?.trim().toLowerCase() === targetLower) {
           const cwd = this.resolveWaveCwd(ws, wave);
+          const meta = this.resolveExternalTaskProviderMeta(waveTask, ws.id);
           return {
-            issueId: nonEmpty(waveIssue.issueId) ?? targetUpper,
-            displayIdentifier: nonEmpty(waveIssue.identifier) ?? targetUpper,
+            ...meta,
+            issueId: nonEmpty(waveTask.issueId) ?? targetUpper,
+            displayIdentifier: nonEmpty(waveTask.identifier) ?? targetUpper,
             ...(cwd === undefined ? {} : { cwd }),
           };
         }
       }
-      const req = ws.multicaRequirement;
+      const req = ws.externalTaskRequirement;
       if (req?.identifier?.trim().toLowerCase() === targetLower) {
         const cwd = nonEmpty(ws.cwd);
+        const meta = this.resolveExternalTaskProviderMeta(req, ws.id);
         return {
+          ...meta,
           issueId: nonEmpty(req.issueId) ?? targetUpper,
           displayIdentifier: nonEmpty(req.identifier) ?? targetUpper,
           ...(cwd === undefined ? {} : { cwd }),
@@ -4658,19 +4957,23 @@ export class LiveDaemon {
       }
       if (req?.rootIdentifier?.trim().toLowerCase() === targetLower) {
         const cwd = nonEmpty(ws.cwd);
+        const meta = this.resolveExternalTaskProviderMeta(req, ws.id);
         return {
+          ...meta,
           issueId: nonEmpty(req.rootIssueId) ?? nonEmpty(req.issueId) ?? targetUpper,
           displayIdentifier: nonEmpty(req.rootIdentifier) ?? targetUpper,
           ...(cwd === undefined ? {} : { cwd }),
         };
       }
       for (const wave of ws.waves) {
-        const waveIssue = wave.multicaIssue;
-        if (waveIssue?.rootIdentifier?.trim().toLowerCase() === targetLower) {
+        const waveTask = wave.externalTask;
+        if (waveTask?.rootIdentifier?.trim().toLowerCase() === targetLower) {
           const cwd = this.resolveWaveCwd(ws, wave);
+          const meta = this.resolveExternalTaskProviderMeta(waveTask, ws.id);
           return {
-            issueId: nonEmpty(waveIssue.rootIssueId) ?? nonEmpty(waveIssue.issueId) ?? targetUpper,
-            displayIdentifier: nonEmpty(waveIssue.rootIdentifier) ?? targetUpper,
+            ...meta,
+            issueId: nonEmpty(waveTask.rootIssueId) ?? nonEmpty(waveTask.issueId) ?? targetUpper,
+            displayIdentifier: nonEmpty(waveTask.rootIdentifier) ?? targetUpper,
             ...(cwd === undefined ? {} : { cwd }),
           };
         }
@@ -4680,7 +4983,9 @@ export class LiveDaemon {
       );
       if (treeMatch !== undefined) {
         const cwd = nonEmpty(ws.cwd);
+        const meta = this.resolveExternalTaskProviderMeta(req, ws.id);
         return {
+          ...meta,
           issueId: nonEmpty(treeMatch.id) ?? targetUpper,
           displayIdentifier: nonEmpty(treeMatch.identifier) ?? targetUpper,
           ...(cwd === undefined ? {} : { cwd }),
@@ -4690,31 +4995,41 @@ export class LiveDaemon {
     return undefined;
   }
 
-  private resolveLatestFocusedMulticaTarget(
+  private resolveLatestFocusedExternalTaskTarget(
     workspaces: readonly WorkspaceSummary[],
-  ): { readonly issueId: string; readonly displayIdentifier: string; readonly cwd?: string } | undefined {
+  ):
+    | {
+        readonly provider: string;
+        readonly providerLabel: string;
+        readonly issueId: string;
+        readonly displayIdentifier: string;
+        readonly cwd?: string;
+      }
+    | undefined {
     for (const ws of workspaces) {
       if (!this.isWorkspaceFocused(ws)) {
         continue;
       }
-      const waveWithIssue = ws.waves.find((wave) => wave.multicaIssue !== undefined);
-      const issue = waveWithIssue?.multicaIssue ?? ws.multicaRequirement;
-      if (issue === undefined) {
+      const waveWithTask = ws.waves.find((wave) => wave.externalTask !== undefined);
+      const task = waveWithTask?.externalTask ?? ws.externalTaskRequirement;
+      if (task === undefined) {
         continue;
       }
       const issueId =
-        nonEmpty(issue.issueId) ??
-        nonEmpty(issue.identifier) ??
-        nonEmpty(issue.rootIssueId) ??
-        nonEmpty(issue.rootIdentifier);
+        nonEmpty(task.issueId) ??
+        nonEmpty(task.identifier) ??
+        nonEmpty(task.rootIssueId) ??
+        nonEmpty(task.rootIdentifier);
       if (issueId === undefined) {
         continue;
       }
       const displayIdentifier =
-        nonEmpty(issue.identifier) ?? nonEmpty(issue.rootIdentifier) ?? issueId;
+        nonEmpty(task.identifier) ?? nonEmpty(task.rootIdentifier) ?? issueId;
       const cwd =
-        waveWithIssue !== undefined ? this.resolveWaveCwd(ws, waveWithIssue) : nonEmpty(ws.cwd);
+        waveWithTask !== undefined ? this.resolveWaveCwd(ws, waveWithTask) : nonEmpty(ws.cwd);
+      const meta = this.resolveExternalTaskProviderMeta(task, ws.id);
       return {
+        ...meta,
         issueId,
         displayIdentifier,
         ...(cwd === undefined ? {} : { cwd }),
@@ -4822,19 +5137,19 @@ export class LiveDaemon {
     if (explicitMatch !== null) {
       const identifier = explicitMatch[1]!.trim();
       const content = explicitMatch[2]!.trim();
-      const target = this.resolveMulticaCommentTargetByIdentifier(identifier, workspaces);
+      const target = this.resolveExternalTaskCommentTargetByIdentifier(identifier, workspaces);
       if (target === undefined) {
         if (webhook !== undefined) {
           await this.notifyCoordinator.replyDingtalkMessage(
             webhook,
-            `未在当前工作区中找到 Multica Issue（${identifier.toUpperCase()}），评论未发送。`,
+            `未在当前工作区中找到外部任务（${identifier.toUpperCase()}），评论未发送。`,
           );
         }
         return;
       }
       const result = await this.handleOrchestratorPostComment({
         requestId: `dt-comment-${this.now()}`,
-        provider: 'multica',
+        provider: target.provider,
         issueId: target.issueId,
         ...(target.cwd === undefined ? {} : { cwd: target.cwd }),
         content,
@@ -4843,8 +5158,8 @@ export class LiveDaemon {
         await this.notifyCoordinator.replyDingtalkMessage(
           webhook,
           result.ok
-            ? `已将评论回写到 Multica（${target.displayIdentifier}），正在唤醒返工。`
-            : `回写 Multica（${target.displayIdentifier}）评论失败：${result.error ?? result.summary}`,
+            ? `已将评论回写到 ${target.providerLabel}（${target.displayIdentifier}），正在唤醒返工。`
+            : `回写 ${target.providerLabel}（${target.displayIdentifier}）评论失败：${result.error ?? result.summary}`,
         );
       }
       return;
@@ -4853,19 +5168,19 @@ export class LiveDaemon {
     const quickMatch = DINGTALK_QUICK_COMMENT_RE.exec(text);
     if (quickMatch !== null) {
       const content = quickMatch[1]!.trim();
-      const target = this.resolveLatestFocusedMulticaTarget(workspaces);
+      const target = this.resolveLatestFocusedExternalTaskTarget(workspaces);
       if (target === undefined) {
         if (webhook !== undefined) {
           await this.notifyCoordinator.replyDingtalkMessage(
             webhook,
-            '当前没有可回写评论的 Multica 任务。',
+            '当前没有可回写评论的外部任务。',
           );
         }
         return;
       }
       const result = await this.handleOrchestratorPostComment({
         requestId: `dt-comment-${this.now()}`,
-        provider: 'multica',
+        provider: target.provider,
         issueId: target.issueId,
         ...(target.cwd === undefined ? {} : { cwd: target.cwd }),
         content,
@@ -4874,8 +5189,8 @@ export class LiveDaemon {
         await this.notifyCoordinator.replyDingtalkMessage(
           webhook,
           result.ok
-            ? `已将评论回写到 Multica（${target.displayIdentifier}），正在唤醒返工。`
-            : `回写 Multica（${target.displayIdentifier}）评论失败：${result.error ?? result.summary}`,
+            ? `已将评论回写到 ${target.providerLabel}（${target.displayIdentifier}），正在唤醒返工。`
+            : `回写 ${target.providerLabel}（${target.displayIdentifier}）评论失败：${result.error ?? result.summary}`,
         );
       }
       return;
@@ -4884,10 +5199,10 @@ export class LiveDaemon {
     const active = this.findMostRecentActiveSession();
     if (active === undefined) {
       if (webhook !== undefined) {
-        const latestMultica = this.resolveLatestFocusedMulticaTarget(workspaces);
+        const latestExternalTask = this.resolveLatestFocusedExternalTaskTarget(workspaces);
         const replyText =
-          latestMultica !== undefined
-            ? `当前没有运行中的本机会话。如需回写评论唤醒 Multica（如 ${latestMultica.displayIdentifier}），请回复「回评 你的说明」或「${latestMultica.displayIdentifier} 你的说明」。`
+          latestExternalTask !== undefined
+            ? `当前没有运行中的本机会话。如需回写评论唤醒 ${latestExternalTask.providerLabel}（如 ${latestExternalTask.displayIdentifier}），请回复「回评 你的说明」或「${latestExternalTask.displayIdentifier} 你的说明」。`
             : '当前没有活跃的运行中 Agent 会话，指令未下发。';
         await this.notifyCoordinator.replyDingtalkMessage(webhook, replyText);
       }
@@ -5115,6 +5430,9 @@ export class LiveDaemon {
           });
         }
       }
+      if (event.kind === 'compact_end' || event.kind === 'compact_skipped') {
+        this.handleCompactionBeaconEvent(record, event, sessionPath);
+      }
     }
     if (event.kind === 'plan_updated' && event.planSteps !== undefined && event.planSteps.length > 0) {
       let factId = `beacon-plan:${record.sessionId}:${event.ts}`;
@@ -5148,14 +5466,14 @@ export class LiveDaemon {
         eventKind: event.kind,
       });
     }
-    this.syncMulticaContext(record);
+    this.syncExternalTaskContext(record);
     this.broadcastUpdate(record);
     this.observeGitForRecord(record, wasBusy);
     const observerWorkspaces = this.buildObserverWorkspacesForRecord(record, false);
     this.observePolicyForRecord(record, wasBusy, false, observerWorkspaces);
     this.observeCheckpointForRecord(record, observerWorkspaces);
     this.refreshSilentRiskForRecord(record, false, observerWorkspaces);
-    this.observeMulticaForRecord(record);
+    this.observeExternalTaskForRecord(record);
     this.notifySessionSettled(wasBusy, record);
     return this.trackAndEvaluateRuntimeGuardrailHint(record, event);
   }
@@ -5545,6 +5863,10 @@ export class LiveDaemon {
         record.liveState = 'thinking';
         break;
       }
+      case 'compact_skipped': {
+        // compact_skipped 不改变会话生命周期状态，仅更新 auto-compact 门控状态存储
+        break;
+      }
       case 'agent_settled': {
         record.liveState = 'idle';
         record.activeTool = undefined;
@@ -5743,9 +6065,10 @@ export class LiveDaemon {
 
       // 3b) Evict long-completed idle SessionRecords so 24/7 daemon memory stays flat.
       const isPinned =
-        mountedIds !== undefined &&
-        (mountedIds.includes(record.sessionId) ||
-          [...record.aliases].some((alias) => mountedIds.includes(alias)));
+        (mountedIds !== undefined &&
+          (mountedIds.includes(record.sessionId) ||
+            [...record.aliases].some((alias) => mountedIds.includes(alias)))) ||
+        this.isRecordInPinnedWorkspace(record);
       if (
         !record.isActive &&
         !isBusyState(record.liveState) &&
@@ -5762,6 +6085,11 @@ export class LiveDaemon {
       // 4) Watchdog for busy sessions that stopped making progress.
       if (!record.isActive) {
         continue;
+      }
+      // 4.0) 外部任务归属降级自愈：等待审批或静默推进期间，若此前因冷启动 CLI 超时导致 ownership=unknown，
+      // 定期触发一次复解析（受 EXTERNAL_TASK_RETRY_COOLDOWN_MS 限频），无需等新工具事件即可自动恢复。
+      if (record.externalTask?.ownership === 'unknown') {
+        this.observeExternalTaskForRecord(record);
       }
       // 4a) 自愈：任意顶层主控若此前被误标 stalled，但直属子任务/同目录 worker 正在干活，立刻恢复 thinking。
       if (
@@ -7222,82 +7550,103 @@ export class LiveDaemon {
     this.broadcastSnapshot();
   }
 
-  private syncMulticaContext(record: SessionRecord): void {
-    const derived = deriveMulticaContextFromFacts(
+  private syncExternalTaskContext(record: SessionRecord): void {
+    const derived = deriveExternalTaskContextFromFacts(
       record.cwd,
       record.facts,
-      record.multicaIssue,
+      record.externalTask,
     );
     if (derived === undefined) {
       return;
     }
-    record.multicaIssue = derived;
+    record.externalTask = derived;
     const label = nonEmpty(derived.rootIdentifier) ?? nonEmpty(derived.identifier);
     if (label !== undefined) {
       record.projectName = label;
     }
   }
 
-  private observeMulticaForRecord(record: SessionRecord): void {
-    const resolver = this.options.multicaResolver;
-    if (resolver === undefined) {
+  private observeExternalTaskForRecord(record: SessionRecord): void {
+    if (this.externalTaskResolvers.length === 0) {
       return;
     }
-    const pathInfo = parseMulticaWorkdirPath(record.cwd);
-    const currentIssueId = nonEmpty(record.multicaIssue?.issueId);
+    const pathInfo = parseExternalTaskWorkdirPath(record.cwd);
+    const currentIssueId = nonEmpty(record.externalTask?.issueId);
     if (pathInfo === undefined && currentIssueId === undefined) {
       return;
     }
-    if (record.multicaResolveInFlight === true) {
+    if (record.externalTaskResolveInFlight === true) {
       return;
     }
-    const lookupKey = `${normalizeCwdKey(record.cwd)}::${currentIssueId ?? ''}`;
+    const providerHint = nonEmpty(record.externalTask?.provider) ?? nonEmpty(pathInfo?.provider);
+    const workspaceId = nonEmpty(record.externalTask?.workspaceId) ?? pathInfo?.workspaceId;
+    const taskShortId = nonEmpty(record.externalTask?.taskShortId) ?? pathInfo?.taskShortId;
+    const identityAliases =
+      this.focusFilter.identityAliases.length > 0 ? this.focusFilter.identityAliases : undefined;
+    const lookupInput: ExternalTaskLookupInput = {
+      cwd: record.cwd,
+      ...(providerHint === undefined ? {} : { provider: providerHint }),
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(taskShortId === undefined ? {} : { taskShortId }),
+      ...(currentIssueId === undefined ? {} : { issueId: currentIssueId }),
+      ...(identityAliases === undefined ? {} : { identityAliases }),
+    };
+    const resolver = this.externalTaskResolvers.find(
+      (candidate) => candidate.canResolve?.(lookupInput) ?? true,
+    );
+    if (resolver === undefined) {
+      return;
+    }
+    const lookupKey = `${providerHint ?? ''}::${normalizeCwdKey(record.cwd)}::${currentIssueId ?? ''}`;
     const now = this.now();
     const hasRichContext =
-      nonEmpty(record.multicaIssue?.identifier) !== undefined &&
-      (record.multicaIssue?.issueTree?.length ?? 0) > 0;
-    if (record.multicaResolvedKey === lookupKey && record.multicaResolvedAt !== undefined) {
-      const ttl = hasRichContext ? MULTICA_REFRESH_TTL_MS : MULTICA_RETRY_COOLDOWN_MS;
-      if (now - record.multicaResolvedAt < ttl) {
+      nonEmpty(record.externalTask?.identifier) !== undefined &&
+      (record.externalTask?.issueTree?.length ?? 0) > 0 &&
+      record.externalTask?.ownership !== 'unknown';
+    if (
+      record.externalTaskResolvedKey === lookupKey &&
+      record.externalTaskResolvedAt !== undefined
+    ) {
+      const ttl = hasRichContext
+        ? EXTERNAL_TASK_REFRESH_TTL_MS
+        : EXTERNAL_TASK_RETRY_COOLDOWN_MS;
+      if (now - record.externalTaskResolvedAt < ttl) {
         return;
       }
     }
 
-    record.multicaResolveInFlight = true;
-    const workspaceId = nonEmpty(record.multicaIssue?.workspaceId) ?? pathInfo?.workspaceId;
-    const taskShortId = nonEmpty(record.multicaIssue?.taskShortId) ?? pathInfo?.taskShortId;
-    const identityAliases =
-      this.focusFilter.identityAliases.length > 0 ? this.focusFilter.identityAliases : undefined;
+    record.externalTaskResolveInFlight = true;
     void resolver
-      .resolveIssueContext({
-        cwd: record.cwd,
-        ...(workspaceId === undefined ? {} : { workspaceId }),
-        ...(taskShortId === undefined ? {} : { taskShortId }),
-        ...(currentIssueId === undefined ? {} : { issueId: currentIssueId }),
-        ...(identityAliases === undefined ? {} : { identityAliases }),
-      })
+      .resolveTaskContext(lookupInput)
       .then((resolved) => {
-        record.multicaResolveInFlight = false;
-        record.multicaResolvedAt = this.now();
-        record.multicaResolvedKey = lookupKey;
+        record.externalTaskResolveInFlight = false;
+        record.externalTaskResolvedAt = this.now();
+        record.externalTaskResolvedKey = lookupKey;
         if (resolved === undefined || !this.records.has(record.key)) {
           return;
         }
-        record.multicaIssue =
-          deriveMulticaContextFromFacts(record.cwd, record.facts, resolved) ?? resolved;
+        const enriched: ExternalTaskContext = {
+          ...(resolved.provider === undefined ? { provider: resolver.provider } : {}),
+          ...(resolved.providerLabel === undefined && resolver.providerLabel !== undefined
+            ? { providerLabel: resolver.providerLabel }
+            : {}),
+          ...resolved,
+        };
+        record.externalTask =
+          deriveExternalTaskContextFromFacts(record.cwd, record.facts, enriched) ?? enriched;
         const label =
-          nonEmpty(record.multicaIssue.rootIdentifier) ??
-          nonEmpty(record.multicaIssue.identifier);
+          nonEmpty(record.externalTask.rootIdentifier) ??
+          nonEmpty(record.externalTask.identifier);
         if (label !== undefined) {
           record.projectName = label;
         }
         this.broadcastUpdate(record);
       })
       .catch((error: unknown) => {
-        record.multicaResolveInFlight = false;
-        record.multicaResolvedAt = this.now();
-        record.multicaResolvedKey = lookupKey;
-        this.log(`multica resolve failed for ${record.sessionId}: ${errorMessage(error)}`);
+        record.externalTaskResolveInFlight = false;
+        record.externalTaskResolvedAt = this.now();
+        record.externalTaskResolvedKey = lookupKey;
+        this.log(`external task resolve failed for ${record.sessionId}: ${errorMessage(error)}`);
       });
   }
 
@@ -7332,9 +7681,645 @@ export class LiveDaemon {
         : { managedArtifacts: this.latestManagedArtifacts }),
       ...(llmConfig === undefined ? {} : { llmConfig }),
       ...(projectRetrospective === undefined ? {} : { projectRetrospective }),
+      ...(this.latestContextPolicySnapshot === undefined
+        ? {}
+        : { contextPolicy: this.latestContextPolicySnapshot }),
       approvalAudit: this.buildApprovalAuditSnapshot(),
       ts: this.now(),
     });
+  }
+
+  private async refreshContextPolicySnapshot(): Promise<ContextPolicySnapshot> {
+    const policy = this.contextPolicyStore.getPolicy();
+    const snapshot = await this.agentContextSync.inspectSnapshot(policy);
+    this.latestContextPolicySnapshot = snapshot;
+    return snapshot;
+  }
+
+  private async handleContextPolicyGet(): Promise<ContextPolicySnapshot> {
+    return this.refreshContextPolicySnapshot();
+  }
+
+  private async handleContextPolicyUpdate(req: {
+    readonly target: 'headless_default' | 'agent';
+    readonly sourceId?: ManagedAgentSourceId;
+    readonly preset: ContextCompactPresetId;
+    readonly forceTakeover?: boolean;
+  }): Promise<ContextPolicySnapshot> {
+    const current = this.contextPolicyStore.getPolicy();
+    const nowMs = this.now();
+
+    if (req.target === 'headless_default') {
+      const nextPolicy = this.contextPolicyStore.savePolicy({
+        ...current,
+        surfaces: {
+          ...current.surfaces,
+          headless_orchestrated: presetSpecForId(req.preset),
+        },
+        updatedAt: nowMs,
+      });
+      const snapshot = await this.agentContextSync.inspectSnapshot(nextPolicy);
+      this.latestContextPolicySnapshot = snapshot;
+      return snapshot;
+    }
+
+    const sourceId = req.sourceId;
+    if (sourceId === undefined) {
+      return this.refreshContextPolicySnapshot();
+    }
+
+    if (req.preset === 'native_default') {
+      await this.agentContextSync.resetAgentToBackup(sourceId);
+      const nextOverrides = { ...current.agentOverrides };
+      delete nextOverrides[sourceId];
+      const nextPolicy = this.contextPolicyStore.savePolicy({
+        ...current,
+        agentOverrides: nextOverrides,
+        updatedAt: nowMs,
+      });
+      const snapshot = await this.agentContextSync.inspectSnapshot(nextPolicy);
+      this.latestContextPolicySnapshot = snapshot;
+      const timer = setTimeout(() => {
+        void this.refreshManagedArtifacts().catch(() => undefined);
+      }, 0);
+      if (typeof timer.unref === 'function') timer.unref();
+      return snapshot;
+    }
+
+    const syncResult = await this.agentContextSync.applyAgentPolicy({
+      sourceId,
+      preset: req.preset,
+      policy: current,
+      forceTakeover: req.forceTakeover === true,
+    });
+
+    let nextPolicy = current;
+    if (syncResult.syncStatus !== 'error') {
+      const prevOverride = current.agentOverrides?.[sourceId];
+      nextPolicy = this.contextPolicyStore.savePolicy({
+        ...current,
+        agentOverrides: {
+          ...current.agentOverrides,
+          [sourceId]: {
+            preset: req.preset,
+            syncExternalConfig:
+              syncResult.syncStatus === 'observe_only'
+                ? false
+                : prevOverride?.syncExternalConfig ?? true,
+            ...(prevOverride?.headlessOverride === undefined
+              ? {}
+              : { headlessOverride: prevOverride.headlessOverride }),
+            ...(prevOverride?.interactiveOverride === undefined
+              ? {}
+              : { interactiveOverride: prevOverride.interactiveOverride }),
+          },
+        },
+        updatedAt: nowMs,
+      });
+    }
+
+    const snapshot = await this.agentContextSync.inspectSnapshot(nextPolicy);
+    this.latestContextPolicySnapshot = snapshot;
+    if (syncResult.ok) {
+      const timer = setTimeout(() => {
+        void this.refreshManagedArtifacts().catch(() => undefined);
+      }, 0);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    return snapshot;
+  }
+
+  private async handleContextPolicyResetAgent(req: {
+    readonly sourceId: ManagedAgentSourceId;
+  }): Promise<ContextPolicySnapshot> {
+    await this.agentContextSync.resetAgentToBackup(req.sourceId);
+    const current = this.contextPolicyStore.getPolicy();
+    if (current.agentOverrides?.[req.sourceId] !== undefined) {
+      const nextOverrides = { ...current.agentOverrides };
+      delete nextOverrides[req.sourceId];
+      this.contextPolicyStore.savePolicy({
+        ...current,
+        agentOverrides: nextOverrides,
+        updatedAt: this.now(),
+      });
+    }
+    const snapshot = await this.refreshContextPolicySnapshot();
+    const timer = setTimeout(() => {
+      void this.refreshManagedArtifacts().catch(() => undefined);
+    }, 0);
+    if (typeof timer.unref === 'function') timer.unref();
+    return snapshot;
+  }
+
+  private async handleContextPolicyAdoptExternal(req: {
+    readonly sourceId: ManagedAgentSourceId;
+  }): Promise<ContextPolicySnapshot> {
+    const adoptResult = await this.agentContextSync.adoptExternalConfig(req.sourceId);
+    if (adoptResult.ok) {
+      const current = this.contextPolicyStore.getPolicy();
+      const adopted = adoptResult.adoptedPreset ?? 'native_default';
+      if (adopted === 'native_default') {
+        if (current.agentOverrides?.[req.sourceId] !== undefined) {
+          const nextOverrides = { ...current.agentOverrides };
+          delete nextOverrides[req.sourceId];
+          this.contextPolicyStore.savePolicy({
+            ...current,
+            agentOverrides: nextOverrides,
+            updatedAt: this.now(),
+          });
+        }
+      } else {
+        const prevOverride = current.agentOverrides?.[req.sourceId];
+        this.contextPolicyStore.savePolicy({
+          ...current,
+          agentOverrides: {
+            ...current.agentOverrides,
+            [req.sourceId]: {
+              preset: adopted,
+              syncExternalConfig: true,
+              ...(prevOverride?.headlessOverride === undefined
+                ? {}
+                : { headlessOverride: prevOverride.headlessOverride }),
+              ...(prevOverride?.interactiveOverride === undefined
+                ? {}
+                : { interactiveOverride: prevOverride.interactiveOverride }),
+            },
+          },
+          updatedAt: this.now(),
+        });
+      }
+      const timer = setTimeout(() => {
+        void this.refreshManagedArtifacts().catch(() => undefined);
+      }, 0);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    return this.refreshContextPolicySnapshot();
+  }
+
+  private collectSessionContextPolicyMaps(): {
+    readonly contextBudgetBySessionId: ReadonlyMap<string, ResolvedContextBudget>;
+    readonly autoCompactStatusBySessionId: ReadonlyMap<string, SessionAutoCompactStatus>;
+  } {
+    const policy = this.contextPolicyStore.getPolicy();
+    const probeBySource = new Map(
+      (this.latestContextPolicySnapshot?.agents ?? []).map((agent) => [agent.sourceId, agent]),
+    );
+    const contextBudgetBySessionId = new Map<string, ResolvedContextBudget>();
+    const autoCompactStatusBySessionId = new Map<string, SessionAutoCompactStatus>();
+
+    for (const record of this.records.values()) {
+      const normalizedSource = normalizeContextAgentSource(record.agentType);
+      const probedView =
+        normalizedSource !== undefined ? probeBySource.get(normalizedSource) : undefined;
+      const surface = detectExecutionSurface({
+        cwd: record.cwd,
+        hasExternalTask: record.externalTask !== undefined,
+        externalTaskId: nonEmpty(record.externalTask?.issueId),
+        orchestrator: nonEmpty(record.externalTask?.provider),
+      });
+      const projection = record.engine.getProjection();
+      const telemetryWindow = projection.hygieneTelemetry?.contextWindowTokens;
+      const modelPhysicalWindow =
+        telemetryWindow !== undefined && telemetryWindow > 0
+          ? telemetryWindow
+          : probedView?.modelPhysicalWindow;
+      const budget = resolveContextBudget({
+        agentSource: record.agentType,
+        executionSurface: surface,
+        ...(probedView?.modelLabel === undefined ? {} : { model: probedView.modelLabel }),
+        ...(modelPhysicalWindow === undefined ? {} : { modelPhysicalWindow }),
+        ...(probedView?.harnessEffectiveWindow === undefined
+          ? {}
+          : { harnessEffectiveWindow: probedView.harnessEffectiveWindow }),
+        policy,
+      });
+      contextBudgetBySessionId.set(record.sessionId, budget);
+
+      const status = this.autoCompactStateStore.getSessionStatus(record.sessionId);
+      if (status !== undefined) {
+        autoCompactStatusBySessionId.set(record.sessionId, status);
+      }
+    }
+
+    return { contextBudgetBySessionId, autoCompactStatusBySessionId };
+  }
+
+  private wakeTailerForEvent(agentType: string, sessionPath?: string): void {
+    try {
+      this.options.onWakeTailer?.(agentType, sessionPath);
+    } catch (error) {
+      this.log(`onWakeTailer failed: ${errorMessage(error)}`);
+    }
+    const sourceId = normalizeContextAgentSource(agentType);
+    if (sourceId !== undefined) {
+      try {
+        this.options.sourceRegistry?.wakeTailer?.(sourceId);
+      } catch (error) {
+        this.log(`sourceRegistry.wakeTailer failed: ${errorMessage(error)}`);
+      }
+    }
+    if (sessionPath !== undefined) {
+      void this.watchFile(sessionPath);
+    }
+  }
+
+  private handleCompactionBeaconEvent(
+    record: SessionRecord,
+    event: BeaconEvent,
+    sessionPath: string | undefined,
+  ): void {
+    const compaction = event.compaction;
+    const projection = record.engine.getProjection();
+    const currentTurnIndex = projection.hygieneTelemetry?.turnCount ?? projection.summary.totalTurns;
+
+    if (
+      event.kind === 'compact_skipped' ||
+      (compaction !== undefined && compaction.outcome !== 'succeeded')
+    ) {
+      this.updateAutoCompactStateFromNonSuccessBeacon(record, event, currentTurnIndex);
+      if (compaction?.outcome === 'failed' || compaction?.outcome === 'circuit_broken') {
+        this.recordAutoCompactGuardTrace(record, event, compaction);
+      }
+      return;
+    }
+
+    // compact_end with succeeded (or omitted compaction payload)
+    this.wakeTailerForEvent(record.agentType, sessionPath ?? record.sourcePath);
+
+    if (compaction === undefined) {
+      return;
+    }
+
+    const existing = this.autoCompactStateStore.getSessionStatus(record.sessionId);
+    const alreadyRecordedByRunner =
+      existing?.lastSucceededAt !== undefined &&
+      Math.abs(event.ts - existing.lastSucceededAt) <= 2_000 &&
+      (compaction.tokensAfter === undefined || existing.lastTokensAfter === compaction.tokensAfter);
+
+    if (!alreadyRecordedByRunner) {
+      const nextStatus = recordAutoCompactAttempt({
+        sessionId: record.sessionId,
+        ...(existing === undefined ? {} : { previousState: existing }),
+        outcome: 'succeeded',
+        currentTurnIndex,
+        nowMs: event.ts,
+        ...(compaction.tokensBefore === undefined ? {} : { tokensBefore: compaction.tokensBefore }),
+        ...(compaction.tokensAfter === undefined ? {} : { tokensAfter: compaction.tokensAfter }),
+        ...(compaction.thresholdTokens === undefined
+          ? {}
+          : { thresholdTokens: compaction.thresholdTokens }),
+      });
+      this.autoCompactStateStore.saveSessionStatus(nextStatus);
+    }
+
+    if (compaction.tokensBefore !== undefined && compaction.tokensAfter !== undefined) {
+      const receipt = buildAutoCompactReceipt({
+        triggerSource: compaction.triggerSource,
+        tokensBefore: compaction.tokensBefore,
+        tokensAfter: compaction.tokensAfter,
+        completedAt: event.ts,
+      });
+      this.autoCompactReceiptsBySessionId.set(record.sessionId, receipt);
+    }
+
+    const enrichedExisting = this.tryEnrichExistingCompactionFact(record, event.ts, compaction);
+    if (!enrichedExisting) {
+      this.enqueuePendingCompactionEnrichment(record.sessionId, event.ts, compaction);
+    }
+  }
+
+  private updateAutoCompactStateFromNonSuccessBeacon(
+    record: SessionRecord,
+    event: BeaconEvent,
+    currentTurnIndex: number,
+  ): void {
+    const compaction = event.compaction;
+    const existing = this.autoCompactStateStore.getSessionStatus(record.sessionId);
+
+    // 若 pi-beacon-v3 刚同步过同时间戳状态，避免重复递增 attemptCount
+    // （Beacon 写盘 `finishedAt` 与随后的 `emitBeacon` 存在毫秒级间隔，容差 2_000ms）
+    if (
+      existing?.updatedAt !== undefined &&
+      Math.abs(event.ts - existing.updatedAt) <= 2_000 &&
+      (compaction === undefined ||
+        (compaction.outcome === 'failed' &&
+          existing.lastAttemptAt !== undefined &&
+          Math.abs(event.ts - existing.lastAttemptAt) <= 2_000) ||
+        compaction.outcome === 'skipped')
+    ) {
+      return;
+    }
+
+    if (compaction?.outcome === 'failed') {
+      const nextStatus = recordAutoCompactAttempt({
+        sessionId: record.sessionId,
+        ...(existing === undefined ? {} : { previousState: existing }),
+        outcome: 'failed',
+        currentTurnIndex,
+        nowMs: event.ts,
+        ...(compaction.thresholdTokens === undefined
+          ? {}
+          : { thresholdTokens: compaction.thresholdTokens }),
+      });
+      this.autoCompactStateStore.saveSessionStatus(nextStatus);
+      return;
+    }
+
+    if (
+      compaction?.outcome === 'circuit_broken' ||
+      compaction?.skipReason === 'circuit_broken_floor_saturated' ||
+      compaction?.skipReason === 'circuit_broken_repeated_failure'
+    ) {
+      const circuitReason =
+        compaction?.skipReason === 'circuit_broken_floor_saturated'
+          ? ('floor_saturated' as const)
+          : compaction?.skipReason === 'circuit_broken_repeated_failure'
+            ? ('repeated_failure' as const)
+            : existing?.circuitReason ?? ('repeated_failure' as const);
+      this.autoCompactStateStore.saveSessionStatus({
+        sessionId: record.sessionId,
+        circuitState: 'circuit_broken',
+        circuitReason,
+        circuitBroken: true,
+        attemptCount: existing?.attemptCount ?? 0,
+        consecutiveLowYieldCount: existing?.consecutiveLowYieldCount ?? 0,
+        consecutiveFailureCount: existing?.consecutiveFailureCount ?? 0,
+        currentTurnIndex,
+        ...(existing?.lastAttemptTurnIndex === undefined
+          ? {}
+          : { lastAttemptTurnIndex: existing.lastAttemptTurnIndex }),
+        ...(existing?.lastAttemptAt === undefined ? {} : { lastAttemptAt: existing.lastAttemptAt }),
+        ...(existing?.lastSucceededAt === undefined
+          ? {}
+          : { lastSucceededAt: existing.lastSucceededAt }),
+        ...(existing?.lastTokensBefore === undefined
+          ? {}
+          : { lastTokensBefore: existing.lastTokensBefore }),
+        ...(existing?.lastTokensAfter === undefined
+          ? {}
+          : { lastTokensAfter: existing.lastTokensAfter }),
+        ...(compaction?.thresholdTokens !== undefined
+          ? { lastThresholdTokens: Math.round(compaction.thresholdTokens) }
+          : existing?.lastThresholdTokens !== undefined
+            ? { lastThresholdTokens: existing.lastThresholdTokens }
+            : {}),
+        updatedAt: event.ts,
+      });
+      return;
+    }
+
+    // skipped / backoff / cooldown
+    const derivedCircuitState =
+      compaction?.skipReason === 'backoff_active'
+        ? ('backoff' as const)
+        : compaction?.skipReason === 'turn_or_time_cooldown'
+          ? ('cooldown' as const)
+          : existing?.circuitState ?? ('armed' as const);
+
+    this.autoCompactStateStore.saveSessionStatus({
+      sessionId: record.sessionId,
+      circuitState: derivedCircuitState,
+      ...(existing?.circuitReason === undefined ? {} : { circuitReason: existing.circuitReason }),
+      circuitBroken: existing?.circuitBroken ?? false,
+      attemptCount: existing?.attemptCount ?? 0,
+      consecutiveLowYieldCount: existing?.consecutiveLowYieldCount ?? 0,
+      consecutiveFailureCount: existing?.consecutiveFailureCount ?? 0,
+      currentTurnIndex,
+      ...(existing?.lastAttemptTurnIndex === undefined
+        ? {}
+        : { lastAttemptTurnIndex: existing.lastAttemptTurnIndex }),
+      ...(existing?.lastAttemptAt === undefined ? {} : { lastAttemptAt: existing.lastAttemptAt }),
+      ...(existing?.lastSucceededAt === undefined
+        ? {}
+        : { lastSucceededAt: existing.lastSucceededAt }),
+      ...(existing?.lastTokensBefore === undefined
+        ? {}
+        : { lastTokensBefore: existing.lastTokensBefore }),
+      ...(existing?.lastTokensAfter === undefined
+        ? {}
+        : { lastTokensAfter: existing.lastTokensAfter }),
+      ...(compaction?.thresholdTokens !== undefined
+        ? { lastThresholdTokens: Math.round(compaction.thresholdTokens) }
+        : existing?.lastThresholdTokens !== undefined
+          ? { lastThresholdTokens: existing.lastThresholdTokens }
+          : {}),
+      ...(existing?.backoffUntilTurn === undefined
+        ? {}
+        : { backoffUntilTurn: existing.backoffUntilTurn }),
+      updatedAt: event.ts,
+    });
+  }
+
+  private recordAutoCompactGuardTrace(
+    record: SessionRecord,
+    event: BeaconEvent,
+    compaction: BeaconCompactionPayload,
+  ): void {
+    try {
+      const traceId = buildDeterministicTraceId([
+        'auto_compact_guard',
+        record.sessionId,
+        String(event.ts),
+        compaction.outcome,
+      ]);
+      const summary =
+        compaction.outcome === 'circuit_broken'
+          ? `自动上下文整理已熔断保护（${compaction.skipReason ?? 'floor_saturated_or_repeated_failure'}）`
+          : '自动上下文整理执行失败，已触发退避保护';
+      this.immuneTraceStore.record({
+        traceId,
+        timestamp: event.ts,
+        sessionId: record.sessionId,
+        agent: record.agentType,
+        ...(nonEmpty(record.projectName) === undefined ? {} : { projectKey: record.projectName }),
+        ruleId: 'auto_compact_guard',
+        category: 'hygiene',
+        mode: compaction.outcome === 'circuit_broken' ? 'soft_block' : 'alert',
+        evidence: {
+          citedFactIds: [],
+          summary,
+          metrics: {
+            ...(compaction.tokensBefore === undefined
+              ? {}
+              : { tokensBefore: compaction.tokensBefore }),
+            ...(compaction.tokensAfter === undefined ? {} : { tokensAfter: compaction.tokensAfter }),
+            ...(compaction.thresholdTokens === undefined
+              ? {}
+              : { thresholdTokens: compaction.thresholdTokens }),
+          },
+        },
+        counterfactual: {
+          status: 'inconclusive',
+        },
+        userFeedback: 'none',
+      });
+    } catch (error) {
+      this.log(`recordAutoCompactGuardTrace failed: ${errorMessage(error)}`);
+    }
+  }
+
+  private mergeCompactionFactWithPayload(
+    fact: CompactionFact,
+    compaction: BeaconCompactionPayload,
+  ): CompactionFact {
+    return {
+      ...fact,
+      triggerSource: compaction.triggerSource,
+      ...(compaction.tokensBefore !== undefined
+        ? { tokensBefore: compaction.tokensBefore }
+        : fact.tokensBefore !== undefined
+          ? { tokensBefore: fact.tokensBefore }
+          : {}),
+      ...(compaction.tokensAfter !== undefined
+        ? { tokensAfter: compaction.tokensAfter }
+        : fact.tokensAfter !== undefined
+          ? { tokensAfter: fact.tokensAfter }
+          : {}),
+      ...(compaction.thresholdTokens !== undefined
+        ? { thresholdTokens: compaction.thresholdTokens }
+        : fact.thresholdTokens !== undefined
+          ? { thresholdTokens: fact.thresholdTokens }
+          : {}),
+      ...(compaction.durationMs !== undefined
+        ? { durationMs: compaction.durationMs }
+        : fact.durationMs !== undefined
+          ? { durationMs: fact.durationMs }
+          : {}),
+    };
+  }
+
+  private tryEnrichExistingCompactionFact(
+    record: SessionRecord,
+    beaconTs: number,
+    compaction: BeaconCompactionPayload,
+  ): boolean {
+    const COMPACTION_MATCH_WINDOW_MS = 5_000;
+    const mutableFacts = record.facts as FactEvent[];
+    let bestIdx = -1;
+    let bestDelta = Number.POSITIVE_INFINITY;
+    for (let i = mutableFacts.length - 1; i >= 0; i -= 1) {
+      const fact = mutableFacts[i];
+      if (fact?.kind !== 'compaction') continue;
+      const delta = Math.abs(fact.ts - beaconTs);
+      if (delta <= COMPACTION_MATCH_WINDOW_MS && delta < bestDelta) {
+        bestDelta = delta;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) {
+      return false;
+    }
+
+    const existing = mutableFacts[bestIdx] as CompactionFact;
+    mutableFacts[bestIdx] = this.mergeCompactionFactWithPayload(existing, compaction);
+
+    const prevAnnotations = record.engine.getProjection().annotations;
+    const nextEngine = this.options.createEngine();
+    nextEngine.appendAll(mutableFacts);
+    for (const annotation of prevAnnotations) {
+      try {
+        nextEngine.attachAnnotation(annotation);
+      } catch {
+        // Ignore stale annotation re-attachment
+      }
+    }
+    record.engine = nextEngine;
+    return true;
+  }
+
+  private enqueuePendingCompactionEnrichment(
+    sessionId: string,
+    beaconTs: number,
+    compaction: BeaconCompactionPayload,
+  ): void {
+    const queue = this.pendingCompactionEnrichments.get(sessionId) ?? [];
+    const cutoff = beaconTs - 60_000;
+    const pruned = queue.filter((item) => item.beaconTs >= cutoff);
+    pruned.push({ beaconTs, compaction });
+    if (pruned.length > 16) {
+      pruned.splice(0, pruned.length - 16);
+    }
+    this.pendingCompactionEnrichments.set(sessionId, pruned);
+  }
+
+  private consumePendingCompactionEnrichment(
+    record: SessionRecord,
+    factTs: number,
+  ): BeaconCompactionPayload | undefined {
+    const COMPACTION_MATCH_WINDOW_MS = 5_000;
+    const candidateKeys = [record.sessionId, ...record.aliases];
+    let bestKey: string | undefined;
+    let bestIdx = -1;
+    let bestDelta = Number.POSITIVE_INFINITY;
+
+    for (const key of candidateKeys) {
+      const queue = this.pendingCompactionEnrichments.get(key);
+      if (queue === undefined || queue.length === 0) continue;
+      for (let i = 0; i < queue.length; i += 1) {
+        const entry = queue[i]!;
+        const delta = Math.abs(factTs - entry.beaconTs);
+        if (delta <= COMPACTION_MATCH_WINDOW_MS && delta < bestDelta) {
+          bestDelta = delta;
+          bestKey = key;
+          bestIdx = i;
+        }
+      }
+    }
+
+    if (bestKey === undefined || bestIdx < 0) {
+      return undefined;
+    }
+
+    const queue = this.pendingCompactionEnrichments.get(bestKey)!;
+    const [matched] = queue.splice(bestIdx, 1);
+    if (queue.length === 0) {
+      this.pendingCompactionEnrichments.delete(bestKey);
+    }
+    return matched?.compaction;
+  }
+
+  private enrichBatchCompactionEvents(
+    record: SessionRecord,
+    events: readonly FactEvent[],
+  ): readonly FactEvent[] {
+    let changed = false;
+    const out: FactEvent[] = [];
+
+    for (const ev of events) {
+      if (ev.kind !== 'compaction') {
+        out.push(ev);
+        continue;
+      }
+
+      const pending = this.consumePendingCompactionEnrichment(record, ev.ts);
+      const enriched =
+        pending !== undefined ? this.mergeCompactionFactWithPayload(ev, pending) : ev;
+      if (enriched !== ev) {
+        changed = true;
+      }
+
+      if (enriched.tokensBefore !== undefined && enriched.tokensAfter !== undefined) {
+        const currentReceipt = this.autoCompactReceiptsBySessionId.get(record.sessionId);
+        if (
+          currentReceipt === undefined ||
+          enriched.ts >= currentReceipt.completedAt
+        ) {
+          this.autoCompactReceiptsBySessionId.set(
+            record.sessionId,
+            buildAutoCompactReceipt({
+              triggerSource: enriched.triggerSource ?? 'harness_native',
+              tokensBefore: enriched.tokensBefore,
+              tokensAfter: enriched.tokensAfter,
+              completedAt: enriched.ts,
+            }),
+          );
+        }
+      }
+
+      out.push(enriched);
+    }
+
+    return changed ? out : events;
   }
 
   private broadcastUpdate(record: SessionRecord): void {
@@ -7476,7 +8461,7 @@ export class LiveDaemon {
       ...(record.activeTool === undefined ? {} : { activeTool: record.activeTool }),
       ...(record.waitingPrompt === undefined ? {} : { waitingPrompt: record.waitingPrompt }),
       ...(record.stalledDiagnosis === undefined ? {} : { stalledDiagnosis: record.stalledDiagnosis }),
-      ...(record.multicaIssue === undefined ? {} : { multicaIssue: record.multicaIssue }),
+      ...(record.externalTask === undefined ? {} : { externalTask: record.externalTask }),
       ...(record.terminal === undefined ? {} : { terminal: record.terminal }),
       projection,
     });
@@ -7611,6 +8596,16 @@ export class LiveDaemon {
         this.dismissedCompletedWorkspaces.set(wsId, dismissedAt);
       }
     }
+    this.pinnedWorkspaceIds.clear();
+    if (persisted.pinnedWorkspaceIds !== undefined) {
+      for (const wsId of persisted.pinnedWorkspaceIds) {
+        const clean = nonEmpty(wsId);
+        if (clean !== undefined) {
+          this.pinnedWorkspaceIds.add(clean);
+          this.dismissedCompletedWorkspaces.delete(clean);
+        }
+      }
+    }
     this.restoredRuntimeSessions.clear();
     for (const [sessionKey, entry] of Object.entries(persisted.sessions)) {
       this.restoredRuntimeSessions.set(sessionKey, entry);
@@ -7675,11 +8670,13 @@ export class LiveDaemon {
     for (const [wsId, ts] of this.dismissedCompletedWorkspaces.entries()) {
       dismissedCompletedWorkspaces[wsId] = ts;
     }
+    const pinnedWorkspaceIds = [...this.pinnedWorkspaceIds];
     return {
       version: 1,
       savedAt: this.now(),
       sessions,
       dismissedCompletedWorkspaces,
+      ...(pinnedWorkspaceIds.length === 0 ? {} : { pinnedWorkspaceIds }),
     };
   }
 

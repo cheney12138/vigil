@@ -1344,3 +1344,30 @@ test("12. auditTaskCost loads efficiency_guard policy_hits via listRecentPolicyH
   assert.equal(report.guardrailScorecard?.estimatedSavedTokens, 12_000);
   assert.equal(report.guardrailOpportunities?.length, 3);
 });
+
+test("13. buildGuardrailOpportunities excludes Antigravity sessions from repeat_large_read opportunities", () => {
+  const agySession = makeSession("antigravity:no_read_hook", { agent: "antigravity" });
+  const u1 = makeTurn(agySession.sessionId, 1, "user", { textContent: "读两遍同一个大文件" });
+  const a1 = makeTurn(agySession.sessionId, 2, "assistant", { tsOffsetMs: 5_000 });
+  const invs: ToolInvocation[] = [
+    makeInv(agySession.sessionId, 1, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/src/large.ts",
+      resultBytes: 30_000,
+    }),
+    makeInv(agySession.sessionId, 2, a1.turnId, {
+      actionKind: "file_read",
+      primaryTarget: "/repo/src/large.ts",
+      resultBytes: 30_000,
+    }),
+  ];
+
+  const opps = buildGuardrailOpportunities(
+    [{ session: agySession, turns: [u1, a1], invocations: invs }],
+    [],
+  );
+  const repeatOpp = opps.find((o) => o.guardId === "repeat_large_read");
+  assert.ok(repeatOpp);
+  assert.equal(repeatOpp.historicalCount, 0);
+  assert.equal(repeatOpp.affectedTaskCount, 0);
+});

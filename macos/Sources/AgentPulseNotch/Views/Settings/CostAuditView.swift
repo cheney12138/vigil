@@ -1,7 +1,7 @@
 import SwiftUI
 
 // ============================================================================
-// CostAuditView — 「省时防浪费」运行时护栏中心与历史消耗参考
+// CostAuditView — 耗能解剖与会话换窗审计数据视图
 //
 // 设计与渲染红线：
 // 1. 全文件严禁使用 `.blur(...)`、`.compositingGroup()`、`.transition(.move(edge: .top))` 与 `matchedGeometryEffect`；
@@ -60,10 +60,16 @@ struct CostAuditView: View {
     let store: PulseStore
     let navigation: SettingsNavigationModel
     var showPageHeader: Bool = false
+    var embedInWorkshop: Bool = false
+    var externalSelectedDays: Int? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedSubView: CostAuditSubView = .consumption
     @State private var selectedDays: Int = 7
+
+    private var effectiveSelectedDays: Int {
+        externalSelectedDays ?? selectedDays
+    }
     @State private var selectedAgentFilter: String? = nil
     @State private var sortMode: CostAuditSortMode = .wasteFirst
     @State private var activeInsightFilter: ActiveInsightFilter? = nil
@@ -113,10 +119,6 @@ struct CostAuditView: View {
             store.preventRunawayCommandEnabled,
             store.coldCacheAlertEnabled,
         ].filter { $0 }.count
-    }
-
-    private func opportunity(for guardId: String) -> EfficiencyGuardOpportunity? {
-        opportunities.first(where: { $0.guardId == guardId })
     }
 
     private func filteredAndSortedTasks(filter: ActiveInsightFilter?) -> [TaskCostUnit] {
@@ -263,16 +265,28 @@ struct CostAuditView: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                topToolbarSection
+                if !embedInWorkshop {
+                    topToolbarSection
+                } else if snapshot?.status == .error {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(VigilSettingsTypography.controlStrong)
+                            .foregroundStyle(PulsePalette.amber)
+                        Text(sanitizeJargon(snapshot?.errorMessage ?? "近期记录统计未完成，请稍后重试。"))
+                            .font(VigilSettingsTypography.body)
+                            .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 12)
+                }
 
-                if selectedSubView == .consumption {
+                if embedInWorkshop || selectedSubView == .consumption {
                     scorecardSection
                 }
             }
             .settingsTourAnchor(.costControls)
 
-            switch selectedSubView {
-            case .consumption:
+            if embedInWorkshop || selectedSubView == .consumption {
                 if !scorecard.recentHits.isEmpty {
                     VigilCollapsibleSection(
                         "最近拦截记录",
@@ -283,17 +297,14 @@ struct CostAuditView: View {
                     }
                 }
 
-                guardrailsSection
-                overloadPeekSettingsSection
                 historyDetailsSection
-
-            case .sessionHygieneAudit:
+            } else {
                 SessionHygieneAuditView(store: store, showHeaderControls: false)
             }
         }
         .onAppear {
             if store.isConnected && (store.costAudit == nil || store.costAudit?.status == .idle) {
-                store.refreshCostAudit(days: selectedDays, sync: false)
+                store.refreshCostAudit(days: effectiveSelectedDays, sync: false)
             }
         }
         .onChange(of: snapshot?.byAgent) { _, newRows in
@@ -362,10 +373,9 @@ struct CostAuditView: View {
                     .help("刷新近 \(selectedDays) 天防浪费与消耗统计")
 
                 case .sessionHygieneAudit:
-                    Image(systemName: "info.circle")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(Color.white.opacity(0.38))
-                        .help("按会话追踪每次上下文压缩与开新窗建议的实际效果，校准提醒阈值并识别误报。")
+                    VigilSettingsInfoTipButton(
+                        text: "按会话追踪每次上下文压缩与开新窗建议的实际效果，校准提醒阈值并识别误报。"
+                    )
 
                     VigilSegmentedPicker(
                         options: SessionHygieneAuditView.windowOptions,
@@ -419,17 +429,25 @@ struct CostAuditView: View {
         let card = scorecard
         let totalOpp = opportunities.reduce(0) { $0 + max(0, $1.historicalCount) }
         let metrics = panoramaMetrics
-        let cmdAndLoopCount = card.runawayCommandIntercepts + card.errorLoopBrakeIntercepts
+        let cmdIntercepts = card.runawayCommandIntercepts
+        let loopIntercepts = card.errorLoopBrakeIntercepts
 
         let interceptSubtitle: String = {
             if card.totalIntercepts > 0 {
-                return "少读 \(card.repeatLargeReadIntercepts) 份 · 拦慢命令 \(cmdAndLoopCount) 次"
+                var parts = [
+                    "少读 \(card.repeatLargeReadIntercepts) 份",
+                    "拦慢命令 \(cmdIntercepts) 次",
+                ]
+                if loopIntercepts > 0 {
+                    parts.append("止损 \(loopIntercepts) 次")
+                }
+                return parts.joined(separator: " · ")
             }
             if activeGuardCount > 0 {
                 return "等待首次拦截"
             }
             if totalOpp > 0 {
-                return "近 \(selectedDays) 天发现 \(totalOpp) 处可拦截"
+                return "近 \(effectiveSelectedDays) 天发现 \(totalOpp) 处可拦截"
             }
             return "开启规则后自动拦截"
         }()
@@ -458,7 +476,7 @@ struct CostAuditView: View {
                     title: "缓存复用正常",
                     value: "缓存命中 \(hitPct)%",
                     tint: hitPct >= 70 ? PulsePalette.emerald : PulsePalette.amber,
-                    subtitle: "近 \(selectedDays) 天复用稳定",
+                    subtitle: "近 \(effectiveSelectedDays) 天复用稳定",
                     tooltip: "输入缓存命中率 = 缓存读取 ÷（新输入 + 缓存读取 + 缓存写入）"
                 )
             }
@@ -489,7 +507,7 @@ struct CostAuditView: View {
                     valueTint: PulsePalette.emerald,
                     badge: card.coldCacheHandoffCount > 0 ? ("建议新建会话 \(card.coldCacheHandoffCount) 次", PulsePalette.emerald) : nil,
                     subtitle: interceptSubtitle,
-                    tooltip: "包含拦截重复读取大文件、慢搜索命令与连续报错重试的总次数"
+                    tooltip: "包含自动拦截重复读取大文件、全目录慢搜命令与重复报错止损的总次数"
                 )
 
                 verticalDivider
@@ -565,173 +583,7 @@ struct CostAuditView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - 区块二：运行中自动护栏
-
-    private var guardrailsSection: some View {
-        let card = scorecard
-        let repeatOpp = opportunity(for: "repeat_large_read")
-        let runawayOpp = opportunity(for: "runaway_command")
-        let coldOpp = opportunity(for: "cold_cache_alert")
-
-        let repeatEvidence: String? = {
-            if card.repeatLargeReadIntercepts > 0 {
-                let bytesPart = card.savedReadBytes > 0 ? "（少读 \(formatBytes(card.savedReadBytes))）" : ""
-                return "已拦截 \(card.repeatLargeReadIntercepts) 次\(bytesPart)"
-            }
-            if let repeatOpp, repeatOpp.historicalCount > 0 {
-                let detail = nonEmpty(repeatOpp.sampleDetail).map { " · \(sanitizeJargon($0))" } ?? ""
-                return "近 \(selectedDays) 天发现 \(repeatOpp.historicalCount) 次重复读取\(detail)"
-            }
-            return nil
-        }()
-
-        let cmdIntercepts = card.runawayCommandIntercepts + card.errorLoopBrakeIntercepts
-        let runawayEvidence: String? = {
-            if cmdIntercepts > 0 {
-                return "已拦截 \(cmdIntercepts) 次"
-            }
-            if let runawayOpp, runawayOpp.historicalCount > 0 {
-                let detail = nonEmpty(runawayOpp.sampleDetail).map { " · \(sanitizeJargon($0))" } ?? ""
-                return "近 \(selectedDays) 天发现 \(runawayOpp.historicalCount) 次慢命令或连续报错\(detail)"
-            }
-            return nil
-        }()
-
-        let coldEvidence: String? = {
-            if card.coldCacheHandoffCount > 0 {
-                return "已建议新建会话 \(card.coldCacheHandoffCount) 次"
-            }
-            if let coldOpp, coldOpp.historicalCount > 0 {
-                let detail = nonEmpty(coldOpp.sampleDetail).map { " · \(sanitizeJargon($0))" } ?? ""
-                return "近 \(selectedDays) 天发生 \(coldOpp.historicalCount) 次闲置续聊变慢\(detail)"
-            }
-            return nil
-        }()
-
-        return VigilSettingsSection("运行中自动拦截") {
-            VStack(alignment: .leading, spacing: 0) {
-                guardrailToggleRow(
-                    title: "拦截重复读取大文件",
-                    description: "未修改的大文件禁止重复读全文",
-                    tooltip: "同一会话内大文件未修改时，自动拦截再次全文读取并提示只读局部行。\n覆盖：Pi · Claude · Codex · WorkBuddy · DeepSeek · Copilot",
-                    evidence: repeatEvidence,
-                    evidenceIsActiveHit: card.repeatLargeReadIntercepts > 0,
-                    isOn: Binding(
-                        get: { store.preventRepeatLargeReadEnabled },
-                        set: { store.setPreventRepeatLargeReadEnabled($0) }
-                    )
-                )
-
-                VigilSettingsDivider()
-
-                guardrailToggleRow(
-                    title: "拦截慢搜索与连续报错重试",
-                    description: "拦截全目录慢搜与连续报错重试",
-                    tooltip: "拦截未忽略大目录的全局 grep / find、整份输出大文件的 cat，以及同一命令连错 2 次后的第 3 次重复重试。\n覆盖：全部已接入工具（含 Antigravity · Pi · Claude · Codex 等）",
-                    evidence: runawayEvidence,
-                    evidenceIsActiveHit: cmdIntercepts > 0,
-                    isOn: Binding(
-                        get: { store.preventRunawayCommandEnabled },
-                        set: { store.setPreventRunawayCommandEnabled($0) }
-                    )
-                )
-
-                VigilSettingsDivider()
-
-                guardrailToggleRow(
-                    title: "长对话闲置变冷后提醒开新窗",
-                    description: "仅在长对话闲置超时导致缓存过期后，在卡片内温和提示",
-                    tooltip: "仅当超过 12 万字的对话闲置超过 10 分钟、缓存已失效时，在展开卡片内温和提示一键复制摘要开新对话，不会主动弹窗打断。\n覆盖：全部已接入工具",
-                    evidence: coldEvidence,
-                    evidenceIsActiveHit: card.coldCacheHandoffCount > 0,
-                    isOn: Binding(
-                        get: { store.coldCacheAlertEnabled },
-                        set: { store.setColdCacheAlertEnabled($0) }
-                    )
-                )
-            }
-        }
-    }
-
-    private var overloadPeekSettingsSection: some View {
-        VigilSettingsSection("顶栏完成条附带提示") {
-            guardrailToggleRow(
-                title: "上下文过载时附带换窗建议",
-                description: "仅在压缩难腾出空间或连续报错时，于任务完成条底部附带建议，每会话最多一次",
-                tooltip: "可与「完成后弹出简要提示」独立关闭；关闭后不会在顶栏任务完成条附带换窗建议，展开卡片内仍可按需查看。",
-                evidence: nil,
-                evidenceIsActiveHit: false,
-                isOn: Binding(
-                    get: { store.hygieneOverloadPeekEnabled },
-                    set: { store.setHygieneOverloadPeekEnabled($0) }
-                )
-            )
-        }
-    }
-
-    private func guardrailToggleRow(
-        title: String,
-        description: String,
-        tooltip: String,
-        evidence: String?,
-        evidenceIsActiveHit: Bool,
-        isOn: Binding<Bool>
-    ) -> some View {
-        let enabled = isOn.wrappedValue
-        return HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center, spacing: 6) {
-                    Text(title)
-                        .font(VigilSettingsTypography.rowTitle)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .lineLimit(1)
-
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.38))
-                }
-
-                HStack(alignment: .center, spacing: 8) {
-                    Text(description)
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .lineLimit(1)
-
-                    if let evidence, !evidence.isEmpty {
-                        Text("·")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-
-                        HStack(alignment: .center, spacing: 4) {
-                            Image(systemName: evidenceIsActiveHit ? "checkmark.shield.fill" : "waveform.path.ecg")
-                                .font(VigilSettingsTypography.captionStrong)
-                                .foregroundStyle(evidenceIsActiveHit ? PulsePalette.emerald : PulsePalette.amber)
-
-                            Text(evidence)
-                                .font(VigilSettingsTypography.captionMedium)
-                                .monospacedDigit()
-                                .foregroundStyle(evidenceIsActiveHit ? PulsePalette.emerald : VigilSettingsTheme.bodyEmphasis)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .help(tooltip)
-
-            VigilAnimatedToggle(
-                isOn: enabled,
-                accessibilityTitle: title
-            ) { next in
-                isOn.wrappedValue = next
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
-    }
-
-    // MARK: - 区块三：历史消耗与任务明细（次级折叠参考）
+    // MARK: - 区块二：历史消耗与任务明细（次级折叠参考）
 
     private var historyDetailsSection: some View {
         let metrics = panoramaMetrics
@@ -746,7 +598,7 @@ struct CostAuditView: View {
             }
             return ""
         }()
-        let summaryText = "近 \(selectedDays) 天新消耗 \(formatTokens(totalCostTokens))\(costSuffix) · 缓存复用 \(formatTokens(metrics.cacheRead))\(wastedSuffix)"
+        let summaryText = "近 \(effectiveSelectedDays) 天新消耗 \(formatTokens(totalCostTokens))\(costSuffix) · 缓存复用 \(formatTokens(metrics.cacheRead))\(wastedSuffix)"
         let agents = snapshot?.byAgent ?? []
         let insights = snapshot?.behaviorInsights ?? []
 
@@ -923,9 +775,7 @@ struct CostAuditView: View {
                     .lineLimit(1)
 
                 if let tooltip, !tooltip.isEmpty {
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 10, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.32))
+                    VigilSettingsInfoTipButton(text: tooltip, compact: true)
                 }
             }
 
@@ -1095,7 +945,7 @@ struct CostAuditView: View {
 
                     if solvedByGuardrail {
                         VigilSoftTag(
-                            title: "上方规则可自动拦截",
+                            title: "可在「自动护栏」开启拦截",
                             tint: PulsePalette.emerald,
                             fillOpacity: 0.14
                         )
@@ -1244,7 +1094,7 @@ struct CostAuditView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
             } else {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(tasks) { task in
                         VigilSettingsDivider()
                         taskRow(task)
@@ -1638,7 +1488,7 @@ struct CostAuditView: View {
 
             if Self.guardrailInsightKinds.contains(finding.kind) {
                 VigilSoftTag(
-                    title: "上方规则可自动拦截",
+                    title: "可在「自动护栏」开启拦截",
                     tint: PulsePalette.emerald,
                     fillOpacity: 0.14
                 )

@@ -62,13 +62,13 @@ final class FocusMineFilterTests: XCTestCase {
         rootIssueId: String? = nil,
         identifier: String? = nil,
         rootIdentifier: String? = nil,
-        ownership: MulticaOwnership?,
+        ownership: ExternalTaskOwnership?,
         ownerName: String? = nil,
         isBusy: Bool = true,
         includeWave: Bool = true,
         lastActivityAt: Double = 1_759_260_000_000
     ) -> WorkspaceSummary {
-        let issue = MulticaIssueContext(
+        let issue = ExternalTaskContext(
             issueId: issueId,
             identifier: identifier,
             title: "\(projectName) 需求",
@@ -123,7 +123,7 @@ final class FocusMineFilterTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: issue,
+            externalTask: issue,
             hasAiNarrative: nil,
             executionSurface: .headlessOrchestrated
         )
@@ -140,7 +140,7 @@ final class FocusMineFilterTests: XCTestCase {
             lastActivityAt: lastActivityAt,
             headline: "\(projectName) 进度",
             waves: includeWave ? [wave] : [],
-            multicaRequirement: issue,
+            externalTaskRequirement: issue,
             ownership: ownership,
             ownerName: ownerName
         )
@@ -170,7 +170,7 @@ final class FocusMineFilterTests: XCTestCase {
 
     // MARK: - 1. Decoding Ownership Fields & Backward Compatibility
 
-    func testWorkspaceAndMulticaIssueContextDecodingOwnershipAndLegacyFallback() throws {
+    func testWorkspaceAndExternalTaskContextDecodingOwnershipAndLegacyFallback() throws {
         let mineJson = """
         {
           "id": "multica:issue-1",
@@ -189,12 +189,12 @@ final class FocusMineFilterTests: XCTestCase {
         }
         """
         let mineWs = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(mineJson.utf8))
-        XCTAssertTrue(mineWs.isMulticaWorkspace)
+        XCTAssertTrue(mineWs.isExternalTaskWorkspace)
         XCTAssertEqual(mineWs.ownership, .mine)
         XCTAssertEqual(mineWs.ownerName, "钱宇辰")
-        XCTAssertEqual(mineWs.multicaRequirement?.ownership, .mine)
-        XCTAssertEqual(mineWs.multicaRequirement?.ownerUserId, "u-001")
-        XCTAssertEqual(mineWs.multicaRequirement?.ownerName, "钱宇辰")
+        XCTAssertEqual(mineWs.externalTaskRequirement?.ownership, .mine)
+        XCTAssertEqual(mineWs.externalTaskRequirement?.ownerUserId, "u-001")
+        XCTAssertEqual(mineWs.externalTaskRequirement?.ownerName, "钱宇辰")
 
         let othersJson = """
         {
@@ -214,8 +214,8 @@ final class FocusMineFilterTests: XCTestCase {
         let othersWs = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(othersJson.utf8))
         XCTAssertEqual(othersWs.ownership, .others)
         XCTAssertEqual(othersWs.ownerName, "Alice")
-        XCTAssertEqual(othersWs.multicaRequirement?.ownership, .others)
-        XCTAssertEqual(othersWs.multicaRequirement?.ownerUserId, "u-002")
+        XCTAssertEqual(othersWs.externalTaskRequirement?.ownership, .others)
+        XCTAssertEqual(othersWs.externalTaskRequirement?.ownerUserId, "u-002")
 
         let unknownAndFutureJson = """
         {
@@ -231,7 +231,7 @@ final class FocusMineFilterTests: XCTestCase {
         """
         let unknownWs = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(unknownAndFutureJson.utf8))
         XCTAssertEqual(unknownWs.ownership, .unknown)
-        XCTAssertEqual(unknownWs.multicaRequirement?.ownership, .unknown)
+        XCTAssertEqual(unknownWs.externalTaskRequirement?.ownership, .unknown)
 
         // Legacy daemon payload without ownership/ownerUserId/ownerName
         let legacyJson = """
@@ -246,12 +246,12 @@ final class FocusMineFilterTests: XCTestCase {
         }
         """
         let legacyWs = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(legacyJson.utf8))
-        XCTAssertTrue(legacyWs.isMulticaWorkspace)
+        XCTAssertTrue(legacyWs.isExternalTaskWorkspace)
         XCTAssertNil(legacyWs.ownership)
         XCTAssertNil(legacyWs.ownerName)
-        XCTAssertNil(legacyWs.multicaRequirement?.ownership)
-        XCTAssertNil(legacyWs.multicaRequirement?.ownerUserId)
-        XCTAssertNil(legacyWs.multicaRequirement?.ownerName)
+        XCTAssertNil(legacyWs.externalTaskRequirement?.ownership)
+        XCTAssertNil(legacyWs.externalTaskRequirement?.ownerUserId)
+        XCTAssertNil(legacyWs.externalTaskRequirement?.ownerName)
 
         let localJson = """
         {
@@ -261,10 +261,10 @@ final class FocusMineFilterTests: XCTestCase {
         }
         """
         let localWs = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(localJson.utf8))
-        XCTAssertFalse(localWs.isMulticaWorkspace)
+        XCTAssertFalse(localWs.isExternalTaskWorkspace)
     }
 
-    func testMulticaIssueNodeDecodingOwnershipFieldsAndLegacyFallback() throws {
+    func testExternalTaskNodeDecodingOwnershipFieldsAndLegacyFallback() throws {
         let json = """
         [
           {
@@ -302,7 +302,7 @@ final class FocusMineFilterTests: XCTestCase {
           }
         ]
         """
-        let nodes = try JSONDecoder().decode([MulticaIssueNode].self, from: Data(json.utf8))
+        let nodes = try JSONDecoder().decode([ExternalTaskNode].self, from: Data(json.utf8))
         XCTAssertEqual(nodes.count, 4)
 
         XCTAssertEqual(nodes[0].ownership, .mine)
@@ -375,7 +375,7 @@ final class FocusMineFilterTests: XCTestCase {
             workspaces: [localWs, mineWs, mineEmptyWavesWs, othersWs, unknownWs, nilOwnershipMulticaWs]
         )
 
-        XCTAssertTrue(store.hasAnyMulticaWorkspace)
+        XCTAssertTrue(store.hasAnyExternalTaskWorkspace)
         XCTAssertEqual(store.allDeduplicatedWorkspaces.count, 6)
         XCTAssertTrue(store.isWorkspaceFocused(localWs))
         XCTAssertTrue(store.isWorkspaceFocused(mineWs))
@@ -482,12 +482,12 @@ final class FocusMineFilterTests: XCTestCase {
             id: String,
             issueId: String,
             identifier: String,
-            ownership: MulticaOwnership?,
+            ownership: ExternalTaskOwnership?,
             ownerName: String?,
             isRunning: Bool,
             startedAt: Double
         ) -> WorkWave {
-            let issue = MulticaIssueContext(
+            let issue = ExternalTaskContext(
                 issueId: issueId,
                 identifier: identifier,
                 title: "子单 \(identifier)",
@@ -543,18 +543,18 @@ final class FocusMineFilterTests: XCTestCase {
                 policyViolations: nil,
                 historicalTrap: nil,
                 stopAttribution: nil,
-                multicaIssue: issue,
+                externalTask: issue,
                 hasAiNarrative: nil,
                 executionSurface: .headlessOrchestrated
             )
         }
 
-        let tree: [MulticaIssueNode] = [
-            MulticaIssueNode(id: "sub-1850", identifier: "TRA-1850", title: "我的子单 A", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
-            MulticaIssueNode(id: "sub-1851", identifier: "TRA-1851", title: "我的子单 B", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
-            MulticaIssueNode(id: "sub-1852", identifier: "TRA-1852", title: "我的远端未运行子单", status: "todo", statusCategory: "unstarted", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
-            MulticaIssueNode(id: "sub-1853", identifier: "TRA-1853", title: "同事子单", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "Alice", depth: 1, ownership: .others, ownerUserId: "u-alice", ownerName: "Alice"),
-            MulticaIssueNode(id: "sub-1854", identifier: "TRA-1854", title: "未知归属子单", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", depth: 1, ownership: .unknown)
+        let tree: [ExternalTaskNode] = [
+            ExternalTaskNode(id: "sub-1850", identifier: "TRA-1850", title: "我的子单 A", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
+            ExternalTaskNode(id: "sub-1851", identifier: "TRA-1851", title: "我的子单 B", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
+            ExternalTaskNode(id: "sub-1852", identifier: "TRA-1852", title: "我的远端未运行子单", status: "todo", statusCategory: "unstarted", parentIssueId: "root-1847", assignee: "我", depth: 1, ownership: .mine, ownerUserId: "u-me", ownerName: "我"),
+            ExternalTaskNode(id: "sub-1853", identifier: "TRA-1853", title: "同事子单", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", assignee: "Alice", depth: 1, ownership: .others, ownerUserId: "u-alice", ownerName: "Alice"),
+            ExternalTaskNode(id: "sub-1854", identifier: "TRA-1854", title: "未知归属子单", status: "in_progress", statusCategory: "started", parentIssueId: "root-1847", depth: 1, ownership: .unknown)
         ]
 
         let waves: [WorkWave] = [
@@ -564,7 +564,7 @@ final class FocusMineFilterTests: XCTestCase {
             makeSubWave(id: "wave-1854", issueId: "sub-1854", identifier: "TRA-1854", ownership: .unknown, ownerName: nil, isRunning: false, startedAt: 1_759_260_004_000)
         ]
 
-        let rootReq = MulticaIssueContext(
+        let rootReq = ExternalTaskContext(
             issueId: "root-1847",
             identifier: "TRA-1847",
             title: "同事主导的父需求",
@@ -590,7 +590,7 @@ final class FocusMineFilterTests: XCTestCase {
             lastActivityAt: 1_759_260_004_000,
             headline: "共享父需求推进中",
             waves: waves,
-            multicaRequirement: rootReq,
+            externalTaskRequirement: rootReq,
             ownership: .others,
             ownerName: "Alice"
         )
@@ -611,9 +611,9 @@ final class FocusMineFilterTests: XCTestCase {
         XCTAssertFalse(store.isIssueNodeFocused(tree[4], in: waves, workspace: sharedWs))
 
         // Legacy node with ownership == nil: visible only if matching local mine wave exists
-        let legacyMineNode = MulticaIssueNode(id: "sub-1850", identifier: "TRA-1850", title: "旧版本人子单", ownership: nil)
-        let legacyOthersNode = MulticaIssueNode(id: "sub-1853", identifier: "TRA-1853", title: "旧版他人子单", ownership: nil)
-        let legacyRemoteNode = MulticaIssueNode(id: "sub-1852", identifier: "TRA-1852", title: "旧版远端无波次子单", ownership: nil)
+        let legacyMineNode = ExternalTaskNode(id: "sub-1850", identifier: "TRA-1850", title: "旧版本人子单", ownership: nil)
+        let legacyOthersNode = ExternalTaskNode(id: "sub-1853", identifier: "TRA-1853", title: "旧版他人子单", ownership: nil)
+        let legacyRemoteNode = ExternalTaskNode(id: "sub-1852", identifier: "TRA-1852", title: "旧版远端无波次子单", ownership: nil)
         XCTAssertTrue(store.isIssueNodeFocused(legacyMineNode, in: waves, workspace: sharedWs))
         XCTAssertFalse(store.isIssueNodeFocused(legacyOthersNode, in: waves, workspace: sharedWs))
         XCTAssertFalse(store.isIssueNodeFocused(legacyRemoteNode, in: waves, workspace: sharedWs))
@@ -667,13 +667,13 @@ final class FocusMineFilterTests: XCTestCase {
         XCTAssertEqual(drawerHost1.frame.width, 610)
 
         // 2) Shared parent requirement with 2 local mine sub-issues renders cleanly offscreen
-        let sharedTree: [MulticaIssueNode] = [
-            MulticaIssueNode(id: "s1", identifier: "TRA-1850", title: "本人子单 A", status: "in_progress", statusCategory: "started", depth: 1, ownership: .mine, ownerName: "我"),
-            MulticaIssueNode(id: "s2", identifier: "TRA-1851", title: "本人子单 B", status: "in_progress", statusCategory: "started", depth: 1, ownership: .mine, ownerName: "我"),
-            MulticaIssueNode(id: "s3", identifier: "TRA-1852", title: "远端未执行子单", status: "todo", statusCategory: "unstarted", depth: 1, ownership: .mine, ownerName: "我"),
-            MulticaIssueNode(id: "s4", identifier: "TRA-1853", title: "同事子单 C", status: "in_progress", statusCategory: "started", depth: 1, ownership: .others, ownerName: "Alice"),
+        let sharedTree: [ExternalTaskNode] = [
+            ExternalTaskNode(id: "s1", identifier: "TRA-1850", title: "本人子单 A", status: "in_progress", statusCategory: "started", depth: 1, ownership: .mine, ownerName: "我"),
+            ExternalTaskNode(id: "s2", identifier: "TRA-1851", title: "本人子单 B", status: "in_progress", statusCategory: "started", depth: 1, ownership: .mine, ownerName: "我"),
+            ExternalTaskNode(id: "s3", identifier: "TRA-1852", title: "远端未执行子单", status: "todo", statusCategory: "unstarted", depth: 1, ownership: .mine, ownerName: "我"),
+            ExternalTaskNode(id: "s4", identifier: "TRA-1853", title: "同事子单 C", status: "in_progress", statusCategory: "started", depth: 1, ownership: .others, ownerName: "Alice"),
         ]
-        let sharedReq = MulticaIssueContext(
+        let sharedReq = ExternalTaskContext(
             issueId: "s1",
             identifier: "TRA-1850",
             title: "本人子单 A",
@@ -718,7 +718,7 @@ final class FocusMineFilterTests: XCTestCase {
             lastActivityAt: 1_759_260_200_000,
             headline: "共享父需求推进中",
             waves: mineWs1.waves + mineWs2.waves,
-            multicaRequirement: sharedReq,
+            externalTaskRequirement: sharedReq,
             ownership: .others,
             ownerName: "Alice"
         )

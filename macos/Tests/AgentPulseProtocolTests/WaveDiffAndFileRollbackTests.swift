@@ -344,7 +344,7 @@ final class WaveDiffAndFileRollbackTests: XCTestCase {
             policyViolations: nil,
             historicalTrap: nil,
             stopAttribution: nil,
-            multicaIssue: nil,
+            externalTask: nil,
             hasAiNarrative: false,
             liveTelemetry: nil,
             sessionHygiene: nil,

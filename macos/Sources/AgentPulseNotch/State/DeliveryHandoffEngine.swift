@@ -399,10 +399,28 @@ public enum FileDiffReader {
             let externalRepoName: String?
 
             if !target.isExternal {
-                gitRoot = trimmedCwd
-                gitRelativePath = target.displayPath
-                labelPath = target.displayPath
-                externalRepoName = nil
+                if let discovered = await discoverGitRepoAndRelativePath(for: target.url) {
+                    gitRoot = discovered.repoRoot
+                    gitRelativePath = discovered.relativePath
+                    labelPath = target.displayPath
+                    let resolvedCwd = stripTrailingSlash(
+                        URL(fileURLWithPath: trimmedCwd, isDirectory: true)
+                            .resolvingSymlinksInPath()
+                            .path
+                    )
+                    if discovered.repoRoot != resolvedCwd
+                        && isPath(discovered.repoRoot, insideOrEqualTo: resolvedCwd) {
+                        let repoName = URL(fileURLWithPath: discovered.repoRoot).lastPathComponent
+                        externalRepoName = repoName.isEmpty ? nil : repoName
+                    } else {
+                        externalRepoName = nil
+                    }
+                } else {
+                    gitRoot = nil
+                    gitRelativePath = ""
+                    labelPath = target.displayPath
+                    externalRepoName = nil
+                }
             } else if let discovered = await discoverGitRepoAndRelativePath(for: target.url) {
                 gitRoot = discovered.repoRoot
                 gitRelativePath = discovered.relativePath
@@ -488,46 +506,57 @@ public enum FileDiffReader {
                 }
             }
 
-            // 工作区干净且文件属于已追踪文件时，若提供了波次开始时间，尝试回退读取本波次期间已提交的最近一次改动。
+            // 工作区干净且文件属于已追踪文件时，若提供了波次开始时间，尝试回退读取本波次期间已提交的改动（支持波次内多次提交）。
             if !isUntracked,
                statusResult.exitCode == 0,
                let thresholdMs = committedAfterEpochMs,
                thresholdMs > 0 {
-                let logResult = await runGit(
-                    cwd: gitRoot,
-                    arguments: ["log", "-n", "1", "--format=%H%x09%h%x09%ct%x09%s", "--", gitRelativePath]
+                let waveCommits = await fetchWaveCommits(
+                    repoRoot: gitRoot,
+                    committedAfterEpochMs: thresholdMs,
+                    relativePath: gitRelativePath
                 )
-                let logLine = logResult.stdout
-                    .split(separator: "\n", omittingEmptySubsequences: true)
-                    .first
-                    .map(String.init) ?? ""
-                let parts = logLine.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-                if logResult.exitCode == 0,
-                   parts.count >= 3,
-                   !parts[0].isEmpty,
-                   let commitSec = Double(parts[2].trimmingCharacters(in: .whitespacesAndNewlines)),
-                   commitSec * 1000.0 >= thresholdMs - 60_000.0 {
-                    let fullHash = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                    let shortHash = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-                    let subject = parts.count > 3
-                        ? parts[3...].joined(separator: "\t").trimmingCharacters(in: .whitespacesAndNewlines)
-                        : ""
-                    let showResult = await runGit(
-                        cwd: gitRoot,
-                        arguments: ["show", "--no-color", "--format=", "-U3", fullHash, "--", gitRelativePath]
-                    )
-                    if showResult.exitCode == 0,
-                       !showResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let newest = waveCommits.first, let oldest = waveCommits.last {
+                    let rawDiffResult: GitCommandResult
+                    if waveCommits.count == 1 {
+                        rawDiffResult = await runGit(
+                            cwd: gitRoot,
+                            arguments: ["-c", "core.quotePath=false", "show", "--no-color", "--format=", "-U3", newest.hash, "--", gitRelativePath]
+                        )
+                    } else {
+                        let parentCheck = await runGit(
+                            cwd: gitRoot,
+                            arguments: ["rev-parse", "--verify", "--quiet", "\(oldest.hash)~1"]
+                        )
+                        if parentCheck.exitCode == 0 {
+                            rawDiffResult = await runGit(
+                                cwd: gitRoot,
+                                arguments: ["-c", "core.quotePath=false", "diff", "--no-color", "-U3", "\(oldest.hash)~1", newest.hash, "--", gitRelativePath]
+                            )
+                        } else {
+                            rawDiffResult = await runGit(
+                                cwd: gitRoot,
+                                arguments: ["-c", "core.quotePath=false", "show", "--no-color", "--format=", "-U3", newest.hash, "--", gitRelativePath]
+                            )
+                        }
+                    }
+
+                    if rawDiffResult.exitCode == 0,
+                       !rawDiffResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         let parsed = GitDiffParser.parse(
-                            showResult.stdout,
+                            rawDiffResult.stdout,
                             relativePath: labelPath,
                             maxLines: maxLines
                         )
                         if !parsed.lines.isEmpty {
+                            let subjectTail = newest.subject.isEmpty ? "" : " \(newest.subject)"
+                            let metaText = waveCommits.count == 1
+                                ? "已提交改动 · \(newest.shortHash)\(subjectTail)"
+                                : "本轮 \(waveCommits.count) 次提交 · 最新 \(newest.shortHash)\(subjectTail)"
                             let metaLine = GitDiffLine(
                                 id: -1,
                                 kind: .meta,
-                                text: "已提交改动 · \(shortHash)\(subject.isEmpty ? "" : " \(subject)")",
+                                text: metaText,
                                 oldLineNumber: nil,
                                 newLineNumber: nil
                             )
@@ -561,7 +590,307 @@ public enum FileDiffReader {
         }.value
     }
 
+    public struct WaveRepoDiffFallbackResult: Sendable {
+        public let repoRoot: String
+        public let scopeLabel: String
+        public let commitSummary: String?
+        public let files: [ApprovalChangedFileItem]
+        public let fullPathsByDisplayPath: [String: String]
+
+        public init(
+            repoRoot: String,
+            scopeLabel: String,
+            commitSummary: String?,
+            files: [ApprovalChangedFileItem],
+            fullPathsByDisplayPath: [String: String]
+        ) {
+            self.repoRoot = repoRoot
+            self.scopeLabel = scopeLabel
+            self.commitSummary = commitSummary
+            self.files = files
+            self.fullPathsByDisplayPath = fullPathsByDisplayPath
+        }
+    }
+
+    public static func loadWaveRepoDiffFallback(
+        workspaceCwd: String,
+        targetRepo: String? = nil,
+        committedAfterEpochMs: Double?,
+        maxFiles: Int = 80,
+        maxLinesPerFile: Int = 260
+    ) async -> WaveRepoDiffFallbackResult? {
+        await Task.detached(priority: .userInitiated) {
+            let trimmedCwd = workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedCwd.isEmpty else { return nil }
+
+            let fileLimit = max(1, maxFiles)
+            let lineLimit = max(1, maxLinesPerFile)
+            let candidates = await discoverCandidateRepos(
+                workspaceCwd: trimmedCwd,
+                targetRepo: targetRepo
+            )
+            guard !candidates.isEmpty else { return nil }
+
+            for candidate in candidates {
+                if let thresholdMs = committedAfterEpochMs, thresholdMs > 0 {
+                    let waveCommits = await fetchWaveCommits(
+                        repoRoot: candidate.repoRoot,
+                        committedAfterEpochMs: thresholdMs,
+                        relativePath: nil
+                    )
+                    if let newest = waveCommits.first, let oldest = waveCommits.last {
+                        let tail = newest.subject.isEmpty ? newest.shortHash : "\(newest.shortHash) \(newest.subject)"
+                        let commitSummary = waveCommits.count == 1
+                            ? tail
+                            : "本轮 \(waveCommits.count) 次提交 · 最新 \(tail)"
+
+                        let diffResult: GitCommandResult
+                        if waveCommits.count == 1 {
+                            diffResult = await runGit(
+                                cwd: candidate.repoRoot,
+                                arguments: ["-c", "core.quotePath=false", "show", "--no-color", "--format=", "-U3", newest.hash]
+                            )
+                        } else {
+                            let parentCheck = await runGit(
+                                cwd: candidate.repoRoot,
+                                arguments: ["rev-parse", "--verify", "--quiet", "\(oldest.hash)~1"]
+                            )
+                            if parentCheck.exitCode == 0 {
+                                diffResult = await runGit(
+                                    cwd: candidate.repoRoot,
+                                    arguments: ["-c", "core.quotePath=false", "diff", "--no-color", "-U3", "\(oldest.hash)~1", newest.hash]
+                                )
+                            } else {
+                                diffResult = await runGit(
+                                    cwd: candidate.repoRoot,
+                                    arguments: ["-c", "core.quotePath=false", "show", "--no-color", "--format=", "-U3", newest.hash]
+                                )
+                            }
+                        }
+
+                        if diffResult.exitCode == 0,
+                           !diffResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let sections = ApprovalGitDiffInspector.splitMultiFileUnifiedDiff(diffResult.stdout)
+                            var items: [ApprovalChangedFileItem] = []
+                            var fullPaths: [String: String] = [:]
+
+                            for section in sections {
+                                if items.count >= fileLimit { break }
+                                let displayPath = candidate.subRepoName.map { "\($0)/\(section.relativePath)" }
+                                    ?? section.relativePath
+                                let preview = GitDiffParser.parse(
+                                    section.rawSection,
+                                    relativePath: displayPath,
+                                    maxLines: lineLimit
+                                )
+                                guard !preview.lines.isEmpty else { continue }
+                                items.append(
+                                    ApprovalChangedFileItem(
+                                        relativePath: displayPath,
+                                        statusCode: section.statusCode,
+                                        addedCount: preview.addedCount,
+                                        removedCount: preview.removedCount,
+                                        preview: preview
+                                    )
+                                )
+                                let fullPath = URL(fileURLWithPath: candidate.repoRoot, isDirectory: true)
+                                    .appendingPathComponent(section.relativePath)
+                                    .standardizedFileURL
+                                    .path
+                                fullPaths[displayPath] = fullPath
+                            }
+
+                            if !items.isEmpty {
+                                return WaveRepoDiffFallbackResult(
+                                    repoRoot: candidate.repoRoot,
+                                    scopeLabel: "本轮已提交改动",
+                                    commitSummary: commitSummary,
+                                    files: items,
+                                    fullPathsByDisplayPath: fullPaths
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 若无本轮提交且属于 workspaceCwd 下的子仓库，回退检查子仓库工作区未提交改动。
+                if let subRepoName = candidate.subRepoName {
+                    let target = ApprovalGitDiffTarget(
+                        repoPath: candidate.repoRoot,
+                        repoDisplayName: subRepoName,
+                        actionKind: .stageOrWrite
+                    )
+                    let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(
+                        target: target,
+                        maxFiles: fileLimit,
+                        maxLinesPerFile: lineLimit
+                    )
+                    var items: [ApprovalChangedFileItem] = []
+                    var fullPaths: [String: String] = [:]
+                    for rawItem in snapshot.files where !rawItem.preview.lines.isEmpty {
+                        if items.count >= fileLimit { break }
+                        let displayPath = "\(subRepoName)/\(rawItem.relativePath)"
+                        let adjustedPreview = FileDiffPreview(
+                            relativePath: displayPath,
+                            lines: rawItem.preview.lines,
+                            addedCount: rawItem.preview.addedCount,
+                            removedCount: rawItem.preview.removedCount,
+                            isTruncated: rawItem.preview.isTruncated,
+                            isUntracked: rawItem.preview.isUntracked,
+                            emptyReason: rawItem.preview.emptyReason
+                        )
+                        items.append(
+                            ApprovalChangedFileItem(
+                                relativePath: displayPath,
+                                statusCode: rawItem.statusCode,
+                                addedCount: rawItem.addedCount,
+                                removedCount: rawItem.removedCount,
+                                preview: adjustedPreview
+                            )
+                        )
+                        let fullPath = URL(fileURLWithPath: candidate.repoRoot, isDirectory: true)
+                            .appendingPathComponent(rawItem.relativePath)
+                            .standardizedFileURL
+                            .path
+                        fullPaths[displayPath] = fullPath
+                    }
+
+                    if !items.isEmpty {
+                        return WaveRepoDiffFallbackResult(
+                            repoRoot: candidate.repoRoot,
+                            scopeLabel: "子仓库未提交改动",
+                            commitSummary: nil,
+                            files: items,
+                            fullPathsByDisplayPath: fullPaths
+                        )
+                    }
+                }
+            }
+
+            return nil
+        }.value
+    }
+
     // MARK: - Private Helpers
+
+    private struct WaveCommitRecord {
+        let hash: String
+        let shortHash: String
+        let subject: String
+    }
+
+    private struct CandidateRepo {
+        let repoRoot: String
+        let subRepoName: String?
+    }
+
+    private static func fetchWaveCommits(
+        repoRoot: String,
+        committedAfterEpochMs: Double,
+        relativePath: String?
+    ) async -> [WaveCommitRecord] {
+        var args = ["log", "--no-merges", "-n", "10", "--format=%H%x09%h%x09%ct%x09%s"]
+        if let relativePath, !relativePath.isEmpty {
+            args.append("--")
+            args.append(relativePath)
+        }
+        let logResult = await runGit(cwd: repoRoot, arguments: args)
+        guard logResult.exitCode == 0 else { return [] }
+
+        let minEpochMs = committedAfterEpochMs - 60_000.0
+        var commits: [WaveCommitRecord] = []
+        for rawLine in logResult.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
+            let parts = rawLine.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 3 else { break }
+            let hash = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let shortHash = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !hash.isEmpty,
+                  let commitSec = Double(parts[2].trimmingCharacters(in: .whitespacesAndNewlines)),
+                  commitSec * 1000.0 >= minEpochMs else {
+                break
+            }
+            let subject = parts.count > 3
+                ? parts[3...].joined(separator: "\t").trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            commits.append(WaveCommitRecord(hash: hash, shortHash: shortHash, subject: subject))
+        }
+        return commits
+    }
+
+    private static func discoverCandidateRepos(
+        workspaceCwd: String,
+        targetRepo: String?
+    ) async -> [CandidateRepo] {
+        var isCwdDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: workspaceCwd, isDirectory: &isCwdDir),
+              isCwdDir.boolValue else {
+            return []
+        }
+
+        let topLevel = await runGit(cwd: workspaceCwd, arguments: ["rev-parse", "--show-toplevel"])
+        if topLevel.exitCode == 0 {
+            let rawRoot = topLevel.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawRoot.isEmpty {
+                let resolvedRoot = stripTrailingSlash(
+                    URL(fileURLWithPath: rawRoot, isDirectory: true).resolvingSymlinksInPath().path
+                )
+                return [CandidateRepo(repoRoot: resolvedRoot, subRepoName: nil)]
+            }
+        }
+
+        let fm = FileManager.default
+        let cwdURL = URL(fileURLWithPath: workspaceCwd, isDirectory: true).standardizedFileURL
+        let resolvedCwd = stripTrailingSlash(cwdURL.resolvingSymlinksInPath().path)
+        var candidates: [CandidateRepo] = []
+        var seenRoots: Set<String> = []
+
+        func appendSubRepoIfValid(_ dirURL: URL, fallbackName: String? = nil) {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue else { return }
+            let dotGitPath = dirURL.appendingPathComponent(".git").path
+            guard fm.fileExists(atPath: dotGitPath) else { return }
+            let resolvedRoot = stripTrailingSlash(dirURL.resolvingSymlinksInPath().path)
+            guard isPath(resolvedRoot, insideOrEqualTo: resolvedCwd), resolvedRoot != resolvedCwd else { return }
+            guard seenRoots.insert(resolvedRoot).inserted else { return }
+            let relName = makeRelativePath(targetPath: resolvedRoot, basePath: resolvedCwd)
+            let name = !relName.isEmpty ? relName : (fallbackName ?? dirURL.lastPathComponent)
+            candidates.append(CandidateRepo(repoRoot: resolvedRoot, subRepoName: name))
+        }
+
+        if let rawTarget = targetRepo?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTarget.isEmpty,
+           !rawTarget.hasPrefix("/"),
+           !rawTarget.split(separator: "/").contains("..") {
+            let lowered = rawTarget.lowercased()
+            if lowered != "workdir" && lowered != "workspace" {
+                appendSubRepoIfValid(cwdURL.appendingPathComponent(rawTarget, isDirectory: true), fallbackName: rawTarget)
+                if candidates.isEmpty, rawTarget.contains("/"),
+                   let tail = rawTarget.split(separator: "/").last.map(String.init), !tail.isEmpty {
+                    appendSubRepoIfValid(cwdURL.appendingPathComponent(tail, isDirectory: true), fallbackName: tail)
+                }
+            }
+        }
+
+        if let entries = try? fm.contentsOfDirectory(
+            at: cwdURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let sorted = entries.sorted {
+                $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+            }
+            for entryURL in sorted {
+                if candidates.count >= 6 { break }
+                let name = entryURL.lastPathComponent
+                if name.hasPrefix(".") || name == "logs" || name == "node_modules" {
+                    continue
+                }
+                appendSubRepoIfValid(entryURL, fallbackName: name)
+            }
+        }
+
+        return candidates
+    }
 
     private static func isBlockedExternalPath(_ path: String) -> Bool {
         let normalized = stripTrailingSlash(path)
@@ -2161,7 +2490,7 @@ public enum ApprovalGitDiffInspector {
         return workingDiff.exitCode == 0 ? workingDiff.stdout : ""
     }
 
-    private static func splitMultiFileUnifiedDiff(
+    fileprivate static func splitMultiFileUnifiedDiff(
         _ rawDiff: String
     ) -> [(relativePath: String, statusCode: String, rawSection: String)] {
         let normalized = rawDiff.replacingOccurrences(of: "\r\n", with: "\n")
@@ -2196,18 +2525,24 @@ public enum ApprovalGitDiffInspector {
                     statusCode = "A"
                 } else if line.hasPrefix("deleted file mode ") {
                     statusCode = "D"
-                } else if line.hasPrefix("+++ b/") {
-                    plusPath = String(line.dropFirst(6))
-                } else if line.hasPrefix("--- a/") {
-                    minusPath = String(line.dropFirst(6))
+                } else if line.hasPrefix("+++ ") {
+                    let raw = String(line.dropFirst(4))
+                    if raw != "/dev/null" {
+                        plusPath = extractGitDiffPath(raw, expectedPrefix: "b/")
+                    }
+                } else if line.hasPrefix("--- ") {
+                    let raw = String(line.dropFirst(4))
+                    if raw != "/dev/null" {
+                        minusPath = extractGitDiffPath(raw, expectedPrefix: "a/")
+                    }
                 } else if line.hasPrefix("rename to ") {
-                    renameToPath = String(line.dropFirst(10))
+                    renameToPath = extractGitDiffPath(String(line.dropFirst(10)), expectedPrefix: nil)
                 }
             }
 
             let resolvedPath: String?
             if statusCode == "D" {
-                resolvedPath = minusPath ?? plusPath
+                resolvedPath = minusPath ?? plusPath ?? fallbackPathFromDiffHeader(header)
             } else {
                 resolvedPath = plusPath ?? renameToPath ?? minusPath ?? fallbackPathFromDiffHeader(header)
             }
@@ -2218,9 +2553,110 @@ public enum ApprovalGitDiffInspector {
         }
     }
 
+    private static func extractGitDiffPath(_ rawToken: String, expectedPrefix: String?) -> String? {
+        let trimmed = rawToken.trimmingCharacters(in: .newlines)
+        let unquoted: String
+        if trimmed.hasPrefix("\""), trimmed.hasSuffix("\""), trimmed.count >= 2 {
+            unquoted = unescapeGitQuotedPath(String(trimmed.dropFirst().dropLast()))
+        } else {
+            unquoted = trimmed
+        }
+        if let expectedPrefix {
+            guard unquoted.hasPrefix(expectedPrefix) else { return nil }
+            let stripped = String(unquoted.dropFirst(expectedPrefix.count))
+            return stripped.isEmpty ? nil : stripped
+        }
+        return unquoted.isEmpty ? nil : unquoted
+    }
+
+    private static func unescapeGitQuotedPath(_ body: String) -> String {
+        var bytes: [UInt8] = []
+        var idx = body.startIndex
+        while idx < body.endIndex {
+            let ch = body[idx]
+            if ch == "\\" {
+                let nextIdx = body.index(after: idx)
+                guard nextIdx < body.endIndex else {
+                    bytes.append(UInt8(ascii: "\\"))
+                    break
+                }
+                let esc = body[nextIdx]
+                switch esc {
+                case "n":
+                    bytes.append(UInt8(ascii: "\n"))
+                    idx = body.index(after: nextIdx)
+                case "r":
+                    bytes.append(UInt8(ascii: "\r"))
+                    idx = body.index(after: nextIdx)
+                case "t":
+                    bytes.append(UInt8(ascii: "\t"))
+                    idx = body.index(after: nextIdx)
+                case "\"":
+                    bytes.append(UInt8(ascii: "\""))
+                    idx = body.index(after: nextIdx)
+                case "\\":
+                    bytes.append(UInt8(ascii: "\\"))
+                    idx = body.index(after: nextIdx)
+                case "0"..."7":
+                    var octVal = 0
+                    var count = 0
+                    var cur = nextIdx
+                    while cur < body.endIndex, count < 3, let d = body[cur].asciiValue, d >= 48, d <= 55 {
+                        octVal = octVal * 8 + Int(d - 48)
+                        cur = body.index(after: cur)
+                        count += 1
+                    }
+                    bytes.append(UInt8(truncatingIfNeeded: octVal))
+                    idx = cur
+                default:
+                    bytes.append(contentsOf: String(esc).utf8)
+                    idx = body.index(after: nextIdx)
+                }
+            } else {
+                bytes.append(contentsOf: String(ch).utf8)
+                idx = body.index(after: idx)
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     private static func fallbackPathFromDiffHeader(_ header: String) -> String? {
-        guard let bRange = header.range(of: " b/", options: .backwards) else { return nil }
-        let path = String(header[bRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard header.hasPrefix("diff --git ") else { return nil }
+        let rest = String(header.dropFirst("diff --git ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        if rest.hasSuffix("\"") {
+            let chars = Array(rest)
+            var i = chars.count - 2
+            while i >= 0 {
+                if chars[i] == "\"" {
+                    var slashCount = 0
+                    var j = i - 1
+                    while j >= 0 && chars[j] == "\\" {
+                        slashCount += 1
+                        j -= 1
+                    }
+                    if slashCount.isMultiple(of: 2), i == 0 || chars[i - 1] == " " {
+                        let token = String(chars[i..<chars.count])
+                        return extractGitDiffPath(token, expectedPrefix: "b/")
+                    }
+                }
+                i -= 1
+            }
+        }
+        if rest.hasPrefix("a/"), rest.count >= 5 {
+            let chars = Array(rest)
+            if chars.count.isMultiple(of: 2) == false {
+                let mid = chars.count / 2
+                if chars[mid] == " " && chars[mid + 1] == "b" && chars[mid + 2] == "/" {
+                    let left = String(chars[2..<mid])
+                    let right = String(chars[(mid + 3)..<chars.count])
+                    if left == right && !right.isEmpty {
+                        return right
+                    }
+                }
+            }
+        }
+        guard let bRange = rest.range(of: " b/", options: .backwards) else { return nil }
+        let path = String(rest[bRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         return path.isEmpty ? nil : path
     }
 

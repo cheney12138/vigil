@@ -4,7 +4,7 @@
 // 将纯领域防浪费内核（`src/domain/efficiency-guard.ts`）物理接入各工具运行时 Hook：
 // 1. 重复通读大文件拦截（带 60s 逃生舱 & 文件修改自动失效）；
 // 2. 失控全量搜索（未排除大目录的递归 grep / 全目录 find / 整份大文件 cat）；
-// 3. 连续相同报错死循环刹车（未改代码连续失败 2 次后拦停第 3 次并复位逃生舱）。
+// （注：连续报错重试止损已统一收口至 `shadow_loop_breaker` 免疫状态机）
 //
 // 约束：
 // - 全程同步 <3ms、原子写盘（tmp + rename）、严格 fail-open（任何异常直接放行）；
@@ -27,11 +27,8 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 import {
   analyzeRunawayShellCommand,
-  evaluateErrorLoopBeforeRun,
   evaluateRepeatLargeReadLedger,
   extractUnboundedCatTarget,
-  recordErrorLoopOutcome,
-  type ErrorLoopLedgerState,
   type LargeReadLedgerEntry,
 } from '../domain/efficiency-guard.js';
 import {
@@ -40,7 +37,6 @@ import {
   normalizeSessionId,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
-import { isFileMutationToolName } from './policy-pretool-guard.js';
 
 export interface EfficiencyPreToolGuardInput {
   readonly agent: string;
@@ -82,7 +78,6 @@ export interface EfficiencyToolOutcomeInput {
 interface GuardStateLedger {
   readonly updatedAt: number;
   readonly largeReads: readonly LargeReadLedgerEntry[];
-  readonly errorLoop?: ErrorLoopLedgerState;
 }
 
 const ALLOW_RESULT: EfficiencyPreToolGuardResult = Object.freeze({
@@ -238,15 +233,6 @@ function isValidLargeReadEntry(value: unknown): value is LargeReadLedgerEntry {
   );
 }
 
-function isValidErrorLoopState(value: unknown): value is ErrorLoopLedgerState {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
-  return (
-    typeof candidate['consecutiveFailures'] === 'number' &&
-    Number.isFinite(candidate['consecutiveFailures'])
-  );
-}
-
 function readGuardStateLedgerSync(filePath: string, nowMs: number): GuardStateLedger {
   try {
     const raw = readFileSync(filePath, 'utf8');
@@ -266,11 +252,9 @@ function readGuardStateLedgerSync(filePath: string, nowMs: number): GuardStateLe
     const largeReads = Array.isArray(obj['largeReads'])
       ? obj['largeReads'].filter(isValidLargeReadEntry)
       : [];
-    const errorLoop = isValidErrorLoopState(obj['errorLoop']) ? obj['errorLoop'] : undefined;
     return {
       updatedAt,
       largeReads,
-      ...(errorLoop === undefined ? {} : { errorLoop }),
     };
   } catch {
     return { updatedAt: nowMs, largeReads: [] };
@@ -347,8 +331,6 @@ function projectKeyFromCwd(cwd: string | undefined): string | undefined {
  * 在工具执行前评估防浪费护栏：
  * - 重复通读大文件拦截；
  * - 失控全量搜索 / 整份大文件 cat；
- * - 连续相同报错死循环刹车；
- * - 写/改文件时自动清零错误循环计数。
  *
  * 严格 fail-open：任何内部异常一律放行，绝不阻断宿主 Hook。
  */
@@ -378,32 +360,9 @@ export function evaluateEfficiencyPreToolGuard(
       return ALLOW_RESULT;
     }
 
-    // 1) 写/改文件工具：任一防浪费开关开启且存在有效会话时，清零错误循环计数并放行
-    if (isFileMutationToolName(lowerTool)) {
-      if (validSessionId !== undefined) {
-        const ledgerPath = resolveGuardStateFilePath(
-          validSessionId,
-          input.homeDir,
-          input.guardStateDir,
-        );
-        const ledger = readGuardStateLedgerSync(ledgerPath, nowMs);
-        const nextErrorLoop = recordErrorLoopOutcome({
-          state: ledger.errorLoop,
-          kind: 'file_mutation',
-          nowMs,
-        });
-        writeGuardStateLedgerAtomicSync(ledgerPath, {
-          updatedAt: nowMs,
-          largeReads: ledger.largeReads,
-          errorLoop: nextErrorLoop,
-        });
-      }
-      return ALLOW_RESULT;
-    }
-
     const projectKey = projectKeyFromCwd(input.cwd);
 
-    // 2) 读取工具：仅当开启开关、存在有效会话、非切片读且目标文件存在时检查重复大文件通读
+    // 1) 读取工具：仅当开启开关、存在有效会话、非切片读且目标文件存在时检查重复大文件通读
     if (READ_TOOL_NAMES.has(lowerTool)) {
       if (!repeatLargeReadEnabled || validSessionId === undefined) {
         return ALLOW_RESULT;
@@ -448,7 +407,6 @@ export function evaluateEfficiencyPreToolGuard(
       writeGuardStateLedgerAtomicSync(ledgerPath, {
         updatedAt: nowMs,
         largeReads: decision.nextEntries,
-        ...(ledger.errorLoop === undefined ? {} : { errorLoop: ledger.errorLoop }),
       });
 
       if (decision.decision === 'deny') {
@@ -477,7 +435,7 @@ export function evaluateEfficiencyPreToolGuard(
       return ALLOW_RESULT;
     }
 
-    // 3) Shell 工具：检查失控搜索/大文件 cat + 重复报错死循环刹车
+    // 2) Shell 工具：检查失控搜索 / 整份大文件 cat
     if (SHELL_TOOL_NAMES.has(lowerTool)) {
       if (!runawayCommandEnabled) {
         return ALLOW_RESULT;
@@ -527,50 +485,6 @@ export function evaluateEfficiencyPreToolGuard(
           targetEncoded: finding.targetEncoded,
         };
       }
-
-      if (validSessionId !== undefined) {
-        const ledgerPath = resolveGuardStateFilePath(
-          validSessionId,
-          input.homeDir,
-          input.guardStateDir,
-        );
-        const ledger = readGuardStateLedgerSync(ledgerPath, nowMs);
-        const loopDecision = evaluateErrorLoopBeforeRun({
-          state: ledger.errorLoop,
-          command,
-          nowMs,
-        });
-        if (loopDecision.decision === 'deny') {
-          writeGuardStateLedgerAtomicSync(ledgerPath, {
-            updatedAt: nowMs,
-            largeReads: ledger.largeReads,
-            errorLoop: loopDecision.nextState,
-          });
-          recordPolicyHitBestEffort(
-            {
-              agent: input.agent,
-              ...(projectKey === undefined ? {} : { projectKey }),
-              ruleId: loopDecision.ruleId ?? 'efficiency_error_loop_brake',
-              ruleKind: 'efficiency_guard',
-              decision: 'deny',
-              toolName: input.toolName,
-              ...(loopDecision.targetEncoded === undefined
-                ? {}
-                : { target: loopDecision.targetEncoded }),
-              timestamp: nowMs,
-            },
-            input.policyDbPath,
-          );
-          return {
-            decision: 'deny',
-            ...(loopDecision.ruleId === undefined ? {} : { ruleId: loopDecision.ruleId }),
-            ...(loopDecision.reason === undefined ? {} : { reason: loopDecision.reason }),
-            ...(loopDecision.targetEncoded === undefined
-              ? {}
-              : { targetEncoded: loopDecision.targetEncoded }),
-          };
-        }
-      }
     }
 
     return ALLOW_RESULT;
@@ -580,76 +494,8 @@ export function evaluateEfficiencyPreToolGuard(
 }
 
 /**
- * 在 PostToolUse / PostToolUseFailure 记录命令结果或文件改动状态（严格 fail-open）。
+ * @deprecated 连续报错重试止损已统一收口至 `shadow_loop_breaker`，此函数保留为向后兼容空实现。
  */
-export function recordEfficiencyToolOutcomeSync(input: EfficiencyToolOutcomeInput): void {
-  try {
-    const runawayCommandEnabled =
-      input.preventRunawayCommandEnabled ??
-      isPreventRunawayCommandEnabledSync(input.homeDir, input.guardConfigPath);
-    if (!runawayCommandEnabled) {
-      return;
-    }
-
-    const validSessionId = normalizeSessionId(input.sessionId);
-    if (validSessionId === undefined) {
-      return;
-    }
-
-    const lowerTool = input.toolName.trim().toLowerCase();
-    if (lowerTool.length === 0) {
-      return;
-    }
-
-    const nowMs =
-      typeof input.nowMs === 'number' && Number.isFinite(input.nowMs)
-        ? input.nowMs
-        : Date.now();
-
-    if (isFileMutationToolName(lowerTool) && !input.isError) {
-      const ledgerPath = resolveGuardStateFilePath(
-        validSessionId,
-        input.homeDir,
-        input.guardStateDir,
-      );
-      const ledger = readGuardStateLedgerSync(ledgerPath, nowMs);
-      const nextErrorLoop = recordErrorLoopOutcome({
-        state: ledger.errorLoop,
-        kind: 'file_mutation',
-        nowMs,
-      });
-      writeGuardStateLedgerAtomicSync(ledgerPath, {
-        updatedAt: nowMs,
-        largeReads: ledger.largeReads,
-        errorLoop: nextErrorLoop,
-      });
-      return;
-    }
-
-    if (SHELL_TOOL_NAMES.has(lowerTool)) {
-      const command = extractShellCommand(input.toolInput, input.commandOverride);
-      if (command === undefined || command.length === 0) {
-        return;
-      }
-      const ledgerPath = resolveGuardStateFilePath(
-        validSessionId,
-        input.homeDir,
-        input.guardStateDir,
-      );
-      const ledger = readGuardStateLedgerSync(ledgerPath, nowMs);
-      const nextErrorLoop = recordErrorLoopOutcome({
-        state: ledger.errorLoop,
-        kind: input.isError ? 'shell_error' : 'shell_success',
-        command,
-        nowMs,
-      });
-      writeGuardStateLedgerAtomicSync(ledgerPath, {
-        updatedAt: nowMs,
-        largeReads: ledger.largeReads,
-        errorLoop: nextErrorLoop,
-      });
-    }
-  } catch {
-    // Fail-open: never block or throw inside PostToolUse / PostToolUseFailure
-  }
+export function recordEfficiencyToolOutcomeSync(_input: EfficiencyToolOutcomeInput): void {
+  // No-op: error loop tracking is unified into `shadow_loop_breaker`.
 }

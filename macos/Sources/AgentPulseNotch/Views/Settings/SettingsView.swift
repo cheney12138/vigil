@@ -1,7 +1,7 @@
 import SwiftUI
 
 // ============================================================================
-// SettingsView — Vigil 左右分栏设置主视图与 6 大分类面板
+// SettingsView — Vigil 左右分栏设置主视图与 4 大分类面板
 //
 // 设计与渲染红线：
 // 1. 全文件不使用 `.blur(...)` 与 `.compositingGroup()`；
@@ -10,25 +10,25 @@ import SwiftUI
 // ============================================================================
 
 enum HarnessWorkshopSubtab: String, CaseIterable, Identifiable, Sendable {
-    case strategies
-    case experience
-    case activeRules
+    case costAndHygiene
+    case hygieneAudit
+    case rulesAndCleanup
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .strategies: return "工作流建议"
-        case .experience: return "经验提取"
-        case .activeRules: return "规则资产与清理"
+        case .costAndHygiene: return "消耗分析"
+        case .hygieneAudit: return "换窗记录"
+        case .rulesAndCleanup: return "规则与清理"
         }
     }
 
     var icon: String {
         switch self {
-        case .strategies: return "bolt.badge.checkmark"
-        case .experience: return "sparkles"
-        case .activeRules: return "checkmark.seal"
+        case .costAndHygiene: return "flame"
+        case .hygieneAudit: return "clock.arrow.circlepath"
+        case .rulesAndCleanup: return "checkmark.seal"
         }
     }
 }
@@ -61,7 +61,7 @@ enum DataSourcesSubtab: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .agents: return "AI 工具接入"
+        case .agents: return "AI 工具与运行"
         case .models: return "外部模型"
         }
     }
@@ -77,9 +77,9 @@ struct SettingsRoute: Equatable, Sendable {
         switch tab {
         case .rulesAndAudit:
             return "\(tab.title) · \(rulesSubtab.title)"
-        case .dataSources:
+        case .toolsAndRuntime:
             return "\(tab.title) · \(dataSourcesSubtab.title)"
-        case .assets:
+        case .savingsAndCleanup:
             return "\(tab.title) · \(workshopSubtab.title)"
         default:
             return tab.title
@@ -91,8 +91,8 @@ struct SettingsRoute: Equatable, Sendable {
 @Observable
 final class SettingsNavigationModel {
     static let aiUsageAuditAnchorId = "vigil-ai-usage-audit"
+    static let contextPolicyAnchorId = "vigil-context-policy-section"
 
-    private static let maxHistoryDepth = 40
     private static var pendingWorkshopSubtab: HarnessWorkshopSubtab?
     private static var pendingRulesSubtab: ApprovalRulesSubtab?
     private static var pendingRulesCleanupFilter: RulesCleanupTopFilter?
@@ -100,6 +100,8 @@ final class SettingsNavigationModel {
     private static var pendingScrollTargetId: String?
     private static var pendingPolicyRuleDraftRequest: PolicyRulePrefillDraft?
     private static var pendingAiUsageAuditHighlight: Bool = false
+    private static var pendingContextPolicyHighlight: Bool = false
+    private static var pendingExpandRetrospectiveSection: Bool = false
 
     static func requestPendingWorkshopSubtab(_ subtab: HarnessWorkshopSubtab?) {
         pendingWorkshopSubtab = subtab
@@ -164,6 +166,24 @@ final class SettingsNavigationModel {
         return pendingAiUsageAuditHighlight
     }
 
+    static func requestPendingContextPolicyHighlight() {
+        pendingContextPolicyHighlight = true
+    }
+
+    static func consumePendingContextPolicyHighlight() -> Bool {
+        defer { pendingContextPolicyHighlight = false }
+        return pendingContextPolicyHighlight
+    }
+
+    static func requestPendingExpandRetrospective() {
+        pendingExpandRetrospectiveSection = true
+    }
+
+    static func consumePendingExpandRetrospective() -> Bool {
+        defer { pendingExpandRetrospectiveSection = false }
+        return pendingExpandRetrospectiveSection
+    }
+
     var selectedTab: SettingsTab
     var dataSourcesSubtab: DataSourcesSubtab
     var workshopSubtab: HarnessWorkshopSubtab
@@ -175,6 +195,7 @@ final class SettingsNavigationModel {
     var scrollTargetId: String?
     var scrollTargetNonce: Int = 0
     var highlightedAiUsageAuditNonce: Int = 0
+    var highlightedContextPolicyNonce: Int = 0
     var pendingPolicyRuleDraft: PolicyRulePrefillDraft?
     var pendingInspectPolicyArtifact: ManagedArtifactItem?
     var pendingInspectPolicyRuleId: String? = nil
@@ -185,9 +206,8 @@ final class SettingsNavigationModel {
     var policyRuleHandoffNonce: Int = 0
     private(set) var pendingRulesCleanupFilter: RulesCleanupTopFilter? = nil
     var rulesCleanupFilterNonce: Int = 0
-
-    private(set) var backStack: [SettingsRoute] = []
-    private(set) var forwardStack: [SettingsRoute] = []
+    private var pendingExpandRetrospective: Bool = false
+    var expandRetrospectiveNonce: Int = 0
 
     var currentRoute: SettingsRoute {
         SettingsRoute(
@@ -198,16 +218,11 @@ final class SettingsNavigationModel {
         )
     }
 
-    var canGoBack: Bool { !backStack.isEmpty }
-    var canGoForward: Bool { !forwardStack.isEmpty }
-    var previousRouteLabel: String? { backStack.last?.displayLabel }
-    var nextRouteLabel: String? { forwardStack.last?.displayLabel }
-
     init(
         initialTab: SettingsTab = .islandScreen,
         initialDataSourcesSubtab: DataSourcesSubtab = .agents,
-        initialWorkshopSubtab: HarnessWorkshopSubtab = .strategies,
-        initialRulesSubtab: ApprovalRulesSubtab = .vigilPreGate
+        initialWorkshopSubtab: HarnessWorkshopSubtab = .costAndHygiene,
+        initialRulesSubtab: ApprovalRulesSubtab = .autoGuards
     ) {
         self.selectedTab = initialTab
         self.dataSourcesSubtab = initialDataSourcesSubtab
@@ -215,20 +230,21 @@ final class SettingsNavigationModel {
         self.rulesSubtab = initialRulesSubtab
     }
 
-    private func pushHistoryIfChanged(from previous: SettingsRoute) {
-        guard previous != currentRoute else { return }
-        if backStack.last != previous {
-            backStack.append(previous)
-            if backStack.count > Self.maxHistoryDepth {
-                backStack.removeFirst(backStack.count - Self.maxHistoryDepth)
-            }
-        }
-        forwardStack.removeAll()
-    }
-
     func requestScroll(to targetId: String) {
         scrollTargetId = targetId
         scrollTargetNonce &+= 1
+    }
+
+    func requestExpandRetrospective() {
+        pendingExpandRetrospective = true
+        expandRetrospectiveNonce &+= 1
+    }
+
+    func consumePendingExpandRetrospective() -> Bool {
+        let staticFlag = Self.consumePendingExpandRetrospective()
+        let instanceFlag = pendingExpandRetrospective
+        pendingExpandRetrospective = false
+        return instanceFlag || staticFlag
     }
 
     func navigate(
@@ -236,55 +252,45 @@ final class SettingsNavigationModel {
         workshopSubtab: HarnessWorkshopSubtab? = nil,
         scrollToTop: Bool = true
     ) {
-        let previous = currentRoute
         selectedTab = tab
         if let workshopSubtab {
             self.workshopSubtab = workshopSubtab
         }
         focusedPlaybookId = nil
         focusedSourceId = nil
-        pushHistoryIfChanged(from: previous)
         if scrollToTop {
             requestScroll(to: "settingsTopAnchor")
         }
     }
 
     func selectDataSourcesSubtab(_ subtab: DataSourcesSubtab) {
-        let previous = currentRoute
         dataSourcesSubtab = subtab
         if subtab != .agents {
             focusedSourceId = nil
         }
-        pushHistoryIfChanged(from: previous)
     }
 
     func selectWorkshopSubtab(_ subtab: HarnessWorkshopSubtab) {
-        let previous = currentRoute
         workshopSubtab = subtab
-        if subtab != .strategies {
+        if subtab != .rulesAndCleanup {
             focusedPlaybookId = nil
         }
-        pushHistoryIfChanged(from: previous)
     }
 
     func selectRulesSubtab(_ subtab: ApprovalRulesSubtab) {
-        let previous = currentRoute
         selectedTab = .rulesAndAudit
         rulesSubtab = subtab
         focusedPlaybookId = nil
         focusedSourceId = nil
-        pushHistoryIfChanged(from: previous)
     }
 
     func openRulesCleanup(filter: RulesCleanupTopFilter = .unused) {
-        let previous = currentRoute
-        selectedTab = .assets
-        workshopSubtab = .activeRules
+        selectedTab = .savingsAndCleanup
+        workshopSubtab = .rulesAndCleanup
         focusedPlaybookId = nil
         focusedSourceId = nil
         pendingRulesCleanupFilter = filter
         rulesCleanupFilterNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: "settingsTopAnchor")
     }
 
@@ -303,9 +309,8 @@ final class SettingsNavigationModel {
     }
 
     func openPolicyRuleDraft(_ draft: PolicyRulePrefillDraft) {
-        let previous = currentRoute
         selectedTab = .rulesAndAudit
-        rulesSubtab = .vigilPreGate
+        rulesSubtab = .customRules
         focusedPlaybookId = nil
         focusedSourceId = nil
         pendingPolicyRuleDraft = draft
@@ -316,14 +321,12 @@ final class SettingsNavigationModel {
         pendingDeliveryContractDraft = nil
         pendingInspectDeliveryContractId = nil
         policyRuleHandoffNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: "vigil-add-rule-form")
     }
 
     func inspectPolicyGuardArtifact(_ item: ManagedArtifactItem) {
-        let previous = currentRoute
         selectedTab = .rulesAndAudit
-        rulesSubtab = .vigilPreGate
+        rulesSubtab = .customRules
         focusedPlaybookId = nil
         focusedSourceId = nil
         pendingPolicyRuleDraft = nil
@@ -334,16 +337,14 @@ final class SettingsNavigationModel {
         pendingDeliveryContractDraft = nil
         pendingInspectDeliveryContractId = nil
         policyRuleHandoffNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: "user-rules-section")
     }
 
     func openPersistedPolicyRule(_ ruleId: String) {
         let clean = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        let previous = currentRoute
         selectedTab = .rulesAndAudit
-        rulesSubtab = .vigilPreGate
+        rulesSubtab = .customRules
         focusedPlaybookId = nil
         focusedSourceId = nil
         pendingPolicyRuleDraft = nil
@@ -354,14 +355,12 @@ final class SettingsNavigationModel {
         pendingDeliveryContractDraft = nil
         pendingInspectDeliveryContractId = nil
         policyRuleHandoffNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: "policy-rule-\(clean)")
     }
 
     func openCodeRuleDraft(_ draft: CodeRulePrefillDraft) {
-        let previous = currentRoute
         selectedTab = .rulesAndAudit
-        rulesSubtab = .vigilPreGate
+        rulesSubtab = .customRules
         focusedPlaybookId = nil
         focusedSourceId = nil
         pendingPolicyRuleDraft = nil
@@ -372,16 +371,14 @@ final class SettingsNavigationModel {
         pendingDeliveryContractDraft = nil
         pendingInspectDeliveryContractId = nil
         policyRuleHandoffNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: "vigil-add-code-rule-form")
     }
 
     func openPersistedCodeRule(_ ruleId: String) {
         let clean = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        let previous = currentRoute
         selectedTab = .rulesAndAudit
-        rulesSubtab = .vigilPreGate
+        rulesSubtab = .customRules
         focusedPlaybookId = nil
         focusedSourceId = nil
         pendingPolicyRuleDraft = nil
@@ -392,14 +389,12 @@ final class SettingsNavigationModel {
         pendingDeliveryContractDraft = nil
         pendingInspectDeliveryContractId = nil
         policyRuleHandoffNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: "policy-code-rule-\(clean)")
     }
 
     func openDeliveryContractDraft(_ draft: DeliveryContractPrefillDraft) {
-        let previous = currentRoute
         selectedTab = .rulesAndAudit
-        rulesSubtab = .vigilPreGate
+        rulesSubtab = .customRules
         focusedPlaybookId = nil
         focusedSourceId = nil
         pendingPolicyRuleDraft = nil
@@ -410,16 +405,14 @@ final class SettingsNavigationModel {
         pendingDeliveryContractDraft = draft
         pendingInspectDeliveryContractId = nil
         policyRuleHandoffNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: "vigil-add-delivery-contract-form")
     }
 
     func openPersistedDeliveryContract(_ ruleId: String) {
         let clean = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
-        let previous = currentRoute
         selectedTab = .rulesAndAudit
-        rulesSubtab = .vigilPreGate
+        rulesSubtab = .customRules
         focusedPlaybookId = nil
         focusedSourceId = nil
         pendingPolicyRuleDraft = nil
@@ -430,7 +423,6 @@ final class SettingsNavigationModel {
         pendingDeliveryContractDraft = nil
         pendingInspectDeliveryContractId = clean
         policyRuleHandoffNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: "policy-delivery-contract-\(clean)")
     }
 
@@ -470,80 +462,56 @@ final class SettingsNavigationModel {
     }
 
     func focusPlaybook(_ playbookId: String?) {
-        let previous = currentRoute
-        selectedTab = .assets
-        workshopSubtab = .strategies
+        selectedTab = .savingsAndCleanup
+        workshopSubtab = .rulesAndCleanup
         focusedSourceId = nil
         focusedPlaybookId = playbookId
         focusedPlaybookNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         if let id = playbookId, !id.isEmpty {
             requestScroll(to: "playbook-\(id)")
         } else {
-            requestScroll(to: "settingsTopAnchor")
+            requestScroll(to: "vigil-soft-habits-section")
         }
     }
 
     func openExperienceDistill() {
-        let previous = currentRoute
-        selectedTab = .assets
+        selectedTab = .savingsAndCleanup
         focusedPlaybookId = nil
         focusedSourceId = nil
-        workshopSubtab = .experience
-        pushHistoryIfChanged(from: previous)
-        requestScroll(to: "settingsTopAnchor")
+        workshopSubtab = .rulesAndCleanup
+        requestExpandRetrospective()
+        requestScroll(to: "vigil-retrospective-section")
     }
 
     func openAiUsageAudit() {
-        let previous = currentRoute
-        selectedTab = .dataSources
+        selectedTab = .toolsAndRuntime
         dataSourcesSubtab = .models
         focusedPlaybookId = nil
         focusedSourceId = nil
         highlightedAiUsageAuditNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         requestScroll(to: Self.aiUsageAuditAnchorId)
     }
 
+    func openContextPolicySettings() {
+        selectedTab = .toolsAndRuntime
+        dataSourcesSubtab = .agents
+        focusedPlaybookId = nil
+        focusedSourceId = nil
+        highlightedContextPolicyNonce &+= 1
+        requestScroll(to: Self.contextPolicyAnchorId)
+    }
+
     func focusAgentSource(_ sourceId: String?) {
-        let previous = currentRoute
-        selectedTab = .dataSources
+        selectedTab = .toolsAndRuntime
         dataSourcesSubtab = .agents
         focusedPlaybookId = nil
         focusedSourceId = sourceId
         focusedSourceNonce &+= 1
-        pushHistoryIfChanged(from: previous)
         if let id = sourceId, !id.isEmpty {
             requestScroll(to: "agent-source-\(id)")
         } else {
             requestScroll(to: "settingsTopAnchor")
         }
-    }
-
-    func goBack() {
-        guard let target = backStack.popLast() else { return }
-        let previous = currentRoute
-        if forwardStack.last != previous {
-            forwardStack.append(previous)
-            if forwardStack.count > Self.maxHistoryDepth {
-                forwardStack.removeFirst(forwardStack.count - Self.maxHistoryDepth)
-            }
-        }
-        applyRoute(target)
-        requestScroll(to: "settingsTopAnchor")
-    }
-
-    func goForward() {
-        guard let target = forwardStack.popLast() else { return }
-        let previous = currentRoute
-        if backStack.last != previous {
-            backStack.append(previous)
-            if backStack.count > Self.maxHistoryDepth {
-                backStack.removeFirst(backStack.count - Self.maxHistoryDepth)
-            }
-        }
-        applyRoute(target)
-        requestScroll(to: "settingsTopAnchor")
     }
 
     private func applyRoute(_ route: SettingsRoute) {
@@ -574,19 +542,15 @@ final class SettingsNavigationModel {
 enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case islandScreen
     case rulesAndAudit
-    case assets
-    case automation
-    case dataSources
-    case costAudit
+    case savingsAndCleanup
+    case toolsAndRuntime
     case about
 
     static let primaryTabs: [SettingsTab] = [
         .islandScreen,
         .rulesAndAudit,
-        .assets,
-        .automation,
-        .dataSources,
-        .costAudit,
+        .savingsAndCleanup,
+        .toolsAndRuntime,
     ]
 
     var id: String { rawValue }
@@ -594,12 +558,10 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .islandScreen: return "灵动岛与提醒"
-        case .rulesAndAudit: return "安全拦截"
-        case .assets: return "规则与经验"
-        case .automation: return "自动化与通知"
-        case .dataSources: return "AI 工具与模型"
-        case .costAudit: return "省时防浪费"
-        case .about: return "已装文件与卸载"
+        case .rulesAndAudit: return "安全与防浪费拦截"
+        case .savingsAndCleanup: return "省时与规则清理"
+        case .toolsAndRuntime: return "工具与运行"
+        case .about: return "关于与卸载"
         }
     }
 
@@ -607,10 +569,8 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .islandScreen: return "macwindow.on.rectangle"
         case .rulesAndAudit: return "checkmark.shield"
-        case .assets: return "square.stack.3d.up"
-        case .automation: return "bolt.shield"
-        case .dataSources: return "cable.connector"
-        case .costAudit: return "shield.checkered"
+        case .savingsAndCleanup: return "square.stack.3d.up"
+        case .toolsAndRuntime: return "cable.connector"
         case .about: return "info.circle"
         }
     }
@@ -670,7 +630,7 @@ struct SettingsView: View {
         accessibilityMonitor: AccessibilityTrustMonitor,
         loginItemModel: LoginItemStatusModel,
         initialTab: SettingsTab = .islandScreen,
-        initialWorkshopSubtab: HarnessWorkshopSubtab = .strategies,
+        initialWorkshopSubtab: HarnessWorkshopSubtab = .costAndHygiene,
         tourController: SettingsTourController? = nil
     ) {
         self.init(
@@ -739,9 +699,9 @@ struct SettingsView: View {
             applyPendingRulesDraftIfNeeded()
         }
         .onChange(of: navigation.selectedTab) { _, nextTab in
-            if nextTab == .assets {
+            if nextTab == .savingsAndCleanup {
                 applyPendingWorkshopSubtabIfNeeded()
-            } else if nextTab == .dataSources {
+            } else if nextTab == .toolsAndRuntime {
                 applyPendingDataSourcesSubtabIfNeeded()
             } else if nextTab == .rulesAndAudit {
                 applyPendingRulesSubtabIfNeeded()
@@ -763,12 +723,12 @@ struct SettingsView: View {
     }
 
     private func applyPendingWorkshopSubtabIfNeeded() {
-        guard navigation.selectedTab == .assets else { return }
+        guard navigation.selectedTab == .savingsAndCleanup else { return }
         if let subtab = SettingsNavigationModel.consumePendingWorkshopSubtab() {
             navigation.selectWorkshopSubtab(subtab)
         }
         if let cleanupFilter = SettingsNavigationModel.consumePendingRulesCleanupFilter() {
-            navigation.selectWorkshopSubtab(.activeRules)
+            navigation.selectWorkshopSubtab(.rulesAndCleanup)
             navigation.stageRulesCleanupFilter(cleanupFilter)
         }
     }
@@ -782,7 +742,7 @@ struct SettingsView: View {
     }
 
     private func applyPendingDataSourcesSubtabIfNeeded() {
-        guard navigation.selectedTab == .dataSources else { return }
+        guard navigation.selectedTab == .toolsAndRuntime else { return }
         if let subtab = SettingsNavigationModel.consumePendingDataSourcesSubtab() {
             navigation.selectDataSourcesSubtab(subtab)
         }
@@ -791,6 +751,9 @@ struct SettingsView: View {
         }
         if SettingsNavigationModel.consumePendingAiUsageAuditHighlight() {
             navigation.highlightedAiUsageAuditNonce &+= 1
+        }
+        if SettingsNavigationModel.consumePendingContextPolicyHighlight() {
+            navigation.highlightedContextPolicyNonce &+= 1
         }
     }
 
@@ -846,82 +809,42 @@ struct SettingsView: View {
     private func sidebarButton(for tab: SettingsTab) -> some View {
         let isSelected = navigation.selectedTab == tab
         let isHovered = hoveredTab == tab
-        let retroPendingCount = tab == .assets ? store.retrospectivePendingItemCount : 0
-        let unreadCount = tab == .assets ? store.assetsPendingBadgeCount : 0
-        let badgeLabel: String = {
-            if retroPendingCount > 0 {
-                return retroPendingCount > 99 ? "99+ 待审" : "\(retroPendingCount) 待审"
-            }
-            return unreadCount > 99 ? "99+ 新" : "\(unreadCount) 新"
-        }()
-        let badgeHelpText: String = {
-            if retroPendingCount > 0 {
-                return "「项目复盘」有 \(retroPendingCount) 条新建议，点击查看"
-            }
-            if unreadCount > 0 {
-                return "有 \(unreadCount) 条新提取的规则建议，点击查看"
-            }
-            return ""
-        }()
 
         return Button {
             if navigation.selectedTab == tab {
-                if tab == .assets && unreadCount > 0 && navigation.workshopSubtab != .experience {
-                    navigation.selectWorkshopSubtab(.experience)
-                } else {
-                    scrollToTopNonce &+= 1
-                }
-            } else if tab == .assets && unreadCount > 0 {
-                navigation.navigate(to: tab, workshopSubtab: .experience)
+                scrollToTopNonce &+= 1
             } else {
                 navigation.navigate(to: tab)
             }
         } label: {
-            HStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    Capsule(style: .continuous)
-                        .fill(Color.white.opacity(isSelected ? 0.88 : 0.0))
-                        .frame(width: 2.5, height: 14)
+            HStack(spacing: 10) {
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(isSelected ? 0.88 : 0.0))
+                    .frame(width: 2.5, height: 14)
 
-                    Image(systemName: tab.icon)
-                        .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
-                        .foregroundStyle(
-                            isSelected
-                                ? VigilSettingsTheme.pageTitle
-                                : Color.white.opacity(isHovered ? 0.80 : 0.56)
-                        )
-                        .frame(width: 18, alignment: .center)
+                Image(systemName: tab.icon)
+                    .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(
+                        isSelected
+                            ? VigilSettingsTheme.pageTitle
+                            : Color.white.opacity(isHovered ? 0.80 : 0.56)
+                    )
+                    .frame(width: 18, alignment: .center)
 
-                    Text(tab.title)
-                        .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
-                        .foregroundStyle(
-                            isSelected
-                                ? VigilSettingsTheme.pageTitle
-                                : Color.white.opacity(isHovered ? 0.86 : 0.56)
-                        )
-                        .lineLimit(1)
-                }
+                Text(tab.title)
+                    .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(
+                        isSelected
+                            ? VigilSettingsTheme.pageTitle
+                            : Color.white.opacity(isHovered ? 0.86 : 0.56)
+                    )
+                    .lineLimit(1)
 
-                Spacer(minLength: 4)
-
-                if unreadCount > 0 {
-                    Text(badgeLabel)
-                        .font(VigilSettingsTypography.captionStrong)
-                        .monospacedDigit()
-                        .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.sky)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(PulsePalette.sky.opacity(isSelected ? 0.28 : 0.14))
-                        )
-                        .fixedSize()
-                }
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .help(badgeHelpText)
             .background {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.white.opacity(isSelected ? 0.09 : (isHovered ? 0.045 : 0.0)))
@@ -945,7 +868,6 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var contentPane: some View {
-        let showHistoryBar = navigation.canGoBack || navigation.canGoForward
         let paneContent = VStack(alignment: .leading, spacing: 0) {
             switch navigation.selectedTab {
             case .islandScreen:
@@ -956,18 +878,14 @@ struct SettingsView: View {
                     navigation: navigation,
                     accessibilityMonitor: accessibilityMonitor
                 )
-            case .assets:
+            case .savingsAndCleanup:
                 HarnessWorkshopView(store: store, navigation: navigation)
-            case .automation:
-                AutomationSettingsTab(
+            case .toolsAndRuntime:
+                DataSourcesSettingsTab(
                     store: store,
                     loginItemModel: loginItemModel,
                     navigation: navigation
                 )
-            case .dataSources:
-                DataSourcesSettingsTab(store: store, navigation: navigation)
-            case .costAudit:
-                CostAuditView(store: store, navigation: navigation, showPageHeader: true)
             case .about:
                 AboutSettingsTab(
                     store: store,
@@ -980,179 +898,63 @@ struct SettingsView: View {
             }
         }
         .padding(.horizontal, 28)
-        .padding(.top, showHistoryBar ? 16 : 24)
+        .padding(.top, 24)
         .padding(.bottom, 32)
         .frame(minWidth: 0, maxWidth: VigilSettingsTheme.contentMaxWidth, alignment: .leading)
 
-        VStack(alignment: .leading, spacing: 0) {
-            if showHistoryBar {
-                historyNavigationBar
-            }
+        Group {
+            if embedInScrollView {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Color.clear
+                                .frame(height: 0)
+                                .id("settingsTopAnchor")
 
-            Group {
-                if embedInScrollView {
-                    ScrollViewReader { proxy in
-                        ScrollView(.vertical, showsIndicators: true) {
-                            VStack(alignment: .leading, spacing: 0) {
-                                Color.clear
-                                    .frame(height: 0)
-                                    .id("settingsTopAnchor")
-
-                                paneContent
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .id(navigation.selectedTab)
-                        .onAppear {
-                            guard let targetId = navigation.scrollTargetId,
-                                  targetId != "settingsTopAnchor" else {
-                                return
-                            }
-                            DispatchQueue.main.async {
-                                guard navigation.scrollTargetId == targetId else { return }
-                                proxy.scrollTo(targetId, anchor: .top)
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                                guard navigation.scrollTargetId == targetId else { return }
-                                proxy.scrollTo(targetId, anchor: .top)
-                            }
-                        }
-                        .onChange(of: scrollToTopNonce) { _, _ in
-                            proxy.scrollTo("settingsTopAnchor", anchor: .top)
-                        }
-                        .onChange(of: navigation.scrollTargetNonce) { _, _ in
-                            guard let targetId = navigation.scrollTargetId else { return }
-                            DispatchQueue.main.async {
-                                proxy.scrollTo(targetId, anchor: .top)
-                            }
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                guard navigation.scrollTargetId == targetId else { return }
-                                proxy.scrollTo(targetId, anchor: .top)
-                            }
-                        }
-                    }
-                } else {
-                    Color.clear
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .overlay(alignment: .topLeading) {
                             paneContent
-                                .id(navigation.selectedTab)
                         }
-                        .clipped()
-                }
-            }
-        }
-        .background(VigilSettingsTheme.contentBackground)
-    }
-
-    private var historyNavigationBar: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                SettingsHistoryNavButton(
-                    systemImage: "chevron.left",
-                    isEnabled: navigation.canGoBack,
-                    accessibilityTitle: "返回上一页",
-                    helpText: navigation.previousRouteLabel.map { "返回「\($0)」（⌘[）" } ?? "返回上一页（⌘[）"
-                ) {
-                    navigation.goBack()
-                }
-                .keyboardShortcut("[", modifiers: .command)
-
-                SettingsHistoryNavButton(
-                    systemImage: "chevron.right",
-                    isEnabled: navigation.canGoForward,
-                    accessibilityTitle: "前进下一页",
-                    helpText: navigation.nextRouteLabel.map { "前进至「\($0)」（⌘]）" } ?? "前进下一页（⌘]）"
-                ) {
-                    navigation.goForward()
-                }
-                .keyboardShortcut("]", modifiers: .command)
-
-                if let prevLabel = navigation.previousRouteLabel {
-                    SettingsHistoryBackLabelButton(label: prevLabel) {
-                        navigation.goBack()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .id(navigation.selectedTab)
+                    .onAppear {
+                        guard let targetId = navigation.scrollTargetId,
+                              targetId != "settingsTopAnchor" else {
+                            return
+                        }
+                        DispatchQueue.main.async {
+                            guard navigation.scrollTargetId == targetId else { return }
+                            proxy.scrollTo(targetId, anchor: .top)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                            guard navigation.scrollTargetId == targetId else { return }
+                            proxy.scrollTo(targetId, anchor: .top)
+                        }
+                    }
+                    .onChange(of: scrollToTopNonce) { _, _ in
+                        proxy.scrollTo("settingsTopAnchor", anchor: .top)
+                    }
+                    .onChange(of: navigation.scrollTargetNonce) { _, _ in
+                        guard let targetId = navigation.scrollTargetId else { return }
+                        DispatchQueue.main.async {
+                            proxy.scrollTo(targetId, anchor: .top)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            guard navigation.scrollTargetId == targetId else { return }
+                            proxy.scrollTo(targetId, anchor: .top)
+                        }
                     }
                 }
-
-                Spacer(minLength: 0)
+            } else {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .topLeading) {
+                        paneContent
+                            .id(navigation.selectedTab)
+                    }
+                    .clipped()
             }
-            .padding(.horizontal, 28)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
-
-            Rectangle()
-                .fill(VigilSettingsTheme.sectionDivider)
-                .frame(height: 1)
         }
         .background(VigilSettingsTheme.contentBackground)
-    }
-}
-
-private struct SettingsHistoryNavButton: View {
-    let systemImage: String
-    let isEnabled: Bool
-    let accessibilityTitle: String
-    let helpText: String
-    let action: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: systemImage)
-                .font(VigilSettingsTypography.captionStrong)
-                .foregroundStyle(Color.white.opacity(isHovered && isEnabled ? 0.94 : 0.78))
-                .frame(width: 26, height: 22)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(isHovered && isEnabled ? 0.08 : 0.0))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(Color.white.opacity(isEnabled ? 0.10 : 0.06), lineWidth: 1)
-                        )
-                )
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .disabled(!isEnabled)
-        .opacity(isEnabled ? 1.0 : 0.26)
-        .help(helpText)
-        .accessibilityLabel(accessibilityTitle)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
-    }
-}
-
-private struct SettingsHistoryBackLabelButton: View {
-    let label: String
-    let action: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            Text("返回「\(label)」")
-                .font(VigilSettingsTypography.captionMedium)
-                .foregroundStyle(isHovered ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowDescription)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 3)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .help("返回「\(label)」（⌘[）")
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 
@@ -1473,8 +1275,22 @@ private struct IslandScreenSettingsTab: View {
             VigilSettingsDivider()
 
             VigilSettingsRow(
+                title: "长对话闲置变冷后提醒开新窗",
+                description: "仅在长对话闲置超时导致缓存过期后，在卡片内温和提示"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: store.coldCacheAlertEnabled,
+                    accessibilityTitle: "长对话闲置变冷后提醒开新窗"
+                ) { enabled in
+                    store.setColdCacheAlertEnabled(enabled)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
                 title: "上下文过载时附带换窗建议",
-                description: "仅在压缩难腾出空间或连续报错时，于完成条底部附带建议，每会话最多一次"
+                description: "仅在压缩难腾出空间或连续报错时，于任务完成条底部附带建议，每会话最多一次"
             ) {
                 VigilAnimatedToggle(
                     isOn: store.hygieneOverloadPeekEnabled,
@@ -1695,6 +1511,8 @@ private struct IslandScreenSettingsTab: View {
                 }
             }
         }
+
+        RemoteNotifySettingsSection(store: store)
         .onDisappear {
             previewResetTask?.cancel()
             previewResetTask = nil
@@ -1747,65 +1565,7 @@ private struct VigilSoundPreviewButton: View {
     }
 }
 
-// MARK: - Tab 2: 运行与守护
-
-private struct AutomationSettingsTab: View {
-    let store: PulseStore
-    let loginItemModel: LoginItemStatusModel
-    let navigation: SettingsNavigationModel
-
-    var body: some View {
-        SettingsPageHeader(title: "自动化与通知")
-
-        VigilSettingsSection("并发保护与自动重试", isFirst: true) {
-            VigilSettingsRow(
-                title: "多任务改同文件与验证提醒",
-                description: "同项目并发改同一文件或复现历史报错时，通过 Hook 单行提醒",
-                tooltip: "仅在异常时通过 Hook 提示，不注入常规对话。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.runtimeGuardrailHintsEnabled,
-                    accessibilityTitle: "多任务改同文件与验证提醒"
-                ) { enabled in
-                    store.setRuntimeGuardrailHintsEnabled(enabled)
-                }
-            }
-
-            VigilSettingsDivider()
-
-            VigilSettingsRow(
-                title: "网络闪断静默自动重试",
-                description: "Antigravity 断网或服务繁忙时自动重试",
-                tooltip: "失败后依次间隔 2.5s、8s、18s 重试，恢复稳定后自动重置次数。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.autoRetryEnabled,
-                    accessibilityTitle: "网络闪断静默自动重试"
-                ) { enabled in
-                    store.setAutoRetryEnabled(enabled, showFeedbackToast: false)
-                }
-            }
-
-            VigilCollapsibleSubRow(isVisible: store.autoRetryEnabled) {
-                VigilSettingsRow(title: "单轮连续重试上限") {
-                    VigilSegmentedPicker(
-                        options: AutoRetryLimitPreset.allCases,
-                        selection: store.autoRetryLimitPreset,
-                        titleForOption: \.title,
-                        expands: false
-                    ) { preset in
-                        store.setAutoRetryLimitPreset(preset)
-                    }
-                }
-            }
-        }
-        .settingsTourAnchor(.automationGuards)
-
-        RemoteNotifySettingsSection(store: store)
-
-        DaemonLifecycleSettingsSection(store: store, loginItemModel: loginItemModel)
-    }
-}
+// MARK: - 后台服务与更新区块
 
 struct DaemonLifecycleSettingsSection: View {
     let store: PulseStore
@@ -3262,6 +3022,7 @@ enum DataSourcesSessionGrouping {
 
 private struct DataSourcesSettingsTab: View {
     let store: PulseStore
+    let loginItemModel: LoginItemStatusModel
     let navigation: SettingsNavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilSettingsWindowVisible) private var settingsWindowVisible
@@ -3269,6 +3030,7 @@ private struct DataSourcesSettingsTab: View {
     @State private var copiedDiagnosticsBanner = false
     @State private var copiedDiagnosticSourceId: String?
     @State private var diagnosticCopyResetTask: Task<Void, Never>?
+    @State private var isContextPolicyHighlighted = false
 
     @AppStorage(VigilPreferenceKeys.claudeMascotVariant)
     private var claudeVariantRaw: String = ClaudeMascotVariant.auto.rawValue
@@ -3296,7 +3058,7 @@ private struct DataSourcesSettingsTab: View {
     }
 
     var body: some View {
-        SettingsPageHeader(title: "AI 工具与模型")
+        SettingsPageHeader(title: "工具与运行")
             .monospacedDigit()
 
         VigilSegmentedPicker(
@@ -3406,6 +3168,65 @@ private struct DataSourcesSettingsTab: View {
                     .padding(12)
                 }
             }
+
+            ContextPolicySectionView(store: store)
+                .id(SettingsNavigationModel.contextPolicyAnchorId)
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                        .stroke(
+                            isContextPolicyHighlighted ? PulsePalette.sky.opacity(0.36) : Color.clear,
+                            lineWidth: 1.5
+                        )
+                        .padding(.top, 36)
+                )
+                .onAppear {
+                    if store.contextPolicy == nil && store.isConnected && !store.isContextPolicyLoading {
+                        store.refreshContextPolicy()
+                    }
+                }
+                .task(id: navigation.highlightedContextPolicyNonce) {
+                    let nonce = navigation.highlightedContextPolicyNonce
+                    guard nonce > 0 else { return }
+                    withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
+                        isContextPolicyHighlighted = true
+                    }
+                    try? await Task.sleep(nanoseconds: 2_400_000_000)
+                    guard !Task.isCancelled, navigation.highlightedContextPolicyNonce == nonce else { return }
+                    withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
+                        isContextPolicyHighlighted = false
+                    }
+                }
+
+            VigilSettingsSection("异常自动重试") {
+                VigilSettingsRow(
+                    title: "网络闪断静默自动重试",
+                    description: "Antigravity 断网或服务繁忙时自动重试",
+                    tooltip: "失败后依次间隔 2.5s、8s、18s 重试，恢复稳定后自动重置次数。"
+                ) {
+                    VigilAnimatedToggle(
+                        isOn: store.autoRetryEnabled,
+                        accessibilityTitle: "网络闪断静默自动重试"
+                    ) { enabled in
+                        store.setAutoRetryEnabled(enabled, showFeedbackToast: false)
+                    }
+                }
+
+                VigilCollapsibleSubRow(isVisible: store.autoRetryEnabled) {
+                    VigilSettingsRow(title: "单轮连续重试上限") {
+                        VigilSegmentedPicker(
+                            options: AutoRetryLimitPreset.allCases,
+                            selection: store.autoRetryLimitPreset,
+                            titleForOption: \.title,
+                            expands: false
+                        ) { preset in
+                            store.setAutoRetryLimitPreset(preset)
+                        }
+                    }
+                }
+            }
+            .settingsTourAnchor(.automationGuards)
+
+            DaemonLifecycleSettingsSection(store: store, loginItemModel: loginItemModel)
 
         case .models:
             LlmSettingsView(store: store, showPageHeader: false)
@@ -4374,7 +4195,7 @@ private struct DataSourcesSettingsTab: View {
                             agentType: source.id,
                             isProcessing: isProcessing,
                             size: 90,
-                            isVisible: settingsWindowVisible && navigation.selectedTab == .dataSources
+                            isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime
                         )
                         .contentShape(Rectangle())
                     }
@@ -4398,7 +4219,7 @@ private struct DataSourcesSettingsTab: View {
                         agentType: source.id,
                         isProcessing: isProcessing,
                         size: 90,
-                        isVisible: settingsWindowVisible && navigation.selectedTab == .dataSources
+                        isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime
                     )
                     .help("在灵动岛上点击 AI 图标触发 AI 解读")
                 }
@@ -4499,7 +4320,708 @@ private struct DataSourcesSettingsTab: View {
     }
 }
 
-// MARK: - Tab 5: 已装文件与卸载
+// MARK: - 上下文容量与自动整理策略设置区块
+
+struct ContextPolicySectionView: View {
+    let store: PulseStore
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var snapshot: ContextPolicySnapshot? {
+        store.contextPolicy
+    }
+
+    private var controllableAgents: [AgentContextPolicyView] {
+        (snapshot?.agents ?? []).filter { $0.capabilityTier != .observeOnly }
+    }
+
+    var body: some View {
+        VigilSettingsSection("上下文容量与自动整理") {
+            if let feedback = Self.trimmedNonEmpty(store.contextPolicyFeedbackMessage) {
+                feedbackRow(feedback, isError: store.contextPolicyFeedbackIsError)
+                VigilSettingsDivider()
+            }
+
+            if let snapshot {
+                let agents = controllableAgents
+                if agents.isEmpty {
+                    emptyAgentsRow
+                } else {
+                    ForEach(Array(agents.enumerated()), id: \.element.id) { index, agent in
+                        if index > 0 {
+                            VigilSettingsDivider()
+                        }
+                        if agent.capabilityTier == .runtimeControllable {
+                            dualSurfaceAgentPolicyRow(agent)
+                        } else {
+                            agentPolicyRow(agent)
+                        }
+                    }
+                }
+
+                VigilSettingsDivider()
+                observeOnlyFooterRow(sourceIds: snapshot.observeOnlySourceIds)
+            } else {
+                unloadedStatusRow
+                VigilSettingsDivider()
+                observeOnlyFooterRow(sourceIds: [])
+            }
+        }
+    }
+
+    /// 运行时可按执行面分控的工具（如 Pi）：将「后台工单」与「本地终端」清晰归属在同一工具卡内，
+    /// 调哪个场景就动哪根刻度条，避免顶层出现“只影响单个工具的假总控”。
+    private func dualSurfaceAgentPolicyRow(_ agent: AgentContextPolicyView) -> some View {
+        let isHeadlessBusy = store.inFlightContextPolicyKeys.contains("headless_default")
+        let isLocalBusy = store.inFlightContextPolicyKeys.contains(agent.sourceId)
+        let displayTitle = Self.trimmedNonEmpty(agent.displayName) ?? Self.displayAgentName(for: agent.sourceId)
+        let ceilingTokens = Self.displayCeilingTokens(for: agent)
+        let modelLabel = Self.trimmedNonEmpty(agent.modelLabel)
+        let limitExplanation = Self.trimmedNonEmpty(agent.limitExplanation)
+            ?? "支持将后台无头工单与本地终端分开设置；后台工单仅在回合结束后整理，不打断执行。"
+
+        let headlessPreset = agent.headlessPreset ?? snapshot?.headlessDefaultPreset ?? .balanced
+        let headlessManaged = headlessPreset != .nativeDefault
+        let headlessBadge = Self.formatThresholdBadge(
+            prefix: "整理线",
+            tokens: agent.headlessAutoCompactTokens,
+            ratio: agent.headlessAutoCompactRatio
+        )
+        let headlessNote: String = {
+            if !headlessManaged {
+                if let tokens = agent.headlessAutoCompactTokens, tokens > 0 {
+                    return "跟随 \(displayTitle) 原生上限（约 \(WaveTelemetryFormatter.compactWindowTokenCount(tokens))）"
+                }
+                return "跟随 \(displayTitle) 原生上限"
+            }
+            if let tokens = agent.headlessAutoCompactTokens, tokens > 0 {
+                return "满 \(WaveTelemetryFormatter.compactWindowTokenCount(tokens)) 在回合结束后自动整理，不打断执行"
+            }
+            return "回合结束后自动整理，不打断执行"
+        }()
+
+        let localManaged = agent.selectedPreset != .nativeDefault
+        let localStatusText = Self.resolvedStatusText(for: agent)
+        let localBadge = Self.formatThresholdBadge(
+            prefix: "整理线",
+            tokens: agent.effectiveAutoCompactTokens ?? agent.nativeAutoCompactTokens,
+            ratio: agent.effectiveAutoCompactRatio
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 7) {
+                AgentLogoView(agentType: agent.sourceId, isProcessing: false, size: 18)
+
+                Text(displayTitle)
+                    .font(VigilSettingsTypography.rowTitleStrong)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .lineLimit(1)
+
+                if let ceilingTokens, ceilingTokens > 0 {
+                    VigilSoftTag(
+                        title: "可用上限 \(WaveTelemetryFormatter.compactWindowTokenCount(ceilingTokens))",
+                        tint: PulsePalette.sky,
+                        fillOpacity: 0.12
+                    )
+                }
+
+                if let modelLabel {
+                    Text(modelLabel)
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                VigilSettingsInfoTipButton(text: limitExplanation, compact: true)
+
+                if !agent.installed {
+                    VigilSoftTag(
+                        title: "未安装",
+                        tint: VigilSettingsTheme.metaText,
+                        fillOpacity: 0.08
+                    )
+                }
+
+                Spacer(minLength: 8)
+
+                if agent.canResetToBackup {
+                    VigilGhostLinkButton(
+                        title: "恢复默认",
+                        icon: "arrow.uturn.backward"
+                    ) {
+                        store.resetAgentContextPolicy(sourceId: agent.sourceId)
+                    }
+                    .disabled(isLocalBusy)
+                    .opacity(isLocalBusy ? 0.55 : 1.0)
+                    .help("恢复接管前的原始配置文件")
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                surfaceSubRow(
+                    scopeTitle: "后台工单",
+                    scopeTint: PulsePalette.sky,
+                    note: headlessNote,
+                    badge: headlessBadge,
+                    ratio: agent.headlessAutoCompactRatio,
+                    isManaged: headlessManaged,
+                    selection: headlessPreset,
+                    previews: agent.presetPreviews,
+                    isBusy: isHeadlessBusy
+                ) { nextPreset in
+                    store.updateHeadlessDefaultContextPreset(nextPreset)
+                }
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.06))
+                    .frame(height: 1)
+
+                surfaceSubRow(
+                    scopeTitle: "本地终端",
+                    scopeTint: VigilSettingsTheme.metaText,
+                    note: localStatusText,
+                    badge: localBadge,
+                    ratio: agent.effectiveAutoCompactRatio,
+                    isManaged: localManaged,
+                    selection: agent.selectedPreset,
+                    previews: agent.presetPreviews,
+                    isBusy: isLocalBusy
+                ) { nextPreset in
+                    store.updateAgentContextPreset(sourceId: agent.sourceId, preset: nextPreset)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(Color.white.opacity(0.025))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .stroke(Color.white.opacity(0.06), lineWidth: 1)
+                    )
+            )
+
+            syncNoticeBanner(for: agent, isRowBusy: isLocalBusy)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func surfaceSubRow(
+        scopeTitle: String,
+        scopeTint: Color,
+        note: String,
+        badge: String?,
+        ratio: Double?,
+        isManaged: Bool,
+        selection: ContextCompactPresetId,
+        previews: [ContextPolicyPresetPreview],
+        isBusy: Bool,
+        onSelect: @escaping (ContextCompactPresetId) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .center, spacing: 6) {
+                    VigilSoftTag(
+                        title: scopeTitle,
+                        tint: isManaged ? scopeTint : VigilSettingsTheme.metaText,
+                        fillOpacity: isManaged ? 0.14 : 0.08
+                    )
+
+                    Text(note)
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                ContextPolicyPresetSegmentedControl(
+                    selection: selection,
+                    previews: previews,
+                    isBusy: isBusy,
+                    reduceMotion: reduceMotion,
+                    onSelect: onSelect
+                )
+                .layoutPriority(1)
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                ContextPolicyThresholdBar(
+                    ratio: ratio,
+                    isManaged: isManaged
+                )
+
+                if let badge {
+                    Text(badge)
+                        .font(VigilSettingsTypography.code)
+                        .monospacedDigit()
+                        .foregroundStyle(isManaged ? PulsePalette.sky.opacity(0.92) : VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                }
+            }
+        }
+    }
+
+    private func agentPolicyRow(_ agent: AgentContextPolicyView) -> some View {
+        let isRowBusy = store.inFlightContextPolicyKeys.contains(agent.sourceId)
+        let displayTitle = Self.trimmedNonEmpty(agent.displayName) ?? Self.displayAgentName(for: agent.sourceId)
+        let ceilingTokens = Self.displayCeilingTokens(for: agent)
+        let modelLabel = Self.trimmedNonEmpty(agent.modelLabel)
+        let limitExplanation = Self.trimmedNonEmpty(agent.limitExplanation)
+        let statusText = Self.resolvedStatusText(for: agent)
+        let thresholdBadge = Self.resolvedThresholdBadgeText(for: agent)
+        let displayRatio = agent.effectiveAutoCompactRatio ?? agent.headlessAutoCompactRatio
+        let isManagedActive = agent.selectedPreset != .nativeDefault || agent.headlessPreset != nil
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .center, spacing: 7) {
+                    AgentLogoView(agentType: agent.sourceId, isProcessing: false, size: 18)
+
+                    Text(displayTitle)
+                        .font(VigilSettingsTypography.rowTitleStrong)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .lineLimit(1)
+
+                    if let ceilingTokens, ceilingTokens > 0 {
+                        VigilSoftTag(
+                            title: "可用上限 \(WaveTelemetryFormatter.compactWindowTokenCount(ceilingTokens))",
+                            tint: PulsePalette.sky,
+                            fillOpacity: 0.12
+                        )
+                    }
+
+                    if let modelLabel {
+                        Text(modelLabel)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    if let limitExplanation {
+                        VigilSettingsInfoTipButton(text: limitExplanation, compact: true)
+                    }
+
+                    if !agent.installed {
+                        VigilSoftTag(
+                            title: "未安装",
+                            tint: VigilSettingsTheme.metaText,
+                            fillOpacity: 0.08
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                ContextPolicyPresetSegmentedControl(
+                    selection: agent.selectedPreset,
+                    previews: agent.presetPreviews,
+                    isBusy: isRowBusy,
+                    reduceMotion: reduceMotion
+                ) { nextPreset in
+                    store.updateAgentContextPreset(sourceId: agent.sourceId, preset: nextPreset)
+                }
+                .layoutPriority(1)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(statusText)
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: 8)
+
+                    if let thresholdBadge {
+                        Text(thresholdBadge)
+                            .font(VigilSettingsTypography.code)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
+                    }
+
+                    if agent.canResetToBackup {
+                        VigilGhostLinkButton(
+                            title: "恢复默认",
+                            icon: "arrow.uturn.backward"
+                        ) {
+                            store.resetAgentContextPolicy(sourceId: agent.sourceId)
+                        }
+                        .disabled(isRowBusy)
+                        .opacity(isRowBusy ? 0.55 : 1.0)
+                        .help("恢复接管前的原始配置文件")
+                    }
+                }
+
+                ContextPolicyThresholdBar(
+                    ratio: displayRatio,
+                    isManaged: isManagedActive
+                )
+            }
+
+            syncNoticeBanner(for: agent, isRowBusy: isRowBusy)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    @ViewBuilder
+    private func syncNoticeBanner(for agent: AgentContextPolicyView, isRowBusy: Bool) -> some View {
+        switch agent.syncStatus {
+        case .conflictPreexisting, .driftedExternalEdit:
+            let externalSummary = Self.trimmedNonEmpty(agent.externalValueSummary) ?? "检测到外部配置修改"
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(VigilSettingsTypography.captionStrong)
+                    .foregroundStyle(PulsePalette.amber)
+
+                Text("外部已改：\(externalSummary)")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    VigilActionButton(
+                        title: isRowBusy ? "同步中…" : "重新对齐",
+                        icon: "arrow.triangle.2.circlepath",
+                        tone: .accent,
+                        compact: true
+                    ) {
+                        store.updateAgentContextPreset(
+                            sourceId: agent.sourceId,
+                            preset: agent.selectedPreset,
+                            forceTakeover: true
+                        )
+                    }
+                    .disabled(isRowBusy)
+                    .opacity(isRowBusy ? 0.6 : 1.0)
+
+                    VigilGhostLinkButton(title: "保留外部值", icon: nil) {
+                        store.adoptExternalAgentContextPolicy(sourceId: agent.sourceId)
+                    }
+                    .disabled(isRowBusy)
+                    .opacity(isRowBusy ? 0.5 : 1.0)
+                }
+                .layoutPriority(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(PulsePalette.amber.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 1)
+                    )
+            )
+
+        case .envOverridden:
+            let envDetail = Self.trimmedNonEmpty(agent.externalValueSummary) ?? "外部环境变量已设置"
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "terminal.fill")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(PulsePalette.amber)
+                Text("环境变量优先级更高（\(envDetail)），界面档位暂不覆盖运行时行为。")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(PulsePalette.amber.opacity(0.06))
+            )
+
+        case .error:
+            let errText = Self.trimmedNonEmpty(agent.statusNote) ?? "配置写入失败，请检查文件权限后重试。"
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(PulsePalette.coral)
+                Text(errText)
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(PulsePalette.coral.opacity(0.08))
+            )
+
+        case .pendingApply:
+            Text("正在等待下次回合或写入配置生效…")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+
+        case .nativeDefault, .synced, .observeOnly:
+            EmptyView()
+        }
+    }
+
+    private var emptyAgentsRow: some View {
+        Text("暂无可托管上下文整理的工具。")
+            .font(VigilSettingsTypography.caption)
+            .foregroundStyle(VigilSettingsTheme.metaText)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+    }
+
+    private var unloadedStatusRow: some View {
+        HStack(spacing: 10) {
+            if store.isContextPolicyLoading {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在读取各工具上下文容量与整理配置…")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+            } else if !store.isConnected {
+                Text("尚未连接后台服务，连接后自动同步各工具容量上限与整理线。")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+            } else {
+                Text("等待读取各工具容量与整理配置")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                Spacer(minLength: 8)
+                VigilActionButton(title: "刷新", icon: "arrow.clockwise", tone: .neutral, compact: true) {
+                    store.refreshContextPolicy()
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func feedbackRow(_ message: String, isError: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .font(VigilSettingsTypography.captionStrong)
+            Text(message)
+                .font(VigilSettingsTypography.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(isError ? PulsePalette.amber : PulsePalette.emerald)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    private func observeOnlyFooterRow(sourceIds: [String]) -> some View {
+        Text(Self.observeOnlyFooterText(sourceIds: sourceIds))
+            .font(VigilSettingsTypography.caption)
+            .foregroundStyle(VigilSettingsTheme.metaText)
+            .lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+    }
+
+    // MARK: - Pure Formatting Helpers (Zero Threshold Logic)
+
+    static func trimmedNonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func displayAgentName(for sourceId: String) -> String {
+        switch sourceId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "antigravity": return "Antigravity"
+        case "workbuddy": return "WorkBuddy"
+        case "copilot": return "Copilot"
+        case "claude-code", "claude": return "Claude Code"
+        case "codex": return "Codex"
+        case "pi": return "Pi"
+        case "dsh": return "DeepSeek Harness"
+        default: return AgentBrand.displayName(for: sourceId)
+        }
+    }
+
+    static func displayCeilingTokens(for agent: AgentContextPolicyView) -> Int? {
+        let candidates = [agent.configuredCeiling, agent.harnessEffectiveWindow, agent.modelPhysicalWindow]
+        for candidate in candidates {
+            if let value = candidate, value > 0 {
+                return value
+            }
+        }
+        return nil
+    }
+
+    static func resolvedStatusText(for agent: AgentContextPolicyView) -> String {
+        if let note = trimmedNonEmpty(agent.statusNote) {
+            return note
+        }
+        if let match = agent.presetPreviews.first(where: { $0.preset == agent.selectedPreset }),
+           let summary = trimmedNonEmpty(match.summary) {
+            return summary
+        }
+        return agent.selectedPreset.displayTitle
+    }
+
+    static func formatThresholdBadge(prefix: String, tokens: Int?, ratio: Double?) -> String? {
+        guard let tokens, tokens > 0 else { return nil }
+        let tokenLabel = WaveTelemetryFormatter.compactWindowTokenCount(tokens)
+        if let ratio, ratio.isFinite {
+            let pct = Int((max(0, min(1, ratio)) * 100.0).rounded())
+            return "\(prefix) \(tokenLabel)（\(pct)%）"
+        }
+        return "\(prefix) \(tokenLabel)"
+    }
+
+    static func resolvedThresholdBadgeText(for agent: AgentContextPolicyView) -> String? {
+        if let badge = formatThresholdBadge(
+            prefix: "整理线",
+            tokens: agent.effectiveAutoCompactTokens,
+            ratio: agent.effectiveAutoCompactRatio
+        ) {
+            return badge
+        }
+        return formatThresholdBadge(
+            prefix: "后台整理",
+            tokens: agent.headlessAutoCompactTokens,
+            ratio: agent.headlessAutoCompactRatio
+        )
+    }
+
+    static func observeOnlyFooterText(sourceIds: [String]) -> String {
+        let normalized = sourceIds
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let resolvedIds = normalized.isEmpty ? ["antigravity", "workbuddy", "copilot"] : normalized
+        var seen = Set<String>()
+        var names: [String] = []
+        for id in resolvedIds {
+            let name = displayAgentName(for: id)
+            if seen.insert(name).inserted {
+                names.append(name)
+            }
+        }
+        let joined = names.joined(separator: " · ")
+        return "\(joined) 暂未开放外部自动整理接口；Vigil 会在对话过载且回合结束后温和提醒压缩或换窗。"
+    }
+}
+
+private struct ContextPolicyPresetSegmentedControl: View {
+    let selection: ContextCompactPresetId
+    let previews: [ContextPolicyPresetPreview]
+    let isBusy: Bool
+    let reduceMotion: Bool
+    let onSelect: (ContextCompactPresetId) -> Void
+
+    @State private var hoveredPreset: ContextCompactPresetId?
+
+    private func preview(for preset: ContextCompactPresetId) -> ContextPolicyPresetPreview? {
+        previews.first(where: { $0.preset == preset })
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(ContextCompactPresetId.allCases) { preset in
+                let isSelected = preset == selection
+                let isHovered = hoveredPreset == preset
+                let matchedPreview = preview(for: preset)
+                let label = matchedPreview?.label ?? preset.displayTitle
+                let tooltipText = matchedPreview?.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                Button {
+                    guard !isBusy, preset != selection else { return }
+                    onSelect(preset)
+                } label: {
+                    Text(label)
+                        .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(
+                            Color.white.opacity(isSelected ? 0.96 : (isHovered && !isBusy ? 0.86 : 0.62))
+                        )
+                        .lineLimit(1)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(Color.white.opacity(isSelected ? 0.14 : (isHovered && !isBusy ? 0.05 : 0.0)))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(Color.white.opacity(isSelected ? 0.22 : 0.0), lineWidth: 1)
+                                )
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+                        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
+                        .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: isSelected)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .disabled(isBusy)
+                .onHover { hovering in
+                    hoveredPreset = hovering ? preset : (hoveredPreset == preset ? nil : hoveredPreset)
+                }
+                .help(tooltipText?.isEmpty == false ? tooltipText! : label)
+                .accessibilityValue(isSelected ? "已选中" : "")
+            }
+        }
+        .padding(2)
+        .opacity(isBusy ? 0.65 : 1.0)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(Color.black.opacity(0.30))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                )
+        )
+    }
+}
+
+private struct ContextPolicyThresholdBar: View {
+    let ratio: Double?
+    let isManaged: Bool
+
+    var body: some View {
+        let clampedRatio: Double? = {
+            guard let ratio, ratio.isFinite else { return nil }
+            return max(0, min(1, ratio))
+        }()
+
+        GeometryReader { geo in
+            let width = max(0, geo.size.width)
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 6)
+
+                if let clampedRatio {
+                    let fillWidth = max(4, width * CGFloat(clampedRatio))
+                    Capsule(style: .continuous)
+                        .fill(isManaged ? PulsePalette.sky.opacity(0.58) : Color.white.opacity(0.24))
+                        .frame(width: fillWidth, height: 6)
+
+                    let markerX = min(max(2, fillWidth - 1.5), max(2, width - 3))
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(isManaged ? PulsePalette.sky : Color.white.opacity(0.70))
+                        .frame(width: 2.5, height: 6)
+                        .offset(x: markerX)
+                }
+            }
+        }
+        .frame(height: 6)
+    }
+}
+
+// MARK: - 底部独立入口: 关于与卸载
 
 private struct AboutSettingsTab: View {
     let store: PulseStore

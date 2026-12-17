@@ -1,4 +1,9 @@
-import { parseMulticaPromptMeta, parseMulticaWorkdirPath } from './multica.js';
+import {
+  listExternalTaskProviders,
+  parseExternalTaskPromptMeta,
+  parseExternalTaskWorkdirPath,
+} from './external-task.js';
+import type { ExternalTaskProviderParser } from './types.js';
 import {
   type ShellToken,
   extractCommandSubstitutions,
@@ -129,10 +134,13 @@ const GIT_PUSH_VALUE_FLAGS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * 判断工作目录是否属于无窗托管编排运行时（当前以 Multica workdir 为首要锚点）。
+ * 判断工作目录是否属于无窗托管编排运行时（由已注册外部任务解析器匹配工作目录锚点）。
  * 普通交互式项目目录一律返回 false。
  */
-export function isHeadlessOrchestratedWorkdir(cwd: string | undefined): boolean {
+export function isHeadlessOrchestratedWorkdir(
+  cwd: string | undefined,
+  parsers?: readonly ExternalTaskProviderParser[],
+): boolean {
   if (typeof cwd !== 'string') {
     return false;
   }
@@ -140,35 +148,36 @@ export function isHeadlessOrchestratedWorkdir(cwd: string | undefined): boolean 
   if (normalized.length === 0) {
     return false;
   }
+  const activeParsers = parsers ?? listExternalTaskProviders();
   return (
-    parseMulticaWorkdirPath(normalized) !== undefined ||
-    normalized.includes('/multica_workspaces/') ||
-    normalized.startsWith('multica_workspaces/')
+    parseExternalTaskWorkdirPath(normalized, activeParsers) !== undefined ||
+    activeParsers.some((parser) => parser.isHeadlessWorkdir?.(normalized) === true)
   );
 }
 
-const MULTICA_STRUCTURED_PROMPT_PREFIX_RE =
-  /^(?:\[?Multica(?:\s+(?:Autopilot|Task|Issue|Agent|Runner|Workspace)\b|:)|\[WAKEUP\]\s*Wakeup\s+[0-9a-fA-F-]+\s+triggered\.|You are running as a local coding agent for a Multica workspace\.)/iu;
-
 /**
  * 确定性判断当前会话执行面：`interactive` vs `headless_orchestrated`。
- * 仅依据结构化运行时信号（workdir、显式 issue/orchestrator 元数据、环境变量或严格锚定的 Multica 信封头），
- * 绝不因交互式对话中随口提及 `multica` 关键字而误判。
+ * 仅依据结构化运行时信号（workdir、显式外部任务/orchestrator 元数据、环境变量或严格锚定的结构化信封头），
+ * 绝不因交互式对话中随口提及平台关键字而误判。
  */
-export function detectExecutionSurface(input: {
-  readonly cwd?: string;
-  readonly hasMulticaIssue?: boolean;
-  readonly headlessEnvFlag?: boolean;
-  readonly multicaIssueId?: string;
-  readonly orchestrator?: string;
-  readonly currentTurnPrompt?: string;
-  readonly userPrompt?: string;
-}): ExecutionSurface {
+export function detectExecutionSurface(
+  input: {
+    readonly cwd?: string;
+    readonly hasExternalTask?: boolean;
+    readonly externalTaskId?: string;
+    readonly headlessEnvFlag?: boolean;
+    readonly orchestrator?: string;
+    readonly currentTurnPrompt?: string;
+    readonly userPrompt?: string;
+  },
+  parsers?: readonly ExternalTaskProviderParser[],
+): ExecutionSurface {
+  const activeParsers = parsers ?? listExternalTaskProviders();
   if (
-    isHeadlessOrchestratedWorkdir(input.cwd) ||
-    input.hasMulticaIssue === true ||
+    isHeadlessOrchestratedWorkdir(input.cwd, activeParsers) ||
+    input.hasExternalTask === true ||
     input.headlessEnvFlag === true ||
-    (typeof input.multicaIssueId === 'string' && input.multicaIssueId.trim().length > 0) ||
+    (typeof input.externalTaskId === 'string' && input.externalTaskId.trim().length > 0) ||
     (typeof input.orchestrator === 'string' && input.orchestrator.trim().length > 0)
   ) {
     return 'headless_orchestrated';
@@ -178,8 +187,8 @@ export function detectExecutionSurface(input: {
     const trimmed = prompt.trim();
     if (
       trimmed.length > 0 &&
-      (MULTICA_STRUCTURED_PROMPT_PREFIX_RE.test(trimmed) ||
-        parseMulticaPromptMeta(trimmed) !== undefined)
+      (activeParsers.some((parser) => parser.matchesStructuredHeadlessPrompt?.(trimmed) === true) ||
+        parseExternalTaskPromptMeta(trimmed, activeParsers) !== undefined)
     ) {
       return 'headless_orchestrated';
     }

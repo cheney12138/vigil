@@ -1,19 +1,27 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import {
-  deriveMulticaContextFromFacts,
+  multicaExternalTaskProvider,
   parseMulticaPromptMeta,
   parseMulticaWorkdirPath,
+} from '../../src/adapters/multica/provider.js';
+import {
+  deriveExternalTaskContextFromFacts,
+  registerExternalTaskProvider,
   resolveProjectNameFromCwd,
-} from '../../src/domain/multica.js';
+} from '../../src/domain/external-task.js';
 import { cleanPromptText } from '../../src/domain/prompt-cleaner.js';
 import { buildWorkspaceSummaries, type WorkWaveSessionInput } from '../../src/domain/work-wave.js';
 import type {
+  ExternalTaskContext,
   FactEvent,
-  MulticaIssueContext,
   SessionProjection,
   TurnProjection,
 } from '../../src/domain/types.js';
+
+beforeEach(() => {
+  registerExternalTaskProvider(multicaExternalTaskProvider);
+});
 
 const TS = 1_735_000_000_000;
 const WS_ID = '11111111-2222-3333-4444-555555555555';
@@ -85,6 +93,8 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
       `/Users/dev/multica_workspaces/${WS_ID}/a1b2c3d4/workdir`,
     );
     expect(basic).toEqual({
+      provider: 'multica',
+      providerLabel: 'Multica',
       workspaceId: WS_ID,
       taskShortId: 'a1b2c3d4',
     });
@@ -93,6 +103,8 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
       `/Users/dev/multica_workspaces/${WS_ID}/a1b2c3d4/workdir/`,
     );
     expect(trailingSlash).toEqual({
+      provider: 'multica',
+      providerLabel: 'Multica',
       workspaceId: WS_ID,
       taskShortId: 'a1b2c3d4',
     });
@@ -101,6 +113,8 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
       `/Users/dev/multica_workspaces/${WS_ID}/a1b2c3d4/workdir/demo-service/`,
     );
     expect(withRepo).toEqual({
+      provider: 'multica',
+      providerLabel: 'Multica',
       workspaceId: WS_ID,
       taskShortId: 'a1b2c3d4',
       subRepo: 'demo-service',
@@ -119,6 +133,8 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
 
     const meta = parseMulticaPromptMeta(wakeupPrompt);
     expect(meta).toEqual({
+      provider: 'multica',
+      providerLabel: 'Multica',
       triggerKind: 'wakeup',
       triggerSummary: '处理收件箱里的消息',
     });
@@ -143,6 +159,8 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
 
     const quotedMeta = parseMulticaPromptMeta(quotedPrompt);
     expect(quotedMeta).toEqual({
+      provider: 'multica',
+      providerLabel: 'Multica',
       issueId: ISSUE_101_ID,
       triggerKind: 'comment',
       triggerSummary: '请把超时间隔调整为 3500ms 并补全超时降级测试',
@@ -159,6 +177,8 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
 
     const unquotedMeta = parseMulticaPromptMeta(unquotedPrompt);
     expect(unquotedMeta).toEqual({
+      provider: 'multica',
+      providerLabel: 'Multica',
       issueId: ISSUE_101_ID,
       triggerKind: 'comment',
       triggerSummary: '补充重试幂等检查',
@@ -177,6 +197,8 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
 
     const meta = parseMulticaPromptMeta(ownershipPrompt);
     expect(meta).toEqual({
+      provider: 'multica',
+      providerLabel: 'Multica',
       issueId: ISSUE_101_ID,
       triggerKind: 'ownership',
       triggerSummary: '处理新指派 Issue 任务',
@@ -184,7 +206,7 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
     expect(cleanPromptText(ownershipPrompt)).toBe('处理新指派 Issue 任务');
   });
 
-  it('deriveMulticaContextFromFacts 提取 targetRepo、兜底 identifier 并合并权威字段', () => {
+  it('deriveExternalTaskContextFromFacts 提取 targetRepo、兜底 identifier 并合并权威字段', () => {
     const cwd = `/Users/dev/multica_workspaces/${WS_ID}/a1b2c3d4/workdir`;
     const events: FactEvent[] = [
       {
@@ -241,8 +263,10 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
       },
     ];
 
-    const derived = deriveMulticaContextFromFacts(cwd, events);
+    const derived = deriveExternalTaskContextFromFacts(cwd, events);
     expect(derived).toEqual({
+      provider: 'multica',
+      providerLabel: 'Multica',
       workspaceId: WS_ID,
       taskShortId: 'a1b2c3d4',
       issueId: ISSUE_101_ID,
@@ -252,7 +276,9 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
       targetRepo: 'demo-service',
     });
 
-    const authoritative: MulticaIssueContext = {
+    const authoritative: ExternalTaskContext = {
+      provider: 'multica',
+      providerLabel: 'Multica',
       workspaceId: WS_ID,
       workspaceSlug: 'demo-ws',
       issueId: ISSUE_101_ID,
@@ -269,7 +295,7 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
       ],
     };
 
-    const merged = deriveMulticaContextFromFacts(cwd, events, authoritative);
+    const merged = deriveExternalTaskContextFromFacts(cwd, events, authoritative);
     expect(merged?.rootIdentifier).toBe('TRA-100');
     expect(merged?.rootTitle).toBe('订单支付重构需求');
     expect(merged?.title).toBe('实现后端接口幂等');
@@ -279,7 +305,7 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
     expect(merged?.issueTree?.length).toBe(2);
   });
 
-  it('deriveMulticaContextFromFacts 支持从 .repos 路径提取 targetRepo 并排除 att/AGENTS.md', () => {
+  it('deriveExternalTaskContextFromFacts 支持从 .repos 路径提取 targetRepo 并排除 att/AGENTS.md', () => {
     const cwd = `/Users/dev/multica_workspaces/${WS_ID}/a1b2c3d4/workdir`;
     const events: FactEvent[] = [
       {
@@ -304,7 +330,7 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
       },
     ];
 
-    const derived = deriveMulticaContextFromFacts(cwd, events);
+    const derived = deriveExternalTaskContextFromFacts(cwd, events);
     expect(derived?.targetRepo).toBe('billing-api');
   });
 
@@ -354,7 +380,7 @@ describe('Multica 路径与 Prompt 纯领域解析', () => {
       },
     ];
 
-    const derived = deriveMulticaContextFromFacts(cwd, events, {
+    const derived = deriveExternalTaskContextFromFacts(cwd, events, {
       workspaceId: WS_ID,
       issueId: ISSUE_101_ID,
       targetRepo: WS_ID,
@@ -427,7 +453,9 @@ describe('buildWorkspaceSummaries · Multica 需求树工作区聚合', () => {
       liveState: 'executing_tool',
       lastActivityAt: TS + 50_000,
       headline: '正在修改重试逻辑',
-      multicaIssue: {
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         workspaceId: WS_ID,
         workspaceSlug: 'demo-ws',
         taskShortId: 'task101aa',
@@ -458,7 +486,9 @@ describe('buildWorkspaceSummaries · Multica 需求树工作区聚合', () => {
       liveState: 'idle',
       lastActivityAt: TS + 20_000,
       headline: '已完成集成测试',
-      multicaIssue: {
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         workspaceId: WS_ID,
         workspaceSlug: 'demo-ws',
         taskShortId: 'task102bb',
@@ -485,7 +515,9 @@ describe('buildWorkspaceSummaries · Multica 需求树工作区聚合', () => {
       liveState: 'idle',
       lastActivityAt: TS + 10_000,
       headline: '空闲',
-      multicaIssue: {
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
         workspaceId: WS_ID,
         taskShortId: 'task201cc',
         issueId: ISSUE_201_ID,
@@ -514,18 +546,18 @@ describe('buildWorkspaceSummaries · Multica 需求树工作区聚合', () => {
     expect(ws100?.totalSessionCount).toBe(2);
     expect(ws200?.projectName).toBe('TRA-200');
 
-    // multicaRequirement 选出含完整 issueTree 的上下文，并动态反射 TRA-101 为运行态
-    const treeNode101 = ws100?.multicaRequirement?.issueTree?.find((n) => n.identifier === 'TRA-101');
+    // externalTaskRequirement 选出含完整 issueTree 的上下文，并动态反射 TRA-101 为运行态
+    const treeNode101 = ws100?.externalTaskRequirement?.issueTree?.find((n) => n.identifier === 'TRA-101');
     expect(treeNode101?.status).toBe('in_progress');
     expect(treeNode101?.statusCategory).toBe('started');
-    const treeNode102 = ws100?.multicaRequirement?.issueTree?.find((n) => n.identifier === 'TRA-102');
+    const treeNode102 = ws100?.externalTaskRequirement?.issueTree?.find((n) => n.identifier === 'TRA-102');
     expect(treeNode102?.status).toBe('done');
 
     // 当 userPrompt 只是「处理新指派 Issue 任务」时，用 issue.title 充实波次 title，保留 userPrompt 干净可读
     const wave101 = ws100?.waves.find((w) => w.primarySessionId === 'sess-101');
     expect(wave101?.title).toBe('超时重试逻辑');
     expect(wave101?.userPrompt).toBe('处理新指派 Issue 任务');
-    expect(wave101?.multicaIssue?.identifier).toBe('TRA-101');
-    expect(wave101?.workers[0]?.multicaIssue?.identifier).toBe('TRA-101');
+    expect(wave101?.externalTask?.identifier).toBe('TRA-101');
+    expect(wave101?.workers[0]?.externalTask?.identifier).toBe('TRA-101');
   });
 });

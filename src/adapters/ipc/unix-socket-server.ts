@@ -23,6 +23,10 @@ import type {
   AssetOverrideDraft,
   AssetWorkbenchSnapshot,
   AtomDetectorId,
+  AutoCompactSkipReason,
+  CompactionTriggerSource,
+  ContextCompactPresetId,
+  ContextPolicySnapshot,
   DistillPolicyConfig,
   DistillStrictness,
   GraduatableImmuneRuleId,
@@ -36,6 +40,7 @@ import type {
 } from '../../domain/types.js';
 import type {
   AgentSourceStatus,
+  BeaconCompactionPayload,
   BeaconEvent,
   BeaconEventKind,
   ClientFocusState,
@@ -134,8 +139,35 @@ const BEACON_EVENT_KINDS: ReadonlySet<string> = new Set([
   'ui_prompt_end',
   'compact_start',
   'compact_end',
+  'compact_skipped',
   'agent_settled',
   'session_end',
+]);
+const COMPACTION_TRIGGER_SOURCES: ReadonlySet<string> = new Set([
+  'manual',
+  'harness_native',
+  'vigil_auto',
+]);
+const BEACON_COMPACTION_OUTCOMES: ReadonlySet<string> = new Set([
+  'succeeded',
+  'skipped',
+  'failed',
+  'circuit_broken',
+]);
+const AUTO_COMPACT_SKIP_REASONS: ReadonlySet<string> = new Set([
+  'below_threshold',
+  'insufficient_growth_since_last_compact',
+  'turn_or_time_cooldown',
+  'backoff_active',
+  'circuit_broken_floor_saturated',
+  'circuit_broken_repeated_failure',
+  'unsafe_lifecycle_phase',
+]);
+const CONTEXT_COMPACT_PRESETS_SET: ReadonlySet<string> = new Set([
+  'native_default',
+  'compact',
+  'balanced',
+  'spacious',
 ]);
 const PLAN_STEP_STATUSES: ReadonlySet<string> = new Set([
   'pending',
@@ -169,6 +201,7 @@ const MANAGED_ARTIFACT_CATEGORIES: ReadonlySet<string> = new Set([
   'policy_guard',
   'launch_agent',
   'legacy_rule',
+  'context_policy',
 ]);
 const ARTIFACT_UNINSTALL_MODES: ReadonlySet<string> = new Set([
   'external_only',
@@ -203,6 +236,7 @@ export interface UnixSocketServerOptions {
   readonly onWorkspaceDisplayConfig?: (config: {
     readonly idleRetentionMinutes?: number;
     readonly maxWorkspaces?: number;
+    readonly pinnedWorkspaceIds?: readonly string[];
   }) => void;
   readonly onClearCompletedWorkspaces?: () => void;
   readonly onRuntimeGuardrailConfig?: (
@@ -338,6 +372,38 @@ function normalizePlanSteps(raw: unknown): readonly PlanStepItem[] | undefined {
   return steps.length > 0 ? steps : undefined;
 }
 
+function normalizeBeaconCompaction(raw: unknown): BeaconCompactionPayload | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.triggerSource !== 'string' ||
+    !COMPACTION_TRIGGER_SOURCES.has(obj.triggerSource) ||
+    typeof obj.outcome !== 'string' ||
+    !BEACON_COMPACTION_OUTCOMES.has(obj.outcome)
+  ) {
+    return undefined;
+  }
+  const skipReason =
+    typeof obj.skipReason === 'string' && AUTO_COMPACT_SKIP_REASONS.has(obj.skipReason)
+      ? (obj.skipReason as AutoCompactSkipReason)
+      : undefined;
+  const nonNegIntOrNumber = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+  const tokensBefore = nonNegIntOrNumber(obj.tokensBefore);
+  const tokensAfter = nonNegIntOrNumber(obj.tokensAfter);
+  const thresholdTokens = nonNegIntOrNumber(obj.thresholdTokens);
+  const durationMs = nonNegIntOrNumber(obj.durationMs);
+  return {
+    triggerSource: obj.triggerSource as CompactionTriggerSource,
+    outcome: obj.outcome as BeaconCompactionPayload['outcome'],
+    ...(skipReason === undefined ? {} : { skipReason }),
+    ...(tokensBefore === undefined ? {} : { tokensBefore }),
+    ...(tokensAfter === undefined ? {} : { tokensAfter }),
+    ...(thresholdTokens === undefined ? {} : { thresholdTokens }),
+    ...(durationMs === undefined ? {} : { durationMs }),
+  };
+}
+
 /**
  * 服务端收到的 beacon 事件来自不可信客户端：做最小必要字段校验后补默认值，
  * 保证进入领域层（handlers.onBeacon）的对象形状稳定。
@@ -357,8 +423,10 @@ function normalizeBeaconEvent(raw: unknown): BeaconEvent | null {
   const agentId = nonEmptyString(candidate.agentId);
   const terminal = normalizeTerminalHint(candidate.terminal);
   const planSteps = normalizePlanSteps(candidate.planSteps);
+  const compaction = normalizeBeaconCompaction(candidate.compaction);
   const sanitized: Record<string, unknown> = { ...candidate };
   delete sanitized.planSteps;
+  delete sanitized.compaction;
   return {
     ...sanitized,
     kind: kind as BeaconEventKind,
@@ -368,6 +436,7 @@ function normalizeBeaconEvent(raw: unknown): BeaconEvent | null {
     ...(agentId === undefined ? {} : { agentId }),
     ...(terminal === undefined ? {} : { terminal }),
     ...(planSteps === undefined ? {} : { planSteps }),
+    ...(compaction === undefined ? {} : { compaction }),
   } as BeaconEvent;
 }
 
@@ -619,17 +688,37 @@ function normalizeClientFocusState(raw: unknown): ClientFocusState | null {
   };
 }
 
+function normalizePinnedWorkspaceIds(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const entry of raw) {
+    const clean = nonEmptyString(entry);
+    if (clean === undefined || seen.has(clean)) {
+      continue;
+    }
+    seen.add(clean);
+    ids.push(clean);
+  }
+  return ids;
+}
+
 function normalizeWorkspaceDisplayConfig(raw: unknown): {
   readonly idleRetentionMinutes?: number;
   readonly maxWorkspaces?: number;
+  readonly pinnedWorkspaceIds?: readonly string[];
 } {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return {};
   const src = raw as Record<string, unknown>;
   const idleRetentionMinutes = finiteNumber(src.idleRetentionMinutes);
   const maxWorkspaces = finiteNumber(src.maxWorkspaces);
+  const pinnedWorkspaceIds = normalizePinnedWorkspaceIds(src.pinnedWorkspaceIds);
   return {
     ...(idleRetentionMinutes === undefined ? {} : { idleRetentionMinutes }),
     ...(maxWorkspaces === undefined ? {} : { maxWorkspaces }),
+    ...(pinnedWorkspaceIds === undefined ? {} : { pinnedWorkspaceIds }),
   };
 }
 
@@ -668,12 +757,33 @@ function normalizeFocusFilterUpdate(raw: unknown): {
   };
 }
 
+function normalizeAttachments(raw: unknown, maxCount = 8): string[] {
+  const attachments: string[] = [];
+  if (!Array.isArray(raw)) {
+    return attachments;
+  }
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    attachments.push(trimmed);
+    if (attachments.length >= maxCount) break;
+  }
+  return attachments;
+}
+
 export class UnixSocketServer implements IpcServerPort {
   readonly socketPath: string;
 
   private readonly maxLineBytes: number;
   private readonly onWorkspaceDisplayConfigOption:
-    | ((config: { readonly idleRetentionMinutes?: number; readonly maxWorkspaces?: number }) => void)
+    | ((config: {
+        readonly idleRetentionMinutes?: number;
+        readonly maxWorkspaces?: number;
+        readonly pinnedWorkspaceIds?: readonly string[];
+      }) => void)
     | undefined;
   private readonly onClearCompletedWorkspacesOption: (() => void) | undefined;
   private readonly onRuntimeGuardrailConfigOption:
@@ -1244,6 +1354,18 @@ export class UnixSocketServer implements IpcServerPort {
       case 'flight_rollback_anchor':
         this.handleFlightRollbackAnchor(state, message);
         return;
+      case 'context_policy_get':
+        this.handleContextPolicyGet(state);
+        return;
+      case 'context_policy_update':
+        this.handleContextPolicyUpdate(state, message);
+        return;
+      case 'context_policy_reset_agent':
+        this.handleContextPolicyResetAgent(state, message);
+        return;
+      case 'context_policy_adopt_external':
+        this.handleContextPolicyAdoptExternal(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -1272,6 +1394,7 @@ export class UnixSocketServer implements IpcServerPort {
     const llmConfig = this.handlers?.getLlmConfig?.();
     const approvalAudit = this.handlers?.getApprovalAudit?.();
     const projectRetrospective = this.handlers?.getProjectRetrospective?.();
+    const contextPolicy = this.handlers?.getContextPolicySnapshot?.();
     this.write(state, {
       type: 'snapshot',
       sessions,
@@ -1292,6 +1415,7 @@ export class UnixSocketServer implements IpcServerPort {
       ...(llmConfig === undefined ? {} : { llmConfig }),
       ...(approvalAudit === undefined ? {} : { approvalAudit }),
       ...(projectRetrospective === undefined ? {} : { projectRetrospective }),
+      ...(contextPolicy === undefined ? {} : { contextPolicy }),
       ts: Date.now(),
     });
     if (assetCandidates !== undefined || this.handlers?.getAssetWorkbenchSnapshot !== undefined) {
@@ -5015,8 +5139,13 @@ export class UnixSocketServer implements IpcServerPort {
     const modeRaw = nonEmptyString(raw.mode);
     const mode =
       modeRaw === 'soft_inject' || modeRaw === 'hard_brake' ? modeRaw : undefined;
-    const steerMessage = nonEmptyString(raw.message);
-    if (cwd === undefined || mode === undefined || steerMessage === undefined) {
+    const steerMessage = typeof raw.message === 'string' ? raw.message.trim() : '';
+    const attachments = normalizeAttachments(raw.attachments);
+    if (
+      cwd === undefined ||
+      mode === undefined ||
+      (steerMessage.length === 0 && attachments.length === 0)
+    ) {
       this.write(state, {
         type: 'headless_control_result',
         requestId,
@@ -5054,6 +5183,7 @@ export class UnixSocketServer implements IpcServerPort {
           ...(sessionId === undefined ? {} : { sessionId }),
           mode,
           message: steerMessage,
+          ...(attachments.length === 0 ? {} : { attachments }),
         }),
       )
       .then((result) => {
@@ -5177,9 +5307,14 @@ export class UnixSocketServer implements IpcServerPort {
     }
     const provider = nonEmptyString(raw.provider);
     const issueId = nonEmptyString(raw.issueId);
-    const content = nonEmptyString(raw.content);
+    const content = typeof raw.content === 'string' ? raw.content.trim() : '';
     const cwd = nonEmptyString(raw.cwd);
-    if (provider === undefined || issueId === undefined || content === undefined) {
+    const attachments = normalizeAttachments(raw.attachments);
+    if (
+      provider === undefined ||
+      issueId === undefined ||
+      (content.length === 0 && attachments.length === 0)
+    ) {
       this.write(state, {
         type: 'headless_control_result',
         requestId,
@@ -5216,6 +5351,7 @@ export class UnixSocketServer implements IpcServerPort {
           issueId,
           ...(cwd === undefined ? {} : { cwd }),
           content,
+          ...(attachments.length === 0 ? {} : { attachments }),
         }),
       )
       .then((result) => {
@@ -5736,6 +5872,282 @@ export class UnixSocketServer implements IpcServerPort {
             worktreePath,
             error: 'HANDLER_FAILED',
           },
+        });
+      });
+  }
+
+  private emitContextPolicySnapshot(state: ClientState, snapshot: ContextPolicySnapshot): void {
+    const msg: IpcServerMessage = {
+      type: 'context_policy_snapshot',
+      snapshot,
+    };
+    this.write(state, msg);
+    let payload: string;
+    try {
+      payload = `${JSON.stringify(msg)}\n`;
+    } catch {
+      return;
+    }
+    for (const client of [...this.clients]) {
+      if (client === state || !client.subscribed) continue;
+      if (!this.writeRaw(client, payload)) {
+        this.dropClient(client);
+      }
+    }
+  }
+
+  private handleContextPolicyGet(state: ClientState): void {
+    const handler = this.handlers?.onContextPolicyGet;
+    if (handler === undefined) {
+      const cached = this.handlers?.getContextPolicySnapshot?.();
+      if (cached !== undefined) {
+        this.write(state, { type: 'context_policy_snapshot', snapshot: cached });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_get',
+          ok: true,
+          ts: Date.now(),
+        });
+        return;
+      }
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_get',
+        ok: false,
+        detail: '上下文策略处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((snapshot) => {
+        this.write(state, { type: 'context_policy_snapshot', snapshot });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_get',
+          ok: true,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_get',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleContextPolicyUpdate(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'context_policy_update' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const target = nonEmptyString(raw.target);
+    const preset = nonEmptyString(raw.preset);
+    const rawSourceId = raw.sourceId === undefined ? undefined : nonEmptyString(raw.sourceId);
+    const forceTakeover = typeof raw.forceTakeover === 'boolean' ? raw.forceTakeover : undefined;
+
+    if (target !== 'headless_default' && target !== 'agent') {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_update',
+        ok: false,
+        detail: 'context_policy_update 参数 target 非法',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (preset === undefined || !CONTEXT_COMPACT_PRESETS_SET.has(preset)) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_update',
+        ok: false,
+        detail: 'context_policy_update 参数 preset 非法',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (target === 'agent') {
+      if (rawSourceId === undefined || !MANAGED_SOURCE_IDS.has(rawSourceId)) {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_update',
+          ok: false,
+          detail: 'context_policy_update 缺少或包含非法的 sourceId',
+          ts: Date.now(),
+        });
+        return;
+      }
+    } else if (raw.sourceId !== undefined && (rawSourceId === undefined || !MANAGED_SOURCE_IDS.has(rawSourceId))) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_update',
+        ok: false,
+        detail: 'context_policy_update 参数 sourceId 非法',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onContextPolicyUpdate;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_update',
+        ok: false,
+        detail: '上下文策略处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          target,
+          ...(rawSourceId === undefined ? {} : { sourceId: rawSourceId as ManagedAgentSourceId }),
+          preset: preset as ContextCompactPresetId,
+          ...(forceTakeover === undefined ? {} : { forceTakeover }),
+        }),
+      )
+      .then((snapshot) => {
+        this.emitContextPolicySnapshot(state, snapshot);
+        const matchedAgent =
+          rawSourceId !== undefined
+            ? snapshot.agents.find((a) => a.sourceId === rawSourceId)
+            : undefined;
+        const syncFailed = matchedAgent?.syncStatus === 'error';
+        const detail = syncFailed ? matchedAgent?.statusNote : undefined;
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_update',
+          ok: !syncFailed,
+          ...(detail === undefined ? {} : { detail }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_update',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleContextPolicyResetAgent(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'context_policy_reset_agent' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const sourceId = nonEmptyString(raw.sourceId);
+    if (sourceId === undefined || !MANAGED_SOURCE_IDS.has(sourceId)) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_reset_agent',
+        ok: false,
+        detail: 'context_policy_reset_agent 参数 sourceId 非法',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onContextPolicyResetAgent;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_reset_agent',
+        ok: false,
+        detail: '上下文策略处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ sourceId: sourceId as ManagedAgentSourceId }))
+      .then((snapshot) => {
+        this.emitContextPolicySnapshot(state, snapshot);
+        const agent = snapshot.agents.find((a) => a.sourceId === sourceId);
+        const syncFailed = agent?.syncStatus === 'error';
+        const detail = syncFailed ? agent?.statusNote : undefined;
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_reset_agent',
+          ok: !syncFailed,
+          ...(detail === undefined ? {} : { detail }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_reset_agent',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleContextPolicyAdoptExternal(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'context_policy_adopt_external' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const sourceId = nonEmptyString(raw.sourceId);
+    if (sourceId === undefined || !MANAGED_SOURCE_IDS.has(sourceId)) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_adopt_external',
+        ok: false,
+        detail: 'context_policy_adopt_external 参数 sourceId 非法',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onContextPolicyAdoptExternal;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'context_policy_adopt_external',
+        ok: false,
+        detail: '上下文策略处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ sourceId: sourceId as ManagedAgentSourceId }))
+      .then((snapshot) => {
+        this.emitContextPolicySnapshot(state, snapshot);
+        const agent = snapshot.agents.find((a) => a.sourceId === sourceId);
+        const syncFailed = agent?.syncStatus === 'error';
+        const detail = syncFailed ? agent?.statusNote : undefined;
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_adopt_external',
+          ok: !syncFailed,
+          ...(detail === undefined ? {} : { detail }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'ack',
+          requestType: 'context_policy_adopt_external',
+          ok: false,
+          detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
         });
       });
   }

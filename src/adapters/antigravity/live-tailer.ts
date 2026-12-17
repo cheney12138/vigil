@@ -602,10 +602,11 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       incomingParentId !== undefined &&
       cursor.parentConversationId !== incomingParentId;
 
-    const incomingTitle =
+    const rawIncomingTitle =
       target.title !== undefined && target.title.trim().length > 0
         ? target.title.trim()
         : undefined;
+    const incomingTitle = rawIncomingTitle ?? cursor.parser.detectedWorkerName;
     const title = incomingTitle ?? cursor.title;
     const titleAppeared =
       cursor.ready &&
@@ -792,7 +793,9 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
 
   private targetFromMeta(meta: AntigravityConversationMeta): ConversationTarget | undefined {
     if (meta.conversationId.length === 0) return undefined;
-    const title = meta.title.trim();
+    const rawTitle = meta.title.trim();
+    const rawAgentName = meta.agentName?.trim() ?? '';
+    const title = rawTitle.length > 0 ? rawTitle : rawAgentName;
     return {
       conversationId: meta.conversationId,
       transcriptPath: this.transcriptPathOf(meta.conversationId),
