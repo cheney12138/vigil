@@ -237,28 +237,18 @@ final class Phase7NotifyTests: XCTestCase {
                 longWaveSettled: true
             ),
             quietHours: RemoteNotifyQuietHours(enabled: true, startHour: 23, endHour: 7),
-            channels: [
-                OutboundNotifyChannelConfig(
-                    id: "ch-feishu",
-                    kind: "feishu",
-                    name: "研发飞书群",
-                    enabled: true,
-                    webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/****1234",
-                    secret: "${FEISHU_SECRET}"
-                ),
-                OutboundNotifyChannelConfig(
-                    id: "ch-dingtalk",
-                    kind: "dingtalk",
-                    name: "值班钉钉群",
-                    enabled: false,
-                    webhookUrl: "https://oapi.dingtalk.com/robot/send?access_token=****",
-                    secret: "${DINGTALK_SECRET}"
-                ),
-            ]
+            dingtalkStream: DingtalkStreamConfig(
+                enabled: true,
+                clientId: "ding-app-1",
+                clientSecret: "${DINGTALK_STREAM_SECRET}",
+                cardTemplateId: "tpl-001.schema",
+                targetUserIds: ["staff-001"]
+            )
         )
 
-        // 验证 events CodingKeys 蛇形映射
+        // 验证 events CodingKeys 蛇形映射，且编码结果不再包含废弃的 channels 字段
         let configObj = try encodeToJsonObject(config)
+        XCTAssertNil(configObj["channels"])
         let eventsObj = try XCTUnwrap(configObj["events"] as? [String: Any])
         XCTAssertEqual(eventsObj["approval_pending"] as? Bool, true)
         XCTAssertEqual(eventsObj["stalled_or_red_alert"] as? Bool, false)
@@ -282,9 +272,9 @@ final class Phase7NotifyTests: XCTestCase {
         XCTAssertNil(testAllObj["channelId"])
 
         let testSingleObj = try encodeToJsonObject(
-            IpcClientMessage.notifyTest(requestId: "req-test-2", channelId: "ch-feishu")
+            IpcClientMessage.notifyTest(requestId: "req-test-2", channelId: "dingtalk_stream")
         )
-        XCTAssertEqual(testSingleObj["channelId"] as? String, "ch-feishu")
+        XCTAssertEqual(testSingleObj["channelId"] as? String, "dingtalk_stream")
 
         // IpcServerMessage.notifyConfigSnapshot 解码
         let snapshotJson = """
@@ -310,15 +300,11 @@ final class Phase7NotifyTests: XCTestCase {
               "startHour": 22,
               "endHour": 8
             },
-            "channels": [
-              {
-                "id": "ch-wecom",
-                "kind": "wecom",
-                "name": "值班企微",
-                "enabled": true,
-                "webhookUrl": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=****"
-              }
-            ]
+            "dingtalkStream": {
+              "enabled": true,
+              "clientId": "ding-snap-1",
+              "targetUserIds": ["staff-snap"]
+            }
           }
         }
         """
@@ -333,23 +319,29 @@ final class Phase7NotifyTests: XCTestCase {
         XCTAssertFalse(snapConfig.macosLocalNotificationsEnabled)
         XCTAssertEqual(snapConfig.awayIdleThresholdSec, 900)
         XCTAssertFalse(snapConfig.events.longWaveSettled)
-        XCTAssertEqual(snapConfig.channels.first?.kind, "wecom")
+        XCTAssertEqual(snapConfig.dingtalkStream?.clientId, "ding-snap-1")
 
-        // IpcServerMessage.notifyTestResult 解码
+        // IpcServerMessage.notifyTestResult 解码（含省略 kind 时的 dingtalk_stream 兜底默认值）
         let testResultJson = """
         {
           "type": "notify_test_result",
           "requestId": "req-test-2",
           "ok": true,
-          "summary": "已向 1/1 个渠道发送测试消息",
+          "summary": "已向 2/2 个渠道发送测试消息",
           "results": [
             {
-              "channelId": "ch-feishu",
-              "channelName": "研发飞书群",
-              "kind": "feishu",
+              "channelId": "dingtalk_stream",
+              "channelName": "钉钉 Stream 互动卡片",
+              "kind": "dingtalk_stream",
               "ok": true,
               "statusCode": 200,
               "latencyMs": 142
+            },
+            {
+              "channelId": "fallback-default",
+              "channelName": "默认兜底通道",
+              "ok": true,
+              "latencyMs": 12
             }
           ]
         }
@@ -360,10 +352,12 @@ final class Phase7NotifyTests: XCTestCase {
         }
         XCTAssertEqual(trId, "req-test-2")
         XCTAssertTrue(trOk)
-        XCTAssertEqual(trSummary, "已向 1/1 个渠道发送测试消息")
-        XCTAssertEqual(trResults.count, 1)
+        XCTAssertEqual(trSummary, "已向 2/2 个渠道发送测试消息")
+        XCTAssertEqual(trResults.count, 2)
+        XCTAssertEqual(trResults[0].kind, "dingtalk_stream")
         XCTAssertEqual(trResults[0].statusCode, 200)
         XCTAssertEqual(trResults[0].latencyMs, 142)
+        XCTAssertEqual(trResults[1].kind, "dingtalk_stream")
 
         // IpcServerMessage.localNotification 解码（扁平与嵌套均可）
         let localNotifJson = """
@@ -573,15 +567,11 @@ final class Phase7NotifyTests: XCTestCase {
             cooldownSec: 120,
             events: .default,
             quietHours: .default,
-            channels: [
-                OutboundNotifyChannelConfig(
-                    id: "ch-1",
-                    kind: "feishu",
-                    name: "飞书值守",
-                    enabled: true,
-                    webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
-                ),
-            ]
+            dingtalkStream: DingtalkStreamConfig(
+                enabled: true,
+                clientId: "ding-store-1",
+                targetUserIds: ["staff-store"]
+            )
         )
         store.saveRemoteNotifyConfig(updatedConfig)
         XCTAssertTrue(store.notifyActionBusy)
@@ -608,7 +598,7 @@ final class Phase7NotifyTests: XCTestCase {
         XCTAssertEqual(store.notifyFeedbackMessage, "通知配置已保存")
 
         // 3. sendTestNotification & .notifyTestResult 更新结果列表
-        store.sendTestNotification(channelId: "ch-1")
+        store.sendTestNotification(channelId: "dingtalk_stream")
         XCTAssertTrue(store.notifyActionBusy)
 
         let testLine = try XCTUnwrap(
@@ -622,12 +612,12 @@ final class Phase7NotifyTests: XCTestCase {
             .notifyTestResult(
                 requestId: testReqId,
                 ok: true,
-                summary: "飞书值守 测试成功",
+                summary: "钉钉 Stream 互动卡片 测试成功",
                 results: [
                     OutboundChannelDispatchResult(
-                        channelId: "ch-1",
-                        channelName: "飞书值守",
-                        kind: "feishu",
+                        channelId: "dingtalk_stream",
+                        channelName: "钉钉 Stream 互动卡片",
+                        kind: "dingtalk_stream",
                         ok: true,
                         statusCode: 200,
                         latencyMs: 95,
@@ -638,7 +628,7 @@ final class Phase7NotifyTests: XCTestCase {
         )
         XCTAssertFalse(store.notifyActionBusy)
         XCTAssertFalse(store.notifyFeedbackIsError)
-        XCTAssertEqual(store.notifyFeedbackMessage, "飞书值守 测试成功")
+        XCTAssertEqual(store.notifyFeedbackMessage, "钉钉 Stream 互动卡片 测试成功")
         XCTAssertEqual(store.lastNotifyTestResults.count, 1)
         XCTAssertEqual(store.lastNotifyTestResults[0].latencyMs, 95)
 
@@ -693,7 +683,7 @@ final class Phase7NotifyTests: XCTestCase {
     // MARK: - 7. DingtalkStreamConfig Encode/Decode & Offscreen Expanded Render
 
     func testDingtalkStreamConfigEncodeDecodeAndBackwardCompatibility() throws {
-        // 1. 旧版不含 dingtalkStream 的 JSON 解码必须向后兼容（dingtalkStream 为 nil，resolvedDingtalkStream 为默认值）
+        // 1. 旧版含已废弃 "channels": [...] 且不含 dingtalkStream 的遗留 JSON 必须无报错解码（零崩溃向后兼容）
         let legacyJson = """
         {
           "enabled": true,
@@ -713,10 +703,20 @@ final class Phase7NotifyTests: XCTestCase {
             "startHour": 23,
             "endHour": 8
           },
-          "channels": []
+          "channels": [
+            {
+              "id": "ch-legacy-feishu",
+              "kind": "feishu",
+              "name": "旧飞书群",
+              "enabled": true,
+              "webhookUrl": "https://open.feishu.cn/open-apis/bot/v2/hook/legacy"
+            }
+          ]
         }
         """
         let legacyConfig = try JSONDecoder().decode(RemoteNotifyConfig.self, from: Data(legacyJson.utf8))
+        XCTAssertTrue(legacyConfig.enabled)
+        XCTAssertEqual(legacyConfig.awayIdleThresholdSec, 300)
         XCTAssertNil(legacyConfig.dingtalkStream)
         XCTAssertEqual(legacyConfig.resolvedDingtalkStream, .default)
         XCTAssertFalse(legacyConfig.resolvedDingtalkStream.enabled)
@@ -731,6 +731,7 @@ final class Phase7NotifyTests: XCTestCase {
 
         let legacyEncoded = try encodeToJsonObject(legacyConfig)
         XCTAssertNil(legacyEncoded["dingtalkStream"])
+        XCTAssertNil(legacyEncoded["channels"])
 
         // 2. 含完整 dingtalkStream 的 RemoteNotifyConfig 编解码往返
         let streamConfig = DingtalkStreamConfig(
@@ -746,7 +747,6 @@ final class Phase7NotifyTests: XCTestCase {
         )
         let fullConfig = RemoteNotifyConfig(
             enabled: true,
-            channels: [],
             dingtalkStream: streamConfig
         )
         let encodedData = try JSONEncoder().encode(fullConfig)

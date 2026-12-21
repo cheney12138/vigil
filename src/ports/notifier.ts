@@ -2,18 +2,8 @@ import type {
   DingtalkCardAction,
   DingtalkStreamConfig,
   OutboundChannelDispatchResult,
-  OutboundNotifyChannelConfig,
-  OutboundNotifyMessage,
   RemoteNotifyConfig,
 } from '../domain/types.js';
-
-export interface OutboundNotifierPort {
-  send(
-    channel: OutboundNotifyChannelConfig,
-    message: OutboundNotifyMessage,
-    options?: { readonly timeoutMs?: number },
-  ): Promise<OutboundChannelDispatchResult>;
-}
 
 export interface RemoteNotifyConfigStorePort {
   load(): RemoteNotifyConfig;

@@ -16,7 +16,6 @@ import {
   isMaskedSecretPlaceholder,
   sanitizeRemoteNotifyConfig,
   type DingtalkStreamConfig,
-  type OutboundNotifyChannelConfig,
   type RemoteNotifyConfig,
 } from '../../domain/remote-notify.js';
 import type { RemoteNotifyConfigStorePort } from '../../ports/notifier.js';
@@ -69,21 +68,6 @@ export function resolveEnvPlaceholder(
   return expanded.trim().length > 0 ? expanded.trim() : undefined;
 }
 
-function mergeChannelSecrets(
-  incoming: OutboundNotifyChannelConfig,
-  existing: OutboundNotifyChannelConfig | undefined,
-): OutboundNotifyChannelConfig {
-  const secret = isMaskedSecretPlaceholder(incoming.secret)
-    ? existing?.secret
-    : incoming.secret;
-
-  const { secret: _omitSecret, ...rest } = incoming;
-  return {
-    ...rest,
-    ...(secret !== undefined ? { secret } : {}),
-  };
-}
-
 function mergeDingtalkStreamSecret(
   incoming: DingtalkStreamConfig | undefined,
   existing: DingtalkStreamConfig | undefined,
@@ -126,14 +110,6 @@ export class FileRemoteNotifyConfigStore implements RemoteNotifyConfigStorePort 
 
   save(next: RemoteNotifyConfig): RemoteNotifyConfig {
     const existing = this.load();
-    const existingById = new Map<string, OutboundNotifyChannelConfig>();
-    for (const channel of existing.channels) {
-      existingById.set(channel.id, channel);
-    }
-
-    const mergedChannels = Array.isArray(next.channels)
-      ? next.channels.map((channel) => mergeChannelSecrets(channel, existingById.get(channel.id)))
-      : [];
     const mergedDingtalkStream = mergeDingtalkStreamSecret(
       next.dingtalkStream,
       existing.dingtalkStream,
@@ -141,7 +117,6 @@ export class FileRemoteNotifyConfigStore implements RemoteNotifyConfigStorePort 
 
     const normalized = sanitizeRemoteNotifyConfig({
       ...next,
-      channels: mergedChannels,
       ...(mergedDingtalkStream !== undefined ? { dingtalkStream: mergedDingtalkStream } : {}),
     });
 

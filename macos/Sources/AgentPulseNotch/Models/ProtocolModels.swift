@@ -9803,46 +9803,6 @@ public struct ClientFocusState: Codable, Sendable, Equatable {
 // Away Presence & Remote/Local Notifications (Phase 7A)
 // ============================================================================
 
-public struct OutboundNotifyChannelConfig: Codable, Sendable, Equatable, Identifiable {
-    public let id: String
-    /// "feishu" | "wecom" | "dingtalk"
-    public let kind: String
-    public let name: String
-    public let enabled: Bool
-    public let webhookUrl: String?
-    public let secret: String?
-
-    public init(
-        id: String = UUID().uuidString,
-        kind: String,
-        name: String,
-        enabled: Bool = true,
-        webhookUrl: String? = nil,
-        secret: String? = nil
-    ) {
-        self.id = id
-        self.kind = kind
-        self.name = name
-        self.enabled = enabled
-        self.webhookUrl = webhookUrl
-        self.secret = secret
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case id, kind, name, enabled, webhookUrl, secret
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
-        kind = container.tolerant(String.self, forKey: .kind) ?? "feishu"
-        name = container.tolerant(String.self, forKey: .name) ?? ""
-        enabled = container.tolerant(Bool.self, forKey: .enabled) ?? true
-        webhookUrl = container.tolerant(String.self, forKey: .webhookUrl)
-        secret = container.tolerant(String.self, forKey: .secret)
-    }
-}
-
 public struct RemoteNotifyQuietHours: Codable, Sendable, Equatable {
     public let enabled: Bool
     public let startHour: Int
@@ -10016,7 +9976,6 @@ public struct RemoteNotifyConfig: Codable, Sendable, Equatable {
     public let cooldownSec: Int
     public let events: RemoteNotifyEvents
     public let quietHours: RemoteNotifyQuietHours
-    public let channels: [OutboundNotifyChannelConfig]
     public var dingtalkStream: DingtalkStreamConfig?
 
     public static let `default` = RemoteNotifyConfig()
@@ -10035,7 +9994,6 @@ public struct RemoteNotifyConfig: Codable, Sendable, Equatable {
         cooldownSec: Int = 180,
         events: RemoteNotifyEvents = .default,
         quietHours: RemoteNotifyQuietHours = .default,
-        channels: [OutboundNotifyChannelConfig] = [],
         dingtalkStream: DingtalkStreamConfig? = nil
     ) {
         self.enabled = enabled
@@ -10047,7 +10005,6 @@ public struct RemoteNotifyConfig: Codable, Sendable, Equatable {
         self.cooldownSec = cooldownSec
         self.events = events
         self.quietHours = quietHours
-        self.channels = channels
         self.dingtalkStream = dingtalkStream
     }
 
@@ -10061,7 +10018,6 @@ public struct RemoteNotifyConfig: Codable, Sendable, Equatable {
         case cooldownSec
         case events
         case quietHours
-        case channels
         case dingtalkStream
     }
 
@@ -10076,7 +10032,6 @@ public struct RemoteNotifyConfig: Codable, Sendable, Equatable {
         cooldownSec = container.tolerant(Int.self, forKey: .cooldownSec) ?? 180
         events = container.tolerant(RemoteNotifyEvents.self, forKey: .events) ?? .default
         quietHours = container.tolerant(RemoteNotifyQuietHours.self, forKey: .quietHours) ?? .default
-        channels = container.lossyArray(OutboundNotifyChannelConfig.self, forKey: .channels)
         dingtalkStream = container.tolerant(DingtalkStreamConfig.self, forKey: .dingtalkStream)
     }
 }
@@ -10084,7 +10039,7 @@ public struct RemoteNotifyConfig: Codable, Sendable, Equatable {
 public struct OutboundChannelDispatchResult: Codable, Sendable, Equatable {
     public let channelId: String
     public let channelName: String
-    /// "feishu" | "wecom" | "dingtalk" | "dingtalk_stream"
+    /// "macos_local" | "dingtalk_stream"
     public let kind: String
     public let ok: Bool
     public let statusCode: Int?
@@ -10117,7 +10072,7 @@ public struct OutboundChannelDispatchResult: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         channelId = container.tolerant(String.self, forKey: .channelId) ?? ""
         channelName = container.tolerant(String.self, forKey: .channelName) ?? ""
-        kind = container.tolerant(String.self, forKey: .kind) ?? "feishu"
+        kind = container.tolerant(String.self, forKey: .kind) ?? "dingtalk_stream"
         ok = container.tolerant(Bool.self, forKey: .ok) ?? false
         statusCode = container.tolerant(Int.self, forKey: .statusCode)
         latencyMs = container.tolerant(Int.self, forKey: .latencyMs) ?? 0

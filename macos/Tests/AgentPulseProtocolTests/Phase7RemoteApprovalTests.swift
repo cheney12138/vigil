@@ -229,34 +229,17 @@ final class Phase7RemoteApprovalTests: XCTestCase {
         explicitRenderer.scale = 2.0
         XCTAssertNotNil(explicitRenderer.cgImage)
 
-        // AutomationSettingsTab 含飞书/企微/钉钉出站渠道配置的离屏渲染
+        // AutomationSettingsTab 含 macOS 离桌系统通知与钉钉 Stream 互动卡片配置的离屏渲染
         let enabledNotifyConfig = RemoteNotifyConfig(
             enabled: true,
-            channels: [
-                OutboundNotifyChannelConfig(
-                    id: "ch-feishu",
-                    kind: "feishu",
-                    name: "值守飞书群",
-                    enabled: true,
-                    webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/abc",
-                    secret: "${FEISHU_SECRET}"
-                ),
-                OutboundNotifyChannelConfig(
-                    id: "ch-wecom",
-                    kind: "wecom",
-                    name: "值守企微群",
-                    enabled: true,
-                    webhookUrl: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc"
-                ),
-                OutboundNotifyChannelConfig(
-                    id: "ch-dingtalk",
-                    kind: "dingtalk",
-                    name: "值守钉钉群",
-                    enabled: true,
-                    webhookUrl: "https://oapi.dingtalk.com/robot/send?access_token=abc",
-                    secret: "${DINGTALK_SECRET}"
-                ),
-            ]
+            macosLocalNotificationsEnabled: true,
+            dingtalkStream: DingtalkStreamConfig(
+                enabled: true,
+                clientId: "ding-app-render",
+                clientSecret: "${DINGTALK_SECRET}",
+                cardTemplateId: "tpl-render.schema",
+                targetUserIds: ["staff-001"]
+            )
         )
         store.handle(
             .notifyConfigSnapshot(

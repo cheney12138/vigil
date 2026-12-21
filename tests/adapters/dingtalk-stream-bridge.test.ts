@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -723,15 +723,6 @@ describe('DingtalkStreamBridge & DingtalkCardActionStore', () => {
 
       const coordinator = new NotifyCoordinator({
         configStore: store,
-        notifier: {
-          send: async (channel) => ({
-            channelId: channel.id,
-            channelName: channel.name,
-            kind: channel.kind,
-            ok: true,
-            latencyMs: 1,
-          }),
-        },
         getFocusState: () => focusState,
         emitLocalNotification: () => undefined,
         emitRemoteNotified: (msg) => remoteNotified.push(msg),
@@ -778,6 +769,110 @@ describe('DingtalkStreamBridge & DingtalkCardActionStore', () => {
           },
         },
       });
+
+      coordinator.dispose();
+    });
+
+    it('loads legacy notify-config.json with channels cleanly and routes sendTestNotification across macos_local, dingtalk_stream, fallback, and unknown channel', async () => {
+      const dir = makeTempDir();
+      const configPath = join(dir, 'notify-config.json');
+      writeFileSync(
+        configPath,
+        JSON.stringify({
+          enabled: true,
+          macosLocalNotificationsEnabled: false,
+          channels: [
+            {
+              id: 'feishu-legacy',
+              kind: 'feishu',
+              name: 'Legacy Feishu',
+              enabled: true,
+              webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/legacy',
+              secret: 'legacy-secret',
+            },
+          ],
+          dingtalkStream: {
+            enabled: false,
+            clientId: 'app-legacy',
+            clientSecret: 'sec-legacy',
+          },
+        }),
+        'utf8',
+      );
+
+      const store = new FileRemoteNotifyConfigStore({ configPath });
+      const loaded = store.load();
+      expect(loaded.enabled).toBe(true);
+      expect('channels' in loaded).toBe(false);
+      expect(loaded.dingtalkStream?.clientId).toBe('app-legacy');
+
+      const resaved = store.save(loaded);
+      expect('channels' in resaved).toBe(false);
+      if (process.platform !== 'win32') {
+        expect(statSync(configPath).mode & 0o777).toBe(0o600);
+      }
+      const rawSaved = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+      expect('channels' in rawSaved).toBe(false);
+
+      const sentLocal: Extract<IpcServerMessage, { type: 'local_notification' }>[] = [];
+      let testCardCount = 0;
+      const coordinator = new NotifyCoordinator({
+        configStore: store,
+        getFocusState: () => undefined,
+        emitLocalNotification: (msg) => sentLocal.push(msg),
+        dingtalkBridge: {
+          start: () => undefined,
+          updateConfig: () => undefined,
+          stop: () => undefined,
+          isConnected: () => false,
+          sendApprovalCard: async () => [],
+          sendTestCard: async () => {
+            testCardCount += 1;
+            return [
+              {
+                channelId: 'dingtalk_stream',
+                channelName: '钉钉互动卡片',
+                kind: 'dingtalk_stream',
+                ok: true,
+                latencyMs: 1,
+              },
+            ];
+          },
+          updateCardResolved: async () => true,
+        },
+      });
+
+      // Default with dingtalkStream.enabled === false -> falls back to macos_local
+      const defaultFallback = await coordinator.sendTestNotification();
+      expect(defaultFallback.ok).toBe(true);
+      expect(defaultFallback.results[0]?.kind).toBe('macos_local');
+      expect(sentLocal).toHaveLength(1);
+
+      // Obsolete/unknown channelId -> clear error
+      const unknownChannel = await coordinator.sendTestNotification('feishu-legacy');
+      expect(unknownChannel.ok).toBe(false);
+      expect(unknownChannel.results).toHaveLength(0);
+      expect(unknownChannel.summary).toContain('feishu-legacy');
+
+      // Explicit macos_local
+      const explicitLocal = await coordinator.sendTestNotification('macos_local');
+      expect(explicitLocal.ok).toBe(true);
+      expect(sentLocal).toHaveLength(2);
+
+      // Explicit dingtalk_stream
+      const explicitDingtalk = await coordinator.sendTestNotification('dingtalk_stream');
+      expect(explicitDingtalk.ok).toBe(true);
+      expect(testCardCount).toBe(1);
+
+      // Enable dingtalkStream -> default sendTestNotification routes to dingtalk_stream
+      coordinator.updateConfig({
+        ...loaded,
+        dingtalkStream: makeStreamConfig({ enabled: true }),
+      });
+      const defaultDingtalk = await coordinator.sendTestNotification();
+      expect(defaultDingtalk.ok).toBe(true);
+      expect(defaultDingtalk.results[0]?.kind).toBe('dingtalk_stream');
+      expect(testCardCount).toBe(2);
 
       coordinator.dispose();
     });

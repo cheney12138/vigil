@@ -121,12 +121,10 @@ import {
 } from '../adapters/notifier/notify-config-store.js';
 import { HygieneSnoozeStore } from '../adapters/hygiene/hygiene-snooze-store.js';
 import type { WebSocketFactory } from '../adapters/notifier/dingtalk-stream-bridge.js';
-import { WebhookOutboundNotifier } from '../adapters/notifier/webhook-notifier.js';
 import type {
   DingtalkCardDecisionAck,
   DingtalkCardDecisionEvent,
   DingtalkInboundMessageEvent,
-  OutboundNotifierPort,
   RemoteNotifyConfigStorePort,
 } from '../ports/notifier.js';
 import { createDefaultSessionFootprintProbe } from '../adapters/session-footprint/index.js';
@@ -912,7 +910,6 @@ export interface LiveDaemonOptions {
   readonly traceRecorder?: TraceRecorderPort;
   readonly notifyConfigPath?: string;
   readonly notifyConfigStore?: RemoteNotifyConfigStorePort;
-  readonly outboundNotifier?: OutboundNotifierPort;
   readonly dingtalkBridgeFetchFn?: typeof fetch;
   readonly dingtalkBridgeWebSocketFactory?: WebSocketFactory;
   readonly onLog?: (message: string) => void;
@@ -1444,7 +1441,6 @@ export class LiveDaemon {
           })());
     this.notifyCoordinator = new NotifyCoordinator({
       configStore: notifyConfigStore,
-      notifier: options.outboundNotifier ?? new WebhookOutboundNotifier(),
       getFocusState: () => this.getEffectiveClientFocusState(),
       emitLocalNotification: (msg) => this.options.ipc.broadcast(msg),
       emitRemoteNotified: (msg) => this.options.ipc.broadcast(msg),

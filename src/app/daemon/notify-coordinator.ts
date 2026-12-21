@@ -21,7 +21,6 @@ import type {
   DingtalkCardDecisionEvent,
   DingtalkInboundMessageEvent,
   DingtalkStreamBridgePort,
-  OutboundNotifierPort,
   RemoteNotifyConfigStorePort,
 } from '../../ports/notifier.js';
 
@@ -29,7 +28,6 @@ const MAX_FINGERPRINT_ENTRIES = 512;
 
 export interface NotifyCoordinatorOptions {
   readonly configStore: RemoteNotifyConfigStorePort;
-  readonly notifier: OutboundNotifierPort;
   readonly getFocusState: () => ClientFocusState | undefined;
   readonly emitLocalNotification: (
     msg: Extract<IpcServerMessage, { type: 'local_notification' }>,
@@ -114,7 +112,6 @@ function summarizeApprovalRequest(req: InteractionRequest): string {
  */
 export class NotifyCoordinator {
   private readonly configStore: RemoteNotifyConfigStorePort;
-  private readonly notifier: OutboundNotifierPort;
   private readonly getFocusState: () => ClientFocusState | undefined;
   private readonly emitLocalNotification: (
     msg: Extract<IpcServerMessage, { type: 'local_notification' }>,
@@ -142,7 +139,6 @@ export class NotifyCoordinator {
 
   constructor(options: NotifyCoordinatorOptions) {
     this.configStore = options.configStore;
-    this.notifier = options.notifier;
     this.getFocusState = options.getFocusState;
     this.emitLocalNotification = options.emitLocalNotification;
     this.emitRemoteNotified = options.emitRemoteNotified;
@@ -223,8 +219,7 @@ export class NotifyCoordinator {
   hasEnabledRemoteChannels(): boolean {
     return (
       this.config.enabled &&
-      (this.config.channels.some((channel) => channel.enabled) ||
-        isDingtalkStreamConfiguredForCards(this.config.dingtalkStream))
+      isDingtalkStreamConfiguredForCards(this.config.dingtalkStream)
     );
   }
 
@@ -336,11 +331,10 @@ export class NotifyCoordinator {
 
       this.dispatchDecision(
         decision.sendMacosLocal,
-        decision.sendRemoteWebhooks,
         fingerprint,
         payload,
         nowMs,
-        decision.sendDingtalkStream === true,
+        decision.sendDingtalkStream,
         req,
       );
     }, graceMs);
@@ -414,7 +408,6 @@ export class NotifyCoordinator {
 
     this.dispatchDecision(
       decision.sendMacosLocal,
-      decision.sendRemoteWebhooks,
       input.fingerprint,
       payload,
       nowMs,
@@ -461,7 +454,6 @@ export class NotifyCoordinator {
 
     this.dispatchDecision(
       decision.sendMacosLocal,
-      decision.sendRemoteWebhooks,
       fingerprint,
       payload,
       nowMs,
@@ -519,56 +511,40 @@ export class NotifyCoordinator {
     }
 
     if (channelId !== undefined && channelId.trim().length > 0) {
-      const target = this.config.channels.find((channel) => channel.id === channelId);
-      if (target === undefined) {
-        return {
-          ok: false,
-          summary: `未找到通知通道：${channelId}`,
-          results: [],
-        };
-      }
-      const result = await this.notifier.send(target, testMessage);
       return {
-        ok: result.ok,
-        summary: result.ok
-          ? `已向 ${target.name} 发送测试通知`
-          : `${target.name} 测试失败：${result.error ?? '未知错误'}`,
-        results: [result],
+        ok: false,
+        summary: `未知或已移除的通知通道：${channelId}`,
+        results: [],
       };
     }
 
-    const enabledChannels = this.config.channels.filter((channel) => channel.enabled);
-    const dingtalkEnabled = this.config.dingtalkStream?.enabled === true;
-    if (enabledChannels.length === 0 && !dingtalkEnabled) {
-      this.emitLocalMessage(testMessage);
+    if (this.config.dingtalkStream?.enabled === true) {
+      const results = await this.dingtalkBridge.sendTestCard();
+      const okCount = results.filter((item) => item.ok).length;
+      const allOk = results.length > 0 && okCount === results.length;
+      const firstErr = results.find((item) => !item.ok)?.error;
       return {
-        ok: true,
-        summary: '暂无已启用的远程通道，已触发 macOS 本地测试通知',
-        results: [
-          {
-            channelId: 'macos_local',
-            channelName: 'macOS 本地通知',
-            kind: 'macos_local',
-            ok: true,
-            latencyMs: 0,
-          },
-        ],
+        ok: allOk,
+        summary: allOk
+          ? `已发送 ${results.length} 张钉钉互动测试卡片`
+          : `钉钉互动卡片测试失败：${firstErr ?? '未知错误'}`,
+        results,
       };
     }
 
-    const [webhookResults, dingtalkResults] = await Promise.all([
-      Promise.all(enabledChannels.map((channel) => this.notifier.send(channel, testMessage))),
-      dingtalkEnabled ? this.dingtalkBridge.sendTestCard() : Promise.resolve([]),
-    ]);
-    const results: OutboundChannelDispatchResult[] = [...webhookResults, ...dingtalkResults];
-    const okCount = results.filter((item) => item.ok).length;
-    const allOk = results.length > 0 && okCount === results.length;
+    this.emitLocalMessage(testMessage);
     return {
-      ok: allOk,
-      summary: allOk
-        ? `已向 ${results.length} 个远程目标发送测试通知`
-        : `测试通知部分失败（${okCount}/${results.length} 成功）`,
-      results,
+      ok: true,
+      summary: '暂无已启用的远程通道，已触发 macOS 本地测试通知',
+      results: [
+        {
+          channelId: 'macos_local',
+          channelName: 'macOS 本地通知',
+          kind: 'macos_local',
+          ok: true,
+          latencyMs: 0,
+        },
+      ],
     };
   }
 
@@ -583,7 +559,6 @@ export class NotifyCoordinator {
 
   private dispatchDecision(
     sendMacosLocal: boolean,
-    sendRemoteWebhooks: boolean,
     fingerprint: string,
     message: OutboundNotifyMessage,
     nowMs: number,
@@ -596,60 +571,40 @@ export class NotifyCoordinator {
       this.emitLocalMessage(message);
     }
 
-    const enabledChannels = sendRemoteWebhooks
-      ? this.config.channels.filter((channel) => channel.enabled)
-      : [];
     const shouldSendDingtalkCard = sendDingtalkStream && approvalRequest !== undefined;
-
-    if (enabledChannels.length === 0 && !shouldSendDingtalkCard) {
+    if (!shouldSendDingtalkCard) {
       return;
     }
 
     void (async () => {
-      const webhookPromises = enabledChannels.map(async (channel) => {
-        const res = await this.notifier.send(channel, message);
-        if (!res.ok) {
-          this.log(
-            `远程通知通道 ${channel.name} (${channel.kind}) 发送失败：${res.error ?? 'unknown'}`,
-          );
-        }
-        return res;
-      });
-
-      const dingtalkPromise: Promise<readonly OutboundChannelDispatchResult[]> =
-        shouldSendDingtalkCard
-          ? this.dingtalkBridge.sendApprovalCard({
-              requestId: approvalRequest.requestId,
-              sessionId: approvalRequest.sessionId,
-              projectName: approvalRequest.projectName,
-              agentType: approvalRequest.agentType,
-              ...(approvalRequest.cwd.trim().length > 0 ? { cwd: approvalRequest.cwd } : {}),
-              toolName: approvalRequest.toolName,
-              ...(approvalRequest.command !== undefined
-                ? { command: approvalRequest.command }
-                : {}),
-              summary: message.summary,
-              ...(approvalRequest.brief?.riskLevel !== undefined
-                ? { riskLevel: approvalRequest.brief.riskLevel }
-                : {}),
-              ...(approvalRequest.presentationMode !== undefined
-                ? { presentationMode: approvalRequest.presentationMode }
-                : {}),
-              expiresAt: approvalRequest.expiresAt,
-              title: message.title,
-              ...(message.subtitle !== undefined ? { subtitle: message.subtitle } : {}),
-            })
-          : Promise.resolve([]);
-
-      const [webhookSettled, dingtalkSettled] = await Promise.all([
-        Promise.allSettled(webhookPromises),
-        dingtalkPromise.catch((error: unknown): readonly OutboundChannelDispatchResult[] => {
+      const dingtalkSettled = await this.dingtalkBridge
+        .sendApprovalCard({
+          requestId: approvalRequest.requestId,
+          sessionId: approvalRequest.sessionId,
+          projectName: approvalRequest.projectName,
+          agentType: approvalRequest.agentType,
+          ...(approvalRequest.cwd.trim().length > 0 ? { cwd: approvalRequest.cwd } : {}),
+          toolName: approvalRequest.toolName,
+          ...(approvalRequest.command !== undefined
+            ? { command: approvalRequest.command }
+            : {}),
+          summary: message.summary,
+          ...(approvalRequest.brief?.riskLevel !== undefined
+            ? { riskLevel: approvalRequest.brief.riskLevel }
+            : {}),
+          ...(approvalRequest.presentationMode !== undefined
+            ? { presentationMode: approvalRequest.presentationMode }
+            : {}),
+          expiresAt: approvalRequest.expiresAt,
+          title: message.title,
+          ...(message.subtitle !== undefined ? { subtitle: message.subtitle } : {}),
+        })
+        .catch((error: unknown): readonly OutboundChannelDispatchResult[] => {
           this.log(
             `钉钉互动卡片发送异常：${error instanceof Error ? error.message : String(error)}`,
           );
           return [];
-        }),
-      ]);
+        });
 
       if (message.requestId === undefined || this.disposed) {
         return;
@@ -661,25 +616,12 @@ export class NotifyCoordinator {
         return;
       }
 
-      const succeededChannels: string[] = [];
-      for (const item of webhookSettled) {
-        if (item.status === 'fulfilled' && item.value.ok) {
-          succeededChannels.push(item.value.channelName);
-        }
-      }
-
-      let supportsRemoteDecision = false;
       if (dingtalkSettled.some((item) => item.ok)) {
-        succeededChannels.push('钉钉互动卡片');
-        supportsRemoteDecision = true;
-      }
-
-      if (succeededChannels.length > 0) {
         this.emitRemoteNotified?.({
           type: 'interaction_remote_notified',
           requestId: message.requestId,
-          channels: succeededChannels,
-          supportsRemoteDecision,
+          channels: ['钉钉互动卡片'],
+          supportsRemoteDecision: true,
           sentAt: this.now(),
         });
       }

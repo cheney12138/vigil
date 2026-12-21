@@ -33,10 +33,9 @@ import type {
   IpcServerPort,
   LiveFactsBatch,
   LiveIngestionPort,
-  OutboundNotifierPort,
-  RemoteNotifyConfigStorePort,
   SemanticDiagnoserPort,
 } from '../../src/ports/index.js';
+import type { RemoteNotifyConfigStorePort } from '../../src/ports/notifier.js';
 import { DEFAULT_REMOTE_NOTIFY_CONFIG } from '../../src/domain/remote-notify.js';
 
 const TS = 1_736_000_000_000;
@@ -625,33 +624,12 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
         throw new Error('noop');
       },
     };
-    const sentNotifies: { title: string; summary: string }[] = [];
-    const outboundNotifier: OutboundNotifierPort = {
-      send: async (channel, message) => {
-        sentNotifies.push({ title: message.title, summary: message.summary });
-        return {
-          channelId: channel.id,
-          channelName: channel.name,
-          kind: channel.kind,
-          ok: true,
-          latencyMs: 1,
-        };
-      },
-    };
     const notifyConfigStore: RemoteNotifyConfigStorePort = {
       load: () => ({
         ...DEFAULT_REMOTE_NOTIFY_CONFIG,
         enabled: true,
-        quietHours: { enabled: false, start: '23:00', end: '08:00' },
-        channels: [
-          {
-            id: 'webhook-1',
-            name: 'Webhook',
-            kind: 'webhook',
-            enabled: true,
-            url: 'https://example.com/hook',
-          },
-        ],
+        macosLocalNotificationsEnabled: true,
+        quietHours: { enabled: false, startHour: 23, endHour: 8 },
       }),
       save: (cfg) => cfg,
     };
@@ -708,7 +686,6 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
       homeDir,
       vigilRoot,
       notifyConfigStore,
-      outboundNotifier,
       runtimeStateStore: null,
       codexAppServerBridge: null,
       stallTimeoutMs: 5_000,
@@ -863,7 +840,7 @@ describe('LiveDaemon · 只看我的聚焦过滤、持久化、折叠态与远�
     expect(othersRecord).toBeDefined();
     internals.notifySessionStalled(othersRecord, '同事任务卡住');
     await flushMicrotasks();
-    expect(sentNotifies).toHaveLength(0);
+    expect(receivedMessages.filter((m) => m.type === 'local_notification')).toHaveLength(0);
 
     // 验证 findMostRecentActiveSession 跳过同事任务，仅命中自己的活跃会话
     expect(internals.findMostRecentActiveSession()?.sessionId).toBe('sess-mine-idle');

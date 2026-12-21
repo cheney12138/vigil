@@ -23,15 +23,7 @@ function makeConfig(overrides: Partial<RemoteNotifyConfig> = {}): RemoteNotifyCo
   return {
     ...DEFAULT_REMOTE_NOTIFY_CONFIG,
     enabled: true,
-    channels: [
-      {
-        id: 'feishu-1',
-        kind: 'feishu',
-        name: 'Feishu Bot',
-        enabled: true,
-        webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc',
-      },
-    ],
+    macosLocalNotificationsEnabled: true,
     ...overrides,
   };
 }
@@ -227,7 +219,7 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
         shouldSend: false,
         reason: 'notifications_disabled',
         sendMacosLocal: false,
-        sendRemoteWebhooks: false,
+        sendDingtalkStream: false,
       });
     });
 
@@ -290,7 +282,7 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
         shouldSend: true,
         reason: 'allowed',
         sendMacosLocal: true,
-        sendRemoteWebhooks: true,
+        sendDingtalkStream: false,
       });
 
       // 在桌活跃态（active）红灯告警与长波次结算必须抑制远程与本地通知，避免与灵动岛微展重复打扰
@@ -309,7 +301,7 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
         shouldSend: false,
         reason: 'active_user_suppressed',
         sendMacosLocal: false,
-        sendRemoteWebhooks: false,
+        sendDingtalkStream: false,
       });
 
       const activeWaveSuppressed = evaluateOutboundNotifyPolicy({
@@ -328,7 +320,7 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
         shouldSend: false,
         reason: 'active_user_suppressed',
         sendMacosLocal: false,
-        sendRemoteWebhooks: false,
+        sendDingtalkStream: false,
       });
     });
 
@@ -394,7 +386,20 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
       expect(activeTooEarly.shouldSend).toBe(false);
 
       const activeReady = evaluateOutboundNotifyPolicy({
-        config: makeConfig({ approvalGraceAwaySec: 5, approvalGraceActiveSec: 30 }),
+        config: makeConfig({
+          approvalGraceAwaySec: 5,
+          approvalGraceActiveSec: 30,
+          dingtalkStream: {
+            enabled: true,
+            clientId: 'app-1',
+            clientSecret: 'sec-1',
+            cardTemplateId: 'tmpl-1',
+            targetUserIds: ['u1'],
+            targetOpenConversationIds: [],
+            allowHighRiskRemoteAllow: false,
+            tokenTtlSec: 120,
+          },
+        }),
         eventKind: 'approval_pending',
         presence: 'active',
         nowMs: NOW,
@@ -403,6 +408,8 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
         pendingElapsedSec: 30,
       });
       expect(activeReady.shouldSend).toBe(true);
+      expect(activeReady.sendMacosLocal).toBe(false);
+      expect(activeReady.sendDingtalkStream).toBe(true);
 
       const activeSuppressed = evaluateOutboundNotifyPolicy({
         config: makeConfig({ approvalGraceAwaySec: 5, approvalGraceActiveSec: 0 }),
@@ -417,21 +424,18 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
       expect(activeSuppressed.reason).toBe('active_user_suppressed');
     });
 
-    it('returns no_enabled_targets when macOS local is off and no enabled remote channel exists', () => {
+    it('returns no_enabled_targets when macOS local is off and dingtalkStream is not configured', () => {
       const decision = evaluateOutboundNotifyPolicy({
         config: makeConfig({
           enabled: true,
           macosLocalNotificationsEnabled: false,
-          channels: [
-            {
-              id: 'dt-1',
-              kind: 'dingtalk',
-              name: 'DingTalk',
-              enabled: false,
-              webhookUrl: 'https://oapi.dingtalk.com/robot/send?access_token=abc',
-              secret: 'SEC123456',
-            },
-          ],
+          dingtalkStream: {
+            enabled: false,
+            targetUserIds: [],
+            targetOpenConversationIds: [],
+            allowHighRiskRemoteAllow: false,
+            tokenTtlSec: 120,
+          },
         }),
         eventKind: 'stalled_or_red_alert',
         presence: 'away',
@@ -443,13 +447,13 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
         shouldSend: false,
         reason: 'no_enabled_targets',
         sendMacosLocal: false,
-        sendRemoteWebhooks: false,
+        sendDingtalkStream: false,
       });
     });
   });
 
   describe('sanitizeRemoteNotifyConfig & secret masking', () => {
-    it('sanitizes malformed inputs, clamps out-of-range hours, and drops invalid channels', () => {
+    it('sanitizes malformed inputs, clamps out-of-range hours, and safely ignores legacy channels', () => {
       expect(sanitizeRemoteNotifyConfig(null)).toEqual(DEFAULT_REMOTE_NOTIFY_CONFIG);
 
       const sanitized = sanitizeRemoteNotifyConfig({
@@ -461,8 +465,6 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
         channels: [
           { id: 'c1', kind: 'feishu', name: 'Ops', enabled: true, webhookUrl: ' https://x.test ' },
           { id: 'legacy-tg', kind: 'telegram', name: 'TG', enabled: true, botToken: '123:abc' },
-          { id: 'legacy-gen', kind: 'generic_webhook', name: 'Gen', enabled: true, webhookUrl: 'https://x.test' },
-          { id: 'bad', kind: 'unknown_kind', name: 'Bad', enabled: true },
         ],
       });
 
@@ -471,42 +473,48 @@ describe('Phase 7A: remote-notify domain & presence engine', () => {
       expect(sanitized.awayIdleThresholdSec).toBe(300);
       expect(sanitized.approvalGraceActiveSec).toBe(0);
       expect(sanitized.quietHours).toEqual({ enabled: true, startHour: 23, endHour: 0 });
-      expect(sanitized.channels).toHaveLength(1);
-      expect(sanitized.channels[0]?.webhookUrl).toBe('https://x.test');
+      expect('channels' in sanitized).toBe(false);
     });
 
     it('masks plaintext secrets while preserving ${ENV_VAR} references and recognizing masked placeholders', () => {
-      expect(maskNotifySecretValue('${FEISHU_SECRET}')).toBe('${FEISHU_SECRET}');
+      expect(maskNotifySecretValue('${DINGTALK_CLIENT_SECRET}')).toBe('${DINGTALK_CLIENT_SECRET}');
       expect(maskNotifySecretValue('short')).toBe('***');
       expect(maskNotifySecretValue('abcdefgh1234')).toBe('***1234');
       expect(isMaskedSecretPlaceholder('***')).toBe(true);
       expect(isMaskedSecretPlaceholder('***1234')).toBe(true);
-      expect(isMaskedSecretPlaceholder('${FEISHU_SECRET}')).toBe(false);
+      expect(isMaskedSecretPlaceholder('${DINGTALK_CLIENT_SECRET}')).toBe(false);
 
-      const masked = maskRemoteNotifyConfigSecrets(
+      const maskedPlain = maskRemoteNotifyConfigSecrets(
         makeConfig({
-          channels: [
-            {
-              id: 'feishu-1',
-              kind: 'feishu',
-              name: 'Feishu',
-              enabled: true,
-              webhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc',
-              secret: 'feishu_secret_9999',
-            },
-            {
-              id: 'dt-1',
-              kind: 'dingtalk',
-              name: 'DingTalk',
-              enabled: true,
-              webhookUrl: 'https://oapi.dingtalk.com/robot/send?access_token=abc',
-              secret: '${MY_WEBHOOK_SECRET}',
-            },
-          ],
+          dingtalkStream: {
+            enabled: true,
+            clientId: 'app-1',
+            clientSecret: 'dingtalk_secret_9999',
+            cardTemplateId: 'tmpl-1',
+            targetUserIds: ['u1'],
+            targetOpenConversationIds: [],
+            allowHighRiskRemoteAllow: false,
+            tokenTtlSec: 120,
+          },
         }),
       );
-      expect(masked.channels[0]?.secret).toBe('***9999');
-      expect(masked.channels[1]?.secret).toBe('${MY_WEBHOOK_SECRET}');
+      expect(maskedPlain.dingtalkStream?.clientSecret).toBe('***9999');
+
+      const maskedEnv = maskRemoteNotifyConfigSecrets(
+        makeConfig({
+          dingtalkStream: {
+            enabled: true,
+            clientId: 'app-2',
+            clientSecret: '${MY_DINGTALK_SECRET}',
+            cardTemplateId: 'tmpl-2',
+            targetUserIds: [],
+            targetOpenConversationIds: ['cid-1'],
+            allowHighRiskRemoteAllow: false,
+            tokenTtlSec: 120,
+          },
+        }),
+      );
+      expect(maskedEnv.dingtalkStream?.clientSecret).toBe('${MY_DINGTALK_SECRET}');
     });
   });
 

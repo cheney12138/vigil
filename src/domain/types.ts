@@ -1593,8 +1593,6 @@ export { DEFAULT_DINGTALK_STREAM_CONFIG } from './remote-notify.js';
 export type {
   DingtalkStreamConfig,
   OutboundChannelDispatchResult,
-  OutboundNotifyChannelConfig,
-  OutboundNotifyChannelKind,
   OutboundNotifyDispatchKind,
   OutboundNotifyEventKind,
   OutboundNotifyMessage,

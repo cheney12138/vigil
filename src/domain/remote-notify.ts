@@ -1,9 +1,5 @@
 export type UserPresenceState = 'active' | 'idle' | 'away';
-export type OutboundNotifyChannelKind = 'feishu' | 'wecom' | 'dingtalk';
-export type OutboundNotifyDispatchKind =
-  | OutboundNotifyChannelKind
-  | 'macos_local'
-  | 'dingtalk_stream';
+export type OutboundNotifyDispatchKind = 'macos_local' | 'dingtalk_stream';
 export type OutboundNotifyEventKind =
   | 'approval_pending'
   | 'stalled_or_red_alert'
@@ -17,15 +13,6 @@ export interface UserPresenceInput {
   readonly idleSeconds?: number;
   readonly presenceState?: UserPresenceState;
   readonly updatedAt?: number;
-}
-
-export interface OutboundNotifyChannelConfig {
-  readonly id: string;
-  readonly kind: OutboundNotifyChannelKind;
-  readonly name: string;
-  readonly enabled: boolean;
-  readonly webhookUrl?: string;
-  readonly secret?: string;
 }
 
 export interface RemoteNotifyQuietHours {
@@ -68,7 +55,6 @@ export interface RemoteNotifyConfig {
     readonly long_wave_settled: boolean;
   };
   readonly quietHours: RemoteNotifyQuietHours;
-  readonly channels: readonly OutboundNotifyChannelConfig[];
   readonly dingtalkStream?: DingtalkStreamConfig;
 }
 
@@ -103,8 +89,7 @@ export interface OutboundNotifyDecision {
   readonly shouldSend: boolean;
   readonly reason: string;
   readonly sendMacosLocal: boolean;
-  readonly sendRemoteWebhooks: boolean;
-  readonly sendDingtalkStream?: boolean;
+  readonly sendDingtalkStream: boolean;
 }
 
 export interface EvaluateOutboundNotifyInput {
@@ -154,15 +139,8 @@ export const DEFAULT_REMOTE_NOTIFY_CONFIG: RemoteNotifyConfig = {
     startHour: 23,
     endHour: 8,
   },
-  channels: [],
   dingtalkStream: DEFAULT_DINGTALK_STREAM_CONFIG,
 };
-
-const VALID_CHANNEL_KINDS: ReadonlySet<string> = new Set([
-  'feishu',
-  'wecom',
-  'dingtalk',
-]);
 
 const ENV_VAR_REF_RE = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/u;
 const MASKED_PLACEHOLDER_RE = /^\*\*\*(?:[^*\s]{4})?$/u;
@@ -198,27 +176,6 @@ function sanitizeOptionalString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function sanitizeChannel(raw: unknown, index: number): OutboundNotifyChannelConfig | undefined {
-  if (!isRecord(raw)) return undefined;
-  const kindRaw = typeof raw.kind === 'string' ? raw.kind.trim() : '';
-  if (!VALID_CHANNEL_KINDS.has(kindRaw)) return undefined;
-  const kind = kindRaw as OutboundNotifyChannelKind;
-  const id = sanitizeOptionalString(raw.id) ?? `${kind}-${index + 1}`;
-  const name = sanitizeOptionalString(raw.name) ?? kind;
-  const enabled = sanitizeBoolean(raw.enabled, false);
-  const webhookUrl = sanitizeOptionalString(raw.webhookUrl);
-  const secret = sanitizeOptionalString(raw.secret);
-
-  return {
-    id,
-    kind,
-    name,
-    enabled,
-    ...(webhookUrl !== undefined ? { webhookUrl } : {}),
-    ...(secret !== undefined ? { secret } : {}),
-  };
 }
 
 function sanitizeStringArray(raw: unknown): string[] {
@@ -300,22 +257,12 @@ export function sanitizeRemoteNotifyConfig(raw: unknown): RemoteNotifyConfig {
       ...DEFAULT_REMOTE_NOTIFY_CONFIG,
       events: { ...DEFAULT_REMOTE_NOTIFY_CONFIG.events },
       quietHours: { ...DEFAULT_REMOTE_NOTIFY_CONFIG.quietHours },
-      channels: [],
       dingtalkStream: sanitizeDingtalkStreamConfig(undefined),
     };
   }
 
   const rawEvents = isRecord(raw.events) ? raw.events : {};
   const rawQuietHours = isRecord(raw.quietHours) ? raw.quietHours : {};
-  const rawChannels = Array.isArray(raw.channels) ? raw.channels : [];
-
-  const channels: OutboundNotifyChannelConfig[] = [];
-  for (let i = 0; i < rawChannels.length; i += 1) {
-    const ch = sanitizeChannel(rawChannels[i], i);
-    if (ch !== undefined) {
-      channels.push(ch);
-    }
-  }
 
   return {
     enabled: sanitizeBoolean(raw.enabled, DEFAULT_REMOTE_NOTIFY_CONFIG.enabled),
@@ -381,7 +328,6 @@ export function sanitizeRemoteNotifyConfig(raw: unknown): RemoteNotifyConfig {
         DEFAULT_REMOTE_NOTIFY_CONFIG.quietHours.endHour,
       ),
     },
-    channels,
     dingtalkStream: sanitizeDingtalkStreamConfig(raw.dingtalkStream),
   };
 }
@@ -430,18 +376,6 @@ export function maskRemoteNotifyConfigSecrets(config: RemoteNotifyConfig): Remot
 
   return {
     ...config,
-    channels: config.channels.map((channel) => {
-      const maskedSecret = maskNotifySecretValue(channel.secret);
-      const base: OutboundNotifyChannelConfig = {
-        id: channel.id,
-        kind: channel.kind,
-        name: channel.name,
-        enabled: channel.enabled,
-        ...(channel.webhookUrl !== undefined ? { webhookUrl: channel.webhookUrl } : {}),
-        ...(maskedSecret !== undefined ? { secret: maskedSecret } : {}),
-      };
-      return base;
-    }),
     ...(maskedDingtalkStream !== undefined ? { dingtalkStream: maskedDingtalkStream } : {}),
   };
 }
@@ -603,7 +537,7 @@ export function evaluateOutboundNotifyPolicy(
       shouldSend: false,
       reason: 'notifications_disabled',
       sendMacosLocal: false,
-      sendRemoteWebhooks: false,
+      sendDingtalkStream: false,
     };
   }
 
@@ -612,7 +546,7 @@ export function evaluateOutboundNotifyPolicy(
       shouldSend: false,
       reason: 'event_disabled',
       sendMacosLocal: false,
-      sendRemoteWebhooks: false,
+      sendDingtalkStream: false,
     };
   }
 
@@ -621,7 +555,7 @@ export function evaluateOutboundNotifyPolicy(
       shouldSend: false,
       reason: 'quiet_hours',
       sendMacosLocal: false,
-      sendRemoteWebhooks: false,
+      sendDingtalkStream: false,
     };
   }
 
@@ -631,7 +565,7 @@ export function evaluateOutboundNotifyPolicy(
       shouldSend: false,
       reason: 'cooldown',
       sendMacosLocal: false,
-      sendRemoteWebhooks: false,
+      sendDingtalkStream: false,
     };
   }
 
@@ -642,7 +576,7 @@ export function evaluateOutboundNotifyPolicy(
         shouldSend: false,
         reason: 'active_user_suppressed',
         sendMacosLocal: false,
-        sendRemoteWebhooks: false,
+        sendDingtalkStream: false,
       };
     }
     if ((waveDurationSec ?? 0) < config.minWaveDurationSec) {
@@ -650,7 +584,7 @@ export function evaluateOutboundNotifyPolicy(
         shouldSend: false,
         reason: 'short_wave_filtered',
         sendMacosLocal: false,
-        sendRemoteWebhooks: false,
+        sendDingtalkStream: false,
       };
     }
   } else if (eventKind === 'stalled_or_red_alert') {
@@ -659,7 +593,7 @@ export function evaluateOutboundNotifyPolicy(
         shouldSend: false,
         reason: 'active_user_suppressed',
         sendMacosLocal: false,
-        sendRemoteWebhooks: false,
+        sendDingtalkStream: false,
       };
     }
   } else if (eventKind === 'approval_pending') {
@@ -670,7 +604,7 @@ export function evaluateOutboundNotifyPolicy(
           shouldSend: false,
           reason: 'approval_grace_pending',
           sendMacosLocal: false,
-          sendRemoteWebhooks: false,
+          sendDingtalkStream: false,
         };
       }
     } else {
@@ -679,7 +613,7 @@ export function evaluateOutboundNotifyPolicy(
           shouldSend: false,
           reason: 'active_user_suppressed',
           sendMacosLocal: false,
-          sendRemoteWebhooks: false,
+          sendDingtalkStream: false,
         };
       }
       if (elapsed < config.approvalGraceActiveSec) {
@@ -687,7 +621,7 @@ export function evaluateOutboundNotifyPolicy(
           shouldSend: false,
           reason: 'approval_grace_pending',
           sendMacosLocal: false,
-          sendRemoteWebhooks: false,
+          sendDingtalkStream: false,
         };
       }
     }
@@ -695,19 +629,17 @@ export function evaluateOutboundNotifyPolicy(
 
   // 桌面在桌活跃时的第一提醒面永远是灵动岛微展；macOS 系统原生通知仅在离桌/锁屏且显式开启时补发。
   const sendMacosLocal = config.macosLocalNotificationsEnabled && presence === 'away';
-  const sendRemoteWebhooks = config.enabled && config.channels.some((c) => c.enabled);
   const sendDingtalkStream =
     eventKind === 'approval_pending' &&
     config.enabled &&
     isDingtalkStreamConfiguredForCards(config.dingtalkStream);
-  const shouldSend = sendMacosLocal || sendRemoteWebhooks || sendDingtalkStream;
+  const shouldSend = sendMacosLocal || sendDingtalkStream;
 
   return {
     shouldSend,
     reason: shouldSend ? 'allowed' : 'no_enabled_targets',
     sendMacosLocal,
-    sendRemoteWebhooks,
-    ...(sendDingtalkStream ? { sendDingtalkStream: true } : {}),
+    sendDingtalkStream,
   };
 }
 

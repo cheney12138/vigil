@@ -1740,90 +1740,6 @@ struct DaemonLifecycleSettingsSection: View {
     }
 }
 
-private struct RemoteNotifyChannelDraft: Equatable {
-    var id: String
-    var kind: String
-    var name: String
-    var enabled: Bool
-    var webhookUrl: String
-    var secret: String
-    var isNew: Bool
-
-    static func template(kind: String) -> RemoteNotifyChannelDraft {
-        let resolvedKind: String
-        let defaultName: String
-        switch kind {
-        case "wecom":
-            resolvedKind = "wecom"
-            defaultName = "企业微信机器人"
-        case "dingtalk":
-            resolvedKind = "dingtalk"
-            defaultName = "钉钉机器人"
-        default:
-            resolvedKind = "feishu"
-            defaultName = "飞书机器人"
-        }
-        return RemoteNotifyChannelDraft(
-            id: UUID().uuidString,
-            kind: resolvedKind,
-            name: defaultName,
-            enabled: true,
-            webhookUrl: "",
-            secret: "",
-            isNew: true
-        )
-    }
-
-    init(
-        id: String,
-        kind: String,
-        name: String,
-        enabled: Bool,
-        webhookUrl: String,
-        secret: String,
-        isNew: Bool
-    ) {
-        self.id = id
-        self.kind = kind
-        self.name = name
-        self.enabled = enabled
-        self.webhookUrl = webhookUrl
-        self.secret = secret
-        self.isNew = isNew
-    }
-
-    init(from config: OutboundNotifyChannelConfig) {
-        self.id = config.id
-        self.kind = ["feishu", "wecom", "dingtalk"].contains(config.kind) ? config.kind : "feishu"
-        self.name = config.name
-        self.enabled = config.enabled
-        self.webhookUrl = config.webhookUrl ?? ""
-        self.secret = config.secret ?? ""
-        self.isNew = false
-    }
-
-    func toConfig() -> OutboundNotifyChannelConfig {
-        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackName: String
-        switch kind {
-        case "wecom": fallbackName = "企业微信机器人"
-        case "dingtalk": fallbackName = "钉钉机器人"
-        default: fallbackName = "飞书机器人"
-        }
-        let trimmedUrl = webhookUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedSecret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return OutboundNotifyChannelConfig(
-            id: id,
-            kind: kind,
-            name: trimmedName.isEmpty ? fallbackName : trimmedName,
-            enabled: enabled,
-            webhookUrl: trimmedUrl.isEmpty ? nil : trimmedUrl,
-            secret: kind == "wecom" ? nil : (trimmedSecret.isEmpty ? nil : trimmedSecret)
-        )
-    }
-}
-
 private struct RemoteNotifySettingsSection: View {
     private enum PendingTestTarget: Equatable {
         case all
@@ -1833,13 +1749,10 @@ private struct RemoteNotifySettingsSection: View {
     let store: PulseStore
 
     @State private var draft: RemoteNotifyConfig
-    @State private var channelEditorDraft: RemoteNotifyChannelDraft?
-    @State private var revealSecretInEditor = false
     @State private var revealDingtalkStreamSecret = false
     @State private var dingtalkTargetUserIdsText: String
     @State private var pendingTestAfterSave: PendingTestTarget?
 
-    private static let channelKindOrder = ["feishu", "wecom", "dingtalk"]
     private static let awayThresholdOptions = [180, 300, 600, 900]
     private static let awayGraceOptions = [0, 15, 30, 60]
     private static let activeGraceOptions = [30, 60, 90, 180]
@@ -1887,7 +1800,6 @@ private struct RemoteNotifySettingsSection: View {
         draft.enabled
             || draft.macosLocalNotificationsEnabled
             || hasUnsavedChanges
-            || channelEditorDraft != nil
             || hasFeedbackOrTestResults
             || resolvedDingtalkStream.enabled
     }
@@ -1913,7 +1825,7 @@ private struct RemoteNotifySettingsSection: View {
             VigilSettingsSection("离开电脑时远程通知") {
                 VigilSettingsRow(
                     title: "开启离开后远程通知",
-                    description: "离开或锁屏时，将待确认、异常和完成通知推送到外部 IM"
+                    description: "离开或锁屏时，通过钉钉 Stream 互动卡片或系统通知提醒并支持远程处理"
                 ) {
                     HStack(spacing: 10) {
                         VigilStatusBadge(title: presenceBadge.title, tint: presenceBadge.tint)
@@ -1941,61 +1853,6 @@ private struct RemoteNotifySettingsSection: View {
                 }
 
                 if shouldShowNotifyWorkspace {
-                    if draft.enabled || !draft.channels.isEmpty || channelEditorDraft != nil {
-                        VigilSettingsDivider()
-
-                        VigilSettingsStackedRow(
-                            title: "通知渠道",
-                            tooltip: "支持飞书、企业微信与钉钉自定义机器人，字段支持 ${ENV_VAR} 环境变量引用。"
-                        ) {
-                            Text("\(draft.channels.filter(\.enabled).count)/\(draft.channels.count) 已启用")
-                                .font(VigilSettingsTypography.captionMedium)
-                                .monospacedDigit()
-                                .foregroundStyle(VigilSettingsTheme.metaText)
-                        } control: {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 6) {
-                                        ForEach(Self.channelKindOrder, id: \.self) { kind in
-                                            VigilActionButton(
-                                                title: "添加\(Self.channelKindLabel(kind))",
-                                                icon: "plus",
-                                                tone: .neutral,
-                                                compact: true
-                                            ) {
-                                                revealSecretInEditor = false
-                                                channelEditorDraft = RemoteNotifyChannelDraft.template(kind: kind)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if draft.channels.isEmpty {
-                                    Text("暂未配置通知渠道，点击上方模板按钮添加。")
-                                        .font(VigilSettingsTypography.caption)
-                                        .foregroundStyle(VigilSettingsTheme.metaText)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 8)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                                                .fill(VigilSettingsTheme.insetSurface)
-                                        )
-                                } else {
-                                    VStack(spacing: 6) {
-                                        ForEach(draft.channels) { channel in
-                                            channelRow(channel)
-                                        }
-                                    }
-                                }
-
-                                if channelEditorDraft != nil {
-                                    inlineChannelEditor
-                                }
-                            }
-                        }
-                    }
-
                     VigilSettingsDivider()
 
                     if hasUnsavedChanges {
@@ -2344,197 +2201,6 @@ private struct RemoteNotifySettingsSection: View {
         }
     }
 
-    private func channelRow(_ channel: OutboundNotifyChannelConfig) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            CompactSourceSwitch(
-                isOn: channel.enabled,
-                accessibilityTitle: "启用通知渠道 \(channel.name)"
-            ) { nextEnabled in
-                toggleChannelEnabled(id: channel.id, enabled: nextEnabled)
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(channel.name.isEmpty ? Self.channelKindLabel(channel.kind) : channel.name)
-                        .font(VigilSettingsTypography.controlStrong)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .lineLimit(1)
-
-                    VigilSoftTag(title: Self.channelKindLabel(channel.kind))
-
-                    if channel.secret?.isEmpty == false {
-                        VigilSoftTag(title: "已配密钥", tint: PulsePalette.emerald)
-                    }
-                }
-
-                Text(Self.channelSummary(channel))
-                    .font(VigilSettingsTypography.code)
-                    .foregroundStyle(VigilSettingsTheme.metaText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 4) {
-                VigilActionButton(
-                    title: "测试",
-                    icon: "paperplane",
-                    tone: .neutral,
-                    compact: true
-                ) {
-                    triggerTestNotification(channelId: channel.id)
-                }
-                .disabled(store.notifyActionBusy)
-                .opacity(store.notifyActionBusy ? 0.55 : 1.0)
-
-                VigilGhostLinkButton(title: "编辑", icon: "pencil") {
-                    revealSecretInEditor = false
-                    channelEditorDraft = RemoteNotifyChannelDraft(from: channel)
-                }
-
-                VigilGhostLinkButton(title: "删除", icon: "trash", tint: PulsePalette.coral) {
-                    removeChannel(id: channel.id)
-                }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                .fill(VigilSettingsTheme.insetSurface)
-        )
-    }
-
-    @ViewBuilder
-    private var inlineChannelEditor: some View {
-        if let editor = channelEditorDraft {
-            let kindBinding = Binding<String>(
-                get: { channelEditorDraft?.kind ?? editor.kind },
-                set: { nextKind in
-                    channelEditorDraft?.kind = nextKind
-                }
-            )
-            let nameBinding = Binding<String>(
-                get: { channelEditorDraft?.name ?? "" },
-                set: { channelEditorDraft?.name = $0 }
-            )
-            let webhookBinding = Binding<String>(
-                get: { channelEditorDraft?.webhookUrl ?? "" },
-                set: { channelEditorDraft?.webhookUrl = $0 }
-            )
-            let secretBinding = Binding<String>(
-                get: { channelEditorDraft?.secret ?? "" },
-                set: { channelEditorDraft?.secret = $0 }
-            )
-
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(editor.isNew ? "新增通知渠道" : "编辑通知渠道")
-                        .font(VigilSettingsTypography.rowTitleStrong)
-                        .foregroundStyle(VigilSettingsTheme.cardTitle)
-                    Spacer(minLength: 0)
-                }
-
-                VigilSegmentedPicker(
-                    options: Self.channelKindOrder,
-                    selection: kindBinding.wrappedValue,
-                    titleForOption: { Self.channelKindLabel($0) },
-                    expands: false
-                ) { nextKind in
-                    kindBinding.wrappedValue = nextKind
-                }
-
-                channelFieldRow(label: "渠道名称") {
-                    TextField("例如：值守飞书群", text: nameBinding)
-                        .textFieldStyle(.plain)
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .vigilInputSurface()
-                }
-
-                channelFieldRow(label: "Webhook URL") {
-                    TextField("https://... 或 ${VIGIL_WEBHOOK_URL}", text: webhookBinding)
-                        .textFieldStyle(.plain)
-                        .font(VigilSettingsTypography.bodyCode)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .vigilInputSurface()
-                }
-
-                if kindBinding.wrappedValue != "wecom" {
-                    channelFieldRow(label: "加签密钥（可选）") {
-                        HStack(spacing: 6) {
-                            Group {
-                                if revealSecretInEditor {
-                                    TextField("支持 ${ENV_VAR}，已保存密钥以脱敏形式展示", text: secretBinding)
-                                } else {
-                                    SecureField("支持 ${ENV_VAR}，已保存密钥以脱敏形式展示", text: secretBinding)
-                                }
-                            }
-                            .textFieldStyle(.plain)
-                            .font(VigilSettingsTypography.bodyCode)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .vigilInputSurface()
-
-                            secretRevealToggleButton
-                        }
-                    }
-                }
-
-                let channelSetupHint: String = {
-                    switch kindBinding.wrappedValue {
-                    case "wecom":
-                        return "企业微信：粘贴含 ?key=... 的群机器人 Webhook 地址，无需加签密钥。"
-                    case "dingtalk":
-                        return "钉钉：安全设置选「加签」填 SEC 开头密钥，或选「自定义关键词」填 Vigil。"
-                    default:
-                        return "飞书：安全设置选「自定义关键词」填 Vigil，或选「签名校验」填写密钥。"
-                    }
-                }()
-
-                Text(channelSetupHint)
-                    .font(VigilSettingsTypography.caption)
-                    .foregroundStyle(VigilSettingsTheme.metaText)
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: 8) {
-                    Spacer(minLength: 0)
-                    VigilActionButton(title: "取消", tone: .neutral, compact: true) {
-                        channelEditorDraft = nil
-                    }
-                    VigilActionButton(
-                        title: editor.isNew ? "添加到列表" : "应用更改",
-                        icon: "checkmark",
-                        tone: .accent,
-                        compact: true
-                    ) {
-                        commitChannelEditor()
-                    }
-                }
-            }
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                    .fill(VigilSettingsTheme.insetSurface)
-            )
-        }
-    }
-
-    private var secretRevealToggleButton: some View {
-        Button {
-            revealSecretInEditor.toggle()
-        } label: {
-            Image(systemName: revealSecretInEditor ? "eye.slash" : "eye")
-                .font(VigilSettingsTypography.control)
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .frame(width: 14, height: 15)
-                .vigilInputSurface()
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-    }
-
     private var resolvedDingtalkStream: DingtalkStreamConfig {
         draft.resolvedDingtalkStream
     }
@@ -2584,7 +2250,7 @@ private struct RemoteNotifySettingsSection: View {
         let streamBadgeTint: Color = stream.enabled ? PulsePalette.emerald : PulsePalette.sky
 
         VigilCollapsibleSection(
-            "高级：钉钉企业应用双向互动卡片",
+            "钉钉 Stream 双向互动卡片",
             summary: streamSummary,
             badge: streamBadge,
             badgeTint: streamBadgeTint,
@@ -2855,7 +2521,6 @@ private struct RemoteNotifySettingsSection: View {
         minWaveDurationSec: Int? = nil,
         events: RemoteNotifyEvents? = nil,
         quietHours: RemoteNotifyQuietHours? = nil,
-        channels: [OutboundNotifyChannelConfig]? = nil,
         dingtalkStream: DingtalkStreamConfig? = nil
     ) {
         draft = RemoteNotifyConfig(
@@ -2868,7 +2533,6 @@ private struct RemoteNotifySettingsSection: View {
             cooldownSec: draft.cooldownSec,
             events: events ?? draft.events,
             quietHours: quietHours ?? draft.quietHours,
-            channels: channels ?? draft.channels,
             dingtalkStream: dingtalkStream ?? draft.dingtalkStream
         )
     }
@@ -2885,41 +2549,6 @@ private struct RemoteNotifySettingsSection: View {
             .filter { !$0.isEmpty }
     }
 
-    private func toggleChannelEnabled(id: String, enabled: Bool) {
-        let updated = draft.channels.map { ch in
-            guard ch.id == id else { return ch }
-            return OutboundNotifyChannelConfig(
-                id: ch.id,
-                kind: ch.kind,
-                name: ch.name,
-                enabled: enabled,
-                webhookUrl: ch.webhookUrl,
-                secret: ch.secret
-            )
-        }
-        updateConfig(channels: updated)
-    }
-
-    private func removeChannel(id: String) {
-        if channelEditorDraft?.id == id {
-            channelEditorDraft = nil
-        }
-        updateConfig(channels: draft.channels.filter { $0.id != id })
-    }
-
-    private func commitChannelEditor() {
-        guard let editor = channelEditorDraft else { return }
-        let nextChannel = editor.toConfig()
-        var nextChannels = draft.channels
-        if let idx = nextChannels.firstIndex(where: { $0.id == nextChannel.id }) {
-            nextChannels[idx] = nextChannel
-        } else {
-            nextChannels.append(nextChannel)
-        }
-        updateConfig(channels: nextChannels)
-        channelEditorDraft = nil
-    }
-
     private func normalizedOption(_ current: Int, in options: [Int], fallback: Int) -> Int {
         if options.contains(current) { return current }
         return options.min(by: { abs($0 - current) < abs($1 - current) }) ?? fallback
@@ -2927,19 +2556,10 @@ private struct RemoteNotifySettingsSection: View {
 
     private static func channelKindLabel(_ kind: String) -> String {
         switch kind {
-        case "feishu": return "飞书"
-        case "wecom": return "企业微信"
-        case "dingtalk": return "钉钉"
+        case "macos_local": return "macOS 本地"
         case "dingtalk_stream": return "钉钉互动卡片"
         default: return kind
         }
-    }
-
-    private static func channelSummary(_ channel: OutboundNotifyChannelConfig) -> String {
-        if let url = channel.webhookUrl, !url.isEmpty {
-            return url
-        }
-        return "未填写 Webhook URL"
     }
 }
 
