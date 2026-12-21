@@ -21,7 +21,7 @@ import {
 } from '../src/adapters/antigravity/db-reader.js';
 import { AntigravityLiveTailer } from '../src/adapters/antigravity/live-tailer.js';
 import { classifyAction, normalizeErrorFingerprint } from '../src/domain/action-classifier.js';
-import { SessionEngine, buildWorkspaceSummaries } from '../src/domain/index.js';
+import { SessionEngine, buildWorkspaceSummaries, evaluateStopAttribution } from '../src/domain/index.js';
 import type {
   ActionFinishedFact,
   ActionStartedFact,
@@ -2735,5 +2735,286 @@ describe('Carbon 审计数据质量修复', () => {
     expect(emittedIds.has('agy-child-live')).toBe(true);
     expect(emittedIds.has('agy-parent-aged')).toBe(true);
     await tailer.stop();
+  });
+
+  it('空正文但带长 thinking 的终态 PLANNER_RESPONSE 发射空 AssistantNoteFact 并被归因为 llm_thinking_only_stop', () => {
+    const thinking = '分析完三处代码准备输出...'.repeat(20);
+    const { events } = parse([
+      userInput('帮我定位为什么没有输出'),
+      planner(1, [], {
+        status: 'DONE',
+        content: '\n',
+        thinking,
+        output_tokens: 2399,
+        model: 'gemini-4-neon-xhigh',
+      }),
+    ]);
+
+    const notes = events.filter(
+      (event): event is AssistantNoteFact => event.kind === 'assistant_note',
+    );
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({
+      text: '',
+      hasThinking: true,
+      toolCallCount: 0,
+      stopReason: 'stop',
+      outputTokens: 2399,
+      model: 'gemini-4-neon-xhigh',
+    });
+    expect(notes[0]?.thinkingLength).toBeGreaterThan(5);
+
+    const attribution = evaluateStopAttribution({ facts: events, isRunning: false });
+    expect(attribution).toMatchObject({
+      kind: 'llm_thinking_only_stop',
+      severity: 'amber',
+      blame: 'llm',
+    });
+  });
+
+  it('空正文且无 thinking 但带 output_tokens 的终态 PLANNER_RESPONSE 被归因为 llm_empty_stop', () => {
+    const { events } = parse([
+      userInput('继续执行'),
+      planner(1, [], {
+        status: 'DONE',
+        content: '',
+        output_tokens: 12,
+        model: 'gemini-4-neon-xhigh',
+      }),
+    ]);
+
+    const notes = events.filter(
+      (event): event is AssistantNoteFact => event.kind === 'assistant_note',
+    );
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({
+      text: '',
+      hasThinking: false,
+      toolCallCount: 0,
+      stopReason: 'stop',
+      outputTokens: 12,
+    });
+
+    const attribution = evaluateStopAttribution({ facts: events, isRunning: false });
+    expect(attribution).toMatchObject({
+      kind: 'llm_empty_stop',
+      severity: 'amber',
+      blame: 'llm',
+    });
+  });
+
+  it('RUNNING / PENDING 空正文思考占位 PLANNER_RESPONSE 绝不发射 stopReason=stop 终态 note', () => {
+    const { events } = parse([
+      userInput('执行中'),
+      planner(1, [], {
+        status: 'RUNNING',
+        content: '',
+        thinking: 'still thinking',
+      }),
+      planner(2, [], {
+        status: 'PENDING',
+        content: '   ',
+        output_tokens: 15,
+      }),
+    ]);
+
+    const notes = events.filter(
+      (event): event is AssistantNoteFact => event.kind === 'assistant_note',
+    );
+    expect(notes).toHaveLength(0);
+    expect(evaluateStopAttribution({ facts: events, isRunning: false })).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// Antigravity /compact 实时压缩态识别
+// ============================================================================
+
+describe('Antigravity /compact 实时压缩态识别', () => {
+  it('parser 收到 /compact 后标记 isCompacting，跨过 PreInvocation SYSTEM_MESSAGE，并在 CHECKPOINT 或后续步骤清除', () => {
+    const parser = new AntigravityTranscriptParser({ sessionId: 'conv-compact-parser', cwd: CWD });
+    expect(parser.isCompacting).toBe(false);
+
+    const compactRes = parser.feed(
+      toJsonl([
+        userInput('<USER_REQUEST>\n/compact \n</USER_REQUEST>', 'USER_EXPLICIT', 10),
+      ]),
+    );
+    expect(compactRes.events).toHaveLength(0);
+    expect(parser.isCompacting).toBe(true);
+
+    // PreInvocation 注入的 SYSTEM_MESSAGE 不得误清压缩态
+    parser.feed(
+      toJsonl([
+        {
+          step_index: 11,
+          source: 'SYSTEM_SDK',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: TS,
+          content: 'The following system message was injected by a PreInvocation hook',
+        },
+      ]),
+    );
+    expect(parser.isCompacting).toBe(true);
+
+    // CHECKPOINT 落盘后发 compaction 事实并清除 isCompacting
+    const checkpointRes = parser.feed(
+      toJsonl([
+        {
+          step_index: 12,
+          source: 'SYSTEM',
+          type: 'CHECKPOINT',
+          status: 'DONE',
+          created_at: TS,
+          input_tokens: 3333,
+          cache_read_tokens: 403004,
+          output_tokens: 6125,
+          content: '# Resuming from a compaction',
+        },
+      ]),
+    );
+    expect(checkpointRes.events.some((event) => event.kind === 'compaction')).toBe(true);
+    expect(parser.isCompacting).toBe(false);
+
+    // 带参数的 /compact 同样进入压缩态，并可被新用户输入或 PLANNER_RESPONSE 清除
+    parser.feed(toJsonl([userInput('<USER_REQUEST>\n/compact 保留架构讨论\n</USER_REQUEST>', 'USER_EXPLICIT', 13)]));
+    expect(parser.isCompacting).toBe(true);
+    parser.feed(toJsonl([userInput('继续开发', 'USER_EXPLICIT', 14)]));
+    expect(parser.isCompacting).toBe(false);
+  });
+
+  it('AntigravityLiveTailer 在 /compact 运行期发 compacting 而非 thinking，并兼容 transcript/DB 乱序与收尾清理', async () => {
+    const convId = 'conv-compact-tailer';
+    const tempCompact = await makeTempAgy(convId);
+    tempRoots.push(tempCompact.root);
+
+    const db = createSummariesDb(tempCompact.dbPath);
+    db.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      convId,
+      'AGY compact test',
+      'CASCADE_RUN_STATUS_IDLE',
+      0,
+      agyTimestamp(new Date()),
+      JSON.stringify([`file://${CWD}`]),
+      '',
+      0,
+    );
+    db.close();
+
+    const setStatus = (status: string, notFullyIdle: number): void => {
+      const writer = new DatabaseSync(tempCompact.dbPath);
+      writer
+        .prepare(
+          `UPDATE conversation_summaries SET status = ?, not_fully_idle = ?, last_modified_time = ? WHERE conversation_id = ?`,
+        )
+        .run(status, notFullyIdle, agyTimestamp(new Date()), convId);
+      writer.close();
+    };
+
+    const lines: Record<string, unknown>[] = [
+      userInput('修一个 UI 细节', 'USER_EXPLICIT', 1),
+      planner(2, [], { status: 'DONE', content: '已修好并热重载。' }),
+    ];
+    await writeFile(tempCompact.transcriptPath, toJsonl(lines), 'utf8');
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: tempCompact.root,
+      dbPath: tempCompact.dbPath,
+      pollIntervalMs: POLL_MS,
+      classifyAction,
+      normalizeErrorFingerprint,
+    });
+    await tailer.start((batch) => batches.push(batch));
+    await tailer.pollOnce();
+    try {
+      // 1) 初始已空闲
+      expect(batches.at(-1)?.events.at(-1)).toMatchObject({ kind: 'lifecycle', state: 'idle' });
+
+      // 2) 竞态 A：transcript 先写入 /compact，DB 下一拍才切 RUNNING
+      lines.push(userInput('<USER_REQUEST>\n/compact \n</USER_REQUEST>', 'USER_EXPLICIT', 3));
+      await writeFile(tempCompact.transcriptPath, toJsonl(lines), 'utf8');
+      await tailer.pollOnce();
+
+      setStatus('CASCADE_RUN_STATUS_RUNNING', 1);
+      await tailer.pollOnce();
+      const compactLifecycle = batches
+        .at(-1)
+        ?.events.filter((event) => event.kind === 'lifecycle')
+        .at(-1);
+      expect(compactLifecycle).toMatchObject({
+        kind: 'lifecycle',
+        state: 'compacting',
+        detail: '压缩上下文',
+      });
+
+      // 端到端验证 WorkWave 投影：liveState 为 compacting 且当前步骤文案为「压缩上下文中」
+      const engine = new SessionEngine();
+      for (const batch of batches) {
+        engine.appendAll(batch.events);
+      }
+      const projection = engine.getProjection();
+      expect(projection.lifecycleState).toBe('compacting');
+      const workspaces = buildWorkspaceSummaries(
+        [
+          {
+            sessionId: convId,
+            agentType: 'antigravity',
+            cwd: CWD,
+            projectName: path.basename(CWD),
+            liveState: 'compacting',
+            lastActivityAt: Date.now(),
+            headline: '压缩上下文',
+            projection,
+          },
+        ],
+        Date.now(),
+      );
+      const wave = workspaces[0]?.waves[0];
+      expect(wave?.isRunning).toBe(true);
+      expect(wave?.workers[0]?.liveState).toBe('compacting');
+      expect(wave?.currentStepLabel).toBe('压缩上下文中');
+
+      // 3) CHECKPOINT 落盘且 DB 切回 IDLE：发 compaction + idle，且清空挂起态
+      lines.push({
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'CHECKPOINT',
+        status: 'DONE',
+        created_at: TS,
+        input_tokens: 3333,
+        cache_read_tokens: 403004,
+        output_tokens: 6125,
+        content: '# Resuming from a compaction',
+      });
+      await writeFile(tempCompact.transcriptPath, toJsonl(lines), 'utf8');
+      setStatus('CASCADE_RUN_STATUS_IDLE', 0);
+      await tailer.pollOnce();
+      const settledBatch = batches.at(-1)?.events ?? [];
+      expect(settledBatch.some((event) => event.kind === 'compaction')).toBe(true);
+      expect(settledBatch.at(-1)).toMatchObject({ kind: 'lifecycle', state: 'idle' });
+
+      // 4) 竞态 B：随后新对话 DB 先切 RUNNING（尚未落盘 USER_INPUT），必须报 thinking 而非残留 compacting
+      setStatus('CASCADE_RUN_STATUS_RUNNING', 1);
+      await tailer.pollOnce();
+      expect(batches.at(-1)?.events.at(-1)).toMatchObject({ kind: 'lifecycle', state: 'thinking' });
+
+      // 随后若该轮确实是又一次 /compact，补齐落盘后立即从 thinking 切到 compacting
+      lines.push(userInput('<USER_REQUEST>\n/compact\n</USER_REQUEST>', 'USER_EXPLICIT', 5));
+      await writeFile(tempCompact.transcriptPath, toJsonl(lines), 'utf8');
+      await tailer.pollOnce();
+      expect(batches.at(-1)?.events.at(-1)).toMatchObject({
+        kind: 'lifecycle',
+        state: 'compacting',
+        detail: '压缩上下文',
+      });
+    } finally {
+      await tailer.stop();
+    }
   });
 });

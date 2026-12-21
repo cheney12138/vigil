@@ -18,13 +18,11 @@ import { loadSmartFlowConfig } from '@smartflow/adapters';
 import {
   buildDeterministicSkillGuide,
   buildExactCommandFingerprint,
-  buildSkillDeliveryContractData,
   classifyWorkflowSkillAction,
   isForbiddenBroadRegex,
   isVerificationSkillSteps,
   normalizeHintRelativePath,
   normalizeTitleForDedup,
-  type ActiveProjectSkillMeta,
   type FileHintCategory,
 } from '../../../domain/distillation/index.js';
 import type {
@@ -67,10 +65,7 @@ import {
   vigilProjectsDir,
 } from '../../managed-artifacts/paths.js';
 import { defaultGlobalPolicyPath } from '../../policy/fs-policy-loader.js';
-import {
-  removeProjectDeliveryContractSync,
-  upsertProjectDeliveryContractSync,
-} from '../../policy/fs-policy-writer.js';
+import { removeProjectDeliveryContractSync } from '../../policy/fs-policy-writer.js';
 import type { DistillPolicyStore } from '../distill-policy-store.js';
 import { loadProjectMap } from './corpus-and-targets.js';
 import {
@@ -2324,49 +2319,35 @@ export function evolveSkillAsset(
         return { ok: false, message: gateRes.message };
       }
       const updatedSkill = gateRes.skill;
-      const nextPaths = new Set<string>([
-        updatedSkill.skillMdPath,
-        ...existingTargetPaths.filter((p) => p.trim().length > 0),
-      ]);
 
+      // 清理历史上可能写入 rules.json 的 skill-gate:<slug> 契约，避免普通对话结束被误报「缺项目验收」
+      let legacyPolicyPath: string | undefined;
       if (effectiveProjectCwd !== undefined) {
-        const skillMeta: ActiveProjectSkillMeta = {
-          slug: updatedSkill.slug,
-          assetId: matchedAssetId,
-          title: updatedSkill.title,
-          projectName: updatedSkill.projectName ?? basename(effectiveProjectCwd),
-          projectCwd: effectiveProjectCwd,
-          fileScopes: updatedSkill.fileScopes,
-          deliveryGateEnabled: true,
-          steps: updatedSkill.steps,
-          scriptPath: updatedSkill.scriptPath,
-        };
-        const contractData = buildSkillDeliveryContractData(skillMeta);
-        const contract: DeliveryContractRule = {
-          ...contractData,
-          source: 'smartflow',
-        };
-        const upsertRes = upsertProjectDeliveryContractSync({
-          projectCwd: effectiveProjectCwd,
-          contract,
-          homeDir: ctx.homeDir,
-          vigilRoot: ctx.pathOpts.vigilRoot,
-        });
-        if (!upsertRes.ok) {
-          setExecutableSkillDeliveryGateSync(
-            skill.slug,
-            skill.deliveryGateEnabled,
-            ctx.pathOpts,
-          );
-          return { ok: false, message: upsertRes.error ?? '写入项目交付门禁失败' };
+        try {
+          const removeRes = removeProjectDeliveryContractSync({
+            projectCwd: effectiveProjectCwd,
+            contractId: `skill-gate:${skill.slug}`,
+            homeDir: ctx.homeDir,
+            vigilRoot: ctx.pathOpts.vigilRoot,
+          });
+          if (removeRes.ok) {
+            legacyPolicyPath = removeRes.policyPath;
+          }
+        } catch {
+          // Best-effort cleanup for legacy skill-gate contracts
         }
-        nextPaths.add(upsertRes.policyPath);
       }
 
       if (row !== undefined) {
+        const filtered = existingTargetPaths.filter(
+          (p) => p.trim().length > 0 && p !== legacyPolicyPath,
+        );
+        const nextPaths = filtered.includes(updatedSkill.skillMdPath)
+          ? filtered
+          : [updatedSkill.skillMdPath, ...filtered];
         db.prepare(
           "UPDATE assets SET target_paths_json = ?, status = 'active' WHERE asset_id = ?",
-        ).run(JSON.stringify([...nextPaths]), matchedAssetId);
+        ).run(JSON.stringify(nextPaths), matchedAssetId);
       }
 
       return {

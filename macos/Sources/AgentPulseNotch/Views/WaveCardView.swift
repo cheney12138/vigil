@@ -88,9 +88,6 @@ struct WaveCard: View {
     @State private var isProgressExpanded = false
     /// 结构化任务清单默认折叠（标题行已展示当前进行中步骤）。
     @State private var planStepsExpanded = false
-    /// 当前波次正在请求 DeepSeek AI 解读。
-    @State private var isDiagnosingThisWave = false
-    @State private var diagnosisResetTask: Task<Void, Never>?
     /// 当前选中展开内联 Git Diff 的文件路径。
     @State private var selectedDiffPath: String?
     private enum InlineInputField: Hashable {
@@ -230,7 +227,11 @@ struct WaveCard: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(statusTint)
-        case .executingTool, .thinking, .compacting, .running,
+        case .thinking:
+            VigilBrainIcon(size: 13, color: statusTint)
+        case .executingTool:
+            VigilBashIcon(size: 13, color: statusTint)
+        case .compacting, .running,
              .waitingUser, .sandboxBlocked, .unverifiedMutation, .llmSilentStop, .aborted:
             Circle()
                 .fill(statusTint)
@@ -617,7 +618,7 @@ struct WaveCard: View {
         (codeChanges ?? []).filter { change in
             let lowered = change.path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !lowered.isEmpty else { return false }
-            if lowered.contains("/tmp/") || lowered.hasPrefix("/tmp") || lowered.hasPrefix("/private/tmp") {
+            if WaveCodeChangesSection.isTemporaryPath(lowered) {
                 return false
             }
             let ext = lowered.split(separator: ".").last.map(String.init) ?? ""
@@ -711,11 +712,6 @@ struct WaveCard: View {
     var body: some View {
         let changes = sourceChanges
         let steps = allTimelineSteps
-        let canDiagnose = wave.hasRealAiNarrative
-            || !changes.isEmpty
-            || !steps.isEmpty
-            || wave.actionCount >= 1
-        let narrativeFingerprint = "\(wave.hasRealAiNarrative)|\(wave.summary.count)|\(wave.decisionNote?.count ?? 0)"
 
         let planSteps = wave.planSteps ?? []
         let isPlanInProgress = planSteps.contains(where: \.isInProgress)
@@ -741,16 +737,15 @@ struct WaveCard: View {
 
         let activeTopology = WaveSubtasksSection.activeTopology(for: wave)
 
-        let cardSurface = VStack(alignment: .leading, spacing: 12) {
+        let cardSurface = VStack(alignment: .leading, spacing: 8) {
             if isShowingTopologyDrilldown, let activeTopology {
                 topologyDrilldownCardView(activeTopology)
                     .transition(.opacity)
             } else {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
                     mainCardContent(
                         changes: changes,
                         steps: steps,
-                        canDiagnose: canDiagnose,
                         planSteps: planSteps,
                         isLiveOrActivePlan: isLiveOrActivePlan,
                         hasSubtasks: hasSubtasks,
@@ -764,7 +759,7 @@ struct WaveCard: View {
                 .transition(.opacity)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .clipped()
@@ -774,32 +769,16 @@ struct WaveCard: View {
         )
 
         return applyDisclosureLifecycleModifiers(
-            applySteeringLifecycleModifiers(
-                cardSurface,
-                narrativeFingerprint: narrativeFingerprint
-            )
+            applySteeringLifecycleModifiers(cardSurface)
         )
     }
 
     @ViewBuilder
     private func applySteeringLifecycleModifiers<Content: View>(
-        _ content: Content,
-        narrativeFingerprint: String
+        _ content: Content
     ) -> some View {
         content
-            .onChange(of: narrativeFingerprint) { _, _ in
-                if isDiagnosingThisWave {
-                    diagnosisResetTask?.cancel()
-                    diagnosisResetTask = nil
-                    isDiagnosingThisWave = false
-                }
-            }
             .onChange(of: wave.isRunning) { _, running in
-                if running, isDiagnosingThisWave {
-                    diagnosisResetTask?.cancel()
-                    diagnosisResetTask = nil
-                    isDiagnosingThisWave = false
-                }
                 if running {
                     isEditingFollowUpComment = false
                     followUpCommentText = ""
@@ -931,8 +910,6 @@ struct WaveCard: View {
                 clearFollowUpCommentAttachments(deleteManagedTempFiles: true)
                 focusedInlineField = nil
                 store.setInlineInputActive(id: "headless-\(wave.id)", active: false)
-                diagnosisResetTask?.cancel()
-                diagnosisResetTask = nil
             }
     }
 
@@ -975,7 +952,6 @@ struct WaveCard: View {
     private func mainCardContent(
         changes: [FileChangeSummary],
         steps: [TurnTimelineStep],
-        canDiagnose: Bool,
         planSteps: [PlanStepItem],
         isLiveOrActivePlan: Bool,
         hasSubtasks: Bool,
@@ -989,7 +965,6 @@ struct WaveCard: View {
         headerZone(
             headlineText: headerHeadlineText,
             triggerLine: nil,
-            canDiagnose: canDiagnose,
             embedsReceiptInHeader: embedsReceiptInHeader,
             settledSummaryInHeader: settledSummaryInHeader
         )
@@ -1001,7 +976,7 @@ struct WaveCard: View {
             let pointerEdge: CoachmarkPointerEdge = {
                 switch step {
                 case .mascotNarrate:
-                    return .topLeading(inset: 28)
+                    return .topLeading(inset: 16)
                 case .jumpToHost:
                     return .topLeading(inset: 168)
                 case .keyboardShortcuts:
@@ -1030,10 +1005,12 @@ struct WaveCard: View {
         if !embedsReceiptInHeader {
             deliveryReceiptStrip(embeddedInHeader: false)
         }
+        testTamperingWarningStrip
         flightPeerConflictStrip
         worktreeSettledActionStrip
         worktreeCreatedQuickAccessStrip
         siblingWorktreeOverlapStrip
+        contractConflictStrip
         fileConflictIsolationStrip
         stopAttributionStrip
         unifiedRunningAlertPanel
@@ -1067,13 +1044,7 @@ struct WaveCard: View {
             wave: wave,
             promptText: primaryHeadlineText,
             activeDeliveryReceipt: activeDeliveryReceipt,
-            suppressDeliveryLine: settledSummaryInHeader != nil,
-            isNarrativeDismissed: store.isAiNarrativeDismissed(for: wave),
-            onDismissNarrative: {
-                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                    store.dismissAiNarrative(for: wave)
-                }
-            }
+            suppressDeliveryLine: settledSummaryInHeader != nil
         )
 
         autoCompactReceiptStrip
@@ -1100,9 +1071,8 @@ struct WaveCard: View {
         let settledOrAnimatingVisible = store.isExpanded || store.visualExpanded || store.isAnimatingExpansion
 
         if isLiveOrActivePlan {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 Hairline()
-                    .padding(.bottom, 4)
 
                 WaveTimelineSection(
                     allSteps: steps,
@@ -1124,9 +1094,8 @@ struct WaveCard: View {
             }
         } else {
             let hasSecondaryFoldables = !planSteps.isEmpty || !steps.isEmpty || hasSubtasks
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
                 Hairline()
-                    .padding(.bottom, 6)
 
                 waveCodeChangesSectionView(
                     changes: changes,
@@ -1135,29 +1104,22 @@ struct WaveCard: View {
                     useExternalRework: useExternalRework
                 )
 
-                if !changes.isEmpty && hasSecondaryFoldables {
-                    Hairline()
-                        .padding(.vertical, 4)
-                }
-
                 if hasSecondaryFoldables {
-                    VStack(alignment: .leading, spacing: 5) {
-                        WavePlanStepsSection(
-                            steps: planSteps,
-                            isExpanded: $planStepsExpanded
-                        )
-                        WaveTimelineSection(
-                            allSteps: steps,
-                            isWaveRunning: wave.isRunning,
-                            waveStartedAtMs: wave.startedAt,
-                            liveStepStartedAtMs: liveStepStartedAt,
-                            sourceChanges: changes,
-                            isDrawerVisible: settledOrAnimatingVisible,
-                            defaultCollapsedWhenSettled: true,
-                            isExpanded: $timelineExpanded
-                        )
-                        waveSubtasksSectionView(conflictingSessionIds: conflictingSessionIds)
-                    }
+                    WavePlanStepsSection(
+                        steps: planSteps,
+                        isExpanded: $planStepsExpanded
+                    )
+                    WaveTimelineSection(
+                        allSteps: steps,
+                        isWaveRunning: wave.isRunning,
+                        waveStartedAtMs: wave.startedAt,
+                        liveStepStartedAtMs: liveStepStartedAt,
+                        sourceChanges: changes,
+                        isDrawerVisible: settledOrAnimatingVisible,
+                        defaultCollapsedWhenSettled: true,
+                        isExpanded: $timelineExpanded
+                    )
+                    waveSubtasksSectionView(conflictingSessionIds: conflictingSessionIds)
                 }
             }
         }
@@ -1555,6 +1517,15 @@ struct WaveCard: View {
                         )
                         store.copyToClipboard(handoff, toast: "已撤回并复制交接说明 ✓")
                     }
+                } : nil,
+                onPreviewAnchorDiff: canTriggerCheckpoint ? { anchor in
+                    let projectName = (owningWorkspace?.projectName ?? store.selectedWorkspace?.projectName ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    store.openFlightAnchorDiffPreview(
+                        cwd: workspaceCwd,
+                        projectName: projectName,
+                        anchor: anchor
+                    )
                 } : nil,
                 embeddedInHeader: embeddedInHeader,
                 headerDurationText: embeddedInHeader ? wave.durationSeconds.map(compactDurationText) : nil,
@@ -2447,10 +2418,43 @@ struct WaveCard: View {
         )
     }
 
+    struct HeaderMascotLayoutMetrics: Equatable, Sendable {
+        let layoutWidth: CGFloat
+        let layoutHeight: CGFloat
+        let visualSize: CGFloat
+        let opticalOffsetX: CGFloat
+        let opticalOffsetY: CGFloat
+    }
+
+    /// 玉守情绪件「布局盒」与「视觉渲染尺寸」严格解耦：
+    /// - 4pt/8pt 网格：卡片左缘 `16pt` + 槽宽 `40pt` + 列距 `8pt` = 右侧正文统一落在 `x = 64pt`；
+    /// - 布局高锁死 `44pt`（双行态 <= 右侧正文高度，0px 撑高卡片）/ `36pt`（单行态）；
+    /// - 渲染尺寸保持 `56pt / 48pt`，并以 `(-4, -3 / -2)` 补偿 64×64 像素帧四周不对称透明区，
+    ///   让兔身视觉中心锚在 `x = 32pt`、左缘贴齐 `x = 16pt` 轴线，耳尖/脚底安全借用卡片 `12pt` 纵留白且永不裁切。
+    nonisolated static func headerMascotMetrics(
+        hasSecondaryHeaderContent: Bool
+    ) -> HeaderMascotLayoutMetrics {
+        if hasSecondaryHeaderContent {
+            return HeaderMascotLayoutMetrics(
+                layoutWidth: 40,
+                layoutHeight: 44,
+                visualSize: 56,
+                opticalOffsetX: -4,
+                opticalOffsetY: -3
+            )
+        }
+        return HeaderMascotLayoutMetrics(
+            layoutWidth: 40,
+            layoutHeight: 36,
+            visualSize: 48,
+            opticalOffsetX: -4,
+            opticalOffsetY: -2
+        )
+    }
+
     private func headerZone(
         headlineText: String?,
         triggerLine: String?,
-        canDiagnose: Bool,
         embedsReceiptInHeader: Bool,
         settledSummaryInHeader: String?
     ) -> some View {
@@ -2458,11 +2462,13 @@ struct WaveCard: View {
         let hasSecondaryHeaderContent = headlineText != nil
             || hasVisibleExternalTaskHeaderBadges
             || embedsReceiptInHeader
-        let mascotSize: CGFloat = hasSecondaryHeaderContent ? 48 : 44
+        let mascotMetrics = Self.headerMascotMetrics(
+            hasSecondaryHeaderContent: hasSecondaryHeaderContent
+        )
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 12) {
-                mascotNarrateButton(size: mascotSize, canDiagnose: canDiagnose)
+            HStack(alignment: .center, spacing: 8) {
+                mascotNarrateButton(metrics: mascotMetrics)
 
                 VStack(alignment: .leading, spacing: 4) {
                     if let task = wave.externalTask, let headlineText {
@@ -2635,15 +2641,6 @@ struct WaveCard: View {
 
                 liveTelemetryLabel
 
-                if isDiagnosingThisWave {
-                    Text("解读中…")
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.sky.opacity(0.88))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .transition(.opacity)
-                }
-
                 Spacer(minLength: 4)
             }
         }
@@ -2707,15 +2704,6 @@ struct WaveCard: View {
 
                 liveTelemetryLabel
 
-                if isDiagnosingThisWave {
-                    Text("解读中…")
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.sky.opacity(0.88))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .transition(.opacity)
-                }
-
                 if shouldShowInlinePulseMonitor {
                     WaveInlinePulseMonitorView(
                         wave: wave,
@@ -2765,15 +2753,6 @@ struct WaveCard: View {
 
                 liveTelemetryLabel
 
-                if isDiagnosingThisWave {
-                    Text("解读中…")
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.sky.opacity(0.88))
-                        .lineLimit(1)
-                        .fixedSize()
-                        .transition(.opacity)
-                }
-
                 Spacer(minLength: 8)
 
                 if !Self.shouldShowStatusTextLabel(for: statusKind), let duration = wave.durationSeconds {
@@ -2790,7 +2769,6 @@ struct WaveCard: View {
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-        .animation(reduceMotion ? nil : NotchMotion.stateChange, value: isDiagnosingThisWave)
     }
 
     @ViewBuilder
@@ -2818,28 +2796,20 @@ struct WaveCard: View {
         }
     }
 
-    private var canDiagnoseCurrentWave: Bool {
-        wave.hasRealAiNarrative
-            || !sourceChanges.isEmpty
-            || !allTimelineSteps.isEmpty
-            || wave.actionCount >= 1
+    static func shouldShowMoreActionsTrigger(for wave: WorkWave) -> Bool {
+        shouldShowUnifiedLiveSteeringTriggers(for: wave)
     }
 
-    static func shouldShowMoreActionsTrigger(for wave: WorkWave, canDiagnose: Bool) -> Bool {
-        shouldShowUnifiedLiveSteeringTriggers(for: wave) || canDiagnose
-    }
-
-    private func mascotNarrateButton(size: CGFloat, canDiagnose: Bool) -> some View {
+    private func mascotNarrateButton(metrics: HeaderMascotLayoutMetrics) -> some View {
         InteractiveMascotFocusButton(
             agentType: headerAgentType,
-            isProcessing: wave.isRunning || isDiagnosingThisWave,
+            isProcessing: wave.isRunning,
             isVisible: store.isExpanded,
-            size: size,
+            metrics: metrics,
             isExternalTask: wave.isHeadlessOrchestrated,
-            isDiagnosing: isDiagnosingThisWave,
             onFocusHost: focusWaveHostFromMascot
         )
-        .contextMenu { mascotContextMenu(canDiagnose: canDiagnose) }
+        .contextMenu { mascotContextMenu() }
     }
 
     private func focusWaveHostFromMascot() {
@@ -2850,20 +2820,11 @@ struct WaveCard: View {
     }
 
     @ViewBuilder
-    private func mascotContextMenu(canDiagnose: Bool) -> some View {
+    private func mascotContextMenu() -> some View {
         Button {
             focusWaveHostFromMascot()
         } label: {
             Label(wave.isHeadlessOrchestrated ? "打开外部任务 ↗" : "跳回原窗口 ↗", systemImage: "arrow.up.forward")
-        }
-
-        if canDiagnose {
-            Button {
-                triggerWaveDiagnosis()
-            } label: {
-                Label(wave.hasRealAiNarrative ? "重新生成 AI 解读" : "按需 AI 解读", systemImage: "doc.text.magnifyingglass")
-            }
-            .disabled(isDiagnosingThisWave)
         }
     }
 
@@ -3133,9 +3094,13 @@ struct WaveCard: View {
                     .lineLimit(1)
                     .fixedSize()
             } else if let compactLiveLabel {
-                Circle()
-                    .fill(isWaitingUserForWave ? PulsePalette.amber : tint)
-                    .frame(width: 6, height: 6)
+                if !isWaitingUserForWave && (statusKind == .thinking || statusKind == .executingTool) {
+                    statusIndicatorGlyph
+                } else {
+                    Circle()
+                        .fill(isWaitingUserForWave ? PulsePalette.amber : tint)
+                        .frame(width: 6, height: 6)
+                }
 
                 Text(compactLiveLabel)
                     .font(NotchTypography.rowPrimary)
@@ -3380,28 +3345,6 @@ struct WaveCard: View {
         }
     }
 
-    private func triggerWaveDiagnosis() {
-        guard !isDiagnosingThisWave else { return }
-        store.clearDismissedAiNarrative(for: wave.id)
-        isDiagnosingThisWave = true
-        if wave.workers.isEmpty {
-            store.requestDiagnose(sessionId: wave.primarySessionId, turnId: wave.primaryTurnId)
-        } else {
-            for worker in wave.workers {
-                store.requestDiagnose(sessionId: worker.sessionId, turnId: worker.turnId)
-            }
-        }
-        if store.activeOnboardingStep == .jumpToHost {
-            store.advanceOnboardingStep()
-        }
-        diagnosisResetTask?.cancel()
-        diagnosisResetTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(6))
-            guard !Task.isCancelled else { return }
-            isDiagnosingThisWave = false
-        }
-    }
-
     // MARK: - Phase 5 (S4) / 6A: Unified Live Steering & Headless Controls
 
     private var steeringWorkspaceCwd: String {
@@ -3598,6 +3541,91 @@ struct WaveCard: View {
         let overlaps = owningWorkspace?.siblingWorktreeOverlaps ?? wave.siblingWorktreeOverlaps ?? []
         if !overlaps.isEmpty {
             SiblingWorktreeOverlapBanner(overlaps: overlaps)
+        }
+    }
+
+    @ViewBuilder
+    private var contractConflictStrip: some View {
+        let workspaceConflicts = owningWorkspace?.contractConflicts ?? []
+        let conflicts = workspaceConflicts.isEmpty ? (wave.contractConflicts ?? []) : workspaceConflicts
+        if !conflicts.isEmpty {
+            ContractConflictBanner(
+                conflicts: conflicts,
+                onCopySyncPrompt: { prompt in
+                    store.copyToClipboard(prompt, toast: "接口同步提示已复制 ✓")
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var testTamperingWarningStrip: some View {
+        if !wave.isRunning {
+            let weakenedFindings = (wave.silentRisk?.findings ?? []).filter {
+                $0.code == "test_assertion_weakened"
+            }
+            if let summary = Self.testTamperingWarningSummary(for: weakenedFindings) {
+                let hasHigh = weakenedFindings.contains(where: \.isHigh)
+                let tint = hasHigh ? PulsePalette.coral : PulsePalette.warn
+                let fixPrompt = hasSettledDeliveryReceipt
+                    ? nil
+                    : SilentRiskFixPromptBuilder.build(findings: weakenedFindings, waveTitle: wave.title)
+
+                HStack(alignment: .center, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(tint)
+
+                    Text(summary)
+                        .font(NotchTypography.rowSecondary)
+                        .monospacedDigit()
+                        .lineSpacing(2)
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if let fixPrompt {
+                        Button {
+                            store.copyToClipboard(fixPrompt, toast: "代码隐患修复指令已复制 ✓")
+                            Self.recordCopySteering(
+                                for: wave,
+                                in: store,
+                                workspaceCwd: owningWorkspace?.cwd,
+                                workspaceProjectName: owningWorkspace?.projectName,
+                                prompt: fixPrompt
+                            )
+                        } label: {
+                            Text("复制修复指令")
+                                .font(NotchTypography.microBadge)
+                                .foregroundStyle(tint)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(tint.opacity(0.14))
+                                )
+                                .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help("复制测试断言弱化修复指令")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(tint.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(tint.opacity(0.24), lineWidth: 1)
+                )
+            }
         }
     }
 
@@ -4001,25 +4029,19 @@ struct WaveCard: View {
         return conflicts
     }
 
-    /// 统一波次右置极轻中性三点触发器：运行中支持任务干预（插话纠偏 / 暂停下一步），任意有动作波次均支持按需 AI 解读。
+    /// 统一波次右置极轻中性三点触发器：运行中支持任务干预（插话纠偏 / 暂停下一步）；已结束或不可干预时隐藏。
     @ViewBuilder
     private var interactiveSteeringInlineTriggers: some View {
-        let canLiveSteer = Self.shouldShowUnifiedLiveSteeringTriggers(for: wave)
-        let canDiagnose = canDiagnoseCurrentWave
-        if Self.shouldShowMoreActionsTrigger(for: wave, canDiagnose: canDiagnose) {
+        if Self.shouldShowMoreActionsTrigger(for: wave) {
             let workspaceCwd = steeringWorkspaceCwd
-            let isSteeringBusy = canLiveSteer && !workspaceCwd.isEmpty && store.isSteeringBusy(cwd: workspaceCwd, sessionId: steeringSessionId)
-            let isBusy = isSteeringBusy || isDiagnosingThisWave
+            let isSteeringBusy = !workspaceCwd.isEmpty && store.isSteeringBusy(cwd: workspaceCwd, sessionId: steeringSessionId)
             let isActive = isSteeringMenuExpanded || isEditingSoftSteering || isConfirmingHardBrake
-            let helpText = canLiveSteer
-                ? "更多操作（插话纠偏、暂停下一步、按需 AI 解读）"
-                : "更多操作（按需 AI 解读）"
 
             SubtleHeaderIconButton(
                 systemName: "ellipsis",
                 isActive: isActive,
-                isBusy: isBusy,
-                helpText: helpText,
+                isBusy: isSteeringBusy,
+                helpText: "更多操作（插话纠偏、暂停下一步）",
                 accessibilityLabel: "更多任务操作"
             ) {
                 withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
@@ -4034,8 +4056,8 @@ struct WaveCard: View {
                     }
                 }
             }
-            .disabled(!canDiagnose && (workspaceCwd.isEmpty || isSteeringBusy))
-            .opacity((!canDiagnose && (workspaceCwd.isEmpty || isSteeringBusy)) ? 0.5 : 1.0)
+            .disabled(workspaceCwd.isEmpty || isSteeringBusy)
+            .opacity((workspaceCwd.isEmpty || isSteeringBusy) ? 0.5 : 1.0)
         }
     }
 
@@ -4453,7 +4475,6 @@ struct WaveCard: View {
         let resolvedSessionId = steeringSessionId
         let isBusy = !workspaceCwd.isEmpty && store.isSteeringBusy(cwd: workspaceCwd, sessionId: resolvedSessionId)
         let canLiveSteer = Self.shouldShowUnifiedLiveSteeringTriggers(for: wave)
-        let canDiagnose = canDiagnoseCurrentWave
 
         if wave.isRunning, let pending = wave.pendingHeadlessSteering {
             VStack(alignment: .leading, spacing: 6) {
@@ -4506,10 +4527,9 @@ struct WaveCard: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.white.opacity(0.04))
             )
-        } else if isSteeringMenuExpanded && Self.shouldShowMoreActionsTrigger(for: wave, canDiagnose: canDiagnose) {
-            let hasVisibleNarrative = wave.hasRealAiNarrative && !store.isAiNarrativeDismissed(for: wave)
+        } else if isSteeringMenuExpanded && Self.shouldShowMoreActionsTrigger(for: wave) {
             HStack(spacing: 6) {
-                Text(canLiveSteer ? "任务操作" : "更多操作")
+                Text("任务操作")
                     .font(NotchTypography.rowSecondary)
                     .foregroundStyle(PulsePalette.metaText)
                     .fixedSize()
@@ -4552,46 +4572,6 @@ struct WaveCard: View {
                     }
                     .disabled(workspaceCwd.isEmpty || isBusy)
                     .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
-                }
-
-                if canDiagnose {
-                    let diagnoseTitle = isDiagnosingThisWave
-                        ? "解读中…"
-                        : (wave.hasRealAiNarrative ? "重新解读" : "AI 解读")
-                    let diagnoseHelp = wave.isRunning
-                        ? "按需调用外部模型解读当前态势与卡点（不产生新任务）"
-                        : "按需调用外部模型生成验收解读与风险点"
-                    SteeringMenuActionButton(
-                        systemName: "doc.text.magnifyingglass",
-                        title: diagnoseTitle,
-                        hoverForeground: PulsePalette.sky,
-                        hoverFill: PulsePalette.sky.opacity(0.12),
-                        hoverBorder: PulsePalette.sky.opacity(0.24),
-                        helpText: diagnoseHelp
-                    ) {
-                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                            isSteeringMenuExpanded = false
-                        }
-                        triggerWaveDiagnosis()
-                    }
-                    .disabled(isDiagnosingThisWave)
-                    .opacity(isDiagnosingThisWave ? 0.55 : 1.0)
-                }
-
-                if hasVisibleNarrative {
-                    SteeringMenuActionButton(
-                        systemName: "eye.slash",
-                        title: "收起解读",
-                        hoverForeground: PulsePalette.primaryText,
-                        hoverFill: Color.white.opacity(0.11),
-                        hoverBorder: Color.white.opacity(0.16),
-                        helpText: "隐藏当前卡片上的缓存 AI 解读"
-                    ) {
-                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                            store.dismissAiNarrative(for: wave)
-                            isSteeringMenuExpanded = false
-                        }
-                    }
                 }
 
                 Spacer(minLength: 0)
@@ -5069,8 +5049,6 @@ struct WaveCard: View {
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 1)
-                .padding(.bottom, 4)
 
             if canExpand {
                 Button {
@@ -5109,6 +5087,10 @@ struct WaveCard: View {
         }
         let resolvedKind = resolveStatusKind(for: wave)
         guard !isSettledCompletedWave(wave, kind: resolvedKind) else {
+            return nil
+        }
+        // 避免与顶层 UnifiedAlertPanel 叠出两条一模一样的卡住/告警红框
+        guard !shouldShowUnifiedRunningAlerts(for: wave, kind: resolvedKind) else {
             return nil
         }
         _ = (alertBannerFallback, guidanceFallback)
@@ -5192,6 +5174,45 @@ struct WaveCard: View {
 
     // MARK: - ⑤ 实时沉淀微条（v2：低打扰 1 行建议 + 记为门禁/规范 & 不用）
 
+    static func testTamperingWarningSummary(for findings: [SilentRiskFinding]) -> String? {
+        let weakened = findings.filter { $0.code == "test_assertion_weakened" }
+        guard let primary = weakened.first else { return nil }
+
+        let trimmedPath = primary.filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let location: String? = {
+            if !trimmedPath.isEmpty, let line = primary.line, line > 0 {
+                return "\(trimmedPath):\(line)"
+            }
+            if !trimmedPath.isEmpty {
+                return trimmedPath
+            }
+            if let line = primary.line, line > 0 {
+                return "L\(line)"
+            }
+            return nil
+        }()
+        let trimmedDetail = primary.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLabel = primary.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detailPart = !trimmedDetail.isEmpty ? trimmedDetail : trimmedLabel
+
+        let core: String
+        switch (location, detailPart.isEmpty ? nil : detailPart) {
+        case let (.some(loc), .some(detail)):
+            core = "\(loc) · \(detail)"
+        case let (.some(loc), .none):
+            core = loc
+        case let (.none, .some(detail)):
+            core = detail
+        case (.none, .none):
+            return nil
+        }
+
+        if weakened.count > 1 {
+            return "\(core)（共 \(weakened.count) 处）"
+        }
+        return core
+    }
+
     static func rollbackReason(for wave: WorkWave) -> String? {
         let nonEmpty: (String?) -> String? = { raw in
             guard let raw else { return nil }
@@ -5211,6 +5232,9 @@ struct WaveCard: View {
 
         if let silentRisk = wave.silentRisk,
            silentRisk.hasSubstantiveRisk || silentRisk.hasFindings {
+            if let tamperingSummary = testTamperingWarningSummary(for: silentRisk.findings) {
+                return tamperingSummary
+            }
             if let summary = nonEmpty(silentRisk.summary) {
                 return summary
             }
@@ -6025,15 +6049,13 @@ private struct HygieneMicroIconButton: View {
     }
 }
 
-/// 统一无边框裸 3D 手办按钮：左键点击直接切回原窗口（或外部任务页），绝不误触发外部 AI 解读；
-/// 若用户从右上角 `···` 主动发起 AI 解读，仍在底部展示轻量「解读中…」进度胶囊。
+/// 统一无边框裸 3D 手办按钮：左键点击直接切回原窗口（或外部任务页）。
 private struct InteractiveMascotFocusButton: View {
     let agentType: String
     let isProcessing: Bool
     var isVisible: Bool = true
-    let size: CGFloat
+    let metrics: WaveCard.HeaderMascotLayoutMetrics
     let isExternalTask: Bool
-    let isDiagnosing: Bool
     let onFocusHost: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -6041,9 +6063,6 @@ private struct InteractiveMascotFocusButton: View {
     @State private var isHovered = false
 
     private var hintSpec: (icon: String?, text: String)? {
-        if isDiagnosing {
-            return (nil, "解读中…")
-        }
         if isHovered {
             return ("arrow.up.forward", isExternalTask ? "打开任务" : "去原窗口")
         }
@@ -6051,29 +6070,30 @@ private struct InteractiveMascotFocusButton: View {
     }
 
     private var hintColor: Color {
-        if isDiagnosing {
-            return PulsePalette.sky.opacity(0.92)
-        }
-        return Color.white.opacity(0.84)
+        Color.white.opacity(0.84)
     }
 
     private var helpText: String {
         isExternalTask
-            ? "点击打开外部任务页（按需 AI 解读请点右上角 ···）"
-            : "点击切回原窗口（按需 AI 解读请点右上角 ···）"
+            ? "点击打开外部任务页"
+            : "点击切回原窗口"
     }
 
     var body: some View {
         Button {
             onFocusHost()
         } label: {
-            AgentLogoView(
-                agentType: agentType,
-                isProcessing: isProcessing,
-                size: size,
-                isVisible: isVisible && drawerVisible
-            )
-                .frame(width: size, height: size, alignment: .center)
+            Color.clear
+                .frame(width: metrics.layoutWidth, height: metrics.layoutHeight)
+                .overlay(alignment: .center) {
+                    AgentLogoView(
+                        agentType: agentType,
+                        isProcessing: isProcessing,
+                        size: metrics.visualSize,
+                        isVisible: isVisible && drawerVisible
+                    )
+                    .offset(x: metrics.opticalOffsetX, y: metrics.opticalOffsetY)
+                }
                 .overlay(alignment: .bottom) {
                     if let hintSpec {
                         HStack(spacing: 2) {
@@ -6093,12 +6113,11 @@ private struct InteractiveMascotFocusButton: View {
                             Capsule(style: .continuous)
                                 .fill(PulsePalette.elevatedSurface.opacity(0.92))
                         )
-                        .offset(y: 6)
+                        .offset(x: metrics.opticalOffsetX, y: 4)
                         .transition(.opacity)
                         .allowsHitTesting(false)
                     }
                 }
-                .frame(width: size + 4, height: size)
                 .contentShape(Rectangle())
         }
         .buttonStyle(TactileActionButtonStyle())

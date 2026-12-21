@@ -314,6 +314,12 @@ public enum LegacyHygieneAdapter {
 
     private static func formatTokens(_ tokens: Int) -> String {
         let clamped = max(0, tokens)
+        if clamped >= 1_000_000_000 {
+            if clamped % 1_000_000_000 == 0 {
+                return "\(clamped / 1_000_000_000)B"
+            }
+            return String(format: "%.1fB", locale: Locale(identifier: "en_US_POSIX"), Double(clamped) / 1_000_000_000.0)
+        }
         if clamped >= 1_000_000 {
             if clamped % 1_000_000 == 0 {
                 return "\(clamped / 1_000_000)M"

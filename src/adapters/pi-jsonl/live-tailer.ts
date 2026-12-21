@@ -24,6 +24,7 @@ import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
 import { readFileLinesChunked } from '../shared/chunked-file-reader.js';
 import { parsePiSessionJsonl } from './parser.js';
 import type { PiParserOptions } from './parser.js';
+import { isIgnoredPiSessionDirName, isIgnoredPiSessionFileName } from './session-discovery.js';
 
 const PI_AGENT_TYPE = 'pi';
 const DEFAULT_POLL_INTERVAL_MS = 800;
@@ -567,10 +568,12 @@ export class PiLiveTailer implements LiveIngestionPort {
       for (const entry of entries) {
         const fullPath = path.join(dir, entry.name);
         if (entry.isDirectory()) {
-          if (depth < MAX_WALK_DEPTH) await walk(fullPath, depth + 1);
+          if (!isIgnoredPiSessionDirName(entry.name) && depth < MAX_WALK_DEPTH) {
+            await walk(fullPath, depth + 1);
+          }
           continue;
         }
-        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+        if (!entry.isFile() || isIgnoredPiSessionFileName(entry.name)) continue;
         try {
           const info = await stat(fullPath);
           if (info.mtimeMs >= threshold) found.push({ filePath: fullPath, modifiedAt: info.mtimeMs });

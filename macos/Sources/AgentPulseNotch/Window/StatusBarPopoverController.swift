@@ -150,8 +150,10 @@ final class StatusBarPopoverController: NSObject {
     private var currentSettledFrame: NSRect = .zero
     private var presentationGeneration: UInt64 = 0
     private var hasPrewarmed: Bool = false
+    private var hasValidShadowCache: Bool = false
     private var prewarmDismissTask: Task<Void, Never>?
     private var needsShadowInvalidationOnOpenEnd: Bool = false
+    private var pendingResourceSamplingAfterOpen: Bool = false
 
     private var activeAnimation: WindowAnimationKind?
     private var animationStartTimestamp: CFTimeInterval?
@@ -347,6 +349,8 @@ final class StatusBarPopoverController: NSObject {
         targetPanel.setFrame(warmupFrame, display: true)
         targetPanel.orderFrontRegardless()
         targetPanel.displayIfNeeded()
+        targetPanel.invalidateShadow()
+        hasValidShadowCache = true
 
         prewarmDismissTask?.cancel()
         prewarmDismissTask = Task { @MainActor [weak self, weak targetPanel] in
@@ -366,10 +370,12 @@ final class StatusBarPopoverController: NSObject {
     }
 
     func show(relativeTo button: NSStatusBarButton) {
+        let wasPrewarmed = hasPrewarmed
         prewarmDismissTask?.cancel()
         prewarmDismissTask = nil
         hasPrewarmed = true
         needsShadowInvalidationOnOpenEnd = false
+        pendingResourceSamplingAfterOpen = false
 
         let targetPanel = ensurePanel()
         let wasClosingVisible: Bool = {
@@ -386,17 +392,15 @@ final class StatusBarPopoverController: NSObject {
         anchorButton = button
         captureAnchor(relativeTo: button, useMouseLocation: !Self.isRunningTests)
 
-        if !Self.isRunningTests {
-            resourceMonitor.startSampling { [weak self] in
-                self?.store.connectedDaemonPid
-            }
-        }
-
-        if let hostingView {
-            hostingView.layoutSubtreeIfNeeded()
-            let fitHeight = hostingView.fittingSize.height
-            if fitHeight >= 200 {
-                measuredContentHeight = fitHeight
+        // 已完成预热且已有合法测量高度时，跳过首帧同步 layoutSubtreeIfNeeded + fittingSize 阻塞；
+        // 若内容高度确有变化，SwiftUI 的 StatusBarPopoverHeightPreferenceKey 会无缝回调同步。
+        if !wasPrewarmed || measuredContentHeight < 200 {
+            if let hostingView {
+                hostingView.layoutSubtreeIfNeeded()
+                let fitHeight = hostingView.fittingSize.height
+                if fitHeight >= 200 {
+                    measuredContentHeight = fitHeight
+                }
             }
         }
 
@@ -430,12 +434,21 @@ final class StatusBarPopoverController: NSObject {
 
             var initialFrame = targetFrame
             initialFrame.origin.y += startOffsetY
+            let sizeChanged = abs(targetPanel.frame.width - initialFrame.width) >= 0.5
+                || abs(targetPanel.frame.height - initialFrame.height) >= 0.5
+
             targetPanel.alphaValue = startAlpha
-            targetPanel.setFrame(initialFrame, display: true)
-            targetPanel.displayIfNeeded()
-            targetPanel.invalidateShadow()
+            if sizeChanged || !hasValidShadowCache {
+                targetPanel.setFrame(initialFrame, display: false)
+                needsShadowInvalidationOnOpenEnd = true
+            } else {
+                // 尺寸与阴影缓存未变：仅移动窗口原点，避免首帧强制全树 displayIfNeeded + 阴影重算掉帧。
+                targetPanel.setFrameOrigin(initialFrame.origin)
+            }
             targetPanel.orderFrontRegardless()
 
+            // 资源采样延后到入场弹簧落定后启动，杜绝点击瞬间同步 proc_pidinfo 与 @Observable 重绘抢帧。
+            pendingResourceSamplingAfterOpen = true
             startWindowAnimation(
                 on: targetPanel,
                 kind: .opening(startOffsetY: startOffsetY, startAlpha: startAlpha)
@@ -444,7 +457,16 @@ final class StatusBarPopoverController: NSObject {
             targetPanel.alphaValue = 1.0
             targetPanel.setFrame(targetFrame, display: true)
             targetPanel.invalidateShadow()
+            hasValidShadowCache = true
             targetPanel.orderFrontRegardless()
+            startResourceMonitoringIfShown()
+        }
+    }
+
+    private func startResourceMonitoringIfShown() {
+        guard isShown, !Self.isRunningTests else { return }
+        resourceMonitor.startSampling { [weak self] in
+            self?.store.connectedDaemonPid
         }
     }
 
@@ -454,6 +476,7 @@ final class StatusBarPopoverController: NSObject {
         presentationGeneration &+= 1
         let generation = presentationGeneration
 
+        pendingResourceSamplingAfterOpen = false
         resourceMonitor.stopSampling()
         removeDismissMonitors()
         anchorButton?.highlight(false)
@@ -546,8 +569,14 @@ final class StatusBarPopoverController: NSObject {
                 if needsShadowInvalidationOnOpenEnd {
                     needsShadowInvalidationOnOpenEnd = false
                     panel.invalidateShadow()
+                    hasValidShadowCache = true
                 }
+                let shouldStartSampling = pendingResourceSamplingAfterOpen
+                pendingResourceSamplingAfterOpen = false
                 stopWindowAnimation()
+                if shouldStartSampling {
+                    startResourceMonitoringIfShown()
+                }
             }
 
         case .closing(let startOffsetY, let startAlpha, let generation):

@@ -462,26 +462,66 @@ function isGhosttyHost(terminal: TerminalRoutingHint | undefined, focus: ClientF
   );
 }
 
+function buildParentBySessionId(
+  activeSessions: readonly ActiveSessionRef[],
+): ReadonlyMap<string, string> {
+  const parentBySessionId = new Map<string, string>();
+  for (const session of activeSessions) {
+    const sid = nonEmpty(session.sessionId);
+    const pid = nonEmpty(session.parentSessionId);
+    if (sid !== undefined && pid !== undefined && sid !== pid) {
+      parentBySessionId.set(sid, pid);
+    }
+  }
+  return parentBySessionId;
+}
+
+function isSessionOrAncestorMounted(
+  sessionId: string,
+  mountedSet: ReadonlySet<string>,
+  parentBySessionId: ReadonlyMap<string, string>,
+  agentId?: string,
+): boolean {
+  const startIds = [nonEmpty(sessionId), nonEmpty(agentId)].filter(
+    (id): id is string => id !== undefined,
+  );
+  for (const startId of startIds) {
+    let current: string | undefined = startId;
+    const visited = new Set<string>();
+    for (let depth = 0; depth <= 6 && current !== undefined; depth += 1) {
+      if (mountedSet.has(current)) {
+        return true;
+      }
+      if (visited.has(current)) {
+        break;
+      }
+      visited.add(current);
+      current = parentBySessionId.get(current);
+    }
+  }
+  return false;
+}
+
 function countDistinctActiveMainSessions(
   activeSessions: readonly ActiveSessionRef[],
   requestSessionId: string,
   predicate: (session: ActiveSessionRef) => boolean,
 ): number {
   const ids = new Set<string>();
-  let requestIsKnownSubagent = false;
+  const activeMainIds = new Set<string>();
+  const parentBySessionId = buildParentBySessionId(activeSessions);
 
   for (const session of activeSessions) {
-    if (session.sessionId === requestSessionId && nonEmpty(session.parentSessionId) !== undefined) {
-      requestIsKnownSubagent = true;
-    }
     if (!session.isActive) continue;
     if (nonEmpty(session.parentSessionId) !== undefined) continue;
     if (predicate(session)) {
       ids.add(session.sessionId);
+      activeMainIds.add(session.sessionId);
     }
   }
 
-  if (!requestIsKnownSubagent) {
+  // 仅当请求者没有活跃的根主会话祖先时，才将其自身计入去重主会话集合
+  if (!isSessionOrAncestorMounted(requestSessionId, activeMainIds, parentBySessionId)) {
     ids.add(requestSessionId);
   }
   return ids.size;
@@ -523,19 +563,24 @@ export async function evaluateForegroundDeferral(
   }
 
   if (
-    request.origin === 'vigil_policy_hook' ||
-    request.presentationMode === 'policy_gate' ||
-    (request.reason !== undefined &&
-      /【(?:仓库|全局|项目)(?:门禁|红线)/u.test(request.reason))
-  ) {
-    return { defer: false, reason: 'explicit_policy_guard' };
-  }
-
-  if (
     isHeadlessOrchestratedWorkdir(request.cwd) ||
     (process.env['VIGIL_DISABLE_MULTICA_ADAPTER'] !== '1' && isMulticaHeadlessWorkdir(request.cwd))
   ) {
     return { defer: false, reason: 'headless_orchestrated_workdir' };
+  }
+
+  const agent = request.agentType.trim().toLowerCase();
+
+  // Antigravity 在 fallback_native 时会返回 `{ decision: 'ask' }` 由原生面板接管询问；
+  // 其他宿主（如 Pi）fallback_native 会静默放行，因此非 AGY 宿主的策略门禁绝不退让。
+  if (
+    agent !== 'antigravity' &&
+    (request.origin === 'vigil_policy_hook' ||
+      request.presentationMode === 'policy_gate' ||
+      (request.reason !== undefined &&
+        /【(?:仓库|全局|项目)(?:门禁|红线)/u.test(request.reason)))
+  ) {
+    return { defer: false, reason: 'explicit_policy_guard' };
   }
 
   const frontBundle = nonEmpty(focus.frontmostBundleId)?.toLowerCase() ?? '';
@@ -544,7 +589,6 @@ export async function evaluateForegroundDeferral(
     return { defer: false, reason: 'unknown_frontmost' };
   }
 
-  const agent = request.agentType.trim().toLowerCase();
   const hasTermWindowHint = hasTerminalWindowHint(request.terminal);
   const termBundleIsDesktopGui = isDesktopGuiBundleId(request.terminal?.termBundleId);
   const hasTty = nonEmpty(request.terminal?.tty) !== undefined;
@@ -560,7 +604,16 @@ export async function evaluateForegroundDeferral(
 
     const mounted = focus.mountedAntigravitySessionIds;
     if (mounted !== undefined && mounted.length > 0) {
-      if (mounted.includes(request.sessionId)) {
+      const mountedSet = new Set(mounted);
+      const parentBySessionId = buildParentBySessionId(activeSessions);
+      if (
+        isSessionOrAncestorMounted(
+          request.sessionId,
+          mountedSet,
+          parentBySessionId,
+          request.agentId,
+        )
+      ) {
         return { defer: true, reason: 'antigravity_mounted_panel' };
       }
       return { defer: false, reason: 'antigravity_other_panel' };

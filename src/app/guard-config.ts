@@ -56,10 +56,22 @@ const NON_RM_DANGEROUS_PATTERNS: readonly RegExp[] = [
   /\bchmod\s+(?:-[A-Za-z-]+\s+)*(?:0?777)\b/,
   /\bchown\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*R\b/,
   /\bgit\s+push\b[^\n]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)/,
-  /\bgit\s+reset\b[^\n]*--hard\b/,
+  /\bgit(?:\s+-C\s+\S+)?\s+reset\b[^\n]*--hard\b/,
+  /\bgit(?:\s+-C\s+\S+)?\s+checkout\b[^\n]*\s--\s+\S/,
+  /\bgit(?:\s+-C\s+\S+)?\s+restore\b(?![^\n]*(?:--staged\b|-S\b))/,
+  /\bgit(?:\s+-C\s+\S+)?\s+clean\b[^\n]*(?:-[a-zA-Z]*f|--force\b)/,
   /\bmkfs(?:\.[A-Za-z0-9]+)?\b/,
   /\bdd\s+[^\n]*\bif=/,
-  /\bkill\s+(?:-\S+\s+)*-9\b/,
+  /\bkill\s+(?:-\S+\s+)*(?:-9|-s\s*(?:9|KILL|SIGKILL)|-(?:SIG)?KILL)\b/,
+  /\bpkill\b[^\n]*(?:-9\b|-(?:SIG)?KILL\b|--signal(?:=|\s+)(?:9|(?:SIG)?KILL)\b)/,
+  /\bkillall\b/,
+];
+
+const DESTRUCTIVE_GIT_WORKTREE_PATTERNS: readonly RegExp[] = [
+  /\bgit(?:\s+-C\s+\S+)?\s+reset\b[^\n]*--hard\b/,
+  /\bgit(?:\s+-C\s+\S+)?\s+checkout\b[^\n]*\s--\s+\S/,
+  /\bgit(?:\s+-C\s+\S+)?\s+restore\b(?![^\n]*(?:--staged\b|-S\b))/,
+  /\bgit(?:\s+-C\s+\S+)?\s+clean\b[^\n]*(?:-[a-zA-Z]*f|--force\b)/,
 ];
 
 const RECURSIVE_RM_PATTERN = /\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/;
@@ -84,6 +96,19 @@ export function isDangerousCommand(command: string): boolean {
   const scanSurface = buildCommandGuardScanSurface(trimmed);
   if (scanSurface.length === 0) return false;
   return DANGEROUS_COMMAND_PATTERNS.some((pattern) => pattern.test(scanSurface));
+}
+
+/**
+ * 判断命令是否属于破坏性 Git 工作区还原操作（`git reset --hard` / `git checkout -- <path>` /
+ * 非 `--staged` 的 `git restore` / `git clean -f`），供上层触发 `requiresSafetyCheckpoint` 自动快照。
+ */
+export function isDestructiveGitWorktreeCommand(command: string): boolean {
+  if (typeof command !== 'string') return false;
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return false;
+  const scanSurface = buildCommandGuardScanSurface(trimmed);
+  if (scanSurface.length === 0) return false;
+  return DESTRUCTIVE_GIT_WORKTREE_PATTERNS.some((pattern) => pattern.test(scanSurface));
 }
 
 /**

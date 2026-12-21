@@ -655,4 +655,47 @@ describe('probeEntriesForCommand · 子树汇总 CPU 与打包工具识别', () 
     });
     expect(result.verdict).toBe('running');
   });
+
+  it('链式命令含 F=$(git status --short | ...) 与 for/do npx max-app build 时命中运行中的 node .../max-app build 为 active_build_tree，绝不误匹配 sleeping status 进程', () => {
+    const chainedCommand = [
+      'cd /Users/dev/train_mrn_app',
+      "&& F=$(git status --short | awk '{print $2}' | tr '\\n' ' ');",
+      'npx eslint --fix $F >/dev/null 2>&1;',
+      'npx tsc --noEmit -p . > /tmp/tsc.log 2>&1;',
+      'for e in grabticket-detail traffic-grabticket; do entryName=$e npx max-app build 2>&1 | grep -cE "zip 编译完成"; done',
+    ].join(' ');
+
+    const entries: PsProcessEntry[] = [
+      {
+        pid: 9501,
+        ppid: 1,
+        cpuPercent: 0.0,
+        state: 'S',
+        command: 'python3 /opt/helper/background-monitor.py --status',
+      },
+      {
+        pid: 9502,
+        ppid: 1,
+        cpuPercent: 0.0,
+        state: 'S',
+        command: 'git status --short',
+      },
+      {
+        pid: 9503,
+        ppid: 1,
+        cpuPercent: 18.4,
+        state: 'R',
+        command: 'node /Users/dev/train_mrn_app/node_modules/.bin/max-app build',
+      },
+    ];
+
+    const result = probeEntriesForCommand(entries, {
+      command: chainedCommand,
+      commandKey: 'npx max-app build',
+      cwd: '/Users/dev/train_mrn_app',
+    });
+
+    expect(result.verdict).toBe('active_build_tree');
+    expect(result.pid).toBe(9503);
+  });
 });

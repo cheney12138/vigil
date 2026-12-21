@@ -42,11 +42,11 @@ const FULL_STEERING_AGENTS: ReadonlySet<string> = new Set([
   'codex',
   'pi',
   'pi-agent',
+  'antigravity',
+  'agy',
 ]);
 
 const HARD_BRAKE_ONLY_AGENTS: ReadonlySet<string> = new Set([
-  'antigravity',
-  'agy',
   'copilot',
   'copilot-cli',
 ]);

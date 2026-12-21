@@ -595,9 +595,9 @@ describe('LLM Config IPC & LiveDaemon Hot-Reload', () => {
       'session ingested before hot-reload',
     );
 
-    // 2) 热重载前：requestDiagnose 与 asset_ai_review 走 V1
+    // 2) 热重载前：asset_ai_review 走 V1；requestDiagnose 因旁路点评已下线保持 0 调用
     await daemon.requestDiagnose(sessionId);
-    expect(diagnoseV1).toHaveBeenCalledTimes(1);
+    expect(diagnoseV1).toHaveBeenCalledTimes(0);
     expect(diagnoseV2).toHaveBeenCalledTimes(0);
 
     const reviewRes1 = await daemon.handleAssetAiReview({
@@ -634,14 +634,22 @@ describe('LLM Config IPC & LiveDaemon Hot-Reload', () => {
       'hot-reload save result',
     );
 
-    // 4) 热重载后：同一个既有会话再次触发 request_diagnose 与 asset_ai_review/refine，全部立即路由到 V2
+    // 4) 热重载后：request_diagnose 安全 ack 且仍不触发旁路点评；asset_ai_review/refine 立即路由到 V2
     expect(client.send({ type: 'request_diagnose', sessionId })).toBe(true);
-    await waitFor(() => (diagnoseV2.mock.calls.length === 1 ? true : undefined), 'diagnoseV2 called');
-    expect(diagnoseV1).toHaveBeenCalledTimes(1);
+    const diagAck = await waitFor(
+      () =>
+        received.find(
+          (m): m is Extract<IpcServerMessage, { type: 'ack' }> =>
+            m.type === 'ack' && m.requestType === 'request_diagnose',
+        ),
+      'request_diagnose acked without bypass LLM call',
+    );
+    expect(diagAck.ok).toBe(true);
+    expect(diagnoseV1).toHaveBeenCalledTimes(0);
+    expect(diagnoseV2).toHaveBeenCalledTimes(0);
 
     const updatedSession = daemon.getSnapshots().find((s) => s.sessionId === sessionId);
-    const annotations = updatedSession?.projection.annotations ?? [];
-    expect(annotations.some((ann) => ann.oneLineSummary === '由 V2 模型实时生成')).toBe(true);
+    expect(updatedSession?.projection.annotations ?? []).toHaveLength(0);
 
     expect(
       client.send({

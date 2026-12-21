@@ -122,7 +122,10 @@ enum LlmUsageAuditHelper {
         if count < 1_000_000 {
             return String(format: "%.1fk", Double(count) / 1_000.0)
         }
-        return String(format: "%.2fM", Double(count) / 1_000_000.0)
+        if count < 1_000_000_000 {
+            return String(format: "%.1fM", Double(count) / 1_000_000.0)
+        }
+        return String(format: "%.1fB", Double(count) / 1_000_000_000.0)
     }
 
     static func formatLatency(_ ms: Int) -> String {
@@ -362,7 +365,7 @@ struct LlmSettingsView: View {
             VigilSettingsRow(
                 title: masterTitle,
                 description: isEnabled ? nil : "已暂停 · 当前仅使用本地规则，不调用外部模型",
-                tooltip: "开启后按用途调用外部或本地模型，用于项目复盘、单条经验解读与异常自动分析（复盘与解读仅在手动点击时调用）。"
+                tooltip: "开启后按用途调用外部或本地模型，用于项目深度复盘、经验蒸馏提取与单条经验复核（仅在主动复盘或蒸馏时调用）。"
             ) {
                 VigilAnimatedToggle(
                     isOn: isEnabled,
@@ -389,10 +392,10 @@ struct LlmSettingsView: View {
             if isEnabled || hasAssignmentChanges {
                 VigilSettingsDivider()
 
-                // Row 2：灵动岛异常解读（行内分配 + 实时测试）
+                // Row 2：默认复盘与蒸馏模型（行内分配 + 实时测试）
                 roleAssignmentBlock(
-                    title: "灵动岛异常解读",
-                    description: "点击任务卡左侧 AI 图标触发，建议选用低延迟模型",
+                    title: "项目深度复盘与经验蒸馏",
+                    description: "用于项目深度复盘与经验蒸馏提取，支持本地或外部模型",
                     testTargetKey: "diagnosis",
                     profileId: $draftDiagnosisProfileId,
                     modelId: $draftDiagnosisModel,
@@ -404,20 +407,16 @@ struct LlmSettingsView: View {
 
                 VigilSettingsDivider()
 
-                dailyAutoDiagnoseQuotaBlock
-
-                VigilSettingsDivider()
-
-                // Row 3：项目复盘与单条经验解读
+                // Row 3：单条经验复核与改写
                 VigilSettingsRow(
-                    title: "项目复盘与经验解读",
+                    title: "单条经验复核与改写",
                     description: shareAssetReviewWithDiagnosis
                         ? "共用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
                         : "独立指定推理模型（仅手动点击时调用）"
                 ) {
                     VigilAnimatedToggle(
                         isOn: shareAssetReviewWithDiagnosis,
-                        accessibilityTitle: "与实时异常诊断共用同一模型",
+                        accessibilityTitle: "与项目深度复盘及经验蒸馏共用同一模型",
                         isDisabled: !store.isConnected || store.isLlmConfigSaving
                     ) { nextValue in
                         shareAssetReviewWithDiagnosis = nextValue
@@ -435,7 +434,7 @@ struct LlmSettingsView: View {
                 if !shareAssetReviewWithDiagnosis {
                     VigilSettingsDivider()
                     roleAssignmentBlock(
-                        title: "独立复盘与解读模型",
+                        title: "独立经验复核模型",
                         description: nil,
                         testTargetKey: "asset_review",
                         profileId: $draftAssetReviewProfileId,
@@ -453,74 +452,6 @@ struct LlmSettingsView: View {
                 }
             }
         }
-    }
-
-    private static let dailyAutoDiagnoseLimitOptions: [(value: Int, label: String)] = [
-        (0, "暂停 (0)"),
-        (20, "20 次"),
-        (40, "40 次（推荐）"),
-        (100, "100 次"),
-        (200, "200 次"),
-    ]
-
-    private var dailyAutoDiagnoseQuotaBlock: some View {
-        let currentLimit = snapshot?.resolvedDailyAutoDiagnoseLimit ?? 40
-        let usedToday = LlmUsageAuditHelper.todayAutoDiagnoseUsedCount(in: store.llmUsageAudit)
-        let isExhausted = currentLimit > 0 && usedToday >= currentLimit
-        let isControlsDisabled = !store.isConnected || store.isLlmConfigSaving
-        let compactStatusText = currentLimit <= 0
-            ? "异常自动分析已暂停 · 今日已用 \(usedToday) 次"
-            : "今日已用 \(usedToday) / \(currentLimit) 次"
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 6) {
-                HStack(alignment: .center, spacing: 4) {
-                    Text("异常自动分析每日上限")
-                        .font(VigilSettingsTypography.rowTitleStrong)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    VigilSettingsInfoTipButton(
-                        text: "仅限制后台自动异常分析的每日次数；达上限后当天自动暂停，次日恢复，不影响手动点击解读与项目复盘。"
-                    )
-                }
-
-                Spacer(minLength: 8)
-
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(
-                            currentLimit <= 0
-                                ? PulsePalette.amber
-                                : (isExhausted ? PulsePalette.amber : PulsePalette.emerald)
-                        )
-                        .frame(width: 5.5, height: 5.5)
-                    Text(compactStatusText)
-                        .font(VigilSettingsTypography.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(
-                            (currentLimit <= 0 || isExhausted)
-                                ? PulsePalette.warn
-                                : VigilSettingsTheme.metaText
-                        )
-                }
-            }
-
-            HStack(spacing: 6) {
-                ForEach(Self.dailyAutoDiagnoseLimitOptions, id: \.value) { option in
-                    VigilFilterPill(
-                        title: option.label,
-                        isSelected: currentLimit == option.value
-                    ) {
-                        lastSaveOrigin = .assignment
-                        store.saveLlmConfig(["dailyAutoDiagnoseLimit": option.value])
-                    }
-                    .disabled(isControlsDisabled)
-                    .opacity(isControlsDisabled ? 0.56 : 1.0)
-                }
-            }
-            .monospacedDigit()
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
     }
 
     @ViewBuilder
@@ -781,7 +712,7 @@ struct LlmSettingsView: View {
         if !resolvedModel.isEmpty {
             return resolvedModel
         }
-        return "当前灵动岛异常解读模型"
+        return "当前复盘与蒸馏模型"
     }
 
     private var unsavedAssignmentBar: some View {
@@ -1484,7 +1415,7 @@ struct LlmSettingsView: View {
                                 Circle()
                                     .fill(PulsePalette.emerald)
                                     .frame(width: 5.5, height: 5.5)
-                                Text("灵动岛异常解读")
+                                Text("默认复盘模型")
                                     .font(VigilSettingsTypography.captionMedium)
                                     .foregroundStyle(PulsePalette.emerald.opacity(0.92))
                             }
@@ -1549,7 +1480,7 @@ struct LlmSettingsView: View {
                             Button("编辑") {
                                 openEditEditor(for: profile)
                             }
-                            Button("设为灵动岛异常解读") {
+                            Button("设为默认复盘模型") {
                                 setAsDiagnosis(profile: profile)
                             }
                             .disabled(!store.isConnected || store.isLlmConfigSaving)
@@ -1577,7 +1508,7 @@ struct LlmSettingsView: View {
                             .opacity((!store.isConnected || store.isLlmConfigTesting) ? 0.56 : 1.0)
                         } else {
                             VigilActionButton(
-                                title: "设为灵动岛异常解读",
+                                title: "设为默认复盘模型",
                                 tone: .neutral
                             ) {
                                 setAsDiagnosis(profile: profile)

@@ -13,14 +13,14 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             [.shadowLoopBreaker, .shadowUnverifiedStop, .shadowEvidenceTamper]
         )
 
-        XCTAssertEqual(metas[0].title, "重复报错止损")
-        XCTAssertEqual(metas[0].subtitle, "未改代码连错 2 次、或改后仍撞同错误 3 次时自动暂停")
+        XCTAssertEqual(metas[0].title, "重复报错死循环刹车")
+        XCTAssertEqual(metas[0].subtitle, "未改代码连错 2 次、或改后仍撞同错 3 次时自动暂停")
 
-        XCTAssertEqual(metas[1].title, "未测完拦截")
-        XCTAssertEqual(metas[1].subtitle, "改完代码没跑编译或测试就结束时，提示补跑一次")
+        XCTAssertEqual(metas[1].title, "未跑验证禁止收工")
+        XCTAssertEqual(metas[1].subtitle, "改完代码没跑编译或测试就结束时，提示补跑一次验证")
 
-        XCTAssertEqual(metas[2].title, "危险改动确认")
-        XCTAssertEqual(metas[2].subtitle, "删测试、跳过检查或大批量改文件前，先备份再确认")
+        XCTAssertEqual(metas[2].title, "防作弊与裁判防篡改")
+        XCTAssertEqual(metas[2].subtitle, "拦删测试、加跳过标记、改裁判配置或 --no-verify，确认前先备份")
 
         let forbiddenTerms = [
             "shadow_loop_breaker",
@@ -48,15 +48,13 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             XCTAssertLessThanOrEqual(meta.title.count, 10)
             XCTAssertFalse(meta.subtitle.isEmpty)
             let nonWhitespaceSubtitleCount = meta.subtitle.filter { !$0.isWhitespace }.count
-            XCTAssertLessThanOrEqual(nonWhitespaceSubtitleCount, 30)
+            XCTAssertLessThanOrEqual(nonWhitespaceSubtitleCount, 40)
             XCTAssertFalse(meta.tooltip.isEmpty)
 
             for term in forbiddenTerms {
                 XCTAssertFalse(meta.title.localizedCaseInsensitiveContains(term))
                 XCTAssertFalse(meta.subtitle.localizedCaseInsensitiveContains(term))
-                if meta.ruleId != .shadowLoopBreaker || term != "拦停" {
-                    XCTAssertFalse(meta.tooltip.localizedCaseInsensitiveContains(term))
-                }
+                XCTAssertFalse(meta.tooltip.localizedCaseInsensitiveContains(term))
             }
         }
     }
@@ -68,7 +66,7 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         XCTAssertEqual(allShadow.shadowEvidenceTamper, .shadow)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowLoopBreaker, .softBlock)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowUnverifiedStop, .shadow)
-        XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowEvidenceTamper, .shadow)
+        XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowEvidenceTamper, .softBlock)
         XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allShadow), "全部仅记录")
         XCTAssertEqual(ImmuneGraduationPresentation.modeLabel(.shadow), "仅记录")
         XCTAssertEqual(ImmuneGraduationPresentation.modeLabel(.softBlock), "开启拦截")
@@ -179,12 +177,19 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         XCTAssertEqual(
             ImmuneGraduationPresentation.scorecardText(
                 mode: .softBlock,
+                stats: nil
+            ),
+            "守护中 · 近 30 天无触发"
+        )
+        XCTAssertEqual(
+            ImmuneGraduationPresentation.scorecardText(
+                mode: .softBlock,
                 stats: ImmuneRuleAuditStatsDTO(
                     ruleId: "shadow_loop_breaker",
                     totalHits: 10
                 )
             ),
-            "近 30 天拦截/记录 10 次"
+            "近 30 天已拦截/记录 10 次"
         )
     }
 
@@ -226,9 +231,9 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             ImmuneGraduationPresentation.statusBadge(mode: .shadow, stats: readyStats),
             ImmuneGraduationPresentation.StatusBadge(title: "已稳定，可开启", isEarlyTrial: false, isReady: true)
         )
-        XCTAssertEqual(
+        XCTAssertNil(
             ImmuneGraduationPresentation.statusBadge(mode: .softBlock, stats: nil),
-            ImmuneGraduationPresentation.StatusBadge(title: "运行中", isEarlyTrial: false, isReady: true)
+            "开启拦截态不再叠出额外的「运行中」胶囊，与「守护中」视觉语言保持一致"
         )
 
         XCTAssertNil(
@@ -238,13 +243,12 @@ final class M7ImmuneGraduationUITests: XCTestCase {
                 stats: lowSampleStats
             )
         )
-        XCTAssertEqual(
+        XCTAssertNil(
             ImmuneGraduationPresentation.lightSwitchBackHint(
                 ruleId: .shadowUnverifiedStop,
                 mode: .softBlock,
                 stats: lowSampleStats
-            ),
-            "可随时切回仅记录"
+            )
         )
         XCTAssertNil(
             ImmuneGraduationPresentation.lightSwitchBackHint(
@@ -316,7 +320,7 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         }
     }
 
-    func testRulesAndAuditViewEmbedsImmuneGraduationSectionInPreGate() throws {
+    func testRulesAndAuditViewEmbedsImmuneRuleRowsAcrossThreeRiskDomains() throws {
         let viewURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -324,7 +328,13 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             .appendingPathComponent("Sources/AgentPulseNotch/Views/Settings/RulesAndAuditView.swift")
         let source = try String(contentsOf: viewURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("ImmuneGraduationSection(store: store, embeddedInAutoGuards: true)"))
+        XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowLoopBreaker)"))
+        XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowUnverifiedStop)"))
+        XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowEvidenceTamper)"))
+        XCTAssertTrue(source.contains(#"VigilSettingsSection("防空转与挂死止损", isFirst: true)"#))
+        XCTAssertTrue(source.contains(#"VigilSettingsSection("交付防作弊与并发保护")"#))
+        XCTAssertTrue(source.contains(#"VigilSettingsSection("高危操作与凭据安全底线")"#))
+        XCTAssertFalse(source.contains(#"VigilCollapsibleSection(\n            "内置高危操作确认""#))
         XCTAssertEqual(ApprovalRulesSubtab.allCases, [.autoGuards, .customRules, .auditLedger])
     }
 
@@ -368,5 +378,18 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         let allExpandedRenderer = ImageRenderer(content: allExpandedView)
         allExpandedRenderer.scale = 2.0
         XCTAssertNotNil(allExpandedRenderer.cgImage)
+
+        let singleRowView = ImmuneSingleRuleRow(
+            store: store,
+            ruleId: .shadowEvidenceTamper,
+            initialExpandedInfo: true
+        )
+        .frame(width: 720, alignment: .topLeading)
+        .background(VigilSettingsTheme.groupBackground)
+        .environment(\.colorScheme, .dark)
+
+        let singleRowRenderer = ImageRenderer(content: singleRowView)
+        singleRowRenderer.scale = 2.0
+        XCTAssertNotNil(singleRowRenderer.cgImage)
     }
 }

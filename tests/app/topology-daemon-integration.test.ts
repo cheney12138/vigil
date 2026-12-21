@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { NoOpDiagnoserAdapter } from '../../src/adapters/diagnoser/noop-diagnoser.js';
 import { createImmuneTraceStore } from '../../src/adapters/smartflow/immune-trace-store.js';
 import { main, parseArgs } from '../../src/app/cli.js';
 import { ImmuneTraceCoordinator } from '../../src/app/daemon/immune-trace-coordinator.js';
@@ -12,6 +13,8 @@ import {
   runTopologySummaryCommand,
   type TopologySummaryReport,
 } from '../../src/app/immune-cli.js';
+import { LiveDaemon } from '../../src/app/live-daemon.js';
+import { SessionEngine } from '../../src/domain/index.js';
 import { buildDeterministicTraceId } from '../../src/domain/immune-trace.js';
 import type {
   AgentTopologyNode,
@@ -19,6 +22,13 @@ import type {
   WorkWave,
   WorkspaceSummary,
 } from '../../src/domain/types.js';
+import type {
+  IpcServerHandlers,
+  IpcServerMessage,
+  IpcServerPort,
+  LiveFactsBatch,
+  LiveIngestionPort,
+} from '../../src/ports/index.js';
 
 const tempDirs: string[] = [];
 
@@ -613,5 +623,174 @@ describe('topology-daemon-integration', () => {
     // Smoke check through main()
     expect(await main(['topology', '--since-days', '14', '--json', '--db', dbPath])).toBe(0);
     expect(await main(['topology', 'unexpected-arg'])).toBe(1);
+  });
+});
+
+describe('LiveDaemon — Pi parentSession file path resolution', () => {
+  function createTestDaemon(homeDir: string): {
+    readonly daemon: LiveDaemon;
+    readonly emitBatch: (batch: LiveFactsBatch) => void;
+    readonly messages: IpcServerMessage[];
+  } {
+    let onBatchCb: ((batch: LiveFactsBatch) => void) | undefined;
+    const ingestion: LiveIngestionPort = {
+      async start(onBatch) {
+        onBatchCb = onBatch;
+      },
+      async stop() {
+        onBatchCb = undefined;
+      },
+    };
+    const messages: IpcServerMessage[] = [];
+    const ipc: IpcServerPort = {
+      socketPath: join(homeDir, 'test.sock'),
+      async start(_handlers: IpcServerHandlers) {},
+      broadcast(msg) {
+        messages.push(msg);
+      },
+      async stop() {},
+    };
+    const daemon = new LiveDaemon({
+      ingestion,
+      ipc,
+      diagnoser: new NoOpDiagnoserAdapter(),
+      createEngine: () => new SessionEngine(),
+      homeDir,
+      vigilRoot: join(homeDir, '.vigil'),
+      runtimeStateStore: null,
+      hygieneSnoozeStore: null,
+      codexAppServerBridge: null,
+      broadcastDebounceMs: 0,
+      enableCommandSlo: false,
+      onLog: () => undefined,
+    });
+    return {
+      daemon,
+      emitBatch: (batch) => {
+        if (onBatchCb !== undefined) {
+          onBatchCb(batch);
+        } else {
+          daemon.handleBatch(batch);
+        }
+      },
+      messages,
+    };
+  }
+
+  function makePiBatch(options: {
+    readonly sessionId: string;
+    readonly sourcePath: string;
+    readonly parentSession?: string;
+    readonly subagentType?: string;
+    readonly ts?: number;
+  }): LiveFactsBatch {
+    const ts = options.ts ?? 1_736_000_000_000;
+    return {
+      sessionId: options.sessionId,
+      agentType: 'pi',
+      cwd: '/work/proj',
+      sourcePath: options.sourcePath,
+      reset: true,
+      warnings: [],
+      events: [
+        {
+          kind: 'session_meta',
+          id: `${options.sessionId}:meta`,
+          parentId: null,
+          ts,
+          sessionId: options.sessionId,
+          agentType: 'pi',
+          cwd: '/work/proj',
+          ...(options.parentSession === undefined ? {} : { parentSession: options.parentSession }),
+          ...(options.subagentType === undefined ? {} : { subagentType: options.subagentType }),
+        },
+        {
+          kind: 'user_prompt',
+          id: `${options.sessionId}:u1`,
+          parentId: `${options.sessionId}:meta`,
+          ts: ts + 1,
+          text: 'execute task',
+        },
+      ],
+    };
+  }
+
+  it('resolves .jsonl file-path parentSession to parent UUID when parent arrives first', async () => {
+    const dir = makeTempDir();
+    const { daemon, emitBatch, messages } = createTestDaemon(dir);
+    await daemon.start();
+    try {
+      const parentUuid = '11111111-1111-4111-8111-111111111111';
+      const childUuid = '22222222-2222-4222-8222-222222222222';
+      const parentPath = join(dir, '.multica', 'pi-sessions', '20261215T071431.475816000.jsonl');
+      const childPath = join(dir, '.multica', 'pi-sessions', 'run-0', 'session.jsonl');
+
+      emitBatch(makePiBatch({ sessionId: parentUuid, sourcePath: parentPath }));
+      emitBatch(
+        makePiBatch({
+          sessionId: childUuid,
+          sourcePath: childPath,
+          parentSession: parentPath,
+          subagentType: 'reviewer',
+        }),
+      );
+
+      const childSnapshot = daemon.getSnapshots().find((s) => s.sessionId === childUuid);
+      expect(childSnapshot?.parentSessionId).toBe(parentUuid);
+
+      const childUpdates = messages.filter(
+        (m): m is Extract<IpcServerMessage, { type: 'session_update' }> =>
+          m.type === 'session_update' && m.session.sessionId === childUuid,
+      );
+      expect(childUpdates.at(-1)?.session.parentSessionId).toBe(parentUuid);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  it('upgrades child snapshot parentSessionId from path to parent UUID when child arrives first', async () => {
+    const dir = makeTempDir();
+    const { daemon, emitBatch, messages } = createTestDaemon(dir);
+    await daemon.start();
+    try {
+      const parentUuid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const childUuid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const parentPath = join(dir, '.multica', 'pi-sessions', '20261215T071431.475816000.jsonl');
+      const parentUnnormalizedPath = join(
+        dir,
+        '.multica',
+        'pi-sessions',
+        '.',
+        '20261215T071431.475816000.jsonl',
+      );
+      const childPath = join(dir, '.multica', 'pi-sessions', 'run-0', 'session.jsonl');
+
+      // 1. Child arrives before parent -> keeps raw path so isSubagent stays true while waiting
+      emitBatch(
+        makePiBatch({
+          sessionId: childUuid,
+          sourcePath: childPath,
+          parentSession: parentUnnormalizedPath,
+          subagentType: 'implementer',
+        }),
+      );
+      const beforeParent = daemon.getSnapshots().find((s) => s.sessionId === childUuid);
+      expect(beforeParent?.parentSessionId).toBe(parentUnnormalizedPath);
+
+      // 2. Parent arrives later -> reconciles pending child link to parent's UUID and broadcasts update
+      emitBatch(makePiBatch({ sessionId: parentUuid, sourcePath: parentPath }));
+
+      const afterParent = daemon.getSnapshots().find((s) => s.sessionId === childUuid);
+      expect(afterParent?.parentSessionId).toBe(parentUuid);
+
+      const childUpdates = messages.filter(
+        (m): m is Extract<IpcServerMessage, { type: 'session_update' }> =>
+          m.type === 'session_update' && m.session.sessionId === childUuid,
+      );
+      expect(childUpdates.length).toBeGreaterThanOrEqual(2);
+      expect(childUpdates.at(-1)?.session.parentSessionId).toBe(parentUuid);
+    } finally {
+      await daemon.stop();
+    }
   });
 });

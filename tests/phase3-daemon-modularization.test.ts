@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { describePolicyHitForAudit } from '../src/app/live-daemon.js';
+
 import {
   createDistillIpcHandlers,
   type DistillIpcHandlersContext,
@@ -245,11 +247,17 @@ describe('Phase 3 W3-B: 4 大高内聚 IPC 处理器模块单测', () => {
       handlers.onRuntimeGuardrailConfig(false, {
         skipRuntimeHintsUpdate: true,
         headlessGitGuardEnabled: false,
+        preventInteractiveHangEnabled: true,
+        secretGuardEnabled: false,
         coldCacheAlertEnabled: true,
       });
       expect(setHints).not.toHaveBeenCalled();
       expect(setGit).toHaveBeenCalledWith(false);
-      expect(setEff).toHaveBeenCalledWith({ coldCacheAlertEnabled: true });
+      expect(setEff).toHaveBeenCalledWith({
+        preventInteractiveHangEnabled: true,
+        secretGuardEnabled: false,
+        coldCacheAlertEnabled: true,
+      });
 
       handlers.onDangerousCommandGuardConfig(false);
       expect(setDanger).toHaveBeenCalledWith(false);
@@ -666,6 +674,62 @@ describe('Phase 3 W3-B: 4 大高内聚 IPC 处理器模块单测', () => {
       expect(controller.handlers.onLlmUsageAuditGet?.()).toEqual(
         buildEmptyLlmUsageAuditSnapshot(1_234),
       );
+    });
+  });
+
+  describe('describePolicyHitForAudit 新护栏审计文案', () => {
+    it('为 efficiency_interactive_hang / secret_write_guard / secret_exfil_guard / worktree_clobber_guard 生成准确的中文标题与风险等级', () => {
+      expect(
+        describePolicyHitForAudit({
+          ruleId: 'efficiency_interactive_hang',
+          ruleKind: 'efficiency_guard',
+          decision: 'deny',
+          rawTarget: 'hang|tail -f app.log',
+        }),
+      ).toEqual({
+        headline: '拦截常驻 Watch 或交互式 REPL 命令（防会话挂死）',
+        command: 'tail -f app.log',
+        riskLevel: 'low',
+      });
+
+      expect(
+        describePolicyHitForAudit({
+          ruleId: 'secret_write_guard',
+          ruleKind: 'security_guard',
+          decision: 'deny',
+          rawTarget: 'secret_write|config.ts',
+        }),
+      ).toEqual({
+        headline: '拦截硬编码真实密钥写入源码',
+        command: 'config.ts',
+        riskLevel: 'high',
+      });
+
+      expect(
+        describePolicyHitForAudit({
+          ruleId: 'secret_exfil_guard',
+          ruleKind: 'security_guard',
+          decision: 'deny',
+          rawTarget: 'secret_exfil|cat ~/.ssh/id_rsa',
+        }),
+      ).toEqual({
+        headline: '拦截高危本地凭据读取或外发',
+        command: 'cat ~/.ssh/id_rsa',
+        riskLevel: 'high',
+      });
+
+      expect(
+        describePolicyHitForAudit({
+          ruleId: 'worktree_clobber_guard',
+          ruleKind: 'efficiency_guard',
+          decision: 'deny',
+          rawTarget: 'worktree_clobber|blind_add|peer_1',
+        }),
+      ).toEqual({
+        headline: '拦截并发踩踏或含敏感未跟踪文件的盲扫暂存',
+        command: 'blind_add|peer_1',
+        riskLevel: 'medium',
+      });
     });
   });
 });

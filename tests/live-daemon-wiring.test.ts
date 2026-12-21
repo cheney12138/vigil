@@ -763,4 +763,174 @@ describe('LiveDaemon 接线集成验证', () => {
     ipcDaemon.handleInteractionResponse({ requestId: 'req-after-ui-disconnect', action: 'allow' });
     expect((await reqAfterReconnect).action).toBe('allow');
   });
+
+  it('mountedAGY 4s 防抖：Electron DOM 重渲染瞬间空列表不误丢退让，超时或切出 AGY 后恢复失效', async () => {
+    let now = TS;
+    const ipc = new MockIpcWithSubscribers();
+    const ingestion = new ControllableIngestion();
+    const daemon = new LiveDaemon({
+      ingestion,
+      ipc,
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      now: () => now,
+    });
+    await daemon.start();
+    CLEANUPS.push(() => daemon.stop());
+
+    // 建立 2 个活跃 AGY 会话，若 mountedAntigravitySessionIds 为空则会 Fail-Open 不退让
+    for (const sid of ['conv-1', 'conv-2']) {
+      ingestion.emit({
+        sessionId: sid,
+        agentType: 'antigravity',
+        cwd: `/Users/dev/${sid}`,
+        events: [
+          {
+            kind: 'session_meta',
+            id: `m-${sid}`,
+            parentId: null,
+            ts: now,
+            sessionId: sid,
+            cwd: `/Users/dev/${sid}`,
+            agentType: 'antigravity',
+          },
+          {
+            kind: 'user_prompt',
+            id: `p-${sid}`,
+            parentId: null,
+            ts: now + 1,
+            text: 'hi',
+          },
+        ],
+        warnings: [],
+      });
+    }
+
+    // 1) 上报 AGY 前台 + mounted=['conv-1']
+    ipc.handlers?.onClientFocusState?.({
+      frontmostBundleId: 'com.google.antigravity',
+      frontmostAppName: 'Antigravity',
+      mountedAntigravitySessionIds: ['conv-1'],
+      deferralMode: 'all',
+      updatedAt: now,
+    });
+
+    // 2) 1.5s 后 Electron DOM 重渲染上报空数组 []（仍在 4s 防抖窗口内）-> 保留 conv-1 退让
+    now += 1_500;
+    ipc.handlers?.onClientFocusState?.({
+      frontmostBundleId: 'com.google.antigravity',
+      frontmostAppName: 'Antigravity',
+      mountedAntigravitySessionIds: [],
+      deferralMode: 'all',
+      updatedAt: now,
+    });
+
+    const debouncedDecision = await daemon.handleInteractionRequest(
+      {
+        requestId: 'req-agy-debounce',
+        kind: 'permission',
+        origin: 'vigil_policy_hook',
+        presentationMode: 'policy_gate',
+        agentType: 'antigravity',
+        sessionId: 'conv-1',
+        cwd: '/Users/dev/conv-1',
+        projectName: 'conv-1',
+        toolName: 'run_command',
+        command: 'echo hi',
+        createdAt: now,
+        expiresAt: now + 60_000,
+      },
+      { hasSubscribers: true },
+    );
+    expect(debouncedDecision).toEqual({
+      requestId: 'req-agy-debounce',
+      action: 'fallback_native',
+      reason: 'foreground_host:antigravity_mounted_panel',
+    });
+
+    // 3) 超过 4s 后仍上报空数组 [] -> 防抖过期，多会话 Fail-Open 弹窗
+    now += 3_000;
+    ipc.handlers?.onClientFocusState?.({
+      frontmostBundleId: 'com.google.antigravity',
+      frontmostAppName: 'Antigravity',
+      mountedAntigravitySessionIds: [],
+      deferralMode: 'all',
+      updatedAt: now,
+    });
+
+    const expiredPending = daemon.handleInteractionRequest(
+      {
+        requestId: 'req-agy-expired-empty',
+        kind: 'permission',
+        agentType: 'antigravity',
+        sessionId: 'conv-1',
+        cwd: '/Users/dev/conv-1',
+        projectName: 'conv-1',
+        toolName: 'run_command',
+        command: 'echo hi',
+        createdAt: now,
+        expiresAt: now + 60_000,
+      },
+      { hasSubscribers: true },
+    );
+    await waitFor(
+      () =>
+        ipc.messages.find(
+          (m) => m.type === 'interaction_prompt' && m.request.requestId === 'req-agy-expired-empty',
+        ),
+      '4s 防抖过期后应正常弹窗',
+    );
+    daemon.handleInteractionResponse({ requestId: 'req-agy-expired-empty', action: 'allow' });
+    expect((await expiredPending).action).toBe('allow');
+
+    // 4) 重新挂载 conv-1，再切出 AGY 到 Chrome -> lastNonEmptyMountedAgy 立即清空，切回 AGY 带 [] 不得复活
+    ipc.handlers?.onClientFocusState?.({
+      frontmostBundleId: 'com.google.antigravity',
+      frontmostAppName: 'Antigravity',
+      mountedAntigravitySessionIds: ['conv-1'],
+      deferralMode: 'all',
+      updatedAt: now,
+    });
+    now += 500;
+    ipc.handlers?.onClientFocusState?.({
+      frontmostBundleId: 'com.google.Chrome',
+      frontmostAppName: 'Google Chrome',
+      mountedAntigravitySessionIds: [],
+      deferralMode: 'all',
+      updatedAt: now,
+    });
+    now += 500;
+    ipc.handlers?.onClientFocusState?.({
+      frontmostBundleId: 'com.google.antigravity',
+      frontmostAppName: 'Antigravity',
+      mountedAntigravitySessionIds: [],
+      deferralMode: 'all',
+      updatedAt: now,
+    });
+
+    const afterSwitchPending = daemon.handleInteractionRequest(
+      {
+        requestId: 'req-agy-after-switch',
+        kind: 'permission',
+        agentType: 'antigravity',
+        sessionId: 'conv-1',
+        cwd: '/Users/dev/conv-1',
+        projectName: 'conv-1',
+        toolName: 'run_command',
+        command: 'echo hi',
+        createdAt: now,
+        expiresAt: now + 60_000,
+      },
+      { hasSubscribers: true },
+    );
+    await waitFor(
+      () =>
+        ipc.messages.find(
+          (m) => m.type === 'interaction_prompt' && m.request.requestId === 'req-agy-after-switch',
+        ),
+      '切出 AGY 后再切回且 mounted=[] 不得复活旧面板缓存',
+    );
+    daemon.handleInteractionResponse({ requestId: 'req-agy-after-switch', action: 'allow' });
+    expect((await afterSwitchPending).action).toBe('allow');
+  });
 });

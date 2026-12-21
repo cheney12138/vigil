@@ -349,7 +349,7 @@ struct ProjectRetrospectiveView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 8) {
-                if let onOpenAutoCapture, autoCaptureCount > 0 {
+                if let onOpenAutoCapture {
                     RetrospectiveAutoCaptureLinkButton(
                         count: autoCaptureCount,
                         unreadCount: store.unreadDistillCandidateCount,
@@ -1721,12 +1721,18 @@ private struct RetrospectiveAutoCaptureLinkButton: View {
 
         Button(action: action) {
             HStack(spacing: 5) {
-                Image(systemName: "tray")
-                    .font(VigilSettingsTypography.caption)
-                Text("自动提取的建议（\(count)）")
-                    .font(VigilSettingsTypography.caption)
-                    .monospacedDigit()
+                Image(systemName: "chevron.left")
+                    .font(VigilSettingsTypography.captionStrong)
+                Text("返回待审建议")
+                    .font(VigilSettingsTypography.captionStrong)
                     .lineLimit(1)
+                if count > 0 {
+                    Text("(\(count))")
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+                }
                 if hasUnread {
                     Text("+\(unreadCount) 新")
                         .font(VigilSettingsTypography.captionStrong)
@@ -1740,10 +1746,8 @@ private struct RetrospectiveAutoCaptureLinkButton: View {
                                 .fill(PulsePalette.sky.opacity(0.16))
                         )
                 }
-                Image(systemName: "chevron.right")
-                    .font(VigilSettingsTypography.captionStrong)
             }
-            .foregroundStyle(isHovered ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
+            .foregroundStyle(isHovered ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowTitleMuted)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .frame(minHeight: 26)

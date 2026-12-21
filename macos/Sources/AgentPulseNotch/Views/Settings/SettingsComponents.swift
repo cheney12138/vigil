@@ -61,8 +61,11 @@ enum VigilSettingsFormat {
     static func tokens(_ value: Int, approximate: Bool = false) -> String {
         let count = max(0, value)
         let prefix = approximate ? "~" : ""
+        if count >= 1_000_000_000 {
+            return String(format: "%@%.1fB tok", prefix, Double(count) / 1_000_000_000.0)
+        }
         if count >= 1_000_000 {
-            return String(format: "%@%.2fM tok", prefix, Double(count) / 1_000_000.0)
+            return String(format: "%@%.1fM tok", prefix, Double(count) / 1_000_000.0)
         }
         if count >= 1_000 {
             return String(format: "%@%.1fk tok", prefix, Double(count) / 1_000.0)

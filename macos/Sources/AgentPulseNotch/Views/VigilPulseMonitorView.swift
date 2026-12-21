@@ -150,11 +150,13 @@ private struct WaveInlineOscilloscopeCanvas: View, Equatable {
     private static let staticSnapshotTime: TimeInterval = 1.45
 
     var body: some View {
-        TimelineView(.animation(paused: !isAnimated)) { context in
-            let t = isAnimated
-                ? (context.date.timeIntervalSinceReferenceDate - Self.timeOrigin)
-                : Self.staticSnapshotTime
-            renderCanvas(time: t)
+        if isAnimated {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let t = context.date.timeIntervalSinceReferenceDate - Self.timeOrigin
+                renderCanvas(time: t)
+            }
+        } else {
+            renderCanvas(time: Self.staticSnapshotTime)
         }
     }
 
@@ -648,9 +650,18 @@ private struct VitalOscilloscopeCanvas: View, Equatable {
     private static let timeOrigin: TimeInterval = Date.timeIntervalSinceReferenceDate
 
     var body: some View {
-        TimelineView(.animation(paused: isPaused)) { context in
-            let t = isPaused ? 0.0 : (context.date.timeIntervalSinceReferenceDate - Self.timeOrigin)
-            Canvas { ctx, size in
+        if isPaused {
+            oscilloscopeCanvas(time: 0.0)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let t = context.date.timeIntervalSinceReferenceDate - Self.timeOrigin
+                oscilloscopeCanvas(time: t)
+            }
+        }
+    }
+
+    private func oscilloscopeCanvas(time t: TimeInterval) -> some View {
+        Canvas { ctx, size in
                 drawReticle(in: &ctx, size: size)
                 switch mode {
                 case .disconnected:
@@ -746,7 +757,6 @@ private struct VitalOscilloscopeCanvas: View, Equatable {
                     )
                 }
             }
-        }
     }
 
     private func drawReticle(in ctx: inout GraphicsContext, size: CGSize) {

@@ -1046,4 +1046,162 @@ final class AntigravityWayAInteractionTests: XCTestCase {
         let card2 = try XCTUnwrap(store2.pendingInteractions.first(where: { $0.sessionId == "agy-unsafe-2" }))
         XCTAssertEqual(card2.command, longCmd, "无 activeTool.detail 时应从 always allow 单引号长命令兜底")
     }
+
+    func testWaitingUserAutoExpandDefersSubagentByAncestorAndMainSessionCount() throws {
+        let store = makeStore()
+        store.autoExpandOnApproval = true
+        store.setForegroundDeferralMode(.guiOnly)
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.antigravity", appName: "Antigravity")
+
+        let rootSession = try makeAntigravityWaitingSession(sessionId: "agy-root-1")
+        let childSession = try makeAntigravityWaitingSession(
+            sessionId: "agy-sub-1",
+            parentSessionId: "agy-root-1",
+            toolName: "ask_user_question"
+        )
+        let grandchildSession = try makeAntigravityWaitingSession(
+            sessionId: "agy-grandchild-1",
+            parentSessionId: "agy-sub-1",
+            toolName: "ask_user_question"
+        )
+
+        // 1) 当仅根会话挂载在 AGY 面板时，其子任务与孙任务也应通过祖先匹配触发前台退让
+        store.applySnapshot(sessions: [rootSession, childSession, grandchildSession], workspaces: [])
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: ["agy-root-1"],
+            allMountedSessionIds: ["agy-root-1"],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false
+        )
+        XCTAssertTrue(store.shouldDeferWaitingUserAutoExpand(for: childSession))
+        XCTAssertTrue(store.shouldDeferWaitingUserAutoExpand(for: grandchildSession))
+
+        // 2) 当挂载列表为空、且会话存在环路时，安全终止且不崩溃
+        let cycA = try makeAntigravityWaitingSession(sessionId: "cyc-a", parentSessionId: "cyc-b")
+        let cycB = try makeAntigravityWaitingSession(sessionId: "cyc-b", parentSessionId: "cyc-a")
+        store.applySnapshot(sessions: [cycA, cycB], workspaces: [])
+        XCTAssertFalse(store.shouldDeferWaitingUserAutoExpand(for: cycA))
+
+        // 3) 当 allMountedAntigravitySessionIds 为空时，distinctActiveMainSessionCount 排除已有根祖先的子会话
+        let storeFallback = makeStore()
+        storeFallback.autoExpandOnApproval = true
+        storeFallback.setForegroundDeferralMode(.guiOnly)
+        storeFallback.frontmostAppOverrideForTesting = (bundleId: "com.google.antigravity", appName: "Antigravity")
+        storeFallback.applySnapshot(sessions: [rootSession, childSession], workspaces: [])
+        XCTAssertTrue(
+            storeFallback.shouldDeferWaitingUserAutoExpand(for: childSession),
+            "仅有 1 个主会话及其子会话时应退让，不把子会话重复计为主会话"
+        )
+
+        let secondRoot = try makeAntigravityWaitingSession(sessionId: "agy-root-2")
+        storeFallback.applySnapshot(sessions: [rootSession, childSession, secondRoot], workspaces: [])
+        XCTAssertFalse(
+            storeFallback.shouldDeferWaitingUserAutoExpand(for: childSession),
+            "存在第 2 个独立活跃主会话且无 mounted 列表时应停止盲目退让"
+        )
+    }
+
+    func testMountedAntigravityEmptyObservationDebouncesForFourSecondsWhenFrontmost() throws {
+        final class MountedListRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [[String]] = []
+            func append(_ value: [String]) {
+                lock.lock()
+                items.append(value)
+                lock.unlock()
+            }
+            func snapshot() -> [[String]] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-debounce-\(UUID().uuidString).sock")
+        let recorder = MountedListRecorder()
+        client.onSendForTesting = { message in
+            if case let .clientFocusState(state) = message {
+                recorder.append(state.mountedAntigravitySessionIds ?? [])
+            }
+        }
+        let suiteName = "AntigravityDebounceTests.\(UUID().uuidString)"
+        createdSuiteNames.append(suiteName)
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults,
+            sceneMonitor: SceneMuteMonitor(),
+            idleSecondsProvider: { 0 }
+        )
+        defer { store.setConnectedRunningForTesting(false) }
+        store.setConnectedRunningForTesting(true)
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.antigravity", appName: "Antigravity")
+
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: ["conv-1"],
+            allMountedSessionIds: ["conv-1"],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false,
+            now: t0
+        )
+        XCTAssertEqual(store.allMountedAntigravitySessionIds, ["conv-1"])
+        XCTAssertEqual(recorder.snapshot().last, ["conv-1"])
+
+        // 4 秒内的瞬间空帧（Electron DOM 重渲染）应保留上一次非空挂载集合且不刷空包
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: [],
+            allMountedSessionIds: [],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false,
+            now: t0.addingTimeInterval(2.5)
+        )
+        XCTAssertEqual(store.allMountedAntigravitySessionIds, ["conv-1"])
+        XCTAssertEqual(recorder.snapshot().count, 1)
+
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: [],
+            allMountedSessionIds: [],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false,
+            now: t0.addingTimeInterval(4.0)
+        )
+        XCTAssertEqual(store.allMountedAntigravitySessionIds, ["conv-1"])
+        XCTAssertEqual(recorder.snapshot().count, 1)
+
+        // 超过 4 秒后应清空并同步给 daemon
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: [],
+            allMountedSessionIds: [],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false,
+            now: t0.addingTimeInterval(4.1)
+        )
+        XCTAssertTrue(store.allMountedAntigravitySessionIds.isEmpty)
+        XCTAssertEqual(recorder.snapshot().last, [])
+
+        // 重新挂载后若 Antigravity 离开前台，空帧立即清空缓存
+        let t1 = t0.addingTimeInterval(10)
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: ["conv-2"],
+            allMountedSessionIds: ["conv-2"],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false,
+            now: t1
+        )
+        XCTAssertEqual(store.allMountedAntigravitySessionIds, ["conv-2"])
+
+        store.frontmostAppOverrideForTesting = (bundleId: "com.google.Chrome", appName: "Google Chrome")
+        store.updateAntigravityMountObservation(
+            mountedCleanSessionIds: [],
+            allMountedSessionIds: [],
+            mountedApprovalSessionIds: [],
+            isTurboMode: false,
+            now: t1.addingTimeInterval(0.5)
+        )
+        XCTAssertTrue(store.allMountedAntigravitySessionIds.isEmpty)
+        XCTAssertEqual(recorder.snapshot().last, [])
+    }
 }

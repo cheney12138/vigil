@@ -688,8 +688,13 @@ struct CompletionPeekBarView: View {
     }
 
     private var actionReceiptBody: some View {
-        HStack(alignment: .center, spacing: 10) {
-            AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 32)
+        HStack(alignment: .center, spacing: 8) {
+            Color.clear
+                .frame(width: 32, height: 32)
+                .overlay(alignment: .center) {
+                    AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 40)
+                        .offset(x: -2, y: -2)
+                }
                 .fixedSize()
 
             VStack(alignment: .leading, spacing: 2) {
@@ -751,8 +756,13 @@ struct CompletionPeekBarView: View {
     }
 
     private var standardCompletionBody: some View {
-        HStack(alignment: .center, spacing: 10) {
-            AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 38)
+        HStack(alignment: .center, spacing: 8) {
+            Color.clear
+                .frame(width: 32, height: 36)
+                .overlay(alignment: .center) {
+                    AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 44)
+                        .offset(x: -2, y: -2)
+                }
                 .fixedSize()
 
             VStack(alignment: .leading, spacing: 2) {

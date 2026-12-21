@@ -104,4 +104,6 @@ export * from './context-ablation.js';
 export * from './hygiene-session-audit.js';
 export * from './flight-recorder.js';
 export * from './context-policy.js';
+export * from './semantic-test-audit.js';
+export * from './contract-conflict-radar.js';
 export * from './distillation/index.js';

@@ -783,14 +783,16 @@ enum TopologyNodeVisuals {
             parts.append("\(pct)%")
         }
         if let tokens = attribution.totalTokens, tokens >= 1000 {
-            if tokens >= 1_000_000 {
+            if tokens >= 1_000_000_000 {
+                parts.append(String(format: "%.1fB", Double(tokens) / 1_000_000_000.0))
+            } else if tokens >= 1_000_000 {
                 parts.append(String(format: "%.1fM", Double(tokens) / 1_000_000.0))
             } else {
                 parts.append("\(Int((Double(tokens) / 1000.0).rounded()))K")
             }
         }
-        if let cost = attribution.estimatedCostUsd, cost.isFinite, cost >= 0.01 {
-            parts.append(String(format: "$%.2f", cost))
+        if let cost = attribution.estimatedCostUsd, cost.isFinite, cost >= 0.05 {
+            parts.append(String(format: "$%.1f", cost))
         }
         return parts.joined(separator: " · ")
     }
@@ -881,7 +883,9 @@ enum TopologyNodeVisuals {
         var parts: [String] = [minText == maxText ? minText : "\(minText)–\(maxText)"]
 
         let totalTokens = nodes.compactMap(\.attribution.totalTokens).reduce(0, +)
-        if totalTokens >= 1_000_000 {
+        if totalTokens >= 1_000_000_000 {
+            parts.append(String(format: "%.1fB", Double(totalTokens) / 1_000_000_000.0))
+        } else if totalTokens >= 1_000_000 {
             parts.append(String(format: "%.1fM", Double(totalTokens) / 1_000_000.0))
         } else if totalTokens >= 1000 {
             parts.append("\(Int((Double(totalTokens) / 1000.0).rounded()))K")
@@ -907,14 +911,16 @@ enum TopologyNodeVisuals {
     static func formatTokenAndCost(_ attribution: AgentTopologyNodeAttribution) -> String? {
         var parts: [String] = []
         if let tokens = attribution.totalTokens, tokens >= 1000 {
-            if tokens >= 1_000_000 {
+            if tokens >= 1_000_000_000 {
+                parts.append(String(format: "%.1fB", Double(tokens) / 1_000_000_000.0))
+            } else if tokens >= 1_000_000 {
                 parts.append(String(format: "%.1fM", Double(tokens) / 1_000_000.0))
             } else {
                 parts.append("\(Int((Double(tokens) / 1000.0).rounded()))K")
             }
         }
-        if let cost = attribution.estimatedCostUsd, cost.isFinite, cost >= 0.01 {
-            parts.append(String(format: "$%.2f", cost))
+        if let cost = attribution.estimatedCostUsd, cost.isFinite, cost >= 0.05 {
+            parts.append(String(format: "$%.1f", cost))
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }

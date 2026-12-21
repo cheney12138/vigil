@@ -310,7 +310,7 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
     public var title: String {
         switch self {
         case .mascotNarrate: return "点击左侧 AI 图标快速切回原窗口"
-        case .jumpToHost: return "右上角 ··· 可干预任务或按需 AI 解读"
+        case .jumpToHost: return "右上角 ··· 可随时干预运行中任务"
         case .keyboardShortcuts: return "切去忙别的，也不漏审批"
         }
     }
@@ -318,9 +318,9 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
     public var message: String {
         switch self {
         case .mascotNarrate:
-            return "点一下任务卡左侧 AI 图标即可精准切回发起任务的终端或编辑器（无头工单则直接打开任务页），避免误触额外消耗。"
+            return "点一下任务卡左侧 AI 图标即可精准切回发起任务的终端或编辑器（无头工单则直接打开任务页）。"
         case .jumpToHost:
-            return "需要插话纠偏、暂停下一步或按需生成 AI 解读时，点任务卡右上角 ··· 展开操作条；你不点，绝不偷偷花 Token。"
+            return "需要插话纠偏或暂停下一步时，点任务卡右上角 ··· 展开操作条；日常监控与拦截全程 0 Token 消耗。"
         case .keyboardShortcuts:
             return "高危命令和 Hook 审批可以直接在灵动岛点「允许 / 拒绝」；原窗口弹窗长时间未处理时也会自动弹出提醒。"
         }

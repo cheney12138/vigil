@@ -194,7 +194,7 @@ final class M7FlightRecorderAndImmuneStoreTests: XCTestCase {
         XCTAssertEqual(timeline.anchors[1].anchorKind, .waveStart)
         XCTAssertEqual(timeline.anchors[1].safetyCheckpointId, "cp-safety-1")
 
-        // Partial ImmuneRuleModeMapDTO missing keys defaults to .shadow
+        // Partial ImmuneRuleModeMapDTO missing keys defaults to .softBlock for tamper & loop_breaker, .shadow for unverified_stop
         let partialModeJson = """
         {
           "shadow_loop_breaker": "soft_block"
@@ -203,12 +203,12 @@ final class M7FlightRecorderAndImmuneStoreTests: XCTestCase {
         let modeMap = try JSONDecoder().decode(ImmuneRuleModeMapDTO.self, from: Data(partialModeJson.utf8))
         XCTAssertEqual(modeMap.shadowLoopBreaker, .softBlock)
         XCTAssertEqual(modeMap.shadowUnverifiedStop, .shadow)
-        XCTAssertEqual(modeMap.shadowEvidenceTamper, .shadow)
+        XCTAssertEqual(modeMap.shadowEvidenceTamper, .softBlock)
         XCTAssertEqual(modeMap[.shadowLoopBreaker], .softBlock)
         XCTAssertEqual(modeMap.toWireDictionary(), [
             "shadow_loop_breaker": "soft_block",
             "shadow_unverified_stop": "shadow",
-            "shadow_evidence_tamper": "shadow",
+            "shadow_evidence_tamper": "soft_block",
         ])
 
         let auditJson = """

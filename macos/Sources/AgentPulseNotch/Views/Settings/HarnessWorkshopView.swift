@@ -202,6 +202,9 @@ struct HarnessWorkshopView: View {
                     navigation: navigation,
                     onJumpToExperience: {
                         expandAndScrollToRetrospective()
+                    },
+                    onOpenPendingCandidates: {
+                        openPendingCandidatesSection()
                     }
                 )
                 .settingsTourAnchor(.workshopSummary)
@@ -253,6 +256,15 @@ struct HarnessWorkshopView: View {
         }
         isRetrospectiveExpanded = true
         navigation.requestScroll(to: "vigil-retrospective-section")
+    }
+
+    private func openPendingCandidatesSection() {
+        if navigation.workshopSubtab != .rulesAndCleanup {
+            navigation.selectWorkshopSubtab(.rulesAndCleanup)
+        }
+        store.requestOpenAutoCaptureFeed()
+        isRetrospectiveExpanded = true
+        navigation.requestScroll(to: Self.retrospectiveAnchorId)
     }
 
     private func applyFocusedPlaybookIfNeeded() {
@@ -454,12 +466,22 @@ struct HarnessWorkshopView: View {
         }
     }
 
-    // MARK: - 折叠区块 2：历史经验与项目复盘（仅维护）
+    // MARK: - 折叠区块 2：从历史对话提取规则与复盘
+
+    static let retrospectiveSectionTitle = "从历史对话提取规则与复盘"
+    static let retrospectiveAnchorId = "retrospectiveSectionAnchor"
+
+    static func retrospectiveSectionSummary(pendingCount: Int) -> String {
+        if pendingCount > 0 {
+            return "有 \(pendingCount) 条新捕捉建议待确认 · 点击展开启用或做项目复盘"
+        }
+        return "近期自动捕捉的待审建议与按需项目复盘"
+    }
 
     private var retrospectiveCollapsibleSection: some View {
         VigilCollapsibleSection(
-            "历史经验与项目复盘（仅维护）",
-            summary: "离线提取与项目复盘，按需展开查看",
+            Self.retrospectiveSectionTitle,
+            summary: Self.retrospectiveSectionSummary(pendingCount: store.assetCandidates.count),
             topPadding: 14,
             isExpanded: $isRetrospectiveExpanded
         ) {
@@ -474,6 +496,7 @@ struct HarnessWorkshopView: View {
             )
             .padding(16)
         }
+        .id(Self.retrospectiveAnchorId)
     }
 
     // MARK: - Agent 命名辅助

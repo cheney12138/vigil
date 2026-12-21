@@ -222,6 +222,7 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
       traceDbPath: dbPath,
     });
     policyStore.markV2MigrationCompleted({ filteredCount: 0, preservedActiveCount: 0 });
+    policyStore.updatePolicy({ enabledDetectors: { workflow_skill: true } });
     const workbench = new SqliteAssetWorkbenchAdapter({
       dbPath,
       homeDir: home,

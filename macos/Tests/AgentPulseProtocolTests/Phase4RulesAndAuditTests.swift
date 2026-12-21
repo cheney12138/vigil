@@ -1970,4 +1970,106 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         store.resetPreferencesToDefaults()
         XCTAssertFalse(store.allowBackgroundTabSwitchApproval)
     }
+
+    func testBalancedGuardrailPackAutoGuardCoverageHelper() {
+        XCTAssertTrue(
+            BalancedGuardrailPack.isCoveredByAutoGuard(
+                "vigil-preset-deny-force-push",
+                dangerousCommandGuardEnabled: true
+            )
+        )
+        XCTAssertTrue(
+            BalancedGuardrailPack.isCoveredByAutoGuard(
+                "vigil-preset-confirm-destructive-git",
+                dangerousCommandGuardEnabled: true
+            )
+        )
+        XCTAssertFalse(
+            BalancedGuardrailPack.isCoveredByAutoGuard(
+                "vigil-preset-deny-force-push",
+                dangerousCommandGuardEnabled: false
+            )
+        )
+        XCTAssertFalse(
+            BalancedGuardrailPack.isCoveredByAutoGuard(
+                "vigil-preset-confirm-merge-to-master",
+                dangerousCommandGuardEnabled: true
+            )
+        )
+        XCTAssertFalse(
+            BalancedGuardrailPack.isCoveredByAutoGuard(
+                "vigil-preset-confirm-git-push",
+                dangerousCommandGuardEnabled: true
+            )
+        )
+        XCTAssertFalse(
+            BalancedGuardrailPack.isCoveredByAutoGuard(
+                "vigil-preset-confirm-release-deploy",
+                dangerousCommandGuardEnabled: true
+            )
+        )
+    }
+
+    func testAutoGuardEvidenceResolutionCoversHitGuardingAndPausedStates() {
+        XCTAssertEqual(
+            RulesAndAuditView.resolveAutoGuardEvidence(
+                isEnabled: true,
+                interceptCount: 4,
+                auditDays: 7,
+                zeroHitText: "守护中 · 近 7 天无挂死"
+            ),
+            RulesAndAuditView.AutoGuardEvidence(text: "近 7 天已拦截 4 次", tone: .activeHit)
+        )
+        XCTAssertEqual(
+            RulesAndAuditView.resolveAutoGuardEvidence(
+                isEnabled: true,
+                interceptCount: 0,
+                auditDays: 7,
+                zeroHitText: "守护中 · 近 7 天无挂死"
+            ),
+            RulesAndAuditView.AutoGuardEvidence(text: "守护中 · 近 7 天无挂死", tone: .guarding)
+        )
+        XCTAssertEqual(
+            RulesAndAuditView.resolveAutoGuardEvidence(
+                isEnabled: false,
+                interceptCount: 9,
+                auditDays: 7,
+                zeroHitText: "守护中 · 近 7 天无挂死"
+            ),
+            RulesAndAuditView.AutoGuardEvidence(text: "已暂停", tone: .paused)
+        )
+    }
+
+    @MainActor
+    func testRulesAndAuditCustomRulesWithAutoGuardCoverageBadgeRendersOffscreen() throws {
+        let suiteName = "Phase4RulesCustomCoverage.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PulseStore(
+            socketPath: "/tmp/nonexistent-custom-rules-\(UUID().uuidString).sock",
+            userDefaults: defaults
+        )
+        store.setDangerousCommandGuardEnabled(true)
+
+        let customView = ScrollView(.vertical) {
+            RulesAndAuditView(
+                store: store,
+                navigation: SettingsNavigationModel(initialTab: .rulesAndAudit),
+                accessibilityMonitor: AccessibilityTrustMonitor(),
+                initialSubtab: .customRules
+            )
+            .padding(24)
+        }
+        .frame(width: 760, height: 720)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: customView)
+        renderer.scale = 2.0
+        let image = try XCTUnwrap(renderer.cgImage)
+        XCTAssertEqual(image.width, 760 * 2)
+        XCTAssertEqual(image.height, 720 * 2)
+    }
 }

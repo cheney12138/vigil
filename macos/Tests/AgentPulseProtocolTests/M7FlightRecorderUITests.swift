@@ -336,7 +336,8 @@ final class M7FlightRecorderUITests: XCTestCase {
             onUndoRollback: {},
             flightAnchors: multiPointAnchors,
             onOpenRollbackOptions: {},
-            onRollbackToAnchor: { _, _ in }
+            onRollbackToAnchor: { _, _ in },
+            onPreviewAnchorDiff: { _ in }
         )
         .frame(width: 480)
         .environment(\.colorScheme, .dark)
@@ -368,6 +369,10 @@ final class M7FlightRecorderUITests: XCTestCase {
             .components(separatedBy: .newlines)
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             .joined(separator: "\n")
+
+        XCTAssertTrue(
+            presentationCodeOnly.contains("maxCount: Int = 5")
+        )
 
         XCTAssertFalse(
             presentationCodeOnly.contains("struct WaveFlightRecorderSection"),
@@ -450,5 +455,122 @@ final class M7FlightRecorderUITests: XCTestCase {
         } else {
             XCTFail("未能定位 DrawerSharedComponents.swift 中的 DeliveryReceiptStrip")
         }
+    }
+
+    // MARK: - 5. Default 5-Anchor Cap & FlightAnchorDiffResult Snapshot Conversion
+
+    func testDistinctSelectableAnchorsDefaultsToFiveAndPreservesWaveStart() {
+        let baseStart = FlightAnchorEntry(
+            checkpointId: "cp-0-start",
+            waveId: "w-5",
+            anchorKind: .waveStart,
+            capturedAt: 1_000,
+            treeSha: "sha-0"
+        )
+        let anchors: [FlightAnchorEntry] = [baseStart] + (1...5).map { idx in
+            FlightAnchorEntry(
+                checkpointId: "cp-\(idx)",
+                waveId: "w-5",
+                anchorKind: .preCompact,
+                capturedAt: Double((idx + 1) * 1_000),
+                treeSha: "sha-\(idx)",
+                noCodeDiff: false,
+                diffFromPrev: FlightAnchorDiffSummary(changedFileCount: idx)
+            )
+        }
+
+        let selected = WaveFlightRecorderPresentation.distinctSelectableAnchors(from: anchors)
+        XCTAssertEqual(selected.count, 5)
+        XCTAssertEqual(selected.map(\.checkpointId), ["cp-5", "cp-4", "cp-3", "cp-2", "cp-0-start"])
+        XCTAssertEqual(selected.last?.anchorKind, .waveStart)
+    }
+
+    @MainActor
+    func testFlightAnchorDiffResultConvertsToApprovalRepoDiffSnapshot() {
+        let diff = FlightAnchorDiffResult(
+            ok: true,
+            checkpointId: "cp-anchor-1",
+            compareTarget: "working_tree",
+            totalChangedFiles: 4,
+            files: [
+                FlightAnchorDiffFile(
+                    path: "macos/Sources/Added.swift",
+                    changeKind: "added",
+                    additions: 2,
+                    deletions: 0,
+                    patchPreview: "@@ -0,0 +1,2 @@\n+let a = 1\n+let b = 2"
+                ),
+                FlightAnchorDiffFile(
+                    path: "macos/Sources/Modified.swift",
+                    changeKind: "modified",
+                    additions: 1,
+                    deletions: 1,
+                    patchPreview: "@@ -10,1 +10,1 @@\n-let x = 1\n+let x = 2"
+                ),
+                FlightAnchorDiffFile(
+                    path: "macos/Sources/Deleted.swift",
+                    changeKind: "deleted",
+                    additions: 0,
+                    deletions: 1,
+                    patchPreview: "@@ -1,1 +0,0 @@\n-let old = true"
+                ),
+            ],
+            truncated: true,
+            summary: "共 4 个文件将被恢复"
+        )
+
+        let snapshot = ApprovalDiffReviewWindowController.makeFlightAnchorSnapshot(
+            diff: diff,
+            projectName: "Vigil",
+            cwd: "/Users/dev/agentBuild",
+            anchorTitle: "本轮动手前",
+            capturedAt: 1_765_647_000_000
+        )
+
+        XCTAssertEqual(snapshot.repoDisplayName, "Vigil")
+        XCTAssertTrue(snapshot.scopeLabel.hasPrefix("回退预览 · 本轮动手前"))
+        XCTAssertNil(snapshot.commitSummary)
+        XCTAssertEqual(snapshot.totalFileCount, 4)
+        XCTAssertTrue(snapshot.hasTruncatedFiles)
+        XCTAssertEqual(snapshot.files.count, 3)
+        XCTAssertEqual(snapshot.files[0].statusCode, "A")
+        XCTAssertEqual(snapshot.files[0].addedCount, 2)
+        XCTAssertEqual(snapshot.files[0].preview.lines.filter { $0.kind == .added }.count, 2)
+        XCTAssertEqual(snapshot.files[1].statusCode, "M")
+        XCTAssertEqual(snapshot.files[2].statusCode, "D")
+        XCTAssertEqual(snapshot.files[2].removedCount, 1)
+
+        let emptyDiff = FlightAnchorDiffResult(
+            ok: true,
+            checkpointId: "cp-empty",
+            compareTarget: "working_tree",
+            totalChangedFiles: 0,
+            files: [],
+            truncated: false,
+            summary: ""
+        )
+        let emptySnapshot = ApprovalDiffReviewWindowController.makeFlightAnchorSnapshot(
+            diff: emptyDiff,
+            projectName: "Vigil",
+            cwd: "/Users/dev/agentBuild",
+            anchorTitle: "本轮动手前",
+            capturedAt: 0
+        )
+        XCTAssertTrue(emptySnapshot.files.isEmpty)
+        XCTAssertNotNil(emptySnapshot.emptyReason)
+
+        let errorDiff = FlightAnchorDiffResult(
+            ok: false,
+            checkpointId: "cp-err",
+            error: "锚点快照已被清理"
+        )
+        let errorSnapshot = ApprovalDiffReviewWindowController.makeFlightAnchorSnapshot(
+            diff: errorDiff,
+            projectName: "Vigil",
+            cwd: "/Users/dev/agentBuild",
+            anchorTitle: "本轮动手前",
+            capturedAt: 0
+        )
+        XCTAssertEqual(errorSnapshot.emptyReason, "锚点快照已被清理")
     }
 }

@@ -1396,6 +1396,15 @@ enum BalancedGuardrailPack {
         ),
     ]
 
+    static let autoGuardCoveredRuleIds: Set<String> = [
+        "vigil-preset-deny-force-push",
+        "vigil-preset-confirm-destructive-git",
+    ]
+
+    static func isCoveredByAutoGuard(_ ruleId: String, dangerousCommandGuardEnabled: Bool) -> Bool {
+        dangerousCommandGuardEnabled && autoGuardCoveredRuleIds.contains(ruleId)
+    }
+
     static func missingRules(from existingRules: [PersistedCommandGuardSummary]) -> [BalancedGuardrailRule] {
         let existingIds = Set(existingRules.map(\.id))
         let existingPatterns = Set(existingRules.map { $0.pattern.trimmingCharacters(in: .whitespacesAndNewlines) })
@@ -1586,7 +1595,6 @@ struct RulesAndAuditView: View {
     @State private var deselectedPackRuleIds: Set<String> = []
     @State private var isPresetPackExpanded = false
     @State private var isRepoRulesExpanded = false
-    @State private var isBuiltinGuardsExpanded = false
     @State private var customProjects: [KnownProjectOption] = []
 
     @State private var sourceFilter: ApprovalAuditSourceFilter = .all
@@ -1717,6 +1725,9 @@ struct RulesAndAuditView: View {
             if store.isConnected && (store.costAudit == nil || store.costAudit?.status == .idle) {
                 store.refreshCostAudit(days: 7, sync: false)
             }
+            if store.immuneAuditSummary == nil {
+                store.fetchImmuneAuditSummary(sinceDays: 30)
+            }
             if !hasAppliedInitialPrefill, let initialPrefillDraft {
                 hasAppliedInitialPrefill = true
                 selectSubtab(.customRules)
@@ -1783,13 +1794,30 @@ struct RulesAndAuditView: View {
     // MARK: - Subtab Picker
 
     private var subtabPickerBar: some View {
-        VigilSegmentedPicker(
-            options: ApprovalRulesSubtab.allCases,
-            selection: activeSubtab,
-            titleForOption: \.title,
-            expands: false
-        ) { next in
-            selectSubtab(next)
+        HStack(alignment: .center, spacing: 10) {
+            VigilSegmentedPicker(
+                options: ApprovalRulesSubtab.allCases,
+                selection: activeSubtab,
+                titleForOption: \.title,
+                expands: false
+            ) { next in
+                selectSubtab(next)
+            }
+
+            Spacer(minLength: 8)
+
+            if activeSubtab == .autoGuards {
+                VigilGhostLinkButton(
+                    title: "刷新统计",
+                    icon: "arrow.clockwise"
+                ) {
+                    store.fetchImmuneAuditSummary(sinceDays: 30)
+                    if store.isConnected {
+                        store.refreshCostAudit(days: 7, sync: false)
+                    }
+                }
+                .help("刷新近 30 天拦截与免疫统计")
+            }
         }
     }
 
@@ -1798,164 +1826,222 @@ struct RulesAndAuditView: View {
         navigation?.selectRulesSubtab(subtab)
     }
 
-    // MARK: - Subtab 1: 自动护栏
+    // MARK: - Subtab 1: 自动护栏（3 大风险域 × 3 项 = 9 开关）
+
+    enum AutoGuardEvidenceTone: Equatable {
+        case activeHit
+        case guarding
+        case paused
+    }
+
+    struct AutoGuardEvidence: Equatable {
+        let text: String
+        let tone: AutoGuardEvidenceTone
+    }
+
+    static func resolveAutoGuardEvidence(
+        isEnabled: Bool,
+        interceptCount: Int,
+        auditDays: Int,
+        zeroHitText: String
+    ) -> AutoGuardEvidence {
+        guard isEnabled else {
+            return AutoGuardEvidence(text: "已暂停", tone: .paused)
+        }
+        if interceptCount > 0 {
+            return AutoGuardEvidence(
+                text: "近 \(max(1, auditDays)) 天已拦截 \(interceptCount) 次",
+                tone: .activeHit
+            )
+        }
+        return AutoGuardEvidence(text: zeroHitText, tone: .guarding)
+    }
 
     @ViewBuilder
     private var autoGuardsContent: some View {
-        wasteGuardSection
+        let auditDays = max(1, store.costAudit?.days ?? 7)
+        let scorecard = store.costAudit?.guardrailScorecard ?? EfficiencyGuardScorecard()
+
+        let hangEvidence = Self.resolveAutoGuardEvidence(
+            isEnabled: store.preventInteractiveHangEnabled,
+            interceptCount: scorecard.interactiveHangIntercepts,
+            auditDays: auditDays,
+            zeroHitText: "守护中 · 近 \(auditDays) 天无挂死"
+        )
+        let runawayEvidence = Self.resolveAutoGuardEvidence(
+            isEnabled: store.preventRunawayCommandEnabled,
+            interceptCount: scorecard.runawayCommandIntercepts,
+            auditDays: auditDays,
+            zeroHitText: "守护中 · 近 \(auditDays) 天无慢搜"
+        )
+        let clobberEvidence = Self.resolveAutoGuardEvidence(
+            isEnabled: store.runtimeGuardrailHintsEnabled,
+            interceptCount: scorecard.worktreeClobberIntercepts,
+            auditDays: auditDays,
+            zeroHitText: "守护中 · 跨会话协同"
+        )
+        let secretEvidence = Self.resolveAutoGuardEvidence(
+            isEnabled: store.secretGuardEnabled,
+            interceptCount: scorecard.secretGuardIntercepts,
+            auditDays: auditDays,
+            zeroHitText: "守护中 · 近 \(auditDays) 天零泄密"
+        )
+
+        VStack(alignment: .leading, spacing: 0) {
+            VigilSettingsSection("防空转与挂死止损", isFirst: true) {
+                autoGuardToggleRow(
+                    title: "常驻与交互挂死拦截",
+                    description: "拦停裸 vitest / --watch / tail -f 与裸 REPL，自动放行后台服务",
+                    tooltip: "拦截未带 run/CI 参数的 vitest、--watch、tail -f 与裸交互 REPL（如未传执行参数的 python / node / irb），自动放行后台服务（IsDaemon）与 timeout 包装命令。",
+                    evidence: hangEvidence,
+                    isOn: Binding(
+                        get: { store.preventInteractiveHangEnabled },
+                        set: { store.setPreventInteractiveHangEnabled($0) }
+                    )
+                )
+
+                VigilSettingsDivider()
+
+                autoGuardToggleRow(
+                    title: "全盘慢搜命令拦截",
+                    description: "仅拦根/重目录裸扫 grep / find 与整份 cat 大文件，净子目录自动放行",
+                    tooltip: "仅拦截在根目录或 node_modules / .git 等重目录直接裸扫 grep / find、以及整份 cat 大文件的高耗命令；在干净子目录或带忽略参数的检索自动放行。",
+                    evidence: runawayEvidence,
+                    isOn: Binding(
+                        get: { store.preventRunawayCommandEnabled },
+                        set: { store.setPreventRunawayCommandEnabled($0) }
+                    )
+                )
+
+                VigilSettingsDivider()
+
+                ImmuneSingleRuleRow(store: store, ruleId: .shadowLoopBreaker)
+            }
             .settingsTourAnchor(.rulesPreGate)
 
-        VigilSettingsSection("异常止损拦截") {
-            ImmuneGraduationSection(store: store, embeddedInAutoGuards: true)
-        }
+            VigilSettingsSection("交付防作弊与并发保护") {
+                ImmuneSingleRuleRow(store: store, ruleId: .shadowUnverifiedStop)
 
-        VigilSettingsSection("并发与验证提醒") {
-            VigilSettingsRow(
-                title: "多任务改同文件与验证提醒",
-                description: "同项目并发改同一文件或复现历史报错时，执行前单行提醒",
-                tooltip: "仅在并发修改同文件或复现历史报错时执行前单行提醒，不注入常规对话。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.runtimeGuardrailHintsEnabled,
-                    accessibilityTitle: "多任务改同文件与验证提醒"
-                ) { enabled in
-                    store.setRuntimeGuardrailHintsEnabled(enabled)
-                }
-            }
-        }
+                VigilSettingsDivider()
 
-        builtinHighRiskGuardsSection
-    }
+                ImmuneSingleRuleRow(store: store, ruleId: .shadowEvidenceTamper)
 
-    private var wasteGuardSection: some View {
-        let auditDays = max(1, store.costAudit?.days ?? 7)
-        let hasAudit = store.costAudit != nil
-        let scorecard = store.costAudit?.guardrailScorecard ?? EfficiencyGuardScorecard()
-        let opportunities = store.costAudit?.guardrailOpportunities ?? []
-        let repeatOpp = opportunities.first(where: { $0.guardId == "repeat_large_read" })
-        let runawayOpp = opportunities.first(where: { $0.guardId == "runaway_command" })
+                VigilSettingsDivider()
 
-        let repeatEvidence: (text: String, tone: AutoGuardEvidenceTone)? = {
-            if scorecard.repeatLargeReadIntercepts > 0 {
-                let bytesPart = scorecard.savedReadBytes > 0
-                    ? "（少读 \(Self.formatGuardBytes(scorecard.savedReadBytes))）"
-                    : ""
-                return ("近 \(auditDays) 天已拦截 \(scorecard.repeatLargeReadIntercepts) 次\(bytesPart)", .activeHit)
-            }
-            if let repeatOpp, repeatOpp.historicalCount > 0 {
-                return ("近 \(auditDays) 天已拦截 0 次 · 发现 \(repeatOpp.historicalCount) 次", .observed)
-            }
-            return hasAudit ? ("近 \(auditDays) 天已拦截 0 次", .quiet) : nil
-        }()
-
-        let runawayEvidence: (text: String, tone: AutoGuardEvidenceTone)? = {
-            if scorecard.runawayCommandIntercepts > 0 {
-                return ("近 \(auditDays) 天已拦截 \(scorecard.runawayCommandIntercepts) 次", .activeHit)
-            }
-            if let runawayOpp, runawayOpp.historicalCount > 0 {
-                return ("近 \(auditDays) 天已拦截 0 次 · 发现 \(runawayOpp.historicalCount) 次", .observed)
-            }
-            return hasAudit ? ("近 \(auditDays) 天已拦截 0 次", .quiet) : nil
-        }()
-
-        return VigilSettingsSection("防浪费拦截", isFirst: true) {
-            autoGuardToggleRow(
-                title: "拦截重复读取大文件",
-                description: "未修改的大文件禁止重复读全文",
-                tooltip: "同一会话内大文件未修改时，自动拦截再次全文读取并提示只读局部行。\n覆盖：Pi · Claude · Codex · WorkBuddy · DeepSeek · Copilot",
-                evidence: repeatEvidence?.text,
-                evidenceTone: repeatEvidence?.tone ?? .quiet,
-                isOn: Binding(
-                    get: { store.preventRepeatLargeReadEnabled },
-                    set: { store.setPreventRepeatLargeReadEnabled($0) }
+                autoGuardToggleRow(
+                    title: "多任务并发踩踏保护",
+                    description: "同文件并发修改提醒，有活跃同伴或未跟踪密钥时拦停盲扫 git add -A / .",
+                    tooltip: "同项目多会话并发修改同一文件时在执行前单行提醒；存在活跃同伴会话或未跟踪密钥文件时，拦停盲扫 git add -A / git add . 防止误提交。",
+                    evidence: clobberEvidence,
+                    isOn: Binding(
+                        get: { store.runtimeGuardrailHintsEnabled },
+                        set: { store.setRuntimeGuardrailHintsEnabled($0) }
+                    )
                 )
-            )
+            }
 
-            VigilSettingsDivider()
-
-            autoGuardToggleRow(
-                title: "拦截慢搜索命令",
-                description: "拦截全目录慢搜（grep/find）与整份输出大文件",
-                tooltip: "拦截未忽略大目录的全局 grep / find、以及整份输出大文件的 cat 等高耗命令。\n覆盖：全部已接入工具（含 Antigravity · Pi · Claude · Codex 等）",
-                evidence: runawayEvidence?.text,
-                evidenceTone: runawayEvidence?.tone ?? .quiet,
-                isOn: Binding(
-                    get: { store.preventRunawayCommandEnabled },
-                    set: { store.setPreventRunawayCommandEnabled($0) }
+            VigilSettingsSection("高危操作与凭据安全底线") {
+                autoGuardToggleRow(
+                    title: "后台任务禁止自动 commit / push",
+                    titleTag: VigilSoftTag(title: "仅后台任务", tint: PulsePalette.sky, fillOpacity: 0.14),
+                    description: "无头后台任务提交或推送前须在灵动岛确认，不影响本地交互终端",
+                    tooltip: "仅对后台无头运行的 AI 任务生效：自动提交或推送前须在灵动岛确认，拒绝原因会回传给 Agent，不影响本地桌面端与终端会话。",
+                    evidence: nil,
+                    isOn: Binding(
+                        get: { store.headlessGitGuardEnabled },
+                        set: { store.setHeadlessGitGuardEnabled($0) }
+                    )
                 )
-            )
-        }
-    }
 
-    private enum AutoGuardEvidenceTone {
-        case activeHit
-        case observed
-        case quiet
+                VigilSettingsDivider()
+
+                autoGuardToggleRow(
+                    title: "高危系统与破坏性 Git 确认",
+                    description: "确认 push -f、reset --hard、git restore、rm -rf 与 pkill -9，脱沙箱静默先快照",
+                    tooltip: "涵盖 git push -f、git reset --hard、git checkout -- <path>、git restore（放行 --staged）、git clean -f、rm -rf（/tmp 除外）、pkill -9、killall、sudo 等高危命令；脱离沙箱执行时自动先拍零污染安全快照。",
+                    evidence: nil,
+                    isOn: Binding(
+                        get: { store.dangerousCommandGuardEnabled },
+                        set: { store.setDangerousCommandGuardEnabled($0) }
+                    )
+                )
+
+                VigilSettingsDivider()
+
+                autoGuardToggleRow(
+                    title: "硬编码密钥与凭据外发拦截",
+                    description: "真密钥写源码直接硬拦，读取 ~/.ssh / Keychain 或外发凭据前确认",
+                    tooltip: "检测到真实 API Key、私钥或 Token 写入源码时直接硬拦截；在读取 ~/.ssh、Keychain 或向外部地址发送凭据/环境变量前弹窗确认。",
+                    evidence: secretEvidence,
+                    isOn: Binding(
+                        get: { store.secretGuardEnabled },
+                        set: { store.setSecretGuardEnabled($0) }
+                    )
+                )
+            }
+        }
+        .onAppear {
+            if store.immuneAuditSummary == nil {
+                store.fetchImmuneAuditSummary(sinceDays: 30)
+            }
+        }
     }
 
     private func autoGuardToggleRow(
         title: String,
+        titleTag: VigilSoftTag? = nil,
         description: String,
         tooltip: String,
-        evidence: String?,
-        evidenceTone: AutoGuardEvidenceTone,
+        evidence: AutoGuardEvidence?,
         isOn: Binding<Bool>
     ) -> some View {
         let enabled = isOn.wrappedValue
         let evidenceIcon: String = {
-            switch evidenceTone {
-            case .activeHit, .quiet: return "checkmark.shield.fill"
-            case .observed: return "waveform.path.ecg"
+            switch evidence?.tone {
+            case .activeHit, .guarding: return "checkmark.shield.fill"
+            case .paused, .none: return "pause.circle"
             }
         }()
-        let evidenceIconColor: Color = {
-            switch evidenceTone {
+        let evidenceColor: Color = {
+            switch evidence?.tone {
             case .activeHit: return PulsePalette.emerald
-            case .observed: return PulsePalette.amber
-            case .quiet: return VigilSettingsTheme.metaText
+            case .guarding: return PulsePalette.emerald.opacity(0.82)
+            case .paused, .none: return VigilSettingsTheme.metaText
             }
         }()
-        let evidenceTextColor: Color = {
-            switch evidenceTone {
-            case .activeHit: return PulsePalette.emerald
-            case .observed: return VigilSettingsTheme.bodyEmphasis
-            case .quiet: return VigilSettingsTheme.metaText
-            }
-        }()
+
         return HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .center, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
                     Text(title)
                         .font(VigilSettingsTypography.rowTitle)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if let titleTag {
+                        titleTag
+                    }
 
                     VigilSettingsInfoTipButton(text: tooltip)
                 }
 
-                HStack(alignment: .center, spacing: 8) {
-                    Text(description)
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .lineLimit(1)
+                Text(description)
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                    if let evidence, !evidence.isEmpty {
-                        Text("·")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
+                if let evidence, !evidence.text.isEmpty {
+                    HStack(alignment: .center, spacing: 4) {
+                        Image(systemName: evidenceIcon)
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(evidenceColor)
 
-                        HStack(alignment: .center, spacing: 4) {
-                            Image(systemName: evidenceIcon)
-                                .font(VigilSettingsTypography.captionStrong)
-                                .foregroundStyle(evidenceIconColor)
-
-                            Text(evidence)
-                                .font(VigilSettingsTypography.captionMedium)
-                                .monospacedDigit()
-                                .foregroundStyle(evidenceTextColor)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
+                        Text(evidence.text)
+                            .font(VigilSettingsTypography.captionMedium)
+                            .monospacedDigit()
+                            .foregroundStyle(evidenceColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
             }
@@ -1971,66 +2057,6 @@ struct RulesAndAuditView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
-    }
-
-    private var builtinHighRiskGuardsSection: some View {
-        let enabledCount = (store.headlessGitGuardEnabled ? 1 : 0)
-            + (store.dangerousCommandGuardEnabled ? 1 : 0)
-        let summary = "已开启 \(enabledCount)/2 项 · 后台自动提交门禁、高危命令二次确认"
-
-        return VigilCollapsibleSection(
-            "内置高危操作确认",
-            summary: summary,
-            isExpanded: $isBuiltinGuardsExpanded
-        ) {
-            HStack(alignment: .center, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text("后台任务禁止自动 commit / push")
-                            .font(VigilSettingsTypography.rowTitle)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        VigilSoftTag(title: "仅后台任务", tint: PulsePalette.sky, fillOpacity: 0.14)
-
-                        VigilSettingsInfoTipButton(
-                            text: "仅对后台运行的 AI 任务生效：自动提交或推送前须在灵动岛确认，拒绝原因会回传给 Agent，不影响本地桌面端与终端会话。"
-                        )
-                    }
-
-                    Text("自动提交或推送前须在灵动岛确认")
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                VigilAnimatedToggle(
-                    isOn: store.headlessGitGuardEnabled,
-                    accessibilityTitle: "后台任务禁止自动 commit / push"
-                ) { enabled in
-                    store.setHeadlessGitGuardEnabled(enabled)
-                }
-                .layoutPriority(1)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
-
-            VigilSettingsDivider()
-
-            VigilSettingsRow(
-                title: "高危命令二次确认",
-                description: "高危推送、删除与提权弹窗确认",
-                tooltip: "仅对已安装拦截器的 AI 工具生效（Copilot CLI 请使用「自定义规则」切页）。默认拦截 git push -f、rm -rf（/tmp 除外）、git reset --hard 及 sudo 等高危操作。"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.dangerousCommandGuardEnabled,
-                    accessibilityTitle: "高危命令二次确认"
-                ) { enabled in
-                    store.setDangerousCommandGuardEnabled(enabled)
-                }
-            }
-        }
     }
 
     // MARK: - Subtab 2: 自定义规则
@@ -2405,13 +2431,17 @@ struct RulesAndAuditView: View {
             }
 
             LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 6)],
+                columns: [GridItem(.adaptive(minimum: 185, maximum: 260), spacing: 6)],
                 alignment: .leading,
                 spacing: 6
             ) {
                 ForEach(BalancedGuardrailPack.rules) { preset in
                     let isInstalled = !missingIds.contains(preset.id)
                     let isSelected = !deselectedPackRuleIds.contains(preset.id)
+                    let isCoveredByAutoGuard = BalancedGuardrailPack.isCoveredByAutoGuard(
+                        preset.id,
+                        dangerousCommandGuardEnabled: store.dangerousCommandGuardEnabled
+                    )
                     if isInstalled {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
@@ -2450,7 +2480,14 @@ struct RulesAndAuditView: View {
                                     .font(VigilSettingsTypography.captionMedium)
                                     .foregroundStyle(isSelected ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowDescription)
                                     .lineLimit(1)
-                                Spacer(minLength: 0)
+                                Spacer(minLength: 2)
+                                if isCoveredByAutoGuard {
+                                    VigilSoftTag(
+                                        title: "护栏已覆盖",
+                                        tint: PulsePalette.emerald,
+                                        fillOpacity: 0.12
+                                    )
+                                }
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
@@ -3865,17 +3902,6 @@ struct RulesAndAuditView: View {
             }
         }
         AgentInstructionFileResolver.openFileURL(fileURL)
-    }
-
-    private static func formatGuardBytes(_ bytes: Int) -> String {
-        guard bytes > 0 else { return "0 B" }
-        if bytes >= 1_048_576 {
-            return String(format: "%.1f MB", Double(bytes) / 1_048_576.0)
-        }
-        if bytes >= 1024 {
-            return String(format: "%.1f KB", Double(bytes) / 1024.0)
-        }
-        return "\(bytes) B"
     }
 
     private static func ruleActionMeta(_ rawAction: String) -> (title: String, tint: Color) {

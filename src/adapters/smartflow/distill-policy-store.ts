@@ -53,6 +53,7 @@ export interface PersistedDistillState {
   readonly manualDefaultMigratedNotice?: boolean;
   readonly idleBudgetExplicitlyEnabled?: boolean;
   readonly workflowSkillDefaultMigrated?: boolean;
+  readonly workflowSkillDefaultDisabledMigrated?: boolean;
   readonly lastSemanticRunModel?: string;
   readonly rescuedFingerprints: readonly string[];
   readonly dismissedMemories: readonly DismissedNegativeMemory[];
@@ -292,7 +293,8 @@ export class DistillPolicyStore {
               : undefined,
           );
           const alreadyManualMigrated = parsed.manualDefaultMigrated === true;
-          const alreadyWorkflowSkillMigrated = parsed.workflowSkillDefaultMigrated === true;
+          const alreadyWorkflowSkillDisabledMigrated =
+            parsed.workflowSkillDefaultDisabledMigrated === true;
           const rawExplicitFlag =
             typeof parsed.idleBudgetExplicitlyEnabled === 'boolean'
               ? parsed.idleBudgetExplicitlyEnabled
@@ -313,13 +315,13 @@ export class DistillPolicyStore {
           }
           const idleBudgetExplicitlyEnabled =
             rawExplicitFlag ?? (alreadyManualMigrated && policy.idleSemanticBudgetPerDay > 0);
-          if (!alreadyWorkflowSkillMigrated) {
+          if (!alreadyWorkflowSkillDisabledMigrated) {
             policy = {
               ...policy,
-              autoL2ScriptsEnabled: true,
+              autoL2ScriptsEnabled: false,
               enabledDetectors: {
                 ...policy.enabledDetectors,
-                workflow_skill: true,
+                workflow_skill: false,
               },
             };
             shouldPersist = true;
@@ -354,7 +356,10 @@ export class DistillPolicyStore {
               manualDefaultMigrated: true,
               manualDefaultMigratedNotice,
               idleBudgetExplicitlyEnabled,
-              workflowSkillDefaultMigrated: true,
+              ...(parsed.workflowSkillDefaultMigrated === true
+                ? { workflowSkillDefaultMigrated: true }
+                : {}),
+              workflowSkillDefaultDisabledMigrated: true,
               ...(lastSemanticRunModel === undefined ? {} : { lastSemanticRunModel }),
               rescuedFingerprints: parseStringList(
                 parsed.rescuedFingerprints,
@@ -400,7 +405,7 @@ export class DistillPolicyStore {
         manualDefaultMigrated: true,
         manualDefaultMigratedNotice: false,
         idleBudgetExplicitlyEnabled: false,
-        workflowSkillDefaultMigrated: true,
+        workflowSkillDefaultDisabledMigrated: true,
         rescuedFingerprints: [],
         dismissedMemories: [],
         dismissedLivePromptIds: [],
@@ -471,7 +476,7 @@ export class DistillPolicyStore {
             idleBudgetExplicitlyEnabled: nextPolicy.idleSemanticBudgetPerDay > 0,
           }
         : {}),
-      ...(hasExplicitWorkflowPatch ? { workflowSkillDefaultMigrated: true } : {}),
+      ...(hasExplicitWorkflowPatch ? { workflowSkillDefaultDisabledMigrated: true } : {}),
     };
     this.persist();
     return nextPolicy;

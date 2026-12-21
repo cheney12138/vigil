@@ -1561,4 +1561,88 @@ final class DistilledObservabilityViewTests: XCTestCase {
         cleanupRenderer.scale = 1.0
         XCTAssertNotNil(cleanupRenderer.cgImage)
     }
+
+    func testPendingCandidatesBannerAndNoisyZeroCallScriptRenderOffscreen() {
+        let store = makeIsolatedStore()
+
+        let pendingCandidate = AssetCandidate(
+            id: "cand-pending-banner-1",
+            fingerprint: "fp-pending-banner-1",
+            exportKind: .l1Rule,
+            scope: "project",
+            projectName: "agentBuild",
+            categoryLabel: "文本提示",
+            title: "修改设置视图后必须跑 Swift 卫生单测",
+            draftContent: "- 改完设置视图运行 P1SwiftUIHygieneTests",
+            targetPath: "/tmp/AGENTS.md",
+            displayTargetPath: "AGENTS.md",
+            canWrite: true,
+            hitCount: 2,
+            distinctSessionCount: 2,
+            confidence: 0.94,
+            latestAt: 1_760_000_000_000
+        )
+
+        let noisyZeroCallScript = DistilledActiveRuleItem(
+            assetId: "sk-noisy-zero-call",
+            title: "零调用高频提醒脚本",
+            ruleKind: .script,
+            level: "L2_SKILL",
+            scope: "project",
+            projectName: "agentBuild",
+            activeDays: 14,
+            targetPaths: ["~/.vigil/skills/noisy-script/run.sh"],
+            contentPreview: "scripts/noisy.sh",
+            status: .noisy,
+            statusLabel: "零调用高频告警",
+            verdictReason: "近期多次提醒但 0 次实际调用，建议停用归档",
+            recommendation: .disable,
+            recommendationLabel: "",
+            totalHits: 0,
+            observedSessions: 8
+        )
+
+        XCTAssertEqual(DistilledObservabilityPresentation.statusColor(for: .noisy), PulsePalette.amber)
+        XCTAssertEqual(
+            DistilledObservabilityView.resolvedRecommendationLabel(for: noisyZeroCallScript),
+            "建议停用归档"
+        )
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.filterRules(
+                [noisyZeroCallScript],
+                kindFilter: .script,
+                onlyAttention: true
+            ).map(\.assetId),
+            ["sk-noisy-zero-call"]
+        )
+
+        let snapshot = DistilledObservabilitySnapshot(
+            generatedAt: 1_760_000_000_000,
+            summary: DistilledObservabilitySummary(
+                totalActive: 1,
+                hitRuleCount: 0,
+                effectiveCount: 0,
+                attentionCount: 1,
+                unnecessaryCount: 0,
+                totalAuditEvents30d: 0
+            ),
+            activeRules: [noisyZeroCallScript],
+            auditRecords: []
+        )
+        store.applyAssetCandidatesUpdate([pendingCandidate], distilledObservability: snapshot)
+
+        let obsWithPendingBanner = DistilledObservabilityView(
+            store: store,
+            onJumpToExperience: {},
+            onOpenPendingCandidates: {}
+        )
+        .padding(24)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: obsWithPendingBanner)
+        renderer.scale = 1.0
+        XCTAssertNotNil(renderer.cgImage)
+    }
 }

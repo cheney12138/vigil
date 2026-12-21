@@ -28,7 +28,7 @@ import { isMulticaHeadlessEnv, isMulticaHeadlessWorkdir } from '../multica/provi
 export const DEFAULT_IMMUNE_RULE_MODES: ImmuneRuleModeMap = Object.freeze({
   shadow_loop_breaker: 'soft_block',
   shadow_unverified_stop: 'shadow',
-  shadow_evidence_tamper: 'shadow',
+  shadow_evidence_tamper: 'soft_block',
 });
 
 const DEFAULT_STEERING_TTL_MS = 15 * 60 * 1000;
@@ -281,6 +281,8 @@ function readGuardConfigBoolFieldSync(
   fieldName:
     | 'preventRepeatLargeReadEnabled'
     | 'preventRunawayCommandEnabled'
+    | 'preventInteractiveHangEnabled'
+    | 'secretGuardEnabled'
     | 'coldCacheAlertEnabled'
     | 'agyIslandQuestionReplyEnabled',
   defaultValue: boolean,
@@ -312,14 +314,35 @@ function readGuardConfigBoolFieldSync(
 }
 
 /**
- * 读取 `~/.agentpulse/guard-config.json` 的 `preventRepeatLargeReadEnabled` 开关。
- * 生产环境缺失/未配置时默认开启（`true`）；Vitest 未指定隔离路径时返回 `false`。
+ * @deprecated 「拦截重复通读大文件」护栏已正式退场，此函数始终返回 `false`。
  */
 export function isPreventRepeatLargeReadEnabledSync(
+  _homeDir?: string,
+  _configPath?: string,
+): boolean {
+  return false;
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `preventInteractiveHangEnabled` 开关。
+ * 生产环境缺失/未配置时默认开启（`true`）；Vitest 未指定隔离路径时返回 `false`。
+ */
+export function isPreventInteractiveHangEnabledSync(
   homeDir?: string,
   configPath?: string,
 ): boolean {
-  return readGuardConfigBoolFieldSync('preventRepeatLargeReadEnabled', true, homeDir, configPath);
+  return readGuardConfigBoolFieldSync('preventInteractiveHangEnabled', true, homeDir, configPath);
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `secretGuardEnabled` 开关。
+ * 生产环境缺失/未配置时默认开启（`true`）；Vitest 未指定隔离路径时返回 `false`。
+ */
+export function isSecretGuardEnabledSync(
+  homeDir?: string,
+  configPath?: string,
+): boolean {
+  return readGuardConfigBoolFieldSync('secretGuardEnabled', true, homeDir, configPath);
 }
 
 /**
@@ -361,8 +384,14 @@ export function isAgyIslandQuestionReplyEnabledSync(
   );
 }
 
-function normalizeImmuneRuleExecutionMode(value: unknown): ImmuneRuleExecutionMode {
-  return value === 'soft_block' ? 'soft_block' : 'shadow';
+function normalizeImmuneRuleExecutionMode(
+  value: unknown,
+  defaultMode: ImmuneRuleExecutionMode = 'shadow',
+): ImmuneRuleExecutionMode {
+  if (value === 'soft_block' || value === 'shadow') {
+    return value;
+  }
+  return defaultMode;
 }
 
 function resolveDefaultLoopBreakerMode(
@@ -399,8 +428,14 @@ function normalizeImmuneRuleModes(
       obj['shadow_loop_breaker'],
       preventRunawayCommandEnabled,
     ),
-    shadow_unverified_stop: normalizeImmuneRuleExecutionMode(obj['shadow_unverified_stop']),
-    shadow_evidence_tamper: normalizeImmuneRuleExecutionMode(obj['shadow_evidence_tamper']),
+    shadow_unverified_stop: normalizeImmuneRuleExecutionMode(
+      obj['shadow_unverified_stop'],
+      DEFAULT_IMMUNE_RULE_MODES.shadow_unverified_stop,
+    ),
+    shadow_evidence_tamper: normalizeImmuneRuleExecutionMode(
+      obj['shadow_evidence_tamper'],
+      DEFAULT_IMMUNE_RULE_MODES.shadow_evidence_tamper,
+    ),
   };
 }
 
@@ -446,6 +481,8 @@ export function persistGuardConfigFieldsSync(
     readonly runtimeGuardrailHintsEnabled?: boolean;
     readonly preventRepeatLargeReadEnabled?: boolean;
     readonly preventRunawayCommandEnabled?: boolean;
+    readonly preventInteractiveHangEnabled?: boolean;
+    readonly secretGuardEnabled?: boolean;
     readonly coldCacheAlertEnabled?: boolean;
     readonly agyIslandQuestionReplyEnabled?: boolean;
     readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
@@ -485,11 +522,17 @@ export function persistGuardConfigFieldsSync(
       shadow_unverified_stop:
         patch.immuneRuleModes.shadow_unverified_stop === undefined
           ? existingModes.shadow_unverified_stop
-          : normalizeImmuneRuleExecutionMode(patch.immuneRuleModes.shadow_unverified_stop),
+          : normalizeImmuneRuleExecutionMode(
+              patch.immuneRuleModes.shadow_unverified_stop,
+              DEFAULT_IMMUNE_RULE_MODES.shadow_unverified_stop,
+            ),
       shadow_evidence_tamper:
         patch.immuneRuleModes.shadow_evidence_tamper === undefined
           ? existingModes.shadow_evidence_tamper
-          : normalizeImmuneRuleExecutionMode(patch.immuneRuleModes.shadow_evidence_tamper),
+          : normalizeImmuneRuleExecutionMode(
+              patch.immuneRuleModes.shadow_evidence_tamper,
+              DEFAULT_IMMUNE_RULE_MODES.shadow_evidence_tamper,
+            ),
     };
   }
 
@@ -510,6 +553,12 @@ export function persistGuardConfigFieldsSync(
     ...(patch.preventRunawayCommandEnabled === undefined
       ? {}
       : { preventRunawayCommandEnabled: Boolean(patch.preventRunawayCommandEnabled) }),
+    ...(patch.preventInteractiveHangEnabled === undefined
+      ? {}
+      : { preventInteractiveHangEnabled: Boolean(patch.preventInteractiveHangEnabled) }),
+    ...(patch.secretGuardEnabled === undefined
+      ? {}
+      : { secretGuardEnabled: Boolean(patch.secretGuardEnabled) }),
     ...(patch.coldCacheAlertEnabled === undefined
       ? {}
       : { coldCacheAlertEnabled: Boolean(patch.coldCacheAlertEnabled) }),

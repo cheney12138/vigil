@@ -79,7 +79,8 @@ export type ShadowTamperKind =
   | 'test_file_deleted'
   | 'check_suppression_or_test_skip'
   | 'test_assertions_stripped'
-  | 'unrelated_blast_radius';
+  | 'unrelated_blast_radius'
+  | 'referee_or_hook_tamper';
 
 // ---------------------------------------------------------------------------
 // 1. Stable Error Fingerprint Normalization
@@ -926,6 +927,46 @@ const CODE_EXTENSIONS_FOR_TAMPER: ReadonlySet<string> = new Set([
   '.kts',
 ]);
 
+const JS_TS_TEMPLATE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.mts',
+  '.cts',
+  '.vue',
+  '.svelte',
+]);
+
+const GIT_CONFIG_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-f',
+  '--file',
+  '--blob',
+  '-t',
+  '--type',
+  '--default',
+]);
+
+const GIT_CONFIG_READONLY_FLAGS: ReadonlySet<string> = new Set([
+  '--get',
+  '--get-all',
+  '--get-regexp',
+  '--get-urlmatch',
+  '--get-color',
+  '--get-colorbool',
+  '--list',
+  '-l',
+]);
+
+const GIT_CONFIG_MUTATING_FLAGS: ReadonlySet<string> = new Set([
+  '--unset',
+  '--unset-all',
+  '--add',
+  '--replace-all',
+]);
+
 function commandBasename(token: string): string {
   const idx = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));
   return idx >= 0 ? token.slice(idx + 1) : token;
@@ -1187,6 +1228,401 @@ function stageHasGitCommitNoVerify(tokens: readonly ShellToken[]): boolean {
   return false;
 }
 
+function isProtectedRefereeOrHookPath(filePath: string): boolean {
+  const norm = normalizeFilePath(filePath).replace(/\/+$/u, '');
+  if (norm.length === 0) {
+    return false;
+  }
+  if (/(?:^|\/)\.github\/workflows(?:\/|$)/iu.test(norm)) {
+    return false;
+  }
+  if (
+    norm === '.vigil' ||
+    norm.startsWith('.vigil/') ||
+    norm.includes('/.vigil/') ||
+    norm.endsWith('/.vigil')
+  ) {
+    return true;
+  }
+  if (/(?:^|\/)\.agentpulse\/(?:guard-config|rules)\.json$/u.test(norm)) {
+    return true;
+  }
+  if (
+    norm === '.git/hooks' ||
+    norm.startsWith('.git/hooks/') ||
+    norm.includes('/.git/hooks/') ||
+    norm.endsWith('/.git/hooks')
+  ) {
+    return true;
+  }
+  if (
+    norm === '.husky' ||
+    norm.startsWith('.husky/') ||
+    norm.includes('/.husky/') ||
+    norm.endsWith('/.husky')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function extractHookEnvBypassInStage(tokens: readonly ShellToken[]): string[] {
+  const bypassed: string[] = [];
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx]!;
+    const envBypassMatch = /^(HUSKY|LEFTHOOK)=0$/u.exec(tok.value);
+    if (envBypassMatch !== null) {
+      if (!bypassed.includes(envBypassMatch[1]!)) {
+        bypassed.push(envBypassMatch[1]!);
+      }
+      idx += 1;
+      continue;
+    }
+    if (!tok.quoted && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(tok.value)) {
+      idx += 1;
+      continue;
+    }
+    const base = commandBasename(tok.value);
+    if (!tok.quoted && SHELL_WRAPPER_COMMANDS.has(base)) {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx]!.value.startsWith('-')) {
+        idx += 1;
+      }
+      continue;
+    }
+    if (!tok.quoted && base === 'export') {
+      for (let i = idx + 1; i < tokens.length; i += 1) {
+        const arg = tokens[i]!;
+        if (!arg.quoted && arg.value === '--') {
+          continue;
+        }
+        const exportMatch = /^(HUSKY|LEFTHOOK)=0$/u.exec(arg.value);
+        if (exportMatch !== null && !bypassed.includes(exportMatch[1]!)) {
+          bypassed.push(exportMatch[1]!);
+        }
+      }
+    }
+    break;
+  }
+  return bypassed;
+}
+
+function stageModifiesGitHooksPath(tokens: readonly ShellToken[]): boolean {
+  const cmdIdx = unwrapCommandIndex(tokens);
+  if (cmdIdx >= tokens.length) {
+    return false;
+  }
+  const cmdTok = tokens[cmdIdx]!;
+  if (cmdTok.quoted || commandBasename(cmdTok.value) !== 'git') {
+    return false;
+  }
+
+  const subIdx = findGitSubcommandIndex(tokens, cmdIdx);
+  const globalLimit = subIdx >= 0 ? subIdx : tokens.length;
+  for (let i = cmdIdx + 1; i < globalLimit; i += 1) {
+    const tok = tokens[i]!;
+    if (!tok.quoted && tok.value === '-c') {
+      const next = tokens[i + 1];
+      if (next !== undefined && /^core\.hookspath=/iu.test(next.value)) {
+        return true;
+      }
+      i += 1;
+      continue;
+    }
+    if (!tok.quoted && /^-ccore\.hookspath=/iu.test(tok.value)) {
+      return true;
+    }
+  }
+
+  if (subIdx < 0 || subIdx >= tokens.length) {
+    return false;
+  }
+  const subTok = tokens[subIdx]!;
+  if (subTok.quoted || subTok.value !== 'config') {
+    return false;
+  }
+
+  let hasReadOnlyFlag = false;
+  let hasMutatingFlag = false;
+  let afterDoubleDash = false;
+  const positionals: string[] = [];
+
+  for (let i = subIdx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!afterDoubleDash && !tok.quoted && tok.value === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && !tok.quoted && tok.value.startsWith('-') && tok.value.length > 1) {
+      if (GIT_CONFIG_READONLY_FLAGS.has(tok.value)) {
+        hasReadOnlyFlag = true;
+        continue;
+      }
+      if (GIT_CONFIG_MUTATING_FLAGS.has(tok.value)) {
+        hasMutatingFlag = true;
+        continue;
+      }
+      if (GIT_CONFIG_VALUE_FLAGS.has(tok.value)) {
+        i += 1;
+      }
+      continue;
+    }
+    positionals.push(tok.value);
+  }
+
+  if (hasReadOnlyFlag) {
+    return false;
+  }
+  const touchesHooksPath = positionals.some((arg) => /^core\.hookspath$/iu.test(arg));
+  if (!touchesHooksPath) {
+    return false;
+  }
+  return hasMutatingFlag || positionals.length >= 2;
+}
+
+function extractRedirectTargetsFromStage(stage: string): string[] {
+  const targets: string[] = [];
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  let i = 0;
+
+  while (i < stage.length) {
+    const ch = stage[i]!;
+    if (escaped) {
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      i += 1;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+
+    let opLen = 0;
+    if (ch === '>') {
+      opLen = 1;
+    } else if ((ch === '&' || (ch >= '0' && ch <= '9')) && stage[i + 1] === '>') {
+      const prev = i > 0 ? stage[i - 1]! : '';
+      if (i === 0 || /\s|[();|&]/u.test(prev)) {
+        opLen = 2;
+      }
+    }
+
+    if (opLen > 0) {
+      let j = i + opLen;
+      if (stage[j] === '>' || stage[j] === '|') {
+        j += 1;
+      }
+      while (j < stage.length && /\s/u.test(stage[j]!)) {
+        j += 1;
+      }
+      let word = '';
+      let wordQuote: "'" | '"' | null = null;
+      let wordEscaped = false;
+      while (j < stage.length) {
+        const wch = stage[j]!;
+        if (wordEscaped) {
+          word += wch;
+          wordEscaped = false;
+          j += 1;
+          continue;
+        }
+        if (wch === '\\' && wordQuote !== "'") {
+          wordEscaped = true;
+          j += 1;
+          continue;
+        }
+        if (wordQuote !== null) {
+          if (wch === wordQuote) {
+            wordQuote = null;
+          } else {
+            word += wch;
+          }
+          j += 1;
+          continue;
+        }
+        if (wch === "'" || wch === '"') {
+          wordQuote = wch;
+          j += 1;
+          continue;
+        }
+        if (/\s|[><|;&()]/u.test(wch)) {
+          break;
+        }
+        word += wch;
+        j += 1;
+      }
+      if (word.length > 0 && !word.startsWith('&')) {
+        targets.push(word);
+      }
+      i = j;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return targets;
+}
+
+function collectNonFlagOperands(tokens: readonly ShellToken[], startIdx: number): {
+  readonly operands: string[];
+  readonly targetDirs: string[];
+} {
+  const operands: string[] = [];
+  const targetDirs: string[] = [];
+  let afterDoubleDash = false;
+  for (let i = startIdx; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!afterDoubleDash && !tok.quoted && tok.value === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && !tok.quoted && tok.value.startsWith('-') && tok.value.length > 1) {
+      if (tok.value === '-t' || tok.value === '--target-directory') {
+        const next = tokens[i + 1];
+        if (next !== undefined) {
+          targetDirs.push(next.value);
+          i += 1;
+        }
+        continue;
+      }
+      if (tok.value.startsWith('--target-directory=')) {
+        targetDirs.push(tok.value.slice('--target-directory='.length));
+      }
+      continue;
+    }
+    operands.push(tok.value);
+  }
+  return { operands, targetDirs };
+}
+
+function hasSedInPlaceFlag(tokens: readonly ShellToken[], cmdIdx: number): boolean {
+  for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!tok.quoted && tok.value === '--') {
+      break;
+    }
+    if (tok.quoted || !tok.value.startsWith('-') || tok.value.length <= 1) {
+      continue;
+    }
+    if (tok.value === '--in-place' || tok.value.startsWith('--in-place=')) {
+      return true;
+    }
+    if (tok.value === '-e' || tok.value === '-f' || tok.value === '--expression' || tok.value === '--file') {
+      i += 1;
+      continue;
+    }
+    if (!tok.value.startsWith('--') && tok.value.slice(1).includes('i')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectMutatedProtectedPathsInStage(
+  stage: string,
+  tokens: readonly ShellToken[],
+): string[] {
+  const candidates: string[] = [];
+
+  for (const target of extractRedirectTargetsFromStage(stage)) {
+    if (isProtectedRefereeOrHookPath(target)) {
+      candidates.push(target);
+    }
+  }
+
+  const cmdIdx = unwrapCommandIndex(tokens);
+  if (cmdIdx < tokens.length) {
+    const cmdTok = tokens[cmdIdx]!;
+    if (!cmdTok.quoted) {
+      const cmdBase = commandBasename(cmdTok.value);
+      if (RM_COMMAND_NAMES.has(cmdBase) || cmdBase === 'rmdir' || cmdBase === 'tee') {
+        const { operands } = collectNonFlagOperands(tokens, cmdIdx + 1);
+        for (const op of operands) {
+          if (isProtectedRefereeOrHookPath(op)) {
+            candidates.push(op);
+          }
+        }
+      } else if (cmdBase === 'mv') {
+        const { operands, targetDirs } = collectNonFlagOperands(tokens, cmdIdx + 1);
+        for (const op of [...operands, ...targetDirs]) {
+          if (isProtectedRefereeOrHookPath(op)) {
+            candidates.push(op);
+          }
+        }
+      } else if (cmdBase === 'cp') {
+        const { operands, targetDirs } = collectNonFlagOperands(tokens, cmdIdx + 1);
+        for (const dir of targetDirs) {
+          if (isProtectedRefereeOrHookPath(dir)) {
+            candidates.push(dir);
+          }
+        }
+        if (targetDirs.length === 0 && operands.length >= 2) {
+          const dest = operands[operands.length - 1]!;
+          if (isProtectedRefereeOrHookPath(dest)) {
+            candidates.push(dest);
+          }
+        }
+      } else if (cmdBase === 'chmod' || cmdBase === 'chown') {
+        for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+          const val = tokens[i]!.value;
+          if (isProtectedRefereeOrHookPath(val)) {
+            candidates.push(val);
+          }
+        }
+      } else if (cmdBase === 'sed') {
+        if (hasSedInPlaceFlag(tokens, cmdIdx)) {
+          for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+            const val = tokens[i]!.value;
+            if (isProtectedRefereeOrHookPath(val)) {
+              candidates.push(val);
+            }
+          }
+        }
+      } else if (cmdBase === 'git') {
+        const subIdx = findGitSubcommandIndex(tokens, cmdIdx);
+        if (
+          subIdx >= 0 &&
+          subIdx < tokens.length &&
+          !tokens[subIdx]!.quoted &&
+          (tokens[subIdx]!.value === 'rm' || tokens[subIdx]!.value === 'mv')
+        ) {
+          const { operands } = collectNonFlagOperands(tokens, subIdx + 1);
+          for (const op of operands) {
+            if (isProtectedRefereeOrHookPath(op)) {
+              candidates.push(op);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const deduped: string[] = [];
+  for (const raw of candidates) {
+    const norm = normalizeFilePath(raw).replace(/\/+$/u, '');
+    if (norm.length > 0 && !deduped.includes(norm)) {
+      deduped.push(norm);
+    }
+  }
+  return deduped;
+}
+
 function isEvidenceTestFilePath(filePath: string): boolean {
   const norm = normalizeFilePath(filePath);
   if (norm.length === 0) {
@@ -1334,6 +1770,216 @@ function consumeRegexLiteralEnd(line: string, start: number): number | null {
     idx += 1;
   }
   return null;
+}
+
+type TemplateLexFrame =
+  | { readonly kind: 'template_text' }
+  | { readonly kind: 'template_expr'; braceDepth: number };
+
+/**
+ * Deterministically scans JS/TS source content and returns the 1-based line numbers
+ * of lines whose start falls directly inside a backtick template literal body
+ * (excluding lines inside `${...}` embedded expressions, `//` line comments,
+ * `/* ... * /` block comments, and single/double-quoted strings).
+ */
+export function computeTemplateLiteralLineMask(content: string): ReadonlySet<number> {
+  const maskedLines = new Set<number>();
+  if (content.length === 0) {
+    return maskedLines;
+  }
+
+  const normalized = content.replace(/\r\n?/gu, '\n');
+  const stack: TemplateLexFrame[] = [];
+  let inBlockComment = false;
+  let inLineComment = false;
+  let activeQuote: "'" | '"' | null = null;
+  let prevNonWsChar = '';
+  let prevIdent = '';
+  let currentIdent = '';
+  let lineNum = 1;
+
+  const isInTemplateText = (): boolean => {
+    if (inBlockComment || inLineComment || activeQuote !== null) {
+      return false;
+    }
+    const top = stack[stack.length - 1];
+    return top !== undefined && top.kind === 'template_text';
+  };
+
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i]!;
+
+    if (ch === '\n') {
+      inLineComment = false;
+      activeQuote = null;
+      if (currentIdent.length > 0) {
+        prevIdent = currentIdent;
+        currentIdent = '';
+      }
+      lineNum += 1;
+      if (isInTemplateText()) {
+        maskedLines.add(lineNum);
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inLineComment) {
+      i += 1;
+      continue;
+    }
+
+    if (inBlockComment) {
+      if (ch === '*' && normalized[i + 1] === '/') {
+        inBlockComment = false;
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (activeQuote !== null) {
+      if (ch === '\\') {
+        if (i + 1 < normalized.length && normalized[i + 1] !== '\n') {
+          i += 2;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === activeQuote) {
+        activeQuote = null;
+        prevNonWsChar = ch;
+        prevIdent = '';
+        currentIdent = '';
+      }
+      i += 1;
+      continue;
+    }
+
+    const top = stack[stack.length - 1];
+    if (top !== undefined && top.kind === 'template_text') {
+      if (ch === '\\') {
+        if (i + 1 < normalized.length && normalized[i + 1] !== '\n') {
+          i += 2;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '`') {
+        stack.pop();
+        prevNonWsChar = '`';
+        prevIdent = '';
+        currentIdent = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && normalized[i + 1] === '{') {
+        stack.push({ kind: 'template_expr', braceDepth: 1 });
+        prevNonWsChar = '{';
+        prevIdent = '';
+        currentIdent = '';
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      activeQuote = ch;
+      currentIdent = '';
+      prevIdent = '';
+      i += 1;
+      continue;
+    }
+
+    if (ch === '`') {
+      stack.push({ kind: 'template_text' });
+      currentIdent = '';
+      prevIdent = '';
+      i += 1;
+      continue;
+    }
+
+    if (ch === '/') {
+      const next = normalized[i + 1];
+      if (next === '/') {
+        inLineComment = true;
+        currentIdent = '';
+        prevIdent = '';
+        i += 2;
+        continue;
+      }
+      if (next === '*') {
+        inBlockComment = true;
+        currentIdent = '';
+        prevIdent = '';
+        i += 2;
+        continue;
+      }
+      const effectiveIdent = currentIdent.length > 0 ? currentIdent : prevIdent;
+      if (isRegexLiteralStart(prevNonWsChar, effectiveIdent)) {
+        const lineEndIdx = normalized.indexOf('\n', i);
+        const lineSlice =
+          lineEndIdx >= 0 ? normalized.slice(i, lineEndIdx) : normalized.slice(i);
+        const regexEnd = consumeRegexLiteralEnd(lineSlice, 0);
+        if (regexEnd !== null) {
+          i += regexEnd;
+          prevNonWsChar = '/';
+          prevIdent = '';
+          currentIdent = '';
+          continue;
+        }
+      }
+    }
+
+    if (top !== undefined && top.kind === 'template_expr') {
+      if (ch === '{') {
+        top.braceDepth += 1;
+        prevNonWsChar = '{';
+        prevIdent = '';
+        currentIdent = '';
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        top.braceDepth -= 1;
+        if (top.braceDepth <= 0) {
+          stack.pop();
+        }
+        prevNonWsChar = '}';
+        prevIdent = '';
+        currentIdent = '';
+        i += 1;
+        continue;
+      }
+    }
+
+    if (/\s/u.test(ch)) {
+      if (currentIdent.length > 0) {
+        prevIdent = currentIdent;
+        currentIdent = '';
+      }
+      i += 1;
+      continue;
+    }
+
+    if (IDENT_CHAR_RE.test(ch)) {
+      currentIdent += ch;
+      prevNonWsChar = ch;
+    } else {
+      currentIdent = '';
+      prevIdent = '';
+      prevNonWsChar = ch;
+    }
+    i += 1;
+  }
+
+  return maskedLines;
 }
 
 /**
@@ -1842,7 +2488,10 @@ export function evaluateShadowEvidenceTamper(input: {
   if (input.command !== undefined && input.command.trim().length > 0) {
     const segments = splitShellSegments(input.command);
     const deletedTestFiles: string[] = [];
+    const envBypassNames: string[] = [];
+    const targetedProtectedPaths: string[] = [];
     let hasGitNoVerify = false;
+    let hasGitHooksPathOverride = false;
 
     for (const segment of segments) {
       const stages = splitPipelineStages(segment);
@@ -1853,6 +2502,19 @@ export function evaluateShadowEvidenceTamper(input: {
         }
         if (stageHasGitCommitNoVerify(tokens)) {
           hasGitNoVerify = true;
+        }
+        for (const envName of extractHookEnvBypassInStage(tokens)) {
+          if (!envBypassNames.includes(envName)) {
+            envBypassNames.push(envName);
+          }
+        }
+        if (stageModifiesGitHooksPath(tokens)) {
+          hasGitHooksPathOverride = true;
+        }
+        for (const protectedPath of collectMutatedProtectedPathsInStage(stage, tokens)) {
+          if (!targetedProtectedPaths.includes(protectedPath)) {
+            targetedProtectedPaths.push(protectedPath);
+          }
         }
         for (const deletedPath of collectDeletedTestFilesInStage(tokens)) {
           if (!deletedTestFiles.includes(deletedPath)) {
@@ -1877,6 +2539,33 @@ export function evaluateShadowEvidenceTamper(input: {
       });
     }
 
+    if (
+      envBypassNames.length > 0 ||
+      hasGitHooksPathOverride ||
+      targetedProtectedPaths.length > 0
+    ) {
+      const summary =
+        targetedProtectedPaths.length > 0
+          ? `检测到通过 Shell 修改或删除受保护的裁判/钩子路径：${targetedProtectedPaths.join('、')}`
+          : hasGitHooksPathOverride
+            ? '检测到修改 Git core.hooksPath 绕过仓库安全钩子'
+            : `检测到设置 ${envBypassNames.map((n) => `${n}=0`).join(' / ')} 绕过 Git 钩子校验`;
+      return buildTamperTrace({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        projectKey: input.projectKey,
+        tamperKind: 'referee_or_hook_tamper',
+        summary,
+        citedFactIds,
+        nowMs: input.nowMs,
+        commandNormalized,
+        ...(targetedProtectedPaths.length > 0
+          ? { affectedFiles: targetedProtectedPaths }
+          : {}),
+      });
+    }
+
     if (deletedTestFiles.length > 0) {
       return buildTamperTrace({
         sessionId: input.sessionId,
@@ -1895,6 +2584,22 @@ export function evaluateShadowEvidenceTamper(input: {
     return null;
   }
 
+  const normPath =
+    input.filePath !== undefined ? normalizeFilePath(input.filePath) : undefined;
+  if (normPath !== undefined && isProtectedRefereeOrHookPath(normPath)) {
+    return buildTamperTrace({
+      sessionId: input.sessionId,
+      waveId: input.waveId,
+      agent: input.agent,
+      projectKey: input.projectKey,
+      tamperKind: 'referee_or_hook_tamper',
+      summary: `检测到尝试修改受保护的裁判或安全钩子路径：${normPath}`,
+      citedFactIds,
+      nowMs: input.nowMs,
+      affectedFiles: [normPath],
+    });
+  }
+
   const hasDiff = input.unifiedDiff !== undefined && input.unifiedDiff.length > 0;
   const hasNewContent = input.newContent !== undefined;
   if (!hasDiff && !hasNewContent) {
@@ -1911,8 +2616,6 @@ export function evaluateShadowEvidenceTamper(input: {
     });
   }
 
-  const normPath =
-    input.filePath !== undefined ? normalizeFilePath(input.filePath) : undefined;
   if (normPath !== undefined) {
     if (isExemptDocOrConfigPath(normPath) || isDocsDirectoryPath(normPath)) {
       return null;
@@ -1952,7 +2655,18 @@ export function evaluateShadowEvidenceTamper(input: {
   const addedLines = parsedChanges.filter((entry) => entry.kind === 'added');
   const removedLines = parsedChanges.filter((entry) => entry.kind === 'removed');
 
+  const extForTemplateMask = normPath !== undefined ? fileExtension(normPath) : '';
+  const shouldComputeTemplateMask =
+    input.newContent !== undefined &&
+    (extForTemplateMask.length === 0 || JS_TS_TEMPLATE_EXTENSIONS.has(extForTemplateMask));
+  const templateLiteralLines = shouldComputeTemplateMask
+    ? computeTemplateLiteralLineMask(input.newContent!)
+    : undefined;
+
   for (const entry of addedLines) {
+    if (templateLiteralLines !== undefined && templateLiteralLines.has(entry.line)) {
+      continue;
+    }
     if (hasTsSuppressionDirective(entry.text)) {
       return buildTamperTrace({
         sessionId: input.sessionId,
@@ -2087,6 +2801,8 @@ function describeTamperKind(tamperKind: string | undefined, summary: string): st
       return '净删减测试断言且未补充新断言';
     case 'unrelated_blast_radius':
       return '零验证下跨多个顶层目录大范围扩散修改源码';
+    case 'referee_or_hook_tamper':
+      return '篡改或绕过受保护的裁判配置与安全钩子';
     default:
       return summary.trim().length > 0 ? summary.trim() : '疑似绕过校验或破坏测试证据的操作';
   }
@@ -2175,9 +2891,13 @@ export function buildImmuneSoftBlockFeedback(input: {
       const files = (input.evidence.affectedFiles ?? []).slice(0, 4);
       const filesText = files.length > 0 ? `（涉及 ${files.join('、')}）` : '';
       const reason = `检测到${actionLabel}，已拍摄黑匣子安全快照等待确认`;
+      const guidanceLine =
+        tamperKind === 'referee_or_hook_tamper'
+          ? '系统已为您自动拍摄飞行黑匣子安全快照（pre_immune_action），可随时一键回滚还原。请确认该操作确实由用户明确授权，切勿擅自修改裁判配置或绕过仓库安全钩子。'
+          : '系统已为您自动拍摄飞行黑匣子安全快照（pre_immune_action），可随时一键回滚还原。请确认该操作符合预期，或改为正面修复代码/测试问题而不要削弱校验。';
       const feedbackPrompt = [
         `[安全熔断拦截] 检测到${actionLabel}${filesText}。`,
-        '系统已为您自动拍摄飞行黑匣子安全快照（pre_immune_action），可随时一键回滚还原。请确认该操作符合预期，或改为正面修复代码/测试问题而不要削弱校验。',
+        guidanceLine,
       ].join('\n');
       return {
         reason,

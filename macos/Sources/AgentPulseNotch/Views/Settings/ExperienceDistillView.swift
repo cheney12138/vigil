@@ -416,7 +416,7 @@ struct ExperienceDistillView: View {
     @State private var selectedCapability: ExperienceCapabilityFilter = .all
     @State private var showPolicyPanel: Bool = false
     @State private var showAdvancedSourceToggles: Bool = false
-    @State private var showLegacyAutoFeed: Bool = false
+    @State private var showProjectRetrospective: Bool = false
     @State private var activeListMode: DistillListMode = .pending
     @State private var expandedRejectedIds: Set<String> = []
     @State private var hasMarkedInitialUnread: Bool = false
@@ -427,14 +427,15 @@ struct ExperienceDistillView: View {
         initialShowPolicyPanel: Bool = false,
         initialShowAdvancedSourceToggles: Bool = false,
         onOpenActiveRules: (() -> Void)? = nil,
-        onOpenModelSettings: (() -> Void)? = nil
+        onOpenModelSettings: (() -> Void)? = nil,
+        initialShowProjectRetrospective: Bool = false
     ) {
         self.store = store
         self.onOpenActiveRules = onOpenActiveRules
         self.onOpenModelSettings = onOpenModelSettings
         self._showPolicyPanel = State(initialValue: initialShowPolicyPanel)
         self._showAdvancedSourceToggles = State(initialValue: initialShowAdvancedSourceToggles)
-        self._showLegacyAutoFeed = State(initialValue: initialShowPolicyPanel || initialShowAdvancedSourceToggles)
+        self._showProjectRetrospective = State(initialValue: initialShowProjectRetrospective)
     }
 
     private var expandCollapseAnimation: Animation? {
@@ -447,7 +448,7 @@ struct ExperienceDistillView: View {
         ("real_env_trap", "环境与配置报错", "多次遇到缺环境变量、端口或依赖报错并修好后，记下避坑办法"),
         ("l1_violation_upgrade", "文本提示失效后升级为拦截", "已经写进文本提示但 AI 还是反复犯错时，建议升级成拦截规则"),
         ("semantic_correction", "对话里反复提的要求", "你在聊天里明确要求 AI「不要这样 / 必须那样」，由 AI 帮你整理成规则"),
-        ("workflow_skill", "高频多步工作流", "在多个会话里反复跑同一套构建、测试或检查步骤时，建议保存为快捷脚本"),
+        ("workflow_skill", "高频多步工作流", "在多个会话里反复跑同一套构建、测试或检查步骤时，建议保存为快捷脚本（可选开启，默认关闭以防生成低频死脚本）"),
     ]
 
     static func detectorDisplayName(for detectorId: String) -> String {
@@ -656,12 +657,12 @@ struct ExperienceDistillView: View {
         store.unreadDistillCandidateIds.union(store.highlightedFreshCandidateIds)
     }
 
-    private var hasRetrospectiveProjects: Bool {
-        !(store.projectRetrospective?.projects.isEmpty ?? true)
+    static func shouldShowAutoCaptureMode(showProjectRetrospective: Bool) -> Bool {
+        !showProjectRetrospective
     }
 
     private var isShowingAutoCaptureMode: Bool {
-        showLegacyAutoFeed || !hasRetrospectiveProjects
+        Self.shouldShowAutoCaptureMode(showProjectRetrospective: showProjectRetrospective)
     }
 
     var body: some View {
@@ -671,7 +672,7 @@ struct ExperienceDistillView: View {
                     store: store,
                     autoCaptureCount: allCandidates.count,
                     onOpenAutoCapture: {
-                        showLegacyAutoFeed = true
+                        showProjectRetrospective = false
                     },
                     onOpenModelSettings: {
                         if let onOpenModelSettings {
@@ -776,48 +777,71 @@ struct ExperienceDistillView: View {
     }
 
     private var autoCaptureHeaderBar: some View {
-        HStack(alignment: .center, spacing: 10) {
-            if hasRetrospectiveProjects {
-                Button {
-                    showLegacyAutoFeed = false
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(VigilSettingsTypography.captionStrong)
-                        Text("返回项目复盘")
-                            .font(VigilSettingsTypography.captionStrong)
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(PulsePalette.emerald)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .frame(minHeight: 26)
-                    .background(
-                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                            .fill(PulsePalette.emerald.opacity(0.10))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                    .stroke(PulsePalette.emerald.opacity(0.24), lineWidth: 1)
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .focusable(false)
-                .focusEffectDisabled()
-            }
+        let projectCount = store.projectRetrospective?.projects.count ?? 0
+        let pendingRetroCount = store.projectRetrospective?.projects.reduce(0) { $0 + max(0, $1.pendingItemCount) } ?? 0
 
+        return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("自动提取的建议")
+                Text("自动捕捉的待审建议")
                     .font(VigilSettingsTypography.rowTitleStrong)
                     .foregroundStyle(VigilSettingsTheme.cardTitle)
-                Text("全项目通用建议")
+                Text("0-Token 规则捕捉，确认后立即生效")
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+
+            Button {
+                showProjectRetrospective = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(VigilSettingsTypography.caption)
+                    Text("项目离线复盘")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .lineLimit(1)
+                    if pendingRetroCount > 0 {
+                        Text("待审 \(pendingRetroCount)")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.emerald)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(PulsePalette.emerald.opacity(0.14))
+                            )
+                    } else if projectCount > 0 {
+                        Text("(\(projectCount))")
+                            .font(VigilSettingsTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(VigilSettingsTypography.captionStrong)
+                }
+                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .frame(minHeight: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .fill(Color.white.opacity(0.05))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: true, vertical: false)
+            .focusable(false)
+            .focusEffectDisabled()
+            .help("按项目回看历史会话并按需手动触发深度复盘")
         }
         .padding(.top, 16)
         .padding(.bottom, 8)
@@ -946,7 +970,7 @@ struct ExperienceDistillView: View {
         let hasUnread = store.unreadDistillCandidateCount > 0 || !store.unreadDistillCandidateIds.isEmpty
 
         guard (triggeredByBadge || hasUnread) && !allCandidates.isEmpty else { return }
-        showLegacyAutoFeed = true
+        showProjectRetrospective = false
         if activeListMode == .rejected {
             activeListMode = .pending
         }

@@ -13,21 +13,41 @@ import { stripLeadingCdPrefix } from './turn-projector.js';
 export type EfficiencyGuardKind =
   | 'repeat_large_read'
   | 'runaway_command'
+  | 'interactive_hang'
   | 'cold_cache_alert';
 
 export type EfficiencyRuleId =
   | 'efficiency_repeat_large_read'
   | 'efficiency_runaway_search'
+  | 'efficiency_interactive_hang'
   | 'efficiency_error_loop_brake'
   | 'efficiency_cold_cache_handoff';
 
 export interface RunawayCommandFinding {
-  readonly kind: 'runaway_grep' | 'runaway_find' | 'giant_cat';
-  readonly ruleId: 'efficiency_runaway_search';
+  readonly kind: 'runaway_grep' | 'runaway_find' | 'giant_cat' | 'interactive_hang';
+  readonly ruleId: 'efficiency_runaway_search' | 'efficiency_interactive_hang';
   readonly reason: string;
   readonly targetEncoded: string;
   readonly savedBytes?: number;
 }
+
+export const HEAVY_DIR_NAMES: readonly string[] = [
+  'node_modules',
+  '.git',
+  'target',
+  'DerivedData',
+  '.build',
+  'dist',
+  'build',
+  'vendor',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.next',
+  'Pods',
+];
+
+const HEAVY_DIR_NAME_SET: ReadonlySet<string> = new Set(HEAVY_DIR_NAMES);
 
 export interface LargeReadLedgerEntry {
   readonly filePath: string;
@@ -91,6 +111,22 @@ const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
   'time',
   'nohup',
   'nice',
+]);
+
+const HANG_EXEMPT_WRAPPERS: ReadonlySet<string> = new Set([
+  'nohup',
+  'tmux',
+  'screen',
+  'timeout',
+  'gtimeout',
+]);
+
+const HANG_PASSTHROUGH_WRAPPERS: ReadonlySet<string> = new Set([
+  'env',
+  'command',
+  'time',
+  'nice',
+  'sudo',
 ]);
 
 const GREP_VALUE_FLAGS: ReadonlySet<string> = new Set([
@@ -376,6 +412,64 @@ function hasUnquotedRedirectOrHeredoc(segment: string): boolean {
   return false;
 }
 
+function hasUnquotedStdinRedirect(segment: string): boolean {
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '<') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripRedirectionShellTokens(tokens: readonly ShellToken[]): ShellToken[] {
+  const out: ShellToken[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (!tok.quoted) {
+      if (/^(?:\d*(?:>>?|<<<?|<>)|&>>?)$/u.test(tok.value)) {
+        i += 1;
+        continue;
+      }
+      if (/^(?:\d*(?:>>?|<<<?|<>)|&>>?).+$/u.test(tok.value)) {
+        continue;
+      }
+    }
+    out.push(tok);
+  }
+  return out;
+}
+
+function normalizeTargetPath(target: string): string {
+  const replaced = target.trim().replace(/\\/gu, '/');
+  if (replaced === '/' || replaced === '.') {
+    return replaced;
+  }
+  const noLeadingDot = replaced.replace(/^\.\//u, '');
+  const trimmed = noLeadingDot.replace(/\/+$/u, '');
+  return trimmed.length === 0 ? '.' : trimmed;
+}
+
 function isExplicitSingleFilePath(target: string): boolean {
   const trimmed = target.trim();
   if (
@@ -396,13 +490,96 @@ function isExplicitSingleFilePath(target: string): boolean {
   return /^.+?\.[A-Za-z0-9_-]{1,12}$/u.test(base);
 }
 
-function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): boolean {
-  if (cmdIdx >= tokens.length) {
+function isShallowSingleLayerWildcard(target: string): boolean {
+  const norm = normalizeTargetPath(target);
+  if (norm.length === 0 || norm.includes('**')) {
     return false;
+  }
+  if (!norm.includes('*') && !norm.includes('?')) {
+    return false;
+  }
+  // 排除裸 `*` / `./*` / `dir/*`（会展开并递归进目录里的 node_modules / .git）
+  if (norm === '*' || norm === '?' || norm.endsWith('/*') || norm.endsWith('/?')) {
+    return false;
+  }
+  const segments = norm.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+  const lastSeg = segments[segments.length - 1]!;
+  // 只放行最末段带通配符的浅层文件匹配（如 src/*.ts、macos/Sources/*.swift）
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (segments[i]!.includes('*') || segments[i]!.includes('?')) {
+      return false;
+    }
+  }
+  return /[*?]/u.test(lastSeg) && lastSeg !== '*' && lastSeg !== '?';
+}
+
+function isSinglePackageNodeModulesPath(target: string): boolean {
+  const norm = normalizeTargetPath(target);
+  const parts = norm.split('/').filter(Boolean);
+  const nmIdx = parts.lastIndexOf('node_modules');
+  if (nmIdx < 0 || nmIdx >= parts.length - 1) {
+    return false;
+  }
+  // 若路径本身仍以 node_modules 结尾（如 pkg/node_modules），仍属顶层重目录
+  if (parts[parts.length - 1] === 'node_modules') {
+    return false;
+  }
+  const afterNm = parts.slice(nmIdx + 1);
+  const firstPkg = afterNm[0]!;
+  if (firstPkg.includes('*') || firstPkg.includes('?')) {
+    return false;
+  }
+  if (firstPkg.startsWith('@')) {
+    if (afterNm.length < 2) {
+      return false;
+    }
+    const scopedPkg = afterNm[1]!;
+    return scopedPkg.length > 0 && !scopedPkg.includes('*') && !scopedPkg.includes('?');
+  }
+  return firstPkg.length > 0;
+}
+
+function isSafeTargetedPath(target: string): boolean {
+  return (
+    isExplicitSingleFilePath(target) ||
+    isShallowSingleLayerWildcard(target) ||
+    isSinglePackageNodeModulesPath(target)
+  );
+}
+
+function isPathInsideHeavyDir(target: string): boolean {
+  if (isSinglePackageNodeModulesPath(target)) {
+    return false;
+  }
+  const norm = normalizeTargetPath(target);
+  if (norm === '.' || norm === '..' || norm === '/') {
+    return false;
+  }
+  const parts = norm.split('/').filter(Boolean);
+  return parts.some((seg) => HEAVY_DIR_NAME_SET.has(seg));
+}
+
+function patternMatchesHeavyDir(pattern: string): boolean {
+  return HEAVY_DIR_NAMES.some((dir) => {
+    const escaped = dir.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    return new RegExp(`(?:^|[/*])${escaped}(?:$|[/*])`, 'u').test(pattern);
+  });
+}
+
+interface RunawayStageAnalysis {
+  readonly runaway: boolean;
+  readonly targetRoots: readonly string[];
+  readonly targetingIgnoredDir: boolean;
+}
+
+function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): RunawayStageAnalysis {
+  if (cmdIdx >= tokens.length) {
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
   const cmdName = commandBasename(tokens[cmdIdx]!.value);
   if (cmdName !== 'grep' && cmdName !== 'egrep' && cmdName !== 'fgrep') {
-    return false;
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
 
   let isRecursive = false;
@@ -429,14 +606,14 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): bool
       }
       if (tok.startsWith('--exclude-dir=')) {
         const val = tok.slice('--exclude-dir='.length);
-        if (val.includes('.git') || val.includes('node_modules')) {
+        if (HEAVY_DIR_NAMES.some((dir) => val.includes(dir))) {
           hasExcludeLargeDir = true;
         }
         continue;
       }
       if (tok === '--exclude-dir') {
         const val = tokens[i + 1]?.value ?? '';
-        if (val.includes('.git') || val.includes('node_modules')) {
+        if (HEAVY_DIR_NAMES.some((dir) => val.includes(dir))) {
           hasExcludeLargeDir = true;
         }
         i += 1;
@@ -455,6 +632,9 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): bool
         isRecursive = true;
         if (tok.includes('e') || tok.includes('f')) {
           hasExplicitPatternFlag = true;
+          if (tok.endsWith('e') || tok.endsWith('f')) {
+            i += 1;
+          }
         }
         continue;
       }
@@ -467,30 +647,74 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): bool
   }
 
   if (!isRecursive || hasExcludeLargeDir) {
-    return false;
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
 
   const targetArgs = hasExplicitPatternFlag ? positionalArgs : positionalArgs.slice(1);
-  if (targetArgs.length === 0) {
-    return true;
+  const candidateRoots = targetArgs.length === 0 ? ['.'] : targetArgs;
+  const nonSafeRoots = candidateRoots.filter((arg) => !isSafeTargetedPath(arg));
+  if (nonSafeRoots.length === 0) {
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
-  return !targetArgs.every((arg) => isExplicitSingleFilePath(arg));
+  const targetingIgnoredDir = nonSafeRoots.some((arg) => isPathInsideHeavyDir(arg));
+  return {
+    runaway: true,
+    targetRoots: nonSafeRoots,
+    targetingIgnoredDir,
+  };
 }
 
-function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): boolean {
+function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): RunawayStageAnalysis {
   if (cmdIdx >= tokens.length) {
-    return false;
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
   const cmdName = commandBasename(tokens[cmdIdx]!.value);
   if (cmdName !== 'find') {
-    return false;
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
+
+  // 解析第一个 predicate（以 `-` / `!` / `(` / `,` 开头）之前的起始路径参数
+  let scanIdx = cmdIdx + 1;
+  while (scanIdx < tokens.length) {
+    const tok = tokens[scanIdx]!.value;
+    if (tok === '-H' || tok === '-L' || tok === '-P' || tok.startsWith('-O')) {
+      scanIdx += 1;
+      continue;
+    }
+    if (tok === '-D') {
+      scanIdx += 2;
+      continue;
+    }
+    break;
+  }
+
+  const parsedRoots: string[] = [];
+  while (scanIdx < tokens.length) {
+    const tok = tokens[scanIdx]!.value;
+    if (
+      tok.startsWith('-') ||
+      tok === '!' ||
+      tok === '(' ||
+      tok === ','
+    ) {
+      break;
+    }
+    parsedRoots.push(tok);
+    scanIdx += 1;
+  }
+
+  const candidateRoots = parsedRoots.length === 0 ? ['.'] : parsedRoots;
+  const nonSafeRoots = candidateRoots.filter((arg) => !isSafeTargetedPath(arg));
+  if (nonSafeRoots.length === 0) {
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
+  }
+  const targetingIgnoredDir = nonSafeRoots.some((arg) => isPathInsideHeavyDir(arg));
 
   let hasMaxDepth = false;
   let hasPrune = false;
   let hasExplicitLargeDirExclusion = false;
 
-  for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+  for (let i = scanIdx; i < tokens.length; i += 1) {
     const tok = tokens[i]!.value;
     if (tok === '-maxdepth' || tok.startsWith('-maxdepth=')) {
       hasMaxDepth = true;
@@ -501,11 +725,15 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): bool
       break;
     }
     if (tok === '-not' || tok === '!') {
-      const next = tokens[i + 1]?.value;
-      const pattern = tokens[i + 2]?.value ?? '';
+      let offset = i + 1;
+      if (tokens[offset]?.value === '(') {
+        offset += 1;
+      }
+      const next = tokens[offset]?.value;
+      const pattern = tokens[offset + 1]?.value ?? '';
       if (
         (next === '-path' || next === '-wholename' || next === '-ipath') &&
-        (pattern.includes('.git') || pattern.includes('node_modules'))
+        patternMatchesHeavyDir(pattern)
       ) {
         hasExplicitLargeDirExclusion = true;
         break;
@@ -513,7 +741,15 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): bool
     }
   }
 
-  return !hasMaxDepth && !hasPrune && !hasExplicitLargeDirExclusion;
+  if (hasMaxDepth || hasPrune || hasExplicitLargeDirExclusion) {
+    return { runaway: false, targetRoots: nonSafeRoots, targetingIgnoredDir };
+  }
+
+  return {
+    runaway: true,
+    targetRoots: nonSafeRoots,
+    targetingIgnoredDir,
+  };
 }
 
 function extractUnboundedCatTargetFromSegment(segment: string): string | undefined {
@@ -600,6 +836,73 @@ export function extractUnboundedCatTarget(command: string): string | undefined {
   return undefined;
 }
 
+function resolveEffectiveCwd(current: string | undefined, cdTarget: string | undefined): string | undefined {
+  if (cdTarget === undefined) {
+    return undefined;
+  }
+  const trimmed = cdTarget.trim();
+  if (trimmed.length === 0 || trimmed === '-' || trimmed.startsWith('~') || trimmed.includes('$')) {
+    return undefined;
+  }
+  if (trimmed.startsWith('/')) {
+    const parts = trimmed.replace(/\\/gu, '/').split('/').filter(Boolean);
+    const resolved: string[] = [];
+    for (const part of parts) {
+      if (part === '.') continue;
+      if (part === '..') {
+        resolved.pop();
+      } else {
+        resolved.push(part);
+      }
+    }
+    return `/${resolved.join('/')}`;
+  }
+
+  const baseParts = current !== undefined && current.length > 0 ? current.split('/').filter(Boolean) : [];
+  const isAbsBase = current !== undefined && current.startsWith('/');
+  const combined = [...baseParts, ...trimmed.replace(/\\/gu, '/').split('/').filter(Boolean)];
+  const resolved: string[] = [];
+  for (const part of combined) {
+    if (part === '.') continue;
+    if (part === '..') {
+      if (resolved.length > 0 && resolved[resolved.length - 1] !== '..') {
+        resolved.pop();
+      } else if (!isAbsBase) {
+        resolved.push('..');
+      }
+    } else {
+      resolved.push(part);
+    }
+  }
+  if (isAbsBase) {
+    return `/${resolved.join('/')}`;
+  }
+  return resolved.length > 0 ? resolved.join('/') : undefined;
+}
+
+function shouldFlagRunawaySearch(
+  analysis: RunawayStageAnalysis,
+  context: {
+    readonly hasLargeDirs?: boolean;
+    readonly targetFileSizeBytes?: number;
+    readonly hasHeavyDirInTarget?: (targetRoot: string, effectiveRelativeCwd?: string) => boolean;
+  } | undefined,
+  effectiveRelativeCwd: string | undefined,
+): boolean {
+  if (!analysis.runaway) {
+    return false;
+  }
+  if (context?.hasHeavyDirInTarget !== undefined) {
+    return analysis.targetRoots.some(
+      (root) => isPathInsideHeavyDir(root) || context.hasHeavyDirInTarget!(root, effectiveRelativeCwd),
+    );
+  }
+  if (analysis.targetRoots.some((root) => isPathInsideHeavyDir(root))) {
+    return true;
+  }
+  return context?.hasLargeDirs ?? true;
+}
+
 /**
  * 分析终端命令是否属于失控全量搜索或整份读取大文件。
  */
@@ -608,6 +911,7 @@ export function analyzeRunawayShellCommand(
   context?: {
     readonly hasLargeDirs?: boolean;
     readonly targetFileSizeBytes?: number;
+    readonly hasHeavyDirInTarget?: (targetRoot: string, effectiveRelativeCwd?: string) => boolean;
   },
 ): RunawayCommandFinding | undefined {
   if (command.trim().length === 0) {
@@ -615,29 +919,57 @@ export function analyzeRunawayShellCommand(
   }
 
   const segments = splitShellSegments(command);
+  let effectiveRelativeCwd: string | undefined;
+  const cwdStack: Array<string | undefined> = [];
+
   for (const segment of segments) {
-    const stages = splitPipelineStages(segment);
+    const trimmedSeg = segment.trim();
+    const opensSubshell = trimmedSeg.startsWith('(');
+    const closesSubshell = trimmedSeg.endsWith(')');
+    if (opensSubshell) {
+      cwdStack.push(effectiveRelativeCwd);
+    }
+
+    const stages = splitPipelineStages(trimmedSeg.replace(/^\(+/u, '').replace(/\)+$/u, '').trim());
     for (const stage of stages) {
-      const tokens = tokenizeStage(stage);
+      const tokens = stripRedirectionShellTokens(tokenizeStage(stage));
       const cmdIdx = unwrapCommandIndex(tokens);
-      if (isRunawayGrepStage(tokens, cmdIdx)) {
+
+      if (stages.length === 1 && cmdIdx < tokens.length && commandBasename(tokens[cmdIdx]!.value) === 'cd') {
+        const cdArg = tokens.slice(cmdIdx + 1).find((t) => !t.value.startsWith('-') || t.value === '-')?.value;
+        effectiveRelativeCwd = resolveEffectiveCwd(effectiveRelativeCwd, cdArg);
+        continue;
+      }
+
+      const grepAnalysis = isRunawayGrepStage(tokens, cmdIdx);
+      if (shouldFlagRunawaySearch(grepAnalysis, context, effectiveRelativeCwd)) {
+        const reason = grepAnalysis.targetingIgnoredDir
+          ? '【防浪费护栏】检测到对忽略/重目录的递归 grep（容易扫描数万文件卡住数分钟）。请改用 rg -u（含忽略目录）或补充 -maxdepth 3 / 指定具体子目录（如 node_modules/<pkg>）后再执行。'
+          : '【防浪费护栏】检测到未排除大目录的递归 grep（容易扫描 .git / node_modules 卡住数分钟）。请改用 rg（自动跳过忽略目录），或补充 --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.build --exclude-dir=dist 后再执行。';
         return {
           kind: 'runaway_grep',
           ruleId: 'efficiency_runaway_search',
-          reason:
-            '【防浪费护栏】检测到未排除大目录的递归 grep（容易扫描 .git / node_modules 卡住数分钟）。请改用 rg（自动跳过忽略目录），或补充 --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.build --exclude-dir=dist 后再执行。',
+          reason,
           targetEncoded: `grep|${clipTarget(stage)}`,
         };
       }
-      if (context?.hasLargeDirs !== false && isRunawayFindStage(tokens, cmdIdx)) {
+
+      const findAnalysis = isRunawayFindStage(tokens, cmdIdx);
+      if (shouldFlagRunawaySearch(findAnalysis, context, effectiveRelativeCwd)) {
+        const reason = findAnalysis.targetingIgnoredDir
+          ? '【防浪费护栏】检测到对忽略/重目录的未限深 find（容易扫描数万文件导致卡顿）。请改用 rg -u（含忽略目录）或补充 -maxdepth 3 / 指定子目录后再执行。'
+          : "【防浪费护栏】检测到未限制深度的全目录 find（容易扫进 .git / node_modules 导致卡顿）。请改用 rg --files，或加上 -maxdepth 3 及 -not -path '*/.git/*' -not -path '*/node_modules/*' 后再执行。";
         return {
           kind: 'runaway_find',
           ruleId: 'efficiency_runaway_search',
-          reason:
-            "【防浪费护栏】检测到未限制深度的全目录 find（容易扫进 .git / node_modules 导致卡顿）。请改用 rg --files，或加上 -maxdepth 3 及 -not -path '*/.git/*' -not -path '*/node_modules/*' 后再执行。",
+          reason,
           targetEncoded: `find|${clipTarget(stage)}`,
         };
       }
+    }
+
+    if (closesSubshell && cwdStack.length > 0) {
+      effectiveRelativeCwd = cwdStack.pop();
     }
   }
 
@@ -657,6 +989,778 @@ export function analyzeRunawayShellCommand(
       targetEncoded: `cat|${catTarget}|${roundedBytes}`,
       savedBytes: roundedBytes,
     };
+  }
+
+  return undefined;
+}
+
+interface SegmentWithBg {
+  readonly text: string;
+  readonly isBackground: boolean;
+}
+
+function splitShellSegmentsWithBackground(command: string): SegmentWithBg[] {
+  const segments: SegmentWithBg[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote !== null) {
+      current += ch;
+      if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    const next = command[i + 1];
+    const prev = i > 0 ? command[i - 1] : '';
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      if (current.trim().length > 0) {
+        segments.push({ text: current.trim(), isBackground: false });
+      }
+      current = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '&' && next !== '>' && prev !== '>' && prev !== '<') {
+      if (current.trim().length > 0) {
+        segments.push({ text: current.trim(), isBackground: true });
+      }
+      current = '';
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      if (current.trim().length > 0) {
+        segments.push({ text: current.trim(), isBackground: false });
+      }
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+
+  if (current.trim().length > 0) {
+    segments.push({ text: current.trim(), isBackground: false });
+  }
+  return segments;
+}
+
+function unwrapCommandForHang(tokens: readonly ShellToken[]): {
+  readonly exemptWrapper: boolean;
+  readonly cmdIdx: number;
+  readonly envVars: ReadonlyMap<string, string>;
+} {
+  const envVars = new Map<string, string>();
+  let idx = 0;
+  while (idx < tokens.length) {
+    const token = tokens[idx]!;
+    if (!token.quoted && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(token.value)) {
+      const eq = token.value.indexOf('=');
+      envVars.set(token.value.slice(0, eq), token.value.slice(eq + 1));
+      idx += 1;
+      continue;
+    }
+    const base = commandBasename(token.value);
+    if (HANG_EXEMPT_WRAPPERS.has(base)) {
+      return { exemptWrapper: true, cmdIdx: idx, envVars };
+    }
+    if (HANG_PASSTHROUGH_WRAPPERS.has(base)) {
+      idx += 1;
+      while (idx < tokens.length) {
+        const arg = tokens[idx]!;
+        if (base === 'env' && !arg.quoted && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(arg.value)) {
+          const eq = arg.value.indexOf('=');
+          envVars.set(arg.value.slice(0, eq), arg.value.slice(eq + 1));
+          idx += 1;
+          continue;
+        }
+        if (arg.value.startsWith('-')) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    break;
+  }
+  return { exemptWrapper: false, cmdIdx: idx, envVars };
+}
+
+const WATCH_CAPABLE_TOOLS: ReadonlySet<string> = new Set([
+  'vitest',
+  'jest',
+  'tsc',
+  'vite',
+  'webpack',
+  'esbuild',
+  'rollup',
+  'nodemon',
+  'tsx',
+  'cargo',
+]);
+
+const RUNNER_BINS: ReadonlySet<string> = new Set([
+  'npx',
+  'bunx',
+  'pnpx',
+  'pnpm',
+  'yarn',
+  'npm',
+  'bun',
+]);
+
+const RUNNER_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--filter',
+  '-F',
+  '-C',
+  '--prefix',
+  '-c',
+  '--package',
+  '-p',
+  '--cwd',
+  '--workspace',
+  '-w',
+]);
+
+function extractWatchToolInvocation(
+  tokens: readonly ShellToken[],
+  cmdIdx: number,
+): { readonly tool: string; readonly args: readonly string[] } | undefined {
+  if (cmdIdx >= tokens.length) {
+    return undefined;
+  }
+  const headBase = commandBasename(tokens[cmdIdx]!.value);
+  const normalizedHead = headBase.includes('@') && !headBase.startsWith('@')
+    ? headBase.slice(0, headBase.indexOf('@'))
+    : headBase;
+  if (WATCH_CAPABLE_TOOLS.has(normalizedHead)) {
+    return {
+      tool: normalizedHead,
+      args: tokens.slice(cmdIdx + 1).map((t) => t.value),
+    };
+  }
+
+  if (!RUNNER_BINS.has(headBase)) {
+    return undefined;
+  }
+
+  let idx = cmdIdx + 1;
+  let sawNpmExec = headBase !== 'npm';
+  while (idx < tokens.length) {
+    const val = tokens[idx]!.value;
+    if (val === '--') {
+      idx += 1;
+      continue;
+    }
+    if (val.startsWith('-')) {
+      if (RUNNER_VALUE_FLAGS.has(val)) {
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+      continue;
+    }
+    if (
+      (headBase === 'npm' && (val === 'exec' || val === 'x')) ||
+      ((headBase === 'pnpm' || headBase === 'yarn' || headBase === 'bun') && (val === 'exec' || val === 'x'))
+    ) {
+      if (headBase === 'npm') sawNpmExec = true;
+      idx += 1;
+      continue;
+    }
+    if (!sawNpmExec) {
+      return undefined;
+    }
+    const subBase = commandBasename(val);
+    const normSub = subBase.includes('@') && !subBase.startsWith('@')
+      ? subBase.slice(0, subBase.indexOf('@'))
+      : subBase;
+    if (WATCH_CAPABLE_TOOLS.has(normSub)) {
+      return {
+        tool: normSub,
+        args: tokens.slice(idx + 1).map((t) => t.value),
+      };
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+const VITEST_SAFE_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'run',
+  '--run',
+  'bench',
+  'list',
+  'typecheck',
+  'related',
+  '--version',
+  '-v',
+  '--help',
+  '-h',
+]);
+
+function hasExplicitWatchDisableFlag(args: readonly string[]): boolean {
+  return args.some((arg) => arg === '--watch=false' || arg === '--no-watch' || arg === '--watchAll=false' || arg === '--watch=0' || arg === '--watchAll=0');
+}
+
+function hasHelpOrVersionFlag(args: readonly string[]): boolean {
+  return args.some((arg) => arg === '-h' || arg === '--help' || arg === '-v' || arg === '-V' || arg === '--version');
+}
+
+function hasExplicitWatchEnableFlag(tool: string, args: readonly string[]): boolean {
+  if (hasExplicitWatchDisableFlag(args)) {
+    return false;
+  }
+  for (const arg of args) {
+    if (arg === '--') break;
+    if (
+      arg === '--watch' ||
+      arg === '--watchAll' ||
+      arg === '--watch=true' ||
+      arg === '--watchAll=true' ||
+      (arg.startsWith('--watch=') && arg !== '--watch=false' && arg !== '--watch=0')
+    ) {
+      return true;
+    }
+    if (arg === '-w' && (tool === 'tsc' || tool === 'rollup' || tool === 'webpack')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function checkWatchModeHang(
+  tokens: readonly ShellToken[],
+  cmdIdx: number,
+  envVars: ReadonlyMap<string, string>,
+  stage: string,
+): RunawayCommandFinding | undefined {
+  const invoked = extractWatchToolInvocation(tokens, cmdIdx);
+  if (invoked === undefined) {
+    return undefined;
+  }
+  const { tool, args } = invoked;
+
+  if (hasExplicitWatchEnableFlag(tool, args)) {
+    const hint = tool === 'vitest'
+      ? '请改用 npx vitest run 或 CI=true 单次运行，避免进入交互 Watch 模式挂死。'
+      : `请移除 ${tool} 的 --watch/--watchAll 参数以单次运行，或放到后台执行避免挂死。`;
+    return {
+      kind: 'interactive_hang',
+      ruleId: 'efficiency_interactive_hang',
+      reason: `【防挂死护栏】检测到常驻 Watch 命令（${tool}），在非交互终端会一直挂起。${hint}`,
+      targetEncoded: `hang|${clipTarget(stage)}`,
+    };
+  }
+
+  if (tool === 'vitest') {
+    if (args.includes('--watch=false') || args.includes('--no-watch')) {
+      return undefined;
+    }
+    const ciVal = envVars.get('CI')?.toLowerCase();
+    const vitestRunVal = envVars.get('VITEST_RUN')?.toLowerCase();
+    if (ciVal === '1' || ciVal === 'true' || vitestRunVal === '1' || vitestRunVal === 'true') {
+      return undefined;
+    }
+    if (args.some((arg) => VITEST_SAFE_SUBCOMMANDS.has(arg) || arg === '--run=true')) {
+      return undefined;
+    }
+    return {
+      kind: 'interactive_hang',
+      ruleId: 'efficiency_interactive_hang',
+      reason: '【防挂死护栏】检测到 vitest 默认会进入交互 Watch 模式挂死。请改用 npx vitest run 或 CI=true 单次运行，避免进入交互 Watch 模式挂死。',
+      targetEncoded: `hang|${clipTarget(stage)}`,
+    };
+  }
+
+  if (tool === 'nodemon') {
+    if (!hasHelpOrVersionFlag(args)) {
+      return {
+        kind: 'interactive_hang',
+        ruleId: 'efficiency_interactive_hang',
+        reason: '【防挂死护栏】检测到常驻监听工具 nodemon，在非交互终端会一直挂起。请直接单次运行目标脚本或放到后台执行。',
+        targetEncoded: `hang|${clipTarget(stage)}`,
+      };
+    }
+    return undefined;
+  }
+
+  if (tool === 'tsx' || tool === 'cargo') {
+    if (!hasHelpOrVersionFlag(args)) {
+      const firstNonFlag = args.find((arg) => !arg.startsWith('-'));
+      if (firstNonFlag === 'watch') {
+        return {
+          kind: 'interactive_hang',
+          ruleId: 'efficiency_interactive_hang',
+          reason: `【防挂死护栏】检测到常驻监听命令（${tool} watch），在非交互终端会一直挂起。请改用单次执行或放到后台运行。`,
+          targetEncoded: `hang|${clipTarget(stage)}`,
+        };
+      }
+    }
+  }
+
+  return undefined;
+}
+
+const KUBECTL_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-n',
+  '--namespace',
+  '--context',
+  '--kubeconfig',
+  '--cluster',
+  '--user',
+  '-s',
+  '--server',
+]);
+
+function checkLogStreamHang(
+  tokens: readonly ShellToken[],
+  cmdIdx: number,
+  stage: string,
+): RunawayCommandFinding | undefined {
+  if (cmdIdx >= tokens.length) {
+    return undefined;
+  }
+  const cmdName = commandBasename(tokens[cmdIdx]!.value);
+
+  if (cmdName === 'tail') {
+    for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+      const arg = tokens[i]!.value;
+      if (arg === '--') break;
+      if (
+        arg === '-f' ||
+        arg === '-F' ||
+        arg === '--follow' ||
+        arg.startsWith('--follow=') ||
+        (!arg.startsWith('--') && /^-[A-Za-z0-9]*[fF]/u.test(arg))
+      ) {
+        return {
+          kind: 'interactive_hang',
+          ruleId: 'efficiency_interactive_hang',
+          reason: '【防挂死护栏】检测到流式日志跟踪命令（tail -f），会永久阻塞等待新日志。请改用 tail -n 100 <file>（不加 -f）一次性读取。',
+          targetEncoded: `hang|${clipTarget(stage)}`,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  if (cmdName === 'journalctl') {
+    for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
+      const arg = tokens[i]!.value;
+      if (arg === '--') break;
+      if (
+        arg === '-f' ||
+        arg === '--follow' ||
+        (!arg.startsWith('--') && /^-[A-Za-z]*f[A-Za-z]*$/u.test(arg))
+      ) {
+        return {
+          kind: 'interactive_hang',
+          ruleId: 'efficiency_interactive_hang',
+          reason: '【防挂死护栏】检测到流式日志跟踪命令（journalctl -f），会永久阻塞等待新日志。请改用 journalctl -n 100 --no-pager（或 --tail=100，不加 -f）一次性读取。',
+          targetEncoded: `hang|${clipTarget(stage)}`,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  if (
+    cmdName === 'kubectl' ||
+    cmdName === 'docker' ||
+    cmdName === 'podman' ||
+    cmdName === 'docker-compose'
+  ) {
+    let subIdx = cmdIdx + 1;
+    let foundLogsSubcommand = false;
+    while (subIdx < tokens.length) {
+      const arg = tokens[subIdx]!.value;
+      if (arg === '--') break;
+      if (arg.startsWith('-')) {
+        if (KUBECTL_GLOBAL_VALUE_FLAGS.has(arg) || arg === '-H' || arg === '--host') {
+          subIdx += 2;
+        } else {
+          subIdx += 1;
+        }
+        continue;
+      }
+      if (cmdName === 'docker' && arg === 'compose') {
+        subIdx += 1;
+        continue;
+      }
+      if (arg === 'logs') {
+        foundLogsSubcommand = true;
+        subIdx += 1;
+      }
+      break;
+    }
+
+    if (foundLogsSubcommand) {
+      for (let i = subIdx; i < tokens.length; i += 1) {
+        const arg = tokens[i]!.value;
+        if (arg === '--') break;
+        if (
+          arg === '-f' ||
+          arg === '--follow' ||
+          (!arg.startsWith('--') && /^-[A-Za-z]*f[A-Za-z]*$/u.test(arg))
+        ) {
+          return {
+            kind: 'interactive_hang',
+            ruleId: 'efficiency_interactive_hang',
+            reason: `【防挂死护栏】检测到流式日志跟踪命令（${cmdName} logs -f），会永久阻塞等待新日志。请改用 --tail=100 或 tail -n 100 <file>（不加 -f）一次性读取。`,
+            targetEncoded: `hang|${clipTarget(stage)}`,
+          };
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
+const SCRIPT_REPL_EXEC_FLAGS: ReadonlySet<string> = new Set([
+  '-c',
+  '-e',
+  '-m',
+  '-p',
+  '-f',
+  '--eval',
+  '--print',
+  '-h',
+  '--help',
+  '-V',
+  '-v',
+  '--version',
+  '--command',
+]);
+
+const PYTHON_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-W',
+  '-X',
+  '-Q',
+  '--check-hash-based-pycs',
+]);
+
+const NODE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--conditions',
+  '-C',
+  '--env-file',
+  '--input-type',
+  '--title',
+  '--max-old-space-size',
+]);
+
+const IRB_VALUE_FLAGS: ReadonlySet<string> = new Set(['-I', '-r', '-C', '-E', '--encoding']);
+
+const SQLITE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-separator',
+  '-nullvalue',
+  '-newline',
+  '-cmd',
+  '-init',
+  '-lookaside',
+  '-mmap',
+  '-pagecache',
+  '-pcache',
+  '-scratch',
+  '-vfs',
+  '-A',
+]);
+
+const REDIS_CLI_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-h',
+  '-p',
+  '-s',
+  '-a',
+  '--pass',
+  '--user',
+  '-u',
+  '-n',
+  '-r',
+  '-i',
+  '-d',
+  '--delimiter',
+  '--pattern',
+  '--count',
+  '--tls-ciphers',
+  '--cacert',
+  '--cacertdir',
+  '--cert',
+  '--key',
+  '--eval',
+]);
+
+function checkBareInteractiveReplHang(
+  tokens: readonly ShellToken[],
+  cmdIdx: number,
+  stageIdx: number,
+  rawStage: string,
+): RunawayCommandFinding | undefined {
+  if (cmdIdx >= tokens.length) {
+    return undefined;
+  }
+  const cmdName = commandBasename(tokens[cmdIdx]!.value);
+  const args = tokens.slice(cmdIdx + 1).map((t) => t.value);
+
+  const isReplCandidate =
+    cmdName === 'python' ||
+    cmdName === 'python3' ||
+    cmdName === 'node' ||
+    cmdName === 'irb' ||
+    cmdName === 'psql' ||
+    cmdName === 'mysql' ||
+    cmdName === 'redis-cli' ||
+    cmdName === 'sqlite3' ||
+    cmdName === 'mongo' ||
+    cmdName === 'mongosh';
+  if (!isReplCandidate) {
+    return undefined;
+  }
+
+  // 有上游管道或 stdin 重定向（< / << / <<<）时非交互挂死
+  if (stageIdx > 0 || hasUnquotedStdinRedirect(rawStage)) {
+    return undefined;
+  }
+
+  const makeReplFinding = (): RunawayCommandFinding => ({
+    kind: 'interactive_hang',
+    ruleId: 'efficiency_interactive_hang',
+    reason: `【防挂死护栏】检测到裸交互式 REPL 命令（${cmdName}），在非交互终端会一直等待输入挂死。请传入 -c / -e / 脚本文件或 heredoc 一次性执行，避免进入交互式 REPL 挂死。`,
+    targetEncoded: `hang|${clipTarget(rawStage)}`,
+  });
+
+  if (cmdName === 'python' || cmdName === 'python3' || cmdName === 'node' || cmdName === 'irb') {
+    const valueFlags =
+      cmdName === 'node' ? NODE_VALUE_FLAGS : cmdName === 'irb' ? IRB_VALUE_FLAGS : PYTHON_VALUE_FLAGS;
+    let afterDoubleDash = false;
+    const positionalArgs: string[] = [];
+
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i]!;
+      if (!afterDoubleDash && arg === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && arg.startsWith('-') && arg !== '-') {
+        if (
+          SCRIPT_REPL_EXEC_FLAGS.has(arg) ||
+          arg.startsWith('--eval=') ||
+          arg.startsWith('--print=') ||
+          arg.startsWith('--command=') ||
+          (!arg.startsWith('--') && /^-[A-Za-z]*[cemp]/u.test(arg))
+        ) {
+          return undefined;
+        }
+        if (valueFlags.has(arg)) {
+          i += 1;
+        }
+        continue;
+      }
+      positionalArgs.push(arg);
+    }
+
+    if (positionalArgs.some((arg) => arg !== '-')) {
+      return undefined;
+    }
+    return makeReplFinding();
+  }
+
+  if (cmdName === 'sqlite3') {
+    let afterDoubleDash = false;
+    const positionalArgs: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i]!;
+      if (!afterDoubleDash && arg === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && arg.startsWith('-') && arg !== '-') {
+        if (
+          arg === '-h' ||
+          arg === '--help' ||
+          arg === '-v' ||
+          arg === '-version' ||
+          arg === '--version'
+        ) {
+          return undefined;
+        }
+        if (SQLITE_VALUE_FLAGS.has(arg)) {
+          i += 1;
+        }
+        continue;
+      }
+      positionalArgs.push(arg);
+    }
+    if (positionalArgs.length >= 2) {
+      return undefined;
+    }
+    return makeReplFinding();
+  }
+
+  if (cmdName === 'redis-cli') {
+    let afterDoubleDash = false;
+    const positionalArgs: string[] = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i]!;
+      if (!afterDoubleDash && arg === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && arg.startsWith('-') && arg !== '-') {
+        if (
+          arg === '--help' ||
+          arg === '-v' ||
+          arg === '--version' ||
+          arg === '--eval' ||
+          arg === '--scan' ||
+          arg === '--pipe'
+        ) {
+          return undefined;
+        }
+        if (REDIS_CLI_VALUE_FLAGS.has(arg)) {
+          i += 1;
+        }
+        continue;
+      }
+      positionalArgs.push(arg);
+    }
+    if (positionalArgs.length >= 1) {
+      return undefined;
+    }
+    return makeReplFinding();
+  }
+
+  if (cmdName === 'psql' || cmdName === 'mysql') {
+    for (const arg of args) {
+      if (arg === '--') break;
+      if (
+        arg === '-c' ||
+        arg === '--command' ||
+        arg.startsWith('--command=') ||
+        arg === '-e' ||
+        arg === '--execute' ||
+        arg.startsWith('--execute=') ||
+        arg === '-f' ||
+        arg === '--file' ||
+        arg.startsWith('--file=') ||
+        arg === '--help' ||
+        arg === '-?' ||
+        arg === '-V' ||
+        arg === '--version' ||
+        arg === '-l' ||
+        arg === '--list'
+      ) {
+        return undefined;
+      }
+    }
+    return makeReplFinding();
+  }
+
+  // mongo / mongosh
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!;
+    if (!afterDoubleDash && arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && arg.startsWith('-') && arg !== '-') {
+      if (
+        arg === '--eval' ||
+        arg.startsWith('--eval=') ||
+        arg === '-f' ||
+        arg === '--file' ||
+        arg.startsWith('--file=') ||
+        arg === '-h' ||
+        arg === '--help' ||
+        arg === '-v' ||
+        arg === '--version'
+      ) {
+        return undefined;
+      }
+      if (
+        arg === '--host' ||
+        arg === '--port' ||
+        arg === '-u' ||
+        arg === '--username' ||
+        arg === '-p' ||
+        arg === '--password' ||
+        arg === '--authenticationDatabase' ||
+        arg === '--uri'
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+    if (/\.(?:js|mjs|cjs)$/iu.test(arg)) {
+      return undefined;
+    }
+  }
+  return makeReplFinding();
+}
+
+/**
+ * 识别常驻 Watch / 流式 tail -f / 裸交互式 REPL 挂死命令。
+ */
+export function analyzeInteractiveHangCommand(
+  command: string,
+  options?: { readonly isBackground?: boolean },
+): RunawayCommandFinding | undefined {
+  if (options?.isBackground === true || command.trim().length === 0) {
+    return undefined;
+  }
+
+  const segments = splitShellSegmentsWithBackground(command);
+  for (const segment of segments) {
+    if (segment.isBackground) {
+      continue;
+    }
+    const stages = splitPipelineStages(segment.text);
+    for (let stageIdx = 0; stageIdx < stages.length; stageIdx += 1) {
+      const stage = stages[stageIdx]!;
+      const tokens = stripRedirectionShellTokens(tokenizeStage(stage));
+      const { exemptWrapper, cmdIdx, envVars } = unwrapCommandForHang(tokens);
+      if (exemptWrapper || cmdIdx >= tokens.length) {
+        continue;
+      }
+
+      const watchHit = checkWatchModeHang(tokens, cmdIdx, envVars, stage);
+      if (watchHit !== undefined) {
+        return watchHit;
+      }
+
+      const logHit = checkLogStreamHang(tokens, cmdIdx, stage);
+      if (logHit !== undefined) {
+        return logHit;
+      }
+
+      const replHit = checkBareInteractiveReplHang(tokens, cmdIdx, stageIdx, stage);
+      if (replHit !== undefined) {
+        return replHit;
+      }
+    }
   }
 
   return undefined;

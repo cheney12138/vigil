@@ -20,11 +20,17 @@ import { join } from 'node:path';
 
 import type { AgentPulsePolicy } from '@agentpulse/policy';
 
-import { consumeHeadlessSteeringSync } from '../adapters/headless-steering/fs-steering-store.js';
+import {
+  consumeHeadlessSteeringSync,
+  isHeadlessRuntimeProcess,
+} from '../adapters/headless-steering/fs-steering-store.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import { formatDisplayPath, vigilProjectPolicyPath } from '../adapters/managed-artifacts/paths.js';
-import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
+import {
+  recordPolicyHitBestEffort,
+  type PolicyHitRecordInput,
+} from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
 import type {
   BeaconEvent,
@@ -276,8 +282,14 @@ export interface CopilotHookDeps {
   readonly steeringDir?: string;
   readonly guardConfigPath?: string;
   readonly guardStateDir?: string;
+  readonly dangerousCommandGuardEnabled?: boolean;
+  /** @deprecated 「重复通读大文件」护栏已正式退场，保留字段仅用于向后兼容。 */
   readonly preventRepeatLargeReadEnabled?: boolean;
   readonly preventRunawayCommandEnabled?: boolean;
+  readonly preventInteractiveHangEnabled?: boolean;
+  readonly secretGuardEnabled?: boolean;
+  readonly runtimeGuardrailHintsEnabled?: boolean;
+  readonly isHeadless?: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly policyDbPath?: string;
 }
@@ -644,6 +656,8 @@ export async function handleCopilotHook(
           ])
         : undefined;
 
+      const isHeadlessSession =
+        deps.isHeadless ?? isHeadlessRuntimeProcess(cwd, deps.env ?? process.env);
       const pipelineResult = runUnifiedPreToolPipeline(
         {
           agent: COPILOT_HOOK_AGENT_TYPE,
@@ -663,12 +677,25 @@ export async function handleCopilotHook(
             : { globalPolicyPath: deps.globalPolicyPath }),
           ...(deps.policy === undefined ? {} : { policy: deps.policy }),
           ...(deps.env === undefined ? {} : { env: deps.env }),
+          ...(deps.dangerousCommandGuardEnabled === undefined
+            ? {}
+            : { dangerousCommandGuardEnabled: deps.dangerousCommandGuardEnabled }),
           ...(deps.preventRepeatLargeReadEnabled === undefined
             ? {}
             : { preventRepeatLargeReadEnabled: deps.preventRepeatLargeReadEnabled }),
           ...(deps.preventRunawayCommandEnabled === undefined
             ? {}
             : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+          ...(deps.preventInteractiveHangEnabled === undefined
+            ? {}
+            : { preventInteractiveHangEnabled: deps.preventInteractiveHangEnabled }),
+          ...(deps.secretGuardEnabled === undefined
+            ? {}
+            : { secretGuardEnabled: deps.secretGuardEnabled }),
+          ...(deps.runtimeGuardrailHintsEnabled === undefined
+            ? {}
+            : { runtimeGuardrailHintsEnabled: deps.runtimeGuardrailHintsEnabled }),
+          isHeadless: isHeadlessSession,
         },
         {
           fileHintsMode: 'sync',
@@ -745,7 +772,7 @@ export async function handleCopilotHook(
             agent: COPILOT_HOOK_AGENT_TYPE,
             ...(projectKey === undefined ? {} : { projectKey }),
             ruleId: primary.ruleId,
-            ruleKind: 'command_guard',
+            ruleKind: primary.kind === 'security_guard' ? 'security_guard' : 'command_guard',
             decision: 'deny',
             toolName: toolName || 'bash',
             target: primary.command,

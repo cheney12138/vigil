@@ -381,11 +381,14 @@ final class CostAuditProtocolTests: XCTestCase {
             "byAgent": [],
             "behaviorInsights": [],
             "topTasks": [],
-            "guardrailScorecard": {
+              "guardrailScorecard": {
               "totalIntercepts": 6,
               "repeatLargeReadIntercepts": 3,
               "runawayCommandIntercepts": 2,
               "errorLoopBrakeIntercepts": 1,
+              "interactiveHangIntercepts": 4,
+              "secretGuardIntercepts": 2,
+              "worktreeClobberIntercepts": 1,
               "coldCacheHandoffCount": 2,
               "savedReadBytes": 491520,
               "estimatedSavedTokens": 128000,
@@ -440,6 +443,9 @@ final class CostAuditProtocolTests: XCTestCase {
         XCTAssertEqual(scorecard.repeatLargeReadIntercepts, 3)
         XCTAssertEqual(scorecard.runawayCommandIntercepts, 2)
         XCTAssertEqual(scorecard.errorLoopBrakeIntercepts, 1)
+        XCTAssertEqual(scorecard.interactiveHangIntercepts, 4)
+        XCTAssertEqual(scorecard.secretGuardIntercepts, 2)
+        XCTAssertEqual(scorecard.worktreeClobberIntercepts, 1)
         XCTAssertEqual(scorecard.coldCacheHandoffCount, 2)
         XCTAssertEqual(scorecard.savedReadBytes, 491_520)
         XCTAssertEqual(scorecard.estimatedSavedTokens, 128_000)
@@ -447,6 +453,15 @@ final class CostAuditProtocolTests: XCTestCase {
         XCTAssertEqual(scorecard.recentHits.count, 1)
         XCTAssertEqual(scorecard.recentHits[0].id, "hit-1")
         XCTAssertEqual(scorecard.recentHits[0].savedBytes, 186_368)
+
+        // 兼容旧版 daemon JSON（缺省新字段时安全降级为 0）
+        let legacyScorecard = try JSONDecoder().decode(
+            EfficiencyGuardScorecard.self,
+            from: Data(#"{"totalIntercepts":2,"runawayCommandIntercepts":2}"#.utf8)
+        )
+        XCTAssertEqual(legacyScorecard.interactiveHangIntercepts, 0)
+        XCTAssertEqual(legacyScorecard.secretGuardIntercepts, 0)
+        XCTAssertEqual(legacyScorecard.worktreeClobberIntercepts, 0)
 
         let opps = try XCTUnwrap(snapshot.guardrailOpportunities)
         XCTAssertEqual(opps.count, 3)
@@ -566,5 +581,196 @@ final class CostAuditProtocolTests: XCTestCase {
         host.frame = NSRect(x: 0, y: 0, width: 780, height: 960)
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(host.fittingSize.height, 200)
+    }
+
+    func testCostFindingActionStateAndSuggestionRespectEnabledGuardrailsAndPlaybooks() {
+        // 1. 跨子代理重读不归「自动护栏」管，绝不再催促去开「拦截重复读取大文件」
+        XCTAssertEqual(
+            CostAuditView.resolveActionState(
+                kind: "subagent_redundancy",
+                actionKind: "enable_playbook",
+                recommendedPlaybookId: "disjoint-parallel-subagents",
+                preventRunawayCommandEnabled: true,
+                coldCacheAlertEnabled: true,
+                enabledPlaybookIds: []
+            ),
+            .enablePlaybook(playbookId: "disjoint-parallel-subagents", buttonTitle: "去配置效率约定")
+        )
+        XCTAssertEqual(
+            CostAuditView.resolveActionState(
+                kind: "subagent_redundancy",
+                actionKind: "enable_playbook",
+                recommendedPlaybookId: "disjoint-parallel-subagents",
+                preventRunawayCommandEnabled: true,
+                coldCacheAlertEnabled: true,
+                enabledPlaybookIds: ["disjoint-parallel-subagents"]
+            ),
+            .playbookActive(badgeTitle: "效率约定已启用")
+        )
+        let cleanedSubagentTip = CostAuditView.resolveSuggestionText(
+            kind: "subagent_redundancy",
+            rawText: "开启「拦截重复通读大文件」护栏，或在并行拆分任务时为每个子任务指定独立文件，避免反复重读同一份代码。",
+            preventRunawayCommandEnabled: true,
+            coldCacheAlertEnabled: true
+        )
+        XCTAssertFalse(cleanedSubagentTip.contains("拦截重复通读大文件"))
+        XCTAssertTrue(cleanedSubagentTip.hasPrefix("并行拆分任务时"))
+
+        // 2. 长对话变冷提醒：已开启时静默标注，未开启时给跳转按钮
+        XCTAssertEqual(
+            CostAuditView.resolveActionState(
+                kind: "cache_cliff",
+                actionKind: nil,
+                recommendedPlaybookId: nil,
+                preventRunawayCommandEnabled: true,
+                coldCacheAlertEnabled: true,
+                enabledPlaybookIds: []
+            ),
+            .guardrailActive(badgeTitle: "变冷提醒已开启")
+        )
+        XCTAssertEqual(
+            CostAuditView.resolveActionState(
+                kind: "cache_cliff",
+                actionKind: nil,
+                recommendedPlaybookId: nil,
+                preventRunawayCommandEnabled: true,
+                coldCacheAlertEnabled: false,
+                enabledPlaybookIds: []
+            ),
+            .enableGuardrail(buttonTitle: "去「自动护栏」开启提醒")
+        )
+        let activeCacheTip = CostAuditView.resolveSuggestionText(
+            kind: "cache_cliff",
+            rawText: "对话变长且停顿超过 10 分钟后，继续追问会从头重算整段历史，耗时和消耗都会大涨；开启上方提醒后，灵动岛会提示一键复制摘要开新对话。",
+            preventRunawayCommandEnabled: true,
+            coldCacheAlertEnabled: true
+        )
+        XCTAssertFalse(activeCacheTip.contains("开启上方提醒后"))
+        XCTAssertTrue(activeCacheTip.contains("已开启变冷提醒"))
+
+        // 3. 反复报错空转：联动 preventRunawayCommandEnabled
+        XCTAssertEqual(
+            CostAuditView.resolveActionState(
+                kind: "rework_trap_tax",
+                actionKind: nil,
+                recommendedPlaybookId: nil,
+                preventRunawayCommandEnabled: true,
+                coldCacheAlertEnabled: false,
+                enabledPlaybookIds: []
+            ),
+            .guardrailActive(badgeTitle: "自动护栏已开启")
+        )
+        XCTAssertEqual(
+            CostAuditView.resolveActionState(
+                kind: "rework_trap_tax",
+                actionKind: nil,
+                recommendedPlaybookId: nil,
+                preventRunawayCommandEnabled: false,
+                coldCacheAlertEnabled: false,
+                enabledPlaybookIds: []
+            ),
+            .enableGuardrail(buttonTitle: "去「自动护栏」开启拦截")
+        )
+    }
+
+    @MainActor
+    func testCostAuditScorecardThreeOrthogonalColumnsAllStates() {
+        // 1. 有拦截次数时：列 1 仅拼装非零分项且不推算分钟数；列 2 缓存效率永不被挤掉；列 3 展示已归档上下文
+        let activeCard = EfficiencyGuardScorecard(
+            totalIntercepts: 6,
+            repeatLargeReadIntercepts: 0,
+            runawayCommandIntercepts: 2,
+            errorLoopBrakeIntercepts: 1,
+            coldCacheHandoffCount: 3,
+            interactiveHangIntercepts: 2,
+            secretGuardIntercepts: 1,
+            worktreeClobberIntercepts: 0
+        )
+        let archivedAblation = ContextAblationSnapshot(
+            totalAlwaysInPromptTokens: 12_400,
+            zombieCount: 2,
+            zombieEstimatedTokens: 3_500,
+            archivedCount: 4
+        )
+        let activePresentation = CostAuditView.resolveScorecardPresentation(
+            scorecard: activeCard,
+            cacheHitPct: 84,
+            actionableWasteTokens: 18_000,
+            ablation: archivedAblation,
+            activeGuardCount: 8,
+            selectedDays: 7
+        )
+        XCTAssertEqual(activePresentation.stopLoss.title, "自动止损拦截")
+        XCTAssertEqual(activePresentation.stopLoss.value, "6 次")
+        XCTAssertEqual(activePresentation.stopLoss.tone, .positive)
+        XCTAssertEqual(activePresentation.stopLoss.subtitle, "慢搜 2 · 挂死 2 · 止损 1 · 凭据 1")
+
+        XCTAssertEqual(activePresentation.cacheReuse.title, "缓存复用效率")
+        XCTAssertEqual(activePresentation.cacheReuse.value, "命中 84%")
+        XCTAssertEqual(activePresentation.cacheReuse.tone, .positive)
+        XCTAssertEqual(activePresentation.cacheReuse.badgeTitle, "换窗 3 次")
+        XCTAssertEqual(activePresentation.cacheReuse.subtitle, "可优化 18.0k tok")
+
+        XCTAssertEqual(activePresentation.contextSlimming.title, "常驻上下文瘦身")
+        XCTAssertEqual(activePresentation.contextSlimming.value, "已归档 4 项")
+        XCTAssertEqual(activePresentation.contextSlimming.tone, .positive)
+        XCTAssertEqual(activePresentation.contextSlimming.subtitle, "仍有 2 项闲置可清理")
+
+        // 2. 0 拦截 + 有活跃护栏 + 低缓存命中 + 有僵尸技能可省
+        let zeroCard = EfficiencyGuardScorecard()
+        let zombieAblation = ContextAblationSnapshot(
+            totalAlwaysInPromptTokens: 15_000,
+            zombieCount: 3,
+            zombieEstimatedTokens: 4_200,
+            archivedCount: 0
+        )
+        let zombiePresentation = CostAuditView.resolveScorecardPresentation(
+            scorecard: zeroCard,
+            cacheHitPct: 55,
+            actionableWasteTokens: 0,
+            ablation: zombieAblation,
+            activeGuardCount: 6,
+            selectedDays: 14
+        )
+        XCTAssertEqual(zombiePresentation.stopLoss.value, "0 次")
+        XCTAssertEqual(zombiePresentation.stopLoss.tone, .neutral)
+        XCTAssertEqual(zombiePresentation.stopLoss.subtitle, "守护中 · 已开启 6 项护栏")
+        XCTAssertEqual(zombiePresentation.cacheReuse.value, "命中 55%")
+        XCTAssertEqual(zombiePresentation.cacheReuse.tone, .warning)
+        XCTAssertEqual(zombiePresentation.cacheReuse.subtitle, "近 14 天缓存稳定")
+        XCTAssertEqual(zombiePresentation.contextSlimming.value, "可省 4.2k tok")
+        XCTAssertEqual(zombiePresentation.contextSlimming.tone, .warning)
+        XCTAssertEqual(zombiePresentation.contextSlimming.subtitle, "发现 3 项闲置规则/技能")
+
+        // 3. 状态精简 & 未扫描状态 & 无开启护栏
+        let leanAblation = ContextAblationSnapshot(
+            totalAlwaysInPromptTokens: 2_800,
+            zombieCount: 0,
+            zombieEstimatedTokens: 0,
+            archivedCount: 0
+        )
+        let leanPresentation = CostAuditView.resolveScorecardPresentation(
+            scorecard: zeroCard,
+            cacheHitPct: nil,
+            actionableWasteTokens: 0,
+            ablation: leanAblation,
+            activeGuardCount: 0,
+            selectedDays: 7
+        )
+        XCTAssertEqual(leanPresentation.stopLoss.subtitle, "开启自动护栏后实时止损")
+        XCTAssertEqual(leanPresentation.cacheReuse.value, "待统计")
+        XCTAssertEqual(leanPresentation.contextSlimming.value, "状态精简")
+        XCTAssertEqual(leanPresentation.contextSlimming.subtitle, "常驻 2.8k tok")
+
+        let nilAblationPresentation = CostAuditView.resolveScorecardPresentation(
+            scorecard: zeroCard,
+            cacheHitPct: nil,
+            actionableWasteTokens: 0,
+            ablation: nil,
+            activeGuardCount: 2,
+            selectedDays: 7
+        )
+        XCTAssertEqual(nilAblationPresentation.contextSlimming.value, "待扫描")
+        XCTAssertEqual(nilAblationPresentation.contextSlimming.subtitle, "扫描闲置规则与技能")
     }
 }

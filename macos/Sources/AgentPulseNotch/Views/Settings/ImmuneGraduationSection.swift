@@ -25,21 +25,21 @@ enum ImmuneGraduationPresentation {
     static let ruleMetas: [RuleMeta] = [
         RuleMeta(
             ruleId: .shadowLoopBreaker,
-            title: "重复报错止损",
-            subtitle: "未改代码连错 2 次、或改后仍撞同错误 3 次时自动暂停",
-            tooltip: "同一命令未修改代码连续报错 2 次时在第 3 次前拦停；修改代码后仍连续 3 次报同一错误时在第 4 次前暂停，并附客观错误摘要提示换思路。"
+            title: "重复报错死循环刹车",
+            subtitle: "未改代码连错 2 次、或改后仍撞同错 3 次时自动暂停",
+            tooltip: "同一命令未修改代码连续报错 2 次时在第 3 次前暂停；修改代码后仍连续 3 次报同一错误时在第 4 次前暂停，并附客观错误摘要提示换思路。"
         ),
         RuleMeta(
             ruleId: .shadowUnverifiedStop,
-            title: "未测完拦截",
-            subtitle: "改完代码没跑编译或测试就结束时，提示补跑一次",
+            title: "未跑验证禁止收工",
+            subtitle: "改完代码没跑编译或测试就结束时，提示补跑一次验证",
             tooltip: "改动源码后未运行对应编译或测试就准备结束时，最多提示补跑 1 次验证；第 2 次直接放行防止卡死。"
         ),
         RuleMeta(
             ruleId: .shadowEvidenceTamper,
-            title: "危险改动确认",
-            subtitle: "删测试、跳过检查或大批量改文件前，先备份再确认",
-            tooltip: "检测到跳过提交检查、删除测试文件、新增跳过标记或删减断言，或未验证的大范围跨目录修改时，先备份代码并弹窗确认。"
+            title: "防作弊与裁判防篡改",
+            subtitle: "拦删测试、加跳过标记、改裁判配置或 --no-verify，确认前先备份",
+            tooltip: "检测到删除测试文件、新增跳过标记、修改裁判或门禁配置，或使用 --no-verify 跳过提交检查时，确认前先自动备份代码。"
         ),
     ]
 
@@ -120,7 +120,10 @@ enum ImmuneGraduationPresentation {
 
         switch mode {
         case .softBlock:
-            return "近 30 天拦截/记录 \(hits) 次"
+            if hits == 0 {
+                return "守护中 · 近 30 天无触发"
+            }
+            return "近 30 天已拦截/记录 \(hits) 次"
         case .shadow:
             if hits < minimumGraduationHits {
                 return "近 30 天记录 \(hits)/\(minimumGraduationHits) 次 · \(falsePositives) 误报"
@@ -138,7 +141,9 @@ enum ImmuneGraduationPresentation {
     ) -> StatusBadge? {
         switch mode {
         case .softBlock:
-            return StatusBadge(title: "运行中", isEarlyTrial: false, isReady: true)
+            // 开启拦截态统一由左侧绿色盾牌与状态文案表达，不再额外叠加「运行中」胶囊，
+            // 与其他自动护栏保持同一套「守护中 / 近 N 天已拦截」视觉语言。
+            return nil
         case .shadow:
             if isStableShadowCandidate(stats) {
                 return StatusBadge(title: "已稳定，可开启", isEarlyTrial: false, isReady: true)
@@ -152,12 +157,8 @@ enum ImmuneGraduationPresentation {
         mode: ImmuneRuleExecutionMode,
         stats: ImmuneRuleAuditStatsDTO?
     ) -> String? {
-        guard mode == .softBlock,
-              ruleId != .shadowLoopBreaker,
-              !isStableShadowCandidate(stats) else {
-            return nil
-        }
-        return "可随时切回仅记录"
+        // 右侧已直接提供「仅记录 / 开启拦截」分段切换，不再在状态行追加冗余提示。
+        nil
     }
 }
 
@@ -239,7 +240,7 @@ struct ImmuneGraduationSection: View {
     ) -> some View {
         VStack(spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                Text("重复报错止损默认开启；其余规则可先记录观察，稳定后再开启拦截")
+                Text("重复报错与防篡改默认开启；未跑验证可先记录观察，稳定后再开启拦截")
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
@@ -258,20 +259,88 @@ struct ImmuneGraduationSection: View {
 
             ForEach(Array(ImmuneGraduationPresentation.ruleMetas.enumerated()), id: \.element.id) { _, meta in
                 VigilSettingsDivider()
-                ruleRow(
+                ImmuneRuleRowContent(
                     meta: meta,
                     mode: modes[meta.ruleId],
-                    stats: ImmuneGraduationPresentation.stats(for: meta.ruleId, in: summary)
+                    stats: ImmuneGraduationPresentation.stats(for: meta.ruleId, in: summary),
+                    isInfoExpanded: expandedInfoRuleIds.contains(meta.ruleId),
+                    isInfoHovered: hoveredInfoRuleId == meta.ruleId,
+                    onToggleInfo: {
+                        if expandedInfoRuleIds.contains(meta.ruleId) {
+                            expandedInfoRuleIds.remove(meta.ruleId)
+                        } else {
+                            expandedInfoRuleIds.insert(meta.ruleId)
+                        }
+                    },
+                    onHoverInfo: { hovering in
+                        if hovering {
+                            hoveredInfoRuleId = meta.ruleId
+                        } else if hoveredInfoRuleId == meta.ruleId {
+                            hoveredInfoRuleId = nil
+                        }
+                    },
+                    onSelectMode: { nextMode in
+                        store.setImmuneRuleMode(ruleId: meta.ruleId, mode: nextMode)
+                    }
                 )
             }
         }
     }
+}
 
-    private func ruleRow(
-        meta: ImmuneGraduationPresentation.RuleMeta,
-        mode: ImmuneRuleExecutionMode,
-        stats: ImmuneRuleAuditStatsDTO?
-    ) -> some View {
+/// 可嵌入任意风险域的单条免疫规则行，复用统一的状态徽标、30 天统计与详情展开逻辑。
+struct ImmuneSingleRuleRow: View {
+    let store: PulseStore
+    let ruleId: GraduatableImmuneRuleId
+
+    @State private var isInfoExpanded: Bool
+    @State private var isInfoHovered: Bool = false
+
+    init(
+        store: PulseStore,
+        ruleId: GraduatableImmuneRuleId,
+        initialExpandedInfo: Bool = false
+    ) {
+        self.store = store
+        self.ruleId = ruleId
+        self._isInfoExpanded = State(initialValue: initialExpandedInfo)
+    }
+
+    var body: some View {
+        if let meta = ImmuneGraduationPresentation.ruleMetas.first(where: { $0.ruleId == ruleId }) {
+            ImmuneRuleRowContent(
+                meta: meta,
+                mode: store.immuneRuleModes[ruleId],
+                stats: ImmuneGraduationPresentation.stats(for: ruleId, in: store.immuneAuditSummary),
+                isInfoExpanded: isInfoExpanded,
+                isInfoHovered: isInfoHovered,
+                onToggleInfo: {
+                    isInfoExpanded.toggle()
+                },
+                onHoverInfo: { hovering in
+                    isInfoHovered = hovering
+                },
+                onSelectMode: { nextMode in
+                    store.setImmuneRuleMode(ruleId: ruleId, mode: nextMode)
+                }
+            )
+        }
+    }
+}
+
+private struct ImmuneRuleRowContent: View {
+    let meta: ImmuneGraduationPresentation.RuleMeta
+    let mode: ImmuneRuleExecutionMode
+    let stats: ImmuneRuleAuditStatsDTO?
+    let isInfoExpanded: Bool
+    let isInfoHovered: Bool
+    let onToggleInfo: () -> Void
+    let onHoverInfo: (Bool) -> Void
+    let onSelectMode: (ImmuneRuleExecutionMode) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         let badge = ImmuneGraduationPresentation.statusBadge(mode: mode, stats: stats)
         let scorecard = ImmuneGraduationPresentation.scorecardText(mode: mode, stats: stats)
         let lightHint = ImmuneGraduationPresentation.lightSwitchBackHint(
@@ -279,10 +348,18 @@ struct ImmuneGraduationSection: View {
             mode: mode,
             stats: stats
         )
-        let isInfoExpanded = expandedInfoRuleIds.contains(meta.ruleId)
-        let isInfoHovered = hoveredInfoRuleId == meta.ruleId
+        let hits = max(0, stats?.totalHits ?? 0)
+        let statusIcon: String = mode == .softBlock ? "checkmark.shield.fill" : "eye"
+        let statusColor: Color = {
+            switch mode {
+            case .softBlock:
+                return hits > 0 ? PulsePalette.emerald : PulsePalette.emerald.opacity(0.82)
+            case .shadow:
+                return VigilSettingsTheme.metaText
+            }
+        }()
 
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .center, spacing: 6) {
@@ -291,13 +368,7 @@ struct ImmuneGraduationSection: View {
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        Button {
-                            if expandedInfoRuleIds.contains(meta.ruleId) {
-                                expandedInfoRuleIds.remove(meta.ruleId)
-                            } else {
-                                expandedInfoRuleIds.insert(meta.ruleId)
-                            }
-                        } label: {
+                        Button(action: onToggleInfo) {
                             Image(systemName: isInfoExpanded ? "info.circle.fill" : "info.circle")
                                 .font(VigilSettingsTypography.caption)
                                 .foregroundStyle(
@@ -311,13 +382,7 @@ struct ImmuneGraduationSection: View {
                         .buttonStyle(.plain)
                         .focusable(false)
                         .focusEffectDisabled()
-                        .onHover { hovering in
-                            if hovering {
-                                hoveredInfoRuleId = meta.ruleId
-                            } else if hoveredInfoRuleId == meta.ruleId {
-                                hoveredInfoRuleId = nil
-                            }
-                        }
+                        .onHover(perform: onHoverInfo)
                         .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isInfoHovered)
                         .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isInfoExpanded)
                         .help(meta.tooltip)
@@ -329,10 +394,18 @@ struct ImmuneGraduationSection: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     HStack(alignment: .center, spacing: 6) {
-                        Text(scorecard)
-                            .font(VigilSettingsTypography.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(VigilSettingsTheme.metaText)
+                        HStack(alignment: .center, spacing: 4) {
+                            Image(systemName: statusIcon)
+                                .font(VigilSettingsTypography.captionStrong)
+                                .foregroundStyle(statusColor)
+
+                            Text(scorecard)
+                                .font(VigilSettingsTypography.captionMedium)
+                                .monospacedDigit()
+                                .foregroundStyle(statusColor)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
 
                         if let badge {
                             VigilSoftTag(
@@ -358,10 +431,9 @@ struct ImmuneGraduationSection: View {
                     options: ImmuneRuleExecutionMode.allCases,
                     selection: mode,
                     titleForOption: { ImmuneGraduationPresentation.modeLabel($0) },
-                    expands: false
-                ) { nextMode in
-                    store.setImmuneRuleMode(ruleId: meta.ruleId, mode: nextMode)
-                }
+                    expands: false,
+                    onSelect: onSelectMode
+                )
                 .layoutPriority(1)
             }
 

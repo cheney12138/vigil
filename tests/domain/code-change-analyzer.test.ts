@@ -117,12 +117,19 @@ describe('isNoiseFilePath', () => {
     expect(isNoiseFilePath('/var/folders/xy/T/tmp123.png')).toBe(true);
     expect(isNoiseFilePath('/Users/dev/Library/Caches/WeType/dsclp/1.png')).toBe(true);
     expect(isNoiseFilePath('/Users/dev/subagent-artifacts/abc.txt')).toBe(true);
+    expect(isNoiseFilePath('/Users/dev/multica_workspaces/ws/abc/workdir/reply.md')).toBe(true);
+    expect(isNoiseFilePath('/Users/dev/tasks/workspace/delivery.md')).toBe(true);
+    expect(isNoiseFilePath('/Users/dev/tasks/workdir/.agent_context/meta.json')).toBe(true);
     expect(isNoiseFilePath('')).toBe(true);
   });
 
   it('项目真实源码路径必须保留', () => {
     expect(isNoiseFilePath('pages/Index.jsx')).toBe(false);
     expect(isNoiseFilePath('src/domain/work-wave.ts')).toBe(false);
+    expect(isNoiseFilePath('docs/reply.md')).toBe(false);
+    expect(isNoiseFilePath('/Users/dev/multica_workspaces/ws/abc/workdir/验证记录-v1.md')).toBe(
+      false,
+    );
     expect(isNoiseFilePath('/Users/dev/agent-pulse/macos/AgentPulse/AgentLogoView.swift')).toBe(
       false,
     );

@@ -2990,6 +2990,10 @@ enum DataSourcesSessionGrouping {
     }
 
     static func normalizedBrandKey(for agentType: String) -> String {
+        let trimmed = agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !trimmed.isEmpty && !AgentLogoView.isRecognizedBrand(agentType: trimmed) {
+            return trimmed
+        }
         switch AgentBrand(agentType: agentType) {
         case .pi: return "pi"
         case .gemini: return "gemini"
@@ -3020,16 +3024,113 @@ enum DataSourcesSessionGrouping {
     }
 }
 
+enum AgentFleetWorkbenchPolicy {
+    /// 单行工具高度（4pt 网格：44pt），兼顾扫读密度与点击热区。
+    static let rosterRowHeight: CGFloat = 44
+    /// 列表可视行上限；超过该数量时左侧清单启用内滚动并保持整块高度恒定，避免长列表撑爆页面。
+    static let maxUnscrolledRowCount: Int = 8
+    /// 超过该工具数量时在清单顶部自动显露即时搜索框，面向未来多协议/多宿主扩展。
+    static let searchBarThreshold: Int = 8
+    /// 左侧清单内滚动最大高度（8 × 44pt = 352pt）。
+    static let rosterMaxScrollHeight: CGFloat = CGFloat(maxUnscrolledRowCount) * rosterRowHeight
+
+    static func shouldShowSearchBar(totalSourceCount: Int) -> Bool {
+        totalSourceCount >= searchBarThreshold
+    }
+
+    static func shouldUseScrollableRoster(visibleRowCount: Int) -> Bool {
+        visibleRowCount > maxUnscrolledRowCount
+    }
+
+    static func splitUndetectedSources(
+        _ sources: [AgentSourceStatus],
+        focusedSourceId: String?,
+        isSearching: Bool
+    ) -> (primary: [AgentSourceStatus], undetected: [AgentSourceStatus], shouldSplit: Bool) {
+        if isSearching {
+            return (sources, [], false)
+        }
+        let installedOrFocused = sources.filter {
+            $0.detectedOnDisk || $0.activeSessionCount > 0 || focusedSourceId == $0.id
+        }
+        let undetected = sources.filter {
+            !$0.detectedOnDisk && $0.activeSessionCount == 0 && focusedSourceId != $0.id
+        }
+        let shouldSplit = !installedOrFocused.isEmpty && undetected.count >= 2
+        return (shouldSplit ? installedOrFocused : sources, shouldSplit ? undetected : [], shouldSplit)
+    }
+
+    static func resolveSelectedSourceId(
+        in sources: [AgentSourceStatus],
+        focusedSourceId: String?,
+        currentSelectionId: String?,
+        tokenCountBySourceId: [String: Int]
+    ) -> String? {
+        guard !sources.isEmpty else { return nil }
+        if let focused = focusedSourceId, sources.contains(where: { $0.id == focused }) {
+            return focused
+        }
+        if let current = currentSelectionId, sources.contains(where: { $0.id == current }) {
+            return current
+        }
+        if let active = sources.first(where: { $0.activeSessionCount > 0 }) {
+            return active.id
+        }
+        if let busiest = sources
+            .filter({ (tokenCountBySourceId[$0.id] ?? 0) > 0 })
+            .max(by: { lhs, rhs in
+                (tokenCountBySourceId[lhs.id] ?? 0) < (tokenCountBySourceId[rhs.id] ?? 0)
+            }) {
+            return busiest.id
+        }
+        if let detected = sources.first(where: { $0.detectedOnDisk }) {
+            return detected.id
+        }
+        return sources.first?.id
+    }
+}
+
+@MainActor
+private enum AgentInstructionFileSpecCache {
+    private struct Entry {
+        let harnessPackPath: String?
+        let spec: AgentInstructionFileSpec?
+        let cachedAt: CFAbsoluteTime
+    }
+
+    private static var cache: [String: Entry] = [:]
+    private static let ttlSeconds: CFAbsoluteTime = 15.0
+
+    static func resolve(sourceId: String, harnessPackPath: String?) -> AgentInstructionFileSpec? {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let entry = cache[sourceId],
+           entry.harnessPackPath == harnessPackPath,
+           now - entry.cachedAt < ttlSeconds {
+            return entry.spec
+        }
+        let resolved = AgentInstructionFileResolver.resolve(
+            sourceId: sourceId,
+            harnessPackPath: harnessPackPath
+        )
+        cache[sourceId] = Entry(
+            harnessPackPath: harnessPackPath,
+            spec: resolved,
+            cachedAt: now
+        )
+        return resolved
+    }
+
+    static func invalidate(sourceId: String) {
+        cache.removeValue(forKey: sourceId)
+    }
+}
+
 private struct DataSourcesSettingsTab: View {
     let store: PulseStore
     let loginItemModel: LoginItemStatusModel
     let navigation: SettingsNavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.vigilSettingsWindowVisible) private var settingsWindowVisible
 
-    @State private var copiedDiagnosticsBanner = false
-    @State private var copiedDiagnosticSourceId: String?
-    @State private var diagnosticCopyResetTask: Task<Void, Never>?
     @State private var isContextPolicyHighlighted = false
 
     var body: some View {
@@ -3044,105 +3145,11 @@ private struct DataSourcesSettingsTab: View {
         ) { subtab in
             navigation.selectDataSourcesSubtab(subtab)
         }
-        .padding(.top, 10)
+        .padding(.top, 12)
 
         switch navigation.dataSourcesSubtab {
         case .agents:
-            let sources = orderedAgentSources
-            let groupedUsageByBrand = DataSourcesSessionGrouping.groupedUsage(from: store.sessions)
-            let resolvedUsageBySourceId = Dictionary(
-                uniqueKeysWithValues: sources.map { source in
-                    (source.id, resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand))
-                }
-            )
-
-            let driftedSources = sources.filter { $0.hookDrifted && !$0.hookInstalled }
-            let degradedHealthItems: [(source: AgentSourceStatus, health: AdapterHealthStatus)] = sources.compactMap { source in
-                guard (source.monitoringEnabled || source.detectedOnDisk || source.activeSessionCount > 0),
-                      let health = store.effectiveAdapterHealth(for: source),
-                      health.isDegraded else {
-                    return nil
-                }
-                return (source, health)
-            }
-            let installedOrFocused = sources.filter {
-                $0.detectedOnDisk || $0.activeSessionCount > 0 || navigation.focusedSourceId == $0.id
-            }
-            let undetected = sources.filter {
-                !$0.detectedOnDisk && $0.activeSessionCount == 0 && navigation.focusedSourceId != $0.id
-            }
-            let shouldSplitUndetected = !installedOrFocused.isEmpty && undetected.count >= 2
-            let visiblePrimarySources = shouldSplitUndetected ? installedOrFocused : sources
-
-            fleetSummaryBar(sources: sources, usageBySourceId: resolvedUsageBySourceId)
-                .id("tour-agent-fleet")
-                .padding(.top, 16)
-
-            if !degradedHealthItems.isEmpty {
-                adapterHealthBanner(degradedHealthItems)
-                    .padding(.top, 12)
-            }
-
-            if !driftedSources.isEmpty {
-                agentHookDriftBanner(driftedSources)
-                    .padding(.top, 12)
-            }
-
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 12),
-                    GridItem(.flexible(), spacing: 12),
-                ],
-                alignment: .leading,
-                spacing: 12
-            ) {
-                ForEach(Array(visiblePrimarySources.enumerated()), id: \.element.id) { offset, source in
-                    let usage = resolvedUsageBySourceId[source.id]
-                        ?? resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand)
-                    let card = gridAgentSourceCard(source, usage: usage)
-                        .id("agent-source-\(source.id)")
-                    if offset == 0 {
-                        card.settingsTourAnchor(.agentFleet)
-                    } else {
-                        card
-                    }
-                }
-            }
-            .padding(.top, 14)
-            .task(id: navigation.focusedSourceNonce) {
-                let nonce = navigation.focusedSourceNonce
-                guard nonce > 0, navigation.focusedSourceId != nil else { return }
-                try? await Task.sleep(nanoseconds: 2_400_000_000)
-                guard !Task.isCancelled, navigation.focusedSourceNonce == nonce else { return }
-                withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
-                    navigation.focusedSourceId = nil
-                }
-            }
-
-            if shouldSplitUndetected {
-                VigilCollapsibleSection(
-                    "未在本机检测到的工具",
-                    summary: "\(undetected.count) 款未安装",
-                    topPadding: 14
-                ) {
-                    LazyVGrid(
-                        columns: [
-                            GridItem(.flexible(), spacing: 12),
-                            GridItem(.flexible(), spacing: 12),
-                        ],
-                        alignment: .leading,
-                        spacing: 12
-                    ) {
-                        ForEach(undetected, id: \.id) { source in
-                            let usage = resolvedUsageBySourceId[source.id]
-                                ?? resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand)
-                            gridAgentSourceCard(source, usage: usage)
-                                .id("agent-source-\(source.id)")
-                        }
-                    }
-                    .padding(12)
-                }
-            }
+            AgentFleetSectionView(store: store, navigation: navigation)
 
             ContextPolicySectionView(store: store)
                 .id(SettingsNavigationModel.contextPolicyAnchorId)
@@ -3169,6 +3176,13 @@ private struct DataSourcesSettingsTab: View {
                     guard !Task.isCancelled, navigation.highlightedContextPolicyNonce == nonce else { return }
                     withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
                         isContextPolicyHighlighted = false
+                    }
+                }
+
+            OtlpReceiverSectionView(store: store)
+                .onAppear {
+                    if store.otlpReceiverStatus == nil && store.isConnected {
+                        store.refreshOtlpReceiverStatus()
                     }
                 }
 
@@ -3205,6 +3219,120 @@ private struct DataSourcesSettingsTab: View {
 
         case .models:
             LlmSettingsView(store: store, showPageHeader: false)
+        }
+    }
+}
+
+/// 独立隔离的工具总览与一体式接入工作台：
+/// 1. 绝不在 `body` 直接订阅高频 `store.sessions`，杜绝实时会话心跳拖累整页滚动掉帧；
+/// 2. 选中行切换仅重绘本区块，不波及下方的上下文容量、自动重试与后台守护区块。
+private struct AgentFleetSectionView: View {
+    let store: PulseStore
+    let navigation: SettingsNavigationModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilSettingsWindowVisible) private var settingsWindowVisible
+
+    @State private var selectedSourceId: String?
+    @State private var searchQuery = ""
+    @State private var isUndetectedExpanded = false
+    @State private var fallbackUsageByBrand: [String: DataSourcesSessionGrouping.GroupedBrandUsage] = [:]
+    @State private var copiedDiagnosticsBanner = false
+    @State private var copiedDiagnosticSourceId: String?
+    @State private var diagnosticCopyResetTask: Task<Void, Never>?
+
+    var body: some View {
+        let sources = orderedAgentSources
+        let resolvedUsageBySourceId = Dictionary(
+            uniqueKeysWithValues: sources.map { source in
+                (source.id, resolvedUsage(for: source, groupedUsageByBrand: fallbackUsageByBrand))
+            }
+        )
+        let tokenCountBySourceId = resolvedUsageBySourceId.mapValues(\.totalTokens)
+
+        let driftedSources = sources.filter { $0.hookDrifted && !$0.hookInstalled }
+        let degradedHealthItems: [(source: AgentSourceStatus, health: AdapterHealthStatus)] = sources.compactMap { source in
+            guard (source.monitoringEnabled || source.detectedOnDisk || source.activeSessionCount > 0),
+                  let health = store.effectiveAdapterHealth(for: source),
+                  health.isDegraded else {
+                return nil
+            }
+            return (source, health)
+        }
+
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSearching = !trimmedQuery.isEmpty
+        let filteredSources: [AgentSourceStatus] = isSearching
+            ? sources.filter { source in
+                let meta = metadata(for: source)
+                return meta.title.localizedCaseInsensitiveContains(trimmedQuery)
+                    || source.id.localizedCaseInsensitiveContains(trimmedQuery)
+                    || meta.description.localizedCaseInsensitiveContains(trimmedQuery)
+            }
+            : sources
+
+        let split = AgentFleetWorkbenchPolicy.splitUndetectedSources(
+            filteredSources,
+            focusedSourceId: navigation.focusedSourceId,
+            isSearching: isSearching
+        )
+        let resolvedSelectedId = AgentFleetWorkbenchPolicy.resolveSelectedSourceId(
+            in: sources,
+            focusedSourceId: navigation.focusedSourceId,
+            currentSelectionId: selectedSourceId,
+            tokenCountBySourceId: tokenCountBySourceId
+        )
+        let selectedSource = sources.first(where: { $0.id == resolvedSelectedId }) ?? sources.first
+
+        VStack(alignment: .leading, spacing: 0) {
+            fleetSummaryBar(sources: sources, usageBySourceId: resolvedUsageBySourceId)
+                .id("tour-agent-fleet")
+                .padding(.top, 16)
+
+            if !degradedHealthItems.isEmpty {
+                adapterHealthBanner(degradedHealthItems)
+                    .padding(.top, 12)
+            }
+
+            if !driftedSources.isEmpty {
+                agentHookDriftBanner(driftedSources)
+                    .padding(.top, 12)
+            }
+
+            agentFleetWorkbench(
+                allSources: sources,
+                primarySources: split.primary,
+                undetectedSources: split.undetected,
+                shouldSplitUndetected: split.shouldSplit,
+                isSearching: isSearching,
+                selectedSource: selectedSource,
+                usageBySourceId: resolvedUsageBySourceId,
+                groupedUsageByBrand: fallbackUsageByBrand
+            )
+            .settingsTourAnchor(.agentFleet)
+            .padding(.top, 12)
+        }
+        .onAppear {
+            fallbackUsageByBrand = DataSourcesSessionGrouping.groupedUsage(from: store.sessions)
+        }
+        .onChange(of: store.agentSources) { _, _ in
+            fallbackUsageByBrand = DataSourcesSessionGrouping.groupedUsage(from: store.sessions)
+        }
+        .onChange(of: navigation.focusedSourceId) { _, newFocused in
+            guard let newFocused else { return }
+            selectedSourceId = newFocused
+            if split.undetected.contains(where: { $0.id == newFocused }) {
+                isUndetectedExpanded = true
+            }
+        }
+        .task(id: navigation.focusedSourceNonce) {
+            let nonce = navigation.focusedSourceNonce
+            guard nonce > 0, let focused = navigation.focusedSourceId else { return }
+            selectedSourceId = focused
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard !Task.isCancelled, navigation.focusedSourceNonce == nonce else { return }
+            withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
+                navigation.focusedSourceId = nil
+            }
         }
     }
 
@@ -3297,7 +3425,7 @@ private struct DataSourcesSettingsTab: View {
         return ("未安装", VigilSettingsTheme.metaText)
     }
 
-    // MARK: - 顶部全员用量总览条 + 2 列等大展示台网格
+    // MARK: - 顶部全员用量总览条 + 一体式工具清单与玉守单尊展台
 
     private struct ResolvedAgentUsage {
         let trackedSessions: Int
@@ -3307,12 +3435,6 @@ private struct DataSourcesSettingsTab: View {
         let outputTokens: Int
         let lastActivityAt: Double?
         let latestModel: String?
-    }
-
-    private struct UsageMetricCell {
-        let value: String
-        let label: String
-        let valueColor: Color
     }
 
     private func resolvedUsage(
@@ -3339,6 +3461,9 @@ private struct DataSourcesSettingsTab: View {
 
     private func formattedTokenCount(_ tokens: Int) -> String {
         guard tokens > 0 else { return "--" }
+        if tokens >= 1_000_000_000 {
+            return String(format: "%.1fB", Double(tokens) / 1_000_000_000.0)
+        }
         if tokens >= 1_000_000 {
             return String(format: "%.1fM", Double(tokens) / 1_000_000.0)
         }
@@ -3370,42 +3495,6 @@ private struct DataSourcesSettingsTab: View {
             return ("\(Int(delta / 3600))h 前", VigilSettingsTheme.rowDescription)
         }
         return ("\(Int(delta / 86400))d 前", VigilSettingsTheme.rowDescription)
-    }
-
-    private func usageMetricStrip(cells: [UsageMetricCell]) -> some View {
-        HStack(spacing: 0) {
-            ForEach(Array(cells.enumerated()), id: \.offset) { index, cell in
-                if index > 0 {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.06))
-                        .frame(width: 1)
-                        .padding(.vertical, 6)
-                }
-
-                VStack(spacing: 2) {
-                    Text(cell.value)
-                        .font(VigilSettingsTypography.bodyCode)
-                        .monospacedDigit()
-                        .foregroundStyle(cell.valueColor)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    Text(cell.label)
-                        .font(VigilSettingsTypography.captionMedium)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-            }
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.white.opacity(0.035))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.white.opacity(0.06), lineWidth: 1)
-                )
-        )
     }
 
     private func adapterHealthBadgeTitle(for health: AdapterHealthStatus) -> String {
@@ -3492,209 +3581,624 @@ private struct DataSourcesSettingsTab: View {
         }
     }
 
-    private func gridAgentSourceCard(_ source: AgentSourceStatus, usage: ResolvedAgentUsage) -> some View {
-        let meta = metadata(for: source)
-        let badge = sourceStatusBadge(for: source)
-        let health = store.effectiveAdapterHealth(for: source)
-        let degradedHealth = (health?.isDegraded == true) ? health : nil
-        let brand = AgentBrand(agentType: source.id)
-        let isProcessing = source.activeSessionCount > 0 && source.monitoringEnabled
-        let isHookInFlight = store.inFlightSourceIds.contains(source.id)
-        let feedback = store.lastSourceControlResult?.sourceId == source.id ? store.lastSourceControlResult : nil
-        let activity = formattedRelativeTime(usage.lastActivityAt, isActive: source.activeSessionCount > 0)
-        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let isFocused = navigation.focusedSourceId == source.id
+    // MARK: - 一体式工具清单与单尊 3D 玉守展台（Master-Detail Workbench）
 
-        return VStack(alignment: .leading, spacing: 0) {
-            // 上半区：绝对主角 3D 手办聚光展示台（高 128pt，手办 90pt，占整卡 ~63% 视觉比重）
-            agentMascotStage(
-                source: source,
-                brand: brand,
-                badge: badge,
-                degradedHealth: degradedHealth,
-                isProcessing: isProcessing,
-                showStatusBadge: true
-            )
-            .frame(maxWidth: .infinity)
-            .frame(height: 128)
+    private func agentFleetWorkbench(
+        allSources: [AgentSourceStatus],
+        primarySources: [AgentSourceStatus],
+        undetectedSources: [AgentSourceStatus],
+        shouldSplitUndetected: Bool,
+        isSearching: Bool,
+        selectedSource: AgentSourceStatus?,
+        usageBySourceId: [String: ResolvedAgentUsage],
+        groupedUsageByBrand: [String: DataSourcesSessionGrouping.GroupedBrandUsage]
+    ) -> some View {
+        let panelShape = RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+        let showSearchBar = AgentFleetWorkbenchPolicy.shouldShowSearchBar(totalSourceCount: allSources.count)
+        let visibleRowCount = primarySources.count + ((shouldSplitUndetected && isUndetectedExpanded) ? undetectedSources.count : 0)
+        let useScrollableRoster = AgentFleetWorkbenchPolicy.shouldUseScrollableRoster(visibleRowCount: visibleRowCount)
 
-            Rectangle()
-                .fill(Color.white.opacity(0.06))
-                .frame(height: 1)
-
-            // 下半区：极简紧凑铭牌底座（高密度信息 + 迷你控件，不抢手办主角位）
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(meta.title)
-                        .font(VigilSettingsTypography.rowTitleStrong)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    HStack(spacing: 5) {
-                        Text("监听")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(source.monitoringEnabled ? VigilSettingsTheme.rowDescription : VigilSettingsTheme.metaText)
-                            .fixedSize(horizontal: true, vertical: false)
-
-                        CompactSourceSwitch(
-                            isOn: source.monitoringEnabled,
-                            accessibilityTitle: "监听 \(meta.title)"
-                        ) { enabled in
-                            store.setAgentSourceMonitoring(sourceId: source.id, enabled: enabled)
-                        }
-                    }
-                    .layoutPriority(1)
-                }
-                .frame(height: 18)
-
-                // 单行高密度指标流（彻底取代空旷三栏 -- 灰盒与截断废话）
-                compactUsageLine(
-                    source: source,
-                    usage: usage,
-                    activity: activity
+        return HStack(alignment: .top, spacing: 0) {
+            // 左栏：紧凑可扫读工具清单（支持未来多宿主自动搜索 + 高度封顶内滚动）
+            VStack(alignment: .leading, spacing: 0) {
+                rosterHeaderBar(
+                    totalCount: allSources.count,
+                    filteredCount: primarySources.count + undetectedSources.count,
+                    showSearchBar: showSearchBar,
+                    isSearching: isSearching
                 )
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 15)
-                .help(meta.description)
 
-                if let degradedHealth {
-                    let message = adapterHealthDisplayMessage(for: degradedHealth)
-                    let isCardCopied = copiedDiagnosticSourceId == source.id
-                    HStack(alignment: .center, spacing: 6) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(PulsePalette.amber)
-                        Text(message)
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(PulsePalette.amber.opacity(0.95))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                Rectangle()
+                    .fill(VigilSettingsTheme.rowDivider)
+                    .frame(height: 1)
+
+                if useScrollableRoster {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        rosterRowsStack(
+                            primarySources: primarySources,
+                            undetectedSources: undetectedSources,
+                            shouldSplitUndetected: shouldSplitUndetected,
+                            isSearching: isSearching,
+                            selectedSourceId: selectedSource?.id,
+                            usageBySourceId: usageBySourceId,
+                            groupedUsageByBrand: groupedUsageByBrand
+                        )
+                    }
+                    .frame(height: AgentFleetWorkbenchPolicy.rosterMaxScrollHeight)
+                } else {
+                    rosterRowsStack(
+                        primarySources: primarySources,
+                        undetectedSources: undetectedSources,
+                        shouldSplitUndetected: shouldSplitUndetected,
+                        isSearching: isSearching,
+                        selectedSourceId: selectedSource?.id,
+                        usageBySourceId: usageBySourceId,
+                        groupedUsageByBrand: groupedUsageByBrand
+                    )
+                }
+            }
+            .frame(minWidth: 160, maxWidth: .infinity, alignment: .topLeading)
+
+            // 右栏：整页唯一高光主角 — 120pt 3D「玉守」白玉展台 + 精准详情操作区
+            if let selectedSource {
+                let selectedUsage = usageBySourceId[selectedSource.id]
+                    ?? resolvedUsage(for: selectedSource, groupedUsageByBrand: groupedUsageByBrand)
+                agentInspectorPane(source: selectedSource, usage: selectedUsage)
+                    .frame(width: 272, alignment: .top)
+            }
+        }
+        .background(alignment: .trailing) {
+            if selectedSource != nil {
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(width: 1)
+                    .padding(.trailing, 272)
+            }
+        }
+        .background(panelShape.fill(VigilSettingsTheme.groupBackground))
+        .overlay(
+            panelShape.stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+        )
+    }
+
+    private func rosterHeaderBar(
+        totalCount: Int,
+        filteredCount: Int,
+        showSearchBar: Bool,
+        isSearching: Bool
+    ) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            if showSearchBar {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+
+                    TextField("搜索工具", text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+
+                    if isSearching {
                         Button {
-                            copyAdapterHealthDiagnostics([(source: source, health: degradedHealth)], sourceId: source.id)
+                            searchQuery = ""
                         } label: {
-                            Text(isCardCopied ? "已复制" : "复制诊断信息")
-                                .font(VigilSettingsTypography.captionMedium)
-                                .foregroundStyle(isCardCopied ? PulsePalette.emerald : VigilSettingsTheme.metaText)
-                                .fixedSize(horizontal: true, vertical: false)
+                            Image(systemName: "xmark.circle.fill")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
                         }
                         .buttonStyle(.plain)
                         .focusable(false)
                         .focusEffectDisabled()
                     }
-                    .help(message)
                 }
-
-                // 克制微操作底栏：左小号中性 Hook 微按钮，右模型名或反馈
-                HStack(alignment: .center, spacing: 8) {
-                    if source.hookSupported {
-                        compactHookChip(for: source, isInFlight: isHookInFlight)
-                    } else {
-                        Text("只读监听会话日志")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if let feedback, let message = feedback.message, !message.isEmpty {
-                        feedbackLine(feedback: feedback, message: message, lineLimit: 1)
-                    } else if let model = usage.latestModel, !model.isEmpty {
-                        Text(model)
-                            .font(VigilSettingsTypography.codeMedium)
-                            .foregroundStyle(Color.white.opacity(0.54))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .fill(VigilSettingsTheme.codeSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
+                )
+                .frame(maxWidth: 180)
+            } else {
+                HStack(spacing: 6) {
+                    Text("已接入工具")
+                        .font(VigilSettingsTypography.captionStrong)
+                        .foregroundStyle(VigilSettingsTheme.sectionTitle)
+                    Text("\(totalCount)")
+                        .font(VigilSettingsTypography.code)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
                 }
-                .frame(height: 22, alignment: .leading)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+
+            if showSearchBar && isSearching {
+                Text("\(filteredCount)/\(totalCount)")
+                    .font(VigilSettingsTypography.code)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 12) {
+                Text("用量")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(VigilSettingsTheme.subsectionTitle)
+                    .frame(width: 56, alignment: .trailing)
+
+                Text("监听")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(VigilSettingsTheme.subsectionTitle)
+                    .frame(width: 32, alignment: .trailing)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.leading, 18)
+        .padding(.trailing, 12)
+        .frame(height: 36)
         .background(
-            ZStack {
-                cardShape.fill(VigilSettingsTheme.groupBackground)
-                if isFocused {
-                    cardShape.fill(PulsePalette.sky.opacity(0.06))
-                }
-            }
-        )
-        .clipShape(cardShape)
-        .overlay(
-            cardShape.stroke(
-                isFocused ? PulsePalette.sky.opacity(0.32) : VigilSettingsTheme.groupBorder,
-                lineWidth: 1
+            UnevenRoundedRectangle(
+                topLeadingRadius: VigilSettingsRadius.card,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0,
+                style: .continuous
             )
+            .fill(Color.white.opacity(0.016))
         )
-        .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: isFocused)
     }
 
     @ViewBuilder
-    private func compactUsageLine(
-        source: AgentSourceStatus,
-        usage: ResolvedAgentUsage,
-        activity: (text: String, tint: Color)
+    private func rosterRowsStack(
+        primarySources: [AgentSourceStatus],
+        undetectedSources: [AgentSourceStatus],
+        shouldSplitUndetected: Bool,
+        isSearching: Bool,
+        selectedSourceId: String?,
+        usageBySourceId: [String: ResolvedAgentUsage],
+        groupedUsageByBrand: [String: DataSourcesSessionGrouping.GroupedBrandUsage]
     ) -> some View {
-        let hasMetrics = usage.totalTokens > 0 || usage.totalTurns > 0 || usage.totalActions > 0
-        if hasMetrics {
-            HStack(spacing: 5) {
-                if usage.totalTokens > 0 {
-                    compactMetricPair(value: formattedTokenCount(usage.totalTokens), suffix: "用量")
+        VStack(alignment: .leading, spacing: 0) {
+            if primarySources.isEmpty && undetectedSources.isEmpty {
+                VStack(spacing: 8) {
+                    Text(isSearching ? "未找到匹配的工具" : "暂无可展示工具")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                    if isSearching {
+                        VigilGhostLinkButton(title: "清除搜索", icon: nil) {
+                            searchQuery = ""
+                        }
+                    }
                 }
-                if usage.totalTurns > 0 {
-                    if usage.totalTokens > 0 { compactDotSeparator }
-                    compactMetricPair(value: "\(usage.totalTurns)", suffix: "轮")
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 40)
+            } else {
+                ForEach(Array(primarySources.enumerated()), id: \.element.id) { index, source in
+                    if index > 0 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.05))
+                            .frame(height: 1)
+                    }
+                    rosterRow(
+                        for: source,
+                        isSelected: selectedSourceId == source.id,
+                        isBottomEdgeRow: index == primarySources.count - 1 && !(shouldSplitUndetected && !undetectedSources.isEmpty),
+                        usageBySourceId: usageBySourceId,
+                        groupedUsageByBrand: groupedUsageByBrand
+                    )
                 }
-                if usage.totalActions > 0 {
-                    compactDotSeparator
-                    compactMetricPair(value: "\(usage.totalActions)", suffix: "步")
+
+                if shouldSplitUndetected && !undetectedSources.isEmpty {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.06))
+                        .frame(height: 1)
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
+                            isUndetectedExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isUndetectedExpanded ? "chevron.down" : "chevron.right")
+                                .font(VigilSettingsTypography.captionStrong)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                                .frame(width: 12, alignment: .center)
+
+                            Text("未在本机检测到")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+
+                            Text("\(undetectedSources.count)")
+                                .font(VigilSettingsTypography.code)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.regexText)
+
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 36)
+                        .background(Color.white.opacity(0.012))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+
+                    if isUndetectedExpanded {
+                        ForEach(Array(undetectedSources.enumerated()), id: \.element.id) { index, source in
+                            Rectangle()
+                                .fill(Color.white.opacity(0.05))
+                                .frame(height: 1)
+                            rosterRow(
+                                for: source,
+                                isSelected: selectedSourceId == source.id,
+                                isBottomEdgeRow: index == undetectedSources.count - 1,
+                                usageBySourceId: usageBySourceId,
+                                groupedUsageByBrand: groupedUsageByBrand
+                            )
+                        }
+                    }
                 }
-                if activity.text != "--" {
-                    compactDotSeparator
-                    Text(activity.text)
-                        .font(VigilSettingsTypography.captionMedium)
-                        .monospacedDigit()
-                        .foregroundStyle(
-                            source.activeSessionCount > 0
-                                ? PulsePalette.emerald.opacity(0.92)
-                                : VigilSettingsTheme.metaText
-                        )
-                        .lineLimit(1)
-                }
-            }
-        } else {
-            HStack(spacing: 5) {
-                Text(activity.text != "--" ? "最近 \(activity.text)" : "暂无会话记录")
-                    .font(VigilSettingsTypography.captionMedium)
-                    .monospacedDigit()
-                    .foregroundStyle(activity.text != "--" ? Color.white.opacity(0.54) : VigilSettingsTheme.metaText)
-                    .lineLimit(1)
             }
         }
     }
 
-    private func compactMetricPair(value: String, suffix: String) -> some View {
-        HStack(spacing: 2) {
+    private func rosterRow(
+        for source: AgentSourceStatus,
+        isSelected: Bool,
+        isBottomEdgeRow: Bool,
+        usageBySourceId: [String: ResolvedAgentUsage],
+        groupedUsageByBrand: [String: DataSourcesSessionGrouping.GroupedBrandUsage]
+    ) -> some View {
+        let meta = metadata(for: source)
+        let usage = usageBySourceId[source.id]
+            ?? resolvedUsage(for: source, groupedUsageByBrand: groupedUsageByBrand)
+        let health = store.effectiveAdapterHealth(for: source)
+        let degradedHealth = (health?.isDegraded == true) ? health : nil
+        let activity = formattedRelativeTime(usage.lastActivityAt, isActive: source.activeSessionCount > 0)
+        let isFocused = navigation.focusedSourceId == source.id
+
+        let usageText: String = {
+            if usage.totalTokens > 0 {
+                return formattedTokenCount(usage.totalTokens)
+            }
+            if activity.text != "--" {
+                return activity.text
+            }
+            return "—"
+        }()
+
+        let statusHint: (text: String, dot: Color?, textColor: Color)? = {
+            if let degradedHealth {
+                return (adapterHealthBadgeTitle(for: degradedHealth), PulsePalette.amber, PulsePalette.amber)
+            }
+            if source.activeSessionCount > 0 {
+                return ("运行中 \(source.activeSessionCount)", PulsePalette.emerald, PulsePalette.emerald.opacity(0.92))
+            }
+            if source.hookDrifted && !source.hookInstalled {
+                return ("待恢复", PulsePalette.amber, PulsePalette.amber.opacity(0.90))
+            }
+            if source.hookSupported && !source.hookInstalled && source.detectedOnDisk {
+                return ("未装 Hook", PulsePalette.sky, PulsePalette.sky.opacity(0.86))
+            }
+            if !source.detectedOnDisk {
+                return ("未安装", nil, VigilSettingsTheme.regexText)
+            }
+            return nil
+        }()
+
+        return AgentRosterRowView(
+            sourceId: source.id,
+            title: meta.title,
+            isDetected: source.detectedOnDisk,
+            isSelected: isSelected,
+            isFocused: isFocused,
+            isBottomEdgeRow: isBottomEdgeRow,
+            isMonitoringEnabled: source.monitoringEnabled,
+            usageText: usageText,
+            hasTokens: usage.totalTokens > 0,
+            statusHintText: statusHint?.text,
+            statusDotColor: statusHint?.dot,
+            statusTextColor: statusHint?.textColor ?? VigilSettingsTheme.metaText,
+            onSelect: {
+                selectedSourceId = source.id
+            },
+            onToggleMonitoring: { enabled in
+                store.setAgentSourceMonitoring(sourceId: source.id, enabled: enabled)
+            }
+        )
+        .id("agent-source-\(source.id)")
+    }
+
+    private func agentInspectorPane(
+        source: AgentSourceStatus,
+        usage: ResolvedAgentUsage
+    ) -> some View {
+        let meta = metadata(for: source)
+        let badge = sourceStatusBadge(for: source)
+        let health = store.effectiveAdapterHealth(for: source)
+        let degradedHealth = (health?.isDegraded == true) ? health : nil
+        let isHookInFlight = store.inFlightSourceIds.contains(source.id)
+        let feedback = store.lastSourceControlResult?.sourceId == source.id ? store.lastSourceControlResult : nil
+        let activity = formattedRelativeTime(usage.lastActivityAt, isActive: source.activeSessionCount > 0)
+        let instructionSpec = AgentInstructionFileSpecCache.resolve(
+            sourceId: source.id,
+            harnessPackPath: source.harnessPackPath
+        )
+
+        return VStack(alignment: .leading, spacing: 0) {
+            // 顶部纯净单尊 3D「玉守」白玉展台（静谧陈列零 60 FPS TimelineView，保障整页 120Hz 顺滑滚动）
+            inspectorShowcaseStage(source: source)
+            .frame(maxWidth: .infinity)
+            .frame(height: 144)
+
+            // 下半区：克制仪器铭牌 + 对齐指标 + 统一控制行
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(meta.title)
+                            .font(VigilSettingsTypography.cardTitle)
+                            .foregroundStyle(VigilSettingsTheme.cardTitle)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(degradedHealth != nil ? PulsePalette.amber : badge.tint)
+                                .frame(width: 5.5, height: 5.5)
+                            Text(degradedHealth.map { adapterHealthBadgeTitle(for: $0) } ?? badge.title)
+                                .font(VigilSettingsTypography.captionMedium)
+                                .monospacedDigit()
+                                .foregroundStyle(
+                                    degradedHealth != nil
+                                        ? PulsePalette.amber
+                                        : (source.activeSessionCount > 0
+                                            ? PulsePalette.emerald.opacity(0.92)
+                                            : VigilSettingsTheme.metaText)
+                                )
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
+                    Text(meta.description)
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineSpacing(3)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Rectangle()
+                    .fill(VigilSettingsTheme.rowDivider)
+                    .frame(height: 1)
+
+                // 对齐读数区（统一 monospacedDigit + 右对齐）
+                VStack(alignment: .leading, spacing: 5) {
+                    inspectorMetricRow(
+                        label: "近期用量",
+                        value: formattedInspectorUsageSummary(usage),
+                        valueColor: (usage.totalTokens > 0 || usage.totalTurns > 0)
+                            ? VigilSettingsTheme.bodyEmphasis
+                            : VigilSettingsTheme.regexText
+                    )
+
+                    if let model = usage.latestModel, !model.isEmpty {
+                        inspectorMetricRow(
+                            label: "当前模型",
+                            value: model,
+                            valueColor: VigilSettingsTheme.rowDescription,
+                            truncation: .middle
+                        )
+                    }
+
+                    inspectorMetricRow(
+                        label: "最近活跃",
+                        value: activity.text == "--" ? "—" : activity.text,
+                        valueColor: activity.text == "--" ? VigilSettingsTheme.regexText : activity.tint
+                    )
+                }
+
+                if let degradedHealth {
+                    let message = adapterHealthDisplayMessage(for: degradedHealth)
+                    let isCardCopied = copiedDiagnosticSourceId == source.id
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(PulsePalette.amber)
+                                .padding(.top, 1)
+                            Text(message)
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(PulsePalette.amber.opacity(0.94))
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        HStack {
+                            Spacer(minLength: 0)
+                            Button {
+                                copyAdapterHealthDiagnostics([(source: source, health: degradedHealth)], sourceId: source.id)
+                            } label: {
+                                Text(isCardCopied ? "已复制" : "复制诊断信息")
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .foregroundStyle(isCardCopied ? PulsePalette.emerald : VigilSettingsTheme.rowDescription)
+                            }
+                            .buttonStyle(.plain)
+                            .focusable(false)
+                            .focusEffectDisabled()
+                        }
+                    }
+                    .padding(8)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(PulsePalette.amber.opacity(0.08))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                    .stroke(PulsePalette.amber.opacity(0.24), lineWidth: 1)
+                            )
+                    )
+                }
+
+                Spacer(minLength: 0)
+
+                Rectangle()
+                    .fill(VigilSettingsTheme.rowDivider)
+                    .frame(height: 1)
+
+                // 底部统一控制行（对齐左标签 + 右控件，彻底解决长文件名挤压）
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("Hook")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+
+                        Spacer(minLength: 8)
+
+                        if source.hookSupported {
+                            compactHookChip(for: source, isInFlight: isHookInFlight)
+                        } else {
+                            Text("只读监听")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(VigilSettingsTheme.regexText)
+                        }
+                    }
+
+                    if let instructionSpec {
+                        HStack(alignment: .center, spacing: 8) {
+                            Text("全局指令")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+
+                            Spacer(minLength: 8)
+
+                            MascotInstructionFileButton(spec: instructionSpec)
+                        }
+                    }
+
+                    if let feedback, let message = feedback.message, !message.isEmpty {
+                        feedbackLine(feedback: feedback, message: message, lineLimit: 2)
+                            .padding(.top, 2)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 2)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func inspectorShowcaseStage(source: AgentSourceStatus) -> some View {
+        let stageTopShape = UnevenRoundedRectangle(
+            topLeadingRadius: 0,
+            bottomLeadingRadius: 0,
+            bottomTrailingRadius: 0,
+            topTrailingRadius: VigilSettingsRadius.card,
+            style: .continuous
+        )
+
+        return ZStack {
+            // 极克制的无色中性暗场纵深：上端略深自然过渡到底板，仅塑形右上角避免外层大面积 clipShape 遮罩
+            stageTopShape
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(agentPulseHex: 0x11151F),
+                            VigilSettingsTheme.groupBackground,
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+            // 极轻中性展馆顶光（纯白低透明，绝不掺色污染白玉通透感）
+            stageTopShape
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color.white.opacity(0.055),
+                            Color.white.opacity(0.015),
+                            Color.clear,
+                        ],
+                        center: UnitPoint(x: 0.5, y: 0.34),
+                        startRadius: 8,
+                        endRadius: 108
+                    )
+                )
+                .allowsHitTesting(false)
+
+            // 单层贴地柔和阴影，赋予 3D 白玉手办真实案头重量感（无彩色底座光斑、无 .blur）
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Ellipse()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                Color.black.opacity(0.42),
+                                Color.black.opacity(0.14),
+                                Color.clear,
+                            ],
+                            center: .center,
+                            startRadius: 4,
+                            endRadius: 42
+                        )
+                    )
+                    .frame(width: 80, height: 11)
+                    .padding(.bottom, 10)
+            }
+            .allowsHitTesting(false)
+
+            // 整页唯一高光主角：120pt 静态 3D「玉守」白玉手办（设置展台静置陈列，不启 60 FPS TimelineView 抢占滚动帧预算）
+            AgentLogoView(
+                agentType: source.id,
+                isProcessing: false,
+                size: 120,
+                isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime,
+                presentationStyle: .showcase3D
+            )
+            .help("玉守 3D 展示手办（灵动岛常态为 64×64 双态像素循环动画）")
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+        }
+    }
+
+    private func inspectorMetricRow(
+        label: String,
+        value: String,
+        valueColor: Color,
+        truncation: Text.TruncationMode = .tail
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+                .fixedSize(horizontal: true, vertical: false)
+
+            Spacer(minLength: 8)
+
             Text(value)
                 .font(VigilSettingsTypography.codeMedium)
                 .monospacedDigit()
-                .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
-            Text(suffix)
-                .font(VigilSettingsTypography.caption)
-                .foregroundStyle(VigilSettingsTheme.metaText)
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .truncationMode(truncation)
         }
-        .lineLimit(1)
-        .fixedSize(horizontal: true, vertical: false)
     }
 
-    private var compactDotSeparator: some View {
-        Text("·")
-            .font(VigilSettingsTypography.captionStrong)
-            .foregroundStyle(VigilSettingsTheme.regexText)
+    private func formattedInspectorUsageSummary(_ usage: ResolvedAgentUsage) -> String {
+        var parts: [String] = []
+        if usage.totalTokens > 0 {
+            parts.append(formattedTokenCount(usage.totalTokens))
+        }
+        if usage.totalTurns > 0 {
+            parts.append("\(usage.totalTurns.formatted()) 轮")
+        }
+        if usage.totalActions > 0 {
+            parts.append("\(usage.totalActions.formatted()) 步")
+        }
+        return parts.isEmpty ? "暂无会话记录" : parts.joined(separator: " · ")
     }
 
     private func compactConfigPath(_ raw: String?) -> String? {
@@ -3847,15 +4351,15 @@ private struct DataSourcesSettingsTab: View {
         let barShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
         return HStack(alignment: .center, spacing: 16) {
-            // 左区：标题 + 大号等宽总 Token + 5pt 品牌占比分布条
-            VStack(alignment: .leading, spacing: 5) {
+            // 左区：标题 + 大号等宽总 Token + 4pt 品牌占比分布条
+            VStack(alignment: .leading, spacing: 4) {
                 Text("各工具近期用量")
                     .font(VigilSettingsTypography.captionStrong)
-                    .foregroundStyle(Color.white.opacity(0.56))
+                    .foregroundStyle(VigilSettingsTheme.sectionTitle)
                     .lineLimit(1)
 
                 if totalFleetTokens > 0 {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
                         Text(formattedTokenCount(totalFleetTokens))
                             .font(VigilSettingsTypography.kpi)
                             .monospacedDigit()
@@ -3873,14 +4377,14 @@ private struct DataSourcesSettingsTab: View {
                         .lineLimit(1)
                 }
 
-                fleetProportionBar(pairs: resolvedPairs, totalTokens: totalFleetTokens, barHeight: 5)
-                    .padding(.top, 2)
+                fleetProportionBar(pairs: resolvedPairs, totalTokens: totalFleetTokens, barHeight: 4)
+                    .padding(.top, 4)
             }
-            .frame(minWidth: 168, maxWidth: 215, alignment: .leading)
+            .frame(minWidth: 168, maxWidth: 212, alignment: .leading)
 
             Rectangle()
                 .fill(Color.white.opacity(0.07))
-                .frame(width: 1, height: 54)
+                .frame(width: 1, height: 48)
 
             // 右区：横向 3 组清晰指标（运行中 N / 已就绪 X/Y / Hook A/B）+ 累计轮次
             VStack(alignment: .leading, spacing: 8) {
@@ -3942,13 +4446,13 @@ private struct DataSourcesSettingsTab: View {
                             }
                             .foregroundStyle(store.isBatchHookInstallInFlight ? Color.white.opacity(0.65) : PulsePalette.sky)
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .padding(.vertical, 4)
                             .background(
-                                Capsule(style: .continuous)
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                                     .fill(PulsePalette.sky.opacity(store.isBatchHookInstallInFlight ? 0.08 : 0.14))
                                     .overlay(
-                                        Capsule(style: .continuous)
-                                            .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 0.75)
+                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                            .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
                                     )
                             )
                             .fixedSize(horizontal: true, vertical: false)
@@ -3969,10 +4473,9 @@ private struct DataSourcesSettingsTab: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 13)
-        .frame(maxWidth: .infinity, minHeight: 86, alignment: .leading)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 76, alignment: .leading)
         .background(barShape.fill(VigilSettingsTheme.groupBackground))
-        .clipShape(barShape)
         .overlay(barShape.stroke(VigilSettingsTheme.groupBorder, lineWidth: 1))
     }
 
@@ -4005,172 +4508,38 @@ private struct DataSourcesSettingsTab: View {
     ) -> some View {
         let nonZero = pairs.filter { $0.1.totalTokens > 0 }
         if totalTokens > 0, !nonZero.isEmpty {
-            GeometryReader { geo in
-                let gap: CGFloat = 1.5
-                let totalGap = CGFloat(max(0, nonZero.count - 1)) * gap
-                let usableWidth = max(0, geo.size.width - totalGap)
-                let weights = nonZero.map { max(Double($0.1.totalTokens), Double(totalTokens) * 0.03) }
-                let weightSum = max(1, weights.reduce(0, +))
-
-                HStack(spacing: gap) {
-                    ForEach(Array(nonZero.enumerated()), id: \.element.0.id) { idx, item in
-                        let width = usableWidth * CGFloat(weights[idx] / weightSum)
-                        RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .fill(AgentBrand(agentType: item.0.id).accentColor.opacity(0.92))
-                            .frame(width: max(2, width), height: barHeight)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .clipShape(Capsule(style: .continuous))
+            let segments: [(color: Color, weight: Double)] = nonZero.map { item in
+                (
+                    AgentBrand.accentColor(for: item.0.id).opacity(0.92),
+                    max(Double(item.1.totalTokens), Double(totalTokens) * 0.03)
+                )
             }
+            let weightSum = max(1.0, segments.reduce(0.0) { $0 + $1.weight })
+
+            Canvas { context, size in
+                guard size.width > 0, size.height > 0 else { return }
+                let outerPath = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: size.height / 2)
+                context.clip(to: outerPath)
+
+                let gap: CGFloat = 1.5
+                let totalGap = CGFloat(max(0, segments.count - 1)) * gap
+                let usableWidth = max(0, size.width - totalGap)
+                var cursorX: CGFloat = 0
+
+                for seg in segments {
+                    let segWidth = max(2, usableWidth * CGFloat(seg.weight / weightSum))
+                    let rect = CGRect(x: cursorX, y: 0, width: segWidth, height: size.height)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 2), with: .color(seg.color))
+                    cursorX += segWidth + gap
+                }
+            }
+            .frame(maxWidth: .infinity)
             .frame(height: barHeight)
         } else {
             Capsule(style: .continuous)
                 .fill(Color.white.opacity(0.08))
                 .frame(height: barHeight)
         }
-    }
-
-    private func agentMascotStage(
-        source: AgentSourceStatus,
-        brand: AgentBrand,
-        badge: (title: String, tint: Color),
-        degradedHealth: AdapterHealthStatus?,
-        isProcessing: Bool,
-        showStatusBadge: Bool
-    ) -> some View {
-        ZStack {
-            Color(agentPulseHex: 0x0C1018)
-
-            // 顶部极柔和聚光灯晕（纯 RadialGradient，零 .blur），让 3D 手办自然立在陈列柜聚光下
-            RadialGradient(
-                colors: [
-                    Color.white.opacity(0.055),
-                    brand.accentColor.opacity(0.03),
-                    Color.clear,
-                ],
-                center: UnitPoint(x: 0.5, y: 0.28),
-                startRadius: 6,
-                endRadius: 96
-            )
-            .allowsHitTesting(false)
-
-            // 底部暗场聚光底座与贴地微影（零 .blur）
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                ZStack {
-                    Ellipse()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    brand.accentColor.opacity(isProcessing ? 0.16 : 0.08),
-                                    Color.white.opacity(0.045),
-                                    Color.clear,
-                                ],
-                                center: .center,
-                                startRadius: 4,
-                                endRadius: 56
-                            )
-                        )
-                        .frame(width: 116, height: 24)
-
-                    Ellipse()
-                        .fill(
-                            RadialGradient(
-                                colors: [
-                                    Color.black.opacity(0.48),
-                                    Color.clear,
-                                ],
-                                center: .center,
-                                startRadius: 2,
-                                endRadius: 36
-                            )
-                        )
-                        .frame(width: 72, height: 12)
-                        .offset(y: -1)
-                }
-                .padding(.bottom, 6)
-            }
-            .allowsHitTesting(false)
-
-            // 绝对 C 位：90pt 大尺寸 3D「玉守」手办（灵动岛常态为 64×64 双态像素循环动画）
-            AgentLogoView(
-                agentType: source.id,
-                isProcessing: isProcessing,
-                size: 90,
-                isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime,
-                presentationStyle: .showcase3D
-            )
-            .help("玉守 3D 展示手办（灵动岛常态为 64×64 双态像素循环动画）")
-            .padding(.top, 8)
-
-            // 左上无框极轻状态微标（不画笨重灰胶囊，绝不抢手办主角位；状态异常时切换为琥珀色胶囊提示）
-            if let degradedHealth {
-                let badgeTitle = adapterHealthBadgeTitle(for: degradedHealth)
-                let tooltip = adapterHealthDisplayMessage(for: degradedHealth)
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(PulsePalette.amber)
-                        .frame(width: 5.5, height: 5.5)
-                    Text(badgeTitle)
-                        .font(VigilSettingsTypography.captionStrong)
-                        .foregroundStyle(PulsePalette.amber)
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(PulsePalette.amber.opacity(0.14))
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .stroke(PulsePalette.amber.opacity(0.35), lineWidth: 0.75)
-                        )
-                )
-                .help(tooltip)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.top, 8)
-                .padding(.leading, 9)
-            } else if showStatusBadge {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(badge.tint)
-                        .frame(width: 5.5, height: 5.5)
-                    Text(badge.title)
-                        .font(VigilSettingsTypography.captionMedium)
-                        .monospacedDigit()
-                        .foregroundStyle(
-                            source.activeSessionCount > 0
-                                ? PulsePalette.emerald.opacity(0.92)
-                                : Color.white.opacity(0.52)
-                        )
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.top, 10)
-                .padding(.leading, 11)
-            }
-
-            if let instructionSpec = AgentInstructionFileResolver.resolve(
-                sourceId: source.id,
-                harnessPackPath: source.harnessPackPath
-            ) {
-                MascotInstructionFileButton(spec: instructionSpec)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.bottom, 8)
-                    .padding(.trailing, 9)
-            }
-        }
-    }
-
-    private func hookActionButton(for source: AgentSourceStatus, isInFlight: Bool) -> some View {
-        VigilActionButton(
-            title: isInFlight ? "处理中" : (source.hookInstalled ? "移除 Hook" : "安装 Hook"),
-            icon: isInFlight ? "arrow.triangle.2.circlepath" : (source.hookInstalled ? "checkmark.circle.fill" : "link"),
-            tone: source.hookInstalled ? .emerald : .accent
-        ) {
-            store.toggleAgentSourceHook(sourceId: source.id, install: !source.hookInstalled)
-        }
-        .disabled(isInFlight)
-        .opacity(isInFlight ? 0.55 : 1.0)
     }
 
     private func feedbackLine(
@@ -4802,48 +5171,54 @@ private struct ContextPolicyPresetSegmentedControl: View {
         previews.first(where: { $0.preset == preset })
     }
 
+    @ViewBuilder
+    private func presetButton(for preset: ContextCompactPresetId) -> some View {
+        let isSelected = preset == selection
+        let isHovered = hoveredPreset == preset
+        let matchedPreview = preview(for: preset)
+        let label = matchedPreview?.label ?? preset.displayTitle
+        let tooltipText = matchedPreview?.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let foregroundOpacity: Double = isSelected ? 0.96 : (isHovered && !isBusy ? 0.86 : 0.62)
+        let fillOpacity: Double = isSelected ? 0.14 : (isHovered && !isBusy ? 0.05 : 0.0)
+        let borderOpacity: Double = isSelected ? 0.22 : 0.0
+        let shape = RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+
+        Button {
+            guard !isBusy, preset != selection else { return }
+            onSelect(preset)
+        } label: {
+            Text(label)
+                .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
+                .foregroundStyle(Color.white.opacity(foregroundOpacity))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    shape
+                        .fill(Color.white.opacity(fillOpacity))
+                        .overlay(shape.stroke(Color.white.opacity(borderOpacity), lineWidth: 1))
+                )
+                .contentShape(shape)
+                .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: isSelected)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .disabled(isBusy)
+        .onHover { hovering in
+            let next: ContextCompactPresetId? = hovering ? preset : (hoveredPreset == preset ? nil : hoveredPreset)
+            if hoveredPreset != next {
+                hoveredPreset = next
+            }
+        }
+        .help(tooltipText?.isEmpty == false ? tooltipText! : label)
+        .accessibilityValue(isSelected ? "已选中" : "")
+    }
+
     var body: some View {
         HStack(spacing: 2) {
             ForEach(ContextCompactPresetId.allCases) { preset in
-                let isSelected = preset == selection
-                let isHovered = hoveredPreset == preset
-                let matchedPreview = preview(for: preset)
-                let label = matchedPreview?.label ?? preset.displayTitle
-                let tooltipText = matchedPreview?.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-
-                Button {
-                    guard !isBusy, preset != selection else { return }
-                    onSelect(preset)
-                } label: {
-                    Text(label)
-                        .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
-                        .foregroundStyle(
-                            Color.white.opacity(isSelected ? 0.96 : (isHovered && !isBusy ? 0.86 : 0.62))
-                        )
-                        .lineLimit(1)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                .fill(Color.white.opacity(isSelected ? 0.14 : (isHovered && !isBusy ? 0.05 : 0.0)))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .stroke(Color.white.opacity(isSelected ? 0.22 : 0.0), lineWidth: 1)
-                                )
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
-                        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
-                        .animation(reduceMotion ? nil : VigilSettingsMotion.stateChange, value: isSelected)
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
-                .disabled(isBusy)
-                .onHover { hovering in
-                    hoveredPreset = hovering ? preset : (hoveredPreset == preset ? nil : hoveredPreset)
-                }
-                .help(tooltipText?.isEmpty == false ? tooltipText! : label)
-                .accessibilityValue(isSelected ? "已选中" : "")
+                presetButton(for: preset)
             }
         }
         .padding(2)
@@ -4869,27 +5244,32 @@ private struct ContextPolicyThresholdBar: View {
             return max(0, min(1, ratio))
         }()
 
-        GeometryReader { geo in
-            let width = max(0, geo.size.width)
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.07))
-                    .frame(height: 6)
+        Canvas { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let radius = size.height / 2
+            let trackRect = CGRect(origin: .zero, size: size)
+            context.fill(
+                Path(roundedRect: trackRect, cornerRadius: radius),
+                with: .color(Color.white.opacity(0.07))
+            )
 
-                if let clampedRatio {
-                    let fillWidth = max(4, width * CGFloat(clampedRatio))
-                    Capsule(style: .continuous)
-                        .fill(isManaged ? PulsePalette.sky.opacity(0.58) : Color.white.opacity(0.24))
-                        .frame(width: fillWidth, height: 6)
+            if let clampedRatio {
+                let fillWidth = max(4, size.width * CGFloat(clampedRatio))
+                let fillRect = CGRect(x: 0, y: 0, width: min(size.width, fillWidth), height: size.height)
+                context.fill(
+                    Path(roundedRect: fillRect, cornerRadius: radius),
+                    with: .color(isManaged ? PulsePalette.sky.opacity(0.58) : Color.white.opacity(0.24))
+                )
 
-                    let markerX = min(max(2, fillWidth - 1.5), max(2, width - 3))
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(isManaged ? PulsePalette.sky : Color.white.opacity(0.70))
-                        .frame(width: 2.5, height: 6)
-                        .offset(x: markerX)
-                }
+                let markerX = min(max(2, fillWidth - 1.5), max(2, size.width - 3))
+                let markerRect = CGRect(x: markerX, y: 0, width: 2.5, height: size.height)
+                context.fill(
+                    Path(roundedRect: markerRect, cornerRadius: 1),
+                    with: .color(isManaged ? PulsePalette.sky : Color.white.opacity(0.70))
+                )
             }
         }
+        .frame(maxWidth: .infinity)
         .frame(height: 6)
     }
 }
@@ -5300,11 +5680,146 @@ private struct DiagnosticBundlePreviewSheet: View {
     }
 }
 
-/// 手办展示台右下角固定入口：打开对应 Agent 的全局 AGENTS.md / CLAUDE.md / copilot-instructions.md。
+/// 左侧紧凑工具清单单行（44pt 高）：独立管理悬停态，无 hover 动画风暴，左右点击区域严格分离零嵌套 Button。
+private struct AgentRosterRowView: View {
+    let sourceId: String
+    let title: String
+    let isDetected: Bool
+    let isSelected: Bool
+    let isFocused: Bool
+    let isBottomEdgeRow: Bool
+    let isMonitoringEnabled: Bool
+    let usageText: String
+    let hasTokens: Bool
+    let statusHintText: String?
+    let statusDotColor: Color?
+    let statusTextColor: Color
+    let onSelect: () -> Void
+    let onToggleMonitoring: (Bool) -> Void
+
+    @State private var isHovered = false
+
+    private var rowBackgroundColor: Color {
+        if isFocused {
+            return PulsePalette.sky.opacity(0.08)
+        }
+        if isSelected {
+            return Color.white.opacity(0.065)
+        }
+        if isHovered {
+            return Color.white.opacity(0.03)
+        }
+        return Color.clear
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Button(action: onSelect) {
+                HStack(alignment: .center, spacing: 8) {
+                    Capsule(style: .continuous)
+                        .fill(isSelected ? Color.white.opacity(0.88) : Color.clear)
+                        .frame(width: 2.5, height: 18)
+
+                    AgentLogoView(agentType: sourceId, isProcessing: false, size: 18)
+                        .frame(width: 20, height: 20, alignment: .center)
+                        .opacity(isDetected ? 1.0 : 0.48)
+
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(title)
+                            .font(isSelected ? VigilSettingsTypography.rowTitleStrong : VigilSettingsTypography.rowTitle)
+                            .foregroundStyle(
+                                !isDetected
+                                    ? VigilSettingsTheme.metaText
+                                    : (isSelected ? VigilSettingsTheme.pageTitle : VigilSettingsTheme.rowTitleMuted)
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if let statusHintText {
+                            HStack(spacing: 4) {
+                                if let statusDotColor {
+                                    Circle()
+                                        .fill(statusDotColor)
+                                        .frame(width: 5, height: 5)
+                                }
+                                Text(statusHintText)
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .monospacedDigit()
+                                    .foregroundStyle(statusTextColor)
+                                    .lineLimit(1)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text(usageText)
+                        .font(VigilSettingsTypography.codeMedium)
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            hasTokens
+                                ? (isSelected ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.bodyEmphasis)
+                                : (usageText == "—" ? Color.white.opacity(0.24) : VigilSettingsTheme.metaText)
+                        )
+                        .lineLimit(1)
+                        .frame(width: 56, alignment: .trailing)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+
+            CompactSourceSwitch(
+                isOn: isMonitoringEnabled,
+                accessibilityTitle: "监听 \(title)",
+                onToggle: onToggleMonitoring
+            )
+            .frame(width: 32, alignment: .trailing)
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 12)
+        .frame(height: AgentFleetWorkbenchPolicy.rosterRowHeight)
+        .background {
+            if isBottomEdgeRow {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 0,
+                    bottomLeadingRadius: VigilSettingsRadius.card,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 0,
+                    style: .continuous
+                )
+                .fill(rowBackgroundColor)
+            } else {
+                rowBackgroundColor
+            }
+        }
+        .overlay(alignment: .top) {
+            if isSelected {
+                Rectangle()
+                    .fill(Color.white.opacity(0.06))
+                    .frame(height: 1)
+            }
+        }
+        .onHover { hovering in
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+            }
+        }
+    }
+}
+
+/// 右侧详情区规范文件按钮：打开对应 Agent 的全局 AGENTS.md / CLAUDE.md / copilot-instructions.md。
 private struct MascotInstructionFileButton: View {
     let spec: AgentInstructionFileSpec
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
     @State private var existsOnDisk: Bool
 
@@ -5323,9 +5838,10 @@ private struct MascotInstructionFileButton: View {
     var body: some View {
         Button {
             _ = AgentInstructionFileResolver.openInstructionFile(spec)
+            AgentInstructionFileSpecCache.invalidate(sourceId: spec.sourceId)
             existsOnDisk = FileManager.default.fileExists(atPath: spec.fileURL.path)
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: existsOnDisk ? "doc.text" : "doc.badge.plus")
                     .font(VigilSettingsTypography.captionStrong)
                 Text(existsOnDisk ? "打开 \(spec.shortLabel)" : "新建 \(spec.shortLabel)")
@@ -5334,25 +5850,25 @@ private struct MascotInstructionFileButton: View {
             }
             .foregroundStyle(
                 Color.white.opacity(
-                    isHovered ? 0.94 : (existsOnDisk ? 0.62 : 0.48)
+                    isHovered ? 0.94 : (existsOnDisk ? 0.72 : 0.56)
                 )
             )
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
             .background(
-                Capsule(style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                     .fill(
                         Color.white.opacity(
-                            isHovered ? 0.11 : (existsOnDisk ? 0.045 : 0.025)
+                            isHovered ? 0.10 : (existsOnDisk ? 0.045 : 0.028)
                         )
                     )
                     .overlay(
-                        Capsule(style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                             .stroke(
                                 Color.white.opacity(
-                                    isHovered ? 0.24 : (existsOnDisk ? 0.10 : 0.07)
+                                    isHovered ? 0.22 : (existsOnDisk ? 0.10 : 0.08)
                                 ),
-                                lineWidth: 0.75
+                                lineWidth: 1
                             )
                     )
             )
@@ -5361,28 +5877,23 @@ private struct MascotInstructionFileButton: View {
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
-        .onChange(of: spec.exists) { _, newValue in
-            existsOnDisk = newValue
+        .onChange(of: spec) { _, newSpec in
+            existsOnDisk = newSpec.exists
         }
         .onHover { hovering in
-            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
+            if isHovered != hovering {
                 isHovered = hovering
-            }
-            if hovering {
-                NSCursor.pointingHand.set()
-            } else {
-                NSCursor.arrow.set()
             }
         }
         .onDisappear {
             if isHovered {
                 isHovered = false
-                NSCursor.arrow.set()
             }
         }
         .contextMenu {
             Button(existsOnDisk ? "打开 \(spec.fileURL.lastPathComponent)" : "新建并打开 \(spec.fileURL.lastPathComponent)") {
                 _ = AgentInstructionFileResolver.openInstructionFile(spec)
+                AgentInstructionFileSpecCache.invalidate(sourceId: spec.sourceId)
                 existsOnDisk = FileManager.default.fileExists(atPath: spec.fileURL.path)
             }
             if let secondaryURL = spec.secondaryFileURL {
@@ -5452,7 +5963,6 @@ private struct CompactHookActionChip: View {
     var configPath: String? = nil
     let action: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     private var chipFillColor: Color {
@@ -5526,19 +6036,13 @@ private struct CompactHookActionChip: View {
         .disabled(isInFlight)
         .opacity(isInFlight ? 0.55 : 1.0)
         .onHover { hovering in
-            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
+            if isHovered != hovering {
                 isHovered = hovering
-            }
-            if hovering {
-                NSCursor.pointingHand.set()
-            } else {
-                NSCursor.arrow.set()
             }
         }
         .onDisappear {
             if isHovered {
                 isHovered = false
-                NSCursor.arrow.set()
             }
         }
         .help(hookHelpText)

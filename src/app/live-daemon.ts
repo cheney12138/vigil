@@ -9,7 +9,16 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, posix, resolve as resolvePath } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  normalize as normalizePath,
+  posix,
+  relative as relativePath,
+  resolve as resolvePath,
+} from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
@@ -200,6 +209,10 @@ import type {
   ManagedAgentSourceId,
   ManagedArtifactRegistryPort,
   OrchestratorBridgePort,
+  OtlpReceiverPort,
+  OtlpReceiverStatus,
+  OtlpToolControlRequest,
+  OtlpToolIntegrationPort,
   ProcessProbePort,
   ProjectRetrospectiveSynthesizerPort,
   RuntimeGuardrailHint,
@@ -218,6 +231,10 @@ import type {
 import { installAgyHook, isDangerousCommand } from './agy-hook.js';
 import { evaluateFileHintPreToolGuard } from './file-hint-runtime-guard.js';
 import { isFileMutationToolName } from './policy-pretool-guard.js';
+import {
+  writeActivePeerMutationsCacheSync,
+  type ActivePeerMutationCacheEntry,
+} from './worktree-clobber-pretool-guard.js';
 import { installClaudeHook } from './claude-hook.js';
 import { installCodexHook } from './codex-hook.js';
 import { installDshHook } from './dsh-hook.js';
@@ -462,11 +479,18 @@ const HINT_COOLDOWN_PRUNE_THRESHOLD = 256;
 const MAX_RUNTIME_HINT_CHARS = 200;
 const HOOK_VERIFY_INTERVAL_MS = 5 * 60 * 1000;
 const CLIENT_FOCUS_MAX_AGE_MS = 10 * 60 * 1000;
+const MOUNTED_AGY_EMPTY_DEBOUNCE_MS = 4_000;
 const MAX_RETAINED_RECORD_FACTS = 600;
 const RETAINED_RECORD_FACTS_TARGET = 400;
 const DEFAULT_EVICT_IDLE_AFTER_MS = 45 * 60 * 1000;
 const MAX_INACTIVE_RECORDS = 8;
 const WORKBENCH_SNAPSHOT_FRESH_TTL_MS = 15_000;
+
+function isAntigravityFocusState(state: ClientFocusState): boolean {
+  const bundle = nonEmpty(state.frontmostBundleId)?.toLowerCase() ?? '';
+  const app = nonEmpty(state.frontmostAppName)?.toLowerCase() ?? '';
+  return bundle.includes('antigravity') || app.includes('antigravity');
+}
 
 function isMutatingFileTool(toolName: string | undefined): boolean {
   if (toolName === undefined) return false;
@@ -521,6 +545,16 @@ function normalizeManagedSourceId(agentType: string): ManagedAgentSourceId | und
 function isKnownAgentType(value: string | undefined): value is string {
   const clean = nonEmpty(value);
   return clean !== undefined && clean.toLowerCase() !== 'unknown';
+}
+
+function isOtlpSourcePath(sourcePath: string | undefined): boolean {
+  return sourcePath !== undefined && sourcePath.startsWith('otlp://');
+}
+
+function resolveOtlpVirtualCwd(agentType: string): string {
+  const clean = nonEmpty(agentType);
+  const segment = clean !== undefined && clean.toLowerCase() !== 'unknown' ? clean : 'otlp';
+  return `otlp://${segment}`;
 }
 
 function formatAgentLabel(agentType: string): string {
@@ -732,6 +766,8 @@ export interface CodexAppServerBridgeCallbacks {
 
 export interface LiveDaemonOptions {
   readonly ingestion: LiveIngestionPort;
+  readonly otlpReceiver?: OtlpReceiverPort;
+  readonly otlpToolIntegrations?: OtlpToolIntegrationPort;
   readonly ipc: IpcServerPort;
   readonly diagnoser: SemanticDiagnoserPort;
   readonly createEngine: () => SessionEnginePort;
@@ -1206,6 +1242,7 @@ export class LiveDaemon {
   private readonly records = new Map<string, SessionRecord>();
   private readonly bySessionId = new Map<string, string>();
   private readonly bySourcePath = new Map<string, string>();
+  private readonly unresolvedParentPathByRecordKey = new Map<string, string>();
   private readonly beaconFirstSeenAt = new Map<string, number>();
   private readonly stallTimeoutMs: number;
   private readonly thinkingStallTimeoutMs: number;
@@ -1262,6 +1299,7 @@ export class LiveDaemon {
   private readonly llmIpc: LlmIpcHandlersController;
   private readonly distillIpc: DistillIpcHandlers;
   private clientFocusState: ClientFocusState | undefined;
+  private lastNonEmptyMountedAgy: { readonly ids: readonly string[]; readonly at: number } | undefined;
   private readonly paneFocusProber: PaneFocusProber;
   private stallTimer: ReturnType<typeof setInterval> | undefined;
   private hookVerifyTimer: ReturnType<typeof setInterval> | undefined;
@@ -1292,6 +1330,8 @@ export class LiveDaemon {
   private readonly pinnedWorkspaceSessionIds = new Set<string>();
   private runtimeGuardrailHintsEnabled: boolean;
   private coldCacheAlertEnabled: boolean;
+  private lastActivePeersCacheSyncAt = 0;
+  private lastActivePeersCacheDigest = '';
   private readonly recentFileTouches = new Map<
     string,
     { sessionId: string; agentType: string; ts: number }[]
@@ -1995,14 +2035,31 @@ export class LiveDaemon {
         ? {}
         : { onSourceControl: this.options.onSourceControl }),
       onClientFocusState: (state) => {
+        const now = this.now();
         const hasUpdatedAt =
           typeof state.updatedAt === 'number' && Number.isFinite(state.updatedAt);
-        const nextState = hasUpdatedAt
+        let nextState: ClientFocusState = hasUpdatedAt
           ? state
           : {
               ...state,
-              updatedAt: this.now(),
+              updatedAt: now,
             };
+        if (!isAntigravityFocusState(nextState)) {
+          this.lastNonEmptyMountedAgy = undefined;
+        } else {
+          const incomingIds = nextState.mountedAntigravitySessionIds ?? [];
+          if (incomingIds.length > 0) {
+            this.lastNonEmptyMountedAgy = { ids: [...incomingIds], at: now };
+          } else if (
+            this.lastNonEmptyMountedAgy !== undefined &&
+            now - this.lastNonEmptyMountedAgy.at <= MOUNTED_AGY_EMPTY_DEBOUNCE_MS
+          ) {
+            nextState = {
+              ...nextState,
+              mountedAntigravitySessionIds: this.lastNonEmptyMountedAgy.ids,
+            };
+          }
+        }
         const prev = this.clientFocusState;
         const mountedNext = (nextState.mountedAntigravitySessionIds ?? []).join(',');
         const mountedPrev = (prev?.mountedAntigravitySessionIds ?? []).join(',');
@@ -2284,8 +2341,61 @@ export class LiveDaemon {
       onContextPolicyUpdate: (req) => this.handleContextPolicyUpdate(req),
       onContextPolicyResetAgent: (req) => this.handleContextPolicyResetAgent(req),
       onContextPolicyAdoptExternal: (req) => this.handleContextPolicyAdoptExternal(req),
+      getOtlpReceiverStatus: () =>
+        this.enrichOtlpReceiverStatus(this.options.otlpReceiver?.getStatus()),
+      onOtlpReceiverGet: () => {
+        const status = this.enrichOtlpReceiverStatus(this.options.otlpReceiver?.getStatus());
+        if (status === undefined) {
+          throw new Error('OTLP receiver unavailable');
+        }
+        return status;
+      },
+      onOtlpReceiverConfig: async (patch) => {
+        if (this.options.otlpReceiver === undefined) {
+          throw new Error('OTLP receiver unavailable');
+        }
+        const next = await this.options.otlpReceiver.reconfigure(patch);
+        if (patch.port !== undefined && this.options.otlpToolIntegrations !== undefined) {
+          try {
+            await this.options.otlpToolIntegrations.syncInstalledEndpoints(next.endpoint);
+          } catch (error) {
+            this.log(
+              `otlpToolIntegrations syncInstalledEndpoints failed: ${errorMessage(error)}`,
+            );
+          }
+        }
+        const enriched = this.enrichOtlpReceiverStatus(next);
+        this.broadcastOtlpReceiverStatus(enriched);
+        return enriched;
+      },
+      onOtlpToolControl: async (req: OtlpToolControlRequest) => {
+        if (this.options.otlpReceiver === undefined) {
+          throw new Error('OTLP receiver unavailable');
+        }
+        if (this.options.otlpToolIntegrations === undefined) {
+          throw new Error('OTLP tool integrations unavailable');
+        }
+        const base = this.options.otlpReceiver.getStatus();
+        const integrations =
+          req.action === 'install'
+            ? await this.options.otlpToolIntegrations.install(req.toolId, base.endpoint)
+            : await this.options.otlpToolIntegrations.uninstall(req.toolId, base.endpoint);
+        const enriched: OtlpReceiverStatus = {
+          ...base,
+          integrations,
+        };
+        this.broadcastOtlpReceiverStatus(enriched);
+        return enriched;
+      },
     });
     await this.options.ingestion.start((batch) => this.handleBatch(batch));
+    if (this.options.otlpReceiver !== undefined) {
+      try {
+        await this.options.otlpReceiver.start((batch) => this.handleBatch(batch));
+      } catch (error) {
+        this.log(`otlpReceiver start failed: ${errorMessage(error)}`);
+      }
+    }
     if (this.codexBridge !== undefined && (this.options.isSourceMonitoringEnabled?.('codex') ?? true)) {
       try {
         await this.codexBridge.start();
@@ -2459,6 +2569,45 @@ export class LiveDaemon {
     });
   }
 
+  private enrichOtlpReceiverStatus(status: OtlpReceiverStatus): OtlpReceiverStatus;
+  private enrichOtlpReceiverStatus(status: undefined): undefined;
+  private enrichOtlpReceiverStatus(
+    status: OtlpReceiverStatus | undefined,
+  ): OtlpReceiverStatus | undefined;
+  private enrichOtlpReceiverStatus(
+    status: OtlpReceiverStatus | undefined,
+  ): OtlpReceiverStatus | undefined {
+    if (status === undefined) {
+      return undefined;
+    }
+    if (this.options.otlpToolIntegrations === undefined) {
+      return status;
+    }
+    try {
+      return {
+        ...status,
+        integrations: this.options.otlpToolIntegrations.inspectAll(status.endpoint),
+      };
+    } catch (error) {
+      this.log(`otlpToolIntegrations inspectAll failed: ${errorMessage(error)}`);
+      return status;
+    }
+  }
+
+  broadcastOtlpReceiverStatus(status?: OtlpReceiverStatus): void {
+    const resolved = this.enrichOtlpReceiverStatus(
+      status ?? this.options.otlpReceiver?.getStatus(),
+    );
+    if (resolved === undefined) {
+      return;
+    }
+    this.options.ipc.broadcast({
+      type: 'otlp_receiver_status',
+      status: resolved,
+      ts: this.now(),
+    });
+  }
+
   broadcastProjectRetrospectiveSnapshot(
     snapshot?: ProjectRetrospectiveSnapshot,
     meta?: SnapshotChangeMeta,
@@ -2545,10 +2694,12 @@ export class LiveDaemon {
     }
     this.pendingBroadcastRecords.clear();
     this.lastBroadcastLiveStateByKey.clear();
+    this.unresolvedParentPathByRecordKey.clear();
     this.assetWorkbenchSnapshotCache = undefined;
     this.assetWorkbenchSnapshotCachedAt = 0;
     this.assetCandidatesCache = [];
     this.clientFocusState = undefined;
+    this.lastNonEmptyMountedAgy = undefined;
     for (const timer of this.bypassProbeTimers.values()) {
       clearTimeout(timer);
     }
@@ -2565,6 +2716,13 @@ export class LiveDaemon {
           this.log(`codexAppServerBridge stop failed: ${errorMessage(error)}`);
         }
       }
+      if (this.options.otlpReceiver !== undefined) {
+        try {
+          await this.options.otlpReceiver.stop();
+        } catch (error) {
+          this.log(`otlpReceiver stop failed: ${errorMessage(error)}`);
+        }
+      }
       return;
     }
     this.started = false;
@@ -2576,6 +2734,13 @@ export class LiveDaemon {
           await this.codexBridge.stop();
         } catch (error) {
           this.log(`codexAppServerBridge stop failed: ${errorMessage(error)}`);
+        }
+      }
+      if (this.options.otlpReceiver !== undefined) {
+        try {
+          await this.options.otlpReceiver.stop();
+        } catch (error) {
+          this.log(`otlpReceiver stop failed: ${errorMessage(error)}`);
         }
       }
       await this.options.ipc.stop();
@@ -4151,6 +4316,19 @@ export class LiveDaemon {
     if (batch.events.length === 0 && batch.reset !== true) {
       return;
     }
+    const incomingSourcePath = nonEmpty(batch.sourcePath);
+    const isOtlpBatch = batch.ingestSource === 'otlp' || isOtlpSourcePath(incomingSourcePath);
+    if (isOtlpBatch) {
+      const existingBySession = this.findBySessionId(batch.sessionId);
+      if (
+        existingBySession !== undefined &&
+        nonEmpty(existingBySession.sourcePath) !== undefined &&
+        !isOtlpSourcePath(existingBySession.sourcePath)
+      ) {
+        this.options.otlpReceiver?.recordDeduplicatedBatch();
+        return;
+      }
+    }
     const record = this.ensureRecordForBatch(batch);
     const wasBusy = isBusyState(record.liveState);
     if (batch.reset === true) {
@@ -4311,9 +4489,8 @@ export class LiveDaemon {
     }
     for (const event of batch.events) {
       if (event.kind === 'session_meta') {
-        const parent = nonEmpty(event.parentSession);
-        if (parent !== undefined) {
-          record.parentSessionId = parent;
+        if (nonEmpty(event.parentSession) !== undefined) {
+          this.assignParentSession(record, event.parentSession);
         }
         const subagentType = nonEmpty(event.subagentType);
         if (subagentType !== undefined) {
@@ -4344,6 +4521,7 @@ export class LiveDaemon {
     }
     this.observeExternalTaskForRecord(record);
     this.notifySessionSettled(wasBusy, record);
+    this.maybeSyncActivePeerMutationsCache();
     if (!isStaleReplayReset && batch.events.length > 0) {
       if (
         nonEmpty(record.cwd) !== undefined &&
@@ -4578,6 +4756,9 @@ export class LiveDaemon {
     } else {
       this.log(`Vigil 运行时护栏软提醒已${enabled ? '开启' : '关闭'}`);
     }
+    if (enabled) {
+      this.maybeSyncActivePeerMutationsCache(true);
+    }
   }
 
   setDangerousCommandGuardEnabled(enabled: boolean): void {
@@ -4652,6 +4833,8 @@ export class LiveDaemon {
   setEfficiencyGuardConfig(patch: {
     readonly preventRepeatLargeReadEnabled?: boolean;
     readonly preventRunawayCommandEnabled?: boolean;
+    readonly preventInteractiveHangEnabled?: boolean;
+    readonly secretGuardEnabled?: boolean;
     readonly coldCacheAlertEnabled?: boolean;
   }): void {
     const persistPatch = {
@@ -4661,6 +4844,12 @@ export class LiveDaemon {
       ...(patch.preventRunawayCommandEnabled === undefined
         ? {}
         : { preventRunawayCommandEnabled: patch.preventRunawayCommandEnabled }),
+      ...(patch.preventInteractiveHangEnabled === undefined
+        ? {}
+        : { preventInteractiveHangEnabled: patch.preventInteractiveHangEnabled }),
+      ...(patch.secretGuardEnabled === undefined
+        ? {}
+        : { secretGuardEnabled: patch.secretGuardEnabled }),
       ...(patch.coldCacheAlertEnabled === undefined
         ? {}
         : { coldCacheAlertEnabled: patch.coldCacheAlertEnabled }),
@@ -4692,6 +4881,12 @@ export class LiveDaemon {
     }
     if (patch.preventRunawayCommandEnabled !== undefined) {
       parts.push(`防失控命令=${patch.preventRunawayCommandEnabled ? '开' : '关'}`);
+    }
+    if (patch.preventInteractiveHangEnabled !== undefined) {
+      parts.push(`防挂死=${patch.preventInteractiveHangEnabled ? '开' : '关'}`);
+    }
+    if (patch.secretGuardEnabled !== undefined) {
+      parts.push(`凭据防泄露=${patch.secretGuardEnabled ? '开' : '关'}`);
     }
     if (patch.coldCacheAlertEnabled !== undefined) {
       parts.push(`冷对话提醒=${patch.coldCacheAlertEnabled ? '开' : '关'}`);
@@ -5366,6 +5561,7 @@ export class LiveDaemon {
       if (!isSubagentBeaconOnParent || record.sourcePath === undefined) {
         record.sourcePath = sessionPath;
         this.bySourcePath.set(sessionPath, record.key);
+        this.reconcileUnresolvedParentLinks(record);
       }
       void this.watchFile(sessionPath);
     }
@@ -5382,7 +5578,7 @@ export class LiveDaemon {
         record.agentType = event.agentType;
       }
       if (nonEmpty(event.parentSessionId) !== undefined) {
-        record.parentSessionId = event.parentSessionId;
+        this.assignParentSession(record, event.parentSessionId);
       }
       if (nonEmpty(event.subagentType) !== undefined) {
         record.subagentType = event.subagentType;
@@ -5475,7 +5671,27 @@ export class LiveDaemon {
     this.refreshSilentRiskForRecord(record, false, observerWorkspaces);
     this.observeExternalTaskForRecord(record);
     this.notifySessionSettled(wasBusy, record);
-    return this.trackAndEvaluateRuntimeGuardrailHint(record, event);
+    if (event.kind === 'tool_start' && event.requiresSafetyCheckpoint === true) {
+      const checkpointCwd = nonEmpty(event.cwd) ?? nonEmpty(record.cwd);
+      if (checkpointCwd !== undefined && this.checkpointTracker !== undefined) {
+        const ruleLabel = nonEmpty(event.promptMessage);
+        this.triggerAutoFlightAnchor({
+          record,
+          cwd: checkpointCwd,
+          sessionId: event.sessionId,
+          anchorKind: 'pre_immune_action',
+          label: buildFlightAnchorLabel('pre_immune_action', {
+            ...(ruleLabel !== undefined ? { ruleLabel } : {}),
+          }),
+          dedupeUnchangedTree: false,
+        });
+      }
+    }
+    const hint = this.trackAndEvaluateRuntimeGuardrailHint(record, event);
+    if (event.kind === 'tool_start' || event.kind === 'tool_end') {
+      this.maybeSyncActivePeerMutationsCache();
+    }
+    return hint;
   }
 
   private trackAndEvaluateRuntimeGuardrailHint(
@@ -7014,6 +7230,7 @@ export class LiveDaemon {
     }
     this.pendingBroadcastRecords.delete(record.key);
     this.lastBroadcastLiveStateByKey.delete(record.key);
+    this.unresolvedParentPathByRecordKey.delete(record.key);
     this.beaconFirstSeenAt.delete(record.key);
     this.probeSeqByKey.delete(record.key);
     this.probeMetaByKey.delete(record.key);
@@ -7065,30 +7282,41 @@ export class LiveDaemon {
 
   private ensureRecordForBatch(batch: LiveFactsBatch): SessionRecord {
     const sourcePath = nonEmpty(batch.sourcePath);
+    const isOtlpBatch = batch.ingestSource === 'otlp' || isOtlpSourcePath(sourcePath);
     const existing =
       (sourcePath === undefined ? undefined : this.findBySourcePath(sourcePath)) ??
       this.findBySessionId(batch.sessionId);
+    const initialCwd =
+      nonEmpty(batch.cwd) ?? (isOtlpBatch ? resolveOtlpVirtualCwd(batch.agentType) : batch.cwd);
     const record =
       existing ??
       this.createRecord({
         sessionId: batch.sessionId,
         agentType: batch.agentType,
-        cwd: batch.cwd,
+        cwd: initialCwd,
         lastActivityAt: this.now(),
         ...(sourcePath === undefined ? {} : { sourcePath }),
       });
     this.link(record, batch.sessionId, sourcePath);
     // Layer 1 identity always wins over a beacon-only placeholder id.
     record.sessionId = batch.sessionId;
+    if (record.sourcePath !== undefined) {
+      this.reconcileUnresolvedParentLinks(record);
+    }
     if (
       nonEmpty(batch.agentType) !== undefined &&
       (isKnownAgentType(batch.agentType) || !isKnownAgentType(record.agentType))
     ) {
       record.agentType = batch.agentType;
     }
-    if (nonEmpty(batch.cwd) !== undefined) {
-      record.cwd = batch.cwd;
-      record.projectName = projectNameOf(batch.cwd);
+    const resolvedCwd =
+      nonEmpty(batch.cwd) ??
+      (isOtlpBatch && nonEmpty(record.cwd) === undefined
+        ? resolveOtlpVirtualCwd(batch.agentType)
+        : undefined);
+    if (resolvedCwd !== undefined) {
+      record.cwd = resolvedCwd;
+      record.projectName = projectNameOf(resolvedCwd);
     }
     this.hydrateRecordMetadata(record, batch.sessionId);
     return record;
@@ -7166,6 +7394,7 @@ export class LiveDaemon {
     this.bySessionId.set(seed.sessionId, key);
     if (seed.sourcePath !== undefined) {
       this.bySourcePath.set(seed.sourcePath, key);
+      this.reconcileUnresolvedParentLinks(record);
     }
     this.hydrateRecordMetadata(record, seed.sessionId);
     return record;
@@ -7175,8 +7404,18 @@ export class LiveDaemon {
     record.aliases.add(sessionId);
     this.bySessionId.set(sessionId, record.key);
     if (sourcePath !== undefined) {
+      const prevSourcePath = record.sourcePath;
+      if (
+        prevSourcePath !== undefined &&
+        prevSourcePath !== sourcePath &&
+        isOtlpSourcePath(prevSourcePath) &&
+        !isOtlpSourcePath(sourcePath)
+      ) {
+        this.bySourcePath.delete(prevSourcePath);
+      }
       record.sourcePath = sourcePath;
       this.bySourcePath.set(sourcePath, record.key);
+      this.reconcileUnresolvedParentLinks(record);
     }
   }
 
@@ -7188,6 +7427,90 @@ export class LiveDaemon {
   private findBySourcePath(sourcePath: string): SessionRecord | undefined {
     const key = this.bySourcePath.get(sourcePath);
     return key === undefined ? undefined : this.records.get(key);
+  }
+
+  private looksLikeSessionFilePath(value: string): boolean {
+    return value.endsWith('.jsonl') || value.includes('/') || value.includes('\\');
+  }
+
+  private normalizeSessionSourcePath(rawPath: string): string {
+    return normalizePath(rawPath.trim());
+  }
+
+  private findRecordByNormalizedSourcePath(rawPath: string): SessionRecord | undefined {
+    const direct = this.findBySourcePath(rawPath);
+    if (direct !== undefined) {
+      return direct;
+    }
+    const normalized = this.normalizeSessionSourcePath(rawPath);
+    const byNormalized = this.findBySourcePath(normalized);
+    if (byNormalized !== undefined) {
+      return byNormalized;
+    }
+    return [...this.records.values()].find(
+      (r) => r.sourcePath !== undefined && this.normalizeSessionSourcePath(r.sourcePath) === normalized,
+    );
+  }
+
+  private resolveParentSessionIdValue(
+    rawParent: string | undefined,
+    selfRecordKey?: string,
+  ): { readonly resolved?: string; readonly unresolvedNormalizedPath?: string } {
+    const trimmed = nonEmpty(rawParent);
+    if (trimmed === undefined) {
+      return {};
+    }
+    const byId = this.findBySessionId(trimmed);
+    if (byId !== undefined && byId.key !== selfRecordKey) {
+      return { resolved: byId.sessionId };
+    }
+    if (this.looksLikeSessionFilePath(trimmed)) {
+      const byPath = this.findRecordByNormalizedSourcePath(trimmed);
+      if (byPath !== undefined && byPath.key !== selfRecordKey) {
+        return { resolved: byPath.sessionId };
+      }
+      return {
+        resolved: trimmed,
+        unresolvedNormalizedPath: this.normalizeSessionSourcePath(trimmed),
+      };
+    }
+    return { resolved: trimmed };
+  }
+
+  private assignParentSession(record: SessionRecord, rawParent: string | undefined): void {
+    const { resolved, unresolvedNormalizedPath } = this.resolveParentSessionIdValue(
+      rawParent,
+      record.key,
+    );
+    if (resolved !== undefined) {
+      record.parentSessionId = resolved;
+    }
+    if (unresolvedNormalizedPath !== undefined) {
+      this.unresolvedParentPathByRecordKey.set(record.key, unresolvedNormalizedPath);
+    } else {
+      this.unresolvedParentPathByRecordKey.delete(record.key);
+    }
+  }
+
+  private reconcileUnresolvedParentLinks(parentRecord: SessionRecord): void {
+    if (parentRecord.sourcePath === undefined || this.unresolvedParentPathByRecordKey.size === 0) {
+      return;
+    }
+    const parentNorm = this.normalizeSessionSourcePath(parentRecord.sourcePath);
+    for (const [childKey, pendingNorm] of [...this.unresolvedParentPathByRecordKey.entries()]) {
+      if (pendingNorm !== parentNorm) {
+        continue;
+      }
+      const childRecord = this.records.get(childKey);
+      this.unresolvedParentPathByRecordKey.delete(childKey);
+      if (childRecord === undefined || childRecord.key === parentRecord.key) {
+        continue;
+      }
+      if (childRecord.parentSessionId !== parentRecord.sessionId) {
+        childRecord.parentSessionId = parentRecord.sessionId;
+        this.broadcastUpdate(childRecord);
+      }
+    }
   }
 
   private findRecord(sessionIdOrKey: string): SessionRecord | undefined {
@@ -7207,7 +7530,7 @@ export class LiveDaemon {
   }
 
   private observeGitForRecord(record: SessionRecord, wasBusy: boolean): void {
-    if (this.gitTracker === undefined) {
+    if (this.gitTracker === undefined || isOtlpSourcePath(record.cwd)) {
       return;
     }
     const isBusy = isBusyState(record.liveState);
@@ -7284,7 +7607,7 @@ export class LiveDaemon {
       this.checkpointTracker !== undefined ||
       this.silentRiskTracker !== undefined ||
       (includeTrapTracker && this.trapTracker !== undefined);
-    if (!hasObserver || normalizeCwdKey(record.cwd).length === 0) {
+    if (!hasObserver || normalizeCwdKey(record.cwd).length === 0 || isOtlpSourcePath(record.cwd)) {
       return undefined;
     }
     return this.buildObserverWorkspaceSummaries();
@@ -7652,7 +7975,76 @@ export class LiveDaemon {
 
   // --- snapshot ------------------------------------------------------------
 
+  private maybeSyncActivePeerMutationsCache(force = false): void {
+    if (!this.runtimeGuardrailHintsEnabled) {
+      return;
+    }
+    const now = this.now();
+    const peers = this.collectPeerSessionMutations({
+      cwd: '',
+      includeRecentNonRunning: true,
+      excludeChildSessions: false,
+      resolveRelativeAgainstCwd: true,
+      onlyRecentMutations: true,
+    });
+    const entries: ActivePeerMutationCacheEntry[] = [];
+    for (const peer of peers) {
+      const record = this.findRecord(peer.sessionId);
+      const cwd = nonEmpty(record?.cwd);
+      if (cwd === undefined || peer.mutatedFiles.length === 0) {
+        continue;
+      }
+      const normFiles: string[] = [];
+      for (const filePath of peer.mutatedFiles) {
+        const cleanFile = filePath.trim();
+        if (cleanFile.length === 0) continue;
+        let rel = cleanFile;
+        if (isAbsolute(cleanFile)) {
+          const candidateRel = relativePath(cwd, cleanFile).replace(/\\/gu, '/');
+          if (
+            candidateRel.length > 0 &&
+            candidateRel !== '..' &&
+            !candidateRel.startsWith('../') &&
+            !isAbsolute(candidateRel)
+          ) {
+            rel = candidateRel;
+          }
+        }
+        if (!normFiles.includes(rel)) {
+          normFiles.push(rel);
+        }
+      }
+      if (normFiles.length === 0) {
+        continue;
+      }
+      entries.push({
+        sessionId: peer.sessionId,
+        cwd,
+        mutatedFiles: normFiles,
+        updatedAt: now,
+      });
+    }
+    const digest = entries
+      .map((entry) => `${entry.sessionId}@${entry.cwd}:${[...entry.mutatedFiles].sort().join(',')}`)
+      .sort()
+      .join('|');
+    if (
+      !force &&
+      digest === this.lastActivePeersCacheDigest &&
+      (entries.length === 0 || now - this.lastActivePeersCacheSyncAt < 2000)
+    ) {
+      return;
+    }
+    this.lastActivePeersCacheSyncAt = now;
+    this.lastActivePeersCacheDigest = digest;
+    writeActivePeerMutationsCacheSync(entries, {
+      ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+      nowMs: now,
+    });
+  }
+
   private broadcastSnapshot(): void {
+    this.maybeSyncActivePeerMutationsCache();
     const workspaces = this.getWorkspaces();
     const llmUsage = this.getUsageSummary();
     const pendingInteractions = this.getPendingInteractions();
@@ -8446,13 +8838,19 @@ export class LiveDaemon {
           cwd: nonEmpty(rawProjection.cwd) === undefined ? record.cwd : rawProjection.cwd,
         }
       : rawProjection;
+    const resolvedParentSessionId = this.resolveParentSessionIdValue(
+      record.parentSessionId,
+      record.key,
+    ).resolved;
     return this.immuneTraceCoordinator.decorateSessionWithAlertTraces({
       sessionId: record.sessionId,
       agentType: record.agentType,
       cwd: record.cwd,
       projectName: record.projectName,
       ...(record.sourcePath === undefined ? {} : { sourcePath: record.sourcePath }),
-      ...(record.parentSessionId === undefined ? {} : { parentSessionId: record.parentSessionId }),
+      ...(resolvedParentSessionId === undefined
+        ? {}
+        : { parentSessionId: resolvedParentSessionId }),
       ...(record.subagentType === undefined ? {} : { subagentType: record.subagentType }),
       isActive: record.isActive,
       lastActivityAt: record.lastActivityAt,
@@ -8503,6 +8901,7 @@ export class LiveDaemon {
     const ipc = this.options.ipc as { getSubscriberCount?: () => number };
     if (typeof ipc.getSubscriberCount === 'function' && ipc.getSubscriberCount() <= 0) {
       this.clientFocusState = undefined;
+      this.lastNonEmptyMountedAgy = undefined;
       return undefined;
     }
     if (
@@ -8514,6 +8913,7 @@ export class LiveDaemon {
         `前台焦点状态已过期失效（age=${Math.round((this.now() - focus.updatedAt) / 1000)}s > ${Math.round(CLIENT_FOCUS_MAX_AGE_MS / 1000)}s），已清空`,
       );
       this.clientFocusState = undefined;
+      this.lastNonEmptyMountedAgy = undefined;
       return undefined;
     }
     return focus;
@@ -9193,6 +9593,47 @@ export function describePolicyHitForAudit(input: {
         riskLevel: 'low',
       };
     }
+    if (ruleId === 'efficiency_interactive_hang') {
+      const cmd = trimmedTarget?.startsWith('hang|')
+        ? trimmedTarget.slice('hang|'.length).trim() || trimmedTarget
+        : trimmedTarget;
+      return {
+        headline: '拦截常驻 Watch 或交互式 REPL 命令（防会话挂死）',
+        ...(cmd === undefined ? {} : { command: cmd }),
+        riskLevel: 'low',
+      };
+    }
+    if (ruleId === 'worktree_clobber_guard') {
+      const cmd = trimmedTarget?.startsWith('worktree_clobber|')
+        ? trimmedTarget.slice('worktree_clobber|'.length).trim() || trimmedTarget
+        : trimmedTarget;
+      return {
+        headline: '拦截并发踩踏或含敏感未跟踪文件的盲扫暂存',
+        ...(cmd === undefined ? {} : { command: cmd }),
+        riskLevel: 'medium',
+      };
+    }
+  }
+
+  if (ruleId === 'secret_write_guard') {
+    const cmd = trimmedTarget?.startsWith('secret_write|')
+      ? trimmedTarget.slice('secret_write|'.length).trim() || trimmedTarget
+      : trimmedTarget;
+    return {
+      headline: '拦截硬编码真实密钥写入源码',
+      ...(cmd === undefined ? {} : { command: cmd }),
+      riskLevel: 'high',
+    };
+  }
+  if (ruleId === 'secret_exfil_guard') {
+    const cmd = trimmedTarget?.startsWith('secret_exfil|')
+      ? trimmedTarget.slice('secret_exfil|'.length).trim() || trimmedTarget
+      : trimmedTarget;
+    return {
+      headline: '拦截高危本地凭据读取或外发',
+      ...(cmd === undefined ? {} : { command: cmd }),
+      riskLevel: 'high',
+    };
   }
 
   const label = ruleReason?.trim() || ruleId;

@@ -1,10 +1,12 @@
 import type {
   AgentTopologyTree,
   AutoCompactReceipt,
+  ContractConflictDetail,
   DeliveryReceipt,
   DeliveryVerdict,
   EpisodePhase,
   EvidenceLevel,
+  ExportedContractChange,
   ExternalTaskContext,
   ExternalTaskNode,
   FileChangeSummary,
@@ -32,6 +34,7 @@ import type {
   StopAttribution,
   StopAttributionKind,
   SubagentActivity,
+  SymbolReferenceRecord,
   TechStack,
   TurnMicroStep,
   TurnProjection,
@@ -83,6 +86,12 @@ import {
   type ConflictParticipant,
   type WorktreeOverlapWorkspaceInput,
 } from './conflict-and-handoff.js';
+import {
+  detectCrossWorktreeContractConflicts,
+  detectSameWorkspaceContractConflicts,
+  type ContractWorkspaceParticipant,
+  type SameWorkspaceSessionParticipant,
+} from './contract-conflict-radar.js';
 import {
   buildWorkspaceGitSummary,
   reconcileWaveWithGitTruth,
@@ -297,6 +306,41 @@ function validSourcePath(raw: string | undefined): string | undefined {
     return undefined;
   }
   return trimmed;
+}
+
+function normalizeSessionSourcePath(raw: string | undefined): string | undefined {
+  const valid = validSourcePath(raw);
+  if (valid === undefined) {
+    return undefined;
+  }
+  const normalized = valid.replace(/\\/gu, '/').replace(/\/+/gu, '/').replace(/\/+$/u, '');
+  return normalized.length === 0 ? undefined : normalized;
+}
+
+function normalizeParentSessionIds(
+  sessions: readonly WorkWaveSessionInput[],
+): WorkWaveSessionInput[] {
+  const knownSessionIds = new Set(sessions.map((s) => s.sessionId));
+  const sessionIdBySourcePath = new Map<string, string>();
+  for (const session of sessions) {
+    const normalizedPath = normalizeSessionSourcePath(session.sourcePath);
+    if (normalizedPath !== undefined && !sessionIdBySourcePath.has(normalizedPath)) {
+      sessionIdBySourcePath.set(normalizedPath, session.sessionId);
+    }
+  }
+  return sessions.map((session) => {
+    const rawParent = nonEmpty(session.parentSessionId);
+    if (rawParent !== undefined && !knownSessionIds.has(rawParent)) {
+      const normalizedParentPath = normalizeSessionSourcePath(rawParent);
+      if (normalizedParentPath !== undefined) {
+        const matchedId = sessionIdBySourcePath.get(normalizedParentPath);
+        if (matchedId !== undefined && matchedId !== session.sessionId) {
+          return { ...session, parentSessionId: matchedId };
+        }
+      }
+    }
+    return session;
+  });
 }
 
 function addUnique(target: string[], values: readonly string[]): void {
@@ -1290,6 +1334,11 @@ function workerIsRunning(entry: WorkerEntry): boolean {
 }
 
 function compareEntries(left: WorkerEntry, right: WorkerEntry): number {
+  const leftIsChild = nonEmpty(left.worker.parentSessionId) !== undefined;
+  const rightIsChild = nonEmpty(right.worker.parentSessionId) !== undefined;
+  if (leftIsChild !== rightIsChild) {
+    return leftIsChild ? 1 : -1;
+  }
   const leftRunning = workerIsRunning(left);
   const rightRunning = workerIsRunning(right);
   if (leftRunning !== rightRunning) {
@@ -2212,6 +2261,15 @@ function resolveEntryCurrentStep(entry: WorkerEntry): {
     };
   }
   const rawTurnLabel = nonEmpty(turn?.currentStepLabel);
+  if (session.liveState === 'compacting' && activeTool === undefined) {
+    return {
+      currentStepStartedAt:
+        rawTurnLabel === '压缩上下文中'
+          ? (turn?.currentStepStartedAt ?? session.lastActivityAt)
+          : session.lastActivityAt,
+      currentStepLabel: '压缩上下文中',
+    };
+  }
   if (session.liveState === 'thinking' && activeTool === undefined) {
     const progressNote = nonEmpty(turn?.liveProgressNote);
     const thinkingTs =
@@ -4507,9 +4565,75 @@ function settleWorkerSummary(
   };
 }
 
-function compareWaves(left: WorkWave, right: WorkWave): number {
-  if (left.isRunning !== right.isRunning) {
-    return left.isRunning ? -1 : 1;
+function waveLastActivityAt(
+  wave: WorkWave,
+  sessionById?: ReadonlyMap<string, WorkWaveSessionInput>,
+): number {
+  let latest = Math.max(wave.startedAt, wave.endedAt ?? 0, wave.currentStepStartedAt ?? 0);
+  for (const worker of wave.workers) {
+    latest = Math.max(
+      latest,
+      worker.startedAt,
+      worker.endedAt ?? 0,
+      sessionById?.get(worker.sessionId)?.lastActivityAt ?? 0,
+    );
+  }
+  return latest;
+}
+
+function buildWaveActivityRankMap(
+  waves: readonly WorkWave[],
+  sessionById?: ReadonlyMap<string, WorkWaveSessionInput>,
+): ReadonlyMap<WorkWave, number> {
+  let maxFinishedBoundaryAll = 0;
+  const maxFinishedBoundaryBySubIssue = new Map<string, number>();
+
+  for (const wave of waves) {
+    if (wave.isRunning || isWaveActivelyStalled(wave)) {
+      continue;
+    }
+    const boundary = wave.endedAt ?? wave.startedAt;
+    if (boundary > maxFinishedBoundaryAll) {
+      maxFinishedBoundaryAll = boundary;
+    }
+    const subIssueKey = waveExternalTaskSubIssueKey(wave);
+    if (subIssueKey !== undefined) {
+      const prev = maxFinishedBoundaryBySubIssue.get(subIssueKey) ?? 0;
+      if (boundary > prev) {
+        maxFinishedBoundaryBySubIssue.set(subIssueKey, boundary);
+      }
+    }
+  }
+
+  const rankByWave = new Map<WorkWave, number>();
+  for (const wave of waves) {
+    if (wave.isRunning) {
+      rankByWave.set(wave, 2);
+      continue;
+    }
+    if (isWaveActivelyStalled(wave)) {
+      const subIssueKey = waveExternalTaskSubIssueKey(wave);
+      const boundary =
+        subIssueKey !== undefined
+          ? (maxFinishedBoundaryBySubIssue.get(subIssueKey) ?? 0)
+          : maxFinishedBoundaryAll;
+      rankByWave.set(wave, waveLastActivityAt(wave, sessionById) >= boundary ? 1 : 0);
+      continue;
+    }
+    rankByWave.set(wave, 0);
+  }
+  return rankByWave;
+}
+
+function compareWaves(
+  left: WorkWave,
+  right: WorkWave,
+  rankByWave?: ReadonlyMap<WorkWave, number>,
+): number {
+  const leftRank = rankByWave?.get(left) ?? (left.isRunning ? 2 : 0);
+  const rightRank = rankByWave?.get(right) ?? (right.isRunning ? 2 : 0);
+  if (leftRank !== rightRank) {
+    return rightRank - leftRank;
   }
   if (right.startedAt !== left.startedAt) {
     return right.startedAt - left.startedAt;
@@ -4528,7 +4652,11 @@ function waveExternalTaskSubIssueKey(wave: WorkWave): string | undefined {
  * 外部任务工作区波次公平裁剪：
  * 保留所有运行中波次，确保每个不同子 Issue 至少保留最新 2 条波次，剩余名额按全局排序补齐。
  */
-function trimExternalTaskWaves(waves: readonly WorkWave[], maxWaves: number): WorkWave[] {
+function trimExternalTaskWaves(
+  waves: readonly WorkWave[],
+  maxWaves: number,
+  rankByWave?: ReadonlyMap<WorkWave, number>,
+): WorkWave[] {
   const distinctIssues = new Set<string>();
   for (const wave of waves) {
     const key = waveExternalTaskSubIssueKey(wave);
@@ -4542,7 +4670,10 @@ function trimExternalTaskWaves(waves: readonly WorkWave[], maxWaves: number): Wo
 
   for (let i = 0; i < waves.length; i += 1) {
     const wave = waves[i]!;
-    if (!wave.isRunning) {
+    const isProtected =
+      wave.isRunning ||
+      (rankByWave !== undefined ? rankByWave.get(wave) === 1 : isWaveActivelyStalled(wave));
+    if (!isProtected) {
       continue;
     }
     keptIndices.add(i);
@@ -4577,7 +4708,9 @@ function trimExternalTaskWaves(waves: readonly WorkWave[], maxWaves: number): Wo
     keptIndices.add(i);
   }
 
-  return waves.filter((_, index) => keptIndices.has(index)).sort(compareWaves);
+  return waves
+    .filter((_, index) => keptIndices.has(index))
+    .sort((left, right) => compareWaves(left, right, rankByWave));
 }
 
 function settleSupersededSameSessionWaves(waves: readonly WorkWave[]): WorkWave[] {
@@ -4859,11 +4992,14 @@ function buildWorkspaceSummary(
       waves.push(...buildWavesForCluster(cluster, maxWaves, nowMs));
     }
   }
-  waves.sort(compareWaves);
+  const initialRankByWave = buildWaveActivityRankMap(waves, sessionById);
+  waves.sort((left, right) => compareWaves(left, right, initialRankByWave));
   const settledWaves = settleSupersededSameSessionWaves(waves);
+  const settledRankByWave = buildWaveActivityRankMap(settledWaves, sessionById);
+  settledWaves.sort((left, right) => compareWaves(left, right, settledRankByWave));
 
   const trimmedWaves = isExternalTaskGroup
-    ? trimExternalTaskWaves(settledWaves, maxWaves)
+    ? trimExternalTaskWaves(settledWaves, maxWaves, settledRankByWave)
     : settledWaves.slice(0, maxWaves);
   const initialRunningWaves = trimmedWaves.filter((wave) => wave.isRunning);
   const primary = primarySessionOf(sessions);
@@ -4997,7 +5133,11 @@ function buildWorkspaceSummary(
         workspaceOwner.cwd,
         workspaceId,
       );
-      nextWave = reconcileWaveWithSilentRisk(nextWave, waveSilentRiskMatch?.value);
+      nextWave = reconcileWaveWithSilentRisk(
+        nextWave,
+        waveSilentRiskMatch?.value,
+        waveSilentRiskMatch?.cwd ?? waveCwd,
+      );
       const byWaveId = checkpointInputByWaveId?.get(nextWave.id);
       const waveCheckpointMatch =
         byWaveId === undefined
@@ -5051,7 +5191,11 @@ function buildWorkspaceSummary(
         headWaveCwd,
         workspaceId,
       );
-      enrichedWaves[0] = reconcileWaveWithSilentRisk(enrichedWaves[0]!, silentRiskMatch?.value);
+      enrichedWaves[0] = reconcileWaveWithSilentRisk(
+        enrichedWaves[0]!,
+        silentRiskMatch?.value,
+        silentRiskMatch?.cwd ?? nonEmpty(headWaveCwd) ?? workspaceOwner.cwd,
+      );
       const headByWaveId = checkpointInputByWaveId?.get(enrichedWaves[0]!.id);
       const checkpointMatch =
         headByWaveId === undefined
@@ -5332,6 +5476,71 @@ function buildWorkspaceSummary(
       )
     : (safeOwnerProjectName ?? projectNameOf(workspaceOwner.cwd));
 
+  // M10.2: Same-workspace multi-agent exported interface contract conflicts (distinct files!)
+  const workspaceSilentRiskForContracts = lookupByCwd(
+    silentRiskInputByCwd,
+    workspaceOwner.cwd,
+    workspaceId,
+  );
+  let sameWorkspaceContractConflicts: readonly ContractConflictDetail[] = [];
+  if (
+    conflictParticipants.length >= 2 &&
+    workspaceSilentRiskForContracts !== undefined &&
+    workspaceSilentRiskForContracts.fileDiffs.length > 0
+  ) {
+    const normOwnerCwd = normalizeCwdKey(workspaceOwner.cwd);
+    const toRelPath = (rawPath: string): string => {
+      const norm = rawPath.trim().replace(/\\/gu, '/').replace(/\/+/gu, '/').replace(/^\.\//u, '');
+      if (normOwnerCwd.length > 0 && norm.startsWith(`${normOwnerCwd}/`)) {
+        return norm.slice(normOwnerCwd.length + 1);
+      }
+      return norm;
+    };
+    const diffByRel = new Map(
+      workspaceSilentRiskForContracts.fileDiffs.map((d) => [toRelPath(d.filePath), d] as const),
+    );
+    const sessionParticipants: SameWorkspaceSessionParticipant[] = conflictParticipants.map(
+      (participant) => {
+        const contractChanges: ExportedContractChange[] = [];
+        const symbolReferences: SymbolReferenceRecord[] = [];
+        const mutatedRel: string[] = [];
+        for (const rawFile of participant.mutatedFiles) {
+          const rel = toRelPath(rawFile);
+          if (rel.length === 0) continue;
+          mutatedRel.push(rel);
+          const diff = diffByRel.get(rel);
+          if (diff === undefined) continue;
+          if (diff.contractChanges !== undefined) {
+            contractChanges.push(...diff.contractChanges);
+          }
+          if (diff.symbolReferences !== undefined) {
+            symbolReferences.push(...diff.symbolReferences);
+          }
+        }
+        return {
+          sessionId: participant.sessionId,
+          agentLabel: participant.label,
+          isRunning: participant.isRunning,
+          mutatedFiles: mutatedRel,
+          contractChanges,
+          symbolReferences,
+        };
+      },
+    );
+    sameWorkspaceContractConflicts = detectSameWorkspaceContractConflicts(sessionParticipants);
+    if (sameWorkspaceContractConflicts.length > 0) {
+      for (let i = 0; i < enrichedWaves.length; i += 1) {
+        const wave = enrichedWaves[i]!;
+        if (wave.isRunning || i === 0) {
+          enrichedWaves[i] = {
+            ...wave,
+            contractConflicts: sameWorkspaceContractConflicts,
+          };
+        }
+      }
+    }
+  }
+
   return {
     id: workspaceId,
     projectName,
@@ -5348,6 +5557,9 @@ function buildWorkspaceSummary(
     ...(steeringGuidance === undefined ? {} : { steeringGuidance }),
     ...(activeAlertBanner === undefined ? {} : { activeAlertBanner }),
     ...(workspaceConflicts.length === 0 ? {} : { fileConflicts: workspaceConflicts }),
+    ...(sameWorkspaceContractConflicts.length === 0
+      ? {}
+      : { contractConflicts: sameWorkspaceContractConflicts }),
     ...(workspaceConflictGuardrail === undefined
       ? {}
       : { activeConflictPrompt: workspaceConflictGuardrail.steeringPrompt }),
@@ -5445,6 +5657,20 @@ function isIdleEmptyShellSession(session: WorkWaveSessionInput): boolean {
  *
  * 全部都过期且没有忙碌/固定项时，保留最新 1 个避免顶部空白。
  */
+function workspaceHasLeadingActiveStalledWave(summary: WorkspaceSummary): boolean {
+  return summary.waves[0] !== undefined && isWaveActivelyStalled(summary.waves[0]);
+}
+
+function workspaceActivityRank(summary: WorkspaceSummary): number {
+  if (summary.isBusy) {
+    return 2;
+  }
+  if (workspaceHasLeadingActiveStalledWave(summary)) {
+    return 1;
+  }
+  return 0;
+}
+
 function trimWorkspaces(
   summaries: readonly WorkspaceSummary[],
   nowMs: number,
@@ -5456,7 +5682,11 @@ function trimWorkspaces(
   const protectedList: WorkspaceSummary[] = [];
   const idle: WorkspaceSummary[] = [];
   for (const summary of summaries) {
-    if (summary.isBusy || pinnedWorkspaceIds?.has(summary.id) === true) {
+    if (
+      summary.isBusy ||
+      workspaceHasLeadingActiveStalledWave(summary) ||
+      pinnedWorkspaceIds?.has(summary.id) === true
+    ) {
       protectedList.push(summary);
     } else if (summary.lastActivityAt >= cutoff) {
       idle.push(summary);
@@ -5538,9 +5768,32 @@ function findParentOrchestratorWorkspaceId(
   return undefined;
 }
 
+function mergeContractConflicts(
+  existing: readonly ContractConflictDetail[] | undefined,
+  incoming: readonly ContractConflictDetail[],
+): readonly ContractConflictDetail[] {
+  if ((existing === undefined || existing.length === 0) && incoming.length === 0) {
+    return [];
+  }
+  const merged: ContractConflictDetail[] = [];
+  const seen = new Set<string>();
+  for (const item of [...(existing ?? []), ...incoming]) {
+    if (seen.has(item.id)) {
+      continue;
+    }
+    seen.add(item.id);
+    merged.push(item);
+    if (merged.length >= 6) {
+      break;
+    }
+  }
+  return merged;
+}
+
 function attachWorktreeRelations(
   summaries: readonly WorkspaceSummary[],
   gitTruthByCwd: ReadonlyMap<string, WorkspaceGitInput> | undefined,
+  silentRiskInputByCwd: ReadonlyMap<string, WorkspaceSilentRiskInput> | undefined,
 ): WorkspaceSummary[] {
   const groupsByRepoRoot = new Map<string, WorkspaceSummary[]>();
   for (const summary of summaries) {
@@ -5566,6 +5819,7 @@ function attachWorktreeRelations(
 
   const updatedMetaByWorkspaceId = new Map<string, WorktreeMeta>();
   const overlapInputs: WorktreeOverlapWorkspaceInput[] = [];
+  const contractInputs: ContractWorkspaceParticipant[] = [];
 
   for (const group of groupsByRepoRoot.values()) {
     for (const summary of group) {
@@ -5606,10 +5860,36 @@ function attachWorktreeRelations(
         ...(updatedMeta.branch === undefined ? {} : { branch: updatedMeta.branch }),
         mutatedFiles,
       });
+
+      const silentRiskInput = lookupByCwd(silentRiskInputByCwd, summary.cwd, summary.id);
+      const contractChanges: ExportedContractChange[] = [];
+      const symbolReferences: SymbolReferenceRecord[] = [];
+      if (silentRiskInput !== undefined) {
+        for (const diff of silentRiskInput.fileDiffs) {
+          if (diff.contractChanges !== undefined) {
+            contractChanges.push(...diff.contractChanges);
+          }
+          if (diff.symbolReferences !== undefined) {
+            symbolReferences.push(...diff.symbolReferences);
+          }
+        }
+      }
+      const primaryAgentLabel = summary.agentTypes[0];
+      contractInputs.push({
+        workspaceId: summary.id,
+        workspaceName: summary.projectName,
+        cwd: summary.cwd,
+        mainRepoRoot: updatedMeta.mainRepoRoot,
+        ...(updatedMeta.branch === undefined ? {} : { branch: updatedMeta.branch }),
+        ...(primaryAgentLabel === undefined ? {} : { agentLabel: primaryAgentLabel }),
+        contractChanges,
+        symbolReferences,
+      });
     }
   }
 
   const overlapsByWorkspaceId = detectSiblingWorktreeOverlaps(overlapInputs);
+  const contractConflictsByWorkspaceId = detectCrossWorktreeContractConflicts(contractInputs);
 
   return summaries.map((summary) => {
     const updatedMeta = updatedMetaByWorkspaceId.get(summary.id);
@@ -5617,23 +5897,29 @@ function attachWorktreeRelations(
       return summary;
     }
     const overlaps = overlapsByWorkspaceId.get(summary.id) ?? [];
+    const crossContracts = contractConflictsByWorkspaceId.get(summary.id) ?? [];
+    const mergedContracts = mergeContractConflicts(summary.contractConflicts, crossContracts);
     const shouldAttachWaveMeta =
       updatedMeta.isWorktree === true || updatedMeta.siblingWorkspaceIds.length > 0;
     const shouldAttachWaveOverlaps = overlaps.length > 0;
+    const shouldAttachWaveContracts = mergedContracts.length > 0;
 
     const nextWaves =
-      !shouldAttachWaveMeta && !shouldAttachWaveOverlaps
+      !shouldAttachWaveMeta && !shouldAttachWaveOverlaps && !shouldAttachWaveContracts
         ? summary.waves
         : summary.waves.map((wave, index) => {
             const attachOverlapsHere =
               shouldAttachWaveOverlaps && (wave.isRunning || index === 0);
-            if (!shouldAttachWaveMeta && !attachOverlapsHere) {
+            const attachContractsHere =
+              shouldAttachWaveContracts && (wave.isRunning || index === 0);
+            if (!shouldAttachWaveMeta && !attachOverlapsHere && !attachContractsHere) {
               return wave;
             }
             return {
               ...wave,
               ...(shouldAttachWaveMeta ? { worktreeMeta: updatedMeta } : {}),
               ...(attachOverlapsHere ? { siblingWorktreeOverlaps: overlaps } : {}),
+              ...(attachContractsHere ? { contractConflicts: mergedContracts } : {}),
             };
           });
 
@@ -5641,6 +5927,7 @@ function attachWorktreeRelations(
       ...summary,
       worktreeMeta: updatedMeta,
       ...(overlaps.length === 0 ? {} : { siblingWorktreeOverlaps: overlaps }),
+      ...(mergedContracts.length === 0 ? {} : { contractConflicts: mergedContracts }),
       waves: nextWaves,
     };
   });
@@ -5761,6 +6048,7 @@ function findUniquePrefixMatch(
 function adoptExternalTaskWorkspaceRefSubagents(
   sessions: readonly WorkWaveSessionInput[],
 ): WorkWaveSessionInput[] {
+  const knownSessionIds = new Set(sessions.map((s) => s.sessionId));
   const parentEntries: ExternalTaskParentIndexEntry[] = [];
   const byPairKey = new Map<string, ExternalTaskParentIndexEntry>();
   const byTaskShortId = new Map<string, ExternalTaskParentIndexEntry>();
@@ -5938,10 +6226,15 @@ function adoptExternalTaskWorkspaceRefSubagents(
       ...matchedParent.externalTask,
       ...(inheritedTargetRepo === undefined ? {} : { targetRepo: inheritedTargetRepo }),
     };
+    const existingParentId = nonEmpty(session.parentSessionId);
+    const resolvedParentId =
+      existingParentId !== undefined && knownSessionIds.has(existingParentId)
+        ? existingParentId
+        : matchedParent.sessionId;
     return {
       ...session,
       externalTask: inheritedTask,
-      parentSessionId: nonEmpty(session.parentSessionId) ?? matchedParent.sessionId,
+      parentSessionId: resolvedParentId,
     };
   });
 }
@@ -5966,21 +6259,23 @@ export function buildWorkspaceSummaries(
   const idleWindowMs = resolveIdleWindowMs(options);
   const maxWorkspaces = resolveMaxWorkspaces(options);
 
+  const normalizedSessions = normalizeParentSessionIds(sessions);
+
   let filteredSessions: readonly WorkWaveSessionInput[];
   if (filterUnknown) {
     const rawById = new Map<string, WorkWaveSessionInput>(
-      sessions.map((session) => [session.sessionId, session]),
+      normalizedSessions.map((session) => [session.sessionId, session]),
     );
     const retainedAncestorIds = new Set<string>();
-    const keptFlags = sessions.map(
+    const keptFlags = normalizedSessions.map(
       (session) => !isUnknownWorkspace(session) && !isIdleEmptyShellSession(session),
     );
-    for (let index = 0; index < sessions.length; index += 1) {
+    for (let index = 0; index < normalizedSessions.length; index += 1) {
       if (!keptFlags[index]) {
         continue;
       }
-      const visited = new Set<string>([sessions[index]!.sessionId]);
-      let parentId = nonEmpty(sessions[index]!.parentSessionId);
+      const visited = new Set<string>([normalizedSessions[index]!.sessionId]);
+      let parentId = nonEmpty(normalizedSessions[index]!.parentSessionId);
       while (parentId !== undefined && !visited.has(parentId)) {
         visited.add(parentId);
         const parent = rawById.get(parentId);
@@ -5991,11 +6286,11 @@ export function buildWorkspaceSummaries(
         parentId = nonEmpty(parent.parentSessionId);
       }
     }
-    filteredSessions = sessions.filter(
+    filteredSessions = normalizedSessions.filter(
       (session, index) => keptFlags[index] === true || retainedAncestorIds.has(session.sessionId),
     );
   } else {
-    filteredSessions = sessions;
+    filteredSessions = normalizedSessions;
   }
   const rawEnrichedSessions = filteredSessions.map((session) => {
     const taskCtx = resolveSessionExternalTaskContext(session);
@@ -6084,8 +6379,10 @@ export function buildWorkspaceSummaries(
   }
 
   summaries.sort((left, right) => {
-    if (left.isBusy !== right.isBusy) {
-      return left.isBusy ? -1 : 1;
+    const leftRank = workspaceActivityRank(left);
+    const rightRank = workspaceActivityRank(right);
+    if (leftRank !== rightRank) {
+      return rightRank - leftRank;
     }
     if (right.lastActivityAt !== left.lastActivityAt) {
       return right.lastActivityAt - left.lastActivityAt;
@@ -6098,7 +6395,11 @@ export function buildWorkspaceSummaries(
       ? summaries
       : trimWorkspaces(summaries, nowMs, idleWindowMs, maxWorkspaces, options?.pinnedWorkspaceIds);
 
-  return attachWorktreeRelations(finalSummaries, options?.gitTruthByCwd);
+  return attachWorktreeRelations(
+    finalSummaries,
+    options?.gitTruthByCwd,
+    options?.silentRiskInputByCwd,
+  );
 }
 
 /**

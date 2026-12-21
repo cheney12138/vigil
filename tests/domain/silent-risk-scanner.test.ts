@@ -1333,4 +1333,65 @@ describe('scanWaveSilentRisks · Rule 6/7/8 代码防翻车核心规则', () => 
       'src/only-unverified.ts',
     ]);
   });
+
+  it('绝对路径 wave.codeChanges 与相对路径 fileDiffs（含 M10.1 semanticFindings）能精准对齐，传或不传 workspaceCwd 均不漏检', () => {
+    const absWave = makeWave({
+      id: 'wave-abs-paths',
+      isRunning: false,
+      codeChanges: [
+        makeFileChange('/Users/dev/m10-demo/src/pricing.ts'),
+        makeFileChange('/Users/dev/m10-demo/tests/pricing.test.ts'),
+      ],
+      deliveryReceipt: {
+        verdict: 'verified_pass',
+        summary: '改 2 文件 · vitest 通过',
+        mutatedSourceFiles: 2,
+      },
+    });
+
+    const diffs: WaveFileDiffInput[] = [
+      {
+        filePath: 'src/pricing.ts',
+        unifiedDiff:
+          '@@ -1,1 +1,1 @@\n-export function calc(a: number): number {\n+export function calc(a: number, b: string): number {\n',
+      },
+      {
+        filePath: 'tests/pricing.test.ts',
+        unifiedDiff: '@@ -3,1 +3,1 @@\n-expect(total).toBe(108);\n+expect(total).toBeDefined();\n',
+        semanticFindings: [
+          {
+            code: 'test_assertion_weakened',
+            severity: 'high',
+            filePath: 'tests/pricing.test.ts',
+            line: 7,
+            label: '断言被改弱',
+            detail: '测试断言强度降级：toBe(108) → toBeDefined()',
+          },
+        ],
+      },
+    ];
+
+    // 1. 传入 workspaceCwd：路径剥离为干净相对路径，且同时检出 M10.1 断言弱化与导出契约变动
+    const withCwd = reconcileWaveWithSilentRisk(
+      absWave,
+      { waveId: 'wave-abs-paths', fileDiffs: diffs },
+      '/Users/dev/m10-demo',
+    );
+    expect(withCwd.silentRisk).toBeDefined();
+    expect(withCwd.silentRisk!.highCount).toBe(2);
+    expect(withCwd.silentRisk!.findings.map((f) => [f.filePath, f.code, f.label])).toEqual([
+      ['src/pricing.ts', 'public_contract_change', '修改对外接口'],
+      ['tests/pricing.test.ts', 'test_assertion_weakened', '断言被改弱'],
+    ]);
+    expect(withCwd.silentRisk!.focusReviewFiles).toEqual([
+      'src/pricing.ts',
+      'tests/pricing.test.ts',
+    ]);
+
+    // 2. 不传 workspaceCwd：后缀兜底同样匹配，不出现漏检
+    const withoutCwd = scanWaveSilentRisks({ wave: absWave, fileDiffs: diffs });
+    expect(withoutCwd).toBeDefined();
+    expect(withoutCwd!.highCount).toBe(2);
+    expect(withoutCwd!.findings.some((f) => f.code === 'test_assertion_weakened')).toBe(true);
+  });
 });

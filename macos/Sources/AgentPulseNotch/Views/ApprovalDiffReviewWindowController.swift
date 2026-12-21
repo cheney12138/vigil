@@ -27,6 +27,14 @@ enum ApprovalDiffReviewMode {
         waveStartedAt: Double? = nil,
         onCopyHandoff: (() -> Void)?
     )
+    case flightAnchorRollback(
+        projectName: String,
+        cwd: String,
+        checkpointId: String,
+        anchorTitle: String,
+        capturedAt: Double,
+        onRefresh: (() -> Void)?
+    )
 }
 
 enum ApprovalProjectNameSanitizer {
@@ -287,6 +295,14 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         window?.isRestorable ?? false
     }
 
+    func isShowingFlightAnchorDiff(checkpointId: String) -> Bool {
+        guard session.isWindowVisible,
+              case .flightAnchorRollback(_, _, let activeId, _, _, _) = session.mode else {
+            return false
+        }
+        return activeId == checkpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private override init() {
         super.init()
     }
@@ -412,6 +428,203 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         presentWindowIfAllowed(targetWindow, store: store)
     }
 
+    func showFlightAnchorDiff(
+        projectName: String,
+        cwd: String,
+        checkpointId: String = "",
+        anchorTitle: String,
+        capturedAt: Double,
+        diff: FlightAnchorDiffResult?,
+        isLoading: Bool,
+        errorMessage: String? = nil,
+        store: PulseStore? = nil,
+        onRefresh: (() -> Void)? = nil
+    ) {
+        loadTask?.cancel()
+        loadTask = nil
+        loadGeneration += 1
+        observationGeneration += 1
+        sawRequestInPending = false
+
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCheckpointId = {
+            let trimmed = checkpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            return diff?.checkpointId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }()
+        let wasAlreadyShowingSamePreview = session.isWindowVisible
+            && {
+                if case .flightAnchorRollback(_, _, let existingId, _, _, _) = session.mode {
+                    return !existingId.isEmpty && existingId == resolvedCheckpointId
+                }
+                return false
+            }()
+
+        if let store {
+            boundStore = store
+        }
+        let targetStore = store ?? boundStore
+
+        session.mode = .flightAnchorRollback(
+            projectName: projectName,
+            cwd: trimmedCwd,
+            checkpointId: resolvedCheckpointId,
+            anchorTitle: anchorTitle,
+            capturedAt: capturedAt,
+            onRefresh: onRefresh
+        )
+        session.request = nil
+        session.target = nil
+        session.originalPathByDisplayPath = [:]
+        session.waveTargetRepo = nil
+        session.feedbackDraft = ""
+        session.isFeedbackComposerVisible = false
+        session.isCommandExpanded = false
+        session.persistDenyRuleChecked = false
+        session.isSubmitting = false
+        session.isWindowVisible = true
+        session.isLoading = isLoading
+
+        let trimmedError = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if diff != nil || (trimmedError?.isEmpty == false) || !isLoading {
+            let snapshot = Self.makeFlightAnchorSnapshot(
+                diff: diff,
+                projectName: projectName,
+                cwd: trimmedCwd,
+                anchorTitle: anchorTitle,
+                capturedAt: capturedAt,
+                errorMessage: errorMessage
+            )
+            session.snapshot = snapshot
+            if let currentSelected = session.selectedFilePath,
+               snapshot.files.contains(where: { $0.relativePath == currentSelected }) {
+                session.selectedFilePath = currentSelected
+            } else {
+                session.selectedFilePath = snapshot.files.first?.relativePath
+            }
+        } else {
+            session.snapshot = nil
+            session.selectedFilePath = nil
+        }
+
+        if let targetStore {
+            let targetWindow = ensureWindow(store: targetStore)
+            if !wasAlreadyShowingSamePreview {
+                presentWindowIfAllowed(targetWindow, store: targetStore)
+            }
+        }
+    }
+
+    static func makeFlightAnchorSnapshot(
+        diff: FlightAnchorDiffResult?,
+        projectName: String,
+        cwd: String,
+        anchorTitle: String,
+        capturedAt: Double,
+        errorMessage: String? = nil
+    ) -> ApprovalRepoDiffSnapshot {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedProject = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedRepoDisplayName: String = {
+            if !trimmedProject.isEmpty, trimmedProject.lowercased() != "workdir" {
+                return trimmedProject
+            }
+            return meaningfulRepoDisplayName(from: trimmedCwd)
+        }()
+        let trimmedAnchorTitle = anchorTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAnchorTitle = trimmedAnchorTitle.isEmpty ? "指定锚点" : trimmedAnchorTitle
+        let shortTime = WaveFlightRecorderPresentation.formatShortTime(capturedAt)
+        let scopeLabel = (capturedAt > 0 && shortTime != "--:--")
+            ? "回退预览 · \(resolvedAnchorTitle) (\(shortTime))"
+            : "回退预览 · \(resolvedAnchorTitle)"
+
+        let trimmedError = errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let diffError = diff?.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedError = (trimmedError?.isEmpty == false ? trimmedError : nil)
+            ?? (diffError?.isEmpty == false ? diffError : nil)
+
+        guard let diff else {
+            return ApprovalRepoDiffSnapshot(
+                repoPath: trimmedCwd,
+                repoDisplayName: resolvedRepoDisplayName,
+                scopeLabel: scopeLabel,
+                commitSummary: nil,
+                files: [],
+                emptyReason: resolvedError ?? "暂未获取到该时间点的改动差异",
+                totalFileCount: 0,
+                maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+            )
+        }
+
+        if !diff.ok, let resolvedError {
+            return ApprovalRepoDiffSnapshot(
+                repoPath: trimmedCwd,
+                repoDisplayName: resolvedRepoDisplayName,
+                scopeLabel: scopeLabel,
+                commitSummary: nil,
+                files: [],
+                emptyReason: resolvedError,
+                totalFileCount: 0,
+                maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+            )
+        }
+
+        let items: [ApprovalChangedFileItem] = diff.files.map { file in
+            let normalizedKind = file.changeKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let statusCode: String = switch normalizedKind {
+            case "added", "add", "new", "created": "A"
+            case "untracked": "??"
+            case "deleted", "delete", "removed", "remove": "D"
+            case "renamed", "rename": "R"
+            default: "M"
+            }
+            let rawPatch = file.patchPreview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let parsed = rawPatch.isEmpty
+                ? FileDiffPreview(
+                    relativePath: file.path,
+                    lines: [],
+                    addedCount: max(0, file.additions),
+                    removedCount: max(0, file.deletions),
+                    isTruncated: false,
+                    isUntracked: statusCode == "??",
+                    emptyReason: (file.additions > 0 || file.deletions > 0)
+                        ? "该文件未提供行内补丁预览，可点击右上角在编辑器打开"
+                        : "该文件回退前后无文本内容差异"
+                )
+                : GitDiffParser.parse(
+                    rawPatch,
+                    relativePath: file.path,
+                    maxLines: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+                )
+            return ApprovalChangedFileItem(
+                relativePath: file.path,
+                statusCode: statusCode,
+                addedCount: max(0, max(file.additions, parsed.addedCount)),
+                removedCount: max(0, max(file.deletions, parsed.removedCount)),
+                preview: parsed
+            )
+        }
+
+        let emptyReason: String? = {
+            guard items.isEmpty else { return nil }
+            if let resolvedError { return resolvedError }
+            let summary = diff.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !summary.isEmpty { return summary }
+            return "当前工作区与「\(resolvedAnchorTitle)」状态一致，回退不会改动任何文件"
+        }()
+
+        return ApprovalRepoDiffSnapshot(
+            repoPath: trimmedCwd,
+            repoDisplayName: resolvedRepoDisplayName,
+            scopeLabel: scopeLabel,
+            commitSummary: nil,
+            files: items,
+            emptyReason: emptyReason,
+            totalFileCount: max(items.count, diff.totalChangedFiles),
+            maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+        )
+    }
+
     private func presentWindowIfAllowed(_ targetWindow: ApprovalDiffReviewWindow, store: PulseStore) {
         // 弹出独立审阅窗口时自动收起灵动岛，避免顶部抽屉与审阅窗口互相遮挡或争抢视线。
         store.setExpanded(false)
@@ -434,6 +647,8 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
                 waveStartedAt: waveStartedAt,
                 targetRepo: session.waveTargetRepo
             )
+        case .flightAnchorRollback(_, _, _, _, _, let onRefresh):
+            onRefresh?()
         case nil:
             if let target = session.target, let requestId = session.request?.requestId {
                 loadApprovalSnapshot(requestId: requestId, target: target)
@@ -627,9 +842,10 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             }
 
             self.session.originalPathByDisplayPath = [:]
-            let emptyReason = filteredChanges.isEmpty
-                ? "本轮未检测到可展示的 Git 代码差异（改动可能已清理或未修改仓库文件）"
-                : "当前工作区无有效代码差异（改动可能已还原）"
+            let emptyReason = Self.resolveWaveEmptyReason(
+                filteredChangeCount: filteredChanges.count,
+                previewEmptyReasons: loadedEntries.compactMap { $0.item.preview.emptyReason }
+            )
             self.session.snapshot = ApprovalRepoDiffSnapshot(
                 repoPath: trimmedCwd,
                 repoDisplayName: repoDisplayName,
@@ -643,6 +859,26 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             self.session.selectedFilePath = nil
             self.session.isLoading = false
         }
+    }
+
+    static func resolveWaveEmptyReason(
+        filteredChangeCount: Int,
+        previewEmptyReasons: [String]
+    ) -> String {
+        if filteredChangeCount == 0 {
+            return "本轮未检测到可展示的 Git 代码差异（改动可能已清理或未修改仓库文件）"
+        }
+        let nonEmptyReasons = previewEmptyReasons
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !nonEmptyReasons.isEmpty,
+           nonEmptyReasons.allSatisfy({ $0.contains("文件不存在或不在 Git 仓库内") }) {
+            return "本轮涉及的文件已不存在或不在 Git 仓库内（可能为发完即删的临时文件，无代码差异可看）"
+        }
+        if let firstSpecific = nonEmptyReasons.first(where: { !$0.contains("无未提交的 Git 差异") }) {
+            return firstSpecific
+        }
+        return "当前工作区无有效代码差异（改动可能已还原）"
     }
 
     private static func resolveSelectedWaveFilePath(
@@ -1031,6 +1267,13 @@ struct ApprovalDiffReviewView: View {
         approvalRequest != nil
     }
 
+    private var isFlightAnchorRollbackMode: Bool {
+        if case .flightAnchorRollback = mode {
+            return true
+        }
+        return false
+    }
+
     private var activeAgentType: String {
         switch mode {
         case .approval(let request, _):
@@ -1039,6 +1282,8 @@ struct ApprovalDiffReviewView: View {
             let trimmed = agentType.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
             return preferredAgentType ?? "pi"
+        case .flightAnchorRollback:
+            return "pi"
         }
     }
 
@@ -1052,6 +1297,8 @@ struct ApprovalDiffReviewView: View {
             }
             let trimmed = agentType.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
+        case .flightAnchorRollback:
+            return nil
         }
     }
 
@@ -1123,6 +1370,16 @@ struct ApprovalDiffReviewView: View {
                 .map(String.init)
                 .last { $0.lowercased() != "workdir" && !$0.isEmpty }
             return fallbackTail ?? "本轮代码改动"
+        case .flightAnchorRollback(let projectName, let cwd, _, _, _, _):
+            let trimmed = projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, trimmed.lowercased() != "workdir" {
+                return trimmed
+            }
+            let fallbackTail = cwd
+                .split(separator: "/")
+                .map(String.init)
+                .last { $0.lowercased() != "workdir" && !$0.isEmpty }
+            return fallbackTail ?? "回退预览"
         }
     }
 
@@ -1135,10 +1392,15 @@ struct ApprovalDiffReviewView: View {
             return target.actionKind == .push ? "即将推送的提交改动" : "本次待提交改动"
         case .waveReview:
             return "本轮代码改动"
+        case .flightAnchorRollback(_, _, _, let anchorTitle, _, _):
+            return "回退预览 · \(anchorTitle)"
         }
     }
 
     private var compactScopeTag: String {
+        if isFlightAnchorRollbackMode {
+            return "回退预览"
+        }
         if let target = approvalTarget {
             return target.actionKind == .push ? "待推送" : "待提交"
         }
@@ -1163,6 +1425,8 @@ struct ApprovalDiffReviewView: View {
             return target.repoPath
         case .waveReview(_, _, let workspaceCwd, _, _, _, _, _):
             return workspaceCwd
+        case .flightAnchorRollback(_, let cwd, _, _, _, _):
+            return cwd
         }
     }
 
@@ -1174,13 +1438,21 @@ struct ApprovalDiffReviewView: View {
                 .fill(PulsePalette.hairline)
                 .frame(height: 1)
 
-            let hasCommitSummary = !(session.snapshot?.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            if isApprovalMode || hasCommitSummary {
-                commandAndCommitStrip
+            if case .flightAnchorRollback(_, _, _, let anchorTitle, let capturedAt, _) = mode {
+                flightRollbackBannerStrip(anchorTitle: anchorTitle, capturedAt: capturedAt)
 
                 Rectangle()
                     .fill(PulsePalette.hairline)
                     .frame(height: 1)
+            } else {
+                let hasCommitSummary = !(session.snapshot?.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if isApprovalMode || hasCommitSummary {
+                    commandAndCommitStrip
+
+                    Rectangle()
+                        .fill(PulsePalette.hairline)
+                        .frame(height: 1)
+                }
             }
 
             splitReviewContent
@@ -1223,7 +1495,14 @@ struct ApprovalDiffReviewView: View {
                 .fill(Color.white.opacity(0.10))
                 .frame(width: 1, height: 14)
 
-            AgentLogoView(agentType: activeAgentType, isProcessing: false, size: 18)
+            if isFlightAnchorRollbackMode {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(PulsePalette.amber)
+                    .frame(width: 18, height: 18)
+            } else {
+                AgentLogoView(agentType: activeAgentType, isProcessing: false, size: 18)
+            }
 
             Text(sanitizedProjectTitle)
                 .font(.system(size: 13, weight: .semibold))
@@ -1295,10 +1574,10 @@ struct ApprovalDiffReviewView: View {
     }
 
     private var scopePill: some View {
-        let isPush = approvalTarget?.actionKind == .push || scopeTitle.contains("推送")
-        let foreground = isPush ? PulsePalette.amber.opacity(0.92) : PulsePalette.secondaryText
-        let fill = isPush ? PulsePalette.amber.opacity(0.09) : Color.white.opacity(0.055)
-        let border = isPush ? PulsePalette.amber.opacity(0.24) : Color.white.opacity(0.10)
+        let isWarm = isFlightAnchorRollbackMode || approvalTarget?.actionKind == .push || scopeTitle.contains("推送")
+        let foreground = isWarm ? PulsePalette.amber.opacity(0.92) : PulsePalette.secondaryText
+        let fill = isWarm ? PulsePalette.amber.opacity(0.09) : Color.white.opacity(0.055)
+        let border = isWarm ? PulsePalette.amber.opacity(0.24) : Color.white.opacity(0.10)
 
         return Text(compactScopeTag)
             .font(.system(size: 10, weight: .medium))
@@ -1364,6 +1643,35 @@ struct ApprovalDiffReviewView: View {
     }
 
     // MARK: - Command & Commit Summary Strip
+
+    private func flightRollbackBannerStrip(anchorTitle: String, capturedAt: Double) -> some View {
+        let trimmedAnchorTitle = anchorTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayAnchor = trimmedAnchorTitle.isEmpty ? "指定锚点" : trimmedAnchorTitle
+        let shortTime = WaveFlightRecorderPresentation.formatShortTime(capturedAt)
+        let timeSuffix = (capturedAt > 0 && shortTime != "--:--") ? " (\(shortTime))" : ""
+        return HStack(alignment: .center, spacing: 8) {
+            Text("回退预览")
+                .font(NotchTypography.microBadge)
+                .foregroundStyle(PulsePalette.amber)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(PulsePalette.amber.opacity(0.14))
+                )
+                .fixedSize()
+
+            Text("以下为回退至「\(displayAnchor)」\(timeSuffix)后将恢复的文件差异（仅预览，尚未执行回退）")
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.bodyText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.black.opacity(0.24))
+    }
 
     @ViewBuilder
     private var commandAndCommitStrip: some View {

@@ -22,6 +22,7 @@ export interface PolicyHitRecordInput {
     | 'command_guard'
     | 'delivery_contract'
     | 'efficiency_guard'
+    | 'security_guard'
     | 'skill_runtime'
     | 'file_hint'
     | 'other';

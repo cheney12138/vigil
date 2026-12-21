@@ -98,6 +98,14 @@ const BUILD_OR_TEST_BINS = new Set([
   'bazel',
   'go',
   'mcak',
+  'webpack',
+  'metro',
+  'rollup',
+  'rspack',
+  'tsup',
+  'turbo',
+  'parcel',
+  'babel',
 ]);
 
 const DIRECT_BUILD_TEST_LINT_DEV_BINS = new Set([
@@ -179,6 +187,30 @@ const DISALLOWED_FALLBACK_BINS = new Set([
 
 const PACKAGE_MANAGER_BINS = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 const PACKAGE_EXEC_BINS = new Set(['npx', 'pnpx', 'bunx']);
+const CONTROL_FLOW_PREFIX_TOKENS = new Set([
+  'do',
+  'then',
+  'else',
+  'elif',
+  'if',
+  'while',
+  'until',
+  '!',
+  '{',
+]);
+const SHELL_SYNTAX_NOOP_BINS = new Set([
+  'for',
+  'done',
+  'fi',
+  'case',
+  'esac',
+  'in',
+  'function',
+  'select',
+  '}',
+  ')',
+]);
+const NODE_CLI_BUILD_SUBCOMMANDS = new Set(['build', 'compile', 'bundle', 'test']);
 const BUILD_SCRIPT_NAME_RE =
   /^(?:build|test|t|tst|lint|typecheck|type[-_]?check|check|dev|serve|preview|watch|compile|verify|format|e2e|unit|integration|ci)(?:$|[:_-])/iu;
 const BUILD_SHELL_SCRIPT_RE =
@@ -387,12 +419,17 @@ function isSelfPsProcess(entry: PsProcessEntry): boolean {
   );
 }
 
+type SubshellFrame =
+  | { readonly kind: 'cmdsub'; readonly outerQuote: '"' | null; parenDepth: number }
+  | { readonly kind: 'backtick'; readonly outerQuote: '"' | null };
+
 function splitShellSegments(rawCommand: string): string[] {
   const input = rawCommand.slice(0, 4096);
   const segments: string[] = [];
   let buf = '';
   let quote: '"' | "'" | null = null;
   let escaped = false;
+  const frames: SubshellFrame[] = [];
 
   const push = (): void => {
     const trimmed = buf.trim();
@@ -414,13 +451,53 @@ function splitShellSegments(rawCommand: string): string[] {
       escaped = true;
       continue;
     }
-    if (quote !== null) {
-      if (ch === quote) quote = null;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === '$' && input[i + 1] === '(') {
+      frames.push({ kind: 'cmdsub', outerQuote: quote, parenDepth: 1 });
+      quote = null;
+      buf += '$(';
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      const top = frames[frames.length - 1];
+      if (top !== undefined && top.kind === 'backtick' && quote === null) {
+        frames.pop();
+        quote = top.outerQuote;
+      } else {
+        frames.push({ kind: 'backtick', outerQuote: quote });
+        quote = null;
+      }
+      buf += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
       buf += ch;
       continue;
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (frames.length > 0) {
+      const top = frames[frames.length - 1]!;
+      if (top.kind === 'cmdsub') {
+        if (ch === '(') {
+          top.parenDepth += 1;
+        } else if (ch === ')') {
+          top.parenDepth -= 1;
+          if (top.parenDepth === 0) {
+            frames.pop();
+            quote = top.outerQuote;
+          }
+        }
+      }
       buf += ch;
       continue;
     }
@@ -449,6 +526,7 @@ function tokenizePreservingQuotes(segment: string): { text: string; quoted: bool
   let quote: '"' | "'" | null = null;
   let escaped = false;
   let wasQuoted = false;
+  const frames: SubshellFrame[] = [];
 
   const flush = (): void => {
     if (current.length > 0) {
@@ -466,12 +544,44 @@ function tokenizePreservingQuotes(segment: string): { text: string; quoted: bool
       continue;
     }
     if (ch === '\\' && quote !== "'") {
+      if (frames.length > 0) {
+        current += ch;
+      }
       escaped = true;
       continue;
     }
-    if (quote !== null) {
-      if (ch === quote) {
+    if (quote === "'") {
+      if (ch === "'") {
         quote = null;
+        if (frames.length > 0) current += ch;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '$' && segment[i + 1] === '(') {
+      frames.push({ kind: 'cmdsub', outerQuote: quote, parenDepth: 1 });
+      quote = null;
+      current += '$(';
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      const top = frames[frames.length - 1];
+      if (top !== undefined && top.kind === 'backtick' && quote === null) {
+        frames.pop();
+        quote = top.outerQuote;
+      } else {
+        frames.push({ kind: 'backtick', outerQuote: quote });
+        quote = null;
+      }
+      current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        if (frames.length > 0) current += ch;
       } else {
         current += ch;
       }
@@ -479,7 +589,27 @@ function tokenizePreservingQuotes(segment: string): { text: string; quoted: bool
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
-      wasQuoted = true;
+      if (frames.length > 0) {
+        current += ch;
+      } else {
+        wasQuoted = true;
+      }
+      continue;
+    }
+    if (frames.length > 0) {
+      const top = frames[frames.length - 1]!;
+      if (top.kind === 'cmdsub') {
+        if (ch === '(') {
+          top.parenDepth += 1;
+        } else if (ch === ')') {
+          top.parenDepth -= 1;
+          if (top.parenDepth === 0) {
+            frames.pop();
+            quote = top.outerQuote;
+          }
+        }
+      }
+      current += ch;
       continue;
     }
     if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
@@ -572,6 +702,10 @@ function buildQuerySignature(
     let idx = 0;
     while (idx < cleaned.length) {
       const tok = cleaned[idx]!;
+      if (!tok.quoted && CONTROL_FLOW_PREFIX_TOKENS.has(tok.text.toLowerCase())) {
+        idx += 1;
+        continue;
+      }
       if (!tok.quoted && isEnvAssignment(tok.text)) {
         idx += 1;
         continue;
@@ -596,12 +730,24 @@ function buildQuerySignature(
     let isSetupOrSinkSegment = false;
     if (head !== undefined) {
       const bin = normalizeBinName(head.text);
+      if (!head.quoted && SHELL_SYNTAX_NOOP_BINS.has(bin)) {
+        continue;
+      }
       if (bin.length > 0) {
         if (SETUP_OR_SINK_BINS.has(bin)) {
           fallbackBins.push(bin);
           isSetupOrSinkSegment = true;
         } else {
           bins.add(bin);
+          if (PACKAGE_EXEC_BINS.has(bin)) {
+            const execTarget = cleaned.slice(idx + 1).find((t) => !t.text.startsWith('-'));
+            if (execTarget !== undefined) {
+              const targetBin = normalizeBinName(execTarget.text);
+              if (targetBin.length > 0 && !execTarget.text.includes('/')) {
+                bins.add(targetBin);
+              }
+            }
+          }
         }
       }
     }
@@ -662,6 +808,12 @@ function buildQuerySignature(
           keyBinIsSetupOrSink = true;
         } else {
           bins.add(normalizedKeyBin);
+          if (PACKAGE_EXEC_BINS.has(normalizedKeyBin) && keyTokens[1] !== undefined) {
+            const subBin = normalizeBinName(keyTokens[1]);
+            if (subBin.length > 0 && !keyTokens[1].includes('/')) {
+              bins.add(subBin);
+            }
+          }
         }
       }
     }
@@ -945,22 +1097,40 @@ function detectBuildOrTestBin(command: string): string | undefined {
     execBin === 'python' ||
     execBin === 'python3' ||
     execBin === 'tsx' ||
+    execBin === 'ts-node' ||
     execBin === 'sh' ||
     execBin === 'bash' ||
     execBin === 'zsh' ||
     execBin === 'dash'
   ) {
+    const isNodeLikeRunner = execBin === 'node' || execBin === 'tsx' || execBin === 'ts-node';
     for (let i = 1; i < Math.min(tokens.length, 4); i += 1) {
       const tok = tokens[i]!;
-      if (tok === '-c' || tok === '-lc') {
+      if (tok === '-c' || tok === '-lc' || tok === '-e' || tok === '--eval') {
         break;
       }
       if (tok.startsWith('-')) {
         continue;
       }
-      const scriptBin = normalizeBinName(tok).replace(/\.(?:sh|m?js|cjs|py)$/u, '');
+      const scriptBin = normalizeBinName(tok).replace(/\.(?:sh|m?js|cjs|py|m?ts)$/u, '');
       if (BUILD_OR_TEST_BINS.has(scriptBin)) {
         return scriptBin;
+      }
+      if (
+        isNodeLikeRunner &&
+        scriptBin.length > 0 &&
+        /^[a-z0-9._-]+$/u.test(scriptBin) &&
+        /[a-z]/u.test(scriptBin)
+      ) {
+        for (let j = i + 1; j < Math.min(tokens.length, Math.max(6, i + 5)); j += 1) {
+          const arg = tokens[j]!;
+          if (arg.startsWith('-')) {
+            continue;
+          }
+          if (NODE_CLI_BUILD_SUBCOMMANDS.has(arg.toLowerCase())) {
+            return scriptBin;
+          }
+        }
       }
       break;
     }
@@ -1143,6 +1313,10 @@ function isBuildSegmentTokens(tokens: readonly string[], depth = 0): boolean {
   let idx = 0;
   while (idx < tokens.length) {
     const raw = tokens[idx]!;
+    if (CONTROL_FLOW_PREFIX_TOKENS.has(raw.toLowerCase())) {
+      idx += 1;
+      continue;
+    }
     if (isEnvAssignment(raw)) {
       idx += 1;
       continue;
@@ -1279,6 +1453,12 @@ function isBuildSegmentTokens(tokens: readonly string[], depth = 0): boolean {
     const script = rest.find((tok) => !tok.startsWith('-'));
     return script !== undefined && BUILD_SHELL_SCRIPT_RE.test(script);
   }
+  if (!SETUP_OR_SINK_BINS.has(head) && !SHELL_SYNTAX_NOOP_BINS.has(head)) {
+    const sub = rest.find((tok) => !tok.startsWith('-'))?.toLowerCase();
+    if (sub === 'build' || sub === 'compile' || sub === 'bundle' || sub === 'release') {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1343,9 +1523,14 @@ export function isWorkspaceBuildFallbackAllowed(
       hasBuildSegment = true;
       continue;
     }
-    const firstNonEnv = tokens.find((t) => !isEnvAssignment(t));
-    if (firstNonEnv !== undefined && SETUP_OR_SINK_BINS.has(normalizeBinName(firstNonEnv))) {
-      continue;
+    const firstNonEnv = tokens.find(
+      (t) => !CONTROL_FLOW_PREFIX_TOKENS.has(t.toLowerCase()) && !isEnvAssignment(t),
+    );
+    if (firstNonEnv !== undefined) {
+      const normalized = normalizeBinName(firstNonEnv);
+      if (SETUP_OR_SINK_BINS.has(normalized) || SHELL_SYNTAX_NOOP_BINS.has(normalized)) {
+        continue;
+      }
     }
     return false;
   }

@@ -475,4 +475,107 @@ describe('evaluateCommandGuards 引号数据脱敏与防绕过', () => {
       evaluateCommandGuards('cat <<EOF > /tmp/p.txt\n$(git push --force origin main)\nEOF', guardPolicy)?.rule.id,
     ).toBe('deny-force-push');
   });
+
+  it('放行 sqlite3 安全 SQL 单引号字面量且严防 -init / .shell / load_extension / 命令替换绕过', () => {
+    const sqlitePolicy = {
+      ...guardPolicy,
+      commandGuards: [
+        ...guardPolicy.commandGuards,
+        {
+          id: 'deny-drop-table',
+          pattern: '\\bDROP\\s+TABLE\\b',
+          action: 'deny' as const,
+          reason: '禁止删表',
+        },
+      ],
+    };
+
+    // 1. 现场误报回归：SQL 字符串里的 '*git push*' 与转义 '' 不误触发
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 ~/.agentpulse/policy.db "SELECT SUM(CASE WHEN raw_command GLOB \'*git push*\' THEN 1 ELSE 0 END) FROM policy_hits"',
+        sqlitePolicy,
+      ),
+    ).toBeUndefined();
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 db "SELECT \'it\'\'s git push --force\' FROM policy_hits"',
+        sqlitePolicy,
+      ),
+    ).toBeUndefined();
+
+    // 2. 未加引号的 SQL 危险关键字（DROP TABLE / DELETE FROM）保持可见
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 db "DROP TABLE hits; SELECT \'*git push*\'"',
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-drop-table');
+
+    // 3. 双引号内命令替换 $(...) / 反引号仍被提取扫描
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 db "SELECT \'$(git push --force origin main)\'"',
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 db "SELECT \'`git push --force origin main`\'"',
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+
+    // 4. 严防 -init / --init / .shell / load_extension 绕过
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 -init /tmp/evil.sql db "SELECT \'git push --force\'"',
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 --init=/tmp/evil.sql db "SELECT \'git push --force\'"',
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 db "SELECT 1;\n.shell git push --force origin main"',
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 db ".shell \'git push --force origin main\'"',
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards(
+        'sqlite3 db "SELECT load_extension(\'/tmp/evil.so\', \'git push --force\')"',
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+
+    // 5. sqlite3 heredoc：安全 SQL 剥离，含点命令/load_extension 保留拦截
+    expect(
+      evaluateCommandGuards(
+        "sqlite3 db << 'EOF'\nSELECT '*git push*';\nEOF",
+        sqlitePolicy,
+      ),
+    ).toBeUndefined();
+    expect(
+      evaluateCommandGuards(
+        "sqlite3 db << 'EOF'\n.shell git push --force origin main\nEOF",
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+    expect(
+      evaluateCommandGuards(
+        "sqlite3 db << 'EOF'\nSELECT load_extension('/tmp/x.so', 'git push --force');\nEOF",
+        sqlitePolicy,
+      )?.rule.id,
+    ).toBe('deny-force-push');
+  });
 });

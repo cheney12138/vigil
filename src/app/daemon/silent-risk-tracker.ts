@@ -48,6 +48,9 @@ function fingerprintSilentRiskInput(input: WorkspaceSilentRiskInput): string {
     diff.filePath,
     diff.unifiedDiff.length,
     createHash('sha256').update(diff.unifiedDiff).digest('hex').slice(0, 16),
+    diff.semanticFindings?.length ?? 0,
+    diff.contractChanges?.length ?? 0,
+    diff.symbolReferences?.length ?? 0,
   ]);
   return JSON.stringify([input.waveId, diffs]);
 }

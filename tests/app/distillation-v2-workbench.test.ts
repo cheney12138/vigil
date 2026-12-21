@@ -2432,7 +2432,13 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
       policyStore,
     });
 
-    // Default policy has workflow_skill & autoL2ScriptsEnabled = true, strictness = strict
+    // Default policy has workflow_skill & autoL2ScriptsEnabled = false, strictness = strict
+    const defaultSnap = workbench.getWorkbenchSnapshot({ nowMs: now });
+    expect(defaultSnap.distillPolicy.enabledDetectors.workflow_skill).toBe(false);
+    expect(defaultSnap.distillPolicy.autoL2ScriptsEnabled).toBe(false);
+
+    // Manually enable workflow_skill / autoL2ScriptsEnabled for end-to-end verification
+    workbench.updateDistillPolicy({ autoL2ScriptsEnabled: true });
     const strictSnap = workbench.getWorkbenchSnapshot({ nowMs: now });
     expect(strictSnap.distillPolicy.enabledDetectors.workflow_skill).toBe(true);
     expect(strictSnap.distillPolicy.autoL2ScriptsEnabled).toBe(true);
@@ -2625,6 +2631,7 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
       traceDbPath: dbPath,
     });
     policyStore.markV2MigrationCompleted({ filteredCount: 0, preservedActiveCount: 0 });
+    policyStore.updatePolicy({ autoL2ScriptsEnabled: true });
 
     const workbench = new SqliteAssetWorkbenchAdapter({
       dbPath,

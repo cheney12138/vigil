@@ -1052,11 +1052,13 @@ final class DeliveryHandoffEngineTests: XCTestCase {
     func testWaveTelemetryFormatterCompactSummaryAndLabels() {
         XCTAssertEqual(WaveTelemetryFormatter.compactTokenLabel(850), "850 tok")
         XCTAssertEqual(WaveTelemetryFormatter.compactTokenLabel(42_500), "42.5K tok")
-        XCTAssertEqual(WaveTelemetryFormatter.compactTokenLabel(1_250_000), "1.25M tok")
+        XCTAssertEqual(WaveTelemetryFormatter.compactTokenLabel(1_250_000), "1.2M tok")
+        XCTAssertEqual(WaveTelemetryFormatter.compactTokenLabel(6_026_700_000), "6.0B tok")
 
         XCTAssertNil(WaveTelemetryFormatter.compactCostLabel(nil))
         XCTAssertNil(WaveTelemetryFormatter.compactCostLabel(0.004))
-        XCTAssertEqual(WaveTelemetryFormatter.compactCostLabel(0.38), "~$0.38")
+        XCTAssertNil(WaveTelemetryFormatter.compactCostLabel(0.04))
+        XCTAssertEqual(WaveTelemetryFormatter.compactCostLabel(0.38), "~$0.4")
 
         let zeroTelemetry = WaveLiveTelemetry(totalTokens: 0, estimatedCostUsd: 0.5)
         XCTAssertNil(WaveTelemetryFormatter.compactSummary(zeroTelemetry))
@@ -1079,7 +1081,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
             estimatedCostUsd: 0.38,
             contextFillRatio: 0.50
         )
-        XCTAssertEqual(WaveTelemetryFormatter.compactSummary(costTelemetry), "42.5K tok · ~$0.38")
+        XCTAssertEqual(WaveTelemetryFormatter.compactSummary(costTelemetry), "42.5K tok · ~$0.4")
 
         let highCtxTelemetry = WaveLiveTelemetry(
             inputTokens: 1_100_000,
@@ -1094,10 +1096,10 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         )
         XCTAssertEqual(
             WaveTelemetryFormatter.compactSummary(highCtxTelemetry),
-            "1.25M tok · ~$2.45 · CTX 82%"
+            "1.2M tok · ~$2.4 · CTX 82%"
         )
         let tooltip = WaveTelemetryFormatter.tooltipText(highCtxTelemetry)
-        XCTAssertTrue(tooltip.contains("1.10M tok"))
+        XCTAssertTrue(tooltip.contains("1.1M tok"))
         XCTAssertTrue(tooltip.contains("150.0K tok"))
         XCTAssertTrue(tooltip.contains("claude-opus-4"))
         XCTAssertTrue(tooltip.contains("82%"))
@@ -1166,7 +1168,7 @@ final class DeliveryHandoffEngineTests: XCTestCase {
         XCTAssertTrue(cleanHandoff.contains("# 净身换窗交接包 · Vigil (`/Users/dev/work/agentBuild`)"))
         XCTAssertTrue(cleanHandoff.contains("## 换窗原因（已体检）"))
         XCTAssertTrue(cleanHandoff.contains("## 刚完成的已验证进展"))
-        XCTAssertTrue(cleanHandoff.contains("42.5K tok · ~$0.38 · CTX 78% · 上下文水位 156K/200K (78%)"))
+        XCTAssertTrue(cleanHandoff.contains("42.5K tok · ~$0.4 · CTX 78% · 上下文水位 156K/200K (78%)"))
         XCTAssertTrue(cleanHandoff.contains("`macos/Sources/AgentPulseNotch/Models/ProtocolModels.swift` (+48/-2)"))
         XCTAssertTrue(cleanHandoff.contains("UI 视图尚未补跑单测"))
         XCTAssertTrue(cleanHandoff.contains("运行 swift test --package-path macos"))

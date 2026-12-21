@@ -309,7 +309,7 @@ private struct InteractionCardBody: View {
     // MARK: - Body
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             header
 
             if isQuestionMode {
@@ -318,8 +318,8 @@ private struct InteractionCardBody: View {
                 permissionSection
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -421,7 +421,12 @@ private struct InteractionCardBody: View {
 
     private var header: some View {
         HStack(alignment: .center, spacing: 8) {
-            AgentLogoView(agentType: request.agentType, isProcessing: false, size: 30)
+            Color.clear
+                .frame(width: 32, height: 28)
+                .overlay(alignment: .center) {
+                    AgentLogoView(agentType: request.agentType, isProcessing: false, size: 38)
+                        .offset(x: -2, y: -2)
+                }
 
             HStack(alignment: .center, spacing: 5) {
                 Text(resolvedProjectDisplayName)

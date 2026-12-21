@@ -7,11 +7,9 @@
 //
 // 分发机制：
 //   1. 项目级（传入有效且非 homeDir 的 projectCwd）：
-//      - 绝不再软链到全局宿主目录（同时清理该 slug 在全局宿主目录遗留的旧软链）；
-//      - 在 `<projectCwd>/.agents/skills/vigil-<slug>` 创建跨宿主标准软链；
-//      - 对项目内已存在的宿主配置目录（.claude / .pi / .gemini / .codex / .workbuddy / .copilot）
-//        按需创建 `<projectCwd>/<host>/skills/vigil-<slug>`；
-//      - 自动将忽略规则幂等写入 `<gitDir>/info/exclude` 托管区块，实现零 Git 污染。
+//      - 唯一真源收敛为仓外 `~/.vigil/skills/<slug>/`（`SKILL.md` + `scripts/run.sh`）；
+//      - 不再向项目仓库写入 `.agents/skills/vigil-*` 等多宿主软链，也不再写入 `<gitDir>/info/exclude`；
+//      - 写入/更新时顺手清理该 slug 在全局或项目内遗留的旧版软链及空的 `# vigil-managed-skills` 区块。
 //   2. 全局兜底（未传 projectCwd 或目录不存在 / 等于 homeDir）：
 //      - 仅在全局宿主目录已存在时创建软链接 `vigil-<slug> -> ~/.vigil/skills/<slug>`，绝不覆盖用户自有同名目录。
 // ============================================================================
@@ -949,8 +947,8 @@ function unlinkAllVigilSymlinksInDir(skillsDir: string, skillsRoot: string): str
 }
 
 /**
- * 写入 Vigil 托管的可执行脚本 Skill（`~/.vigil/skills/<slug>/`），并按作用域分发软链接：
- * - 项目级：仅软链到 `<projectCwd>/.agents/skills/` 与项目内已存在的宿主配置目录，并幂等写入 `<gitDir>/info/exclude`；
+ * 写入 Vigil 托管的可执行脚本 Skill（`~/.vigil/skills/<slug>/`）：
+ * - 项目级：唯一真源收敛于 `~/.vigil/skills/<slug>/`，不再向项目仓库写入多宿主软链或 `.git/info/exclude`，并清理历史残留软链；
  * - 全局兜底：软链到全局已存在的宿主配置目录。
  */
 export function writeExecutableSkillSync(
@@ -1022,30 +1020,14 @@ export function writeExecutableSkillSync(
       unlinkHostSymlinkIfOwned(host.skillsDir, skillName, skillDir);
     }
 
-    // 2. 必然在项目内创建跨宿主标准软链 `<canonicalRepoRoot>/.agents/skills/vigil-<slug>`
-    const standardSkillsDir = join(canonicalProjectCwd, ...PROJECT_STANDARD_SKILL_ROOT.relSkills);
-    const stdLink = createSymlinkIfSafe(standardSkillsDir, skillName, skillDir);
-    if (stdLink !== undefined) {
-      createdSymlinks.push(stdLink);
+    // 2. 项目级技能不再向仓库内撒多宿主软链，顺手清理该 slug 历史残留软链与空目录
+    for (const root of getAllProjectSkillRoots()) {
+      const skillsDir = join(canonicalProjectCwd, ...root.relSkills);
+      unlinkHostSymlinkIfOwned(skillsDir, skillName, skillDir);
+      pruneEmptyProjectSkillDirs(canonicalProjectCwd, root, homeDir, options);
     }
 
-    // 3. 对项目内已存在的宿主配置目录，或宿主机已安装对应 Agent 的干净仓创建对应软链
-    for (const host of PROJECT_HOST_SKILL_ROOTS) {
-      const parentDir = join(canonicalProjectCwd, ...host.relParent);
-      const shouldCreate =
-        isDirectorySync(parentDir) ||
-        isHostInstalledOnMachine(host.hostId, homeDir, options);
-      if (!shouldCreate) {
-        continue;
-      }
-      const hostSkillsDir = join(canonicalProjectCwd, ...host.relSkills);
-      const link = createSymlinkIfSafe(hostSkillsDir, skillName, skillDir);
-      if (link !== undefined) {
-        createdSymlinks.push(link);
-      }
-    }
-
-    // 4. 幂等更新 `<gitDir>/info/exclude`
+    // 3. 同步清理 `<gitDir>/info/exclude` 中不再需要的托管区块（绝不新写入）
     const excludedInGitInfo = syncProjectGitExclude(canonicalProjectCwd, skillsRoot);
 
     return {

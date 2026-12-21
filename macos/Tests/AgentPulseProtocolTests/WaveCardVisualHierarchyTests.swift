@@ -1332,7 +1332,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
     }
 
     @MainActor
-    func testMoreActionsMenuExposesManualAiDiagnosisAndDismissedNarrativeState() throws {
+    func testMoreActionsMenuOnlyShowsForRunningSteerableWaves() throws {
         let settledWithAction = try decodeWave("""
         {
           "id": "w-settled-diagnose",
@@ -1345,43 +1345,103 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
           "agentTypes": ["antigravity"]
         }
         """)
-        let settledEmpty = try decodeWave("""
+        let runningSteerable = try decodeWave("""
         {
-          "id": "w-settled-empty",
+          "id": "w-running-steerable",
           "mode": "single_turn",
-          "isRunning": false,
-          "actionCount": 0,
-          "agentTypes": ["antigravity"]
+          "isRunning": true,
+          "actionCount": 3,
+          "agentTypes": ["antigravity"],
+          "steeringCapabilities": {
+            "canSoftInject": true,
+            "canHardBrake": true
+          }
+        }
+        """)
+        let runningNonSteerable = try decodeWave("""
+        {
+          "id": "w-running-nonsteerable",
+          "mode": "single_turn",
+          "isRunning": true,
+          "actionCount": 1,
+          "agentTypes": ["antigravity"],
+          "steeringCapabilities": {
+            "canSoftInject": false,
+            "canHardBrake": false
+          }
         }
         """)
 
-        // 已结束且可解读的波次也应展示 `···` 入口以承载按需 AI 解读；无动作且无干预能力时不展示
-        XCTAssertTrue(WaveCard.shouldShowMoreActionsTrigger(for: settledWithAction, canDiagnose: true))
-        XCTAssertFalse(WaveCard.shouldShowMoreActionsTrigger(for: settledEmpty, canDiagnose: false))
+        // 移除旁路 AI 解读后，已结束波次或不支持实时干预的波次应隐藏 `···`；仅运行中且支持干预时展示
+        XCTAssertFalse(WaveCard.shouldShowMoreActionsTrigger(for: settledWithAction))
+        XCTAssertFalse(WaveCard.shouldShowMoreActionsTrigger(for: runningNonSteerable))
+        XCTAssertTrue(WaveCard.shouldShowMoreActionsTrigger(for: runningSteerable))
+    }
 
-        let store = PulseStore()
-        XCTAssertFalse(store.isAiNarrativeDismissed(for: settledWithAction))
+    @MainActor
+    func testFilterSourceChangesExcludesEphemeralHarnessArtifactsAndExplainsMissingFiles() {
+        let changes: [FileChangeSummary] = [
+            FileChangeSummary(
+                path: "/Users/dev/multica_workspaces/ws/b70d/workdir/reply.md",
+                addedLines: 29,
+                removedLines: 0,
+                symbols: [],
+                editCount: 1
+            ),
+            FileChangeSummary(
+                path: "/Users/dev/multica_workspaces/ws/b70d/workdir/.agent_context/state.json",
+                addedLines: 12,
+                removedLines: 0,
+                symbols: [],
+                editCount: 1
+            ),
+            FileChangeSummary(
+                path: "/Users/dev/multica_workspaces/ws/b70d/workdir/train-server/src/Foo.java",
+                addedLines: 15,
+                removedLines: 3,
+                symbols: [],
+                editCount: 1
+            ),
+            FileChangeSummary(
+                path: "/Users/dev/multica_workspaces/ws/b70d/workdir/验证记录-v1.md",
+                addedLines: 20,
+                removedLines: 0,
+                symbols: [],
+                editCount: 1
+            ),
+        ]
 
-        store.dismissAiNarrative(for: settledWithAction)
-        XCTAssertTrue(store.isAiNarrativeDismissed(for: settledWithAction))
+        let filtered = WaveCard.filterSourceChanges(changes)
+        XCTAssertEqual(
+            filtered.map(\.path),
+            [
+                "/Users/dev/multica_workspaces/ws/b70d/workdir/train-server/src/Foo.java",
+                "/Users/dev/multica_workspaces/ws/b70d/workdir/验证记录-v1.md",
+            ]
+        )
+        XCTAssertTrue(
+            WaveCodeChangesSection.isTemporaryPath(
+                "/Users/dev/multica_workspaces/ws/b70d/workdir/reply.md"
+            )
+        )
+        XCTAssertFalse(
+            WaveCodeChangesSection.isTemporaryPath(
+                "/Users/dev/project/docs/reply.md"
+            )
+        )
 
-        // 当用户主动重新解读产出新文案（签名变化）时，自动重新展示
-        let refreshedWave = try decodeWave("""
-        {
-          "id": "w-settled-diagnose",
-          "mode": "single_turn",
-          "isRunning": false,
-          "actionCount": 4,
-          "summary": "新解读：校验已全部通过",
-          "decisionNote": "可直接验收",
-          "hasRealAiNarrative": true,
-          "agentTypes": ["antigravity"]
-        }
-        """)
-        XCTAssertFalse(store.isAiNarrativeDismissed(for: refreshedWave))
-
-        // 手动清除隐藏标记也能重新显示原解读
-        store.clearDismissedAiNarrative(for: settledWithAction.id)
-        XCTAssertFalse(store.isAiNarrativeDismissed(for: settledWithAction))
+        XCTAssertTrue(
+            ApprovalDiffReviewWindowController.resolveWaveEmptyReason(
+                filteredChangeCount: 1,
+                previewEmptyReasons: ["文件不存在或不在 Git 仓库内"]
+            ).contains("可能为发完即删的临时文件")
+        )
+        XCTAssertEqual(
+            ApprovalDiffReviewWindowController.resolveWaveEmptyReason(
+                filteredChangeCount: 1,
+                previewEmptyReasons: ["当前工作区无未提交的 Git 差异（可能已提交或已还原）"]
+            ),
+            "当前工作区无有效代码差异（改动可能已还原）"
+        )
     }
 }

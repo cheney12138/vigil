@@ -15,12 +15,17 @@ import path from 'node:path';
 
 import type { WaveFileDiffInput } from '../../domain/types.js';
 import type { WaveDiffFetchInput, WaveDiffFetcherPort } from '../../ports/index.js';
+import {
+  analyzeFileSemantics,
+  isSemanticAuditableCodePath,
+} from '../semantic-verification/index.js';
 
 const GIT_BINARY = 'git';
 const DEFAULT_TIMEOUT_MS = 2500;
 const DEFAULT_MAX_FILES = 16;
 const DEFAULT_MAX_BYTES_PER_FILE = 32_768;
 const DEFAULT_MAX_TOTAL_BYTES = 196_608;
+const MAX_SEMANTIC_FILE_BYTES = 128 * 1024;
 const MAX_GIT_OUTPUT_BYTES = 8 * 1024 * 1024;
 
 export interface GitWaveDiffFetcherOptions {
@@ -379,6 +384,35 @@ async function synthesizeUntrackedFileDiff(
   }
 }
 
+async function readSafeWorkspaceTextFile(
+  resolvedCwd: string,
+  realCwd: string,
+  cwdRelPath: string,
+  maxBytes: number,
+): Promise<string> {
+  try {
+    const fullPath = path.resolve(resolvedCwd, cwdRelPath);
+    const linkInfo = await lstat(fullPath);
+    if (linkInfo.isSymbolicLink() || !linkInfo.isFile()) {
+      return '';
+    }
+    if (linkInfo.size <= 0 || linkInfo.size > maxBytes) {
+      return '';
+    }
+    const realTarget = await realpath(fullPath);
+    if (!isInsideDir(realCwd, realTarget)) {
+      return '';
+    }
+    const rawBuffer = await readFile(fullPath);
+    if (rawBuffer.length === 0 || rawBuffer.includes(0)) {
+      return '';
+    }
+    return rawBuffer.toString('utf8');
+  } catch {
+    return '';
+  }
+}
+
 export class GitWaveDiffFetcher implements WaveDiffFetcherPort {
   private readonly timeoutMs: number;
   private readonly maxFiles: number;
@@ -531,6 +565,13 @@ export class GitWaveDiffFetcher implements WaveDiffFetcherPort {
         }
       }
 
+      const candidateItems: Array<{
+        readonly cwdPath: string;
+        readonly repoPath: string;
+        readonly unifiedDiff: string;
+        readonly isUntracked: boolean;
+      }> = [];
+      const untrackedSet = new Set<string>();
       const missingPaths = validatedPaths.filter((p) => !diffByPath.has(p));
       if (missingPaths.length > 0) {
         const untrackedResult = await runGit(
@@ -567,12 +608,12 @@ export class GitWaveDiffFetcher implements WaveDiffFetcherPort {
           for (const item of synthesizedList) {
             if (item.diff !== undefined && item.diff.length > 0) {
               diffByPath.set(item.cwdRelPath, item.diff);
+              untrackedSet.add(item.cwdRelPath);
             }
           }
         }
       }
 
-      const results: WaveFileDiffInput[] = [];
       let remainingTotalBytes = maxTotalBytes;
       for (const cwdPath of validatedPaths) {
         if (remainingTotalBytes <= 0) {
@@ -588,11 +629,64 @@ export class GitWaveDiffFetcher implements WaveDiffFetcherPort {
           continue;
         }
         remainingTotalBytes -= Buffer.byteLength(clipped, 'utf8');
-        results.push({
-          filePath: cwdPath,
+        const repoPath = cwdRelToRepo.length === 0 ? cwdPath : `${cwdRelToRepo}/${cwdPath}`;
+        candidateItems.push({
+          cwdPath,
+          repoPath,
           unifiedDiff: clipped,
+          isUntracked: untrackedSet.has(cwdPath),
         });
       }
+
+      const results = await Promise.all(
+        candidateItems.map(async (item): Promise<WaveFileDiffInput> => {
+          if (!isSemanticAuditableCodePath(item.cwdPath)) {
+            return {
+              filePath: item.cwdPath,
+              unifiedDiff: item.unifiedDiff,
+            };
+          }
+          const [beforeResult, afterContent] = await Promise.all([
+            item.isUntracked || !headDiff.ok
+              ? Promise.resolve<GitResult>({ ok: false, stdout: '', timedOut: false })
+              : runGit(
+                  resolvedCwd,
+                  ['show', `HEAD:${item.repoPath}`],
+                  this.timeoutMs,
+                  MAX_SEMANTIC_FILE_BYTES * 2,
+                ),
+            readSafeWorkspaceTextFile(
+              resolvedCwd,
+              realCwd,
+              item.cwdPath,
+              MAX_SEMANTIC_FILE_BYTES,
+            ),
+          ]);
+          const beforeContent =
+            beforeResult.ok && Buffer.byteLength(beforeResult.stdout, 'utf8') <= MAX_SEMANTIC_FILE_BYTES
+              ? beforeResult.stdout
+              : '';
+          const semantics = analyzeFileSemantics({
+            filePath: item.cwdPath,
+            beforeContent,
+            afterContent,
+            unifiedDiff: item.unifiedDiff,
+          });
+          return {
+            filePath: item.cwdPath,
+            unifiedDiff: item.unifiedDiff,
+            ...(semantics.semanticFindings.length > 0
+              ? { semanticFindings: semantics.semanticFindings }
+              : {}),
+            ...(semantics.contractChanges.length > 0
+              ? { contractChanges: semantics.contractChanges }
+              : {}),
+            ...(semantics.symbolReferences.length > 0
+              ? { symbolReferences: semantics.symbolReferences }
+              : {}),
+          };
+        }),
+      );
 
       return results;
     } catch {

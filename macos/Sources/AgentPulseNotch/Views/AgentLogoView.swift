@@ -91,7 +91,30 @@ public enum AgentBrand: Equatable, Sendable {
             if lowered.contains("pi") && lowered.count <= 4 {
                 return "Pi"
             }
-            return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
+            switch lowered {
+            case "opencode":
+                return "OpenCode"
+            case "qwen-code", "qwen_code":
+                return "Qwen Code"
+            case "kilo-code", "kilocode", "kilo_code":
+                return "Kilo Code"
+            case "factory-droid", "droid":
+                return "Factory Droid"
+            case "kimi-cli", "kimi_cli", "kimi-code":
+                return "Kimi CLI"
+            case "goose":
+                return "Block Goose"
+            case "kiro", "kiro-cli", "kiro-crew":
+                return "Kiro"
+            case "cline":
+                return "Cline"
+            case "openhands":
+                return "OpenHands"
+            case "otel-agent":
+                return "OTel Agent"
+            default:
+                return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
+            }
         }
     }
 
@@ -106,6 +129,14 @@ public enum AgentBrand: Equatable, Sendable {
         case .dsh: return AgentLogoPalette.deepseekBlue
         case .copilot: return AgentLogoPalette.copilotElectricBlue
         }
+    }
+
+    /// 按 `agentType` 返回特征色：7 大精装宿主使用专属品牌色，未知/长尾 OTLP 工具统一兜底为素体玉守的温润玉青色，避免冒充 Pi 珊瑚红。
+    public static func accentColor(for agentType: String) -> Color {
+        guard AgentLogoView.isRecognizedBrand(agentType: agentType) else {
+            return AgentLogoPalette.yushouJade
+        }
+        return AgentBrand(agentType: agentType).accentColor
     }
 }
 
@@ -151,6 +182,9 @@ private enum AgentLogoPalette {
     static let copilotElectricBlue = Color(agentPulseHex: 0x6E8BFF)
     static let copilotHighlight = Color(agentPulseHex: 0x9CB2FF)
     static let copilotDeep = Color(agentPulseHex: 0x4F68E8)
+
+    /// 素体玉守兜底温润玉青色（未知 / 长尾 OTLP 宿主统一特征色）
+    static let yushouJade = Color(agentPulseHex: 0xC8E3DC)
 }
 
 // MARK: - Pi 矢量（官方 800×800 坐标）
@@ -585,6 +619,29 @@ public struct AgentLogoView: View {
     private static let epoch = Date(timeIntervalSinceReferenceDate: 0)
 
     private var brand: AgentBrand { AgentBrand(agentType: agentType) }
+    private var isRecognizedKnownAgent: Bool { Self.isRecognizedBrand(agentType: agentType) }
+
+    /// 区分 7 大已精装宿主与未来通过 OTLP / 通用 Hook 接入的未知宿主：
+    /// 未知宿主在 3D / 像素态统一使用纯白素体「玉守」（`agent_mascot_base` / `agent_pixel_base_*`），避免冒充 Pi。
+    public static func isRecognizedBrand(agentType: String) -> Bool {
+        let lowered = agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lowered.isEmpty {
+            return true
+        }
+        if AgentBrand(agentType: lowered) != .pi {
+            return true
+        }
+        return lowered == "pi"
+            || lowered == "pi-coding-agent"
+            || lowered == "pi_coding_agent"
+            || lowered == "pi-agent"
+            || lowered == "pi_agent"
+            || lowered == "pi-jsonl"
+            || lowered == "pi-mono"
+            || lowered == "pi_mono"
+            || lowered.hasPrefix("pi:")
+            || lowered.hasPrefix("pi/")
+    }
 
     public static func shouldUseMascot(forSize size: CGFloat) -> Bool {
         size >= mascotSizeThreshold
@@ -732,6 +789,7 @@ public struct AgentLogoView: View {
         )
         let pixelFrames = Self.resolvedPixelSpriteFrames(
             for: brand,
+            isRecognizedKnownAgent: isRecognizedKnownAgent,
             isProcessing: isProcessing,
             size: size,
             style: presentationStyle
@@ -927,6 +985,7 @@ public struct AgentLogoView: View {
 
     private static func resolvedPixelSpriteFrames(
         for brand: AgentBrand,
+        isRecognizedKnownAgent: Bool = true,
         isProcessing: Bool,
         size: CGFloat,
         style: AgentMascotPresentationStyle
@@ -934,15 +993,21 @@ public struct AgentLogoView: View {
         guard shouldUsePixelSprite(forSize: size, style: style) else {
             return nil
         }
+        let fallbackStrip = isProcessing ? "agent_pixel_base_work" : "agent_pixel_base_idle"
+        guard isRecognizedKnownAgent else {
+            return bundledPixelSpriteFrames(named: fallbackStrip)
+        }
         return bundledPixelSpriteFrames(named: pixelSpriteStripName(for: brand, isProcessing: isProcessing))
-            ?? bundledPixelSpriteFrames(named: isProcessing ? "agent_pixel_base_work" : "agent_pixel_base_idle")
+            ?? bundledPixelSpriteFrames(named: fallbackStrip)
     }
 
     // MARK: 品牌官方图像 / 3D 手办 / 矢量兜底
 
     @ViewBuilder
     private var mark: some View {
-        let mascotName = Self.canonicalMascotResourceName(for: brand)
+        let mascotName = isRecognizedKnownAgent
+            ? Self.canonicalMascotResourceName(for: brand)
+            : Self.fallbackMascotResourceName
         if Self.shouldUseMascot(forSize: size),
            let mascotImage = Self.bundledMascotImage(named: mascotName)
             ?? Self.bundledMascotImage(named: Self.fallbackMascotResourceName) {
@@ -958,7 +1023,20 @@ public struct AgentLogoView: View {
 
     @ViewBuilder
     private var compactMark: some View {
-        switch brand {
+        if !isRecognizedKnownAgent {
+            if let fallbackImage = Self.bundledMascotImage(named: Self.fallbackMascotResourceName) {
+                Image(nsImage: fallbackImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                Image(systemName: "terminal")
+                    .font(.system(size: max(10, size * 0.68), weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.68))
+            }
+        } else {
+            switch brand {
         case .pi:
             ZStack {
                 PiLogoShape(part: .coral).fill(AgentLogoPalette.piCoral)
@@ -1107,6 +1185,7 @@ public struct AgentLogoView: View {
                     )
                     .padding(size * 0.14)
             }
+        }
         }
     }
 

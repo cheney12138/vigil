@@ -27,12 +27,30 @@ export function auditTaskCost(
     sinceMs,
   });
   const subagentRuns = store.listSubagentRuns({ sinceMs });
-  const efficiencyGuardHits =
+  const efficiencyOnlyHits =
     store.listRecentPolicyHits?.({
       sinceMs,
       ruleKind: "efficiency_guard",
       limit: 200,
     }) ?? [];
+  const securityGuardHits =
+    store.listRecentPolicyHits?.({
+      sinceMs,
+      ruleKind: "security_guard",
+      limit: 200,
+    }) ?? [];
+  const mergedByHitId = new Map<string, (typeof efficiencyOnlyHits)[number]>();
+  for (const hit of efficiencyOnlyHits) {
+    mergedByHitId.set(hit.hitId, hit);
+  }
+  for (const hit of securityGuardHits) {
+    if (!mergedByHitId.has(hit.hitId)) {
+      mergedByHitId.set(hit.hitId, hit);
+    }
+  }
+  const efficiencyGuardHits = [...mergedByHitId.values()].sort(
+    (a, b) => b.timestamp - a.timestamp || a.hitId.localeCompare(b.hitId),
+  );
 
   return analyzeTaskCosts({
     sessions,

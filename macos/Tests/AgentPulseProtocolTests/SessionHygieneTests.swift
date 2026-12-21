@@ -859,7 +859,7 @@ final class SessionHygieneTests: XCTestCase {
                 isRunning: true,
                 showSessionTokenUsage: true
             ),
-            "14.15M tok"
+            "14.2M tok"
         )
         XCTAssertEqual(
             WaveCard.liveTelemetrySummaryText(
@@ -867,7 +867,7 @@ final class SessionHygieneTests: XCTestCase {
                 isRunning: false,
                 showSessionTokenUsage: true
             ),
-            "14.15M tok · ~$12.10"
+            "14.2M tok · ~$12.1"
         )
     }
 

@@ -11,6 +11,7 @@ import type { DeliveryContractRule } from '@agentpulse/policy';
 import { vigilProjectPolicyPath } from '../../src/adapters/managed-artifacts/paths.js';
 import { loadMergedPolicySync } from '../../src/adapters/policy/fs-policy-loader.js';
 import {
+  cleanupLegacySkillGateDeliveryContractsSync,
   persistDenyCommandRuleSync,
   removeProjectDeliveryContractSync,
   upsertProjectDeliveryContractSync,
@@ -259,5 +260,104 @@ describe('FsPolicyWriter project delivery contracts', () => {
     });
     expect(corruptUpsertRes.ok).toBe(false);
     expect(await readFile(policyPath, 'utf8')).toBe('{not-json');
+  });
+
+  it('cleanupLegacySkillGateDeliveryContractsSync removes only smartflow skill-gate:* contracts, preserves manual & other rules, skips corrupt JSON, and is idempotent', async () => {
+    const home = await makeTempDir('vigil-cleanup-home-');
+
+    // 1. Missing ~/.vigil/projects -> safe zero result
+    expect(cleanupLegacySkillGateDeliveryContractsSync({ homeDir: home })).toEqual({
+      scannedFiles: 0,
+      cleanedFiles: 0,
+      removedContracts: 0,
+    });
+
+    const repoA = await makeTempDir('vigil-cleanup-a-');
+    const repoB = await makeTempDir('vigil-cleanup-b-');
+
+    // Repo A: legacy smartflow skill-gate + manual delivery contract + manual skill-gate + non-skill-gate smartflow contract + commandGuard
+    persistDenyCommandRuleSync({
+      cwd: repoA,
+      pattern: 'git\\s+push\\s+--force',
+      reason: '禁止强推',
+      homeDir: home,
+    });
+    upsertProjectDeliveryContractSync({
+      projectCwd: repoA,
+      contract: {
+        id: 'skill-gate:cross-stack-verify',
+        whenModified: ['macos/**'],
+        requireVerify: ['npm\\s+run\\s+check:purity'],
+        label: '旧版托管脚本门禁',
+        verifyHint: 'run.sh',
+        source: 'smartflow',
+      },
+      homeDir: home,
+    });
+    upsertProjectDeliveryContractSync({
+      projectCwd: repoA,
+      contract: {
+        id: 'skill-gate:user-manual-gate',
+        whenModified: ['src/**'],
+        requireVerify: ['npm\\s+test'],
+        label: '用户手写同名门禁',
+        verifyHint: 'npm test',
+        source: 'manual',
+      },
+      homeDir: home,
+    });
+    upsertProjectDeliveryContractSync({
+      projectCwd: repoA,
+      contract: {
+        id: 'manual-ts-check',
+        whenModified: ['src/**'],
+        requireVerify: ['npm\\s+run\\s+typecheck'],
+        label: '手写类型检查',
+        verifyHint: 'npm run typecheck',
+        source: 'manual',
+      },
+      homeDir: home,
+    });
+    upsertProjectDeliveryContractSync({
+      projectCwd: repoA,
+      contract: {
+        id: 'distilled-pure-cmd',
+        whenModified: ['src/**'],
+        requireVerify: ['npm\\s+run\\s+build'],
+        label: '纯命令交付契约',
+        verifyHint: 'npm run build',
+        source: 'smartflow',
+      },
+      homeDir: home,
+    });
+
+    // Repo B: corrupted rules.json (must be skipped safely without throwing or overwriting)
+    const corruptPath = vigilProjectPolicyPath(repoB, { homeDir: home });
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(path.dirname(corruptPath), { recursive: true });
+    await writeFile(corruptPath, '{broken-json', 'utf8');
+
+    const firstPass = cleanupLegacySkillGateDeliveryContractsSync({ homeDir: home });
+    expect(firstPass).toEqual({
+      scannedFiles: 1,
+      cleanedFiles: 1,
+      removedContracts: 1,
+    });
+
+    const mergedA = loadMergedPolicySync(repoA, undefined, { homeDir: home });
+    expect(mergedA.commandGuards).toHaveLength(1);
+    expect(mergedA.deliveryContracts.map((c) => c.id)).toEqual([
+      'skill-gate:user-manual-gate',
+      'manual-ts-check',
+      'distilled-pure-cmd',
+    ]);
+
+    // Second pass is strictly idempotent (zero writes)
+    const secondPass = cleanupLegacySkillGateDeliveryContractsSync({ homeDir: home });
+    expect(secondPass).toEqual({
+      scannedFiles: 1,
+      cleanedFiles: 0,
+      removedContracts: 0,
+    });
   });
 });

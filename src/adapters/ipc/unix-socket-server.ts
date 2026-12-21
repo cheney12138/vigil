@@ -38,6 +38,11 @@ import type {
   PlanStepStatus,
   SessionHygieneAuditSnapshot,
 } from '../../domain/types.js';
+import {
+  OTLP_TOOL_IDS,
+  type OtlpToolControlAction,
+  type OtlpToolId,
+} from '../../ports/live.js';
 import type {
   AgentSourceStatus,
   BeaconCompactionPayload,
@@ -59,6 +64,8 @@ import type {
   LlmConfigTestRequest,
   LlmUsageAuditSnapshot,
   ManagedAgentSourceId,
+  OtlpReceiverConfigPatch,
+  OtlpReceiverStatus,
   PolicyRuleMutationResult,
   RemoteNotifyConfig,
   RetrospectiveItemDecisionAction,
@@ -209,6 +216,7 @@ const ARTIFACT_UNINSTALL_MODES: ReadonlySet<string> = new Set([
 ]);
 const FOREGROUND_DEFERRAL_MODES: ReadonlySet<string> = new Set(['all', 'gui_only', 'off']);
 const USER_PRESENCE_STATES: ReadonlySet<string> = new Set(['active', 'idle', 'away']);
+const OTLP_TOOL_ID_SET: ReadonlySet<string> = new Set(OTLP_TOOL_IDS);
 /** 探测“残留 socket 文件背后是否还有活着的 Daemon”的超时（毫秒）。 */
 const SOCKET_PROBE_TIMEOUT_MS = 300;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
@@ -246,6 +254,8 @@ export interface UnixSocketServerOptions {
       readonly skipRuntimeHintsUpdate?: boolean;
       readonly preventRepeatLargeReadEnabled?: boolean;
       readonly preventRunawayCommandEnabled?: boolean;
+      readonly preventInteractiveHangEnabled?: boolean;
+      readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
       readonly agyIslandQuestionReplyEnabled?: boolean;
       readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
@@ -794,6 +804,8 @@ export class UnixSocketServer implements IpcServerPort {
           readonly skipRuntimeHintsUpdate?: boolean;
           readonly preventRepeatLargeReadEnabled?: boolean;
           readonly preventRunawayCommandEnabled?: boolean;
+          readonly preventInteractiveHangEnabled?: boolean;
+          readonly secretGuardEnabled?: boolean;
           readonly coldCacheAlertEnabled?: boolean;
           readonly agyIslandQuestionReplyEnabled?: boolean;
           readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
@@ -1366,6 +1378,15 @@ export class UnixSocketServer implements IpcServerPort {
       case 'context_policy_adopt_external':
         this.handleContextPolicyAdoptExternal(state, message);
         return;
+      case 'otlp_receiver_get':
+        this.handleOtlpReceiverGet(state);
+        return;
+      case 'otlp_receiver_config':
+        this.handleOtlpReceiverConfig(state, message);
+        return;
+      case 'otlp_tool_control':
+        this.handleOtlpToolControl(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -1395,6 +1416,7 @@ export class UnixSocketServer implements IpcServerPort {
     const approvalAudit = this.handlers?.getApprovalAudit?.();
     const projectRetrospective = this.handlers?.getProjectRetrospective?.();
     const contextPolicy = this.handlers?.getContextPolicySnapshot?.();
+    const otlpReceiver = this.handlers?.getOtlpReceiverStatus?.();
     this.write(state, {
       type: 'snapshot',
       sessions,
@@ -1416,6 +1438,7 @@ export class UnixSocketServer implements IpcServerPort {
       ...(approvalAudit === undefined ? {} : { approvalAudit }),
       ...(projectRetrospective === undefined ? {} : { projectRetrospective }),
       ...(contextPolicy === undefined ? {} : { contextPolicy }),
+      ...(otlpReceiver === undefined ? {} : { otlpReceiver }),
       ts: Date.now(),
     });
     if (assetCandidates !== undefined || this.handlers?.getAssetWorkbenchSnapshot !== undefined) {
@@ -3047,6 +3070,9 @@ export class UnixSocketServer implements IpcServerPort {
       .preventRepeatLargeReadEnabled;
     const rawPreventRunawayCommand = (message as { preventRunawayCommandEnabled?: unknown })
       .preventRunawayCommandEnabled;
+    const rawPreventInteractiveHang = (message as { preventInteractiveHangEnabled?: unknown })
+      .preventInteractiveHangEnabled;
+    const rawSecretGuard = (message as { secretGuardEnabled?: unknown }).secretGuardEnabled;
     const rawColdCacheAlert = (message as { coldCacheAlertEnabled?: unknown })
       .coldCacheAlertEnabled;
     const rawAgyIslandQuestionReply = (message as { agyIslandQuestionReplyEnabled?: unknown })
@@ -3089,6 +3115,22 @@ export class UnixSocketServer implements IpcServerPort {
       this.write(state, {
         type: 'error',
         message: 'runtime_guardrail_config 的 preventRunawayCommandEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (rawPreventInteractiveHang !== undefined && typeof rawPreventInteractiveHang !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 preventInteractiveHangEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (rawSecretGuard !== undefined && typeof rawSecretGuard !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 secretGuardEnabled 必须为布尔值',
         ts: Date.now(),
       });
       return;
@@ -3156,6 +3198,8 @@ export class UnixSocketServer implements IpcServerPort {
     const hasEfficiencyConfig =
       rawPreventRepeatLargeRead !== undefined ||
       rawPreventRunawayCommand !== undefined ||
+      rawPreventInteractiveHang !== undefined ||
+      rawSecretGuard !== undefined ||
       rawColdCacheAlert !== undefined;
     const hasImmuneRuleModes = immuneRuleModes !== undefined;
     if (
@@ -3218,6 +3262,10 @@ export class UnixSocketServer implements IpcServerPort {
         ...(rawPreventRunawayCommand === undefined
           ? {}
           : { preventRunawayCommandEnabled: rawPreventRunawayCommand }),
+        ...(rawPreventInteractiveHang === undefined
+          ? {}
+          : { preventInteractiveHangEnabled: rawPreventInteractiveHang }),
+        ...(rawSecretGuard === undefined ? {} : { secretGuardEnabled: rawSecretGuard }),
         ...(rawColdCacheAlert === undefined
           ? {}
           : { coldCacheAlertEnabled: rawColdCacheAlert }),
@@ -6147,6 +6195,182 @@ export class UnixSocketServer implements IpcServerPort {
           requestType: 'context_policy_adopt_external',
           ok: false,
           detail: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private emitOtlpReceiverStatus(state: ClientState, status: OtlpReceiverStatus): void {
+    const msg: IpcServerMessage = {
+      type: 'otlp_receiver_status',
+      status,
+      ts: Date.now(),
+    };
+    this.write(state, msg);
+    let payload: string;
+    try {
+      payload = `${JSON.stringify(msg)}\n`;
+    } catch {
+      return;
+    }
+    for (const client of [...this.clients]) {
+      if (client === state || !client.subscribed) continue;
+      if (!this.writeRaw(client, payload)) {
+        this.dropClient(client);
+      }
+    }
+  }
+
+  private handleOtlpReceiverGet(state: ClientState): void {
+    const handler = this.handlers?.onOtlpReceiverGet;
+    if (handler === undefined) {
+      const fallback = this.handlers?.getOtlpReceiverStatus?.();
+      if (fallback !== undefined) {
+        this.write(state, {
+          type: 'otlp_receiver_status',
+          status: fallback,
+          ts: Date.now(),
+        });
+      } else {
+        this.write(state, {
+          type: 'error',
+          message: 'OTLP 接收器状态处理器未注册',
+          ts: Date.now(),
+        });
+      }
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((status) => {
+        const resolved = status ?? this.handlers?.getOtlpReceiverStatus?.();
+        if (resolved !== undefined) {
+          this.write(state, {
+            type: 'otlp_receiver_status',
+            status: resolved,
+            ts: Date.now(),
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'error',
+          message: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleOtlpReceiverConfig(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'otlp_receiver_config' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    let enabled: boolean | undefined;
+    if (raw.enabled !== undefined) {
+      if (typeof raw.enabled !== 'boolean') {
+        this.write(state, {
+          type: 'error',
+          message: 'otlp_receiver_config 参数 enabled 必须是布尔值',
+          ts: Date.now(),
+        });
+        return;
+      }
+      enabled = raw.enabled;
+    }
+
+    let port: number | undefined;
+    if (raw.port !== undefined) {
+      if (
+        typeof raw.port !== 'number' ||
+        !Number.isInteger(raw.port) ||
+        raw.port < 1024 ||
+        raw.port > 65535
+      ) {
+        this.write(state, {
+          type: 'error',
+          message: 'otlp_receiver_config 参数 port 必须是 1024..65535 之间的整数',
+          ts: Date.now(),
+        });
+        return;
+      }
+      port = raw.port;
+    }
+
+    const handler = this.handlers?.onOtlpReceiverConfig;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'OTLP 接收器配置处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const patch: OtlpReceiverConfigPatch = {
+      ...(enabled === undefined ? {} : { enabled }),
+      ...(port === undefined ? {} : { port }),
+    };
+
+    void Promise.resolve()
+      .then(() => handler(patch))
+      .then((status) => {
+        this.emitOtlpReceiverStatus(state, status);
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'error',
+          message: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleOtlpToolControl(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'otlp_tool_control' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    if (typeof raw.toolId !== 'string' || !OTLP_TOOL_ID_SET.has(raw.toolId)) {
+      this.write(state, {
+        type: 'error',
+        message: 'otlp_tool_control 参数 toolId 不受支持',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const toolId = raw.toolId as OtlpToolId;
+
+    if (raw.action !== 'install' && raw.action !== 'uninstall') {
+      this.write(state, {
+        type: 'error',
+        message: 'otlp_tool_control 参数 action 必须是 install 或 uninstall',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const action: OtlpToolControlAction = raw.action;
+
+    const handler = this.handlers?.onOtlpToolControl;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'OTLP 工具接入处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ toolId, action }))
+      .then((status) => {
+        this.emitOtlpReceiverStatus(state, status);
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'error',
+          message: error instanceof Error ? error.message : String(error),
           ts: Date.now(),
         });
       });

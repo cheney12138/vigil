@@ -66,6 +66,10 @@ async function setupIsolatedEnv(): Promise<IsolatedShadowEnv> {
 describe('immune-shadow-hook', () => {
   it('PreToolUse detects git commit --no-verify and @ts-ignore edits into temp trace.db without changing unified pipeline decision', async () => {
     const env = await setupIsolatedEnv();
+    persistGuardConfigFieldsSync(
+      { immuneRuleModes: { shadow_evidence_tamper: 'shadow' } },
+      env.homeDir,
+    );
     const store = createImmuneTraceStore({ dbPath: env.dbPath });
     const emptyPolicy: AgentPulsePolicy = {
       version: 1,

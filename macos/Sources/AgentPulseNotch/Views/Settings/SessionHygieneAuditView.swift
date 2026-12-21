@@ -294,7 +294,7 @@ struct SessionHygieneAuditView: View {
 
                         VigilSoftTag(
                             title: hostName,
-                            tint: AgentBrand(agentType: row.agent).accentColor,
+                            tint: AgentBrand.accentColor(for: row.agent),
                             fillOpacity: 0.12
                         )
 

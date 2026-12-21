@@ -411,9 +411,13 @@ function extractTerminatedBackgroundTaskId(content: string): string | undefined 
   return id !== undefined && id.length > 0 ? id : undefined;
 }
 
+function isCompactPrompt(text: string): boolean {
+  return /^\/compact(?:[ \t]+[^\n]*)?$/iu.test(text.trim());
+}
+
 function isNoisePrompt(text: string): boolean {
   if (text.length === 0) return true;
-  return /^\/compact$/u.test(text.trim());
+  return isCompactPrompt(text);
 }
 
 const AGY_IMAGE_URI_PATTERN = /\.(?:png|jpe?g|webp|gif|heic)(?:[?#].*)?$/iu;
@@ -615,6 +619,8 @@ export class AntigravityTranscriptParser {
   /** Billion-Context 等插件触发的 KV-Cache 保活心跳（Reply with OK only. → OK），绝不唤醒已结束会话或污染进度文案。 */
   private pendingKeepalivePing = false;
   private lastKeepaliveAt = 0;
+  /** 用户发出 `/compact` 后、对应 `CHECKPOINT` 落盘或被新步骤取代前正处于上下文压缩阶段。 */
+  private pendingCompaction = false;
 
   constructor(options?: AntigravityParserOptions) {
     this.options = options ?? {};
@@ -665,6 +671,16 @@ export class AntigravityTranscriptParser {
     if (this.lastKeepaliveAt <= 0) return false;
     const elapsed = nowMs - this.lastKeepaliveAt;
     return elapsed >= 0 && elapsed < 20_000;
+  }
+
+  /** 是否已观测到 `/compact` 指令且尚未落盘 `CHECKPOINT` 或进入新的真实步骤。 */
+  get isCompacting(): boolean {
+    return this.pendingCompaction;
+  }
+
+  /** 会话切回空闲时清理挂起压缩态，防止被取消的 `/compact` 泄漏到下一次正常对话。 */
+  clearPendingCompaction(): void {
+    this.pendingCompaction = false;
   }
 
   setKnownCwd(cwd: string): void {
@@ -831,8 +847,13 @@ export class AntigravityTranscriptParser {
         if (source !== 'USER_EXPLICIT') return { events, warnings };
         const text = cleanAgyUserContent(content);
         const imageCount = countAgyImageMedia(entry['media']);
+        if (isCompactPrompt(text)) {
+          this.pendingKeepalivePing = false;
+          this.lastKeepaliveAt = 0;
+          this.pendingCompaction = true;
+          return { events, warnings };
+        }
         if (imageCount === 0 && isNoisePrompt(text)) return { events, warnings };
-        if (imageCount > 0 && /^\/compact$/u.test(text.trim())) return { events, warnings };
         this.emitUserPrompt(
           stepBase,
           ts,
@@ -953,7 +974,9 @@ export class AntigravityTranscriptParser {
         }
         this.pendingKeepalivePing = false;
         this.lastKeepaliveAt = 0;
-        if (status === 'ERROR') {
+        this.pendingCompaction = false;
+        const normalizedStatus = status.trim().toUpperCase();
+        if (normalizedStatus === 'ERROR') {
           const rawErrorField = asString(entry['error']);
           const errText =
             rawErrorField !== undefined && rawErrorField.trim().length > 0
@@ -1024,15 +1047,26 @@ export class AntigravityTranscriptParser {
           return { events, warnings };
         }
 
-        if (content.trim().length === 0) return { events, warnings };
+        const trimmedContent = content.trim();
+        const hasText = trimmedContent.length > 0;
+        const isTerminalStatus =
+          normalizedStatus === 'DONE' ||
+          normalizedStatus === 'COMPLETED' ||
+          normalizedStatus === '';
+        const hasModelTelemetry =
+          thinkingLength > 0 || (outputTokens !== undefined && outputTokens > 0);
+        if (!hasText && (!isTerminalStatus || !hasModelTelemetry)) {
+          return { events, warnings };
+        }
         const note: AssistantNoteFact = {
           kind: 'assistant_note',
           id: this.uniqueId(`${stepBase}:note`),
           parentId: this.previousFactId,
           ts,
-          text: summarize(content, NOTE_TEXT_LIMIT),
-          hasThinking: thinking !== undefined && thinking.trim().length > 0,
+          text: hasText ? summarize(content, NOTE_TEXT_LIMIT) : '',
+          hasThinking: thinkingLength > 0,
           stopReason: 'stop',
+          toolCallCount: 0,
           ...(model === undefined ? {} : { model }),
           ...tokenUsageFields,
           ...noteHygieneFields,
@@ -1061,6 +1095,7 @@ export class AntigravityTranscriptParser {
         if (pending === undefined || pending.skipped || pending.callIds.length === 0) {
           return { events, warnings };
         }
+        this.pendingCompaction = false;
 
         // 后台任务尚未真正结束：挂到 backgroundTasks，保留 action_started 处于进行中状态，
         // 直到 SYSTEM_MESSAGE 报 `Task id "<id>" finished` 才发 action_finished。
@@ -1117,6 +1152,7 @@ export class AntigravityTranscriptParser {
       }
 
       case 'CHECKPOINT': {
+        this.pendingCompaction = false;
         let tokensBefore = asFiniteNumber(entry['tokens_before'] ?? entry['tokensBefore']);
         if (tokensBefore === undefined) {
           const inputTokens = asFiniteNumber(entry['input_tokens']);
@@ -1168,6 +1204,7 @@ export class AntigravityTranscriptParser {
         if (rawErr.trim().length === 0) {
           return { events, warnings };
         }
+        this.pendingCompaction = false;
         const errorNote: AssistantNoteFact = {
           kind: 'assistant_note',
           id: this.uniqueId(`${stepBase}:error`),
@@ -1706,6 +1743,7 @@ export class AntigravityTranscriptParser {
   ): void {
     this.pendingKeepalivePing = false;
     this.lastKeepaliveAt = 0;
+    this.pendingCompaction = false;
     const fact: UserPromptFact = {
       kind: 'user_prompt',
       id: this.uniqueId(`${stepBase}:prompt`),

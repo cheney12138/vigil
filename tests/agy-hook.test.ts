@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentPulsePolicy } from '@agentpulse/policy';
 
 import {
+  enqueueHeadlessSteeringSync,
   isAgyIslandQuestionReplyEnabledSync,
   persistGuardConfigFieldsSync,
 } from '../src/adapters/headless-steering/fs-steering-store.js';
@@ -22,6 +23,7 @@ import {
   defaultCliDistPath,
   extractQuestions,
   formatAnswersReason,
+  handleAgyPreInvocation,
   handleAgyPreToolUse,
   installAgyHook,
   isAgyHookInstalled,
@@ -30,7 +32,7 @@ import {
 } from '../src/app/agy-hook.js';
 import { buildVigilHookCommand, parseJsoncObject } from '../src/app/config-file-editor.js';
 import { LiveDaemon } from '../src/app/live-daemon.js';
-import { SessionEngine } from '../src/domain/index.js';
+import { SessionEngine, resolveWaveSteeringCapabilities } from '../src/domain/index.js';
 import type {
   InteractionQuestionItem,
   InteractionRequest,
@@ -1556,8 +1558,9 @@ describe('handleAgyPreToolUse BypassSandbox 去重', () => {
     expect(called).toBe(1);
   });
 
-  it('BypassSandbox: true 且开启内置高危拦截时同样退回 ask，避免双重弹窗', async () => {
+  it('BypassSandbox: true 且开启内置高危拦截时同样退回 ask，避免双重弹窗，并透传安全快照 beacon', async () => {
     let called = 0;
+    const sentBeacons: unknown[] = [];
     const decision = await handleAgyPreToolUse(
       {
         tool_name: 'run_command',
@@ -1570,6 +1573,9 @@ describe('handleAgyPreToolUse BypassSandbox 去重', () => {
       {
         policy: { version: 1, commandGuards: [], codeRules: [], deliveryContracts: [] },
         dangerousCommandGuardEnabled: true,
+        sendBeacon: (event) => {
+          sentBeacons.push(event);
+        },
         requestInteraction: async () => {
           called += 1;
           return { action: 'allow' };
@@ -1579,6 +1585,11 @@ describe('handleAgyPreToolUse BypassSandbox 去重', () => {
 
     expect(decision).toEqual({ decision: 'ask' });
     expect(called).toBe(0);
+    expect(sentBeacons).toHaveLength(1);
+    expect(sentBeacons[0]).toMatchObject({
+      kind: 'tool_start',
+      requiresSafetyCheckpoint: true,
+    });
   });
 });
 
@@ -1878,5 +1889,158 @@ describe('handleAgyPreToolUse 写文件工具 codeRules 硬拦截', () => {
     );
     expect(mcpPass).toEqual({ decision: 'ask' });
     expect(called).toBe(0);
+  });
+});
+
+// ============================================================================
+// Antigravity 无损 soft_inject 实时纠偏（PreInvocation）与能力矩阵
+// ============================================================================
+
+describe('Antigravity soft_inject steering via PreInvocation', () => {
+  it('resolveWaveSteeringCapabilities(antigravity / agy) 返回 canSoftInject=true 且 canHardBrake=true', () => {
+    expect(resolveWaveSteeringCapabilities('antigravity')).toEqual({
+      canSoftInject: true,
+      canHardBrake: true,
+    });
+    expect(resolveWaveSteeringCapabilities('AGY')).toEqual({
+      canSoftInject: true,
+      canHardBrake: true,
+    });
+  });
+
+  it('handleAgyPreInvocation 单次消费 soft_inject 并返回完整 PreInvocationHookResult，二次调用返回 {}', async () => {
+    const homeDir = await tempDir();
+    const repoDir = path.join(homeDir, 'repo');
+    await mkdir(repoDir, { recursive: true });
+    const steeringDir = path.join(homeDir, '.agentpulse', 'steering');
+    const sessionId = 'agy-soft-steer-1';
+    const nowMs = 1_700_000_000_000;
+
+    enqueueHeadlessSteeringSync({
+      cwd: repoDir,
+      sessionId,
+      mode: 'soft_inject',
+      message: '不要改数据库 schema，先补齐单元测试',
+      nowMs,
+      steeringDir,
+    });
+
+    const first = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoDir],
+      },
+      {
+        homeDir,
+        steeringDir,
+        now: () => nowMs + 1_000,
+      },
+    );
+
+    expect(Object.keys(first).sort()).toEqual(['injectSteps', 'terminationBehavior']);
+    expect(first.terminationBehavior).toBe('');
+    const injectSteps = first.injectSteps as Array<{
+      systemMessage?: { systemMessage?: string };
+    }>;
+    expect(injectSteps).toHaveLength(1);
+    const msg = injectSteps[0]?.systemMessage?.systemMessage ?? '';
+    expect(msg).toContain('【Vigil 人类实时纠偏】');
+    expect(msg).toContain('不要改数据库 schema，先补齐单元测试');
+
+    const second = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoDir],
+      },
+      {
+        homeDir,
+        steeringDir,
+        now: () => nowMs + 2_000,
+      },
+    );
+    expect(second).toEqual({});
+  });
+
+  it('handleAgyPreInvocation 绝不消费 hard_brake，留给 handleAgyPreToolUse 立即拦截工具调用', async () => {
+    const homeDir = await tempDir();
+    const repoDir = path.join(homeDir, 'repo');
+    await mkdir(repoDir, { recursive: true });
+    const steeringDir = path.join(homeDir, '.agentpulse', 'steering');
+    const sessionId = 'agy-hard-brake-1';
+    const nowMs = 1_700_000_100_000;
+
+    enqueueHeadlessSteeringSync({
+      cwd: repoDir,
+      sessionId,
+      mode: 'hard_brake',
+      message: '立即停止重构，先回滚',
+      nowMs,
+      steeringDir,
+    });
+
+    const preInvRes = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoDir],
+      },
+      {
+        homeDir,
+        steeringDir,
+        now: () => nowMs + 1_000,
+      },
+    );
+    expect(preInvRes).toEqual({});
+
+    const preToolRes = await handleAgyPreToolUse(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoDir],
+        toolCall: { name: 'run_command', args: { command: 'npm test' } },
+      },
+      {
+        homeDir,
+        steeringDir,
+        now: () => nowMs + 2_000,
+      },
+    );
+    expect(preToolRes.decision).toBe('deny');
+    if (preToolRes.decision !== 'deny') throw new Error('unreachable');
+    expect(preToolRes.reason).toContain('【Vigil 人类紧急叫停】');
+    expect(preToolRes.reason).toContain('立即停止重构，先回滚');
+  });
+
+  it('soft_inject 超长指令或并存避坑提醒时仍排在最前且不被截断', async () => {
+    const homeDir = await tempDir();
+    const repoDir = path.join(homeDir, 'repo');
+    await mkdir(repoDir, { recursive: true });
+    const steeringDir = path.join(homeDir, '.agentpulse', 'steering');
+    const sessionId = 'agy-long-steer-1';
+    const nowMs = 1_700_000_200_000;
+    const longText = `请严格保留现有导出签名：${'细节约束_'.repeat(300)}END_MARKER`;
+
+    enqueueHeadlessSteeringSync({
+      cwd: repoDir,
+      sessionId,
+      mode: 'soft_inject',
+      message: longText,
+      nowMs,
+      steeringDir,
+    });
+
+    const res = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoDir],
+      },
+      {
+        homeDir,
+        steeringDir,
+        now: () => nowMs + 1_000,
+      },
+    ) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+
+    const msg = res.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    expect(msg.startsWith('【Vigil 人类实时纠偏】')).toBe(true);
+    expect(msg).toContain('END_MARKER');
   });
 });

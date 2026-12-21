@@ -380,6 +380,9 @@ export function evaluateStopAttribution(
   }
 
   if (stopReason === 'stop' || stopReason === 'end_turn') {
+    if (lastNote.contentRedacted === true) {
+      return undefined;
+    }
     if (lastNote.text.trim().length > 0) {
       return undefined;
     }

@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { FsArtifactRegistry } from '../src/adapters/managed-artifacts/fs-artifact-registry.js';
 import {
   listExecutableSkillsSync,
+  listProjectExecutableSkillsSync,
   writeExecutableSkillSync,
 } from '../src/adapters/managed-artifacts/fs-executable-skill-store.js';
 import { FsHandbookStore } from '../src/adapters/managed-artifacts/fs-handbook-store.js';
@@ -614,29 +615,24 @@ describe('0-token behavior compiler (Policy 4-piece + workflow executable skills
     expect(existsSync(skill.scriptPath)).toBe(true);
     expect(statSync(skill.scriptPath).mode & 0o111).toBeGreaterThan(0);
 
-    // Project-scoped skill: links into <repoDir>/.agents/skills/ and detected installed project hosts (.claude, .pi)
-    // and excludes via .git/info/exclude without polluting global host skill roots
-    expect(
-      lstatSync(path.join(repoDir, '.agents', 'skills', skill.skillName)).isSymbolicLink(),
-    ).toBe(true);
-    expect(
-      lstatSync(path.join(repoDir, '.claude', 'skills', skill.skillName)).isSymbolicLink(),
-    ).toBe(true);
-    expect(
-      lstatSync(path.join(repoDir, '.pi', 'skills', skill.skillName)).isSymbolicLink(),
-    ).toBe(true);
+    // Project-scoped skill: lives solely in ~/.vigil/skills/ without polluting repo or global host skill roots
+    expect(existsSync(path.join(repoDir, '.agents'))).toBe(false);
+    expect(existsSync(path.join(repoDir, '.claude', 'skills', skill.skillName))).toBe(false);
+    expect(existsSync(path.join(repoDir, '.pi', 'skills', skill.skillName))).toBe(false);
     expect(existsSync(path.join(home, '.agents', 'skills', skill.skillName))).toBe(false);
     expect(existsSync(path.join(home, '.claude', 'skills', skill.skillName))).toBe(false);
     expect(existsSync(path.join(home, '.pi', 'agent', 'skills', skill.skillName))).toBe(false);
     expect(existsSync(path.join(home, '.workbuddy'))).toBe(false);
     expect(existsSync(path.join(repoDir, '.workbuddy'))).toBe(false);
+    expect(
+      listProjectExecutableSkillsSync(repoDir, { homeDir: home }).map((s) => s.slug),
+    ).toEqual([skill.slug]);
 
-    const gitExcludeContent = await readFile(path.join(repoDir, '.git', 'info', 'exclude'), 'utf8');
-    expect(gitExcludeContent).toContain('# vigil-managed-skills:start');
-    expect(gitExcludeContent).toContain('.agents/skills/vigil-*');
-    expect(gitExcludeContent).toContain('.claude/skills/vigil-*');
-    expect(gitExcludeContent).toContain('.pi/skills/vigil-*');
-    expect(gitExcludeContent).toContain('# vigil-managed-skills:end');
+    const gitExcludePath = path.join(repoDir, '.git', 'info', 'exclude');
+    if (existsSync(gitExcludePath)) {
+      const gitExcludeContent = await readFile(gitExcludePath, 'utf8');
+      expect(gitExcludeContent).not.toContain('# vigil-managed-skills');
+    }
 
     const gitStatus = execFileSync('git', ['status', '--porcelain'], {
       cwd: repoDir,

@@ -210,6 +210,52 @@ describe('PiLiveTailer — 首次加载', () => {
       await tailer.stop();
     }
   });
+
+  it('跳过 subagent-artifacts/*_transcript.jsonl 与独立 *_transcript.jsonl，仅尾随真实会话文件', async () => {
+    const root = await makeTmpDir();
+    await makeSessionFile(
+      root,
+      'subagent-artifacts',
+      '11111111-2222-3333-4444-555555555555_reviewer-local_0_transcript.jsonl',
+      toJsonl([userEntry('u1', null, 'phantom transcript')]),
+    );
+    await makeSessionFile(
+      root,
+      '--tmp-live-proj--',
+      '2026-01-01T10-00-00-000Z_worker_0_transcript.jsonl',
+      toJsonl([userEntry('u1', null, 'standalone transcript')]),
+    );
+    const mainFile = await makeSessionFile(
+      root,
+      '--tmp-live-proj--',
+      '2026-01-01T10-00-00-000Z_sess-real-main.jsonl',
+      toJsonl([header({ id: 'sess-real-main' }), userEntry('u1', null, '主会话')]),
+    );
+    const subagentDir = path.join('--tmp-live-proj--', 'run-0');
+    const subagentFile = await makeSessionFile(
+      root,
+      subagentDir,
+      'session.jsonl',
+      toJsonl([
+        header({ id: 'sess-real-subagent', parentSession: mainFile }),
+        userEntry('u1', null, '子代理会话'),
+      ]),
+    );
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new PiLiveTailer({ sessionsRoot: root, pollIntervalMs: POLL_MS });
+    await tailer.start((batch) => batches.push(batch));
+
+    try {
+      await sleep(80);
+      const sessionIds = batches.map((batch) => batch.sessionId).sort();
+      expect(sessionIds).toEqual(['sess-real-main', 'sess-real-subagent']);
+      const sourcePaths = batches.map((batch) => batch.sourcePath).sort();
+      expect(sourcePaths).toEqual([mainFile, subagentFile].sort());
+    } finally {
+      await tailer.stop();
+    }
+  });
 });
 
 // ============================================================================

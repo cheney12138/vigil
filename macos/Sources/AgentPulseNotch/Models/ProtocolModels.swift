@@ -4862,6 +4862,296 @@ public struct ContextPolicySnapshot: Codable, Sendable, Equatable {
     }
 }
 
+// ============================================================================
+// Local Loopback OTLP/HTTP Receiver Status (M9.1)
+// ============================================================================
+
+public enum OtlpReceiverState: String, Codable, Sendable, Equatable {
+    case listening = "listening"
+    case disabled = "disabled"
+    case portConflict = "port_conflict"
+    case error = "error"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = OtlpReceiverState(rawValue: raw) ?? .error
+    }
+}
+
+public struct OtlpAgentActivity: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { agentId }
+    public let agentId: String
+    public let displayName: String
+    public let eventCount: Int
+    public let sessionCount: Int
+    public let lastSeenAt: Double
+
+    public init(
+        agentId: String,
+        displayName: String,
+        eventCount: Int = 0,
+        sessionCount: Int = 0,
+        lastSeenAt: Double = 0
+    ) {
+        self.agentId = agentId
+        self.displayName = displayName
+        self.eventCount = eventCount
+        self.sessionCount = sessionCount
+        self.lastSeenAt = lastSeenAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case agentId, displayName, eventCount, sessionCount, lastSeenAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedAgentId = container.tolerant(String.self, forKey: .agentId) ?? ""
+        agentId = decodedAgentId
+        displayName = container.tolerant(String.self, forKey: .displayName)
+            ?? (decodedAgentId.isEmpty ? "Unknown Agent" : decodedAgentId)
+        eventCount = container.tolerant(Int.self, forKey: .eventCount) ?? 0
+        sessionCount = container.tolerant(Int.self, forKey: .sessionCount) ?? 0
+        lastSeenAt = container.tolerant(Double.self, forKey: .lastSeenAt) ?? 0
+    }
+}
+
+public enum OtlpToolIntegrationMechanism: String, Codable, Equatable, Sendable {
+    case configFile = "config_file"
+    case shellWrapper = "shell_wrapper"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = OtlpToolIntegrationMechanism(rawValue: raw) ?? .shellWrapper
+    }
+}
+
+public struct OtlpToolIntegrationStatus: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { toolId }
+    public let toolId: String
+    public let displayName: String
+    public let detectedOnDisk: Bool
+    public let installed: Bool
+    public let mechanism: OtlpToolIntegrationMechanism
+    public let configPath: String
+    public let configuredEndpoint: String?
+    public let externalEndpoint: String?
+    public let needsPortSync: Bool
+    public let restartHint: String?
+
+    public init(
+        toolId: String,
+        displayName: String,
+        detectedOnDisk: Bool = false,
+        installed: Bool = false,
+        mechanism: OtlpToolIntegrationMechanism = .shellWrapper,
+        configPath: String = "",
+        configuredEndpoint: String? = nil,
+        externalEndpoint: String? = nil,
+        needsPortSync: Bool = false,
+        restartHint: String? = nil
+    ) {
+        self.toolId = toolId
+        self.displayName = displayName
+        self.detectedOnDisk = detectedOnDisk
+        self.installed = installed
+        self.mechanism = mechanism
+        self.configPath = configPath
+        self.configuredEndpoint = configuredEndpoint
+        self.externalEndpoint = externalEndpoint
+        self.needsPortSync = needsPortSync
+        self.restartHint = restartHint
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case toolId, displayName, detectedOnDisk, installed, mechanism
+        case configPath, configuredEndpoint, externalEndpoint, needsPortSync, restartHint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedToolId = container.tolerant(String.self, forKey: .toolId) ?? ""
+        toolId = decodedToolId
+        displayName = container.tolerant(String.self, forKey: .displayName)
+            ?? (decodedToolId.isEmpty ? "Unknown Tool" : decodedToolId)
+        detectedOnDisk = container.tolerant(Bool.self, forKey: .detectedOnDisk) ?? false
+        installed = container.tolerant(Bool.self, forKey: .installed) ?? false
+        mechanism = container.tolerant(OtlpToolIntegrationMechanism.self, forKey: .mechanism) ?? .shellWrapper
+        configPath = container.tolerant(String.self, forKey: .configPath) ?? ""
+        configuredEndpoint = container.tolerant(String.self, forKey: .configuredEndpoint)
+        externalEndpoint = container.tolerant(String.self, forKey: .externalEndpoint)
+        needsPortSync = container.tolerant(Bool.self, forKey: .needsPortSync) ?? false
+        restartHint = container.tolerant(String.self, forKey: .restartHint)
+    }
+}
+
+public struct OtlpReceiverStatus: Codable, Equatable, Sendable {
+    public static let defaultHost: String = "127.0.0.1"
+    public static let defaultPort: Int = 12138
+
+    public let enabled: Bool
+    public let state: OtlpReceiverState
+    public let host: String
+    public let port: Int
+    public let boundPort: Int?
+    public let endpoint: String
+    public let protocols: [String]
+    public let acceptedRequests: Int
+    public let processedEvents: Int
+    public let deduplicatedBatches: Int
+    public let lastEventAt: Double?
+    public let activeAgents: [OtlpAgentActivity]
+    public let integrations: [OtlpToolIntegrationStatus]
+    public let errorMessage: String?
+
+    public init(
+        enabled: Bool = false,
+        state: OtlpReceiverState = .disabled,
+        host: String = OtlpReceiverStatus.defaultHost,
+        port: Int = OtlpReceiverStatus.defaultPort,
+        boundPort: Int? = nil,
+        endpoint: String? = nil,
+        protocols: [String] = ["http/json", "http/protobuf"],
+        acceptedRequests: Int = 0,
+        processedEvents: Int = 0,
+        deduplicatedBatches: Int = 0,
+        lastEventAt: Double? = nil,
+        activeAgents: [OtlpAgentActivity] = [],
+        integrations: [OtlpToolIntegrationStatus] = [],
+        errorMessage: String? = nil
+    ) {
+        self.enabled = enabled
+        self.state = state
+        self.host = host
+        self.port = port
+        self.boundPort = boundPort
+        let effectivePort = boundPort ?? port
+        self.endpoint = endpoint ?? "http://\(host):\(effectivePort)"
+        self.protocols = protocols
+        self.acceptedRequests = acceptedRequests
+        self.processedEvents = processedEvents
+        self.deduplicatedBatches = deduplicatedBatches
+        self.lastEventAt = lastEventAt
+        self.activeAgents = activeAgents
+        self.integrations = integrations
+        self.errorMessage = errorMessage
+    }
+
+    public static var placeholderDisabled: OtlpReceiverStatus {
+        OtlpReceiverStatus(
+            enabled: false,
+            state: .disabled,
+            host: defaultHost,
+            port: defaultPort,
+            boundPort: nil,
+            endpoint: "http://\(defaultHost):\(defaultPort)",
+            protocols: ["http/json", "http/protobuf"]
+        )
+    }
+
+    public static var defaultPreview: OtlpReceiverStatus {
+        OtlpReceiverStatus(
+            enabled: true,
+            state: .listening,
+            host: defaultHost,
+            port: defaultPort,
+            boundPort: defaultPort,
+            endpoint: "http://\(defaultHost):\(defaultPort)",
+            protocols: ["http/json", "http/protobuf"],
+            acceptedRequests: 12,
+            processedEvents: 48,
+            deduplicatedBatches: 3,
+            lastEventAt: 1_797_574_000_000,
+            activeAgents: [
+                OtlpAgentActivity(
+                    agentId: "qwen-code",
+                    displayName: "Qwen Code",
+                    eventCount: 28,
+                    sessionCount: 2,
+                    lastSeenAt: 1_797_574_000_000
+                ),
+                OtlpAgentActivity(
+                    agentId: "opencode",
+                    displayName: "OpenCode",
+                    eventCount: 20,
+                    sessionCount: 1,
+                    lastSeenAt: 1_797_573_980_000
+                ),
+            ],
+            integrations: [
+                OtlpToolIntegrationStatus(
+                    toolId: "qwen-code",
+                    displayName: "Qwen Code",
+                    detectedOnDisk: true,
+                    installed: true,
+                    mechanism: .configFile,
+                    configPath: "~/.qwen/settings.json",
+                    configuredEndpoint: "http://127.0.0.1:12138",
+                    externalEndpoint: nil,
+                    needsPortSync: false,
+                    restartHint: "重开 qwen 会话生效"
+                ),
+                OtlpToolIntegrationStatus(
+                    toolId: "opencode",
+                    displayName: "OpenCode",
+                    detectedOnDisk: true,
+                    installed: false,
+                    mechanism: .shellWrapper,
+                    configPath: "~/.vigil/bin/opencode",
+                    configuredEndpoint: nil,
+                    externalEndpoint: nil,
+                    needsPortSync: false,
+                    restartHint: "确保 ~/.vigil/bin 位于 PATH 前列"
+                ),
+                OtlpToolIntegrationStatus(
+                    toolId: "goose",
+                    displayName: "Goose",
+                    detectedOnDisk: false,
+                    installed: false,
+                    mechanism: .shellWrapper,
+                    configPath: "~/.vigil/bin/goose",
+                    configuredEndpoint: nil,
+                    externalEndpoint: nil,
+                    needsPortSync: false,
+                    restartHint: "确保 ~/.vigil/bin 位于 PATH 前列"
+                ),
+            ]
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, state, host, port, boundPort, endpoint, protocols
+        case acceptedRequests, processedEvents, deduplicatedBatches, lastEventAt
+        case activeAgents, integrations, errorMessage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedEnabled = container.tolerant(Bool.self, forKey: .enabled) ?? false
+        enabled = decodedEnabled
+        state = container.tolerant(OtlpReceiverState.self, forKey: .state)
+            ?? (decodedEnabled ? .listening : .disabled)
+        let decodedHost = container.tolerant(String.self, forKey: .host) ?? Self.defaultHost
+        host = decodedHost
+        let decodedPort = container.tolerant(Int.self, forKey: .port) ?? Self.defaultPort
+        port = decodedPort
+        let decodedBoundPort = container.tolerant(Int.self, forKey: .boundPort)
+        boundPort = decodedBoundPort
+        let effectivePort = decodedBoundPort ?? decodedPort
+        endpoint = container.tolerant(String.self, forKey: .endpoint)
+            ?? "http://\(decodedHost):\(effectivePort)"
+        let decodedProtocols = container.lossyArray(String.self, forKey: .protocols)
+        protocols = decodedProtocols.isEmpty ? ["http/json", "http/protobuf"] : decodedProtocols
+        acceptedRequests = container.tolerant(Int.self, forKey: .acceptedRequests) ?? 0
+        processedEvents = container.tolerant(Int.self, forKey: .processedEvents) ?? 0
+        deduplicatedBatches = container.tolerant(Int.self, forKey: .deduplicatedBatches) ?? 0
+        lastEventAt = container.tolerant(Double.self, forKey: .lastEventAt)
+        activeAgents = container.lossyArray(OtlpAgentActivity.self, forKey: .activeAgents)
+        integrations = container.lossyArray(OtlpToolIntegrationStatus.self, forKey: .integrations)
+        errorMessage = container.tolerant(String.self, forKey: .errorMessage)
+    }
+}
+
 /// 一轮「任务波次」：单轮任务，或一个主 Agent 并行派发的一组子任务。
 public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let id: String
@@ -4955,6 +5245,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let topology: AgentTopologyTree?
     /// 回合收尾自动整理上下文的减负回执（仅投影渲染，旧版 daemon 不发 → nil）。
     public let autoCompactReceipt: AutoCompactReceipt?
+    /// M10.2: 跨 Worktree / 跨 Agent 导出接口契约破坏性变更冲突列表。旧版 daemon 不发 → nil。
+    public let contractConflicts: [ContractConflictDetail]?
 
     private enum CodingKeys: String, CodingKey {
         case id, mode, title, summary, decisionNote, userPrompt, agentTypes, orchestratorAgentType
@@ -4968,7 +5260,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         case fileConflicts, handoffSummary, policyViolations, historicalTrap, stopAttribution
         case externalTask, liveTelemetry, sessionHygiene, silentRisk, checkpoint
         case executionSurface, pendingHeadlessSteering, steeringCapabilities, worktreeMeta
-        case siblingWorktreeOverlaps, primarySourcePath, topology, autoCompactReceipt
+        case siblingWorktreeOverlaps, primarySourcePath, topology, autoCompactReceipt, contractConflicts
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -5044,6 +5336,12 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         primarySourcePath = container.tolerant(String.self, forKey: .primarySourcePath)
         topology = container.tolerant(AgentTopologyTree.self, forKey: .topology)
         autoCompactReceipt = container.tolerant(AutoCompactReceipt.self, forKey: .autoCompactReceipt)
+        if let decodedConflicts = container.lossyOptionalArray(ContractConflictDetail.self, forKey: .contractConflicts),
+           !decodedConflicts.isEmpty {
+            contractConflicts = decodedConflicts
+        } else {
+            contractConflicts = nil
+        }
     }
 
     public var isHeadlessOrchestrated: Bool {
@@ -5217,7 +5515,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             siblingWorktreeOverlaps: siblingWorktreeOverlaps,
             primarySourcePath: primarySourcePath,
             topology: topology,
-            autoCompactReceipt: autoCompactReceipt
+            autoCompactReceipt: autoCompactReceipt,
+            contractConflicts: contractConflicts
         )
     }
 
@@ -5279,7 +5578,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         siblingWorktreeOverlaps: [SiblingWorktreeOverlap]? = nil,
         primarySourcePath: String? = nil,
         topology: AgentTopologyTree? = nil,
-        autoCompactReceipt: AutoCompactReceipt? = nil
+        autoCompactReceipt: AutoCompactReceipt? = nil,
+        contractConflicts: [ContractConflictDetail]? = nil
     ) {
         self.id = id
         self.mode = mode
@@ -5339,6 +5639,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         self.primarySourcePath = primarySourcePath
         self.topology = topology
         self.autoCompactReceipt = autoCompactReceipt
+        self.contractConflicts = contractConflicts
     }
 }
 
@@ -5713,6 +6014,101 @@ public struct SiblingWorktreeOverlap: Codable, Equatable, Sendable, Identifiable
     }
 }
 
+/// M10.2: 跨 Worktree / 跨 Agent 导出接口契约破坏性变更冲突明细（0-Token AST 静态分析）。
+public struct ContractConflictDetail: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let producerFilePath: String
+    public let producerFileName: String
+    public let symbolName: String
+    /// "symbol_removed" | "required_param_added" | "param_count_changed" | "member_removed" | "member_made_required"
+    public let kind: String
+    public let signatureDelta: String
+    public let consumerFilePath: String
+    public let consumerFileName: String
+    public let consumerLine: Int?
+    public let siblingWorkspaceId: String?
+    public let siblingWorkspaceName: String?
+    public let siblingBranch: String?
+    public let producerAgentLabel: String?
+    public let consumerAgentLabel: String?
+    public let syncPrompt: String
+
+    public init(
+        id: String = UUID().uuidString,
+        producerFilePath: String,
+        producerFileName: String = "",
+        symbolName: String,
+        kind: String,
+        signatureDelta: String,
+        consumerFilePath: String,
+        consumerFileName: String = "",
+        consumerLine: Int? = nil,
+        siblingWorkspaceId: String? = nil,
+        siblingWorkspaceName: String? = nil,
+        siblingBranch: String? = nil,
+        producerAgentLabel: String? = nil,
+        consumerAgentLabel: String? = nil,
+        syncPrompt: String = ""
+    ) {
+        self.id = id
+        self.producerFilePath = producerFilePath
+        self.producerFileName = producerFileName.isEmpty
+            ? (producerFilePath as NSString).lastPathComponent
+            : producerFileName
+        self.symbolName = symbolName
+        self.kind = kind
+        self.signatureDelta = signatureDelta
+        self.consumerFilePath = consumerFilePath
+        self.consumerFileName = consumerFileName.isEmpty
+            ? (consumerFilePath as NSString).lastPathComponent
+            : consumerFileName
+        self.consumerLine = consumerLine
+        self.siblingWorkspaceId = siblingWorkspaceId
+        self.siblingWorkspaceName = siblingWorkspaceName
+        self.siblingBranch = siblingBranch
+        self.producerAgentLabel = producerAgentLabel
+        self.consumerAgentLabel = consumerAgentLabel
+        self.syncPrompt = syncPrompt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, producerFilePath, producerFileName, symbolName, kind, signatureDelta
+        case consumerFilePath, consumerFileName, consumerLine
+        case siblingWorkspaceId, siblingWorkspaceName, siblingBranch
+        case producerAgentLabel, consumerAgentLabel, syncPrompt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedProducerPath = container.tolerant(String.self, forKey: .producerFilePath) ?? ""
+        producerFilePath = decodedProducerPath
+        let decodedProducerName = container.tolerant(String.self, forKey: .producerFileName) ?? ""
+        producerFileName = decodedProducerName.isEmpty
+            ? (decodedProducerPath as NSString).lastPathComponent
+            : decodedProducerName
+        symbolName = container.tolerant(String.self, forKey: .symbolName) ?? ""
+        kind = container.tolerant(String.self, forKey: .kind) ?? ""
+        signatureDelta = container.tolerant(String.self, forKey: .signatureDelta) ?? ""
+        let decodedConsumerPath = container.tolerant(String.self, forKey: .consumerFilePath) ?? ""
+        consumerFilePath = decodedConsumerPath
+        let decodedConsumerName = container.tolerant(String.self, forKey: .consumerFileName) ?? ""
+        consumerFileName = decodedConsumerName.isEmpty
+            ? (decodedConsumerPath as NSString).lastPathComponent
+            : decodedConsumerName
+        consumerLine = container.tolerant(Int.self, forKey: .consumerLine)
+        siblingWorkspaceId = container.tolerant(String.self, forKey: .siblingWorkspaceId)
+        siblingWorkspaceName = container.tolerant(String.self, forKey: .siblingWorkspaceName)
+        siblingBranch = container.tolerant(String.self, forKey: .siblingBranch)
+        producerAgentLabel = container.tolerant(String.self, forKey: .producerAgentLabel)
+        consumerAgentLabel = container.tolerant(String.self, forKey: .consumerAgentLabel)
+        syncPrompt = container.tolerant(String.self, forKey: .syncPrompt) ?? ""
+        let decodedId = container.tolerant(String.self, forKey: .id) ?? ""
+        id = decodedId.isEmpty
+            ? "\(decodedProducerPath)::\(symbolName)::\(decodedConsumerPath)::\(consumerLine ?? 0)"
+            : decodedId
+    }
+}
+
 /// Phase 6B: Worktree 相对基线的差异摘要。
 public struct WorktreeDiffSummary: Codable, Equatable, Sendable {
     public let worktreePath: String
@@ -5852,6 +6248,8 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
     public let ownership: ExternalTaskOwnership?
     /// 外部任务归属人展示名。旧版 daemon 不发 → nil。
     public let ownerName: String?
+    /// M10.2: 跨 Worktree / 跨 Agent 导出接口契约破坏性变更冲突列表。旧版 daemon 不发 → nil。
+    public let contractConflicts: [ContractConflictDetail]?
 
     public init(
         id: String,
@@ -5875,7 +6273,8 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         worktreeMeta: WorktreeMeta? = nil,
         siblingWorktreeOverlaps: [SiblingWorktreeOverlap]? = nil,
         ownership: ExternalTaskOwnership? = nil,
-        ownerName: String? = nil
+        ownerName: String? = nil,
+        contractConflicts: [ContractConflictDetail]? = nil
     ) {
         self.id = id
         self.projectName = projectName
@@ -5899,6 +6298,7 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         self.siblingWorktreeOverlaps = siblingWorktreeOverlaps
         self.ownership = ownership
         self.ownerName = ownerName
+        self.contractConflicts = contractConflicts
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -5906,7 +6306,7 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         case totalSessionCount, health, lastActivityAt, headline, waves, steeringGuidance
         case activeAlertBanner, fileConflicts, activeConflictPrompt, gitSummary
         case externalTaskRequirement, worktreeMeta, siblingWorktreeOverlaps
-        case ownership, ownerName
+        case ownership, ownerName, contractConflicts
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -5941,6 +6341,12 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         siblingWorktreeOverlaps = container.lossyOptionalArray(SiblingWorktreeOverlap.self, forKey: .siblingWorktreeOverlaps)
         ownership = container.tolerant(ExternalTaskOwnership.self, forKey: .ownership)
         ownerName = container.tolerant(String.self, forKey: .ownerName)
+        if let decodedConflicts = container.lossyOptionalArray(ContractConflictDetail.self, forKey: .contractConflicts),
+           !decodedConflicts.isEmpty {
+            contractConflicts = decodedConflicts
+        } else {
+            contractConflicts = nil
+        }
     }
 
     public static func isExternalTaskWorkspaceId(_ id: String) -> Bool {
@@ -8179,7 +8585,7 @@ public struct DistillPolicyConfig: Codable, Sendable, Equatable {
         "real_env_trap": true,
         "l1_violation_upgrade": true,
         "semantic_correction": true,
-        "workflow_skill": true,
+        "workflow_skill": false,
     ]
 
     public static let `default` = DistillPolicyConfig()
@@ -8205,7 +8611,7 @@ public struct DistillPolicyConfig: Codable, Sendable, Equatable {
         liveStripEnabled: Bool = true,
         idleSemanticBudgetPerDay: Int = 15,
         autoDeliveryContractsEnabled: Bool = false,
-        autoL2ScriptsEnabled: Bool = true
+        autoL2ScriptsEnabled: Bool = false
     ) {
         self.engineVersion = engineVersion
         self.strictness = strictness
@@ -8221,7 +8627,7 @@ public struct DistillPolicyConfig: Codable, Sendable, Equatable {
         engineVersion = container.tolerant(Int.self, forKey: .engineVersion) ?? 2
         strictness = container.tolerant(String.self, forKey: .strictness) ?? "strict"
         let decodedDetectors = container.tolerant([String: Bool].self, forKey: .enabledDetectors) ?? [:]
-        let decodedAutoL2Scripts = container.tolerant(Bool.self, forKey: .autoL2ScriptsEnabled) ?? true
+        let decodedAutoL2Scripts = container.tolerant(Bool.self, forKey: .autoL2ScriptsEnabled) ?? false
         var merged = Self.defaultEnabledDetectors.merging(decodedDetectors) { _, new in new }
         if decodedDetectors["workflow_skill"] == nil {
             merged["workflow_skill"] = decodedAutoL2Scripts
@@ -11177,6 +11583,9 @@ public struct EfficiencyGuardScorecard: Codable, Sendable, Equatable {
     public let estimatedSavedTokens: Int
     public let estimatedSavedMinutes: Double
     public let recentHits: [EfficiencyGuardHitItem]
+    public let interactiveHangIntercepts: Int
+    public let secretGuardIntercepts: Int
+    public let worktreeClobberIntercepts: Int
 
     public init(
         totalIntercepts: Int = 0,
@@ -11187,7 +11596,10 @@ public struct EfficiencyGuardScorecard: Codable, Sendable, Equatable {
         savedReadBytes: Int = 0,
         estimatedSavedTokens: Int = 0,
         estimatedSavedMinutes: Double = 0,
-        recentHits: [EfficiencyGuardHitItem] = []
+        recentHits: [EfficiencyGuardHitItem] = [],
+        interactiveHangIntercepts: Int = 0,
+        secretGuardIntercepts: Int = 0,
+        worktreeClobberIntercepts: Int = 0
     ) {
         self.totalIntercepts = totalIntercepts
         self.repeatLargeReadIntercepts = repeatLargeReadIntercepts
@@ -11198,12 +11610,16 @@ public struct EfficiencyGuardScorecard: Codable, Sendable, Equatable {
         self.estimatedSavedTokens = estimatedSavedTokens
         self.estimatedSavedMinutes = estimatedSavedMinutes
         self.recentHits = recentHits
+        self.interactiveHangIntercepts = interactiveHangIntercepts
+        self.secretGuardIntercepts = secretGuardIntercepts
+        self.worktreeClobberIntercepts = worktreeClobberIntercepts
     }
 
     private enum CodingKeys: String, CodingKey {
         case totalIntercepts, repeatLargeReadIntercepts, runawayCommandIntercepts
         case errorLoopBrakeIntercepts, coldCacheHandoffCount
         case savedReadBytes, estimatedSavedTokens, estimatedSavedMinutes, recentHits
+        case interactiveHangIntercepts, secretGuardIntercepts, worktreeClobberIntercepts
     }
 
     public init(from decoder: Decoder) throws {
@@ -11217,6 +11633,9 @@ public struct EfficiencyGuardScorecard: Codable, Sendable, Equatable {
         estimatedSavedTokens = container.tolerant(Int.self, forKey: .estimatedSavedTokens) ?? 0
         estimatedSavedMinutes = container.tolerant(Double.self, forKey: .estimatedSavedMinutes) ?? 0
         recentHits = container.tolerant([EfficiencyGuardHitItem].self, forKey: .recentHits) ?? []
+        interactiveHangIntercepts = container.tolerant(Int.self, forKey: .interactiveHangIntercepts) ?? 0
+        secretGuardIntercepts = container.tolerant(Int.self, forKey: .secretGuardIntercepts) ?? 0
+        worktreeClobberIntercepts = container.tolerant(Int.self, forKey: .worktreeClobberIntercepts) ?? 0
     }
 }
 
@@ -12925,9 +13344,9 @@ public enum GraduatableImmuneRuleId: String, Codable, Hashable, CaseIterable, Se
 
     public var displayTitle: String {
         switch self {
-        case .shadowLoopBreaker: return "重复报错止损"
-        case .shadowUnverifiedStop: return "未测完拦截"
-        case .shadowEvidenceTamper: return "危险改动确认"
+        case .shadowLoopBreaker: return "重复报错死循环刹车"
+        case .shadowUnverifiedStop: return "未跑验证禁止收工"
+        case .shadowEvidenceTamper: return "防作弊与裁判防篡改"
         }
     }
 }
@@ -12954,7 +13373,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
     public init(
         shadowLoopBreaker: ImmuneRuleExecutionMode = .softBlock,
         shadowUnverifiedStop: ImmuneRuleExecutionMode = .shadow,
-        shadowEvidenceTamper: ImmuneRuleExecutionMode = .shadow
+        shadowEvidenceTamper: ImmuneRuleExecutionMode = .softBlock
     ) {
         self.shadowLoopBreaker = shadowLoopBreaker
         self.shadowUnverifiedStop = shadowUnverifiedStop
@@ -12965,7 +13384,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         shadowLoopBreaker = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowLoopBreaker) ?? .softBlock
         shadowUnverifiedStop = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowUnverifiedStop) ?? .shadow
-        shadowEvidenceTamper = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowEvidenceTamper) ?? .shadow
+        shadowEvidenceTamper = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowEvidenceTamper) ?? .softBlock
     }
 
     public init(fromWireObject dict: [String: Any]) {
@@ -12979,7 +13398,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
         self.init(
             shadowLoopBreaker: mode(for: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue, fallback: .softBlock),
             shadowUnverifiedStop: mode(for: GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue, fallback: .shadow),
-            shadowEvidenceTamper: mode(for: GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .shadow)
+            shadowEvidenceTamper: mode(for: GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .softBlock)
         )
     }
 
@@ -13147,6 +13566,7 @@ public enum IpcServerMessage: Sendable, Equatable {
         distilledObservability: DistilledObservabilitySnapshot? = nil,
         projectRetrospective: ProjectRetrospectiveSnapshot? = nil,
         contextPolicy: ContextPolicySnapshot? = nil,
+        otlpReceiver: OtlpReceiverStatus? = nil,
         ts: Double
     )
     case sessionUpdate(
@@ -13328,6 +13748,8 @@ public enum IpcServerMessage: Sendable, Equatable {
     )
     /// 上下文容量与自动整理策略快照。
     case contextPolicySnapshot(ContextPolicySnapshot)
+    /// 本地 Loopback OTLP/HTTP 通用接收器状态回执（M9.1）。
+    case otlpReceiverStatus(status: OtlpReceiverStatus, ts: Double)
 }
 
 extension IpcServerMessage: Decodable {
@@ -13337,7 +13759,7 @@ extension IpcServerMessage: Decodable {
         case assetCandidates, lastDecision, agentSources, lastResult
         case rejectedCandidates, distillPolicy, migrationNotice
         case legacyAuditFindings, idleBudgetStatus, liveDistillPrompts, unreadCandidateCount, unreadCandidateIds
-        case distilledObservability, projectRetrospective, contextPolicy
+        case distilledObservability, projectRetrospective, contextPolicy, otlpReceiver, status
         case candidateId, review, error
         case harnessWorkshop, workshop
         case managedArtifacts, snapshot, lastActionMessage, lastActionOk, lastAdoptedAssetId
@@ -13368,6 +13790,7 @@ extension IpcServerMessage: Decodable {
             let distilledObservability = (try? container.decodeIfPresent(DistilledObservabilitySnapshot.self, forKey: .distilledObservability)) ?? nil
             let projectRetrospective = container.tolerant(ProjectRetrospectiveSnapshot.self, forKey: .projectRetrospective)
             let contextPolicy = container.tolerant(ContextPolicySnapshot.self, forKey: .contextPolicy)
+            let otlpReceiver = container.tolerant(OtlpReceiverStatus.self, forKey: .otlpReceiver)
             // Note: TS `snapshot` may also carry optional `assetCandidates` and `llmConfig`
             // (already pushed via dedicated `asset_candidates_update` / `llm_config_snapshot` messages).
             self = .snapshot(
@@ -13383,6 +13806,7 @@ extension IpcServerMessage: Decodable {
                 distilledObservability: distilledObservability,
                 projectRetrospective: projectRetrospective,
                 contextPolicy: contextPolicy,
+                otlpReceiver: otlpReceiver,
                 ts: ts
             )
         case "session_update":
@@ -13711,6 +14135,10 @@ extension IpcServerMessage: Decodable {
             let snapshot = container.tolerant(ContextPolicySnapshot.self, forKey: .snapshot)
                 ?? ContextPolicySnapshot()
             self = .contextPolicySnapshot(snapshot)
+        case "otlp_receiver_status":
+            let status = container.tolerant(OtlpReceiverStatus.self, forKey: .status)
+                ?? OtlpReceiverStatus.placeholderDisabled
+            self = .otlpReceiverStatus(status: status, ts: ts)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -13772,6 +14200,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         headlessGitGuardEnabled: Bool? = nil,
         preventRepeatLargeReadEnabled: Bool? = nil,
         preventRunawayCommandEnabled: Bool? = nil,
+        preventInteractiveHangEnabled: Bool? = nil,
+        secretGuardEnabled: Bool? = nil,
         coldCacheAlertEnabled: Bool? = nil,
         agyIslandQuestionReplyEnabled: Bool? = nil,
         immuneRuleModes: [String: String]? = nil
@@ -14001,6 +14431,12 @@ public enum IpcClientMessage: Sendable, Encodable {
     case contextPolicyResetAgent(sourceId: String)
     /// 保留指定工具的外部手动修改值并重新对齐状态。
     case contextPolicyAdoptExternal(sourceId: String)
+    /// 查询本地 Loopback OTLP/HTTP 接收器状态。
+    case otlpReceiverGet
+    /// 更新本地 Loopback OTLP/HTTP 接收器开关或端口。
+    case otlpReceiverConfig(enabled: Bool? = nil, port: Int? = nil)
+    /// 一键安装或卸载长尾 OTLP 工具接入。
+    case otlpToolControl(toolId: String, action: String)
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -14008,7 +14444,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case candidateId, force, instruction, currentTitle, currentDraft, currentExportKind
         case requestId, config, target
         case enabled, dangerousCommandGuardEnabled, headlessGitGuardEnabled
-        case preventRepeatLargeReadEnabled, preventRunawayCommandEnabled, coldCacheAlertEnabled
+        case preventRepeatLargeReadEnabled, preventRunawayCommandEnabled, preventInteractiveHangEnabled, secretGuardEnabled, coldCacheAlertEnabled
         case agyIslandQuestionReplyEnabled, immuneRuleModes
         case ruleKey, clearAll
         case cwd, waveId, checkpointId, compareToCheckpointId, filePaths, allowPeerOverlap
@@ -14029,6 +14465,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case windowDays, sinceDays
         case turns, durationMs, contextFillRatio
         case sourceId, preset, forceTakeover
+        case port, toolId
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -14101,6 +14538,8 @@ public enum IpcClientMessage: Sendable, Encodable {
             headlessGitGuardEnabled,
             preventRepeatLargeReadEnabled,
             preventRunawayCommandEnabled,
+            preventInteractiveHangEnabled,
+            secretGuardEnabled,
             coldCacheAlertEnabled,
             agyIslandQuestionReplyEnabled,
             immuneRuleModes
@@ -14111,6 +14550,8 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(headlessGitGuardEnabled, forKey: .headlessGitGuardEnabled)
             try container.encodeIfPresent(preventRepeatLargeReadEnabled, forKey: .preventRepeatLargeReadEnabled)
             try container.encodeIfPresent(preventRunawayCommandEnabled, forKey: .preventRunawayCommandEnabled)
+            try container.encodeIfPresent(preventInteractiveHangEnabled, forKey: .preventInteractiveHangEnabled)
+            try container.encodeIfPresent(secretGuardEnabled, forKey: .secretGuardEnabled)
             try container.encodeIfPresent(coldCacheAlertEnabled, forKey: .coldCacheAlertEnabled)
             try container.encodeIfPresent(agyIslandQuestionReplyEnabled, forKey: .agyIslandQuestionReplyEnabled)
             try container.encodeIfPresent(immuneRuleModes, forKey: .immuneRuleModes)
@@ -14425,6 +14866,16 @@ public enum IpcClientMessage: Sendable, Encodable {
         case let .contextPolicyAdoptExternal(sourceId):
             try container.encode("context_policy_adopt_external", forKey: .type)
             try container.encode(sourceId, forKey: .sourceId)
+        case .otlpReceiverGet:
+            try container.encode("otlp_receiver_get", forKey: .type)
+        case let .otlpReceiverConfig(enabled, port):
+            try container.encode("otlp_receiver_config", forKey: .type)
+            try container.encodeIfPresent(enabled, forKey: .enabled)
+            try container.encodeIfPresent(port, forKey: .port)
+        case let .otlpToolControl(toolId, action):
+            try container.encode("otlp_tool_control", forKey: .type)
+            try container.encode(toolId, forKey: .toolId)
+            try container.encode(action, forKey: .action)
         }
     }
 }

@@ -351,6 +351,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
             "ExperienceDistillView.swift",
             "DistilledObservabilityView.swift",
             "ManagedArtifactsView.swift",
+            "HarnessWorkshopView.swift",
         ]
 
         let forbiddenModifiers = [
@@ -1076,7 +1077,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
         }
         """
         let snapshotMessage = try JSONDecoder().decode(IpcServerMessage.self, from: Data(snapshotJson.utf8))
-        guard case let .snapshot(_, _, _, _, _, _, _, _, _, decodedSnapObs, _, _, _) = snapshotMessage else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, _, decodedSnapObs, _, _, _, _) = snapshotMessage else {
             return XCTFail("Expected .snapshot")
         }
         let snapObs = try XCTUnwrap(decodedSnapObs)
@@ -1177,22 +1178,25 @@ final class DistillationV2SettingsUITests: XCTestCase {
         XCTAssertEqual(ExperienceCapabilityFilter.skill.title, "快捷脚本")
         XCTAssertEqual(ExperienceCapabilityFilter.skill.dotColor, PulsePalette.sky)
 
-        XCTAssertTrue(DistillPolicyConfig.default.autoL2ScriptsEnabled)
-        XCTAssertEqual(DistillPolicyConfig.defaultEnabledDetectors["workflow_skill"], true)
+        XCTAssertFalse(DistillPolicyConfig.default.autoL2ScriptsEnabled)
+        XCTAssertEqual(DistillPolicyConfig.defaultEnabledDetectors["workflow_skill"], false)
         XCTAssertTrue(DistillPolicyConfig.allDetectorIds.contains("workflow_skill"))
         XCTAssertEqual(DistillPolicyConfig.allDetectorIds.count, 6)
 
-        // 旧 daemon 未下发 workflow_skill 时，缺省回退到 autoL2ScriptsEnabled
-        let legacyDisabledJson = #"{"enabledDetectors":{"approval_reject_exact":true},"autoL2ScriptsEnabled":false}"#
+        // 旧 daemon 未下发 workflow_skill 时，缺省回退到 autoL2ScriptsEnabled（默认 false）
+        let legacyDisabledJson = #"{"enabledDetectors":{"approval_reject_exact":true}}"#
         let legacyDisabled = try JSONDecoder().decode(DistillPolicyConfig.self, from: Data(legacyDisabledJson.utf8))
         XCTAssertFalse(legacyDisabled.isDetectorEnabled("workflow_skill"))
 
-        let legacyEnabledJson = #"{"enabledDetectors":{"approval_reject_exact":true}}"#
+        let legacyEnabledJson = #"{"enabledDetectors":{"approval_reject_exact":true},"autoL2ScriptsEnabled":true}"#
         let legacyEnabled = try JSONDecoder().decode(DistillPolicyConfig.self, from: Data(legacyEnabledJson.utf8))
         XCTAssertTrue(legacyEnabled.isDetectorEnabled("workflow_skill"))
 
         XCTAssertEqual(ExperienceDistillView.detectorItems.count, 6)
         XCTAssertEqual(ExperienceDistillView.detectorDisplayName(for: "workflow_skill"), "高频多步工作流")
+        let workflowSkillDescription = ExperienceDistillView.detectorItems.first(where: { $0.id == "workflow_skill" })?.description ?? ""
+        XCTAssertTrue(workflowSkillDescription.contains("可选开启"))
+        XCTAssertTrue(workflowSkillDescription.contains("默认关闭"))
 
         XCTAssertEqual(
             ExperienceDistillView.aiReviewButtonTitle(for: .l2Skill, isLoading: false, hasReview: false),
@@ -1515,5 +1519,51 @@ final class DistillationV2SettingsUITests: XCTestCase {
         let freshRowRenderer = ImageRenderer(content: expandedFreshRow)
         freshRowRenderer.scale = 1.0
         XCTAssertNotNil(freshRowRenderer.cgImage)
+    }
+
+    func testHarnessWorkshopRetrospectiveSectionTitleSummaryAnchorAndNoMaintenanceLabel() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let macosRootURL = testFileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let workshopFileURL = macosRootURL
+            .appendingPathComponent("Sources")
+            .appendingPathComponent("AgentPulseNotch")
+            .appendingPathComponent("Views")
+            .appendingPathComponent("Settings")
+            .appendingPathComponent("HarnessWorkshopView.swift")
+        let workshopSource = try String(contentsOf: workshopFileURL, encoding: .utf8)
+
+        XCTAssertFalse(workshopSource.contains("仅维护"))
+        XCTAssertTrue(workshopSource.contains("从历史对话提取规则与复盘"))
+        XCTAssertTrue(workshopSource.contains("retrospectiveSectionAnchor"))
+
+        XCTAssertEqual(HarnessWorkshopView.retrospectiveSectionTitle, "从历史对话提取规则与复盘")
+        XCTAssertEqual(HarnessWorkshopView.retrospectiveAnchorId, "retrospectiveSectionAnchor")
+        XCTAssertEqual(
+            HarnessWorkshopView.retrospectiveSectionSummary(pendingCount: 0),
+            "近期自动捕捉的待审建议与按需项目复盘"
+        )
+        XCTAssertEqual(
+            HarnessWorkshopView.retrospectiveSectionSummary(pendingCount: 3),
+            "有 3 条新捕捉建议待确认 · 点击展开启用或做项目复盘"
+        )
+
+        let store = makeIsolatedStore()
+        let nav = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
+        let view = HarnessWorkshopView(
+            store: store,
+            navigation: nav,
+            initialRetrospectiveExpanded: true
+        )
+        .padding(24)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1.0
+        XCTAssertNotNil(renderer.cgImage)
     }
 }

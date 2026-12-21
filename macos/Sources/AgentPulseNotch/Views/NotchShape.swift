@@ -452,31 +452,38 @@ struct BreathingDot: View {
         }
     }
 
+    @ViewBuilder
     private func bouncingDot(halo: CGFloat) -> some View {
-        TimelineView(.animation(paused: reduceMotion || effectiveStyle != .bounce)) { context in
-            let period = 1.05
-            let phase = context.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: period) / period
-            let p = phase < 0 ? phase + 1 : phase
+        if reduceMotion || effectiveStyle != .bounce {
+            Circle()
+                .fill(color)
+                .frame(width: diameter, height: diameter)
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let period = 1.05
+                let phase = context.date.timeIntervalSinceReferenceDate
+                    .truncatingRemainder(dividingBy: period) / period
+                let p = phase < 0 ? phase + 1 : phase
 
-            let ring1 = pulseRingState(for: p, peakOpacity: 0.82)
-            let ring2Phase = (p + 0.34).truncatingRemainder(dividingBy: 1.0)
-            let ring2 = pulseRingState(for: ring2Phase, peakOpacity: 0.52)
+                let ring1 = pulseRingState(for: p, peakOpacity: 0.82)
+                let ring2Phase = (p + 0.34).truncatingRemainder(dividingBy: 1.0)
+                let ring2 = pulseRingState(for: ring2Phase, peakOpacity: 0.52)
 
-            return ZStack {
-                Circle()
-                    .stroke(color.opacity(ring1.opacity), lineWidth: 1.25)
-                    .frame(width: halo, height: halo)
-                    .scaleEffect(ring1.scale)
+                ZStack {
+                    Circle()
+                        .stroke(color.opacity(ring1.opacity), lineWidth: 1.25)
+                        .frame(width: halo, height: halo)
+                        .scaleEffect(ring1.scale)
 
-                Circle()
-                    .stroke(color.opacity(ring2.opacity), lineWidth: 1.0)
-                    .frame(width: halo, height: halo)
-                    .scaleEffect(ring2.scale)
+                    Circle()
+                        .stroke(color.opacity(ring2.opacity), lineWidth: 1.0)
+                        .frame(width: halo, height: halo)
+                        .scaleEffect(ring2.scale)
 
-                Circle()
-                    .fill(color)
-                    .frame(width: diameter, height: diameter)
+                    Circle()
+                        .fill(color)
+                        .frame(width: diameter, height: diameter)
+                }
             }
         }
     }

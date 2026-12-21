@@ -228,6 +228,26 @@ struct WaveTimelineSection: View {
         return true
     }
 
+    static let collapsedRunningTitle = "运行中"
+
+    /// 收起态运行行始终呈现「微 loading + 运行中」，实时动作与语义 SVG 只在顶部状态栏展示一次，
+    /// 点击展开后再查看完整步骤与对应图标。
+    static func shouldRenderCollapsedRunningLoadingRow(isWaveRunning: Bool, isSectionExpanded: Bool) -> Bool {
+        isWaveRunning && !isSectionExpanded
+    }
+
+    private func collapsedRunningSpinnerTint(for step: TurnTimelineStep?) -> Color {
+        guard let step else { return PulsePalette.emerald }
+        if step.isFailed { return PulsePalette.coral }
+        switch VigilStepGlyphKind.resolve(for: step) {
+        case .brain: return PulsePalette.violet
+        case .bash: return PulsePalette.emerald
+        case .fileDiff: return PulsePalette.sky
+        case .alert: return PulsePalette.warn
+        case .subagent: return PulsePalette.sky
+        }
+    }
+
     private var hasActiveRunningStep: Bool {
         isWaveRunning && cleanedSteps.contains(where: \.isRunning)
     }
@@ -249,29 +269,22 @@ struct WaveTimelineSection: View {
                     toggleTimelineExpansion()
                 }
             ) {
-                if isCollapsedRunning, let liveStep {
-                    HStack(alignment: .center, spacing: 5) {
-                        Text(timelineLabel(liveStep))
-                            .font(NotchTypography.sectionHeader)
-                            .foregroundStyle(PulsePalette.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .contentTransition(.opacity)
+                if Self.shouldRenderCollapsedRunningLoadingRow(
+                    isWaveRunning: isWaveRunning,
+                    isSectionExpanded: isSectionExpanded
+                ) {
+                    HStack(alignment: .center, spacing: 6) {
+                        SubtleStepLoadingSpinner(
+                            size: 11.5,
+                            tint: collapsedRunningSpinnerTint(for: liveStep),
+                            isAnimating: isDrawerVisible && drawerVisible && !reduceMotion
+                        )
 
-                        if let change = matchingChange(liveStep) {
-                            if let added = LineDeltaText.added(change.addedLines) {
-                                Text(added)
-                                    .font(NotchTypography.microBadgeMonoStrong)
-                                    .monospacedDigit()
-                                    .foregroundStyle(PulsePalette.emerald)
-                            }
-                            if let removed = LineDeltaText.removed(change.removedLines) {
-                                Text(removed)
-                                    .font(NotchTypography.microBadgeMonoStrong)
-                                    .monospacedDigit()
-                                    .foregroundStyle(PulsePalette.coral)
-                            }
-                        }
+                        Text(Self.collapsedRunningTitle)
+                            .font(NotchTypography.sectionHeader)
+                            .foregroundStyle(Color.white.opacity(0.84))
+                            .fixedSize()
+                            .contentTransition(.opacity)
                     }
                 } else {
                     HStack(spacing: 5) {
@@ -291,22 +304,8 @@ struct WaveTimelineSection: View {
             } trailing: {
                 if isCollapsedRunning, let liveStep {
                     let startedAt = liveStep.ts > 0 ? liveStep.ts : liveStepStartedAtMs
-                    let dotColor = timelineTint(liveStep)
-                    let motionMode: TopologyNodeVisuals.NodeMotionMode = liveStep.isFailed
-                        ? .urgentAlertPulse
-                        : (liveStep.isRunning ? .runningPulse : (liveStep.kind == "alert" ? .warningPulse : .still))
 
                     HStack(alignment: .center, spacing: 4) {
-                        if liveStep.isRunning || liveStep.isFailed || liveStep.kind == "alert" {
-                            TopologyPulseIndicator(
-                                color: dotColor,
-                                coreDiameter: 5.5,
-                                maxRingDiameter: 11.5,
-                                motionMode: motionMode,
-                                animated: isDrawerVisible && drawerVisible && !reduceMotion
-                            )
-                        }
-
                         if liveStep.isRunning, startedAt > 0 {
                             LiveElapsedText(
                                 startedAtMs: startedAt,
@@ -369,8 +368,42 @@ struct WaveTimelineSection: View {
         }
     }
 
+    @ViewBuilder
+    private func stepGlyph(for step: TurnTimelineStep, size: CGFloat = 12.5) -> some View {
+        switch VigilStepGlyphKind.resolve(for: step) {
+        case .brain:
+            VigilBrainIcon(
+                size: size,
+                color: step.isFailed
+                    ? PulsePalette.coral
+                    : (step.isRunning ? PulsePalette.violet : Color.white.opacity(0.46))
+            )
+        case .bash:
+            VigilBashIcon(
+                size: size,
+                color: step.isFailed
+                    ? PulsePalette.coral
+                    : (step.isRunning ? PulsePalette.emerald : Color.white.opacity(0.46))
+            )
+        case .fileDiff:
+            VigilFileDiffIcon(
+                size: max(11.5, size - 0.5),
+                color: step.isFailed
+                    ? PulsePalette.coral
+                    : (step.isRunning ? PulsePalette.sky : Color.white.opacity(0.46))
+            )
+        case .alert:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(step.isFailed ? PulsePalette.coral : PulsePalette.warn)
+        case .subagent:
+            Circle()
+                .fill(timelineTint(step))
+                .frame(width: 5, height: 5)
+        }
+    }
+
     private func timelineRow(_ step: TurnTimelineStep) -> some View {
-        let tint = timelineTint(step)
         let startedAt = step.ts > 0 ? step.ts : liveStepStartedAtMs
         let labelFont = step.isRunning ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary
         let labelColor: Color = step.isRunning
@@ -379,30 +412,8 @@ struct WaveTimelineSection: View {
 
         return VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .center, spacing: 6) {
-                Group {
-                    if step.isFailed {
-                        Circle()
-                            .fill(PulsePalette.coral)
-                            .frame(width: 5, height: 5)
-                    } else if step.isRunning {
-                        TopologyPulseIndicator(
-                            color: PulsePalette.sky,
-                            coreDiameter: 5,
-                            maxRingDiameter: 10,
-                            motionMode: .runningPulse,
-                            animated: isDrawerVisible && drawerVisible && !reduceMotion
-                        )
-                    } else if step.kind == "alert" {
-                        Circle()
-                            .fill(PulsePalette.warn)
-                            .frame(width: 5, height: 5)
-                    } else {
-                        Circle()
-                            .fill(tint)
-                            .frame(width: 5, height: 5)
-                    }
-                }
-                .frame(width: 8, alignment: .center)
+                stepGlyph(for: step, size: 12.5)
+                    .frame(width: 14, alignment: .center)
 
                 HStack(alignment: .center, spacing: 5) {
                     Text(timelineLabel(step))
@@ -454,7 +465,7 @@ struct WaveTimelineSection: View {
                     .foregroundStyle(PulsePalette.metaText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .padding(.leading, 14)
+                    .padding(.leading, 20)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -515,6 +526,42 @@ struct WaveTimelineSection: View {
             guard !name.isEmpty else { return false }
             return haystack.contains(name)
         }
+    }
+}
+
+/// 克制微 loading 圆弧（零 `.blur` / `.compositingGroup`，抽屉收起或减动效时完全不挂载 `TimelineView`）。
+struct SubtleStepLoadingSpinner: View {
+    var size: CGFloat = 11.5
+    var lineWidth: CGFloat = 1.5
+    var tint: Color = PulsePalette.violet
+    var isAnimating: Bool = true
+
+    var body: some View {
+        if isAnimating {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+                let elapsed = context.date.timeIntervalSinceReferenceDate
+                let degrees = (elapsed.truncatingRemainder(dividingBy: 1.05) / 1.05) * 360.0
+                ring(rotation: .degrees(degrees))
+            }
+        } else {
+            ring(rotation: .degrees(-90))
+        }
+    }
+
+    private func ring(rotation: Angle) -> some View {
+        ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.14), lineWidth: lineWidth)
+            Circle()
+                .trim(from: 0.0, to: 0.30)
+                .stroke(
+                    tint.opacity(0.85),
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                )
+                .rotationEffect(rotation)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }
 
@@ -594,14 +641,40 @@ public enum SilentRiskReviewBucketer {
             let originalIndex: Int
         }
 
+        func lookupPathMatch<T>(for normChangePath: String, in table: [String: T]) -> T? {
+            if let exact = table[normChangePath] {
+                return exact
+            }
+            let changeIsAbs = normChangePath.hasPrefix("/")
+            var bestMatch: (keyLen: Int, value: T)?
+            for (key, value) in table {
+                let keyIsAbs = key.hasPrefix("/")
+                let matched: Bool
+                if changeIsAbs && !keyIsAbs {
+                    matched = normChangePath.hasSuffix("/" + key)
+                } else if !changeIsAbs && keyIsAbs {
+                    matched = key.hasSuffix("/" + normChangePath)
+                } else {
+                    matched = false
+                }
+                if matched, bestMatch == nil || key.count > bestMatch!.keyLen {
+                    bestMatch = (key.count, value)
+                }
+            }
+            return bestMatch?.value
+        }
+
         var focusEntries: [IndexedFocusEntry] = []
         var unverifiedFiles: [FileChangeSummary] = []
         var routineFiles: [FileChangeSummary] = []
 
         for (index, change) in changes.enumerated() {
             let norm = normalizePath(change.path)
-            let fileFindings = groupedFindings[norm] ?? []
-            let focusIndex = focusOrderIndex[norm]
+            let fileFindings = lookupPathMatch(for: norm, in: groupedFindings) ?? []
+            if !fileFindings.isEmpty && groupedFindings[norm] == nil {
+                groupedFindings[norm] = fileFindings
+            }
+            let focusIndex = lookupPathMatch(for: norm, in: focusOrderIndex)
             let hasSubstantiveRisk = fileFindings.contains { !$0.isUnverifiedOnlyCode }
 
             if hasSubstantiveRisk || (focusIndex != nil && fileFindings.isEmpty) {
@@ -731,13 +804,38 @@ struct WaveCodeChangesSection: View {
             && sourceChanges.count > Self.focusCodeChangePreview
     }
 
-    /// 判断路径是否属于临时目录或空路径（此类文件不提供单文件回退）。
+    /// 判断路径是否属于外部任务编排器的瞬态回复/上下文产物（发完即删且不在 Git 仓库内）。
+    static func isEphemeralHarnessArtifactPath(_ path: String) -> Bool {
+        let normalized = path
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+            .lowercased()
+        guard !normalized.isEmpty else { return false }
+        if normalized.hasPrefix(".agent_context/") || normalized.contains("/.agent_context/") {
+            return true
+        }
+        let ephemeralNames = ["reply.md", "delivery.md", "issue_context.md"]
+        for name in ephemeralNames {
+            if normalized == "workdir/\(name)"
+                || normalized == "workspace/\(name)"
+                || normalized.hasSuffix("/workdir/\(name)")
+                || normalized.hasSuffix("/workspace/\(name)") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 判断路径是否属于临时目录、编排器瞬态产物或空路径（此类文件不展示代码改动也不提供单文件回退）。
     static func isTemporaryPath(_ path: String) -> Bool {
         let lowered = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lowered.isEmpty else { return true }
-        return lowered.hasPrefix("/tmp")
+        if lowered.hasPrefix("/tmp")
             || lowered.contains("/tmp/")
-            || lowered.hasPrefix("/private/tmp")
+            || lowered.hasPrefix("/private/tmp") {
+            return true
+        }
+        return isEphemeralHarnessArtifactPath(lowered)
     }
 
     /// 判断单个改动文件是否满足展示单文件回退入口的资格。
@@ -2126,10 +2224,12 @@ struct WaveSubtasksSection: View {
             let pct = Int((min(1.0, max(0.0, attribution.durationShare)) * 100.0).rounded())
             parts.append("\(pct)%")
         }
-        if let cost = attribution.estimatedCostUsd, cost.isFinite, cost >= 0.01 {
-            parts.append(String(format: "$%.2f", cost))
+        if let cost = attribution.estimatedCostUsd, cost.isFinite, cost >= 0.05 {
+            parts.append(String(format: "$%.1f", cost))
         } else if let tokens = attribution.totalTokens, tokens >= 1000 {
-            if tokens >= 1_000_000 {
+            if tokens >= 1_000_000_000 {
+                parts.append(String(format: "%.1fB", Double(tokens) / 1_000_000_000.0))
+            } else if tokens >= 1_000_000 {
                 parts.append(String(format: "%.1fM", Double(tokens) / 1_000_000.0))
             } else {
                 parts.append("\(Int((Double(tokens) / 1000.0).rounded()))K")
@@ -3362,195 +3462,32 @@ private struct WaveSubtaskRowView: View {
     }
 }
 
-/// 交付结论 / AI 深度解读。
+/// 交付结论（0-Token 确定性摘要）。
 struct WaveConclusionSection: View {
     let wave: WorkWave
     let promptText: String?
     let activeDeliveryReceipt: DeliveryReceipt?
     var suppressDeliveryLine: Bool = false
-    var isNarrativeDismissed: Bool = false
-    var onDismissNarrative: (() -> Void)? = nil
-
-    private struct NarrativeItem {
-        let shortLabel: String
-        let text: String
-        let tint: Color
-    }
 
     var body: some View {
         let prompt = promptText ?? ""
         let summary = readableWaveText(wave.summary)
-        let decision = readableWaveText(wave.decisionNote ?? "")
         let hasSubtasks = (wave.topology?.nodes.count ?? 0) >= 2
             || wave.mode == .parallelWave
             || !(wave.subagents ?? []).isEmpty
 
-        if wave.hasRealAiNarrative {
-            if !isNarrativeDismissed {
-                let rawChange = summary.flatMap { isDuplicateText($0, of: prompt) ? nil : $0 }
-                let change: String? = {
-                    guard let rawChange else { return nil }
-                    // 上方已有子任务拓扑卡片时，不再复读“N 个子任务并行中 / 子任务已完成”。
-                    if hasSubtasks && (rawChange.contains("子任务并行") || rawChange.contains("子任务已完成")) {
-                        return nil
-                    }
-                    return rawChange
-                }()
-                let tradeoff = decision.flatMap { candidate in
-                    isDuplicateText(candidate, of: prompt)
-                        || isDuplicateText(candidate, of: rawChange ?? "")
-                        ? nil
-                        : candidate
-                }
-
-                let items = buildNarrativeItems(change: change, tradeoff: tradeoff)
-                if !items.isEmpty {
-                    aiNarrativeCard(items: items)
-                }
-            }
-        } else if !wave.isRunning,
-                  !suppressDeliveryLine,
-                  activeDeliveryReceipt == nil,
-                  let summary,
-                  !isDuplicateText(summary, of: prompt) {
+        if !wave.isRunning,
+           !suppressDeliveryLine,
+           activeDeliveryReceipt == nil,
+           let summary,
+           !isDuplicateText(summary, of: prompt) {
             let isRedundantSubtaskSummary = hasSubtasks
                 && (summary.contains("子任务并行") || summary.contains("子任务已完成"))
-            // 0-Token 模式的交付结论：一行干净的绿色 ✓，绝不复读用户提问或上方已列出的子任务计数。
+            // 0-Token 模式的交付结论：一行干净的交付摘要，绝不复读用户提问或上方已列出的子任务计数。
             if !isRedundantSubtaskSummary {
                 deliveryLine(summary)
             }
         }
-    }
-
-    private var isIncidentWave: Bool {
-        wave.health == .alert
-            || wave.evidenceLevel == .failingLoop
-            || (wave.verifyFailCount > 0 && wave.verifyPassCount == 0)
-    }
-
-    private func buildNarrativeItems(change: String?, tradeoff: String?) -> [NarrativeItem] {
-        var result: [NarrativeItem] = []
-        if isIncidentWave {
-            if let change {
-                result.append(NarrativeItem(shortLabel: "归因", text: change, tint: PulsePalette.coral))
-            }
-            if let tradeoff {
-                result.append(NarrativeItem(shortLabel: "建议", text: tradeoff, tint: PulsePalette.amber))
-            }
-        } else if wave.isRunning {
-            if let change {
-                result.append(NarrativeItem(shortLabel: "态势", text: change, tint: PulsePalette.sky))
-            }
-            if let tradeoff {
-                result.append(NarrativeItem(shortLabel: "关注", text: tradeoff, tint: PulsePalette.amber))
-            }
-        } else {
-            if let change {
-                result.append(NarrativeItem(shortLabel: "结论", text: change, tint: PulsePalette.emerald))
-            }
-            if let tradeoff {
-                result.append(NarrativeItem(shortLabel: "关注", text: tradeoff, tint: PulsePalette.amber))
-            }
-        }
-        return result
-    }
-
-    private func aiNarrativeCard(items: [NarrativeItem]) -> some View {
-        let fillColor = isIncidentWave
-            ? PulsePalette.coral.opacity(0.065)
-            : PulsePalette.silkSubFill
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Text("AI 解读")
-                    .font(NotchTypography.rowSecondaryStrong)
-                    .foregroundStyle(PulsePalette.secondaryText)
-
-                if items.count == 1, let only = items.first {
-                    Text("·")
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.metaText)
-                    Text(only.shortLabel)
-                        .font(NotchTypography.microBadgeMedium)
-                        .foregroundStyle(only.tint.opacity(0.88))
-                }
-
-                Spacer(minLength: 0)
-
-                if let onDismissNarrative {
-                    Button(action: onDismissNarrative) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(PulsePalette.metaText)
-                            .frame(width: 18, height: 18)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .help("关闭此条 AI 解读")
-                    .accessibilityLabel("关闭 AI 解读")
-                }
-            }
-
-            if items.count == 1, let only = items.first {
-                Text(only.text)
-                    .font(NotchTypography.rowPrimary)
-                    .foregroundStyle(PulsePalette.bodyText)
-                    .lineSpacing(2.5)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                        conclusionNarrativeLine(item)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(fillColor)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    isIncidentWave ? PulsePalette.coral.opacity(0.24) : Color.white.opacity(0.08),
-                    lineWidth: 0.5
-                )
-        )
-    }
-
-    private func conclusionNarrativeLine(_ item: NarrativeItem) -> some View {
-        HStack(alignment: .top, spacing: 6) {
-            Text(item.shortLabel)
-                .font(NotchTypography.microBadgeMedium)
-                .foregroundStyle(item.tint.opacity(0.90))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(item.tint.opacity(0.11))
-                )
-                .padding(.top, 1)
-                .fixedSize()
-
-            Text(item.text)
-                .font(NotchTypography.rowPrimary)
-                .foregroundStyle(PulsePalette.bodyText)
-                .lineSpacing(2)
-                .lineLimit(2)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Spacer(minLength: 0)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func deliveryLine(_ text: String) -> some View {
@@ -3640,7 +3577,7 @@ private struct SilkSectionRow<Header: View, Trailing: View, Content: View>: View
         VStack(alignment: .leading, spacing: 0) {
             if showTopDivider {
                 Hairline()
-                    .padding(.bottom, 5)
+                    .padding(.bottom, 4)
             }
 
             Button(action: onToggle) {
@@ -3657,7 +3594,7 @@ private struct SilkSectionRow<Header: View, Trailing: View, Content: View>: View
                         .frame(width: 14, height: 14, alignment: .center)
                         .fixedSize()
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 4)
                 .padding(.horizontal, 8)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)

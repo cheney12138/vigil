@@ -200,6 +200,92 @@ describe('command-slo · 复合长命令识别与分级', () => {
     expect(pureGrepSlo.antiPatterns).toContain('unexcluded_recursive_grep');
     expect(pureGrepSlo.reasonSummary).toBe('递归 grep 未排除 node_modules/.git/dist 等大目录');
   });
+
+  it('真实链式构建命令（含 F=$(git status | awk) 与 for ... do entryName=$e npx max-app build）识别为 npx max-app build (T3_build_test, 240s)', () => {
+    const realBuildCmd = [
+      'cd /Users/qianyuchen/work/project/train_mrn_app_grabticket',
+      '&& export PATH=/Users/qianyuchen/.nvm/versions/node/v16.20.2/bin:$PATH',
+      '&& W=/Users/qianyuchen/multica_workspaces/a1b0b60f-bb9d-45aa-9a0f-df2f61ba264e/49b9b99e/workdir',
+      "&& F=$(git status --short | awk '{print $2}' | tr '\\n' ' ');",
+      'echo "files: $F";',
+      'npx eslint --fix $F >/dev/null 2>&1;',
+      'npx eslint $F > $W/lint26.log 2>&1;',
+      'echo "ESLINT_EXIT=$?";',
+      'grep -E "problems|  error  " $W/lint26.log | head -4;',
+      'npx tsc --noEmit -p . > $W/tsc26.log 2>&1;',
+      'echo "tsc total=$(grep -c \'error TS\' $W/tsc26.log) (baseline 1152)";',
+      'export MAX_TARGET_ENV=mrn;',
+      'for e in grabticket-detail traffic-grabticket; do entryName=$e npx max-app build 2>&1 | grep -cE "zip 编译完成" | xargs -I{} echo "$e: {} zips EXIT=${PIPESTATUS[0]}"; done',
+    ].join(' ');
+
+    const slo = evaluateCommandSlo(realBuildCmd, '/Users/qianyuchen/work/project/train_mrn_app_grabticket');
+    expect(slo.commandKey).toBe('npx max-app build');
+    expect(slo.tier).toBe('T3_build_test');
+    expect(slo.effectiveTimeoutMs).toBe(240_000);
+    expect(slo.exempt).toBe(false);
+  });
+
+  it('$(...) 与反引号命令替换不会在内部管道分裂并泄露 status', () => {
+    const cmdSubSlo = evaluateCommandSlo(
+      "F=$(git status --short | awk '{print $2}') && echo ok",
+      '/workspace/order-service',
+    );
+    expect(cmdSubSlo.commandKey).toBe('echo');
+    expect(cmdSubSlo.tier).toBe('T0_instant');
+
+    const backtickSlo = evaluateCommandSlo(
+      "F=`git status --short | awk '{print $2}'` && echo ok",
+      '/workspace/order-service',
+    );
+    expect(backtickSlo.commandKey).toBe('echo');
+    expect(backtickSlo.tier).toBe('T0_instant');
+  });
+
+  it('剥离控制流前缀关键字（if/then/do/else），但孤立语法关键字仍返回 shell', () => {
+    const ifThenSlo = evaluateCommandSlo('if test -f a; then cargo build; fi', '/workspace/order-service');
+    expect(ifThenSlo.commandKey).toBe('cargo build');
+    expect(ifThenSlo.tier).toBe('T3_build_test');
+
+    expect(extractCommandKey('do')).toBe('shell');
+    expect(extractCommandKey('done')).toBe('shell');
+    expect(extractCommandKey('then')).toBe('shell');
+    expect(extractCommandKey('fi')).toBe('shell');
+  });
+
+  it('通用 <cli> build/compile 与 npx/pnpx/bunx 构建工具识别为 T3_build_test，保持 npx tsc/eslint/vitest 键名稳定', () => {
+    expect(evaluateCommandSlo('mrn build', undefined)).toMatchObject({
+      commandKey: 'mrn',
+      tier: 'T3_build_test',
+    });
+    expect(evaluateCommandSlo('custom-cli compile', undefined)).toMatchObject({
+      commandKey: 'custom-cli',
+      tier: 'T3_build_test',
+    });
+    expect(evaluateCommandSlo('pnpx max-app build', undefined)).toMatchObject({
+      commandKey: 'pnpx max-app build',
+      tier: 'T3_build_test',
+    });
+    expect(evaluateCommandSlo('npx webpack --mode production', undefined)).toMatchObject({
+      commandKey: 'npx webpack',
+      tier: 'T3_build_test',
+    });
+    expect(evaluateCommandSlo('bun run build', undefined)).toMatchObject({
+      commandKey: 'bun run build',
+      tier: 'T3_build_test',
+    });
+    expect(evaluateCommandSlo('npx tsc --noEmit', undefined)).toMatchObject({
+      commandKey: 'npx tsc',
+      tier: 'T2_script_net',
+    });
+    expect(evaluateCommandSlo('npx eslint src/', undefined)).toMatchObject({
+      commandKey: 'npx eslint',
+      tier: 'T2_script_net',
+    });
+    expect(evaluateCommandSlo('npx vitest run', undefined)).toMatchObject({
+      commandKey: 'npx vitest',
+      tier: 'T3_build_test',
+    });
+  });
 });
 
 describe('TurnProjector · 运行中命令标签精简展示', () => {

@@ -147,7 +147,13 @@ export interface PolicyHitRecord {
   agent: string;
   projectKey?: string;
   ruleId: string;
-  ruleKind: "code_rule" | "command_guard" | "delivery_contract" | "efficiency_guard" | "other";
+  ruleKind:
+    | "code_rule"
+    | "command_guard"
+    | "delivery_contract"
+    | "efficiency_guard"
+    | "security_guard"
+    | "other";
   decision: "deny" | "confirm" | "allow";
   toolName?: string;
   target?: string;

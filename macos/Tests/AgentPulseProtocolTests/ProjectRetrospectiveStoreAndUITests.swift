@@ -621,7 +621,10 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
         populatedRenderer.scale = 1.0
         XCTAssertNotNil(populatedRenderer.cgImage)
 
-        // 3) ExperienceDistillView with retrospective project loaded (auto feed collapsed cleanly)
+        // 3) ExperienceDistillView defaults to auto-capture pending candidates even when retrospective projects exist
+        XCTAssertTrue(ExperienceDistillView.shouldShowAutoCaptureMode(showProjectRetrospective: false))
+        XCTAssertFalse(ExperienceDistillView.shouldShowAutoCaptureMode(showProjectRetrospective: true))
+
         let integratedView = ExperienceDistillView(store: store)
             .padding(24)
             .frame(width: 780, alignment: .topLeading)
@@ -630,6 +633,30 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
         let integratedRenderer = ImageRenderer(content: integratedView)
         integratedRenderer.scale = 1.0
         XCTAssertNotNil(integratedRenderer.cgImage)
+
+        // 4) Explicitly switching ExperienceDistillView to ProjectRetrospectiveView renders cleanly
+        let explicitRetroView = ExperienceDistillView(store: store, initialShowProjectRetrospective: true)
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+        let explicitRetroRenderer = ImageRenderer(content: explicitRetroView)
+        explicitRetroRenderer.scale = 1.0
+        XCTAssertNotNil(explicitRetroRenderer.cgImage)
+
+        // 5) ProjectRetrospectiveView with zero autoCaptureCount still renders back button cleanly
+        let retroZeroPendingView = ProjectRetrospectiveView(
+            store: store,
+            autoCaptureCount: 0,
+            onOpenAutoCapture: {}
+        )
+        .padding(24)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let retroZeroPendingRenderer = ImageRenderer(content: retroZeroPendingView)
+        retroZeroPendingRenderer.scale = 1.0
+        XCTAssertNotNil(retroZeroPendingRenderer.cgImage)
     }
 
     func testFileNudgeHintCopyAndOffscreenRendering() throws {

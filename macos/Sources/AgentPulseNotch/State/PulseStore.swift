@@ -3,8 +3,9 @@ import Foundation
 import Observation
 
 extension VigilPreferenceKeys {
-    public static let preventRepeatLargeReadEnabled = "vigil.guard.preventRepeatLargeRead"
     public static let preventRunawayCommandEnabled = "vigil.guard.preventRunawayCommand"
+    public static let preventInteractiveHangEnabled = "vigil.guard.preventInteractiveHang"
+    public static let secretGuardEnabled = "vigil.guard.secretGuard"
     public static let coldCacheAlertEnabled = "vigil.guard.coldCacheAlert"
     public static let pinnedWorkspaceIds = "vigil.pinnedWorkspaceIds"
 }
@@ -393,10 +394,12 @@ public final class PulseStore {
     public var headlessGitGuardEnabled: Bool
     /// 开启时后台收到 Antigravity 提问可在灵动岛直接作答；关闭后交回 AGY 原生弹窗作答（默认开启）。
     public var agyIslandQuestionReplyEnabled: Bool
-    /// 省时防浪费护栏：拦截重复通读大文件（默认开启）。
-    public var preventRepeatLargeReadEnabled: Bool
+    /// 省时防浪费护栏：常驻与交互挂死拦截（默认开启）。
+    public var preventInteractiveHangEnabled: Bool
     /// 省时防浪费护栏：拦截慢搜索与重复报错空转（默认开启）。
     public var preventRunawayCommandEnabled: Bool
+    /// 安全底线护栏：硬编码密钥与凭据外发拦截（默认开启）。
+    public var secretGuardEnabled: Bool
     /// 省时防浪费护栏：长对话变冷前灵动岛提前提醒（默认开启）。
     public var coldCacheAlertEnabled: Bool
     /// 任务卡片状态栏是否显示会话累计 Token 与估算费用（默认关闭）。
@@ -699,6 +702,12 @@ public final class PulseStore {
     public private(set) var contextPolicyFeedbackMessage: String?
     public private(set) var contextPolicyFeedbackIsError: Bool = false
 
+    /// 本地 Loopback OTLP/HTTP 通用接收器状态（M9.1）。
+    public private(set) var otlpReceiverStatus: OtlpReceiverStatus?
+    public private(set) var isOtlpReceiverUpdating: Bool = false
+    public private(set) var updatingOtlpToolId: String? = nil
+    public private(set) var otlpReceiverError: String?
+
     /// M7: 多锚点飞行记录仪状态与免疫规则晋升运行模式（缓存上限受控）。
     public var flightTimelinesByKey: [String: FlightTimelineSnapshot] = [:]
     public var flightAnchorDiffsById: [String: FlightAnchorDiffResult] = [:]
@@ -803,6 +812,7 @@ public final class PulseStore {
     @ObservationIgnored private var contextPolicyRefreshTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var contextPolicyActionTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var contextPolicyFeedbackTask: Task<Void, Never>?
+    @ObservationIgnored private var otlpReceiverUpdateTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var flightTimelineCacheOrder: [String] = []
     @ObservationIgnored private var flightDiffCacheOrder: [String] = []
     @ObservationIgnored private var flightRollbackCallbacksByRequestId: [String: (WaveCheckpointRollbackResultDTO) -> Void] = [:]
@@ -847,6 +857,9 @@ public final class PulseStore {
     @ObservationIgnored private var stableWorkspaceOrderKeys: [String] = []
     @ObservationIgnored private(set) var mountedCleanAntigravitySessionIds: Set<String> = []
     @ObservationIgnored private(set) var allMountedAntigravitySessionIds: Set<String> = []
+    @ObservationIgnored private var lastNonEmptyMountedAntigravityIds: Set<String> = []
+    @ObservationIgnored private var lastNonEmptyMountedAntigravityAt: Date?
+    internal static let mountedAntigravityEmptyDebounceSeconds: TimeInterval = 4.0
     @ObservationIgnored private var mountedApprovalAntigravitySessionIds: Set<String> = []
     @ObservationIgnored private(set) var isAntigravityTurboMode: Bool = false
     @ObservationIgnored internal var frontmostAppOverrideForTesting: (bundleId: String?, appName: String?)?
@@ -890,6 +903,8 @@ public final class PulseStore {
     @ObservationIgnored private var recentActionReceipt: CompletionPeekState?
     @ObservationIgnored private var hasSeededRedAlertWorkspaces = false
     @ObservationIgnored private var previousRedAlertWorkspaceIds: Set<String> = []
+    @ObservationIgnored private var activeFlightDiffPreviewTarget: (cwd: String, projectName: String, anchor: FlightAnchorEntry)?
+    @ObservationIgnored private var flightDiffPreviewTimeoutTask: Task<Void, Never>?
 
     private static var isRunningUnderXCTest: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -1049,14 +1064,19 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.agyIslandQuestionReplyEnabled,
             defaultValue: true
         )
-        self.preventRepeatLargeReadEnabled = Self.readBool(
+        self.preventInteractiveHangEnabled = Self.readBool(
             from: userDefaults,
-            forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled,
+            forKey: VigilPreferenceKeys.preventInteractiveHangEnabled,
             defaultValue: true
         )
         self.preventRunawayCommandEnabled = Self.readBool(
             from: userDefaults,
             forKey: VigilPreferenceKeys.preventRunawayCommandEnabled,
+            defaultValue: true
+        )
+        self.secretGuardEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.secretGuardEnabled,
             defaultValue: true
         )
         self.coldCacheAlertEnabled = Self.readBool(
@@ -1943,14 +1963,14 @@ public final class PulseStore {
         pushRuntimeGuardrailConfig(force: true)
     }
 
-    public func setPreventRepeatLargeReadEnabled(_ enabled: Bool) {
-        guard preventRepeatLargeReadEnabled != enabled else { return }
+    public func setPreventInteractiveHangEnabled(_ enabled: Bool) {
+        guard preventInteractiveHangEnabled != enabled else { return }
         AppTraceRecorder.shared.record(
             "user_action",
-            data: ["action": "toggle_prevent_repeat_large_read", "enabled": enabled ? "true" : "false"]
+            data: ["action": "toggle_prevent_interactive_hang", "enabled": enabled ? "true" : "false"]
         )
-        preventRepeatLargeReadEnabled = enabled
-        userDefaults.set(enabled, forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled)
+        preventInteractiveHangEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.preventInteractiveHangEnabled)
         writeGuardConfigFile()
         pushRuntimeGuardrailConfig(force: true)
     }
@@ -1963,6 +1983,18 @@ public final class PulseStore {
         )
         preventRunawayCommandEnabled = enabled
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.preventRunawayCommandEnabled)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setSecretGuardEnabled(_ enabled: Bool) {
+        guard secretGuardEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_secret_guard", "enabled": enabled ? "true" : "false"]
+        )
+        secretGuardEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.secretGuardEnabled)
         writeGuardConfigFile()
         pushRuntimeGuardrailConfig(force: true)
     }
@@ -2072,6 +2104,8 @@ public final class PulseStore {
             selectedWorkspaceId = displayWorkspaces.first?.id
             if let nextWorkspace = displayWorkspaces.first {
                 syncSelectedSession(with: nextWorkspace)
+            } else {
+                selectedSessionId = nil
             }
         }
 
@@ -2105,8 +2139,9 @@ public final class PulseStore {
         dangerousCommandGuardEnabled = false
         headlessGitGuardEnabled = true
         agyIslandQuestionReplyEnabled = true
-        preventRepeatLargeReadEnabled = true
+        preventInteractiveHangEnabled = true
         preventRunawayCommandEnabled = true
+        secretGuardEnabled = true
         coldCacheAlertEnabled = true
         showSessionTokenUsage = false
         showInlinePulseMonitor = false
@@ -2138,8 +2173,9 @@ public final class PulseStore {
         userDefaults.set(false, forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.headlessGitGuardEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.agyIslandQuestionReplyEnabled)
-        userDefaults.set(true, forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.preventInteractiveHangEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.preventRunawayCommandEnabled)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.secretGuardEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.coldCacheAlertEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
         userDefaults.set(false, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
@@ -4964,9 +5000,9 @@ public final class PulseStore {
 
         guard isConnected else { return }
         let frontmost = NSWorkspace.shared.frontmostApplication
-        let bundleId = frontmost?.bundleIdentifier
-        let appName = frontmost?.localizedName
-        let pid = frontmost.map { Int($0.processIdentifier) }
+        let bundleId = frontmostAppOverrideForTesting?.bundleId ?? frontmost?.bundleIdentifier
+        let appName = frontmostAppOverrideForTesting?.appName ?? frontmost?.localizedName
+        let pid = frontmostAppOverrideForTesting == nil ? frontmost.map { Int($0.processIdentifier) } : nil
         let sortedMounted = allMountedAntigravitySessionIds.sorted()
         let modeRaw = foregroundDeferralMode.rawValue
         let signature = "\(bundleId ?? "")|\(appName ?? "")|\(pid.map(String.init) ?? "")|\(sortedMounted.joined(separator: ","))|\(modeRaw)|\(sceneState.screenLocked)|\(sceneState.displaysAsleep)|\(sceneState.screensaverRunning)|\(presenceState)"
@@ -5019,12 +5055,13 @@ public final class PulseStore {
         let dangerousGuardEnabled = dangerousCommandGuardEnabled
         let headlessGuardEnabled = headlessGitGuardEnabled
         let agyQuestionReplyEnabled = agyIslandQuestionReplyEnabled
-        let repeatReadEnabled = preventRepeatLargeReadEnabled
+        let interactiveHangEnabled = preventInteractiveHangEnabled
         let runawayCommandEnabled = preventRunawayCommandEnabled
+        let secretGuard = secretGuardEnabled
         let coldCacheEnabled = coldCacheAlertEnabled
         let ruleModesDict = immuneRuleModes.toWireDictionary()
         let ruleModesSignature = "\(immuneRuleModes.shadowLoopBreaker.rawValue),\(immuneRuleModes.shadowUnverifiedStop.rawValue),\(immuneRuleModes.shadowEvidenceTamper.rawValue)"
-        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(headlessGuardEnabled)|\(repeatReadEnabled)|\(runawayCommandEnabled)|\(coldCacheEnabled)|\(agyQuestionReplyEnabled)|\(ruleModesSignature)"
+        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(headlessGuardEnabled)|\(interactiveHangEnabled)|\(runawayCommandEnabled)|\(secretGuard)|\(coldCacheEnabled)|\(agyQuestionReplyEnabled)|\(ruleModesSignature)"
         if !force, lastSentRuntimeGuardrailConfigSignature == signature {
             return
         }
@@ -5034,8 +5071,9 @@ public final class PulseStore {
                 enabled: hintsEnabled,
                 dangerousCommandGuardEnabled: dangerousGuardEnabled,
                 headlessGitGuardEnabled: headlessGuardEnabled,
-                preventRepeatLargeReadEnabled: repeatReadEnabled,
                 preventRunawayCommandEnabled: runawayCommandEnabled,
+                preventInteractiveHangEnabled: interactiveHangEnabled,
+                secretGuardEnabled: secretGuard,
                 coldCacheAlertEnabled: coldCacheEnabled,
                 agyIslandQuestionReplyEnabled: agyQuestionReplyEnabled,
                 immuneRuleModes: ruleModesDict
@@ -5057,7 +5095,7 @@ public final class PulseStore {
             return ImmuneRuleModeMapDTO(
                 shadowLoopBreaker: defaultLoopBreaker,
                 shadowUnverifiedStop: .shadow,
-                shadowEvidenceTamper: .shadow
+                shadowEvidenceTamper: .softBlock
             )
         }
 
@@ -5072,7 +5110,7 @@ public final class PulseStore {
         return ImmuneRuleModeMapDTO(
             shadowLoopBreaker: parseMode(GraduatableImmuneRuleId.shadowLoopBreaker.rawValue, fallback: defaultLoopBreaker),
             shadowUnverifiedStop: parseMode(GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue, fallback: .shadow),
-            shadowEvidenceTamper: parseMode(GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .shadow)
+            shadowEvidenceTamper: parseMode(GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .softBlock)
         )
     }
 
@@ -5098,8 +5136,9 @@ public final class PulseStore {
         dict["headlessGitGuardEnabled"] = headlessGitGuardEnabled
         dict["agyIslandQuestionReplyEnabled"] = agyIslandQuestionReplyEnabled
         dict["runtimeGuardrailHintsEnabled"] = runtimeGuardrailHintsEnabled
-        dict["preventRepeatLargeReadEnabled"] = preventRepeatLargeReadEnabled
+        dict["preventInteractiveHangEnabled"] = preventInteractiveHangEnabled
         dict["preventRunawayCommandEnabled"] = preventRunawayCommandEnabled
+        dict["secretGuardEnabled"] = secretGuardEnabled
         dict["coldCacheAlertEnabled"] = coldCacheAlertEnabled
         dict["immuneRuleModes"] = immuneRuleModes.toWireDictionary()
         dict["updatedAt"] = Date().timeIntervalSince1970 * 1000
@@ -5152,6 +5191,10 @@ public final class PulseStore {
         batchHookInstallTimeoutTask = nil
 
         clearInFlightContextPolicyRequests()
+        isOtlpReceiverUpdating = false
+        updatingOtlpToolId = nil
+        otlpReceiverUpdateTimeoutTask?.cancel()
+        otlpReceiverUpdateTimeoutTask = nil
     }
 
     private func clearInFlightPlaybooks(forSourceId sourceId: String? = nil) {
@@ -6449,27 +6492,63 @@ public final class PulseStore {
         return source.adapterHealth ?? antigravityAXHealth
     }
 
+    private func currentFrontmostIdentity() -> (bundleId: String, appName: String) {
+        if let override = frontmostAppOverrideForTesting {
+            return (
+                (override.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                (override.appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            )
+        }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        return (
+            (frontmost?.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            (frontmost?.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+    }
+
+    private func isAntigravityFrontmostNow() -> Bool {
+        let (bundleId, appName) = currentFrontmostIdentity()
+        return bundleId.contains("antigravity") || appName.contains("antigravity")
+    }
+
     func updateAntigravityMountObservation(
         mountedCleanSessionIds: Set<String>,
         allMountedSessionIds: Set<String> = [],
         mountedApprovalSessionIds: Set<String> = [],
-        isTurboMode: Bool
+        isTurboMode: Bool,
+        now: Date = Date()
     ) {
-        let mountedAllChanged = allMountedAntigravitySessionIds != allMountedSessionIds
+        let resolvedAllMountedSessionIds: Set<String>
+        if !allMountedSessionIds.isEmpty {
+            lastNonEmptyMountedAntigravityIds = allMountedSessionIds
+            lastNonEmptyMountedAntigravityAt = now
+            resolvedAllMountedSessionIds = allMountedSessionIds
+        } else if isAntigravityFrontmostNow(),
+                  !lastNonEmptyMountedAntigravityIds.isEmpty,
+                  let lastObservedAt = lastNonEmptyMountedAntigravityAt,
+                  now.timeIntervalSince(lastObservedAt) <= Self.mountedAntigravityEmptyDebounceSeconds {
+            resolvedAllMountedSessionIds = lastNonEmptyMountedAntigravityIds
+        } else {
+            lastNonEmptyMountedAntigravityIds = []
+            lastNonEmptyMountedAntigravityAt = nil
+            resolvedAllMountedSessionIds = []
+        }
+
+        let mountedAllChanged = allMountedAntigravitySessionIds != resolvedAllMountedSessionIds
         let changed = mountedCleanAntigravitySessionIds != mountedCleanSessionIds
             || mountedApprovalAntigravitySessionIds != mountedApprovalSessionIds
             || isAntigravityTurboMode != isTurboMode
         mountedCleanAntigravitySessionIds = mountedCleanSessionIds
-        allMountedAntigravitySessionIds = allMountedSessionIds
+        allMountedAntigravitySessionIds = resolvedAllMountedSessionIds
         mountedApprovalAntigravitySessionIds = mountedApprovalSessionIds
         isAntigravityTurboMode = isTurboMode
-        if changed {
+        if changed || mountedAllChanged {
             reconcileDisplayedSnapshots()
             evaluateAlertBanners()
             evaluateWaitingUserAutoExpand()
         }
         if mountedAllChanged {
-            pushClientFocusState()
+            pushClientFocusState(now: now)
         }
     }
 
@@ -7291,7 +7370,7 @@ public final class PulseStore {
 
     public func handle(_ message: IpcServerMessage) {
         switch message {
-        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, incomingDistilledObservability, incomingProjectRetrospective, incomingContextPolicy, _):
+        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, incomingDistilledObservability, incomingProjectRetrospective, incomingContextPolicy, incomingOtlpReceiver, _):
             if !hasSyncedFocusFilterOnSnapshot {
                 syncFocusFilterToDaemon(force: false)
             }
@@ -7307,7 +7386,8 @@ public final class PulseStore {
                 approvalAudit: incomingApprovalAudit,
                 distilledObservability: incomingDistilledObservability,
                 projectRetrospective: incomingProjectRetrospective,
-                contextPolicy: incomingContextPolicy
+                contextPolicy: incomingContextPolicy,
+                otlpReceiver: incomingOtlpReceiver
             )
 
         case let .sessionUpdate(session, incomingWorkspaces, usage, incomingNotch, _):
@@ -7818,6 +7898,7 @@ public final class PulseStore {
 
         case let .flightAnchorDiffResult(_, diff, _):
             cacheFlightAnchorDiff(diff)
+            handleFlightAnchorDiffPreviewUpdate(diff)
 
         case let .flightRollbackResult(requestId, result, timeline, _):
             flightRollbackTimeoutTasks.removeValue(forKey: requestId)?.cancel()
@@ -7929,6 +8010,9 @@ public final class PulseStore {
 
         case let .contextPolicySnapshot(snapshot):
             applyContextPolicySnapshot(snapshot)
+
+        case let .otlpReceiverStatus(status, _):
+            applyOtlpReceiverStatus(status)
 
         case let .ack(requestType, ok, detail, _):
             let trimmedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -8098,6 +8182,16 @@ public final class PulseStore {
                     showContextPolicyFeedback(trimmedDetail, isError: false)
                     showToast(trimmedDetail)
                 }
+            case "otlp_receiver_get", "otlp_receiver_config", "otlp_tool_control":
+                isOtlpReceiverUpdating = false
+                updatingOtlpToolId = nil
+                otlpReceiverUpdateTimeoutTask?.cancel()
+                otlpReceiverUpdateTimeoutTask = nil
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "OTLP 接收器配置更新失败，请稍后重试" : trimmedDetail
+                    otlpReceiverError = msg
+                    showToast(msg)
+                }
             default:
                 break
             }
@@ -8119,7 +8213,8 @@ public final class PulseStore {
         approvalAudit incomingApprovalAudit: ApprovalAuditSnapshot? = nil,
         distilledObservability incomingDistilledObservability: DistilledObservabilitySnapshot? = nil,
         projectRetrospective incomingProjectRetrospective: ProjectRetrospectiveSnapshot? = nil,
-        contextPolicy incomingContextPolicy: ContextPolicySnapshot? = nil
+        contextPolicy incomingContextPolicy: ContextPolicySnapshot? = nil,
+        otlpReceiver incomingOtlpReceiver: OtlpReceiverStatus? = nil
     ) {
         rawSessions = Self.sortedByRecency(incoming)
         if let incomingWorkspaces { rawWorkspaces = incomingWorkspaces }
@@ -8155,6 +8250,9 @@ public final class PulseStore {
         }
         if let incomingContextPolicy {
             applyContextPolicySnapshot(incomingContextPolicy)
+        }
+        if let incomingOtlpReceiver {
+            applyOtlpReceiverStatus(incomingOtlpReceiver)
         }
         // v0.9：daemon 主动下发待处理队列时以它为准（重连 / 重放后的唯一真源）；
         // 旧版 daemon 不发该字段 → 保留本地队列，只做一次过期清扫。
@@ -8771,18 +8869,7 @@ public final class PulseStore {
         in workspace: WorkspaceSummary?
     ) -> Bool {
         guard foregroundDeferralMode != .off else { return false }
-        let frontBundle: String
-        let frontApp: String
-        if let override = frontmostAppOverrideForTesting {
-            frontBundle = (override.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            frontApp = (override.appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        } else {
-            let frontmost = NSWorkspace.shared.frontmostApplication
-            frontBundle = (frontmost?.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            frontApp = (frontmost?.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        }
-        let isAntigravityFrontmost = frontBundle.contains("antigravity") || frontApp.contains("antigravity")
-        guard isAntigravityFrontmost else { return false }
+        guard isAntigravityFrontmostNow() else { return false }
 
         let waitingSession = waitingUserSession(for: wave, in: workspace)
         let candidateIds: [String] = [
@@ -8803,29 +8890,68 @@ public final class PulseStore {
         guard foregroundDeferralMode != .off else { return false }
         guard currentPresenceState == "active" else { return false }
 
-        let frontBundle: String
-        let frontApp: String
-        if let override = frontmostAppOverrideForTesting {
-            frontBundle = (override.bundleId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            frontApp = (override.appName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        } else {
-            let frontmost = NSWorkspace.shared.frontmostApplication
-            frontBundle = (frontmost?.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            frontApp = (frontmost?.localizedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        }
+        let (frontBundle, frontApp) = currentFrontmostIdentity()
         guard !frontBundle.isEmpty || !frontApp.isEmpty else { return false }
 
         let agent = session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var sessionsById: [String: LiveSessionSnapshot] = [:]
+        sessionsById.reserveCapacity(sessions.count)
+        for item in sessions {
+            let key = item.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty, sessionsById[key] == nil {
+                sessionsById[key] = item
+            }
+        }
+
+        func ancestorSessionIds(for target: LiveSessionSnapshot, maxDepth: Int = 6) -> [String] {
+            var result: [String] = []
+            let selfId = target.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            var visited: Set<String> = selfId.isEmpty ? [] : [selfId]
+            var currentParentId = target.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var depth = 0
+            while !currentParentId.isEmpty, depth < maxDepth, !visited.contains(currentParentId) {
+                visited.insert(currentParentId)
+                result.append(currentParentId)
+                depth += 1
+                guard let parentSnapshot = sessionsById[currentParentId] else {
+                    break
+                }
+                currentParentId = parentSnapshot.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            }
+            return result
+        }
+
+        func hasRootAncestorInSessions(_ item: LiveSessionSnapshot, maxDepth: Int = 6) -> Bool {
+            let selfId = item.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            var visited: Set<String> = selfId.isEmpty ? [] : [selfId]
+            var currentParentId = item.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var depth = 0
+            while !currentParentId.isEmpty, depth < maxDepth, !visited.contains(currentParentId) {
+                visited.insert(currentParentId)
+                depth += 1
+                guard let parentSnapshot = sessionsById[currentParentId] else {
+                    return false
+                }
+                let nextParent = parentSnapshot.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if nextParent.isEmpty {
+                    return true
+                }
+                currentParentId = nextParent
+            }
+            return false
+        }
 
         func distinctActiveMainSessionCount(matching predicate: (LiveSessionSnapshot) -> Bool) -> Int {
             var ids: Set<String> = []
             for item in sessions where item.isActive && predicate(item) {
                 let parent = item.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if parent.isEmpty || item.sessionId == session.sessionId {
+                if parent.isEmpty || !hasRootAncestorInSessions(item) {
                     ids.insert(item.sessionId)
                 }
             }
-            if !session.sessionId.isEmpty {
+            let selfParent = session.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !session.sessionId.isEmpty, selfParent.isEmpty || !hasRootAncestorInSessions(session) {
                 ids.insert(session.sessionId)
             }
             return ids.count
@@ -8835,7 +8961,12 @@ public final class PulseStore {
             let isFrontmost = frontBundle.contains("antigravity") || frontApp.contains("antigravity")
             guard isFrontmost else { return false }
             if !allMountedAntigravitySessionIds.isEmpty {
-                return allMountedAntigravitySessionIds.contains(session.sessionId)
+                if allMountedAntigravitySessionIds.contains(session.sessionId) {
+                    return true
+                }
+                return ancestorSessionIds(for: session).contains {
+                    allMountedAntigravitySessionIds.contains($0)
+                }
             }
             return distinctActiveMainSessionCount {
                 $0.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity"
@@ -9301,9 +9432,14 @@ public final class PulseStore {
 
             let previousCount = completionPeek?.completedCount ?? 0
             let totalCompleted = previousCount + ordered.count
-            let resolvedSubtitle = totalCompleted > 1
-                ? "等 \(totalCompleted) 个任务已完成"
-                : latest.subtitle
+            let resolvedSubtitle: String = {
+                if totalCompleted > 1 {
+                    return latest.tone == .success
+                        ? "等 \(totalCompleted) 个任务已完成"
+                        : "\(latest.subtitle)（共 \(totalCompleted) 个任务结束）"
+                }
+                return latest.subtitle
+            }()
 
             let nextState = CompletionPeekState(
                 id: totalCompleted > 1 ? "\(latest.signature)#\(totalCompleted)" : latest.signature,
@@ -9565,6 +9701,38 @@ public final class PulseStore {
         }
     }
 
+    /// 计算微展条（CompletionPeek）的真实视觉色调：
+    /// 绝不把卡住（stalled）、异常中断（aborted）、红灯健康态或红色运行时护栏误判为绿灯 `.success`。
+    nonisolated public static func resolvedCompletionPeekTone(for wave: WorkWave) -> CompletionPeekTone {
+        let hasStalledOrAbortedWorker = wave.workers.contains {
+            $0.liveState == .stalled || $0.liveState == .aborted
+        }
+        let guardrailSeverity = wave.activeGuardrail?.severity
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        if wave.deliveryReceipt?.isFailingExit == true
+            || wave.evidenceLevel == .failingLoop
+            || (wave.stopAttribution?.isLlmFault == true && wave.stopAttribution?.isRed == true)
+            || hasStalledOrAbortedWorker
+            || wave.activeGuardrail?.code == "stalled"
+            || wave.health == .alert
+            || guardrailSeverity == "red" {
+            return .failed
+        }
+        if wave.stopAttribution?.kind == "user_aborted"
+            || wave.deliveryReceipt?.isUnverifiedMutation == true
+            || wave.deliveryReceipt?.hasUncoveredStacks == true
+            || wave.evidenceLevel == .unverifiedMutation
+            || wave.stopAttribution?.isLlmFault == true
+            || wave.health == .watch
+            || guardrailSeverity == "amber"
+            || wave.silentRisk?.hasHighRisk == true {
+            return .warn
+        }
+        return .success
+    }
+
     private func makeCompletionCandidate(
         signature: String,
         unit: ObservedRunningUnit,
@@ -9587,21 +9755,7 @@ public final class PulseStore {
             return workspace.projectName
         }()
 
-        let tone: CompletionPeekTone = {
-            if wave.deliveryReceipt?.isFailingExit == true
-                || wave.evidenceLevel == .failingLoop
-                || (wave.stopAttribution?.isLlmFault == true && wave.stopAttribution?.isRed == true) {
-                return .failed
-            }
-            if wave.stopAttribution?.kind == "user_aborted"
-                || wave.deliveryReceipt?.isUnverifiedMutation == true
-                || wave.deliveryReceipt?.hasUncoveredStacks == true
-                || wave.evidenceLevel == .unverifiedMutation
-                || wave.stopAttribution?.isLlmFault == true {
-                return .warn
-            }
-            return .success
-        }()
+        let tone = Self.resolvedCompletionPeekTone(for: wave)
 
         let subtitle = CompletionPeekFormatter.formatSubtitle(wave: wave)
         let needsAttention = tone != .success
@@ -9609,7 +9763,8 @@ public final class PulseStore {
             || wave.deliveryReceipt?.isUnverifiedMutation == true
             || wave.deliveryReceipt?.hasUncoveredStacks == true
         let followUpPrompt = needsAttention
-            ? nonEmptyTrimmed(wave.deliveryReceipt?.followUpPrompt)
+            ? (nonEmptyTrimmed(wave.deliveryReceipt?.followUpPrompt)
+                ?? nonEmptyTrimmed(wave.steeringGuidance?.steeringPrompt))
             : nil
 
         let agentType = nonEmptyTrimmed(wave.orchestratorAgentType)
@@ -10322,6 +10477,117 @@ public final class PulseStore {
         clearInFlightContextPolicyActionRequests()
     }
 
+    // MARK: - 本地 Loopback OTLP/HTTP 接收器（M9.1）
+
+    public static func encodeOtlpReceiverConfigPayload(
+        enabled: Bool? = nil,
+        port: Int? = nil
+    ) throws -> Data {
+        try JSONEncoder().encode(IpcClientMessage.otlpReceiverConfig(enabled: enabled, port: port))
+    }
+
+    public static func encodeOtlpToolControlPayload(
+        toolId: String,
+        action: String
+    ) throws -> Data {
+        try JSONEncoder().encode(IpcClientMessage.otlpToolControl(toolId: toolId, action: action))
+    }
+
+    public func refreshOtlpReceiverStatus() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "otlp_receiver_get"]
+        )
+        client.send(.otlpReceiverGet)
+    }
+
+    public func setOtlpReceiverEnabled(_ enabled: Bool) {
+        otlpReceiverError = nil
+        isOtlpReceiverUpdating = true
+        scheduleOtlpReceiverUpdateTimeout()
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "otlp_receiver_config",
+                "enabled": enabled ? "true" : "false",
+            ]
+        )
+        client.send(.otlpReceiverConfig(enabled: enabled, port: nil))
+    }
+
+    public func setOtlpReceiverPort(_ port: Int) {
+        guard (1024...65535).contains(port) else {
+            otlpReceiverError = "端口需在 1024 ~ 65535 之间"
+            return
+        }
+        otlpReceiverError = nil
+        isOtlpReceiverUpdating = true
+        scheduleOtlpReceiverUpdateTimeout()
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "otlp_receiver_config",
+                "port": String(port),
+            ]
+        )
+        client.send(.otlpReceiverConfig(enabled: nil, port: port))
+    }
+
+    public func installOtlpTool(_ toolId: String) {
+        otlpReceiverError = nil
+        updatingOtlpToolId = toolId
+        isOtlpReceiverUpdating = true
+        scheduleOtlpReceiverUpdateTimeout()
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "otlp_tool_control",
+                "toolId": toolId,
+                "controlAction": "install",
+            ]
+        )
+        client.send(.otlpToolControl(toolId: toolId, action: "install"))
+    }
+
+    public func uninstallOtlpTool(_ toolId: String) {
+        otlpReceiverError = nil
+        updatingOtlpToolId = toolId
+        isOtlpReceiverUpdating = true
+        scheduleOtlpReceiverUpdateTimeout()
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "otlp_tool_control",
+                "toolId": toolId,
+                "controlAction": "uninstall",
+            ]
+        )
+        client.send(.otlpToolControl(toolId: toolId, action: "uninstall"))
+    }
+
+    private func applyOtlpReceiverStatus(_ status: OtlpReceiverStatus) {
+        otlpReceiverStatus = status
+        isOtlpReceiverUpdating = false
+        updatingOtlpToolId = nil
+        otlpReceiverUpdateTimeoutTask?.cancel()
+        otlpReceiverUpdateTimeoutTask = nil
+        otlpReceiverError = status.errorMessage
+    }
+
+    private func scheduleOtlpReceiverUpdateTimeout() {
+        otlpReceiverUpdateTimeoutTask?.cancel()
+        otlpReceiverUpdateTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.isOtlpReceiverUpdating {
+                self.isOtlpReceiverUpdating = false
+                self.updatingOtlpToolId = nil
+                self.otlpReceiverUpdateTimeoutTask = nil
+                self.otlpReceiverError = "OTLP 接收器配置同步超时，请稍后重试"
+            }
+        }
+    }
+
     private func reconcileHygieneSessionAuditFeedback(traceId: String, feedback: ImmuneUserFeedback) {
         guard let current = hygieneSessionAudit else { return }
         var matched = false
@@ -10463,6 +10729,165 @@ public final class PulseStore {
                 sessionId: resolvedSessionId,
                 limit: limit
             )
+        )
+    }
+
+    public func openFlightAnchorDiffPreview(
+        cwd: String,
+        projectName: String,
+        anchor: FlightAnchorEntry
+    ) {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCheckpointId = anchor.checkpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty, !trimmedCheckpointId.isEmpty else { return }
+
+        let anchorTitle = WaveFlightRecorderPresentation.anchorDisplayTitle(anchor)
+        activeFlightDiffPreviewTarget = (cwd: trimmedCwd, projectName: projectName, anchor: anchor)
+
+        let cachedDiff = flightAnchorDiffsById[trimmedCheckpointId]
+        let cachedError = (cachedDiff?.ok == false) ? cachedDiff?.error : nil
+
+        ApprovalDiffReviewWindowController.shared.showFlightAnchorDiff(
+            projectName: projectName,
+            cwd: trimmedCwd,
+            checkpointId: trimmedCheckpointId,
+            anchorTitle: anchorTitle,
+            capturedAt: anchor.capturedAt,
+            diff: cachedDiff,
+            isLoading: cachedDiff == nil,
+            errorMessage: cachedError,
+            store: self,
+            onRefresh: { [weak self] in
+                guard let self else { return }
+                self.refreshFlightAnchorDiffPreview(
+                    cwd: trimmedCwd,
+                    projectName: projectName,
+                    anchor: anchor
+                )
+            }
+        )
+
+        if cachedDiff == nil {
+            scheduleFlightDiffPreviewTimeout(
+                checkpointId: trimmedCheckpointId,
+                projectName: projectName,
+                cwd: trimmedCwd,
+                anchor: anchor
+            )
+        }
+        fetchFlightAnchorDiff(cwd: trimmedCwd, checkpointId: trimmedCheckpointId)
+    }
+
+    private func refreshFlightAnchorDiffPreview(
+        cwd: String,
+        projectName: String,
+        anchor: FlightAnchorEntry
+    ) {
+        let trimmedCheckpointId = anchor.checkpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCheckpointId.isEmpty else { return }
+        activeFlightDiffPreviewTarget = (cwd: cwd, projectName: projectName, anchor: anchor)
+
+        let anchorTitle = WaveFlightRecorderPresentation.anchorDisplayTitle(anchor)
+        ApprovalDiffReviewWindowController.shared.showFlightAnchorDiff(
+            projectName: projectName,
+            cwd: cwd,
+            checkpointId: trimmedCheckpointId,
+            anchorTitle: anchorTitle,
+            capturedAt: anchor.capturedAt,
+            diff: nil,
+            isLoading: true,
+            errorMessage: nil,
+            store: self,
+            onRefresh: { [weak self] in
+                guard let self else { return }
+                self.refreshFlightAnchorDiffPreview(
+                    cwd: cwd,
+                    projectName: projectName,
+                    anchor: anchor
+                )
+            }
+        )
+        scheduleFlightDiffPreviewTimeout(
+            checkpointId: trimmedCheckpointId,
+            projectName: projectName,
+            cwd: cwd,
+            anchor: anchor
+        )
+        fetchFlightAnchorDiff(cwd: cwd, checkpointId: trimmedCheckpointId)
+    }
+
+    private func scheduleFlightDiffPreviewTimeout(
+        checkpointId: String,
+        projectName: String,
+        cwd: String,
+        anchor: FlightAnchorEntry
+    ) {
+        flightDiffPreviewTimeoutTask?.cancel()
+        flightDiffPreviewTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            guard ApprovalDiffReviewWindowController.shared.isShowingFlightAnchorDiff(checkpointId: checkpointId),
+                  ApprovalDiffReviewWindowController.shared.session.isLoading else {
+                return
+            }
+            let anchorTitle = WaveFlightRecorderPresentation.anchorDisplayTitle(anchor)
+            ApprovalDiffReviewWindowController.shared.showFlightAnchorDiff(
+                projectName: projectName,
+                cwd: cwd,
+                checkpointId: checkpointId,
+                anchorTitle: anchorTitle,
+                capturedAt: anchor.capturedAt,
+                diff: nil,
+                isLoading: false,
+                errorMessage: "读取锚点差异超时，请点击右上角「刷新」重试",
+                store: self,
+                onRefresh: { [weak self] in
+                    guard let self else { return }
+                    self.refreshFlightAnchorDiffPreview(
+                        cwd: cwd,
+                        projectName: projectName,
+                        anchor: anchor
+                    )
+                }
+            )
+        }
+    }
+
+    private func handleFlightAnchorDiffPreviewUpdate(_ diff: FlightAnchorDiffResult) {
+        let trimmedId = diff.checkpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else { return }
+        guard ApprovalDiffReviewWindowController.shared.isShowingFlightAnchorDiff(checkpointId: trimmedId) else {
+            return
+        }
+        flightDiffPreviewTimeoutTask?.cancel()
+        flightDiffPreviewTimeoutTask = nil
+
+        let target = activeFlightDiffPreviewTarget
+        let projectName = target?.projectName ?? ""
+        let cwd = target?.cwd ?? ""
+        let anchorTitle = target.map { WaveFlightRecorderPresentation.anchorDisplayTitle($0.anchor) } ?? "指定锚点"
+        let capturedAt = target?.anchor.capturedAt ?? 0
+
+        ApprovalDiffReviewWindowController.shared.showFlightAnchorDiff(
+            projectName: projectName,
+            cwd: cwd,
+            checkpointId: trimmedId,
+            anchorTitle: anchorTitle,
+            capturedAt: capturedAt,
+            diff: diff,
+            isLoading: false,
+            errorMessage: diff.ok ? nil : diff.error,
+            store: self,
+            onRefresh: target.map { capturedTarget in
+                { [weak self] in
+                    guard let self else { return }
+                    self.refreshFlightAnchorDiffPreview(
+                        cwd: capturedTarget.cwd,
+                        projectName: capturedTarget.projectName,
+                        anchor: capturedTarget.anchor
+                    )
+                }
+            }
         )
     }
 
@@ -10721,6 +11146,8 @@ public final class PulseStore {
         flightRollbackAnchorIdByRequestId.removeAll()
         flightRollbackRequestMetaById.removeAll()
         flightBusyAnchorIds.removeAll()
+        flightDiffPreviewTimeoutTask?.cancel()
+        flightDiffPreviewTimeoutTask = nil
     }
 
     func showToast(_ text: String) {

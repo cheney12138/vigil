@@ -97,7 +97,10 @@ const SUBCOMMAND_BINS = new Set([
   'npm',
   'pnpm',
   'yarn',
+  'bun',
   'npx',
+  'pnpx',
+  'bunx',
   'swift',
   'cargo',
   'mvn',
@@ -333,6 +336,13 @@ const T3_COMMANDS = new Set([
   'pip install',
   'pip3 install',
   'uv sync',
+  'webpack',
+  'rollup',
+  'esbuild',
+  'tsup',
+  'turbo',
+  'rspack',
+  'parcel',
 ]);
 
 const T4_DEV_SCRIPTS = new Set(['dev', 'start', 'serve', 'watch', 'preview', 'storybook']);
@@ -374,6 +384,30 @@ const NON_COMMAND_TOKENS = new Set([
   'break',
   'continue',
 ]);
+
+const CONTROL_FLOW_PREFIX_TOKENS = new Set([
+  'do',
+  'then',
+  'else',
+  'elif',
+  'if',
+  'while',
+  'until',
+  '!',
+  '{',
+]);
+
+const GENERIC_BUILD_VERBS = new Set([
+  'build',
+  'compile',
+  'bundle',
+  'package',
+  'release',
+  'test',
+  'e2e',
+]);
+
+const GENERIC_CLI_BUILD_VERBS = new Set(['build', 'compile', 'bundle', 'release']);
 
 interface ParsedSegment {
   readonly raw: string;
@@ -479,10 +513,14 @@ function stripHeredocBodies(rawCommand: string): string {
   return outLines.join('\n');
 }
 
+type SubshellFrame =
+  | { readonly kind: 'cmdsub'; readonly outerQuote: '"' | null; parenDepth: number }
+  | { readonly kind: 'backtick'; readonly outerQuote: '"' | null };
+
 /**
  * Splits a shell command line into segments on `;`, `&&`, `||`, `|`, and `\n`
  * in O(N) time while respecting single/double quotes, backslash escapes,
- * heredocs, and unquoted `#` comments.
+ * `$(...)` command substitutions, backticks, heredocs, and unquoted `#` comments.
  */
 function splitShellSegments(rawCommand: string): { text: string; fromPipe: boolean; toPipe: boolean }[] {
   const input = stripHeredocBodies(rawCommand).slice(0, 4096);
@@ -491,6 +529,7 @@ function splitShellSegments(rawCommand: string): { text: string; fromPipe: boole
   let quote: '"' | "'" | null = null;
   let escaped = false;
   let prevWasPipe = false;
+  const frames: SubshellFrame[] = [];
 
   const pushSegment = (toPipe: boolean): void => {
     const trimmed = buf.trim();
@@ -513,13 +552,64 @@ function splitShellSegments(rawCommand: string): { text: string; fromPipe: boole
       escaped = true;
       continue;
     }
-    if (quote !== null) {
-      if (ch === quote) quote = null;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === '$' && input[i + 1] === '(') {
+      frames.push({ kind: 'cmdsub', outerQuote: quote, parenDepth: 1 });
+      quote = null;
+      buf += '$(';
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      const top = frames[frames.length - 1];
+      if (top !== undefined && top.kind === 'backtick' && quote === null) {
+        frames.pop();
+        quote = top.outerQuote;
+      } else {
+        frames.push({ kind: 'backtick', outerQuote: quote });
+        quote = null;
+      }
+      buf += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
       buf += ch;
       continue;
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (frames.length > 0) {
+      const top = frames[frames.length - 1]!;
+      if (top.kind === 'cmdsub') {
+        if (ch === '(') {
+          top.parenDepth += 1;
+        } else if (ch === ')') {
+          top.parenDepth -= 1;
+          if (top.parenDepth === 0) {
+            frames.pop();
+            quote = top.outerQuote;
+          }
+        }
+      }
+      if (
+        ch === '#' &&
+        top.kind === 'cmdsub' &&
+        i > 0 &&
+        /\s/u.test(input[i - 1]!)
+      ) {
+        while (i + 1 < input.length && input[i + 1] !== '\n') {
+          i += 1;
+        }
+        continue;
+      }
       buf += ch;
       continue;
     }
@@ -555,12 +645,13 @@ function splitShellSegments(rawCommand: string): { text: string; fromPipe: boole
   return result;
 }
 
-/** Simple O(N) shell word tokenizer preserving quote stripping. */
+/** Simple O(N) shell word tokenizer preserving quote stripping and `$(...)`/backtick grouping. */
 function tokenizeSegment(segment: string): string[] {
   const tokens: string[] = [];
   let current = '';
   let quote: '"' | "'" | null = null;
   let escaped = false;
+  const frames: SubshellFrame[] = [];
 
   const flush = (): void => {
     if (current.length > 0) {
@@ -577,12 +668,44 @@ function tokenizeSegment(segment: string): string[] {
       continue;
     }
     if (ch === '\\' && quote !== "'") {
+      if (frames.length > 0) {
+        current += ch;
+      }
       escaped = true;
       continue;
     }
-    if (quote !== null) {
-      if (ch === quote) {
+    if (quote === "'") {
+      if (ch === "'") {
         quote = null;
+        if (frames.length > 0) current += ch;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '$' && segment[i + 1] === '(') {
+      frames.push({ kind: 'cmdsub', outerQuote: quote, parenDepth: 1 });
+      quote = null;
+      current += '$(';
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      const top = frames[frames.length - 1];
+      if (top !== undefined && top.kind === 'backtick' && quote === null) {
+        frames.pop();
+        quote = top.outerQuote;
+      } else {
+        frames.push({ kind: 'backtick', outerQuote: quote });
+        quote = null;
+      }
+      current += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+        if (frames.length > 0) current += ch;
       } else {
         current += ch;
       }
@@ -590,6 +713,23 @@ function tokenizeSegment(segment: string): string[] {
     }
     if (ch === '"' || ch === "'") {
       quote = ch;
+      if (frames.length > 0) current += ch;
+      continue;
+    }
+    if (frames.length > 0) {
+      const top = frames[frames.length - 1]!;
+      if (top.kind === 'cmdsub') {
+        if (ch === '(') {
+          top.parenDepth += 1;
+        } else if (ch === ')') {
+          top.parenDepth -= 1;
+          if (top.parenDepth === 0) {
+            frames.pop();
+            quote = top.outerQuote;
+          }
+        }
+      }
+      current += ch;
       continue;
     }
     if (ch === ' ' || ch === '\t' || ch === '\r') {
@@ -649,6 +789,10 @@ function classifySegment(
 
   while (idx < allTokens.length) {
     const tok = allTokens[idx]!;
+    if (CONTROL_FLOW_PREFIX_TOKENS.has(tok.toLowerCase())) {
+      idx += 1;
+      continue;
+    }
     if (isEnvAssignment(tok)) {
       idx += 1;
       continue;
@@ -781,9 +925,23 @@ function extractSubcommand(bin: string, tokens: readonly string[]): string | und
   if (sub.includes('/')) {
     return undefined;
   }
-  if ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn') && sub === 'run') {
+  if ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn' || bin === 'bun') && sub === 'run') {
     const scriptName = args[1]?.toLowerCase();
     return scriptName !== undefined && !scriptName.includes('/') ? `run ${scriptName}` : 'run';
+  }
+  if (bin === 'npx' || bin === 'pnpx' || bin === 'bunx') {
+    const twoWord = `${bin} ${sub}`;
+    if (T2_COMMANDS.has(twoWord) || T3_COMMANDS.has(twoWord)) {
+      return sub;
+    }
+    const secondArg = args[1]?.toLowerCase();
+    if (
+      secondArg !== undefined &&
+      !secondArg.includes('/') &&
+      GENERIC_BUILD_VERBS.has(secondArg)
+    ) {
+      return `${sub} ${secondArg}`;
+    }
   }
   return sub;
 }
@@ -819,7 +977,12 @@ function classifyCommandTier(
     }
     return 'T0_instant';
   }
-  if (commandKey.startsWith('npm run ') || commandKey.startsWith('pnpm run ') || commandKey.startsWith('yarn run ')) {
+  if (
+    commandKey.startsWith('npm run ') ||
+    commandKey.startsWith('pnpm run ') ||
+    commandKey.startsWith('yarn run ') ||
+    commandKey.startsWith('bun run ')
+  ) {
     const script = commandKey.split(' ')[2] ?? '';
     if (T4_DEV_SCRIPTS.has(script)) return 'T4_daemon_wait';
     if (script.includes('build') || script.includes('test') || script.includes('release') || script === 'sf') {
@@ -830,6 +993,19 @@ function classifyCommandTier(
     }
   }
   if (bin === 'next' && tokens[1] === 'dev') return 'T4_daemon_wait';
+
+  if (bin === 'npx' || bin === 'pnpx' || bin === 'bunx') {
+    const args = collectPositionalArgs(tokens, 1);
+    const sub = args[0]?.toLowerCase();
+    const secondArg = args[1]?.toLowerCase();
+    if (T3_COMMANDS.has(commandKey)) return 'T3_build_test';
+    if (T2_COMMANDS.has(commandKey)) return 'T2_script_net';
+    if (secondArg !== undefined && !secondArg.includes('/') && GENERIC_BUILD_VERBS.has(secondArg)) {
+      return 'T3_build_test';
+    }
+    if (sub !== undefined && T3_COMMANDS.has(sub)) return 'T3_build_test';
+    if (sub !== undefined && T2_COMMANDS.has(sub)) return 'T2_script_net';
+  }
 
   // Exact key matches
   if (T3_COMMANDS.has(commandKey) || T3_COMMANDS.has(bin)) return 'T3_build_test';
@@ -843,6 +1019,12 @@ function classifyCommandTier(
       return 'T3_build_test';
     }
     return 'T2_script_net';
+  }
+
+  // Generic unknown CLI build verbs (e.g. `mrn build`, `custom-cli compile`)
+  const firstPos = collectPositionalArgs(tokens, 1)[0]?.toLowerCase();
+  if (firstPos !== undefined && GENERIC_CLI_BUILD_VERBS.has(firstPos)) {
+    return 'T3_build_test';
   }
 
   // Conservative default: T2_script_net (60s)

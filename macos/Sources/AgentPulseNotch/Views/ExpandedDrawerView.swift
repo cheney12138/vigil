@@ -141,21 +141,98 @@ struct ExpandedDrawerView: View {
         return .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
     }
 
+    /// 空闲空态且顶栏无任何项目标签 / 清理按钮 / 沉淀角标 / 交互审批 / 新手引导时，
+    /// 直接折叠掉空白的 `DrawerHeaderView`（省去 28pt 顶栏 + 4pt 顶距），
+    /// 并把收起按钮 `^` 优雅收进空态卡片右侧，彻底消除刘海下方的纯黑空带。
+    nonisolated static func shouldRenderDrawerHeader(
+        hasWorkspaces: Bool,
+        hasClearableCompletedWorkspaces: Bool,
+        hasLegacyMultiSessionSwitcher: Bool,
+        unreadDistillCandidateCount: Int,
+        hasActiveInteractions: Bool,
+        hasActiveOnboarding: Bool,
+        isShowingEmptyState: Bool
+    ) -> Bool {
+        if !isShowingEmptyState {
+            return true
+        }
+        return hasWorkspaces
+            || hasClearableCompletedWorkspaces
+            || hasLegacyMultiSessionSwitcher
+            || unreadDistillCandidateCount > 0
+            || hasActiveInteractions
+            || hasActiveOnboarding
+    }
+
+    private var isShowingLegacySessionFallback: Bool {
+        store.selectedWorkspace == nil
+            && Self.shouldRenderLegacySessionFallback(
+                selectedWorkspace: store.selectedWorkspace,
+                selectedSession: store.selectedSession,
+                hasModernWorkspaceProtocol: store.notchState != nil
+            )
+            && store.selectedSession != nil
+    }
+
+    private var isShowingEmptyState: Bool {
+        store.selectedWorkspace == nil && !isShowingLegacySessionFallback
+    }
+
+    /// 外接无刘海屏在隐藏顶栏时顶边已有 `topInset = 12pt`，不再叠 2pt，确保四边严格等距 12pt。
+    nonisolated static func contentTopPadding(showHeaderBar: Bool, hasNotch: Bool) -> CGFloat {
+        if showHeaderBar { return 8 }
+        return hasNotch ? 2 : 0
+    }
+
+    /// 计算展开态期望总高并钳位至 `[minExpandedHeight, maxExpandedHeight]`。
+    nonisolated static func resolvedDesiredExpandedHeight(
+        topInset: CGFloat,
+        shouldRenderHeaderBar: Bool,
+        measuredHeaderHeight: CGFloat,
+        measuredContentHeight: CGFloat,
+        hasNotch: Bool
+    ) -> CGFloat {
+        let effectiveHeaderHeight: CGFloat = shouldRenderHeaderBar ? measuredHeaderHeight : 0
+        let fallbackTotal: CGFloat = shouldRenderHeaderBar ? 168 : (hasNotch ? 128 : 100)
+        let total: CGFloat = measuredContentHeight > 0
+            ? topInset + effectiveHeaderHeight + measuredContentHeight
+            : fallbackTotal
+        return min(
+            max(total, NotchGeometry.minExpandedHeight),
+            NotchGeometry.maxExpandedHeight
+        )
+    }
+
+    private var shouldRenderHeaderBar: Bool {
+        Self.shouldRenderDrawerHeader(
+            hasWorkspaces: !store.displayWorkspaces.isEmpty,
+            hasClearableCompletedWorkspaces: store.hasClearableCompletedWorkspaces,
+            hasLegacyMultiSessionSwitcher: store.workspaces.isEmpty && store.notchState == nil && store.topLevelSessions.count > 1,
+            unreadDistillCandidateCount: store.unreadDistillCandidateCount,
+            hasActiveInteractions: !effectiveInteractions.isEmpty,
+            hasActiveOnboarding: store.activeOnboardingStep != nil,
+            isShowingEmptyState: isShowingEmptyState
+        )
+    }
+
     // MARK: - Body
 
     var body: some View {
         let drawerWidth = metrics.expandedSize.width
+        let showHeaderBar = shouldRenderHeaderBar
         VStack(spacing: 0) {
-            DrawerHeaderView(store: store, onCollapse: onCollapse)
-                .frame(width: drawerWidth, alignment: .leading)
-                .clipped()
-                .background(sectionHeightReader(DrawerHeaderHeightKey.self))
+            if showHeaderBar {
+                DrawerHeaderView(store: store, onCollapse: onCollapse)
+                    .frame(width: drawerWidth, alignment: .leading)
+                    .clipped()
+                    .background(sectionHeightReader(DrawerHeaderHeightKey.self))
+            }
 
             DrawerVerticalScrollContainer(
                 drawerWidth: drawerWidth,
                 hideBottomPill: store.isExpanded && store.toastMessage != nil
             ) {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
                     if let step = store.activeOnboardingStep,
                        step == .keyboardShortcuts || !hasVisibleFocusWaveCard {
                         OnboardingCoachmarkBubble(
@@ -187,7 +264,11 @@ struct ExpandedDrawerView: View {
                     if let workspace = store.selectedWorkspace {
                         // 干预告警不再独立成卡：它内嵌在焦点任务卡里（见 WaveCard.alertStrip）。
                         wavesSection(for: workspace)
-                    } else if let session = store.selectedSession {
+                    } else if Self.shouldRenderLegacySessionFallback(
+                        selectedWorkspace: store.selectedWorkspace,
+                        selectedSession: store.selectedSession,
+                        hasModernWorkspaceProtocol: store.notchState != nil
+                    ), let session = store.selectedSession {
                         SessionSummaryCard(session: session)
                         // 旧版 daemon（没有 workspaces）没有波次卡可内嵌：
                         // 同样只用一行紧凑告警条，绝不摆半屏大红卡。
@@ -210,7 +291,7 @@ struct ExpandedDrawerView: View {
                 }
                 // NotchShape 左右外耳各占 expandedEarWidth(10pt)，这里用 10+12=22pt 与底边 12pt 保持视觉三边等距。
                 .padding(.horizontal, NotchShape.expandedEarWidth + 12)
-                .padding(.top, 8)
+                .padding(.top, Self.contentTopPadding(showHeaderBar: showHeaderBar, hasNotch: metrics.hasNotch))
                 .padding(.bottom, 12)
                 .frame(width: drawerWidth, alignment: .leading)
                 .clipped()
@@ -240,6 +321,7 @@ struct ExpandedDrawerView: View {
         .onAppear {
             if store.isExpanded {
                 frozenInteractionsForCollapse = liveAliveInteractions
+                reportDesiredHeightImmediatelyIfAllowed()
             }
             consumePendingExternalTaskFocus()
             triggerOnboardingIfNeeded()
@@ -269,6 +351,12 @@ struct ExpandedDrawerView: View {
         }
         .onChange(of: store.activeOnboardingStep) { _, _ in
             scheduleDesiredHeightReport()
+        }
+        .onChange(of: showHeaderBar) { _, _ in
+            reportDesiredHeightImmediatelyIfAllowed()
+        }
+        .onChange(of: topInset) { _, _ in
+            reportDesiredHeightImmediatelyIfAllowed()
         }
         .onChange(of: store.pendingExternalTaskFocusId) { _, newValue in
             if newValue != nil {
@@ -394,15 +482,12 @@ struct ExpandedDrawerView: View {
     private func reportDesiredHeight() {
         // 注意：DrawerScrollContentHeightKey 挂在 .padding(.top/.bottom) 之后，
         // measuredContentHeight 已含上下内边距，绝不能再重复叠加。
-        let total: CGFloat = measuredContentHeight > 0
-            ? topInset
-                + measuredHeaderHeight
-                + measuredContentHeight
-            : 168
-
-        let clamped = min(
-            max(total, NotchGeometry.minExpandedHeight),
-            NotchGeometry.maxExpandedHeight
+        let clamped = Self.resolvedDesiredExpandedHeight(
+            topInset: topInset,
+            shouldRenderHeaderBar: shouldRenderHeaderBar,
+            measuredHeaderHeight: measuredHeaderHeight,
+            measuredContentHeight: measuredContentHeight,
+            hasNotch: metrics.hasNotch
         )
         MainActor.assumeIsolated {
             store.updateDesiredExpandedHeight(clamped)
@@ -622,7 +707,7 @@ struct ExpandedDrawerView: View {
         // 同时通过 suppressFileConflictGuardrail 抑制卡片内重复提醒。
         let showWorkspaceConflictBanner = workspace.hasActiveFileConflict
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 8) {
             if let req = workspace.externalTaskRequirement {
                 ExternalTaskRequirementStrip(
                     req: req,
@@ -818,21 +903,27 @@ struct ExpandedDrawerView: View {
         return nil
     }
 
-    private var emptyWavesHint: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "hourglass")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(PulsePalette.tertiaryText)
-            Text("这个项目刚接入，还没有形成任务。Agent 动起来后这里会长出具体任务卡。")
-                .font(NotchTypography.rowSecondaryRegular)
-                .lineSpacing(2)
-                .foregroundStyle(PulsePalette.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
+    /// 仅在旧版 daemon（未下发 `notchState` / `workspaces`）且会话确实存在有效轮次或运行态时，
+    /// 才回落到旧版 `SessionSummaryCard`；现代 daemon 在全部任务清理/空闲时统一进入玉守闲适空态。
+    nonisolated static func shouldRenderLegacySessionFallback(
+        selectedWorkspace: WorkspaceSummary?,
+        selectedSession: LiveSessionSnapshot?,
+        hasModernWorkspaceProtocol: Bool
+    ) -> Bool {
+        guard selectedWorkspace == nil, !hasModernWorkspaceProtocol, let session = selectedSession else {
+            return false
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(drawerCardBackground(radius: 10))
+        return session.liveState.isBusy
+            || !session.projection.turns.isEmpty
+            || !session.projection.episodes.isEmpty
+    }
+
+    private var emptyWavesHint: some View {
+        IdleYushouStageCard(
+            title: "项目已接入 · 等待新任务",
+            subtitle: "AI 在当前项目开始执行后，任务进度与改动会自动呈现",
+            isVisible: store.isExpanded
+        )
     }
 
     // MARK: - 紧凑告警 & 最近任务轮次（旧版 daemon 会话视图回落）
@@ -940,28 +1031,12 @@ struct ExpandedDrawerView: View {
     }
 
     private var connectedEmptyCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .center, spacing: 7) {
-                Image(systemName: "tray")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(PulsePalette.secondaryText)
-                Text("监听已就绪，等待 AI 开始工作")
-                    .font(NotchTypography.compactTitle)
-                    .foregroundStyle(PulsePalette.primaryText)
-                Spacer(minLength: 0)
-            }
-
-            Text("在任意项目目录里运行一次 AI 编程工具，工作进展会自动出现在这里。")
-                .font(NotchTypography.rowSecondaryRegular)
-                .lineSpacing(2)
-                .foregroundStyle(PulsePalette.secondaryText)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(drawerCardBackground(radius: 12))
+        IdleYushouStageCard(
+            title: "监听已就绪 · 静待 AI 开始工作",
+            subtitle: "在任意项目运行 AI 编程工具后，进度与改动会实时出现在这里",
+            isVisible: store.isExpanded,
+            onCollapse: shouldRenderHeaderBar ? nil : onCollapse
+        )
     }
 
     private var disconnectedCard: some View {
@@ -974,6 +1049,9 @@ struct ExpandedDrawerView: View {
                     .font(NotchTypography.compactTitle)
                     .foregroundStyle(PulsePalette.primaryText)
                 Spacer(minLength: 0)
+                if !shouldRenderHeaderBar {
+                    HeaderCollapseIconButton(systemName: "chevron.up", help: "收起", action: onCollapse)
+                }
             }
 
             Text("点击下方按钮即可自动启动本地后台监听服务。")
@@ -1529,8 +1607,10 @@ struct ExternalTaskRequirementStrip: View {
             }
         } label: {
             HStack(spacing: 6) {
-                issueNodeStatusIndicator(liveStatus)
-                    .frame(width: 10, alignment: .center)
+                if Self.showsLeadingIndicator(for: liveStatus) {
+                    issueNodeStatusIndicator(liveStatus)
+                        .frame(width: 10, alignment: .center)
+                }
 
                 if !trimmedId.isEmpty {
                     Text(trimmedId)
@@ -1576,6 +1656,15 @@ struct ExternalTaskRequirementStrip: View {
         .help(statusTooltip)
     }
 
+    static func showsLeadingIndicator(for status: ExternalTaskNodeLiveStatus) -> Bool {
+        switch status {
+        case .running, .completed:
+            return true
+        case .localDone, .pending:
+            return false
+        }
+    }
+
     static func runningIndicatorColor(
         hasRedAlert: Bool,
         hasWaitingUser: Bool,
@@ -1599,18 +1688,12 @@ struct ExternalTaskRequirementStrip: View {
             Circle()
                 .fill(dotColor)
                 .frame(width: 5, height: 5)
-        case .localDone:
-            Circle()
-                .stroke(Color.white.opacity(0.48), lineWidth: 1.0)
-                .frame(width: 5, height: 5)
         case .completed:
-            Circle()
-                .fill(PulsePalette.emerald.opacity(0.88))
-                .frame(width: 5, height: 5)
-        case .pending:
-            Circle()
-                .fill(Color.white.opacity(0.24))
-                .frame(width: 5, height: 5)
+            Image(systemName: "checkmark")
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundStyle(PulsePalette.emerald.opacity(0.85))
+        case .localDone, .pending:
+            EmptyView()
         }
     }
 
@@ -1755,5 +1838,222 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
         .opacity(edgeState.canScrollDown ? 1 : 0)
         .animation(reduceMotion ? nil : NotchMotion.hover, value: edgeState.canScrollDown)
         .allowsHitTesting(false)
+    }
+}
+
+// ============================================================================
+// IdleYushouStageCard — 空闲值守舞台（随机 3 只玉守错相播放像素空闲动画）
+//
+// 布局遵循 4pt/8pt 网格：
+// - 横向 566pt 宽卡采用左舞台 + 右两行克制文案，整卡锁定 ~80pt 紧凑高度（绝不侵占半屏）；
+// - 3 只玉守共用单一 2.5 FPS TimelineView(.periodic)，以 [0, 3, 5] 错开呼吸/眨眼相位，
+//   收起或开启减弱动态效果时彻底卸载定时器（零空转）。
+// ============================================================================
+
+struct IdleYushouStageCard: View {
+    let title: String
+    let subtitle: String
+    let isVisible: Bool
+    var onCollapse: (() -> Void)? = nil
+
+    nonisolated static let candidateAgentTypes: [String] = [
+        "antigravity",
+        "claude-code",
+        "codex",
+        "pi",
+        "workbuddy",
+        "dsh",
+        "copilot",
+    ]
+
+    nonisolated static let trioCount: Int = 3
+    static let staggeredFrameOffsets: [Int] = [0, 3, 5]
+    static let slotWidth: CGFloat = 44
+    static let slotHeight: CGFloat = 48
+    static let mascotVisualSize: CGFloat = 56
+    static let opticalOffsetY: CGFloat = -3
+
+    private static let epoch = Date(timeIntervalSinceReferenceDate: 0)
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.vigilDrawerVisible) private var drawerVisible
+    @State private var selectedAgents: [String] = IdleYushouStageCard.pickRandomTrio()
+    @State private var isStageHovered = false
+
+    nonisolated static func shouldAnimate(
+        isVisible: Bool,
+        drawerVisible: Bool,
+        reduceMotion: Bool
+    ) -> Bool {
+        isVisible && drawerVisible && !reduceMotion
+    }
+
+    nonisolated static func pickRandomTrio(excluding previous: [String] = []) -> [String] {
+        let pool = candidateAgentTypes
+        guard pool.count > trioCount else { return Array(pool.prefix(trioCount)) }
+        let previousSet = Set(previous)
+        for _ in 0..<8 {
+            let candidate = Array(pool.shuffled().prefix(trioCount))
+            if previousSet.isEmpty || Set(candidate) != previousSet {
+                return candidate
+            }
+        }
+        return Array(pool.shuffled().prefix(trioCount))
+    }
+
+    private var activeAgents: [String] {
+        selectedAgents.count == Self.trioCount
+            ? selectedAgents
+            : Array(Self.candidateAgentTypes.prefix(Self.trioCount))
+    }
+
+    private var shouldRunAnimation: Bool {
+        Self.shouldAnimate(
+            isVisible: isVisible,
+            drawerVisible: drawerVisible,
+            reduceMotion: reduceMotion
+        )
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 20) {
+            Button {
+                shuffleTrio()
+            } label: {
+                trioStage
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .help("点击换三位玉守值班")
+            .onHover { hovering in
+                isStageHovered = hovering
+                if hovering {
+                    NSCursor.pointingHand.set()
+                } else {
+                    NSCursor.arrow.set()
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .center, spacing: 6) {
+                    Circle()
+                        .fill(PulsePalette.emerald.opacity(0.86))
+                        .frame(width: 6, height: 6)
+
+                    Text(title)
+                        .font(NotchTypography.rowPrimaryStrong)
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Text(subtitle)
+                    .font(NotchTypography.rowSecondaryRegular)
+                    .lineSpacing(2)
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            if let onCollapse {
+                HeaderCollapseIconButton(systemName: "chevron.up", help: "收起", action: onCollapse)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(PulsePalette.cardFill)
+        )
+        .onChange(of: isVisible) { wasVisible, nowVisible in
+            if !wasVisible && nowVisible {
+                shuffleTrio()
+            }
+        }
+        .onDisappear {
+            if isStageHovered {
+                isStageHovered = false
+                NSCursor.arrow.set()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trioStage: some View {
+        if shouldRunAnimation {
+            TimelineView(
+                .periodic(
+                    from: Self.epoch,
+                    by: AgentLogoView.pixelSpriteFrameInterval(isProcessing: false)
+                )
+            ) { context in
+                let baseIndex = AgentLogoView.pixelFrameIndex(at: context.date, isProcessing: false)
+                trioRow(baseFrameIndex: baseIndex)
+            }
+        } else {
+            trioRow(baseFrameIndex: 0)
+        }
+    }
+
+    private func trioRow(baseFrameIndex: Int) -> some View {
+        HStack(alignment: .center, spacing: 4) {
+            ForEach(Array(activeAgents.enumerated()), id: \.offset) { idx, agentType in
+                let offset = idx < Self.staggeredFrameOffsets.count
+                    ? Self.staggeredFrameOffsets[idx]
+                    : 0
+                let frames = Self.idleFrames(for: agentType)
+                let frameImage = frames.isEmpty
+                    ? nil
+                    : frames[(baseFrameIndex + offset) % frames.count]
+
+                Color.clear
+                    .frame(width: Self.slotWidth, height: Self.slotHeight)
+                    .overlay(alignment: .center) {
+                        ZStack(alignment: .center) {
+                            Ellipse()
+                                .fill(Color.black.opacity(0.32))
+                                .frame(width: 24, height: 4)
+                                .offset(y: 23)
+
+                            if let frameImage {
+                                Image(nsImage: frameImage)
+                                    .resizable()
+                                    .interpolation(.none)
+                                    .antialiased(false)
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: Self.mascotVisualSize, height: Self.mascotVisualSize)
+                                    .offset(y: Self.opticalOffsetY)
+                            } else {
+                                AgentLogoView(
+                                    agentType: agentType,
+                                    isProcessing: false,
+                                    size: Self.mascotVisualSize,
+                                    isVisible: false
+                                )
+                                .offset(y: Self.opticalOffsetY)
+                            }
+                        }
+                    }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("三位玉守空闲值守动画")
+    }
+
+    private func shuffleTrio() {
+        selectedAgents = Self.pickRandomTrio(excluding: selectedAgents)
+    }
+
+    static func idleFrames(for agentType: String) -> [NSImage] {
+        let brand = AgentBrand(agentType: agentType)
+        let stripName = AgentLogoView.pixelSpriteStripName(for: brand, isProcessing: false)
+        return AgentLogoView.bundledPixelSpriteFrames(named: stripName)
+            ?? AgentLogoView.bundledPixelSpriteFrames(named: "agent_pixel_base_idle")
+            ?? []
     }
 }

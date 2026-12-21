@@ -59,7 +59,7 @@ enum WaveFlightRecorderPresentation {
 
     static func distinctSelectableAnchors(
         from anchors: [FlightAnchorEntry],
-        maxCount: Int = 3
+        maxCount: Int = 5
     ) -> [FlightAnchorEntry] {
         let limit = max(0, maxCount)
         guard limit > 0, !anchors.isEmpty else {

@@ -188,9 +188,9 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
         case .agentSources:
             return "每张卡片对应一个 AI 编程工具。打开右上角「监听」就能在灵动岛看进度；安装 Hook 后，确认弹窗也能转到灵动岛处理。"
         case .modelSetup:
-            return "Vigil 会自动读取本机已登录的模型，也支持手动接入外部或本地模型，为「AI 解读」和「历史复盘」分别指定模型。"
+            return "Vigil 会自动读取本机已登录的模型，也支持手动接入外部或本地模型，为「项目深度复盘」和「经验蒸馏」分别指定模型。"
         case .safetyGate:
-            return "自动拦截重复读取大文件、全目录慢搜，并在重复报错或未跑测试就停下时及时止损，也支持高危命令二次确认。"
+            return "自动拦截常驻挂死命令、全目录慢搜与硬编码密钥，并在重复报错、防作弊篡改或高危操作前及时止损与确认。"
         case .nativeForwardAndHealth:
             return "按命令规则、代码规范与提交前检查分类管理自定义限制，所有命中记录均可在「拦截记录」中回溯。"
         case .islandPlacement:
@@ -213,7 +213,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
         case .agentSources:
             return "每张卡片底部都标出了实际改写的本机配置路径，不会影响原有设置，随时可移除。"
         case .modelSetup:
-            return "只有你在灵动岛点击 AI 图标或手动点复盘时才会调用模型；不配模型也完全不影响监控、拦截与回滚。"
+            return "只有你主动点击项目复盘或经验蒸馏时才会调用模型；不配模型也完全不影响监控、拦截与回滚。"
         case .safetyGate:
             return "拒绝时顺手写一句理由，Vigil 会直接把这句话退回给 AI 帮它调整方向。"
         case .nativeForwardAndHealth:

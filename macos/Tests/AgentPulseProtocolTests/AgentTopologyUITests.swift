@@ -591,7 +591,7 @@ final class AgentTopologyUITests: XCTestCase {
             isCriticalPath: true,
             isBottleneck: true
         )
-        XCTAssertEqual(WaveSubtasksSection.formatAttributionBadge(childWithCost, depth: 1), "3m 12s · 62% · $0.18")
+        XCTAssertEqual(WaveSubtasksSection.formatAttributionBadge(childWithCost, depth: 1), "3m 12s · 62% · $0.2")
 
         // Child node with < 15% share and tokens only
         let childWithTokens = AgentTopologyNodeAttribution(
@@ -1508,7 +1508,7 @@ final class AgentTopologyUITests: XCTestCase {
             isBottleneck: false
         )
         let inspector = TopologyNodeVisuals.formatInspectorMetrics(attr, depth: 1)
-        XCTAssertEqual(inspector, "1m 55s · 29% · 760K · $0.26", "Inspector 费用不可重复拼接")
+        XCTAssertEqual(inspector, "1m 55s · 29% · 760K · $0.3", "Inspector 费用不可重复拼接")
     }
 
     // MARK: - 14. Silk Horizon Single-Line Live Step Rail
@@ -1546,5 +1546,69 @@ final class AgentTopologyUITests: XCTestCase {
         XCTAssertEqual(host.frame.width, 420)
         XCTAssertGreaterThan(host.fittingSize.height, 0)
         XCTAssertLessThan(host.fittingSize.height, 64, "运行中默认单行活体轨道应保持紧凑单行高度")
+    }
+
+    @MainActor
+    func testCollapsedRunningTimelineAlwaysUsesSubtleLoadingRowWithRunningLabel() {
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        let thinkingStep = TurnTimelineStep(
+            id: "t-think",
+            ts: nowMs - 4_000,
+            kind: "thinking",
+            label: "当前思考中",
+            status: "running"
+        )
+        let bashStep = TurnTimelineStep(
+            id: "t-bash",
+            ts: nowMs - 2_000,
+            kind: "command",
+            label: "运行 swift test",
+            status: "running"
+        )
+
+        XCTAssertEqual(WaveTimelineSection.collapsedRunningTitle, "运行中")
+        XCTAssertTrue(
+            WaveTimelineSection.shouldRenderCollapsedRunningLoadingRow(
+                isWaveRunning: true,
+                isSectionExpanded: false
+            )
+        )
+        XCTAssertFalse(
+            WaveTimelineSection.shouldRenderCollapsedRunningLoadingRow(
+                isWaveRunning: true,
+                isSectionExpanded: true
+            )
+        )
+        XCTAssertFalse(
+            WaveTimelineSection.shouldRenderCollapsedRunningLoadingRow(
+                isWaveRunning: false,
+                isSectionExpanded: false
+            )
+        )
+
+        for steps in [[thinkingStep], [thinkingStep, bashStep]] {
+            var expanded = false
+            let binding = Binding(get: { expanded }, set: { expanded = $0 })
+            let view = WaveTimelineSection(
+                allSteps: steps,
+                isWaveRunning: true,
+                waveStartedAtMs: nowMs - 20_000,
+                liveStepStartedAtMs: nowMs - 2_000,
+                sourceChanges: [],
+                isDrawerVisible: true,
+                defaultCollapsedWhenSettled: true,
+                isExpanded: binding
+            )
+            .frame(width: 420)
+            .padding(8)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
+
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 420, height: 120)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(host.fittingSize.height, 0)
+            XCTAssertLessThan(host.fittingSize.height, 64, "运行态微 loading 折叠行应保持紧凑单行高度")
+        }
     }
 }

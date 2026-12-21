@@ -4650,10 +4650,12 @@ final class PulseStoreInteractionTests: XCTestCase {
 
     @MainActor
     func testEfficiencyGuardrailsDefaultsMergeWriteConfigIncrementalIpcAndColdCacheHandoff() throws {
-        // 1. 验证 runtimeGuardrailConfig 增量编码：仅传入非 nil 参数才序列化
+        // 1. 验证 runtimeGuardrailConfig 增量编码：仅传入非 nil 参数才序列化（含新开关与兼容旧字段）
         let partialData = try JSONEncoder().encode(
             IpcClientMessage.runtimeGuardrailConfig(
                 preventRepeatLargeReadEnabled: false,
+                preventInteractiveHangEnabled: false,
+                secretGuardEnabled: true,
                 coldCacheAlertEnabled: true
             )
         )
@@ -4663,10 +4665,12 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertNil(partialJson["dangerousCommandGuardEnabled"])
         XCTAssertNil(partialJson["headlessGitGuardEnabled"])
         XCTAssertEqual(partialJson["preventRepeatLargeReadEnabled"] as? Bool, false)
+        XCTAssertEqual(partialJson["preventInteractiveHangEnabled"] as? Bool, false)
         XCTAssertNil(partialJson["preventRunawayCommandEnabled"])
+        XCTAssertEqual(partialJson["secretGuardEnabled"] as? Bool, true)
         XCTAssertEqual(partialJson["coldCacheAlertEnabled"] as? Bool, true)
 
-        // 2. 验证 3 个新护栏开关默认开启、UserDefaults 持久化、guard-config.json 安全合并写盘与重置
+        // 2. 验证 4 个护栏开关默认开启、UserDefaults 持久化、guard-config.json 安全合并写盘与重置
         let defaults = makeIsolatedDefaults()
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("vigil-efficiency-guard-test-\(UUID().uuidString)", isDirectory: true)
@@ -4697,28 +4701,33 @@ final class PulseStoreInteractionTests: XCTestCase {
         )
         defer { store.setConnectedRunningForTesting(false) }
 
-        XCTAssertTrue(store.preventRepeatLargeReadEnabled)
+        XCTAssertTrue(store.preventInteractiveHangEnabled)
         XCTAssertTrue(store.preventRunawayCommandEnabled)
+        XCTAssertTrue(store.secretGuardEnabled)
         XCTAssertTrue(store.coldCacheAlertEnabled)
 
         store.setDangerousCommandGuardEnabled(true)
-        store.setPreventRepeatLargeReadEnabled(false)
+        store.setPreventInteractiveHangEnabled(false)
         store.setPreventRunawayCommandEnabled(false)
+        store.setSecretGuardEnabled(false)
         store.setColdCacheAlertEnabled(false)
 
-        XCTAssertFalse(store.preventRepeatLargeReadEnabled)
+        XCTAssertFalse(store.preventInteractiveHangEnabled)
         XCTAssertFalse(store.preventRunawayCommandEnabled)
+        XCTAssertFalse(store.secretGuardEnabled)
         XCTAssertFalse(store.coldCacheAlertEnabled)
-        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled) as? Bool, false)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventInteractiveHangEnabled) as? Bool, false)
         XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventRunawayCommandEnabled) as? Bool, false)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.secretGuardEnabled) as? Bool, false)
         XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.coldCacheAlertEnabled) as? Bool, false)
 
         let mergedData = try Data(contentsOf: guardConfigURL)
         let mergedJson = try decodeJsonObject(try XCTUnwrap(String(data: mergedData, encoding: .utf8)))
         XCTAssertEqual(mergedJson["customExternalFlag"] as? String, "keep-me")
         XCTAssertEqual(mergedJson["dangerousCommandGuardEnabled"] as? Bool, true)
-        XCTAssertEqual(mergedJson["preventRepeatLargeReadEnabled"] as? Bool, false)
+        XCTAssertEqual(mergedJson["preventInteractiveHangEnabled"] as? Bool, false)
         XCTAssertEqual(mergedJson["preventRunawayCommandEnabled"] as? Bool, false)
+        XCTAssertEqual(mergedJson["secretGuardEnabled"] as? Bool, false)
         XCTAssertEqual(mergedJson["coldCacheAlertEnabled"] as? Bool, false)
 
         // 重载 Store 应恢复关闭状态
@@ -4728,8 +4737,9 @@ final class PulseStoreInteractionTests: XCTestCase {
             userDefaults: defaults,
             guardConfigURL: guardConfigURL
         )
-        XCTAssertFalse(reloaded.preventRepeatLargeReadEnabled)
+        XCTAssertFalse(reloaded.preventInteractiveHangEnabled)
         XCTAssertFalse(reloaded.preventRunawayCommandEnabled)
+        XCTAssertFalse(reloaded.secretGuardEnabled)
         XCTAssertFalse(reloaded.coldCacheAlertEnabled)
 
         // 建连后同步全部护栏开关至 daemon
@@ -4741,9 +4751,11 @@ final class PulseStoreInteractionTests: XCTestCase {
             }
         )
         let connectPayload = try decodeJsonObject(connectLine)
-        XCTAssertEqual(connectPayload["preventRepeatLargeReadEnabled"] as? Bool, false)
+        XCTAssertEqual(connectPayload["preventInteractiveHangEnabled"] as? Bool, false)
         XCTAssertEqual(connectPayload["preventRunawayCommandEnabled"] as? Bool, false)
+        XCTAssertEqual(connectPayload["secretGuardEnabled"] as? Bool, false)
         XCTAssertEqual(connectPayload["coldCacheAlertEnabled"] as? Bool, false)
+        XCTAssertNil(connectPayload["preventRepeatLargeReadEnabled"])
 
         // 3. 验证冷对话一键开新窗打点上报 record_live_correction
         let coldHygiene = SessionHygieneReport(
@@ -4854,13 +4866,15 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertEqual(correctionObj["agent"] as? String, "pi")
         XCTAssertEqual(correctionObj["sessionId"] as? String, "sess-cold-handoff")
 
-        // 4. resetPreferencesToDefaults 恢复 3 个新护栏开关为 true
+        // 4. resetPreferencesToDefaults 恢复全部护栏开关为 true
         store.resetPreferencesToDefaults()
-        XCTAssertTrue(store.preventRepeatLargeReadEnabled)
+        XCTAssertTrue(store.preventInteractiveHangEnabled)
         XCTAssertTrue(store.preventRunawayCommandEnabled)
+        XCTAssertTrue(store.secretGuardEnabled)
         XCTAssertTrue(store.coldCacheAlertEnabled)
-        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventRepeatLargeReadEnabled) as? Bool, true)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventInteractiveHangEnabled) as? Bool, true)
         XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.preventRunawayCommandEnabled) as? Bool, true)
+        XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.secretGuardEnabled) as? Bool, true)
         XCTAssertEqual(defaults.object(forKey: VigilPreferenceKeys.coldCacheAlertEnabled) as? Bool, true)
     }
 

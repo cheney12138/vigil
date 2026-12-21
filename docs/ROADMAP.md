@@ -150,21 +150,21 @@ flowchart LR
 **目标**：从“翻各家私有数据库与日志尾随”升级为“官方标准协议主动投递”，实现极低功耗、永不因宿主改表结构而失效的精准实时监控。
 
 - **复用现有契约**：`docs/OTEL_EVENT_CONTRACT.md`、`src/adapters/shared/adapter-health.ts`、`src/app/hooks/unified-hook-pipeline.ts`
-- [ ] **9.1 本地 Loopback OTLP 接收器（`127.0.0.1:4318`）**
-  - 在 Vigil Daemon 内置零云端、纯本机的 OTLP/HTTP (`gen_ai.*`) 接收器，直接承接 Claude Code、Codex CLI 及未来所有 OTel 合规 Agent 的原生实时遥测（工具调用、Token、耗时、错误、父子会话关系），自动映射为标准 `FactEvent`。
-  - 提供一键配置与健康探测，与同步 `PreToolUse` Hook 明确分工：**OTLP 负责稳态精准监控，Hook 负责毫秒级同步拦截**。
-- [ ] **9.2 ACP（Agent Client Protocol）代理层预研与适配**
-  - 面向 Zed / JetBrains 推动的开放标准 ACP（JSON-RPC over stdio），探索透明中间件接入，在不抓 UI DOM 的前提下标准化获取执行计划、代码 Diff 与权限请求。
+- [x] **9.1 本地 Loopback OTLP 接收器（`127.0.0.1:12138`）**
+  - 在 Vigil Daemon 内置零云端、纯本机的 OTLP/HTTP (`gen_ai.*`) 接收器（支持 JSON 与 gzip+Protobuf，默认端口 `12138`），直接承接 Claude Code、Codex CLI 及所有 OTel 合规 Agent 的原生实时遥测并自动映射为标准 `FactEvent`（含 privacy-redacted 文本脱敏防误报归因）。
+  - 提供设置页长尾工具一键接入与健康探测，与同步 `PreToolUse` Hook 明确分工：**OTLP 负责稳态精准监控，Hook 负责毫秒级同步拦截**（已完成 L1 协议 + L2 实机 `mc --code` 联调与双通道零重复会话验收）。
+- [ ] **9.2 ACP（Agent Client Protocol）代理层预研与适配**（已完成 2026 生态深度调研，暂缓直建代理）
+  - 调研结论：当前 ACP 生态呈现强烈客户端不对称（仅 Zed / JetBrains / Neovim 原生），且协议权限响应尚缺 `reason` 字段、与原生 Hook 存在三路重复采集隐患；待上游协议成熟或长尾需求明确时再按轻量旁路 `vigil-acp-tap` 形态落地。
 
 ---
 
-### Milestone 10（v0.4 · 语义级防作弊与契约验真）：0-LLM Semantic Verification Oracle
+### Milestone 10（v0.4 · 已交付 · 语义级防作弊与契约验真）：0-LLM Semantic Verification Oracle
 **目标**：超越“只看命令退出码与文本正则”，识破前沿推理模型的隐蔽作弊（Reward Hacking）与多 Agent 并行语义冲突。
 
-- [ ] **10.1 AST 级测试防篡改与断言削弱检测（0-LLM）**
-  - 结合 `git diff` 与轻量语法树对比，识别将强断言改弱（如 `toBe(100)` → `toBeDefined()`）、静默删除边界测试用例、或用 Mock 绕过真实被测逻辑等高级作弊行为，在交付验真阶段精准标红。
-- [ ] **10.2 跨 Worktree / 跨 Agent 接口契约冲突雷达**
-  - 在原有“同文件写冲突”之上升级为导出符号/接口签名级比对：当 Agent A 修改公共类型或函数签名、Agent B 在并行分支中仍按旧契约编写调用或测试时，在合并前即时预警。
+- [x] **10.1 AST 级测试防篡改与断言削弱检测（0-LLM）**
+  - 结合 `git diff`（`HEAD` vs 工作区）与 TypeScript Compiler API 内存 AST（以及 Swift / Python / Java / Go 纯领域结构分析器），精准识别强→弱断言降级（如 `toBe(128.5)` → `toBeDefined()`）、新增恒真断言、删减核心测试用例、测试内提前 `return` / 空 `catch` 短路及自 Mock 绕过被测模块，直接汇聚至 `SilentRiskReport` 与交付回执并给出可一键复制的修复指令。
+- [x] **10.2 跨 Worktree / 跨 Agent 接口契约冲突雷达**
+  - 在原有“同文件写冲突”之上升级为导出符号与接口签名级比对（支持 TS/JS AST + Swift/Python 导出签名提取）：当一方删除导出符号、增加函数必填参数、删减参数个数或删除/必选化接口字段，而另一并发分支/同仓并发 Agent 在**不同文件**中仍按旧契约调用时，在合并前通过灵动岛 `ContractConflictBanner` 即时预警并提供一键「复制同步」。
 
 ---
 

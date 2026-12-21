@@ -282,6 +282,64 @@ describe('distilled active rule observability domain evaluator', () => {
       expect(gateObserving.statusLabel).toBe('提交前守护中');
       expect(gateObserving.recommendation).toBe('keep');
       expect(gateObserving.recommendationLabel).toBe('保持必跑验收');
+
+      // Delivery gate with 0 hits & >= 5 gate blocks must be flagged as noisy (never green/effective)
+      const gateNoisyAt5 = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 10,
+        observedSessions: 6,
+        scriptRunCount: 0,
+        deliveryGateEnabled: true,
+        gateBlockCount: 5,
+      });
+      expect(gateNoisyAt5.ruleKind).toBe('script');
+      expect(gateNoisyAt5.status).toBe('noisy');
+      expect(gateNoisyAt5.statusLabel).toBe('零调用高频告警');
+      expect(gateNoisyAt5.recommendation).toBe('disable');
+      expect(gateNoisyAt5.recommendationLabel).toBe('建议停用或改纯命令');
+      expect(gateNoisyAt5.totalHits).toBe(0);
+      expect(gateNoisyAt5.verdictReason).toContain('实际调用 0 次');
+      expect(gateNoisyAt5.verdictReason).toContain('拦停提醒 5 次');
+
+      const gateNoisyAt75 = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 14,
+        observedSessions: 12,
+        scriptRunCount: 0,
+        deliveryGateEnabled: true,
+        gateBlockCount: 75,
+      });
+      expect(gateNoisyAt75.status).toBe('noisy');
+      expect(gateNoisyAt75.statusLabel).toBe('零调用高频告警');
+      expect(gateNoisyAt75.recommendation).toBe('disable');
+      expect(gateNoisyAt75.totalHits).toBe(0);
+      expect(gateNoisyAt75.verdictReason).toContain('拦停提醒 75 次');
+
+      // Delivery gate with 0 < gateBlockCount < 5 stays effective
+      const gateLowBlocks = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 5,
+        observedSessions: 4,
+        scriptRunCount: 0,
+        deliveryGateEnabled: true,
+        gateBlockCount: 4,
+      });
+      expect(gateLowBlocks.status).toBe('effective');
+      expect(gateLowBlocks.recommendation).toBe('keep');
+
+      // Delivery gate with actual script runs stays effective even if gateBlockCount >= 5
+      const gateEffectiveWithRuns = evaluateDistilledActiveRule({
+        level: 'L2_SKILL',
+        activeDays: 10,
+        observedSessions: 6,
+        scriptRunCount: 2,
+        deliveryGateEnabled: true,
+        gateBlockCount: 6,
+      });
+      expect(gateEffectiveWithRuns.status).toBe('effective');
+      expect(gateEffectiveWithRuns.statusLabel).toBe('提交前必检');
+      expect(gateEffectiveWithRuns.recommendation).toBe('keep');
+      expect(gateEffectiveWithRuns.totalHits).toBe(2);
     });
   });
 

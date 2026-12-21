@@ -172,6 +172,56 @@ function normalizeRelativePath(filePath: string): string {
     .replace(/\/+/gu, '/');
 }
 
+function normalizeWorkspacePrefix(workspaceCwd: string | undefined): string {
+  if (workspaceCwd === undefined) {
+    return '';
+  }
+  const norm = workspaceCwd
+    .trim()
+    .replace(/\\/gu, '/')
+    .replace(/\/+/gu, '/')
+    .replace(/\/+$/u, '');
+  return norm;
+}
+
+function stripWorkspacePrefix(normPath: string, workspacePrefix: string): string {
+  if (workspacePrefix.length === 0) {
+    return normPath;
+  }
+  if (normPath.startsWith(`${workspacePrefix}/`)) {
+    return normPath.slice(workspacePrefix.length + 1);
+  }
+  // macOS `/private/var` <-> `/var` and `/private/tmp` <-> `/tmp` alias tolerance
+  const altPrefix = workspacePrefix.startsWith('/private/')
+    ? workspacePrefix.slice('/private'.length)
+    : `/private${workspacePrefix}`;
+  if (normPath.startsWith(`${altPrefix}/`)) {
+    return normPath.slice(altPrefix.length + 1);
+  }
+  return normPath;
+}
+
+function resolveMatchingWavePath(
+  normDiffPath: string,
+  waveFiles: readonly string[],
+  originalIndexByPath: ReadonlyMap<string, number>,
+): string | undefined {
+  if (originalIndexByPath.has(normDiffPath)) {
+    return normDiffPath;
+  }
+  const diffIsAbs = normDiffPath.startsWith('/');
+  const suffixMatches: string[] = [];
+  for (const wavePath of waveFiles) {
+    const waveIsAbs = wavePath.startsWith('/');
+    if (!diffIsAbs && waveIsAbs && wavePath.endsWith(`/${normDiffPath}`)) {
+      suffixMatches.push(wavePath);
+    } else if (diffIsAbs && !waveIsAbs && normDiffPath.endsWith(`/${wavePath}`)) {
+      suffixMatches.push(wavePath);
+    }
+  }
+  return suffixMatches.length === 1 ? suffixMatches[0] : undefined;
+}
+
 function basenameOf(normPath: string): string {
   const trimmed = normPath.replace(/\/+$/u, '');
   const idx = trimmed.lastIndexOf('/');
@@ -296,7 +346,7 @@ function maskSecretToken(token: string): string {
   return `${token.slice(0, 4)}***${token.slice(-4)}`;
 }
 
-function scanAndRedactSecretLine(lineText: string): string | undefined {
+export function scanAndRedactSecretLine(lineText: string): string | undefined {
   let hasRealSecret = false;
   let redacted = lineText;
 
@@ -377,6 +427,18 @@ function matchesDebugLeftover(lineText: string, normPath: string, ext: string): 
     return JAVA_KT_DEBUG_RE.test(lineText);
   }
   return false;
+}
+
+/**
+ * Returns true if the path belongs to an exempted fixture/mock/example/sample path
+ * (never exempts `tests/` as a whole).
+ */
+export function isExemptSecretFixturePath(filePath: string): boolean {
+  const norm = normalizeRelativePath(filePath);
+  if (norm.length === 0) {
+    return false;
+  }
+  return EXAMPLE_OR_FIXTURE_PATH_RE.test(norm);
 }
 
 /**
@@ -737,19 +799,26 @@ function buildReportSummary(
 export function scanWaveSilentRisks(input: {
   readonly wave: WorkWave;
   readonly fileDiffs?: readonly WaveFileDiffInput[];
+  readonly workspaceCwd?: string;
 }): SilentRiskReport | undefined {
-  const { wave, fileDiffs } = input;
+  const { wave, fileDiffs, workspaceCwd } = input;
   const codeChanges = wave.codeChanges ?? [];
   if (codeChanges.length === 0) {
     return undefined;
   }
 
+  const workspacePrefix = normalizeWorkspacePrefix(workspaceCwd);
+
   // Strictly scope to files present in wave.codeChanges (skip noise/temp paths)
   const waveFiles: string[] = [];
   const originalIndexByPath = new Map<string, number>();
   for (const change of codeChanges) {
-    const normPath = normalizeRelativePath(change.path);
-    if (normPath.length === 0 || isNoiseFilePath(normPath)) {
+    const rawNorm = normalizeRelativePath(change.path);
+    if (rawNorm.length === 0 || isNoiseFilePath(rawNorm)) {
+      continue;
+    }
+    const normPath = stripWorkspacePrefix(rawNorm, workspacePrefix);
+    if (normPath.length === 0) {
       continue;
     }
     if (!originalIndexByPath.has(normPath)) {
@@ -762,15 +831,22 @@ export function scanWaveSilentRisks(input: {
     return undefined;
   }
 
-  // Index diffs ONLY for paths in waveFiles (ignore unrelated files in fileDiffs)
-  const diffByPath = new Map<string, string>();
+  // Index diffs ONLY for paths in waveFiles (ignore unrelated files in fileDiffs).
+  // Supports both exact match and unambiguous absolute-vs-cwd-relative path match.
+  const diffByPath = new Map<string, WaveFileDiffInput>();
   if (fileDiffs !== undefined) {
     for (const diff of fileDiffs) {
-      const normPath = normalizeRelativePath(diff.filePath);
-      if (!originalIndexByPath.has(normPath) || diffByPath.has(normPath)) {
+      const rawDiffPath = normalizeRelativePath(diff.filePath);
+      const normDiffPath = stripWorkspacePrefix(rawDiffPath, workspacePrefix);
+      const matchedWavePath = resolveMatchingWavePath(
+        normDiffPath,
+        waveFiles,
+        originalIndexByPath,
+      );
+      if (matchedWavePath === undefined || diffByPath.has(matchedWavePath)) {
         continue;
       }
-      diffByPath.set(normPath, diff.unifiedDiff);
+      diffByPath.set(matchedWavePath, diff);
     }
   }
 
@@ -778,11 +854,36 @@ export function scanWaveSilentRisks(input: {
   const receipt = !wave.isRunning ? wave.deliveryReceipt : undefined;
 
   for (const normPath of waveFiles) {
-    const unifiedDiff = diffByPath.get(normPath);
+    const diffEntry = diffByPath.get(normPath);
+    const unifiedDiff = diffEntry?.unifiedDiff;
+    const semanticFindings = diffEntry?.semanticFindings ?? [];
+    const hasSemanticTestTamper = semanticFindings.some(
+      (item) => item.code === 'test_assertion_weakened',
+    );
+    if (semanticFindings.length > 0) {
+      for (const item of semanticFindings) {
+        rawFindings.push({
+          ...item,
+          filePath: normPath,
+        });
+      }
+    }
     if (unifiedDiff !== undefined && unifiedDiff.length > 0) {
       const parsedLines = parseUnifiedDiffChanges(unifiedDiff);
       if (parsedLines.length > 0) {
-        rawFindings.push(...scanDiffBasedRulesForFile(normPath, parsedLines));
+        const diffFindings = scanDiffBasedRulesForFile(normPath, parsedLines);
+        for (const item of diffFindings) {
+          // When M10.1 AST analyzer already emitted precise test-tampering findings for this test file,
+          // suppress only the coarse regex assertion-count fallback (still keep explicit `.skip` skips).
+          if (
+            hasSemanticTestTamper &&
+            item.code === 'test_assertion_weakened' &&
+            item.label === '删减断言'
+          ) {
+            continue;
+          }
+          rawFindings.push(item);
+        }
       }
     }
 
@@ -843,13 +944,25 @@ export function scanWaveSilentRisks(input: {
     return undefined;
   }
 
-  // Deduplicate by (filePath, code), keeping first occurrence
+  // Deduplicate by (filePath, code) for general findings; for M10.1 `test_assertion_weakened`,
+  // allow up to 2 distinct semantic labels per file (e.g. `断言被改弱` + `删减测试用例`).
   const seenKeys = new Set<string>();
+  const testTamperCountByFile = new Map<string, number>();
   const deduped: SilentRiskFinding[] = [];
   for (const finding of rawFindings) {
-    const key = `${finding.filePath}\0${finding.code}`;
+    const isTestTamper = finding.code === 'test_assertion_weakened';
+    const key = isTestTamper
+      ? `${finding.filePath}\0${finding.code}\0${finding.label}`
+      : `${finding.filePath}\0${finding.code}`;
     if (seenKeys.has(key)) {
       continue;
+    }
+    if (isTestTamper) {
+      const prevCount = testTamperCountByFile.get(finding.filePath) ?? 0;
+      if (prevCount >= 2) {
+        continue;
+      }
+      testTamperCountByFile.set(finding.filePath, prevCount + 1);
     }
     seenKeys.add(key);
     deduped.push(finding);
@@ -933,10 +1046,15 @@ export function scanWaveSilentRisks(input: {
 export function reconcileWaveWithSilentRisk(
   wave: WorkWave,
   input?: WorkspaceSilentRiskInput,
+  workspaceCwd?: string,
 ): WorkWave {
   const fileDiffs =
     input !== undefined && input.waveId === wave.id ? input.fileDiffs : undefined;
-  const report = scanWaveSilentRisks({ wave, fileDiffs });
+  const report = scanWaveSilentRisks({
+    wave,
+    fileDiffs,
+    ...(workspaceCwd === undefined ? {} : { workspaceCwd }),
+  });
   if (report === undefined) {
     return wave;
   }

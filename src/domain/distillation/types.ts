@@ -44,12 +44,12 @@ export const DEFAULT_DISTILL_POLICY_CONFIG: DistillPolicyConfig = {
     real_env_trap: true,
     l1_violation_upgrade: true,
     semantic_correction: true,
-    workflow_skill: true,
+    workflow_skill: false,
   },
   liveStripEnabled: true,
   idleSemanticBudgetPerDay: 0,
   autoDeliveryContractsEnabled: false,
-  autoL2ScriptsEnabled: true,
+  autoL2ScriptsEnabled: false,
 };
 
 export function normalizeDistillPolicyConfig(

@@ -310,7 +310,7 @@ final class LlmUsageAuditViewTests: XCTestCase {
         let large = RetrospectiveUsageSummary(promptTokens: 1_050_000, completionTokens: 150_000, totalTokens: 1_200_000)
         XCTAssertEqual(
             ProjectRetrospectiveViewHelper.formatReportUsage(large),
-            "本次消耗 1.20M Token（输入 1.05M · 输出 150.0k）"
+            "本次消耗 1.2M Token（输入 1.1M · 输出 150.0k）"
         )
     }
 
@@ -321,7 +321,10 @@ final class LlmUsageAuditViewTests: XCTestCase {
         XCTAssertEqual(LlmUsageAuditHelper.formatTokenCount(0), "0")
         XCTAssertEqual(LlmUsageAuditHelper.formatTokenCount(860), "860")
         XCTAssertEqual(LlmUsageAuditHelper.formatTokenCount(24_100), "24.1k")
-        XCTAssertEqual(LlmUsageAuditHelper.formatTokenCount(1_200_000), "1.20M")
+        XCTAssertEqual(LlmUsageAuditHelper.formatTokenCount(1_200_000), "1.2M")
+        XCTAssertEqual(LlmUsageAuditHelper.formatTokenCount(6_026_700_000), "6.0B")
+        XCTAssertEqual(VigilSettingsFormat.tokens(355_130_000), "355.1M tok")
+        XCTAssertEqual(VigilSettingsFormat.tokens(6_026_700_000), "6.0B tok")
 
         XCTAssertEqual(LlmUsageAuditHelper.formatLatency(0), "0ms")
         XCTAssertEqual(LlmUsageAuditHelper.formatLatency(420), "420ms")

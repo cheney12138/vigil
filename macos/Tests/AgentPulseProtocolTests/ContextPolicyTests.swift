@@ -310,7 +310,7 @@ final class ContextPolicyTests: XCTestCase {
         }
         """
         let fullMsg = try JSONDecoder().decode(IpcServerMessage.self, from: Data(fullSnapshotJson.utf8))
-        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, _, decodedPolicy, _) = fullMsg else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, _, decodedPolicy, _, _) = fullMsg else {
             return XCTFail("Expected .snapshot")
         }
         XCTAssertEqual(decodedPolicy?.headlessDefaultPreset, .spacious)
@@ -427,7 +427,7 @@ final class ContextPolicyTests: XCTestCase {
             IpcServerMessage.self,
             from: Data(#"{"type":"snapshot","sessions":[],"ts":100}"#.utf8)
         )
-        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, _, legacyPolicy, _) = legacyServerSnapshot else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, _, legacyPolicy, _, _) = legacyServerSnapshot else {
             return XCTFail("Expected .snapshot")
         }
         XCTAssertNil(legacyPolicy)

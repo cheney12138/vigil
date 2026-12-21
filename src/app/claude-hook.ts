@@ -27,7 +27,10 @@ import {
   isHeadlessRuntimeProcess,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
-import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
+import {
+  recordPolicyHitBestEffort,
+  type PolicyHitRecordInput,
+} from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
 import type { HeadlessSteeringMode } from '../domain/headless-control.js';
 import type {
@@ -794,8 +797,13 @@ export interface ClaudeHookDeps {
   readonly guardConfigPath?: string;
   readonly guardStateDir?: string;
   readonly dangerousCommandGuardEnabled?: boolean;
+  /** @deprecated 「重复通读大文件」护栏已正式退场，保留字段仅用于向后兼容。 */
   readonly preventRepeatLargeReadEnabled?: boolean;
   readonly preventRunawayCommandEnabled?: boolean;
+  readonly preventInteractiveHangEnabled?: boolean;
+  readonly secretGuardEnabled?: boolean;
+  readonly runtimeGuardrailHintsEnabled?: boolean;
+  readonly isHeadless?: boolean;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -1579,6 +1587,16 @@ export async function handleClaudeCompatibleHook(
         ...(deps.preventRunawayCommandEnabled === undefined
           ? {}
           : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+        ...(deps.preventInteractiveHangEnabled === undefined
+          ? {}
+          : { preventInteractiveHangEnabled: deps.preventInteractiveHangEnabled }),
+        ...(deps.secretGuardEnabled === undefined
+          ? {}
+          : { secretGuardEnabled: deps.secretGuardEnabled }),
+        ...(deps.runtimeGuardrailHintsEnabled === undefined
+          ? {}
+          : { runtimeGuardrailHintsEnabled: deps.runtimeGuardrailHintsEnabled }),
+        isHeadless: deps.isHeadless ?? isHeadlessSession,
       },
       {
         fileHintsMode: 'sync',
@@ -1788,7 +1806,13 @@ export async function handleClaudeCompatibleHook(
           : {};
       }
 
-      // Stage 3: command_guard / headless_git / dangerous_command 交互确认
+      // Stage 3: command_guard / headless_git / dangerous_command / security_guard / immune_guard 交互确认
+      const itemRequiresSafetyCheckpoint =
+        ('requiresSafetyCheckpoint' in item && item.requiresSafetyCheckpoint === true) ||
+        pipelineResult.requiresSafetyCheckpoint === true;
+      const hitRuleKind: PolicyHitRecordInput['ruleKind'] =
+        item.kind === 'security_guard' ? 'security_guard' : 'command_guard';
+      const shouldAuditRule = item.kind === 'command_guard' || item.kind === 'security_guard';
       const createdAt = nowFn();
       const request: InteractionRequest = {
         requestId: randomUUID(),
@@ -1809,6 +1833,7 @@ export async function handleClaudeCompatibleHook(
         ...(terminal === undefined ? {} : { terminal }),
         command: item.command,
         reason: item.reason,
+        ...(itemRequiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
       };
 
       beginInteractionGuard(guardKey);
@@ -1831,13 +1856,13 @@ export async function handleClaudeCompatibleHook(
           command: item.command,
           cwd,
         });
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordPolicyHitBestEffort(
             {
               agent: profile.agentType,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'deny',
               toolName: toolName || 'Bash',
               target: item.command,
@@ -1858,13 +1883,13 @@ export async function handleClaudeCompatibleHook(
       }
 
       if (response.action === 'always_allow') {
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordPolicyHitBestEffort(
             {
               agent: profile.agentType,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'allow',
               toolName: toolName || 'Bash',
               target: item.command,
@@ -1876,13 +1901,13 @@ export async function handleClaudeCompatibleHook(
         commandGateDecision = 'allow';
         commandGateContext = `用户已在 Vigil 灵动岛选择本次会话永久放行（always_allow）：${item.ruleId}`;
       } else if (response.action === 'allow') {
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordPolicyHitBestEffort(
             {
               agent: profile.agentType,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'allow',
               toolName: toolName || 'Bash',
               target: item.command,
@@ -1901,13 +1926,13 @@ export async function handleClaudeCompatibleHook(
           command: item.command,
           cwd,
         });
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordPolicyHitBestEffort(
             {
               agent: profile.agentType,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'confirm',
               toolName: toolName || 'Bash',
               target: item.command,

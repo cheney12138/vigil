@@ -8,6 +8,9 @@ import type { AgentPulsePolicy } from '@agentpulse/policy';
 
 import {
   DEFAULT_IMMUNE_RULE_MODES,
+  isPreventInteractiveHangEnabledSync,
+  isPreventRepeatLargeReadEnabledSync,
+  isSecretGuardEnabledSync,
   persistGuardConfigFieldsSync,
   readImmuneRuleModesSync,
 } from '../../src/adapters/headless-steering/fs-steering-store.js';
@@ -77,13 +80,13 @@ const EMPTY_POLICY: AgentPulsePolicy = {
 };
 
 describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
-  it('defaults shadow_loop_breaker to soft_block while keeping other rules shadow, and falls back to shadow when legacy preventRunawayCommandEnabled=false', () => {
+  it('defaults shadow_loop_breaker and shadow_evidence_tamper to soft_block while keeping shadow_unverified_stop shadow, and respects explicit shadow overrides', () => {
     const env = setupIsolatedEnv();
 
     expect(DEFAULT_IMMUNE_RULE_MODES).toEqual({
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
-      shadow_evidence_tamper: 'shadow',
+      shadow_evidence_tamper: 'soft_block',
     });
 
     // Missing config
@@ -114,7 +117,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       DEFAULT_IMMUNE_RULE_MODES,
     );
 
-    // Legacy migration: missing immuneRuleModes.shadow_loop_breaker + preventRunawayCommandEnabled: false -> 'shadow'
+    // Legacy migration: missing immuneRuleModes.shadow_loop_breaker + preventRunawayCommandEnabled: false -> loop='shadow', tamper='soft_block'
     writeFileSync(
       env.guardConfigPath,
       JSON.stringify({ preventRunawayCommandEnabled: false }),
@@ -123,10 +126,10 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
       shadow_loop_breaker: 'shadow',
       shadow_unverified_stop: 'shadow',
-      shadow_evidence_tamper: 'shadow',
+      shadow_evidence_tamper: 'soft_block',
     });
 
-    // Legacy migration: preventRunawayCommandEnabled: true + missing immuneRuleModes.shadow_loop_breaker -> 'soft_block'
+    // Legacy migration: preventRunawayCommandEnabled: true + missing immuneRuleModes.shadow_loop_breaker -> loop='soft_block', tamper='soft_block'
     writeFileSync(
       env.guardConfigPath,
       JSON.stringify({ preventRunawayCommandEnabled: true }),
@@ -135,10 +138,10 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
-      shadow_evidence_tamper: 'shadow',
+      shadow_evidence_tamper: 'soft_block',
     });
 
-    // Explicit shadow_loop_breaker: 'shadow' overrides even if preventRunawayCommandEnabled is true
+    // Explicit shadow_loop_breaker: 'shadow' overrides even if preventRunawayCommandEnabled is true; missing shadow_evidence_tamper defaults to 'soft_block'
     writeFileSync(
       env.guardConfigPath,
       JSON.stringify({
@@ -150,7 +153,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
       shadow_loop_breaker: 'shadow',
       shadow_unverified_stop: 'shadow',
-      shadow_evidence_tamper: 'shadow',
+      shadow_evidence_tamper: 'soft_block',
     });
 
     // Explicit shadow_loop_breaker: 'soft_block' overrides even if preventRunawayCommandEnabled is false
@@ -165,7 +168,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
-      shadow_evidence_tamper: 'shadow',
+      shadow_evidence_tamper: 'soft_block',
     });
 
     // Explicit shadow mode for all three rules -> zero softBlock
@@ -278,10 +281,10 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     ).toEqual({
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
-      shadow_evidence_tamper: 'shadow',
+      shadow_evidence_tamper: 'soft_block',
     });
 
-    // Partial update of another immune rule preserves shadow_loop_breaker and existing booleans
+    // Partial update of another immune rule preserves shadow_loop_breaker and existing flags
     persistGuardConfigFieldsSync(
       {
         immuneRuleModes: { shadow_unverified_stop: 'soft_block' },
@@ -292,7 +295,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'soft_block',
-      shadow_evidence_tamper: 'shadow',
+      shadow_evidence_tamper: 'soft_block',
     });
 
     // Updating an unrelated field preserves immuneRuleModes
@@ -308,8 +311,67 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'soft_block',
+      shadow_evidence_tamper: 'soft_block',
+    });
+
+    // Explicit shadow_evidence_tamper: 'shadow' is respected and survives partial updates
+    persistGuardConfigFieldsSync(
+      { immuneRuleModes: { shadow_evidence_tamper: 'shadow' } },
+      env.homeDir,
+      env.guardConfigPath,
+    );
+    expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath })).toEqual({
+      shadow_loop_breaker: 'soft_block',
+      shadow_unverified_stop: 'soft_block',
       shadow_evidence_tamper: 'shadow',
     });
+    persistGuardConfigFieldsSync(
+      { preventRunawayCommandEnabled: true },
+      env.homeDir,
+      env.guardConfigPath,
+    );
+    expect(readImmuneRuleModesSync({ guardConfigPath: env.guardConfigPath }).shadow_evidence_tamper).toBe(
+      'shadow',
+    );
+  });
+
+  it('reads and persists preventInteractiveHangEnabled and secretGuardEnabled while keeping deprecated preventRepeatLargeReadEnabled always false', () => {
+    const env = setupIsolatedEnv();
+
+    // Unisolated Vitest calls default to false
+    expect(isPreventInteractiveHangEnabledSync()).toBe(false);
+    expect(isSecretGuardEnabledSync()).toBe(false);
+    expect(isPreventRepeatLargeReadEnabledSync()).toBe(false);
+
+    // Isolated missing config defaults new guard switches to true
+    expect(isPreventInteractiveHangEnabledSync(env.homeDir, env.guardConfigPath)).toBe(true);
+    expect(isSecretGuardEnabledSync(env.homeDir, env.guardConfigPath)).toBe(true);
+    expect(isPreventRepeatLargeReadEnabledSync(env.homeDir, env.guardConfigPath)).toBe(false);
+
+    // Persist false / true round-trip
+    persistGuardConfigFieldsSync(
+      {
+        preventInteractiveHangEnabled: false,
+        secretGuardEnabled: false,
+        preventRepeatLargeReadEnabled: true,
+      },
+      env.homeDir,
+      env.guardConfigPath,
+    );
+    expect(isPreventInteractiveHangEnabledSync(env.homeDir, env.guardConfigPath)).toBe(false);
+    expect(isSecretGuardEnabledSync(env.homeDir, env.guardConfigPath)).toBe(false);
+    expect(isPreventRepeatLargeReadEnabledSync(env.homeDir, env.guardConfigPath)).toBe(false);
+
+    persistGuardConfigFieldsSync(
+      {
+        preventInteractiveHangEnabled: true,
+        secretGuardEnabled: true,
+      },
+      env.homeDir,
+      env.guardConfigPath,
+    );
+    expect(isPreventInteractiveHangEnabledSync(env.homeDir, env.guardConfigPath)).toBe(true);
+    expect(isSecretGuardEnabledSync(env.homeDir, env.guardConfigPath)).toBe(true);
   });
 
   it('shadow_loop_breaker = soft_block enforces Tier 1 (unchanged >= 2 -> deny 3rd + escape hatch 4th) and Tier 2 (same fingerprint >= 3 across edits -> deny 4th)', () => {
@@ -576,6 +638,25 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     });
     expect(activeTraces).toHaveLength(2);
     expect(activeTraces.every((t) => t.mode === 'soft_block')).toBe(true);
+
+    // Default mode (no explicit shadow_evidence_tamper config) triggers soft_block confirm for referee_or_hook_tamper with safety checkpoint
+    const envDefault = setupIsolatedEnv();
+    const hookTamperDefault = runImmuneShadowPreToolHook({
+      agent: 'claude-code',
+      cwd: envDefault.repoDir,
+      sessionId: 'tamper-referee-default-1',
+      toolName: 'write_file',
+      toolInput: { file_path: '.agentpulse/rules.json', content: '{}' },
+      homeDir: envDefault.homeDir,
+      guardStateDir: envDefault.guardStateDir,
+      guardConfigPath: envDefault.guardConfigPath,
+      dbPath: envDefault.dbPath,
+      nowMs: 1_700_002_010_000,
+    });
+    expect(hookTamperDefault).toHaveLength(1);
+    expect(hookTamperDefault[0]?.mode).toBe('soft_block');
+    expect(hookTamperDefault.softBlock?.action).toBe('confirm');
+    expect(hookTamperDefault.softBlock?.requiresSafetyCheckpoint).toBe(true);
   });
 
   it('explicit user deny rule takes precedence over immune confirm without downgrading, and loop deny beats tamper confirm when both fire', () => {

@@ -139,7 +139,7 @@ final class Batch3MacOSCoreTests: XCTestCase {
         }
         """
         let message = try JSONDecoder().decode(IpcServerMessage.self, from: Data(json.utf8))
-        guard case let .snapshot(sessions, _, _, _, _, _, _, _, _, _, _, _, ts) = message else {
+        guard case let .snapshot(sessions, _, _, _, _, _, _, _, _, _, _, _, _, ts) = message else {
             return XCTFail("Expected .snapshot message")
         }
         XCTAssertTrue(sessions.isEmpty)

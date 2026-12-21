@@ -228,6 +228,7 @@ struct StatusBarPopoverView: View {
         store.dangerousCommandGuardEnabled
             || store.headlessGitGuardEnabled
             || store.runtimeGuardrailHintsEnabled
+            || store.secretGuardEnabled
     }
 
     static func resolveExperienceBadge(for store: PulseStore) -> (text: String, tint: Color, fill: Color) {
@@ -522,175 +523,10 @@ struct StatusBarPopoverView: View {
                 shape.stroke(isBannerHovered && isInteractive ? style.hoverBorder : style.border, lineWidth: 1)
             )
         } else {
-            resourceMonitorBannerContent
-        }
-    }
-
-    private var resourceMonitorBannerContent: some View {
-        let snap = resourceMonitor?.snapshot
-        let shape = RoundedRectangle(cornerRadius: StatusBarPopoverLayout.bannerCornerRadius, style: .continuous)
-        let dotColor: Color = {
-            switch snap?.loadLevel {
-            case .light:
-                return PulsePalette.emerald
-            case .moderate:
-                return PulsePalette.amber
-            case .heavy:
-                return PulsePalette.coral
-            case nil:
-                return PulsePalette.secondaryText
-            }
-        }()
-        let cpuTint: Color = {
-            switch snap?.loadLevel {
-            case .moderate:
-                return PulsePalette.amber
-            case .heavy:
-                return PulsePalette.coral
-            case .light, nil:
-                return PulsePalette.secondaryText
-            }
-        }()
-        let memText = snap.map { VigilResourceSnapshot.formatMemory($0.totalMemoryBytes) } ?? "—"
-        let cpuText = snap.map { VigilResourceSnapshot.formatCpu($0.totalCpuPercent, hasSample: $0.hasCpuSample) } ?? "—"
-
-        return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                    isResourceBreakdownExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    ZStack {
-                        Circle()
-                            .fill(dotColor.opacity(0.22))
-                            .frame(width: 12, height: 12)
-                        Circle()
-                            .fill(dotColor)
-                            .frame(width: 6, height: 6)
-                    }
-
-                    Text(snap?.statusLabel ?? "后台轻载")
-                        .font(NotchTypography.rowPrimaryStrong)
-                        .foregroundStyle(PulsePalette.primaryText)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    HStack(spacing: 4) {
-                        Text("内存 \(memText)")
-                            .font(NotchTypography.rowSecondaryMonoStrong)
-                            .monospacedDigit()
-                            .foregroundStyle(PulsePalette.primaryText)
-                            .lineLimit(1)
-
-                        Text("·")
-                            .font(NotchTypography.rowSecondaryMono)
-                            .foregroundStyle(PulsePalette.metaText)
-
-                        Text("CPU \(cpuText)")
-                            .font(NotchTypography.rowSecondaryMonoStrong)
-                            .monospacedDigit()
-                            .foregroundStyle(cpuTint)
-                            .lineLimit(1)
-
-                        Image(systemName: isResourceBreakdownExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(PulsePalette.tertiaryText)
-                            .padding(.leading, 2)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .focusEffectDisabled()
-            .onHover { hovering in
-                isBannerHovered = hovering
-            }
-
-            if isResourceBreakdownExpanded {
-                Rectangle()
-                    .fill(Color.white.opacity(0.07))
-                    .frame(height: 0.5)
-
-                VStack(alignment: .leading, spacing: 5) {
-                    resourceBreakdownRow(
-                        label: "灵动岛界面 (App)",
-                        memoryText: snap.map { VigilResourceSnapshot.formatMemory($0.app.memoryBytes) } ?? "—",
-                        cpuText: snap.map { VigilResourceSnapshot.formatCpu($0.app.cpuPercent, hasSample: $0.hasCpuSample) } ?? "—"
-                    )
-
-                    if let daemon = snap?.daemon {
-                        resourceBreakdownRow(
-                            label: "后台守护进程 (Daemon)",
-                            memoryText: VigilResourceSnapshot.formatMemory(daemon.memoryBytes),
-                            cpuText: VigilResourceSnapshot.formatCpu(daemon.cpuPercent, hasSample: snap?.hasCpuSample ?? false)
-                        )
-                    } else {
-                        HStack(spacing: 6) {
-                            Text("后台守护进程 (Daemon)")
-                                .font(NotchTypography.rowSecondary)
-                                .foregroundStyle(PulsePalette.secondaryText)
-                                .lineLimit(1)
-
-                            Spacer(minLength: 6)
-
-                            Text("未连接")
-                                .font(NotchTypography.rowSecondaryMono)
-                                .foregroundStyle(PulsePalette.metaText)
-                        }
-                    }
-
-                    Text("活动监视器同口径 · 仅打开面板时采样")
-                        .font(NotchTypography.microBadge)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .padding(.top, 1)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-            }
-        }
-        .background(
-            shape.fill(Color.white.opacity(isBannerHovered ? 0.065 : 0.04))
-        )
-        .overlay(
-            shape.stroke(Color.white.opacity(isBannerHovered ? 0.14 : 0.085), lineWidth: 1)
-        )
-    }
-
-    private func resourceBreakdownRow(
-        label: String,
-        memoryText: String,
-        cpuText: String
-    ) -> some View {
-        HStack(spacing: 6) {
-            Text(label)
-                .font(NotchTypography.rowSecondary)
-                .foregroundStyle(PulsePalette.secondaryText)
-                .lineLimit(1)
-
-            Spacer(minLength: 6)
-
-            HStack(spacing: 4) {
-                Text(memoryText)
-                    .font(NotchTypography.rowSecondaryMonoStrong)
-                    .monospacedDigit()
-                    .foregroundStyle(PulsePalette.bodyText)
-
-                Text("·")
-                    .font(NotchTypography.rowSecondaryMono)
-                    .foregroundStyle(PulsePalette.metaText)
-
-                Text(cpuText)
-                    .font(NotchTypography.rowSecondaryMono)
-                    .monospacedDigit()
-                    .foregroundStyle(PulsePalette.secondaryText)
-            }
-            .fixedSize(horizontal: true, vertical: false)
+            StatusBarResourceMonitorBanner(
+                resourceMonitor: resourceMonitor,
+                isExpanded: $isResourceBreakdownExpanded
+            )
         }
     }
 
@@ -825,11 +661,6 @@ struct StatusBarPopoverView: View {
     // MARK: - Zone 3: 2×2 核心快捷卡片网格
 
     private var quickGridZone: some View {
-        let columns = [
-            GridItem(.flexible(), spacing: 8),
-            GridItem(.flexible(), spacing: 8),
-        ]
-
         let expBadge = experienceBadge
         let guardBadge = safetyBadge
         let auditBadge = costAuditBadge
@@ -845,77 +676,81 @@ struct StatusBarPopoverView: View {
             return "灵动岛正常显示"
         }()
 
-        return LazyVGrid(columns: columns, spacing: 8) {
-            StatusBarQuickCard(
-                icon: isDnd ? "moon.fill" : "moon",
-                iconTint: isDnd ? PulsePalette.amber : PulsePalette.secondaryText,
-                title: isDnd ? "免打扰中" : "免打扰",
-                subtitle: dndSubtitle,
-                badgeText: isDnd ? "已开启" : "未开启",
-                badgeTint: isDnd ? PulsePalette.amber : PulsePalette.metaText,
-                badgeFill: isDnd ? PulsePalette.amber.opacity(0.16) : Color.white.opacity(0.055),
-                isPrimaryAccent: isDnd,
-                accentColor: PulsePalette.amber,
-                isMonospaceBadge: false,
-                action: actions.onToggleDoNotDisturb
-            )
+        let hasPendingWorkflowRec = (store.contextAblationSnapshot?.zombieCount ?? 0) == 0
+            && (store.contextAblationSnapshot?.mechanicalCandidateCount ?? 0) == 0
+            && store.unreadDistillCandidateCount == 0
+            && store.assetCandidates.isEmpty
+            && store.legacyAssetAuditFindings.isEmpty
+            && !store.isJitTriggerSnoozed(.workflowRecommendation)
+        let firstRecommendedPlaybookId = hasPendingWorkflowRec
+            ? store.pendingWorkflowRecommendations.first?.id
+            : nil
 
-            let hasPendingWorkflowRec = (store.contextAblationSnapshot?.zombieCount ?? 0) == 0
-                && (store.contextAblationSnapshot?.mechanicalCandidateCount ?? 0) == 0
-                && store.unreadDistillCandidateCount == 0
-                && store.assetCandidates.isEmpty
-                && store.legacyAssetAuditFindings.isEmpty
-                && !store.isJitTriggerSnoozed(.workflowRecommendation)
-            let firstRecommendedPlaybookId = hasPendingWorkflowRec
-                ? store.pendingWorkflowRecommendations.first?.id
-                : nil
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                StatusBarQuickCard(
+                    icon: isDnd ? "moon.fill" : "moon",
+                    iconTint: isDnd ? PulsePalette.amber : PulsePalette.secondaryText,
+                    title: isDnd ? "免打扰中" : "免打扰",
+                    subtitle: dndSubtitle,
+                    badgeText: isDnd ? "已开启" : "未开启",
+                    badgeTint: isDnd ? PulsePalette.amber : PulsePalette.metaText,
+                    badgeFill: isDnd ? PulsePalette.amber.opacity(0.16) : Color.white.opacity(0.055),
+                    isPrimaryAccent: isDnd,
+                    accentColor: PulsePalette.amber,
+                    isMonospaceBadge: false,
+                    action: actions.onToggleDoNotDisturb
+                )
 
-            StatusBarQuickCard(
-                icon: "square.stack.3d.up",
-                iconTint: (store.unreadDistillCandidateCount > 0 || firstRecommendedPlaybookId != nil)
-                    ? PulsePalette.sky
-                    : PulsePalette.bodyText,
-                title: "规则与清理",
-                subtitle: experienceSubtitle,
-                badgeText: expBadge.text,
-                badgeTint: expBadge.tint,
-                badgeFill: expBadge.fill,
-                isPrimaryAccent: false,
-                isMonospaceBadge: false,
-                action: {
-                    if let playbookId = firstRecommendedPlaybookId {
-                        actions.onOpenWorkflowRecommendation(playbookId)
-                    } else {
-                        actions.onOpenExperience()
+                StatusBarQuickCard(
+                    icon: "square.stack.3d.up",
+                    iconTint: (store.unreadDistillCandidateCount > 0 || firstRecommendedPlaybookId != nil)
+                        ? PulsePalette.sky
+                        : PulsePalette.bodyText,
+                    title: "规则与清理",
+                    subtitle: experienceSubtitle,
+                    badgeText: expBadge.text,
+                    badgeTint: expBadge.tint,
+                    badgeFill: expBadge.fill,
+                    isPrimaryAccent: false,
+                    isMonospaceBadge: false,
+                    action: {
+                        if let playbookId = firstRecommendedPlaybookId {
+                            actions.onOpenWorkflowRecommendation(playbookId)
+                        } else {
+                            actions.onOpenExperience()
+                        }
                     }
-                }
-            )
+                )
+            }
 
-            StatusBarQuickCard(
-                icon: "checkmark.shield",
-                iconTint: activePendingCount > 0 ? PulsePalette.amber : (isSafetyGuardActive ? PulsePalette.emerald : PulsePalette.secondaryText),
-                title: "安全拦截",
-                subtitle: "防浪费与命令拦截",
-                badgeText: guardBadge.text,
-                badgeTint: guardBadge.tint,
-                badgeFill: guardBadge.fill,
-                isPrimaryAccent: false,
-                isMonospaceBadge: false,
-                action: actions.onOpenRulesAndAudit
-            )
+            HStack(spacing: 8) {
+                StatusBarQuickCard(
+                    icon: "checkmark.shield",
+                    iconTint: activePendingCount > 0 ? PulsePalette.amber : (isSafetyGuardActive ? PulsePalette.emerald : PulsePalette.secondaryText),
+                    title: "安全拦截",
+                    subtitle: "防浪费与命令拦截",
+                    badgeText: guardBadge.text,
+                    badgeTint: guardBadge.tint,
+                    badgeFill: guardBadge.fill,
+                    isPrimaryAccent: false,
+                    isMonospaceBadge: false,
+                    action: actions.onOpenRulesAndAudit
+                )
 
-            StatusBarQuickCard(
-                icon: "flame",
-                iconTint: PulsePalette.warn,
-                title: "耗能与换窗",
-                subtitle: "Token 消耗与耗时",
-                badgeText: auditBadge.text,
-                badgeTint: auditBadge.tint,
-                badgeFill: auditBadge.fill,
-                isPrimaryAccent: false,
-                isMonospaceBadge: false,
-                action: actions.onOpenCostAudit
-            )
+                StatusBarQuickCard(
+                    icon: "flame",
+                    iconTint: PulsePalette.warn,
+                    title: "耗能与换窗",
+                    subtitle: "Token 消耗与耗时",
+                    badgeText: auditBadge.text,
+                    badgeTint: auditBadge.tint,
+                    badgeFill: auditBadge.fill,
+                    isPrimaryAccent: false,
+                    isMonospaceBadge: false,
+                    action: actions.onOpenCostAudit
+                )
+            }
         }
     }
 
@@ -1161,6 +996,184 @@ struct StatusBarPopoverView: View {
 }
 
 // MARK: - Subcomponents
+
+/// 独立隔离的资源监控条：仅订阅 `VigilResourceMonitor.snapshot`，
+/// 避免每 1.5s 采样刷新把整张快捷设置面板与高度回测一起拖入重绘。
+private struct StatusBarResourceMonitorBanner: View {
+    let resourceMonitor: VigilResourceMonitor?
+    @Binding var isExpanded: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        let snap = resourceMonitor?.snapshot
+        let shape = RoundedRectangle(cornerRadius: StatusBarPopoverLayout.bannerCornerRadius, style: .continuous)
+        let dotColor: Color = {
+            switch snap?.loadLevel {
+            case .light:
+                return PulsePalette.emerald
+            case .moderate:
+                return PulsePalette.amber
+            case .heavy:
+                return PulsePalette.coral
+            case nil:
+                return PulsePalette.secondaryText
+            }
+        }()
+        let cpuTint: Color = {
+            switch snap?.loadLevel {
+            case .moderate:
+                return PulsePalette.amber
+            case .heavy:
+                return PulsePalette.coral
+            case .light, nil:
+                return PulsePalette.secondaryText
+            }
+        }()
+        let memText = snap.map { VigilResourceSnapshot.formatMemory($0.totalMemoryBytes) } ?? "—"
+        let cpuText = snap.map { VigilResourceSnapshot.formatCpu($0.totalCpuPercent, hasSample: $0.hasCpuSample) } ?? "—"
+
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(dotColor.opacity(0.22))
+                            .frame(width: 12, height: 12)
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 6, height: 6)
+                    }
+
+                    Text(snap?.statusLabel ?? "后台轻载")
+                        .font(NotchTypography.rowPrimaryStrong)
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    HStack(spacing: 4) {
+                        Text("内存 \(memText)")
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .lineLimit(1)
+
+                        Text("·")
+                            .font(NotchTypography.rowSecondaryMono)
+                            .foregroundStyle(PulsePalette.metaText)
+
+                        Text("CPU \(cpuText)")
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(cpuTint)
+                            .lineLimit(1)
+
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(PulsePalette.tertiaryText)
+                            .padding(.leading, 2)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .onHover { hovering in
+                isHovered = hovering
+            }
+
+            if isExpanded {
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 0.5)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    breakdownRow(
+                        label: "灵动岛界面 (App)",
+                        memoryText: snap.map { VigilResourceSnapshot.formatMemory($0.app.memoryBytes) } ?? "—",
+                        cpuText: snap.map { VigilResourceSnapshot.formatCpu($0.app.cpuPercent, hasSample: $0.hasCpuSample) } ?? "—"
+                    )
+
+                    if let daemon = snap?.daemon {
+                        breakdownRow(
+                            label: "后台守护进程 (Daemon)",
+                            memoryText: VigilResourceSnapshot.formatMemory(daemon.memoryBytes),
+                            cpuText: VigilResourceSnapshot.formatCpu(daemon.cpuPercent, hasSample: snap?.hasCpuSample ?? false)
+                        )
+                    } else {
+                        HStack(spacing: 6) {
+                            Text("后台守护进程 (Daemon)")
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 6)
+
+                            Text("未连接")
+                                .font(NotchTypography.rowSecondaryMono)
+                                .foregroundStyle(PulsePalette.metaText)
+                        }
+                    }
+
+                    Text("活动监视器同口径 · 仅打开面板时采样")
+                        .font(NotchTypography.microBadge)
+                        .foregroundStyle(PulsePalette.metaText)
+                        .padding(.top, 1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+            }
+        }
+        .background(
+            shape.fill(Color.white.opacity(isHovered ? 0.065 : 0.04))
+        )
+        .overlay(
+            shape.stroke(Color.white.opacity(isHovered ? 0.14 : 0.085), lineWidth: 1)
+        )
+    }
+
+    private func breakdownRow(
+        label: String,
+        memoryText: String,
+        cpuText: String
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            HStack(spacing: 4) {
+                Text(memoryText)
+                    .font(NotchTypography.rowSecondaryMonoStrong)
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.bodyText)
+
+                Text("·")
+                    .font(NotchTypography.rowSecondaryMono)
+                    .foregroundStyle(PulsePalette.metaText)
+
+                Text(cpuText)
+                    .font(NotchTypography.rowSecondaryMono)
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.secondaryText)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+    }
+}
 
 private struct StatusBarQuickCard: View {
     let icon: String

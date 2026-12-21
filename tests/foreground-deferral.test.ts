@@ -103,6 +103,99 @@ describe('foreground-deferral engine', () => {
     expect(decision).toEqual({ defer: false, reason: 'antigravity_other_panel' });
   });
 
+  it('2b. Antigravity 子 Agent（多级 parentSessionId / agentId）命中已挂载父面板时退让，且循环/超深安全', async () => {
+    const focus: ClientFocusState = {
+      frontmostBundleId: 'com.google.antigravity',
+      frontmostAppName: 'Antigravity',
+      mountedAntigravitySessionIds: ['conv-root'],
+    };
+    const sessions: ActiveSessionRef[] = [
+      makeSessionRef({ sessionId: 'conv-root', agentType: 'antigravity' }),
+      makeSessionRef({ sessionId: 'conv-child', agentType: 'antigravity', parentSessionId: 'conv-root' }),
+      makeSessionRef({
+        sessionId: 'conv-grandchild',
+        agentType: 'antigravity',
+        parentSessionId: 'conv-child',
+      }),
+      makeSessionRef({ sessionId: 'conv-other', agentType: 'antigravity' }),
+      makeSessionRef({
+        sessionId: 'conv-other-child',
+        agentType: 'antigravity',
+        parentSessionId: 'conv-other',
+      }),
+      // 循环链测试
+      makeSessionRef({ sessionId: 'cycle-a', agentType: 'antigravity', parentSessionId: 'cycle-b' }),
+      makeSessionRef({ sessionId: 'cycle-b', agentType: 'antigravity', parentSessionId: 'cycle-a' }),
+    ];
+
+    expect(
+      await evaluateForegroundDeferral(
+        makeRequest({ agentType: 'antigravity', sessionId: 'conv-child' }),
+        focus,
+        sessions,
+      ),
+    ).toEqual({ defer: true, reason: 'antigravity_mounted_panel' });
+
+    expect(
+      await evaluateForegroundDeferral(
+        makeRequest({ agentType: 'antigravity', sessionId: 'conv-grandchild' }),
+        focus,
+        sessions,
+      ),
+    ).toEqual({ defer: true, reason: 'antigravity_mounted_panel' });
+
+    expect(
+      await evaluateForegroundDeferral(
+        makeRequest({
+          agentType: 'antigravity',
+          sessionId: 'ephemeral-sub-id',
+          agentId: 'conv-child',
+        }),
+        focus,
+        sessions,
+      ),
+    ).toEqual({ defer: true, reason: 'antigravity_mounted_panel' });
+
+    expect(
+      await evaluateForegroundDeferral(
+        makeRequest({ agentType: 'antigravity', sessionId: 'conv-other-child' }),
+        focus,
+        sessions,
+      ),
+    ).toEqual({ defer: false, reason: 'antigravity_other_panel' });
+
+    expect(
+      await evaluateForegroundDeferral(
+        makeRequest({ agentType: 'antigravity', sessionId: 'cycle-a' }),
+        focus,
+        sessions,
+      ),
+    ).toEqual({ defer: false, reason: 'antigravity_other_panel' });
+
+    // AX 未授权（mounted 为空）时：子 Agent 若其根主会话不活跃且另有其他主会话，应计为多会话 Fail-Open
+    const unmountedFocus: ClientFocusState = {
+      frontmostBundleId: 'com.google.antigravity',
+      frontmostAppName: 'Antigravity',
+      mountedAntigravitySessionIds: [],
+    };
+    expect(
+      await evaluateForegroundDeferral(
+        makeRequest({ agentType: 'antigravity', sessionId: 'conv-root-child' }),
+        unmountedFocus,
+        [
+          makeSessionRef({ sessionId: 'conv-root', agentType: 'antigravity', isActive: false }),
+          makeSessionRef({
+            sessionId: 'conv-root-child',
+            agentType: 'antigravity',
+            parentSessionId: 'conv-root',
+            isActive: true,
+          }),
+          makeSessionRef({ sessionId: 'conv-2', agentType: 'antigravity', isActive: true }),
+        ],
+      ),
+    ).toEqual({ defer: false, reason: 'antigravity_unverified_multi_session' });
+  });
+
   it('3. Antigravity 前台但 AX 未授权（mounted 为空）：多活跃会话 Fail-Open，单活跃会话退让', async () => {
     const req = makeRequest({ agentType: 'antigravity', sessionId: 'conv-1' });
     const focus: ClientFocusState = {
@@ -149,29 +242,45 @@ describe('foreground-deferral engine', () => {
     expect(decision).toEqual({ defer: false, reason: 'antigravity_not_frontmost' });
   });
 
-  it('5. 显式仓库红线/门禁即便在前台同 Panel 也永不退让', async () => {
+  it('5. 显式仓库红线/门禁：非 AGY 宿主永不退让；AGY 在前台同面板时退让由原生 ask 接管，未挂载/后台仍弹岛', async () => {
     const reqGate = makeRequest({
       agentType: 'antigravity',
       sessionId: 'conv-1',
+      origin: 'vigil_policy_hook',
+      presentationMode: 'policy_gate',
       reason: '【仓库门禁 · no-git-commit-push】禁止自动执行 git commit',
     });
     const reqRedline = makeRequest({
       agentType: 'pi',
       sessionId: 'pi-1',
+      origin: 'vigil_policy_hook',
+      presentationMode: 'policy_gate',
       terminal: { termBundleId: 'com.mitchellh.ghostty' },
       reason: '【仓库红线】高危命令拦截',
     });
-    const focusAgy: ClientFocusState = {
+    const focusAgyMounted: ClientFocusState = {
       frontmostBundleId: 'com.google.antigravity',
       mountedAntigravitySessionIds: ['conv-1'],
+    };
+    const focusAgyOther: ClientFocusState = {
+      frontmostBundleId: 'com.google.antigravity',
+      mountedAntigravitySessionIds: ['conv-other'],
     };
     const focusGhostty: ClientFocusState = {
       frontmostBundleId: 'com.mitchellh.ghostty',
     };
 
-    expect(await evaluateForegroundDeferral(reqGate, focusAgy, [])).toEqual({
+    expect(await evaluateForegroundDeferral(reqGate, focusAgyMounted, [])).toEqual({
+      defer: true,
+      reason: 'antigravity_mounted_panel',
+    });
+    expect(await evaluateForegroundDeferral(reqGate, focusAgyOther, [])).toEqual({
       defer: false,
-      reason: 'explicit_policy_guard',
+      reason: 'antigravity_other_panel',
+    });
+    expect(await evaluateForegroundDeferral(reqGate, focusGhostty, [])).toEqual({
+      defer: false,
+      reason: 'antigravity_not_frontmost',
     });
     expect(await evaluateForegroundDeferral(reqRedline, focusGhostty, [])).toEqual({
       defer: false,

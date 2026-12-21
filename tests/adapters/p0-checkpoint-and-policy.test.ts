@@ -190,26 +190,50 @@ describe('P0-2: evaluateForegroundDeferral refuses deferral on structured policy
     mountedAntigravitySessionIds: ['conv-1'],
   };
 
-  it('never defers when origin is vigil_policy_hook even without Chinese prefix', async () => {
+  const piFocus: ClientFocusState = {
+    frontmostBundleId: 'com.mitchellh.ghostty',
+    frontmostAppName: 'Ghostty',
+  };
+
+  it('never defers non-AGY host when origin is vigil_policy_hook even without Chinese prefix', async () => {
     const req = makeInteractionRequest({
+      agentType: 'pi',
+      sessionId: 'pi-1',
+      terminal: { termBundleId: 'com.mitchellh.ghostty' },
       origin: 'vigil_policy_hook',
       presentationMode: 'host_permission',
       reason: 'English policy guard: git push blocked',
     });
 
-    const decision = await evaluateForegroundDeferral(req, agyFocus, []);
+    const decision = await evaluateForegroundDeferral(req, piFocus, []);
     expect(decision).toEqual({ defer: false, reason: 'explicit_policy_guard' });
   });
 
-  it('never defers when presentationMode is policy_gate even without Chinese prefix', async () => {
+  it('never defers non-AGY host when presentationMode is policy_gate even without Chinese prefix', async () => {
     const req = makeInteractionRequest({
+      agentType: 'pi',
+      sessionId: 'pi-1',
+      terminal: { termBundleId: 'com.mitchellh.ghostty' },
       origin: 'host_native_prompt',
       presentationMode: 'policy_gate',
       reason: 'Gate check without prefix',
     });
 
-    const decision = await evaluateForegroundDeferral(req, agyFocus, []);
+    const decision = await evaluateForegroundDeferral(req, piFocus, []);
     expect(decision).toEqual({ defer: false, reason: 'explicit_policy_guard' });
+  });
+
+  it('defers AGY policy guard when AGY is frontmost and mounted (host returns ask)', async () => {
+    const req = makeInteractionRequest({
+      agentType: 'antigravity',
+      sessionId: 'conv-1',
+      origin: 'vigil_policy_hook',
+      presentationMode: 'policy_gate',
+      reason: 'English policy guard: git push blocked',
+    });
+
+    const decision = await evaluateForegroundDeferral(req, agyFocus, []);
+    expect(decision).toEqual({ defer: true, reason: 'antigravity_mounted_panel' });
   });
 
   it('never defers when cwd is a headless orchestrated workdir (multica_workspaces/...)', async () => {

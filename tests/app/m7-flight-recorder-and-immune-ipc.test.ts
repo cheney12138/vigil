@@ -624,7 +624,7 @@ describe('M7 Stage 2 Track 2A: Flight Recorder, Immune IPC & CLI Diagnostics', (
     expect(guardRaw.immuneRuleModes).toEqual({
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
-      shadow_evidence_tamper: 'shadow',
+      shadow_evidence_tamper: 'soft_block',
     });
 
     const broadcastedSummary = await waitFor(() =>

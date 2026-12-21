@@ -55,19 +55,22 @@ afterEach(async () => {
 });
 
 // ============================================================================
-// 1. evaluateEfficiencyPreToolGuard：重复大文件通读
+// 1. evaluateEfficiencyPreToolGuard：重复大文件通读已退场
 // ============================================================================
 
-describe('evaluateEfficiencyPreToolGuard — 重复大文件通读拦截', () => {
-  it('拦截短期重复通读大文件，支持 60s 逃生舱、切片读放行、文件改动失效与小文件放行', async () => {
+describe('evaluateEfficiencyPreToolGuard — 重复大文件通读已退场', () => {
+  it('读文件工具始终直接放行（即使传入 deprecated preventRepeatLargeReadEnabled: true），且保留 isSlicedRead 兼容导出', async () => {
     const dir = await makeTempDir();
     const stateDir = path.join(dir, 'guard-state');
     const dbPath = path.join(dir, 'trace.db');
     const bigFile = path.join(dir, 'big.ts');
-    const smallFile = path.join(dir, 'small.ts');
 
     await writeFile(bigFile, 'x'.repeat(16 * 1024), 'utf8');
-    await writeFile(smallFile, 'y'.repeat(1024), 'utf8');
+
+    expect(isSlicedRead({ StartLine: 1, EndLine: 50 })).toBe(true);
+    expect(isSlicedRead({ offset: 0, limit: 100 })).toBe(true);
+    expect(isSlicedRead({ view_range: [1, 20] })).toBe(true);
+    expect(isSlicedRead({ file_path: 'big.ts' })).toBe(false);
 
     const baseOpts = {
       agent: 'claude-code',
@@ -79,164 +82,31 @@ describe('evaluateEfficiencyPreToolGuard — 重复大文件通读拦截', () =>
       preventRunawayCommandEnabled: true,
     };
 
-    // 第 1 次通读大文件 -> 放行并建账
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'big.ts' },
-        nowMs: 1_000_000,
-      }).decision,
-    ).toBe('allow');
-
-    // 第 2 次通读同一未修改大文件 -> 拦截并记录 policy_hits
-    const second = evaluateEfficiencyPreToolGuard({
-      ...baseOpts,
-      toolName: 'read_file',
-      toolInput: { file_path: 'big.ts' },
-      nowMs: 1_010_000,
-    });
-    expect(second.decision).toBe('deny');
-    expect(second.ruleId).toBe('efficiency_repeat_large_read');
-    expect(second.reason).toContain('【防浪费护栏】');
-
-    // 切片读（带 StartLine/EndLine、offset/limit、offset=0、view_range 等）必须直接放行
-    expect(isSlicedRead({ StartLine: 1, EndLine: 50 })).toBe(true);
-    expect(isSlicedRead({ offset: 0, limit: 100 })).toBe(true);
-    expect(isSlicedRead({ view_range: [1, 20] })).toBe(true);
-    expect(isSlicedRead({ file_path: 'big.ts' })).toBe(false);
-
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'big.ts', StartLine: 1, EndLine: 80 },
-        nowMs: 1_011_000,
-      }).decision,
-    ).toBe('allow');
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read',
-        toolInput: { file_path: 'big.ts', offset: 0, limit: 50 },
-        nowMs: 1_012_000,
-      }).decision,
-    ).toBe('allow');
-
-    // 第 3 次（60s 逃生舱内）再次全文重读 -> 放行
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'big.ts' },
-        nowMs: 1_020_000,
-      }).decision,
-    ).toBe('allow');
-
-    // 再次重复通读先拦截，然后修改文件内容/mtime -> 立即放行
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'big.ts' },
-        nowMs: 1_025_000,
-      }).decision,
-    ).toBe('deny');
-
-    await writeFile(bigFile, 'x'.repeat(16 * 1024 + 128), 'utf8');
-    const newTime = new Date(Date.now() + 5000);
-    await utimes(bigFile, newTime, newTime);
-
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'big.ts' },
-        nowMs: 1_030_000,
-      }).decision,
-    ).toBe('allow');
-
-    // 小文件连续全文读取始终放行
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'small.ts' },
-        nowMs: 1_031_000,
-      }).decision,
-    ).toBe('allow');
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'small.ts' },
-        nowMs: 1_032_000,
-      }).decision,
-    ).toBe('allow');
-
-    // 验证 policy_hits 落库
-    const db = new DatabaseSync(dbPath);
-    try {
-      const rows = db
-        .prepare('SELECT agent, rule_id, rule_kind, decision, tool_name FROM policy_hits')
-        .all() as Array<Record<string, unknown>>;
-      expect(rows.length).toBeGreaterThanOrEqual(2);
-      expect(rows[0]).toMatchObject({
-        agent: 'claude-code',
-        rule_id: 'efficiency_repeat_large_read',
-        rule_kind: 'efficiency_guard',
-        decision: 'deny',
-        tool_name: 'read_file',
-      });
-    } finally {
-      db.close();
+    for (const toolName of ['read_file', 'read', 'view_file']) {
+      for (let i = 0; i < 3; i += 1) {
+        expect(
+          evaluateEfficiencyPreToolGuard({
+            ...baseOpts,
+            toolName,
+            toolInput: { file_path: 'big.ts' },
+            nowMs: 1_000_000 + i * 1000,
+          }).decision,
+        ).toBe('allow');
+      }
     }
-  });
-
-  it('账本文件损坏或超过 4 小时时 fail-open 自动重建', async () => {
-    const dir = await makeTempDir();
-    const stateDir = path.join(dir, 'guard-state');
-    const bigFile = path.join(dir, 'big.log');
-    await writeFile(bigFile, 'z'.repeat(16 * 1024), 'utf8');
-
-    const baseOpts = {
-      agent: 'codex',
-      sessionId: 'sess-corrupt',
-      cwd: dir,
-      guardStateDir: stateDir,
-      preventRepeatLargeReadEnabled: true,
-      preventRunawayCommandEnabled: true,
-    };
-
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'big.log' },
-        nowMs: 1_000_000,
-      }).decision,
-    ).toBe('allow');
-
-    // 超过 4 小时后重新读取应视为新会话窗口放行
-    expect(
-      evaluateEfficiencyPreToolGuard({
-        ...baseOpts,
-        toolName: 'read_file',
-        toolInput: { file_path: 'big.log' },
-        nowMs: 1_000_000 + 4 * 60 * 60 * 1000 + 1000,
-      }).decision,
-    ).toBe('allow');
   });
 });
 
 // ============================================================================
-// 2. 失控全量搜索 / 大文件 cat 与安全命令放行
+// 2. 失控全量搜索（物理 targetRoots 检测）/ 大文件 cat / 防挂死拦截
 // ============================================================================
 
-describe('evaluateEfficiencyPreToolGuard — 慢命令与大文件 cat 拦截', () => {
+describe('evaluateEfficiencyPreToolGuard — 慢命令、物理重目录检测与防挂死拦截', () => {
   it('拦停未排除大目录 grep -r / find / 整份大 cat，并放行 rg / 排除大目录 / 缩窄管道', async () => {
     const dir = await makeTempDir();
     await mkdir(path.join(dir, '.git'), { recursive: true });
+    await mkdir(path.join(dir, 'src'), { recursive: true });
+    await mkdir(path.join(dir, 'macos', 'Sources'), { recursive: true });
     const bigLog = path.join(dir, 'big.log');
     await writeFile(bigLog, 'line\n'.repeat(16 * 1024), 'utf8'); // > 64 KB
 
@@ -263,6 +133,39 @@ describe('evaluateEfficiencyPreToolGuard — 慢命令与大文件 cat 拦截', 
     });
     expect(findRes.decision).toBe('deny');
     expect(findRes.ruleId).toBe('efficiency_runaway_search');
+
+    // 物理子目录不包含重目录时放行（不误报）
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: 'find src -type f' },
+      }).decision,
+    ).toBe('allow');
+
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: 'grep -rn foo macos/Sources' },
+      }).decision,
+    ).toBe('allow');
+
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: 'cd src && find . -type f' },
+      }).decision,
+    ).toBe('allow');
+
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: 'find nonexistent_dir -type f' },
+      }).decision,
+    ).toBe('allow');
 
     const catRes = evaluateEfficiencyPreToolGuard({
       ...baseOpts,
@@ -296,6 +199,94 @@ describe('evaluateEfficiencyPreToolGuard — 慢命令与大文件 cat 拦截', 
         toolInput: { command: 'cat big.log | head -n 50' },
       }).decision,
     ).toBe('allow');
+  });
+
+  it('拦停常驻 Watch / 流式 tail -f / 裸交互式 REPL（efficiency_interactive_hang），并豁免后台调用与一次性命令', async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, 'trace.db');
+    const baseOpts = {
+      agent: 'codex',
+      sessionId: 'sess-hang',
+      cwd: dir,
+      policyDbPath: dbPath,
+      preventInteractiveHangEnabled: true,
+    };
+
+    for (const cmd of ['nodemon server.js', 'npx vitest --watch', 'tail -f app.log', 'python3', 'node']) {
+      const res = evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: cmd },
+      });
+      expect(res.decision).toBe('deny');
+      expect(res.ruleId).toBe('efficiency_interactive_hang');
+    }
+
+    // 后台标记与一次性命令放行
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: 'nodemon server.js', run_in_background: true },
+      }).decision,
+    ).toBe('allow');
+
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'run_command',
+        toolInput: { CommandLine: 'nodemon server.js', IsDaemon: true },
+      }).decision,
+    ).toBe('allow');
+
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: 'npx vitest run' },
+      }).decision,
+    ).toBe('allow');
+
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: 'tail -n 100 app.log' },
+      }).decision,
+    ).toBe('allow');
+
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        toolName: 'bash',
+        toolInput: { command: 'python3 -c "print(1)"' },
+      }).decision,
+    ).toBe('allow');
+
+    expect(
+      evaluateEfficiencyPreToolGuard({
+        ...baseOpts,
+        preventInteractiveHangEnabled: false,
+        toolName: 'bash',
+        toolInput: { command: 'tail -f app.log' },
+      }).decision,
+    ).toBe('allow');
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      const rows = db
+        .prepare('SELECT agent, rule_id, rule_kind, decision FROM policy_hits')
+        .all() as Array<Record<string, unknown>>;
+      expect(rows.length).toBeGreaterThanOrEqual(5);
+      expect(rows[0]).toMatchObject({
+        agent: 'codex',
+        rule_id: 'efficiency_interactive_hang',
+        rule_kind: 'efficiency_guard',
+        decision: 'deny',
+      });
+    } finally {
+      db.close();
+    }
   });
 });
 
@@ -426,10 +417,11 @@ describe('evaluateEfficiencyPreToolGuard — 重复报错统一收口至 shadow_
 // ============================================================================
 
 describe('跨 Hook 防浪费集成与零回归验证', () => {
-  it('AGY: HOOK_MATCHER 不含 read_file；只拦 run_command 慢命令，不拦 ask_question 与普通命令', async () => {
+  it('AGY: HOOK_MATCHER 不含 read_file；拦 run_command 慢命令与挂死命令，不拦 ask_question 与普通命令', async () => {
     expect(AGY_HOOK_MATCHER.toLowerCase()).not.toContain('read_file');
 
     const dir = await makeTempDir();
+    await mkdir(path.join(dir, '.git'), { recursive: true });
     const stateDir = path.join(dir, 'agy-state');
     const emptyPolicy: AgentPulsePolicy = { version: 1, commandGuards: [], codeRules: [] };
 
@@ -454,6 +446,20 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
     expect(runawayRes.decision).toBe('deny');
     expect((runawayRes as { reason?: string }).reason).toContain('【防浪费护栏】');
 
+    // 挂死命令 tail -f 被拦停
+    const hangRes = await handleAgyPreToolUse(
+      { toolCall: { name: 'run_command', args: { CommandLine: 'tail -f app.log' } } },
+      {
+        cwd: dir,
+        sessionId: 'agy-1',
+        policy: emptyPolicy,
+        guardStateDir: stateDir,
+        preventInteractiveHangEnabled: true,
+      },
+    );
+    expect(hangRes.decision).toBe('deny');
+    expect((hangRes as { reason?: string }).reason).toContain('【防挂死护栏】');
+
     // 普通命令仍返回 ask
     const safeRes = await handleAgyPreToolUse(
       { toolCall: { name: 'run_command', args: { CommandLine: 'rg secret .' } } },
@@ -475,8 +481,9 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
     expect(disabledRes).toEqual({ decision: 'ask' });
   });
 
-  it('Claude-compatible Hook: PreToolUse 拦重复大文件读与慢命令，PostToolUseFailure 触发连错刹车，且显式 rules 优先', async () => {
+  it('Claude-compatible Hook: 重复读文件放行，PreToolUse 拦挂死与慢命令，PostToolUseFailure 触发连错刹车，且显式 rules 优先', async () => {
     const dir = await makeTempDir();
+    await mkdir(path.join(dir, '.git'), { recursive: true });
     const stateDir = path.join(dir, 'claude-state');
     const bigFile = path.join(dir, 'big.ts');
     await writeFile(bigFile, 'a'.repeat(16 * 1024), 'utf8');
@@ -488,11 +495,12 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       guardStateDir: stateDir,
       preventRepeatLargeReadEnabled: true,
       preventRunawayCommandEnabled: true,
+      preventInteractiveHangEnabled: true,
       sendBeacon: async () => true,
       now: () => clock,
     };
 
-    // 第 1 次 Read -> 放行
+    // 第 1 次 & 第 2 次 Read -> 均放行（重复大文件读已退场）
     const r1 = await handleClaudeCompatibleHook(
       {
         hook_event_name: 'PreToolUse',
@@ -505,7 +513,6 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
     );
     expect(r1.stdoutJson).toBeUndefined();
 
-    // 第 2 次 Read -> deny
     clock += 5_000;
     const r2 = await handleClaudeCompatibleHook(
       {
@@ -517,7 +524,20 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       },
       deps,
     );
-    expect(r2.stdoutJson?.hookSpecificOutput).toMatchObject({
+    expect(r2.stdoutJson).toBeUndefined();
+
+    // 挂死命令 tail -f -> deny
+    const rHang = await handleClaudeCompatibleHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'claude-s1',
+        cwd: dir,
+        tool_name: 'Bash',
+        tool_input: { command: 'tail -f app.log' },
+      },
+      deps,
+    );
+    expect(rHang.stdoutJson?.hookSpecificOutput).toMatchObject({
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
     });
@@ -581,8 +601,9 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
     ).toContain('仓库自定义禁止 grep');
   });
 
-  it('Codex Hook: 拦截重复大文件读、外壳包裹慢命令与 PostToolUse 连错刹车', async () => {
+  it('Codex Hook: 重复读文件放行，拦截外壳包裹慢命令、挂死命令与 PostToolUse 连错刹车', async () => {
     const dir = await makeTempDir();
+    await mkdir(path.join(dir, '.git'), { recursive: true });
     const stateDir = path.join(dir, 'codex-state');
     const bigFile = path.join(dir, 'large.txt');
     await writeFile(bigFile, 'b'.repeat(16 * 1024), 'utf8');
@@ -595,11 +616,12 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       guardStateDir: stateDir,
       preventRepeatLargeReadEnabled: true,
       preventRunawayCommandEnabled: true,
+      preventInteractiveHangEnabled: true,
       sendBeacon: async () => true,
       now: () => clock,
     };
 
-    // 非壳工具 read_file：第 1 次放行，第 2 次拦截
+    // 非壳工具 read_file：第 1 次与第 2 次均放行
     const c1 = await handleCodexHook(
       {
         hook_event_name: 'PreToolUse',
@@ -623,10 +645,7 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       },
       deps,
     );
-    expect(c2.stdoutJson?.hookSpecificOutput).toMatchObject({
-      hookEventName: 'PreToolUse',
-      permissionDecision: 'deny',
-    });
+    expect(c2.stdoutJson).toBeUndefined();
 
     // 壳命令数组解包：['zsh', '-lc', 'grep -r token .'] 被拦
     const cRunaway = await handleCodexHook(
@@ -640,6 +659,22 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       deps,
     );
     expect(cRunaway.stdoutJson?.hookSpecificOutput).toMatchObject({
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+    });
+
+    // 挂死命令：['zsh', '-lc', 'npx vitest --watch'] 被拦
+    const cHang = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'codex-s1',
+        cwd: dir,
+        tool_name: 'shell_command',
+        tool_input: { command: ['zsh', '-lc', 'npx vitest --watch'] },
+      },
+      deps,
+    );
+    expect(cHang.stdoutJson?.hookSpecificOutput).toMatchObject({
       hookEventName: 'PreToolUse',
       permissionDecision: 'deny',
     });
@@ -676,8 +711,9 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
     });
   });
 
-  it('Copilot Hook: 拦截重复大文件读、慢命令与 postToolUse 连错刹车', async () => {
+  it('Copilot Hook: 重复读文件放行，拦截慢命令、挂死命令与 postToolUse 连错刹车', async () => {
     const dir = await makeTempDir();
+    await mkdir(path.join(dir, '.git'), { recursive: true });
     const stateDir = path.join(dir, 'copilot-state');
     const bigFile = path.join(dir, 'data.json');
     await writeFile(bigFile, 'c'.repeat(16 * 1024), 'utf8');
@@ -689,6 +725,7 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       guardStateDir: stateDir,
       preventRepeatLargeReadEnabled: true,
       preventRunawayCommandEnabled: true,
+      preventInteractiveHangEnabled: true,
       sendBeacon: async () => true,
       now: () => clock,
     };
@@ -716,10 +753,7 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       },
       deps,
     );
-    expect(p2.stdoutJson).toMatchObject({
-      permissionDecision: 'deny',
-    });
-    expect(p2.stdoutJson?.permissionDecisionReason).toContain('【防浪费护栏】');
+    expect(p2.stdoutJson).toEqual({ permissionDecision: 'allow' });
 
     const pRunaway = await handleCopilotHook(
       {
@@ -732,6 +766,20 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       deps,
     );
     expect(pRunaway.stdoutJson).toMatchObject({
+      permissionDecision: 'deny',
+    });
+
+    const pHang = await handleCopilotHook(
+      {
+        event: 'preToolUse',
+        sessionId: 'copilot-s1',
+        cwd: dir,
+        toolName: 'bash',
+        toolArgs: { command: 'tail -f server.log' },
+      },
+      deps,
+    );
+    expect(pHang.stdoutJson).toMatchObject({
       permissionDecision: 'deny',
     });
 
@@ -804,6 +852,7 @@ describe('Pi Beacon — 自包含防浪费护栏与开关隔离', () => {
 
   it('开启防浪费开关后拦截重复大文件 read、未排除 grep -r 与连错 2 次后的第 3 次 bash，并在关闭时放行', async () => {
     const dir = await makeTempDir();
+    await mkdir(path.join(dir, '.git'), { recursive: true });
     const guardConfigPath = path.join(dir, 'guard-config.json');
     const dbPath = path.join(dir, 'trace.db');
     const bigFile = path.join(dir, 'pi-big.ts');
@@ -840,19 +889,8 @@ describe('Pi Beacon — 自包含防浪费护栏与开关隔离', () => {
     const toolExecStart = handlers.get('tool_execution_start')!;
     const toolExecEnd = handlers.get('tool_execution_end')!;
 
-    // 1. 重复大文件 read：第 1 次放行，第 2 次 block，带 offset/limit 放行，第 3 次逃生舱放行
+    // 1. 重复大文件 read 已退场：连续读取始终放行
     expect(await toolCall({ toolName: 'read', input: { path: 'pi-big.ts' } }, ctx)).toBeUndefined();
-    clock += 5_000;
-    const readBlocked = (await toolCall(
-      { toolName: 'read', input: { path: 'pi-big.ts' } },
-      ctx,
-    )) as { block?: boolean; reason?: string } | undefined;
-    expect(readBlocked?.block).toBe(true);
-    expect(readBlocked?.reason).toContain('【防浪费护栏】');
-
-    expect(
-      await toolCall({ toolName: 'read', input: { path: 'pi-big.ts', offset: 1, limit: 40 } }, ctx),
-    ).toBeUndefined();
     clock += 5_000;
     expect(await toolCall({ toolName: 'read', input: { path: 'pi-big.ts' } }, ctx)).toBeUndefined();
 
@@ -898,7 +936,6 @@ describe('Pi Beacon — 自包含防浪费护栏与开关隔离', () => {
         .prepare('SELECT agent, rule_id, rule_kind, decision FROM policy_hits ORDER BY rowid ASC')
         .all() as Array<Record<string, unknown>>;
       expect(rows.map((r) => r.rule_id)).toEqual([
-        'efficiency_repeat_large_read',
         'efficiency_runaway_search',
         'efficiency_error_loop_brake',
       ]);

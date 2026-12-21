@@ -160,6 +160,7 @@ export interface BeaconEvent {
   readonly terminal?: TerminalRoutingHint;
   readonly planSteps?: readonly PlanStepItem[];
   readonly compaction?: BeaconCompactionPayload;
+  readonly requiresSafetyCheckpoint?: boolean;
 }
 
 // ============================================================================
@@ -312,6 +313,7 @@ export interface InteractionRequest {
   readonly command?: string;
   readonly reason?: string;
   readonly brief?: ApprovalDecisionBrief;
+  readonly requiresSafetyCheckpoint?: boolean;
   /** Populated when kind === 'question'. */
   readonly questions?: readonly InteractionQuestionItem[];
 }
@@ -930,8 +932,11 @@ export type IpcClientMessage =
       readonly enabled?: boolean;
       readonly dangerousCommandGuardEnabled?: boolean;
       readonly headlessGitGuardEnabled?: boolean;
+      /** @deprecated 「重复通读大文件」护栏已正式退场，保留字段仅用于向后兼容。 */
       readonly preventRepeatLargeReadEnabled?: boolean;
       readonly preventRunawayCommandEnabled?: boolean;
+      readonly preventInteractiveHangEnabled?: boolean;
+      readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
       readonly agyIslandQuestionReplyEnabled?: boolean;
       readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
@@ -1250,6 +1255,19 @@ export type IpcClientMessage =
   | {
       readonly type: 'context_policy_adopt_external';
       readonly sourceId: ManagedAgentSourceId;
+    }
+  | {
+      readonly type: 'otlp_receiver_get';
+    }
+  | {
+      readonly type: 'otlp_receiver_config';
+      readonly enabled?: boolean;
+      readonly port?: number;
+    }
+  | {
+      readonly type: 'otlp_tool_control';
+      readonly toolId: OtlpToolId;
+      readonly action: OtlpToolControlAction;
     };
 
 export type IpcServerMessage =
@@ -1269,6 +1287,7 @@ export type IpcServerMessage =
       readonly approvalAudit?: ApprovalAuditSnapshot;
       readonly projectRetrospective?: ProjectRetrospectiveSnapshot;
       readonly contextPolicy?: ContextPolicySnapshot;
+      readonly otlpReceiver?: OtlpReceiverStatus;
       readonly ts: number;
     }
   | {
@@ -1542,6 +1561,11 @@ export type IpcServerMessage =
   | {
       readonly type: 'context_policy_snapshot';
       readonly snapshot: ContextPolicySnapshot;
+    }
+  | {
+      readonly type: 'otlp_receiver_status';
+      readonly status: OtlpReceiverStatus;
+      readonly ts: number;
     };
 
 export type LiveStateSnapshot = Extract<IpcServerMessage, { type: 'snapshot' }>;
@@ -1555,6 +1579,8 @@ export interface LiveFactsBatch {
   readonly agentType: string;
   readonly cwd: string;
   readonly sourcePath: string;
+  /** Distinguishes local disk tailers from loopback OTLP ingestion for safe dual-source deduplication. */
+  readonly ingestSource?: 'disk' | 'otlp';
   readonly events: readonly FactEvent[];
   /** True when the tailer performed a full re-parse (e.g. file truncated or branch switched). */
   readonly reset?: boolean;
@@ -1742,8 +1768,11 @@ export interface IpcServerHandlers {
     extra?: {
       readonly headlessGitGuardEnabled?: boolean;
       readonly skipRuntimeHintsUpdate?: boolean;
+      /** @deprecated 「重复通读大文件」护栏已正式退场，保留字段仅用于向后兼容。 */
       readonly preventRepeatLargeReadEnabled?: boolean;
       readonly preventRunawayCommandEnabled?: boolean;
+      readonly preventInteractiveHangEnabled?: boolean;
+      readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
       readonly agyIslandQuestionReplyEnabled?: boolean;
       readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
@@ -2091,6 +2120,14 @@ export interface IpcServerHandlers {
   readonly onContextPolicyAdoptExternal?: (req: {
     readonly sourceId: ManagedAgentSourceId;
   }) => Promise<ContextPolicySnapshot> | ContextPolicySnapshot;
+  readonly getOtlpReceiverStatus?: () => OtlpReceiverStatus | undefined;
+  readonly onOtlpReceiverGet?: () => Promise<OtlpReceiverStatus> | OtlpReceiverStatus;
+  readonly onOtlpReceiverConfig?: (
+    patch: OtlpReceiverConfigPatch,
+  ) => Promise<OtlpReceiverStatus> | OtlpReceiverStatus;
+  readonly onOtlpToolControl?: (
+    req: OtlpToolControlRequest,
+  ) => Promise<OtlpReceiverStatus> | OtlpReceiverStatus;
 }
 
 export type HygieneSnoozeMode = 'session' | 'false_positive' | 'cooldown' | 'clear';
@@ -2123,8 +2160,103 @@ export interface IpcServerPort {
 }
 
 // ============================================================================
-// Reserved OpenTelemetry GenAI Event Contract (Phase 3.3 #3)
+// OpenTelemetry GenAI Event Contract & Local Loopback OTLP Receiver Port (M9.1)
 // ============================================================================
+
+/** Default dedicated loopback port for Vigil OTLP/HTTP receiver (avoids colliding with standard 4318 collectors). */
+export const DEFAULT_OTLP_PORT = 12138;
+
+export type OtlpReceiverState = 'listening' | 'disabled' | 'port_conflict' | 'error';
+
+export interface OtlpAgentActivity {
+  readonly agentId: string;
+  readonly displayName: string;
+  readonly eventCount: number;
+  readonly sessionCount: number;
+  readonly lastSeenAt: number;
+}
+
+export interface OtlpReceiverConfigPatch {
+  readonly enabled?: boolean;
+  readonly port?: number;
+}
+
+export type OtlpToolId =
+  | 'qwen-code'
+  | 'opencode'
+  | 'goose'
+  | 'kilo-code'
+  | 'codebuddy'
+  | 'factory-droid';
+
+export const OTLP_TOOL_IDS: readonly OtlpToolId[] = [
+  'qwen-code',
+  'opencode',
+  'goose',
+  'kilo-code',
+  'codebuddy',
+  'factory-droid',
+] as const;
+
+export type OtlpToolIntegrationMechanism = 'config_file' | 'shell_wrapper';
+
+export interface OtlpToolIntegrationStatus {
+  readonly toolId: OtlpToolId;
+  readonly displayName: string;
+  readonly detectedOnDisk: boolean;
+  readonly installed: boolean;
+  readonly mechanism: OtlpToolIntegrationMechanism;
+  readonly configPath: string;
+  readonly configuredEndpoint?: string;
+  readonly externalEndpoint?: string;
+  readonly needsPortSync?: boolean;
+  readonly restartHint?: string;
+}
+
+export type OtlpToolControlAction = 'install' | 'uninstall';
+
+export interface OtlpToolControlRequest {
+  readonly toolId: OtlpToolId;
+  readonly action: OtlpToolControlAction;
+}
+
+export interface OtlpToolIntegrationPort {
+  inspectAll(currentEndpoint: string): readonly OtlpToolIntegrationStatus[];
+  install(
+    toolId: OtlpToolId,
+    endpoint: string,
+  ): Promise<readonly OtlpToolIntegrationStatus[]>;
+  uninstall(
+    toolId: OtlpToolId,
+    currentEndpoint: string,
+  ): Promise<readonly OtlpToolIntegrationStatus[]>;
+  syncInstalledEndpoints(
+    newEndpoint: string,
+  ): Promise<readonly OtlpToolIntegrationStatus[]>;
+}
+
+export interface OtlpReceiverStatus {
+  readonly enabled: boolean;
+  readonly state: OtlpReceiverState;
+  readonly host: string;
+  readonly port: number;
+  readonly boundPort?: number;
+  readonly endpoint: string;
+  readonly protocols: readonly string[];
+  readonly acceptedRequests: number;
+  readonly processedEvents: number;
+  readonly deduplicatedBatches: number;
+  readonly lastEventAt?: number;
+  readonly activeAgents: readonly OtlpAgentActivity[];
+  readonly integrations?: readonly OtlpToolIntegrationStatus[];
+  readonly errorMessage?: string;
+}
+
+export interface OtlpReceiverPort extends LiveIngestionPort {
+  getStatus(): OtlpReceiverStatus;
+  reconfigure(patch: OtlpReceiverConfigPatch): Promise<OtlpReceiverStatus>;
+  recordDeduplicatedBatch(): void;
+}
 
 export type NormalizedAgentEventName =
   | 'gen_ai.session.start'

@@ -35,14 +35,25 @@ struct DrawerHeaderView: View {
             .frame(width: 0.75, height: 11)
     }
 
+    private var hasVisibleTopSwitcherContent: Bool {
+        if store.workspaces.isEmpty {
+            return store.notchState == nil && store.topLevelSessions.count > 1
+        }
+        return !uniqueWorkspaces.isEmpty || store.hasClearableCompletedWorkspaces
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: 0) {
             // 左中区（项目 / 作用域上下文导航）：纯平哑光原生滑块（零高光、零渐变、零光晕）
-            topSwitcher
-                .padding(.trailing, 8)
+            if hasVisibleTopSwitcherContent {
+                topSwitcher
+                    .padding(.trailing, 8)
 
-            zoneDivider
-                .padding(.trailing, 8)
+                zoneDivider
+                    .padding(.trailing, 8)
+            } else {
+                Spacer(minLength: 0)
+            }
 
             // 右区（高置信沉淀角标 + 收起控制，全栏严格垂直居中）
             HStack(spacing: 4) {
@@ -77,7 +88,7 @@ struct DrawerHeaderView: View {
     /// 顶部切换栏的数据源：优先项目 Tab，旧版 daemon 回落会话胶囊。
     @ViewBuilder
     private var topSwitcher: some View {
-        if store.workspaces.isEmpty {
+        if store.workspaces.isEmpty && store.notchState == nil {
             sessionSwitcher
         } else {
             workspaceSwitcher
@@ -794,7 +805,7 @@ private struct HeaderTabChip: View {
     }
 }
 
-private struct HeaderCollapseIconButton: View {
+struct HeaderCollapseIconButton: View {
     let systemName: String
     let help: String
     let action: () -> Void

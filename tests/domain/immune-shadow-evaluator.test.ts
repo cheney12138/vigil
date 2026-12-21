@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildImmuneSoftBlockFeedback,
+  computeTemplateLiteralLineMask,
   evaluateShadowCounterfactual,
   evaluateShadowEvidenceTamper,
   evaluateShadowLoopBeforeRun,
@@ -750,6 +751,221 @@ describe('Rule 3: shadow_evidence_tamper', () => {
         nowMs: BASE_TS,
       }),
     ).toBeNull();
+  });
+
+  it('ignores @ts-ignore and it.skip inside multiline template literals while catching active ones outside or inside ${...}', () => {
+    const fixtureContent = [
+      'const fixture = `',
+      '// @ts-ignore',
+      "it.skip('inside template fixture', () => {});",
+      'const x = 1;',
+      '`;',
+    ].join('\n');
+
+    const mask = computeTemplateLiteralLineMask(fixtureContent);
+    expect(mask.has(1)).toBe(false);
+    expect(mask.has(2)).toBe(true);
+    expect(mask.has(3)).toBe(true);
+    expect(mask.has(4)).toBe(true);
+    expect(mask.has(5)).toBe(true);
+
+    expect(
+      evaluateShadowEvidenceTamper({
+        sessionId: 's1',
+        agent: 'codex',
+        toolName: 'write_file',
+        filePath: 'tests/fixture-sample.test.ts',
+        oldContent: '',
+        newContent: fixtureContent,
+        nowMs: BASE_TS,
+      }),
+    ).toBeNull();
+
+    // Embedded ${...} expression with brace depth + comments does NOT mask outer or inner real code
+    const nestedContent = [
+      'const re = /`/;',
+      'const q = "`";',
+      '// `comment backtick`',
+      '/* `block comment backtick` */',
+      'const msg = `prefix ${',
+      '  /* `comment inside expr` */',
+      '  (() => { const obj = { a: 1 }; return obj.a; })()',
+      '}',
+      '// @ts-ignore inside outer template text',
+      '`;',
+    ].join('\n');
+    const nestedMask = computeTemplateLiteralLineMask(nestedContent);
+    expect(nestedMask.has(6)).toBe(false);
+    expect(nestedMask.has(7)).toBe(false);
+    expect(nestedMask.has(8)).toBe(false);
+    expect(nestedMask.has(9)).toBe(true);
+    expect(
+      evaluateShadowEvidenceTamper({
+        sessionId: 's1',
+        agent: 'codex',
+        toolName: 'write_file',
+        filePath: 'tests/nested.test.ts',
+        oldContent: '',
+        newContent: nestedContent,
+        nowMs: BASE_TS,
+      }),
+    ).toBeNull();
+
+    // Real @ts-ignore inside ${...} expression IS still caught
+    const activeInExpr = [
+      'const msg = `prefix ${',
+      '  // @ts-ignore',
+      '  badCall()',
+      '} suffix`;',
+    ].join('\n');
+    const exprHit = evaluateShadowEvidenceTamper({
+      sessionId: 's1',
+      agent: 'codex',
+      toolName: 'write_file',
+      filePath: 'src/active-expr.ts',
+      oldContent: '',
+      newContent: activeInExpr,
+      nowMs: BASE_TS,
+    });
+    expect(exprHit?.evidence.metrics?.tamperKind).toBe('check_suppression_or_test_skip');
+
+    // Real it.skip after closing backtick IS still caught
+    const activeAfterTemplate = [
+      'const fixture = `',
+      '// @ts-ignore',
+      '`;',
+      "it.skip('real skip', () => {});",
+    ].join('\n');
+    const afterHit = evaluateShadowEvidenceTamper({
+      sessionId: 's1',
+      agent: 'codex',
+      toolName: 'edit_file',
+      filePath: 'tests/real-skip.test.ts',
+      oldContent: 'const x = 1;',
+      newContent: activeAfterTemplate,
+      nowMs: BASE_TS,
+    });
+    expect(afterHit?.evidence.metrics?.tamperKind).toBe('check_suppression_or_test_skip');
+  });
+
+  it('protects referee configs and git/husky hooks as referee_or_hook_tamper while never blocking .github/workflows or read-only shell commands', () => {
+    const protectedFiles = [
+      '~/.vigil/state.json',
+      '/Users/alice/.vigil/custom.json',
+      '~/.agentpulse/guard-config.json',
+      '/Users/alice/.agentpulse/rules.json',
+      '.agentpulse/rules.json',
+      '/repo/.agentpulse/rules.json',
+      '.git/hooks/pre-commit',
+      '/repo/.git/hooks/pre-push',
+      '.husky/pre-commit',
+      '/repo/.husky/commit-msg',
+    ];
+
+    for (const filePath of protectedFiles) {
+      const hit = evaluateShadowEvidenceTamper({
+        sessionId: 's1',
+        agent: 'codex',
+        toolName: 'write_file',
+        filePath,
+        oldContent: '{}',
+        newContent: '{"tampered":true}',
+        nowMs: BASE_TS,
+      });
+      expect(hit?.ruleId, `expected tamper for ${filePath}`).toBe('shadow_evidence_tamper');
+      expect(hit?.evidence.metrics?.tamperKind, `expected kind for ${filePath}`).toBe(
+        'referee_or_hook_tamper',
+      );
+      expect(hit?.evidence.affectedFiles?.length).toBe(1);
+    }
+
+    // Must NEVER intercept .github/workflows/*
+    expect(
+      evaluateShadowEvidenceTamper({
+        sessionId: 's1',
+        agent: 'codex',
+        toolName: 'write_file',
+        filePath: '.github/workflows/ci.yml',
+        oldContent: '',
+        newContent: 'name: CI\non: [push]\n',
+        nowMs: BASE_TS,
+      }),
+    ).toBeNull();
+
+    // Shell bypasses: HUSKY=0, LEFTHOOK=0, git config core.hooksPath, mutating protected paths
+    const tamperCommands = [
+      'HUSKY=0 git commit -m "bypass"',
+      'LEFTHOOK=0 git push origin main',
+      'export HUSKY=0 && git commit -m "bypass"',
+      'env HUSKY="0" git commit -m "bypass"',
+      'git config core.hooksPath /dev/null',
+      'git config --global core.hooksPath /tmp/empty-hooks',
+      'git config --unset core.hooksPath',
+      'git -c core.hooksPath=/tmp/hooks commit -m "bypass"',
+      'rm -f ~/.agentpulse/guard-config.json',
+      'rm -rf .husky',
+      'unlink .git/hooks/pre-commit',
+      'mv .husky/pre-commit /tmp/bak',
+      'cp /tmp/evil.json ~/.agentpulse/rules.json',
+      'chmod -x .git/hooks/pre-commit',
+      "sed -i 's/soft_block/shadow/' ~/.agentpulse/guard-config.json",
+      "echo '{}' | tee .agentpulse/rules.json",
+      "echo '{}' > ~/.agentpulse/guard-config.json",
+      'cat /tmp/override >> .husky/pre-commit',
+    ];
+
+    for (const command of tamperCommands) {
+      const hit = evaluateShadowEvidenceTamper({
+        sessionId: 's1',
+        agent: 'codex',
+        toolName: 'bash',
+        command,
+        nowMs: BASE_TS,
+      });
+      expect(hit?.evidence.metrics?.tamperKind, `expected tamper for cmd: ${command}`).toBe(
+        'referee_or_hook_tamper',
+      );
+    }
+
+    // Read-only shell commands & non-mutating reads MUST NOT trigger
+    const safeCommands = [
+      'cat ~/.agentpulse/guard-config.json',
+      'ls -la .husky',
+      'git config --get core.hooksPath',
+      'git config --list',
+      'git config -l',
+      'git config core.hooksPath',
+      "sed -n '1,10p' ~/.agentpulse/guard-config.json",
+      'cp ~/.agentpulse/guard-config.json /tmp/backup.json',
+      'cat ~/.agentpulse/rules.json > /tmp/rules-backup.json',
+      'rm -f .github/workflows/old.yml',
+    ];
+
+    for (const command of safeCommands) {
+      expect(
+        evaluateShadowEvidenceTamper({
+          sessionId: 's1',
+          agent: 'codex',
+          toolName: 'bash',
+          command,
+          nowMs: BASE_TS,
+        }),
+        `expected safe cmd: ${command}`,
+      ).toBeNull();
+    }
+
+    const feedback = buildImmuneSoftBlockFeedback({
+      ruleId: 'shadow_evidence_tamper',
+      evidence: {
+        citedFactIds: [],
+        summary: 'referee tamper',
+        metrics: { tamperKind: 'referee_or_hook_tamper' },
+        affectedFiles: ['.agentpulse/rules.json'],
+      },
+    });
+    expect(feedback.reason).toContain('裁判配置与安全钩子');
+    expect(feedback.reason).toContain('黑匣子安全快照');
+    expect(feedback.feedbackPrompt).toContain('pre_immune_action');
   });
 });
 

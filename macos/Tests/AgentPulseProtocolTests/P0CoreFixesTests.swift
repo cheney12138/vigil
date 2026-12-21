@@ -110,7 +110,7 @@ final class P0CoreFixesTests: XCTestCase {
         """
 
         let decoded = try JSONDecoder().decode(IpcServerMessage.self, from: Data(json.utf8))
-        guard case let .snapshot(sessions, workspaces, _, _, _, _, _, _, _, _, _, _, ts) = decoded else {
+        guard case let .snapshot(sessions, workspaces, _, _, _, _, _, _, _, _, _, _, _, ts) = decoded else {
             return XCTFail("Expected .snapshot message")
         }
 

@@ -53,6 +53,8 @@ export interface PolicyIpcHandlersContext {
   readonly setEfficiencyGuardConfig: (patch: {
     readonly preventRepeatLargeReadEnabled?: boolean;
     readonly preventRunawayCommandEnabled?: boolean;
+    readonly preventInteractiveHangEnabled?: boolean;
+    readonly secretGuardEnabled?: boolean;
     readonly coldCacheAlertEnabled?: boolean;
   }) => void;
   readonly setDangerousCommandGuardEnabled: (enabled: boolean) => void;
@@ -332,6 +334,8 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
       if (
         extra?.preventRepeatLargeReadEnabled !== undefined ||
         extra?.preventRunawayCommandEnabled !== undefined ||
+        extra?.preventInteractiveHangEnabled !== undefined ||
+        extra?.secretGuardEnabled !== undefined ||
         extra?.coldCacheAlertEnabled !== undefined
       ) {
         ctx.setEfficiencyGuardConfig({
@@ -341,6 +345,12 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
           ...(extra.preventRunawayCommandEnabled === undefined
             ? {}
             : { preventRunawayCommandEnabled: extra.preventRunawayCommandEnabled }),
+          ...(extra.preventInteractiveHangEnabled === undefined
+            ? {}
+            : { preventInteractiveHangEnabled: extra.preventInteractiveHangEnabled }),
+          ...(extra.secretGuardEnabled === undefined
+            ? {}
+            : { secretGuardEnabled: extra.secretGuardEnabled }),
           ...(extra.coldCacheAlertEnabled === undefined
             ? {}
             : { coldCacheAlertEnabled: extra.coldCacheAlertEnabled }),

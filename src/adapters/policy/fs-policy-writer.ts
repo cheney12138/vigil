@@ -11,6 +11,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -1560,4 +1561,78 @@ export function removeProjectDeliveryContractSync(params: {
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+export interface LegacySkillGateCleanupResult {
+  readonly scannedFiles: number;
+  readonly cleanedFiles: number;
+  readonly removedContracts: number;
+}
+
+/**
+ * 升级一次性无感清理：扫描 `~/.vigil/projects/<slug>/rules.json`，
+ * 仅移除旧版 `escalate_l3_gate` 遗留的对话级交付契约（`id` 以 `skill-gate:` 开头且 `source === 'smartflow'`），
+ * 绝不触碰用户手写 `deliveryContracts`、`commandGuards`、`codeRules` 或仓库内 `.agentpulse/rules.json`。
+ * 对应的 `git commit` 提交前门禁仍由 `skill-runtime-guard.ts` 独立守护；严格 fail-safe 且幂等。
+ */
+export function cleanupLegacySkillGateDeliveryContractsSync(options?: {
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+}): LegacySkillGateCleanupResult {
+  const projectsRoot = join(resolveVigilRoot(options), 'projects');
+  let entries;
+  try {
+    entries = readdirSync(projectsRoot, { withFileTypes: true });
+  } catch {
+    return { scannedFiles: 0, cleanedFiles: 0, removedContracts: 0 };
+  }
+
+  let scannedFiles = 0;
+  let cleanedFiles = 0;
+  let removedContracts = 0;
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const policyPath = join(projectsRoot, entry.name, 'rules.json');
+    try {
+      const readRes = readPolicyDocumentStrictSync(policyPath);
+      if (readRes.kind !== 'ok') {
+        continue;
+      }
+      scannedFiles += 1;
+      const rawContracts = Array.isArray(readRes.doc['deliveryContracts'])
+        ? readRes.doc['deliveryContracts']
+        : [];
+      if (rawContracts.length === 0) {
+        continue;
+      }
+      const nextContracts = rawContracts.filter((item) => {
+        const obj = asPlainRecord(item);
+        if (obj === undefined) {
+          return true;
+        }
+        const id = nonEmptyTrimmed(obj['id']);
+        const source = nonEmptyTrimmed(obj['source']);
+        const isLegacySmartflowSkillGate =
+          id !== undefined && id.startsWith('skill-gate:') && source === 'smartflow';
+        return !isLegacySmartflowSkillGate;
+      });
+      const removedInFile = rawContracts.length - nextContracts.length;
+      if (removedInFile <= 0) {
+        continue;
+      }
+      writeJsonAtomicSync(
+        policyPath,
+        buildPolicyPayloadWithUpdates(readRes.doc, { deliveryContracts: nextContracts }),
+      );
+      cleanedFiles += 1;
+      removedContracts += removedInFile;
+    } catch {
+      // Fail-safe: skip unreadable or corrupted project policy files without breaking daemon startup.
+    }
+  }
+
+  return { scannedFiles, cleanedFiles, removedContracts };
 }

@@ -1,6 +1,9 @@
 # 「玉守 (Yushou)」IP 资产标准与流水线手册
 
-> Vigil 全系 Coding Agent 统一采用原创冰种白玉护法兔 **「玉守 (Yushou)」** 形象：全员等权、同模异饰、无多皮肤切换开关。
+> Vigil 全系 Coding Agent 统一采用原创冰种白玉护法兔 **「玉守 (Yushou)」** 形象：全员等权、同模异饰、无多皮肤切换开关。  
+> **权威上游官设（制作任何 3D 装扮或 64×64 像素精灵前必读）**：
+> - 完整 8 维度 3D 官设拆解书：[`docs/yushou-official-design-bible.md`](../../docs/yushou-official-design-bible.md)
+> - 3D 三视图 / 标志件拆解 / 6 态表情母版资产：[`assets/brand/yushou-bible/`](../../assets/brand/yushou-bible/)
 
 ---
 
@@ -56,10 +59,10 @@
      --install-dir macos/Resources \
      --audit-sheet /tmp/yushou_<slug>_audit.png
 
-   # 全量重建内置 8 位玉守并输出检视表
+   # 全量重建内置 8 位玉守并输出检视表（仓库内已归档权威 64x64 母版）
    python3 scripts/yushou-mascot/build_yushou_pixels.py \
      --build-pixels \
-     --masters-dir path/to/px64_masters \
+     --masters-dir assets/brand/yushou-px64-masters \
      --install-dir macos/Resources \
      --audit-sheet /tmp/yushou_all_audit.png
    ```

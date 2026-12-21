@@ -145,6 +145,9 @@ export interface EfficiencyGuardScorecard {
   runawayCommandIntercepts: number;
   errorLoopBrakeIntercepts: number;
   coldCacheHandoffCount: number;
+  interactiveHangIntercepts: number;
+  secretGuardIntercepts: number;
+  worktreeClobberIntercepts: number;
   savedReadBytes: number;
   estimatedSavedTokens: number;
   estimatedSavedMinutes: number;
@@ -925,7 +928,7 @@ function diagnoseSubagentRedundancy(
     actionKind: "enable_playbook",
     recommendedPlaybookId: "disjoint-parallel-subagents",
     habitTip:
-      "开启「拦截重复通读大文件」护栏，或在并行拆分任务时为每个子任务指定独立文件，避免反复重读同一份代码。",
+      "并行拆分任务时为每个子任务指定独立文件范围，并由主控先提炼共享上下文再下发，避免多个子代理反复重读同一批代码。",
   };
 }
 
@@ -1383,7 +1386,7 @@ function buildBehaviorInsights(tasks: readonly TaskCostUnit[]): BehaviorInsightC
     const suggestion =
       rep.habitTip ??
       (rep.recommendedPlaybookId === "disjoint-parallel-subagents"
-        ? "开启「拦截重复通读大文件」护栏，或在并行拆分任务时为每个子任务指定独立文件，避免反复重读同一份代码。"
+        ? "并行拆分任务时为每个子任务指定独立文件范围，并由主控先提炼共享上下文再下发，避免多个子代理反复重读同一批代码。"
         : rep.recommendedPlaybookId === "small-task-fast-path"
           ? "只改 1-2 个文件的小活或简单提问直接一轮完成，不必拆分多个子任务反复加载上下文。"
           : "开启「拦截慢搜索与重复报错空转」护栏自动刹车，并把常见踩坑命令沉淀到规则里，避免每次重复试错。");
@@ -1618,13 +1621,17 @@ export function buildGuardrailScorecard(
   let runawayCommandIntercepts = 0;
   let errorLoopBrakeIntercepts = 0;
   let coldCacheHandoffCount = 0;
+  let interactiveHangIntercepts = 0;
+  let secretGuardIntercepts = 0;
+  let worktreeClobberIntercepts = 0;
   let savedReadBytes = 0;
   let estimatedSavedTokens = 0;
   let savedMinutes = 0;
   const items: EfficiencyGuardHitItem[] = [];
 
   for (const hit of hits) {
-    if (hit.ruleKind !== "efficiency_guard") continue;
+    const ruleKind: string = hit.ruleKind;
+    if (ruleKind !== "efficiency_guard" && ruleKind !== "security_guard") continue;
     const isColdHandoff = hit.ruleId === "efficiency_cold_cache_handoff";
     if (isColdHandoff) {
       if (hit.decision !== "allow" && hit.decision !== "deny") continue;
@@ -1724,6 +1731,34 @@ export function buildGuardrailScorecard(
       coldCacheHandoffCount += 1;
       estimatedSavedTokens += itemSavedTokens;
       savedMinutes += 0.7;
+    } else if (hit.ruleId === "efficiency_interactive_hang") {
+      const hangIdx = rawTarget.toLowerCase().indexOf("hang|");
+      const snippet =
+        hangIdx >= 0
+          ? rawTarget.slice(hangIdx + 5).trim()
+          : rawTarget.startsWith("|")
+            ? rawTarget.slice(1).trim()
+            : rawTarget;
+      targetLabel = snippet || "常驻/交互式命令";
+      itemSavedTokens = 4_000;
+      actionLabel = "拦停易挂死的常驻/交互命令";
+      interactiveHangIntercepts += 1;
+      estimatedSavedTokens += itemSavedTokens;
+      savedMinutes += 2.0;
+    } else if (hit.ruleId === "secret_write_guard" || hit.ruleId === "secret_exfil_guard") {
+      const isWrite = hit.ruleId === "secret_write_guard";
+      actionLabel = isWrite ? "拦截硬编码真实密钥写入" : "拦截高危凭据外发";
+      targetLabel = rawTarget || (isWrite ? "敏感凭据写入" : "敏感凭据外发");
+      itemSavedTokens = 0;
+      secretGuardIntercepts += 1;
+      savedMinutes += 1.0;
+    } else if (hit.ruleId === "worktree_clobber_guard") {
+      actionLabel = "拦截并发踩踏或盲扫暂存";
+      targetLabel = rawTarget || "工作区冲突操作";
+      itemSavedTokens = 2_000;
+      worktreeClobberIntercepts += 1;
+      estimatedSavedTokens += itemSavedTokens;
+      savedMinutes += 1.5;
     } else {
       continue;
     }
@@ -1748,11 +1783,17 @@ export function buildGuardrailScorecard(
       repeatLargeReadIntercepts +
       runawayCommandIntercepts +
       errorLoopBrakeIntercepts +
-      coldCacheHandoffCount,
+      coldCacheHandoffCount +
+      interactiveHangIntercepts +
+      secretGuardIntercepts +
+      worktreeClobberIntercepts,
     repeatLargeReadIntercepts,
     runawayCommandIntercepts,
     errorLoopBrakeIntercepts,
     coldCacheHandoffCount,
+    interactiveHangIntercepts,
+    secretGuardIntercepts,
+    worktreeClobberIntercepts,
     savedReadBytes,
     estimatedSavedTokens,
     estimatedSavedMinutes: Number(savedMinutes.toFixed(1)),

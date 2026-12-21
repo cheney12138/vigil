@@ -21,7 +21,10 @@ import {
   type CommandGuardRule,
 } from '@agentpulse/policy';
 
-import { isHeadlessGitGuardEnabledSync } from '../../adapters/headless-steering/fs-steering-store.js';
+import {
+  isHeadlessRuntimeProcess,
+  isHeadlessGitGuardEnabledSync,
+} from '../../adapters/headless-steering/fs-steering-store.js';
 import { resolveCanonicalProjectRootSync } from '../../adapters/managed-artifacts/paths.js';
 import { loadMergedPolicySync } from '../../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../../adapters/smartflow/policy-hit-recorder.js';
@@ -45,6 +48,7 @@ import {
   DANGEROUS_COMMAND_RULE_LABEL,
   formatCommandGuardReason,
   isDangerousCommandGuardEnabledSync,
+  isDestructiveGitWorktreeCommand,
   shouldPromptDangerousCommand,
 } from '../guard-config.js';
 import {
@@ -53,6 +57,7 @@ import {
   isFileMutationToolName,
   type FileMutationPreToolGuardResult,
 } from '../policy-pretool-guard.js';
+import { evaluateSecretPreToolGuard } from '../secret-pretool-guard.js';
 import {
   evaluateSkillRuntimePreToolGuard,
   recordSkillRuntimeFileMutation,
@@ -63,6 +68,7 @@ import {
   runImmuneShadowPostToolHook,
   runImmuneShadowPreToolHook,
 } from '../immune-shadow-hook.js';
+import { evaluateWorktreeClobberPreToolGuard } from '../worktree-clobber-pretool-guard.js';
 
 export interface UnifiedHookContextInput {
   readonly agent: string;
@@ -81,8 +87,13 @@ export interface UnifiedHookContextInput {
   readonly nowMs?: number;
   readonly env?: NodeJS.ProcessEnv;
   readonly dangerousCommandGuardEnabled?: boolean;
+  /** @deprecated 「重复通读大文件」护栏已正式退场，保留字段仅用于向后兼容。 */
   readonly preventRepeatLargeReadEnabled?: boolean;
   readonly preventRunawayCommandEnabled?: boolean;
+  readonly preventInteractiveHangEnabled?: boolean;
+  readonly secretGuardEnabled?: boolean;
+  readonly runtimeGuardrailHintsEnabled?: boolean;
+  readonly isHeadless?: boolean;
 }
 
 export interface UnifiedHookContext {
@@ -104,8 +115,13 @@ export interface UnifiedHookContext {
   readonly nowMs: number;
   readonly env?: NodeJS.ProcessEnv;
   readonly dangerousCommandGuardEnabled?: boolean;
+  /** @deprecated 「重复通读大文件」护栏已正式退场，保留字段仅用于向后兼容。 */
   readonly preventRepeatLargeReadEnabled?: boolean;
   readonly preventRunawayCommandEnabled?: boolean;
+  readonly preventInteractiveHangEnabled?: boolean;
+  readonly secretGuardEnabled?: boolean;
+  readonly runtimeGuardrailHintsEnabled?: boolean;
+  readonly isHeadless?: boolean;
 }
 
 export type CommandPreToolGuardDecision = 'allow' | 'warn' | 'confirm' | 'deny';
@@ -151,13 +167,14 @@ export interface UnifiedPreToolPipelineOptions {
 
 export type UnifiedPendingConfirmation =
   | {
-      readonly kind: 'command_guard' | 'headless_git' | 'dangerous_command';
+      readonly kind: 'command_guard' | 'headless_git' | 'dangerous_command' | 'security_guard';
       readonly ruleId: string;
       readonly assetId?: string;
       readonly reason: string;
       readonly rawReason: string;
       readonly command: string;
       readonly matchedRule?: CommandGuardRule;
+      readonly requiresSafetyCheckpoint?: boolean;
     }
   | {
       readonly kind: 'skill_gate';
@@ -187,10 +204,17 @@ export interface UnifiedPreToolPipelineResult {
   readonly decision: 'allow' | 'confirm' | 'deny';
   readonly blockReason?: string;
   readonly denyRuleId?: string;
-  readonly denySource?: 'code_rule' | 'command_guard' | 'efficiency_guard' | 'immune_guard';
+  readonly denySource?:
+    | 'code_rule'
+    | 'command_guard'
+    | 'efficiency_guard'
+    | 'immune_guard'
+    | 'security_guard'
+    | 'worktree_clobber';
   readonly denyTarget?: string;
   readonly immuneSoftBlock?: ImmuneSoftBlockDecision;
   readonly requiresSafetyCheckpoint?: boolean;
+  readonly sandboxEscapeRequested?: boolean;
   readonly stage1CodeRules: FileMutationPreToolGuardResult;
   readonly stage2FileHints: FileHintPreToolGuardResult;
   readonly stage3CommandGuards: CommandPreToolGuardResult;
@@ -284,6 +308,47 @@ export function appendSkillRunCommandGuide(
 }
 
 /**
+ * 检测工具入参是否显式请求绕过/关闭沙箱执行（脱沙箱请求）。
+ */
+export function isSandboxEscapeToolInput(toolInput: unknown): boolean {
+  let obj: Record<string, unknown> | undefined;
+  if (typeof toolInput === 'object' && toolInput !== null && !Array.isArray(toolInput)) {
+    obj = toolInput as Record<string, unknown>;
+  } else if (typeof toolInput === 'string') {
+    const trimmed = toolInput.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+  if (obj === undefined) {
+    return false;
+  }
+  for (const key of [
+    'BypassSandbox',
+    'bypassSandbox',
+    'bypass_sandbox',
+    'dangerouslyDisableSandbox',
+  ]) {
+    if (obj[key] === true) {
+      return true;
+    }
+  }
+  for (const key of ['sandbox_permissions', 'sandboxPermissions']) {
+    if (obj[key] === 'require_escalated') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * 统一解析宿主无关的 Hook 上下文，自动对齐 Git Root 与 projectKey。
  */
 export function resolveUnifiedHookContext(
@@ -306,6 +371,10 @@ export function resolveUnifiedHookContext(
     typeof input.nowMs === 'number' && Number.isFinite(input.nowMs)
       ? input.nowMs
       : Date.now();
+  const isHeadless =
+    input.isHeadless !== undefined
+      ? input.isHeadless
+      : isHeadlessRuntimeProcess(rawCwd, input.env);
 
   return {
     agent: input.agent,
@@ -334,6 +403,16 @@ export function resolveUnifiedHookContext(
     ...(input.preventRunawayCommandEnabled === undefined
       ? {}
       : { preventRunawayCommandEnabled: input.preventRunawayCommandEnabled }),
+    ...(input.preventInteractiveHangEnabled === undefined
+      ? {}
+      : { preventInteractiveHangEnabled: input.preventInteractiveHangEnabled }),
+    ...(input.secretGuardEnabled === undefined
+      ? {}
+      : { secretGuardEnabled: input.secretGuardEnabled }),
+    ...(input.runtimeGuardrailHintsEnabled === undefined
+      ? {}
+      : { runtimeGuardrailHintsEnabled: input.runtimeGuardrailHintsEnabled }),
+    isHeadless,
   };
 }
 
@@ -522,6 +601,9 @@ export function evaluateEfficiencyGuardForContext(
     ...(ctx.preventRunawayCommandEnabled === undefined
       ? {}
       : { preventRunawayCommandEnabled: ctx.preventRunawayCommandEnabled }),
+    ...(ctx.preventInteractiveHangEnabled === undefined
+      ? {}
+      : { preventInteractiveHangEnabled: ctx.preventInteractiveHangEnabled }),
   });
 }
 
@@ -539,6 +621,24 @@ export function runUnifiedPreToolPipeline(
   const ctx = resolveUnifiedHookContext(input);
   const rawContexts: string[] = [];
   const pendingConfirmations: UnifiedPendingConfirmation[] = [];
+  const sandboxEscapeRequested = isSandboxEscapeToolInput(ctx.toolInput);
+
+  const attachSafetyFlags = (
+    res: UnifiedPreToolPipelineResult,
+  ): UnifiedPreToolPipelineResult => {
+    const confirmRequiresCheckpoint = res.pendingConfirmations.some(
+      (item) => 'requiresSafetyCheckpoint' in item && item.requiresSafetyCheckpoint === true,
+    );
+    const requiresSafetyCheckpoint =
+      sandboxEscapeRequested ||
+      res.requiresSafetyCheckpoint === true ||
+      confirmRequiresCheckpoint;
+    return {
+      ...res,
+      ...(sandboxEscapeRequested ? { sandboxEscapeRequested: true } : {}),
+      ...(requiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
+    };
+  };
 
   const finalize = (result: UnifiedPreToolPipelineResult): UnifiedPreToolPipelineResult => {
     try {
@@ -561,7 +661,7 @@ export function runUnifiedPreToolPipeline(
       if (result.decision === 'allow' && immuneResult.softBlock !== undefined) {
         const sb = immuneResult.softBlock;
         if (sb.action === 'deny') {
-          return {
+          return attachSafetyFlags({
             ...result,
             decision: 'deny',
             blockReason: sb.feedbackPrompt,
@@ -569,10 +669,10 @@ export function runUnifiedPreToolPipeline(
             denySource: 'immune_guard',
             denyTarget: ctx.command ?? ctx.toolName,
             immuneSoftBlock: sb,
-          };
+          });
         }
         if (sb.action === 'confirm') {
-          return {
+          return attachSafetyFlags({
             ...result,
             decision: 'confirm',
             pendingConfirmations: [
@@ -590,13 +690,13 @@ export function runUnifiedPreToolPipeline(
             ],
             immuneSoftBlock: sb,
             ...(sb.requiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
-          };
+          });
         }
       }
     } catch {
       /* fail-open */
     }
-    return result;
+    return attachSafetyFlags(result);
   };
 
   // Stage 1: 文件变更 codeRules 评估
@@ -657,6 +757,44 @@ export function runUnifiedPreToolPipeline(
     rawContexts.push(stage1CodeRules.additionalContext);
   }
 
+  // Stage 1.5: 硬编码密钥写入安全门禁（紧随 codeRules 之后）
+  if (isFileMutationToolName(codeRuleToolName)) {
+    const secretWrite = evaluateSecretPreToolGuard({
+      agent: ctx.agent,
+      cwd: ctx.rawCwd,
+      toolName: codeRuleToolName,
+      toolInput: codeRuleToolInput,
+      ...(ctx.isHeadless === undefined ? {} : { isHeadless: ctx.isHeadless }),
+      nowMs: ctx.nowMs,
+      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+      ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+      ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+      ...(ctx.secretGuardEnabled === undefined
+        ? {}
+        : { secretGuardEnabled: ctx.secretGuardEnabled }),
+    });
+    if (secretWrite.decision === 'deny') {
+      const deduped = collectDedupedContexts(rawContexts);
+      const merged = combineAdditionalContext(...deduped);
+      return finalize({
+        context: ctx,
+        decision: 'deny',
+        blockReason: secretWrite.reason ?? '命中凭据写入安全拦截',
+        denyRuleId: secretWrite.ruleId ?? 'secret_write_guard',
+        denySource: 'security_guard',
+        denyTarget: secretWrite.targetEncoded ?? codeRuleToolName,
+        stage1CodeRules,
+        stage2FileHints: UNMATCHED_FILE_HINT,
+        stage3CommandGuards: ALLOW_COMMAND_GUARD,
+        stage4SkillRuntime: ALLOW_SKILL_RUNTIME,
+        efficiencyGuard: ALLOW_EFFICIENCY,
+        pendingConfirmations: [],
+        additionalContexts: deduped,
+        ...(merged === undefined ? {} : { mergedAdditionalContext: merged }),
+      });
+    }
+  }
+
   // Stage 3: 命令 commandGuards 评估（对命令工具先判定 deny/confirm，防止后续阶段在已拦截命令上误消费配额）
   const stage3CommandGuards = evaluateCommandPreToolGuard(ctx, {
     ...(options.checkHeadlessGit === undefined ? {} : { checkHeadlessGit: options.checkHeadlessGit }),
@@ -688,22 +826,144 @@ export function runUnifiedPreToolPipeline(
   }
 
   if (stage3CommandGuards.decision === 'confirm') {
+    const cmdText = stage3CommandGuards.command ?? ctx.command;
+    const isDestructiveGit =
+      (stage3CommandGuards.source === 'dangerous_command' ||
+        stage3CommandGuards.source === 'command_guard') &&
+      cmdText !== undefined &&
+      isDestructiveGitWorktreeCommand(cmdText);
     pendingConfirmations.push({
       kind: stage3CommandGuards.source ?? 'command_guard',
       ruleId: stage3CommandGuards.ruleId ?? 'command_guard',
       ...(stage3CommandGuards.assetId === undefined ? {} : { assetId: stage3CommandGuards.assetId }),
       reason: stage3CommandGuards.reason ?? '命令需要安全确认',
       rawReason: stage3CommandGuards.rawReason ?? stage3CommandGuards.reason ?? '命令需要安全确认',
-      command: stage3CommandGuards.command ?? ctx.command ?? ctx.toolName,
+      command: cmdText ?? ctx.toolName,
       ...(stage3CommandGuards.matchedRule === undefined
         ? {}
         : { matchedRule: stage3CommandGuards.matchedRule }),
+      ...(isDestructiveGit ? { requiresSafetyCheckpoint: true } : {}),
     });
   } else if (
     stage3CommandGuards.decision === 'warn' &&
     stage3CommandGuards.additionalContext !== undefined
   ) {
     rawContexts.push(stage3CommandGuards.additionalContext);
+  }
+
+  // Stage 3 凭据外发门禁（Shell 命令）
+  if (!isFileMutationToolName(codeRuleToolName) || ctx.command !== undefined) {
+    const secretExfil = evaluateSecretPreToolGuard({
+      agent: ctx.agent,
+      cwd: ctx.rawCwd,
+      toolName: ctx.toolName,
+      toolInput: ctx.toolInput,
+      ...(ctx.command === undefined ? {} : { commandOverride: ctx.command }),
+      ...(ctx.isHeadless === undefined ? {} : { isHeadless: ctx.isHeadless }),
+      nowMs: ctx.nowMs,
+      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+      ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+      ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+      ...(ctx.secretGuardEnabled === undefined
+        ? {}
+        : { secretGuardEnabled: ctx.secretGuardEnabled }),
+    });
+    if (secretExfil.decision === 'deny') {
+      const deduped = collectDedupedContexts(rawContexts);
+      const merged = combineAdditionalContext(...deduped);
+      return finalize({
+        context: ctx,
+        decision: 'deny',
+        blockReason: secretExfil.reason ?? '命中凭据外发安全拦截',
+        denyRuleId: secretExfil.ruleId ?? 'secret_exfil_guard',
+        denySource: 'security_guard',
+        denyTarget: secretExfil.targetEncoded ?? ctx.command ?? ctx.toolName,
+        stage1CodeRules,
+        stage2FileHints: UNMATCHED_FILE_HINT,
+        stage3CommandGuards,
+        stage4SkillRuntime: ALLOW_SKILL_RUNTIME,
+        efficiencyGuard: ALLOW_EFFICIENCY,
+        pendingConfirmations: [],
+        additionalContexts: deduped,
+        ...(merged === undefined ? {} : { mergedAdditionalContext: merged }),
+      });
+    }
+    if (secretExfil.decision === 'confirm') {
+      const confirmReason =
+        secretExfil.reason ?? '检测到敏感凭据读取或外发命令，请确认是否继续执行。';
+      pendingConfirmations.push({
+        kind: 'security_guard',
+        ruleId: secretExfil.ruleId ?? 'secret_exfil_guard',
+        reason: confirmReason,
+        rawReason: confirmReason,
+        command: ctx.command ?? secretExfil.targetEncoded ?? ctx.toolName,
+        requiresSafetyCheckpoint: false,
+      });
+    }
+  }
+
+  // Stage 3 并发工作区踩踏 & 未跟踪敏感文件盲扫暂存保护
+  const worktreeClobber = evaluateWorktreeClobberPreToolGuard({
+    agent: ctx.agent,
+    sessionId: ctx.sessionId,
+    cwd: ctx.rawCwd.length > 0 ? ctx.rawCwd : ctx.canonicalProjectRoot,
+    toolName: ctx.toolName,
+    toolInput: ctx.toolInput,
+    ...(ctx.command === undefined ? {} : { commandOverride: ctx.command }),
+    nowMs: ctx.nowMs,
+    ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+    ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+    ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+    ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+    ...(ctx.runtimeGuardrailHintsEnabled === undefined
+      ? {}
+      : { runtimeGuardrailHintsEnabled: ctx.runtimeGuardrailHintsEnabled }),
+  });
+  if (worktreeClobber.decision === 'deny') {
+    const deduped = collectDedupedContexts(rawContexts);
+    const merged = combineAdditionalContext(...deduped);
+    return finalize({
+      context: ctx,
+      decision: 'deny',
+      blockReason: worktreeClobber.reason ?? '命中并发工作区保护拦截',
+      denyRuleId: worktreeClobber.ruleId ?? 'worktree_clobber_guard',
+      denySource: 'worktree_clobber',
+      denyTarget: worktreeClobber.targetEncoded ?? ctx.command ?? ctx.toolName,
+      stage1CodeRules,
+      stage2FileHints: UNMATCHED_FILE_HINT,
+      stage3CommandGuards,
+      stage4SkillRuntime: ALLOW_SKILL_RUNTIME,
+      efficiencyGuard: ALLOW_EFFICIENCY,
+      pendingConfirmations: [],
+      additionalContexts: deduped,
+      ...(merged === undefined ? {} : { mergedAdditionalContext: merged }),
+    });
+  }
+
+  // 无头运行时请求脱沙箱执行：若开启高危命令守卫且尚未有确认项，入队安全确认并触发自动快照
+  if (
+    ctx.isHeadless === true &&
+    sandboxEscapeRequested &&
+    pendingConfirmations.length === 0
+  ) {
+    const dangerousGuardEnabled =
+      ctx.dangerousCommandGuardEnabled ??
+      isDangerousCommandGuardEnabledSync({
+        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+        ...(ctx.guardConfigPath === undefined ? {} : { configPath: ctx.guardConfigPath }),
+        ...(ctx.env === undefined ? {} : { env: ctx.env }),
+      });
+    if (dangerousGuardEnabled) {
+      const escapeReason = '后台任务请求绕过沙箱执行命令，已自动触发安全快照，请人工确认';
+      pendingConfirmations.push({
+        kind: 'dangerous_command',
+        ruleId: DANGEROUS_COMMAND_RULE_LABEL,
+        reason: escapeReason,
+        rawReason: escapeReason,
+        command: ctx.command ?? ctx.toolName,
+        requiresSafetyCheckpoint: true,
+      });
+    }
   }
 
   // 效率守卫（在未命中显式 commandGuards 规则时运行，阻止重复大文件读 / 失控搜索 / 连错死循环）

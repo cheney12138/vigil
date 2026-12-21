@@ -221,9 +221,12 @@ def snap_1024_to_64(
     """
     Re-snap a 1024x1024 Hi-Bit pixel master onto a clean 64x64 integer grid
     using `(36, 14, 988, 966)` headroom-preserving crop and 3x3 median sampling.
+    If the source is already a canonical 64x64 RGBA master, return a copy directly.
     """
     im = Image.open(src_path).convert("RGBA")
     w, h = im.size
+    if (w, h) == (64, 64):
+        return im.copy()
     if (w, h) != (1024, 1024):
         sx = w / 1024.0
         sy = h / 1024.0
@@ -262,18 +265,25 @@ def snap_1024_to_64(
 
 
 def cool_jade_normalize_agy(im: Image.Image) -> Image.Image:
-    """Cool Antigravity's warm-ivory face & belly whites into matching snow-white ice-jade."""
+    """Cool & brighten Antigravity's belly/face whites into snow-white ice-jade matching the Bible."""
     out = im.copy()
     px = out.load()
     for y in range(18, 64):
         for x in range(14, 52):
             r, g, b, a = px[x, y]
-            if a > 200 and r > 175 and g > 170 and b > 145 and (r - b) > 9 and (r - g) < 16:
+            if a <= 200:
+                continue
+            # Cool warm ivory cast first
+            if r > 175 and g > 170 and b > 145 and (r - b) > 9 and (r - g) < 16:
                 if y >= 34 or (25 <= x <= 45 and 22 <= y <= 36):
                     nb = min(255, int(r * 1.02))
                     nr = max(0, r - 4)
                     ng = min(255, g)
-                    px[x, y] = (nr, ng, nb, a)
+                    r, g, b = nr, ng, nb
+                    px[x, y] = (r, g, b, a)
+            # Gently lift slightly dim snow-white belly shading (lum ~224 -> ~237)
+            if y >= 42 and 18 <= x <= 46 and min(r, g, b) >= 182 and (max(r, g, b) - min(r, g, b)) <= 34:
+                px[x, y] = (min(250, r + 11), min(253, g + 12), min(255, b + 12), a)
     return out
 
 
@@ -289,7 +299,7 @@ def unify_face_canonical(im: Image.Image, mid: str) -> Image.Image:
     px = out.load()
 
     def is_gold(c: RGBA) -> bool:
-        return mid == "03_codex" and c[3] > 200 and c[0] > 145 and c[1] > 112 and c[2] < 125
+        return False
 
     def is_agy_hood(x: int, y: int) -> bool:
         return mid == "01_antigravity" and (x >= 44 or (x == 43 and y <= 28) or (x <= 27 and y <= 31))
@@ -411,6 +421,248 @@ def unify_face_canonical(im: Image.Image, mid: str) -> Image.Image:
 
 
 # ============================================================================
+# Stage 2.5: Official 3D Design Bible Signature-Mark & Silhouette Refinements
+# ============================================================================
+def _paint_canonical_ruby(
+    im: Image.Image,
+    x0: int = 35,
+    y0: int = 22,
+    compact_badge: bool = False,
+) -> None:
+    """Stamp the canonical cinnabar cabochon「守心印」(#D4483B / #F26B4E / #8E1F1B)."""
+    px = im.load()
+    c_rim = hx("#8E1F1B")
+    c_mid = hx("#D4483B")
+    c_glow = hx("#F26B4E")
+    c_hi = hx("#FFD8CE")
+    c_spec = hx("#FFFFFF")
+    if compact_badge:
+        # Crisp 4x3 cabochon badge for Slot-H hats/helmets (Antigravity / Copilot)
+        pts = [
+            (0, 0, c_mid), (1, 0, c_spec), (2, 0, c_glow), (3, 0, c_mid),
+            (0, 1, c_mid), (1, 1, c_glow), (2, 1, c_mid), (3, 1, c_rim),
+            (1, 2, c_rim), (2, 2, c_rim),
+        ]
+    else:
+        # Canonical 4x4 upright oval cabochon (x=35..38, y=22..25)
+        pts = [
+            (1, 0, c_mid), (2, 0, c_mid),
+            (0, 1, c_mid), (1, 1, c_spec), (2, 1, c_glow), (3, 1, c_mid),
+            (0, 2, c_mid), (1, 2, c_hi), (2, 2, c_mid), (3, 2, c_rim),
+            (1, 3, c_rim), (2, 3, c_rim),
+        ]
+    for dx, dy, col in pts:
+        x, y = x0 + dx, y0 + dy
+        if 0 <= x < 64 and 0 <= y < 64:
+            px[x, y] = col
+
+
+def _paint_titanium_collar(im: Image.Image) -> None:
+    """
+    Paint the official Bible Signature Mark B「灵犀环」:
+    - Delicate 1px brushed Grade-5 titanium wire curving across head-body crease (y=40..43)
+    - Left-shoulder CNC circular micro-clasp at (21, 41) (#C8D5E6 rim + #3B4352 dark core)
+    """
+    px = im.load()
+    ti_dark = hx("#7A879C")
+    ti_mid = hx("#9AA5B4")
+    ti_hi = hx("#C9D6E6")
+    ti_core = hx("#3B4352")
+
+    # Shallow cloud-shoulder collar arc across chest (only on opaque body pixels)
+    arc: List[Tuple[int, int, RGBA]] = [
+        (19, 40, ti_dark), (20, 40, ti_mid),
+        (23, 41, ti_mid), (24, 41, ti_hi), (25, 42, ti_mid), (26, 42, ti_mid),
+        (27, 42, ti_hi), (28, 42, ti_mid), (29, 43, ti_mid), (30, 43, ti_mid),
+        (31, 43, ti_hi), (32, 43, ti_hi), (33, 43, ti_hi), (34, 43, ti_mid),
+        (35, 43, ti_mid), (36, 43, ti_hi), (37, 43, ti_hi), (38, 43, ti_mid),
+        (39, 42, ti_mid), (40, 42, ti_hi), (41, 42, ti_mid), (42, 42, ti_mid),
+        (43, 41, ti_mid), (44, 41, ti_dark), (45, 40, ti_dark),
+    ]
+    for x, y, col in arc:
+        if 0 <= x < 64 and 0 <= y < 64 and px[x, y][3] >= 200:
+            px[x, y] = col
+            # 1px soft porcelain under-shadow directly beneath the thin wire
+            if y + 1 < 64 and px[x, y + 1][3] >= 200:
+                r, g, b, a = px[x, y + 1]
+                if min(r, g, b) > 205:
+                    px[x, y + 1] = (max(0, r - 18), max(0, g - 15), max(0, b - 10), a)
+
+    # Left-shoulder CNC circular micro-clasp (3x3 centered at 21, 41)
+    clasp = [
+        (20, 40, ti_hi), (21, 40, ti_hi), (22, 40, ti_mid),
+        (20, 41, ti_mid), (21, 41, ti_core), (22, 41, ti_hi),
+        (20, 42, ti_dark), (21, 42, ti_mid), (22, 42, ti_dark),
+    ]
+    for x, y, col in clasp:
+        if 0 <= x < 64 and 0 <= y < 64 and px[x, y][3] >= 200:
+            px[x, y] = col
+
+
+def _paint_codex_monocle(im: Image.Image) -> None:
+    """Stamp a razor-clean 1px hexagonal champagne-gold monocle framing left eye (never overlapping pupil/sclera)."""
+    px = im.load()
+    g_hi = hx("#FFF2B8")
+    g_mid = hx("#DFB858")
+    g_dark = hx("#A8812E")
+    rim: List[Tuple[int, int, RGBA]] = [
+        # Top edge (y=27)
+        (29, 27, g_hi), (30, 27, g_hi), (31, 27, g_mid), (32, 27, g_mid), (33, 27, g_mid),
+        # Left edge (x=27..28)
+        (28, 28, g_hi), (27, 29, g_mid), (27, 30, g_mid), (27, 31, g_dark), (28, 32, g_dark),
+        # Right edge (x=34..35)
+        (34, 28, g_mid), (35, 29, g_hi), (35, 30, g_mid), (35, 31, g_mid), (34, 32, g_dark),
+        # Bottom edge (y=33)
+        (29, 33, g_dark), (30, 33, g_mid), (31, 33, g_mid), (32, 33, g_mid), (33, 33, g_dark),
+        # Sleek 1px horizontal temple arm leftward to rear halo (y=30)
+        (26, 30, g_mid), (25, 30, g_hi), (24, 30, g_mid), (23, 30, g_dark), (22, 30, g_dark),
+    ]
+    for x, y, col in rim:
+        if 0 <= x < 64 and 0 <= y < 64 and px[x, y][3] >= 200:
+            px[x, y] = col
+
+
+def refine_master_bible_fidelity(
+    im: Image.Image,
+    mid: str,
+    base_master: Optional[Image.Image] = None,
+) -> Image.Image:
+    """
+    Apply deterministic Official 3D Design Bible fidelity refinements per agent:
+    - Base: restore titanium collar「灵犀环」+ shoulder CNC micro-clasp, balance left rim
+    - Antigravity: crisp hat-badge ruby with subtle contrast rim
+    - Claude: canonical ruby saturation & soft paw-to-lantern edge
+    - Codex: clean ear/halo noise, restore titanium collar (from base belly), crisp gold monocle
+    - Pi: vibrant canonical cinnabar ruby
+    - WorkBuddy: crisp canonical cinnabar ruby
+    - DeepSeek (DSH): remove only stray spout without flat-cutting whale dome or nicks; round crown
+    - Copilot: restore missing helmet-brow cinnabar ruby badge, trim hip nub, prep clean white scarf join
+    """
+    out = im.copy()
+    px = out.load()
+
+    if mid == "00_base":
+        _paint_titanium_collar(out)
+        # Soften overly dark left belly rim pixels toward cool porcelain
+        for y in range(43, 55):
+            r, g, b, a = px[16, y]
+            if a >= 200 and max(r, g, b) < 160:
+                px[16, y] = (min(210, r + 34), min(220, g + 34), min(232, b + 36), a)
+
+    elif mid == "01_antigravity":
+        # Crisp hat-badge ruby centered on rainbow beanie front (x=34..37, y=18..20)
+        _paint_canonical_ruby(out, x0=34, y0=18, compact_badge=True)
+
+    elif mid == "02_claude":
+        _paint_canonical_ruby(out, x0=35, y0=22, compact_badge=False)
+        # Soften jagged dark pixels along right paw edge before lantern slice
+        for y in range(42, 47):
+            r, g, b, a = px[46, y]
+            if a >= 200 and max(r, g, b) < 150:
+                px[46, y] = hx("#D6E2F0")
+
+    elif mid == "03_codex":
+        # 1. Remove muddy dark-gold halo noise floating between ears (x=30..34, y=12..17)
+        for y in range(11, 19):
+            for x in range(29, 36):
+                r, g, b, a = px[x, y]
+                if a >= 180 and max(r, g, b) < 195:
+                    px[x, y] = T
+        # 2. Trim bulky noisy dark clump stuck to outer right ear (x=48..52, y=17..27) into sleek 2px arc
+        for y in range(17, 28):
+            for x in range(47, 53):
+                r, g, b, a = px[x, y]
+                if a >= 180 and max(r, g, b) < 175:
+                    px[x, y] = T
+        # Repaint sleek 2px dark-slate & champagne-gold rear halo tail curving behind right ear
+        for (hx_p, hy_p, col) in [
+            (47, 19, hx("#363E50")), (48, 20, hx("#D4B054")), (48, 21, hx("#2A303E")),
+            (49, 22, hx("#363E50")), (49, 23, hx("#D4B054")), (48, 24, hx("#2A303E")),
+            (48, 25, hx("#363E50")), (47, 26, hx("#A88635")),
+        ]:
+            if px[hx_p, hy_p][3] < 200:
+                px[hx_p, hy_p] = col
+        # 3. Clean old broken gold/brown fragments around left eye & cheek before painting clean monocle
+        skin = hx("#F3F7FD")
+        for y in range(26, 35):
+            for x in range(22, 36):
+                r, g, b, a = px[x, y]
+                if a >= 200 and r > 135 and g > 100 and b < 135 and (r - b) > 25:
+                    # Preserve cheek blush (x=28..31, y=34..35)
+                    if 28 <= x <= 31 and y >= 33:
+                        continue
+                    px[x, y] = skin
+        # Re-stamp crisp canonical eyes/cheeks so zero gold leftovers contaminate left eye
+        out = unify_face_canonical(out, mid)
+        px = out.load()
+        _paint_codex_monocle(out)
+        # 4. Replace muddy brown-gold chest chain & 3x3 black chest lump (y=39..46) with clean belly + titanium collar
+        if base_master is not None:
+            bpx = base_master.load()
+            for y in range(38, 47):
+                for x in range(19, 46):
+                    if bpx[x, y][3] >= 200 and px[x, y][3] >= 200:
+                        px[x, y] = bpx[x, y]
+        else:
+            for y in range(39, 47):
+                for x in range(20, 45):
+                    r, g, b, a = px[x, y]
+                    if a >= 200 and (max(r, g, b) < 185 or (r - b) > 18):
+                        px[x, y] = hx("#EEF4FB") if y < 44 else hx("#E2ECF7")
+            _paint_titanium_collar(out)
+        _paint_canonical_ruby(out, x0=35, y0=22, compact_badge=False)
+
+    elif mid == "04_pi":
+        _paint_canonical_ruby(out, x0=35, y0=22, compact_badge=False)
+
+    elif mid == "05_workbuddy":
+        _paint_canonical_ruby(out, x0=35, y0=22, compact_badge=False)
+
+    elif mid == "06_dsh":
+        # Remove ONLY the stray static water spout pixels strictly between ears (x=32..38, y=4..14)
+        for y in range(4, 15):
+            for x in range(32, 39):
+                px[x, y] = T
+        # Paint smooth rounded sapphire-blue whale crown dome at y=14 (eliminating flat horizontal cut!)
+        dome: List[Tuple[int, int, RGBA]] = [
+            (31, 15, hx("#2A69C8")), (38, 15, hx("#2A69C8")),
+            (32, 14, hx("#367AE0")), (33, 14, hx("#4E96F8")),
+            (34, 14, hx("#69B4FF")), (35, 14, hx("#9EE8FF")),  # blowhole highlight
+            (36, 14, hx("#5EA6FF")), (37, 14, hx("#3B80E6")),
+            (34, 13, hx("#5AA4FA")), (35, 13, hx("#78C4FF")), (36, 13, hx("#4F94F4")),
+        ]
+        for x, y, col in dome:
+            px[x, y] = col
+        _paint_canonical_ruby(out, x0=35, y0=22, compact_badge=False)
+
+    elif mid == "07_copilot":
+        # 1. Restore missing Signature Mark A: jewel-like cinnabar ruby badge on helmet brow (x=35..38, y=19..21)
+        for x in range(34, 40):
+            if px[x, 18][3] >= 180:
+                px[x, 18] = hx("#232836")
+        _paint_canonical_ruby(out, x0=35, y0=19, compact_badge=True)
+        # 2. Clean raw static scarf tail at left (x=6..19, y=31..46) without carving into left shoulder/hip!
+        for y in range(31, 47):
+            for x in range(6, 20):
+                px[x, y] = T
+        # Restore smooth pear-egg left-hip contour (x=16..20, y=42..55) directly from base_master so zero notch/bump exists
+        if base_master is not None:
+            bpx = base_master.load()
+            for y in range(42, 56):
+                for x in range(16, 21):
+                    if bpx[x, y][3] >= 200 and px[x, y][3] < 200:
+                        px[x, y] = bpx[x, y]
+        # Clean the neck band pixels (y=38..44) from patchy dark zebra stripes into crisp white aviator silk
+        for y in range(38, 45):
+            for x in range(20, 45):
+                r, g, b, a = px[x, y]
+                if a >= 200 and max(r, g, b) < 110 and y <= 43:
+                    px[x, y] = hx("#DCE6F2") if y < 42 else hx("#69768C")
+
+    return out
+
+
+# ============================================================================
 # Stage 3: Shared Pixel Animation Primitives & Agent Choreographies
 # ============================================================================
 def shift_sprite(im: Image.Image, dx: int = 0, dy: int = 0) -> Image.Image:
@@ -440,8 +692,8 @@ def breathe_squash(im: Image.Image, amount: int = 1, anchor_y: int = 53) -> Imag
     return out
 
 
-def wiggle_ears(im: Image.Image, left_dx: int = 0, right_dx: int = 0, split_y: int = 18) -> Image.Image:
-    """Gently shift ear tips (y < split_y) horizontally by ±1px for follow-through."""
+def wiggle_ears(im: Image.Image, left_dx: int = 0, right_dx: int = 0, split_y: int = 14) -> Image.Image:
+    """Gently shift upper ear tips (y < split_y) horizontally by ±1px without shearing ear clips/headphones."""
     if left_dx == 0 and right_dx == 0:
         return im.copy()
     out = im.copy()
@@ -526,12 +778,41 @@ def apply_eye_expression(
     return out
 
 
-def draw_shadow(im: Image.Image, width: int = 20, y: int = 62, color: RGBA = hx("#1D2738", 130)) -> None:
+def draw_shadow(
+    im: Image.Image,
+    width: int = 16,
+    y: int = 61,
+    color: RGBA = hx("#1A2333", 68),
+    airborne: bool = False,
+) -> None:
+    """
+    Ultra-subtle 1px grounding contact rim tightly seated at y=61 (zero air-gap bar on dark #0B0C10 notch).
+    During airborne levitation, render only a soft tapered center glow (never a flat bright horizontal dash).
+    """
     x0 = 32 - width // 2
+    if airborne:
+        cx = 31.5
+        half = max(1.0, width / 2.0)
+        for x in range(x0, x0 + width):
+            t = 1.0 - abs(x - cx) / (half + 0.5)
+            al = int(round(color[3] * max(0.0, t)))
+            if al >= 10:
+                blend_px(im, x, y, (color[0], color[1], color[2], al))
+        return
     for x in range(x0, x0 + width):
-        blend_px(im, x, y, color)
-    for x in range(x0 + 2, x0 + width - 2):
-        blend_px(im, x, y + 1, (color[0], color[1], color[2], color[3] // 2))
+        edge_fade = 0.55 if (x == x0 or x == x0 + width - 1) else 1.0
+        al = int(round(color[3] * edge_fade))
+        blend_px(im, x, y, (color[0], color[1], color[2], al))
+
+
+def _pulse_ruby_inner_glow(im: Image.Image, dy: int = 0, strong: bool = False) -> None:
+    """Warm inner-core glow on the forehead cinnabar cabochon (keeps #D4483B outer silhouette intact, never bleaches)."""
+    px = im.load()
+    core_col = hx("#FF886B") if strong else hx("#F26B4E")
+    hi_col = hx("#FFF0E8") if strong else hx("#FFD8CE")
+    for (x, y, col) in [(36, 23 + dy, hi_col), (37, 23 + dy, core_col), (36, 24 + dy, core_col)]:
+        if 0 <= x < 64 and 0 <= y < 64 and px[x, y][3] >= 200:
+            px[x, y] = col
 
 
 def draw_star4(im: Image.Image, cx: int, cy: int, size: int, core: RGBA, glow: RGBA) -> None:
@@ -548,61 +829,73 @@ def draw_star4(im: Image.Image, cx: int, cy: int, size: int, core: RGBA, glow: R
             blend_px(im, cx + ox, cy + oy, (glow[0], glow[1], glow[2], 160))
 
 
-def anim_base(master: Image.Image, frame: int, working: bool) -> Image.Image:
+def anim_base(master: Image.Image, frame: int, working: bool, base_master: Optional[Image.Image] = None) -> Image.Image:
     if working:
         sq = [0, 0, 1, 1, 0, 0, 0, 0][frame]
-        l_ear = [-1, 0, 0, 0, 0, 0, 0, 0][frame]
-        r_ear = [0, 0, 0, 0, 1, 0, 0, 0][frame]
-        im = wiggle_ears(breathe_squash(master, sq), l_ear, r_ear)
+        l_ear = [0, -1, 0, 0, 0, 0, 0, 0][frame]
+        r_ear = [0, 0, 0, 0, 1, 1, 0, 0][frame]
+        im = wiggle_ears(breathe_squash(master, sq), l_ear, r_ear, split_y=14)
         if frame == 6:
             im = apply_eye_expression(im, "blink", dy_offset=sq)
-        if frame in (3, 4):
-            draw_star4(im, 37, 23 + sq, 1 if frame == 3 else 2, hx("#FFFFFF"), hx("#FF9A8B", 200))
+        # Warm inner cinnabar glow on ruby (never bleaches ruby center!)
+        if frame in (2, 3, 4):
+            _pulse_ruby_inner_glow(im, dy=sq, strong=(frame == 3))
+        # Crisp jade-gold guardian sparkles floating cleanly outside head silhouette
+        if frame in (1, 2):
+            draw_star4(im, 16, 17 + sq, 1 if frame == 1 else 2, hx("#FFFFFF"), hx("#FF9A8B", 200))
+        elif frame in (4, 5):
+            draw_star4(im, 48, 17 + sq, 2 if frame == 4 else 1, hx("#FFFFFF"), hx("#B8D8FF", 200))
     else:
         sq = 1 if frame in (3, 4) else 0
-        im = breathe_squash(master, sq)
+        r_ear = 1 if frame == 6 else 0
+        im = wiggle_ears(breathe_squash(master, sq), 0, r_ear, split_y=14)
+        if frame in (1, 2):
+            _pulse_ruby_inner_glow(im, dy=sq, strong=False)
         if frame == 5:
             im = apply_eye_expression(im, "blink", dy_offset=sq)
-    draw_shadow(im, 20, 62)
+    draw_shadow(im, 16, 61)
     return im
 
 
-def anim_antigravity(master: Image.Image, frame: int, working: bool) -> Image.Image:
+def anim_antigravity(master: Image.Image, frame: int, working: bool, base_master: Optional[Image.Image] = None) -> Image.Image:
     if working:
         lift = [0, -1, -2, -3, -3, -2, -1, 0][frame]
-        sq = 1 if frame == 7 else 0
-        shimmer_pos = [16, 20, 24, 28, 32, 36, 40, -99][frame]
-        star_sz = [1, 2, 3, 2, 1, 2, 3, 1][frame]
-        sh_w = [20, 17, 14, 12, 12, 14, 17, 21][frame]
+        sq = 1 if frame == 6 else 0
+        shimmer_pos = [22, 25, 28, 31, 34, 37, 40, -99][frame]
+        star_sz = [1, 2, 2, 3, 2, 2, 1, 1][frame]
+        sh_w = [16, 14, 12, 10, 10, 12, 14, 16][frame]
 
         base = breathe_squash(master, sq) if sq else master.copy()
         im = shift_sprite(base, 0, lift)
 
+        # Constrain rainbow shimmer strictly to colorful knit beanie pixels (never bleed onto left ear cuff x<=22)
         if shimmer_pos > 0:
             px = im.load()
-            for y in range(max(0, 15 + lift), min(64, 40 + lift)):
-                for x in range(16, 50):
+            for y in range(max(0, 17 + lift), min(64, 29 + lift)):
+                for x in range(23, 46):
                     r, g, b, a = px[x, y]
                     if a < 200:
                         continue
                     sat = max(r, g, b) - min(r, g, b)
-                    if sat > 42 and abs((x + (y - (15 + lift)) // 2) - shimmer_pos) <= 1:
+                    if sat > 45 and abs((x + (y - (17 + lift)) // 2) - shimmer_pos) <= 1:
                         px[x, y] = (
-                            min(255, int(r * 0.55 + 255 * 0.45)),
-                            min(255, int(g * 0.55 + 255 * 0.45)),
-                            min(255, int(b * 0.55 + 255 * 0.45)),
+                            min(255, int(r * 0.60 + 255 * 0.40)),
+                            min(255, int(g * 0.60 + 255 * 0.40)),
+                            min(255, int(b * 0.60 + 255 * 0.40)),
                             255,
                         )
 
-        if frame in (3, 4):
+        # Calm joyful ^ ^ eyes during peak levitation (no rapid W6 blink flicker!)
+        if frame in (2, 3, 4):
             im = apply_eye_expression(im, "happy", dy_offset=lift)
-        elif frame == 6:
-            im = apply_eye_expression(im, "blink", dy_offset=lift)
 
-        draw_star4(im, 17, 16 + lift, star_sz, hx("#FFFFFF"), hx("#68B5FF"))
+        draw_star4(im, 16, 15 + lift, star_sz, hx("#FFFFFF"), hx("#68B5FF"))
         if frame in (2, 3, 4):
             draw_star4(im, 50, 12 + lift, 1, hx("#FFFFFF"), hx("#B394FF"))
-        draw_shadow(im, sh_w, 62, hx("#4D8EFF", 130) if lift < 0 else hx("#1D2738", 130))
+        if lift < 0:
+            draw_shadow(im, sh_w, 61, hx("#5A9BFF", 58), airborne=True)
+        else:
+            draw_shadow(im, 16, 61)
         return im
 
     sq = 1 if frame in (3, 4) else 0
@@ -610,18 +903,23 @@ def anim_antigravity(master: Image.Image, frame: int, working: bool) -> Image.Im
     if frame == 5:
         im = apply_eye_expression(im, "blink", dy_offset=sq)
     if frame in (1, 2):
-        draw_star4(im, 17, 16 + sq, 1, hx("#FFFFFF"), hx("#68B5FF"))
-    draw_shadow(im, 20, 62)
+        draw_star4(im, 16, 15 + sq, 1, hx("#FFFFFF"), hx("#68B5FF"))
+    elif frame == 6:
+        draw_star4(im, 49, 13 + sq, 1, hx("#FFFFFF"), hx("#B394FF", 190))
+    draw_shadow(im, 16, 61)
     return im
 
 
-def anim_claude(master: Image.Image, frame: int, working: bool) -> Image.Image:
+def anim_claude(master: Image.Image, frame: int, working: bool, base_master: Optional[Image.Image] = None) -> Image.Image:
     bunny_only = master.copy()
     lantern = Image.new("RGBA", (64, 64), T)
     bpx, lpx = bunny_only.load(), lantern.load()
     for y in range(28, 55):
         for x in range(47, 63):
             if bpx[x, y][3] > 0:
+                # Preserve white right paw contour (x=47, y=43..46) on bunny body so swinging never cuts paw
+                if x == 47 and 43 <= y <= 46 and min(bpx[x, y][:3]) > 185:
+                    continue
                 lpx[x, y] = bpx[x, y]
                 bpx[x, y] = T
 
@@ -641,7 +939,7 @@ def anim_claude(master: Image.Image, frame: int, working: bool) -> Image.Image:
             for ax in range(cx - aura_r, cx + aura_r + 1):
                 d = math.hypot(ax - cx, ay - cy)
                 if d <= aura_r:
-                    alpha = int((1.0 - d / (aura_r + 0.5)) * (95 if glow_lvl >= 3 else 60))
+                    alpha = int((1.0 - d / (aura_r + 0.5)) * (90 if glow_lvl >= 3 else 56))
                     blend_px(im, ax, ay, hx("#FFB84D", alpha))
 
         swung = shift_sprite(lantern, swing_x, swing_y)
@@ -649,18 +947,28 @@ def anim_claude(master: Image.Image, frame: int, working: bool) -> Image.Image:
         if glow_lvl >= 2:
             for y in range(34 + swing_y, 49 + swing_y):
                 for x in range(48 + swing_x, 58 + swing_x):
-                    r, g, b, a = spx[x, y]
-                    if a > 200 and r > 180 and g > 110:
-                        boost = 36 if glow_lvl >= 3 else 18
-                        spx[x, y] = (min(255, r + boost), min(255, g + boost), min(255, b + boost // 2), 255)
+                    if 0 <= x < 64 and 0 <= y < 64:
+                        r, g, b, a = spx[x, y]
+                        if a > 200 and r > 180 and g > 110:
+                            boost = 34 if glow_lvl >= 3 else 18
+                            spx[x, y] = (min(255, r + boost), min(255, g + boost), min(255, b + boost // 2), 255)
         im.alpha_composite(swung)
 
+        # Dynamic connected brass-terracotta lantern handle arc bridging right paw/capelet seamlessly across all swing phases
+        hy_base = 36 + sq
+        hy_tip = 36 + swing_y
+        blend_px(im, 46, hy_base, hx("#D48A5E"))
+        blend_px(im, 47, hy_base, hx("#E5A474"))
+        blend_px(im, 47, hy_base + 1, hx("#B86B43"))
         if swing_x > 0:
-            blend_px(im, 47, 36 + sq, hx("#D48A5E"))
-            blend_px(im, 47, 37 + sq, hx("#A85B38"))
+            blend_px(im, 48, hy_tip, hx("#E5A474"))
+            blend_px(im, 48, hy_tip + 1, hx("#B86B43"))
+            # Warm bounce fill on lower paw-to-lantern contact so zero hollow gap opens
+            blend_px(im, 47, 43 + sq, hx("#E8EFF8"))
+            blend_px(im, 47, 44 + sq, hx("#D8C2B0"))
 
         if glow_lvl >= 2:
-            for (gx, gy, al) in [(44, 34 + sq, 75), (45, 35 + sq, 95), (46, 44, 70), (45, 46, 55)]:
+            for (gx, gy, al) in [(44, 34 + sq, 70), (45, 35 + sq, 90), (46, 44, 65), (45, 46, 50)]:
                 blend_px(im, gx, gy, hx("#FFC46B", al))
 
         e1_y = [32, 29, 26, 23, 20, 17, -1, -1][frame]
@@ -682,36 +990,40 @@ def anim_claude(master: Image.Image, frame: int, working: bool) -> Image.Image:
         if frame in (2, 3, 4):
             for ay in range(38, 46):
                 for ax in range(49, 56):
-                    blend_px(im, ax, ay, hx("#FFBA52", 30))
-    draw_shadow(im, 20, 62)
+                    blend_px(im, ax, ay, hx("#FFBA52", 32))
+        if frame == 6:
+            blend_px(im, 52, 30, hx("#FFF2B8", 190))
+    draw_shadow(im, 16, 61)
     return im
 
 
+# Strictly outer-perimeter orbital track around Codex's rear halo (zero face/eye overlap!)
 CODEX_ORBIT_PTS: List[Tuple[int, int]] = [
-    (21, 14), (28, 12), (35, 12), (41, 15),
-    (45, 20), (46, 26), (45, 32), (41, 36),
-    (34, 39), (24, 38), (16, 36), (13, 30),
-    (12, 24), (14, 18), (17, 15), (19, 14),
+    (17, 15), (14, 19), (12, 24), (13, 30),
+    (15, 35), (14, 29), (13, 23), (15, 18),
+    (19, 13), (24, 11), (42, 12), (47, 17),
+    (50, 22), (49, 27), (47, 21), (44, 15),
 ]
 
 
-def anim_codex(master: Image.Image, frame: int, working: bool) -> Image.Image:
+def anim_codex(master: Image.Image, frame: int, working: bool, base_master: Optional[Image.Image] = None) -> Image.Image:
     if working:
         sq = 1 if frame in (3, 4) else 0
         im = breathe_squash(master, sq)
         if frame == 7:
             im = apply_eye_expression(im, "blink", dy_offset=sq, preserve_gold=True)
 
+        # Race gold orbital star strictly along outer perimeter (never overlapping face/eyes!)
         n = len(CODEX_ORBIT_PTS)
         idx = (frame * 2) % n
         for step_back, col, sz in [
-            (2, hx("#C9A044", 160), 0),
-            (1, hx("#F3D27A", 230), 1),
+            (2, hx("#C9A044", 150), 0),
+            (1, hx("#F3D27A", 220), 1),
             (0, hx("#FFFBE0", 255), 2),
         ]:
             ox, oy = CODEX_ORBIT_PTS[(idx - step_back) % n]
             oy += sq
-            if ox < 20 or ox > 44 or oy < 16 or oy > 37:
+            if ox <= 19 or ox >= 46 or oy <= 12:
                 if sz == 2:
                     draw_star4(im, ox, oy, 2, hx("#FFFFFF"), hx("#F5D47A"))
                 elif sz == 1:
@@ -720,29 +1032,37 @@ def anim_codex(master: Image.Image, frame: int, working: bool) -> Image.Image:
                 else:
                     blend_px(im, ox, oy, col)
 
-        if frame in (3, 4, 5):
-            diag = (frame - 3) * 2
-            for k in range(5):
-                gx = 28 + diag + k
-                gy = 32 - k + sq
-                if 28 <= gx <= 35 and (26 + sq) <= gy <= (33 + sq):
-                    blend_px(im, gx, gy, hx("#FFFFFF", 225))
-                    blend_px(im, gx + 1, gy, hx("#FFF4C2", 140))
+        # Crisp champagne-gold sheen gliding ONLY along the monocle outer rim (never white-washing sclera/pupil!)
+        rim_glints = {
+            2: [(28, 28), (29, 27), (30, 27)],
+            3: [(31, 27), (32, 27), (33, 27), (34, 28)],
+            4: [(35, 29), (35, 30), (35, 31)],
+            5: [(34, 32), (33, 33), (32, 33)],
+        }
+        for (gx, gy) in rim_glints.get(frame, []):
+            blend_px(im, gx, gy + sq, hx("#FFFDF0", 230))
     else:
         sq = 1 if frame in (3, 4) else 0
         im = breathe_squash(master, sq)
         if frame == 5:
             im = apply_eye_expression(im, "blink", dy_offset=sq, preserve_gold=True)
-        if frame in (2, 3):
+        if frame in (1, 2):
             draw_star4(im, 13, 21 + sq, 1, hx("#FFF8D4"), hx("#E8C46E"))
-    draw_shadow(im, 20, 62)
+        elif frame == 6:
+            blend_px(im, 35, 29 + sq, hx("#FFFDF0", 220))
+            blend_px(im, 34, 28 + sq, hx("#FFF2B8", 170))
+    draw_shadow(im, 16, 61)
     return im
 
 
-def _extract_pi_cube_and_belly(master: Image.Image) -> Tuple[Image.Image, Image.Image]:
+def _extract_pi_cube_and_belly(
+    master: Image.Image,
+    base_master: Optional[Image.Image] = None,
+) -> Tuple[Image.Image, Image.Image]:
     belly = master.copy()
     cube = Image.new("RGBA", (64, 64), T)
     bpx, cpx = belly.load(), cube.load()
+    base_px = base_master.load() if base_master is not None else None
     for y in range(38, 56):
         for x in range(31, 47):
             r, g, b, a = bpx[x, y]
@@ -752,7 +1072,16 @@ def _extract_pi_cube_and_belly(master: Image.Image) -> Tuple[Image.Image, Image.
             is_seam = 32 <= x <= 46 and 39 <= y <= 55 and r < 140 and g < 145 and b < 160
             if sat > 36 or is_seam:
                 cpx[x, y] = (r, g, b, 255)
-                bpx[x, y] = hx("#EEF4FB") if y < 49 else hx("#D6E4F3")
+                # Clone authentic spherical snow-white jade belly + titanium collar from base_master (zero flat patch!)
+                if base_px is not None and base_px[x, y][3] >= 200:
+                    bpx[x, y] = base_px[x, y]
+                else:
+                    # Smooth vertical spherical gradient fallback
+                    t = max(0.0, min(1.0, (y - 38) / 17.0))
+                    br = int(round(244 - 22 * t))
+                    bg = int(round(248 - 17 * t))
+                    bb = int(round(253 - 12 * t))
+                    bpx[x, y] = (br, bg, bb, 255)
     return belly, cube
 
 
@@ -779,15 +1108,17 @@ def _cycle_pi_cube_colors(cube: Image.Image, shift: int) -> Image.Image:
     return out
 
 
-def anim_pi(master: Image.Image, frame: int, working: bool) -> Image.Image:
-    belly, cube = _extract_pi_cube_and_belly(master)
+def anim_pi(master: Image.Image, frame: int, working: bool, base_master: Optional[Image.Image] = None) -> Image.Image:
+    belly, cube = _extract_pi_cube_and_belly(master, base_master=base_master)
     if working:
         sq = [0, 1, 0, 0, 0, 0, 1, 0][frame]
-        cube_dy = [0, 1, -2, -4, -4, -2, 1, 0][frame]
+        # Restrained lift (max -2px) keeps cube cleanly below y=36 ω smile & nose!
+        cube_dy = [0, 1, -1, -2, -2, -1, 0, 0][frame]
         c_rot = [0, 0, 0, 1, 2, 2, 0, 0][frame]
         ear_dx = [0, -1, 0, 1, 1, 0, -1, 0][frame]
 
-        im = wiggle_ears(breathe_squash(belly, sq), ear_dx, -ear_dx)
+        # split_y=13 protects Pi's left ear hairclip (y=15..19) from shearing!
+        im = wiggle_ears(breathe_squash(belly, sq), ear_dx, -ear_dx, split_y=13)
         if frame in (3, 4):
             im = apply_eye_expression(im, "happy", dy_offset=sq)
         elif frame == 7:
@@ -797,16 +1128,27 @@ def anim_pi(master: Image.Image, frame: int, working: bool) -> Image.Image:
         im.alpha_composite(shift_sprite(cycled, 0, cube_dy))
 
         if frame == 3:
-            draw_star4(im, 38, 34, 2, hx("#FFFFFF"), hx("#FFE38A"))
+            draw_star4(im, 49, 36, 2, hx("#FFFFFF"), hx("#FFE38A"))
         elif frame == 4:
-            draw_star4(im, 42, 35, 1, hx("#FFFFFF"), hx("#8ED2F2"))
+            draw_star4(im, 49, 41, 1, hx("#FFFFFF"), hx("#8ED2F2"))
     else:
         sq = 1 if frame in (3, 4) else 0
-        im = breathe_squash(belly, sq)
+        r_ear = 1 if frame == 6 else 0
+        im = wiggle_ears(breathe_squash(belly, sq), 0, r_ear, split_y=13)
         if frame == 5:
             im = apply_eye_expression(im, "blink", dy_offset=sq)
-        im.alpha_composite(shift_sprite(cube, 0, sq))
-    draw_shadow(im, 20, 62)
+        idle_cube = shift_sprite(cube, 0, sq)
+        # Subtle glossy diagonal sheen across cube faces on I1..I2 (gives Pi real idle charm on 3-mascot stage)
+        if frame in (1, 2):
+            cpx = idle_cube.load()
+            diag = 80 if frame == 1 else 84
+            for y in range(39, 55):
+                for x in range(31, 47):
+                    r, g, b, a = cpx[x, y]
+                    if a > 200 and abs((x + y) - diag) <= 1:
+                        cpx[x, y] = (min(255, r + 42), min(255, g + 42), min(255, b + 42), 255)
+        im.alpha_composite(idle_cube)
+    draw_shadow(im, 16, 61)
     return im
 
 
@@ -822,117 +1164,127 @@ def draw_pixel_note(im: Image.Image, x: int, y: int, col: RGBA, hi: RGBA) -> Non
     blend_px(im, x + 3, y + 1, hi)
 
 
-def anim_workbuddy(master: Image.Image, frame: int, working: bool) -> Image.Image:
+def anim_workbuddy(master: Image.Image, frame: int, working: bool, base_master: Optional[Image.Image] = None) -> Image.Image:
     if working:
-        dx = [-1, -1, 0, 0, 1, 1, 0, 0][frame]
-        sq = [1, 0, 0, 0, 1, 0, 0, 0][frame]
-        l_ear = [-1, -1, 0, 0, 0, 0, 0, 0][frame]
-        r_ear = [0, 0, 0, 0, 1, 1, 0, 0][frame]
+        # Smooth symmetric beat starting/ending at neutral (eliminates 869px W7->W0 wrap snap!)
+        dx = [0, -1, -1, 0, 0, 1, 1, 0][frame]
+        sq = [0, 1, 0, 0, 0, 1, 0, 0][frame]
+        # Follow-through ear tips on beat AFTER sway (never stacks with dx into a 2px shear notch!)
+        l_ear = [0, 0, 0, -1, 0, 0, 0, 0][frame]
+        r_ear = [0, 0, 0, 0, 0, 0, 0, 1][frame]
 
-        im = shift_sprite(wiggle_ears(breathe_squash(master, sq), l_ear, r_ear), dx, 0)
-        if frame in (0, 4):
+        im = shift_sprite(wiggle_ears(breathe_squash(master, sq), l_ear, r_ear, split_y=14), dx, 0)
+        if frame in (1, 5):
             im = apply_eye_expression(im, "happy", dy_offset=sq, dx_offset=dx)
 
         px = im.load()
-        if frame in (0, 1):
+        if frame in (1, 2):
             for y in range(22, 36):
                 for x in range(14, 27):
                     r, g, b, a = px[x, y]
                     if a > 200 and g > r + 20:
-                        px[x, y] = (min(255, r + 55), min(255, g + 45), min(255, b + 45), 255)
+                        px[x, y] = (min(255, r + 52), min(255, g + 44), min(255, b + 44), 255)
             for wy in (26, 27, 28, 29):
                 blend_px(im, 13 + dx, wy, hx("#7AFEE2", 200))
             blend_px(im, 14 + dx, 25, hx("#7AFEE2", 150))
             blend_px(im, 14 + dx, 30, hx("#7AFEE2", 150))
-        elif frame in (4, 5):
+        elif frame in (5, 6):
             for y in range(22, 36):
                 for x in range(42, 54):
                     r, g, b, a = px[x, y]
                     if a > 200 and g > r + 20:
-                        px[x, y] = (min(255, r + 55), min(255, g + 45), min(255, b + 45), 255)
+                        px[x, y] = (min(255, r + 52), min(255, g + 44), min(255, b + 44), 255)
             for wy in (26, 27, 28, 29):
                 blend_px(im, 50 + dx, wy, hx("#7AFEE2", 200))
             blend_px(im, 49 + dx, 25, hx("#7AFEE2", 150))
             blend_px(im, 49 + dx, 30, hx("#7AFEE2", 150))
 
-        if frame == 1:
+        # Crisp readable floating mint notes (boosted trailing alpha for 38pt legibility)
+        if frame == 2:
             draw_pixel_note(im, 6, 16, hx("#32D6B8"), hx("#C2FFF2"))
-        elif frame == 2:
-            draw_pixel_note(im, 4, 12, hx("#32D6B8", 210), hx("#C2FFF2", 220))
         elif frame == 3:
-            draw_pixel_note(im, 3, 9, hx("#32D6B8", 110), hx("#C2FFF2", 120))
-        elif frame == 5:
-            draw_pixel_note(im, 53, 16, hx("#32D6B8"), hx("#C2FFF2"))
+            draw_pixel_note(im, 4, 12, hx("#32D6B8", 225), hx("#C2FFF2", 235))
+        elif frame == 4:
+            draw_pixel_note(im, 3, 9, hx("#32D6B8", 165), hx("#C2FFF2", 175))
         elif frame == 6:
-            draw_pixel_note(im, 55, 12, hx("#32D6B8", 210), hx("#C2FFF2", 220))
+            draw_pixel_note(im, 53, 16, hx("#32D6B8"), hx("#C2FFF2"))
         elif frame == 7:
-            draw_pixel_note(im, 56, 9, hx("#32D6B8", 110), hx("#C2FFF2", 120))
+            draw_pixel_note(im, 55, 12, hx("#32D6B8", 225), hx("#C2FFF2", 235))
+        elif frame == 0:
+            draw_pixel_note(im, 56, 9, hx("#32D6B8", 165), hx("#C2FFF2", 175))
     else:
         sq = 1 if frame in (3, 4) else 0
         im = breathe_squash(master, sq)
         if frame == 5:
             im = apply_eye_expression(im, "blink", dy_offset=sq)
-    draw_shadow(im, 20, 62)
+        # Gentle mint headphone glow breath (I1..I3) + charming tiny floating note on I2..I3
+        if frame in (1, 2, 3):
+            px = im.load()
+            boost = 34 if frame == 2 else 18
+            for y in range(22, 35):
+                for x in list(range(15, 25)) + list(range(43, 52)):
+                    r, g, b, a = px[x, y]
+                    if a > 200 and g > r + 20:
+                        px[x, y] = (min(255, r + boost), min(255, g + boost), min(255, b + boost), 255)
+        if frame == 2:
+            draw_pixel_note(im, 8, 17, hx("#32D6B8", 200), hx("#C2FFF2", 220))
+        elif frame == 3:
+            draw_pixel_note(im, 7, 14, hx("#32D6B8", 145), hx("#C2FFF2", 165))
+    draw_shadow(im, 16, 61)
     return im
 
 
-def _clean_dsh_static_spout(master: Image.Image) -> Image.Image:
-    out = master.copy()
-    px = out.load()
-    for y in range(4, 14):
-        for x in range(28, 41):
-            if px[x, y][3] >= 200 and 31 <= x <= 39 and y <= 13:
-                px[x, y] = T
-    return out
-
-
-def anim_deepseek(master: Image.Image, frame: int, working: bool) -> Image.Image:
-    clean = _clean_dsh_static_spout(master)
+def anim_deepseek(master: Image.Image, frame: int, working: bool, base_master: Optional[Image.Image] = None) -> Image.Image:
     if working:
         sq = [0, 1, 0, 0, 0, 0, 1, 0][frame]
-        im = breathe_squash(clean, sq)
+        im = breathe_squash(master, sq)
         if frame == 6:
             im = apply_eye_expression(im, "blink", dy_offset=sq)
 
+        # Continuous unbroken mini-fountain strictly inside center ear gap (x=31..39, y=4..13) — ZERO ear collision!
         bx, by = 35, 13 + sq
-        w0, w1, w2, w2f = hx("#FFFFFF"), hx("#9CEBFF"), hx("#47C0FF"), hx("#47C0FF", 150)
+        w0, w1, w2, w2f = hx("#FFFFFF"), hx("#9CEBFF"), hx("#47C0FF"), hx("#47C0FF", 165)
 
         if frame == 2:
             for (ox, oy, c) in [
-                (0, 0, w1), (1, 0, w1), (0, -1, w0), (1, -1, w0), (0, -2, w0), (1, -2, w0),
-                (-1, -3, w1), (0, -3, w0), (1, -3, w0), (2, -3, w1), (0, -4, w0), (1, -4, w1),
+                (0, 0, w1), (0, -1, w0), (0, -2, w0),
+                (-1, -3, w1), (0, -3, w0), (1, -3, w1),
+                (0, -4, w0),
             ]:
                 blend_px(im, bx + ox, by + oy, c)
         elif frame == 3:
             for (ox, oy, c) in [
-                (0, 0, w1), (1, 0, w1), (0, -1, w0), (1, -1, w0), (0, -2, w0), (1, -2, w0),
-                (-1, -3, w0), (0, -3, w1), (1, -3, w1), (2, -3, w0),
-                (-2, -4, w0), (-1, -4, w1), (2, -4, w1), (3, -4, w0),
-                (-3, -4, w0), (4, -4, w0), (-4, -3, w1), (5, -3, w1), (-5, -2, w2), (6, -2, w2),
+                (0, 0, w1), (0, -1, w0), (0, -2, w0), (0, -3, w0), (0, -4, w0),
+                (-1, -5, w0), (0, -5, w1), (1, -5, w0),
+                (-2, -6, w0), (2, -6, w0),
+                (-3, -5, w1), (3, -5, w1),
             ]:
                 blend_px(im, bx + ox, by + oy, c)
         elif frame == 4:
             for (ox, oy, c) in [
-                (0, -1, w1), (1, -1, w1), (0, -2, w0), (1, -2, w0),
-                (-1, -4, w0), (-1, -3, w1), (2, -4, w0), (2, -3, w1),
-                (-2, -5, w0), (-3, -5, w0), (3, -5, w0), (4, -5, w0),
-                (-4, -4, w0), (-4, -5, w1), (5, -4, w0), (5, -5, w1),
-                (-5, -3, w0), (-6, -3, w1), (6, -3, w0), (7, -3, w1), (-7, -2, w2), (8, -2, w2),
+                (0, 0, w2), (0, -1, w1), (0, -2, w0), (0, -3, w0), (0, -4, w0),
+                (-1, -5, w0), (0, -5, w0), (1, -5, w0),
+                (-2, -6, w0), (-1, -6, w1), (1, -6, w1), (2, -6, w0),
+                (-3, -6, w1), (3, -6, w1),
+                (-4, -5, w2), (4, -5, w2),
+                (-4, -4, w2f), (4, -4, w2f),
             ]:
                 blend_px(im, bx + ox, by + oy, c)
         elif frame == 5:
             for (ox, oy, c) in [
-                (-3, -5, w0), (-4, -5, w1), (4, -5, w0), (5, -5, w1),
-                (-5, -4, w0), (-6, -4, w1), (6, -4, w0), (7, -4, w1),
-                (-6, -3, w1), (-7, -3, w0), (7, -3, w1), (8, -3, w0),
-                (-8, -1, w2), (-7, -1, w1), (8, -1, w1), (9, -1, w2), (-5, -2, w2f), (6, -2, w2f),
+                (0, -2, w1), (0, -3, w1),
+                (-2, -6, w0), (-3, -6, w1), (2, -6, w0), (3, -6, w1),
+                (-4, -5, w1), (4, -5, w1),
+                (-4, -3, w2), (4, -3, w2),
+                (-3, -4, w2f), (3, -4, w2f),
             ]:
                 blend_px(im, bx + ox, by + oy, c)
         elif frame == 6:
-            blend_px(im, bx - 7, by, w2f)
-            blend_px(im, bx + 8, by, w2f)
-            blend_px(im, bx - 5, by - 3, hx("#FFFFFF", 140))
-            blend_px(im, bx + 6, by - 3, hx("#FFFFFF", 140))
+            for (ox, oy, c) in [
+                (-3, -4, w2f), (3, -4, w2f),
+                (-4, -2, w2f), (4, -2, w2f),
+            ]:
+                blend_px(im, bx + ox, by + oy, c)
 
         if frame in (3, 4, 5, 6):
             wave_x = 18 + (frame - 3) * 8
@@ -944,106 +1296,123 @@ def anim_deepseek(master: Image.Image, frame: int, working: bool) -> Image.Image
                         px[x, y] = (min(255, r + 75), min(255, g + 85), min(255, b + 45), 255)
     else:
         sq = 1 if frame in (3, 4) else 0
-        im = breathe_squash(clean, sq)
+        im = breathe_squash(master, sq)
         if frame == 5:
             im = apply_eye_expression(im, "blink", dy_offset=sq)
-        if frame == 2:
-            blend_px(im, 35, 11 + sq, hx("#A8EBFF", 200))
+        # Cohesive cute 2x2 translucent water bubble rising cleanly from whale blowhole (no stray dust dots!)
+        if frame == 1:
+            blend_px(im, 35, 12 + sq, hx("#A8EBFF", 190))
+            blend_px(im, 36, 12 + sq, hx("#FFFFFF", 210))
+        elif frame == 2:
+            blend_px(im, 35, 10 + sq, hx("#FFFFFF", 230))
+            blend_px(im, 36, 10 + sq, hx("#A8EBFF", 210))
+            blend_px(im, 35, 11 + sq, hx("#A8EBFF", 190))
+            blend_px(im, 36, 11 + sq, hx("#5CC8FF", 180))
         elif frame == 3:
-            blend_px(im, 35, 9 + sq, hx("#FFFFFF", 220))
-            blend_px(im, 36, 9 + sq, hx("#A8EBFF", 160))
+            blend_px(im, 34, 8 + sq, hx("#FFFFFF", 225))
+            blend_px(im, 35, 8 + sq, hx("#A8EBFF", 200))
+            blend_px(im, 34, 9 + sq, hx("#A8EBFF", 185))
+            blend_px(im, 35, 9 + sq, hx("#5CC8FF", 165))
         elif frame == 4:
-            blend_px(im, 36, 7 + sq, hx("#A8EBFF", 140))
-    draw_shadow(im, 20, 62)
+            blend_px(im, 34, 6 + sq, hx("#FFFFFF", 160))
+            blend_px(im, 36, 7 + sq, hx("#A8EBFF", 145))
+    draw_shadow(im, 16, 61)
     return im
 
 
-def _clean_copilot_scarf_tail(master: Image.Image) -> Image.Image:
-    out = master.copy()
-    px = out.load()
-    for y in range(31, 47):
-        for x in range(6, 21):
-            px[x, y] = T
-    return out
-
-
 def _draw_copilot_scarf(im: Image.Image, dy: int, phase: int, working: bool) -> None:
-    sy = 37 + dy
-    c0, c1, c2, c3 = hx("#FFFFFF"), hx("#DCE6F2"), hx("#525E73"), hx("#272D3B")
+    """
+    Draw Copilot's 3D-faithful crisp snow-white aviator silk scarf (#FFFFFF / #E6EFF8 / #BAC8DA)
+    with a subtle dark-slate edge trim (#465063) — eliminating the old strobing black-and-white zebra stripes.
+    """
+    sy = 38 + dy
+    c_hi = hx("#FFFFFF")
+    c_mid = hx("#E6EFF8")
+    c_sh = hx("#BAC8DA")
+    c_trim = hx("#4B566B")
     if working:
         waves = [
-            [0, 0, -1, -1, 0, 1, 1, 0, -1, -1, 0],
-            [0, -1, -1, 0, 1, 1, 0, -1, -1, 0, 1],
-            [0, -1, 0, 1, 1, 0, -1, -1, 0, 1, 1],
-            [0, 0, 1, 1, 0, -1, -1, 0, 1, 1, 0],
+            [0, 0, -1, -1, 0, 1, 1, 0, -1, -1],
+            [0, -1, -1, 0, 1, 1, 0, -1, -1, 0],
+            [0, -1, 0, 1, 1, 0, -1, -1, 0, 1],
+            [0, 0, 1, 1, 0, -1, -1, 0, 1, 1],
         ][phase % 4]
         for i, wy in enumerate(waves):
-            x = 21 - i
+            x = 20 - i
             y = sy + wy
-            is_white = ((i + phase) // 2) % 2 == 0
-            blend_px(im, x, y - 1, c0 if is_white else c2)
-            blend_px(im, x, y, c0 if is_white else c3)
-            blend_px(im, x, y + 1, c1 if is_white else c2)
-            if i < 7:
-                blend_px(im, x, y + 2, c2 if is_white else c3)
+            # Silky 3px-tall fluttering white scarf with subtle shading & bottom slate piping
+            blend_px(im, x, y - 1, c_hi if i < 7 else c_mid)
+            blend_px(im, x, y, c_hi if (i + phase) % 3 != 0 else c_mid)
+            blend_px(im, x, y + 1, c_sh if i < 8 else c_mid)
+            if i < 8:
+                blend_px(im, x, y + 2, c_trim)
+        # Soft swallowtail tips at far left
+        tip_y = sy + waves[-1]
+        blend_px(im, 10, tip_y - 1, c_mid)
+        blend_px(im, 10, tip_y + 1, c_sh)
     else:
         sway = 1 if phase in (2, 3, 4) else 0
         pts = [
             (20, sy), (19, sy + 1), (18, sy + 1), (17, sy + 2),
-            (16, sy + 2), (15, sy + 3), (14 - sway, sy + 3), (13 - sway, sy + 4),
+            (16, sy + 2), (15 - sway, sy + 3), (14 - sway, sy + 3),
         ]
         for i, (x, y) in enumerate(pts):
-            is_white = (i // 2) % 2 == 0
-            blend_px(im, x, y, c0 if is_white else c2)
-            blend_px(im, x, y + 1, c1 if is_white else c3)
+            blend_px(im, x, y, c_hi if i < 5 else c_mid)
+            blend_px(im, x, y + 1, c_mid if i < 5 else c_sh)
+            if i < 6:
+                blend_px(im, x, y + 2, c_trim)
 
 
-def anim_copilot(master: Image.Image, frame: int, working: bool) -> Image.Image:
-    clean = _clean_copilot_scarf_tail(master)
+def anim_copilot(master: Image.Image, frame: int, working: bool, base_master: Optional[Image.Image] = None) -> Image.Image:
     if working:
         cruise_dy = [0, 0, -1, -1, 0, 0, -1, 0][frame]
         ear_dx = [0, -1, -1, 0, 0, -1, -1, 0][frame]
-        im = shift_sprite(wiggle_ears(clean, ear_dx, ear_dx), 0, cruise_dy)
+        im = shift_sprite(wiggle_ears(master, ear_dx, ear_dx, split_y=14), 0, cruise_dy)
 
         if frame == 6:
             im = apply_eye_expression(im, "blink", dy_offset=cruise_dy)
 
         _draw_copilot_scarf(im, cruise_dy, frame, working=True)
 
+        # Diagonal specular glint strictly clipped inside the two dark aviator goggle lenses
         if frame in (2, 3, 4):
-            step = (frame - 2) * 2
-            for lens_x0 in (29, 40):
-                for k in range(4):
-                    gx = lens_x0 + step + k
-                    gy = 22 - k + cruise_dy
-                    if lens_x0 <= gx <= lens_x0 + 5 and (18 + cruise_dy) <= gy <= (23 + cruise_dy):
-                        blend_px(im, gx, gy, hx("#FFFFFF", 235))
+            step = frame - 2
+            for (lx0, lx1) in ((29, 33), (40, 43)):
+                for k in range(3):
+                    gx = lx0 + step + k
+                    gy = 24 - k + cruise_dy
+                    if lx0 <= gx <= lx1 and (22 + cruise_dy) <= gy <= (24 + cruise_dy):
+                        blend_px(im, gx, gy, hx("#FFFFFF", 225))
 
-        if frame == 3:
-            for wx in range(52, 58):
-                blend_px(im, wx, 18, hx("#DCE6F2", 180))
-        elif frame == 4:
-            for wx in range(49, 56):
-                blend_px(im, wx, 18, hx("#FFFFFF", 210))
-            for wx in range(53, 59):
-                blend_px(im, wx, 32, hx("#9FB0C8", 160))
-        elif frame == 5:
-            for wx in range(50, 56):
-                blend_px(im, wx, 32, hx("#DCE6F2", 170))
+        # Delicate translucent slipstream curve behind scarf/helmet (replaces 1px dead-pixel horizontal bars)
+        if frame in (2, 3):
+            blend_px(im, 49, 17 + cruise_dy, hx("#DCE6F2", 140))
+            blend_px(im, 50, 16 + cruise_dy, hx("#FFFFFF", 160))
+            blend_px(im, 51, 16 + cruise_dy, hx("#DCE6F2", 110))
+        elif frame in (4, 5):
+            blend_px(im, 49, 31 + cruise_dy, hx("#DCE6F2", 130))
+            blend_px(im, 50, 30 + cruise_dy, hx("#FFFFFF", 150))
+            blend_px(im, 51, 30 + cruise_dy, hx("#9FB0C8", 100))
 
-        draw_shadow(im, 17 if cruise_dy < 0 else 20, 62)
+        if cruise_dy < 0:
+            draw_shadow(im, 13, 61, hx("#1A2333", 52), airborne=True)
+        else:
+            draw_shadow(im, 16, 61)
         return im
 
     sq = 1 if frame in (3, 4) else 0
-    im = breathe_squash(clean, sq)
+    im = breathe_squash(master, sq)
     if frame == 5:
         im = apply_eye_expression(im, "blink", dy_offset=sq)
+    if frame == 6:
+        blend_px(im, 30, 22 + sq, hx("#FFFFFF", 220))
+        blend_px(im, 41, 22 + sq, hx("#FFFFFF", 200))
     _draw_copilot_scarf(im, sq, frame, working=False)
-    draw_shadow(im, 20, 62)
+    draw_shadow(im, 16, 61)
     return im
 
 
-AnimFn = Callable[[Image.Image, int, bool], Image.Image]
+AnimFn = Callable[[Image.Image, int, bool, Optional[Image.Image]], Image.Image]
 
 REGISTRY: List[Tuple[str, str, str, AnimFn]] = [
     ("antigravity", "01_antigravity", "Antigravity", anim_antigravity),
@@ -1059,33 +1428,62 @@ REGISTRY: List[Tuple[str, str, str, AnimFn]] = [
 SLUG_TO_ENTRY = {slug: (mid, name, fn) for slug, mid, name, fn in REGISTRY}
 
 
+def _load_canonical_base_master(
+    src_path: Path,
+    crop_box: Tuple[int, int, int, int] = DEFAULT_PIXEL_CROP,
+    unify_face: bool = True,
+) -> Optional[Image.Image]:
+    """Resolve canonical 64x64 Base Yushou master (with titanium collar) for belly/collar cloning."""
+    search_dirs = [
+        src_path.parent,
+        Path(__file__).resolve().parents[2] / "assets/brand/yushou-px64-masters",
+    ]
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        found = _resolve_master_file(d, "base", "00_base")
+        if found is not None:
+            bm = snap_1024_to_64(found, crop_box=crop_box)
+            if unify_face:
+                bm = unify_face_canonical(bm, "00_base")
+            bm = refine_master_bible_fidelity(bm, "00_base", base_master=None)
+            return bm
+    return None
+
+
 def build_sprite_strips(
     src_path: Path,
     slug: str,
     crop_box: Tuple[int, int, int, int] = DEFAULT_PIXEL_CROP,
     unify_face: bool = True,
+    base_master: Optional[Image.Image] = None,
 ) -> Tuple[Image.Image, Image.Image, List[Image.Image], List[Image.Image]]:
     """
-    Snap a 1024x1024 Hi-Bit pixel master to 64x64, unify canonical face,
-    and render 8-frame `work` (7.5 FPS) + `idle` (2.5 FPS) 512x64 RGBA strips.
+    Snap a 1024x1024 (or direct 64x64) Hi-Bit pixel master to 64x64, unify canonical face,
+    apply Official 3D Design Bible fidelity refinements, and render 8-frame `work` (7.5 FPS)
+    + `idle` (2.5 FPS) 512x64 RGBA strips.
     """
     entry = SLUG_TO_ENTRY.get(slug)
     mid = entry[0] if entry else slug
     anim_fn = entry[2] if entry else anim_base
+
+    if base_master is None and mid in ("03_codex", "04_pi", "07_copilot"):
+        base_master = _load_canonical_base_master(src_path, crop_box=crop_box, unify_face=unify_face)
 
     master = snap_1024_to_64(src_path, crop_box=crop_box)
     if slug == "antigravity" or mid == "01_antigravity":
         master = cool_jade_normalize_agy(master)
     if unify_face:
         master = unify_face_canonical(master, mid)
+    master = refine_master_bible_fidelity(master, mid, base_master=base_master)
 
     work_strip = Image.new("RGBA", (64 * 8, 64), T)
     idle_strip = Image.new("RGBA", (64 * 8, 64), T)
     wframes: List[Image.Image] = []
     iframes: List[Image.Image] = []
     for frame in range(8):
-        wf = anim_fn(master, frame, True)
-        idf = anim_fn(master, frame, False)
+        wf = anim_fn(master, frame, True, base_master)
+        idf = anim_fn(master, frame, False, base_master)
         work_strip.paste(wf, (frame * 64, 0))
         idle_strip.paste(idf, (frame * 64, 0))
         wframes.append(wf)
@@ -1127,7 +1525,9 @@ def save_audit_sheet(
 def _resolve_master_file(masters_dir: Path, slug: str, mid: str) -> Optional[Path]:
     candidates = [
         masters_dir / f"{mid}_1024.png",
+        masters_dir / f"{mid}_64.png",
         masters_dir / f"{slug}_1024.png",
+        masters_dir / f"{slug}_64.png",
         masters_dir / f"pixel_{slug}_1024.png",
         masters_dir / f"{slug}.png",
     ]

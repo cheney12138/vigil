@@ -378,22 +378,35 @@ describe('LlmConfigManager & UnixSocketServer dailyAutoDiagnoseLimit', () => {
 });
 
 // ============================================================================
-// 3. L2Coordinator 每日旁路配额隔离门控
+// 3. L2Coordinator 旁路实时点评已下线（保留 usageLedger 只读查询）
 // ============================================================================
 
-describe('L2Coordinator independent daily auto-diagnose quota', () => {
-  it('blocks alert_review & episode_closed once daily limit is reached, while keeping manual_request 100% unblocked', async () => {
-    let nowMs = new Date(2026, 3, 10, 10, 0, 0).getTime();
-    let dailyLimit = 2;
+describe('L2Coordinator retired bypass commentary', () => {
+  it('never calls diagnoser or hydrates cached bypass annotations on schedule/hydrate/requestDiagnose', async () => {
+    const nowMs = new Date(2026, 3, 10, 10, 0, 0).getTime();
     const calls: L2DiagnosisRequest['reason'][] = [];
     const logs: string[] = [];
+    const lookupCachedAnnotation = vi.fn(
+      (_sessionId: string, turnId: string, contentHash: string): SemanticAnnotation => ({
+        id: `cached:${turnId}`,
+        targetEpisodeId: 'ep-1',
+        targetTurnId: turnId,
+        contentHash,
+        verdict: 'grounded_progress',
+        confidence: 'high',
+        citedFactIds: [],
+        verificationStatus: 'accepted',
+        oneLineSummary: 'stale cached narrative',
+        createdAt: nowMs - 10_000,
+      }),
+    );
 
     const diagnoser: SemanticDiagnoserPort = {
       name: 'mock-diagnoser',
       async diagnose(request): Promise<SemanticAnnotation> {
         calls.push(request.reason);
         return {
-          id: `ann:${request.turn?.id ?? request.episode.id}:${calls.length}`,
+          id: `ann:${request.turn?.id ?? request.episode.id}`,
           targetEpisodeId: request.episode.id,
           targetTurnId: request.turn?.id,
           contentHash: request.turn?.contentHash,
@@ -409,118 +422,37 @@ describe('L2Coordinator independent daily auto-diagnose quota', () => {
 
     const coordinator = new L2Coordinator({
       diagnoser,
+      lookupCachedAnnotation,
       l2AutoMode: 'all_turns',
       maxL2PerSession: 20,
       maxTurnsAutoDiagnose: 10,
-      getDailyAutoDiagnoseLimit: () => dailyLimit,
+      getDailyAutoDiagnoseLimit: () => 40,
       nowMs: () => nowMs,
       onSessionUpdated: () => undefined,
       log: (msg) => logs.push(msg),
     });
 
-    const record = makeSessionRecord('sess-daily-cap');
-
-    // 第 1 次：episode_closed -> 放行 (1/2)
+    const record = makeSessionRecord('sess-retired-l2');
     appendClosedTurn(record, 1, nowMs);
-    coordinator.schedule(record);
-    await flushMicrotasks();
-    expect(calls).toEqual(['episode_closed']);
-
-    // 第 2 次：alert_review -> 放行 (2/2)
     appendErrorLoopTurn(record, 2, nowMs + 1_000);
+
+    coordinator.hydrateCachedTurnAnnotations(record);
     coordinator.schedule(record);
     await flushMicrotasks();
-    expect(calls).toEqual(['episode_closed', 'alert_review']);
+    await coordinator.requestDiagnose(record, record.sessionId, undefined, 'turn-1');
 
-    // 第 3 次：episode_closed -> 达到上限 2/2，必须零远端调用拦截！
-    appendClosedTurn(record, 3, nowMs + 2_000);
-    coordinator.schedule(record);
-    await flushMicrotasks();
-    expect(calls).toEqual(['episode_closed', 'alert_review']);
-
-    // 第 4 次再次触发，同天内仅打一次限流提醒，不刷屏
-    appendClosedTurn(record, 4, nowMs + 3_000);
-    coordinator.schedule(record);
-    await flushMicrotasks();
-    expect(calls).toEqual(['episode_closed', 'alert_review']);
-    const quotaLogsDay1 = logs.filter((line) => line.includes('已达今日上限'));
-    expect(quotaLogsDay1).toHaveLength(1);
-
-    // 手动点击诊断 (manual_request) 绝对不受每日旁路限流影响
-    await coordinator.requestDiagnose(record, record.sessionId, undefined, 'turn-4');
-    expect(calls).toEqual(['episode_closed', 'alert_review', 'manual_request']);
-
-    // 调高上限后（2 -> 3），当天立即恢复自动诊断（之前被跳过的 turn 也能恢复）
-    dailyLimit = 3;
-    coordinator.schedule(record);
-    await flushMicrotasks();
-    expect(calls).toEqual(['episode_closed', 'alert_review', 'manual_request', 'episode_closed']);
-
-    // 跨天重置后，新的一天额度恢复为 0/3
-    nowMs = new Date(2026, 3, 11, 9, 0, 0).getTime();
-    appendClosedTurn(record, 5, nowMs);
-    coordinator.schedule(record);
-    await flushMicrotasks();
-    expect(calls).toEqual([
-      'episode_closed',
-      'alert_review',
-      'manual_request',
-      'episode_closed',
-      'episode_closed',
-    ]);
-  });
-
-  it('pauses all auto-diagnose when limit is 0 while still allowing manual_request', async () => {
-    const nowMs = new Date(2026, 3, 10, 14, 0, 0).getTime();
-    const calls: L2DiagnosisRequest['reason'][] = [];
-
-    const diagnoser: SemanticDiagnoserPort = {
-      name: 'mock-diagnoser',
-      async diagnose(request): Promise<SemanticAnnotation> {
-        calls.push(request.reason);
-        return {
-          id: `ann:${request.episode.id}`,
-          targetEpisodeId: request.episode.id,
-          targetTurnId: request.turn?.id,
-          contentHash: request.turn?.contentHash,
-          verdict: 'grounded_progress',
-          confidence: 'high',
-          citedFactIds: [],
-          verificationStatus: 'accepted',
-          oneLineSummary: 'ok',
-          createdAt: nowMs,
-        };
-      },
-    };
-
-    const coordinator = new L2Coordinator({
-      diagnoser,
-      l2AutoMode: 'alerts_only',
-      maxL2PerSession: 10,
-      maxTurnsAutoDiagnose: 4,
-      getDailyAutoDiagnoseLimit: () => 0,
-      nowMs: () => nowMs,
-      onSessionUpdated: () => undefined,
-      log: () => undefined,
-    });
-
-    const record = makeSessionRecord('sess-paused');
-    appendErrorLoopTurn(record, 1, nowMs);
-    coordinator.schedule(record);
-    await flushMicrotasks();
     expect(calls).toEqual([]);
-
-    await coordinator.requestDiagnose(record, record.sessionId);
-    expect(calls).toEqual(['manual_request']);
+    expect(lookupCachedAnnotation).not.toHaveBeenCalled();
+    expect(record.engine.getProjection().annotations).toHaveLength(0);
+    expect(logs.some((line) => line.includes('已下线'))).toBe(true);
   });
 
-  it('resumes daily count across process restarts from usageLedger (excluding manual/retrospective & local_hit)', async () => {
+  it('retains read-only usageLedger daily status reporting without triggering bypass calls across restarts', async () => {
     const dir = makeTempDir();
     const ledgerPath = path.join(dir, 'usage-ledger.jsonl');
     const day1Ms = new Date(2026, 3, 10, 11, 0, 0).getTime();
 
     const ledger = new JsonlUsageLedger({ filePath: ledgerPath });
-    // 写入 1 次 alert_review remote_call + 1 次 episode_closed degraded（计入当日配额 = 2）
     ledger.record({
       ts: day1Ms - 60_000,
       provider: 'deepseek',
@@ -549,21 +481,6 @@ describe('L2Coordinator independent daily auto-diagnose quota', () => {
       promptCacheHitTokens: 0,
       latencyMs: 100,
     });
-    // local_hit、manual_request、project_retrospective 均不计入旁路限流额度
-    ledger.record({
-      ts: day1Ms - 20_000,
-      provider: 'deepseek',
-      model: 'deepseek-chat',
-      sessionId: 'prev-sess',
-      targetId: 't3',
-      reason: 'alert_review',
-      outcome: 'local_hit',
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-      promptCacheHitTokens: 0,
-      latencyMs: 1,
-    });
     ledger.record({
       ts: day1Ms - 10_000,
       provider: 'deepseek',
@@ -577,20 +494,6 @@ describe('L2Coordinator independent daily auto-diagnose quota', () => {
       totalTokens: 6000,
       promptCacheHitTokens: 0,
       latencyMs: 1200,
-    });
-    ledger.record({
-      ts: day1Ms - 5_000,
-      provider: 'deepseek',
-      model: 'deepseek-chat',
-      sessionId: 'prev-sess',
-      targetId: 't5',
-      reason: 'manual_request',
-      outcome: 'remote_call',
-      promptTokens: 200,
-      completionTokens: 50,
-      totalTokens: 250,
-      promptCacheHitTokens: 0,
-      latencyMs: 300,
     });
 
     const restartedLedger = new JsonlUsageLedger({ filePath: ledgerPath });
@@ -634,11 +537,11 @@ describe('L2Coordinator independent daily auto-diagnose quota', () => {
     await flushMicrotasks();
     expect(calls).toEqual([]);
 
-    // 跨入次日后，ledger 的 today 归零，自动诊断恢复
+    // 跨入次日后 ledger 的 today 归零，但旁路自动点评仍保持停用（0 调用）
     currentNow = new Date(2026, 3, 11, 8, 30, 0).getTime();
     expect(coordinator.getDailyAutoDiagnoseStatus().usedToday).toBe(0);
     coordinator.schedule(record);
     await flushMicrotasks();
-    expect(calls).toEqual(['episode_closed']);
+    expect(calls).toEqual([]);
   });
 });

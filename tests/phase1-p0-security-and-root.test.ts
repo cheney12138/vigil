@@ -356,8 +356,8 @@ describe('Phase 1 P0-2: Pi beacon 3-layer allowDowngrade=false & amber codeRule 
   });
 });
 
-describe('Phase 1 P0-4: fs-executable-skill-store clean repo symlinks & env homes', () => {
-  it('auto-creates project .claude/skills symlink in clean repo when homeDir/.claude exists and cleans empty dirs on remove', async () => {
+describe('Phase 1 P0-4: fs-executable-skill-store clean repo isolation & env homes', () => {
+  it('stores project skill canonically in ~/.vigil/skills without polluting repo symlinks and cleans legacy symlinks', async () => {
     const root = await makeTempDir();
     const homeDir = path.join(root, 'home');
     const repoDir = path.join(root, 'clean-repo');
@@ -386,18 +386,19 @@ describe('Phase 1 P0-4: fs-executable-skill-store clean repo symlinks & env home
     const claudeLink = path.join(repoDir, '.claude', 'skills', 'vigil-clean-repo-verify');
 
     expect(res.scope).toBe('project');
-    expect(lstatSync(stdLink).isSymbolicLink()).toBe(true);
-    expect(lstatSync(claudeLink).isSymbolicLink()).toBe(true);
-    expect(res.createdSymlinks).toContain(stdLink);
-    expect(res.createdSymlinks).toContain(claudeLink);
+    expect(existsSync(res.skillMdPath)).toBe(true);
+    expect(existsSync(stdLink)).toBe(false);
+    expect(existsSync(claudeLink)).toBe(false);
+    expect(res.createdSymlinks).toEqual([]);
 
-    const excludeText = await readFile(path.join(repoDir, '.git', 'info', 'exclude'), 'utf8');
-    expect(excludeText).toContain('.claude/skills/vigil-*');
+    const excludePath = path.join(repoDir, '.git', 'info', 'exclude');
+    const excludeText = existsSync(excludePath) ? await readFile(excludePath, 'utf8') : '';
+    expect(excludeText).not.toContain('.claude/skills/vigil-*');
 
-    // Uninstall cleans symlinks AND empty .claude/skills + .claude dirs
+    // Uninstall removes canonical ~/.vigil/skills/<slug> cleanly
     const removed = removeExecutableSkill('clean-repo-verify', { homeDir });
     expect(removed.removed).toBe(true);
-    expect(existsSync(claudeLink)).toBe(false);
+    expect(existsSync(res.skillDir)).toBe(false);
     expect(existsSync(path.join(repoDir, '.claude'))).toBe(false);
     expect(existsSync(path.join(repoDir, '.agents'))).toBe(false);
   });

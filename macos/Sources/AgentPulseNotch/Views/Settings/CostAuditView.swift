@@ -78,11 +78,95 @@ struct CostAuditView: View {
     @State private var isHistoryDetailsExpanded: Bool = false
 
     private static let dayOptions: [Int] = [7, 14, 30]
-    private static let guardrailInsightKinds: Set<String> = [
-        "cache_cliff",
-        "subagent_redundancy",
-        "rework_trap_tax",
-    ]
+
+    enum CostFindingActionState: Equatable {
+        /// 关联自动护栏尚未开启：可一键跳转「自动护栏」开启。
+        case enableGuardrail(buttonTitle: String)
+        /// 关联自动护栏已开启：静默说明已生效，不再反复催促开启。
+        case guardrailActive(badgeTitle: String)
+        /// 关联效率约定（如并行文件互斥）尚未启用：可一键跳转配置。
+        case enablePlaybook(playbookId: String, buttonTitle: String)
+        /// 关联效率约定已启用：静默标注已配置。
+        case playbookActive(badgeTitle: String)
+        /// 去经验提取。
+        case distillAsset
+        case none
+    }
+
+    static func resolveActionState(
+        kind: String,
+        actionKind: String?,
+        recommendedPlaybookId: String?,
+        preventRunawayCommandEnabled: Bool,
+        coldCacheAlertEnabled: Bool,
+        enabledPlaybookIds: Set<String>
+    ) -> CostFindingActionState {
+        switch kind {
+        case "cache_cliff":
+            return coldCacheAlertEnabled
+                ? .guardrailActive(badgeTitle: "变冷提醒已开启")
+                : .enableGuardrail(buttonTitle: "去「自动护栏」开启提醒")
+        case "rework_trap_tax":
+            return preventRunawayCommandEnabled
+                ? .guardrailActive(badgeTitle: "自动护栏已开启")
+                : .enableGuardrail(buttonTitle: "去「自动护栏」开启拦截")
+        case "subagent_redundancy", "small_task_overkill":
+            if let pid = recommendedPlaybookId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !pid.isEmpty {
+                return enabledPlaybookIds.contains(pid)
+                    ? .playbookActive(badgeTitle: "效率约定已启用")
+                    : .enablePlaybook(playbookId: pid, buttonTitle: "去配置效率约定")
+            }
+            return .none
+        default:
+            if actionKind == "distill_asset" {
+                return .distillAsset
+            }
+            return .none
+        }
+    }
+
+    static func resolveSuggestionText(
+        kind: String,
+        rawText: String,
+        preventRunawayCommandEnabled: Bool,
+        coldCacheAlertEnabled: Bool
+    ) -> String {
+        var text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "" }
+
+        if kind == "subagent_redundancy" {
+            // 跨子代理重读无法被单会话「拦截重复通读大文件」拦停，剥除历史缓存里的错配推荐语。
+            text = text
+                .replacingOccurrences(of: "开启「拦截重复通读大文件」护栏，或在", with: "")
+                .replacingOccurrences(of: "开启「拦截重复通读大文件」护栏，或", with: "")
+        }
+
+        if kind == "cache_cliff", coldCacheAlertEnabled {
+            text = text.replacingOccurrences(
+                of: "开启上方提醒后，灵动岛会提示一键复制摘要开新对话。",
+                with: "已开启变冷提醒，长停顿后可点灵动岛一键复制摘要开新对话。"
+            )
+        }
+
+        if kind == "rework_trap_tax", preventRunawayCommandEnabled {
+            text = text.replacingOccurrences(
+                of: "开启「拦截慢搜索与重复报错空转」护栏自动刹车，并",
+                with: "已开启自动护栏，建议"
+            )
+        }
+
+        return text
+    }
+
+    private var enabledPlaybookIds: Set<String> {
+        guard let playbooks = store.harnessWorkshop?.playbooks else { return [] }
+        return Set(
+            playbooks
+                .filter { $0.agents.contains(where: \.enabled) }
+                .map(\.id)
+        )
+    }
 
     private var snapshot: CostAuditSnapshot? {
         store.costAudit
@@ -94,10 +178,6 @@ struct CostAuditView: View {
 
     private var scorecard: EfficiencyGuardScorecard {
         snapshot?.guardrailScorecard ?? EfficiencyGuardScorecard()
-    }
-
-    private var opportunities: [EfficiencyGuardOpportunity] {
-        snapshot?.guardrailOpportunities ?? []
     }
 
     private var allTasks: [TaskCostUnit] {
@@ -114,11 +194,19 @@ struct CostAuditView: View {
     }
 
     private var activeGuardCount: Int {
-        [
-            store.preventRepeatLargeReadEnabled,
+        let toggleCount = [
+            store.preventInteractiveHangEnabled,
             store.preventRunawayCommandEnabled,
             store.coldCacheAlertEnabled,
+            store.secretGuardEnabled,
+            store.dangerousCommandGuardEnabled,
+            store.headlessGitGuardEnabled,
+            store.runtimeGuardrailHintsEnabled,
         ].filter { $0 }.count
+        let immuneActiveCount = GraduatableImmuneRuleId.allCases.filter {
+            store.immuneRuleModes[$0] == .softBlock
+        }.count
+        return toggleCount + immuneActiveCount
     }
 
     private func filteredAndSortedTasks(filter: ActiveInsightFilter?) -> [TaskCostUnit] {
@@ -306,6 +394,9 @@ struct CostAuditView: View {
             if store.isConnected && (store.costAudit == nil || store.costAudit?.status == .idle) {
                 store.refreshCostAudit(days: effectiveSelectedDays, sync: false)
             }
+            if store.isConnected && store.contextAblationSnapshot == nil && !store.isContextAblationLoading {
+                store.refreshContextAblation()
+            }
         }
         .onChange(of: snapshot?.byAgent) { _, newRows in
             if let filter = selectedAgentFilter,
@@ -423,113 +514,211 @@ struct CostAuditView: View {
         .padding(.top, showPageHeader ? 10 : 0)
     }
 
-    // MARK: - 区块一：防浪费实效（顶部核心成绩单）
+    // MARK: - 区块一：防浪费实效（顶部 3 列正交真实成绩单）
 
-    private var scorecardSection: some View {
-        let card = scorecard
-        let totalOpp = opportunities.reduce(0) { $0 + max(0, $1.historicalCount) }
-        let metrics = panoramaMetrics
-        let cmdIntercepts = card.runawayCommandIntercepts
-        let loopIntercepts = card.errorLoopBrakeIntercepts
+    enum ScorecardValueTone: Equatable {
+        case positive
+        case warning
+        case neutral
 
-        let interceptSubtitle: String = {
-            if card.totalIntercepts > 0 {
-                var parts = [
-                    "少读 \(card.repeatLargeReadIntercepts) 份",
-                    "拦慢命令 \(cmdIntercepts) 次",
-                ]
-                if loopIntercepts > 0 {
-                    parts.append("止损 \(loopIntercepts) 次")
+        var color: Color {
+            switch self {
+            case .positive: return PulsePalette.emerald
+            case .warning: return PulsePalette.amber
+            case .neutral: return VigilSettingsTheme.rowTitle
+            }
+        }
+    }
+
+    struct ScorecardColumnModel: Equatable {
+        let title: String
+        let value: String
+        let tone: ScorecardValueTone
+        let badgeTitle: String?
+        let badgeTone: ScorecardValueTone?
+        let subtitle: String
+        let tooltip: String?
+    }
+
+    struct ScorecardPresentation: Equatable {
+        let stopLoss: ScorecardColumnModel
+        let cacheReuse: ScorecardColumnModel
+        let contextSlimming: ScorecardColumnModel
+    }
+
+    static func resolveScorecardPresentation(
+        scorecard: EfficiencyGuardScorecard,
+        cacheHitPct: Int?,
+        actionableWasteTokens: Int,
+        ablation: ContextAblationSnapshot?,
+        activeGuardCount: Int,
+        selectedDays: Int
+    ) -> ScorecardPresentation {
+        let stopLossIntercepts = scorecard.runawayCommandIntercepts
+            + scorecard.interactiveHangIntercepts
+            + scorecard.errorLoopBrakeIntercepts
+            + scorecard.secretGuardIntercepts
+            + scorecard.worktreeClobberIntercepts
+            + scorecard.repeatLargeReadIntercepts
+
+        let stopLossSubtitle: String = {
+            if stopLossIntercepts > 0 {
+                var parts: [String] = []
+                if scorecard.runawayCommandIntercepts > 0 {
+                    parts.append("慢搜 \(scorecard.runawayCommandIntercepts)")
+                }
+                if scorecard.interactiveHangIntercepts > 0 {
+                    parts.append("挂死 \(scorecard.interactiveHangIntercepts)")
+                }
+                if scorecard.errorLoopBrakeIntercepts > 0 {
+                    parts.append("止损 \(scorecard.errorLoopBrakeIntercepts)")
+                }
+                if scorecard.secretGuardIntercepts > 0 {
+                    parts.append("凭据 \(scorecard.secretGuardIntercepts)")
+                }
+                if scorecard.worktreeClobberIntercepts > 0 {
+                    parts.append("并发 \(scorecard.worktreeClobberIntercepts)")
+                }
+                if scorecard.repeatLargeReadIntercepts > 0 {
+                    parts.append("重读 \(scorecard.repeatLargeReadIntercepts)")
                 }
                 return parts.joined(separator: " · ")
             }
             if activeGuardCount > 0 {
-                return "等待首次拦截"
+                return "守护中 · 已开启 \(activeGuardCount) 项护栏"
             }
-            if totalOpp > 0 {
-                return "近 \(effectiveSelectedDays) 天发现 \(totalOpp) 处可拦截"
-            }
-            return "开启规则后自动拦截"
+            return "开启自动护栏后实时止损"
         }()
 
-        let middleColumn: (title: String, value: String, tint: Color, subtitle: String, tooltip: String?) = {
-            if card.totalIntercepts > 0 {
-                return (
-                    title: "预计省下等待",
-                    value: "约 \(formattedMinutes(card.estimatedSavedMinutes))",
-                    tint: PulsePalette.emerald,
-                    subtitle: "拦截冗余上下文 \(formatTokens(card.estimatedSavedTokens))",
-                    tooltip: "按已拦截的大文件读取体积与慢命令历史耗时折算"
-                )
-            }
-            if let hitPct = metrics.cacheHitPct {
-                if metrics.actionableWasteTokens > 0 {
-                    return (
-                        title: "可优化空间",
-                        value: "可省 \(formatTokens(metrics.actionableWasteTokens))",
-                        tint: PulsePalette.amber,
-                        subtitle: "来自减少返工与重复读",
-                        tooltip: "不含自然停顿导致的缓存过期重算，仅统计可通过规则或使用习惯减少的冗余消耗"
+        let stopLossColumn = ScorecardColumnModel(
+            title: "自动止损拦截",
+            value: "\(stopLossIntercepts) 次",
+            tone: stopLossIntercepts > 0 ? .positive : .neutral,
+            badgeTitle: nil,
+            badgeTone: nil,
+            subtitle: stopLossSubtitle,
+            tooltip: "统计全盘慢搜、交互挂死、死循环、凭据外发与并发踩踏等真实自动止损拦截次数"
+        )
+
+        let cacheValue: String
+        let cacheTone: ScorecardValueTone
+        if let cacheHitPct {
+            cacheValue = "命中 \(cacheHitPct)%"
+            cacheTone = cacheHitPct >= 70 ? .positive : .warning
+        } else {
+            cacheValue = "待统计"
+            cacheTone = .neutral
+        }
+        let cacheSubtitle = actionableWasteTokens > 0
+            ? "可优化 \(VigilSettingsFormat.tokens(actionableWasteTokens))"
+            : "近 \(max(1, selectedDays)) 天缓存稳定"
+        let cacheColumn = ScorecardColumnModel(
+            title: "缓存复用效率",
+            value: cacheValue,
+            tone: cacheTone,
+            badgeTitle: scorecard.coldCacheHandoffCount > 0 ? "换窗 \(scorecard.coldCacheHandoffCount) 次" : nil,
+            badgeTone: scorecard.coldCacheHandoffCount > 0 ? .positive : nil,
+            subtitle: cacheSubtitle,
+            tooltip: "输入缓存命中率 = 缓存读取 ÷（新输入 + 缓存读取 + 缓存写入）"
+        )
+
+        let contextColumn: ScorecardColumnModel = {
+            if let ablation {
+                if ablation.archivedCount > 0 {
+                    let sub = ablation.zombieCount > 0
+                        ? "仍有 \(ablation.zombieCount) 项闲置可清理"
+                        : "常驻 \(VigilSettingsFormat.tokens(ablation.totalAlwaysInPromptTokens))"
+                    return ScorecardColumnModel(
+                        title: "常驻上下文瘦身",
+                        value: "已归档 \(ablation.archivedCount) 项",
+                        tone: .positive,
+                        badgeTitle: nil,
+                        badgeTone: nil,
+                        subtitle: sub,
+                        tooltip: "统计常驻系统提示词中的规则与技能体积，以及可归档清理的闲置项"
                     )
                 }
-                return (
-                    title: "缓存复用正常",
-                    value: "缓存命中 \(hitPct)%",
-                    tint: hitPct >= 70 ? PulsePalette.emerald : PulsePalette.amber,
-                    subtitle: "近 \(effectiveSelectedDays) 天复用稳定",
-                    tooltip: "输入缓存命中率 = 缓存读取 ÷（新输入 + 缓存读取 + 缓存写入）"
+                if ablation.zombieCount > 0 {
+                    return ScorecardColumnModel(
+                        title: "常驻上下文瘦身",
+                        value: "可省 \(VigilSettingsFormat.tokens(ablation.zombieEstimatedTokens))",
+                        tone: .warning,
+                        badgeTitle: nil,
+                        badgeTone: nil,
+                        subtitle: "发现 \(ablation.zombieCount) 项闲置规则/技能",
+                        tooltip: "统计常驻系统提示词中的规则与技能体积，以及可归档清理的闲置项"
+                    )
+                }
+                return ScorecardColumnModel(
+                    title: "常驻上下文瘦身",
+                    value: "状态精简",
+                    tone: .positive,
+                    badgeTitle: nil,
+                    badgeTone: nil,
+                    subtitle: "常驻 \(VigilSettingsFormat.tokens(ablation.totalAlwaysInPromptTokens))",
+                    tooltip: "统计常驻系统提示词中的规则与技能体积，以及可归档清理的闲置项"
                 )
             }
-            return (
-                title: "预计省下等待",
-                value: "待统计",
-                tint: VigilSettingsTheme.rowTitle,
-                subtitle: "产生记录后自动计算",
-                tooltip: nil
+            return ScorecardColumnModel(
+                title: "常驻上下文瘦身",
+                value: "待扫描",
+                tone: .neutral,
+                badgeTitle: nil,
+                badgeTone: nil,
+                subtitle: "扫描闲置规则与技能",
+                tooltip: "统计常驻系统提示词中的规则与技能体积，以及可归档清理的闲置项"
             )
         }()
 
-        let savedReadValue: String = card.savedReadBytes > 0
-            ? formatBytes(card.savedReadBytes)
-            : "\(activeGuardCount)/3 规则启用"
-        let savedReadTint: Color = (card.savedReadBytes > 0 || activeGuardCount > 0)
-            ? PulsePalette.emerald
-            : VigilSettingsTheme.rowTitle
-        let savedReadSubtitle: String = card.savedReadBytes > 0
-            ? "拦截重复全文读取"
-            : "执行前直接拦截"
+        return ScorecardPresentation(
+            stopLoss: stopLossColumn,
+            cacheReuse: cacheColumn,
+            contextSlimming: contextColumn
+        )
+    }
+
+    private var scorecardSection: some View {
+        let metrics = panoramaMetrics
+        let presentation = Self.resolveScorecardPresentation(
+            scorecard: scorecard,
+            cacheHitPct: metrics.cacheHitPct,
+            actionableWasteTokens: metrics.actionableWasteTokens,
+            ablation: store.contextAblationSnapshot,
+            activeGuardCount: activeGuardCount,
+            selectedDays: effectiveSelectedDays
+        )
 
         return VigilSettingsSection("已节省资源", isFirst: true) {
             HStack(alignment: .top, spacing: 0) {
                 metricColumn(
-                    title: "已自动拦截",
-                    value: "\(card.totalIntercepts) 次",
-                    valueTint: PulsePalette.emerald,
-                    badge: card.coldCacheHandoffCount > 0 ? ("建议新建会话 \(card.coldCacheHandoffCount) 次", PulsePalette.emerald) : nil,
-                    subtitle: interceptSubtitle,
-                    tooltip: "包含自动拦截重复读取大文件、全目录慢搜命令与重复报错止损的总次数"
+                    title: presentation.stopLoss.title,
+                    value: presentation.stopLoss.value,
+                    valueTint: presentation.stopLoss.tone.color,
+                    badge: nil,
+                    subtitle: presentation.stopLoss.subtitle,
+                    tooltip: presentation.stopLoss.tooltip
                 )
 
                 verticalDivider
 
                 metricColumn(
-                    title: middleColumn.title,
-                    value: middleColumn.value,
-                    valueTint: middleColumn.tint,
-                    badge: nil,
-                    subtitle: middleColumn.subtitle,
-                    tooltip: middleColumn.tooltip
+                    title: presentation.cacheReuse.title,
+                    value: presentation.cacheReuse.value,
+                    valueTint: presentation.cacheReuse.tone.color,
+                    badge: presentation.cacheReuse.badgeTitle.map { ($0, (presentation.cacheReuse.badgeTone ?? .positive).color) },
+                    subtitle: presentation.cacheReuse.subtitle,
+                    tooltip: presentation.cacheReuse.tooltip
                 )
 
                 verticalDivider
 
                 metricColumn(
-                    title: "少读冗余文件",
-                    value: savedReadValue,
-                    valueTint: savedReadTint,
+                    title: presentation.contextSlimming.title,
+                    value: presentation.contextSlimming.value,
+                    valueTint: presentation.contextSlimming.tone.color,
                     badge: nil,
-                    subtitle: savedReadSubtitle,
-                    tooltip: "在工具执行前直接拦截，不改写系统提示词、不增加额外上下文负担"
+                    subtitle: presentation.contextSlimming.subtitle,
+                    tooltip: presentation.contextSlimming.tooltip
                 )
             }
             .padding(.vertical, 12)
@@ -548,7 +737,7 @@ struct CostAuditView: View {
 
                     VigilSoftTag(
                         title: Self.agentDisplayName(for: hit.agent),
-                        tint: AgentBrand(agentType: hit.agent).accentColor,
+                        tint: AgentBrand.accentColor(for: hit.agent),
                         fillOpacity: 0.14
                     )
 
@@ -590,7 +779,7 @@ struct CostAuditView: View {
         let totalCostTokens = metrics.inputTokens + metrics.outputTokens
         let costSuffix: String = {
             guard let cost = metrics.costUsd, cost > 0 else { return "" }
-            return "（约 $\(String(format: "%.2f", cost))）"
+            return "（约 \(formatCostUsd(cost))）"
         }()
         let wastedSuffix: String = {
             if metrics.actionableWasteTokens > 0 {
@@ -620,7 +809,7 @@ struct CostAuditView: View {
                         ForEach(agents) { row in
                             VigilFilterPill(
                                 title: Self.agentDisplayName(for: row.agent),
-                                dotColor: AgentBrand(agentType: row.agent).accentColor,
+                                dotColor: AgentBrand.accentColor(for: row.agent),
                                 isSelected: selectedAgentFilter == row.agent
                             ) {
                                 selectedAgentFilter = (selectedAgentFilter == row.agent) ? nil : row.agent
@@ -808,9 +997,16 @@ struct CostAuditView: View {
     private func newUsageSubtitle(inputTokens: Int, outputTokens: Int, costUsd: Double?) -> String {
         let ioText = "输入 \(formatTokens(inputTokens)) / 输出 \(formatTokens(outputTokens))"
         if let costUsd, costUsd > 0 {
-            return "约 $\(String(format: "%.2f", costUsd)) · \(ioText)"
+            return "约 \(formatCostUsd(costUsd)) · \(ioText)"
         }
         return ioText
+    }
+
+    private func formatCostUsd(_ cost: Double) -> String {
+        if cost < 0.05 {
+            return "<$0.1"
+        }
+        return String(format: "$%.1f", cost)
     }
 
     private func wasteSubtitle(affectedTaskCount: Int, primaryCause: String?) -> String {
@@ -835,7 +1031,7 @@ struct CostAuditView: View {
                             let fraction = CGFloat(item.usage) / CGFloat(grandTotal)
                             let barWidth = max(6, (proxy.size.width - CGFloat(max(0, items.count - 1)) * 2) * fraction)
                             RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                .fill(AgentBrand(agentType: item.row.agent).accentColor.opacity(0.86))
+                                .fill(AgentBrand.accentColor(for: item.row.agent).opacity(0.86))
                                 .frame(width: barWidth, height: 5)
                         }
                     }
@@ -848,7 +1044,7 @@ struct CostAuditView: View {
                     let pct = percentages[index]
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(AgentBrand(agentType: item.row.agent).accentColor)
+                            .fill(AgentBrand.accentColor(for: item.row.agent))
                             .frame(width: 6, height: 6)
                         Text("\(Self.agentDisplayName(for: item.row.agent)) \(pct)%")
                             .font(VigilSettingsTypography.captionMedium)
@@ -911,7 +1107,20 @@ struct CostAuditView: View {
     private func behaviorInsightRow(_ insight: BehaviorInsightCard) -> some View {
         let dotColor = severityColor(insight.severity)
         let extraClue = extractExtraEvidenceClue(from: insight.evidence)
-        let solvedByGuardrail = Self.guardrailInsightKinds.contains(insight.kind)
+        let actionState = Self.resolveActionState(
+            kind: insight.kind,
+            actionKind: insight.actionKind,
+            recommendedPlaybookId: insight.recommendedPlaybookId,
+            preventRunawayCommandEnabled: store.preventRunawayCommandEnabled,
+            coldCacheAlertEnabled: store.coldCacheAlertEnabled,
+            enabledPlaybookIds: enabledPlaybookIds
+        )
+        let resolvedSuggestion = Self.resolveSuggestionText(
+            kind: insight.kind,
+            rawText: insight.suggestion,
+            preventRunawayCommandEnabled: store.preventRunawayCommandEnabled,
+            coldCacheAlertEnabled: store.coldCacheAlertEnabled
+        )
 
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
@@ -943,19 +1152,34 @@ struct CostAuditView: View {
                         .monospacedDigit()
                     }
 
-                    if solvedByGuardrail {
+                    switch actionState {
+                    case .guardrailActive(let badgeTitle), .playbookActive(let badgeTitle):
                         VigilSoftTag(
-                            title: "可在「自动护栏」开启拦截",
+                            title: badgeTitle,
+                            tint: VigilSettingsTheme.rowDescription,
+                            fillOpacity: 0.08
+                        )
+                    case .enableGuardrail(let title):
+                        VigilSoftTag(
+                            title: title,
                             tint: PulsePalette.emerald,
                             fillOpacity: 0.14
                         )
+                    case .enablePlaybook(_, let title):
+                        VigilSoftTag(
+                            title: title,
+                            tint: PulsePalette.sky,
+                            fillOpacity: 0.14
+                        )
+                    case .distillAsset, .none:
+                        EmptyView()
                     }
 
                     Spacer(minLength: 0)
                 }
 
-                if !insight.suggestion.isEmpty {
-                    Text(sanitizeJargon(insight.suggestion))
+                if !resolvedSuggestion.isEmpty {
+                    Text(sanitizeJargon(resolvedSuggestion))
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
                         .lineSpacing(3)
@@ -1449,7 +1673,24 @@ struct CostAuditView: View {
     }
 
     private func findingDetailRow(_ finding: CostWasteFinding) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        let actionState = Self.resolveActionState(
+            kind: finding.kind,
+            actionKind: finding.actionKind,
+            recommendedPlaybookId: finding.recommendedPlaybookId,
+            preventRunawayCommandEnabled: store.preventRunawayCommandEnabled,
+            coldCacheAlertEnabled: store.coldCacheAlertEnabled,
+            enabledPlaybookIds: enabledPlaybookIds
+        )
+        let resolvedTip = nonEmpty(finding.habitTip).map {
+            Self.resolveSuggestionText(
+                kind: finding.kind,
+                rawText: $0,
+                preventRunawayCommandEnabled: store.preventRunawayCommandEnabled,
+                coldCacheAlertEnabled: store.coldCacheAlertEnabled
+            )
+        }
+
+        return HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Circle()
@@ -1476,7 +1717,7 @@ struct CostAuditView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let tip = nonEmpty(finding.habitTip) {
+                if let tip = resolvedTip, !tip.isEmpty {
                     Text("优化建议：\(sanitizeJargon(tip))")
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(PulsePalette.emerald.opacity(0.90))
@@ -1486,13 +1727,32 @@ struct CostAuditView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if Self.guardrailInsightKinds.contains(finding.kind) {
+            switch actionState {
+            case .enableGuardrail(let title):
+                VigilActionButton(
+                    title: title,
+                    icon: "shield",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    navigation.selectRulesSubtab(.autoGuards)
+                }
+            case .guardrailActive(let badgeTitle), .playbookActive(let badgeTitle):
                 VigilSoftTag(
-                    title: "可在「自动护栏」开启拦截",
-                    tint: PulsePalette.emerald,
-                    fillOpacity: 0.14
+                    title: badgeTitle,
+                    tint: VigilSettingsTheme.rowDescription,
+                    fillOpacity: 0.08
                 )
-            } else if finding.actionKind == "distill_asset" {
+            case .enablePlaybook(let playbookId, let title):
+                VigilActionButton(
+                    title: title,
+                    icon: "list.bullet.rectangle",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    navigation.focusPlaybook(playbookId)
+                }
+            case .distillAsset:
                 VigilActionButton(
                     title: "去经验提取",
                     icon: "square.stack.3d.up",
@@ -1501,6 +1761,8 @@ struct CostAuditView: View {
                 ) {
                     navigation.openExperienceDistill()
                 }
+            case .none:
+                EmptyView()
             }
         }
     }
@@ -1783,22 +2045,6 @@ struct CostAuditView: View {
             return String(format: "%.1f KB", Double(bytes) / 1024.0)
         }
         return "\(bytes) B"
-    }
-
-    private func formattedMinutes(_ minutes: Double) -> String {
-        guard minutes > 0 else { return "0 分钟" }
-        if minutes < 1 {
-            let secs = max(1, Int((minutes * 60).rounded()))
-            return "\(secs) 秒"
-        }
-        if minutes < 60 {
-            let rounded = (minutes * 10).rounded() / 10
-            if abs(rounded - rounded.rounded()) < 0.05 {
-                return "\(Int(rounded.rounded())) 分钟"
-            }
-            return String(format: "%.1f 分钟", rounded)
-        }
-        return String(format: "%.1f 小时", minutes / 60.0)
     }
 
     private func formatDurationMs(_ ms: Double) -> String {

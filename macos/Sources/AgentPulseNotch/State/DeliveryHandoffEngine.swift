@@ -2671,6 +2671,39 @@ public enum ApprovalGitDiffInspector {
 
 public enum CompletionPeekFormatter {
     public static func formatSubtitle(wave: WorkWave) -> String {
+        // 最高优先级：卡住 / 异常中断 / 红色告警绝不可伪装成「已完成」
+        let isStalledWave = wave.activeGuardrail?.code == "stalled"
+            || wave.workers.contains(where: { $0.liveState == .stalled })
+        if isStalledWave {
+            let reason = firstNonEmpty(
+                wave.activeGuardrail?.reason,
+                wave.activeAlertBanner,
+                wave.steeringGuidance?.headline
+            )
+            return reason.map { "卡住 · \($0)" } ?? "命令卡住 · 需切回窗口介入"
+        }
+
+        let isAbortedWave = wave.workers.contains(where: { $0.liveState == .aborted })
+        if isAbortedWave {
+            let reason = firstNonEmpty(
+                wave.activeGuardrail?.reason,
+                wave.activeAlertBanner,
+                wave.steeringGuidance?.headline
+            )
+            return reason.map { "已中断 · \($0)" } ?? "任务异常中断"
+        }
+
+        let isRedAlertWave = wave.health == .alert
+            || wave.activeGuardrail?.severity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "red"
+        if isRedAlertWave && wave.deliveryReceipt == nil {
+            let reason = firstNonEmpty(
+                wave.activeGuardrail?.reason,
+                wave.activeAlertBanner,
+                wave.steeringGuidance?.headline
+            )
+            return reason ?? "运行告警 · 需介入"
+        }
+
         let changes = wave.codeChanges ?? []
         let fileCount: Int
         let totalAdded: Int
@@ -2755,6 +2788,20 @@ public enum CompletionPeekFormatter {
             return "\(leftSegment) · \(rightSegment)"
         }
         return leftSegment ?? rightSegment
+    }
+
+    private static func firstNonEmpty(_ candidates: String?...) -> String? {
+        for raw in candidates {
+            if let raw {
+                let trimmed = raw
+                    .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return trimmed
+                }
+            }
+        }
+        return nil
     }
 
     private static func passedVerifySummary(from wave: WorkWave) -> String? {
@@ -2944,12 +2991,21 @@ public enum WaveTelemetryFormatter {
         if clamped < 1_000_000 {
             return String(format: "%.1fK tok", locale: posixLocale, Double(clamped) / 1_000.0)
         }
-        return String(format: "%.2fM tok", locale: posixLocale, Double(clamped) / 1_000_000.0)
+        if clamped < 1_000_000_000 {
+            return String(format: "%.1fM tok", locale: posixLocale, Double(clamped) / 1_000_000.0)
+        }
+        return String(format: "%.1fB tok", locale: posixLocale, Double(clamped) / 1_000_000_000.0)
     }
 
     /// 紧凑无小数数字标签（供安静数字油表 `380K/512K (74%)` 使用）。
     public static func compactWindowTokenCount(_ totalTokens: Int) -> String {
         let clamped = max(0, totalTokens)
+        if clamped >= 1_000_000_000 {
+            if clamped % 1_000_000_000 == 0 {
+                return "\(clamped / 1_000_000_000)B"
+            }
+            return String(format: "%.1fB", locale: posixLocale, Double(clamped) / 1_000_000_000.0)
+        }
         if clamped >= 1_000_000 {
             if clamped % 1_000_000 == 0 {
                 return "\(clamped / 1_000_000)M"
@@ -2980,8 +3036,8 @@ public enum WaveTelemetryFormatter {
     }
 
     public static func compactCostLabel(_ usd: Double?) -> String? {
-        guard let usd, usd.isFinite, usd >= 0.01 else { return nil }
-        return "~$" + String(format: "%.2f", locale: posixLocale, usd)
+        guard let usd, usd.isFinite, usd >= 0.05 else { return nil }
+        return "~$" + String(format: "%.1f", locale: posixLocale, usd)
     }
 
     public static func compactSummary(_ telemetry: WaveLiveTelemetry, includeCost: Bool = true) -> String? {

@@ -58,6 +58,7 @@ const NEWLINE = 0x0a;
  */
 const USER_QUESTION_TOOLS: ReadonlySet<string> = new Set(['ask_question', 'ask_user']);
 const WAITING_ANSWER_DETAIL = '等待你回答问题';
+const COMPACTING_DETAIL = '压缩上下文';
 
 function isUserQuestionTool(toolName: string): boolean {
   return USER_QUESTION_TOOLS.has(toolName.trim().toLowerCase());
@@ -556,9 +557,16 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
             ? 'waiting_user'
             : cursor.parser.pendingToolCount > 0
               ? 'executing_tool'
-              : 'thinking'
+              : cursor.parser.isCompacting
+                ? 'compacting'
+                : 'thinking'
           : 'idle'
         : undefined;
+    // 仅在全量回放已空闲会话、或刚从 compacting 切回空闲时清理挂起压缩态；
+    // 避免 `/compact` 刚写入 transcript 但 DB 晚一拍切 RUNNING 时被误清。
+    if (desired === 'idle' && (reset || cursor.lastLifecycleState === 'compacting')) {
+      cursor.parser.clearPendingCompaction();
+    }
 
     // 一批最多只发 **一条** lifecycle，且它必定代表最后生效的状态：
     // 否则 update_focus 的 thinking 会把 executing_tool 盖掉，下游 liveState 就失真了。
@@ -575,9 +583,11 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
           ? WAITING_ANSWER_DETAIL
           : lifecycleState === 'executing_tool' && pendingTools.length > 0
             ? pendingTools.join(', ')
-            : lifecycleState === 'idle'
-              ? 'AGY 空闲'
-              : undefined);
+            : lifecycleState === 'compacting'
+              ? COMPACTING_DETAIL
+              : lifecycleState === 'idle'
+                ? 'AGY 空闲'
+                : undefined);
       // 首次回放的 idle / 历史 focus / 同态补发用日志真实时间戳，避免把卡住的会话刷成「刚刚活跃」。
       const ts =
         desired === undefined && focus !== undefined

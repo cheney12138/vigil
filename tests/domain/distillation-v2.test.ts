@@ -35,8 +35,8 @@ describe('distillation v2 — policy config & command fingerprints', () => {
     expect(DEFAULT_DISTILL_POLICY_CONFIG.strictness).toBe('strict');
     expect(DEFAULT_DISTILL_POLICY_CONFIG.idleSemanticBudgetPerDay).toBe(0);
     expect(DEFAULT_DISTILL_POLICY_CONFIG.autoDeliveryContractsEnabled).toBe(false);
-    expect(DEFAULT_DISTILL_POLICY_CONFIG.autoL2ScriptsEnabled).toBe(true);
-    expect(DEFAULT_DISTILL_POLICY_CONFIG.enabledDetectors.workflow_skill).toBe(true);
+    expect(DEFAULT_DISTILL_POLICY_CONFIG.autoL2ScriptsEnabled).toBe(false);
+    expect(DEFAULT_DISTILL_POLICY_CONFIG.enabledDetectors.workflow_skill).toBe(false);
     expect(ALL_ATOM_DETECTOR_IDS).toHaveLength(6);
 
     const norm = normalizeDistillPolicyConfig({
@@ -45,12 +45,15 @@ describe('distillation v2 — policy config & command fingerprints', () => {
       enabledDetectors: {
         ...DEFAULT_DISTILL_POLICY_CONFIG.enabledDetectors,
         semantic_correction: false,
+        workflow_skill: true,
       },
     });
     expect(norm.strictness).toBe('standard');
     expect(norm.idleSemanticBudgetPerDay).toBe(0);
     expect(norm.enabledDetectors.semantic_correction).toBe(false);
     expect(norm.enabledDetectors.approval_reject_exact).toBe(true);
+    expect(norm.enabledDetectors.workflow_skill).toBe(true);
+    expect(norm.autoL2ScriptsEnabled).toBe(true);
   });
 
   it('builds exact command fingerprints without truncating to first 2 generic words', () => {
@@ -943,5 +946,77 @@ describe('distillation v2 — Wave 1 gates, live flow & policy store persistence
     expect(reloaded.getPolicy().idleSemanticBudgetPerDay).toBe(15);
     expect(reloaded.getIdleBudgetStatus(true, NOW).manualDefaultMigratedNotice).toBe(false);
     expect(reloaded.getIdleBudgetStatus(true, NOW).lastRunModel).toBe('gpt-4o-mini');
+  });
+
+  it('defaults workflow_skill and autoL2ScriptsEnabled to false, migrates legacy true -> false once, and preserves manual re-enable', () => {
+    const root = mkdtempSync(join(tmpdir(), 'vigil-workflow-default-disabled-'));
+    tempDirs.push(root);
+    const agentpulseDir = join(root, '.agentpulse');
+    mkdirSync(agentpulseDir, { recursive: true });
+
+    // 1) Fresh store defaults workflow_skill & autoL2ScriptsEnabled to false
+    const freshStore = new DistillPolicyStore({
+      filePath: join(agentpulseDir, 'fresh-policy.json'),
+      homeDir: root,
+      now: () => NOW,
+    });
+    expect(freshStore.getPolicy().enabledDetectors.workflow_skill).toBe(false);
+    expect(freshStore.getPolicy().autoL2ScriptsEnabled).toBe(false);
+    expect(freshStore.getState().workflowSkillDefaultDisabledMigrated).toBe(true);
+
+    // 2) Legacy persisted file with workflowSkillDefaultMigrated=true & workflow_skill=true migrates once back to false
+    const legacyPath = join(agentpulseDir, 'legacy-workflow-policy.json');
+    writeFileSync(
+      legacyPath,
+      JSON.stringify({
+        policy: {
+          ...DEFAULT_DISTILL_POLICY_CONFIG,
+          autoL2ScriptsEnabled: true,
+          enabledDetectors: {
+            ...DEFAULT_DISTILL_POLICY_CONFIG.enabledDetectors,
+            workflow_skill: true,
+          },
+        },
+        migrationNoticeDismissed: true,
+        migrationFilteredCount: 0,
+        migrationPreservedActiveCount: 0,
+        manualDefaultMigrated: true,
+        workflowSkillDefaultMigrated: true,
+        rescuedFingerprints: [],
+        dismissedMemories: [],
+        dismissedLivePromptIds: [],
+        idleBudget: { dateKey: '2026-01-01', usedToday: 0 },
+        semanticVerdictCache: {},
+      }),
+      'utf8',
+    );
+
+    const migratedStore = new DistillPolicyStore({
+      filePath: legacyPath,
+      homeDir: root,
+      now: () => NOW,
+    });
+    expect(migratedStore.getPolicy().enabledDetectors.workflow_skill).toBe(false);
+    expect(migratedStore.getPolicy().autoL2ScriptsEnabled).toBe(false);
+    expect(migratedStore.getState().workflowSkillDefaultDisabledMigrated).toBe(true);
+
+    // 3) User explicitly re-enables workflow_skill -> persisted and preserved on reload
+    migratedStore.updatePolicy({
+      enabledDetectors: {
+        ...migratedStore.getPolicy().enabledDetectors,
+        workflow_skill: true,
+      },
+    });
+    expect(migratedStore.getPolicy().enabledDetectors.workflow_skill).toBe(true);
+    expect(migratedStore.getPolicy().autoL2ScriptsEnabled).toBe(true);
+
+    const reloaded = new DistillPolicyStore({
+      filePath: legacyPath,
+      homeDir: root,
+      now: () => NOW,
+    });
+    expect(reloaded.getPolicy().enabledDetectors.workflow_skill).toBe(true);
+    expect(reloaded.getPolicy().autoL2ScriptsEnabled).toBe(true);
+    expect(reloaded.getState().workflowSkillDefaultDisabledMigrated).toBe(true);
   });
 });

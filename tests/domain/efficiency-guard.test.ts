@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  HEAVY_DIR_NAMES,
+  analyzeInteractiveHangCommand,
   analyzeRunawayShellCommand,
   evaluateErrorLoopBeforeRun,
   evaluateRepeatLargeReadLedger,
@@ -377,5 +379,229 @@ describe('evaluateErrorLoopBeforeRun & recordErrorLoopOutcome', () => {
         nowMs: BASE_TS + 6 * 60_000,
       }).decision,
     ).toBe('allow');
+  });
+});
+
+describe('efficiency_runaway_search 校准（重目录精准判断与文案修正）', () => {
+  it('导出完整 HEAVY_DIR_NAMES 且识别 target / .build / DerivedData / dist / vendor / .venv 等排除参数', () => {
+    expect(HEAVY_DIR_NAMES).toEqual(
+      expect.arrayContaining([
+        'node_modules',
+        '.git',
+        'target',
+        'DerivedData',
+        '.build',
+        'dist',
+        'build',
+        'vendor',
+        '.venv',
+        'venv',
+        '__pycache__',
+        '.next',
+        'Pods',
+      ]),
+    );
+
+    expect(analyzeRunawayShellCommand("find . -not -path '*/target/*' -name '*.rs'")).toBeUndefined();
+    expect(analyzeRunawayShellCommand("find . ! -path '*/.build/*' -name '*.swift'")).toBeUndefined();
+    expect(analyzeRunawayShellCommand("find . -not -path '*/DerivedData/*'")).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn --exclude-dir=target foo .')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn --exclude-dir=.build foo .')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn foo .', { hasLargeDirs: false })).toBeUndefined();
+  });
+
+  it('放行单文件、浅层单层通配符与单包 node_modules 定向路径，仍拦顶层重目录并给出 rg -u 提示', () => {
+    expect(analyzeRunawayShellCommand('find macos/Sources/foo.swift')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn foo src/*.ts')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('find macos/Sources/*.swift')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('find node_modules/vitest -name "*.js"')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn foo node_modules/@agentpulse/policy/src')).toBeUndefined();
+
+    const nmFinding = analyzeRunawayShellCommand('find node_modules -name "*.js"');
+    expect(nmFinding?.kind).toBe('runaway_find');
+    expect(nmFinding?.reason).toContain('rg -u');
+    expectNoBannedJargon(nmFinding?.reason);
+
+    const buildFinding = analyzeRunawayShellCommand('grep -rn foo .build');
+    expect(buildFinding?.kind).toBe('runaway_grep');
+    expect(buildFinding?.reason).toContain('rg -u');
+    expectNoBannedJargon(buildFinding?.reason);
+
+    // node_modules/@types 仍是整个 scope 目录，不算单包
+    expect(analyzeRunawayShellCommand('find node_modules/@types -name "*.d.ts"')?.kind).toBe('runaway_find');
+  });
+
+  it('支持 hasHeavyDirInTarget 逐目标物理校验与 cd <dir> effectiveRelativeCwd 追踪', () => {
+    const sawCalls: Array<{ targetRoot: string; effectiveRelativeCwd: string | undefined }> = [];
+    const hasHeavyDirInTarget = (targetRoot: string, effectiveRelativeCwd?: string): boolean => {
+      sawCalls.push({ targetRoot, effectiveRelativeCwd });
+      if (targetRoot === '.' && effectiveRelativeCwd === undefined) return true;
+      return false;
+    };
+
+    expect(analyzeRunawayShellCommand('find src -type f', { hasHeavyDirInTarget })).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn foo macos/Sources', { hasHeavyDirInTarget })).toBeUndefined();
+    expect(
+      analyzeRunawayShellCommand('cd macos/Sources && find . -type f', { hasHeavyDirInTarget }),
+    ).toBeUndefined();
+    expect(sawCalls).toContainEqual({ targetRoot: '.', effectiveRelativeCwd: 'macos/Sources' });
+
+    const rootFinding = analyzeRunawayShellCommand('find . -type f', { hasHeavyDirInTarget });
+    expect(rootFinding?.kind).toBe('runaway_find');
+  });
+});
+
+describe('analyzeInteractiveHangCommand（Watch / 流式日志 / 裸 REPL 防挂死）', () => {
+  it('拦截默认 Watch 模式 vitest 与显式 --watch/--watchAll，放行单次运行与后台命令', () => {
+    const blockedWatch = [
+      'vitest',
+      'npx vitest',
+      'pnpm vitest',
+      'pnpm exec vitest',
+      'yarn vitest',
+      'bunx vitest',
+      'npm exec -- vitest',
+      './node_modules/.bin/vitest',
+      'npx vitest --watch',
+      'jest --watch',
+      'jest --watchAll',
+      'tsc --watch',
+      'tsc -w',
+      'vite --watch',
+      'webpack --watch',
+      'esbuild src/index.ts --watch',
+      'rollup -c -w',
+      'nodemon server.js',
+      'tsx watch src/index.ts',
+      'cargo watch -x test',
+    ];
+    for (const cmd of blockedWatch) {
+      const hit = analyzeInteractiveHangCommand(cmd);
+      expect(hit, cmd).toBeDefined();
+      expect(hit?.kind).toBe('interactive_hang');
+      expect(hit?.ruleId).toBe('efficiency_interactive_hang');
+      expectNoBannedJargon(hit?.reason);
+    }
+
+    const allowedWatch = [
+      'npx vitest run',
+      'vitest --run',
+      'vitest bench',
+      'vitest list',
+      'vitest typecheck',
+      'vitest related src/foo.ts',
+      'vitest --version',
+      'vitest -v',
+      'vitest --help',
+      'vitest -h',
+      'CI=1 npx vitest',
+      'CI=true pnpm vitest',
+      'VITEST_RUN=1 yarn vitest',
+      'npx vitest --watch=false',
+      'npx vitest --no-watch',
+      'jest --watch=false',
+      'jest --watchAll=false',
+      'jest -w 4',
+      'npx vitest &',
+      'nohup npx vitest',
+      'timeout 30 npx vitest',
+      'gtimeout 30s npx vitest',
+      'tmux new-session -d "npx vitest"',
+      'screen -dmS test npx vitest',
+    ];
+    for (const cmd of allowedWatch) {
+      expect(analyzeInteractiveHangCommand(cmd), cmd).toBeUndefined();
+    }
+
+    expect(analyzeInteractiveHangCommand('npx vitest', { isBackground: true })).toBeUndefined();
+  });
+
+  it('拦截流式日志跟踪 tail -f / kubectl logs -f / docker logs -f / journalctl -f，放行一次性读取', () => {
+    const blockedLogs = [
+      'tail -f app.log',
+      'tail -F app.log',
+      'tail --follow app.log',
+      'tail -fn 100 app.log',
+      'tail -nf 50 app.log',
+      'tail -f100 app.log',
+      'kubectl logs -f my-pod',
+      'kubectl -n default logs my-pod --follow',
+      'docker logs -f my-container',
+      'podman logs --follow my-container',
+      'journalctl -f',
+      'journalctl -u nginx --follow',
+    ];
+    for (const cmd of blockedLogs) {
+      const hit = analyzeInteractiveHangCommand(cmd);
+      expect(hit, cmd).toBeDefined();
+      expect(hit?.kind).toBe('interactive_hang');
+      expect(hit?.ruleId).toBe('efficiency_interactive_hang');
+    }
+
+    const allowedLogs = [
+      'tail -n 100 app.log',
+      'kubectl logs --tail=100 my-pod',
+      'docker logs --tail 50 my-container',
+      'journalctl -n 100 --no-pager',
+      'tail -f app.log &',
+      'timeout 5 tail -f app.log',
+      'echo "tail -f app.log"',
+    ];
+    for (const cmd of allowedLogs) {
+      expect(analyzeInteractiveHangCommand(cmd), cmd).toBeUndefined();
+    }
+  });
+
+  it('拦截裸交互式 REPL，放行管道输入、重定向、执行参数与完整 sqlite3/redis-cli 命令', () => {
+    const blockedRepls = [
+      'python',
+      'python3',
+      'python3 2>/dev/null',
+      'node',
+      'irb',
+      'psql',
+      'psql mydb',
+      'mysql -u root',
+      'redis-cli',
+      'redis-cli -h 127.0.0.1 -p 6379 -n 0 -a secret',
+      'sqlite3',
+      'sqlite3 dev.db',
+      'mongo',
+      'mongosh',
+      'mongosh mongodb://localhost:27017/app',
+    ];
+    for (const cmd of blockedRepls) {
+      const hit = analyzeInteractiveHangCommand(cmd);
+      expect(hit, cmd).toBeDefined();
+      expect(hit?.kind).toBe('interactive_hang');
+      expect(hit?.ruleId).toBe('efficiency_interactive_hang');
+    }
+
+    const allowedRepls = [
+      'echo "print(1)" | python3',
+      'python3 < script.py',
+      "python3 - <<'EOF'\nprint(1)\nEOF",
+      'node <<< "console.log(1)"',
+      'python3 -c "print(1)"',
+      'python3 -m pytest',
+      'python3 scripts/check.py',
+      'node -e "console.log(1)"',
+      'node -p "1+1"',
+      'node dist/index.js',
+      'irb -e "puts 1"',
+      'irb script.rb',
+      'sqlite3 dev.db "SELECT 1"',
+      'sqlite3 dev.db < schema.sql',
+      'redis-cli PING',
+      'redis-cli -h 127.0.0.1 -p 6379 GET foo',
+      'psql mydb -c "SELECT 1"',
+      'psql -f init.sql',
+      'mysql -u root -e "SHOW DATABASES;"',
+      'mongosh --eval "db.runCommand({ ping: 1 })"',
+      'mongosh seed.js',
+    ];
+    for (const cmd of allowedRepls) {
+      expect(analyzeInteractiveHangCommand(cmd), cmd).toBeUndefined();
+    }
   });
 });

@@ -8,7 +8,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { UnixSocketClient } from '../../src/adapters/ipc/unix-socket-client.js';
 import { UnixSocketServer } from '../../src/adapters/ipc/unix-socket-server.js';
-import { listExecutableSkillsSync } from '../../src/adapters/managed-artifacts/fs-executable-skill-store.js';
+import {
+  listExecutableSkillsSync,
+  listProjectExecutableSkillsSync,
+} from '../../src/adapters/managed-artifacts/fs-executable-skill-store.js';
 import { vigilProjectPolicyPath } from '../../src/adapters/managed-artifacts/paths.js';
 import { SqliteAssetWorkbenchAdapter } from '../../src/adapters/smartflow/asset-workbench.js';
 import { DistillPolicyStore } from '../../src/adapters/smartflow/distill-policy-store.js';
@@ -272,6 +275,7 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
       traceDbPath: dbPath,
     });
     policyStore.markV2MigrationCompleted({ filteredCount: 0, preservedActiveCount: 0 });
+    policyStore.updatePolicy({ autoL2ScriptsEnabled: true });
 
     const workbench = new SqliteAssetWorkbenchAdapter({
       dbPath,
@@ -314,8 +318,11 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
     const skill = installedSkills[0]!;
     expect(skill.fileScopes).toEqual(['macos/**', 'src/**']);
     expect(skill.deliveryGateEnabled).toBe(false);
-    expect(existsSync(path.join(repoDir, '.agents', 'skills', skill.skillName))).toBe(true);
-    expect(existsSync(path.join(repoDir, '.claude', 'skills', skill.skillName))).toBe(true);
+    expect(existsSync(path.join(repoDir, '.agents'))).toBe(false);
+    expect(existsSync(path.join(repoDir, '.claude', 'skills', skill.skillName))).toBe(false);
+    expect(
+      listProjectExecutableSkillsSync(repoDir, { homeDir: home, vigilRoot }).map((s) => s.slug),
+    ).toEqual([skill.slug]);
 
     // Step 5 (before escalating): simulate 2 skill_runtime bypass hits -> status violated + upgrade_to_l3
     const dbHits = new DatabaseSync(dbPath);
@@ -348,7 +355,7 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
       ),
     ).toHaveLength(2);
 
-    // Step 2: escalate_l3_gate -> delivery_gate: true + private rules.json deliveryContracts
+    // Step 2: escalate_l3_gate -> sets delivery_gate: true on SKILL.md without writing rules.json deliveryContracts
     const runShBefore = await readFile(skill.scriptPath, 'utf8');
     const escRes = workbench.evolveSkillAsset(mergedCand.id, 'escalate_l3_gate');
     expect(escRes.ok).toBe(true);
@@ -359,19 +366,7 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
     expect(skillMdAfterEsc).toContain('delivery_gate: true');
 
     const privateRulesPath = vigilProjectPolicyPath(repoDir, { homeDir: home, vigilRoot });
-    expect(existsSync(privateRulesPath)).toBe(true);
-    const rulesJsonAfterEsc = JSON.parse(await readFile(privateRulesPath, 'utf8')) as {
-      deliveryContracts: Array<{
-        id: string;
-        whenModified: string[];
-        requireVerify: string[];
-        assetId?: string;
-      }>;
-    };
-    expect(rulesJsonAfterEsc.deliveryContracts).toHaveLength(1);
-    expect(rulesJsonAfterEsc.deliveryContracts[0]?.id).toBe(`skill-gate:${skill.slug}`);
-    expect(rulesJsonAfterEsc.deliveryContracts[0]?.whenModified).toEqual(['macos/**', 'src/**']);
-    expect(rulesJsonAfterEsc.deliveryContracts[0]?.assetId).toBe(mergedCand.id);
+    expect(existsSync(privateRulesPath)).toBe(false);
 
     // Add a delivery_contract hit to verify gateBlockCount
     const dbGateHit = new DatabaseSync(dbPath);
@@ -395,7 +390,25 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
     expect(activeAfterEsc?.gateBlockCount).toBe(1);
     expect(activeAfterEsc?.status).toBe('effective');
 
-    // Step 3: revoke_l3_gate -> clears gate, removes deliveryContract, keeps script
+    // Step 3: revoke_l3_gate -> clears gate, cleans any legacy deliveryContract, keeps script
+    await mkdir(path.dirname(privateRulesPath), { recursive: true });
+    await writeFile(
+      privateRulesPath,
+      JSON.stringify({
+        version: 1,
+        commandGuards: [],
+        codeRules: [],
+        deliveryContracts: [
+          {
+            id: `skill-gate:${skill.slug}`,
+            whenModified: ['macos/**'],
+            requireVerify: ['npm run typecheck'],
+            assetId: mergedCand.id,
+          },
+        ],
+      }),
+      'utf8',
+    );
     const revRes = workbench.evolveSkillAsset(mergedCand.id, 'revoke_l3_gate');
     expect(revRes.ok).toBe(true);
     expect(revRes.message).toContain('提交前必跑验收');
@@ -406,12 +419,29 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
     };
     expect(rulesJsonAfterRev.deliveryContracts).toHaveLength(0);
 
-    // Re-escalate once more before disabling to verify disableActiveAsset cleans up active L3 gate + skill carrier too
+    // Re-escalate when legacy skill-gate exists -> enables gate and strips legacy deliveryContract
+    await writeFile(
+      privateRulesPath,
+      JSON.stringify({
+        version: 1,
+        commandGuards: [],
+        codeRules: [],
+        deliveryContracts: [
+          {
+            id: `skill-gate:${skill.slug}`,
+            whenModified: ['macos/**'],
+            requireVerify: ['npm run typecheck'],
+            assetId: mergedCand.id,
+          },
+        ],
+      }),
+      'utf8',
+    );
     expect(workbench.evolveSkillAsset(mergedCand.id, 'escalate_l3_gate').ok).toBe(true);
     const rulesJsonAfterReEsc = JSON.parse(await readFile(privateRulesPath, 'utf8')) as {
       deliveryContracts: unknown[];
     };
-    expect(rulesJsonAfterReEsc.deliveryContracts).toHaveLength(1);
+    expect(rulesJsonAfterReEsc.deliveryContracts).toHaveLength(0);
 
     // Step 4: disableActiveAsset -> uninstalls skill & symlinks, cleans active L3 gate, archives L2 as disabled_by_user
     const disableRes = workbench.disableActiveAsset(mergedCand.id);
@@ -491,6 +521,7 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
       traceDbPath: dbPath,
     });
     policyStore.markV2MigrationCompleted({ filteredCount: 0, preservedActiveCount: 0 });
+    policyStore.updatePolicy({ autoL2ScriptsEnabled: true });
 
     const workbench = new SqliteAssetWorkbenchAdapter({
       dbPath,
@@ -556,9 +587,31 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
     expect(updateMsg.distilledObservability?.activeRules[0]?.deliveryGateEnabled).toBe(true);
 
     const privateRulesPath = vigilProjectPolicyPath(repoDir, { homeDir: home, vigilRoot });
-    expect(existsSync(privateRulesPath)).toBe(true);
+    expect(existsSync(privateRulesPath)).toBe(false);
 
-    // Disable active L2 skill directly -> must also clean up skill-gate deliveryContract
+    // Pre-seed a legacy skill-gate contract to confirm disableActiveAsset still cleans legacy entries
+    const activeSkills = listExecutableSkillsSync({ homeDir: home, vigilRoot });
+    const ipcSkillSlug = activeSkills[0]!.slug;
+    await mkdir(path.dirname(privateRulesPath), { recursive: true });
+    await writeFile(
+      privateRulesPath,
+      JSON.stringify({
+        version: 1,
+        commandGuards: [],
+        codeRules: [],
+        deliveryContracts: [
+          {
+            id: `skill-gate:${ipcSkillSlug}`,
+            whenModified: ['src/**'],
+            requireVerify: ['npm run typecheck'],
+            assetId: cand!.id,
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    // Disable active L2 skill directly -> must also clean up legacy skill-gate deliveryContract
     const disableRes = workbench.disableActiveAsset(cand!.id);
     expect(disableRes.ok).toBe(true);
     const rulesAfterDisable = JSON.parse(await readFile(privateRulesPath, 'utf8')) as {
@@ -617,6 +670,7 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
       traceDbPath: dbPath,
     });
     policyStore.markV2MigrationCompleted({ filteredCount: 0, preservedActiveCount: 0 });
+    policyStore.updatePolicy({ autoL2ScriptsEnabled: true });
 
     const workbench = new SqliteAssetWorkbenchAdapter({
       dbPath,
@@ -709,6 +763,7 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
       traceDbPath: dbPath,
     });
     policyStore.markV2MigrationCompleted({ filteredCount: 0, preservedActiveCount: 0 });
+    policyStore.updatePolicy({ autoL2ScriptsEnabled: true });
 
     const workbench = new SqliteAssetWorkbenchAdapter({
       dbPath,

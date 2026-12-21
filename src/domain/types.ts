@@ -85,6 +85,8 @@ export interface AssistantNoteFact extends FactBase {
   readonly responseDurationMs?: number;
   /** Whether `ts` marks the start or completion of the LLM step (defaults to `'end'`). */
   readonly timestampAnchor?: 'start' | 'end';
+  /** True when the adapter did not capture assistant message content (e.g. privacy-redacted OTLP telemetry), so empty `text` must not be misclassified as an empty LLM response. */
+  readonly contentRedacted?: boolean;
 }
 
 export interface ActionStartedFact extends FactBase {
@@ -710,10 +712,68 @@ export interface SilentRiskFinding {
   readonly snippet?: string;
 }
 
+export type ExportedContractChangeKind =
+  | 'symbol_removed'
+  | 'required_param_added'
+  | 'param_count_changed'
+  | 'member_removed'
+  | 'member_made_required';
+
+/** Breaking exported symbol/signature change extracted via 0-LLM AST diff (M10.2). */
+export interface ExportedContractChange {
+  readonly filePath: string;
+  readonly symbolName: string;
+  readonly kind: ExportedContractChangeKind;
+  /** Concise human-readable signature delta, e.g. `fetchUser(id) → fetchUser(id, opts)`. */
+  readonly signatureDelta: string;
+  readonly line?: number;
+  readonly memberName?: string;
+  readonly oldMinParams?: number;
+  readonly newMinParams?: number;
+  readonly oldMaxParams?: number;
+  readonly newMaxParams?: number;
+}
+
+/** Consumer-side symbol import/call/member reference extracted via 0-LLM static scan (M10.2). */
+export interface SymbolReferenceRecord {
+  readonly filePath: string;
+  readonly symbolName: string;
+  readonly memberName?: string;
+  readonly callArgCount?: number;
+  readonly importSpecifier?: string;
+  readonly line?: number;
+}
+
+/** Cross-worktree or cross-agent breaking interface contract conflict detail (M10.2, 0-Token). */
+export interface ContractConflictDetail {
+  readonly id: string;
+  readonly producerFilePath: string;
+  readonly producerFileName: string;
+  readonly symbolName: string;
+  readonly kind: ExportedContractChangeKind;
+  readonly signatureDelta: string;
+  readonly consumerFilePath: string;
+  readonly consumerFileName: string;
+  readonly consumerLine?: number;
+  readonly siblingWorkspaceId?: string;
+  readonly siblingWorkspaceName?: string;
+  readonly siblingBranch?: string;
+  readonly producerAgentLabel?: string;
+  readonly consumerAgentLabel?: string;
+  /** Ready-to-paste concise sync prompt for the consumer agent. */
+  readonly syncPrompt: string;
+}
+
 /** Pure read-only unified diff payload for a single file mutated in the current wave. */
 export interface WaveFileDiffInput {
   readonly filePath: string;
   readonly unifiedDiff: string;
+  /** Optional M10.1 AST-level test-tampering semantic findings pre-extracted by read-only adapter (0-LLM). */
+  readonly semanticFindings?: readonly SilentRiskFinding[];
+  /** Optional M10.2 breaking exported contract changes extracted from before/after AST. */
+  readonly contractChanges?: readonly ExportedContractChange[];
+  /** Optional M10.2 consumer symbol/call/member references extracted from current file AST. */
+  readonly symbolReferences?: readonly SymbolReferenceRecord[];
 }
 
 /** Pure data snapshot injected by the read-only diff adapter for a workspace's latest wave. */
@@ -1104,6 +1164,8 @@ export interface WorkWave {
   readonly steeringCapabilities?: WaveSteeringCapabilities;
   readonly worktreeMeta?: WorktreeMeta;
   readonly siblingWorktreeOverlaps?: readonly SiblingWorktreeOverlap[];
+  /** Cross-worktree or cross-agent breaking exported interface contract conflicts (M10.2, 0-Token). */
+  readonly contractConflicts?: readonly ContractConflictDetail[];
   /** Multi-agent causal execution tree, critical-path attribution & cross-agent verification (M6, 0-Token). */
   readonly topology?: AgentTopologyTree;
 }
@@ -1220,6 +1282,8 @@ export interface WorkspaceSummary {
   readonly gitSummary?: WorkspaceGitSummary;
   readonly worktreeMeta?: WorktreeMeta;
   readonly siblingWorktreeOverlaps?: readonly SiblingWorktreeOverlap[];
+  /** Cross-worktree or cross-agent breaking exported interface contract conflicts (M10.2, 0-Token). */
+  readonly contractConflicts?: readonly ContractConflictDetail[];
   readonly externalTaskRequirement?: ExternalTaskContext;
   readonly ownership?: ExternalTaskOwnership;
   readonly ownerName?: string;

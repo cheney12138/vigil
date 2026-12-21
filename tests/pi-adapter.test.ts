@@ -523,6 +523,57 @@ describe('discoverPiSessions', () => {
     expect(sessions[0]?.sessionId).toBe('sess-fallback');
     expect(sessions[0]?.cwd).toBe('/tmp/fallback/proj');
   });
+
+  it('跳过 subagent-artifacts 目录与 *_transcript.jsonl 产物，保留真实子代理 run-0/session.jsonl', async () => {
+    const root = await makeTmpDir();
+    const subagentArtifactsDir = path.join(root, 'subagent-artifacts');
+    const upperArtifactsDir = path.join(root, 'Subagent-Artifacts');
+    const projDir = path.join(root, '--tmp-real-proj--');
+    const subagentRunDir = path.join(projDir, 'run-0');
+    await mkdir(subagentArtifactsDir, { recursive: true });
+    await mkdir(upperArtifactsDir, { recursive: true });
+    await mkdir(subagentRunDir, { recursive: true });
+
+    await writeFile(
+      path.join(subagentArtifactsDir, '11111111-2222-3333-4444-555555555555_reviewer-local_0_transcript.jsonl'),
+      toJsonl([assistantEntry('a1', null, [{ type: 'text', text: 'phantom transcript' }])]),
+      'utf8',
+    );
+    await writeFile(
+      path.join(upperArtifactsDir, 'nested.jsonl'),
+      toJsonl([header({ id: 'sess-ignored-dir', cwd: '/tmp/ignored' })]),
+      'utf8',
+    );
+    await writeFile(
+      path.join(projDir, '2026-03-03T00-00-00-000Z_worker_0_transcript.jsonl'),
+      toJsonl([assistantEntry('a2', null, [{ type: 'text', text: 'standalone transcript' }])]),
+      'utf8',
+    );
+
+    const mainFile = path.join(projDir, '2026-03-03T00-00-00-000Z_sess-main-real.jsonl');
+    await writeFile(
+      mainFile,
+      toJsonl([header({ id: 'sess-main-real', cwd: '/tmp/real/proj' }), userEntry('u1', null, 'hi')]),
+      'utf8',
+    );
+    const subagentSessionFile = path.join(subagentRunDir, 'session.jsonl');
+    await writeFile(
+      subagentSessionFile,
+      toJsonl([
+        header({
+          id: 'sess-subagent-run0',
+          cwd: '/tmp/real/proj',
+          parentSession: mainFile,
+        }),
+        userEntry('u1', null, 'subagent task'),
+      ]),
+      'utf8',
+    );
+
+    const sessions = await discoverPiSessions({ sessionsRoot: root });
+    const ids = sessions.map((session) => session.sessionId).sort();
+    expect(ids).toEqual(['sess-main-real', 'sess-subagent-run0']);
+  });
 });
 
 // ============================================================================

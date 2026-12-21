@@ -647,6 +647,105 @@ struct SiblingWorktreeOverlapBanner: View {
     }
 }
 
+/// M10.2: 跨 Worktree / 跨 Agent 接口契约破坏性变更冲突横幅（琥珀提示条 + 一键复制同步指令）。
+struct ContractConflictBanner: View {
+    let conflicts: [ContractConflictDetail]
+    var onCopySyncPrompt: ((String) -> Void)? = nil
+
+    static func summaryText(for conflicts: [ContractConflictDetail]) -> String {
+        guard let primary = conflicts.first else { return "" }
+
+        let nonEmpty: (String?) -> String? = { raw in
+            guard let raw else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        let producerFileFallback = nonEmpty(primary.producerFileName)
+            ?? nonEmpty(fileName(primary.producerFilePath))
+            ?? "其他改动"
+        let sourceLabel = nonEmpty(primary.siblingBranch)
+            ?? nonEmpty(primary.siblingWorkspaceName)
+            ?? nonEmpty(primary.producerAgentLabel)
+            ?? producerFileFallback
+
+        let deltaText = nonEmpty(primary.signatureDelta)
+            ?? nonEmpty(primary.symbolName)
+            ?? "导出接口"
+
+        let resolvedConsumerName = nonEmpty(primary.consumerFileName)
+            ?? nonEmpty(fileName(primary.consumerFilePath))
+            ?? "调用方"
+        let consumerLoc: String = {
+            if let line = primary.consumerLine, line > 0 {
+                return "\(resolvedConsumerName):\(line)"
+            }
+            return resolvedConsumerName
+        }()
+
+        let base = "接口契约冲突 · \(sourceLabel) 改动 \(deltaText)，影响 \(consumerLoc)"
+        if conflicts.count > 1 {
+            return "\(base)（共 \(conflicts.count) 处）"
+        }
+        return base
+    }
+
+    var body: some View {
+        if let primary = conflicts.first {
+            let summary = Self.summaryText(for: conflicts)
+            let trimmedPrompt = primary.syncPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "bolt.trianglebadge.exclamationmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(PulsePalette.amber)
+
+                Text(summary)
+                    .font(NotchTypography.rowSecondary)
+                    .monospacedDigit()
+                    .lineSpacing(2)
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let onCopySyncPrompt, !trimmedPrompt.isEmpty {
+                    Button {
+                        onCopySyncPrompt(trimmedPrompt)
+                    } label: {
+                        Text("复制同步")
+                            .font(NotchTypography.microBadge)
+                            .foregroundStyle(PulsePalette.amber)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(PulsePalette.amber.opacity(0.14))
+                            )
+                            .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("复制接口变更同步提示给对应 AI")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(PulsePalette.amber.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(PulsePalette.amber.opacity(0.24), lineWidth: 1)
+            )
+        }
+    }
+}
+
 /// v1.1 三秒交付质检单条：结论图标 + 一行交付凭据 + 紧凑验收闭环操作栏（看 Diff / 复制追问 / 交接包 / 已知晓）。
 struct DeliveryReceiptStrip: View {
     let receipt: DeliveryReceipt?
@@ -673,6 +772,7 @@ struct DeliveryReceiptStrip: View {
     var flightAnchors: [FlightAnchorEntry] = []
     var onOpenRollbackOptions: (() -> Void)? = nil
     var onRollbackToAnchor: ((FlightAnchorEntry, Bool) -> Void)? = nil
+    var onPreviewAnchorDiff: ((FlightAnchorEntry) -> Void)? = nil
     var embeddedInHeader: Bool = false
     var headerDurationText: String? = nil
     var headerTrailingView: AnyView? = nil
@@ -707,6 +807,7 @@ struct DeliveryReceiptStrip: View {
         flightAnchors: [FlightAnchorEntry] = [],
         onOpenRollbackOptions: (() -> Void)? = nil,
         onRollbackToAnchor: ((FlightAnchorEntry, Bool) -> Void)? = nil,
+        onPreviewAnchorDiff: ((FlightAnchorEntry) -> Void)? = nil,
         embeddedInHeader: Bool = false,
         headerDurationText: String? = nil,
         headerTrailingView: AnyView? = nil
@@ -735,6 +836,7 @@ struct DeliveryReceiptStrip: View {
         self.flightAnchors = flightAnchors
         self.onOpenRollbackOptions = onOpenRollbackOptions
         self.onRollbackToAnchor = onRollbackToAnchor
+        self.onPreviewAnchorDiff = onPreviewAnchorDiff
         self.embeddedInHeader = embeddedInHeader
         self.headerDurationText = headerDurationText
         self.headerTrailingView = headerTrailingView
@@ -769,7 +871,7 @@ struct DeliveryReceiptStrip: View {
     }
 
     private var selectableFlightAnchors: [FlightAnchorEntry] {
-        WaveFlightRecorderPresentation.distinctSelectableAnchors(from: flightAnchors, maxCount: 3)
+        WaveFlightRecorderPresentation.distinctSelectableAnchors(from: flightAnchors, maxCount: 5)
     }
 
     private var activeSelectedAnchor: FlightAnchorEntry? {
@@ -787,6 +889,25 @@ struct DeliveryReceiptStrip: View {
             return matchedCheckpoint
         }
         return anchors.last
+    }
+
+    private func previewTargetAnchor(for cp: WaveCheckpointInfo) -> FlightAnchorEntry? {
+        if let selected = activeSelectedAnchor {
+            return selected
+        }
+        if let onlyAnchor = selectableFlightAnchors.first {
+            return onlyAnchor
+        }
+        let trimmedId = cp.checkpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else { return nil }
+        return FlightAnchorEntry(
+            checkpointId: trimmedId,
+            waveId: cp.waveId,
+            anchorKind: cp.latestAnchorKind ?? .waveStart,
+            label: cp.latestAnchorLabel ?? "本轮动手前",
+            capturedAt: cp.capturedAt,
+            treeSha: ""
+        )
     }
 
     private var rolledBackStatusNote: String? {
@@ -966,20 +1087,45 @@ struct DeliveryReceiptStrip: View {
         lineDelta != nil && !summaryHasLineDelta
     }
 
+    enum DeliveryLeadingGlyphKind: Equatable {
+        case warning
+        case checkmark
+        case fileDiff
+    }
+
+    static func resolveLeadingGlyphKind(
+        receipt: DeliveryReceipt?,
+        hasHighSilentRisk: Bool,
+        hasSubstantiveSilentRisk: Bool,
+        isRiskyDelivery: Bool
+    ) -> DeliveryLeadingGlyphKind {
+        if receipt?.isFailingExit == true || hasHighSilentRisk || isRiskyDelivery {
+            return .warning
+        }
+        if receipt?.isVerifiedPass == true && !hasHighSilentRisk && !hasSubstantiveSilentRisk {
+            return .checkmark
+        }
+        return .fileDiff
+    }
+
     @ViewBuilder
     private var summaryLeadingGlyph: some View {
-        if receipt?.isFailingExit == true {
+        switch Self.resolveLeadingGlyphKind(
+            receipt: receipt,
+            hasHighSilentRisk: hasHighSilentRisk,
+            hasSubstantiveSilentRisk: hasSubstantiveSilentRisk,
+            isRiskyDelivery: isRiskyDelivery
+        ) {
+        case .warning:
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(tint)
-        } else if receipt?.isVerifiedPass == true && !hasHighSilentRisk && !hasSubstantiveSilentRisk {
+        case .checkmark:
             Image(systemName: "checkmark")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(tint)
-        } else {
-            Circle()
-                .fill(tint)
-                .frame(width: 6, height: 6)
+        case .fileDiff:
+            VigilFileDiffIcon(size: 12.5, color: PulsePalette.bodyText)
         }
     }
 
@@ -987,7 +1133,7 @@ struct DeliveryReceiptStrip: View {
     private func summaryRow(singleLine: Bool, includeDelta: Bool = true) -> some View {
         HStack(alignment: singleLine ? .center : .top, spacing: 6) {
             summaryLeadingGlyph
-                .padding(.top, singleLine ? 0 : 4)
+                .padding(.top, singleLine ? 0 : 2)
 
             if singleLine {
                 Text(summaryText)
@@ -1022,9 +1168,9 @@ struct DeliveryReceiptStrip: View {
     }
 
     var body: some View {
-        let stripCard = VStack(alignment: .leading, spacing: embeddedInHeader ? 6 : 6) {
+        let stripCard = VStack(alignment: .leading, spacing: embeddedInHeader ? 4 : 6) {
             if embeddedInHeader {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     HStack(alignment: .center, spacing: 8) {
                         ViewThatFits(in: .horizontal) {
                             summaryRow(singleLine: true, includeDelta: true)
@@ -1050,7 +1196,7 @@ struct DeliveryReceiptStrip: View {
                     }
 
                     if hasAnyActionButton {
-                        HStack(alignment: .center, spacing: 5) {
+                        HStack(alignment: .center, spacing: 4) {
                             actionButtonsRow
                             Spacer(minLength: 0)
                         }
@@ -1255,6 +1401,7 @@ struct DeliveryReceiptStrip: View {
         let selectableAnchors = selectableFlightAnchors
         let showMultiAnchorSelector = selectableAnchors.count >= 2 && onRollbackToAnchor != nil
         let selectedAnchor = showMultiAnchorSelector ? activeSelectedAnchor : nil
+        let previewAnchor = previewTargetAnchor(for: cp)
 
         return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .top, spacing: 7) {
@@ -1279,6 +1426,36 @@ struct DeliveryReceiptStrip: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let previewAnchor, let onPreviewAnchorDiff {
+                    Button {
+                        onPreviewAnchorDiff(previewAnchor)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.system(size: 9.5, weight: .medium))
+                            Text("预览改动")
+                                .font(NotchTypography.rowSecondary)
+                        }
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(0.055))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(PulsePalette.hairline, lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .fixedSize()
+                    .help("在独立窗口预览回退到此时间点将恢复的文件差异")
+                }
             }
 
             if showMultiAnchorSelector {
@@ -2252,18 +2429,9 @@ struct SessionSummaryCard: View {
         .background(drawerCardBackground(radius: 12))
     }
 
-    /// 品牌标签：替代原来干瘪的小灰字，让 Pi / Gemini / Claude / Codex 一眼可辨。
+    /// 品牌标签：替代原来干瘪的小灰字，已知宿主用品牌色，未知/OTLP 宿主用素体玉守玉青色。
     private func agentBadge(_ agentType: String) -> some View {
-        let brand = AgentBrand(agentType: agentType)
-        let tint: Color = switch brand {
-        case .gemini: PulsePalette.sky
-        case .claude: Color(agentPulseHex: 0xE28B6A)
-        case .codex: Color(agentPulseHex: 0xDCE6F5)
-        case .workbuddy: Color(agentPulseHex: 0x59DFC1)
-        case .dsh: Color(red: 0.30, green: 0.42, blue: 1.00)
-        case .copilot: Color(agentPulseHex: 0x6E8BFF)
-        case .pi: PulsePalette.coral
-        }
+        let tint: Color = AgentBrand.accentColor(for: agentType)
         return Text(AgentBrand.displayName(for: agentType))
             .font(NotchTypography.microBadgeRounded)
             .foregroundStyle(tint.opacity(0.92))
@@ -2408,10 +2576,6 @@ struct TurnCard: View {
 
     @State private var showFiles = false
 
-    private var annotation: SemanticAnnotation? {
-        session.projection.annotation(forTurn: turn)
-    }
-
     private var effectiveRunning: Bool {
         turn.isRunning && session.liveState.isBusy
     }
@@ -2487,8 +2651,6 @@ struct TurnCard: View {
                 .foregroundStyle(PulsePalette.metaText)
                 .lineLimit(1)
                 .fixedSize()
-
-            narrateButton
         }
     }
 
@@ -2522,34 +2684,6 @@ struct TurnCard: View {
                 .fill(tint.opacity(0.10))
         )
         .fixedSize()
-    }
-
-    private var narrateButton: some View {
-        let episodeId = turn.representativeEpisodeId.isEmpty ? nil : turn.representativeEpisodeId
-        return Button {
-            store.requestDiagnose(
-                sessionId: session.sessionId,
-                episodeId: annotation == nil ? episodeId : nil,
-                turnId: turn.id
-            )
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.system(size: 8, weight: .semibold))
-                Text(annotation == nil ? "AI 解读" : "重译")
-                    .font(NotchTypography.microBadge)
-            }
-            .foregroundStyle(PulsePalette.sky)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(PulsePalette.sky.opacity(0.14))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help("为这一轮任务补写「阶段标题 / 实质改动 / 关键取舍」")
     }
 
     @ViewBuilder
@@ -2622,53 +2756,17 @@ struct TurnCard: View {
 
     @ViewBuilder
     private var narrativeBlock: some View {
-        if let annotation {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    if let title = annotation.stageTitle, !title.isEmpty {
-                        Text(title)
-                            .font(NotchTypography.compactTitleBold)
-                            .lineSpacing(2)
-                            .foregroundStyle(PulsePalette.primaryText)
-                            .lineLimit(2)
-                    }
-                    if annotation.cacheHit == true {
-                        CacheHitCapsule()
-                    }
-                    Spacer(minLength: 0)
-                }
-                if let changed = annotation.whatChanged, !changed.isEmpty {
-                    LabeledLine(
-                        icon: "pencil",
-                        label: "实质改动",
-                        text: changed,
-                        tint: PulsePalette.emerald,
-                        lineLimit: 2
-                    )
-                }
-                if let decision = annotation.decisionNote, !decision.isEmpty {
-                    LabeledLine(
-                        icon: "arrow.triangle.branch",
-                        label: "关键取舍",
-                        text: decision,
-                        tint: PulsePalette.sky,
-                        lineLimit: 2
-                    )
-                }
-            }
-        } else {
-            HStack(alignment: .top, spacing: 5) {
-                Image(systemName: "text.append")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(PulsePalette.tertiaryText)
-                    .padding(.top, 2)
-                Text(turn.toolsSummary)
-                    .font(NotchTypography.rowSecondaryRegular)
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 0)
-            }
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: "text.append")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(PulsePalette.tertiaryText)
+                .padding(.top, 2)
+            Text(turn.toolsSummary)
+                .font(NotchTypography.rowSecondaryRegular)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
         }
     }
 }
@@ -2681,10 +2779,6 @@ struct EpisodeCard: View {
     let ordinal: Int
 
     @State private var showFiles = false
-
-    private var annotation: SemanticAnnotation? {
-        session.projection.annotation(for: episode.id)
-    }
 
     private var durationText: String {
         guard let seconds = episode.durationSeconds else { return "进行中" }
@@ -2744,8 +2838,6 @@ struct EpisodeCard: View {
                 .foregroundStyle(PulsePalette.metaText)
                 .lineLimit(1)
                 .fixedSize()
-
-            narrateButton
         }
     }
 
@@ -2781,77 +2873,20 @@ struct EpisodeCard: View {
         .fixedSize()
     }
 
-    private var narrateButton: some View {
-        Button {
-            store.requestDiagnose(sessionId: session.sessionId, episodeId: episode.id)
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.system(size: 8, weight: .semibold))
-                Text(annotation == nil ? "AI 解读" : "重译")
-                    .font(NotchTypography.microBadge)
-            }
-            .foregroundStyle(PulsePalette.sky)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(PulsePalette.sky.opacity(0.14))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .help("为这个阶段补写「阶段标题 / 实质改动 / 关键取舍」")
-    }
-
     @ViewBuilder
     private var annotationBlock: some View {
-        if let annotation {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 5) {
-                    if let title = annotation.stageTitle, !title.isEmpty {
-                        Text(title)
-                            .font(NotchTypography.compactTitleBold)
-                            .lineSpacing(2)
-                            .foregroundStyle(PulsePalette.primaryText)
-                            .lineLimit(2)
-                    }
-                    if annotation.cacheHit == true {
-                        CacheHitCapsule()
-                    }
-                    Spacer(minLength: 0)
-                }
-                if let changed = annotation.whatChanged, !changed.isEmpty {
-                    LabeledLine(
-                        icon: "pencil",
-                        label: "实质改动",
-                        text: changed,
-                        tint: PulsePalette.emerald
-                    )
-                }
-                if let decision = annotation.decisionNote, !decision.isEmpty {
-                    LabeledLine(
-                        icon: "arrow.triangle.branch",
-                        label: "关键取舍",
-                        text: decision,
-                        tint: PulsePalette.sky
-                    )
-                }
-            }
-        } else {
-            HStack(alignment: .top, spacing: 5) {
-                Image(systemName: "text.append")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(PulsePalette.tertiaryText)
-                    .padding(.top, 2)
-                Text(toolsSummary)
-                    .font(NotchTypography.rowSecondaryRegular)
-                    .lineSpacing(2)
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: "text.append")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(PulsePalette.tertiaryText)
+                .padding(.top, 2)
+            Text(toolsSummary)
+                .font(NotchTypography.rowSecondaryRegular)
+                .lineSpacing(2)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
     }
 }

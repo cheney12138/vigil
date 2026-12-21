@@ -386,14 +386,14 @@ describe('Phase 6A Steering V2：双粒度槽位与能力矩阵', () => {
   });
 
   it('5. resolveWaveSteeringCapabilities 覆盖全部 7 家 Agent 与大小写/未知兜底', () => {
-    for (const agent of ['claude', 'Claude-Code', ' workbuddy ', 'DSH', 'codex', 'pi', 'pi-agent']) {
+    for (const agent of ['claude', 'Claude-Code', ' workbuddy ', 'DSH', 'codex', 'pi', 'pi-agent', 'antigravity', 'AGY']) {
       expect(resolveWaveSteeringCapabilities(agent)).toEqual({
         canSoftInject: true,
         canHardBrake: true,
       });
     }
 
-    for (const agent of ['antigravity', 'AGY', 'copilot', 'Copilot-CLI']) {
+    for (const agent of ['copilot', 'Copilot-CLI']) {
       expect(resolveWaveSteeringCapabilities(agent)).toEqual({
         canSoftInject: false,
         canHardBrake: true,
@@ -467,9 +467,8 @@ describe('Phase 6A Steering V2：双粒度槽位与能力矩阵', () => {
 
     expect(agyWave?.executionSurface).toBeUndefined();
     expect(agyWave?.steeringCapabilities).toEqual({
-      canSoftInject: false,
+      canSoftInject: true,
       canHardBrake: true,
-      note: '当前客户端不支持静默软注入，仅支持工具调用急停',
     });
     expect(agyWave?.pendingHeadlessSteering).toEqual(steerAgy);
   });

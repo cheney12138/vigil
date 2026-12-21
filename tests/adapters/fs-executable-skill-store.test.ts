@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readlinkSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,8 +38,8 @@ afterEach(async () => {
   }
 });
 
-describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)', () => {
-  it('writes project-scoped skill into repo .agents/skills without polluting global hosts and keeps git status clean', async () => {
+describe('FsExecutableSkillStore (project-scoped zero-repo-pollution + legacy cleanup)', () => {
+  it('writes project-scoped skill solely under ~/.vigil/skills without repo symlinks, .git/info/exclude edits, or global host pollution', async () => {
     const home = await makeTempDir('vigil-home-');
     const repoDir = await makeTempDir('vigil-git-repo-');
 
@@ -69,23 +69,20 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
     );
 
     expect(res.scope).toBe('project');
-    expect(res.excludedInGitInfo).toBe(true);
+    expect(res.excludedInGitInfo).toBe(false);
+    expect(res.createdSymlinks).toEqual([]);
     expect(existsSync(res.skillMdPath)).toBe(true);
     expect(existsSync(res.scriptPath)).toBe(true);
 
-    const projectStdLink = path.join(repoDir, '.agents', 'skills', 'vigil-repo-verify');
-    const projectClaudeLink = path.join(repoDir, '.claude', 'skills', 'vigil-repo-verify');
-    expect(lstatSync(projectStdLink).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(projectStdLink)).toBe(vigilManagedSkillDir('repo-verify', { homeDir: home }));
-    expect(lstatSync(projectClaudeLink).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(projectClaudeLink)).toBe(vigilManagedSkillDir('repo-verify', { homeDir: home }));
-    expect(res.createdSymlinks).toEqual([projectStdLink, projectClaudeLink]);
+    // No repo-local host directories or symlinks may be created
+    expect(existsSync(path.join(repoDir, '.agents'))).toBe(false);
+    expect(existsSync(path.join(repoDir, '.claude'))).toBe(false);
 
     // Global host directories must remain untouched
     expect(existsSync(path.join(globalAgentsSkills, 'vigil-repo-verify'))).toBe(false);
     expect(existsSync(path.join(globalClaudeSkills, 'vigil-repo-verify'))).toBe(false);
 
-    // Git working tree must stay completely clean
+    // Git working tree and .git/info/exclude must stay completely untouched
     const gitStatus = execFileSync('git', ['status', '--porcelain'], {
       cwd: repoDir,
       encoding: 'utf8',
@@ -93,15 +90,17 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
     expect(gitStatus).toBe('');
 
     const excludeAfter = await readFile(excludePath, 'utf8');
-    expect(excludeAfter).toContain('*.log');
-    expect(excludeAfter).toContain('.DS_Store');
-    expect(excludeAfter).toContain('# vigil-managed-skills:start');
-    expect(excludeAfter).toContain('.agents/skills/vigil-*');
-    expect(excludeAfter).toContain('.claude/skills/vigil-*');
-    expect(excludeAfter).toContain('# vigil-managed-skills:end');
+    expect(excludeAfter).toBe(originalUserExclude);
+    expect(excludeAfter).not.toContain('# vigil-managed-skills');
 
-    // Idempotent re-write does not duplicate exclude blocks
-    writeExecutableSkillSync(
+    // Skill is discovered solely by scanning ~/.vigil/skills/ without repo symlinks
+    expect(listExecutableSkillsSync({ homeDir: home }).map((s) => s.slug)).toEqual(['repo-verify']);
+    expect(listProjectExecutableSkillsSync(repoDir, { homeDir: home }).map((s) => s.slug)).toEqual([
+      'repo-verify',
+    ]);
+
+    // Idempotent re-write still keeps .git/info/exclude untouched and returns []
+    const rewriteRes = writeExecutableSkillSync(
       {
         slug: 'repo-verify',
         assetId: 'asset-repo-verify',
@@ -113,28 +112,47 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
       },
       { homeDir: home },
     );
-    const excludeIdempotent = await readFile(excludePath, 'utf8');
-    expect(excludeIdempotent).toBe(excludeAfter);
+    expect(rewriteRes.createdSymlinks).toEqual([]);
+    expect(rewriteRes.excludedInGitInfo).toBe(false);
+    expect(await readFile(excludePath, 'utf8')).toBe(originalUserExclude);
   });
 
-  it('distributes to existing project host dirs (.claude) without creating absent ones (.pi)', async () => {
+  it('does not create symlinks in existing project host dirs (.claude), leaves user-owned entries intact, and cleans legacy symlinks on update', async () => {
     const home = await makeTempDir('vigil-home-');
     const repoDir = await makeTempDir('vigil-host-repo-');
 
     execFileSync('git', ['init', '-q'], { cwd: repoDir });
     await mkdir(path.join(repoDir, '.claude'), { recursive: true });
 
-    // Pre-existing user-owned dir in .gemini/skills/vigil-host-check must never be overwritten
+    // Pre-existing user-owned dir in .gemini/skills/vigil-host-check must never be touched
     const userOwnedGeminiEntry = path.join(repoDir, '.gemini', 'skills', 'vigil-host-check');
     await mkdir(userOwnedGeminiEntry, { recursive: true });
     await writeFile(path.join(userOwnedGeminiEntry, 'README.md'), 'keep me\n', 'utf8');
+
+    // Plant legacy Vigil symlinks + stale # vigil-managed-skills exclude block
+    const skillDir = vigilManagedSkillDir('host-check', { homeDir: home });
+    await mkdir(skillDir, { recursive: true });
+    await mkdir(path.join(repoDir, '.agents', 'skills'), { recursive: true });
+    await mkdir(path.join(repoDir, '.claude', 'skills'), { recursive: true });
+    const legacyStdLink = path.join(repoDir, '.agents', 'skills', 'vigil-host-check');
+    const legacyClaudeLink = path.join(repoDir, '.claude', 'skills', 'vigil-host-check');
+    await symlink(skillDir, legacyStdLink, 'dir');
+    await symlink(skillDir, legacyClaudeLink, 'dir');
+
+    const excludePath = path.join(repoDir, '.git', 'info', 'exclude');
+    await mkdir(path.dirname(excludePath), { recursive: true });
+    await writeFile(
+      excludePath,
+      '# user\n*.log\n\n# vigil-managed-skills:start\n.agents/skills/vigil-*\n.claude/skills/vigil-*\n# vigil-managed-skills:end\n',
+      'utf8',
+    );
 
     const res = writeExecutableSkillSync(
       {
         slug: 'host-check',
         assetId: 'asset-host-check',
         title: 'Host Check',
-        description: 'Check project host symlinks',
+        description: 'Check zero repo symlinks and legacy cleanup',
         projectName: 'host-repo',
         projectCwd: repoDir,
         steps: ['npm run typecheck'],
@@ -142,12 +160,11 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
       { homeDir: home },
     );
 
-    const stdLink = path.join(repoDir, '.agents', 'skills', 'vigil-host-check');
-    const claudeLink = path.join(repoDir, '.claude', 'skills', 'vigil-host-check');
-    expect(lstatSync(stdLink).isSymbolicLink()).toBe(true);
-    expect(lstatSync(claudeLink).isSymbolicLink()).toBe(true);
-    expect(res.createdSymlinks).toContain(stdLink);
-    expect(res.createdSymlinks).toContain(claudeLink);
+    expect(res.createdSymlinks).toEqual([]);
+    expect(res.excludedInGitInfo).toBe(false);
+    expect(existsSync(legacyStdLink)).toBe(false);
+    expect(existsSync(legacyClaudeLink)).toBe(false);
+    expect(existsSync(path.join(repoDir, '.agents'))).toBe(false);
 
     // Absent host dirs must NOT be created
     expect(existsSync(path.join(repoDir, '.pi'))).toBe(false);
@@ -159,20 +176,13 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
     expect(lstatSync(userOwnedGeminiEntry).isSymbolicLink()).toBe(false);
     expect(await readFile(path.join(userOwnedGeminiEntry, 'README.md'), 'utf8')).toBe('keep me\n');
 
-    const excludeContent = await readFile(path.join(repoDir, '.git', 'info', 'exclude'), 'utf8');
-    expect(excludeContent).toContain('.agents/skills/vigil-*');
-    expect(excludeContent).toContain('.claude/skills/vigil-*');
-    expect(excludeContent).not.toContain('.pi/skills/vigil-*');
-
-    const gitStatus = execFileSync('git', ['status', '--porcelain'], {
-      cwd: repoDir,
-      encoding: 'utf8',
-    });
-    expect(gitStatus).not.toContain('.agents/');
-    expect(gitStatus).not.toContain('.claude/');
+    // Stale exclude block cleaned while preserving user rules
+    const excludeContent = await readFile(excludePath, 'utf8');
+    expect(excludeContent).toBe('# user\n*.log\n');
+    expect(excludeContent).not.toContain('# vigil-managed-skills');
   });
 
-  it('silently skips git exclude for non-git project directory and returns excludedInGitInfo === false', async () => {
+  it('handles non-git project directory without creating .agents or .git and discovers skill from ~/.vigil/skills', async () => {
     const home = await makeTempDir('vigil-home-');
     const plainDir = await makeTempDir('vigil-plain-dir-');
 
@@ -193,13 +203,15 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
 
     expect(res.scope).toBe('project');
     expect(res.excludedInGitInfo).toBe(false);
-    expect(lstatSync(path.join(plainDir, '.agents', 'skills', 'vigil-plain-check')).isSymbolicLink()).toBe(
-      true,
-    );
+    expect(res.createdSymlinks).toEqual([]);
+    expect(existsSync(path.join(plainDir, '.agents'))).toBe(false);
     expect(existsSync(path.join(plainDir, '.git'))).toBe(false);
+    expect(listProjectExecutableSkillsSync(plainDir, { homeDir: home }).map((s) => s.slug)).toEqual([
+      'plain-check',
+    ]);
   });
 
-  it('resolves git worktree (.git file with gitdir:) and writes info/exclude to real gitdir', async () => {
+  it('resolves git worktree (.git file with gitdir:) and cleans any stale exclude block without writing new rules', async () => {
     const home = await makeTempDir('vigil-home-');
     const workspace = await makeTempDir('vigil-wt-');
     const mainRepo = path.join(workspace, 'main');
@@ -218,6 +230,15 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
     const resolved = resolveGitDir(worktreeRepo);
     expect(resolved).toBeDefined();
 
+    // Pre-seed stale exclude block in worktree gitdir to confirm cleanup on write
+    const wtExcludePath = path.join(resolved!, 'info', 'exclude');
+    await mkdir(path.dirname(wtExcludePath), { recursive: true });
+    await writeFile(
+      wtExcludePath,
+      '# wt user rule\n*.bak\n\n# vigil-managed-skills:start\n.agents/skills/vigil-*\n# vigil-managed-skills:end\n',
+      'utf8',
+    );
+
     const res = writeExecutableSkillSync(
       {
         slug: 'wt-verify',
@@ -232,10 +253,13 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
     );
 
     expect(res.scope).toBe('project');
-    expect(res.excludedInGitInfo).toBe(true);
+    expect(res.createdSymlinks).toEqual([]);
+    expect(res.excludedInGitInfo).toBe(false);
+    expect(existsSync(path.join(worktreeRepo, '.agents'))).toBe(false);
 
-    const excludeContent = await readFile(path.join(resolved!, 'info', 'exclude'), 'utf8');
-    expect(excludeContent).toContain('.agents/skills/vigil-*');
+    const excludeContent = await readFile(wtExcludePath, 'utf8');
+    expect(excludeContent).toBe('# wt user rule\n*.bak\n');
+    expect(excludeContent).not.toContain('vigil-managed-skills');
 
     const wtStatus = execFileSync('git', ['status', '--porcelain'], {
       cwd: worktreeRepo,
@@ -263,13 +287,12 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
       },
       { homeDir: home },
     );
-    expect(synthRes.excludedInGitInfo).toBe(true);
-    expect(
-      await readFile(path.join(syntheticGitDir, 'info', 'exclude'), 'utf8'),
-    ).toContain('.agents/skills/vigil-*');
+    expect(synthRes.createdSymlinks).toEqual([]);
+    expect(synthRes.excludedInGitInfo).toBe(false);
+    expect(existsSync(path.join(syntheticGitDir, 'info', 'exclude'))).toBe(false);
   });
 
-  it('removeExecutableSkill & removeAllExecutableSkillSymlinks clean project links, legacy global links, skillDir, and empty exclude block', async () => {
+  it('removeExecutableSkill & removeAllExecutableSkillSymlinks clean legacy project links, legacy global links, skillDir, and empty exclude block', async () => {
     const home = await makeTempDir('vigil-home-');
     const repoDir = await makeTempDir('vigil-cleanup-repo-');
 
@@ -303,21 +326,31 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
     );
     expect(existsSync(legacyGlobalLink)).toBe(false);
 
-    // Manually re-plant a legacy global symlink to verify removeExecutableSkill also cleans it
+    // Manually re-plant legacy global & project symlinks + exclude block to verify removeExecutableSkill cleans them
     await symlink(skillDir, legacyGlobalLink, 'dir');
+    await mkdir(path.join(repoDir, '.agents', 'skills'), { recursive: true });
+    await mkdir(path.join(repoDir, '.claude', 'skills'), { recursive: true });
+    await symlink(skillDir, path.join(repoDir, '.agents', 'skills', 'vigil-legacy-cleanup'), 'dir');
+    await symlink(skillDir, path.join(repoDir, '.claude', 'skills', 'vigil-legacy-cleanup'), 'dir');
 
-    // Write a second project skill so exclude block stays while one skill remains
     writeExecutableSkillSync(
       {
         slug: 'second-skill',
         assetId: 'asset-second',
         title: 'Second Skill',
-        description: 'Keep exclude block until last skill removed',
+        description: 'Keep exclude block until last legacy link removed',
         projectName: 'cleanup-repo',
         projectCwd: repoDir,
         steps: ['npx vitest run'],
       },
       { homeDir: home },
+    );
+    const secondSkillDir = vigilManagedSkillDir('second-skill', { homeDir: home });
+    await symlink(secondSkillDir, path.join(repoDir, '.agents', 'skills', 'vigil-second-skill'), 'dir');
+    await writeFile(
+      excludePath,
+      '# user rule\n*.tmp\n\n# vigil-managed-skills:start\n.agents/skills/vigil-*\n.claude/skills/vigil-*\n# vigil-managed-skills:end\n',
+      'utf8',
     );
 
     const removeFirst = removeExecutableSkill('legacy-cleanup', { homeDir: home });
@@ -327,7 +360,7 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
     expect(existsSync(path.join(repoDir, '.agents', 'skills', 'vigil-legacy-cleanup'))).toBe(false);
     expect(existsSync(path.join(repoDir, '.claude', 'skills', 'vigil-legacy-cleanup'))).toBe(false);
 
-    // Exclude block must STILL exist because second-skill is still linked
+    // Exclude block must STILL exist because legacy second-skill symlink is still present
     const excludeWhileOneRemains = await readFile(excludePath, 'utf8');
     expect(excludeWhileOneRemains).toContain('# vigil-managed-skills:start');
     expect(excludeWhileOneRemains).toContain('.agents/skills/vigil-*');
@@ -341,23 +374,34 @@ describe('FsExecutableSkillStore (project-scoped symlinks + .git/info/exclude)',
     expect(excludeAfterAllRemoved).toBe('# user rule\n*.tmp\n');
     expect(excludeAfterAllRemoved).not.toContain('# vigil-managed-skills:start');
 
-    // Re-create skill and test removeAllExecutableSkillSymlinks (keeps skillDir, removes links + exclude block)
+    // Re-create skill + plant legacy symlinks and test removeAllExecutableSkillSymlinks (keeps skillDir, removes links + exclude block)
     writeExecutableSkillSync(
       {
         slug: 'unlink-all-test',
         assetId: 'asset-unlink-all',
         title: 'Unlink All Test',
-        description: 'Unlink project and global links',
+        description: 'Unlink legacy project and global links',
         projectName: 'cleanup-repo',
         projectCwd: repoDir,
         steps: ['npm test'],
       },
       { homeDir: home },
     );
+    const unlinkAllDir = vigilManagedSkillDir('unlink-all-test', { homeDir: home });
+    await mkdir(path.join(repoDir, '.agents', 'skills'), { recursive: true });
+    await mkdir(path.join(repoDir, '.claude', 'skills'), { recursive: true });
+    await symlink(unlinkAllDir, path.join(repoDir, '.agents', 'skills', 'vigil-unlink-all-test'), 'dir');
+    await symlink(unlinkAllDir, path.join(repoDir, '.claude', 'skills', 'vigil-unlink-all-test'), 'dir');
+    await writeFile(
+      excludePath,
+      '# user rule\n*.tmp\n\n# vigil-managed-skills:start\n.agents/skills/vigil-*\n.claude/skills/vigil-*\n# vigil-managed-skills:end\n',
+      'utf8',
+    );
+
     const unlinked = removeAllExecutableSkillSymlinks({ homeDir: home });
     expect(unlinked).toContain(path.join(repoDir, '.agents', 'skills', 'vigil-unlink-all-test'));
     expect(unlinked).toContain(path.join(repoDir, '.claude', 'skills', 'vigil-unlink-all-test'));
-    expect(existsSync(vigilManagedSkillDir('unlink-all-test', { homeDir: home }))).toBe(true);
+    expect(existsSync(unlinkAllDir)).toBe(true);
     expect(await readFile(excludePath, 'utf8')).toBe('# user rule\n*.tmp\n');
   });
 

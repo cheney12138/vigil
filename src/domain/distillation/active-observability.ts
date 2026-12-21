@@ -265,6 +265,18 @@ function evaluateL2Rule(
   const gateBlockCount = clampNonNegInt(input.gateBlockCount);
 
   if (input.deliveryGateEnabled === true) {
+    if (totalHits === 0 && gateBlockCount >= 5) {
+      return {
+        ruleKind: 'script',
+        status: 'noisy',
+        statusLabel: '零调用高频告警',
+        verdictReason: `已设为提交前必跑验收，但脚本实际调用 0 次、却已拦停提醒 ${gateBlockCount} 次，建议停用门禁或改用原生命令验收`,
+        recommendation: 'disable',
+        recommendationLabel: '建议停用或改纯命令',
+        totalHits: 0,
+      };
+    }
+
     if (gateBlockCount > 0 || totalHits > 0) {
       return {
         ruleKind: 'script',

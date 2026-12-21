@@ -2268,14 +2268,16 @@ private enum HerdrNavigator {
         }
 
         var pids = [pid_t](repeating: 0, count: Int(estimated) + 64)
-        let byteCount = pids.withUnsafeMutableBytes { buf in
+        // proc_listallpids 返回的是写入的 PID 个数（不是字节数），不能再除以 sizeof(pid_t)，
+        // 否则只扫描前 25% 的进程，系统进程数较多时会漏掉排在后面的 herdr 客户端进程。
+        let actualCount = pids.withUnsafeMutableBytes { buf in
             proc_listallpids(buf.baseAddress, Int32(buf.count))
         }
-        guard byteCount > 0 else {
+        guard actualCount > 0 else {
             return nil
         }
 
-        let count = min(pids.count, max(0, Int(byteCount) / MemoryLayout<pid_t>.size))
+        let count = min(pids.count, Int(actualCount))
         let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
 
         var ppidByPid: [pid_t: pid_t] = [:]

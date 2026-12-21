@@ -25,7 +25,10 @@ import {
   isHeadlessRuntimeProcess,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
-import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
+import {
+  recordPolicyHitBestEffort,
+  type PolicyHitRecordInput,
+} from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
 import type { HeadlessSteeringMode } from '../domain/headless-control.js';
 import type {
@@ -64,6 +67,7 @@ import {
   updateTopLevelJsoncProperty,
   writeTextFilePreservingSymlink,
 } from './config-file-editor.js';
+import { isDestructiveGitWorktreeCommand } from './guard-config.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
 import { registerDefaultExternalTaskProviders } from './external-task-providers.js';
 import { runImmuneShadowStopHook } from './immune-shadow-hook.js';
@@ -73,6 +77,7 @@ import {
   combineAdditionalContext,
   evaluateCommandPreToolGuard,
   evaluateEfficiencyGuardForContext,
+  isSandboxEscapeToolInput,
   resolveUnifiedHookContext,
   runUnifiedPostToolPipeline,
   runUnifiedPreToolPipeline,
@@ -227,8 +232,13 @@ export interface CodexHookDeps {
   readonly guardConfigPath?: string;
   readonly guardStateDir?: string;
   readonly dangerousCommandGuardEnabled?: boolean;
+  /** @deprecated 「重复通读大文件」护栏已正式退场，保留字段仅用于向后兼容。 */
   readonly preventRepeatLargeReadEnabled?: boolean;
   readonly preventRunawayCommandEnabled?: boolean;
+  readonly preventInteractiveHangEnabled?: boolean;
+  readonly secretGuardEnabled?: boolean;
+  readonly runtimeGuardrailHintsEnabled?: boolean;
+  readonly isHeadless?: boolean;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -1725,6 +1735,16 @@ export async function handleCodexHook(
         ...(deps.preventRunawayCommandEnabled === undefined
           ? {}
           : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+        ...(deps.preventInteractiveHangEnabled === undefined
+          ? {}
+          : { preventInteractiveHangEnabled: deps.preventInteractiveHangEnabled }),
+        ...(deps.secretGuardEnabled === undefined
+          ? {}
+          : { secretGuardEnabled: deps.secretGuardEnabled }),
+        ...(deps.runtimeGuardrailHintsEnabled === undefined
+          ? {}
+          : { runtimeGuardrailHintsEnabled: deps.runtimeGuardrailHintsEnabled }),
+        isHeadless: deps.isHeadless ?? isHeadlessSession,
       },
       {
         fileHintsMode: 'sync',
@@ -1864,7 +1884,13 @@ export async function handleCodexHook(
         return buildPreToolUseContextResult(buildAllowAdditionalContext());
       }
 
-      // Stage 3: command_guard / headless_git / dangerous_command 交互确认
+      // Stage 3: command_guard / headless_git / dangerous_command / security_guard / immune_guard 交互确认
+      const itemRequiresSafetyCheckpoint =
+        ('requiresSafetyCheckpoint' in item && item.requiresSafetyCheckpoint === true) ||
+        pipelineResult.requiresSafetyCheckpoint === true;
+      const hitRuleKind: PolicyHitRecordInput['ruleKind'] =
+        item.kind === 'security_guard' ? 'security_guard' : 'command_guard';
+      const shouldAuditRule = item.kind === 'command_guard' || item.kind === 'security_guard';
       const createdAt = nowFn();
       const request: InteractionRequest = {
         requestId: randomUUID(),
@@ -1885,6 +1911,7 @@ export async function handleCodexHook(
         ...(terminal === undefined ? {} : { terminal }),
         command: commandSummary,
         reason: item.reason,
+        ...(itemRequiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
       };
       const response = await requestInteraction(request, CODEX_PERMISSION_TIMEOUT_MS).catch(
         (): InteractionResponse => ({ requestId: request.requestId, action: 'fallback_native' }),
@@ -1899,13 +1926,13 @@ export async function handleCodexHook(
           command: commandSummary,
           cwd,
         });
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordPolicyHitBestEffort(
             {
               agent: CODEX_AGENT_TYPE,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'deny',
               toolName: toolName || 'shell',
               target: commandSummary,
@@ -1920,13 +1947,13 @@ export async function handleCodexHook(
       }
 
       if (response.action === 'always_allow' || response.action === 'allow') {
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordPolicyHitBestEffort(
             {
               agent: CODEX_AGENT_TYPE,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'allow',
               toolName: toolName || 'shell',
               target: commandSummary,
@@ -1958,13 +1985,13 @@ export async function handleCodexHook(
           command: commandSummary,
           cwd,
         });
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordPolicyHitBestEffort(
             {
               agent: CODEX_AGENT_TYPE,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'confirm',
               toolName: toolName || 'shell',
               target: commandSummary,
@@ -2072,6 +2099,9 @@ export async function handleCodexHook(
   try {
     const commandSummary = shellCommandForRules ?? summarizeCodexInput(toolName || 'tool', toolInput);
     const createdAt = nowFn();
+    const permRequiresSafetyCheckpoint =
+      isSandboxEscapeToolInput(fileGuardToolInput) ||
+      (unwrappedShell !== undefined && isDestructiveGitWorktreeCommand(unwrappedShell));
     const request: InteractionRequest = {
       requestId: randomUUID(),
       kind: 'permission',
@@ -2091,6 +2121,7 @@ export async function handleCodexHook(
       ...(terminal === undefined ? {} : { terminal }),
       command: commandSummary,
       reason: permissionReason,
+      ...(permRequiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
     };
 
     const response = await requestInteraction(request, CODEX_PERMISSION_TIMEOUT_MS).catch(

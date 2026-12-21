@@ -51,6 +51,11 @@ import {
 import { PiJsonlAdapter } from '../adapters/pi-jsonl/index.js';
 import { PiLiveTailer } from '../adapters/pi-jsonl/live-tailer.js';
 import {
+  OtelLiveReceiver,
+  OtlpToolIntegrationManager,
+  loadOtelConfigSync,
+} from '../adapters/otel/index.js';
+import {
   UnixSocketServer,
   UnixSocketClient,
   defaultSocketPath,
@@ -83,6 +88,7 @@ import {
 } from '../adapters/smartflow/command-baselines.js';
 import { SqliteAssetWorkbenchAdapter } from '../adapters/smartflow/asset-workbench.js';
 import { DistillPolicyStore } from '../adapters/smartflow/distill-policy-store.js';
+import { cleanupLegacySkillGateDeliveryContractsSync } from '../adapters/policy/fs-policy-writer.js';
 import { SqliteHarnessAdoptionRecorder } from '../adapters/smartflow/harness-adoption-recorder.js';
 import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
 import {
@@ -246,6 +252,8 @@ daemon 选项:
   --no-workbuddy           关闭 WorkBuddy 只读接入
   --no-dsh                 关闭 DeepSeek Harness 只读接入
   --no-copilot             关闭 GitHub Copilot CLI 只读接入
+  --no-otlp                关闭本地回环 OTLP 接收器（默认开启 127.0.0.1:12138）
+  --otlp-port <port>       覆盖本地 OTLP/HTTP 监听端口（1024..65535，默认 12138）
   --llm <auto|off>         实时 L2 语义诊断（off 默认，零成本离线）
   --model <id> / --base-url <url>  同 replay
 
@@ -359,6 +367,8 @@ export interface CliOptions {
   readonly dshRoot?: string;
   readonly copilot: boolean;
   readonly copilotRoot?: string;
+  readonly otlp: boolean;
+  readonly otlpPort?: number;
   readonly uninstall: boolean;
   readonly artifactsAction?: 'status' | 'migrate' | 'uninstall';
   readonly artifactId?: string;
@@ -420,6 +430,17 @@ function parsePositiveInt(flag: string, raw: string | undefined): number {
   const parsed = Number.parseInt(raw, 10);
   if (!Number.isFinite(parsed) || parsed <= 0) {
     throw new UsageError(`${flag} 需要正整数，收到：${raw}`);
+  }
+  return parsed;
+}
+
+function parsePort(flag: string, raw: string | undefined): number {
+  if (raw === undefined || !/^\d+$/u.test(raw.trim())) {
+    throw new UsageError(`${flag} 需要 1024..65535 范围内的整数端口，收到：${raw ?? ''}`);
+  }
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
+    throw new UsageError(`${flag} 需要 1024..65535 范围内的整数端口，收到：${raw}`);
   }
   return parsed;
 }
@@ -547,6 +568,8 @@ export function parseArgs(argv: readonly string[]): CliOptions {
   let dshRoot: string | undefined;
   let copilot = true;
   let copilotRoot: string | undefined;
+  let otlp = true;
+  let otlpPort: number | undefined;
   let uninstall = false;
   let artifactId: string | undefined;
   let artifactCategory: ManagedArtifactCategory | undefined;
@@ -585,6 +608,7 @@ export function parseArgs(argv: readonly string[]): CliOptions {
           workbuddy,
           dsh,
           copilot,
+          otlp,
           uninstall,
         };
       case '--json':
@@ -797,6 +821,15 @@ export function parseArgs(argv: readonly string[]): CliOptions {
         copilotRoot = parseNonEmpty('--copilot-root', argv[index]);
         break;
       }
+      case '--no-otlp': {
+        otlp = false;
+        break;
+      }
+      case '--otlp-port': {
+        index += 1;
+        otlpPort = parsePort('--otlp-port', argv[index]);
+        break;
+      }
       default: {
         if (arg.startsWith('--limit=')) {
           explicitLimit = parseLimit(arg.slice('--limit='.length));
@@ -833,6 +866,8 @@ export function parseArgs(argv: readonly string[]): CliOptions {
           dshRoot = parseNonEmpty('--dsh-root', arg.slice('--dsh-root='.length));
         } else if (arg.startsWith('--copilot-root=')) {
           copilotRoot = parseNonEmpty('--copilot-root', arg.slice('--copilot-root='.length));
+        } else if (arg.startsWith('--otlp-port=')) {
+          otlpPort = parsePort('--otlp-port', arg.slice('--otlp-port='.length));
         } else if (arg.startsWith('--id=')) {
           artifactId = parseNonEmpty('--id', arg.slice('--id='.length));
         } else if (arg.startsWith('--category=')) {
@@ -898,6 +933,8 @@ export function parseArgs(argv: readonly string[]): CliOptions {
     dshRoot,
     copilot,
     copilotRoot,
+    otlp,
+    otlpPort,
     uninstall,
     artifactId,
     artifactCategory,
@@ -1664,6 +1701,12 @@ async function runDaemon(options: CliOptions): Promise<number> {
     initialDiagEndpoint === undefined ? {} : { defaultModel: initialDiagEndpoint.model },
   );
   const distillPolicyStore = new DistillPolicyStore();
+  const legacySkillGateCleanup = cleanupLegacySkillGateDeliveryContractsSync();
+  if (legacySkillGateCleanup.removedContracts > 0) {
+    process.stderr.write(
+      `[Vigil] 已自动清理 ${legacySkillGateCleanup.removedContracts} 条历史 skill-gate 对话级交付契约（覆盖 ${legacySkillGateCleanup.cleanedFiles} 个项目；提交前门禁仍由 skill-runtime-guard 独立守护）。\n`,
+    );
+  }
   const initialAdapters = buildLlmAdaptersFromManager(llmConfigManager, {
     fallback,
     cache,
@@ -1803,8 +1846,24 @@ async function runDaemon(options: CliOptions): Promise<number> {
     policyStore: distillPolicyStore,
     getDaemon: () => daemon,
   });
+  const otelConfig = loadOtelConfigSync();
+  const otlpEnabled = options.otlp ? otelConfig.enabled : false;
+  const otlpPort = options.otlpPort ?? otelConfig.port;
+  const otlpReceiver = new OtelLiveReceiver({
+    enabled: otlpEnabled,
+    port: otlpPort,
+    classifyAction,
+    normalizeErrorFingerprint,
+    onStatusChange: (status) => {
+      daemonRef?.broadcastOtlpReceiverStatus(status);
+    },
+    onLog: (message) => process.stderr.write(`[vigil] ${message}\n`),
+  });
+  const otlpToolIntegrations = new OtlpToolIntegrationManager();
   const daemon: LiveDaemon = new LiveDaemon({
     ingestion: sourceRegistry,
+    otlpReceiver,
+    otlpToolIntegrations,
     ipc: server,
     ...initialDaemonAdapters,
     groundTruth,

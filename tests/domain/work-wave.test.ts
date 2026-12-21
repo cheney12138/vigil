@@ -6727,3 +6727,395 @@ describe('buildWorkspaceSummaries · 已完成/非活跃/历史波次绝不产�
     expect(labels[2]).toContain('面板布局');
   });
 });
+
+describe('buildWorkspaceSummaries · path-form parentSessionId 归并 & 活跃 stalled 波次优先级保护', () => {
+  it('子会话 parentSessionId 为父会话 sourcePath（含冗余斜杠）时归一化为父 sessionId 并归入同一波次', () => {
+    const cwd = '/Users/dev/work/path-parent-proj';
+    const parent = makeSession({
+      sessionId: 'pi-parent-uuid',
+      agentType: 'pi',
+      sourcePath: '/tmp/sessions/parent-20261217.jsonl',
+      cwd,
+      projectName: 'path-parent-proj',
+      liveState: 'thinking',
+      isActive: true,
+      lastActivityAt: TS + 30_000,
+      projection: makeProjection({
+        sessionId: 'pi-parent-uuid',
+        agentType: 'pi',
+        cwd,
+        lifecycleState: 'thinking',
+        turns: [
+          makeTurn({
+            id: 'turn-parent',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '统筹拆解子任务',
+          }),
+        ],
+      }),
+    });
+
+    const child = makeSession({
+      sessionId: 'pi-child-uuid',
+      agentType: 'pi',
+      parentSessionId: ' /tmp//sessions/parent-20261217.jsonl/ ',
+      cwd,
+      projectName: 'path-parent-proj',
+      liveState: 'idle',
+      isActive: true,
+      lastActivityAt: TS + 20_000,
+      projection: makeProjection({
+        sessionId: 'pi-child-uuid',
+        agentType: 'pi',
+        cwd,
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-child',
+            startedAt: TS + 5_000,
+            endedAt: TS + 20_000,
+            isRunning: false,
+            userPrompt: '执行子任务 A',
+          }),
+        ],
+      }),
+    });
+
+    const legacyOrphan = makeSession({
+      sessionId: 'pi-legacy-orphan',
+      agentType: 'pi',
+      parentSessionId: 'agy-missing-parent',
+      cwd: '/Users/dev/work/other-legacy-proj',
+      projectName: 'other-legacy-proj',
+      liveState: 'idle',
+      lastActivityAt: TS + 10_000,
+      projection: makeProjection({
+        sessionId: 'pi-legacy-orphan',
+        agentType: 'pi',
+        cwd: '/Users/dev/work/other-legacy-proj',
+        turns: [
+          makeTurn({
+            id: 'turn-orphan',
+            startedAt: TS,
+            endedAt: TS + 10_000,
+            isRunning: false,
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([parent, child, legacyOrphan]);
+    const mainWs = workspaces.find((ws) => ws.projectName === 'path-parent-proj')!;
+    const orphanWs = workspaces.find((ws) => ws.projectName === 'other-legacy-proj')!;
+
+    expect(mainWs.waves).toHaveLength(1);
+    expect(mainWs.waves[0]?.mode).toBe('parallel_wave');
+    expect(mainWs.waves[0]?.workers.map((w) => w.sessionId)).toEqual([
+      'pi-parent-uuid',
+      'pi-child-uuid',
+    ]);
+    expect(mainWs.waves[0]?.workers[1]?.parentSessionId).toBe('pi-parent-uuid');
+    expect(orphanWs.waves[0]?.workers[0]?.parentSessionId).toBe('agy-missing-parent');
+  });
+
+  it('adoptExternalTaskWorkspaceRefSubagents 认领子代理时把未解析的路径式 parentSessionId 改写为 matchedParent.sessionId', () => {
+    const wsUuid = '019d57d5-a8b9-7e10-810e-a76f9eb2953c';
+    const taskShortId = 'b2c3d4e5';
+    const parent = makeSession({
+      sessionId: 'sess-tra-parent',
+      agentType: 'pi',
+      sourcePath: '/tmp/sessions/tra-parent.jsonl',
+      cwd: `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir`,
+      projectName: 'workdir',
+      liveState: 'stalled',
+      isActive: true,
+      lastActivityAt: TS + 90_000,
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
+        workspaceId: wsUuid,
+        taskShortId,
+        issueId: 'issue-1851',
+        identifier: 'TRA-1851',
+        title: '修复外部任务卡死丢失问题',
+        rootIssueId: 'issue-1847',
+        rootIdentifier: 'TRA-1847',
+        rootTitle: '主需求',
+      },
+      projection: makeProjection({
+        sessionId: 'sess-tra-parent',
+        cwd: `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir`,
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'turn-tra-parent',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            userPrompt: '执行 Multica 任务',
+            currentStepLabel: '正在等待子任务结果',
+          }),
+        ],
+      }),
+    });
+
+    const adoptedChildWithPathParent = makeSession({
+      sessionId: 'sess-tra-child-path',
+      agentType: 'pi',
+      parentSessionId: '/tmp/sessions/unmatched-parent-snapshot.jsonl',
+      cwd: '/Users/dev/work/project/web_app_checkout',
+      projectName: 'web_app_checkout',
+      liveState: 'idle',
+      isActive: true,
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'sess-tra-child-path',
+        cwd: '/Users/dev/work/project/web_app_checkout',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-tra-child',
+            startedAt: TS + 10_000,
+            endedAt: TS + 40_000,
+            isRunning: false,
+            userPrompt: `你是子代理，按 /Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir/SPEC.md 完成实现`,
+            inspectedFiles: [
+              `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir/SPEC.md`,
+            ],
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([parent, adoptedChildWithPathParent]);
+    expect(workspaces).toHaveLength(1);
+    const ws = workspaces[0]!;
+    expect(ws.id).toBe('multica:TRA-1847');
+    expect(ws.waves).toHaveLength(1);
+    expect(ws.waves[0]?.mode).toBe('parallel_wave');
+    expect(ws.waves[0]?.primarySessionId).toBe('sess-tra-parent');
+    expect(ws.waves[0]?.workers[0]?.sessionId).toBe('sess-tra-parent');
+    const childWorker = ws.waves[0]?.workers.find((w) => w.sessionId === 'sess-tra-child-path');
+    expect(childWorker).toBeDefined();
+    expect(childWorker?.parentSessionId).toBe('sess-tra-parent');
+
+    // 当父会话进入更新的后续轮次并已结束（startedAt 晚于早先完成的子代理）时，父会话仍须排在首位作为主锚点。
+    const parentNextTurnIdle = makeSession({
+      ...parent,
+      liveState: 'idle',
+      lastActivityAt: TS + 150_000,
+      projection: makeProjection({
+        sessionId: 'sess-tra-parent',
+        cwd: parent.cwd,
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-tra-parent-next',
+            turnIndex: 1,
+            startedAt: TS + 80_000,
+            endedAt: TS + 150_000,
+            isRunning: false,
+            userPrompt: '继续提交并推送分支',
+          }),
+        ],
+      }),
+    });
+    const nextWs = buildWorkspaceSummaries([parentNextTurnIdle, adoptedChildWithPathParent])[0]!;
+    expect(nextWs.waves[0]?.primarySessionId).toBe('sess-tra-parent');
+    expect(nextWs.waves[0]?.workers[0]?.sessionId).toBe('sess-tra-parent');
+  });
+
+  it('活跃 stalled 波次（lastActivityAt >= 已完成边界或跨子 Issue 独立边界）严格排在 waves[0]、保住告警健康度且不被波次/工作区裁剪吞掉', () => {
+    const rootIssue = {
+      provider: 'multica',
+      providerLabel: 'Multica',
+      rootIssueId: 'root-1847',
+      rootIdentifier: 'TRA-1847',
+      rootTitle: '主需求',
+    };
+    const issue1851 = {
+      ...rootIssue,
+      issueId: 'issue-1851',
+      identifier: 'TRA-1851',
+      title: '主链路诊断',
+    };
+    const issue1850 = {
+      ...rootIssue,
+      issueId: 'issue-1850',
+      identifier: 'TRA-1850',
+      title: '相邻子单',
+    };
+
+    const stalledMain = makeSession({
+      sessionId: 'sess-1851-stalled',
+      agentType: 'pi',
+      cwd: '/tmp/multica/ws-1/task-1851/workdir',
+      projectName: 'workdir',
+      liveState: 'stalled',
+      isActive: true,
+      lastActivityAt: TS + 200_000,
+      externalTask: issue1851,
+      projection: makeProjection({
+        sessionId: 'sess-1851-stalled',
+        cwd: '/tmp/multica/ws-1/task-1851/workdir',
+        lifecycleState: 'stalled',
+        turns: [
+          makeTurn({
+            id: 'turn-stalled-main',
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            currentStepLabel: '正在运行集成校验',
+          }),
+        ],
+      }),
+    });
+
+    const finishedSameIssue = [1, 2, 3].map((idx) =>
+      makeSession({
+        sessionId: `sess-1851-done-${idx}`,
+        agentType: 'pi',
+        cwd: `/tmp/multica/ws-1/task-1851-done-${idx}/workdir`,
+        projectName: 'workdir',
+        liveState: 'idle',
+        isActive: true,
+        lastActivityAt: TS + idx * 40_000,
+        externalTask: issue1851,
+        projection: makeProjection({
+          sessionId: `sess-1851-done-${idx}`,
+          cwd: `/tmp/multica/ws-1/task-1851-done-${idx}/workdir`,
+          lifecycleState: 'idle',
+          turns: [
+            makeTurn({
+              id: `turn-done-${idx}`,
+              startedAt: TS + idx * 20_000,
+              endedAt: TS + idx * 40_000,
+              isRunning: false,
+            }),
+          ],
+        }),
+      }),
+    );
+
+    // 另一子 Issue 在更晚时间干净结束，不应压低 TRA-1851 自己的 stalled 优先级
+    const laterFinishedOtherIssue = makeSession({
+      sessionId: 'sess-1850-later-done',
+      agentType: 'pi',
+      cwd: '/tmp/multica/ws-1/task-1850/workdir',
+      projectName: 'workdir',
+      liveState: 'idle',
+      isActive: true,
+      lastActivityAt: TS + 260_000,
+      externalTask: issue1850,
+      projection: makeProjection({
+        sessionId: 'sess-1850-later-done',
+        cwd: '/tmp/multica/ws-1/task-1850/workdir',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-1850-done',
+            startedAt: TS + 220_000,
+            endedAt: TS + 260_000,
+            isRunning: false,
+          }),
+        ],
+      }),
+    });
+
+    // 同屏存在一个更新近但已完全空闲的工作区，验证 stalled 工作区既排前又不会被 trimWorkspaces 裁掉
+    const newerIdleWorkspace = makeSession({
+      sessionId: 'sess-newer-idle-ws',
+      agentType: 'pi',
+      cwd: '/Users/dev/work/newer-idle-repo',
+      projectName: 'newer-idle-repo',
+      liveState: 'idle',
+      isActive: true,
+      lastActivityAt: TS + 5 * 60 * 60_000,
+      projection: makeProjection({
+        sessionId: 'sess-newer-idle-ws',
+        cwd: '/Users/dev/work/newer-idle-repo',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-newer-idle',
+            startedAt: TS + 5 * 60 * 60_000 - 30_000,
+            endedAt: TS + 5 * 60 * 60_000,
+            isRunning: false,
+          }),
+        ],
+      }),
+    });
+
+    const summaries = buildWorkspaceSummaries(
+      [stalledMain, ...finishedSameIssue, laterFinishedOtherIssue, newerIdleWorkspace],
+      {
+        maxWavesPerWorkspace: 2,
+        nowMs: TS + 5 * 60 * 60_000 + 10_000,
+        idleWindowMs: 60 * 60_000,
+        maxWorkspaces: 1,
+      },
+    );
+
+    expect(summaries).toHaveLength(1);
+    const stalledWs = summaries[0]!;
+    expect(stalledWs.id).toBe('multica:TRA-1847');
+    expect(stalledWs.waves[0]?.primarySessionId).toBe('sess-1851-stalled');
+    expect(stalledWs.waves[0]?.workers[0]?.liveState).toBe('stalled');
+    expect(stalledWs.health).toBe('alert');
+  });
+
+  it('同会话旧轮次 stalled 被同一会话更新的已完成轮次取代时仍能正常收口并把最新完成轮次排在 waves[0]', () => {
+    const cwd = '/Users/dev/work/same-session-superseded-stalled';
+    const session = makeSession({
+      sessionId: 'pi-same-session-superseded',
+      agentType: 'pi',
+      cwd,
+      projectName: 'same-session-superseded-stalled',
+      liveState: 'stalled',
+      isActive: true,
+      lastActivityAt: TS + 250_000,
+      projection: makeProjection({
+        sessionId: 'pi-same-session-superseded',
+        agentType: 'pi',
+        cwd,
+        lifecycleState: 'idle',
+        summary: {
+          ...EMPTY_SUMMARY,
+          totalTurns: 2,
+        },
+        turns: [
+          makeTurn({
+            id: 'turn-1-old-stalled',
+            turnIndex: 0,
+            startedAt: TS,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+            currentStepLabel: '正在执行旧命令',
+          }),
+          makeTurn({
+            id: 'turn-2-newer-finished',
+            turnIndex: 1,
+            startedAt: TS + 120_000,
+            endedAt: TS + 200_000,
+            isRunning: false,
+            actionCount: 4,
+          }),
+        ],
+      }),
+    });
+
+    const ws = buildWorkspaceSummaries([session], { nowMs: TS + 260_000 })[0]!;
+    expect(ws.waves).toHaveLength(2);
+    expect(ws.waves[0]?.id).toBe('wave:single:pi-same-session-superseded:turn-2-newer-finished');
+    expect(ws.waves[0]?.isRunning).toBe(false);
+    expect(ws.waves[0]?.workers[0]?.liveState).not.toBe('stalled');
+    expect(ws.waves[1]?.id).toBe('wave:single:pi-same-session-superseded:turn-1-old-stalled');
+    expect(ws.waves[1]?.workers[0]?.liveState).not.toBe('stalled');
+    expect(ws.health).toBe('healthy');
+    expect(ws.steeringGuidance).toBeUndefined();
+    expect(ws.activeAlertBanner).toBeUndefined();
+  });
+});

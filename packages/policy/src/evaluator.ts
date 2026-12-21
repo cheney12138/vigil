@@ -463,6 +463,27 @@ function unwrapHeredocCommand(tokens: readonly string[]): {
   return { bin: '', args: [] };
 }
 
+const SQLITE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-separator',
+  '-nullvalue',
+  '-newline',
+  '-lookaside',
+  '-mmap',
+  '-pagecache',
+  '-pcache',
+  '-scratch',
+  '-vfs',
+  '-a',
+]);
+
+function extractHeredocBin(headerBeforeHeredoc: string): string {
+  const lastSeg = extractLastShellSegment(headerBeforeHeredoc);
+  if (lastSeg.length === 0) return '';
+  const cleaned = lastSeg.replace(/^[(!\s]+/u, '');
+  const tokens = tokenizeShellWords(cleaned, 64);
+  return unwrapHeredocCommand(tokens).bin;
+}
+
 function isHeredocExecutedAsCode(headerBeforeHeredoc: string): boolean {
   const lastSeg = extractLastShellSegment(headerBeforeHeredoc);
   if (lastSeg.length === 0) return false;
@@ -654,6 +675,7 @@ function stripNonExecutableHeredocBodies(
     const quoteChar = heredocMatch[2] ?? '';
     const delimiter = heredocMatch[3]!;
     const headerBeforeHeredoc = line.slice(0, heredocMatch.index);
+    const headerBin = extractHeredocBin(headerBeforeHeredoc);
     const executesAsCode = isHeredocExecutedAsCode(headerBeforeHeredoc);
 
     // 找到结束分隔行；找不到完整结束符时保守保留原文
@@ -666,7 +688,13 @@ function stripNonExecutableHeredocBodies(
       }
     }
 
-    if (endIdx < 0 || executesAsCode) {
+    const bodyText = endIdx >= 0 ? lines.slice(i + 1, endIdx).join('\n') : '';
+    const unsafeSqliteHeredoc =
+      endIdx >= 0 &&
+      headerBin === 'sqlite3' &&
+      (/(?:^|\n)\s*\./u.test(bodyText) || /\bload_extension\s*\(/iu.test(bodyText));
+
+    if (endIdx < 0 || executesAsCode || unsafeSqliteHeredoc) {
       outLines.push(line);
       i += 1;
       continue;
@@ -871,6 +899,191 @@ function maskProseFlagQuotedValues(segment: string): string {
 }
 
 /**
+ * 判断一个 sqlite3 命令段是否满足只读/安全 SQL 字面量脱敏前提：
+ * 1. 不含 `-init` / `--init`（含 `-init=...` / `--init=...`）；
+ * 2. 不含点命令首行 `/(?:^|\n)\s*\./u` 及 SQL 参数中的 `.shell`/`.read` 等点命令；
+ * 3. 不含 `load_extension(` 动态加载扩展调用。
+ */
+export function isSafeSqlite3QuerySegment(segment: string): boolean {
+  if (extractLeadingExecutable(segment) !== 'sqlite3') {
+    return false;
+  }
+  if (/(?:^|\n)\s*\./u.test(segment)) {
+    return false;
+  }
+  if (/\bload_extension\s*\(/iu.test(segment)) {
+    return false;
+  }
+
+  const cleaned = segment.replace(/^[(!\s]+/u, '');
+  const tokens = tokenizeShellWords(cleaned, 256);
+  let idx = 0;
+  while (idx < tokens.length && ENV_ASSIGNMENT_NAME_RE.test(tokens[idx]!)) {
+    idx += 1;
+  }
+  if (idx >= tokens.length || normalizeBinName(tokens[idx]!) !== 'sqlite3') {
+    return false;
+  }
+  idx += 1;
+
+  let endOfOptions = false;
+  let positionalIndex = 0;
+  for (; idx < tokens.length; idx += 1) {
+    const raw = tokens[idx]!;
+    if (raw.startsWith("$'") && /\\n\s*\./u.test(raw)) {
+      return false;
+    }
+    if (/^(?:\d*(?:>>?|<<?|<>)|&>>?)$/u.test(raw)) {
+      idx += 1;
+      continue;
+    }
+    if (/^(?:\d*(?:>>?|<<?|<>)|&>>?).+$/u.test(raw)) {
+      continue;
+    }
+
+    const tok = unquoteShellWord(raw);
+    if (!endOfOptions && tok === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (!endOfOptions && tok.startsWith('-') && tok !== '-') {
+      if (/^--?init(?:=|$)/iu.test(tok)) {
+        return false;
+      }
+      if (/^--?cmd=/iu.test(tok)) {
+        const val = tok.slice(tok.indexOf('=') + 1).trimStart();
+        if (val.startsWith('.')) {
+          return false;
+        }
+        continue;
+      }
+      if (/^--?cmd$/iu.test(tok)) {
+        const nextVal = idx + 1 < tokens.length ? unquoteShellWord(tokens[idx + 1]!).trimStart() : '';
+        if (nextVal.startsWith('.')) {
+          return false;
+        }
+        idx += 1;
+        continue;
+      }
+      if (SQLITE_VALUE_FLAGS.has(tok.toLowerCase())) {
+        idx += 1;
+      }
+      continue;
+    }
+
+    const trimmedVal = tok.trimStart();
+    if (positionalIndex === 0) {
+      if (/^\.(?:shell|system|output|once|read|load|sh)\b/iu.test(trimmedVal)) {
+        return false;
+      }
+    } else if (trimmedVal.startsWith('.')) {
+      return false;
+    }
+    positionalIndex += 1;
+  }
+
+  return true;
+}
+
+/**
+ * 将 sqlite3 双引号 SQL 参数内部完整的单引号字面量 `'...'`（支持 SQL `''` 转义）掩码为 `''`，
+ * 同时保留未加引号的 `DROP TABLE` / `DELETE FROM` / `ATTACH` 等 SQL 关键字与外层已拆分的命令替换。
+ */
+export function maskSqliteSingleQuotedLiterals(segment: string): string {
+  let out = '';
+  let i = 0;
+
+  while (i < segment.length) {
+    const ch = segment[i]!;
+    if (ch === '\\' && i + 1 < segment.length) {
+      out += segment.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      // 保留 shell 单引号外层结构，避免将 `'DROP TABLE ...'` 整段吞掉
+      let end = i + 1;
+      while (end < segment.length && segment[end] !== "'") {
+        end += 1;
+      }
+      const sliceEnd = end < segment.length ? end + 1 : segment.length;
+      out += segment.slice(i, sliceEnd);
+      i = sliceEnd;
+      continue;
+    }
+    if (ch === '"') {
+      out += '"';
+      i += 1;
+      while (i < segment.length) {
+        const inner = segment[i]!;
+        if (
+          inner === '\\' &&
+          i + 1 < segment.length &&
+          (segment[i + 1] === '"' ||
+            segment[i + 1] === '\\' ||
+            segment[i + 1] === '$' ||
+            segment[i + 1] === '`')
+        ) {
+          out += segment.slice(i, i + 2);
+          i += 2;
+          continue;
+        }
+        if (inner === '"') {
+          out += '"';
+          i += 1;
+          break;
+        }
+        if (inner === "'") {
+          let j = i + 1;
+          let foundClose = false;
+          while (j < segment.length) {
+            const sqlCh = segment[j]!;
+            if (
+              sqlCh === '\\' &&
+              j + 1 < segment.length &&
+              (segment[j + 1] === '"' ||
+                segment[j + 1] === '\\' ||
+                segment[j + 1] === '$' ||
+                segment[j + 1] === '`')
+            ) {
+              j += 2;
+              continue;
+            }
+            if (sqlCh === '"') {
+              break;
+            }
+            if (sqlCh === "'") {
+              if (segment[j + 1] === "'") {
+                j += 2;
+                continue;
+              }
+              foundClose = true;
+              break;
+            }
+            j += 1;
+          }
+          if (foundClose) {
+            out += "''";
+            i = j + 1;
+          } else {
+            out += "'";
+            i += 1;
+          }
+          continue;
+        }
+        out += inner;
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+/**
  * Builds the executable scan surface for `evaluateCommandGuards`:
  * - Splits shell pipelines/chains (`|`, `&&`, `||`, `;`, `\n`) so flags in one segment
  *   cannot bleed into another.
@@ -899,6 +1112,8 @@ export function buildCommandGuardScanSurface(command: string, depth = 0): string
     const bin = extractLeadingExecutable(segment);
     if (PURE_TEXT_DATA_BINS.has(bin)) {
       lines.push(maskQuotedLiterals(segment));
+    } else if (bin === 'sqlite3' && isSafeSqlite3QuerySegment(segment)) {
+      lines.push(maskSqliteSingleQuotedLiterals(segment));
     } else {
       lines.push(maskProseFlagQuotedValues(segment));
     }

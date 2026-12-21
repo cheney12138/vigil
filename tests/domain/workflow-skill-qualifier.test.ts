@@ -744,26 +744,26 @@ describe('workflow-skill-qualifier (L2 Skill 6th atom)', () => {
 });
 
 describe('6th atom policy defaults, normalization, and lossless migration', () => {
-  it('enables workflow_skill and autoL2ScriptsEnabled by default and keeps them synchronized', () => {
+  it('disables workflow_skill and autoL2ScriptsEnabled by default and keeps them synchronized', () => {
     expect(ALL_ATOM_DETECTOR_IDS).toContain('workflow_skill');
     expect(ALL_ATOM_DETECTOR_IDS).toHaveLength(6);
-    expect(DEFAULT_DISTILL_POLICY_CONFIG.enabledDetectors.workflow_skill).toBe(true);
-    expect(DEFAULT_DISTILL_POLICY_CONFIG.autoL2ScriptsEnabled).toBe(true);
+    expect(DEFAULT_DISTILL_POLICY_CONFIG.enabledDetectors.workflow_skill).toBe(false);
+    expect(DEFAULT_DISTILL_POLICY_CONFIG.autoL2ScriptsEnabled).toBe(false);
 
-    const onlyDetectorFalse = normalizeDistillPolicyConfig({
+    const onlyDetectorTrue = normalizeDistillPolicyConfig({
       enabledDetectors: {
         ...DEFAULT_DISTILL_POLICY_CONFIG.enabledDetectors,
-        workflow_skill: false,
+        workflow_skill: true,
       },
     });
-    expect(onlyDetectorFalse.enabledDetectors.workflow_skill).toBe(false);
-    expect(onlyDetectorFalse.autoL2ScriptsEnabled).toBe(false);
+    expect(onlyDetectorTrue.enabledDetectors.workflow_skill).toBe(true);
+    expect(onlyDetectorTrue.autoL2ScriptsEnabled).toBe(true);
 
-    const onlyAutoFalse = normalizeDistillPolicyConfig({
-      autoL2ScriptsEnabled: false,
+    const onlyAutoTrue = normalizeDistillPolicyConfig({
+      autoL2ScriptsEnabled: true,
     });
-    expect(onlyAutoFalse.enabledDetectors.workflow_skill).toBe(false);
-    expect(onlyAutoFalse.autoL2ScriptsEnabled).toBe(false);
+    expect(onlyAutoTrue.enabledDetectors.workflow_skill).toBe(true);
+    expect(onlyAutoTrue.autoL2ScriptsEnabled).toBe(true);
 
     const conflictExplicit = normalizeDistillPolicyConfig({
       enabledDetectors: {
@@ -776,14 +776,14 @@ describe('6th atom policy defaults, normalization, and lossless migration', () =
     expect(conflictExplicit.autoL2ScriptsEnabled).toBe(true);
   });
 
-  it('losslessly migrates legacy distill-policy.json once and respects user opt-out afterwards', () => {
+  it('losslessly migrates legacy distill-policy.json once to disable workflow_skill and respects user opt-in afterwards', () => {
     const root = mkdtempSync(join(tmpdir(), 'vigil-wf-migrate-'));
     tempDirs.push(root);
     const agentpulseDir = join(root, '.agentpulse');
     mkdirSync(agentpulseDir, { recursive: true });
     const policyFile = join(agentpulseDir, 'distill-policy.json');
 
-    // Old persisted file without workflowSkillDefaultMigrated and with legacy autoL2ScriptsEnabled: false
+    // Old persisted file with previous workflowSkillDefaultMigrated: true and autoL2ScriptsEnabled: true
     writeFileSync(
       policyFile,
       JSON.stringify({
@@ -796,13 +796,15 @@ describe('6th atom policy defaults, normalization, and lossless migration', () =
             real_env_trap: true,
             l1_violation_upgrade: true,
             semantic_correction: true,
+            workflow_skill: true,
           },
           liveStripEnabled: true,
           idleSemanticBudgetPerDay: 0,
           autoDeliveryContractsEnabled: false,
-          autoL2ScriptsEnabled: false,
+          autoL2ScriptsEnabled: true,
         },
         manualDefaultMigrated: true,
+        workflowSkillDefaultMigrated: true,
         migrationNoticeDismissed: true,
         migrationFilteredCount: 0,
         migrationPreservedActiveCount: 0,
@@ -816,34 +818,34 @@ describe('6th atom policy defaults, normalization, and lossless migration', () =
     );
 
     const migratedStore = new DistillPolicyStore({ filePath: policyFile, homeDir: root });
-    expect(migratedStore.getPolicy().autoL2ScriptsEnabled).toBe(true);
-    expect(migratedStore.getPolicy().enabledDetectors.workflow_skill).toBe(true);
-    expect(migratedStore.getState().workflowSkillDefaultMigrated).toBe(true);
+    expect(migratedStore.getPolicy().autoL2ScriptsEnabled).toBe(false);
+    expect(migratedStore.getPolicy().enabledDetectors.workflow_skill).toBe(false);
+    expect(migratedStore.getState().workflowSkillDefaultDisabledMigrated).toBe(true);
 
     // Persisted on disk right away
     const persistedJson = JSON.parse(readFileSync(policyFile, 'utf8')) as {
-      workflowSkillDefaultMigrated?: boolean;
+      workflowSkillDefaultDisabledMigrated?: boolean;
     };
-    expect(persistedJson.workflowSkillDefaultMigrated).toBe(true);
+    expect(persistedJson.workflowSkillDefaultDisabledMigrated).toBe(true);
 
-    // User turns off via enabledDetectors.workflow_skill -> syncs autoL2ScriptsEnabled to false
+    // User turns on via enabledDetectors.workflow_skill -> syncs autoL2ScriptsEnabled to true
     migratedStore.updatePolicy({
       enabledDetectors: {
         ...migratedStore.getPolicy().enabledDetectors,
-        workflow_skill: false,
+        workflow_skill: true,
       },
     });
-    expect(migratedStore.getPolicy().enabledDetectors.workflow_skill).toBe(false);
-    expect(migratedStore.getPolicy().autoL2ScriptsEnabled).toBe(false);
+    expect(migratedStore.getPolicy().enabledDetectors.workflow_skill).toBe(true);
+    expect(migratedStore.getPolicy().autoL2ScriptsEnabled).toBe(true);
 
-    // Reloading respects user's choice permanently
+    // Reloading respects user's opt-in choice permanently
     const reloaded = new DistillPolicyStore({ filePath: policyFile, homeDir: root });
-    expect(reloaded.getPolicy().enabledDetectors.workflow_skill).toBe(false);
-    expect(reloaded.getPolicy().autoL2ScriptsEnabled).toBe(false);
-
-    // User turns back on via autoL2ScriptsEnabled -> syncs workflow_skill to true
-    reloaded.updatePolicy({ autoL2ScriptsEnabled: true });
-    expect(reloaded.getPolicy().autoL2ScriptsEnabled).toBe(true);
     expect(reloaded.getPolicy().enabledDetectors.workflow_skill).toBe(true);
+    expect(reloaded.getPolicy().autoL2ScriptsEnabled).toBe(true);
+
+    // User turns back off via autoL2ScriptsEnabled -> syncs workflow_skill to false
+    reloaded.updatePolicy({ autoL2ScriptsEnabled: false });
+    expect(reloaded.getPolicy().autoL2ScriptsEnabled).toBe(false);
+    expect(reloaded.getPolicy().enabledDetectors.workflow_skill).toBe(false);
   });
 });

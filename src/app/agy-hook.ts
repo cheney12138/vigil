@@ -41,9 +41,13 @@ import {
   normalizeSessionId,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
-import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
+import {
+  recordPolicyHitBestEffort,
+  type PolicyHitRecordInput,
+} from '../adapters/smartflow/policy-hit-recorder.js';
 import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
 import type {
+  BeaconEvent,
   InteractionAnswer,
   InteractionQuestionItem,
   InteractionRequest,
@@ -106,6 +110,7 @@ const MAX_AGY_HOOK_STDIN_BYTES = 4 * 1024 * 1024;
 const AGY_PENDING_HINT_TTL_MS = 5 * 60 * 1000;
 const MAX_AGY_PENDING_HINTS = 8;
 const MAX_AGY_PRE_INVOCATION_CHARS = 1200;
+const MAX_AGY_PRE_INVOCATION_WITH_STEERING_CHARS = 2000;
 
 interface AgyPendingHintEntry {
   readonly ruleId: string;
@@ -669,6 +674,50 @@ export function sendInteractionRequest(
   });
 }
 
+function sendAgySafetyBeaconBestEffort(
+  socketPath: string,
+  event: BeaconEvent,
+  timeoutMs = 120,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    if (!socketFileIsTrusted(socketPath)) {
+      resolve(false);
+      return;
+    }
+    let socket: Socket;
+    try {
+      socket = connect(socketPath);
+    } catch {
+      resolve(false);
+      return;
+    }
+    let settled = false;
+    const timer = setTimeout(() => finish(false), Math.max(20, timeoutMs));
+    if (typeof timer.unref === 'function') timer.unref();
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.removeAllListeners();
+      try {
+        socket.destroy();
+      } catch {
+        /* ignore */
+      }
+      resolve(ok);
+    };
+    socket.on('error', () => finish(false));
+    socket.on('close', () => finish(false));
+    socket.once('connect', () => {
+      try {
+        socket.write(`${JSON.stringify({ type: 'beacon', event })}\n`, () => finish(true));
+      } catch {
+        finish(false);
+      }
+    });
+  });
+}
+
 // ============================================================================
 // PreToolUse 核心决策
 // ============================================================================
@@ -700,6 +749,14 @@ export interface AgyHookDeps {
   readonly dangerousCommandGuardEnabled?: boolean;
   /** 可选：显式覆盖防浪费慢命令/大 cat 拦截开关（测试隔离用）。 */
   readonly preventRunawayCommandEnabled?: boolean;
+  /** 可选：显式覆盖防会话挂死（Watch / logs -f / 裸 REPL）拦截开关。 */
+  readonly preventInteractiveHangEnabled?: boolean;
+  /** 可选：显式覆盖硬编码密钥写入与凭据外发门禁开关。 */
+  readonly secretGuardEnabled?: boolean;
+  /** 可选：显式覆盖运行时护栏提示开关。 */
+  readonly runtimeGuardrailHintsEnabled?: boolean;
+  /** 可选：注入轻量非阻塞 beacon 发送器（单测或脱沙箱安全快照通知用）。 */
+  readonly sendBeacon?: (event: BeaconEvent) => Promise<boolean | void> | boolean | void;
   /** 可选：显式覆盖 AGY 灵动岛接管 ask_question 开关（默认读取 guard-config.json，缺省为 true）。 */
   readonly agyIslandQuestionReplyEnabled?: boolean;
   /** 可选：覆盖 guard-config.json 路径（测试隔离用）。 */
@@ -1139,6 +1196,7 @@ function buildRequest(
     readonly transport?: InteractionRequest['transport'];
     readonly presentationMode?: InteractionRequest['presentationMode'];
     readonly policyRuleLabel?: string;
+    readonly requiresSafetyCheckpoint?: boolean;
   },
 ): InteractionRequest {
   const now = (deps.now ?? (() => Date.now()))();
@@ -1154,6 +1212,7 @@ function buildRequest(
     ...(extra.transport === undefined ? {} : { transport: extra.transport }),
     ...(extra.presentationMode === undefined ? {} : { presentationMode: extra.presentationMode }),
     ...(extra.policyRuleLabel === undefined ? {} : { policyRuleLabel: extra.policyRuleLabel }),
+    ...(extra.requiresSafetyCheckpoint === true ? { requiresSafetyCheckpoint: true } : {}),
     agentType: AGY_AGENT_TYPE,
     sessionId,
     cwd,
@@ -1228,6 +1287,7 @@ async function handleDangerousCommand(
   deps: AgyHookDeps,
   reason = DANGEROUS_COMMAND_REASON,
   policyRuleLabel = DANGEROUS_COMMAND_RULE_LABEL,
+  requiresSafetyCheckpoint = false,
 ): Promise<AgyHookDecision> {
   const request = resolveRequestor(deps);
   const built = buildRequest(payload, deps, parsed, 'permission', PERMISSION_TIMEOUT_MS, {
@@ -1237,6 +1297,7 @@ async function handleDangerousCommand(
     policyRuleLabel,
     command,
     reason,
+    ...(requiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
   });
 
   const response = await request(built, PERMISSION_TIMEOUT_MS);
@@ -1403,6 +1464,16 @@ export async function handleAgyPreToolUse(
       ...(deps.preventRunawayCommandEnabled === undefined
         ? {}
         : { preventRunawayCommandEnabled: deps.preventRunawayCommandEnabled }),
+      ...(deps.preventInteractiveHangEnabled === undefined
+        ? {}
+        : { preventInteractiveHangEnabled: deps.preventInteractiveHangEnabled }),
+      ...(deps.secretGuardEnabled === undefined
+        ? {}
+        : { secretGuardEnabled: deps.secretGuardEnabled }),
+      ...(deps.runtimeGuardrailHintsEnabled === undefined
+        ? {}
+        : { runtimeGuardrailHintsEnabled: deps.runtimeGuardrailHintsEnabled }),
+      isHeadless: false,
     },
     {
       fileHintsMode: 'skip',
@@ -1474,8 +1545,39 @@ export async function handleAgyPreToolUse(
   const bypassSandboxRequested = isBypassSandboxRequested(parsed.args);
   const projectKey = pipelineResult.context.projectKey;
   let commandGateAllowed = false;
+  let sentSafetyCheckpointBeacon = false;
+
+  const emitSafetyCheckpointBeaconIfNeeded = async (ruleLabel?: string): Promise<void> => {
+    if (sentSafetyCheckpointBeacon || pipelineResult.requiresSafetyCheckpoint !== true) {
+      return;
+    }
+    sentSafetyCheckpointBeacon = true;
+    const beaconEvent: BeaconEvent = {
+      kind: 'tool_start',
+      agentType: AGY_AGENT_TYPE,
+      sessionId: callerSessionId,
+      ...(commandCwd.length > 0 ? { cwd: commandCwd } : {}),
+      ts: nowMs,
+      toolName: parsed.name,
+      ...(command === undefined ? {} : { commandSnippet: command }),
+      ...(ruleLabel === undefined ? {} : { promptMessage: ruleLabel }),
+      requiresSafetyCheckpoint: true,
+    };
+    try {
+      if (deps.sendBeacon !== undefined) {
+        await deps.sendBeacon(beaconEvent);
+      } else {
+        await sendAgySafetyBeaconBestEffort(deps.socketPath ?? defaultSocketPath(), beaconEvent);
+      }
+    } catch {
+      /* fail-open */
+    }
+  };
 
   for (const item of pipelineResult.pendingConfirmations) {
+    const itemRequiresSafetyCheckpoint =
+      ('requiresSafetyCheckpoint' in item && item.requiresSafetyCheckpoint === true) ||
+      pipelineResult.requiresSafetyCheckpoint === true;
     if (item.kind === 'skill_gate') {
       try {
         const result = await handleDangerousCommand(
@@ -1485,6 +1587,7 @@ export async function handleAgyPreToolUse(
           deps,
           item.reason,
           item.ruleId,
+          itemRequiresSafetyCheckpoint,
         );
         if (result.decision === 'allow') {
           recordPolicyHitBestEffort(
@@ -1542,7 +1645,11 @@ export async function handleAgyPreToolUse(
     if (bypassSandboxRequested) {
       // AGY 已携带 BypassSandbox: true 时宿主必然弹出原生权限确认框，
       // 对 commandGuards confirm / dangerousCommand 不再前置叠加灵动岛卡片（但绝不跳过后续 skill-gate）。
-      if (item.kind === 'command_guard') {
+      // 若命中安全快照需求（如脱沙箱 / 破坏性 Git），best-effort 通知 Daemon 拍一次 pre_immune_action 快照。
+      await emitSafetyCheckpointBeaconIfNeeded(item.ruleId);
+      const ruleKind: PolicyHitRecordInput['ruleKind'] =
+        item.kind === 'security_guard' ? 'security_guard' : 'command_guard';
+      if (item.kind === 'command_guard' || item.kind === 'security_guard') {
         recordHookDecision(deps, {
           action: 'confirm',
           ruleId: item.ruleId,
@@ -1555,7 +1662,7 @@ export async function handleAgyPreToolUse(
             agent: AGY_AGENT_TYPE,
             ...(projectKey === undefined ? {} : { projectKey }),
             ruleId: item.ruleId,
-            ruleKind: 'command_guard',
+            ruleKind,
             decision: 'confirm',
             toolName: parsed.name,
             target: item.command,
@@ -1567,6 +1674,10 @@ export async function handleAgyPreToolUse(
       continue;
     }
 
+    const hitRuleKind: PolicyHitRecordInput['ruleKind'] =
+      item.kind === 'security_guard' ? 'security_guard' : 'command_guard';
+    const shouldAuditRule = item.kind === 'command_guard' || item.kind === 'security_guard';
+
     try {
       const result = await handleDangerousCommand(
         payload,
@@ -1575,16 +1686,17 @@ export async function handleAgyPreToolUse(
         deps,
         item.reason,
         item.ruleId,
+        itemRequiresSafetyCheckpoint,
       );
       if (result.decision === 'allow') {
         commandGateAllowed = true;
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordPolicyHitBestEffort(
             {
               agent: AGY_AGENT_TYPE,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'allow',
               toolName: parsed.name,
               target: item.command,
@@ -1596,7 +1708,7 @@ export async function handleAgyPreToolUse(
         continue;
       }
       if (result.decision === 'deny') {
-        if (item.kind === 'command_guard') {
+        if (shouldAuditRule) {
           recordHookDecision(deps, {
             action: 'deny',
             ruleId: item.ruleId,
@@ -1609,7 +1721,7 @@ export async function handleAgyPreToolUse(
               agent: AGY_AGENT_TYPE,
               ...(projectKey === undefined ? {} : { projectKey }),
               ruleId: item.ruleId,
-              ruleKind: 'command_guard',
+              ruleKind: hitRuleKind,
               decision: 'deny',
               toolName: parsed.name,
               target: item.command,
@@ -1620,7 +1732,7 @@ export async function handleAgyPreToolUse(
         }
         return result;
       }
-      if (item.kind === 'command_guard') {
+      if (shouldAuditRule) {
         recordHookDecision(deps, {
           action: 'confirm',
           ruleId: item.ruleId,
@@ -1633,7 +1745,7 @@ export async function handleAgyPreToolUse(
             agent: AGY_AGENT_TYPE,
             ...(projectKey === undefined ? {} : { projectKey }),
             ruleId: item.ruleId,
-            ruleKind: 'command_guard',
+            ruleKind: hitRuleKind,
             decision: 'confirm',
             toolName: parsed.name,
             target: item.command,
@@ -1643,7 +1755,7 @@ export async function handleAgyPreToolUse(
         );
       }
     } catch {
-      if (item.kind === 'command_guard') {
+      if (shouldAuditRule) {
         recordHookDecision(deps, {
           action: 'confirm',
           ruleId: item.ruleId,
@@ -1656,7 +1768,7 @@ export async function handleAgyPreToolUse(
             agent: AGY_AGENT_TYPE,
             ...(projectKey === undefined ? {} : { projectKey }),
             ruleId: item.ruleId,
-            ruleKind: 'command_guard',
+            ruleKind: hitRuleKind,
             decision: 'confirm',
             toolName: parsed.name,
             target: item.command,
@@ -1666,6 +1778,10 @@ export async function handleAgyPreToolUse(
         );
       }
     }
+  }
+
+  if (bypassSandboxRequested && pipelineResult.requiresSafetyCheckpoint === true) {
+    await emitSafetyCheckpointBeaconIfNeeded('sandbox_escape');
   }
 
   return commandGateAllowed ? { decision: 'allow' } : { decision: 'ask' };
@@ -1752,10 +1868,10 @@ export function handleAgyPostToolUse(
 
 /**
  * Antigravity PreInvocation 入口：
- * 极速消费会话台账中暂存的文件避坑纸条与 PreToolUse 轻推/amber 提醒，
+ * 极速消费无窗/交互式 `soft_inject` 实时纠偏指令、会话台账中暂存的文件避坑纸条与 PreToolUse 轻推/amber 提醒，
  * 命中时严格按 `PreInvocationHookResult` 协议返回
  * `{ injectSteps: [{ systemMessage: { systemMessage } }], terminationBehavior: '' }`；
- * 无暂存纸条或任何异常时返回 `{}`。
+ * 无待投递内容或任何异常时返回 `{}`。
  */
 export function handleAgyPreInvocation(
   payload: unknown,
@@ -1765,17 +1881,40 @@ export function handleAgyPreInvocation(
   try {
     const sessionId = resolveSessionId(payload, deps);
     const cwd = resolveFileHintCwd(payload, {}, deps);
+    const nowMs = (deps.now ?? (() => Date.now()))();
     const fileHintResult = consumeStagedFileHints({
       agent: AGY_AGENT_TYPE,
       sessionId,
       ...(cwd === undefined || cwd.length === 0 ? {} : { cwd }),
-      ...(deps.now === undefined ? {} : { nowMs: deps.now() }),
+      ...(deps.now === undefined ? {} : { nowMs }),
       ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
       ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
       ...(deps.policyDbPath === undefined ? {} : { policyDbPath: deps.policyDbPath }),
     });
     const pendingHints = consumeAgyPendingHints(sessionId, cwd, deps);
+    const steeringDir =
+      deps.steeringDir ??
+      (deps.homeDir !== undefined ? join(deps.homeDir, '.agentpulse', 'steering') : undefined);
+    const steeringCwd =
+      cwd !== undefined && cwd.length > 0
+        ? cwd
+        : resolveCwd(payload, { name: '', args: {} }, deps);
+    const shouldCheckSteering =
+      !shouldBypassAgyPendingHintsInTestEnv(deps) || deps.steeringDir !== undefined;
+    const softInjectDirective =
+      shouldCheckSteering && steeringCwd.length > 0
+        ? consumeHeadlessSteeringSync(steeringCwd, {
+            callerSessionId: sessionId,
+            nowMs,
+            modes: ['soft_inject'],
+            ...(steeringDir === undefined ? {} : { steeringDir }),
+          })
+        : undefined;
+
     const parts: string[] = [];
+    if (softInjectDirective !== undefined) {
+      parts.push(softInjectDirective.formattedHookMessage);
+    }
     if (fileHintResult.hasHints && fileHintResult.systemMessage !== undefined) {
       parts.push(fileHintResult.systemMessage);
     }
@@ -1783,11 +1922,18 @@ export function handleAgyPreInvocation(
       parts.push(hint.message);
     }
     if (parts.length > 0) {
+      const maxChars =
+        softInjectDirective !== undefined
+          ? Math.max(
+              MAX_AGY_PRE_INVOCATION_WITH_STEERING_CHARS,
+              softInjectDirective.formattedHookMessage.length,
+            )
+          : MAX_AGY_PRE_INVOCATION_CHARS;
       const joined = parts.join('\n');
       const systemMessage =
-        joined.length <= MAX_AGY_PRE_INVOCATION_CHARS
+        joined.length <= maxChars
           ? joined
-          : `${joined.slice(0, MAX_AGY_PRE_INVOCATION_CHARS - 1).trimEnd()}…`;
+          : `${joined.slice(0, maxChars - 1).trimEnd()}…`;
       return {
         injectSteps: [
           {

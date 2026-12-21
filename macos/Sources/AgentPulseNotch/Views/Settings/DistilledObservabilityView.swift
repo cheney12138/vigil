@@ -376,6 +376,7 @@ struct DistilledObservabilityView: View {
     let store: PulseStore
     var navigation: SettingsNavigationModel? = nil
     var onJumpToExperience: () -> Void = {}
+    var onOpenPendingCandidates: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilSettingsNavigation) private var settingsNavigation
@@ -479,6 +480,9 @@ struct DistilledObservabilityView: View {
                 if let notice = store.distillObservabilityNotice {
                     observabilityNoticeBanner(notice)
                 }
+                if !store.assetCandidates.isEmpty {
+                    pendingCandidatesBanner
+                }
                 rulesContent
             case .audit:
                 topSummaryBar
@@ -576,6 +580,64 @@ struct DistilledObservabilityView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                         .stroke(tint.opacity(0.24), lineWidth: 1)
+                )
+        )
+    }
+
+    private var pendingCandidatesBanner: some View {
+        let count = store.assetCandidates.count
+        return HStack(alignment: .center, spacing: 10) {
+            Circle()
+                .fill(PulsePalette.sky)
+                .frame(width: 7, height: 7)
+
+            Text("新捕捉到 \(count) 条待确认规则建议")
+                .font(VigilSettingsTypography.captionMedium)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            if let onOpenPendingCandidates {
+                Button {
+                    onOpenPendingCandidates()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("去查看并启用")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .lineLimit(1)
+                        Image(systemName: "arrow.down")
+                            .font(VigilSettingsTypography.captionStrong)
+                    }
+                    .foregroundStyle(PulsePalette.sky)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.sky.opacity(0.14))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .focusable(false)
+                .focusEffectDisabled()
+                .help("展开下方待审建议列表并定位到待确认规则")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(PulsePalette.sky.opacity(0.07))
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                        .stroke(PulsePalette.sky.opacity(0.20), lineWidth: 1)
                 )
         )
     }
@@ -1130,7 +1192,7 @@ struct DistilledObservabilityView: View {
                                 }
                             } else {
                                 VigilActionButton(
-                                    title: "停用并移除",
+                                    title: rule.recommendation == .disable ? "停用并归档" : "停用并移除",
                                     icon: "trash",
                                     tone: .destructive,
                                     compact: true
@@ -1797,7 +1859,14 @@ struct DistilledObservabilityView: View {
         if rule.recommendation == .downgradeToL1 {
             return rule.recommendation.displayLabel
         }
-        return rule.recommendationLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = rule.recommendationLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        if rule.recommendation == .disable {
+            return rule.recommendation.displayLabel
+        }
+        return ""
     }
 
     private static func fallbackStatusLabel(for status: DistilledRuleObservabilityStatus) -> String {
