@@ -1,6 +1,6 @@
 import type { AssetWorkbenchSyncExtension } from './distill-ipc-handlers.js';
 import { syncDisabledAssetsToRetrospectiveReports } from './retrospective-ipc-handlers.js';
-import { nonEmpty } from './session-helpers.js';
+import { errorMessage, nonEmpty, projectNameOf } from './session-helpers.js';
 import { persistGuardConfigFieldsSync } from '../../adapters/headless-steering/fs-steering-store.js';
 import {
   deleteCodeRuleSync,
@@ -12,7 +12,6 @@ import {
 } from '../../adapters/policy/fs-policy-writer.js';
 import { recordLiveCorrectionBestEffort } from '../../adapters/smartflow/correction-recorder.js';
 import { recordPolicyHitBestEffort } from '../../adapters/smartflow/policy-hit-recorder.js';
-import { projectNameOf } from './session-helpers.js';
 import type { ImmuneRuleModeMap } from '../../domain/types.js';
 import type {
   ApprovalAuditSnapshot,
@@ -43,6 +42,7 @@ export interface PolicyIpcHandlersContext {
   readonly broadcastAssetCandidatesUpdate: () => void;
   readonly broadcastProjectRetrospectiveSnapshot: () => void;
   readonly recomputeAllWorkspacePolicies: () => void;
+  readonly refreshManagedArtifacts?: () => Promise<unknown>;
   readonly buildApprovalAuditSnapshot: () => ApprovalAuditSnapshot;
   readonly getCostAuditSnapshot?: () => CostAuditSnapshot | undefined;
   readonly refreshCostAudit?: (days: number, sync: boolean) => Promise<void> | void;
@@ -168,6 +168,15 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
     }
   };
 
+  const triggerManagedArtifactsRefresh = (tag: string): void => {
+    if (ctx.refreshManagedArtifacts === undefined) {
+      return;
+    }
+    void ctx.refreshManagedArtifacts().catch((error: unknown) => {
+      ctx.log(`refreshManagedArtifacts after ${tag} failed: ${errorMessage(error)}`);
+    });
+  };
+
   return {
     onPolicyRuleUpsert: (payload) => {
       const result = upsertRule({
@@ -178,15 +187,13 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
         return { ok: false, error: result.error ?? result.notice };
       }
       ctx.log(`命令策略规则已保存（${result.ruleId}）：${result.filePath}`);
-      const targetCwd = nonEmpty(payload.cwd);
-      if (targetCwd !== undefined) {
-        ctx.observePolicyForCwd(targetCwd);
-      }
+      refreshPolicyScopeAfterUpsert(payload.scope, payload.cwd);
       syncWorkbenchAfterUpsert(result.ruleId, {
         pattern: payload.pattern,
         action: payload.action,
         ...(payload.enabled === undefined ? {} : { enabled: payload.enabled }),
       });
+      triggerManagedArtifactsRefresh('policyRuleUpsert');
       return {
         ok: true,
         audit: ctx.buildApprovalAuditSnapshot(),
@@ -205,6 +212,7 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
       ctx.log(`命令策略规则已删除（${payload.ruleId}）：${result.filePath}`);
       syncWorkbenchAfterDelete(payload.ruleId);
       ctx.recomputeAllWorkspacePolicies();
+      triggerManagedArtifactsRefresh('policyRuleDelete');
       return {
         ok: true,
         audit: ctx.buildApprovalAuditSnapshot(),
@@ -227,6 +235,7 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
         action: payload.severity === 'red' ? 'deny' : 'confirm',
         ...(payload.enabled === undefined ? {} : { enabled: payload.enabled }),
       });
+      triggerManagedArtifactsRefresh('policyCodeRuleUpsert');
       return {
         ok: true,
         audit: ctx.buildApprovalAuditSnapshot(),
@@ -245,6 +254,7 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
       ctx.log(`代码红线规则已删除（${payload.ruleId}）：${result.filePath}`);
       syncWorkbenchAfterDelete(payload.ruleId);
       ctx.recomputeAllWorkspacePolicies();
+      triggerManagedArtifactsRefresh('policyCodeRuleDelete');
       return {
         ok: true,
         audit: ctx.buildApprovalAuditSnapshot(),
@@ -265,6 +275,7 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
       syncWorkbenchAfterUpsert(result.ruleId, {
         ...(payload.enabled === undefined ? {} : { enabled: payload.enabled }),
       });
+      triggerManagedArtifactsRefresh('policyDeliveryContractUpsert');
       return {
         ok: true,
         audit: ctx.buildApprovalAuditSnapshot(),
@@ -283,6 +294,7 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
       ctx.log(`交付契约已删除（${payload.ruleId}）：${result.filePath}`);
       syncWorkbenchAfterDelete(payload.ruleId);
       ctx.recomputeAllWorkspacePolicies();
+      triggerManagedArtifactsRefresh('policyDeliveryContractDelete');
       return {
         ok: true,
         audit: ctx.buildApprovalAuditSnapshot(),

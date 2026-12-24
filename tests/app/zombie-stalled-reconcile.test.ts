@@ -366,6 +366,90 @@ describe('僵尸停滞与孤儿工具清理（LiveDaemon + WorkWave）', () => {
     });
   });
 
+  it('stalled 命令在自愈复检窗口内未超过 IDLE_INACTIVE_AFTER_MS 时维持 stalled，进程持续推进则自动自愈恢复 executing_tool', async () => {
+    let now = TS;
+    let healNow = false;
+    const trace = new RecordingTrace();
+    const probePort: ProcessProbePort = {
+      probeCommand: async () =>
+        healNow
+          ? { verdict: 'running', pid: 8801, cpuTimeMs: 420, cpuTimeDeltaMs: 90 }
+          : { verdict: 'waiting_io_or_input', blockingKind: 'disk_or_sleep', pid: 8801, cpuTimeMs: 330, cpuTimeDeltaMs: 0 },
+    };
+
+    const daemon = new LiveDaemon({
+      ingestion: new NoopIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      processProbe: probePort,
+      traceRecorder: trace,
+      now: () => now,
+    });
+    await daemon.start();
+    CLEANUP.push(() => daemon.stop());
+
+    daemon.handleBatch({
+      sessionId: 'pi-heal-reconcile',
+      agentType: 'pi',
+      cwd: CWD,
+      events: [
+        {
+          kind: 'session_meta',
+          id: 'm1',
+          parentId: null,
+          ts: now,
+          sessionId: 'pi-heal-reconcile',
+          cwd: CWD,
+          agentType: 'pi',
+        },
+        {
+          kind: 'user_prompt',
+          id: 'u1',
+          parentId: 'm1',
+          ts: now + 100,
+          text: '运行脚本',
+        },
+        {
+          kind: 'action_started',
+          id: 'a1',
+          parentId: 'u1',
+          ts: now + 200,
+          callId: 'call-heal-1',
+          tool: 'bash',
+          category: 'other',
+          command: 'python3 scripts/sync.py',
+        },
+      ],
+    });
+
+    now = TS + 65_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-heal-reconcile')?.liveState).toBe('executing_tool');
+
+    now = TS + 70_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-heal-reconcile')?.liveState).toBe('stalled');
+
+    healNow = true;
+    now = TS + 85_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const healedSnap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-heal-reconcile');
+    expect(healedSnap?.liveState).toBe('executing_tool');
+    expect(healedSnap?.stalledDiagnosis).toBeUndefined();
+    expect(trace.entries.some((e) => e.event === 'stalled_healed')).toBe(true);
+  });
+
   it('evaluateCommandStall 在 OS 探针返回 not_found 且静默超过 IDLE_INACTIVE_AFTER_MS 时直接收口为 aborted（排除 AGY 原生确认）', async () => {
     let now = TS;
     const trace = new RecordingTrace();

@@ -137,6 +137,7 @@ const SNOOZE_BREAKOUT_FILL_RATIO = 0.92;
 const SNOOZE_BREAKOUT_DELTA_RATIO = 0.20;
 
 const IDLE_COLD_MIN_CONTEXT_TOKENS = 120_000;
+const IDLE_COLD_MIN_FILL_RATIO = 0.45;
 const IDLE_COLD_MIN_MS = 10 * 60_000;
 const IDLE_COLD_MAX_MS = 8 * 3_600_000;
 
@@ -1494,6 +1495,8 @@ export function evaluateSessionHygiene(input: {
     input.isRunning !== true &&
     rawLatestTokens !== undefined &&
     rawLatestTokens >= IDLE_COLD_MIN_CONTEXT_TOKENS &&
+    contextFillRatio !== undefined &&
+    contextFillRatio >= IDLE_COLD_MIN_FILL_RATIO &&
     telemetry?.lastCacheActivityTs !== undefined &&
     input.nowMs !== undefined &&
     Number.isFinite(input.nowMs)

@@ -9,17 +9,57 @@ import SwiftUI
 // 3. 所有交互控件使用 `.focusable(false).focusEffectDisabled()`，动效响应 `@Environment(\.accessibilityReduceMotion)`。
 // ============================================================================
 
+enum SessionHygieneQuickFilter: String, CaseIterable, Identifiable, Hashable {
+    case all
+    case ignoredDegraded
+    case falsePositive
+    case adopted
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .ignoredDegraded: return "忽略后变慢"
+        case .falsePositive: return "已标误报"
+        case .adopted: return "已采纳"
+        }
+    }
+
+    func matches(_ row: SessionHygieneAuditRow) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .ignoredDegraded:
+            return row.outcome == .ignoredDegraded
+        case .falsePositive:
+            return row.outcome == .falsePositive
+                || row.events.contains(where: { $0.userFeedback == .falsePositive })
+        case .adopted:
+            return row.outcome == .adoptedCompacted || row.outcome == .adoptedRolledOver
+        }
+    }
+}
+
 struct SessionHygieneAuditView: View {
     let store: PulseStore
     var showHeaderControls: Bool = true
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilSettingsNavigation) private var navigation
+    @State private var selectedQuickFilter: SessionHygieneQuickFilter = .all
     @State private var expandedSessionIds: Set<String> = []
     @State private var hoveredSessionId: String? = nil
     @State private var isRefreshHovered: Bool = false
 
     static let windowOptions: [Int] = [7, 14, 30]
+
+    static func filterSessions(
+        _ sessions: [SessionHygieneAuditRow],
+        filter: SessionHygieneQuickFilter
+    ) -> [SessionHygieneAuditRow] {
+        sessions.filter { filter.matches($0) }
+    }
 
     private var chevronAnimation: Animation? {
         reduceMotion ? nil : VigilSettingsMotion.hover
@@ -254,9 +294,57 @@ struct SessionHygieneAuditView: View {
         if snapshot.sessions.isEmpty {
             emptyCard(sinceDays: snapshot.sinceDays)
         } else {
+            let filteredSessions = Self.filterSessions(snapshot.sessions, filter: selectedQuickFilter)
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(snapshot.sessions) { row in
-                    sessionRowCard(row)
+                HStack(alignment: .center, spacing: 6) {
+                    ForEach(SessionHygieneQuickFilter.allCases) { option in
+                        let optionCount = Self.filterSessions(snapshot.sessions, filter: option).count
+                        let dotColor: Color? = {
+                            switch option {
+                            case .all: return nil
+                            case .ignoredDegraded: return optionCount > 0 ? PulsePalette.coral : nil
+                            case .falsePositive: return optionCount > 0 ? PulsePalette.amber : nil
+                            case .adopted: return optionCount > 0 ? PulsePalette.emerald : nil
+                            }
+                        }()
+                        VigilFilterPill(
+                            title: option.title,
+                            count: option == .all ? snapshot.sessions.count : (optionCount > 0 ? optionCount : nil),
+                            dotColor: dotColor,
+                            isSelected: selectedQuickFilter == option
+                        ) {
+                            selectedQuickFilter = option
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+
+                if filteredSessions.isEmpty {
+                    HStack(spacing: 10) {
+                        Text("当前筛选下暂无匹配的会话记录。")
+                            .font(VigilSettingsTypography.body)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        Spacer(minLength: 8)
+                        VigilActionButton(title: "查看全部", tone: .neutral, compact: true) {
+                            selectedQuickFilter = .all
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                            .fill(VigilSettingsTheme.groupBackground)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
+                                    .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+                            )
+                    )
+                } else {
+                    ForEach(filteredSessions) { row in
+                        sessionRowCard(row)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

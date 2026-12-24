@@ -10,11 +10,11 @@ import type {
   TechStack,
   TurnProjection,
 } from './types.js';
+import { classifyFilePath } from './file-classifier.js';
 import {
   detectFileTechStack,
   formatTechStackName,
   formatTechStackVerifyHint,
-  isExemptDocOrConfigPath,
 } from './quality-guard.js';
 import { buildDeterministicTraceId } from './immune-trace.js';
 import { formatCompactDuration } from './command-slo.js';
@@ -418,7 +418,9 @@ export function reconcileSubagentNode(
   input: ReconcileSubagentNodeInput,
 ): SubagentReconciliationReport {
   const cleanTouched = uniqueNonEmptyStrings(input.touchedFiles);
-  const nonExemptFiles = cleanTouched.filter((file) => !isExemptDocOrConfigPath(file));
+  const nonExemptFiles = cleanTouched.filter(
+    (file) => classifyFilePath(file).countsForDefaultDeliveryGate,
+  );
   const receiptMutated = input.turn?.deliveryReceipt?.mutatedSourceFiles ?? 0;
   const mutatedSourceFiles =
     input.turn?.deliveryReceipt !== undefined
@@ -494,7 +496,9 @@ export function buildTargetedRemediationPrompt(
       ? `请主控 Agent 针对子代理 ${nodeIdent}（波次：${waveTitle}）执行定向处理：`
       : `请主控 Agent 针对子代理 ${nodeIdent} 执行定向处理：`;
 
-  const nonExemptTouched = node.touchedFiles.filter((file) => !isExemptDocOrConfigPath(file));
+  const nonExemptTouched = node.touchedFiles.filter(
+    (file) => classifyFilePath(file).countsForDefaultDeliveryGate,
+  );
   const displayFiles = nonExemptTouched.length > 0 ? nonExemptTouched : node.touchedFiles;
   const filesPreview = formatFilePreview(displayFiles, 5);
 

@@ -7,9 +7,9 @@
 // ============================================================================
 
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 
 export interface VigilPathOptions {
   readonly homeDir?: string;
@@ -139,6 +139,132 @@ export function resolveCanonicalProjectRootSync(cwd: string): string {
     }
     dir = parent;
   }
+}
+
+function stripTrailingSlashes(target: string): string {
+  const stripped = target.replace(/[\\/]+$/u, '');
+  return stripped.length > 0 ? stripped : '/';
+}
+
+/**
+ * Normalizes a project exclusion path for deterministic comparison (<1ms, pure fs).
+ * Trims whitespace, expands leading `~/` (or bare `~`) using `homeDir ?? homedir()`,
+ * resolves via `path.resolve`, canonicalizes existing paths via `realpathSync`,
+ * and strips trailing slashes (preserving root `/`).
+ */
+export function normalizeProjectExcludePathSync(rawPath: string, homeDir?: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) return '';
+  const resolvedHome = nonEmptyTrimmed(homeDir) ?? homedir();
+  let expanded = trimmed;
+  if (trimmed === '~') {
+    expanded = resolvedHome;
+  } else if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    expanded = join(resolvedHome, trimmed.slice(2));
+  }
+  const abs = resolve(expanded);
+  let canonical: string;
+  try {
+    canonical = realpathSync(abs);
+  } catch {
+    canonical = abs;
+  }
+  return stripTrailingSlashes(canonical);
+}
+
+/**
+ * Resolves deduplicated normalized candidate roots for matching `excludeProjects` (<1ms, pure fs, zero `child_process`).
+ * Automatically penetrates git worktrees: when `<canonicalRoot>/.git` is a regular file containing `gitdir:`,
+ * follows `<gitdir>/commondir` (if present) and includes `realpathSync(dirname(commonDir))` when `basename(commonDir) === '.git'`.
+ */
+export function resolveProjectMatchPathsSync(cwd: string): readonly string[] {
+  const trimmed = cwd.trim();
+  if (trimmed.length === 0) return [];
+  const normalizedCwd = normalizeProjectExcludePathSync(trimmed);
+  const canonicalRoot = stripTrailingSlashes(resolveCanonicalProjectRootSync(trimmed));
+  let mainRepoRoot = '';
+
+  const dotGitPath = join(canonicalRoot, '.git');
+  try {
+    const info = statSync(dotGitPath);
+    if (info.isFile()) {
+      const raw = readFileSync(dotGitPath, 'utf8');
+      const match = /^gitdir:\s*(.+)$/mu.exec(raw);
+      const rawGitDir = match?.[1]?.trim();
+      if (rawGitDir !== undefined && rawGitDir.length > 0) {
+        const resolvedGitDir = isAbsolute(rawGitDir)
+          ? resolve(rawGitDir)
+          : resolve(canonicalRoot, rawGitDir);
+        const commondirPath = join(resolvedGitDir, 'commondir');
+        if (existsSync(commondirPath)) {
+          const commonRel = readFileSync(commondirPath, 'utf8').trim();
+          if (commonRel.length > 0) {
+            const resolvedCommon = isAbsolute(commonRel)
+              ? resolve(commonRel)
+              : resolve(resolvedGitDir, commonRel);
+            let canonicalCommon: string;
+            try {
+              canonicalCommon = realpathSync(resolvedCommon);
+            } catch {
+              canonicalCommon = resolvedCommon;
+            }
+            if (basename(canonicalCommon) === '.git') {
+              const parentDir = dirname(canonicalCommon);
+              let canonicalMain: string;
+              try {
+                canonicalMain = realpathSync(parentDir);
+              } catch {
+                canonicalMain = parentDir;
+              }
+              mainRepoRoot = stripTrailingSlashes(canonicalMain);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Fail-safe: ignore unreadable worktree metadata.
+  }
+
+  const out: string[] = [];
+  for (const candidate of [canonicalRoot, mainRepoRoot, normalizedCwd]) {
+    if (candidate.length > 0 && !out.includes(candidate)) {
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
+/**
+ * Returns true if any normalized entry in `excludeProjects` equals or is an ancestor directory
+ * of any candidate path in `projectPaths`.
+ */
+export function isProjectExcludedSync(
+  excludeProjects: readonly string[] | undefined,
+  projectPaths: readonly string[],
+  homeDir?: string,
+): boolean {
+  if (
+    excludeProjects === undefined ||
+    excludeProjects.length === 0 ||
+    projectPaths.length === 0
+  ) {
+    return false;
+  }
+  for (const rawEntry of excludeProjects) {
+    const excluded = normalizeProjectExcludePathSync(rawEntry, homeDir);
+    if (excluded.length === 0) continue;
+    const prefix = excluded.endsWith(sep) ? excluded : `${excluded}${sep}`;
+    for (const rawCandidate of projectPaths) {
+      const candidate = rawCandidate.trim();
+      if (candidate.length === 0) continue;
+      const normCandidate = stripTrailingSlashes(candidate);
+      if (normCandidate === excluded || normCandidate.startsWith(prefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**

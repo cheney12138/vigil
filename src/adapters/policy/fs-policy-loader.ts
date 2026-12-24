@@ -16,6 +16,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import {
   EMPTY_POLICY,
   evaluateCodeRules,
+  evaluateDeliveryContractExemptions,
   evaluateDeliveryContracts,
   matchAnyGlob,
   mergePolicies,
@@ -29,7 +30,9 @@ import {
 
 import type { WorkWave, WorkspacePolicyEvaluation } from '../../domain/types.js';
 import {
+  isProjectExcludedSync,
   resolveCanonicalProjectRootSync,
+  resolveProjectMatchPathsSync,
   vigilProjectPolicyPath,
   type VigilPathOptions,
 } from '../managed-artifacts/paths.js';
@@ -84,6 +87,36 @@ function tagPolicyOriginScope(
   };
 }
 
+function filterExcludedGlobalPolicy(
+  policy: AgentPulsePolicy | undefined,
+  projectPaths: readonly string[],
+  homeDir?: string,
+): AgentPulsePolicy | undefined {
+  if (policy === undefined || projectPaths.length === 0) return policy;
+  const commandGuards = policy.commandGuards.filter(
+    (rule) => !isProjectExcludedSync(rule.excludeProjects, projectPaths, homeDir),
+  );
+  const codeRules = policy.codeRules.filter(
+    (rule) => !isProjectExcludedSync(rule.excludeProjects, projectPaths, homeDir),
+  );
+  const deliveryContracts = policy.deliveryContracts.filter(
+    (rule) => !isProjectExcludedSync(rule.excludeProjects, projectPaths, homeDir),
+  );
+  if (
+    commandGuards.length === policy.commandGuards.length &&
+    codeRules.length === policy.codeRules.length &&
+    deliveryContracts.length === policy.deliveryContracts.length
+  ) {
+    return policy;
+  }
+  return {
+    ...policy,
+    commandGuards,
+    codeRules,
+    deliveryContracts,
+  };
+}
+
 function mergeThreeLayerPolicies(
   globalPolicy: AgentPulsePolicy | undefined,
   privateProjectPolicy: AgentPulsePolicy | undefined,
@@ -117,6 +150,8 @@ export function loadMergedPolicySync(
     globalPolicyPath ?? defaultGlobalPolicyPath(options?.homeDir);
   const globalPolicy = readPolicyFileSync(resolvedGlobalPath);
   const trimmedCwd = typeof cwd === 'string' ? cwd.trim() : '';
+  const projectPaths =
+    trimmedCwd.length > 0 ? resolveProjectMatchPathsSync(trimmedCwd) : [];
   const canonicalCwd =
     trimmedCwd.length > 0 ? resolveCanonicalProjectRootSync(trimmedCwd) : '';
   const privateProjectPolicy =
@@ -126,7 +161,10 @@ export function loadMergedPolicySync(
   const repoPolicy =
     canonicalCwd.length > 0 ? readPolicyFileSync(repoPolicyPath(canonicalCwd)) : undefined;
   return mergeThreeLayerPolicies(
-    tagPolicyOriginScope(globalPolicy, 'global'),
+    tagPolicyOriginScope(
+      filterExcludedGlobalPolicy(globalPolicy, projectPaths, options?.homeDir),
+      'global',
+    ),
     tagPolicyOriginScope(privateProjectPolicy, 'private_project'),
     tagPolicyOriginScope(repoPolicy, 'repo'),
   );
@@ -257,6 +295,7 @@ export class FsPolicyEvaluator {
 
   async loadMergedPolicy(cwd: string): Promise<AgentPulsePolicy> {
     const trimmed = cwd.trim();
+    const projectPaths = trimmed.length > 0 ? resolveProjectMatchPathsSync(trimmed) : [];
     const canonicalRoot = trimmed.length > 0 ? resolveCanonicalProjectRootSync(trimmed) : '';
     const [globalPolicy, privateProjectPolicy, repoPolicy] = await Promise.all([
       this.readCachedPolicy(this.globalPolicyPath),
@@ -268,7 +307,10 @@ export class FsPolicyEvaluator {
         : Promise.resolve(undefined),
     ]);
     return mergeThreeLayerPolicies(
-      tagPolicyOriginScope(globalPolicy, 'global'),
+      tagPolicyOriginScope(
+        filterExcludedGlobalPolicy(globalPolicy, projectPaths, this.vigilPathOptions.homeDir),
+        'global',
+      ),
       tagPolicyOriginScope(privateProjectPolicy, 'private_project'),
       tagPolicyOriginScope(repoPolicy, 'repo'),
     );
@@ -370,12 +412,14 @@ export class FsPolicyEvaluator {
     const contractGaps = wave.isRunning
       ? []
       : evaluateDeliveryContracts(relPaths, executedVerifies, policy);
+    const contractExemptFiles = evaluateDeliveryContractExemptions(relPaths, policy);
 
     return {
       waveId: wave.id,
       codeViolations,
       contractGaps,
       ruleCount,
+      ...(contractExemptFiles.length > 0 ? { contractExemptFiles } : {}),
     };
   }
 }

@@ -745,4 +745,932 @@ final class FocusMineFilterTests: XCTestCase {
         XCTAssertFalse(drawerSource.contains("只看我的"))
         XCTAssertFalse(drawerSource.contains("该 Issue 暂无本机执行记录"))
     }
+
+    @MainActor
+    func testActiveMineChildNodeStaysAggregatedUnderOwnedParentAndRootTabDeduplicatesIdentifier() {
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(userDefaults: defaults)
+
+        let rootNode = ExternalTaskNode(
+            id: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            status: "in_progress",
+            statusCategory: "started",
+            depth: 0,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let childInReview = ExternalTaskNode(
+            id: "sub-2133",
+            identifier: "TRA-2133",
+            title: "执行：填单页打车券不显示产品名（train-server + train_mrn_app_main）",
+            status: "in_review",
+            statusCategory: "in_review",
+            parentIssueId: "root-2125",
+            depth: 1,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let childTodo = ExternalTaskNode(
+            id: "sub-2134",
+            identifier: "TRA-2134",
+            title: "执行：未开始子单",
+            status: "todo",
+            statusCategory: "unstarted",
+            parentIssueId: "root-2125",
+            depth: 1,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let childOthers = ExternalTaskNode(
+            id: "sub-2135",
+            identifier: "TRA-2135",
+            title: "执行：同事子单",
+            status: "in_review",
+            statusCategory: "in_review",
+            parentIssueId: "root-2125",
+            depth: 1,
+            ownership: .others,
+            ownerName: "Alice"
+        )
+
+        let req = ExternalTaskContext(
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            rootIssueId: "root-2125",
+            rootIdentifier: "TRA-2125",
+            rootTitle: "研发：打车券新增点位",
+            rootIssueUrl: "https://multica.example.com/traffic/issues/root-2125",
+            issueTree: [rootNode, childInReview, childTodo, childOthers],
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let parentWs = makeMulticaWorkspace(
+            id: "multica:TRA-2125",
+            projectName: "TRA-2125",
+            issueId: "root-2125",
+            rootIssueId: "root-2125",
+            identifier: "TRA-2125",
+            rootIdentifier: "TRA-2125",
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let enrichedWs = WorkspaceSummary(
+            id: parentWs.id,
+            projectName: parentWs.projectName,
+            cwd: parentWs.cwd,
+            agentTypes: parentWs.agentTypes,
+            primarySessionId: parentWs.primarySessionId,
+            isBusy: parentWs.isBusy,
+            activeWorkerCount: parentWs.activeWorkerCount,
+            totalSessionCount: parentWs.totalSessionCount,
+            health: parentWs.health,
+            lastActivityAt: parentWs.lastActivityAt,
+            headline: parentWs.headline,
+            waves: parentWs.waves,
+            externalTaskRequirement: req,
+            ownership: .mine,
+            ownerName: "我"
+        )
+
+        // TRA-2133 即使暂无本机活跃波次，因归属本人且处于 in_review 且父工作区归属本人，仍聚合可见
+        XCTAssertTrue(store.isIssueNodeFocused(rootNode, in: enrichedWs.waves, workspace: enrichedWs))
+        XCTAssertTrue(store.isIssueNodeFocused(childInReview, in: enrichedWs.waves, workspace: enrichedWs))
+        // 未开始（todo）与同事（others）子单仍隐藏
+        XCTAssertFalse(store.isIssueNodeFocused(childTodo, in: enrichedWs.waves, workspace: enrichedWs))
+        XCTAssertFalse(store.isIssueNodeFocused(childOthers, in: enrichedWs.waves, workspace: enrichedWs))
+
+        // 二级切换条首项常驻「全部」，自动剔除与顶栏工作区重复的父单 TRA-2125，仅列具体子单
+        let visibleTree = req.issueTree?.filter {
+            store.isIssueNodeFocused($0, in: enrichedWs.waves, workspace: enrichedWs)
+        } ?? []
+        XCTAssertEqual(visibleTree.map(\.identifier), ["TRA-2125", "TRA-2133"])
+        XCTAssertTrue(ExternalTaskRequirementStrip.isRootParentNode(rootNode, req: req))
+        XCTAssertFalse(ExternalTaskRequirementStrip.isRootParentNode(childInReview, req: req))
+
+        let legacyDepthZeroChild = ExternalTaskNode(
+            id: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            depth: 0
+        )
+        XCTAssertFalse(
+            ExternalTaskRequirementStrip.isRootParentNode(legacyDepthZeroChild, req: req),
+            "当 rootIssueId 已明确指向父单时，缺省 depth=0 的子单不得被误判为父单"
+        )
+
+        let subTabs = ExternalTaskRequirementStrip.subIssueNodes(from: visibleTree, req: req)
+        XCTAssertEqual(subTabs.map(\.identifier), ["TRA-2133"])
+        XCTAssertTrue(ExternalTaskRequirementStrip.shouldShowSubIssueStrip(visibleTree: visibleTree, req: req))
+        XCTAssertFalse(ExternalTaskRequirementStrip.shouldShowSubIssueStrip(visibleTree: [rootNode], req: req))
+    }
+
+    @MainActor
+    func testExternalTaskRemoteNodeCardRendersWithMascotAtDrawerWidth() {
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(userDefaults: defaults)
+
+        let childNode = ExternalTaskNode(
+            id: "sub-2133",
+            identifier: "TRA-2133",
+            title: "执行：填单页打车券不显示产品名（train-server + train_mrn_app_main）",
+            status: "in_review",
+            statusCategory: "in_review",
+            parentIssueId: "root-2125",
+            depth: 1,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let req = ExternalTaskContext(
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            rootIssueId: "root-2125",
+            rootIdentifier: "TRA-2125",
+            rootTitle: "研发：打车券新增点位",
+            rootIssueUrl: "https://multica.example.com/traffic/issues/root-2125",
+            issueTree: [childNode],
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let workspace = makeMulticaWorkspace(
+            id: "multica:TRA-2125",
+            projectName: "TRA-2125",
+            issueId: "root-2125",
+            rootIssueId: "root-2125",
+            identifier: "TRA-2125",
+            rootIdentifier: "TRA-2125",
+            ownership: .mine,
+            ownerName: "我",
+            includeWave: false
+        )
+
+        var openedURLs: [String] = []
+        let view = ExternalTaskRemoteNodeCard(
+            store: store,
+            workspace: workspace,
+            req: req,
+            node: childNode,
+            onOpenURL: { openedURLs.append($0) }
+        )
+        .frame(width: 548)
+        .environment(\.colorScheme, .dark)
+
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 548, height: 220)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 548)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+        XCTAssertTrue(openedURLs.isEmpty)
+    }
+
+    // MARK: - 5. All-Tab Multi-Sub-Issue Display
+
+    private func makeExternalTaskWave(
+        id: String,
+        issueId: String,
+        identifier: String,
+        title: String,
+        isRunning: Bool,
+        startedAt: Double = 1_759_260_000_000
+    ) -> WorkWave {
+        let task = ExternalTaskContext(
+            issueId: issueId,
+            identifier: identifier,
+            title: title,
+            rootIssueId: "root-2125",
+            rootIdentifier: "TRA-2125",
+            ownership: .mine,
+            ownerUserId: "user-me",
+            ownerName: "我"
+        )
+        return WorkWave(
+            id: id,
+            mode: .singleTurn,
+            title: title,
+            summary: isRunning ? "处理中" : "已完成",
+            decisionNote: nil,
+            userPrompt: "执行任务",
+            agentTypes: ["codex"],
+            orchestratorAgentType: nil,
+            startedAt: startedAt,
+            endedAt: isRunning ? nil : startedAt + 5_000,
+            isRunning: isRunning,
+            runningWorkerCount: isRunning ? 1 : 0,
+            totalWorkerCount: 1,
+            health: .healthy,
+            evidenceLevel: .runtimeProbed,
+            actionCount: 2,
+            mutationCount: 1,
+            verifyPassCount: isRunning ? 0 : 1,
+            verifyFailCount: 0,
+            touchedFiles: [],
+            inspectedFiles: [],
+            primarySessionId: "sess-\(id)",
+            primaryTurnId: nil,
+            turnNumber: 1,
+            dominantPhase: isRunning ? .mutating : .verifying,
+            microSteps: [],
+            cacheHit: nil,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: nil,
+            currentStepLabel: nil,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: nil,
+            activeGuardrail: nil,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            externalTask: task,
+            hasAiNarrative: nil,
+            executionSurface: .headlessOrchestrated
+        )
+    }
+
+    private func makeSubIssueNode(
+        id: String,
+        identifier: String,
+        title: String,
+        status: String = "in_review"
+    ) -> ExternalTaskNode {
+        ExternalTaskNode(
+            id: id,
+            identifier: identifier,
+            title: title,
+            status: status,
+            statusCategory: status == "in_progress" ? "started" : "in_review",
+            parentIssueId: "root-2125",
+            depth: 1,
+            ownership: .mine,
+            ownerName: "我"
+        )
+    }
+
+    func testAllTabDisplayShowsRunningAndSettledSubIssuesRunningFirst() {
+        let node2133 = makeSubIssueNode(
+            id: "sub-2133",
+            identifier: "TRA-2133",
+            title: "执行：填单页打车券不显示产品名",
+            status: "in_progress"
+        )
+        let node2165 = makeSubIssueNode(
+            id: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            status: "in_review"
+        )
+        // Intentionally place settled wave before running wave to verify running-first ordering.
+        let settled2165 = makeExternalTaskWave(
+            id: "wave-2165",
+            issueId: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            isRunning: false,
+            startedAt: 2_000
+        )
+        let running2133 = makeExternalTaskWave(
+            id: "wave-2133",
+            issueId: "sub-2133",
+            identifier: "TRA-2133",
+            title: "填单页打车券不显示产品名",
+            isRunning: true,
+            startedAt: 1_000
+        )
+
+        let resolved = ExpandedDrawerView.resolveAllTabExternalTaskDisplay(
+            focusedWaves: [settled2165, running2133],
+            subIssueTabs: [node2133, node2165]
+        )
+
+        XCTAssertEqual(resolved.waves.map(\.id), ["wave-2133", "wave-2165"])
+        XCTAssertEqual(resolved.waves.map { $0.externalTask?.identifier }, ["TRA-2133", "TRA-2165"])
+        XCTAssertTrue(resolved.remoteNodes.isEmpty)
+    }
+
+    func testAllTabDisplayShowsMultipleSettledSubIssuesAndDeduplicatesSameSubIssue() {
+        let node2133 = makeSubIssueNode(
+            id: "sub-2133",
+            identifier: "TRA-2133",
+            title: "执行：填单页打车券不显示产品名"
+        )
+        let node2165 = makeSubIssueNode(
+            id: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口"
+        )
+        let wave2133Latest = makeExternalTaskWave(
+            id: "wave-2133-latest",
+            issueId: "sub-2133",
+            identifier: "TRA-2133",
+            title: "填单页打车券不显示产品名",
+            isRunning: false,
+            startedAt: 3_000
+        )
+        let wave2133OlderLowercase = makeExternalTaskWave(
+            id: "wave-2133-older",
+            issueId: "sub-2133",
+            identifier: "tra-2133",
+            title: "填单页打车券不显示产品名（旧）",
+            isRunning: false,
+            startedAt: 1_500
+        )
+        let wave2165 = makeExternalTaskWave(
+            id: "wave-2165",
+            issueId: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            isRunning: false,
+            startedAt: 2_000
+        )
+
+        let resolved = ExpandedDrawerView.resolveAllTabExternalTaskDisplay(
+            focusedWaves: [wave2133Latest, wave2133OlderLowercase, wave2165],
+            subIssueTabs: [node2133, node2165]
+        )
+
+        XCTAssertEqual(resolved.waves.map(\.id), ["wave-2133-latest", "wave-2165"])
+        XCTAssertTrue(resolved.remoteNodes.isEmpty)
+    }
+
+    @MainActor
+    func testAllTabDisplayIncludesRemoteOnlySubIssuesAndCapsTotalAtSix() {
+        let node2133 = makeSubIssueNode(
+            id: "sub-2133",
+            identifier: "TRA-2133",
+            title: "执行：填单页打车券不显示产品名（train-server + train_mrn_app_main）"
+        )
+        let node2165 = makeSubIssueNode(
+            id: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            status: "in_progress"
+        )
+        let active2165 = makeExternalTaskWave(
+            id: "wave-2165",
+            issueId: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            isRunning: true
+        )
+
+        let resolved = ExpandedDrawerView.resolveAllTabExternalTaskDisplay(
+            focusedWaves: [active2165],
+            subIssueTabs: [node2133, node2165]
+        )
+
+        XCTAssertEqual(resolved.waves.map(\.id), ["wave-2165"])
+        XCTAssertEqual(resolved.remoteNodes.map(\.identifier), ["TRA-2133"])
+        XCTAssertEqual(
+            ExternalTaskRemoteNodeCard.compactContextHeaderText(for: node2133),
+            "TRA-2133 · 填单页打车券不显示产品名"
+        )
+
+        // Cap total rendered items (waves + remoteNodes) at 6 while preserving subIssueTabs order.
+        let extraNodes = (1...6).map { index in
+            makeSubIssueNode(
+                id: "sub-extra-\(index)",
+                identifier: "TRA-300\(index)",
+                title: "子任务 \(index)"
+            )
+        }
+        let capped = ExpandedDrawerView.resolveAllTabExternalTaskDisplay(
+            focusedWaves: [active2165],
+            subIssueTabs: [node2133, node2165] + extraNodes
+        )
+        XCTAssertEqual(capped.waves.count, 1)
+        XCTAssertEqual(capped.remoteNodes.count, 5)
+        XCTAssertEqual(
+            capped.remoteNodes.map(\.identifier),
+            ["TRA-2133", "TRA-3001", "TRA-3002", "TRA-3003", "TRA-3004"]
+        )
+
+        // Compact header variant of ExternalTaskRemoteNodeCard lays out cleanly.
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(userDefaults: defaults)
+        let req = ExternalTaskContext(
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            rootIssueId: "root-2125",
+            rootIdentifier: "TRA-2125",
+            rootIssueUrl: "https://multica.example.com/traffic/issues/root-2125",
+            issueTree: [node2133, node2165],
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let workspace = makeMulticaWorkspace(
+            id: "multica:TRA-2125",
+            projectName: "TRA-2125",
+            issueId: "root-2125",
+            rootIssueId: "root-2125",
+            identifier: "TRA-2125",
+            rootIdentifier: "TRA-2125",
+            ownership: .mine,
+            ownerName: "我",
+            includeWave: false
+        )
+        let viewWithHeader = ExternalTaskRemoteNodeCard(
+            store: store,
+            workspace: workspace,
+            req: req,
+            node: node2133,
+            showCompactContextHeader: true,
+            onOpenURL: { _ in }
+        )
+        .frame(width: 548)
+        .environment(\.colorScheme, .dark)
+        let host = NSHostingView(rootView: viewWithHeader)
+        host.frame = NSRect(x: 0, y: 0, width: 548, height: 240)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+
+    func testSpecificSubIssueTabStillSelectsOnlyLatestWaveOrRemoteCard() {
+        let node2133 = makeSubIssueNode(
+            id: "sub-2133",
+            identifier: "TRA-2133",
+            title: "填单页打车券不显示产品名",
+            status: "in_progress"
+        )
+        let node2165 = makeSubIssueNode(
+            id: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口"
+        )
+        let nodeRemote = makeSubIssueNode(
+            id: "sub-2199",
+            identifier: "TRA-2199",
+            title: "纯远端待验收子单"
+        )
+        let settled2133New = makeExternalTaskWave(
+            id: "wave-2133-settled-new",
+            issueId: "sub-2133",
+            identifier: "TRA-2133",
+            title: "填单页打车券不显示产品名",
+            isRunning: false,
+            startedAt: 4_000
+        )
+        let running2133 = makeExternalTaskWave(
+            id: "wave-2133-running",
+            issueId: "sub-2133",
+            identifier: "TRA-2133",
+            title: "填单页打车券不显示产品名",
+            isRunning: true,
+            startedAt: 3_000
+        )
+        let settled2165Latest = makeExternalTaskWave(
+            id: "wave-2165-latest",
+            issueId: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            isRunning: false,
+            startedAt: 2_500
+        )
+        let settled2165Older = makeExternalTaskWave(
+            id: "wave-2165-older",
+            issueId: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口（旧）",
+            isRunning: false,
+            startedAt: 1_000
+        )
+        let allWaves = [settled2133New, running2133, settled2165Latest, settled2165Older]
+
+        // Running sub-issue tab: picks only the latest running wave for that sub-issue.
+        let picked2133 = ExpandedDrawerView.resolveSelectedSubIssueWaves(
+            focusedWaves: allWaves,
+            activeIssueNode: node2133
+        )
+        XCTAssertEqual(picked2133.map(\.id), ["wave-2133-running"])
+
+        // Settled sub-issue tab: picks only the latest 1 settled wave for that sub-issue.
+        let picked2165 = ExpandedDrawerView.resolveSelectedSubIssueWaves(
+            focusedWaves: allWaves,
+            activeIssueNode: node2165
+        )
+        XCTAssertEqual(picked2165.map(\.id), ["wave-2165-latest"])
+
+        // Remote-only sub-issue tab: returns empty so ExternalTaskRemoteNodeCard renders.
+        let pickedRemote = ExpandedDrawerView.resolveSelectedSubIssueWaves(
+            focusedWaves: allWaves,
+            activeIssueNode: nodeRemote
+        )
+        XCTAssertTrue(pickedRemote.isEmpty)
+    }
+
+    // MARK: - 6. All-Tab Overview Tree Model & Card
+
+    private func makeTreeNode(
+        id: String,
+        identifier: String,
+        title: String,
+        status: String = "in_review",
+        parentIssueId: String? = "root-2125",
+        depth: Int = 1
+    ) -> ExternalTaskNode {
+        ExternalTaskNode(
+            id: id,
+            identifier: identifier,
+            title: title,
+            status: status,
+            statusCategory: status == "in_progress" ? "started" : (status == "done" ? "completed" : "in_review"),
+            parentIssueId: parentIssueId,
+            depth: depth,
+            ownership: .mine,
+            ownerName: "我"
+        )
+    }
+
+    private func makeTreeWave(
+        id: String,
+        issueId: String,
+        identifier: String,
+        title: String,
+        isRunning: Bool,
+        health: HealthLevel = .healthy,
+        startedAt: Double = 1_759_260_000_000,
+        currentStepLabel: String? = nil,
+        summary: String? = nil,
+        deliveryReceipt: DeliveryReceipt? = nil,
+        activeGuardrail: GuardrailAlert? = nil,
+        liveTelemetry: WaveLiveTelemetry? = nil
+    ) -> WorkWave {
+        let task = ExternalTaskContext(
+            issueId: issueId,
+            identifier: identifier,
+            title: title,
+            rootIssueId: "root-2125",
+            rootIdentifier: "TRA-2125",
+            ownership: .mine,
+            ownerUserId: "user-me",
+            ownerName: "我"
+        )
+        return WorkWave(
+            id: id,
+            mode: .singleTurn,
+            title: title,
+            summary: summary ?? (isRunning ? "处理中" : "已完成"),
+            decisionNote: nil,
+            userPrompt: "执行任务",
+            agentTypes: ["codex"],
+            orchestratorAgentType: nil,
+            startedAt: startedAt,
+            endedAt: isRunning ? nil : startedAt + 12_000,
+            isRunning: isRunning,
+            runningWorkerCount: isRunning ? 1 : 0,
+            totalWorkerCount: 1,
+            health: health,
+            evidenceLevel: .runtimeProbed,
+            actionCount: 3,
+            mutationCount: 1,
+            verifyPassCount: isRunning ? 0 : 1,
+            verifyFailCount: 0,
+            touchedFiles: [],
+            inspectedFiles: [],
+            primarySessionId: "sess-\(id)",
+            primaryTurnId: nil,
+            turnNumber: 1,
+            dominantPhase: isRunning ? .mutating : .verifying,
+            microSteps: [],
+            cacheHit: nil,
+            workers: [],
+            steeringGuidance: nil,
+            timeline: nil,
+            codeChanges: nil,
+            subagents: nil,
+            currentStepStartedAt: isRunning ? startedAt : nil,
+            currentStepLabel: currentStepLabel,
+            activeAlertBanner: nil,
+            liveProgressNote: nil,
+            planSteps: nil,
+            deliveryReceipt: deliveryReceipt,
+            activeGuardrail: activeGuardrail,
+            fileConflicts: nil,
+            handoffSummary: nil,
+            policyViolations: nil,
+            historicalTrap: nil,
+            stopAttribution: nil,
+            externalTask: task,
+            hasAiNarrative: nil,
+            liveTelemetry: liveTelemetry,
+            executionSurface: .headlessOrchestrated
+        )
+    }
+
+    func testOverviewTreeModelIdentifiesParentWaveOrdersDFSMultiLevelAndHighlightsRunning() {
+        let rootNode = makeTreeNode(
+            id: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            status: "in_progress",
+            parentIssueId: nil,
+            depth: 0
+        )
+        let childSettled = makeTreeNode(
+            id: "sub-2133",
+            identifier: "TRA-2133",
+            title: "执行：填单页打车券不显示产品名",
+            status: "in_review",
+            parentIssueId: "root-2125",
+            depth: 1
+        )
+        let childRunning = makeTreeNode(
+            id: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            status: "in_progress",
+            parentIssueId: "root-2125",
+            depth: 1
+        )
+        let grandChildPending = makeTreeNode(
+            id: "sub-2170",
+            identifier: "TRA-2170",
+            title: "埋点字段联调",
+            status: "todo",
+            parentIssueId: "sub-2165",
+            depth: 2
+        )
+        let greatGrandChild = makeTreeNode(
+            id: "sub-2171",
+            identifier: "TRA-2171",
+            title: "补充单测覆盖",
+            status: "todo",
+            parentIssueId: "sub-2170",
+            depth: 3
+        )
+        let depth4Child = makeTreeNode(
+            id: "sub-2172",
+            identifier: "TRA-2172",
+            title: "四级视觉缩进封顶验证",
+            status: "todo",
+            parentIssueId: "sub-2171",
+            depth: 4
+        )
+        let parentSettledWave = makeTreeWave(
+            id: "wave-root-old",
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            isRunning: false,
+            startedAt: 1_000
+        )
+        let parentRunningWave = makeTreeWave(
+            id: "wave-root-run",
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            isRunning: true,
+            startedAt: 2_000,
+            currentStepLabel: "协调子任务进度"
+        )
+        let wave2133 = makeTreeWave(
+            id: "wave-2133",
+            issueId: "sub-2133",
+            identifier: "TRA-2133",
+            title: "填单页打车券不显示产品名",
+            isRunning: false,
+            startedAt: 3_000,
+            deliveryReceipt: DeliveryReceipt(verdict: "verified_pass", summary: "已修复并验证", mutatedSourceFiles: 2)
+        )
+        let wave2165 = makeTreeWave(
+            id: "wave-2165",
+            issueId: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            isRunning: true,
+            startedAt: 4_000,
+            currentStepLabel: "编辑车站卡组件"
+        )
+        let req = ExternalTaskContext(
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            rootIssueId: "root-2125",
+            rootIdentifier: "TRA-2125",
+            rootTitle: "研发：打车券新增点位",
+            issueTree: [rootNode, childSettled, childRunning, grandChildPending, greatGrandChild, depth4Child],
+            ownership: .mine,
+            ownerName: "我"
+        )
+
+        let model = ExternalTaskOverviewTreeModel.build(
+            req: req,
+            visibleTree: [rootNode, childSettled, childRunning, grandChildPending, greatGrandChild, depth4Child],
+            focusedWaves: [parentSettledWave, parentRunningWave, wave2133, wave2165]
+        )
+
+        XCTAssertEqual(model.rootNode?.id, "root-2125")
+        XCTAssertEqual(model.rootIdentifier, "TRA-2125")
+        XCTAssertEqual(model.rootTitle, "研发：打车券新增点位")
+        XCTAssertEqual(model.parentWave?.id, "wave-root-run")
+
+        // Running child sub-2165 moves ahead of settled sub-2133; DFS keeps nested descendants contiguous.
+        XCTAssertEqual(
+            model.children.map(\.node.id),
+            ["sub-2165", "sub-2170", "sub-2171", "sub-2172", "sub-2133"]
+        )
+        XCTAssertEqual(model.children.map(\.depth), [1, 2, 3, 4, 1])
+        XCTAssertEqual(model.children.map(\.level), [1, 2, 3, 3, 1])
+        XCTAssertEqual(model.runningCount, 1)
+        XCTAssertEqual(model.alertCount, 0)
+        XCTAssertEqual(model.doneCount, 1)
+        XCTAssertFalse(model.isAllDone)
+
+        // Running rail color rule: ONLY running child elbows get railRunning; all others stay railNeutral.
+        XCTAssertEqual(model.children[0].elbowColor, TopologyOLED.railRunning)
+        XCTAssertEqual(model.children[1].elbowColor, TopologyOLED.railNeutral)
+        XCTAssertEqual(model.children[4].elbowColor, TopologyOLED.railNeutral)
+
+        // Clean title strips leading prefix without truncating full text.
+        XCTAssertEqual(
+            ExternalTaskOverviewTreeModel.cleanDisplayTitle("执行：填单页打车券不显示产品名（train-server）"),
+            "填单页打车券不显示产品名（train-server）"
+        )
+    }
+
+    func testOverviewTreeModelRailHighlightPrecedenceAlertAllDoneAndNeutral() {
+        let nodeA = makeTreeNode(id: "sub-a", identifier: "TRA-1", title: "子单 A", status: "in_progress")
+        let nodeB = makeTreeNode(id: "sub-b", identifier: "TRA-2", title: "子单 B", status: "in_progress")
+        let nodeC = makeTreeNode(id: "sub-c", identifier: "TRA-3", title: "子单 C", status: "todo")
+        let req = ExternalTaskContext(
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "父需求",
+            rootIssueId: "root-2125",
+            rootIdentifier: "TRA-2125",
+            issueTree: [nodeA, nodeB, nodeC],
+            ownership: .mine
+        )
+
+        // 1. Alert takes precedence over running: only alert child elbow turns railAlert.
+        let runningWaveA = makeTreeWave(id: "wa", issueId: "sub-a", identifier: "TRA-1", title: "A", isRunning: true)
+        let alertWaveB = makeTreeWave(id: "wb", issueId: "sub-b", identifier: "TRA-2", title: "B", isRunning: true, health: .alert)
+        let alertModel = ExternalTaskOverviewTreeModel.build(
+            req: req,
+            visibleTree: [nodeA, nodeB, nodeC],
+            focusedWaves: [runningWaveA, alertWaveB]
+        )
+        XCTAssertNil(alertModel.rootNode)
+        XCTAssertNil(alertModel.parentWave)
+        XCTAssertEqual(alertModel.rootIdentifier, "TRA-2125")
+        XCTAssertEqual(alertModel.alertCount, 1)
+        XCTAssertEqual(alertModel.children.map(\.node.id), ["sub-a", "sub-b", "sub-c"])
+        XCTAssertEqual(alertModel.children[0].elbowColor, TopologyOLED.railNeutral)
+        XCTAssertEqual(alertModel.children[1].elbowColor, TopologyOLED.railAlert)
+        XCTAssertEqual(alertModel.children[2].elbowColor, TopologyOLED.railNeutral)
+
+        // 2. All done: every elbow turns railAllDone.
+        let doneNodeA = makeTreeNode(id: "sub-a", identifier: "TRA-1", title: "子单 A", status: "done")
+        let doneNodeB = makeTreeNode(id: "sub-b", identifier: "TRA-2", title: "子单 B", status: "in_review")
+        let settledWaveB = makeTreeWave(id: "wb-done", issueId: "sub-b", identifier: "TRA-2", title: "B", isRunning: false)
+        let allDoneModel = ExternalTaskOverviewTreeModel.build(
+            req: req,
+            visibleTree: [doneNodeA, doneNodeB],
+            focusedWaves: [settledWaveB]
+        )
+        XCTAssertTrue(allDoneModel.isAllDone)
+        XCTAssertEqual(allDoneModel.doneCount, 2)
+        XCTAssertTrue(allDoneModel.children.allSatisfy { $0.elbowColor == TopologyOLED.railAllDone })
+
+        // 3. Only pending remote nodes: every elbow stays railNeutral.
+        let pendingModel = ExternalTaskOverviewTreeModel.build(
+            req: req,
+            visibleTree: [nodeC],
+            focusedWaves: []
+        )
+        XCTAssertFalse(pendingModel.isAllDone)
+        XCTAssertEqual(pendingModel.children.map(\.elbowColor), [TopologyOLED.railNeutral])
+    }
+
+    @MainActor
+    func testExternalTaskAllOverviewTreeCardOffscreenRenderAt540Width() {
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(userDefaults: defaults)
+
+        let rootNode = makeTreeNode(
+            id: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            status: "in_progress",
+            parentIssueId: nil,
+            depth: 0
+        )
+        let childRunning = makeTreeNode(
+            id: "sub-2133",
+            identifier: "TRA-2133",
+            title: "执行：填单页打车券不显示产品名",
+            status: "in_progress"
+        )
+        let childSettled = makeTreeNode(
+            id: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            status: "in_review"
+        )
+        let childRemote = makeTreeNode(
+            id: "sub-2199",
+            identifier: "TRA-2199",
+            title: "埋点回归验收",
+            status: "in_review"
+        )
+
+        let parentWave = makeTreeWave(
+            id: "wave-root",
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            isRunning: true,
+            currentStepLabel: "推进两个研发子单"
+        )
+        let runningWave = makeTreeWave(
+            id: "wave-2133",
+            issueId: "sub-2133",
+            identifier: "TRA-2133",
+            title: "填单页打车券不显示产品名",
+            isRunning: true,
+            currentStepLabel: "正在修改 CheckoutCouponView"
+        )
+        let settledWave = makeTreeWave(
+            id: "wave-2165",
+            issueId: "sub-2165",
+            identifier: "TRA-2165",
+            title: "订详页车站卡加打车入口",
+            isRunning: false,
+            deliveryReceipt: DeliveryReceipt(verdict: "verified_pass", summary: "车站卡入口已就绪", mutatedSourceFiles: 3)
+        )
+
+        let visibleTree = [rootNode, childRunning, childSettled, childRemote]
+        let focusedWaves = [parentWave, runningWave, settledWave]
+        let req = ExternalTaskContext(
+            issueId: "root-2125",
+            identifier: "TRA-2125",
+            title: "研发：打车券新增点位",
+            rootIssueId: "root-2125",
+            rootIdentifier: "TRA-2125",
+            rootTitle: "研发：打车券新增点位",
+            issueTree: visibleTree,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let workspace = makeMulticaWorkspace(
+            id: "multica:TRA-2125",
+            projectName: "TRA-2125",
+            issueId: "root-2125",
+            rootIssueId: "root-2125",
+            identifier: "TRA-2125",
+            rootIdentifier: "TRA-2125",
+            ownership: .mine,
+            ownerName: "我",
+            includeWave: false
+        )
+
+        let view = ExternalTaskAllOverviewTreeCard(
+            store: store,
+            workspace: workspace,
+            req: req,
+            visibleTree: visibleTree,
+            focusedWaves: focusedWaves,
+            onSelectSubIssue: { _ in },
+            onInspectParentWave: {}
+        )
+        .frame(width: 540)
+        .environment(\.colorScheme, .dark)
+        .environment(\.vigilDrawerVisible, false)
+
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 540, height: 320)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 540)
+        XCTAssertGreaterThan(host.fittingSize.height, 80)
+        XCTAssertLessThan(host.fittingSize.height, 360)
+
+        // Variant without parentWave also lays out cleanly.
+        let noParentView = ExternalTaskAllOverviewTreeCard(
+            store: store,
+            workspace: workspace,
+            req: req,
+            visibleTree: [childRunning, childSettled, childRemote],
+            focusedWaves: [runningWave, settledWave],
+            onSelectSubIssue: { _ in },
+            onInspectParentWave: {}
+        )
+        .frame(width: 540)
+        .environment(\.colorScheme, .dark)
+        .environment(\.vigilDrawerVisible, false)
+
+        let noParentHost = NSHostingView(rootView: noParentView)
+        noParentHost.frame = NSRect(x: 0, y: 0, width: 540, height: 320)
+        noParentHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(noParentHost.fittingSize.height, 80)
+    }
 }

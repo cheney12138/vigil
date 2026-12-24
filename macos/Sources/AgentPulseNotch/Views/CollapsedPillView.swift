@@ -1,12 +1,12 @@
 import SwiftUI
 
 // ============================================================================
-// CollapsedPillView — 折叠态极简微耳：只保留「状态灯 + 微型心电波纹」
+// CollapsedPillView — 折叠态极简微耳：只保留「状态灯 + 可选微标」
 //
 // 不再加宽刘海塞项目名与大段文字，最大限度保持 MacBook 顶部干净克制：
-//   - 有刘海屏：左耳 = 状态灯 + 微型单色心电波纹；右耳保持物理对称，
+//   - 有刘海屏：左耳 = 状态灯；右耳保持物理对称，
 //     常态纯黑融进刘海，仅在多 worker 并发或红/黄异常时露极简微标。
-//   - 无刘海屏：紧凑小药丸，同样只放「状态灯 + 微型单色心电波纹」+ 可选微标。
+//   - 无刘海屏：紧凑小药丸，同样只放「状态灯」+ 可选微标。
 // ============================================================================
 
 struct CollapsedPillView: View {
@@ -26,12 +26,27 @@ struct CollapsedPillView: View {
 
     private var focusWorkspace: WorkspaceSummary? { store.selectedWorkspace }
 
-    /// 收起态要代言的工作区（仅用于兼容没有下发 `notchState` 的旧版 daemon）。
+    /// 统一健康色调评估：CollapsedPillView 与 NotchRootView.horizonRimTone 共用同一可见工作区集合，
+    /// 避免出现“收起绿灯 → 展开红边”的颜色跳变。
+    @MainActor
+    static func visibleWorkspaces(for store: PulseStore) -> [WorkspaceSummary] {
+        store.displayWorkspaces
+    }
+
+    /// 收起态要代言的工作区（严格限定在可见工作区内）。
+    private var visibleWorkspaces: [WorkspaceSummary] {
+        Self.visibleWorkspaces(for: store)
+    }
+
     private var activeWorkspace: WorkspaceSummary? {
-        if let busy = store.workspaces.first(where: { $0.isBusy || $0.waves.contains(where: \.isRunning) }) {
+        let pool = visibleWorkspaces
+        if let busy = pool.first(where: { $0.isBusy || $0.waves.contains(where: \.isRunning) }) {
             return busy
         }
-        return focusWorkspace ?? store.workspaces.first
+        if let focus = focusWorkspace, pool.contains(where: { $0.id == focus.id }) {
+            return focus
+        }
+        return pool.first
     }
 
     private var pulseColor: Color {
@@ -45,18 +60,18 @@ struct CollapsedPillView: View {
 
     private var hasActiveFileConflict: Bool {
         guard store.isConnected else { return false }
-        return store.workspaces.contains(where: \.hasActiveFileConflict)
+        return visibleWorkspaces.contains(where: \.hasActiveFileConflict)
     }
 
     private var isAlerting: Bool {
         guard store.isConnected else { return false }
         if hasActiveFileConflict { return true }
+        let pool = visibleWorkspaces
+        if !pool.isEmpty {
+            return pool.contains(where: \.hasVisibleRedAlert)
+        }
         if !store.workspaces.isEmpty {
-            let busyWorkspaces = store.workspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
-            if !busyWorkspaces.isEmpty {
-                return busyWorkspaces.contains(where: \.hasVisibleRedAlert)
-            }
-            return activeWorkspace?.hasVisibleRedAlert == true
+            return false
         }
         if let notch = store.notchState {
             return notch.dotTone == .alert
@@ -68,12 +83,12 @@ struct CollapsedPillView: View {
     private var isWaitingUser: Bool {
         guard store.isConnected, !isAlerting else { return false }
         if !store.pendingInteractions.isEmpty { return true }
+        let pool = visibleWorkspaces
+        if !pool.isEmpty {
+            return pool.contains(where: \.hasWaitingUser)
+        }
         if !store.workspaces.isEmpty {
-            let busyWorkspaces = store.workspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
-            if !busyWorkspaces.isEmpty {
-                return busyWorkspaces.contains(where: \.hasWaitingUser)
-            }
-            return activeWorkspace?.hasWaitingUser == true
+            return false
         }
         if let focus { return focus.liveState == .waitingUser }
         return store.sessions.contains(where: { $0.liveState == .waitingUser })
@@ -82,12 +97,16 @@ struct CollapsedPillView: View {
     private var isWatching: Bool {
         guard store.isConnected else { return false }
         guard !isAlerting && !isWaitingUser else { return false }
-        if !store.workspaces.isEmpty {
-            let busyWorkspaces = store.workspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
+        let pool = visibleWorkspaces
+        if !pool.isEmpty {
+            let busyWorkspaces = pool.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
             if !busyWorkspaces.isEmpty {
                 return busyWorkspaces.contains(where: \.hasVisibleAmberAlert)
             }
             return activeWorkspace?.hasVisibleAmberAlert == true
+        }
+        if !store.workspaces.isEmpty {
+            return false
         }
         if let notch = store.notchState {
             return notch.dotTone == .watch
@@ -110,18 +129,46 @@ struct CollapsedPillView: View {
         if let notch = store.notchState {
             return notch.isBouncing
         }
+        let pool = visibleWorkspaces
+        if !pool.isEmpty {
+            return pool.contains(where: { $0.isBusy || $0.waves.contains(where: \.isRunning) })
+        }
         if !store.workspaces.isEmpty {
-            return store.workspaces.contains(where: { $0.isBusy || $0.waves.contains(where: \.isRunning) })
+            return false
         }
         return store.sessions.contains(where: { $0.liveState.isBusy })
     }
 
-    private var dotMotionStyle: BreathingDot.MotionStyle {
-        guard store.isConnected else { return .still }
-        if isAlerting { return .bounce }
-        if isWaitingUser || isWatching { return .urgentBreath }
-        if logoIsProcessing { return .calmBreath }
+    nonisolated static func resolvedDotMotionStyle(
+        isConnected: Bool,
+        isAlerting: Bool,
+        isWaitingUser: Bool,
+        isWatching: Bool,
+        isBusy: Bool,
+        hasActiveFileConflict: Bool
+    ) -> BreathingDot.MotionStyle {
+        guard isConnected else { return .still }
+        if hasActiveFileConflict || (isAlerting && isBusy) {
+            return .bounce
+        }
+        if isWaitingUser {
+            return .urgentBreath
+        }
+        if isBusy {
+            return isWatching ? .urgentBreath : .calmBreath
+        }
         return .still
+    }
+
+    private var dotMotionStyle: BreathingDot.MotionStyle {
+        Self.resolvedDotMotionStyle(
+            isConnected: store.isConnected,
+            isAlerting: isAlerting,
+            isWaitingUser: isWaitingUser,
+            isWatching: isWatching,
+            isBusy: logoIsProcessing,
+            hasActiveFileConflict: hasActiveFileConflict
+        )
     }
 
     private var collapsedHelpText: String {
@@ -185,7 +232,7 @@ struct CollapsedPillView: View {
             BreathingDot(
                 color: pulseColor,
                 diameter: 7,
-                animated: pillVisible && dotMotionStyle != .still,
+                animated: pillVisible && !store.visualDndRetracted && dotMotionStyle != .still,
                 motionStyle: dotMotionStyle
             )
             Spacer(minLength: 0)
@@ -211,7 +258,7 @@ struct CollapsedPillView: View {
             BreathingDot(
                 color: pulseColor,
                 diameter: 7,
-                animated: pillVisible && dotMotionStyle != .still,
+                animated: pillVisible && !store.visualDndRetracted && dotMotionStyle != .still,
                 motionStyle: dotMotionStyle
             )
             rightStatusBadge
@@ -246,7 +293,7 @@ struct CollapsedPillView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.coral)
                 .help("有文件修改冲突或高危告警 · 点击查看")
-        } else if logoIsProcessing && isWaitingUser {
+        } else if isWaitingUser {
             Circle()
                 .fill(PulsePalette.amber.opacity(0.92))
                 .frame(width: 5, height: 5)

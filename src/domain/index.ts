@@ -39,6 +39,16 @@ export type { SteeringGuidanceInput } from './steering-guidance.js';
 export { AnomalyEngine, verifyAnnotation, DEFAULT_ANOMALY_THRESHOLDS } from './anomaly-engine.js';
 export type { AnomalyThresholds } from './anomaly-engine.js';
 export {
+  classifyFilePath,
+  isStructuredSyntaxCheckPath,
+  toFileChangeCategory,
+} from './file-classifier.js';
+export type {
+  FileClassification,
+  FileRole,
+  VerificationRequirement,
+} from './file-classifier.js';
+export {
   detectFileTechStack,
   detectVerifyCommandStacks,
   evaluateDeliveryReceipt,
@@ -98,6 +108,7 @@ export * from './headless-control.js';
 export * from './efficiency-guard.js';
 export * from './immune-trace.js';
 export * from './immune-shadow-evaluator.js';
+export * from './checklist-ledger.js';
 export * from './agent-topology.js';
 export * from './subagent-reconciler.js';
 export * from './context-ablation.js';
@@ -106,4 +117,5 @@ export * from './flight-recorder.js';
 export * from './context-policy.js';
 export * from './semantic-test-audit.js';
 export * from './contract-conflict-radar.js';
+export * from './btw-context.js';
 export * from './distillation/index.js';

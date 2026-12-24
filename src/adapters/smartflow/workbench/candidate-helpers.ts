@@ -685,13 +685,32 @@ export function buildClusterCandidate(
   }
 
   const id = `sf_cluster_${sha1Hex(fingerprint).slice(0, 12)}`;
-  const scope: 'project' | 'global' =
-    cluster.tier === 'global_stage' || cluster.scopeKey === 'global' ? 'global' : 'project';
+  const distinctOriginProjectKeys = [
+    ...new Set(
+      cluster.evidences
+        .map((ev) => asNonEmptyString(ev.projectKey))
+        .filter((pk): pk is string => pk !== undefined && pk !== 'unknown' && pk !== 'global'),
+    ),
+  ];
+  const forceOriginProject = distinctOriginProjectKeys.length === 1;
+  const scope: 'project' | 'global' = forceOriginProject
+    ? 'project'
+    : cluster.tier === 'global_stage' || cluster.scopeKey === 'global'
+      ? 'global'
+      : 'project';
+  const effectiveScopeKey = forceOriginProject
+    ? distinctOriginProjectKeys[0]!
+    : cluster.scopeKey;
+  const effectiveTier = forceOriginProject
+    ? cluster.tier === 'global_stage'
+      ? 'repo_rule'
+      : cluster.tier
+    : cluster.tier;
 
   const resolved: ResolvedProject =
     scope === 'global'
       ? { projectName: 'global', exists: true, isCoreWorkspace: true }
-      : resolveProject(cluster.scopeKey, projectMap);
+      : resolveProject(effectiveScopeKey, projectMap);
   const projectName = scope === 'global' ? 'global' : resolved.projectName;
   const rescued = isRescued(v2Ctx, fingerprint, cluster.clusterKey);
   const trace: GateDecisionStep[] = [];
@@ -1005,12 +1024,12 @@ export function buildClusterCandidate(
     id,
     fingerprint,
     source: 'verdict_cluster',
-    tier: cluster.tier,
+    tier: effectiveTier,
     exportKind: primaryOption.exportKind,
     scope,
     projectName,
-    ...(scope === 'project' && (resolved.projectKey ?? cluster.scopeKey) !== undefined
-      ? { projectKey: resolved.projectKey ?? cluster.scopeKey }
+    ...(scope === 'project' && (resolved.projectKey ?? effectiveScopeKey) !== undefined
+      ? { projectKey: resolved.projectKey ?? effectiveScopeKey }
       : {}),
     ...(resolved.projectCwd === undefined ? {} : { projectCwd: resolved.projectCwd }),
     ...(cluster.featureKey === undefined ? {} : { featureKey: cluster.featureKey }),

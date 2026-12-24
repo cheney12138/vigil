@@ -41,6 +41,12 @@ enum ImmuneGraduationPresentation {
             subtitle: "拦删测试、加跳过标记、改裁判配置或 --no-verify，确认前先备份",
             tooltip: "检测到删除测试文件、新增跳过标记、修改裁判或门禁配置，或使用 --no-verify 跳过提交检查时，确认前先自动备份代码。"
         ),
+        RuleMeta(
+            ruleId: .shadowChecklistIncomplete,
+            title: "漏做清单任务提醒",
+            subtitle: "中途插话、删步骤或擅自跳过导致清单漏做时，自动提醒补齐",
+            tooltip: "跨轮次持续追踪所有已声明任务步骤，识别未完成、未确认跳过及被移除的条目。Claude Code、Codex 与 Pi 会在准备结束前最多自动提醒补齐 1 次；Antigravity 等会在灵动岛柔和提醒，并支持一键复制追问或一键忽略。"
+        ),
     ]
 
     static func modeLabel(_ mode: ImmuneRuleExecutionMode) -> String {

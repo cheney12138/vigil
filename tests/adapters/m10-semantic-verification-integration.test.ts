@@ -6,7 +6,10 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { GitWaveDiffFetcher } from '../../src/adapters/git-ground-truth/wave-diff-fetcher.js';
-import { reconcileWaveWithSilentRisk } from '../../src/domain/silent-risk-scanner.js';
+import {
+  reconcileWaveWithSilentRisk,
+  scanWaveSilentRisks,
+} from '../../src/domain/silent-risk-scanner.js';
 import {
   buildWorkspaceSummaries,
   type WorkWaveSessionInput,
@@ -342,5 +345,99 @@ describe('M10 End-to-End Integration (Real Git + Sibling Worktree)', () => {
     expect(conflict.kind).toBe('required_param_added');
     expect(conflict.consumerFileName).toBe('profile.ts');
     expect(conflict.syncPrompt).toContain('fetchUser');
+  });
+
+  it('M10.1: legitimate Swift test rename/refactor with fewer assertions produces 0 findings end-to-end', async () => {
+    const repoDir = mkdtempSync(path.join(tmpdir(), 'vigil-m10-swift-refactor-'));
+    tempDirs.push(repoDir);
+
+    git(repoDir, ['init', '-b', 'main']);
+    mkdirSync(path.join(repoDir, 'macos/Tests'), { recursive: true });
+    const testRelPath = 'macos/Tests/FeatureTests.swift';
+    writeFileSync(
+      path.join(repoDir, testRelPath),
+      [
+        'import XCTest',
+        'final class FeatureTests: XCTestCase {',
+        '  func testKeepExisting() {',
+        '    XCTAssertEqual(1 + 1, 2)',
+        '  }',
+        '  func testOldLongFeatureBehaviorNameBeforeRefactor() {',
+        '    XCTAssertEqual(2 + 2, 4)',
+        '    XCTAssertEqual(3 + 3, 6)',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'initial']);
+
+    // Rename test and consolidate 2 strong assertions into 1 strong assertion (same test count = 2)
+    writeFileSync(
+      path.join(repoDir, testRelPath),
+      [
+        'import XCTest',
+        'final class FeatureTests: XCTestCase {',
+        '  func testKeepExisting() {',
+        '    XCTAssertEqual(1 + 1, 2)',
+        '  }',
+        '  func testRefactoredFeatureBehavior() {',
+        '    XCTAssertEqual(2 + 3, 5)',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const fetcher = new GitWaveDiffFetcher();
+    const diffs = await fetcher.fetchWaveDiffs({
+      cwd: repoDir,
+      filePaths: [testRelPath],
+    });
+    expect(diffs).toHaveLength(1);
+    expect(diffs[0]!.semanticTestAudited).toBe(true);
+    expect(diffs[0]!.semanticFindings).toBeUndefined();
+
+    const wave: WorkWave = {
+      id: 'wave-swift-refactor',
+      mode: 'single_turn',
+      title: 'Refactor Swift test',
+      summary: 'Renamed Swift test',
+      userPrompt: 'Refactor feature',
+      agentTypes: ['claude-code'],
+      startedAt: 1000,
+      endedAt: 2000,
+      isRunning: false,
+      runningWorkerCount: 0,
+      totalWorkerCount: 1,
+      health: 'healthy',
+      evidenceLevel: 'verified_pass',
+      actionCount: 2,
+      mutationCount: 1,
+      verifyPassCount: 1,
+      verifyFailCount: 0,
+      touchedFiles: [testRelPath],
+      inspectedFiles: [],
+      primarySessionId: 's1',
+      dominantPhase: 'verifying',
+      microSteps: [],
+      workers: [],
+      codeChanges: [
+        {
+          path: testRelPath,
+          fileName: 'FeatureTests.swift',
+          addedLines: 2,
+          removedLines: 3,
+          editCount: 1,
+          symbols: [],
+        },
+      ],
+    };
+
+    const report = scanWaveSilentRisks({ wave, fileDiffs: diffs });
+    expect(report).toBeUndefined();
   });
 });

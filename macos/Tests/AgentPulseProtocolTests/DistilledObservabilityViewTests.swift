@@ -99,6 +99,88 @@ final class DistilledObservabilityViewTests: XCTestCase {
         XCTAssertEqual(upToDate.title, "已是最新")
         XCTAssertFalse(upToDate.highlighted)
         XCTAssertEqual(upToDate.tooltip, "近 14 天对话记录已全部提取，点击检查最新对话")
+
+        let noModel = ExperienceDistillView.resolveAiDistillButtonState(
+            isRunning: false,
+            pendingCount: 0,
+            hasMoreAfterLastRun: false,
+            isLlmConfigured: false
+        )
+        XCTAssertEqual(noModel.title, "未配置模型")
+        XCTAssertFalse(noModel.highlighted)
+    }
+
+    func testUnifiedPendingRuleReviewCountTotalRejectedCountAndThreeSectionFilter() throws {
+        let store = makeIsolatedStore()
+        let json = """
+        {
+          "type": "asset_candidates_update",
+          "ts": 1760000123000,
+          "assetCandidates": [
+            {
+              "id": "cand-live-1",
+              "kind": "command_guard",
+              "title": "避免全盘 find",
+              "summary": "改用 rg",
+              "scope": "global",
+              "projectName": "",
+              "latestAt": 1760000123000
+            }
+          ],
+          "rejectedCandidates": [],
+          "totalRejectedCount": 68
+        }
+        """
+        let message = try JSONDecoder().decode(IpcServerMessage.self, from: Data(json.utf8))
+        store.handle(message)
+        XCTAssertEqual(store.totalRejectedCandidateCount, 68)
+
+        let retro = ProjectRetrospectiveSnapshot(
+            projects: [
+                RetrospectiveProjectSummary(
+                    projectKey: "/tmp/p1",
+                    projectName: "p1",
+                    projectCwd: "/tmp/p1",
+                    pendingItemCount: 3
+                )
+            ],
+            updatedAt: 1760000123000
+        )
+        store.handle(.retrospectiveSnapshot(
+            snapshot: retro,
+            lastActionMessage: nil,
+            lastActionOk: nil,
+            lastAdoptedAssetId: nil,
+            ts: 1760000123000
+        ))
+        XCTAssertEqual(store.retrospectivePendingItemCount, 3)
+        XCTAssertEqual(store.totalPendingRuleReviewCount, 4)
+        XCTAssertEqual(store.assetsPendingBadgeCount, 4)
+
+        XCTAssertEqual(RulesCleanupTopFilter.pendingReview.title, "待审建议")
+        XCTAssertEqual(RulesCleanupTopFilter.activeRules.title, "生效中规则")
+
+        let pendingView = DistilledObservabilityView(
+            store: store,
+            initialTopFilter: .pendingReview
+        )
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let pendingRenderer = ImageRenderer(content: pendingView)
+        pendingRenderer.scale = 1.0
+        XCTAssertNotNil(pendingRenderer.cgImage)
+
+        let cleanupView = DistilledObservabilityView(
+            store: store,
+            initialTopFilter: .unused
+        )
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let cleanupRenderer = ImageRenderer(content: cleanupView)
+        cleanupRenderer.scale = 1.0
+        XCTAssertNotNil(cleanupRenderer.cgImage)
     }
 
     func testFilterRulesByKindAndAttention() {
@@ -106,10 +188,10 @@ final class DistilledObservabilityViewTests: XCTestCase {
             DistilledObservabilityPresentation.RuleKindFilter.allCases,
             [.all, .hardGuard, .script, .softRule]
         )
-        XCTAssertEqual(DistilledObservabilityPresentation.RuleKindFilter.script.title, "快捷脚本")
+        XCTAssertEqual(DistilledObservabilityPresentation.RuleKindFilter.script.title, "工作流 Skill")
 
         let scriptBadge = DistilledObservabilityView.kindBadgeMeta(for: .script)
-        XCTAssertEqual(scriptBadge.title, "快捷脚本")
+        XCTAssertEqual(scriptBadge.title, "工作流 Skill")
         XCTAssertEqual(scriptBadge.color, PulsePalette.sky)
 
         let rules: [DistilledActiveRuleItem] = [
@@ -310,10 +392,11 @@ final class DistilledObservabilityViewTests: XCTestCase {
     }
 
     func testWorkshopSubtabIncludesActiveRulesAndRendersOffscreen() {
-        XCTAssertEqual(HarnessWorkshopSubtab.allCases, [.costAndHygiene, .hygieneAudit, .rulesAndCleanup])
+        XCTAssertEqual(HarnessWorkshopSubtab.allCases, [.costAndHygiene, .hygieneAudit, .rulesAndCleanup, .localCleanup])
         XCTAssertEqual(HarnessWorkshopSubtab.costAndHygiene.title, "消耗分析")
         XCTAssertEqual(HarnessWorkshopSubtab.hygieneAudit.title, "换窗记录")
-        XCTAssertEqual(HarnessWorkshopSubtab.rulesAndCleanup.title, "规则与清理")
+        XCTAssertEqual(HarnessWorkshopSubtab.rulesAndCleanup.title, "规则管理")
+        XCTAssertEqual(HarnessWorkshopSubtab.localCleanup.title, "本机清理")
 
         let store = makeIsolatedStore()
         let emptyView = DistilledObservabilityView(store: store, onJumpToExperience: {})
@@ -689,7 +772,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
     }
 
     func testSkillPresentationHelpersAndBypassAuditFilter() {
-        XCTAssertEqual(DistilledObservabilityPresentation.outcomeLabel(for: .skillBypass), "未使用快捷脚本")
+        XCTAssertEqual(DistilledObservabilityPresentation.outcomeLabel(for: .skillBypass), "未调用 Skill")
         XCTAssertEqual(DistilledObservabilityPresentation.outcomeTint(for: .skillBypass), PulsePalette.amber)
 
         let gatedSkill = DistilledActiveRuleItem(
@@ -715,7 +798,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.evolutionPrimaryButtonTooltip(for: gatedSkill),
-            "取消提交前检查，恢复为按需调用的普通快捷脚本"
+            "取消提交前检查，恢复为按需复用的普通工作流 Skill"
         )
         XCTAssertEqual(
             DistilledObservabilityPresentation.evolutionPrimaryAction(for: gatedSkill),
@@ -990,7 +1073,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         XCTAssertEqual(store.distillObservabilityNotice?.ok, true)
         XCTAssertEqual(
             store.distillObservabilityNotice?.message,
-            "已停用并移回「经验提取」待审列表，可随时重新启用"
+            "已停用并退回「待审建议」，可随时重新启用"
         )
         XCTAssertEqual(store.distillObservabilityNotice?.showJumpToExperience, true)
 
@@ -1218,6 +1301,13 @@ final class DistilledObservabilityViewTests: XCTestCase {
             ),
             "将把这条文本提示从当前项目迁移至全局规范，之后对所有 AI 工具与项目生效。"
         )
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.promoteToGlobalConfirmMessage(
+                for: projectScript,
+                scopeLabel: "agentBuild"
+            ),
+            "将把这条工作流 Skill 从「agentBuild」迁移至全局目录，之后对本机所有项目生效。"
+        )
     }
 
     func testPulseStorePromoteDistilledAssetToGlobalTracksInFlightAndHandlesAck() {
@@ -1396,6 +1486,13 @@ final class DistilledObservabilityViewTests: XCTestCase {
             ),
             "将把这条文本提示从全局规范移回「honour」单独生效，不再影响其他项目。"
         )
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.demoteToProjectConfirmMessage(
+                for: globalL2Skill,
+                originProject: "honour"
+            ),
+            "将把这条工作流 Skill 从全局目录移回「honour」单独生效，不再影响其他项目。"
+        )
     }
 
     func testPulseStoreDemoteActiveAssetToProjectTracksInFlightAndHandlesAck() {
@@ -1460,14 +1557,19 @@ final class DistilledObservabilityViewTests: XCTestCase {
         let nav = SettingsNavigationModel(initialTab: .islandScreen)
         nav.openRulesCleanup(filter: .unused)
         XCTAssertEqual(nav.selectedTab, .savingsAndCleanup)
-        XCTAssertEqual(nav.workshopSubtab, .rulesAndCleanup)
+        XCTAssertEqual(nav.workshopSubtab, .localCleanup)
         XCTAssertEqual(nav.consumePendingRulesCleanupFilter(), .unused)
         XCTAssertNil(nav.consumePendingRulesCleanupFilter())
 
         nav.openRulesCleanup(filter: .convertible)
         XCTAssertEqual(nav.selectedTab, .savingsAndCleanup)
-        XCTAssertEqual(nav.workshopSubtab, .rulesAndCleanup)
+        XCTAssertEqual(nav.workshopSubtab, .localCleanup)
         XCTAssertEqual(nav.consumePendingRulesCleanupFilter(), .convertible)
+
+        nav.openRulesCleanup(filter: .pendingReview)
+        XCTAssertEqual(nav.selectedTab, .savingsAndCleanup)
+        XCTAssertEqual(nav.workshopSubtab, .rulesAndCleanup)
+        XCTAssertEqual(nav.consumePendingRulesCleanupFilter(), .pendingReview)
 
         nav.selectRulesSubtab(.autoGuards)
         XCTAssertEqual(nav.selectedTab, .rulesAndAudit)
@@ -1644,5 +1746,413 @@ final class DistilledObservabilityViewTests: XCTestCase {
         let renderer = ImageRenderer(content: obsWithPendingBanner)
         renderer.scale = 1.0
         XCTAssertNotNil(renderer.cgImage)
+    }
+
+    func testByProjectScopeTabsAndGroupingOrder() {
+        let rGlance1 = DistilledActiveRuleItem(
+            assetId: "g1",
+            title: "glance 规则 1",
+            ruleKind: .hardGuard,
+            scope: "project",
+            projectName: "glance"
+        )
+        let rGlance2 = DistilledActiveRuleItem(
+            assetId: "g2",
+            title: "glance 规则 2",
+            ruleKind: .softRule,
+            scope: "project",
+            projectName: "glance"
+        )
+        let rAlpha1 = DistilledActiveRuleItem(
+            assetId: "a1",
+            title: "alpha 规则 1",
+            ruleKind: .softRule,
+            scope: "project",
+            projectName: "alpha"
+        )
+        let rBetaFromKey = DistilledActiveRuleItem(
+            assetId: "b1",
+            title: "beta 规则（来自 projectKey）",
+            ruleKind: .script,
+            scope: "project",
+            projectName: "   ",
+            projectKey: "/Users/dev/work/beta"
+        )
+        let rFallbackGlobal = DistilledActiveRuleItem(
+            assetId: "fg1",
+            title: "无项目信息回退全局",
+            ruleKind: .softRule,
+            scope: "project",
+            projectName: "",
+            projectKey: "   "
+        )
+        let rGlobal = DistilledActiveRuleItem(
+            assetId: "gl1",
+            title: "显式全局规则",
+            ruleKind: .hardGuard,
+            scope: "global",
+            projectName: "glance",
+            originProjectKey: "glance"
+        )
+
+        XCTAssertEqual(DistilledObservabilityPresentation.normalizedScopeId(for: rGlance1), "glance")
+        XCTAssertEqual(DistilledObservabilityPresentation.normalizedScopeId(for: rBetaFromKey), "beta")
+        XCTAssertEqual(DistilledObservabilityPresentation.normalizedScopeId(for: rFallbackGlobal), "global")
+        XCTAssertEqual(DistilledObservabilityPresentation.normalizedScopeId(for: rGlobal), "global")
+
+        let allRules = [rGlance1, rAlpha1, rGlance2, rBetaFromKey, rFallbackGlobal, rGlobal]
+
+        // activeProjectName = "beta" 时：全部 -> beta(活跃置顶) -> glance(2条) -> alpha(1条) -> 全局通用(2条)
+        let tabs = DistilledObservabilityPresentation.scopeTabs(for: allRules, activeProjectName: "beta")
+        XCTAssertEqual(tabs.map(\.id), ["all", "beta", "glance", "alpha", "global"])
+        XCTAssertEqual(tabs.map(\.count), [6, 1, 2, 1, 2])
+        XCTAssertEqual(tabs.map(\.label), ["全部", "beta", "glance", "alpha", "全局通用"])
+        XCTAssertTrue(tabs[1].isActiveWorkspace)
+        XCTAssertFalse(tabs[1].isGlobal)
+        XCTAssertTrue(tabs[4].isGlobal)
+        XCTAssertFalse(tabs[4].isActiveWorkspace)
+
+        let groups = DistilledObservabilityPresentation.groupRulesByProject(allRules, activeProjectName: "beta")
+        XCTAssertEqual(groups.map(\.id), ["beta", "glance", "alpha", "global"])
+        XCTAssertEqual(groups[0].isolationHint, "仅在 beta 生效 · 不污染其他项目")
+        XCTAssertTrue(groups[0].isActiveWorkspace)
+        XCTAssertEqual(groups[1].rules.map(\.assetId), ["g1", "g2"])
+        XCTAssertEqual(groups[1].isolationHint, "仅在 glance 生效 · 不污染其他项目")
+        XCTAssertEqual(groups[3].title, "全局通用")
+        XCTAssertEqual(groups[3].isolationHint, "全局生效 · 对本机所有项目生效")
+        XCTAssertTrue(groups[3].isGlobal)
+        XCTAssertEqual(groups[3].rules.map(\.assetId), ["fg1", "gl1"])
+    }
+
+    func testFilterRulesWithScopeAndKindCombined() {
+        let rules: [DistilledActiveRuleItem] = [
+            DistilledActiveRuleItem(assetId: "g-hard", ruleKind: .hardGuard, scope: "project", projectName: "glance", status: .effective),
+            DistilledActiveRuleItem(assetId: "g-soft", ruleKind: .softRule, scope: "project", projectName: "glance", status: .violated),
+            DistilledActiveRuleItem(assetId: "a-hard", ruleKind: .hardGuard, scope: "project", projectName: "agentBuild", status: .noisy),
+            DistilledActiveRuleItem(assetId: "gl-hard", ruleKind: .hardGuard, scope: "global", status: .effective),
+        ]
+
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.filterRules(rules, kindFilter: .all, onlyAttention: false, scopeFilter: "glance").map(\.assetId),
+            ["g-hard", "g-soft"]
+        )
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.filterRules(rules, kindFilter: .hardGuard, onlyAttention: false, scopeFilter: "glance").map(\.assetId),
+            ["g-hard"]
+        )
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.filterRules(rules, kindFilter: .all, onlyAttention: true, scopeFilter: "glance").map(\.assetId),
+            ["g-soft"]
+        )
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.filterRules(rules, kindFilter: .hardGuard, onlyAttention: false, scopeFilter: "global").map(\.assetId),
+            ["gl-hard"]
+        )
+    }
+
+    func testScopeCoveragePendingSummaryAndExpandedExplanation() {
+        XCTAssertNil(DistilledObservabilityPresentation.scopeCoverageSummary(for: []))
+
+        let onlyGlobal = [DistilledActiveRuleItem(assetId: "gl1", scope: "global")]
+        XCTAssertEqual(DistilledObservabilityPresentation.scopeCoverageSummary(for: onlyGlobal), "全部为全局规则")
+
+        let twoProjects = [
+            DistilledActiveRuleItem(assetId: "p1", scope: "project", projectName: "glance"),
+            DistilledActiveRuleItem(assetId: "p2", scope: "project", projectName: "agentBuild"),
+        ]
+        XCTAssertEqual(DistilledObservabilityPresentation.scopeCoverageSummary(for: twoProjects), "覆盖 2 个项目")
+
+        let mixed = twoProjects + onlyGlobal
+        XCTAssertEqual(DistilledObservabilityPresentation.scopeCoverageSummary(for: mixed), "覆盖 2 个项目与全局")
+
+        func makeCandidate(id: String, scope: String, projectName: String) -> AssetCandidate {
+            AssetCandidate(
+                id: id,
+                fingerprint: "fp-\(id)",
+                scope: scope,
+                projectName: projectName,
+                title: "建议 \(id)",
+                draftContent: "content",
+                targetPath: "/tmp/\(id).md",
+                displayTargetPath: "\(id).md"
+            )
+        }
+
+        let globalCands = [makeCandidate(id: "c0", scope: "global", projectName: "")]
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.pendingCandidatesSummaryText(for: globalCands),
+            "新捕捉到 1 条全局通用待确认建议"
+        )
+
+        let oneProjectCands = [
+            makeCandidate(id: "c1", scope: "project", projectName: "glance"),
+            makeCandidate(id: "c2", scope: "project", projectName: "glance"),
+        ]
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.pendingCandidatesSummaryText(for: oneProjectCands),
+            "新捕捉到 2 条待确认建议（glance 项目 · 按项目隔离生效）"
+        )
+
+        let twoProjectCands = oneProjectCands + [
+            makeCandidate(id: "c3", scope: "project", projectName: "agentBuild"),
+        ]
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.pendingCandidatesSummaryText(for: twoProjectCands),
+            "新捕捉到 3 条待确认建议（覆盖 glance、agentBuild 2 个项目 · 按项目隔离）"
+        )
+
+        let threeProjectCands = twoProjectCands + [
+            makeCandidate(id: "c4", scope: "project", projectName: "honour"),
+        ]
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.pendingCandidatesSummaryText(for: threeProjectCands),
+            "新捕捉到 4 条待确认建议（覆盖 glance、agentBuild 等 3 个项目 · 按项目隔离）"
+        )
+
+        let globalWithOrigin = DistilledActiveRuleItem(
+            assetId: "gl-origin",
+            scope: "global",
+            originProjectKey: "/Users/dev/work/honour"
+        )
+        let originExplanation = DistilledObservabilityPresentation.expandedScopeExplanation(
+            for: globalWithOrigin,
+            abbreviatedPath: "~/.agentpulse/rules.json"
+        )
+        XCTAssertTrue(originExplanation.isGlobal)
+        XCTAssertEqual(originExplanation.title, "全局生效")
+        XCTAssertEqual(originExplanation.detail, "对本机所有项目生效（原提取自 honour，可在下方一键退回）")
+        XCTAssertEqual(originExplanation.pathText, "~/.agentpulse/rules.json")
+
+        let globalPlain = DistilledActiveRuleItem(assetId: "gl-plain", scope: "global")
+        let plainExplanation = DistilledObservabilityPresentation.expandedScopeExplanation(
+            for: globalPlain,
+            abbreviatedPath: "   "
+        )
+        XCTAssertTrue(plainExplanation.isGlobal)
+        XCTAssertEqual(plainExplanation.detail, "对本机所有项目生效")
+        XCTAssertNil(plainExplanation.pathText)
+
+        let projectRule = DistilledActiveRuleItem(
+            assetId: "proj-1",
+            scope: "project",
+            projectName: "glance"
+        )
+        let projectExplanation = DistilledObservabilityPresentation.expandedScopeExplanation(
+            for: projectRule,
+            abbreviatedPath: "~/work/glance/AGENTS.md"
+        )
+        XCTAssertFalse(projectExplanation.isGlobal)
+        XCTAssertEqual(projectExplanation.title, "仅在 glance 生效")
+        XCTAssertEqual(projectExplanation.detail, "项目隔离 · 不污染其他项目上下文")
+        XCTAssertEqual(projectExplanation.pathText, "~/work/glance/AGENTS.md")
+    }
+
+    func testAuditProjectOptionsAndFilterAuditRecordsByProject() {
+        let records: [DistilledRuleAuditRecord] = [
+            DistilledRuleAuditRecord(id: "r1", assetId: "a1", ruleKind: .hardGuard, outcome: .blocked, projectName: "glance"),
+            DistilledRuleAuditRecord(id: "r2", assetId: "a1", ruleKind: .hardGuard, outcome: .blocked, projectName: "glance"),
+            DistilledRuleAuditRecord(id: "r3", assetId: "a2", ruleKind: .softRule, outcome: .ruleRead, projectName: "agentBuild"),
+            DistilledRuleAuditRecord(id: "r4", assetId: "a3", ruleKind: .hardGuard, outcome: .warned, projectName: "global"),
+            DistilledRuleAuditRecord(id: "r5", assetId: "a4", ruleKind: .softRule, outcome: .ruleViolated, projectName: "全局"),
+            DistilledRuleAuditRecord(id: "r6", assetId: "a5", ruleKind: .softRule, outcome: .ruleRead, projectName: "  "),
+        ]
+
+        XCTAssertEqual(DistilledObservabilityPresentation.normalizedAuditProject(for: records[0]), "glance")
+        XCTAssertEqual(DistilledObservabilityPresentation.normalizedAuditProject(for: records[3]), "global")
+        XCTAssertEqual(DistilledObservabilityPresentation.normalizedAuditProject(for: records[4]), "global")
+        XCTAssertEqual(DistilledObservabilityPresentation.normalizedAuditProject(for: records[5]), "global")
+
+        let options = DistilledObservabilityPresentation.auditProjectOptions(for: records)
+        XCTAssertEqual(options.map(\.id), ["all", "glance", "agentBuild", "global"])
+        XCTAssertEqual(options.map(\.label), ["全部项目", "glance", "agentBuild", "全局通用"])
+        XCTAssertEqual(options.map(\.count), [6, 2, 1, 3])
+
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.filterAuditRecords(
+                records, kindFilter: .all, outcomeFilter: .all, assetIdFilter: nil, projectFilter: "glance"
+            ).map(\.id),
+            ["r1", "r2"]
+        )
+        XCTAssertEqual(
+            DistilledObservabilityPresentation.filterAuditRecords(
+                records, kindFilter: .all, outcomeFilter: .all, assetIdFilter: nil, projectFilter: "global"
+            ).map(\.id),
+            ["r4", "r5", "r6"]
+        )
+    }
+
+    func testMultiProjectAndGlobalWithOriginRulesRenderOffscreen() {
+        let store = makeIsolatedStore()
+        let activeWorkspace = WorkspaceSummary(
+            id: "ws-glance",
+            projectName: "glance",
+            cwd: "/Users/dev/work/glance",
+            isBusy: true,
+            lastActivityAt: 1_760_000_000_000
+        )
+        let snapshot = DistilledObservabilitySnapshot(
+            generatedAt: 1_760_000_000_000,
+            summary: DistilledObservabilitySummary(
+                totalActive: 4,
+                hitRuleCount: 3,
+                effectiveCount: 3,
+                attentionCount: 1,
+                unnecessaryCount: 0,
+                totalAuditEvents30d: 4
+            ),
+            activeRules: [
+                DistilledActiveRuleItem(
+                    assetId: "gl-rule-1",
+                    title: "禁止跳过类型检查",
+                    ruleKind: .hardGuard,
+                    level: "L3_HOOK",
+                    scope: "project",
+                    projectName: "glance",
+                    projectKey: "/Users/dev/work/glance",
+                    targetPaths: ["/Users/dev/work/glance/.claude/rules.json"],
+                    contentPreview: "tsc --noEmit",
+                    status: .effective,
+                    statusLabel: "生效中",
+                    totalHits: 4,
+                    denyCount: 4
+                ),
+                DistilledActiveRuleItem(
+                    assetId: "ab-rule-1",
+                    title: "禁止提交未测试改动",
+                    ruleKind: .softRule,
+                    level: "L1_RULE",
+                    scope: "project",
+                    projectName: "agentBuild",
+                    projectKey: "/Users/dev/work/agentBuild",
+                    targetPaths: ["/Users/dev/work/agentBuild/AGENTS.md"],
+                    contentPreview: "先跑测试再提交",
+                    status: .violated,
+                    statusLabel: "多次未遵守",
+                    violationCount: 2
+                ),
+                DistilledActiveRuleItem(
+                    assetId: "global-origin-1",
+                    title: "禁止强推 main 分支",
+                    ruleKind: .hardGuard,
+                    level: "L3_HOOK",
+                    scope: "global",
+                    projectName: "全局",
+                    targetPaths: ["/Users/dev/.agentpulse/rules.json"],
+                    contentPreview: "git push --force",
+                    status: .effective,
+                    statusLabel: "生效中",
+                    totalHits: 2,
+                    denyCount: 2,
+                    originProjectKey: "/Users/dev/work/honour"
+                ),
+            ],
+            auditRecords: [
+                DistilledRuleAuditRecord(
+                    id: "aud-mp-1",
+                    ts: 1_760_000_000_000,
+                    assetId: "gl-rule-1",
+                    ruleTitle: "禁止跳过类型检查",
+                    ruleKind: .hardGuard,
+                    outcome: .blocked,
+                    agentType: "claude-code",
+                    projectName: "glance"
+                ),
+                DistilledRuleAuditRecord(
+                    id: "aud-mp-2",
+                    ts: 1_760_000_001_000,
+                    assetId: "ab-rule-1",
+                    ruleTitle: "禁止提交未测试改动",
+                    ruleKind: .softRule,
+                    outcome: .ruleViolated,
+                    agentType: "codex",
+                    projectName: "agentBuild"
+                ),
+            ]
+        )
+
+        store.handle(
+            .snapshot(
+                sessions: [],
+                workspaces: [activeWorkspace],
+                llmUsage: nil,
+                pendingInteractions: [],
+                notch: nil,
+                agentSources: [],
+                harnessWorkshop: nil,
+                managedArtifacts: nil,
+                approvalAudit: nil,
+                distilledObservability: snapshot,
+                ts: 1_760_000_000_000
+            )
+        )
+        store.selectedWorkspaceId = activeWorkspace.id
+
+        let view = DistilledObservabilityView(store: store, onJumpToExperience: {})
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1.0
+        XCTAssertNotNil(renderer.cgImage)
+    }
+
+    func testProjectScopedLoadingSchematicModelAndOffscreenRender() {
+        let activeRules: [DistilledActiveRuleItem] = [
+            DistilledActiveRuleItem(assetId: "g1", title: "glance 1", ruleKind: .hardGuard, scope: "project", projectName: "glance"),
+            DistilledActiveRuleItem(assetId: "g2", title: "glance 2", ruleKind: .hardGuard, scope: "project", projectName: "glance"),
+            DistilledActiveRuleItem(assetId: "h1", title: "honour 1", ruleKind: .hardGuard, scope: "project", projectName: "honour"),
+            DistilledActiveRuleItem(assetId: "gl1", title: "global 1", ruleKind: .hardGuard, scope: "global", projectName: ""),
+        ]
+
+        let allModel = DistilledObservabilityPresentation.loadingSchematicModel(
+            activeRules: activeRules,
+            pendingCandidates: [],
+            selectedScopeFilter: "all",
+            activeWorkspaceProjectName: nil
+        )
+        XCTAssertFalse(allModel.isGlobalFocus)
+        XCTAssertEqual(allModel.focusProjectName, "glance")
+        XCTAssertEqual(allModel.focusRuleCount, 2)
+        XCTAssertEqual(allModel.dormantProjectSampleName, "honour")
+        XCTAssertEqual(allModel.dormantProjectCount, 1)
+        XCTAssertEqual(allModel.dormantRuleCount, 1)
+        XCTAssertEqual(allModel.globalRuleCount, 1)
+
+        let honourModel = DistilledObservabilityPresentation.loadingSchematicModel(
+            activeRules: activeRules,
+            pendingCandidates: [],
+            selectedScopeFilter: "honour",
+            activeWorkspaceProjectName: "glance"
+        )
+        XCTAssertFalse(honourModel.isGlobalFocus)
+        XCTAssertEqual(honourModel.focusProjectName, "honour")
+        XCTAssertEqual(honourModel.focusRuleCount, 1)
+        XCTAssertEqual(honourModel.dormantProjectSampleName, "glance")
+        XCTAssertEqual(honourModel.dormantRuleCount, 2)
+
+        let globalModel = DistilledObservabilityPresentation.loadingSchematicModel(
+            activeRules: activeRules,
+            pendingCandidates: [],
+            selectedScopeFilter: "global",
+            activeWorkspaceProjectName: "glance"
+        )
+        XCTAssertTrue(globalModel.isGlobalFocus)
+        XCTAssertNil(globalModel.focusProjectName)
+        XCTAssertEqual(globalModel.focusRuleCount, 1)
+        XCTAssertEqual(globalModel.dormantProjectCount, 2)
+        XCTAssertEqual(globalModel.dormantRuleCount, 3)
+
+        for model in [allModel, honourModel, globalModel] {
+            let banner = ProjectScopedLoadingSchematicBanner(model: model)
+                .padding(16)
+                .frame(width: 740, alignment: .topLeading)
+                .background(VigilSettingsTheme.contentBackground)
+                .environment(\.colorScheme, .dark)
+            let renderer = ImageRenderer(content: banner)
+            renderer.scale = 1.0
+            XCTAssertNotNil(renderer.cgImage)
+        }
     }
 }

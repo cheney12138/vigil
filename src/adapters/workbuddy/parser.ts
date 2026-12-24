@@ -766,6 +766,7 @@ export class WorkBuddySessionParser {
               parentId: this.previousFactId,
               ts,
               steps,
+              sourceTool: tool,
             };
             pushFact(planFact);
           }
@@ -791,14 +792,16 @@ export class WorkBuddySessionParser {
               status: mapTodoStatus(asString(args['status'])),
             });
             this.pendingTaskCreateIds.set(callId, taskId);
-            const steps = this.snapshotTaskSteps();
-            if (steps.length > 0) {
+            const snap = this.snapshotTaskStepsWithIds();
+            if (snap.steps.length > 0) {
               pushFact({
                 kind: 'plan_updated',
                 id: this.uniqueId(`${this.sessionId}:l${lineNo}:plan`),
                 parentId: this.previousFactId,
                 ts,
-                steps,
+                steps: snap.steps,
+                stepIds: snap.stepIds,
+                sourceTool: tool,
               });
             }
           }
@@ -814,8 +817,10 @@ export class WorkBuddySessionParser {
               : nonEmptyString(asString(rawTaskId));
           const rawStatus = nonEmptyString(asString(args['status']))?.toLowerCase();
           if (taskId !== undefined) {
+            let deletedStepIds: string[] | undefined;
             if (rawStatus === 'deleted') {
               this.tasksMap.delete(taskId);
+              deletedStepIds = [taskId];
             } else {
               const existing = this.tasksMap.get(taskId);
               const newTitle =
@@ -839,14 +844,17 @@ export class WorkBuddySessionParser {
                 });
               }
             }
-            const steps = this.snapshotTaskSteps();
-            if (steps.length > 0 || rawStatus === 'deleted') {
+            const snap = this.snapshotTaskStepsWithIds();
+            if (snap.steps.length > 0 || rawStatus === 'deleted') {
               pushFact({
                 kind: 'plan_updated',
                 id: this.uniqueId(`${this.sessionId}:l${lineNo}:plan`),
                 parentId: this.previousFactId,
                 ts,
-                steps,
+                steps: snap.steps,
+                stepIds: snap.stepIds,
+                sourceTool: tool,
+                ...(deletedStepIds === undefined ? {} : { deletedStepIds }),
               });
             }
           }
@@ -1003,13 +1011,15 @@ export class WorkBuddySessionParser {
     return { events, warnings };
   }
 
-  private snapshotTaskSteps(): PlanStepItem[] {
+  private snapshotTaskStepsWithIds(): { steps: PlanStepItem[]; stepIds: string[] } {
     const steps: PlanStepItem[] = [];
-    for (const item of this.tasksMap.values()) {
+    const stepIds: string[] = [];
+    for (const [id, item] of this.tasksMap.entries()) {
       if (steps.length >= MAX_PLAN_STEPS) break;
       steps.push({ title: item.title, status: item.status });
+      stepIds.push(id);
     }
-    return steps;
+    return { steps, stepIds };
   }
 
   private uniqueId(base: string): string {

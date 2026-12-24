@@ -24,7 +24,7 @@ enum DistilledObservabilityPresentation {
             switch self {
             case .all: return "全部"
             case .hardGuard: return "拦截规则"
-            case .script: return "快捷脚本"
+            case .script: return "工作流 Skill"
             case .softRule: return "文本提示"
             }
         }
@@ -52,12 +52,277 @@ enum DistilledObservabilityPresentation {
         }
     }
 
+    struct RuleScopeTab: Identifiable, Equatable {
+        let id: String
+        let label: String
+        let count: Int
+        let isGlobal: Bool
+        let isActiveWorkspace: Bool
+    }
+
+    struct RuleProjectGroup: Identifiable, Equatable {
+        let id: String
+        let title: String
+        let isolationHint: String
+        let isGlobal: Bool
+        let isActiveWorkspace: Bool
+        let rules: [DistilledActiveRuleItem]
+    }
+
+    static func normalizedScopeId(for rule: DistilledActiveRuleItem) -> String {
+        if rule.scope == "global" {
+            return "global"
+        }
+        let trimmedName = rule.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            return trimmedName
+        }
+        if let rawKey = rule.projectKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawKey.isEmpty {
+            if rawKey.contains("/") {
+                let base = URL(fileURLWithPath: rawKey).lastPathComponent
+                if !base.isEmpty && base != "/" {
+                    return base
+                }
+            }
+            if rawKey != "/" {
+                return rawKey
+            }
+        }
+        return "global"
+    }
+
+    static func scopeTabs(
+        for rules: [DistilledActiveRuleItem],
+        activeProjectName: String? = nil
+    ) -> [RuleScopeTab] {
+        var tabs: [RuleScopeTab] = [
+            RuleScopeTab(
+                id: "all",
+                label: "全部",
+                count: rules.count,
+                isGlobal: false,
+                isActiveWorkspace: false
+            )
+        ]
+
+        var globalCount = 0
+        var projectCounts: [String: Int] = [:]
+        for rule in rules {
+            let scopeId = normalizedScopeId(for: rule)
+            if scopeId == "global" {
+                globalCount += 1
+            } else {
+                projectCounts[scopeId, default: 0] += 1
+            }
+        }
+
+        let trimmedActive = activeProjectName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeProject = (trimmedActive?.isEmpty == false) ? trimmedActive : nil
+
+        if let activeProject, let activeCount = projectCounts[activeProject], activeCount > 0 {
+            tabs.append(
+                RuleScopeTab(
+                    id: activeProject,
+                    label: activeProject,
+                    count: activeCount,
+                    isGlobal: false,
+                    isActiveWorkspace: true
+                )
+            )
+        }
+
+        let remainingProjects = projectCounts
+            .filter { $0.key != activeProject && $0.value > 0 }
+            .sorted { lhs, rhs in
+                if lhs.value == rhs.value { return lhs.key < rhs.key }
+                return lhs.value > rhs.value
+            }
+
+        for (project, count) in remainingProjects {
+            tabs.append(
+                RuleScopeTab(
+                    id: project,
+                    label: project,
+                    count: count,
+                    isGlobal: false,
+                    isActiveWorkspace: false
+                )
+            )
+        }
+
+        if globalCount > 0 {
+            tabs.append(
+                RuleScopeTab(
+                    id: "global",
+                    label: "全局通用",
+                    count: globalCount,
+                    isGlobal: true,
+                    isActiveWorkspace: false
+                )
+            )
+        }
+
+        return tabs
+    }
+
+    static func groupRulesByProject(
+        _ rules: [DistilledActiveRuleItem],
+        activeProjectName: String? = nil
+    ) -> [RuleProjectGroup] {
+        var globalRules: [DistilledActiveRuleItem] = []
+        var projectBuckets: [String: [DistilledActiveRuleItem]] = [:]
+
+        for rule in rules {
+            let scopeId = normalizedScopeId(for: rule)
+            if scopeId == "global" {
+                globalRules.append(rule)
+            } else {
+                projectBuckets[scopeId, default: []].append(rule)
+            }
+        }
+
+        let trimmedActive = activeProjectName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeProject = (trimmedActive?.isEmpty == false) ? trimmedActive : nil
+
+        var groups: [RuleProjectGroup] = []
+
+        if let activeProject, let activeRules = projectBuckets[activeProject], !activeRules.isEmpty {
+            groups.append(
+                RuleProjectGroup(
+                    id: activeProject,
+                    title: activeProject,
+                    isolationHint: "仅在 \(activeProject) 生效 · 不污染其他项目",
+                    isGlobal: false,
+                    isActiveWorkspace: true,
+                    rules: activeRules
+                )
+            )
+        }
+
+        let remainingProjects = projectBuckets
+            .filter { $0.key != activeProject && !$0.value.isEmpty }
+            .sorted { lhs, rhs in
+                if lhs.value.count == rhs.value.count { return lhs.key < rhs.key }
+                return lhs.value.count > rhs.value.count
+            }
+
+        for (project, projectRules) in remainingProjects {
+            groups.append(
+                RuleProjectGroup(
+                    id: project,
+                    title: project,
+                    isolationHint: "仅在 \(project) 生效 · 不污染其他项目",
+                    isGlobal: false,
+                    isActiveWorkspace: false,
+                    rules: projectRules
+                )
+            )
+        }
+
+        if !globalRules.isEmpty {
+            groups.append(
+                RuleProjectGroup(
+                    id: "global",
+                    title: "全局通用",
+                    isolationHint: "全局生效 · 对本机所有项目生效",
+                    isGlobal: true,
+                    isActiveWorkspace: false,
+                    rules: globalRules
+                )
+            )
+        }
+
+        return groups
+    }
+
+    static func scopeCoverageSummary(for rules: [DistilledActiveRuleItem]) -> String? {
+        guard !rules.isEmpty else { return nil }
+        var projectIds = Set<String>()
+        var hasGlobal = false
+        for rule in rules {
+            let scopeId = normalizedScopeId(for: rule)
+            if scopeId == "global" {
+                hasGlobal = true
+            } else {
+                projectIds.insert(scopeId)
+            }
+        }
+        let projectCount = projectIds.count
+        if projectCount > 0 && hasGlobal {
+            return "覆盖 \(projectCount) 个项目与全局"
+        }
+        if projectCount > 0 {
+            return "覆盖 \(projectCount) 个项目"
+        }
+        return "全部为全局规则"
+    }
+
+    static func pendingCandidatesSummaryText(for candidates: [AssetCandidate]) -> String {
+        var projectCounts: [String: Int] = [:]
+        for candidate in candidates where candidate.scope != "global" {
+            let trimmed = candidate.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                projectCounts[trimmed, default: 0] += 1
+            }
+        }
+        let sortedProjects = projectCounts.sorted { lhs, rhs in
+            if lhs.value == rhs.value { return lhs.key < rhs.key }
+            return lhs.value > rhs.value
+        }
+
+        switch sortedProjects.count {
+        case 0:
+            return "新捕捉到 \(candidates.count) 条全局通用待确认建议"
+        case 1:
+            let project = sortedProjects[0].key
+            return "新捕捉到 \(candidates.count) 条待确认建议（\(project) 项目 · 按项目隔离生效）"
+        case 2:
+            let p1 = sortedProjects[0].key
+            let p2 = sortedProjects[1].key
+            return "新捕捉到 \(candidates.count) 条待确认建议（覆盖 \(p1)、\(p2) 2 个项目 · 按项目隔离）"
+        default:
+            let p1 = sortedProjects[0].key
+            let p2 = sortedProjects[1].key
+            return "新捕捉到 \(candidates.count) 条待确认建议（覆盖 \(p1)、\(p2) 等 \(sortedProjects.count) 个项目 · 按项目隔离）"
+        }
+    }
+
+    static func expandedScopeExplanation(
+        for rule: DistilledActiveRuleItem,
+        abbreviatedPath: String?
+    ) -> (title: String, detail: String, pathText: String?, isGlobal: Bool) {
+        let trimmedPath = abbreviatedPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pathText = (trimmedPath?.isEmpty == false) ? trimmedPath : nil
+        let scopeId = normalizedScopeId(for: rule)
+        if rule.scope == "global" || scopeId == "global" {
+            let detail: String
+            if let origin = originProjectDisplayName(for: rule) {
+                detail = "对本机所有项目生效（原提取自 \(origin)，可在下方一键退回）"
+            } else {
+                detail = "对本机所有项目生效"
+            }
+            return (title: "全局生效", detail: detail, pathText: pathText, isGlobal: true)
+        }
+        return (
+            title: "仅在 \(scopeId) 生效",
+            detail: "项目隔离 · 不污染其他项目上下文",
+            pathText: pathText,
+            isGlobal: false
+        )
+    }
+
     static func filterRules(
         _ rules: [DistilledActiveRuleItem],
         kindFilter: RuleKindFilter,
-        onlyAttention: Bool
+        onlyAttention: Bool,
+        scopeFilter: String = "all"
     ) -> [DistilledActiveRuleItem] {
         rules.filter { rule in
+            if scopeFilter != "all" {
+                guard normalizedScopeId(for: rule) == scopeFilter else { return false }
+            }
+
             switch kindFilter {
             case .all:
                 break
@@ -79,15 +344,61 @@ enum DistilledObservabilityPresentation {
         }
     }
 
+    static func normalizedAuditProject(for record: DistilledRuleAuditRecord) -> String {
+        let trimmed = record.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "global" || trimmed == "全局" {
+            return "global"
+        }
+        return trimmed
+    }
+
+    static func auditProjectOptions(
+        for records: [DistilledRuleAuditRecord]
+    ) -> [(id: String, label: String, count: Int)] {
+        var globalCount = 0
+        var projectCounts: [String: Int] = [:]
+        for record in records {
+            let key = normalizedAuditProject(for: record)
+            if key == "global" {
+                globalCount += 1
+            } else {
+                projectCounts[key, default: 0] += 1
+            }
+        }
+
+        var options: [(id: String, label: String, count: Int)] = [
+            (id: "all", label: "全部项目", count: records.count)
+        ]
+
+        let sortedProjects = projectCounts.sorted { lhs, rhs in
+            if lhs.value == rhs.value { return lhs.key < rhs.key }
+            return lhs.value > rhs.value
+        }
+        for (project, count) in sortedProjects {
+            options.append((id: project, label: project, count: count))
+        }
+
+        if globalCount > 0 {
+            options.append((id: "global", label: "全局通用", count: globalCount))
+        }
+
+        return options
+    }
+
     static func filterAuditRecords(
         _ records: [DistilledRuleAuditRecord],
         kindFilter: RuleKindFilter,
         outcomeFilter: AuditOutcomeFilter,
-        assetIdFilter: String?
+        assetIdFilter: String?,
+        projectFilter: String = "all"
     ) -> [DistilledRuleAuditRecord] {
         let normalizedAssetId = assetIdFilter?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return records.filter { record in
+            if projectFilter != "all" {
+                guard normalizedAuditProject(for: record) == projectFilter else { return false }
+            }
+
             switch kindFilter {
             case .all:
                 break
@@ -196,7 +507,7 @@ enum DistilledObservabilityPresentation {
 
     static func evolutionPrimaryButtonTooltip(for rule: DistilledActiveRuleItem) -> String {
         rule.deliveryGateEnabled
-            ? "取消提交前检查，恢复为按需调用的普通快捷脚本"
+            ? "取消提交前检查，恢复为按需复用的普通工作流 Skill"
             : "把这组验证步骤设为提交前检查清单；AI 自己手敲跑完所有步骤同样放行，只有漏跑步骤时才在提交前弹确认"
     }
 
@@ -286,7 +597,7 @@ enum DistilledObservabilityPresentation {
         case .softRule:
             return "将把这条文本提示从\(scopeText)迁移至全局规范，之后对所有 AI 工具与项目生效。"
         case .script:
-            return "将把这条快捷脚本从\(scopeText)迁移至全局目录，之后对本机所有项目生效。"
+            return "将把这条工作流 Skill 从\(scopeText)迁移至全局目录，之后对本机所有项目生效。"
         }
     }
 
@@ -325,7 +636,7 @@ enum DistilledObservabilityPresentation {
         case .softRule:
             return "将把这条文本提示从全局规范移回\(originText)单独生效，不再影响其他项目。"
         case .script:
-            return "将把这条快捷脚本从全局目录移回\(originText)单独生效，不再影响其他项目。"
+            return "将把这条工作流 Skill 从全局目录移回\(originText)单独生效，不再影响其他项目。"
         }
     }
 
@@ -352,7 +663,7 @@ enum DistilledObservabilityPresentation {
         case .ruleViolated:
             return ("未遵守提示", PulsePalette.coral)
         case .skillBypass:
-            return ("未使用快捷脚本", PulsePalette.amber)
+            return ("未调用 Skill", PulsePalette.amber)
         }
     }
 
@@ -370,18 +681,120 @@ enum DistilledObservabilityPresentation {
             return PulsePalette.amber
         }
     }
+
+    static func loadingSchematicModel(
+        activeRules: [DistilledActiveRuleItem],
+        pendingCandidates: [AssetCandidate],
+        selectedScopeFilter: String,
+        activeWorkspaceProjectName: String?
+    ) -> ProjectScopedLoadingSchematicModel {
+        let trimmedActiveWorkspace = activeWorkspaceProjectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var activeProjectCounts: [String: Int] = [:]
+        var globalRuleCount = 0
+
+        for rule in activeRules {
+            let scopeId = normalizedScopeId(for: rule)
+            if scopeId == "global" {
+                globalRuleCount += 1
+            } else {
+                activeProjectCounts[scopeId, default: 0] += 1
+            }
+        }
+
+        // 若已启用规则不足 2 个项目，用待审建议中的真实项目名补充对比示例，保持示意图贴近用户真实工作区
+        var candidateProjectCounts: [String: Int] = [:]
+        for candidate in pendingCandidates where candidate.scope != "global" {
+            let name = candidate.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                candidateProjectCounts[name, default: 0] += 1
+            }
+        }
+
+        let sortedActiveProjects = activeProjectCounts.keys.sorted { lhs, rhs in
+            let lCount = activeProjectCounts[lhs] ?? 0
+            let rCount = activeProjectCounts[rhs] ?? 0
+            if lCount != rCount { return lCount > rCount }
+            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+        }
+
+        let sortedCandidateProjects = candidateProjectCounts.keys.sorted { lhs, rhs in
+            let lCount = candidateProjectCounts[lhs] ?? 0
+            let rCount = candidateProjectCounts[rhs] ?? 0
+            if lCount != rCount { return lCount > rCount }
+            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+        }
+
+        if selectedScopeFilter == "global" {
+            let totalProjectRules = activeProjectCounts.values.reduce(0, +)
+            return ProjectScopedLoadingSchematicModel(
+                focusProjectName: nil,
+                isGlobalFocus: true,
+                focusRuleCount: globalRuleCount,
+                dormantProjectSampleName: sortedActiveProjects.first ?? sortedCandidateProjects.first,
+                dormantProjectCount: activeProjectCounts.count,
+                dormantRuleCount: totalProjectRules,
+                globalRuleCount: globalRuleCount
+            )
+        }
+
+        let focusProject: String? = {
+            if selectedScopeFilter != "all" {
+                return selectedScopeFilter
+            }
+            if !trimmedActiveWorkspace.isEmpty, activeProjectCounts[trimmedActiveWorkspace] != nil {
+                return trimmedActiveWorkspace
+            }
+            if let topActive = sortedActiveProjects.first {
+                return topActive
+            }
+            if !trimmedActiveWorkspace.isEmpty {
+                return trimmedActiveWorkspace
+            }
+            return sortedCandidateProjects.first
+        }()
+
+        let focusCount = focusProject.flatMap { activeProjectCounts[$0] } ?? 0
+        let otherActiveProjects = sortedActiveProjects.filter { $0 != focusProject }
+        let otherActiveRuleCount = otherActiveProjects.reduce(0) { $0 + (activeProjectCounts[$1] ?? 0) }
+        let otherSampleName = otherActiveProjects.first
+            ?? sortedCandidateProjects.first(where: { $0 != focusProject })
+        let dormantProjectsCount = !otherActiveProjects.isEmpty
+            ? otherActiveProjects.count
+            : (otherSampleName == nil ? 0 : 1)
+
+        return ProjectScopedLoadingSchematicModel(
+            focusProjectName: focusProject,
+            isGlobalFocus: false,
+            focusRuleCount: focusCount,
+            dormantProjectSampleName: otherSampleName,
+            dormantProjectCount: dormantProjectsCount,
+            dormantRuleCount: otherActiveRuleCount,
+            globalRuleCount: globalRuleCount
+        )
+    }
+}
+
+enum RulesWorkbenchMode: Equatable, Sendable {
+    case rules
+    case localCleanup
+    case combined
 }
 
 struct DistilledObservabilityView: View {
     let store: PulseStore
     var navigation: SettingsNavigationModel? = nil
+    var initialSoftHabitsExpanded: Bool = false
+    var workbenchMode: RulesWorkbenchMode = .combined
     var onJumpToExperience: () -> Void = {}
     var onOpenPendingCandidates: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilSettingsNavigation) private var settingsNavigation
     @State private var topFilter: RulesCleanupTopFilter = .activeRules
+    @State private var selectedScopeFilter: String = "all"
     @State private var ruleKindFilter: DistilledObservabilityPresentation.RuleKindFilter = .all
+    @State private var isRuleKindPopoverPresented: Bool = false
+    @State private var showLoadingSchematic: Bool = false
     @State private var onlyAttention: Bool = false
     @State private var expandedAssetIds: Set<String> = []
     @State private var expandedRecentHitsAssetIds: Set<String> = []
@@ -390,9 +803,47 @@ struct DistilledObservabilityView: View {
     @State private var confirmDisableAssetId: String? = nil
     @State private var confirmPromoteGlobalAssetId: String? = nil
     @State private var confirmDemoteProjectAssetId: String? = nil
+    @State private var isSoftHabitsExpanded: Bool = false
+    @State private var isManagedInventoryExpanded: Bool = false
+    @State private var confirmCustomRulePlaybookKey: String? = nil
+
+    init(
+        store: PulseStore,
+        navigation: SettingsNavigationModel? = nil,
+        initialTopFilter: RulesCleanupTopFilter = .activeRules,
+        initialSoftHabitsExpanded: Bool = false,
+        workbenchMode: RulesWorkbenchMode = .combined,
+        onJumpToExperience: @escaping () -> Void = {},
+        onOpenPendingCandidates: (() -> Void)? = nil
+    ) {
+        self.store = store
+        self.navigation = navigation
+        self.initialSoftHabitsExpanded = initialSoftHabitsExpanded
+        self.workbenchMode = workbenchMode
+        self.onJumpToExperience = onJumpToExperience
+        self.onOpenPendingCandidates = onOpenPendingCandidates
+        let resolvedInitialFilter: RulesCleanupTopFilter = {
+            switch workbenchMode {
+            case .localCleanup:
+                return (initialTopFilter == .unused || initialTopFilter == .convertible || initialTopFilter == .archived)
+                    ? initialTopFilter
+                    : .unused
+            case .rules:
+                return (initialTopFilter == .pendingReview || initialTopFilter == .activeRules || initialTopFilter == .audit)
+                    ? initialTopFilter
+                    : .activeRules
+            case .combined:
+                return initialTopFilter
+            }
+        }()
+        self._topFilter = State(initialValue: resolvedInitialFilter)
+        self._isSoftHabitsExpanded = State(initialValue: initialSoftHabitsExpanded)
+    }
 
     @State private var auditKindFilter: DistilledObservabilityPresentation.RuleKindFilter = .all
     @State private var isAuditKindPopoverPresented: Bool = false
+    @State private var auditProjectFilter: String = "all"
+    @State private var isAuditProjectPopoverPresented: Bool = false
     @State private var auditOutcomeFilter: DistilledObservabilityPresentation.AuditOutcomeFilter = .all
     @State private var selectedAuditAssetId: String? = nil
     @State private var auditVisibleLimit: Int = 40
@@ -427,7 +878,8 @@ struct DistilledObservabilityView: View {
         DistilledObservabilityPresentation.filterRules(
             activeRules,
             kindFilter: effectiveOnlyAttention ? .all : ruleKindFilter,
-            onlyAttention: effectiveOnlyAttention
+            onlyAttention: effectiveOnlyAttention,
+            scopeFilter: effectiveOnlyAttention ? "all" : selectedScopeFilter
         )
     }
 
@@ -436,7 +888,8 @@ struct DistilledObservabilityView: View {
             auditRecords,
             kindFilter: auditKindFilter,
             outcomeFilter: auditOutcomeFilter,
-            assetIdFilter: selectedAuditAssetId
+            assetIdFilter: selectedAuditAssetId,
+            projectFilter: auditProjectFilter
         )
     }
 
@@ -472,18 +925,30 @@ struct DistilledObservabilityView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            topFilterPillBar
+            if workbenchMode != .localCleanup {
+                topFilterPillBar
+            }
 
-            switch topFilter {
+            switch effectiveTopFilter {
+            case .pendingReview:
+                ExperienceDistillView(
+                    store: store,
+                    onOpenActiveRules: {
+                        topFilter = .activeRules
+                        resolvedNavigation?.requestScroll(to: "settingsTopAnchor")
+                    },
+                    onOpenModelSettings: {
+                        store.requestOpenSettings(tab: .toolsAndRuntime, dataSourcesSubtab: .models)
+                    }
+                )
             case .activeRules:
                 topSummaryBar
                 if let notice = store.distillObservabilityNotice {
                     observabilityNoticeBanner(notice)
                 }
-                if !store.assetCandidates.isEmpty {
-                    pendingCandidatesBanner
-                }
                 rulesContent
+                softHabitsCollapsibleSection
+                    .id("vigil-soft-habits-section")
             case .audit:
                 topSummaryBar
                 if let notice = store.distillObservabilityNotice {
@@ -491,12 +956,8 @@ struct DistilledObservabilityView: View {
                 }
                 auditContent
             case .unused, .convertible, .archived:
-                ContextAblationView(
-                    store: store,
-                    navigation: resolvedNavigation,
-                    embeddedFilter: embeddedAblationFilterBinding,
-                    hideTopCategoryPills: true
-                )
+                localCleanupSection
+                    .padding(.top, workbenchMode == .localCleanup ? 14 : 0)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -505,13 +966,40 @@ struct DistilledObservabilityView: View {
                 // Deep-link filter wins over highlighted-asset default.
             } else if !store.highlightedNewlyEnabledAssetIds.isEmpty {
                 topFilter = .activeRules
+                selectedScopeFilter = "all"
                 ruleKindFilter = .all
                 onlyAttention = false
             }
+            if let focusedId = resolvedNavigation?.focusedPlaybookId, !focusedId.isEmpty {
+                isSoftHabitsExpanded = true
+            }
+            syncManagedInventoryExpansionIfNeeded()
             store.markNewlyEnabledDistilledTabViewed()
         }
         .onChange(of: resolvedNavigation?.rulesCleanupFilterNonce ?? 0) { _, _ in
             _ = applyPendingCleanupFilterIfNeeded()
+        }
+        .onChange(of: store.managedArtifacts?.summary.legacyCount ?? 0) { _, _ in
+            syncManagedInventoryExpansionIfNeeded()
+        }
+        .onChange(of: resolvedNavigation?.scrollTargetNonce ?? 0) { _, _ in
+            syncManagedInventoryExpansionIfNeeded()
+        }
+        .onChange(of: resolvedNavigation?.focusedPlaybookNonce ?? 0) { _, _ in
+            if let focusedId = resolvedNavigation?.focusedPlaybookId, !focusedId.isEmpty {
+                topFilter = .activeRules
+                isSoftHabitsExpanded = true
+            }
+        }
+        .onChange(of: activeRules.map(\.assetId)) { _, _ in
+            if selectedScopeFilter != "all" {
+                let hasMatchingScope = activeRules.contains {
+                    DistilledObservabilityPresentation.normalizedScopeId(for: $0) == selectedScopeFilter
+                }
+                if !hasMatchingScope {
+                    selectedScopeFilter = "all"
+                }
+            }
         }
         .onDisappear {
             copyPreviewResetTask?.cancel()
@@ -528,6 +1016,25 @@ struct DistilledObservabilityView: View {
         }
         topFilter = pending
         return true
+    }
+
+    private func syncManagedInventoryExpansionIfNeeded() {
+        let hasLegacy = (store.managedArtifacts?.summary.legacyCount ?? 0) > 0
+        let isTarget = resolvedNavigation?.scrollTargetId == "vigil-managed-artifacts-inventory"
+        if hasLegacy || isTarget {
+            isManagedInventoryExpanded = true
+        }
+    }
+
+    private var managedInventorySummary: String {
+        guard let summary = store.managedArtifacts?.summary else {
+            return store.isConnected ? "按需展开查看" : "连接后台后查看"
+        }
+        var parts = ["已生效 \(summary.activeCount) 项"]
+        if summary.legacyCount > 0 {
+            parts.append("旧版待迁 \(summary.legacyCount) 项")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func observabilityNoticeBanner(_ notice: DistillObservabilityNotice) -> some View {
@@ -547,12 +1054,12 @@ struct DistilledObservabilityView: View {
 
             if notice.showJumpToExperience {
                 VigilGhostLinkButton(
-                    title: "去经验提取查看",
+                    title: "去待审建议查看",
                     icon: "arrow.right",
                     tint: PulsePalette.sky
                 ) {
                     store.dismissDistillObservabilityNotice()
-                    onJumpToExperience()
+                    topFilter = .pendingReview
                 }
             }
 
@@ -584,143 +1091,200 @@ struct DistilledObservabilityView: View {
         )
     }
 
-    private var pendingCandidatesBanner: some View {
-        let count = store.assetCandidates.count
-        return HStack(alignment: .center, spacing: 10) {
-            Circle()
-                .fill(PulsePalette.sky)
-                .frame(width: 7, height: 7)
+    // MARK: - Top 3-Section Peer Bar & Summary
 
-            Text("新捕捉到 \(count) 条待确认规则建议")
-                .font(VigilSettingsTypography.captionMedium)
-                .monospacedDigit()
-                .foregroundStyle(VigilSettingsTheme.rowTitle)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-
-            if let onOpenPendingCandidates {
-                Button {
-                    onOpenPendingCandidates()
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("去查看并启用")
-                            .font(VigilSettingsTypography.captionStrong)
-                            .lineLimit(1)
-                        Image(systemName: "arrow.down")
-                            .font(VigilSettingsTypography.captionStrong)
-                    }
-                    .foregroundStyle(PulsePalette.sky)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.sky.opacity(0.14))
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .stroke(PulsePalette.sky.opacity(0.28), lineWidth: 1)
-                            )
-                    )
-                }
-                .buttonStyle(.plain)
-                .fixedSize(horizontal: true, vertical: false)
-                .focusable(false)
-                .focusEffectDisabled()
-                .help("展开下方待审建议列表并定位到待确认规则")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                .fill(PulsePalette.sky.opacity(0.07))
-                .overlay(
-                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                        .stroke(PulsePalette.sky.opacity(0.20), lineWidth: 1)
-                )
-        )
+    private var isLocalCleanupSelected: Bool {
+        topFilter == .unused || topFilter == .convertible || topFilter == .archived
     }
 
-    // MARK: - Top Filter Pill Bar & Summary
+    private var isActiveOrAuditSelected: Bool {
+        topFilter == .activeRules || topFilter == .audit
+    }
+
+    private var effectiveTopFilter: RulesCleanupTopFilter {
+        switch workbenchMode {
+        case .localCleanup:
+            return isLocalCleanupSelected ? topFilter : .unused
+        case .rules:
+            return isLocalCleanupSelected ? .activeRules : topFilter
+        case .combined:
+            return topFilter
+        }
+    }
 
     private var topFilterPillBar: some View {
+        let pendingCount = store.totalPendingRuleReviewCount
         let hasAblationSnapshot = store.contextAblationSnapshot != nil
-        let zombieCount = ablationCounts[.zombie] ?? 0
-        let convertibleCount = ablationCounts[.mechanical] ?? 0
-        let archivedCount = ablationCounts[.archived] ?? 0
+        let zombieCount = store.contextAblationSnapshot?.zombieCount ?? (ablationCounts[.zombie] ?? 0)
 
         return HStack(alignment: .center, spacing: 6) {
             VigilFilterPill(
+                title: RulesCleanupTopFilter.pendingReview.title,
+                count: pendingCount > 0 ? pendingCount : nil,
+                dotColor: pendingCount > 0 ? PulsePalette.sky : nil,
+                isSelected: effectiveTopFilter == .pendingReview
+            ) {
+                topFilter = .pendingReview
+            }
+
+            VigilFilterPill(
                 title: RulesCleanupTopFilter.activeRules.title,
                 count: activeRules.isEmpty ? nil : activeRules.count,
-                isSelected: topFilter == .activeRules
+                isSelected: effectiveTopFilter == .activeRules || effectiveTopFilter == .audit
             ) {
-                topFilter = .activeRules
-            }
-
-            VigilFilterPill(
-                title: RulesCleanupTopFilter.unused.title,
-                count: hasAblationSnapshot && zombieCount > 0 ? zombieCount : nil,
-                dotColor: hasAblationSnapshot && zombieCount > 0 ? PulsePalette.amber : nil,
-                isSelected: topFilter == .unused
-            ) {
-                topFilter = .unused
-            }
-
-            VigilFilterPill(
-                title: RulesCleanupTopFilter.convertible.title,
-                count: hasAblationSnapshot && convertibleCount > 0 ? convertibleCount : nil,
-                dotColor: hasAblationSnapshot && convertibleCount > 0 ? PulsePalette.sky : nil,
-                isSelected: topFilter == .convertible
-            ) {
-                topFilter = .convertible
-            }
-
-            VigilFilterPill(
-                title: RulesCleanupTopFilter.archived.title,
-                count: hasAblationSnapshot && archivedCount > 0 ? archivedCount : nil,
-                isSelected: topFilter == .archived
-            ) {
-                topFilter = .archived
+                if effectiveTopFilter != .activeRules && effectiveTopFilter != .audit {
+                    topFilter = .activeRules
+                }
             }
 
             Spacer(minLength: 8)
 
-            VigilFilterPill(
-                title: RulesCleanupTopFilter.audit.title,
-                count: auditRecords.isEmpty ? nil : auditRecords.count,
-                isSelected: topFilter == .audit
-            ) {
-                topFilter = .audit
+            if workbenchMode == .combined {
+                VigilFilterPill(
+                    title: "本机冗余清理",
+                    count: hasAblationSnapshot && zombieCount > 0 ? zombieCount : nil,
+                    dotColor: hasAblationSnapshot && zombieCount > 0 ? PulsePalette.amber : nil,
+                    isSelected: isLocalCleanupSelected
+                ) {
+                    if !isLocalCleanupSelected {
+                        topFilter = .unused
+                    }
+                }
             }
         }
         .padding(.top, 16)
     }
 
+    private var localCleanupSection: some View {
+        let snapshot = store.contextAblationSnapshot
+        let zombieCount = snapshot?.zombieCount ?? (ablationCounts[.zombie] ?? 0)
+        let mechFileCount = snapshot?.resolvedMechanicalFileCount ?? (ablationCounts[.mechanical] ?? 0)
+        let mechClauseCount = snapshot?.mechanicalCandidateCount ?? 0
+        let archivedCount = snapshot?.archivedCount ?? (ablationCounts[.archived] ?? 0)
+        let convertibleTitle = mechClauseCount > 0
+            ? "可转拦截 (\(mechFileCount) 份 · \(mechClauseCount) 条)"
+            : "可转拦截 (\(mechFileCount) 份)"
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("扫描本机各 AI 工具的 Skill 与指令文档，归档不影响 Vigil 规则。")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+                .lineLimit(2)
+
+            HStack(alignment: .center, spacing: 6) {
+                VigilFilterPill(
+                    title: "闲置未用 (\(zombieCount) 份)",
+                    dotColor: zombieCount > 0 ? PulsePalette.amber : nil,
+                    isSelected: topFilter == .unused
+                ) {
+                    topFilter = .unused
+                }
+
+                VigilFilterPill(
+                    title: convertibleTitle,
+                    dotColor: mechFileCount > 0 ? PulsePalette.sky : nil,
+                    isSelected: topFilter == .convertible
+                ) {
+                    topFilter = .convertible
+                }
+
+                VigilFilterPill(
+                    title: "已归档 (\(archivedCount) 份)",
+                    isSelected: topFilter == .archived
+                ) {
+                    topFilter = .archived
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            ContextAblationView(
+                store: store,
+                navigation: resolvedNavigation,
+                embeddedFilter: embeddedAblationFilterBinding,
+                hideTopCategoryPills: true
+            )
+
+            let legacyCount = store.managedArtifacts?.summary.legacyCount ?? 0
+            VigilCollapsibleSection(
+                "Vigil 托管文件与旧版迁移盘点",
+                summary: managedInventorySummary,
+                badge: legacyCount > 0 ? "待迁移 \(legacyCount)" : nil,
+                badgeTint: PulsePalette.amber,
+                topPadding: 14,
+                isExpanded: $isManagedInventoryExpanded
+            ) {
+                ManagedArtifactsView(
+                    store: store,
+                    showPageHeader: false,
+                    displayMode: .inventoryAndMigration,
+                    onUpgradeToL3: { draft in
+                        resolvedNavigation?.openPolicyRuleDraft(draft)
+                    },
+                    onNarrowPolicyGuard: { item in
+                        resolvedNavigation?.inspectPolicyGuardArtifact(item)
+                    }
+                )
+                .padding(.horizontal, 12)
+                .padding(.bottom, 12)
+            }
+            .id("vigil-managed-artifacts-inventory")
+        }
+    }
+
     private var topSummaryBar: some View {
         HStack(alignment: .center, spacing: 10) {
-            HStack(spacing: 8) {
-                Text("已启用 \(summary.totalActive)")
-                    .font(VigilSettingsTypography.control)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+            HStack(spacing: 6) {
+                VigilFilterPill(
+                    title: "规则列表",
+                    count: activeRules.isEmpty ? nil : activeRules.count,
+                    isSelected: topFilter == .activeRules
+                ) {
+                    topFilter = .activeRules
+                }
 
-                Text("·")
+                VigilFilterPill(
+                    title: RulesCleanupTopFilter.audit.title,
+                    count: auditRecords.isEmpty ? nil : auditRecords.count,
+                    isSelected: topFilter == .audit
+                ) {
+                    topFilter = .audit
+                }
+            }
+
+            HStack(spacing: 6) {
+                Text("命中 \(summary.hitRuleCount)")
                     .font(VigilSettingsTypography.caption)
-                    .foregroundStyle(VigilSettingsTheme.metaText)
-
-                Text("已命中 \(summary.hitRuleCount)")
-                    .font(VigilSettingsTypography.control)
                     .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
+
+                if let coverageSummary = DistilledObservabilityPresentation.scopeCoverageSummary(for: activeRules) {
+                    Text("·")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+
+                    Text(coverageSummary)
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                }
             }
 
             Spacer(minLength: 8)
+
+            if topFilter == .activeRules {
+                VigilGhostLinkButton(
+                    title: showLoadingSchematic ? "收起图解" : "加载原理",
+                    icon: showLoadingSchematic ? "chevron.up" : "point.3.connected.trianglepath.dotted"
+                ) {
+                    showLoadingSchematic.toggle()
+                }
+                .help(showLoadingSchematic ? "收起按项目按需加载机制示意图" : "查看按项目按需加载机制示意图")
+            }
 
             VigilActionButton(
                 title: store.isLocalDistillRefreshing ? "刷新中…" : "刷新",
@@ -732,14 +1296,29 @@ struct DistilledObservabilityView: View {
             }
             .disabled(store.isDistillScanning)
             .opacity(store.isDistillScanning ? 0.72 : 1.0)
-            .help("刷新已启用规则表现与近期触发记录")
+            .help("刷新生效中规则表现与近期触发记录")
         }
     }
 
     // MARK: - Mode: 规则效果
 
     private var rulesContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let groupedRules = DistilledObservabilityPresentation.groupRulesByProject(
+            filteredRules,
+            activeProjectName: store.selectedWorkspace?.projectName
+        )
+        let schematicModel = DistilledObservabilityPresentation.loadingSchematicModel(
+            activeRules: activeRules,
+            pendingCandidates: store.assetCandidates,
+            selectedScopeFilter: effectiveOnlyAttention ? "all" : selectedScopeFilter,
+            activeWorkspaceProjectName: store.selectedWorkspace?.projectName
+        )
+
+        return VStack(alignment: .leading, spacing: 12) {
+            if showLoadingSchematic {
+                ProjectScopedLoadingSchematicBanner(model: schematicModel)
+            }
+
             rulesFilterBar
 
             if activeRules.isEmpty {
@@ -748,8 +1327,18 @@ struct DistilledObservabilityView: View {
                 emptyFilteredRulesState
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    ForEach(filteredRules) { rule in
-                        ruleRowCard(rule)
+                    ForEach(Array(groupedRules.enumerated()), id: \.element.id) { index, group in
+                        VStack(alignment: .leading, spacing: 8) {
+                            projectGroupHeader(group)
+                                .padding(.top, index == 0 ? 2 : 10)
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(group.rules) { rule in
+                                    ruleRowCard(rule)
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -757,36 +1346,202 @@ struct DistilledObservabilityView: View {
         }
     }
 
+    private func projectGroupHeader(_ group: DistilledObservabilityPresentation.RuleProjectGroup) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: group.isGlobal ? "globe" : "folder.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(group.isGlobal ? VigilSettingsTheme.metaText : PulsePalette.sky.opacity(0.88))
+
+                Text(group.title)
+                    .font(VigilSettingsTypography.sectionTitle)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .lineLimit(1)
+
+                if group.isActiveWorkspace {
+                    VigilSoftTag(
+                        title: "当前项目",
+                        tint: PulsePalette.sky,
+                        fillOpacity: 0.14
+                    )
+                }
+
+                Text("· \(group.rules.count) 条")
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+
+            Spacer(minLength: 8)
+
+            Text(group.isolationHint)
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 2)
+    }
+
     private var rulesFilterBar: some View {
-        HStack(spacing: 6) {
-            ForEach(DistilledObservabilityPresentation.RuleKindFilter.allCases) { option in
-                    VigilFilterPill(
-                        title: option.title,
-                        isSelected: !effectiveOnlyAttention && ruleKindFilter == option
-                    ) {
+        let scopeTabs = DistilledObservabilityPresentation.scopeTabs(
+            for: activeRules,
+            activeProjectName: store.selectedWorkspace?.projectName
+        )
+
+        return HStack(alignment: .center, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if scopeTabs.count > 2 {
+                        ForEach(scopeTabs) { tab in
+                            let iconName: String? = tab.id == "all" ? nil : (tab.isGlobal ? "globe" : "folder")
+                            VigilFilterPill(
+                                title: tab.label,
+                                count: tab.count,
+                                icon: iconName,
+                                isSelected: !effectiveOnlyAttention && selectedScopeFilter == tab.id
+                            ) {
+                                onlyAttention = false
+                                selectedScopeFilter = tab.id
+                            }
+                        }
+                    } else if scopeTabs.count == 2, let onlyScopeTab = scopeTabs.last {
+                        HStack(spacing: 5) {
+                            Image(systemName: onlyScopeTab.isGlobal ? "globe" : "folder")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                            Text("\(onlyScopeTab.label) · \(onlyScopeTab.count)")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.05))
+                        )
+                    }
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if summary.attentionCount > 0 {
+                VigilFilterPill(
+                    title: "建议处理",
+                    count: summary.attentionCount,
+                    dotColor: PulsePalette.amber,
+                    isSelected: effectiveOnlyAttention
+                ) {
+                    if effectiveOnlyAttention {
+                        onlyAttention = false
+                        ruleKindFilter = .all
+                    } else {
+                        onlyAttention = true
+                        selectedScopeFilter = "all"
+                        ruleKindFilter = .all
+                    }
+                }
+            }
+
+            ruleKindFilterButton
+        }
+    }
+
+    private var ruleKindFilterButton: some View {
+        let isFiltered = !effectiveOnlyAttention && ruleKindFilter != .all
+        let scopeRules = DistilledObservabilityPresentation.filterRules(
+            activeRules,
+            kindFilter: .all,
+            onlyAttention: false,
+            scopeFilter: effectiveOnlyAttention ? "all" : selectedScopeFilter
+        )
+
+        return Button {
+            isRuleKindPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
+                Text(isFiltered ? ruleKindFilter.title : "全部类型")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.rowTitleMuted)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
+                    .rotationEffect(.degrees(isRuleKindPopoverPresented ? 180 : 0))
+                    .animation(chevronAnimation, value: isRuleKindPopoverPresented)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isFiltered ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.045))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(
+                                isFiltered ? PulsePalette.sky.opacity(0.30) : VigilSettingsTheme.groupBorder,
+                                lineWidth: 1
+                            )
+                    )
+            )
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .fixedSize(horizontal: true, vertical: false)
+        .focusable(false)
+        .focusEffectDisabled()
+        .popover(isPresented: $isRuleKindPopoverPresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(DistilledObservabilityPresentation.RuleKindFilter.allCases) { option in
+                    let isSelected = !effectiveOnlyAttention && ruleKindFilter == option
+                    let optionCount = DistilledObservabilityPresentation.filterRules(
+                        scopeRules,
+                        kindFilter: option,
+                        onlyAttention: false
+                    ).count
+                    Button {
                         onlyAttention = false
                         ruleKindFilter = option
-                    }
-                }
-
-                if summary.attentionCount > 0 {
-                    VigilFilterPill(
-                        title: "建议处理",
-                        count: summary.attentionCount,
-                        dotColor: PulsePalette.amber,
-                        isSelected: effectiveOnlyAttention
-                    ) {
-                        if effectiveOnlyAttention {
-                            onlyAttention = false
-                            ruleKindFilter = .all
-                        } else {
-                            onlyAttention = true
-                            ruleKindFilter = .all
+                        isRuleKindPopoverPresented = false
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(option == .all ? "全部类型" : option.title)
+                                .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                                .foregroundStyle(Color.white.opacity(isSelected ? 0.94 : 0.78))
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(optionCount)")
+                                .font(VigilSettingsTypography.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(Color.white.opacity(isSelected ? 0.78 : 0.45))
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(PulsePalette.sky)
+                            }
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(isSelected ? 0.08 : 0.0))
+                        )
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
                 }
-
-            Spacer(minLength: 0)
+            }
+            .frame(minWidth: 164, alignment: .leading)
+            .padding(6)
+            .presentationBackground(VigilSettingsTheme.popoverBackground)
         }
     }
 
@@ -800,7 +1555,7 @@ struct DistilledObservabilityView: View {
                 .font(VigilSettingsTypography.rowTitleStrong)
                 .foregroundStyle(VigilSettingsTheme.rowTitle)
 
-            Text("在「经验提取」启用规则后，可在此追踪命中与拦截记录。")
+            Text("在「待审建议」启用规则后，可在此追踪命中与拦截记录。")
                 .font(VigilSettingsTypography.body)
                 .foregroundStyle(VigilSettingsTheme.rowDescription)
                 .multilineTextAlignment(.center)
@@ -808,12 +1563,12 @@ struct DistilledObservabilityView: View {
                 .frame(maxWidth: 420)
 
             VigilActionButton(
-                title: "去经验提取看看",
+                title: "去待审建议看看",
                 icon: "square.stack.3d.up",
                 tone: .accent,
                 compact: true
             ) {
-                onJumpToExperience()
+                topFilter = .pendingReview
             }
             .padding(.top, 4)
         }
@@ -839,6 +1594,7 @@ struct DistilledObservabilityView: View {
             Spacer(minLength: 8)
 
             VigilActionButton(title: "重置筛选", tone: .neutral, compact: true) {
+                selectedScopeFilter = "all"
                 ruleKindFilter = .all
                 onlyAttention = false
             }
@@ -922,14 +1678,17 @@ struct DistilledObservabilityView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    if !scopeLabel.isEmpty {
-                        Text(scopeLabel)
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .lineLimit(1)
-                    }
-
                     Spacer(minLength: 8)
+
+                    if rule.scope == "global",
+                       let originProject = DistilledObservabilityPresentation.originProjectDisplayName(for: rule) {
+                        VigilSoftTag(
+                            title: "源自 \(originProject)",
+                            tint: PulsePalette.amber,
+                            fillOpacity: 0.12
+                        )
+                        .help("该规则原提取自 \(originProject) 项目，展开后可一键退回原项目单独生效")
+                    }
 
                     VigilSoftTag(
                         title: resolvedStatusLabel,
@@ -1029,6 +1788,9 @@ struct DistilledObservabilityView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
+                    // 生效范围与落盘隔离条
+                    ruleScopeIsolationStrip(for: rule)
+
                     // 规则内容与写入路径预览
                     ruleContentPreview(for: rule)
 
@@ -1076,6 +1838,7 @@ struct DistilledObservabilityView: View {
                                     selectedAuditAssetId = rule.assetId
                                     auditKindFilter = .all
                                     auditOutcomeFilter = .all
+                                    auditProjectFilter = "all"
                                     auditVisibleLimit = 40
                                     topFilter = .audit
                                 }
@@ -1192,8 +1955,8 @@ struct DistilledObservabilityView: View {
                                 }
                             } else {
                                 VigilActionButton(
-                                    title: rule.recommendation == .disable ? "停用并归档" : "停用并移除",
-                                    icon: "trash",
+                                    title: "停用并退回待审",
+                                    icon: "arrow.uturn.backward",
                                     tone: .destructive,
                                     compact: true
                                 ) {
@@ -1254,10 +2017,10 @@ struct DistilledObservabilityView: View {
 
                         if confirmDisableAssetId == rule.assetId {
                             inlineActionConfirmationBar(
-                                message: "卸载已写入文件并退回「经验提取」待确认列表？",
+                                message: "卸载已写入文件并退回「待审建议」列表，可随时重新启用？",
                                 borderTint: PulsePalette.coral,
                                 confirmTitle: "确认停用",
-                                confirmIcon: "trash",
+                                confirmIcon: "arrow.uturn.backward",
                                 confirmTone: .destructive,
                                 isAnyActionInFlight: isAnyActionInFlight,
                                 onCancel: {
@@ -1421,6 +2184,53 @@ struct DistilledObservabilityView: View {
         return parts.joined(separator: " · ")
     }
 
+    private func ruleScopeIsolationStrip(for rule: DistilledActiveRuleItem) -> some View {
+        let firstPath = rule.targetPaths.first.map(Self.abbreviatedPath)
+        let info = DistilledObservabilityPresentation.expandedScopeExplanation(
+            for: rule,
+            abbreviatedPath: firstPath
+        )
+        let fullPaths = rule.targetPaths.isEmpty
+            ? ""
+            : "写入路径：\n" + rule.targetPaths.map(Self.abbreviatedPath).joined(separator: "\n")
+
+        return HStack(alignment: .center, spacing: 6) {
+            Image(systemName: info.isGlobal ? "globe" : "folder.fill")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(info.isGlobal ? VigilSettingsTheme.metaText : PulsePalette.sky.opacity(0.88))
+
+            Text(info.title)
+                .font(VigilSettingsTypography.captionStrong)
+                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            Text("· \(info.detail)")
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 8)
+
+            if let pathText = info.pathText {
+                Text(pathText)
+                    .font(VigilSettingsTypography.code)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(fullPaths)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(Color.white.opacity(0.035))
+        )
+    }
+
     private func ruleContentPreview(for rule: DistilledActiveRuleItem) -> some View {
         let previewText = (rule.pattern?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? (rule.pattern ?? "")
@@ -1559,6 +2369,7 @@ struct DistilledObservabilityView: View {
 
     private var auditContent: some View {
         let records = filteredAuditRecords
+        let projectOptions = DistilledObservabilityPresentation.auditProjectOptions(for: auditRecords)
         let activeRuleTitle = selectedAuditAssetId.flatMap { id in
             activeRules.first(where: { $0.assetId == id })?.title
         }
@@ -1611,6 +2422,10 @@ struct DistilledObservabilityView: View {
                     .focusEffectDisabled()
                 }
 
+                if projectOptions.count > 2 {
+                    auditProjectFilterButton(options: projectOptions)
+                }
+
                 auditKindFilterButton
             }
 
@@ -1652,6 +2467,92 @@ struct DistilledObservabilityView: View {
                         .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
                 )
             }
+        }
+    }
+
+    private func auditProjectFilterButton(
+        options: [(id: String, label: String, count: Int)]
+    ) -> some View {
+        let isFiltered = auditProjectFilter != "all"
+        let selectedLabel = options.first(where: { $0.id == auditProjectFilter })?.label ?? "全部项目"
+
+        return Button {
+            isAuditProjectPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: auditProjectFilter == "global" ? "globe" : "folder")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
+                Text(isFiltered ? selectedLabel : "全部项目")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.rowTitleMuted)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
+                    .rotationEffect(.degrees(isAuditProjectPopoverPresented ? 180 : 0))
+                    .animation(chevronAnimation, value: isAuditProjectPopoverPresented)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isFiltered ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.045))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(
+                                isFiltered ? PulsePalette.sky.opacity(0.30) : VigilSettingsTheme.groupBorder,
+                                lineWidth: 1
+                            )
+                    )
+            )
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .fixedSize(horizontal: true, vertical: false)
+        .focusable(false)
+        .focusEffectDisabled()
+        .popover(isPresented: $isAuditProjectPopoverPresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(options, id: \.id) { option in
+                    let isSelected = auditProjectFilter == option.id
+                    Button {
+                        auditProjectFilter = option.id
+                        auditVisibleLimit = 40
+                        isAuditProjectPopoverPresented = false
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(option.label)
+                                .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                                .foregroundStyle(Color.white.opacity(isSelected ? 0.94 : 0.78))
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(option.count)")
+                                .font(VigilSettingsTypography.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(Color.white.opacity(isSelected ? 0.78 : 0.45))
+                            if isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(PulsePalette.sky)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(isSelected ? 0.08 : 0.0))
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
+            }
+            .frame(minWidth: 164, alignment: .leading)
+            .padding(6)
+            .presentationBackground(VigilSettingsTheme.popoverBackground)
         }
     }
 
@@ -1749,6 +2650,7 @@ struct DistilledObservabilityView: View {
                 VigilActionButton(title: "重置筛选", tone: .neutral, compact: true) {
                     auditKindFilter = .all
                     auditOutcomeFilter = .all
+                    auditProjectFilter = "all"
                     selectedAuditAssetId = nil
                     auditVisibleLimit = 40
                 }
@@ -1805,6 +2707,7 @@ struct DistilledObservabilityView: View {
                         tint: PulsePalette.sky
                     ) {
                         onlyAttention = false
+                        selectedScopeFilter = "all"
                         ruleKindFilter = .all
                         expandedAssetIds.insert(assetId)
                         topFilter = .activeRules
@@ -1842,6 +2745,232 @@ struct DistilledObservabilityView: View {
         .padding(.vertical, 12)
     }
 
+    // MARK: - 轻量附注：通用协作习惯（可选，仅挂载在「生效中规则」底部）
+
+    private var softHabitPlaybooks: [HarnessPlaybookItem] {
+        store.harnessWorkshop?.playbooks ?? []
+    }
+
+    private var softHabitsSummary: String {
+        let count = softHabitPlaybooks.count
+        if count > 0 {
+            return "\(count) 项软习惯 · 仅在需要时写入指令文件"
+        }
+        return "按需向各工具指令文件写入通用协作习惯"
+    }
+
+    private var softHabitsCollapsibleSection: some View {
+        let items = softHabitPlaybooks
+
+        return VigilCollapsibleSection(
+            "通用协作习惯（可选）",
+            summary: softHabitsSummary,
+            topPadding: 14,
+            isExpanded: $isSoftHabitsExpanded
+        ) {
+            if items.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(store.isConnected ? "正在等待后台服务同步协作习惯…" : "尚未连接后台服务")
+                        .font(VigilSettingsTypography.rowTitle)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    Text("连接后台服务后可按需向各工具指令文件写入或移除通用协作习惯。")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            } else {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    if index > 0 {
+                        VigilSettingsDivider()
+                    }
+                    softHabitRow(item)
+                        .id("playbook-\(item.id)")
+                        .background(
+                            resolvedNavigation?.focusedPlaybookId == item.id
+                                ? PulsePalette.sky.opacity(0.06)
+                                : Color.clear
+                        )
+                }
+            }
+
+            if let feedback = store.harnessWorkshopFeedbackMessage, !feedback.isEmpty {
+                let isError = store.harnessWorkshop?.status == .error || feedback.contains("失败") || feedback.contains("异常") || feedback.contains("超时")
+                VigilSettingsDivider()
+                HStack(spacing: 8) {
+                    Image(systemName: isError ? "exclamationmark.triangle" : "checkmark.circle.fill")
+                        .font(VigilSettingsTypography.controlStrong)
+                    Text(feedback)
+                        .font(VigilSettingsTypography.control)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(
+                    isError
+                        ? PulsePalette.warn.opacity(0.95)
+                        : PulsePalette.emerald.opacity(0.95)
+                )
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+        }
+    }
+
+    private func softHabitRow(_ item: HarnessPlaybookItem) -> some View {
+        let subtitleTrimmed = item.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let painTrimmed = item.painPointHeadline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let descriptionText = !subtitleTrimmed.isEmpty ? subtitleTrimmed : painTrimmed
+
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title)
+                    .font(VigilSettingsTypography.cardTitle)
+                    .foregroundStyle(VigilSettingsTheme.cardTitle)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !descriptionText.isEmpty {
+                    Text(descriptionText)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            if !item.agents.isEmpty {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: 156, maximum: 220), spacing: 8)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
+                    ForEach(item.agents) { agent in
+                        softHabitAgentButton(agent: agent, playbookId: item.id)
+                    }
+                }
+            }
+
+            if let pendingKey = confirmCustomRulePlaybookKey,
+               let matchedAgent = item.agents.first(where: { "\($0.sourceId):\(item.id)" == pendingKey }) {
+                let agentName = HarnessWorkshopView.displayAgentName(for: matchedAgent.sourceId)
+                inlineActionConfirmationBar(
+                    message: "检测到 \(agentName) 指令文件中已有类似自定义约定，仍要追加写入吗？",
+                    borderTint: PulsePalette.amber,
+                    confirmTitle: "仍要写入",
+                    confirmIcon: "square.and.pencil",
+                    confirmTone: .accent,
+                    isAnyActionInFlight: store.inFlightPlaybookKeys.contains(pendingKey) || store.isBatchApplyingPlaybooks,
+                    onCancel: {
+                        confirmCustomRulePlaybookKey = nil
+                    },
+                    onConfirm: {
+                        confirmCustomRulePlaybookKey = nil
+                        store.setHarnessPlaybook(
+                            sourceId: matchedAgent.sourceId,
+                            playbookId: item.id,
+                            enabled: true
+                        )
+                    }
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func softHabitAgentButton(agent: HarnessPlaybookAgentState, playbookId: String) -> some View {
+        let key = "\(agent.sourceId):\(playbookId)"
+        let isInFlight = store.inFlightPlaybookKeys.contains(key)
+        let compactName = HarnessWorkshopView.compactAgentName(for: agent.sourceId)
+        let displayName = HarnessWorkshopView.displayAgentName(for: agent.sourceId)
+        let hasCustomRule = !agent.enabled && (agent.customRuleDetected == true)
+
+        let buttonTooltip: String = {
+            let trimmedPath = agent.targetPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if agent.enabled, !trimmedPath.isEmpty {
+                return "已写入：\(trimmedPath)"
+            }
+            if hasCustomRule {
+                if let excerpt = agent.customRuleExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines), !excerpt.isEmpty {
+                    return "已有自定义约定：\n\(excerpt)"
+                }
+                return "检测到该工具的指令文件中已有类似自定义约定，点击可二次确认是否仍要写入"
+            }
+            if !trimmedPath.isEmpty {
+                return "目标文件：\(trimmedPath)"
+            }
+            return ""
+        }()
+
+        let fillColor: Color = agent.enabled
+            ? PulsePalette.emerald.opacity(0.14)
+            : VigilSettingsTheme.insetSurface
+
+        return Button {
+            if hasCustomRule {
+                confirmCustomRulePlaybookKey = (confirmCustomRulePlaybookKey == key) ? nil : key
+            } else {
+                confirmCustomRulePlaybookKey = nil
+                store.setHarnessPlaybook(
+                    sourceId: agent.sourceId,
+                    playbookId: playbookId,
+                    enabled: !agent.enabled
+                )
+            }
+        } label: {
+            HStack(spacing: 6) {
+                AgentLogoView(agentType: agent.sourceId, isProcessing: false, size: 14)
+
+                Text(compactName)
+                    .font(VigilSettingsTypography.controlStrong)
+                    .foregroundStyle(
+                        agent.enabled
+                            ? VigilSettingsTheme.rowTitle
+                            : VigilSettingsTheme.rowTitleMuted
+                    )
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                Spacer(minLength: 2)
+
+                if isInFlight {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else if agent.enabled {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(PulsePalette.emerald)
+                } else if hasCustomRule {
+                    Text("已有自定义约定")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(PulsePalette.amber.opacity(0.90))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Image(systemName: "plus.circle")
+                        .font(VigilSettingsTypography.controlStrong)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(fillColor)
+            )
+        }
+        .buttonStyle(.plain)
+        .help(buttonTooltip)
+        .disabled(isInFlight || store.isBatchApplyingPlaybooks)
+        .opacity((isInFlight || store.isBatchApplyingPlaybooks) ? 0.65 : 1.0)
+        .focusable(false)
+        .focusEffectDisabled()
+        .accessibilityLabel(
+            "\(displayName) \(agent.enabled ? "已开启" : (hasCustomRule ? "已有自定义约定" : "未开启"))"
+        )
+    }
+
     // MARK: - Formatting & Visual Helpers
 
     static func kindBadgeMeta(for kind: DistilledRuleKind) -> (title: String, color: Color) {
@@ -1851,7 +2980,7 @@ struct DistilledObservabilityView: View {
         case .softRule:
             return ("文本提示", PulsePalette.emerald)
         case .script:
-            return ("快捷脚本", PulsePalette.sky)
+            return ("工作流 Skill", PulsePalette.sky)
         }
     }
 

@@ -1460,3 +1460,62 @@ test("14. buildGuardrailScorecard counts efficiency_interactive_hang, secret_wri
   const clobberHit = scorecard.recentHits.find((h) => h.hitId === "h_clobber_1")!;
   assert.equal(clobberHit.actionLabel, "拦截并发踩踏或盲扫暂存");
 });
+
+test("actionableWastedBurnTokens and cacheCliffBurnTokens deduplicate independently", () => {
+  const s = makeSession("pi:split-waste", { agent: "pi" });
+  const u1 = makeTurn(s.sessionId, 1, "user", { textContent: "修改模块并跑测试" });
+  const a1 = makeTurn(s.sessionId, 2, "assistant", {
+    tsOffsetMs: 1_000,
+    burnInput: 8_000,
+    burnOutput: 2_000,
+    cacheRead: 350_000,
+  });
+  // Huge tool output triggers giant_tool_snowball
+  const a2 = makeTurn(s.sessionId, 3, "assistant", {
+    tsOffsetMs: 2_000,
+    burnInput: 60_000,
+    burnOutput: 1_000,
+    cacheRead: 350_000,
+  });
+  const bigRead = makeInv(s.sessionId, 1, a1.turnId, {
+    toolName: "read_file",
+    rawToolName: "read_file",
+    actionKind: "file_read",
+    primaryTarget: "/repo/huge.log",
+    resultBytes: 120_000,
+  });
+  // Long gap triggers cache_cliff in episode 2
+  const u2 = makeTurn(s.sessionId, 4, "user", {
+    tsOffsetMs: 40 * 60_000,
+    textContent: "继续修第二个问题",
+  });
+  const a3 = makeTurn(s.sessionId, 5, "assistant", {
+    tsOffsetMs: 40 * 60_000 + 2_000,
+    burnInput: 360_000,
+    burnOutput: 2_000,
+    cacheRead: 5_000,
+  });
+
+  const report = analyzeTaskCosts({
+    sessions: [{ session: s, turns: [u1, a1, a2, u2, a3], invocations: [bigRead] }],
+    days: 7,
+    sinceMs: T0 - 1_000,
+    nowMs: T0 + 60 * 60_000,
+  });
+
+  const ep2 = report.topTasks.find((t) => t.intentTitle.includes("继续修第二个问题"))!;
+  assert.ok(ep2);
+  assert.ok((ep2.cacheCliffBurnTokens ?? 0) > 0);
+  assert.equal(ep2.actionableWastedBurnTokens, 0);
+
+  // Totals match sum of task-level split fields
+  assert.equal(
+    report.totals.actionableWastedBurnTokens,
+    report.topTasks.reduce((s0, t) => s0 + (t.actionableWastedBurnTokens ?? 0), 0),
+  );
+  assert.equal(
+    report.totals.cacheCliffBurnTokens,
+    report.topTasks.reduce((s0, t) => s0 + (t.cacheCliffBurnTokens ?? 0), 0),
+  );
+  assert.ok((report.totals.cacheCliffBurnTokens ?? 0) > 0);
+});

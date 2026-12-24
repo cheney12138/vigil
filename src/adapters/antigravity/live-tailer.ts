@@ -15,7 +15,7 @@
 //      这也是本适配器相对纯日志尾随的关键增量价值。
 // ============================================================================
 
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { open, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,7 +35,9 @@ import {
   defaultAntigravityRoot,
   defaultAntigravityDbPath,
   readAntigravityConversations,
+  readAntigravityConversationsDetailed,
   type AntigravityConversationMeta,
+  type AntigravityDbReadResult,
   type AntigravityDbReaderOptions,
 } from './db-reader.js';
 
@@ -45,6 +47,7 @@ const BACKOFF_STEP_1_MS = 3_000;
 const BACKOFF_STEP_2_MS = 10_000;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_MAX_ACTIVE_CONVERSATIONS = 28;
+const MAX_GIT_ROOT_CACHE_SIZE = 512;
 const STALE_RUNNING_TRANSCRIPT_MS = 45 * 60 * 1000;
 const MAX_FULL_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 const TRANSCRIPT_SEGMENTS: readonly string[] = ['.system_generated', 'logs', 'transcript.jsonl'];
@@ -312,12 +315,15 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
   private readonly readConversations: (
     options?: AntigravityDbReaderOptions,
   ) => readonly AntigravityConversationMeta[];
+  private readonly usesDefaultDbReader: boolean;
   private readonly now: () => number;
 
   private readonly tracked = new Map<string, ConversationCursor>();
+  private readonly gitRootCache = new Map<string, string>();
 
   private cachedDbSignature: string | undefined;
-  private cachedDbMetas: readonly AntigravityConversationMeta[] | undefined;
+  private cachedDbResult: AntigravityDbReadResult | undefined;
+  private lastGoodDbMetas: readonly AntigravityConversationMeta[] | undefined;
   private hasInitializedDbGate = false;
 
   private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
@@ -349,6 +355,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       options?.maxActiveConversations !== undefined && options.maxActiveConversations > 0
         ? Math.floor(options.maxActiveConversations)
         : DEFAULT_MAX_ACTIVE_CONVERSATIONS;
+    this.usesDefaultDbReader = options?.readConversations === undefined;
     this.readConversations = options?.readConversations ?? readAntigravityConversations;
     this.now = options?.now ?? (() => Date.now());
     this.parserOptions = {
@@ -387,8 +394,10 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     this.onBatch = undefined;
     this.ticking = false;
     this.tracked.clear();
+    this.gitRootCache.clear();
     this.cachedDbSignature = undefined;
-    this.cachedDbMetas = undefined;
+    this.cachedDbResult = undefined;
+    this.lastGoodDbMetas = undefined;
     this.hasInitializedDbGate = false;
   }
 
@@ -528,8 +537,11 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       warnings.push(...incremental.warnings);
     }
 
+    const detectedParentId = cursor.parser.detectedParentSessionId;
+    const parentId = effectiveParentId ?? detectedParentId;
+
     // 权威状态同步：DB 的 isRunning 决定 running/idle，未配对工具决定 executing_tool。
-    const targetCwd = this.effectiveCwd(cursor, target);
+    const targetCwd = this.effectiveCwd(cursor, target, parentId);
     if (targetCwd.length > 0) {
       cursor.cwd = targetCwd;
       cursor.parser.setKnownCwd(targetCwd);
@@ -605,12 +617,11 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     }
     cursor.cwd = targetCwd;
 
-    const parentId = effectiveParentId;
     const parentAppeared =
       cursor.ready &&
       !reset &&
-      incomingParentId !== undefined &&
-      cursor.parentConversationId !== incomingParentId;
+      parentId !== undefined &&
+      cursor.parentConversationId !== parentId;
 
     const rawIncomingTitle =
       target.title !== undefined && target.title.trim().length > 0
@@ -665,10 +676,57 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     });
   }
 
-  private effectiveCwd(cursor: ConversationCursor, target: ConversationTarget): string {
+  private effectiveCwd(
+    cursor: ConversationCursor,
+    target: ConversationTarget,
+    parentId?: string,
+  ): string {
     const fromDb = target.cwd.length > 0 ? target.cwd : cursor.cwd;
     if (fromDb.length > 0) return fromDb;
-    return cursor.parser.knownCwd;
+    if (parentId !== undefined && parentId !== cursor.conversationId) {
+      const parentCursor = this.tracked.get(parentId);
+      if (parentCursor !== undefined && parentCursor.cwd.length > 0) {
+        return parentCursor.cwd;
+      }
+    }
+    const inferred = cursor.parser.knownCwd;
+    if (inferred.length === 0) return '';
+    return this.resolveGitRootCached(inferred);
+  }
+
+  private resolveGitRootCached(inferredCwd: string): string {
+    const cached = this.gitRootCache.get(inferredCwd);
+    if (cached !== undefined) return cached;
+
+    const homeDir = path.resolve(os.homedir());
+    let current = path.resolve(inferredCwd);
+    let resolved = inferredCwd;
+
+    for (;;) {
+      if (current === homeDir) {
+        break;
+      }
+      try {
+        if (existsSync(path.join(current, '.git'))) {
+          resolved = current;
+          break;
+        }
+      } catch {
+        break;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) {
+        break;
+      }
+      current = parent;
+    }
+
+    if (this.gitRootCache.size >= MAX_GIT_ROOT_CACHE_SIZE) {
+      const oldestKey = this.gitRootCache.keys().next().value;
+      if (oldestKey !== undefined) this.gitRootCache.delete(oldestKey);
+    }
+    this.gitRootCache.set(inferredCwd, resolved);
+    return resolved;
   }
 
   private ensureCursor(target: ConversationTarget): ConversationCursor {
@@ -705,28 +763,62 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     return `db:${dbPart}|wal:${walPart}`;
   }
 
-  private readConversationsWithStatGate(): readonly AntigravityConversationMeta[] {
+  private readConversationsDetailedWithStatGate(): AntigravityDbReadResult {
     const sig = this.computeDbStatSignature();
-    if (sig === this.cachedDbSignature && this.cachedDbMetas !== undefined) {
-      return this.cachedDbMetas;
+    if (sig === this.cachedDbSignature && this.cachedDbResult !== undefined) {
+      return this.cachedDbResult;
     }
+    const limit = this.maxActiveConversations * 4;
+    if (this.usesDefaultDbReader) {
+      const result = readAntigravityConversationsDetailed({
+        dbPath: this.dbPath,
+        limit,
+      });
+      if (result.status === 'error') {
+        // 瞬态 SQLite 锁或读错误：不缓存签名以便下轮重试，并保留上次成功快照。
+        return {
+          status: 'error',
+          metas: this.lastGoodDbMetas ?? [],
+        };
+      }
+      if (result.status === 'ok') {
+        this.lastGoodDbMetas = result.metas;
+      }
+      this.cachedDbSignature = sig;
+      this.cachedDbResult = result;
+      if (this.hasInitializedDbGate) {
+        this.recordActivity();
+      }
+      this.hasInitializedDbGate = true;
+      return result;
+    }
+
     const metas = this.readConversations({
       dbPath: this.dbPath,
-      limit: this.maxActiveConversations * 4,
+      limit,
     });
+    const isDbMissing = sig.startsWith('db:missing|wal:missing|');
+    const result: AntigravityDbReadResult = {
+      status: isDbMissing && metas.length === 0 ? 'missing' : 'ok',
+      metas,
+    };
+    if (result.status === 'ok') {
+      this.lastGoodDbMetas = result.metas;
+    }
     this.cachedDbSignature = sig;
-    this.cachedDbMetas = metas;
+    this.cachedDbResult = result;
     if (this.hasInitializedDbGate) {
       this.recordActivity();
     }
     this.hasInitializedDbGate = true;
-    return metas;
+    return result;
   }
 
   private async resolveTargets(): Promise<readonly ConversationTarget[]> {
     const now = this.now();
     const threshold = now - this.activeWindowMs;
-    const metas = this.readConversationsWithStatGate();
+    const dbResult = this.readConversationsDetailedWithStatGate();
+    const metas = dbResult.metas;
 
     const metaById = new Map<string, AntigravityConversationMeta>();
     for (const meta of metas) {
@@ -792,7 +884,10 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     }
 
     if (targets.length > 0) return targets;
-    return this.discoverFromBrain(threshold);
+    if (dbResult.status === 'missing') {
+      return this.discoverFromBrain(threshold);
+    }
+    return [];
   }
 
   private isWithinWindow(meta: AntigravityConversationMeta, threshold: number): boolean {

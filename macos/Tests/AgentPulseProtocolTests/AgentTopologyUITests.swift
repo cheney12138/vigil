@@ -14,6 +14,7 @@ final class AgentTopologyUITests: XCTestCase {
         depth: Int = 0,
         kind: AgentTopologyNodeKind = .worker,
         label: String = "Node",
+        taskSnippet: String? = nil,
         status: AgentTopologyNodeStatus = .done,
         health: HealthLevel = .healthy,
         conflictingFiles: [String]? = nil,
@@ -44,6 +45,7 @@ final class AgentTopologyUITests: XCTestCase {
             sessionId: id,
             agentType: "pi",
             label: label,
+            taskSnippet: taskSnippet,
             status: status,
             phase: .verifying,
             health: health,
@@ -1207,16 +1209,109 @@ final class AgentTopologyUITests: XCTestCase {
         )
 
         let layout = TopologyDagLayout.computeDagLayout(for: tree, availableWidth: 468)
-        // 1 root + 1 aggregated ("已完成 ×10") + 1 stalled + 1 running = 4 cards (< 13)
-        XCTAssertEqual(layout.nodes.count, 4)
-        XCTAssertEqual(layout.edges.count, 3)
+        // DAG 脉络必须 1:1 展开全部真实节点与边，不做兄弟合并/聚合。
+        XCTAssertEqual(layout.nodes.count, 13)
+        XCTAssertEqual(layout.edges.count, 12)
+        XCTAssertFalse(layout.nodes.contains(where: { $0.isAggregatedGroup }))
         assertDagLayoutNonOverlapping(layout)
 
-        let aggregatedFrame = try! XCTUnwrap(layout.nodes.first(where: { $0.isAggregatedGroup }))
-        XCTAssertEqual(aggregatedFrame.node.label, "已完成 ×10")
-        XCTAssertEqual(aggregatedFrame.aggregatedHealthyNodes.count, 10)
+        for idx in 1...10 {
+            XCTAssertTrue(layout.nodes.contains(where: { $0.id == "h-\(idx)" && $0.aggregatedHealthyNodes.isEmpty }))
+        }
         XCTAssertTrue(layout.nodes.contains(where: { $0.id == "stalled-11" }))
         XCTAssertTrue(layout.nodes.contains(where: { $0.id == "running-12" }))
+        // 高密度（maxRows >= 6）行高 34、间距 6、上下内边距 10：12 * 34 + 11 * 6 + 20 = 494 > 268
+        XCTAssertGreaterThan(layout.contentSize.height, TopologyDagLayout.dagMaxScrollHeight)
+        XCTAssertEqual(layout.contentSize.height, 494, accuracy: 0.5)
+    }
+
+    func testDisplayLabelStripsLeadingCJKPunctuationAfterCommonPrefixRemoval() {
+        let root = makeNode(id: "root", depth: 0, kind: .orchestrator, label: "主控")
+        let s1 = makeNode(
+            id: "s1",
+            parentId: "root",
+            depth: 1,
+            label: "子代理",
+            taskSnippet: "你是子代理，不碰 Multica 和 ONES。只读 /Users/a"
+        )
+        let s2 = makeNode(
+            id: "s2",
+            parentId: "root",
+            depth: 1,
+            label: "子代理",
+            taskSnippet: "你是子代理，不碰 Multica 和 ONES；只读 /Users/b"
+        )
+        let s3 = makeNode(
+            id: "s3",
+            parentId: "root",
+            depth: 1,
+            label: "子代理",
+            taskSnippet: "你是子代理，不碰 Multica 和 ONES、复核 /Users/c"
+        )
+        let siblings = [root, s1, s2, s3]
+
+        let label1 = TopologyNodeVisuals.displayLabel(for: s1, in: siblings)
+        let label2 = TopologyNodeVisuals.displayLabel(for: s2, in: siblings)
+        let label3 = TopologyNodeVisuals.displayLabel(for: s3, in: siblings)
+
+        for label in [label1, label2, label3] {
+            XCTAssertFalse(label.hasPrefix("。"), "不应以中文句号开头: \(label)")
+            XCTAssertFalse(label.hasPrefix("；"), "不应以中文分号开头: \(label)")
+            XCTAssertFalse(label.hasPrefix("、"), "不应以中文顿号开头: \(label)")
+        }
+        XCTAssertTrue(label1.contains("只读 /Users/a"))
+        XCTAssertTrue(label2.contains("只读 /Users/b"))
+        XCTAssertTrue(label3.contains("复核 /Users/c"))
+        XCTAssertEqual(Set([label1, label2, label3]).count, 3)
+
+        // 覆盖完全相同前缀直到句号前的兄弟节点场景
+        let pairA = makeNode(
+            id: "pa",
+            parentId: "root",
+            depth: 1,
+            label: "任务",
+            taskSnippet: "你是子代理，不碰 Multica 和 ONES。只读 /Users/a"
+        )
+        let pairB = makeNode(
+            id: "pb",
+            parentId: "root",
+            depth: 1,
+            label: "任务",
+            taskSnippet: "你是子代理，不碰 Multica 和 ONES。只读 /Users/b"
+        )
+        let pairLabelA = TopologyNodeVisuals.displayLabel(for: pairA, in: [root, pairA, pairB])
+        let pairLabelB = TopologyNodeVisuals.displayLabel(for: pairB, in: [root, pairA, pairB])
+        XCTAssertFalse(pairLabelA.hasPrefix("。"))
+        XCTAssertFalse(pairLabelB.hasPrefix("。"))
+        XCTAssertNotEqual(pairLabelA, pairLabelB)
+    }
+
+    func testComputeDagLayoutPreservesDfsParentGroupingForNestedDag() {
+        // 故意交错输入顺序，验证 layout 按父节点 DFS 顺序聚类，减少交叉边。
+        let tree = AgentTopologyTree(
+            waveId: "w-dfs-order",
+            rootNodeId: "root",
+            nodes: [
+                makeNode(id: "root", depth: 0, kind: .orchestrator),
+                makeNode(id: "p1", parentId: "root", depth: 1),
+                makeNode(id: "p2", parentId: "root", depth: 1),
+                makeNode(id: "p2-c1", parentId: "p2", depth: 2, kind: .inSessionSubagent),
+                makeNode(id: "p1-c1", parentId: "p1", depth: 2, kind: .inSessionSubagent),
+                makeNode(id: "p1-c2", parentId: "p1", depth: 2, kind: .inSessionSubagent),
+            ],
+            summary: AgentTopologySummary(totalNodes: 6, maxDepth: 2)
+        )
+        let layout = TopologyDagLayout.computeDagLayout(for: tree, availableWidth: 468)
+        XCTAssertEqual(layout.nodes.count, 6)
+        XCTAssertEqual(layout.edges.count, 5)
+        assertDagLayoutNonOverlapping(layout)
+
+        let byId = Dictionary(uniqueKeysWithValues: layout.nodes.map { ($0.id, $0.frame) })
+        let p1c1Y = try! XCTUnwrap(byId["p1-c1"]?.midY)
+        let p1c2Y = try! XCTUnwrap(byId["p1-c2"]?.midY)
+        let p2c1Y = try! XCTUnwrap(byId["p2-c1"]?.midY)
+        XCTAssertLessThan(p1c1Y, p1c2Y)
+        XCTAssertLessThan(p1c2Y, p2c1Y, "p1 的子节点应排在 p2 的子节点之前，避免跨父连线交叉")
     }
 
     func testHighConcurrencyTreeFoldsHealthyLeavesExceptionFirstAndCapsDepthIndent() {
@@ -1610,5 +1705,46 @@ final class AgentTopologyUITests: XCTestCase {
             XCTAssertGreaterThan(host.fittingSize.height, 0)
             XCTAssertLessThan(host.fittingSize.height, 64, "运行态微 loading 折叠行应保持紧凑单行高度")
         }
+    }
+
+    func testPerRowTopologyRailGeometryAndMetaComputeExactLines() {
+        XCTAssertEqual(TopologyTreeRailGeometry.trunkX(forLevel: 1), 7)
+        XCTAssertEqual(TopologyTreeRailGeometry.trunkX(forLevel: 2), 31)
+        XCTAssertEqual(TopologyTreeRailGeometry.trunkX(forLevel: 3), 55)
+        XCTAssertEqual(TopologyTreeRailGeometry.contentIndent(forLevel: 1), 24)
+        XCTAssertEqual(TopologyTreeRailGeometry.contentIndent(forLevel: 2), 48)
+        XCTAssertEqual(TopologyTreeRailGeometry.contentIndent(forLevel: 3), 72)
+        XCTAssertEqual(TopologyTreeRailGeometry.headerGlyphMidY, 12)
+
+        // DFS 顺序：A(1), B(2), B1(3), C(2), D(1，例如末尾折叠组)
+        let metas = TopologyTreeRailRowMeta.compute(forLevels: [1, 2, 3, 2, 1])
+        XCTAssertEqual(metas.count, 5)
+        XCTAssertEqual(
+            metas[0],
+            TopologyTreeRailRowMeta(level: 1, isLastSibling: false, continuingAncestorLevels: [], hasVisibleDirectChild: true)
+        )
+        XCTAssertEqual(
+            metas[1],
+            TopologyTreeRailRowMeta(level: 2, isLastSibling: false, continuingAncestorLevels: [1], hasVisibleDirectChild: true)
+        )
+        XCTAssertEqual(
+            metas[2],
+            TopologyTreeRailRowMeta(level: 3, isLastSibling: true, continuingAncestorLevels: [1, 2], hasVisibleDirectChild: false)
+        )
+        XCTAssertEqual(
+            metas[3],
+            TopologyTreeRailRowMeta(level: 2, isLastSibling: true, continuingAncestorLevels: [1], hasVisibleDirectChild: false)
+        )
+        XCTAssertEqual(
+            metas[4],
+            TopologyTreeRailRowMeta(level: 1, isLastSibling: true, continuingAncestorLevels: [], hasVisibleDirectChild: false)
+        )
+
+        // depth >= 4 截断到视觉第 3 层后，不误报 direct child 延伸桩
+        let deep = TopologyTreeRailRowMeta.compute(forLevels: [1, 2, 3, 4])
+        XCTAssertEqual(deep[2].level, 3)
+        XCTAssertFalse(deep[2].hasVisibleDirectChild)
+        XCTAssertFalse(deep[2].isLastSibling)
+        XCTAssertTrue(deep[3].isLastSibling)
     }
 }

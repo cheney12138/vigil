@@ -821,8 +821,7 @@ public struct AgentLogoView: View {
                 if shouldAnimate {
                     TimelineView(
                         .animation(
-                            minimumInterval: Self.animationFrameInterval(forSize: size),
-                            paused: false
+                            minimumInterval: Self.animationFrameInterval(forSize: size)
                         )
                     ) { context in
                         let pose = Self.pose(at: context.date, processing: true, brand: brand, size: size)
@@ -887,12 +886,48 @@ public struct AgentLogoView: View {
         return NSImage(contentsOf: devURL)
     }
 
-    private static let geminiAuroraImage: NSImage? = loadBundledLogoImage(named: "gemini_aurora")
-    private static let claudeLogoImage: NSImage? = loadBundledLogoImage(named: "claude_logo")
-    private static let codexLogoImage: NSImage? = loadBundledLogoImage(named: "codex_logo")
-    private static let workbuddyLogoImage: NSImage? = loadBundledLogoImage(named: "workbuddy_logo")
-    private static let dshLogoImage: NSImage? = loadBundledLogoImage(named: "dsh_logo")
-    private static let copilotLogoImage: NSImage? = loadBundledLogoImage(named: "copilot_logo")
+    private static func downsampleCompactLogo(_ image: NSImage, maxPixelDimension: Int = 64) -> NSImage {
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return image
+        }
+        let maxDim = max(cgImage.width, cgImage.height)
+        guard maxDim > maxPixelDimension, cgImage.width > 0, cgImage.height > 0 else {
+            return image
+        }
+        let scale = CGFloat(maxPixelDimension) / CGFloat(maxDim)
+        let targetWidth = max(1, Int((CGFloat(cgImage.width) * scale).rounded()))
+        let targetHeight = max(1, Int((CGFloat(cgImage.height) * scale).rounded()))
+        guard let colorSpace = cgImage.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: targetWidth,
+                  height: targetHeight,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        guard let scaled = ctx.makeImage() else {
+            return image
+        }
+        return NSImage(cgImage: scaled, size: NSSize(width: targetWidth, height: targetHeight))
+    }
+
+    private static func loadCompactLogoImage(named name: String) -> NSImage? {
+        guard let raw = loadBundledLogoImage(named: name) else { return nil }
+        return downsampleCompactLogo(raw)
+    }
+
+    private static let geminiAuroraImage: NSImage? = loadCompactLogoImage(named: "gemini_aurora")
+    private static let claudeLogoImage: NSImage? = loadCompactLogoImage(named: "claude_logo")
+    private static let codexLogoImage: NSImage? = loadCompactLogoImage(named: "codex_logo")
+    private static let workbuddyLogoImage: NSImage? = loadCompactLogoImage(named: "workbuddy_logo")
+    private static let dshLogoImage: NSImage? = loadCompactLogoImage(named: "dsh_logo")
+    private static let copilotLogoImage: NSImage? = loadCompactLogoImage(named: "copilot_logo")
 
     private static let mascotImageCache: [String: NSImage] = {
         let resourceNames = [

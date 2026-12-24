@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { emptyTokenAmount, type InteractionEpisode } from "@smartflow/core";
 import {
+  buildAnnotatorMessages,
   OpenAiAnnotator,
   parseAnnotatorJson,
   resolveLlmConfigFromObjects,
@@ -205,4 +206,15 @@ test("OpenAiAnnotator.annotateBatch: sends temperature=0, parses one_off->NONE a
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("buildAnnotatorMessages: emphasizes Project-First repo_rule default and strict global_stage criteria", () => {
+  const messages = buildAnnotatorMessages({
+    episodes: [],
+    knownTopics: [],
+    promptVersion: "v0.3.0",
+  });
+  const systemPrompt = messages.find((m) => m.role === "system")?.content ?? "";
+  assert.match(systemPrompt, /默认归属当前项目.*"repo_rule"/u);
+  assert.match(systemPrompt, /仅当用户显式声明跨所有项目生效/u);
 });

@@ -1,11 +1,20 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 
 import {
+  auditLegacyActiveAssets,
   buildDistilledObservabilitySummary,
   evaluateDistilledActiveRule,
   type DistilledActiveRuleItem,
   type DistilledRuleAuditRecord,
 } from '../../src/domain/distillation/index.js';
+import {
+  buildDistilledObservabilitySnapshot,
+  loadLegacyActiveAssets,
+} from '../../src/adapters/smartflow/workbench/observability-aggregator.js';
 
 describe('distilled active rule observability domain evaluator', () => {
   describe('L3_HOOK (hard_guard)', () => {
@@ -533,6 +542,143 @@ describe('distilled active rule observability domain evaluator', () => {
         expect(evaluation.recommendation).not.toBe('downgrade_to_l1');
         const text = `${evaluation.statusLabel} ${evaluation.recommendationLabel} ${evaluation.verdictReason}`;
         expect(text).not.toMatch(/\bL[123]\b|口头规矩|文字规矩|此技能/);
+      }
+    });
+  });
+
+  describe('confirm rule allow handling', () => {
+    it('excludes confirm-rule allow hits from falsePositiveCount and emits confirmed outcome', () => {
+      const tempRoot = mkdtempSync(join(tmpdir(), 'vigil-obs-confirm-'));
+      const policyDir = join(tempRoot, '.agentpulse');
+      mkdirSync(policyDir, { recursive: true });
+      const policyPath = join(policyDir, 'rules.json');
+      writeFileSync(
+        policyPath,
+        JSON.stringify({
+          commandGuards: [
+            {
+              id: 'guard-push-prompt',
+              assetId: 'asset-push-gate',
+              pattern: 'git\\s+push',
+              action: 'confirm',
+              enabled: true,
+            },
+            {
+              id: 'guard-deny-rm',
+              assetId: 'asset-deny-rm',
+              pattern: 'rm\\s+-rf',
+              action: 'deny',
+              enabled: true,
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      const db = new DatabaseSync(':memory:');
+      try {
+        const nowMs = Date.now();
+        db.exec(`
+          CREATE TABLE assets (
+            asset_id TEXT PRIMARY KEY,
+            level TEXT,
+            scope TEXT,
+            project_key TEXT,
+            title TEXT,
+            status TEXT,
+            target_paths_json TEXT,
+            violation_count INTEGER,
+            last_hit_at INTEGER,
+            created_at INTEGER,
+            adopted_at INTEGER,
+            final_content TEXT,
+            meta_json TEXT
+          );
+          CREATE TABLE policy_hits (
+            hit_id TEXT PRIMARY KEY,
+            timestamp INTEGER,
+            agent TEXT,
+            project_key TEXT,
+            rule_id TEXT,
+            rule_kind TEXT,
+            decision TEXT,
+            tool_name TEXT,
+            target TEXT,
+            asset_id TEXT
+          );
+        `);
+
+        const pathsJson = JSON.stringify([policyPath]);
+        db.prepare(
+          `INSERT INTO assets VALUES (?, 'L3_HOOK', 'global', NULL, ?, 'active', ?, 0, ?, ?, ?, ?, NULL)`,
+        ).run(
+          'asset-push-gate',
+          'Confirm git push',
+          pathsJson,
+          nowMs - 1000,
+          nowMs - 86_400_000,
+          nowMs - 86_400_000,
+          JSON.stringify({
+            kind: 'commandGuard',
+            rule: { id: 'guard-push-prompt', pattern: 'git\\s+push', action: 'confirm' },
+          }),
+        );
+        db.prepare(
+          `INSERT INTO assets VALUES (?, 'L3_HOOK', 'global', NULL, ?, 'active', ?, 0, ?, ?, ?, ?, NULL)`,
+        ).run(
+          'asset-deny-rm',
+          'Deny rm -rf',
+          pathsJson,
+          nowMs - 1000,
+          nowMs - 86_400_000,
+          nowMs - 86_400_000,
+          JSON.stringify({
+            kind: 'commandGuard',
+            rule: { id: 'guard-deny-rm', pattern: 'rm\\s+-rf', action: 'deny' },
+          }),
+        );
+
+        const insertHit = db.prepare(
+          `INSERT INTO policy_hits VALUES (?, ?, 'claude', 'demo', ?, 'command_guard', ?, 'run_command', 'cmd', ?)`,
+        );
+        insertHit.run('h1', nowMs - 3000, 'guard-push-prompt', 'allow', 'asset-push-gate');
+        insertHit.run('h2', nowMs - 2000, 'guard-push-prompt', 'allow', 'asset-push-gate');
+        insertHit.run('h3', nowMs - 1500, 'guard-deny-rm', 'allow', 'asset-deny-rm');
+        insertHit.run('h4', nowMs - 1000, 'guard-deny-rm', 'allow', 'asset-deny-rm');
+
+        const pathCtx = { homeDir: tempRoot, pathOpts: { homeDir: tempRoot } };
+        const legacyAssets = loadLegacyActiveAssets(db, new Map(), pathCtx);
+        const confirmAsset = legacyAssets.find((a) => a.assetId === 'asset-push-gate')!;
+        const denyAsset = legacyAssets.find((a) => a.assetId === 'asset-deny-rm')!;
+        expect(confirmAsset.triggerCount).toBe(2);
+        expect(confirmAsset.manualAllowCount).toBe(0);
+        expect(confirmAsset.falsePositiveCount).toBe(0);
+        expect(denyAsset.triggerCount).toBe(2);
+        expect(denyAsset.manualAllowCount).toBe(2);
+        expect(denyAsset.falsePositiveCount).toBe(2);
+
+        const findings = auditLegacyActiveAssets(legacyAssets, [], nowMs);
+        expect(
+          findings.some(
+            (f) => f.assetId === 'asset-push-gate' && f.code === 'high_false_positive',
+          ),
+        ).toBe(false);
+        expect(
+          findings.some(
+            (f) => f.assetId === 'asset-deny-rm' && f.code === 'high_false_positive',
+          ),
+        ).toBe(true);
+
+        const obs = buildDistilledObservabilitySnapshot(pathCtx, db, new Map(), nowMs);
+        const confirmAudits = obs.auditRecords.filter((r) => r.assetId === 'asset-push-gate');
+        const denyAudits = obs.auditRecords.filter((r) => r.assetId === 'asset-deny-rm');
+        expect(confirmAudits.length).toBe(2);
+        expect(confirmAudits.every((r) => r.outcome === 'confirmed')).toBe(true);
+        expect(denyAudits.length).toBe(2);
+        expect(denyAudits.every((r) => r.outcome === 'override_allow')).toBe(true);
+      } finally {
+        db.close();
+        rmSync(tempRoot, { recursive: true, force: true });
       }
     });
   });

@@ -906,6 +906,7 @@ export function parsePiSessionJsonl(
                     id: `${entry.id}:plan-${planSeq}`,
                     ts: factTs,
                     steps,
+                    sourceTool: tool,
                   });
                 }
                 continue;

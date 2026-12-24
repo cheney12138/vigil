@@ -2,7 +2,7 @@ import SwiftUI
 import Foundation
 
 // ============================================================================
-// ExpandedDrawerView — 展开态：项目工作台（宽 610 × 高度随内容自适应 240–540）
+// ExpandedDrawerView — 展开态：项目工作台（宽 580 × 高度随内容自适应 240–540）
 //
 // 信息层级（从上到下，全部面向用户语言，不出现任何内部工程术语）：
 //   1. 顶栏（DrawerHeaderView）：品牌 Logo + 项目 Tab + 视图切换 / 收起
@@ -66,6 +66,27 @@ private struct DrawerHeaderHeightKey: PreferenceKey {
 /// 首帧尚未完成测量时的顶栏兜底高度。
 private let drawerHeaderHeightFallback: CGFloat = 28
 
+private struct DrawerHeightAndFocusModifier: ViewModifier {
+    let showHeaderBar: Bool
+    let topInset: CGFloat
+    let onAppearAction: () -> Void
+    let onDisappearAction: () -> Void
+    let onHeaderHeightChange: (CGFloat) -> Void
+    let onContentHeightChange: (CGFloat) -> Void
+    let onShowHeaderBarChange: () -> Void
+    let onTopInsetChange: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear(perform: onAppearAction)
+            .onDisappear(perform: onDisappearAction)
+            .onChange(of: showHeaderBar) { _, _ in onShowHeaderBarChange() }
+            .onChange(of: topInset) { _, _ in onTopInsetChange() }
+            .onPreferenceChange(DrawerHeaderHeightKey.self, perform: onHeaderHeightChange)
+            .onPreferenceChange(DrawerScrollContentHeightKey.self, perform: onContentHeightChange)
+    }
+}
+
 private struct VigilDrawerVisibleKey: EnvironmentKey {
     static let defaultValue: Bool = true
 }
@@ -91,6 +112,7 @@ struct ExpandedDrawerView: View {
     @State private var measuredHeaderHeight: CGFloat = drawerHeaderHeightFallback
     @State private var heightReportTask: Task<Void, Never>?
     @State private var selectedExternalTaskId: String? = nil
+    @State private var inspectingRootExternalTask: Bool = false
     @State private var lastAppliedFocusWorkspaceId: String? = nil
     @State private var showManualDaemonCommand: Bool = false
     @State private var frozenInteractionsForCollapse: [InteractionRequest] = []
@@ -230,7 +252,8 @@ struct ExpandedDrawerView: View {
 
             DrawerVerticalScrollContainer(
                 drawerWidth: drawerWidth,
-                hideBottomPill: store.isExpanded && store.toastMessage != nil
+                hideBottomPill: store.isExpanded && store.toastMessage != nil,
+                isAtMaxHeightCap: store.desiredExpandedHeight >= NotchGeometry.maxExpandedHeight - 2
             ) {
                 VStack(alignment: .leading, spacing: 8) {
                     if let step = store.activeOnboardingStep,
@@ -289,10 +312,10 @@ struct ExpandedDrawerView: View {
                         emptyState
                     }
                 }
-                // NotchShape 左右外耳各占 expandedEarWidth(10pt)，这里用 10+12=22pt 与底边 12pt 保持视觉三边等距。
-                .padding(.horizontal, NotchShape.expandedEarWidth + 12)
+                // NotchShape 左右外耳各占 expandedEarWidth(10pt)，外圆角 20pt - 卡片圆角 14pt = 6pt 同心边距，三边严格等距 6pt。
+                .padding(.horizontal, NotchShape.expandedEarWidth + 6)
                 .padding(.top, Self.contentTopPadding(showHeaderBar: showHeaderBar, hasNotch: metrics.hasNotch))
-                .padding(.bottom, 12)
+                .padding(.bottom, 8)
                 .frame(width: drawerWidth, alignment: .leading)
                 .clipped()
                 .animation(
@@ -318,14 +341,38 @@ struct ExpandedDrawerView: View {
             (!reduceMotion && store.isExpanded && store.visualExpanded) ? NotchMotion.contentResize : nil,
             value: store.activeOnboardingStep
         )
-        .onAppear {
-            if store.isExpanded {
-                frozenInteractionsForCollapse = liveAliveInteractions
+        .modifier(DrawerHeightAndFocusModifier(
+            showHeaderBar: showHeaderBar,
+            topInset: topInset,
+            onAppearAction: {
+                if store.isExpanded {
+                    frozenInteractionsForCollapse = liveAliveInteractions
+                    reportDesiredHeightImmediatelyIfAllowed()
+                }
+                consumePendingExternalTaskFocus()
+                triggerOnboardingIfNeeded()
+            },
+            onDisappearAction: {
+                heightReportTask?.cancel()
+                heightReportTask = nil
+            },
+            onHeaderHeightChange: { height in
+                guard height > 0, abs(height - measuredHeaderHeight) >= 0.5 else { return }
+                measuredHeaderHeight = height
+                reportDesiredHeightImmediatelyIfAllowed()
+            },
+            onContentHeightChange: { height in
+                guard abs(height - measuredContentHeight) >= 0.5 else { return }
+                measuredContentHeight = height
+                reportDesiredHeightImmediatelyIfAllowed()
+            },
+            onShowHeaderBarChange: {
+                reportDesiredHeightImmediatelyIfAllowed()
+            },
+            onTopInsetChange: {
                 reportDesiredHeightImmediatelyIfAllowed()
             }
-            consumePendingExternalTaskFocus()
-            triggerOnboardingIfNeeded()
-        }
+        ))
         .onChange(of: store.isExpanded) { _, expanded in
             if expanded {
                 frozenInteractionsForCollapse = liveAliveInteractions
@@ -352,18 +399,13 @@ struct ExpandedDrawerView: View {
         .onChange(of: store.activeOnboardingStep) { _, _ in
             scheduleDesiredHeightReport()
         }
-        .onChange(of: showHeaderBar) { _, _ in
-            reportDesiredHeightImmediatelyIfAllowed()
-        }
-        .onChange(of: topInset) { _, _ in
-            reportDesiredHeightImmediatelyIfAllowed()
-        }
         .onChange(of: store.pendingExternalTaskFocusId) { _, newValue in
             if newValue != nil {
                 consumePendingExternalTaskFocus()
             }
         }
         .onChange(of: store.selectedWorkspaceId) { _, newWorkspaceId in
+            inspectingRootExternalTask = false
             if store.pendingExternalTaskFocusId != nil {
                 consumePendingExternalTaskFocus()
             } else if lastAppliedFocusWorkspaceId == newWorkspaceId {
@@ -373,6 +415,9 @@ struct ExpandedDrawerView: View {
                 selectedExternalTaskId = nil
             }
         }
+        .onChange(of: selectedExternalTaskId) { _, _ in
+            inspectingRootExternalTask = false
+        }
         .onChange(of: store.isAnimatingExpansion) { _, animating in
             if !animating {
                 if !store.isExpanded && !store.visualExpanded {
@@ -380,20 +425,6 @@ struct ExpandedDrawerView: View {
                 }
                 scheduleDesiredHeightReport()
             }
-        }
-        .onPreferenceChange(DrawerHeaderHeightKey.self) { height in
-            guard height > 0, abs(height - measuredHeaderHeight) >= 0.5 else { return }
-            measuredHeaderHeight = height
-            reportDesiredHeightImmediatelyIfAllowed()
-        }
-        .onPreferenceChange(DrawerScrollContentHeightKey.self) { height in
-            guard abs(height - measuredContentHeight) >= 0.5 else { return }
-            measuredContentHeight = height
-            reportDesiredHeightImmediatelyIfAllowed()
-        }
-        .onDisappear {
-            heightReportTask?.cancel()
-            heightReportTask = nil
         }
     }
 
@@ -405,11 +436,13 @@ struct ExpandedDrawerView: View {
             return
         }
         if let workspace = store.selectedWorkspace,
-           let tree = workspace.externalTaskRequirement?.issueTree {
+           let req = workspace.externalTaskRequirement,
+           let tree = req.issueTree {
             let focusedWaves = workspace.waves.filter { store.isWaveFocused($0, in: workspace) }
-            if let matched = tree.first(where: {
-                ($0.id == trimmedFocus || $0.identifier.caseInsensitiveCompare(trimmedFocus) == .orderedSame)
-                    && store.isIssueNodeFocused($0, in: focusedWaves, workspace: workspace)
+            let visibleTree = tree.filter { store.isIssueNodeFocused($0, in: focusedWaves, workspace: workspace) }
+            let subIssues = ExternalTaskRequirementStrip.subIssueNodes(from: visibleTree, req: req)
+            if let matched = subIssues.first(where: {
+                $0.id == trimmedFocus || $0.identifier.caseInsensitiveCompare(trimmedFocus) == .orderedSame
             }) {
                 selectedExternalTaskId = matched.id
             } else {
@@ -419,6 +452,7 @@ struct ExpandedDrawerView: View {
             selectedExternalTaskId = nil
         }
         lastAppliedFocusWorkspaceId = store.selectedWorkspaceId
+        inspectingRootExternalTask = false
         store.pendingExternalTaskFocusId = nil
     }
 
@@ -430,10 +464,13 @@ struct ExpandedDrawerView: View {
             ? workspace.waves.filter { store.isWaveFocused($0, in: workspace) }
             : workspace.waves
         if let selectedId = selectedExternalTaskId,
-           let tree = workspace.externalTaskRequirement?.issueTree,
-           let activeIssueNode = tree.first(where: { $0.id == selectedId }),
-           store.isIssueNodeFocused(activeIssueNode, in: focusedWaves, workspace: workspace) {
-            return focusedWaves.contains { ExternalTaskWaveMatcher.wave($0, matches: activeIssueNode) }
+           let req = workspace.externalTaskRequirement,
+           let tree = req.issueTree {
+            let visibleTree = tree.filter { store.isIssueNodeFocused($0, in: focusedWaves, workspace: workspace) }
+            let subIssues = ExternalTaskRequirementStrip.subIssueNodes(from: visibleTree, req: req)
+            if let activeIssueNode = subIssues.first(where: { $0.id == selectedId }) {
+                return focusedWaves.contains { ExternalTaskWaveMatcher.wave($0, matches: activeIssueNode) }
+            }
         }
         return !focusedWaves.isEmpty
     }
@@ -677,35 +714,56 @@ struct ExpandedDrawerView: View {
             ? workspace.waves.filter { store.isWaveFocused($0, in: workspace) }
             : workspace.waves
         let visibleTree = issueTree.filter { store.isIssueNodeFocused($0, in: focusedWaves, workspace: workspace) }
+        let subIssueTabs: [ExternalTaskNode] = workspace.externalTaskRequirement.map { req in
+            ExternalTaskRequirementStrip.subIssueNodes(from: visibleTree, req: req)
+        } ?? []
         let activeIssueNode: ExternalTaskNode? = selectedExternalTaskId.flatMap { selectedId in
-            visibleTree.first(where: { $0.id == selectedId })
+            subIssueTabs.first(where: { $0.id == selectedId })
         }
         let primaryWaves: [WorkWave]
+        let remoteNodes: [ExternalTaskNode]
         if let activeIssueNode {
-            let matchedWaves = focusedWaves.filter { ExternalTaskWaveMatcher.wave($0, matches: activeIssueNode) }
-            let matchedRunning = matchedWaves.filter(\.isRunning)
-            // 同一子任务同一时间只展示最新 1 张焦点卡：有在跑只看最新运行中，全结束只看最新 1 轮。
-            primaryWaves = matchedRunning.isEmpty
-                ? Array(matchedWaves.prefix(1))
-                : Array(matchedRunning.prefix(1))
+            primaryWaves = Self.resolveSelectedSubIssueWaves(
+                focusedWaves: focusedWaves,
+                activeIssueNode: activeIssueNode
+            )
+            remoteNodes = []
+        } else if workspace.externalTaskRequirement != nil {
+            let resolved = Self.resolveAllTabExternalTaskDisplay(
+                focusedWaves: focusedWaves,
+                subIssueTabs: subIssueTabs
+            )
+            primaryWaves = resolved.waves
+            remoteNodes = resolved.remoteNodes
         } else {
             let runningWaves = focusedWaves.filter(\.isRunning)
-            if !runningWaves.isEmpty {
-                if workspace.externalTaskRequirement != nil {
-                    // 外部任务需求聚合态：每个活跃子任务最多展示最新 1 张运行中卡片，避免同子单重复堆叠。
-                    primaryWaves = distinctExternalTaskFocusWaves(in: runningWaves, limit: runningWaves.count)
-                } else {
-                    primaryWaves = runningWaves
-                }
-            } else {
-                // 全部空闲时统一只展示最新 1 张焦点卡（其余子任务直接通过上方子任务胶囊切换）。
-                primaryWaves = Array(focusedWaves.prefix(1))
-            }
+            primaryWaves = runningWaves.isEmpty ? Array(focusedWaves.prefix(1)) : runningWaves
+            remoteNodes = []
         }
         let workspaceConflicts = workspace.fileConflicts ?? []
         // 只要工作区处于忙碌态且存在并发文件撞车（含跨 Agent 异构碰撞），即在顶部挂出可操作的防撞横幅，
         // 同时通过 suppressFileConflictGuardrail 抑制卡片内重复提醒。
         let showWorkspaceConflictBanner = workspace.hasActiveFileConflict
+        let showParentChildSubIssueStrip: Bool = {
+            guard let req = workspace.externalTaskRequirement else { return false }
+            return ExternalTaskRequirementStrip.shouldShowSubIssueStrip(visibleTree: visibleTree, req: req)
+        }()
+        let overviewModel: ExternalTaskOverviewTreeModel? = {
+            guard let req = workspace.externalTaskRequirement,
+                  showParentChildSubIssueStrip,
+                  activeIssueNode == nil else {
+                return nil
+            }
+            return ExternalTaskOverviewTreeModel.build(
+                req: req,
+                visibleTree: visibleTree,
+                focusedWaves: focusedWaves
+            )
+        }()
+        let showAllOverviewTreeCard = overviewModel != nil && !inspectingRootExternalTask
+        let inspectedParentWave: WorkWave? = (inspectingRootExternalTask && activeIssueNode == nil)
+            ? overviewModel?.parentWave
+            : nil
 
         return VStack(alignment: .leading, spacing: 8) {
             if let req = workspace.externalTaskRequirement {
@@ -713,8 +771,11 @@ struct ExpandedDrawerView: View {
                     req: req,
                     waves: focusedWaves,
                     visibleTree: visibleTree,
-                    displayedWave: primaryWaves.first,
+                    displayedWave: inspectedParentWave ?? overviewModel?.parentWave ?? primaryWaves.first,
                     selectedIssueId: $selectedExternalTaskId,
+                    onSelectAll: {
+                        inspectingRootExternalTask = false
+                    },
                     onOpenURL: { urlString in
                         store.openExternalURL(urlString)
                     }
@@ -760,11 +821,91 @@ struct ExpandedDrawerView: View {
                 )
             }
 
-            if primaryWaves.isEmpty {
-                emptyWavesHint
+            if showAllOverviewTreeCard, let req = workspace.externalTaskRequirement {
+                ExternalTaskAllOverviewTreeCard(
+                    store: store,
+                    workspace: workspace,
+                    req: req,
+                    visibleTree: visibleTree,
+                    focusedWaves: focusedWaves,
+                    onSelectSubIssue: { nodeId in
+                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                            selectedExternalTaskId = nodeId
+                            inspectingRootExternalTask = false
+                        }
+                    },
+                    onInspectParentWave: {
+                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                            inspectingRootExternalTask = true
+                        }
+                    }
+                )
+            } else if let inspectedParentWave, let overviewModel {
+                VStack(alignment: .leading, spacing: 6) {
+                    parentOverviewBackBar(
+                        identifier: overviewModel.rootIdentifier,
+                        title: overviewModel.rootTitle
+                    )
+                    let runtimeFallbacks = Self.resolvedRuntimeFallbacks(
+                        for: inspectedParentWave,
+                        in: workspace,
+                        isPrimaryWave: true
+                    )
+                    WaveCard(
+                        store: store,
+                        wave: inspectedParentWave,
+                        isFocusCard: true,
+                        alertBannerFallback: runtimeFallbacks.alertBanner,
+                        guidanceFallback: runtimeFallbacks.guidance,
+                        workspaceFileConflicts: workspace.isBusy ? workspaceConflicts : nil,
+                        workspaceConflictPrompt: workspace.isBusy ? workspace.activeConflictPrompt : nil,
+                        suppressFileConflictGuardrail: showWorkspaceConflictBanner,
+                        allowsOnboardingBubble: true,
+                        externalTaskBannerIdentifier: overviewModel.rootIdentifier,
+                        externalTaskBannerTitle: overviewModel.rootTitle,
+                        hasExternalTaskRequirementRail: true
+                    )
+                }
+            } else if primaryWaves.isEmpty && remoteNodes.isEmpty {
+                if let activeIssueNode, let req = workspace.externalTaskRequirement {
+                    ExternalTaskRemoteNodeCard(
+                        store: store,
+                        workspace: workspace,
+                        req: req,
+                        node: activeIssueNode,
+                        onOpenURL: { urlString in
+                            store.openExternalURL(urlString)
+                        }
+                    )
+                } else {
+                    emptyWavesHint
+                }
             } else {
-                let showsExternalTaskStrip = workspace.externalTaskRequirement != nil
-                    && (visibleTree.count > 1 || primaryWaves.first?.externalTask == nil)
+                let showsExternalTaskStrip: Bool = {
+                    guard let req = workspace.externalTaskRequirement else { return false }
+                    return ExternalTaskRequirementStrip.shouldShowSubIssueStrip(visibleTree: visibleTree, req: req)
+                        || primaryWaves.first?.externalTask == nil
+                }()
+                let showMultiItemContextHeader = activeIssueNode == nil
+                    && workspace.externalTaskRequirement != nil
+                    && ((primaryWaves.count + remoteNodes.count) > 1 || subIssueTabs.count >= 2)
+                let activeBannerContext: (identifier: String?, title: String?) = {
+                    if let activeIssueNode {
+                        return (activeIssueNode.identifier, activeIssueNode.title)
+                    }
+                    if showMultiItemContextHeader {
+                        return (nil, nil)
+                    }
+                    if primaryWaves.count == 1,
+                       remoteNodes.isEmpty,
+                       let req = workspace.externalTaskRequirement,
+                       let reqId = Self.nonEmptyTrimmed(req.identifier),
+                       let waveId = Self.nonEmptyTrimmed(primaryWaves[0].externalTask?.identifier),
+                       reqId.caseInsensitiveCompare(waveId) == .orderedSame {
+                        return (req.identifier, req.title)
+                    }
+                    return (nil, nil)
+                }()
                 ForEach(Array(primaryWaves.enumerated()), id: \.element.id) { item in
                     // 仅运行中的焦点卡才允许回落继承工作区级运行时告警 / 纠偏建议；
                     // 已确定性收口完成（!isRunning）的卡片绝不继承同工作区其他会话或残留的 stalled 告警。
@@ -783,13 +924,72 @@ struct ExpandedDrawerView: View {
                         workspaceConflictPrompt: workspace.isBusy ? workspace.activeConflictPrompt : nil,
                         suppressFileConflictGuardrail: showWorkspaceConflictBanner,
                         allowsOnboardingBubble: item.offset == 0,
-                        externalTaskBannerIdentifier: nil,
-                        externalTaskBannerTitle: nil,
+                        externalTaskBannerIdentifier: activeBannerContext.identifier,
+                        externalTaskBannerTitle: activeBannerContext.title,
                         hasExternalTaskRequirementRail: showsExternalTaskStrip
                     )
                 }
+                if let req = workspace.externalTaskRequirement, !remoteNodes.isEmpty {
+                    ForEach(remoteNodes, id: \.id) { node in
+                        ExternalTaskRemoteNodeCard(
+                            store: store,
+                            workspace: workspace,
+                            req: req,
+                            node: node,
+                            showCompactContextHeader: showMultiItemContextHeader,
+                            onOpenURL: { urlString in
+                                store.openExternalURL(urlString)
+                            }
+                        )
+                    }
+                }
             }
         }
+    }
+
+    private func parentOverviewBackBar(identifier: String?, title: String) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                    inspectingRootExternalTask = false
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("返回父子总览")
+                        .font(NotchTypography.rowSecondary)
+                }
+                .foregroundStyle(PulsePalette.bodyText)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(TopologyOLED.backBtnFill)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+
+            if let identifier, !identifier.isEmpty {
+                Text(identifier)
+                    .font(NotchTypography.rowSecondaryMono)
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .fixedSize()
+            }
+
+            Text(title)
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.metaText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 10)
     }
 
     private static func nonEmptyTrimmed(_ raw: String?) -> String? {
@@ -850,17 +1050,56 @@ struct ExpandedDrawerView: View {
         )
     }
 
-    /// 外部任务需求聚合工作区空闲态：按子任务标识去重，展示最多 4 个不同子任务的最新交付卡；
-    /// 同一子任务的多次唤醒只保留最新一轮，兼顾需求全貌与灵动岛精简度。
-    private func distinctExternalTaskFocusWaves(in waves: [WorkWave], limit: Int) -> [WorkWave] {
-        guard !waves.isEmpty else { return [] }
+    private static let maxAllTabExternalTaskItems = 6
+
+    /// 选中单个子任务胶囊时：有在跑只看最新运行中，全结束只看最新 1 轮。
+    static func resolveSelectedSubIssueWaves(
+        focusedWaves: [WorkWave],
+        activeIssueNode: ExternalTaskNode
+    ) -> [WorkWave] {
+        let matchedWaves = focusedWaves.filter { ExternalTaskWaveMatcher.wave($0, matches: activeIssueNode) }
+        let matchedRunning = matchedWaves.filter(\.isRunning)
+        return matchedRunning.isEmpty
+            ? Array(matchedWaves.prefix(1))
+            : Array(matchedRunning.prefix(1))
+    }
+
+    /// 外部任务需求聚合态「全部」页签：
+    /// - 展示所有不同子单的最新 1 张本地卡片（运行中排在已收口前面，不再隐藏已收口子单或截断为 1 张）；
+    /// - 若 `subIssueTabs` 中存在本机尚无 wave 的可见子单，按胶囊顺序补齐远端轻量卡；
+    /// - 整体最多展示 6 项，避免极端大型需求树撑爆抽屉。
+    static func resolveAllTabExternalTaskDisplay(
+        focusedWaves: [WorkWave],
+        subIssueTabs: [ExternalTaskNode]
+    ) -> (waves: [WorkWave], remoteNodes: [ExternalTaskNode]) {
+        let running = focusedWaves.filter(\.isRunning)
+        let settled = focusedWaves.filter { !$0.isRunning }
+        let ordered = running + settled
+        let waveLimit = min(max(4, subIssueTabs.count), maxAllTabExternalTaskItems)
+        let waves = distinctExternalTaskFocusWaves(in: ordered, limit: waveLimit)
+        let remainingSlots = max(0, maxAllTabExternalTaskItems - waves.count)
+        let remoteNodes: [ExternalTaskNode]
+        if remainingSlots == 0 {
+            remoteNodes = []
+        } else {
+            let unmatched = subIssueTabs.filter { node in
+                !waves.contains { ExternalTaskWaveMatcher.wave($0, matches: node) }
+            }
+            remoteNodes = Array(unmatched.prefix(remainingSlots))
+        }
+        return (waves, remoteNodes)
+    }
+
+    /// 外部任务需求聚合工作区：按子任务标识（忽略大小写）去重，每个子任务只保留排在最前的最新一轮。
+    private static func distinctExternalTaskFocusWaves(in waves: [WorkWave], limit: Int) -> [WorkWave] {
+        guard !waves.isEmpty, limit > 0 else { return [] }
         var seenTasks = Set<String>()
         var picked: [WorkWave] = []
         for wave in waves {
-            let taskKey = wave.externalTask?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines)
-                ?? wave.externalTask?.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
-                ?? ""
-            let dedupKey = taskKey.isEmpty ? "single" : taskKey
+            let ident = wave.externalTask?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let issueId = wave.externalTask?.issueId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawKey = !ident.isEmpty ? ident : issueId
+            let dedupKey = rawKey.isEmpty ? "single" : rawKey.lowercased()
             if seenTasks.insert(dedupKey).inserted {
                 picked.append(wave)
                 if picked.count >= limit { break }
@@ -1297,6 +1536,7 @@ struct ExternalTaskRequirementStrip: View {
     let visibleTree: [ExternalTaskNode]
     let displayedWave: WorkWave?
     @Binding var selectedIssueId: String?
+    var onSelectAll: (() -> Void)? = nil
     let onOpenURL: (String) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1406,8 +1646,9 @@ struct ExternalTaskRequirementStrip: View {
     }
 
     var body: some View {
+        let subIssueTabs = Self.subIssueNodes(from: visibleTree, req: req)
         let activeNode: ExternalTaskNode? = selectedIssueId.flatMap { id in
-            visibleTree.first(where: { $0.id == id })
+            subIssueTabs.first(where: { $0.id == id })
         }
         let runningSubIssueCount = visibleTree.filter {
             if case .running = ExternalTaskWaveMatcher.status(for: $0, in: waves) {
@@ -1415,27 +1656,15 @@ struct ExternalTaskRequirementStrip: View {
             }
             return false
         }.count
-        let showParallelOverviewPill = visibleTree.count > 1 && runningSubIssueCount >= 2
-        let autoHighlightedNode: ExternalTaskNode? = {
-            guard activeNode == nil, !showParallelOverviewPill, let displayedWave else {
-                return nil
-            }
-            return visibleTree.first(where: {
-                ExternalTaskWaveMatcher.wave(displayedWave, matches: $0)
-            })
-        }()
-        let effectiveDisplayNode = activeNode ?? autoHighlightedNode
 
-        if visibleTree.count > 1 {
-            // 无外框统一分段 Tab 底座（同心圆角 9pt 外槽 / 7pt 内滑块），让「全部」与各子单清晰呈现可点击切换感
+        if Self.shouldShowSubIssueStrip(visibleTree: visibleTree, req: req) {
+            // 无外框统一分段 Tab 底座：首项常驻「全部」，其后仅列子单（不再重复展示顶栏已有的父任务节点）
             HStack(alignment: .center, spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 2) {
-                        if showParallelOverviewPill {
-                            parallelRunningTab(count: runningSubIssueCount, isSelected: activeNode == nil)
-                        }
-                        ForEach(visibleTree, id: \.id) { node in
-                            let isHighlighted = effectiveDisplayNode?.id == node.id
+                        allOverviewTab(runningCount: runningSubIssueCount, isSelected: activeNode == nil)
+                        ForEach(subIssueTabs, id: \.id) { node in
+                            let isHighlighted = activeNode?.id == node.id
                             issueNodeTab(node, isSelected: isHighlighted)
                         }
                     }
@@ -1443,7 +1672,7 @@ struct ExternalTaskRequirementStrip: View {
 
                 let topRightURL = Self.resolvedTopRightURL(
                     req: req,
-                    activeNode: effectiveDisplayNode,
+                    activeNode: activeNode,
                     displayedWave: displayedWave
                 )
                 if let topRightURL {
@@ -1474,7 +1703,7 @@ struct ExternalTaskRequirementStrip: View {
                         }
                     }
                     .fixedSize()
-                    .help("在浏览器打开 \(effectiveDisplayNode?.identifier ?? rootIdentifier ?? req.displayProviderName)")
+                    .help("在浏览器打开 \(activeNode?.identifier ?? rootIdentifier ?? req.displayProviderName)")
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 28, alignment: .leading)
@@ -1523,12 +1752,19 @@ struct ExternalTaskRequirementStrip: View {
         }
     }
 
-    private func parallelRunningTab(count: Int, isSelected: Bool) -> some View {
-        let tabId = "__parallel__"
+    private func allOverviewTab(runningCount: Int, isSelected: Bool) -> some View {
+        let tabId = "__all__"
         let isHovered = hoveredTabId == tabId
+        let tooltip: String = {
+            if runningCount >= 2 {
+                return "切换为全部视图，同时查看 \(runningCount) 个运行中的子任务"
+            }
+            return "切换为全部视图，查看父需求总览与最新焦点任务"
+        }()
         return Button {
             withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                 selectedIssueId = nil
+                onSelectAll?()
             }
         } label: {
             HStack(spacing: 4) {
@@ -1536,11 +1772,13 @@ struct ExternalTaskRequirementStrip: View {
                     .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
                     .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
                     .lineLimit(1)
-                Text("\(count)")
-                    .font(NotchTypography.rowSecondaryMono)
-                    .monospacedDigit()
-                    .foregroundStyle(isSelected ? PulsePalette.bodyText : PulsePalette.metaText)
-                    .lineLimit(1)
+                if runningCount >= 2 {
+                    Text("\(runningCount)")
+                        .font(NotchTypography.rowSecondaryMono)
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? PulsePalette.bodyText : PulsePalette.metaText)
+                        .lineLimit(1)
+                }
             }
             .padding(.horizontal, 8)
             .frame(height: 25)
@@ -1563,14 +1801,55 @@ struct ExternalTaskRequirementStrip: View {
                 hoveredTabId = hovering ? tabId : (hoveredTabId == tabId ? nil : hoveredTabId)
             }
         }
-        .help("切换为全部视图，同时查看 \(count) 个运行中的子任务")
+        .help(tooltip)
+    }
+
+    /// 判断节点是否就是顶栏工作区 Tab 已经展示的根父需求本身（用于从二级切换条中剔除重复的父单胶囊）。
+    static func isRootParentNode(_ node: ExternalTaskNode, req: ExternalTaskContext) -> Bool {
+        if nonEmpty(node.parentIssueId) != nil {
+            return false
+        }
+        let trimmedId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rootId = nonEmpty(req.rootIssueId) {
+            if node.id == rootId {
+                return true
+            }
+            if !trimmedId.isEmpty,
+               let rootIdent = nonEmpty(req.rootIdentifier),
+               trimmedId.caseInsensitiveCompare(rootIdent) == .orderedSame {
+                return true
+            }
+            return false
+        }
+        if !trimmedId.isEmpty,
+           let rootIdent = nonEmpty(req.rootIdentifier) ?? nonEmpty(req.identifier) {
+            return trimmedId.caseInsensitiveCompare(rootIdent) == .orderedSame
+        }
+        return node.depth == 0
+    }
+
+    /// 二级切换条中的子单列表：剔除与顶栏重复的根父需求节点，仅保留具体子任务。
+    static func subIssueNodes(
+        from visibleTree: [ExternalTaskNode],
+        req: ExternalTaskContext
+    ) -> [ExternalTaskNode] {
+        visibleTree.filter { !isRootParentNode($0, req: req) }
+    }
+
+    /// 仅当存在至少 1 个可见子单且整体可见节点超过 1 个时展示「全部 + 子单」二级切换条。
+    static func shouldShowSubIssueStrip(
+        visibleTree: [ExternalTaskNode],
+        req: ExternalTaskContext
+    ) -> Bool {
+        visibleTree.count > 1 && !subIssueNodes(from: visibleTree, req: req).isEmpty
     }
 
     private func issueNodeTab(_ node: ExternalTaskNode, isSelected: Bool) -> some View {
         let liveStatus = ExternalTaskWaveMatcher.status(for: node, in: waves)
         let shortTitle = Self.compactNodeTitle(node.title)
         let trimmedId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nodeLabel = trimmedId.isEmpty ? node.title : trimmedId
+        let fullNodeLabel = Self.formattedNodeLabel(node)
+        let nodeLabel = fullNodeLabel.isEmpty ? trimmedId : fullNodeLabel
         let isHovered = hoveredTabId == node.id
         let isRunning: Bool = {
             if case .running = liveStatus { return true }
@@ -1597,7 +1876,12 @@ struct ExternalTaskRequirementStrip: View {
             case .completed:
                 return "\(nodeLabel) · 已关单"
             case .pending:
-                return "\(nodeLabel) · 本机未执行"
+                if node.status?.lowercased() == "in_review" {
+                    return "\(nodeLabel) · 待验收（本机近期无会话）"
+                }
+                return node.isInProgress
+                    ? "\(nodeLabel) · 进行中（本机近期无会话）"
+                    : "\(nodeLabel) · 本机未执行"
             }
         }()
 
@@ -1706,6 +1990,223 @@ struct ExternalTaskRequirementStrip: View {
     }
 }
 
+/// 归属本人的已聚合外部子单（如 `in_review` / `in_progress`），当本机近期无活跃会话缓存时展示的轻量卡片，
+/// 支持直接发评论唤醒子单 Agent 或跳转看板。
+struct ExternalTaskRemoteNodeCard: View {
+    let store: PulseStore
+    let workspace: WorkspaceSummary
+    let req: ExternalTaskContext
+    let node: ExternalTaskNode
+    var showCompactContextHeader: Bool = false
+    let onOpenURL: (String) -> Void
+
+    static func compactContextHeaderText(for node: ExternalTaskNode) -> String? {
+        let label = ExternalTaskRequirementStrip.formattedNodeLabel(node)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? nil : label
+    }
+
+    @State private var commentDraft: String = ""
+    @FocusState private var isCommentFocused: Bool
+
+    private var statusBadge: (label: String, tint: Color, isCheckmark: Bool) {
+        let lower = node.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        switch lower {
+        case "in_review":
+            return ("待验收", PulsePalette.emerald, true)
+        case "in_progress", "running":
+            return ("进行中", PulsePalette.amber, false)
+        default:
+            return (node.isCompleted ? "已完成" : "待处理", PulsePalette.secondaryText, node.isCompleted)
+        }
+    }
+
+    private var resolvedIssueURL: String? {
+        ExternalTaskRequirementStrip.resolvedTopRightURL(
+            req: req,
+            activeNode: node,
+            displayedWave: nil
+        )
+    }
+
+    private var resolvedProvider: String {
+        let raw = req.provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? "multica" : raw
+    }
+
+    private var resolvedAgentType: String {
+        if let agent = workspace.agentTypes
+            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty }) {
+            return agent
+        }
+        if let agent = workspace.waves.first?.agentTypes
+            .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            .first(where: { !$0.isEmpty }) {
+            return agent
+        }
+        return "pi"
+    }
+
+    var body: some View {
+        let badge = statusBadge
+        let trimmedComment = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mascotMetrics = WaveCard.headerMascotMetrics(hasSecondaryHeaderContent: true)
+        let compactContextLine = showCompactContextHeader
+            ? Self.compactContextHeaderText(for: node)
+            : nil
+
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let compactContextLine {
+                    Text(compactContextLine)
+                        .font(NotchTypography.tileLabel)
+                        .foregroundStyle(PulsePalette.metaText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                HStack(alignment: .center, spacing: 8) {
+                    InteractiveMascotFocusButton(
+                        agentType: resolvedAgentType,
+                        isProcessing: false,
+                        isVisible: store.isExpanded,
+                        metrics: mascotMetrics,
+                        isExternalTask: true,
+                        onFocusHost: {
+                            if let url = resolvedIssueURL {
+                                onOpenURL(url)
+                            }
+                        }
+                    )
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(alignment: .center, spacing: 6) {
+                            if badge.isCheckmark {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(badge.tint)
+                            } else {
+                                Circle()
+                                    .fill(badge.tint)
+                                    .frame(width: 6, height: 6)
+                            }
+
+                            Text(badge.label)
+                                .font(NotchTypography.statusInline)
+                                .foregroundStyle(badge.tint)
+                                .lineLimit(1)
+                        }
+
+                        Text("本机近期暂无该子单执行记录，可直接发评论追问或唤醒")
+                            .font(NotchTypography.rowPrimaryRegular)
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            HStack(spacing: 6) {
+                Text("评论")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.white.opacity(0.07))
+                    )
+                    .fixedSize()
+
+                ZStack(alignment: .leading) {
+                    if commentDraft.isEmpty {
+                        Text("写评论追问或唤醒该子单…")
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .allowsHitTesting(false)
+                    }
+                    TextField("", text: $commentDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .focused($isCommentFocused)
+                        .onSubmit {
+                            submitComment()
+                        }
+                }
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+
+                if !trimmedComment.isEmpty {
+                    Button {
+                        submitComment()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(PulsePalette.sky)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .accessibilityLabel("发送评论")
+                }
+            }
+            .padding(.horizontal, 5)
+            .frame(minHeight: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(PulsePalette.matteTile)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+            )
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.clear)
+        .onChange(of: isCommentFocused) { _, focused in
+            store.setInlineInputActive(id: "remote-node-\(node.id)", active: focused)
+        }
+        .onDisappear {
+            store.setInlineInputActive(id: "remote-node-\(node.id)", active: false)
+        }
+    }
+
+    private func submitComment() {
+        let content = commentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { return }
+        let targetId = node.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetId.isEmpty else { return }
+        let savedDraft = content
+        commentDraft = ""
+        isCommentFocused = false
+        store.setInlineInputActive(id: "remote-node-\(node.id)", active: false)
+
+        store.postOrchestratorComment(
+            provider: resolvedProvider,
+            issueId: targetId,
+            cwd: workspace.cwd,
+            content: content,
+            attachments: [],
+            onResult: { ok in
+                guard !ok else { return }
+                if commentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    commentDraft = savedDraft
+                }
+                store.showToast("评论发送失败，草稿已保留")
+            }
+        )
+        store.showToast("已发送评论至 \(node.identifier.isEmpty ? "子单" : node.identifier) ✓")
+    }
+}
+
 /// 独立隔离的纵向滚动容器：
 /// 1. macOS 15+ 使用原生 `.onScrollGeometryChange(for: DrawerVerticalScrollEdgeState.self)`，
 ///    仅在「到达/离开顶部或底部」的布尔值翻转时更新状态，滚动过程中零 SwiftUI 重绘，保持原生 120Hz 丝滑度；
@@ -1713,6 +2214,7 @@ struct ExternalTaskRequirementStrip: View {
 private struct DrawerVerticalScrollContainer<Content: View>: View {
     let drawerWidth: CGFloat
     let hideBottomPill: Bool
+    let isAtMaxHeightCap: Bool
     @ViewBuilder let content: () -> Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1801,7 +2303,8 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
     }
 
     private var bottomFade: some View {
-        ZStack(alignment: .bottom) {
+        let showBottomCue = isAtMaxHeightCap && edgeState.canScrollDown
+        return ZStack(alignment: .bottom) {
             LinearGradient(
                 stops: [
                     .init(color: PulsePalette.island.opacity(0), location: 0),
@@ -1835,8 +2338,8 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
                 .padding(.bottom, 7)
             }
         }
-        .opacity(edgeState.canScrollDown ? 1 : 0)
-        .animation(reduceMotion ? nil : NotchMotion.hover, value: edgeState.canScrollDown)
+        .opacity(showBottomCue ? 1 : 0)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: showBottomCue)
         .allowsHitTesting(false)
     }
 }
@@ -1943,14 +2446,14 @@ struct IdleYushouStageCard: View {
                         .frame(width: 6, height: 6)
 
                     Text(title)
-                        .font(NotchTypography.rowPrimaryStrong)
+                        .font(NotchTypography.statusInline)
                         .foregroundStyle(PulsePalette.primaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
 
                 Text(subtitle)
-                    .font(NotchTypography.rowSecondaryRegular)
+                    .font(NotchTypography.metricMeta)
                     .lineSpacing(2)
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(2)
@@ -1968,7 +2471,7 @@ struct IdleYushouStageCard: View {
         .clipped()
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(PulsePalette.cardFill)
+                .fill(Color.clear)
         )
         .onChange(of: isVisible) { wasVisible, nowVisible in
             if !wasVisible && nowVisible {

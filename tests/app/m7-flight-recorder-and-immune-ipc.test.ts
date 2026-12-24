@@ -625,6 +625,7 @@ describe('M7 Stage 2 Track 2A: Flight Recorder, Immune IPC & CLI Diagnostics', (
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     const broadcastedSummary = await waitFor(() =>
@@ -717,6 +718,7 @@ describe('M7 Stage 2 Track 2A: Flight Recorder, Immune IPC & CLI Diagnostics', (
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
       shadow_evidence_tamper: 'shadow',
+      shadow_checklist_incomplete: 'shadow',
     });
     const loopRule = summary.rules.find((r) => r.ruleId === 'shadow_loop_breaker');
     expect(loopRule?.executionMode).toBe('soft_block');

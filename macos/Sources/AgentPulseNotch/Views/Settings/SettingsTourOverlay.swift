@@ -196,7 +196,7 @@ enum SettingsTourStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
         case .islandPlacement:
             return "多屏办公时可以在这里挑停靠屏幕、开全屏自动隐藏，并设置换窗提醒与离开电脑时的远程通知。"
         case .experienceWorkshop:
-            return "在「规则与清理」里管理已启用规则、清理长期未用项，并按需展开通用协作习惯与历史复盘。"
+            return "在「规则管理」里审核待确认建议并管理生效中规则，在「本机清理」中归档长期未用文件。"
         case .costAudit:
             return "展示近几天的缓存命中、真实省下的次数与耗时，并按会话复核压缩与开新窗建议的实际效果。"
         case .automationDaemon:

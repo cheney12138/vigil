@@ -84,7 +84,10 @@ export function auditLegacyActiveAssets(
       }
     }
 
-    if (asset.targetLayer === 'L3' && asset.manualAllowCount >= 2) {
+    const isConfirmAsset =
+      asset.assetId.includes('-confirm-') ||
+      asset.assetId.startsWith('skill-gate:');
+    if (asset.targetLayer === 'L3' && !isConfirmAsset && asset.manualAllowCount >= 2) {
       const total = Math.max(asset.triggerCount, asset.manualAllowCount);
       const allowRate = total > 0 ? asset.manualAllowCount / total : 0;
       if (allowRate > 0.30) {

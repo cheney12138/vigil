@@ -351,11 +351,11 @@ final class CostAuditProtocolTests: XCTestCase {
         )
 
         XCTAssertFalse(ManagedArtifactsView.isExecutableScriptArtifact(handbookItem))
-        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: handbookItem)?.title, "规范手册")
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: handbookItem)?.title, "托管手册")
         XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemById))
-        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemById)?.title, "快捷脚本")
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemById)?.title, "工作流 Skill")
         XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemByPath))
-        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemByPath)?.title, "快捷脚本")
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemByPath)?.title, "工作流 Skill")
     }
 
     func testDecodesGuardrailScorecardOpportunitiesAndSessionHygieneIdleMinutes() throws {
@@ -712,9 +712,9 @@ final class CostAuditProtocolTests: XCTestCase {
         XCTAssertEqual(activePresentation.cacheReuse.subtitle, "可优化 18.0k tok")
 
         XCTAssertEqual(activePresentation.contextSlimming.title, "常驻上下文瘦身")
-        XCTAssertEqual(activePresentation.contextSlimming.value, "已归档 4 项")
-        XCTAssertEqual(activePresentation.contextSlimming.tone, .positive)
-        XCTAssertEqual(activePresentation.contextSlimming.subtitle, "仍有 2 项闲置可清理")
+        XCTAssertEqual(activePresentation.contextSlimming.value, "已归档 4 份")
+        XCTAssertEqual(activePresentation.contextSlimming.tone, .warning)
+        XCTAssertEqual(activePresentation.contextSlimming.subtitle, "仍有 2 份闲置可清理")
 
         // 2. 0 拦截 + 有活跃护栏 + 低缓存命中 + 有僵尸技能可省
         let zeroCard = EfficiencyGuardScorecard()
@@ -740,7 +740,7 @@ final class CostAuditProtocolTests: XCTestCase {
         XCTAssertEqual(zombiePresentation.cacheReuse.subtitle, "近 14 天缓存稳定")
         XCTAssertEqual(zombiePresentation.contextSlimming.value, "可省 4.2k tok")
         XCTAssertEqual(zombiePresentation.contextSlimming.tone, .warning)
-        XCTAssertEqual(zombiePresentation.contextSlimming.subtitle, "发现 3 项闲置规则/技能")
+        XCTAssertEqual(zombiePresentation.contextSlimming.subtitle, "发现 3 份闲置文件")
 
         // 3. 状态精简 & 未扫描状态 & 无开启护栏
         let leanAblation = ContextAblationSnapshot(
@@ -772,5 +772,35 @@ final class CostAuditProtocolTests: XCTestCase {
         )
         XCTAssertEqual(nilAblationPresentation.contextSlimming.value, "待扫描")
         XCTAssertEqual(nilAblationPresentation.contextSlimming.subtitle, "扫描闲置规则与技能")
+    }
+
+    func testCostAuditDecodesOptionalExactActionableAndCacheCliffTokens() throws {
+        let totalsJson = """
+        {
+          "taskCount": 2,
+          "estimatedWastedBurnTokens": 50000,
+          "actionableWastedBurnTokens": 12000,
+          "cacheCliffBurnTokens": 38000
+        }
+        """
+        let decodedTotals = try JSONDecoder().decode(CostAuditTotals.self, from: Data(totalsJson.utf8))
+        XCTAssertEqual(decodedTotals.actionableWastedBurnTokens, 12000)
+        XCTAssertEqual(decodedTotals.cacheCliffBurnTokens, 38000)
+
+        let taskJson = """
+        {
+          "taskId": "task-exact-1",
+          "estimatedWastedBurnTokens": 10000,
+          "actionableWastedBurnTokens": 4000,
+          "cacheCliffBurnTokens": 6000
+        }
+        """
+        let decodedTask = try JSONDecoder().decode(TaskCostUnit.self, from: Data(taskJson.utf8))
+        XCTAssertEqual(decodedTask.actionableWastedBurnTokens, 4000)
+        XCTAssertEqual(decodedTask.cacheCliffBurnTokens, 6000)
+
+        let legacyTotals = try JSONDecoder().decode(CostAuditTotals.self, from: Data("{}".utf8))
+        XCTAssertNil(legacyTotals.actionableWastedBurnTokens)
+        XCTAssertNil(legacyTotals.cacheCliffBurnTokens)
     }
 }

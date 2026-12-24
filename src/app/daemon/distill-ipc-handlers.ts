@@ -66,6 +66,8 @@ export interface DistillIpcHandlersContext {
   readonly buildApprovalAuditSnapshot: () => ApprovalAuditSnapshot;
   readonly refreshManagedArtifacts: () => Promise<unknown>;
   readonly recomputeAllWorkspacePolicies: () => void;
+  readonly invalidateContextAblationCache?: () => void;
+  readonly scheduleContextAblationRefresh?: () => void;
   readonly onBeforeDistillScan?: () => Promise<void> | void;
   readonly executeSemanticJudgePass: (options?: {
     readonly force?: boolean;
@@ -269,6 +271,32 @@ export function createDistillIpcHandlers(ctx: DistillIpcHandlersContext): Distil
       void ctx.refreshManagedArtifacts().catch((error: unknown) => {
         ctx.log(`refreshManagedArtifacts after assetDecision failed: ${errorMessage(error)}`);
       });
+      if (decision.action === 'promote') {
+        if (decidedCandidate?.exportKind === 'l3_hook') {
+          try {
+            ctx.recomputeAllWorkspacePolicies();
+          } catch (error) {
+            ctx.log(`recomputeAllWorkspacePolicies after promote failed: ${errorMessage(error)}`);
+          }
+          try {
+            ctx.broadcastIpc({
+              type: 'approval_audit_update',
+              audit: ctx.buildApprovalAuditSnapshot(),
+              ...(result.message ? { lastRuleNotice: result.message } : {}),
+              ts: ctx.now(),
+            });
+          } catch (error) {
+            ctx.log(`approval_audit_update after promote failed: ${errorMessage(error)}`);
+          }
+        }
+        ctx.invalidateContextAblationCache?.();
+        ctx.scheduleContextAblationRefresh?.();
+        try {
+          ctx.broadcastProjectRetrospectiveSnapshot();
+        } catch (error) {
+          ctx.log(`retrospective broadcast after promote failed: ${errorMessage(error)}`);
+        }
+      }
     }
     return result;
   };
@@ -447,6 +475,9 @@ export function createDistillIpcHandlers(ctx: DistillIpcHandlersContext): Distil
           refreshObservability: true,
           restoredAssetId: req.assetId,
         });
+        if (!ctx.getAssetCandidatesCache().some((c) => c.id === req.assetId)) {
+          ctx.refreshAssetWorkbenchSnapshotCache();
+        }
         ctx.broadcastAssetCandidatesUpdate();
         if (!ctx.getAssetCandidatesCache().some((c) => c.id === req.assetId)) {
           const timer = setTimeout(() => {
@@ -457,6 +488,8 @@ export function createDistillIpcHandlers(ctx: DistillIpcHandlersContext): Distil
           timer.unref?.();
         }
         broadcastAssetMutationFollowups(res.message, 'distillDisableAsset');
+        ctx.invalidateContextAblationCache?.();
+        ctx.scheduleContextAblationRefresh?.();
         ctx.recomputeAllWorkspacePolicies();
         if (ctx.markAssetDisabledInRetrospectiveReports(req.assetId)) {
           ctx.broadcastProjectRetrospectiveSnapshot();

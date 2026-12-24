@@ -27,19 +27,20 @@ enum VigilSettingsTheme {
 
     static let pageTitle = Color.white.opacity(0.96)
     static let pageSubtitle = Color.white.opacity(0.58)
-    /// 克制内敛的 macOS 分组眉标亮度（绝不与卡片主标题 0.96 抢焦点）。
-    static let sectionTitle = Color.white.opacity(0.54)
-    /// 卡片内部子分组眉标（如「我们怎么发现的」「病灶因果清单」）。
-    static let subsectionTitle = Color.white.opacity(0.48)
+    /// 清晰明确的中文区块主标题亮度（高于卡片内行标题，避免主次倒挂）。
+    static let sectionTitle = Color.white.opacity(0.92)
+    /// 卡片内部子分组与小字段眉标（保持 >=4.5:1 清晰可读但不抢主标题焦点）。
+    static let subsectionTitle = Color.white.opacity(0.58)
     /// 卡片唯一第一焦点标题亮度。
     static let cardTitle = Color.white.opacity(0.96)
-    static let rowTitle = Color.white.opacity(0.92)
+    /// 卡片内设置行标题亮度（略低于区块标题 0.92，形成清晰阶梯）。
+    static let rowTitle = Color.white.opacity(0.86)
     /// 折叠子行 / 从属条目标题亮度。
-    static let rowTitleMuted = Color.white.opacity(0.80)
+    static let rowTitleMuted = Color.white.opacity(0.76)
     /// 卡片核心副标题/痛点句（克制高于普通描述，严禁 >0.75 反超标题/分组头）。
     static let bodyEmphasis = Color.white.opacity(0.72)
-    static let rowDescription = Color.white.opacity(0.60)
-    static let metaText = Color.white.opacity(0.54)
+    static let rowDescription = Color.white.opacity(0.58)
+    static let metaText = Color.white.opacity(0.50)
     /// 规则列表行内正则的退后亮度（保留可核对性，但不与人话标题/标签抢焦点）。
     static let regexText = Color.white.opacity(0.48)
 
@@ -128,8 +129,8 @@ enum VigilSettingsTypography {
     static let cardTitle = Font.system(size: 15, weight: .semibold)
     static let rowTitle = Font.system(size: 13, weight: .medium)
     static let rowTitleStrong = Font.system(size: 13, weight: .semibold)
-    /// macOS 分组结构眉标：12pt .semibold + 0.54 alpha + 上大下小留白（28/8）。
-    static let sectionTitle = Font.system(size: 12, weight: .semibold)
+    /// 中文分组主标题：14pt .semibold + 0.92 亮白 + 上大下小留白（28/10），明确压住 13pt 行标题。
+    static let sectionTitle = Font.system(size: 14, weight: .semibold)
     static let subsectionTitle = Font.system(size: 11, weight: .semibold)
     static let body = Font.system(size: 12, weight: .regular)
     static let bodyEmphasis = Font.system(size: 12, weight: .regular)
@@ -240,8 +241,8 @@ struct VigilSettingsSection<Content: View>: View {
             Text(title)
                 .font(VigilSettingsTypography.sectionTitle)
                 .foregroundStyle(VigilSettingsTheme.sectionTitle)
-                .padding(.top, isFirst ? 16 : 28)
-                .padding(.bottom, 8)
+                .padding(.top, isFirst ? 20 : 28)
+                .padding(.bottom, 10)
                 .padding(.horizontal, 2)
 
             VStack(spacing: 0) {
@@ -252,7 +253,6 @@ struct VigilSettingsSection<Content: View>: View {
                 RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
                     .fill(VigilSettingsTheme.groupBackground)
             )
-            .clipShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
                     .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
@@ -274,7 +274,6 @@ struct VigilCollapsibleSection<Content: View>: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var internalExpanded: Bool
-    @State private var isHovered: Bool = false
 
     init(
         _ title: String,
@@ -345,48 +344,15 @@ struct VigilCollapsibleSection<Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(spacing: 0) {
-                Button(action: toggleExpanded) {
-                    HStack(alignment: .center, spacing: 8) {
-                        Image(systemName: "chevron.right")
-                            .font(VigilSettingsTypography.captionStrong)
-                            .foregroundStyle(Color.white.opacity(isHovered || effectiveExpanded ? 0.78 : 0.46))
-                            .frame(width: 12, height: 12)
-                            .rotationEffect(.degrees(effectiveExpanded ? 90 : 0))
-                            .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: effectiveExpanded)
-
-                        Text(title)
-                            .font(VigilSettingsTypography.rowTitle)
-                            .foregroundStyle(effectiveExpanded ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowTitleMuted)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 8)
-
-                        if let trimmedSummary {
-                            Text(trimmedSummary)
-                                .font(VigilSettingsTypography.caption)
-                                .foregroundStyle(VigilSettingsTheme.metaText)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-
-                        if let trimmedBadge {
-                            VigilSoftTag(title: trimmedBadge, tint: badgeTint)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                    .background(Color.white.opacity(isHovered ? 0.035 : 0.0))
-                    .contentShape(Rectangle())
-                    .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
-                .onHover { isHovered = $0 }
-                .accessibilityElement(children: .combine)
-                .accessibilityValue(effectiveExpanded ? "已展开" : "已收起")
-                .accessibilityAddTraits(.isButton)
+                VigilCollapsibleHeaderButton(
+                    title: title,
+                    summary: trimmedSummary,
+                    badge: trimmedBadge,
+                    badgeTint: badgeTint,
+                    isExpanded: effectiveExpanded,
+                    reduceMotion: reduceMotion,
+                    action: toggleExpanded
+                )
 
                 if effectiveExpanded {
                     VigilSettingsDivider()
@@ -401,13 +367,106 @@ struct VigilCollapsibleSection<Content: View>: View {
                 RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
                     .fill(VigilSettingsTheme.groupBackground)
             )
-            .clipShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: VigilSettingsRadius.card, style: .continuous)
                     .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
             )
         }
-        .padding(.top, topPadding ?? (isFirst ? 14 : 18))
+        .padding(.top, topPadding ?? (isFirst ? 16 : 20))
+    }
+}
+
+/// 隔离折叠区标题栏悬停状态，避免鼠标划过已展开区标题时重绘大体积 `content()`。
+private struct VigilCollapsibleHeaderButton: View {
+    let title: String
+    let summary: String?
+    let badge: String?
+    let badgeTint: Color
+    let isExpanded: Bool
+    let reduceMotion: Bool
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(title)
+                        .font(VigilSettingsTypography.sectionTitle)
+                        .foregroundStyle(VigilSettingsTheme.sectionTitle)
+                        .lineLimit(1)
+
+                    if let badge {
+                        VigilSoftTag(title: badge, tint: badgeTint, fillOpacity: 0.14)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if !isExpanded, let summary {
+                    Text(summary)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isExpanded)
+                    .foregroundStyle(
+                        isExpanded
+                            ? Color.white.opacity(isHovered ? 0.90 : 0.66)
+                            : Color.white.opacity(isHovered ? 0.96 : 0.78)
+                    )
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(
+                                Color.white.opacity(
+                                    isExpanded
+                                        ? (isHovered ? 0.08 : 0.04)
+                                        : (isHovered ? 0.12 : 0.065)
+                                )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                    .stroke(
+                                        Color.white.opacity(
+                                            isExpanded
+                                                ? (isHovered ? 0.15 : 0.07)
+                                                : (isHovered ? 0.20 : 0.10)
+                                        ),
+                                        lineWidth: 1
+                                    )
+                            )
+                    )
+                    .fixedSize()
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: VigilSettingsRadius.card,
+                    bottomLeadingRadius: isExpanded ? 0 : VigilSettingsRadius.card,
+                    bottomTrailingRadius: isExpanded ? 0 : VigilSettingsRadius.card,
+                    topTrailingRadius: VigilSettingsRadius.card,
+                    style: .continuous
+                )
+                .fill(Color.white.opacity(isHovered ? 0.04 : 0.0))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { isHovered = $0 }
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(isExpanded ? "已展开" : "已收起")
+        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -924,13 +983,14 @@ struct VigilActionButton: View {
     var tone: VigilButtonTone = .neutral
     var compact: Bool = false
     var iconRotationDegrees: Double = 0
+    var hoverEnabled: Bool = true
     let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
-        Button(action: action) {
+        let baseButton = Button(action: action) {
             HStack(spacing: compact ? 4 : 6) {
                 if let icon {
                     Image(systemName: icon)
@@ -957,10 +1017,14 @@ struct VigilActionButton: View {
         .fixedSize(horizontal: true, vertical: false)
         .focusable(false)
         .focusEffectDisabled()
-        .onHover { hovering in
-            isHovered = hovering
+
+        if hoverEnabled {
+            baseButton.onHover { hovering in
+                isHovered = hovering
+            }
+        } else {
+            baseButton
         }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 
     private var foregroundColor: Color {
@@ -1188,6 +1252,7 @@ struct VigilFilterPill: View {
     let title: String
     var count: Int? = nil
     var dotColor: Color? = nil
+    var icon: String? = nil
     let isSelected: Bool
     let action: () -> Void
 
@@ -1201,6 +1266,10 @@ struct VigilFilterPill: View {
                     Circle()
                         .fill(dotColor.opacity(isSelected ? 1.0 : 0.72))
                         .frame(width: 6, height: 6)
+                } else if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(Color.white.opacity(isSelected ? 0.88 : 0.50))
                 }
                 Text(title)
                     .font(isSelected ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.captionMedium)
@@ -1234,7 +1303,6 @@ struct VigilFilterPill: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 
@@ -1275,7 +1343,6 @@ struct VigilGhostLinkButton: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
     }
 }
 

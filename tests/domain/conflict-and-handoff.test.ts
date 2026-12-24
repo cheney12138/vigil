@@ -442,6 +442,44 @@ describe('detectFileConflicts & buildFileConflictGuardrail', () => {
       },
     ]);
   });
+
+  it('并发写入同一 .json / .yml 数据或配置文件时仍触发 file_conflict，不豁免数据撞车', () => {
+    const conflicts = detectFileConflicts(
+      [
+        {
+          sessionId: 'w-1',
+          label: 'Worker A',
+          isRunning: true,
+          mutatedFiles: ['flow_save_input.json', 'config/application.yml', 'README.md'],
+        },
+        {
+          sessionId: 'w-2',
+          label: 'Worker B',
+          isRunning: true,
+          mutatedFiles: ['./flow_save_input.json', 'config/application.yml', 'package-lock.json'],
+        },
+      ],
+      '/work/repo',
+    );
+
+    expect(conflicts).toEqual([
+      {
+        filePath: 'config/application.yml',
+        fileName: 'application.yml',
+        sessionIds: ['w-1', 'w-2'],
+        agentLabels: ['Worker A', 'Worker B'],
+      },
+      {
+        filePath: 'flow_save_input.json',
+        fileName: 'flow_save_input.json',
+        sessionIds: ['w-1', 'w-2'],
+        agentLabels: ['Worker A', 'Worker B'],
+      },
+    ]);
+    const guardrail = buildFileConflictGuardrail(conflicts);
+    expect(guardrail?.code).toBe('file_conflict');
+    expect(guardrail?.severity).toBe('red');
+  });
 });
 
 describe('buildWaveHandoffSummary', () => {
@@ -688,5 +726,34 @@ describe('buildWaveHandoffSummary', () => {
     expect(fallbackMd).toContain('- **来源会话**：Codex\n');
     expect(fallbackMd).not.toContain('Session ID');
     expect(fallbackMd).toContain('- **会话路径**：`/Users/dev/.codex/sessions/rollout-1.jsonl`');
+  });
+
+  it('仅数据/文档改动的 read_only 波次渲染 📄 仅数据/文档改动（无需编译验证），绝不印出未跑测试警告', () => {
+    const dataOnlyWave = makeWave({
+      evidenceLevel: 'static_only',
+      deliveryReceipt: {
+        verdict: 'read_only',
+        summary: '改 1 数据/文档 · 无需编译验证',
+        mutatedSourceFiles: 0,
+        mutatedNonCodeFiles: 1,
+        verificationScope: 'none',
+      },
+      codeChanges: [
+        {
+          path: 'flow_save_input.json',
+          addedLines: 20,
+          removedLines: 0,
+          symbols: [],
+          editCount: 1,
+          fileCategory: 'data_or_doc',
+        },
+      ],
+      touchedFiles: ['flow_save_input.json'],
+    });
+
+    const md = buildWaveHandoffSummary(dataOnlyWave)!;
+    expect(md).toContain('📄 仅数据/文档改动（无需编译验证）');
+    expect(md).toContain('`flow_save_input.json` (+20)');
+    expect(md).not.toContain('⚠️ 改动后未跑测试');
   });
 });

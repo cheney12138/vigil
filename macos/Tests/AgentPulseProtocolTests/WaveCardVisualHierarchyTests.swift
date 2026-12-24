@@ -63,7 +63,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
 
     // MARK: - 2. 头部大标题解析（去除普通会话用户输入割裂）
 
-    func testResolveHeaderHeadlineReturnsNilForInteractiveSessionAndDeduplicatesMulticaIssue() throws {
+    func testResolveHeaderHeadlineAlwaysReturnsNilAndContextLineDeduplicates() throws {
         let interactiveWave = try decodeWave("""
         {
           "id": "w-chat",
@@ -75,6 +75,13 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
         """)
         XCTAssertNil(WaveCard.resolveHeaderHeadline(for: interactiveWave, bannerTitle: nil))
         XCTAssertNil(WaveCard.resolveHeaderHeadline(for: interactiveWave, bannerTitle: "其他横幅"))
+        XCTAssertNil(
+            WaveCard.resolveCompactExternalTaskContextLine(
+                for: interactiveWave,
+                bannerIdentifier: nil,
+                bannerTitle: nil
+            )
+        )
 
         let multicaWave = try decodeWave("""
         {
@@ -84,21 +91,51 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
           "isRunning": true,
           "multicaIssue": {
             "issueId": "iss-42",
-            "identifier": "VIG-42",
-            "title": "优化灵动岛 WaveCard 视觉层级"
+            "identifier": "TRA-2165",
+            "title": "执行：订详页车站卡加打车入口 (train-active + train_mrn_app_orderdetail)"
           }
         }
         """)
-        XCTAssertEqual(
-            WaveCard.resolveHeaderHeadline(for: multicaWave, bannerTitle: nil),
-            "优化灵动岛 WaveCard 视觉层级"
+        // 统一头部：外部任务卡也不再显示 14.5pt 双行大字报标题。
+        XCTAssertNil(WaveCard.resolveHeaderHeadline(for: multicaWave, bannerTitle: nil))
+        XCTAssertNil(WaveCard.resolveHeaderHeadline(for: multicaWave, bannerTitle: "另一个需求"))
+        XCTAssertNil(
+            WaveCard.resolveHeaderHeadline(
+                for: multicaWave,
+                bannerTitle: "执行：订详页车站卡加打车入口 (train-active + train_mrn_app_orderdetail)"
+            )
         )
-        XCTAssertEqual(
-            WaveCard.resolveHeaderHeadline(for: multicaWave, bannerTitle: "另一个需求"),
-            "优化灵动岛 WaveCard 视觉层级"
+
+        // 顶部已选中同编号子单或标题重复时，不渲染多余上下文行；「全部」视图下展示清理后的 11pt 单行归属。
+        XCTAssertNil(
+            WaveCard.resolveCompactExternalTaskContextLine(
+                for: multicaWave,
+                bannerIdentifier: "tra-2165 ",
+                bannerTitle: nil
+            )
         )
         XCTAssertNil(
-            WaveCard.resolveHeaderHeadline(for: multicaWave, bannerTitle: "  优化灵动岛 wavecard 视觉层级 ")
+            WaveCard.resolveCompactExternalTaskContextLine(
+                for: multicaWave,
+                bannerIdentifier: nil,
+                bannerTitle: "  执行：订详页车站卡加打车入口 (train-active + train_mrn_app_orderdetail) "
+            )
+        )
+        XCTAssertEqual(
+            WaveCard.resolveCompactExternalTaskContextLine(
+                for: multicaWave,
+                bannerIdentifier: nil,
+                bannerTitle: nil
+            ),
+            "TRA-2165 · 订详页车站卡加打车入口"
+        )
+        XCTAssertEqual(
+            WaveCard.resolveCompactExternalTaskContextLine(
+                for: multicaWave,
+                bannerIdentifier: "TRA-9999",
+                bannerTitle: "另一个需求"
+            ),
+            "TRA-2165 · 订详页车站卡加打车入口"
         )
 
         let emptyMulticaTitleWave = try decodeWave("""
@@ -115,68 +152,84 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
         }
         """)
         XCTAssertNil(WaveCard.resolveHeaderHeadline(for: emptyMulticaTitleWave, bannerTitle: nil))
+        XCTAssertEqual(
+            WaveCard.resolveCompactExternalTaskContextLine(
+                for: emptyMulticaTitleWave,
+                bannerIdentifier: nil,
+                bannerTitle: nil
+            ),
+            "VIG-43"
+        )
     }
 
-    // MARK: - 3. 常驻心电图与已实测通过静态波形模式
+    @MainActor
+    func testSettledHeadlessWaveWithDeliveryReceiptEmbedsCleanlyWithoutBillboard() throws {
+        let store = makeIsolatedStore()
+        store.setExpanded(true)
 
-    func testWaveInlinePulseMonitorResolvesVerifiedDeliveryReceiptAsStaticIdleVerified() throws {
-        let verifiedByReceiptWave = try decodeWave("""
+        let settledHeadlessWave = try decodeWave("""
         {
-          "id": "w-receipt-verified",
+          "id": "w-headless-settled",
           "mode": "single_turn",
           "isRunning": false,
-          "health": "healthy",
-          "evidenceLevel": "runtime_probed",
+          "executionSurface": "headless_orchestrated",
+          "durationSeconds": 89,
+          "evidenceLevel": "verified_pass",
           "deliveryReceipt": {
             "verdict": "verified_pass",
-            "summary": "swift test 全量通过",
-            "mutatedSourceFiles": 3
+            "summary": "改 6 源码 · tsc 通过",
+            "mutatedSourceFiles": 6,
+            "verifyCommands": ["tsc --noEmit"]
+          },
+          "multicaIssue": {
+            "issueId": "iss-2165",
+            "identifier": "TRA-2165",
+            "title": "执行：订详页车站卡加打车入口 (train-active + train_mrn_app_orderdetail)",
+            "triggerLabel": "由新评论触发",
+            "targetRepo": "train-active"
           }
         }
         """)
 
-        let mode = WaveInlinePulseMonitorView.resolveMode(
-            wave: verifiedByReceiptWave,
-            hasPendingInteraction: false,
-            isAlert: false
+        XCTAssertNil(
+            WaveCard.resolveHeaderHeadline(
+                for: settledHeadlessWave,
+                bannerTitle: "执行：订详页车站卡加打车入口 (train-active + train_mrn_app_orderdetail)"
+            )
         )
-        XCTAssertEqual(mode, .idle(verified: true))
-        XCTAssertEqual(mode.statusLabel, "已实测通过 · 当前平稳待命")
-        XCTAssertFalse(
-            WaveInlinePulseMonitorView.shouldAnimate(
-                wave: verifiedByReceiptWave,
-                hasPendingInteraction: false,
-                mode: mode,
-                reduceMotion: false,
-                isPaused: false
+        XCTAssertTrue(
+            WaveCard.hasSettledDeliveryReceipt(
+                for: settledHeadlessWave,
+                kind: WaveCard.resolveStatusKind(for: settledHeadlessWave),
+                activeDeliveryReceipt: settledHeadlessWave.deliveryReceipt,
+                trimmedHandoffSummary: nil,
+                hasVisibleCheckpointAction: false
             )
         )
 
-        let unverifiedIdleWave = try decodeWave("""
-        {
-          "id": "w-idle-plain",
-          "mode": "single_turn",
-          "isRunning": false,
-          "health": "healthy",
-          "evidenceLevel": "runtime_probed"
-        }
-        """)
-        let plainMode = WaveInlinePulseMonitorView.resolveMode(
-            wave: unverifiedIdleWave,
-            hasPendingInteraction: false,
-            isAlert: false
+        let cardWithBanner = WaveCard(
+            store: store,
+            wave: settledHeadlessWave,
+            isFocusCard: true,
+            externalTaskBannerIdentifier: "TRA-2165",
+            externalTaskBannerTitle: "执行：订详页车站卡加打车入口 (train-active + train_mrn_app_orderdetail)",
+            hasExternalTaskRequirementRail: true
         )
-        XCTAssertEqual(plainMode, .idle(verified: false))
-        XCTAssertEqual(plainMode.statusLabel, "当前平稳待命")
+        .frame(width: 580)
+        .environment(\.colorScheme, .dark)
 
-        // 任务结束且无待确认时隐藏静态平线；运行中或待确认时仅在开关开启时展示活体动态心电图
-        XCTAssertFalse(WaveCard.shouldShowInlinePulseMonitor(isRunning: false, isWaitingUser: false))
-        XCTAssertTrue(WaveCard.shouldShowInlinePulseMonitor(isRunning: true, isWaitingUser: false))
-        XCTAssertTrue(WaveCard.shouldShowInlinePulseMonitor(isRunning: false, isWaitingUser: true))
-        XCTAssertFalse(WaveCard.shouldShowInlinePulseMonitor(isRunning: true, isWaitingUser: false, isEnabled: false))
-        XCTAssertFalse(WaveCard.shouldShowInlinePulseMonitor(isRunning: false, isWaitingUser: true, isEnabled: false))
+        let host = NSHostingView(rootView: cardWithBanner)
+        host.frame = NSRect(x: 0, y: 0, width: 580, height: 320)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 580)
+        // 无大字报双行标题 + 内嵌交付回执时，头部紧凑（远小于旧版双行大字报 + 独立回执框堆叠）。
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+        XCTAssertLessThan(host.fittingSize.height, 200)
+    }
 
-        // 关闭示波时常规运行态提供简洁短标签，异常态与已结束态不重复补标签
+    // MARK: - 3. 常规运行态简洁状态标签
+
+    func testCompactLiveStatusLabelCoversActiveStatesAndSkipsTerminalAndAlertStates() {
         XCTAssertEqual(WaveCard.compactLiveStatusLabel(for: .executingTool), "执行工具")
         XCTAssertEqual(WaveCard.compactLiveStatusLabel(for: .thinking), "思考中")
         XCTAssertEqual(WaveCard.compactLiveStatusLabel(for: .running), "进行中")
@@ -186,8 +239,8 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
     }
 
     @MainActor
-    func testShowInlinePulseMonitorPreferenceDefaultsOffPersistsAndResets() throws {
-        let suiteName = "WaveCardVisualHierarchyTests.pulseMonitor.\(UUID().uuidString)"
+    func testSessionTokenUsageMigrationDefaultsOffPreservesOptInAndWaveCardRendersOffscreen() throws {
+        let suiteName = "WaveCardVisualHierarchyTests.cardDisplay.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
 
@@ -195,23 +248,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
             socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
             userDefaults: defaults
         )
-        XCTAssertFalse(store.showInlinePulseMonitor)
-
-        store.setShowInlinePulseMonitor(true)
-        XCTAssertTrue(store.showInlinePulseMonitor)
-
-        let reloaded = PulseStore(
-            socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
-            userDefaults: defaults
-        )
-        XCTAssertTrue(reloaded.showInlinePulseMonitor)
-
-        reloaded.setShowInlinePulseMonitor(false)
-        XCTAssertFalse(reloaded.showInlinePulseMonitor)
-
-        reloaded.setShowInlinePulseMonitor(true)
-        reloaded.resetPreferencesToDefaults()
-        XCTAssertFalse(reloaded.showInlinePulseMonitor)
+        store.setExpanded(true)
 
         let runningWave = try decodeWave("""
         {
@@ -227,38 +264,33 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
           ]
         }
         """)
-        reloaded.setExpanded(true)
-        let card = WaveCard(store: reloaded, wave: runningWave, isFocusCard: true)
+        let card = WaveCard(store: store, wave: runningWave, isFocusCard: true)
             .frame(width: 480)
         let renderer = ImageRenderer(content: card)
         renderer.scale = 2.0
         XCTAssertNotNil(renderer.nsImage)
 
-        // 存量用户一次性迁移：即使旧配置里开启过示波或 Token 消耗，升级首次启动也会默认关闭；
+        // 存量用户一次性迁移：即使旧配置里开启过 Token 消耗，升级首次启动也会默认关闭；
         // 之后用户手动重新开启则持久化保留。
         let legacySuite = "WaveCardVisualHierarchyTests.legacyMigration.\(UUID().uuidString)"
         let legacyDefaults = UserDefaults(suiteName: legacySuite)!
         legacyDefaults.removePersistentDomain(forName: legacySuite)
         legacyDefaults.set(true, forKey: VigilPreferenceKeys.showSessionTokenUsage)
-        legacyDefaults.set(true, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
 
         let migratedStore = PulseStore(
             socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
             userDefaults: legacyDefaults
         )
         XCTAssertFalse(migratedStore.showSessionTokenUsage)
-        XCTAssertFalse(migratedStore.showInlinePulseMonitor)
         XCTAssertTrue(legacyDefaults.bool(forKey: VigilPreferenceKeys.migratedCardDisplayOptionalMetricsOffV1))
 
         migratedStore.setShowSessionTokenUsage(true)
-        migratedStore.setShowInlinePulseMonitor(true)
 
         let afterOptInStore = PulseStore(
             socketPath: "/tmp/vigil-test-\(UUID().uuidString).sock",
             userDefaults: legacyDefaults
         )
         XCTAssertTrue(afterOptInStore.showSessionTokenUsage)
-        XCTAssertTrue(afterOptInStore.showInlinePulseMonitor)
     }
 
     // MARK: - 4. 离屏 ImageRenderer 渲染验收
@@ -303,7 +335,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
           "codeChanges": [
             { "path": "macos/Sources/AgentPulseNotch/Views/WaveSubsections.swift", "addedLines": 140, "removedLines": 62, "symbols": ["WaveDisclosureCard", "WaveSubDisclosureBar"] },
             { "path": "macos/Sources/AgentPulseNotch/Views/WaveCardView.swift", "addedLines": 28, "removedLines": 19, "symbols": ["resolveHeaderHeadline", "statusChip"] },
-            { "path": "macos/Sources/AgentPulseNotch/Views/VigilPulseMonitorView.swift", "addedLines": 45, "removedLines": 8, "symbols": ["drawVerifiedRestingEcgTrace"] },
+            { "path": "macos/Sources/AgentPulseNotch/Views/DrawerSharedComponents.swift", "addedLines": 45, "removedLines": 8, "symbols": ["BreathingDot"] },
             { "path": "macos/Tests/AgentPulseProtocolTests/WaveCardVisualHierarchyTests.swift", "addedLines": 180, "removedLines": 0, "symbols": ["WaveCardVisualHierarchyTests"] }
           ],
           "silentRisk": {
@@ -319,7 +351,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
               {
                 "code": "unverified_source_mutation",
                 "severity": "low",
-                "filePath": "macos/Sources/AgentPulseNotch/Views/VigilPulseMonitorView.swift",
+                "filePath": "macos/Sources/AgentPulseNotch/Views/DrawerSharedComponents.swift",
                 "line": 420,
                 "label": "改动后未跑测试",
                 "detail": "新增静态心电图绘制分支"
@@ -1037,7 +1069,6 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
         let relativePaths = [
             "Sources/AgentPulseNotch/Views/WaveSubsections.swift",
             "Sources/AgentPulseNotch/Views/WaveCardView.swift",
-            "Sources/AgentPulseNotch/Views/VigilPulseMonitorView.swift",
             "Sources/AgentPulseNotch/Views/DrawerSharedComponents.swift",
             "Sources/AgentPulseNotch/Views/NotchRootView.swift",
             "Sources/AgentPulseNotch/Views/ExpandedDrawerView.swift",
@@ -1372,10 +1403,12 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
         }
         """)
 
-        // 移除旁路 AI 解读后，已结束波次或不支持实时干预的波次应隐藏 `···`；仅运行中且支持干预时展示
+        // 4 段式架构已移除头部 `···` 盲盒；插话/暂停入口统一沉到底部 Zone 4 固定交互槽
         XCTAssertFalse(WaveCard.shouldShowMoreActionsTrigger(for: settledWithAction))
         XCTAssertFalse(WaveCard.shouldShowMoreActionsTrigger(for: runningNonSteerable))
-        XCTAssertTrue(WaveCard.shouldShowMoreActionsTrigger(for: runningSteerable))
+        XCTAssertFalse(WaveCard.shouldShowMoreActionsTrigger(for: runningSteerable))
+        XCTAssertTrue(WaveCard.shouldShowBottomCommandDock(for: runningSteerable))
+        XCTAssertFalse(WaveCard.shouldShowBottomCommandDock(for: runningNonSteerable))
     }
 
     @MainActor
@@ -1443,5 +1476,82 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
             ),
             "当前工作区无有效代码差异（改动可能已还原）"
         )
+    }
+
+    // MARK: - Topology Drilldown Push/Pop Transition
+
+    @MainActor
+    func testTopologyDrilldownUsesZStackDirectionalSlideTransitionAndRendersCleanly() throws {
+        XCTAssertEqual(WaveCard.topologyDrilldownPushOffset, 32)
+        XCTAssertEqual(WaveCard.topologyMainCardPushOffset, -24)
+        XCTAssertEqual(WaveCard.topologyDrilldownExitDuration, 0.14)
+        XCTAssertEqual(WaveCard.topologyMainCardExitDuration, 0.12)
+
+        // Ensure both standard and reduce-motion transition builders construct cleanly.
+        _ = WaveCard.topologyDrilldownTransition(reduceMotion: false)
+        _ = WaveCard.topologyDrilldownTransition(reduceMotion: true)
+        _ = WaveCard.topologyMainCardTransition(reduceMotion: false)
+        _ = WaveCard.topologyMainCardTransition(reduceMotion: true)
+
+        let sourceURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/WaveCardView.swift")
+        let source = try String(contentsOf: sourceURL, encoding: .utf8)
+
+        XCTAssertTrue(
+            source.contains("let cardSurface = ZStack(alignment: .top) {"),
+            "Topology drilldown switch must use ZStack(alignment: .top) to avoid vertical height doubling"
+        )
+        XCTAssertTrue(
+            source.contains(".transition(Self.topologyDrilldownTransition(reduceMotion: reduceMotion))"),
+            "Drilldown view must use directional push/pop transition"
+        )
+        XCTAssertTrue(
+            source.contains(".transition(Self.topologyMainCardTransition(reduceMotion: reduceMotion))"),
+            "Main card must use counter-directional push/pop transition"
+        )
+        XCTAssertTrue(
+            source.contains("private struct HorizontalSlideOpacityModifier: ViewModifier"),
+            "WaveCardView must define HorizontalSlideOpacityModifier"
+        )
+
+        let store = makeIsolatedStore()
+        store.setExpanded(true)
+        let waveWithTopology = try decodeWave("""
+        {
+          "id": "w-topo-slide",
+          "mode": "parallel_wave",
+          "isRunning": true,
+          "topology": {
+            "rootId": "root",
+            "nodes": [
+              {
+                "id": "root",
+                "label": "Coordinator",
+                "role": "coordinator",
+                "state": "running",
+                "children": ["child-1"]
+              },
+              {
+                "id": "child-1",
+                "parentId": "root",
+                "label": "Worker",
+                "role": "subagent",
+                "state": "running",
+                "children": []
+              }
+            ],
+            "edges": [
+              { "from": "root", "to": "child-1", "kind": "spawn" }
+            ]
+          }
+        }
+        """)
+        let card = WaveCard(store: store, wave: waveWithTopology, isFocusCard: true)
+        let host = NSHostingView(rootView: card.frame(width: 440))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
     }
 }

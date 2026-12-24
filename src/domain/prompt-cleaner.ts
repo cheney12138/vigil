@@ -282,6 +282,8 @@ function isEnglishSystemPrompt(text: string): boolean {
   }
   return (
     /\b(?:Task|Tasks|Rules|Deliverables|Constraints|Goal)\b\s*[:：]/iu.test(text) ||
+    /^#{1,6}[ \t]*(?:Context|References?|Background|Done Condition)\b/imu.test(text) ||
+    /\bread_board\s*\{/iu.test(text) ||
     /【[^】]+】/u.test(text) ||
     text.length > 600
   );
@@ -297,6 +299,38 @@ function looksLikeEnglishFraming(paragraph: string): boolean {
   );
 }
 
+/** 剥离块首的样板 Markdown 标题行（如 `## Context & References`）与内部 Swarm board 指令。 */
+function stripLeadingBoilerplateAndDirectives(text: string): string {
+  const lines = text.split('\n');
+  let start = 0;
+  while (start < lines.length) {
+    const rawLine = lines[start] ?? '';
+    const trimmedLine = rawLine.trim();
+    if (trimmedLine.length === 0 || SWARM_BOARD_HEADING_LINE_PATTERN.test(trimmedLine)) {
+      start += 1;
+      continue;
+    }
+    const afterDirective = trimmedLine.replace(SWARM_BOARD_DIRECTIVE_LEAD_PATTERN, '').trim();
+    if (afterDirective.length !== trimmedLine.length) {
+      if (afterDirective.length === 0) {
+        start += 1;
+        continue;
+      }
+      lines[start] = afterDirective;
+    }
+    break;
+  }
+  return lines.slice(start).join('\n').trim();
+}
+
+/** 清理残留的内部 `read_board{...}` 工具调用语法；若整段只有 board 指令则只去掉引导前缀。 */
+function stripSwarmBoardSyntax(text: string): string {
+  let out = text.replace(SWARM_BOARD_TOOL_SYNTAX_PATTERN, '');
+  out = out.replace(SWARM_BOARD_DIRECTIVE_FOR_PREFIX_PATTERN, '');
+  out = out.replace(/[ \t]{2,}/gu, ' ').trim();
+  return out;
+}
+
 function stripEnglishFraming(text: string): string {
   const blocks = text.split(/\n[ \t]*\n/u);
   const kept: string[] = [];
@@ -307,8 +341,12 @@ function stripEnglishFraming(text: string): string {
       if (trimmed.length === 0 || looksLikeEnglishFraming(trimmed)) {
         continue;
       }
+      const cleanedLead = stripLeadingBoilerplateAndDirectives(trimmed);
+      if (cleanedLead.length === 0 || looksLikeEnglishFraming(cleanedLead)) {
+        continue;
+      }
       started = true;
-      kept.push(trimmed);
+      kept.push(cleanedLead);
       continue;
     }
     kept.push(trimmed);
@@ -344,6 +382,14 @@ function stripSystemFraming(raw: string): string {
       body = stripEnglishFraming(body);
     }
   }
+  const strippedLeadBoilerplate = stripLeadingBoilerplateAndDirectives(body);
+  if (strippedLeadBoilerplate.length > 0) {
+    body = strippedLeadBoilerplate;
+  } else if (/\bread_board\s*\{/iu.test(body) || SWARM_BOARD_HEADING_LINE_PATTERN.test(body.split('\n')[0]?.trim() ?? '')) {
+    const lines = body.split('\n').filter((line) => !SWARM_BOARD_HEADING_LINE_PATTERN.test(line.trim()));
+    body = stripSwarmBoardSyntax(lines.join('\n'));
+  }
+  body = body.replace(SWARM_BOARD_TOOL_SYNTAX_PATTERN, '').replace(/[ \t]{2,}/gu, ' ').trim();
   for (const marker of TASK_MARKERS) {
     const match = marker.exec(body);
     if (match !== null && match.index <= 4) {
@@ -415,7 +461,15 @@ function extractLocationRoleCore(text: string): string | undefined {
 const ENGLISH_SYSTEM_LEAD_PATTERN =
   /^(?:#+\s*)?(?:You are|You're|Your (?:task|role|job|mission) is|Act as)\b/iu;
 const BOILERPLATE_HEADING_PATTERN =
-  /^(?:rules?|constraints?|redlines?|strict file ownership(?:\s*&\s*redlines)?|deliverables?|notes?|verification|tests?|files?|context|background|instructions?|output|typescript standards|hexagonal architecture redline)\b/iu;
+  /^(?:rules?|constraints?|redlines?|strict file ownership(?:\s*(?:&|and)\s*redlines)?|architecture redlines?|deliverables?|notes?|verification(?:\s+before\s+reporting)?|efficiency tips|done condition|tests?|files?|context(?:\s*(?:&|and|\/)\s*(?:references?|background|problem|scope))?|references?|background|instructions?|output|typescript standards|hexagonal architecture redline)\b/iu;
+const SWARM_BOARD_HEADING_LINE_PATTERN =
+  /^#{1,6}[ \t]*(?:context(?:\s*(?:&|and|\/)\s*(?:references?|background|problem|scope))?|references?|background|notes?|overview|strict file ownership(?:\s*(?:&|and)\s*redlines)?|architecture redlines?|redlines?|verification(?:\s+before\s+reporting)?|efficiency tips|done condition)\s*[:：]?\s*$/iu;
+const SWARM_BOARD_TOOL_SYNTAX_PATTERN =
+  /\s*(?:[(（][ \t]*`?read_board\s*\{[^}\n]*\}`?[ \t]*[)）]|`?read_board\s*\{[^}\n]*\}`?)/giu;
+const SWARM_BOARD_DIRECTIVE_LEAD_PATTERN =
+  /^(?:(?:please|first)[ \t]+)?(?:read|check|see|review)[ \t]+(?:the[ \t]+)?board[ \t]+messages?[ \t]*#\d+(?:\s*(?:,|\band\b|-|–)\s*#?\d+)*(?:\s*[(（][^)\n]*read_board[^)\n]*[)）])?(?:[ \t]+(?:for|to|about|on)[ \t]+(?:[^.\n。！？!?]|\.(?=\S))+)?[.。!?！？;；:：]?[ \t]*/iu;
+const SWARM_BOARD_DIRECTIVE_FOR_PREFIX_PATTERN =
+  /^(?:(?:please|first)[ \t]+)?(?:read|check|see|review)[ \t]+(?:the[ \t]+)?board[ \t]+messages?[ \t]*#\d+(?:\s*(?:,|\band\b|-|–)\s*#?\d+)*(?:\s*[(（][^)\n]*read_board[^)\n]*[)）])?[ \t]+(?:for|to|about|on)[ \t]+(?:the[ \t]+)?/iu;
 const BOILERPLATE_BOLD_LABEL_PATTERN =
   /^(?:allowed to edit|forbidden to touch|root cause(?:\s+[a-z])?|fix|note|warning|important|rules?|redlines?|constraints?|typescript standards|hexagonal architecture redline)$/iu;
 const ROLE_OPENER_PATTERN =

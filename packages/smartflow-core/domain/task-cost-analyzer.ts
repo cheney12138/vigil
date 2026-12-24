@@ -107,6 +107,8 @@ export interface TaskCostUnit {
   failedSubagentCount: number;
   duplicateReadCount: number;
   estimatedWastedBurnTokens: number;
+  actionableWastedBurnTokens?: number;
+  cacheCliffBurnTokens?: number;
   wasteRatio: number;
   findings: CostWasteFinding[];
   topTools: Array<{ tool: string; calls: number; avgBurnPerCall: number; totalResultBytes: number }>;
@@ -176,6 +178,8 @@ export interface TaskCostAuditReport {
     cacheWrite: number;
     subagentBurnTokens: number;
     estimatedWastedBurnTokens: number;
+    actionableWastedBurnTokens?: number;
+    cacheCliffBurnTokens?: number;
     wasteRatio: number;
     costUsd?: number;
   };
@@ -1284,12 +1288,22 @@ function buildTaskCostUnit(item: EpisodeWorkItem): TaskCostUnit {
   if (fCacheCliff) findings.push(fCacheCliff);
 
   // 多病灶可能覆盖同一批高耗轮次：以主病灶为基线 + 其余病灶按 35% 边际叠加，并封顶至 85% 避免失真的“100% 浪费”
-  const sortedWastes = findings.map((f) => f.wastedBurnTokens).sort((a, b) => b - a);
-  const deduplicatedWaste =
-    sortedWastes.length === 0
-      ? 0
-      : sortedWastes[0]! + Math.round(sortedWastes.slice(1).reduce((s, v) => s + v, 0) * 0.35);
-  const estimatedWastedBurnTokens = Math.min(Math.round(totalBurn * 0.85), deduplicatedWaste);
+  const maxWastedCap = Math.round(totalBurn * 0.85);
+  const deduplicateWaste = (list: readonly CostWasteFinding[]): number => {
+    const sorted = list.map((f) => f.wastedBurnTokens).sort((a, b) => b - a);
+    const dedup =
+      sorted.length === 0
+        ? 0
+        : sorted[0]! + Math.round(sorted.slice(1).reduce((s, v) => s + v, 0) * 0.35);
+    return Math.min(maxWastedCap, dedup);
+  };
+  const estimatedWastedBurnTokens = deduplicateWaste(findings);
+  const actionableWastedBurnTokens = deduplicateWaste(
+    findings.filter((f) => f.kind !== "cache_cliff"),
+  );
+  const cacheCliffBurnTokens = fCacheCliff
+    ? Math.min(maxWastedCap, fCacheCliff.wastedBurnTokens)
+    : 0;
   const wasteRatio =
     totalBurn > 0 ? Math.min(0.85, Number((estimatedWastedBurnTokens / totalBurn).toFixed(4))) : 0;
 
@@ -1322,6 +1336,8 @@ function buildTaskCostUnit(item: EpisodeWorkItem): TaskCostUnit {
     failedSubagentCount,
     duplicateReadCount: duplicateFiles.length,
     estimatedWastedBurnTokens,
+    actionableWastedBurnTokens,
+    cacheCliffBurnTokens,
     wasteRatio,
     findings,
     topTools: buildTopTools(turns, invocations),
@@ -2210,6 +2226,8 @@ export function analyzeTaskCosts(input: AnalyzeTaskCostsInput): TaskCostAuditRep
   let cacheWrite = 0;
   let subagentBurnTokens = 0;
   let estimatedWastedBurnTokens = 0;
+  let actionableWastedBurnTokens = 0;
+  let cacheCliffBurnTokens = 0;
   let totalCostUsd: number | undefined;
 
   const byAgentMap = new Map<
@@ -2235,6 +2253,8 @@ export function analyzeTaskCosts(input: AnalyzeTaskCostsInput): TaskCostAuditRep
     cacheWrite += t.totalCacheWrite;
     subagentBurnTokens += t.subagentBurnTokens;
     estimatedWastedBurnTokens += t.estimatedWastedBurnTokens;
+    actionableWastedBurnTokens += t.actionableWastedBurnTokens ?? 0;
+    cacheCliffBurnTokens += t.cacheCliffBurnTokens ?? 0;
     if (t.costUsd != null) {
       totalCostUsd = (totalCostUsd ?? 0) + t.costUsd;
     }
@@ -2295,6 +2315,8 @@ export function analyzeTaskCosts(input: AnalyzeTaskCostsInput): TaskCostAuditRep
       cacheWrite,
       subagentBurnTokens,
       estimatedWastedBurnTokens,
+      actionableWastedBurnTokens,
+      cacheCliffBurnTokens,
       wasteRatio,
       ...(totalCostUsd !== undefined ? { costUsd: totalCostUsd } : {}),
     },

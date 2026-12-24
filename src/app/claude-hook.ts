@@ -58,7 +58,10 @@ import {
 } from './config-file-editor.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
 import { registerDefaultExternalTaskProviders } from './external-task-providers.js';
-import { runImmuneShadowStopHook } from './immune-shadow-hook.js';
+import {
+  recordImmuneShadowUserPromptHook,
+  runImmuneShadowStopHook,
+} from './immune-shadow-hook.js';
 import { isFileMutationToolName } from './policy-pretool-guard.js';
 import {
   appendSkillRunCommandGuide,
@@ -1235,6 +1238,15 @@ export async function handleClaudeCompatibleHook(
       runtimeHint = await sendHintedBeacon(beaconEvent);
     } else {
       await sendBeacon(beaconEvent);
+    }
+    if (hookEventName === 'UserPromptSubmit') {
+      recordImmuneShadowUserPromptHook({
+        sessionId,
+        cwd,
+        nowMs,
+        ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+        ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+      });
     }
     if (hookEventName === 'Stop') {
       try {

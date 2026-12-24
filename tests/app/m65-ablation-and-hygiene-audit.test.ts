@@ -469,13 +469,13 @@ describe('M6.5 Track 2A: Context Ablation & Session Hygiene Audit', () => {
     });
     expect(settledCompact).toBe(1);
 
-    // 2. Adopted rollover (idle for >= 10 minutes with no further work)
+    // 2. Passive idle (>= 10 minutes with no further work) must NOT be falsely credited as adopted_rolled_over
     const settledRollover = coordinator.settlePendingCounterfactuals({
       sessionId: 'sess-rollover',
       facts: [],
       nowMs: clock + 10 * 60_000 + 1_000,
     });
-    expect(settledRollover).toBe(1);
+    expect(settledRollover).toBe(0);
 
     // 3. Ignored and latency degraded
     const settledDegraded = coordinator.settlePendingCounterfactuals({
@@ -539,17 +539,17 @@ describe('M6.5 Track 2A: Context Ablation & Session Hygiene Audit', () => {
     const audit = coordinator.getHygieneSessionAudit(14);
     expect(audit.totalSessions).toBe(5);
     expect(audit.totalAlerts).toBe(5);
-    expect(audit.adoptedCount).toBe(2);
+    expect(audit.adoptedCount).toBe(1);
     expect(audit.ignoredDegradedCount).toBe(1);
     expect(audit.ignoredRecoveredCount).toBe(1);
     expect(audit.falsePositiveCount).toBe(1);
-    expect(audit.adoptionRate).toBeCloseTo(2 / 4, 5);
+    expect(audit.adoptionRate).toBeCloseTo(1 / 4, 5);
     expect(audit.falsePositiveRate).toBeCloseTo(1 / 5, 5);
 
     const bySession = new Map(audit.sessions.map((row) => [row.sessionId, row]));
     expect(bySession.get('sess-compact')?.outcome).toBe('adopted_compacted');
     expect(bySession.get('sess-compact')?.latestTier).toBe('compact_recoverable');
-    expect(bySession.get('sess-rollover')?.outcome).toBe('adopted_rolled_over');
+    expect(bySession.get('sess-rollover')?.outcome).toBe('pending');
     expect(bySession.get('sess-degraded')?.outcome).toBe('ignored_degraded');
     expect(bySession.get('sess-recovered')?.outcome).toBe('ignored_recovered');
     expect(bySession.get('sess-fp')?.outcome).toBe('false_positive');

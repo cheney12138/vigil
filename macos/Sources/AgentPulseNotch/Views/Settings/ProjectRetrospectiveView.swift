@@ -27,7 +27,7 @@ enum ProjectRetrospectiveViewHelper {
         case .engineeringRedline:
             return "项目规范"
         case .executableSkill:
-            return "快捷脚本"
+            return "工作流 Skill"
         case .hardGuard:
             return "命令拦截"
         }

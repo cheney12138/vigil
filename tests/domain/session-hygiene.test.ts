@@ -2117,15 +2117,31 @@ describe('SessionEngine & WorkWave integration', () => {
     expect(watchReport.reasons[0]?.code).toBe('idle_cache_cold');
     expect(watchReport.reasons[0]?.severity).toBe('watch');
 
-    // Enabled + >= 250k tokens + idle 25 min -> stays calm watch (never flashes red alert box)
+    // Low fill-ratio (22% of 1M window, even with >= 120k tokens) must NOT trigger idle_cache_cold
+    const lowFillIdleReport = evaluateSessionHygiene({
+      sessionId: 'sess-cold',
+      telemetry: {
+        ...telemetry,
+        latestContextTokens: 220_000,
+        contextWindowTokens: 1_000_000,
+        contextFillRatio: 0.22,
+      },
+      nowMs: TS + 25 * 60_000 + 30_000,
+      isRunning: false,
+      coldCacheAlertEnabled: true,
+    });
+    expect(lowFillIdleReport.reasons).toEqual([]);
+    expect(lowFillIdleReport.idleMinutes).toBeUndefined();
+
+    // Enabled + >= 250k tokens + fillRatio >= 0.45 + idle 25 min -> stays calm watch (never flashes red alert box)
     // and deduplicates context token size in summary even when context_fill_high also triggers.
     const heavyIdleReport = evaluateSessionHygiene({
       sessionId: 'sess-cold',
       telemetry: {
         ...telemetry,
-        latestContextTokens: 320_000,
+        latestContextTokens: 480_000,
         contextWindowTokens: 1_000_000,
-        contextFillRatio: 0.32,
+        contextFillRatio: 0.48,
         compactionCount: 6,
       },
       nowMs: TS + 25 * 60_000 + 30_000,
@@ -2170,9 +2186,9 @@ describe('SessionEngine & WorkWave integration', () => {
         turns: [makeTurn(0, { startedAt: TS, endedAt: TS + 30_000 })],
         hygieneTelemetry: {
           ...telemetry,
-          latestContextTokens: 260_000,
+          latestContextTokens: 520_000,
           contextWindowTokens: 1_000_000,
-          contextFillRatio: 0.26,
+          contextFillRatio: 0.52,
         },
       }),
     });

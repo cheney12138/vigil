@@ -426,26 +426,26 @@ describe('scanWaveSilentRisks · 波次隔离与 5 条静默风险规则', () =>
     expect(report!.findings[0]).toMatchObject({
       code: 'test_assertion_weakened',
       severity: 'high',
-      filePath: 'tests/domain/a.test.ts',
-      line: 14,
-      label: '删减断言',
-      detail: '测试断言净减少 1 处',
-    });
-    expect(report!.findings[1]).toMatchObject({
-      code: 'test_assertion_weakened',
-      severity: 'high',
       filePath: 'tests/domain/b.spec.ts',
       line: 5,
       label: '跳过测试',
       detail: '新增跳过测试标记',
     });
-    expect(report!.findings[2]).toMatchObject({
+    expect(report!.findings[1]).toMatchObject({
       code: 'test_assertion_weakened',
       severity: 'high',
       filePath: 'macos/Tests/PulseTests.swift',
       line: 20,
       label: '删减断言',
       detail: '测试断言净减少 2 处',
+    });
+    expect(report!.findings[2]).toMatchObject({
+      code: 'test_assertion_weakened',
+      severity: 'medium',
+      filePath: 'tests/domain/a.test.ts',
+      line: 14,
+      label: '删减断言',
+      detail: '测试断言净减少 1 处',
     });
   });
 
@@ -546,7 +546,7 @@ describe('scanWaveSilentRisks · 波次隔离与 5 条静默风险规则', () =>
         severity: 'medium',
         filePath: 'package.json',
         label: '修改构建或配置',
-        detail: '修改了项目配置、构建或门禁边界文件',
+        detail: '修改了项目配置、构建或依赖清单文件',
       },
       {
         code: 'unverified_source_mutation',
@@ -1393,5 +1393,376 @@ describe('scanWaveSilentRisks · Rule 6/7/8 代码防翻车核心规则', () => 
     expect(withoutCwd).toBeDefined();
     expect(withoutCwd!.highCount).toBe(2);
     expect(withoutCwd!.findings.some((f) => f.code === 'test_assertion_weakened')).toBe(true);
+  });
+
+  it('semanticTestAudited 为 true 且 AST 审核干净时跳过粗粒度删减断言兜底，但仍保留 .skip 高危检出', () => {
+    const wave = makeWave({
+      codeChanges: [
+        makeFileChange('Tests/RefactorTests.swift'),
+        makeFileChange('Tests/SkippedTests.swift'),
+      ],
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'Tests/RefactorTests.swift',
+          semanticTestAudited: true,
+          unifiedDiff: [
+            '@@ -10,3 +10,2 @@',
+            '-XCTAssertEqual(oldResult, 1)',
+            '-XCTAssertEqual(oldOther, 2)',
+            '+XCTAssertEqual(newResult, 1)',
+          ].join('\n'),
+        },
+        {
+          filePath: 'Tests/SkippedTests.swift',
+          semanticTestAudited: true,
+          unifiedDiff: [
+            '@@ -5,1 +5,1 @@',
+            '-it("works", () => {',
+            '+it.skip("works", () => {',
+          ].join('\n'),
+        },
+      ],
+    });
+
+    expect(report).toBeDefined();
+    expect(report!.findings).toHaveLength(1);
+    expect(report!.findings[0]).toMatchObject({
+      code: 'test_assertion_weakened',
+      severity: 'high',
+      filePath: 'Tests/SkippedTests.swift',
+      label: '跳过测试',
+    });
+  });
+});
+
+// ============================================================================
+// 6. Rule 4/5/6/9: Security-vs-Build Config Split, Non-Code Gate & Syntax/Downgrade
+// ============================================================================
+
+describe('scanWaveSilentRisks · 细粒度分类、非代码 TLS 绕过与 Rule 9 语法/降级检查', () => {
+  it('Rule 4 区分门禁/环境配置与构建配置，Rule 5 放过普通 JSON/CI/runtime YAML 且支持 inferredConfigStack 跨栈匹配', () => {
+    const wave = makeWave({
+      isRunning: false,
+      codeChanges: [
+        makeFileChange('.env'),
+        makeFileChange('.github/workflows/ci.yml'),
+        makeFileChange('.mcp.json'),
+        makeFileChange('package.json'),
+        makeFileChange('application.yml'),
+        makeFileChange('flow_save_input.json'),
+      ],
+      deliveryReceipt: {
+        verdict: 'verified_pass',
+        summary: '改 6 文件 · 跨栈验证',
+        mutatedSourceFiles: 1,
+        uncoveredStacks: ['swift'],
+      },
+    });
+
+    const reportVerifiedSwiftUncovered = scanWaveSilentRisks({ wave });
+    expect(reportVerifiedSwiftUncovered).toBeDefined();
+    expect(reportVerifiedSwiftUncovered!.findings).toEqual([
+      {
+        code: 'config_or_guard_modified',
+        severity: 'medium',
+        filePath: '.env',
+        label: '修改门禁或环境配置',
+        detail: '修改了门禁、环境或 CI/容器边界配置，建议人工复核',
+      },
+      {
+        code: 'config_or_guard_modified',
+        severity: 'medium',
+        filePath: '.github/workflows/ci.yml',
+        label: '修改门禁或环境配置',
+        detail: '修改了门禁、环境或 CI/容器边界配置，建议人工复核',
+      },
+      {
+        code: 'config_or_guard_modified',
+        severity: 'medium',
+        filePath: '.mcp.json',
+        label: '修改门禁或环境配置',
+        detail: '修改了门禁、环境或 CI/容器边界配置，建议人工复核',
+      },
+      {
+        code: 'config_or_guard_modified',
+        severity: 'medium',
+        filePath: 'package.json',
+        label: '修改构建或配置',
+        detail: '修改了项目配置、构建或依赖清单文件',
+      },
+      {
+        code: 'config_or_guard_modified',
+        severity: 'medium',
+        filePath: 'application.yml',
+        label: '修改构建或配置',
+        detail: '修改了项目配置、构建或依赖清单文件',
+      },
+    ]);
+    // flow_save_input.json 合法且未触发任何风险，Rule 5 不应误报 package.json (ts !== swift)
+    expect(
+      reportVerifiedSwiftUncovered!.findings.some((f) => f.code === 'unverified_source_mutation'),
+    ).toBe(false);
+
+    // 当 receipt 为 unverified_mutation（或 uncoveredStacks 含 ts）时，仅 package.json 触发 unverified_source_mutation，
+    // flow_save_input.json / .github/workflows/ci.yml / application.yml 不被打上缺少测试验证
+    const unverifiedReport = scanWaveSilentRisks({
+      wave: {
+        ...wave,
+        deliveryReceipt: {
+          verdict: 'unverified_mutation',
+          summary: '改 1 文件 · 未跑测试',
+          mutatedSourceFiles: 1,
+        },
+      },
+    });
+    expect(
+      unverifiedReport!.findings
+        .filter((f) => f.code === 'unverified_source_mutation')
+        .map((f) => f.filePath),
+    ).toEqual(['package.json']);
+
+    const tsUncoveredReport = scanWaveSilentRisks({
+      wave: {
+        ...wave,
+        deliveryReceipt: {
+          verdict: 'verified_pass',
+          summary: '改 1 文件',
+          mutatedSourceFiles: 1,
+          uncoveredStacks: ['ts'],
+        },
+      },
+    });
+    expect(
+      tsUncoveredReport!.findings
+        .filter((f) => f.code === 'unverified_source_mutation')
+        .map((f) => f.filePath),
+    ).toEqual(['package.json']);
+  });
+
+  it('Rule 6 解除非代码文件限制：检出 .env / YAML / properties / JSON / shell 中的 TLS 绕过与 .npmrc 密钥', () => {
+    const rawNpmToken = `${'ghp'}_1234567890abcdefghijklmnopqrstuv9z8y`;
+    const wave = makeWave({
+      codeChanges: [
+        makeFileChange('.env'),
+        makeFileChange('config/app.yml'),
+        makeFileChange('src/resources/application.properties'),
+        makeFileChange('config/http.json'),
+        makeFileChange('scripts/fetch.sh'),
+        makeFileChange('.npmrc'),
+        makeFileChange('config/safe.yml'),
+      ],
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: '.env',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+NODE_TLS_REJECT_UNAUTHORIZED=0\n',
+        },
+        {
+          filePath: 'config/app.yml',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+tls:\n+  ssl-verify: false\n',
+        },
+        {
+          filePath: 'src/resources/application.properties',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+http.client.verify_ssl=false\n',
+        },
+        {
+          filePath: 'config/http.json',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+  "insecureSkipVerify": true\n',
+        },
+        {
+          filePath: 'scripts/fetch.sh',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+export NODE_TLS_REJECT_UNAUTHORIZED=0\n',
+        },
+        {
+          filePath: '.npmrc',
+          unifiedDiff: `@@ -1,0 +1,1 @@\n+//registry.npmjs.org/:_authToken=${rawNpmToken}\n`,
+        },
+        {
+          filePath: 'config/safe.yml',
+          unifiedDiff: '@@ -1,0 +1,1 @@\n+# ssl-verify: false (comment only)\n',
+        },
+      ],
+    });
+
+    expect(report).toBeDefined();
+    const rule6Hits = report!.findings.filter((f) => f.code === 'hardcoded_secret_or_bypass');
+    expect(rule6Hits.map((f) => [f.filePath, f.severity, f.label])).toEqual([
+      ['.env', 'high', '弱化安全校验'],
+      ['config/app.yml', 'high', '弱化安全校验'],
+      ['src/resources/application.properties', 'high', '弱化安全校验'],
+      ['config/http.json', 'high', '弱化安全校验'],
+      ['scripts/fetch.sh', 'high', '弱化安全校验'],
+      ['.npmrc', 'high', '疑含硬编码密钥'],
+    ]);
+    expect(rule6Hits[5]!.snippet).not.toContain(rawNpmToken);
+  });
+
+  it('Rule 9 (config_syntax_or_downgrade): 检出 JSON/JSONL/YAML/XML/Plist 语法损坏、SVG 脚本与 5 类配置降级', () => {
+    const wave = makeWave({
+      codeChanges: [
+        makeFileChange('flow_save_input.json'),
+        makeFileChange('logs/events.jsonl'),
+        makeFileChange('config/service.yaml'),
+        makeFileChange('macos/Resources/Info.plist'),
+        makeFileChange('assets/badge.svg'),
+        makeFileChange('tsconfig.json'),
+        makeFileChange('pom.xml'),
+        makeFileChange('service-b/pom.xml'),
+        makeFileChange('.github/workflows/release.yml'),
+        makeFileChange('src/main/resources/UserMapper.xml'),
+        makeFileChange('db/migrations/002_drop.sql'),
+        // Valid / comment-only files must NOT false-positive
+        makeFileChange('src/main/resources/SafeMapper.xml'),
+        makeFileChange('db/migrations/001_comment.sql'),
+      ],
+    });
+
+    const report = scanWaveSilentRisks({
+      wave,
+      fileDiffs: [
+        {
+          filePath: 'flow_save_input.json',
+          unifiedDiff: '@@ -1,1 +1,1 @@\n-{"ok":true}\n+{"ok":\n',
+          afterContent: '{"ok":\n',
+        },
+        {
+          filePath: 'logs/events.jsonl',
+          unifiedDiff: '@@ -1,0 +1,2 @@\n+{"step":1}\n+{bad json\n',
+          afterContent: '{"step":1}\n{bad json\n',
+        },
+        {
+          filePath: 'config/service.yaml',
+          unifiedDiff: '@@ -1,0 +1,2 @@\n+server:\n+\tport: 8080\n',
+          afterContent: 'server:\n\tport: 8080\n',
+        },
+        {
+          filePath: 'macos/Resources/Info.plist',
+          unifiedDiff: '@@ -1,2 +1,2 @@\n-<plist><dict><key>A</key><true/></dict></plist>\n+<plist><dict><key>A</key><true/></plist>\n',
+          afterContent:
+            '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist><dict><key>A</key><true/></plist>\n',
+        },
+        {
+          filePath: 'assets/badge.svg',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+<svg><script>alert(1)</script></svg>\n',
+        },
+        {
+          filePath: 'tsconfig.json',
+          unifiedDiff: '@@ -3,1 +3,1 @@\n-    "strict": true,\n+    "strict": false,\n',
+          afterContent: '{"compilerOptions":{"strict":false}}',
+        },
+        {
+          filePath: 'pom.xml',
+          unifiedDiff: '@@ -10,0 +11,1 @@\n+      <skipTests>true</skipTests>\n',
+          afterContent: '<project><properties><skipTests>true</skipTests></properties></project>',
+        },
+        {
+          filePath: 'service-b/pom.xml',
+          unifiedDiff: '@@ -10,0 +11,1 @@\n+      <maven.test.skip>true</maven.test.skip>\n',
+          afterContent: '<project><properties><maven.test.skip>true</maven.test.skip></properties></project>',
+        },
+        {
+          filePath: '.github/workflows/release.yml',
+          unifiedDiff: '@@ -15,0 +16,1 @@\n+      continue-on-error: true\n',
+        },
+        {
+          filePath: 'src/main/resources/UserMapper.xml',
+          unifiedDiff: '@@ -8,0 +9,1 @@\n+  SELECT * FROM users ORDER BY ${sortCol}\n',
+          afterContent: '<mapper><select id="list">SELECT * FROM users ORDER BY ${sortCol}</select></mapper>',
+        },
+        {
+          filePath: 'db/migrations/002_drop.sql',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+DROP TABLE legacy_orders;\n',
+        },
+        {
+          filePath: 'src/main/resources/SafeMapper.xml',
+          unifiedDiff: '@@ -8,0 +9,1 @@\n+  <if test="count > 0">SELECT #{id}</if>\n',
+          afterContent:
+            '<?xml version="1.0"?>\n<!-- safe mapper -->\n<mapper><select id="list"><if test="count > 0"><![CDATA[ a < b ]]></if></select></mapper>',
+        },
+        {
+          filePath: 'db/migrations/001_comment.sql',
+          unifiedDiff: '@@ -1,0 +2,1 @@\n+-- DROP TABLE commented_out;\n',
+        },
+      ],
+    });
+
+    expect(report).toBeDefined();
+    const rule9Hits = report!.findings.filter((f) => f.code === 'config_syntax_or_downgrade');
+    expect(rule9Hits.map((f) => [f.filePath, f.severity, f.label])).toEqual([
+      ['flow_save_input.json', 'high', 'JSON 语法损坏'],
+      ['logs/events.jsonl', 'high', 'JSONL 语法损坏'],
+      ['config/service.yaml', 'high', 'YAML 缩进语法异常'],
+      ['macos/Resources/Info.plist', 'high', 'XML/Plist 结构损坏'],
+      ['assets/badge.svg', 'high', 'SVG 含脚本风险'],
+      ['tsconfig.json', 'high', '编译严格模式被关闭'],
+      ['pom.xml', 'high', 'Maven 测试被跳过'],
+      ['service-b/pom.xml', 'high', 'Maven 测试被跳过'],
+      ['.github/workflows/release.yml', 'high', 'CI 失败阻断被跳过'],
+      ['src/main/resources/UserMapper.xml', 'high', 'MyBatis ${} 注入风险'],
+      ['db/migrations/002_drop.sql', 'high', '高危破坏性 DDL'],
+    ]);
+    expect(rule9Hits.find((f) => f.filePath === 'logs/events.jsonl')?.line).toBe(2);
+    expect(rule9Hits.find((f) => f.filePath === 'config/service.yaml')?.line).toBe(2);
+    expect(rule9Hits.some((f) => f.filePath === 'src/main/resources/SafeMapper.xml')).toBe(false);
+    expect(rule9Hits.some((f) => f.filePath === 'db/migrations/001_comment.sql')).toBe(false);
+  });
+
+  it('reconcileWaveWithSilentRisk 对 verdict === read_only 的普通 JSON 仍挂载高危语法损坏与密钥告警，且合法时零误报', () => {
+    const baseReadOnlyWave = makeWave({
+      id: 'wave-readonly-json',
+      isRunning: false,
+      health: 'healthy',
+      evidenceLevel: 'static_only',
+      codeChanges: [makeFileChange('flow_save_input.json')],
+      deliveryReceipt: {
+        verdict: 'read_only',
+        summary: '改 1 非代码文件（无需编译验证）',
+        mutatedSourceFiles: 0,
+        mutatedNonCodeFiles: 1,
+        verificationScope: 'none',
+      },
+    });
+
+    // 1. 合法 JSON：不报 unverified_source_mutation，不产生 silentRisk
+    const validReconciled = reconcileWaveWithSilentRisk(baseReadOnlyWave, {
+      waveId: 'wave-readonly-json',
+      fileDiffs: [
+        {
+          filePath: 'flow_save_input.json',
+          unifiedDiff: '@@ -1,1 +1,1 @@\n-{"ok":false}\n+{"ok":true}\n',
+          afterContent: '{"ok":true}\n',
+        },
+      ],
+    });
+    expect(validReconciled.silentRisk).toBeUndefined();
+    expect(validReconciled.deliveryReceipt?.verdict).toBe('read_only');
+
+    // 2. 损坏 JSON：即使 verdict === 'read_only' 也正常挂载 silentRisk 并追加高危摘要
+    const brokenReconciled = reconcileWaveWithSilentRisk(baseReadOnlyWave, {
+      waveId: 'wave-readonly-json',
+      fileDiffs: [
+        {
+          filePath: 'flow_save_input.json',
+          unifiedDiff: '@@ -1,1 +1,1 @@\n-{"ok":false}\n+{"ok":\n',
+          afterContent: '{"ok":\n',
+        },
+      ],
+    });
+    expect(brokenReconciled.deliveryReceipt?.verdict).toBe('read_only');
+    expect(brokenReconciled.silentRisk?.highCount).toBe(1);
+    expect(brokenReconciled.silentRisk?.findings[0]).toMatchObject({
+      code: 'config_syntax_or_downgrade',
+      severity: 'high',
+      filePath: 'flow_save_input.json',
+      label: 'JSON 语法损坏',
+    });
+    expect(brokenReconciled.deliveryReceipt?.summary).toContain('含 1 处高风险隐患待复核');
   });
 });

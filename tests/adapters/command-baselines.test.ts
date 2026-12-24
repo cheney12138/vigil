@@ -168,10 +168,79 @@ describe('SqliteCommandBaselinesAdapter', () => {
       p50Ms: 1000,
       p95Ms: 1180,
     });
-    expect(baselines.get('python3')).toEqual({
+    expect(baselines.get('python3:heredoc')).toEqual({
       sampleCount: 5,
       p50Ms: 1700,
       p95Ms: 1880,
     });
+    expect(baselines.has('python3')).toBe(false);
+  });
+
+  it('优先读取 raw_command（上限 1024），同时聚合 script:fedo_prepare.py 与 python3:script 族桶，并隔离 python3 -c 内联', () => {
+    const dbPath = makeTempDbPath();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE tool_invocations (
+          tool_name TEXT,
+          cmd_skeleton TEXT,
+          raw_command TEXT,
+          duration_ms INTEGER,
+          timestamp INTEGER
+        );
+      `);
+
+      const nowMs = Date.now();
+      const insert = db.prepare(
+        'INSERT INTO tool_invocations (tool_name, cmd_skeleton, raw_command, duration_ms, timestamp) VALUES (?, ?, ?, ?, ?)',
+      );
+
+      // raw_command 优先于 cmd_skeleton，且 >160 字符的长命令不再被截断丢弃脚本名
+      const longPrefix = `cd /Users/dev/${'a'.repeat(180)} && `;
+      for (let i = 0; i < 8; i += 1) {
+        insert.run(
+          'bash',
+          'cd <PATH> && python3 <PATH:.py>',
+          `${longPrefix}python3 scripts/fedo_prepare.py --step ${i}`,
+          10_000 + i * 1_000,
+          nowMs,
+        );
+      }
+
+      // 另一个同族脚本与 python3 -c 内联命令
+      for (let i = 0; i < 5; i += 1) {
+        insert.run(
+          'bash',
+          'python3 <PATH:.py>',
+          'python3 scripts/other_job.py',
+          4_000 + i * 500,
+          nowMs,
+        );
+        insert.run(
+          'bash',
+          'python3 -c <STR>',
+          "python3 -c 'print(123)'",
+          100 + i * 20,
+          nowMs,
+        );
+      }
+
+      // 仅有 cmd_skeleton 的历史行仍可兼容写入 python3:script 族桶
+      for (let i = 0; i < 5; i += 1) {
+        insert.run('bash', 'python3 <PATH:.py>', null, 6_000 + i * 200, nowMs);
+      }
+    } finally {
+      db.close();
+    }
+
+    const adapter = new SqliteCommandBaselinesAdapter({ dbPath, lookbackDays: 30 });
+    const baselines = adapter.loadBaselines();
+
+    expect(baselines.get('script:fedo_prepare.py')?.sampleCount).toBe(8);
+    expect(baselines.get('script:other_job.py')?.sampleCount).toBe(5);
+    expect(baselines.get('python3:inline')?.sampleCount).toBe(5);
+    // 8 (fedo_prepare) + 5 (other_job) + 5 (cmd_skeleton) = 18，且不被 python3:inline 污染
+    expect(baselines.get('python3:script')?.sampleCount).toBe(18);
+    expect(baselines.has('python3')).toBe(false);
   });
 });

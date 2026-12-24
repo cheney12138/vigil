@@ -2649,6 +2649,46 @@ describe('buildWorkspaceSummaries · AGY Hydrogen 子任务嵌套与标题净化
     expect(cleanPromptText(withReminder)).toBe('帮我修这个单测');
   });
 
+  it('cleanPromptText 剥离 Swarm 样板标题与 read_board 内部指令，保留真实任务句', () => {
+    const swarmBrief = [
+      'You are an implementation worker in `/Users/qianyuchen/work/agentBuild`.',
+      '',
+      '## Context & References',
+      'Read board message #4 (`read_board{seqs:[4]}`) for the full audit of B1 in `LlmSettingsView.swift`.',
+      'The user confirmed fixing the inverted switch polarity in 「AI 模型与用途设置 → 单条经验复核与改写」 by replacing `.isOff` binding.',
+      '',
+      '## Strict File Ownership',
+      '- `macos/Sources/LlmSettingsView.swift`',
+    ].join('\n');
+    const cleaned = cleanPromptText(swarmBrief);
+    expect(cleaned).not.toContain('Context & References');
+    expect(cleaned).not.toContain('read_board');
+    expect(cleaned).not.toContain('Read board message');
+    expect(cleaned).toContain('The user confirmed fixing the inverted switch polarity');
+
+    const headlessWithOnlyDirective = [
+      '## Context & References',
+      'Read board message #4 (`read_board{seqs:[4]}`) for the full audit of B1 in `LlmSettingsView.swift`.',
+    ].join('\n');
+    const cleanedDirectiveOnly = cleanPromptText(headlessWithOnlyDirective);
+    expect(cleanedDirectiveOnly).not.toContain('Context & References');
+    expect(cleanedDirectiveOnly).not.toContain('read_board');
+    expect(cleanedDirectiveOnly).not.toContain('Read board message');
+    expect(cleanedDirectiveOnly).toContain('full audit of B1');
+
+    const inlineDirective =
+      '## Context\nRead board message #12 (`read_board{seqs:[12]}`) for context. Fix the inverted switch polarity in LlmSettingsView.swift.';
+    expect(cleanPromptText(inlineDirective)).toBe(
+      'Fix the inverted switch polarity in LlmSettingsView.swift.',
+    );
+
+    const longSwarmBrief = `${swarmBrief}\n\n${'Additional constraints. '.repeat(30)}`;
+    const cleanedLong = cleanPromptText(longSwarmBrief);
+    expect(cleanedLong).not.toContain('Context & References');
+    expect(cleanedLong).not.toContain('read_board');
+    expect(cleanedLong).toContain('The user confirmed fixing the inverted switch polarity');
+  });
+
   it('长生命周期多轮 Pi 会话跨小时恢复时，不与空闲期间已结束的无关会话误并为 parallel_wave', () => {
     const t1145 = TS;
     const t1357 = TS + 132 * 60 * 1000;
@@ -7117,5 +7157,143 @@ describe('buildWorkspaceSummaries · path-form parentSessionId 归并 & 活跃 s
     expect(ws.health).toBe('healthy');
     expect(ws.steeringGuidance).toBeUndefined();
     expect(ws.activeAlertBanner).toBeUndefined();
+  });
+
+  it('TRA-2165 回归：外部任务 Pi 会话开启新轮次时，不把 7 小时前已完结的历史子代理倒拉进 wave:parallel 并污染 startedAt/拓扑', () => {
+    const HOUR_MS = 60 * 60 * 1000;
+    const T_OLD_START = TS;
+    const T_OLD_END = TS + 90 * 60 * 1000;
+    const T_NEW_START = TS + 7 * HOUR_MS + 35 * 60 * 1000;
+    const T_NOW = T_NEW_START + 60 * 1000;
+    const cwd = '/tmp/multica/tra/task-2165/workdir';
+    const externalTask = {
+      provider: 'multica',
+      providerLabel: 'Multica',
+      rootIssueId: 'root-tra',
+      rootIdentifier: 'TRA-2100',
+      issueId: 'issue-2165',
+      identifier: 'TRA-2165',
+      title: '长周期任务',
+    };
+
+    const parent = makeSession({
+      sessionId: '01a2a0c6-parent',
+      agentType: 'pi',
+      cwd,
+      projectName: 'TRA-2165',
+      liveState: 'executing_tool',
+      isActive: true,
+      lastActivityAt: T_NOW,
+      externalTask,
+      projection: makeProjection({
+        sessionId: '01a2a0c6-parent',
+        agentType: 'pi',
+        cwd,
+        lifecycleState: 'executing_tool',
+        summary: { ...EMPTY_SUMMARY, totalTurns: 5 },
+        turns: [
+          makeTurn({
+            id: 'turn-1',
+            turnIndex: 0,
+            startedAt: T_OLD_START,
+            endedAt: T_OLD_END,
+            isRunning: false,
+            actionCount: 20,
+            userPrompt: '上午大型重构',
+          }),
+          makeTurn({
+            id: 'turn-5',
+            turnIndex: 4,
+            startedAt: T_NEW_START,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 2,
+            userPrompt: '推送吧.',
+          }),
+        ],
+      }),
+    });
+
+    const historicalChildren: WorkWaveSessionInput[] = Array.from({ length: 10 }, (_, idx) =>
+      makeSession({
+        sessionId: `child-old-${idx}`,
+        agentType: 'pi',
+        parentSessionId: '01a2a0c6-parent',
+        cwd,
+        projectName: 'TRA-2165',
+        liveState: 'idle',
+        isActive: false,
+        lastActivityAt: T_OLD_END - idx * 60_000,
+        externalTask,
+        projection: makeProjection({
+          sessionId: `child-old-${idx}`,
+          agentType: 'pi',
+          cwd,
+          lifecycleState: 'idle',
+          turns: [
+            makeTurn({
+              id: `child-turn-${idx}`,
+              turnIndex: 0,
+              startedAt: T_OLD_START + idx * 60_000,
+              endedAt: T_OLD_END - idx * 60_000,
+              isRunning: false,
+              actionCount: 5,
+            }),
+          ],
+        }),
+      }),
+    );
+
+    // Still-running child from the new turn (or overlapping child) MUST remain attached.
+    const activeChild = makeSession({
+      sessionId: 'child-live-new',
+      agentType: 'pi',
+      parentSessionId: '01a2a0c6-parent',
+      cwd,
+      projectName: 'TRA-2165',
+      liveState: 'executing_tool',
+      isActive: true,
+      lastActivityAt: T_NOW,
+      externalTask,
+      projection: makeProjection({
+        sessionId: 'child-live-new',
+        agentType: 'pi',
+        cwd,
+        lifecycleState: 'executing_tool',
+        turns: [
+          makeTurn({
+            id: 'child-live-turn',
+            turnIndex: 0,
+            startedAt: T_NEW_START + 10_000,
+            endedAt: undefined,
+            isRunning: true,
+            actionCount: 1,
+          }),
+        ],
+      }),
+    });
+
+    // Without new child: turn-5 runs standalone with accurate startedAt (not 7h38m ago).
+    const wsSolo = buildWorkspaceSummaries([parent, ...historicalChildren], { nowMs: T_NOW })[0]!;
+    const runningSolo = wsSolo.waves.filter((w) => w.isRunning);
+    expect(runningSolo).toHaveLength(1);
+    expect(runningSolo[0]?.primarySessionId).toBe('01a2a0c6-parent');
+    expect(runningSolo[0]?.turnNumber).toBe(5);
+    expect(runningSolo[0]?.startedAt).toBe(T_NEW_START);
+    expect(runningSolo[0]?.workers.map((w) => w.sessionId)).toEqual(['01a2a0c6-parent']);
+    expect(runningSolo[0]?.topology).toBeUndefined();
+
+    // With new live child: ONLY the new live child attaches; the 10 old children stay separate.
+    const wsWithLive = buildWorkspaceSummaries(
+      [parent, ...historicalChildren, activeChild],
+      { nowMs: T_NOW },
+    )[0]!;
+    const runningWithLive = wsWithLive.waves.filter((w) => w.isRunning);
+    expect(runningWithLive).toHaveLength(1);
+    expect(runningWithLive[0]?.startedAt).toBe(T_NEW_START);
+    expect(runningWithLive[0]?.workers.map((w) => w.sessionId).sort()).toEqual([
+      '01a2a0c6-parent',
+      'child-live-new',
+    ]);
   });
 });

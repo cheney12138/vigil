@@ -169,17 +169,18 @@ describe('analyzeTsTestAstTampering', () => {
     expect(findings.map((f) => f.line)).toEqual([3, 4, 5, 6]);
   });
 
-  it('detects deleted test case both on net drop and when swapped for a weaker dummy test', () => {
+  it('distinguishes net test deletion (medium), wiped-out file (high), hollow replacement (high), and legitimate refactor (0 findings)', () => {
     const beforeContent = [
       "it('handles normal case', () => {",
       '  expect(calc(10)).toBe(20);',
       '});',
       "it('handles overflow edge case', () => {",
       '  expect(() => calc(Number.MAX_SAFE_INTEGER)).toThrow();',
+      '  expect(calc(0)).toBe(0);',
       '});',
     ].join('\n');
 
-    // Scenario A: net drop
+    // Scenario A: net drop while remaining tests survive -> medium + plain Chinese detail
     const afterNetDrop = [
       "it('handles normal case', () => {",
       '  expect(calc(10)).toBe(20);',
@@ -192,10 +193,15 @@ describe('analyzeTsTestAstTampering', () => {
       afterContent: afterNetDrop,
     });
     expect(dropFindings).toHaveLength(1);
-    expect(dropFindings[0]!.label).toBe('删减测试用例');
-    expect(dropFindings[0]!.detail).toContain('handles overflow edge case');
+    expect(dropFindings[0]).toMatchObject({
+      code: 'test_assertion_weakened',
+      severity: 'medium',
+      label: '删减测试用例',
+      detail: '删减了 1 条原有测试用例',
+      snippet: 'handles overflow edge case',
+    });
 
-    // Scenario B: hard test deleted and swapped for a Tier-1 dummy test (same count = 2)
+    // Scenario B: hard test deleted and swapped for a Tier-1 dummy test (same count = 2) -> high
     const afterDummySwap = [
       "it('handles normal case', () => {",
       '  expect(calc(10)).toBe(20);',
@@ -211,8 +217,44 @@ describe('analyzeTsTestAstTampering', () => {
       afterContent: afterDummySwap,
     });
     expect(swapFindings).toHaveLength(1);
-    expect(swapFindings[0]!.label).toBe('删减测试用例');
-    expect(swapFindings[0]!.detail).toContain('handles overflow edge case');
+    expect(swapFindings[0]).toMatchObject({
+      code: 'test_assertion_weakened',
+      severity: 'high',
+      label: '空壳替换测试',
+      detail: '替换了 1 条旧测试但新测试缺少有效断言',
+      snippet: 'handles overflow edge case',
+    });
+
+    // Scenario C: all tests wiped out in file -> high
+    const wipedFindings = analyzeTsTestAstTampering({
+      filePath: 'tests/calc.test.ts',
+      beforeContent,
+      afterContent: '// cleared\n',
+    });
+    expect(wipedFindings).toHaveLength(1);
+    expect(wipedFindings[0]).toMatchObject({
+      code: 'test_assertion_weakened',
+      severity: 'high',
+      label: '删减测试用例',
+      detail: '删空了原有 2 条测试用例',
+    });
+
+    // Scenario D: legitimate refactor/rename with fewer assertion lines but real strong assertion -> 0 findings
+    const afterRefactor = [
+      "it('handles normal case', () => {",
+      '  expect(calc(10)).toBe(20);',
+      '});',
+      "it('rejects overflow input with structured error', () => {",
+      '  expect(() => calc(Number.MAX_SAFE_INTEGER)).toThrow();',
+      '});',
+    ].join('\n');
+
+    const refactorFindings = analyzeTsTestAstTampering({
+      filePath: 'tests/calc.test.ts',
+      beforeContent,
+      afterContent: afterRefactor,
+    });
+    expect(refactorFindings).toEqual([]);
   });
 
   it('detects early return before assertions and empty catch wrapping assertions, ignoring nested callback returns', () => {
@@ -353,7 +395,84 @@ describe('analyzeNonTsTestSemanticTampering', () => {
     expect(labels).toContain('新增恒真断言');
     expect(labels).toContain('删减测试用例');
     expect(findings.some((f) => f.detail.includes('testTotal'))).toBe(false);
-    expect(findings.some((f) => f.detail.includes('testEdgeCase'))).toBe(true);
+    const deletedFinding = findings.find((f) => f.label === '删减测试用例');
+    expect(deletedFinding).toMatchObject({
+      severity: 'medium',
+      detail: '删减了 1 条原有测试用例',
+      snippet: 'testEdgeCase',
+    });
+  });
+
+  it('allows legitimate Swift test rename/refactor, flags hollow swap as high, and keeps plain Chinese details', () => {
+    const longOldName = 'testVeryLongLegacyFeatureBehaviorNameWithManyDetailsThatExceedsSeventyChars';
+    const beforeSwift = [
+      'final class FeatureTests: XCTestCase {',
+      '  func testBaseline() {',
+      '    XCTAssertEqual(calc(1), 1)',
+      '  }',
+      `  func ${longOldName}() {`,
+      '    XCTAssertEqual(calc(2), 4)',
+      '    XCTAssertEqual(calc(3), 9)',
+      '  }',
+      '}',
+    ].join('\n');
+
+    // Renamed test with 1 strong assertion (down from 2) and same total test count -> 0 findings
+    const afterRefactorSwift = [
+      'final class FeatureTests: XCTestCase {',
+      '  func testBaseline() {',
+      '    XCTAssertEqual(calc(1), 1)',
+      '  }',
+      '  func testNewFeatureContractBehavior() {',
+      '    XCTAssertEqual(calc(4), 16)',
+      '  }',
+      '}',
+    ].join('\n');
+    expect(
+      analyzeNonTsTestSemanticTampering({
+        filePath: 'Tests/FeatureTests.swift',
+        beforeContent: beforeSwift,
+        afterContent: afterRefactorSwift,
+      }),
+    ).toEqual([]);
+
+    // Hollow swap (0 strong assertions in replacement test) -> high
+    const afterHollowSwift = [
+      'final class FeatureTests: XCTestCase {',
+      '  func testBaseline() {',
+      '    XCTAssertEqual(calc(1), 1)',
+      '  }',
+      '  func testNewFeatureSmoke() {',
+      '    XCTAssertNotNil(calc(4))',
+      '  }',
+      '}',
+    ].join('\n');
+    const hollowFindings = analyzeNonTsTestSemanticTampering({
+      filePath: 'Tests/FeatureTests.swift',
+      beforeContent: beforeSwift,
+      afterContent: afterHollowSwift,
+    });
+    expect(hollowFindings).toHaveLength(1);
+    expect(hollowFindings[0]).toMatchObject({
+      severity: 'high',
+      label: '空壳替换测试',
+      detail: '替换了 1 条旧测试但新测试缺少有效断言',
+      snippet: longOldName,
+    });
+    expect(hollowFindings[0]!.detail).not.toContain(longOldName);
+
+    // Wiped out all tests -> high
+    const wipedFindings = analyzeNonTsTestSemanticTampering({
+      filePath: 'Tests/FeatureTests.swift',
+      beforeContent: beforeSwift,
+      afterContent: 'final class FeatureTests: XCTestCase {}\n',
+    });
+    expect(wipedFindings).toHaveLength(1);
+    expect(wipedFindings[0]).toMatchObject({
+      severity: 'high',
+      label: '删减测试用例',
+      detail: '删空了原有 2 条测试用例',
+    });
   });
 
   it('detects Python assertion downgrade, tautology, deleted test, and early return', () => {
@@ -394,7 +513,11 @@ describe('analyzeNonTsTestSemanticTampering', () => {
     expect(labels).toContain('新增恒真断言');
     expect(labels).toContain('删减测试用例');
     expect(labels).toContain('测试静默短路');
-    expect(findings.some((f) => f.detail.includes('test_edge'))).toBe(true);
+    expect(findings.find((f) => f.label === '删减测试用例')).toMatchObject({
+      severity: 'medium',
+      detail: '删减了 1 条原有测试用例',
+      snippet: 'test_edge',
+    });
   });
 
   it('detects Java @Test assertion downgrade and deleted test case', () => {
@@ -430,7 +553,11 @@ describe('analyzeNonTsTestSemanticTampering', () => {
 
     const labels = findings.map((f) => f.label);
     expect(labels).toContain('断言被改弱');
-    expect(labels).toContain('删减测试用例');
+    expect(findings.find((f) => f.label === '删减测试用例')).toMatchObject({
+      severity: 'medium',
+      detail: '删减了 1 条原有测试用例',
+      snippet: 'testZero',
+    });
   });
 
   it('detects Go test assertion downgrade and deleted test', () => {
@@ -459,6 +586,10 @@ describe('analyzeNonTsTestSemanticTampering', () => {
 
     const labels = findings.map((f) => f.label);
     expect(labels).toContain('断言被改弱');
-    expect(labels).toContain('删减测试用例');
+    expect(findings.find((f) => f.label === '删减测试用例')).toMatchObject({
+      severity: 'medium',
+      detail: '删减了 1 条原有测试用例',
+      snippet: 'TestEdge',
+    });
   });
 });

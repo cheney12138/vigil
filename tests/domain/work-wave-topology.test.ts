@@ -593,4 +593,68 @@ describe('WorkWave topology integration (M6 Stage 2 Track 2A)', () => {
     const dedupIds = dedupWave.topology!.nodes.map((n) => n.id);
     expect(dedupIds).toEqual(['orch-dedup', 'child-real-1234', 'subagent:in-session-only']);
   });
+
+  it('passes waveEndedAt to freeze topology durations when an orchestrated wave settles', () => {
+    const orch = makeSession({
+      sessionId: 'orch-settled',
+      agentType: 'antigravity',
+      liveState: 'idle',
+      lastActivityAt: TS + 60_000,
+      projection: makeProjection({
+        sessionId: 'orch-settled',
+        agentType: 'antigravity',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-orch-settled',
+            userPrompt: '结算波次冻结验证',
+            startedAt: TS,
+            endedAt: TS + 60_000,
+            isRunning: false,
+            mutationCount: 0,
+            verifyPassCount: 1,
+            touchedFiles: [],
+            subagents: [
+              {
+                id: 'sub-unclosed',
+                name: 'research',
+                taskSnippet: '调研任务',
+                status: 'done',
+                startedAt: TS + 10_000,
+                endedAt: undefined,
+              },
+            ],
+          }),
+        ],
+      }),
+    });
+
+    const child = makeSession({
+      sessionId: 'child-settled',
+      parentSessionId: 'orch-settled',
+      liveState: 'idle',
+      lastActivityAt: TS + 40_000,
+      projection: makeProjection({
+        sessionId: 'child-settled',
+        lifecycleState: 'idle',
+        turns: [
+          makeTurn({
+            id: 'turn-child-settled',
+            userPrompt: '已完成子任务',
+            startedAt: TS + 5_000,
+            endedAt: TS + 40_000,
+            isRunning: false,
+          }),
+        ],
+      }),
+    });
+
+    // Advance nowMs far into the future: settled wave topology must stay frozen at TS + 60_000.
+    const wave = buildWorkspaceSummaries([orch, child], { nowMs: TS + 600_000 })[0]!.waves[0]!;
+    expect(wave.isRunning).toBe(false);
+    expect(wave.endedAt).toBe(TS + 60_000);
+    const subNode = wave.topology!.nodes.find((n) => n.id === 'subagent:sub-unclosed')!;
+    expect(subNode.endedAt).toBe(TS + 60_000);
+    expect(subNode.attribution.elapsedMs).toBe(50_000);
+  });
 });

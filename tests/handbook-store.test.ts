@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   FsHandbookStore,
+  PROJECT_HANDBOOK_INLINE_MAX_CHARS,
+  PROJECT_HANDBOOK_INLINE_MAX_RULES,
   buildPrivateProjectHandbookHintSync,
 } from '../src/adapters/managed-artifacts/fs-handbook-store.js';
 import {
@@ -120,6 +122,10 @@ describe('FsHandbookStore', () => {
     const skillContent = await readFile(skillPath, 'utf8');
     expect(skillContent).toContain('name: vigil-handbook');
     expect(skillContent).toContain('managed_by: vigil');
+    const frontmatterMatch = /^---\n([\s\S]*?)\n---/u.exec(skillContent);
+    expect(frontmatterMatch?.[1]).toContain('全局渐进披露');
+    expect(frontmatterMatch?.[1]).not.toContain('demo-repo');
+    expect(skillContent).toContain('项目级规范已由 Vigil Hook 按当前工作区自动内联激活');
     expect(skillContent).toContain('rules/boundary.md');
     expect(skillContent).toContain(`projects/${computeVigilProjectSlug(repoDir)}.md`);
     expect(skillContent).toContain('demo-repo');
@@ -258,8 +264,12 @@ describe('FsHandbookStore', () => {
 
     const hint = store.buildProjectHintSync(repoDir);
     expect(hint).toBeDefined();
-    expect(hint).toContain('[Vigil 项目手册] 本项目有 2 条个人沉淀规范，改码前按需查阅');
+    expect(hint).toContain('[Vigil 项目手册] 当前项目有以下 2 条个人沉淀规范（仅对本项目生效，来源：');
     expect(hint).toContain('~/.vigil/handbook/projects/');
+    expect(hint).toContain('- **规范一**：内容一');
+    expect(hint).toContain('- **规范二**：内容二');
+    expect(hint).not.toContain('vigil-rule:start');
+    expect(hint).not.toContain('*来源：');
 
     const claudeRes = await handleClaudeHook(
       { hook_event_name: 'SessionStart', session_id: 's1', cwd: repoDir },
@@ -311,5 +321,81 @@ describe('FsHandbookStore', () => {
       { sendBeacon: async () => true, homeDir },
     );
     expect(userPromptRes).toEqual({});
+  });
+
+  it('degrades oversized project handbooks (>6 rules or >1200 chars) to title index + path and isolates projects by cwd', async () => {
+    const homeDir = await makeTempDir();
+    const repoMany = path.join(homeDir, 'repo-many-rules');
+    const repoLong = path.join(homeDir, 'repo-long-body');
+    const repoEmpty = path.join(homeDir, 'repo-no-handbook');
+    await mkdir(repoMany, { recursive: true });
+    await mkdir(repoLong, { recursive: true });
+    await mkdir(repoEmpty, { recursive: true });
+
+    const store = new FsHandbookStore({ homeDir });
+    const totalRules = PROJECT_HANDBOOK_INLINE_MAX_RULES + 3; // 9 条
+    const longTitle = '这是一个超过六十个字符限制的规范标题用于验证降级标题索引在超出上限时会被截断而不是直接撑爆首轮上下文';
+    for (let i = 1; i <= totalRules; i += 1) {
+      await store.upsertRule({
+        id: `many-${i}`,
+        title: i === 1 ? longTitle : `规则标题_${i}`,
+        body: `规则正文_${i}`,
+        scope: 'project',
+        topic: 'workflow',
+        origin: '沉淀工坊',
+        projectName: 'repo-many-rules',
+        projectCwd: repoMany,
+      });
+    }
+
+    const manyHint = buildPrivateProjectHandbookHintSync(repoMany, { homeDir });
+    expect(manyHint).toBeDefined();
+    expect(manyHint).toContain(
+      `[Vigil 项目手册] 本项目有 ${totalRules} 条个人沉淀规范（超出首轮内联上限，改码前按需查阅`,
+    );
+    expect(manyHint).toContain('（其余 1 条详见上述文件）');
+    expect(manyHint).toContain('规则标题_8');
+    expect(manyHint).not.toContain('规则标题_9');
+    expect(manyHint).not.toContain('规则正文_1');
+    const firstBulletLine = manyHint!.split('\n').find((line) => line.startsWith('- '));
+    expect(firstBulletLine).toBeDefined();
+    expect(firstBulletLine!.slice(2).length).toBeLessThanOrEqual(60);
+
+    // 2 条但正文总长 > 1200 字：同样降级为标题索引，且总条数 <= 8 不附加“其余 M 条”尾行
+    const longBody = '细节约束_'.repeat(160);
+    expect(longBody.length * 2).toBeGreaterThan(PROJECT_HANDBOOK_INLINE_MAX_CHARS);
+    await store.upsertRule({
+      id: 'long-1',
+      title: '超长正文规范A',
+      body: longBody,
+      scope: 'project',
+      topic: 'boundary',
+      origin: '沉淀工坊',
+      projectName: 'repo-long-body',
+      projectCwd: repoLong,
+    });
+    await store.upsertRule({
+      id: 'long-2',
+      title: '超长正文规范B',
+      body: longBody,
+      scope: 'project',
+      topic: 'trap',
+      origin: '沉淀工坊',
+      projectName: 'repo-long-body',
+      projectCwd: repoLong,
+    });
+
+    const longHint = buildPrivateProjectHandbookHintSync(repoLong, { homeDir });
+    expect(longHint).toBeDefined();
+    expect(longHint).toContain('[Vigil 项目手册] 本项目有 2 条个人沉淀规范（超出首轮内联上限，改码前按需查阅');
+    expect(longHint).toContain('- 超长正文规范A');
+    expect(longHint).toContain('- 超长正文规范B');
+    expect(longHint).not.toContain('细节约束_');
+    expect(longHint).not.toContain('其余');
+
+    // 严格按 cwd 隔离项目：repoMany 看不到 repoLong 的规则，repoEmpty 返回 undefined
+    expect(manyHint).not.toContain('超长正文规范A');
+    expect(longHint).not.toContain('规则标题_2');
+    expect(buildPrivateProjectHandbookHintSync(repoEmpty, { homeDir })).toBeUndefined();
   });
 });

@@ -15,6 +15,7 @@ import {
   persistGuardConfigFieldsSync,
 } from '../src/adapters/headless-steering/fs-steering-store.js';
 import { UnixSocketClient, UnixSocketServer } from '../src/adapters/ipc/index.js';
+import { FsHandbookStore } from '../src/adapters/managed-artifacts/fs-handbook-store.js';
 import {
   AGY_CODE_RULE_PRE_TOOL_MATCHER,
   AGY_FILE_HINT_POST_TOOL_MATCHER,
@@ -1484,6 +1485,8 @@ describe('installAgyHook 原子写', () => {
 // ============================================================================
 
 describe('handleAgyPreToolUse BypassSandbox 去重', () => {
+  const isolatedSocketPath = path.join(os.tmpdir(), 'agentpulse-agy-bypass-isolated.sock');
+
   it('BypassSandbox: true 命中 confirm 规则时直接退回 ask 交由 AGY 单次确认，不弹灵动岛卡片', async () => {
     let called = 0;
     const decision = await handleAgyPreToolUse(
@@ -1496,6 +1499,8 @@ describe('handleAgyPreToolUse BypassSandbox 去重', () => {
         cwd: '/Users/dev/agentBuild',
       },
       {
+        socketPath: isolatedSocketPath,
+        sendBeacon: () => undefined,
         policy: CONFIRM_POLICY,
         requestInteraction: async () => {
           called += 1;
@@ -1520,6 +1525,8 @@ describe('handleAgyPreToolUse BypassSandbox 去重', () => {
         cwd: '/Users/dev/agentBuild',
       },
       {
+        socketPath: isolatedSocketPath,
+        sendBeacon: () => undefined,
         policy: CONFIRM_POLICY,
         requestInteraction: async () => {
           called += 1;
@@ -1546,6 +1553,8 @@ describe('handleAgyPreToolUse BypassSandbox 去重', () => {
         cwd: '/Users/dev/agentBuild',
       },
       {
+        socketPath: isolatedSocketPath,
+        sendBeacon: () => undefined,
         policy: CONFIRM_POLICY,
         requestInteraction: async () => {
           called += 1;
@@ -2042,5 +2051,154 @@ describe('Antigravity soft_inject steering via PreInvocation', () => {
     const msg = res.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
     expect(msg.startsWith('【Vigil 人类实时纠偏】')).toBe(true);
     expect(msg).toContain('END_MARKER');
+  });
+});
+
+// ============================================================================
+// Antigravity PreInvocation 项目托管手册按项目首轮内联激活与去重
+// ============================================================================
+
+describe('Antigravity PreInvocation 项目手册按项目首轮内联激活与去重', () => {
+  it('首轮命中当前项目手册时内联正文，同会话二次去重，切换项目隔离激活，内容更新可重投', async () => {
+    const homeDir = await tempDir();
+    const guardStateDir = path.join(homeDir, '.agentpulse', 'guard-state');
+    const repoA = path.join(homeDir, 'repo-alpha');
+    const repoB = path.join(homeDir, 'repo-beta');
+    const repoEmpty = path.join(homeDir, 'repo-empty');
+    await mkdir(repoA, { recursive: true });
+    await mkdir(repoB, { recursive: true });
+    await mkdir(repoEmpty, { recursive: true });
+
+    const store = new FsHandbookStore({ homeDir });
+    const longRuleBody = `严禁省略 .js 扩展名：${'ESM_导入校验_'.repeat(90)}TAIL_A`;
+    await store.upsertRule({
+      id: 'alpha-1',
+      title: 'Alpha 架构红线',
+      body: longRuleBody,
+      scope: 'project',
+      topic: 'boundary',
+      origin: '沉淀工坊',
+      projectName: 'repo-alpha',
+      projectCwd: repoA,
+    });
+    await store.upsertRule({
+      id: 'beta-1',
+      title: 'Beta 测试要求',
+      body: '修改 Beta 必须运行 vitest',
+      scope: 'project',
+      topic: 'workflow',
+      origin: '沉淀工坊',
+      projectName: 'repo-beta',
+      projectCwd: repoB,
+    });
+
+    const sessionId = 'agy-handbook-sess-1';
+    const baseNow = 1_700_100_000_000;
+
+    // 1. 首轮命中 repoA -> 完整内联正文（不被 1200 字截断），不含注释/来源噪音
+    const firstA = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoA],
+      },
+      {
+        homeDir,
+        guardStateDir,
+        now: () => baseNow,
+      },
+    ) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+
+    const msgA = firstA.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    expect(msgA).toContain('[Vigil 项目手册] 当前项目有以下 1 条个人沉淀规范');
+    expect(msgA).toContain('Alpha 架构红线');
+    expect(msgA).toContain('TAIL_A');
+    expect(msgA).not.toContain('Beta 测试要求');
+    expect(msgA).not.toContain('vigil-rule:start');
+    expect(msgA).not.toContain('*来源：');
+
+    // 2. 同会话第 2 轮调用 -> 幂等去重返回 {}
+    const secondA = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoA],
+      },
+      {
+        homeDir,
+        guardStateDir,
+        now: () => baseNow + 5_000,
+      },
+    );
+    expect(secondA).toEqual({});
+
+    // 3. 切换到无手册项目 -> 返回 {}；切换到 repoB -> 仅激活 repoB
+    const emptyRes = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoEmpty],
+      },
+      {
+        homeDir,
+        guardStateDir,
+        now: () => baseNow + 10_000,
+      },
+    );
+    expect(emptyRes).toEqual({});
+
+    const firstB = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoB],
+      },
+      {
+        homeDir,
+        guardStateDir,
+        now: () => baseNow + 15_000,
+      },
+    ) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+    const msgB = firstB.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    expect(msgB).toContain('Beta 测试要求');
+    expect(msgB).toContain('修改 Beta 必须运行 vitest');
+    expect(msgB).not.toContain('Alpha 架构红线');
+
+    // 4. repoA 手册内容变更后，同会话可再次投递更新后的正文一次，再下一轮去重
+    await store.upsertRule({
+      id: 'alpha-2',
+      title: 'Alpha 新增规范',
+      body: '新增规则正文_UPDATED_MARKER',
+      scope: 'project',
+      topic: 'trap',
+      origin: '沉淀工坊',
+      projectName: 'repo-alpha',
+      projectCwd: repoA,
+    });
+
+    const updatedA = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoA],
+      },
+      {
+        homeDir,
+        guardStateDir,
+        now: () => baseNow + 20_000,
+      },
+    ) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
+    const updatedMsgA = updatedA.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
+    expect(updatedMsgA).toContain('当前项目有以下 2 条个人沉淀规范');
+    expect(updatedMsgA).toContain('Alpha 新增规范');
+    expect(updatedMsgA).toContain('新增规则正文_UPDATED_MARKER');
+
+    const dedupUpdatedA = handleAgyPreInvocation(
+      {
+        conversationId: sessionId,
+        workspacePaths: [repoA],
+      },
+      {
+        homeDir,
+        guardStateDir,
+        now: () => baseNow + 25_000,
+      },
+    );
+    expect(dedupUpdatedA).toEqual({});
   });
 });

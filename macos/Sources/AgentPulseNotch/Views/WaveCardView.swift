@@ -86,13 +86,14 @@ struct WaveCard: View {
     @State private var subtasksExpandedOverride: Bool?
     /// 长进度广播全文展开态（> 70 字时点击切换）。
     @State private var isProgressExpanded = false
-    /// 结构化任务清单默认折叠（标题行已展示当前进行中步骤）。
-    @State private var planStepsExpanded = false
+    /// 结构化任务清单展开覆盖态（默认折叠，点击展开）。
+    @State private var planStepsExpandedOverride: Bool? = nil
     /// 当前选中展开内联 Git Diff 的文件路径。
     @State private var selectedDiffPath: String?
     private enum InlineInputField: Hashable {
         case softSteering
         case followUpComment
+        case btwQuestion
     }
 
     private enum WorktreeConfirmMode {
@@ -110,6 +111,9 @@ struct WaveCard: View {
     @State private var followUpCommentText = ""
     @State private var followUpCommentAttachments: [CommentImageAttachment] = []
     @State private var inlinePasteKeyMonitor: Any? = nil
+    @State private var isBtwModeActive = false
+    @State private var btwQuestionText = ""
+    @State private var isStandaloneBtwComposerOpen = false
     @State private var worktreeConfirmMode: WorktreeConfirmMode? = nil
     @State private var deleteBranchOnRemove = true
     /// Session Hygiene 依据抽屉卡片内轻量展开态（按 traceId 或 sessionId 索引）。
@@ -117,16 +121,14 @@ struct WaveCard: View {
     /// 方案 C：卡片内原地切换因果拓扑切面（0 额外弹窗）。
     @State private var isShowingTopologyDrilldown = false
     @State private var topologyFocusNodeId: String? = nil
+    /// Scheme A 12 列遥测瓦片当前展开的内联检查面板（plan / steps / files）。
+    @State private var activeSchemeAPanel: SchemeAInspectorPanel? = nil
+    /// 阅读类确认浮层状态（通知 PulseStore 暂停悬停自动收起）。
+    @State private var isConfirmingRollbackOverlay = false
+    @State private var isConfirmingFileRollbackOverlay = false
     @FocusState private var focusedInlineField: InlineInputField?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilDrawerVisible) private var drawerVisible
-
-    /// 只保留真正的项目源码文件扩展名（把 /tmp 截图、临时日志这类噪音挡在卡片外）。
-    private static let sourceExtensions: Set<String> = [
-        "swift", "m", "mm", "h", "ts", "tsx", "js", "jsx", "json", "md",
-        "py", "go", "rs", "java", "kt", "kts", "c", "cc", "cpp", "hpp",
-        "css", "scss", "html", "sh", "sql", "yml", "yaml", "toml",
-    ]
 
     // MARK: - 派生：状态
 
@@ -303,18 +305,58 @@ struct WaveCard: View {
         externalTaskTitle ?? promptText
     }
 
-    /// 仅结构化外部任务标题（且不与顶部横幅重复时）才显示在卡片头部；
-    /// 普通交互式会话一律返回 nil，避免用户输入提示词割裂手办与下文内容。
+    /// 统一卡片头部排版：无论普通会话还是无头外部任务卡，一律不渲染 14.5pt 双行大字报标题，
+    /// 外部任务归属通过顶部子单切换条或在「全部」多卡视图下以 11pt 单行上下文标签轻量提示。
     static func resolveHeaderHeadline(
         for wave: WorkWave,
         bannerTitle: String?
     ) -> String? {
-        guard let issueTitle = wave.externalTask?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !issueTitle.isEmpty,
-              !shouldHideHeadlineAsDuplicate(headlineText: issueTitle, bannerTitle: bannerTitle) else {
+        nil
+    }
+
+    /// 清理外部任务短标题：去掉冗余前缀（「执行：/研发：/处理：」）与尾部括号内的长仓库名，
+    /// 仅用于多卡「全部」视图下的 11pt 单行归属提示。
+    static func cleanedExternalTaskShortTitle(_ rawTitle: String) -> String {
+        var text = singleLinePrompt(rawTitle)
+        for prefix in ["执行：", "执行:", "研发：", "研发:", "处理：", "处理:"] {
+            if text.hasPrefix(prefix) {
+                text = String(text.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        if let parenIdx = text.firstIndex(where: { $0 == "(" || $0 == "（" }) {
+            let head = text[..<parenIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !head.isEmpty {
+                text = head
+            }
+        }
+        return text
+    }
+
+    /// 仅当顶部横幅未展示当前外部子单（「全部」多卡视图等）时，返回一行克制的归属提示；
+    /// 顶部已选中对应子单或标题重复时返回 nil，避免同一信息在卡片内二次复读。
+    static func resolveCompactExternalTaskContextLine(
+        for wave: WorkWave,
+        bannerIdentifier: String?,
+        bannerTitle: String?
+    ) -> String? {
+        guard let task = wave.externalTask else { return nil }
+        let identifier = task.identifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let bannerId = bannerIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bannerId.isEmpty,
+           !identifier.isEmpty,
+           identifier.caseInsensitiveCompare(bannerId) == .orderedSame {
             return nil
         }
-        return issueTitle
+        if shouldHideHeadlineAsDuplicate(headlineText: task.title, bannerTitle: bannerTitle) {
+            return nil
+        }
+        let cleanedTitle = task.title.map(cleanedExternalTaskShortTitle) ?? ""
+        if identifier.isEmpty && cleanedTitle.isEmpty { return nil }
+        if cleanedTitle.isEmpty { return identifier }
+        if identifier.isEmpty { return cleanedTitle }
+        return "\(identifier) · \(cleanedTitle)"
     }
 
     private func externalTaskTriggerLine(task: ExternalTaskContext, issueTitle: String) -> String? {
@@ -618,12 +660,46 @@ struct WaveCard: View {
         (codeChanges ?? []).filter { change in
             let lowered = change.path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !lowered.isEmpty else { return false }
-            if WaveCodeChangesSection.isTemporaryPath(lowered) {
-                return false
-            }
-            let ext = lowered.split(separator: ".").last.map(String.init) ?? ""
-            return sourceExtensions.contains(ext)
+            return !WaveCodeChangesSection.isTemporaryPath(lowered)
         }
+    }
+
+    static func isNonCodeOnlyReceipt(
+        _ receipt: DeliveryReceipt?,
+        filteredChanges: [FileChangeSummary]
+    ) -> Bool {
+        guard let receipt else { return false }
+        if receipt.isNonCodeOnlyMutation {
+            return true
+        }
+        if receipt.isReadOnly && !filteredChanges.isEmpty && filteredChanges.allSatisfy(\.isDataOrDocCategory) {
+            return true
+        }
+        return false
+    }
+
+    static func resolveFollowUpActionLabel(
+        receipt: DeliveryReceipt?,
+        silentRisk: SilentRiskReport?,
+        policyViolations: [PolicyViolationItem]?,
+        useExternalRework: Bool
+    ) -> String {
+        let verifiedPass = receipt?.isVerifiedPass == true
+        let hasFailingExit = receipt?.isFailingExit == true
+        let hasHighRisk = silentRisk?.hasHighRisk == true
+        let hasSyntaxOrDowngrade = silentRisk?.findings.contains(where: \.isSyntaxOrDowngrade) == true
+        let hasBlockingRisk = silentRisk?.hasBlockingSubstantiveRisk(verifiedPass: verifiedPass) == true
+        let hasPolicyViolations = (receipt?.policyViolationCount ?? 0) > 0 || !(policyViolations ?? []).isEmpty
+
+        if receipt?.isUnverifiedMutation == true
+            && !hasFailingExit
+            && !hasHighRisk
+            && !hasSyntaxOrDowngrade
+            && !hasBlockingRisk
+            && !hasPolicyViolations {
+            return useExternalRework ? "写评论补跑…" : "复制补跑验证"
+        }
+        return useExternalRework ? "写评论返工…" : "复制追问"
     }
 
     /// 点击交付条「看 Diff」时优先选中的文件：有静默风险重点复核文件时选第一个，其次选待验证文件，否则选首个非 `/tmp` 源码文件。
@@ -674,8 +750,13 @@ struct WaveCard: View {
 
     /// 代码改动是否展开：运行中默认收起，结束后焦点卡或存在实质性静默风险的已结束卡默认展开。
     private var isCodeChangesExpanded: Bool {
-        let partitioned = SilentRiskReviewBucketer.partition(changes: sourceChanges, report: wave.silentRisk)
-        let hasSubstantiveRisk = wave.silentRisk?.hasSubstantiveRisk == true
+        let verifiedPass = activeDeliveryReceipt?.isVerifiedPass == true
+        let partitioned = SilentRiskReviewBucketer.partition(
+            changes: sourceChanges,
+            report: wave.silentRisk,
+            verifiedPass: verifiedPass
+        )
+        let hasSubstantiveRisk = wave.silentRisk?.hasBlockingSubstantiveRisk(verifiedPass: verifiedPass) == true
             || !partitioned.focusFiles.isEmpty
         return codeChangesOverride ?? ((isFocusCard && !wave.isRunning) || (!wave.isRunning && hasSubstantiveRisk))
     }
@@ -699,9 +780,10 @@ struct WaveCard: View {
         codeChangesOverride = nil
         codeChangesShowAll = false
         subtasksExpandedOverride = nil
-        planStepsExpanded = false
+        planStepsExpandedOverride = nil
         isProgressExpanded = false
         selectedDiffPath = nil
+        activeSchemeAPanel = nil
         expandedHygieneEvidenceKey = nil
         isShowingTopologyDrilldown = false
         topologyFocusNodeId = nil
@@ -721,10 +803,12 @@ struct WaveCard: View {
             || !(wave.subagents ?? []).isEmpty
         let sectionWorkspaceCwd = (owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasChecklistAuditItems = !(wave.checklistAudit?.items ?? []).isEmpty
         let hasEvidenceSection = !steps.isEmpty
             || !changes.isEmpty
             || hasSubtasks
-            || (!isLiveOrActivePlan && !planSteps.isEmpty)
+            || (!isLiveOrActivePlan && (!planSteps.isEmpty || hasChecklistAuditItems))
+            || (isFocusCard && (!planSteps.isEmpty || hasChecklistAuditItems))
 
         let headerHeadlineText = Self.resolveHeaderHeadline(
             for: wave,
@@ -736,11 +820,12 @@ struct WaveCard: View {
             : nil
 
         let activeTopology = WaveSubtasksSection.activeTopology(for: wave)
+        let isFrameFreeIslandCard = isFocusCard && !isShowingTopologyDrilldown
 
-        let cardSurface = VStack(alignment: .leading, spacing: 8) {
+        let cardSurface = ZStack(alignment: .top) {
             if isShowingTopologyDrilldown, let activeTopology {
                 topologyDrilldownCardView(activeTopology)
-                    .transition(.opacity)
+                    .transition(Self.topologyDrilldownTransition(reduceMotion: reduceMotion))
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     mainCardContent(
@@ -756,21 +841,52 @@ struct WaveCard: View {
                         settledSummaryInHeader: settledSummaryInHeader
                     )
                 }
-                .transition(.opacity)
+                .transition(Self.topologyMainCardTransition(reduceMotion: reduceMotion))
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .padding(.horizontal, isFrameFreeIslandCard ? 10 : 12)
+        .padding(.top, isFrameFreeIslandCard ? 6 : 10)
+        .padding(.bottom, isFrameFreeIslandCard ? 6 : 10)
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .clipped()
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(wave.isRunning ? PulsePalette.cardFillRunning : PulsePalette.cardFill)
-        )
+        .background {
+            if isFrameFreeIslandCard {
+                Color.clear
+            } else {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(PulsePalette.matteDrawer)
+            }
+        }
 
         return applyDisclosureLifecycleModifiers(
             applySteeringLifecycleModifiers(cardSurface)
         )
+    }
+
+    private var isDockInputEngaged: Bool {
+        focusedInlineField != nil
+            || isEditingSoftSteering
+            || isEditingFollowUpComment
+            || isConfirmingHardBrake
+            || !softSteeringText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !followUpCommentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var isBtwInputEngaged: Bool {
+        focusedInlineField == .btwQuestion
+            || !btwQuestionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var canConvertBtwToSteering: Bool {
+        wave.supportsLiveSteering
+            && wave.steeringCapabilities?.canSoftInject == true
+            && (wave.isRunning || statusKind == .stalled)
+    }
+
+    private var btwResolvedSessionId: String {
+        let primary = wave.primarySessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !primary.isEmpty { return primary }
+        return wave.workers.first?.sessionId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
     @ViewBuilder
@@ -785,7 +901,7 @@ struct WaveCard: View {
                     clearFollowUpCommentAttachments(deleteManagedTempFiles: true)
                     removeInlinePasteKeyMonitorIfUnused()
                     worktreeConfirmMode = nil
-                } else {
+                } else if statusKind != .stalled {
                     isSteeringMenuExpanded = false
                     isEditingSoftSteering = false
                     softSteeringText = ""
@@ -814,33 +930,84 @@ struct WaveCard: View {
                     removeInlinePasteKeyMonitorIfUnused()
                 }
             }
-            .onChange(of: isEditingSoftSteering || isEditingFollowUpComment) { _, editing in
-                store.setInlineInputActive(id: "headless-\(wave.id)", active: editing)
+            .onChange(of: isDockInputEngaged) { _, engaged in
+                let shouldLock = store.isExpanded && engaged
+                store.setInlineInputActive(id: "headless-\(wave.id)", active: shouldLock)
+                if shouldLock {
+                    installInlinePasteKeyMonitorIfNeeded()
+                } else {
+                    removeInlinePasteKeyMonitorIfUnused()
+                }
+            }
+            .onChange(of: isBtwInputEngaged) { _, engaged in
+                store.setInlineInputActive(id: "btw-input-\(wave.id)", active: store.isExpanded && engaged)
+            }
+            .onChange(of: softSteeringText) { _, newValue in
+                guard !isBtwModeActive else { return }
+                let detection = Self.detectBtwPrefix(in: newValue)
+                guard detection.matched else { return }
+                softSteeringText = ""
+                isEditingSoftSteering = false
+                btwQuestionText = detection.remainder
+                activateBtwMode(openStandalone: false)
+            }
+            .onChange(of: followUpCommentText) { _, newValue in
+                guard !isBtwModeActive else { return }
+                let detection = Self.detectBtwPrefix(in: newValue)
+                guard detection.matched else { return }
+                followUpCommentText = ""
+                isEditingFollowUpComment = false
+                btwQuestionText = detection.remainder
+                activateBtwMode(openStandalone: false)
+            }
+            .onChange(of: isShowingTopologyDrilldown) { _, showing in
+                store.setReadingOverlayActive(showing, id: "topology-\(wave.id)")
+            }
+            .onChange(of: isConfirmingRollbackOverlay || isConfirmingFileRollbackOverlay) { _, active in
+                store.setReadingOverlayActive(active, id: "rollback-\(wave.id)")
             }
             .onChange(of: isEditingSoftSteering) { _, editing in
                 if editing {
                     installInlinePasteKeyMonitorIfNeeded()
+                    store.setInlineInputActive(id: "headless-\(wave.id)", active: true)
                     Task { @MainActor in
                         focusedInlineField = .softSteering
+                        try? await Task.sleep(nanoseconds: 35_000_000)
+                        if isEditingSoftSteering && focusedInlineField != .softSteering {
+                            focusedInlineField = .softSteering
+                        }
                     }
-                } else {
-                    removeInlinePasteKeyMonitorIfUnused()
-                    if focusedInlineField == .softSteering {
-                        focusedInlineField = nil
-                    }
+                } else if focusedInlineField == .softSteering {
+                    focusedInlineField = nil
                 }
             }
             .onChange(of: isEditingFollowUpComment) { _, editing in
                 if editing {
                     installInlinePasteKeyMonitorIfNeeded()
+                    store.setInlineInputActive(id: "headless-\(wave.id)", active: true)
                     Task { @MainActor in
                         focusedInlineField = .followUpComment
+                        try? await Task.sleep(nanoseconds: 35_000_000)
+                        if isEditingFollowUpComment && focusedInlineField != .followUpComment {
+                            focusedInlineField = .followUpComment
+                        }
                     }
-                } else {
-                    removeInlinePasteKeyMonitorIfUnused()
-                    if focusedInlineField == .followUpComment {
-                        focusedInlineField = nil
-                    }
+                } else if focusedInlineField == .followUpComment {
+                    focusedInlineField = nil
+                }
+            }
+            .onChange(of: focusedInlineField) { oldField, newField in
+                if oldField == .softSteering,
+                   newField == nil,
+                   softSteeringText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   softSteeringAttachments.isEmpty {
+                    isEditingSoftSteering = false
+                }
+                if oldField == .followUpComment,
+                   newField == nil,
+                   followUpCommentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   followUpCommentAttachments.isEmpty {
+                    isEditingFollowUpComment = false
                 }
             }
     }
@@ -848,7 +1015,7 @@ struct WaveCard: View {
     @ViewBuilder
     private func applyDisclosureLifecycleModifiers<Content: View>(_ content: Content) -> some View {
         content
-            .onChange(of: wave.id) { _, _ in
+            .onChange(of: wave.id) { oldWaveId, _ in
                 resetTransientDisclosureStates()
                 worktreeConfirmMode = nil
                 isSteeringMenuExpanded = false
@@ -859,6 +1026,10 @@ struct WaveCard: View {
                 isEditingFollowUpComment = false
                 followUpCommentText = ""
                 clearFollowUpCommentAttachments(deleteManagedTempFiles: true)
+                isBtwModeActive = false
+                btwQuestionText = ""
+                isStandaloneBtwComposerOpen = false
+                store.setInlineInputActive(id: "btw-input-\(oldWaveId)", active: false)
                 removeInlinePasteKeyMonitor()
             }
             .onChange(of: store.selectedWorkspaceId) { _, _ in
@@ -874,10 +1045,14 @@ struct WaveCard: View {
                     isEditingFollowUpComment = false
                     followUpCommentText = ""
                     clearFollowUpCommentAttachments(deleteManagedTempFiles: true)
+                    isBtwModeActive = false
+                    btwQuestionText = ""
+                    isStandaloneBtwComposerOpen = false
                     removeInlinePasteKeyMonitor()
                     worktreeConfirmMode = nil
                     focusedInlineField = nil
                     store.setInlineInputActive(id: "headless-\(wave.id)", active: false)
+                    store.setInlineInputActive(id: "btw-input-\(wave.id)", active: false)
                     if !store.visualExpanded && !store.isAnimatingExpansion {
                         resetTransientDisclosureStates()
                     }
@@ -909,8 +1084,58 @@ struct WaveCard: View {
                 clearSoftSteeringAttachments(deleteManagedTempFiles: true)
                 clearFollowUpCommentAttachments(deleteManagedTempFiles: true)
                 focusedInlineField = nil
+                isConfirmingRollbackOverlay = false
+                isConfirmingFileRollbackOverlay = false
                 store.setInlineInputActive(id: "headless-\(wave.id)", active: false)
+                store.setInlineInputActive(id: "btw-input-\(wave.id)", active: false)
+                store.setReadingOverlayActive(false, id: "topology-\(wave.id)")
+                store.setReadingOverlayActive(false, id: "rollback-\(wave.id)")
             }
+    }
+
+    static let topologyDrilldownPushOffset: CGFloat = 32
+    static let topologyMainCardPushOffset: CGFloat = -24
+    static let topologyDrilldownExitDuration: Double = 0.14
+    static let topologyMainCardExitDuration: Double = 0.12
+
+    static func topologyDrilldownTransition(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .modifier(
+                active: HorizontalSlideOpacityModifier(
+                    xOffset: topologyDrilldownPushOffset,
+                    opacity: 0
+                ),
+                identity: HorizontalSlideOpacityModifier(xOffset: 0, opacity: 1)
+            ).animation(NotchMotion.contentResize),
+            removal: .modifier(
+                active: HorizontalSlideOpacityModifier(
+                    xOffset: topologyDrilldownPushOffset,
+                    opacity: 0
+                ),
+                identity: HorizontalSlideOpacityModifier(xOffset: 0, opacity: 1)
+            ).animation(.easeOut(duration: topologyDrilldownExitDuration))
+        )
+    }
+
+    static func topologyMainCardTransition(reduceMotion: Bool) -> AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .modifier(
+                active: HorizontalSlideOpacityModifier(
+                    xOffset: topologyMainCardPushOffset,
+                    opacity: 0
+                ),
+                identity: HorizontalSlideOpacityModifier(xOffset: 0, opacity: 1)
+            ).animation(NotchMotion.contentResize),
+            removal: .modifier(
+                active: HorizontalSlideOpacityModifier(
+                    xOffset: topologyMainCardPushOffset,
+                    opacity: 0
+                ),
+                identity: HorizontalSlideOpacityModifier(xOffset: 0, opacity: 1)
+            ).animation(.easeOut(duration: topologyMainCardExitDuration))
+        )
     }
 
     @ViewBuilder
@@ -948,6 +1173,14 @@ struct WaveCard: View {
         )
     }
 
+    private var effectivePlanStepsExpandedBinding: Binding<Bool> {
+        let defaultExpanded = false
+        return Binding(
+            get: { planStepsExpandedOverride ?? defaultExpanded },
+            set: { planStepsExpandedOverride = $0 }
+        )
+    }
+
     @ViewBuilder
     private func mainCardContent(
         changes: [FileChangeSummary],
@@ -961,7 +1194,20 @@ struct WaveCard: View {
         embedsReceiptInHeader: Bool,
         settledSummaryInHeader: String?
     ) -> some View {
-        // Zone 1: 运行态采用三段式弹性动态心电图；已结束态直接融合交付结论或单行摘要（无静态平线）
+        let isStalled = statusKind == .stalled
+        let effectiveWaveRunning = wave.isRunning && !isStalled
+        let hasUnifiedAlert = !unifiedRunningAlertEntries.isEmpty
+        let hasStopFault = !wave.isRunning
+            && wave.stopAttribution?.isLlmFault == true
+            && !(wave.stopAttribution?.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasFallbackAlert = Self.resolveFinishedAlertStripContent(
+            wave: wave,
+            alertBannerFallback: alertBannerFallback,
+            guidanceFallback: guidanceFallback,
+            repeatedFailureText: repeatedFailureText
+        ) != nil
+
+        // Zone 1: 干净头部（移除脆弱 ··· 盲盒，仅保留标题、元信息与右上单一外跳 ↗）
         headerZone(
             headlineText: headerHeadlineText,
             triggerLine: nil,
@@ -1001,10 +1247,17 @@ struct WaveCard: View {
             .transition(.opacity)
         }
 
-        // Zone 2: 唯一重点结论 / 异常行动带（主操作焦点）
-        if !embedsReceiptInHeader {
+        // Zone 2: 单轨主告警位（同一时刻最多 1 条横幅：stalled/failing > blocking silent risk > unverified > neutral settled）
+        if hasUnifiedAlert {
+            unifiedRunningAlertPanel
+        } else if hasStopFault {
+            stopAttributionStrip
+        } else if hasFallbackAlert {
+            fallbackFinishedAlertStrip
+        } else if !embedsReceiptInHeader {
             deliveryReceiptStrip(embeddedInHeader: false)
         }
+
         testTamperingWarningStrip
         flightPeerConflictStrip
         worktreeSettledActionStrip
@@ -1012,45 +1265,333 @@ struct WaveCard: View {
         siblingWorktreeOverlapStrip
         contractConflictStrip
         fileConflictIsolationStrip
-        stopAttributionStrip
-        unifiedRunningAlertPanel
         nativeWaitingUserStrip
         historicalTrapStrip
-        finishedPolicyViolationsStrip
-        headlessRunningControlStrip
-        headlessSettledCommentStrip
-        progressNoteBlock
-        if isLiveOrActivePlan {
+        if !hasUnifiedAlert && !hasStopFault {
+            finishedPolicyViolationsStrip
+        }
+        let promotedProgressNoteToHeader = !embedsReceiptInHeader
+            && headerHeadlineText == nil
+            && hasLiveProgressNote
+        if !promotedProgressNoteToHeader {
+            progressNoteBlock(asHeroIntent: false)
+        }
+        if isFocusCard && !isStalled {
+            WaveConclusionSection(
+                wave: wave,
+                promptText: primaryHeadlineText,
+                activeDeliveryReceipt: activeDeliveryReceipt,
+                suppressDeliveryLine: settledSummaryInHeader != nil,
+                isStalled: isStalled,
+                isSchemeAQuotedReply: true
+            )
+        }
+        if isLiveOrActivePlan && !isFocusCard {
             WavePlanStepsSection(
                 steps: planSteps,
-                isExpanded: $planStepsExpanded
-            )
-        }
-        fallbackFinishedAlertStrip
-
-        // Zone 3: 支撑证据（按运行态 / 已结束态智能排序，单一 0.5pt 分界线 + 左对齐网格）
-        if hasEvidenceSection {
-            mainCardEvidenceSection(
-                changes: changes,
-                steps: steps,
-                planSteps: planSteps,
-                isLiveOrActivePlan: isLiveOrActivePlan,
-                hasSubtasks: hasSubtasks,
-                sectionWorkspaceCwd: sectionWorkspaceCwd
+                checklistAudit: wave.checklistAudit,
+                isWaveRunning: effectiveWaveRunning,
+                isExpanded: effectivePlanStepsExpandedBinding,
+                onWaiveItem: wave.primarySessionId.isEmpty ? nil : { itemId in
+                    store.waiveChecklist(
+                        sessionId: wave.primarySessionId,
+                        waveId: wave.id,
+                        itemIds: [itemId]
+                    )
+                }
             )
         }
 
-        WaveConclusionSection(
-            wave: wave,
-            promptText: primaryHeadlineText,
-            activeDeliveryReceipt: activeDeliveryReceipt,
-            suppressDeliveryLine: settledSummaryInHeader != nil
+        // Zone 3: 有界可滚动中段证据区（紧凑时不撑高，展开超过 280pt 自动内滚，绝不挤掉 Zone 4）
+        let evidenceContent = VStack(alignment: .leading, spacing: isFocusCard ? 8 : 6) {
+            if hasEvidenceSection {
+                if isFocusCard {
+                    schemeAEvidenceClusterView(
+                        changes: changes,
+                        steps: steps,
+                        planSteps: planSteps,
+                        effectiveWaveRunning: effectiveWaveRunning,
+                        hasSubtasks: hasSubtasks,
+                        sectionWorkspaceCwd: sectionWorkspaceCwd
+                    )
+                } else {
+                    mainCardEvidenceSection(
+                        changes: changes,
+                        steps: steps,
+                        planSteps: planSteps,
+                        isLiveOrActivePlan: isLiveOrActivePlan,
+                        effectiveWaveRunning: effectiveWaveRunning,
+                        hasSubtasks: hasSubtasks,
+                        sectionWorkspaceCwd: sectionWorkspaceCwd
+                    )
+                }
+            }
+
+            if !isStalled && !isFocusCard {
+                WaveConclusionSection(
+                    wave: wave,
+                    promptText: primaryHeadlineText,
+                    activeDeliveryReceipt: activeDeliveryReceipt,
+                    suppressDeliveryLine: settledSummaryInHeader != nil,
+                    isStalled: isStalled
+                )
+            }
+
+            autoCompactReceiptStrip
+            liveDistillStrip
+            immuneReadyHintStrip
+        }
+
+        evidenceContent
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, (isFocusCard && hasEvidenceSection) ? 8 : 0)
+
+        // Zone 3.5: 阅后即焚 /btw 旁路问答浮条（紧贴底栏正上方，零系统 .popover / Menu）
+        btwSideAskStripSlot
+
+        // Zone 4: 固定底部交互槽（永远锚定在卡片底缘，严格独立于 Zone 3 滚动区之外）
+        if hasVisibleBottomCommandDock {
+            pinnedBottomCommandDock
+                .padding(.top, isFocusCard ? 8 : 0)
+        }
+    }
+
+    private var hasLiveProgressNote: Bool {
+        guard wave.isRunning,
+              let raw = wave.liveProgressNote?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !raw.isEmpty
+    }
+
+    private var hasVisibleBottomCommandDock: Bool {
+        let isStalled = statusKind == .stalled
+        if (wave.isRunning || isStalled) && wave.supportsLiveSteering {
+            return true
+        }
+        if Self.shouldShowSettledExternalTaskReworkTrigger(for: wave), wave.externalTask != nil {
+            return true
+        }
+        return isStandaloneBtwComposerOpen
+    }
+
+    @ViewBuilder
+    private func schemeAEvidenceClusterView(
+        changes: [FileChangeSummary],
+        steps: [TurnTimelineStep],
+        planSteps: [PlanStepItem],
+        effectiveWaveRunning: Bool,
+        hasSubtasks: Bool,
+        sectionWorkspaceCwd: String
+    ) -> some View {
+        let canRollbackFiles = Self.canRollbackCheckpointFiles(
+            checkpoint: wave.checkpoint,
+            workspaceCwd: sectionWorkspaceCwd
+        )
+        let useExternalRework = Self.shouldShowSettledExternalTaskReworkTrigger(for: wave)
+        let settledOrAnimatingVisible = store.isExpanded || store.visualExpanded || store.isAnimatingExpansion
+        let planSummary = buildSchemeAPlanSummary(
+            planSteps: planSteps,
+            effectiveWaveRunning: effectiveWaveRunning
+        )
+        let stepsSummary = buildSchemeAStepsSummary(
+            steps: steps,
+            effectiveWaveRunning: effectiveWaveRunning,
+            isDrawerVisible: settledOrAnimatingVisible
+        )
+        let filesSummary = buildSchemeAFilesSummary(changes: changes)
+
+        let defaultPlanOpen = false
+        let resolvedActivePanel: SchemeAInspectorPanel? = {
+            if let activeSchemeAPanel {
+                return activeSchemeAPanel
+            }
+            return defaultPlanOpen ? .plan : nil
+        }()
+        let activePanelBinding = Binding<SchemeAInspectorPanel?>(
+            get: { resolvedActivePanel },
+            set: { activeSchemeAPanel = $0 }
         )
 
-        autoCompactReceiptStrip
+        VStack(alignment: .leading, spacing: 8) {
+            SchemeATelemetryTilesRow(
+                plan: planSummary,
+                steps: stepsSummary,
+                files: filesSummary,
+                activePanel: activePanelBinding,
+                onTogglePanel: { panel in
+                    toggleSchemeAPanel(panel, current: resolvedActivePanel)
+                },
+                planDrawer: {
+                    WavePlanStepsSection(
+                        steps: planSteps,
+                        checklistAudit: wave.checklistAudit,
+                        isWaveRunning: effectiveWaveRunning,
+                        isExpanded: .constant(true),
+                        onWaiveItem: wave.primarySessionId.isEmpty ? nil : { itemId in
+                            store.waiveChecklist(
+                                sessionId: wave.primarySessionId,
+                                waveId: wave.id,
+                                itemIds: [itemId]
+                            )
+                        },
+                        embeddedInDrawer: true
+                    )
+                },
+                stepsDrawer: {
+                    WaveTimelineSection(
+                        allSteps: steps,
+                        isWaveRunning: effectiveWaveRunning,
+                        waveStartedAtMs: wave.startedAt,
+                        liveStepStartedAtMs: liveStepStartedAt,
+                        sourceChanges: changes,
+                        isDrawerVisible: settledOrAnimatingVisible,
+                        defaultCollapsedWhenSettled: true,
+                        isExpanded: .constant(true),
+                        embeddedInDrawer: true
+                    )
+                },
+                filesDrawer: {
+                    waveCodeChangesSectionView(
+                        changes: changes,
+                        effectiveWaveRunning: effectiveWaveRunning,
+                        sectionWorkspaceCwd: sectionWorkspaceCwd,
+                        canRollbackFiles: canRollbackFiles,
+                        useExternalRework: useExternalRework,
+                        embeddedInDrawer: true
+                    )
+                }
+            )
 
-        liveDistillStrip
-        immuneReadyHintStrip
+            if hasSubtasks {
+                waveSubtasksSectionView(
+                    conflictingSessionIds: conflictingSessionIds,
+                    useSchemeAMatteTile: true
+                )
+            }
+        }
+    }
+
+    private func toggleSchemeAPanel(_ panel: SchemeAInspectorPanel, current: SchemeAInspectorPanel?) {
+        let applyChange = {
+            if current == panel {
+                activeSchemeAPanel = nil
+                switch panel {
+                case .plan:
+                    planStepsExpandedOverride = false
+                case .steps:
+                    timelineExpanded = false
+                case .files:
+                    codeChangesOverride = false
+                }
+            } else {
+                activeSchemeAPanel = panel
+                planStepsExpandedOverride = (panel == .plan)
+                timelineExpanded = (panel == .steps)
+                codeChangesOverride = (panel == .files)
+            }
+        }
+        if reduceMotion {
+            applyChange()
+        } else {
+            withAnimation(NotchMotion.contentResize) {
+                applyChange()
+            }
+        }
+    }
+
+    private func buildSchemeAPlanSummary(
+        planSteps: [PlanStepItem],
+        effectiveWaveRunning: Bool
+    ) -> SchemeAPlanTileSummary? {
+        let auditItems = wave.checklistAudit?.items ?? []
+        let hasAuditItems = !auditItems.isEmpty
+        guard hasAuditItems || !planSteps.isEmpty else { return nil }
+
+        let totalCount = hasAuditItems ? (wave.checklistAudit?.highWaterTotal ?? auditItems.count) : planSteps.count
+        let doneCount = hasAuditItems
+            ? (wave.checklistAudit?.resolvedCount ?? auditItems.filter(\.isResolved).count)
+            : planSteps.filter(\.isDone).count
+        let failedCount = hasAuditItems
+            ? (wave.checklistAudit?.failedCount ?? auditItems.filter(\.isFailed).count)
+            : planSteps.filter(\.isFailed).count
+        let unresolvedCount = hasAuditItems
+            ? (wave.checklistAudit?.unresolvedCount ?? max(0, totalCount - doneCount))
+            : planSteps.filter { !$0.isDone }.count
+
+        let statusText: String
+        let statusTint: Color
+        let hasWarningHighlight: Bool
+        if unresolvedCount == 0 {
+            statusText = "完成"
+            statusTint = PulsePalette.metaText
+            hasWarningHighlight = false
+        } else if effectiveWaveRunning {
+            statusText = "进行"
+            statusTint = PulsePalette.secondaryText
+            hasWarningHighlight = false
+        } else if failedCount > 0 {
+            statusText = "\(failedCount) 失败"
+            statusTint = PulsePalette.coral
+            hasWarningHighlight = true
+        } else {
+            statusText = "\(unresolvedCount) 未完"
+            statusTint = PulsePalette.amber
+            hasWarningHighlight = true
+        }
+
+        return SchemeAPlanTileSummary(
+            doneCount: doneCount,
+            totalCount: totalCount,
+            statusText: statusText,
+            statusTint: statusTint,
+            hasWarningHighlight: hasWarningHighlight
+        )
+    }
+
+    private func buildSchemeAStepsSummary(
+        steps: [TurnTimelineStep],
+        effectiveWaveRunning: Bool,
+        isDrawerVisible: Bool
+    ) -> SchemeAStepsTileSummary? {
+        let deduped = WaveTimelineSection.deduplicatedSteps(steps)
+        guard !deduped.isEmpty else { return nil }
+        let liveStep = deduped.last(where: \.isRunning) ?? deduped.last
+        let liveStepStartedAtMs: Double? = (liveStep?.isRunning == true)
+            ? ((liveStep?.ts ?? 0) > 0 ? liveStep?.ts : liveStepStartedAt)
+            : nil
+        // 中间 bash/编译/单测非零退出属于 Coding Agent 常规自愈回路，不在折叠瓦片透出红色「有异常」制造干扰。
+        return SchemeAStepsTileSummary(
+            stepCount: deduped.count,
+            isWaveRunning: effectiveWaveRunning,
+            liveStepStartedAtMs: liveStepStartedAtMs,
+            waveStartedAtMs: wave.startedAt,
+            isDrawerVisible: isDrawerVisible,
+            settledStatusText: "已完成"
+        )
+    }
+
+    private func buildSchemeAFilesSummary(changes: [FileChangeSummary]) -> SchemeAFilesTileSummary? {
+        guard !changes.isEmpty else { return nil }
+        let totalAdded = changes.reduce(0) { $0 + max(0, $1.addedLines) }
+        let totalRemoved = changes.reduce(0) { $0 + max(0, $1.removedLines) }
+        let title: String = {
+            switch WaveCodeChangesSection.resolvedSectionTitle(for: changes) {
+            case "代码改动": return "代码改动"
+            case "数据与文档改动": return "文档改动"
+            default: return "文件改动"
+            }
+        }()
+        let hasRisk = wave.silentRisk?.hasFindings == true
+        let riskTint: Color = (wave.silentRisk?.hasHighRisk == true) ? PulsePalette.coral : PulsePalette.amber
+        return SchemeAFilesTileSummary(
+            fileCount: changes.count,
+            addedLines: totalAdded,
+            removedLines: totalRemoved,
+            title: title,
+            hasRiskIndicator: hasRisk,
+            riskTint: riskTint
+        )
     }
 
     @ViewBuilder
@@ -1059,6 +1600,7 @@ struct WaveCard: View {
         steps: [TurnTimelineStep],
         planSteps: [PlanStepItem],
         isLiveOrActivePlan: Bool,
+        effectiveWaveRunning: Bool,
         hasSubtasks: Bool,
         sectionWorkspaceCwd: String
     ) -> some View {
@@ -1076,7 +1618,7 @@ struct WaveCard: View {
 
                 WaveTimelineSection(
                     allSteps: steps,
-                    isWaveRunning: wave.isRunning,
+                    isWaveRunning: effectiveWaveRunning,
                     waveStartedAtMs: wave.startedAt,
                     liveStepStartedAtMs: liveStepStartedAt,
                     sourceChanges: changes,
@@ -1086,6 +1628,7 @@ struct WaveCard: View {
                 )
                 waveCodeChangesSectionView(
                     changes: changes,
+                    effectiveWaveRunning: effectiveWaveRunning,
                     sectionWorkspaceCwd: sectionWorkspaceCwd,
                     canRollbackFiles: canRollbackFiles,
                     useExternalRework: useExternalRework
@@ -1099,6 +1642,7 @@ struct WaveCard: View {
 
                 waveCodeChangesSectionView(
                     changes: changes,
+                    effectiveWaveRunning: effectiveWaveRunning,
                     sectionWorkspaceCwd: sectionWorkspaceCwd,
                     canRollbackFiles: canRollbackFiles,
                     useExternalRework: useExternalRework
@@ -1107,11 +1651,20 @@ struct WaveCard: View {
                 if hasSecondaryFoldables {
                     WavePlanStepsSection(
                         steps: planSteps,
-                        isExpanded: $planStepsExpanded
+                        checklistAudit: wave.checklistAudit,
+                        isWaveRunning: effectiveWaveRunning,
+                        isExpanded: effectivePlanStepsExpandedBinding,
+                        onWaiveItem: wave.primarySessionId.isEmpty ? nil : { itemId in
+                            store.waiveChecklist(
+                                sessionId: wave.primarySessionId,
+                                waveId: wave.id,
+                                itemIds: [itemId]
+                            )
+                        }
                     )
                     WaveTimelineSection(
                         allSteps: steps,
-                        isWaveRunning: wave.isRunning,
+                        isWaveRunning: effectiveWaveRunning,
                         waveStartedAtMs: wave.startedAt,
                         liveStepStartedAtMs: liveStepStartedAt,
                         sourceChanges: changes,
@@ -1146,7 +1699,10 @@ struct WaveCard: View {
 
     private var activeDeliveryReceipt: DeliveryReceipt? {
         guard !wave.isRunning, statusKind != .stalled, let receipt = wave.deliveryReceipt else { return nil }
-        guard !receipt.isReadOnly else { return nil }
+        if receipt.isReadOnly {
+            guard Self.isNonCodeOnlyReceipt(receipt, filteredChanges: sourceChanges) else { return nil }
+            return receipt
+        }
         guard !receipt.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return receipt
     }
@@ -1183,14 +1739,16 @@ struct WaveCard: View {
 
     private func waveCodeChangesSectionView(
         changes: [FileChangeSummary],
+        effectiveWaveRunning: Bool,
         sectionWorkspaceCwd: String,
         canRollbackFiles: Bool,
-        useExternalRework: Bool
+        useExternalRework: Bool,
+        embeddedInDrawer: Bool = false
     ) -> some View {
         WaveCodeChangesSection(
             sourceChanges: changes,
             isFocusCard: isFocusCard,
-            isWaveRunning: wave.isRunning,
+            isWaveRunning: effectiveWaveRunning,
             overrideExpanded: $codeChangesOverride,
             showAll: $codeChangesShowAll,
             workspaceCwd: sectionWorkspaceCwd,
@@ -1198,6 +1756,7 @@ struct WaveCard: View {
             preferredAgentType: headerAgentType,
             silentRisk: wave.silentRisk,
             isVerifiedDelivery: isVerifiedDeliveryForChanges,
+            isVerifiedPass: activeDeliveryReceipt?.isVerifiedPass == true,
             isSandboxBlocked: wave.deliveryReceipt?.isSandboxBlocked == true,
             suppressUnverifiedBadge: activeDeliveryReceipt?.isUnverifiedMutation == true,
             canRollbackFiles: canRollbackFiles,
@@ -1208,9 +1767,13 @@ struct WaveCard: View {
                     waveId: wave.id,
                     checkpointId: wave.checkpoint?.checkpointId,
                     filePaths: [filePath],
-                    reason: Self.rollbackReason(for: wave)
+                    reason: Self.rollbackReason(for: wave),
+                    onResult: { _ in }
                 )
             } : nil,
+            onConfirmingFileRollbackChange: { active in
+                isConfirmingFileRollbackOverlay = active
+            },
             onOpenFileAtLine: { url, line in
                 if let appName = FileEditorLauncher.openFile(
                     url,
@@ -1242,7 +1805,7 @@ struct WaveCard: View {
                     )
                 }
             },
-            riskFixButtonLabel: useExternalRework ? "发评论修隐患" : "复制修复指令",
+            riskFixButtonLabel: useExternalRework ? "写评论修隐患…" : "复制修复指令",
             onOpenFileDiff: { path in
                 openWaveDiffWindow(
                     initialSelectedPath: path,
@@ -1250,7 +1813,8 @@ struct WaveCard: View {
                     workspaceCwd: sectionWorkspaceCwd
                 )
             },
-            isDrawerSettledVisible: store.isExpanded || store.visualExpanded || store.isAnimatingExpansion
+            isDrawerSettledVisible: store.isExpanded || store.visualExpanded || store.isAnimatingExpansion,
+            embeddedInDrawer: embeddedInDrawer
         )
     }
 
@@ -1268,15 +1832,182 @@ struct WaveCard: View {
         }
     }
 
+    struct IncompletePlanSummary: Equatable {
+        let doneCount: Int
+        let totalCount: Int
+        let failedCount: Int
+        let skippedCount: Int
+        let droppedCount: Int
+        let autoBlockCount: Int
+        let isGateViolated: Bool
+        let unfinishedTitles: [String]
+        let customFollowUpPrompt: String?
+
+        init(
+            doneCount: Int,
+            totalCount: Int,
+            failedCount: Int,
+            skippedCount: Int,
+            droppedCount: Int = 0,
+            autoBlockCount: Int = 0,
+            isGateViolated: Bool = false,
+            unfinishedTitles: [String],
+            customFollowUpPrompt: String? = nil
+        ) {
+            self.doneCount = doneCount
+            self.totalCount = totalCount
+            self.failedCount = failedCount
+            self.skippedCount = skippedCount
+            self.droppedCount = droppedCount
+            self.autoBlockCount = autoBlockCount
+            self.isGateViolated = isGateViolated
+            self.unfinishedTitles = unfinishedTitles
+            self.customFollowUpPrompt = customFollowUpPrompt
+        }
+
+        var unfinishedCount: Int { unfinishedTitles.count }
+        var pendingOrActiveCount: Int { max(0, unfinishedCount - failedCount - skippedCount - droppedCount) }
+
+        var headline: String {
+            let blockSuffix = autoBlockCount > 0 ? "（已自动打回 \(autoBlockCount) 次）" : ""
+            if droppedCount > 0 && pendingOrActiveCount > 0 {
+                return "还有 \(unfinishedCount) 项计划未完成（\(doneCount)/\(totalCount) · 含 \(droppedCount) 项已删去）\(blockSuffix)"
+            }
+            if droppedCount > 0 {
+                return "有 \(droppedCount) 项计划被删去（\(doneCount)/\(totalCount)）\(blockSuffix)"
+            }
+            if failedCount > 0 {
+                return "计划有 \(failedCount) 项失败（\(doneCount)/\(totalCount)）\(blockSuffix)"
+            }
+            if pendingOrActiveCount > 0 && skippedCount > 0 {
+                return "还有 \(pendingOrActiveCount) 项计划未完成，\(skippedCount) 项已跳过（\(doneCount)/\(totalCount)）\(blockSuffix)"
+            }
+            if pendingOrActiveCount > 0 {
+                return "还有 \(pendingOrActiveCount) 项计划未完成（\(doneCount)/\(totalCount)）\(blockSuffix)"
+            }
+            return "有 \(skippedCount) 项计划被跳过（\(doneCount)/\(totalCount)）\(blockSuffix)"
+        }
+
+        var detailLine: String? {
+            guard let first = unfinishedTitles.first else { return nil }
+            let prefix: String
+            if droppedCount > 0 && pendingOrActiveCount == 0 && failedCount == 0 {
+                prefix = "已删去"
+            } else if failedCount == 0 && pendingOrActiveCount == 0 && droppedCount == 0 && skippedCount > 0 {
+                prefix = "已跳过"
+            } else {
+                prefix = "未完成"
+            }
+            if unfinishedTitles.count == 1 {
+                return "\(prefix)：\(first)"
+            }
+            return "\(prefix)：\(first) 等 \(unfinishedTitles.count) 项"
+        }
+
+        var followUpPrompt: String {
+            if let custom = customFollowUpPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !custom.isEmpty {
+                return custom
+            }
+            let items = unfinishedTitles.prefix(3).joined(separator: "、")
+            if droppedCount > 0 {
+                return "清单中仍有 \(unfinishedTitles.count) 项未完成（含已删去项：\(items)），请继续补完或说明取消原因。"
+            }
+            if failedCount > 0 {
+                return "清单尚有未通过项（\(items)），请排查失败原因并补齐剩余步骤后再收口。"
+            }
+            if pendingOrActiveCount == 0 && skippedCount > 0 {
+                return "清单有 \(skippedCount) 项被跳过（\(items)），请确认是否需要补做或说明跳过原因。"
+            }
+            return "清单目前仅完成 \(doneCount)/\(totalCount)，仍有未完成项（\(items)），请继续完成或说明未执行原因。"
+        }
+    }
+
+    static func resolveIncompletePlanSummary(
+        for wave: WorkWave,
+        kind: WaveStatusKind? = nil
+    ) -> IncompletePlanSummary? {
+        let resolvedKind = kind ?? resolveStatusKind(for: wave)
+        guard !wave.isRunning,
+              resolvedKind != .stalled,
+              resolvedKind != .aborted else {
+            return nil
+        }
+        if let audit = wave.checklistAudit {
+            guard audit.isGateViolated, audit.unresolvedCount > 0 else {
+                return nil
+            }
+            let unresolvedTitles = audit.items
+                .filter { !$0.isResolved }
+                .map { item -> String in
+                    let t = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return t.isEmpty ? "未命名步骤" : t
+                }
+            return IncompletePlanSummary(
+                doneCount: audit.resolvedCount,
+                totalCount: audit.highWaterTotal,
+                failedCount: audit.failedCount,
+                skippedCount: audit.unconfirmedSkippedCount,
+                droppedCount: audit.droppedCount,
+                autoBlockCount: audit.autoBlockCount,
+                isGateViolated: audit.isGateViolated,
+                unfinishedTitles: unresolvedTitles,
+                customFollowUpPrompt: audit.followUpPrompt
+            )
+        }
+        guard let steps = wave.planSteps, !steps.isEmpty else {
+            return nil
+        }
+        let notDone = steps.filter { !$0.isDone }
+        guard !notDone.isEmpty else { return nil }
+        let doneCount = steps.filter(\.isDone).count
+        let failedCount = notDone.filter(\.isFailed).count
+        let skippedCount = notDone.filter(\.isSkipped).count
+        let titles = notDone.map { step in
+            let t = step.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? "未命名步骤" : t
+        }
+        return IncompletePlanSummary(
+            doneCount: doneCount,
+            totalCount: steps.count,
+            failedCount: failedCount,
+            skippedCount: skippedCount,
+            unfinishedTitles: titles
+        )
+    }
+
+    private var incompletePlanSummary: IncompletePlanSummary? {
+        Self.resolveIncompletePlanSummary(for: wave, kind: statusKind)
+    }
+
+    static func hasSettledDeliveryReceipt(
+        for wave: WorkWave,
+        kind: WaveStatusKind? = nil,
+        activeDeliveryReceipt: DeliveryReceipt?,
+        trimmedHandoffSummary: String?,
+        hasVisibleCheckpointAction: Bool
+    ) -> Bool {
+        let resolvedKind = kind ?? resolveStatusKind(for: wave)
+        let hasIncompletePlan = resolveIncompletePlanSummary(for: wave, kind: resolvedKind) != nil
+        return !wave.isRunning
+            && resolvedKind != .stalled
+            && (activeDeliveryReceipt != nil || trimmedHandoffSummary != nil || hasVisibleCheckpointAction || hasIncompletePlan)
+    }
+
     private var hasSettledDeliveryReceipt: Bool {
-        !wave.isRunning && (activeDeliveryReceipt != nil || trimmedHandoffSummary != nil || hasVisibleCheckpointAction)
+        Self.hasSettledDeliveryReceipt(
+            for: wave,
+            kind: statusKind,
+            activeDeliveryReceipt: activeDeliveryReceipt,
+            trimmedHandoffSummary: trimmedHandoffSummary,
+            hasVisibleCheckpointAction: hasVisibleCheckpointAction
+        )
     }
 
     private func shouldEmbedDeliveryReceiptInHeader(headlineText: String?) -> Bool {
         !isLiveHeaderState
             && hasSettledDeliveryReceipt
             && headlineText == nil
-            && !hasVisibleExternalTaskHeaderBadges
     }
 
     private var resolvedSettledHeaderSummary: String? {
@@ -1294,7 +2025,10 @@ struct WaveCard: View {
     }
 
     @ViewBuilder
-    private func waveSubtasksSectionView(conflictingSessionIds: Set<String>) -> some View {
+    private func waveSubtasksSectionView(
+        conflictingSessionIds: Set<String>,
+        useSchemeAMatteTile: Bool = false
+    ) -> some View {
         WaveSubtasksSection(
             wave: wave,
             conflictingSessionIds: conflictingSessionIds,
@@ -1324,7 +2058,8 @@ struct WaveCard: View {
                     topologyFocusNodeId = focusNodeId
                     isShowingTopologyDrilldown = true
                 }
-            }
+            },
+            useSchemeAMatteTile: useSchemeAMatteTile
         )
     }
 
@@ -1332,31 +2067,33 @@ struct WaveCard: View {
     private func deliveryReceiptStrip(embeddedInHeader: Bool) -> some View {
         if hasSettledDeliveryReceipt {
             let changes = sourceChanges
-            let totalAdded = changes.reduce(0) { $0 + max(0, $1.addedLines) }
-            let totalRemoved = changes.reduce(0) { $0 + max(0, $1.removedLines) }
-            let lineDelta: (added: Int, removed: Int)? = (totalAdded > 0 || totalRemoved > 0)
-                ? (totalAdded, totalRemoved)
-                : nil
 
+            let verifiedPass = activeDeliveryReceipt?.isVerifiedPass == true
             let hasHighSilentRisk = wave.silentRisk?.hasHighRisk == true
-            let hasSubstantiveSilentRisk = wave.silentRisk?.hasSubstantiveRisk == true
-            let isCleanPass = activeDeliveryReceipt?.isVerifiedPass == true
-                && activeDeliveryReceipt?.hasUncoveredStacks != true
-                && !hasHighSilentRisk
-                && !hasSubstantiveSilentRisk
+            let hasBlockingSilentRisk = wave.silentRisk?.hasBlockingSubstantiveRisk(verifiedPass: verifiedPass) == true
+            let isNonCodeOnly = Self.isNonCodeOnlyReceipt(activeDeliveryReceipt, filteredChanges: changes)
+                || (activeDeliveryReceipt == nil && !changes.isEmpty && changes.allSatisfy(\.isDataOrDocCategory))
+            let isConfigOnly = !isNonCodeOnly
+                && !changes.isEmpty
+                && changes.allSatisfy(\.isHighImpactConfigCategory)
             let useExternalRework = Self.shouldShowSettledExternalTaskReworkTrigger(for: wave)
             let rawFollowUpPrompt = activeDeliveryReceipt?.followUpPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasActionableFollowUp = activeDeliveryReceipt != nil
+                && !isNonCodeOnly
                 && (activeDeliveryReceipt?.isUnverifiedMutation == true
                     || activeDeliveryReceipt?.isFailingExit == true
                     || activeDeliveryReceipt?.hasUncoveredStacks == true)
                 && rawFollowUpPrompt?.isEmpty == false
             let riskFixPrompt: String? = {
-                guard hasSubstantiveSilentRisk,
-                      let baseFix = SilentRiskFixPromptBuilder.build(
-                          findings: wave.silentRisk?.findings ?? [],
-                          waveTitle: wave.title
-                      ) else { return nil }
+                guard hasBlockingSilentRisk,
+                      let findings = wave.silentRisk?.findings else { return nil }
+                let effectiveFindings = verifiedPass
+                    ? findings.filter { !$0.isUnverifiedOnlyCode && !$0.isAdvisoryBuildConfigOnly }
+                    : findings
+                guard let baseFix = SilentRiskFixPromptBuilder.build(
+                    findings: effectiveFindings,
+                    waveTitle: wave.title
+                ) else { return nil }
                 if hasActionableFollowUp, let followUp = rawFollowUpPrompt, !followUp.isEmpty {
                     return "\(baseFix)\n\n同时补充完成以下验收：\n\(followUp)"
                 }
@@ -1365,12 +2102,27 @@ struct WaveCard: View {
             let mergedRiskFixLabel: String? = {
                 guard riskFixPrompt != nil else { return nil }
                 if useExternalRework {
-                    return "发评论修隐患"
+                    return "写评论修隐患…"
                 }
                 return hasActionableFollowUp ? "复制修复与验收" : "复制修复指令"
             }()
+            let incompletePlan = incompletePlanSummary
+            let baseFollowUpLabel = Self.resolveFollowUpActionLabel(
+                receipt: activeDeliveryReceipt,
+                silentRisk: wave.silentRisk,
+                policyViolations: wave.policyViolations,
+                useExternalRework: useExternalRework
+            )
+            let followUpLabel: String = {
+                if !hasActionableFollowUp && incompletePlan != nil {
+                    return useExternalRework ? "写评论追问…" : "复制追问"
+                }
+                return baseFollowUpLabel
+            }()
+            let isPureVerifyFollowUp = followUpLabel == "写评论补跑…" || followUpLabel == "复制补跑验证"
             let hasMutationsOrNeedsHandoff = !changes.isEmpty
                 || (activeDeliveryReceipt?.mutatedSourceFiles ?? 0) > 0
+                || (activeDeliveryReceipt?.mutatedNonCodeFiles ?? 0) > 0
                 || activeDeliveryReceipt?.isUnverifiedMutation == true
                 || activeDeliveryReceipt?.isFailingExit == true
                 || activeDeliveryReceipt?.hasUncoveredStacks == true
@@ -1380,10 +2132,6 @@ struct WaveCard: View {
                 : (hasMutationsOrNeedsHandoff
                     ? (trimmedHandoffSummary ?? "ready")
                     : trimmedHandoffSummary)
-
-            let acknowledgeAction: (() -> Void)? = (isFocusCard && isCleanPass)
-                ? { store.acknowledgeCompletedWave() }
-                : nil
 
             let workspaceCwd = (owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1405,10 +2153,20 @@ struct WaveCard: View {
                 codeChanges: wave.codeChanges,
                 silentRisk: wave.silentRisk
             )
-            let canToggleDiff = !workspaceCwd.isEmpty && diffTargetPath != nil
+            let waveCommands = Self.extractCommandTexts(from: wave)
+            let waveReferencedRepoRoots = FileDiffReader.extractReferencedLocalRepoDirs(from: waveCommands)
+            let canToggleDiff = Self.canToggleWaveDiff(
+                workspaceCwd: workspaceCwd,
+                changes: changes,
+                targetRepo: wave.externalTask?.targetRepo,
+                receipt: activeDeliveryReceipt,
+                extraRepoRoots: waveReferencedRepoRoots,
+                commands: waveCommands
+            )
             let shouldSuppressEmptyExternalStrip = !embeddedInHeader
                 && activeDeliveryReceipt == nil
                 && !hasVisibleCheckpointAction
+                && incompletePlan == nil
                 && useExternalRework
                 && !canToggleDiff
 
@@ -1416,28 +2174,34 @@ struct WaveCard: View {
                 DeliveryReceiptStrip(
                 receipt: activeDeliveryReceipt,
                 handoffSummary: useExternalRework ? nil : handoffMarker,
-                lineDelta: lineDelta,
+                lineDelta: nil,
                 changedFileCount: changes.count,
+                isNonCodeOnly: isNonCodeOnly,
+                isConfigOnly: isConfigOnly,
                 isDiffActive: false,
                 onToggleDiff: canToggleDiff ? {
                     openWaveDiffWindow(
                         initialSelectedPath: diffTargetPath,
                         changes: changes,
-                        workspaceCwd: workspaceCwd
+                        workspaceCwd: workspaceCwd,
+                        extraRepoRoots: waveReferencedRepoRoots
                     )
                 } : nil,
                 onCopyFollowUp: { prompt in
                     if useExternalRework {
                         openFollowUpComment(prefill: prompt)
                     } else {
-                        store.copyToClipboard(prompt, toast: "追问指令已复制 ✓")
+                        let toast = isPureVerifyFollowUp ? "补跑验证指令已复制 ✓" : "追问指令已复制 ✓"
+                        store.copyToClipboard(prompt, toast: toast)
                     }
                 },
-                followUpActionLabel: useExternalRework ? "发评论返工" : "复制追问",
+                followUpActionLabel: followUpLabel,
                 followUpActionIcon: useExternalRework ? "arrow.uturn.forward" : "",
                 followUpActionHelp: useExternalRework
-                    ? "展开评论框并预填追问内容，发送后将发表到 \(externalTaskProviderName) 任务并唤醒 AI 返工"
-                    : nil,
+                    ? (isPureVerifyFollowUp
+                        ? "展开评论框并预填补跑验证说明，发送后将发表到 \(externalTaskProviderName) 任务并唤醒 AI 补跑验证"
+                        : "展开评论框并预填追问内容，发送后将发表到 \(externalTaskProviderName) 任务并唤醒 AI 返工")
+                    : (isPureVerifyFollowUp ? "复制补跑验证指令，直接粘给 Agent 补跑编译或测试" : nil),
                 onCopyHandoff: useExternalRework ? nil : { _ in
                     let handoff = CrossAgentHandoffBuilder.build(
                         wave: wave,
@@ -1446,10 +2210,10 @@ struct WaveCard: View {
                     )
                     store.copyToClipboard(handoff, toast: "接力摘要已复制 ✓")
                 },
-                onAcknowledge: acknowledgeAction,
-                hasSilentRisk: wave.silentRisk?.hasFindings == true,
+                onAcknowledge: nil,
+                hasSilentRisk: hasBlockingSilentRisk || (!verifiedPass && wave.silentRisk?.hasFindings == true),
                 hasHighSilentRisk: hasHighSilentRisk,
-                hasSubstantiveSilentRisk: hasSubstantiveSilentRisk,
+                hasSubstantiveSilentRisk: hasBlockingSilentRisk,
                 riskFixLabel: mergedRiskFixLabel,
                 onRiskFix: riskFixPrompt.map { prompt in
                     {
@@ -1476,7 +2240,8 @@ struct WaveCard: View {
                         waveId: wave.id,
                         checkpointId: wave.checkpoint?.checkpointId,
                         filePaths: nil,
-                        reason: Self.rollbackReason(for: wave)
+                        reason: Self.rollbackReason(for: wave),
+                        onResult: { _ in }
                     )
                 } : nil,
                 onUndoRollback: canTriggerCheckpoint ? {
@@ -1527,6 +2292,22 @@ struct WaveCard: View {
                         anchor: anchor
                     )
                 } : nil,
+                onConfirmingRollbackChange: { confirming in
+                    isConfirmingRollbackOverlay = confirming
+                },
+                incompletePlanHeadline: incompletePlan?.headline,
+                incompletePlanDetail: incompletePlan?.detailLine,
+                incompletePlanFollowUpPrompt: incompletePlan?.followUpPrompt,
+                incompletePlanHasFailed: (incompletePlan?.failedCount ?? 0) > 0,
+                incompletePlanIsGateViolated: incompletePlan?.isGateViolated == true,
+                onWaiveChecklist: (incompletePlan?.isGateViolated == true && !wave.primarySessionId.isEmpty) ? {
+                    store.waiveChecklist(
+                        sessionId: wave.primarySessionId,
+                        waveId: wave.id,
+                        waiveAll: true
+                    )
+                    store.acknowledgeCompletedWave(waveId: wave.id)
+                } : nil,
                 embeddedInHeader: embeddedInHeader,
                 headerDurationText: embeddedInHeader ? wave.durationSeconds.map(compactDurationText) : nil,
                 headerTrailingView: embeddedInHeader ? AnyView(trailingHeaderActionControls) : nil
@@ -1535,14 +2316,87 @@ struct WaveCard: View {
         }
     }
 
+    static func extractCommandTexts(from wave: WorkWave) -> [String] {
+        var commands: [String] = []
+        for step in wave.timeline ?? [] {
+            if let detail = step.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+                commands.append(detail)
+            }
+            let label = step.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !label.isEmpty {
+                commands.append(label)
+            }
+        }
+        if let blocked = wave.deliveryReceipt?.sandboxBlockedCommand?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !blocked.isEmpty {
+            commands.append(blocked)
+        }
+        return commands
+    }
+
+    static func commandsSuggestFileMutation(_ commands: [String]) -> Bool {
+        let mutationTokens = [
+            "python3 ", "python ", "sed -i", "perl -i", "tee ", "git apply", "patch ", "node -e", "cat <<",
+        ]
+        for raw in commands {
+            let lowered = raw.lowercased()
+            if mutationTokens.contains(where: { lowered.contains($0) }) {
+                return true
+            }
+            if lowered.contains(" >> ") {
+                return true
+            }
+            if let range = lowered.range(of: #"(?<![-=])>\s*(?!/dev/null|&)"#, options: .regularExpression),
+               !range.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func canToggleWaveDiff(
+        workspaceCwd: String,
+        changes: [FileChangeSummary],
+        targetRepo: String? = nil,
+        receipt: DeliveryReceipt? = nil,
+        extraRepoRoots: [String] = [],
+        commands: [String] = []
+    ) -> Bool {
+        let trimmedCwd = workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty else { return false }
+        let nonTempChanges = changes.filter { !WaveCodeChangesSection.isTemporaryPath($0.path) }
+        if !nonTempChanges.isEmpty {
+            return FileDiffReader.hasInspectableWaveDiff(
+                workspaceCwd: trimmedCwd,
+                changes: nonTempChanges,
+                targetRepo: targetRepo,
+                extraRepoRoots: extraRepoRoots
+            )
+        }
+        guard !extraRepoRoots.isEmpty else { return false }
+        let hasMutationSignal = (receipt?.mutatedSourceFiles ?? 0) > 0
+            || (receipt?.mutatedNonCodeFiles ?? 0) > 0
+            || commandsSuggestFileMutation(commands)
+        guard hasMutationSignal else { return false }
+        return FileDiffReader.hasInspectableWaveDiff(
+            workspaceCwd: trimmedCwd,
+            changes: [],
+            targetRepo: targetRepo,
+            extraRepoRoots: extraRepoRoots
+        )
+    }
+
     private func openWaveDiffWindow(
         initialSelectedPath: String?,
         changes: [FileChangeSummary],
-        workspaceCwd: String
+        workspaceCwd: String,
+        extraRepoRoots: [String]? = nil
     ) {
         let trimmedCwd = workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCwd.isEmpty else { return }
 
+        let resolvedExtraRepos = extraRepoRoots
+            ?? FileDiffReader.extractReferencedLocalRepoDirs(from: Self.extractCommandTexts(from: wave))
         let project = (owningWorkspace?.projectName ?? store.selectedWorkspace?.projectName ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let headline = (primaryHeadlineText ?? "")
@@ -1568,6 +2422,7 @@ struct WaveCard: View {
             initialSelectedPath: initialSelectedPath,
             waveStartedAt: wave.startedAt,
             targetRepo: wave.externalTask?.targetRepo,
+            extraRepoRoots: resolvedExtraRepos,
             store: store,
             onCopyHandoff: {
                 let handoff = CrossAgentHandoffBuilder.build(
@@ -1612,9 +2467,9 @@ struct WaveCard: View {
                     onCopy: { prompt in
                         store.copyToClipboard(prompt, toast: Self.stopAttributionCopyToast(for: attr))
                     },
-                    actionLabel: useExternalRework ? "发评论返工" : (showRetryAction ? "去窗口重试" : nil),
+                    actionLabel: useExternalRework ? "写评论返工…" : (showRetryAction ? "去窗口重试" : nil),
                     actionIcon: useExternalRework ? "arrow.uturn.forward" : "arrow.up.forward.app",
-                    actionHelp: useExternalRework ? "展开评论框，发送后将公开发表到 \(externalTaskProviderName) 任务并唤醒 AI 重跑" : nil,
+                    actionHelp: useExternalRework ? "将返工说明填入底部评论框，确认后发表到 \(externalTaskProviderName) 任务并唤醒 AI 重跑" : nil,
                     onAction: useExternalRework
                         ? { openFollowUpComment(prefill: prompt ?? reason) }
                         : (showRetryAction
@@ -1643,11 +2498,14 @@ struct WaveCard: View {
     private var unifiedRunningAlertPanel: some View {
         let items = unifiedRunningAlertEntries
         if !items.isEmpty {
-            let useExternalRework = Self.shouldShowSettledExternalTaskReworkTrigger(for: wave)
+            let canPrefillDockSteering = statusKind == .stalled && wave.supportsLiveSteering
+            let useExternalRework = !canPrefillDockSteering && Self.shouldShowSettledExternalTaskReworkTrigger(for: wave)
             UnifiedAlertPanel(
                 entries: items,
                 onCopyPrompt: { prompt in
-                    if useExternalRework {
+                    if canPrefillDockSteering {
+                        prefillBottomDockSteering(prompt)
+                    } else if useExternalRework {
                         openFollowUpComment(prefill: prompt)
                     } else {
                         let toast = items.count > 1 ? "已复制全部 \(items.count) 条纠偏指令 ✓" : "纠偏指令已复制 ✓"
@@ -1661,9 +2519,11 @@ struct WaveCard: View {
                         )
                     }
                 },
-                actionLabelOverride: useExternalRework ? "发评论返工" : nil,
-                actionIconOverride: useExternalRework ? "arrow.uturn.forward" : nil,
-                actionHelpOverride: useExternalRework ? "展开评论框，发送后将公开发表到 \(externalTaskProviderName) 任务并唤醒 AI 重跑" : nil
+                actionLabelOverride: canPrefillDockSteering ? "填入纠偏" : (useExternalRework ? "写评论返工…" : nil),
+                actionIconOverride: canPrefillDockSteering ? "square.and.pencil" : (useExternalRework ? "arrow.uturn.forward" : nil),
+                actionHelpOverride: canPrefillDockSteering
+                    ? "将纠偏指令填入底部输入框，编辑后按回车发送"
+                    : (useExternalRework ? "将返工说明填入底部评论框，确认后发表到 \(externalTaskProviderName) 任务并唤醒 AI 重跑" : nil)
             )
         }
     }
@@ -1753,36 +2613,35 @@ struct WaveCard: View {
             let primaryForeground = PulsePalette.darkButtonLabel
             let primaryIcon = isCompactPrimary ? "text.badge.minus" : "plus.square.on.square"
 
-            VStack(alignment: .leading, spacing: 7) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .center, spacing: 6) {
-                        Text(copy.badgeTitle)
-                            .font(NotchTypography.microBadge)
-                            .foregroundStyle(accentColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(accentColor.opacity(0.14))
-                            )
-                            .fixedSize()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(copy.compactBadgeTitle)
+                        .font(NotchTypography.microBadge)
+                        .foregroundStyle(accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(accentColor.opacity(0.14))
+                        )
+                        .fixedSize()
 
-                        Text(copy.cardTitle)
-                            .font(NotchTypography.rowPrimaryStrong)
-                            .lineSpacing(2)
-                            .foregroundStyle(PulsePalette.primaryText)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    Text(copy.metricsLine)
-                        .font(NotchTypography.rowSecondary)
-                        .monospacedDigit()
-                        .lineSpacing(2)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(2)
+                    Text(copy.compactHeadline)
+                        .font(NotchTypography.rowPrimaryStrong)
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .lineLimit(1)
                         .truncationMode(.tail)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
+
+                    if let inlineContext = copy.inlineContextSummary, !inlineContext.isEmpty {
+                        Spacer(minLength: 4)
+                        Text(inlineContext)
+                            .font(NotchTypography.rowSecondaryMono)
+                            .monospacedDigit()
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .help(sessionHygieneTooltip(hygiene, decision: decision))
@@ -1941,12 +2800,13 @@ struct WaveCard: View {
                     sessionHygieneEvidenceDrawer(
                         evidenceLines: copy.evidenceLines,
                         traceId: traceId,
-                        hygiene: hygiene
+                        hygiene: hygiene,
+                        explanation: copy.metricsLine
                     )
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1963,7 +2823,8 @@ struct WaveCard: View {
     private func sessionHygieneEvidenceDrawer(
         evidenceLines: [SessionHygieneEvidenceLine],
         traceId: String?,
-        hygiene: SessionHygieneReport
+        hygiene: SessionHygieneReport,
+        explanation: String? = nil
     ) -> some View {
         let detail = traceId.flatMap { store.immuneTraceDetails[$0] }
         let isLoading = traceId.map { store.loadingImmuneTraceIds.contains($0) } ?? false
@@ -1972,6 +2833,17 @@ struct WaveCard: View {
             Hairline()
 
             if !evidenceLines.isEmpty {
+                if let trimmedExplanation = explanation?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !trimmedExplanation.isEmpty {
+                    Text(trimmedExplanation)
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .lineSpacing(2)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text("指标")
@@ -2218,8 +3090,8 @@ struct WaveCard: View {
         let badge = isCommandStall ? "命令卡住" : "响应停滞"
         if isCommandStall && wave.isHeadlessOrchestrated {
             let location = shouldShowUnifiedLiveSteeringTriggers(for: wave)
-                ? "可点右上角「···」暂停下一步，或结束后发评论返工"
-                : "命令疑似挂起，可点右侧「发评论返工」唤醒重跑"
+                ? "疑似死锁或外部无响应 · 可直接在底部插话纠偏或点「暂停」"
+                : "命令疑似挂起，可在底部写评论返工唤醒重跑"
             return (badge, location)
         }
         if let explicitHint {
@@ -2351,7 +3223,7 @@ struct WaveCard: View {
         }
     }
 
-    // MARK: - ① 头部：统一左侧 3D 手办 + 状态行（含右侧无框示波器）+ 全宽标题焦点
+    // MARK: - ① 头部：统一左侧 3D 手办 + 状态行 + 全宽标题焦点
 
     private var hasPendingInteractionForThisWave: Bool {
         let alive = store.pendingInteractions.filter { !$0.isExpired() }
@@ -2371,30 +3243,12 @@ struct WaveCard: View {
         hasPendingInteractionForThisWave || statusKind == .waitingUser
     }
 
-    private var isAlertForWave: Bool {
-        wave.health == .alert
-            || alertIsCritical
-            || statusKind == .stalled
-            || statusKind == .failingLoop
-            || statusKind == .failingExit
-            || statusKind == .llmStopError
-    }
-
-    /// 卡片头部处于运行中或待人工确认的活态布局（不受示波开关影响，避免运行态误入已结束排版）。
+    /// 卡片头部处于运行中或待人工确认的活态布局，避免运行态误入已结束排版。
     private var isLiveHeaderState: Bool {
         wave.isRunning || isWaitingUserForWave
     }
 
-    /// 心电示波器仅在设置开启且活体运行 / 等待人工确认时展示（任务已结束不再拉尴尬静态平线）。
-    static func shouldShowInlinePulseMonitor(
-        isRunning: Bool,
-        isWaitingUser: Bool,
-        isEnabled: Bool = true
-    ) -> Bool {
-        isEnabled && (isRunning || isWaitingUser)
-    }
-
-    /// 关闭实时示波时，为常规运行态补一枚克制的短状态词，避免顶部只剩孤立耗时数字。
+    /// 为常规运行态补一枚克制的短状态词，避免顶部只剩孤立耗时数字。
     static func compactLiveStatusLabel(
         for kind: WaveStatusKind,
         isWaitingUser: Bool = false
@@ -2410,14 +3264,6 @@ struct WaveCard: View {
         }
     }
 
-    private var shouldShowInlinePulseMonitor: Bool {
-        Self.shouldShowInlinePulseMonitor(
-            isRunning: wave.isRunning,
-            isWaitingUser: isWaitingUserForWave,
-            isEnabled: store.showInlinePulseMonitor
-        )
-    }
-
     struct HeaderMascotLayoutMetrics: Equatable, Sendable {
         let layoutWidth: CGFloat
         let layoutHeight: CGFloat
@@ -2428,24 +3274,15 @@ struct WaveCard: View {
 
     /// 玉守情绪件「布局盒」与「视觉渲染尺寸」严格解耦：
     /// - 4pt/8pt 网格：卡片左缘 `16pt` + 槽宽 `40pt` + 列距 `8pt` = 右侧正文统一落在 `x = 64pt`；
-    /// - 布局高锁死 `44pt`（双行态 <= 右侧正文高度，0px 撑高卡片）/ `36pt`（单行态）；
-    /// - 渲染尺寸保持 `56pt / 48pt`，并以 `(-4, -3 / -2)` 补偿 64×64 像素帧四周不对称透明区，
+    /// - 布局高锁死 `40pt`（双行态 <= 右侧正文高度，0px 撑高卡片）/ `36pt`（单行态）；
+    /// - 渲染尺寸统一保持 `48pt`，并以 `(-4, -2)` 补偿 64×64 像素帧四周不对称透明区，
     ///   让兔身视觉中心锚在 `x = 32pt`、左缘贴齐 `x = 16pt` 轴线，耳尖/脚底安全借用卡片 `12pt` 纵留白且永不裁切。
     nonisolated static func headerMascotMetrics(
         hasSecondaryHeaderContent: Bool
     ) -> HeaderMascotLayoutMetrics {
-        if hasSecondaryHeaderContent {
-            return HeaderMascotLayoutMetrics(
-                layoutWidth: 40,
-                layoutHeight: 44,
-                visualSize: 56,
-                opticalOffsetX: -4,
-                opticalOffsetY: -3
-            )
-        }
-        return HeaderMascotLayoutMetrics(
+        HeaderMascotLayoutMetrics(
             layoutWidth: 40,
-            layoutHeight: 36,
+            layoutHeight: hasSecondaryHeaderContent ? 40 : 36,
             visualSize: 48,
             opticalOffsetX: -4,
             opticalOffsetY: -2
@@ -2459,189 +3296,54 @@ struct WaveCard: View {
         settledSummaryInHeader: String?
     ) -> some View {
         let showSettledCallout = isShowingSettledHygieneCallout
+        let compactContextLine = Self.resolveCompactExternalTaskContextLine(
+            for: wave,
+            bannerIdentifier: externalTaskBannerIdentifier,
+            bannerTitle: externalTaskBannerTitle
+        )
         let hasSecondaryHeaderContent = headlineText != nil
-            || hasVisibleExternalTaskHeaderBadges
             || embedsReceiptInHeader
         let mascotMetrics = Self.headerMascotMetrics(
             hasSecondaryHeaderContent: hasSecondaryHeaderContent
         )
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 8) {
-                mascotNarrateButton(metrics: mascotMetrics)
+            if let compactContextLine {
+                Text(compactContextLine)
+                    .font(NotchTypography.tileLabel)
+                    .foregroundStyle(PulsePalette.metaText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    if let task = wave.externalTask, let headlineText {
-                        externalTaskCardHeaderContent(
-                            task: task,
-                            headlineText: headlineText,
-                            settledSummaryInHeader: settledSummaryInHeader
-                        )
-                    } else if embedsReceiptInHeader {
-                        deliveryReceiptStrip(embeddedInHeader: true)
-                    } else {
-                        statusRow(settledSummaryInHeader: settledSummaryInHeader)
+            if embedsReceiptInHeader {
+                HStack(alignment: .center, spacing: 8) {
+                    mascotNarrateButton(metrics: mascotMetrics)
 
-                        if let task = wave.externalTask {
-                            externalTaskHeaderBadges(task)
-                        }
-
-                        headlineBlock(headlineText: headlineText, triggerLine: triggerLine)
-                    }
+                    deliveryReceiptStrip(embeddedInHeader: true)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            } else {
+                // Row 1: Balanced 12-Col Identity Bar
+                HStack(alignment: .center, spacing: 8) {
+                    mascotNarrateButton(metrics: mascotMetrics)
+
+                    statusRow(settledSummaryInHeader: settledSummaryInHeader)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(minHeight: 40)
+
+                // Row 2: Full 12-Col Hero Intent (8pt below Identity Bar)
+                if let headlineText {
+                    headlineBlock(headlineText: headlineText, triggerLine: triggerLine)
+                } else if hasLiveProgressNote {
+                    progressNoteBlock(asHeroIntent: true)
+                }
             }
 
             if showSettledCallout {
                 sessionHygieneSettledCallout
-            }
-        }
-    }
-
-    /// 外部无头任务卡统一头部：
-    /// Row 1 放子单完整标题 + 右上角唯一操作组（跳转入口统一收口到右上角，不再在卡片内放重复链接胶囊）；
-    /// Row 2 放安静元信息（触发方式 · 耗时；若下方交付条已写明未跑编译/测试则不再重复念一遍）。
-    @ViewBuilder
-    private func externalTaskCardHeaderContent(
-        task: ExternalTaskContext,
-        headlineText: String,
-        settledSummaryInHeader: String?
-    ) -> some View {
-        let trigger = task.triggerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawRepo = Self.sanitizedTargetRepo(task.targetRepo)
-        let repo = rawRepo.flatMap { candidate in
-            headlineText.localizedCaseInsensitiveContains(candidate) ? nil : candidate
-        }
-
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(headlineText)
-                .font(NotchTypography.cardTitle)
-                .foregroundStyle(PulsePalette.primaryText)
-                .lineSpacing(2)
-                .lineLimit(2)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            trailingHeaderActionControls
-        }
-
-        if isLiveHeaderState {
-            HStack(alignment: .center, spacing: 6) {
-                statusChip
-                    .layoutPriority(2)
-
-                if let trigger, !trigger.isEmpty {
-                    Text("·")
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.tertiaryText)
-                    Text(trigger)
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-
-                if let repo, !repo.isEmpty {
-                    Text("·")
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.tertiaryText)
-                    Text(repo)
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                liveTelemetryLabel
-
-                if shouldShowInlinePulseMonitor {
-                    WaveInlinePulseMonitorView(
-                        wave: wave,
-                        hasPendingInteraction: isWaitingUserForWave,
-                        isAlert: isAlertForWave,
-                        isPaused: !store.isExpanded || !store.visualExpanded
-                    )
-                    .layoutPriority(1)
-                } else {
-                    Spacer(minLength: 4)
-                }
-            }
-        } else {
-            // 已结束态：若下方 DeliveryReceiptStrip 已呈现结论（如「未跑编译/测试」），头部不再重复状态词
-            let showInlineStatus = Self.shouldShowExternalTaskHeaderStatusText(
-                hasDeliveryReceipt: activeDeliveryReceipt != nil,
-                statusKind: statusKind
-            )
-            HStack(alignment: .center, spacing: 6) {
-                if showInlineStatus {
-                    if Self.shouldShowStatusTextLabel(for: statusKind) {
-                        HStack(spacing: 4) {
-                            statusIndicatorGlyph
-                            Text(statusLabel)
-                                .font(NotchTypography.rowSecondaryStrong)
-                                .foregroundStyle(statusTint)
-                                .lineLimit(1)
-                        }
-                        .fixedSize()
-                    } else {
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(statusKind == .verifiedPass ? PulsePalette.emerald : PulsePalette.secondaryText)
-                            Text(settledSummaryInHeader ?? "本轮已完成")
-                                .font(NotchTypography.rowSecondary)
-                                .foregroundStyle(PulsePalette.secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-                    }
-                }
-
-                if let trigger, !trigger.isEmpty {
-                    if showInlineStatus {
-                        Text("·")
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.tertiaryText)
-                    }
-                    Text(trigger)
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .help("本轮任务的触发来源：\(trigger)")
-                }
-
-                if let repo, !repo.isEmpty {
-                    if showInlineStatus || (trigger?.isEmpty == false) {
-                        Text("·")
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.tertiaryText)
-                    }
-                    Text(repo)
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help("代码仓库：\(repo)")
-                }
-
-                if let duration = wave.durationSeconds {
-                    if showInlineStatus || (trigger?.isEmpty == false) || (repo?.isEmpty == false) {
-                        Text("·")
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.tertiaryText)
-                    }
-                    Text(compactDurationText(duration))
-                        .font(NotchTypography.rowSecondaryMono)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.metaText)
-                        .fixedSize()
-                }
-
-                liveTelemetryLabel
-
-                Spacer(minLength: 4)
             }
         }
     }
@@ -2665,11 +3367,7 @@ struct WaveCard: View {
     }
 
     private var trailingHeaderActionControls: some View {
-        HStack(alignment: .center, spacing: 5) {
-            interactiveSteeringInlineTriggers
-
-            settledExternalTaskReworkInlineTrigger
-
+        HStack(alignment: .center, spacing: 10) {
             sessionHygieneInlineTrashButton
 
             if Self.shouldShowJumpToHostButton(
@@ -2683,12 +3381,54 @@ struct WaveCard: View {
         .fixedSize()
     }
 
+    private var settledBtwMicroButton: some View {
+        let isActive = isStandaloneBtwComposerOpen || (store.btwSession(for: wave.id)?.isVisible == true)
+        return Button {
+            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                activateBtwMode(openStandalone: true)
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 8.5, weight: .semibold))
+                Text("问一句")
+                    .font(NotchTypography.microBadgeMedium)
+            }
+            .foregroundStyle(isActive ? PulsePalette.violet : PulsePalette.secondaryText)
+            .padding(.horizontal, 8)
+            .frame(height: 22)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isActive ? PulsePalette.violet.opacity(0.16) : PulsePalette.matteTabActive)
+            )
+            .fixedSize()
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .help("仅旁路问答：查当前波次摘要，不打断也不写入主会话")
+    }
+
     private func statusRow(settledSummaryInHeader: String?) -> some View {
-        HStack(alignment: .center, spacing: 6) {
+        HStack(alignment: .center, spacing: 10) {
             if isLiveHeaderState {
-                // 运行态：左段锚点 + 中段可选实时示波器（关闭后留白）+ 右段贴缘操作组
+                // 运行态：左段锚点 + 中段留白 + 右段上下文环与操作组
                 statusChip
                     .layoutPriority(2)
+
+                if let trigger = wave.externalTask?.triggerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !trigger.isEmpty {
+                    HStack(spacing: 4) {
+                        Text("·")
+                            .foregroundStyle(PulsePalette.tertiaryText)
+                        Text(trigger)
+                            .foregroundStyle(PulsePalette.metaText)
+                    }
+                    .font(NotchTypography.rowSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .layoutPriority(1)
+                }
 
                 if wave.isHeadlessOrchestrated && !hasExternalTaskBannerContext {
                     headlessOrchestratedPill
@@ -2702,36 +3442,27 @@ struct WaveCard: View {
                         .layoutPriority(1.5)
                 }
 
-                liveTelemetryLabel
+                Spacer(minLength: 8)
 
-                if shouldShowInlinePulseMonitor {
-                    WaveInlinePulseMonitorView(
-                        wave: wave,
-                        hasPendingInteraction: isWaitingUserForWave,
-                        isAlert: isAlertForWave,
-                        isPaused: !store.isExpanded || !store.visualExpanded
-                    )
-                    .layoutPriority(1)
-                } else {
-                    Spacer(minLength: 8)
-                }
+                headerRightTelemetryView
+                    .layoutPriority(1.5)
 
                 trailingHeaderActionControls
                     .layoutPriority(2)
             } else {
-                // 已结束且无内嵌交付回执：左段显示本轮结论或异常状态 + 右段柔和耗时与跳转（无静态平线）
+                // 已结束且无内嵌交付回执：左段显示本轮结论或异常状态 + 右段上下文环、柔和耗时与跳转
                 if Self.shouldShowStatusTextLabel(for: statusKind) {
                     statusChip
                         .layoutPriority(2)
                 } else {
-                    HStack(alignment: .center, spacing: 5) {
+                    HStack(alignment: .center, spacing: 6) {
                         Image(systemName: "checkmark")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(statusKind == .verifiedPass ? PulsePalette.emerald : PulsePalette.secondaryText)
 
                         Text(settledSummaryInHeader ?? "本轮已完成")
-                            .font(NotchTypography.rowPrimary)
-                            .foregroundStyle(settledSummaryInHeader != nil ? PulsePalette.bodyText : PulsePalette.secondaryText)
+                            .font(NotchTypography.statusInline)
+                            .foregroundStyle(settledSummaryInHeader != nil ? Color(agentPulseHex: 0xDCE0E8) : PulsePalette.secondaryText)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -2751,18 +3482,19 @@ struct WaveCard: View {
                         .layoutPriority(1.5)
                 }
 
-                liveTelemetryLabel
-
                 Spacer(minLength: 8)
 
                 if !Self.shouldShowStatusTextLabel(for: statusKind), let duration = wave.durationSeconds {
-                    Text(compactDurationText(duration))
-                        .font(NotchTypography.rowSecondaryMono)
+                    Text(clockDurationText(duration))
+                        .font(NotchTypography.statusInline)
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.metaText)
                         .fixedSize()
                         .layoutPriority(2)
                 }
+
+                headerRightTelemetryView
+                    .layoutPriority(1.5)
 
                 trailingHeaderActionControls
                     .layoutPriority(2)
@@ -2776,9 +3508,9 @@ struct WaveCard: View {
         if let headlineText {
             VStack(alignment: .leading, spacing: 3) {
                 Text(headlineText)
-                    .font(NotchTypography.heroTitle)
+                    .font(NotchTypography.heroIntent)
                     .foregroundStyle(PulsePalette.primaryText)
-                    .lineSpacing(3)
+                    .lineSpacing(4)
                     .lineLimit(2)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2796,8 +3528,9 @@ struct WaveCard: View {
         }
     }
 
+    /// 4 段式架构已移除卡片头部脆弱的「···」盲盒；所有插话/暂停/写评论入口统一沉到底部 Zone 4 固定交互槽。
     static func shouldShowMoreActionsTrigger(for wave: WorkWave) -> Bool {
-        shouldShowUnifiedLiveSteeringTriggers(for: wave)
+        false
     }
 
     private func mascotNarrateButton(metrics: HeaderMascotLayoutMetrics) -> some View {
@@ -2884,7 +3617,16 @@ struct WaveCard: View {
     }
 
     static func shouldShowUnifiedLiveSteeringTriggers(for wave: WorkWave) -> Bool {
-        wave.isRunning && wave.supportsLiveSteering && wave.pendingHeadlessSteering == nil
+        let isLiveOrStalled = wave.isRunning || resolveStatusKind(for: wave) == .stalled
+        return isLiveOrStalled && wave.supportsLiveSteering && wave.pendingHeadlessSteering == nil
+    }
+
+    static func shouldShowBottomCommandDock(for wave: WorkWave, kind: WaveStatusKind? = nil) -> Bool {
+        let resolvedKind = kind ?? resolveStatusKind(for: wave)
+        if (wave.isRunning || resolvedKind == .stalled) && wave.supportsLiveSteering {
+            return true
+        }
+        return shouldShowSettledExternalTaskReworkTrigger(for: wave)
     }
 
     static func pendingSteeringStatusPrefix(
@@ -2912,6 +3654,43 @@ struct WaveCard: View {
         wave.isHeadlessOrchestrated
             && !wave.isRunning
             && !(wave.externalTask?.issueId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    /// 检测输入框是否键入 `/btw ` / `/btw\t` / `/btw\n` 前缀（大小写不敏感）。
+    static func detectBtwPrefix(in raw: String) -> (matched: Bool, remainder: String) {
+        let lower = raw.lowercased()
+        guard lower.hasPrefix("/btw ") || lower.hasPrefix("/btw\t") || lower.hasPrefix("/btw\n") else {
+            return (false, raw)
+        }
+        let remainderStart = raw.index(raw.startIndex, offsetBy: 5)
+        let remainder = raw[remainderStart...].drop(while: { $0 == " " || $0 == "\t" || $0 == "\n" })
+        return (true, String(remainder))
+    }
+
+    /// Decision 4A：仅当底栏既无 liveSteeringBottomDock 也无 settledReworkBottomDock 时，才在头部显示轻量「问一句」微按钮。
+    static func shouldShowSettledBtwTrigger(for wave: WorkWave, isStalled: Bool) -> Bool {
+        let hasLiveSteeringDock = (wave.isRunning || isStalled) && wave.supportsLiveSteering
+        let hasSettledReworkDock = shouldShowSettledExternalTaskReworkTrigger(for: wave)
+        return !hasLiveSteeringDock && !hasSettledReworkDock
+    }
+
+    /// 底栏左端两段切换胶囊文案：常规运行中纠偏 vs 外部任务评论，右侧统一为 `/btw`。
+    static func dockModeSegmentLabels(isSettledExternal: Bool) -> (primary: String, sideAsk: String) {
+        (primary: isSettledExternal ? "评论" : "纠偏", sideAsk: "/btw")
+    }
+
+    /// 供 UI 回归测试离屏渲染不同 `/btw` 交互态，不改变正式 memberwise init 签名。
+    static func makeForBtwTesting(
+        store: PulseStore,
+        wave: WorkWave,
+        isFocusCard: Bool = true,
+        isBtwModeActive: Bool = false,
+        isStandaloneBtwComposerOpen: Bool = false
+    ) -> WaveCard {
+        var card = WaveCard(store: store, wave: wave, isFocusCard: isFocusCard)
+        card._isBtwModeActive = State(initialValue: isBtwModeActive)
+        card._isStandaloneBtwComposerOpen = State(initialValue: isStandaloneBtwComposerOpen)
+        return card
     }
 
     private var hasExternalTaskBannerContext: Bool {
@@ -2949,114 +3728,6 @@ struct WaveCard: View {
         return trimmed
     }
 
-    private var hasVisibleExternalTaskHeaderBadges: Bool {
-        guard let task = wave.externalTask else { return false }
-        let showIdentifier = Self.shouldShowExternalTaskIdentifierBadge(
-            task: task,
-            bannerIdentifier: externalTaskBannerIdentifier
-        )
-        let identifier = showIdentifier ? task.identifier?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
-        let trigger = task.triggerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let repo = Self.sanitizedTargetRepo(task.targetRepo)
-        return (identifier?.isEmpty == false) || (trigger?.isEmpty == false) || (repo?.isEmpty == false)
-    }
-
-    @ViewBuilder
-    private func externalTaskHeaderBadges(_ task: ExternalTaskContext) -> some View {
-        let showIdentifier = Self.shouldShowExternalTaskIdentifierBadge(
-            task: task,
-            bannerIdentifier: externalTaskBannerIdentifier
-        )
-        let identifier = showIdentifier ? task.identifier?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
-        let issueUrl: String? = {
-            if let direct = task.issueUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
-                return direct
-            }
-            if let rootUrl = task.rootIssueUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !rootUrl.isEmpty {
-                let trimmedId = task.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedId.isEmpty,
-                   trimmedId != task.rootIssueId?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   let parsed = URL(string: rootUrl),
-                   !parsed.lastPathComponent.isEmpty,
-                   parsed.lastPathComponent != "/" {
-                    return parsed.deletingLastPathComponent().appendingPathComponent(trimmedId).absoluteString
-                }
-                return rootUrl
-            }
-            return nil
-        }()
-        let trigger = task.triggerLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let repo = Self.sanitizedTargetRepo(task.targetRepo)
-
-        if (identifier?.isEmpty == false) || (trigger?.isEmpty == false) || (repo?.isEmpty == false) {
-            HStack(spacing: 4) {
-                if let identifier, !identifier.isEmpty {
-                    let badge = HStack(spacing: 2) {
-                        Text(identifier)
-                            .font(NotchTypography.microBadgeMonoStrong)
-                            .monospacedDigit()
-                        if let issueUrl, !issueUrl.isEmpty {
-                            Image(systemName: "arrow.up.forward")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                    }
-                    .foregroundStyle(PulsePalette.sky)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(PulsePalette.sky.opacity(0.14))
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .fixedSize()
-
-                    if let issueUrl, !issueUrl.isEmpty {
-                        Button {
-                            store.openExternalURL(issueUrl)
-                        } label: {
-                            badge
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .focusEffectDisabled()
-                        .help("在浏览器打开 \(identifier)")
-                    } else {
-                        badge
-                    }
-                }
-
-                if let trigger, !trigger.isEmpty {
-                    Text(trigger)
-                        .font(NotchTypography.microBadgeMedium)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.07))
-                        )
-                        .fixedSize()
-                        .help("本轮任务的触发来源：\(trigger)")
-                }
-
-                if let repo, !repo.isEmpty {
-                    Text(repo)
-                        .font(NotchTypography.microBadgeMedium)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(Color.white.opacity(0.05))
-                        )
-                        .help("代码仓库：\(repo)")
-                }
-            }
-        }
-    }
-
     private var jumpToHostInlineButton: some View {
         let hasIssueUrl = !(wave.externalTask?.issueUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let helpText = hasIssueUrl ? "在浏览器打开 \(externalTaskProviderName) 任务" : "点击切换到对应的 Agent 宿主窗口面板"
@@ -3079,23 +3750,28 @@ struct WaveCard: View {
         let tint = statusTint
         let totalStartedAt = wave.startedAt > 0 ? wave.startedAt : liveStepStartedAt
         let showTextLabel = Self.shouldShowStatusTextLabel(for: statusKind)
-        let compactLiveLabel = (!showTextLabel && !shouldShowInlinePulseMonitor && isLiveHeaderState)
+        let compactLiveLabel = (!showTextLabel && isLiveHeaderState)
             ? Self.compactLiveStatusLabel(for: statusKind, isWaitingUser: isWaitingUserForWave)
             : nil
         let hasLeadingLabel = showTextLabel || compactLiveLabel != nil
+        let dotSeparator = Circle()
+            .fill(Color.white.opacity(0.22))
+            .frame(width: 2.5, height: 2.5)
 
-        return HStack(alignment: .center, spacing: 5) {
+        return HStack(alignment: .center, spacing: 6) {
             if showTextLabel {
                 statusIndicatorGlyph
 
                 Text(statusLabel)
-                    .font(NotchTypography.sectionHeader)
+                    .font(NotchTypography.statusInline)
                     .foregroundStyle(tint)
                     .lineLimit(1)
                     .fixedSize()
             } else if let compactLiveLabel {
                 if !isWaitingUserForWave && (statusKind == .thinking || statusKind == .executingTool) {
-                    statusIndicatorGlyph
+                    Circle()
+                        .fill(tint)
+                        .frame(width: 6, height: 6)
                 } else {
                     Circle()
                         .fill(isWaitingUserForWave ? PulsePalette.amber : tint)
@@ -3103,32 +3779,31 @@ struct WaveCard: View {
                 }
 
                 Text(compactLiveLabel)
-                    .font(NotchTypography.rowPrimary)
-                    .foregroundStyle(PulsePalette.bodyText)
+                    .font(NotchTypography.statusInline)
+                    .foregroundStyle(Color(agentPulseHex: 0xDCE0E8))
                     .lineLimit(1)
                     .fixedSize()
             }
 
             if statusKind.isActiveRunning, totalStartedAt > 0 {
                 if hasLeadingLabel {
-                    Text("·")
-                        .font(NotchTypography.rowSecondaryStrong)
-                        .foregroundStyle(PulsePalette.tertiaryText)
+                    dotSeparator
                 }
                 LiveElapsedText(
                     startedAtMs: totalStartedAt,
+                    tint: PulsePalette.secondaryText,
                     prefix: "",
                     stuckThresholdSeconds: .infinity,
-                    isPaused: !store.visualExpanded
+                    isPaused: !store.visualExpanded,
+                    font: NotchTypography.statusInline,
+                    useClockFormat: true
                 )
             } else if let duration = wave.durationSeconds {
                 if hasLeadingLabel {
-                    Text("·")
-                        .font(NotchTypography.rowSecondaryStrong)
-                        .foregroundStyle(PulsePalette.tertiaryText)
+                    dotSeparator
                 }
-                Text(compactDurationText(duration))
-                    .font(NotchTypography.rowSecondaryMono)
+                Text(clockDurationText(duration))
+                    .font(NotchTypography.statusInline)
                     .monospacedDigit()
                     .foregroundStyle(PulsePalette.secondaryText)
                     .fixedSize()
@@ -3136,6 +3811,50 @@ struct WaveCard: View {
         }
         .fixedSize()
         .help(statusLabel)
+    }
+
+    private var contextRingPayload: (used: Int, window: Int, ratio: Double?)? {
+        if let telemetry = wave.liveTelemetry,
+           let latest = telemetry.latestContextTokens,
+           let window = telemetry.contextWindowTokens,
+           latest > 0, window > 0 {
+            return (latest, window, telemetry.contextFillRatio)
+        }
+        if let hygiene = wave.sessionHygiene,
+           let latest = hygiene.latestContextTokens,
+           let window = hygiene.contextWindowTokens,
+           latest > 0, window > 0 {
+            return (latest, window, hygiene.contextFillRatio)
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private var headerRightTelemetryView: some View {
+        if store.contextDisplayMode == .hidden {
+            EmptyView()
+        } else if let ring = contextRingPayload {
+            SchemeAContextRingView(
+                usedTokens: ring.used,
+                windowTokens: ring.window,
+                ratio: ring.ratio,
+                helpText: liveTelemetryHelpText,
+                showsTokenRatio: store.contextDisplayMode == .ringPercentTokens
+            )
+        } else if store.showSessionTokenUsage,
+                  let summary = Self.liveTelemetryDisplayText(
+                      for: wave,
+                      showSessionTokenUsage: true
+                  ) {
+            Text(summary)
+                .font(NotchTypography.metricMeta)
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.metaText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .fixedSize()
+                .help(liveTelemetryHelpText)
+        }
     }
 
     @ViewBuilder
@@ -3408,7 +4127,7 @@ struct WaveCard: View {
         )
         .frame(maxWidth: 132)
         .fixedSize(horizontal: false, vertical: true)
-        .help("独立分支副本目录：\(meta.branch ?? shortBranch)")
+        .help("Git Worktree 分支目录：\(meta.branch ?? shortBranch)")
     }
 
     @ViewBuilder
@@ -3564,8 +4283,13 @@ struct WaveCard: View {
             let weakenedFindings = (wave.silentRisk?.findings ?? []).filter {
                 $0.code == "test_assertion_weakened"
             }
-            if let summary = Self.testTamperingWarningSummary(for: weakenedFindings) {
-                let hasHigh = weakenedFindings.contains(where: \.isHigh)
+            let hasHigh = weakenedFindings.contains(where: \.isHigh)
+            if Self.shouldShowTestTamperingWarningStrip(
+                isRunning: wave.isRunning,
+                weakenedFindings: weakenedFindings,
+                hasSettledDeliveryReceipt: hasSettledDeliveryReceipt
+            ),
+               let summary = Self.testTamperingWarningSummary(for: weakenedFindings) {
                 let tint = hasHigh ? PulsePalette.coral : PulsePalette.warn
                 let fixPrompt = hasSettledDeliveryReceipt
                     ? nil
@@ -3629,6 +4353,62 @@ struct WaveCard: View {
         }
     }
 
+    static func normalizedMainBranchName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let stripped = trimmed.hasPrefix("refs/heads/")
+            ? String(trimmed.dropFirst("refs/heads/".count))
+            : trimmed
+        guard !stripped.isEmpty, stripped != "HEAD" else { return nil }
+        return stripped
+    }
+
+    static func isVigilManagedWorktree(
+        meta: WorktreeMeta,
+        worktreePath: String,
+        lastCreatedPath: String? = nil,
+        lastCreatedBranch: String? = nil
+    ) -> Bool {
+        guard meta.isWorktree else { return false }
+        if let explicit = meta.isVigilManaged {
+            return explicit
+        }
+        let path = worktreePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if path.contains("/.vigil-worktrees/") {
+            return true
+        }
+        let rawBranch = meta.branch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let branch = rawBranch.hasPrefix("refs/heads/")
+            ? String(rawBranch.dropFirst("refs/heads/".count))
+            : rawBranch
+        if branch.hasPrefix("vigil/") {
+            return true
+        }
+        if let createdPath = lastCreatedPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !createdPath.isEmpty, !path.isEmpty, path == createdPath {
+            return true
+        }
+        if let createdBranch = lastCreatedBranch?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !createdBranch.isEmpty, !branch.isEmpty {
+            let strippedCreated = createdBranch.hasPrefix("refs/heads/")
+                ? String(createdBranch.dropFirst("refs/heads/".count))
+                : createdBranch
+            if !strippedCreated.isEmpty, branch == strippedCreated {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func resolvedMergeBackLabel(meta: WorktreeMeta, fallbackMainBranch: String?) -> String {
+        if let resolved = normalizedMainBranchName(meta.mainBranch)
+            ?? normalizedMainBranchName(fallbackMainBranch) {
+            return "合并回本地 \(resolved)"
+        }
+        return "合并回本地主仓"
+    }
+
     @ViewBuilder
     private var worktreeSettledActionStrip: some View {
         if !wave.isRunning,
@@ -3642,10 +4422,18 @@ struct WaveCard: View {
                 let resolvedWorktreePath = !workspaceCwd.isEmpty
                     ? workspaceCwd
                     : ((store.lastCreatedWorktreeBranch == branch ? store.lastCreatedWorktreePath : nil) ?? "")
+                if Self.isVigilManagedWorktree(
+                    meta: meta,
+                    worktreePath: resolvedWorktreePath,
+                    lastCreatedPath: store.lastCreatedWorktreePath,
+                    lastCreatedBranch: store.lastCreatedWorktreeBranch
+                ) {
                 let isBusy = !resolvedWorktreePath.isEmpty && store.worktreeBusyPaths.contains(resolvedWorktreePath)
                 let shortBranch = Self.shortWorktreeBranchName(branch)
-                let baseBranch = resolvedMainBranchName(mainRepoRoot: mainRepoRoot)
-                let mergeBackLabel = baseBranch.map { "合并回 \($0)" } ?? "合并回主分支"
+                let baseBranch = Self.normalizedMainBranchName(meta.mainBranch)
+                    ?? resolvedMainBranchName(mainRepoRoot: mainRepoRoot)
+                let mergeBackLabel = Self.resolvedMergeBackLabel(meta: meta, fallbackMainBranch: baseBranch)
+                let mergeConfirmText = "合并回本地 \(baseBranch ?? "主仓") 前将自动拍安全快照"
                 let conflictFiles = Self.matchingWorktreeConflictFiles(
                     result: store.lastWorktreeActionResult,
                     worktreePath: resolvedWorktreePath,
@@ -3737,7 +4525,7 @@ struct WaveCard: View {
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(PulsePalette.emerald)
 
-                            Text("合并前将自动给主仓拍安全快照")
+                            Text(mergeConfirmText)
                                 .font(NotchTypography.rowSecondary)
                                 .foregroundStyle(PulsePalette.bodyText)
                                 .lineLimit(1)
@@ -3917,6 +4705,7 @@ struct WaveCard: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
                 )
+                }
             }
         }
     }
@@ -3927,12 +4716,8 @@ struct WaveCard: View {
         if let mainWs = store.workspaces.first(where: {
             $0.cwd.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedRoot
         }),
-           let rawBranch = mainWs.gitSummary?.branch?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawBranch.isEmpty {
-            let stripped = rawBranch.hasPrefix("refs/heads/")
-                ? String(rawBranch.dropFirst("refs/heads/".count))
-                : rawBranch
-            return stripped.isEmpty ? nil : stripped
+           let rawBranch = mainWs.gitSummary?.branch {
+            return Self.normalizedMainBranchName(rawBranch)
         }
         return nil
     }
@@ -4288,25 +5073,88 @@ struct WaveCard: View {
         }
     }
 
+    static func optimisticSubmissionToast(
+        isComment: Bool,
+        attachmentCount: Int
+    ) -> String {
+        if isComment {
+            return attachmentCount > 0
+                ? "评论已提交（含 \(attachmentCount) 张图），后台投递中…"
+                : "评论已提交，后台投递中…"
+        }
+        return attachmentCount > 0
+            ? "已发出（含 \(attachmentCount) 张图），后台投递中…"
+            : "已发出，正在后台投递…"
+    }
+
+    static func shouldRestoreDraftAfterFailure(
+        currentText: String,
+        currentAttachmentCount: Int
+    ) -> Bool {
+        currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && currentAttachmentCount == 0
+    }
+
     private func submitSoftSteering(
         workspaceCwd: String,
         resolvedSessionId: String?,
         message: String
     ) {
-        let attachmentPaths = softSteeringAttachments.map(\.filePath)
+        let submittedText = message
+        let submittedAttachments = softSteeringAttachments
+        let attachmentPaths = submittedAttachments.map(\.filePath)
+
+        // 乐观 0ms 释放输入锁与焦点，避免网络/IPC 往返期间硬控用户与刘海。
+        softSteeringText = ""
+        softSteeringAttachments = []
+        isEditingSoftSteering = false
+        isSteeringMenuExpanded = false
+        if focusedInlineField == .softSteering {
+            focusedInlineField = nil
+        }
+        store.setInlineInputActive(id: "headless-\(wave.id)", active: false)
+        removeInlinePasteKeyMonitorIfUnused()
+
+        var callbackFired = false
         store.enqueueHeadlessSteering(
             cwd: workspaceCwd,
             sessionId: resolvedSessionId,
             mode: .softInject,
             message: message,
-            attachments: attachmentPaths
+            attachments: attachmentPaths,
+            suppressOptimisticToast: true,
+            onResult: { ok in
+                callbackFired = true
+                guard !ok else { return }
+                if Self.shouldRestoreDraftAfterFailure(
+                    currentText: softSteeringText,
+                    currentAttachmentCount: softSteeringAttachments.count
+                ) {
+                    softSteeringText = submittedText
+                    softSteeringAttachments = submittedAttachments
+                    store.showToast("插话投递失败，草稿已保留")
+                }
+            }
         )
-        // 发送后保留磁盘上的托管临时文件，由 Pi Beacon / Daemon 消费后清理
-        softSteeringAttachments = []
-        softSteeringText = ""
-        isEditingSoftSteering = false
-        isSteeringMenuExpanded = false
-        removeInlinePasteKeyMonitorIfUnused()
+
+        if !callbackFired {
+            store.showToast(
+                Self.optimisticSubmissionToast(
+                    isComment: false,
+                    attachmentCount: attachmentPaths.count
+                )
+            )
+        }
+    }
+
+    private func prefillBottomDockSteering(_ prompt: String) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+            if !trimmed.isEmpty {
+                softSteeringText = trimmed
+            }
+            activateLiveSteeringInput()
+        }
     }
 
     private func cancelSoftSteering() {
@@ -4383,22 +5231,33 @@ struct WaveCard: View {
                         cwd: workspaceCwd,
                         sessionId: resolvedSessionId,
                         mode: .hardBrake,
-                        message: "请立即停止当前方向的改动，切勿提交或推送，先汇报现状"
+                        message: "请立即停止当前方向的改动，切勿提交或推送，先汇报现状",
+                        onResult: { ok in
+                            guard ok else { return }
+                            isConfirmingHardBrake = false
+                            isSteeringMenuExpanded = false
+                        }
                     )
-                    isConfirmingHardBrake = false
-                    isSteeringMenuExpanded = false
                 } label: {
-                    Text("确认拦停下一步")
-                        .font(NotchTypography.microBadge)
-                        .foregroundStyle(PulsePalette.coral)
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(PulsePalette.coral.opacity(0.16))
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .fixedSize()
+                    HStack(spacing: 4) {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.6)
+                                .frame(width: 9, height: 9)
+                        }
+                        Text("确认暂停")
+                            .font(NotchTypography.microBadge)
+                    }
+                    .foregroundStyle(Color.black.opacity(0.92))
+                    .padding(.horizontal, 10)
+                    .frame(height: 22)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(PulsePalette.coral)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .fixedSize()
                 }
                 .buttonStyle(TactileActionButtonStyle())
                 .focusable(false)
@@ -4464,9 +5323,860 @@ struct WaveCard: View {
                     followUpCommentText = trimmed
                 }
             }
-            isEditingFollowUpComment = true
+            activateFollowUpCommentInput()
         }
-        focusedInlineField = .followUpComment
+    }
+
+    // MARK: - Zone 4: 固定底部 34pt 交互槽（永远锚定在卡片底缘，绝不被 Zone 3 证据区挤掉）
+
+    /// 左端紧凑两段模式切换胶囊：`[ 纠偏 | /btw ]`（外部任务为 `[ 评论 | /btw ]`），一眼看清两种模式并支持点按直切聚焦。
+    @ViewBuilder
+    private func dockLeadingModeSwitcher(
+        isSettledExternal: Bool,
+        onSelectPrimary: @escaping () -> Void,
+        onSelectBtw: @escaping () -> Void
+    ) -> some View {
+        let labels = Self.dockModeSegmentLabels(isSettledExternal: isSettledExternal)
+        let primaryActive = !isBtwModeActive
+        let btwActive = isBtwModeActive
+
+        HStack(spacing: 2) {
+            Button(action: onSelectPrimary) {
+                Text(labels.primary)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(primaryActive ? PulsePalette.primaryText : PulsePalette.metaText)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(primaryActive ? PulsePalette.mattePillActive : Color.clear)
+                    )
+                    .fixedSize()
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .help(isSettledExternal ? "切换为公开评论追问或返工模式" : "切换为插话纠偏模式（下次调工具自动插入）")
+
+            Button(action: onSelectBtw) {
+                Text(labels.sideAsk)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(btwActive ? PulsePalette.violet : PulsePalette.metaText)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(btwActive ? PulsePalette.mattePillActive : Color.clear)
+                    )
+                    .fixedSize()
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .help("切换为 /btw 旁路问答（仅查当前摘要，不打断任务也不发表公开评论）")
+        }
+        .fixedSize()
+    }
+
+    /// 无底栏卡片通过「问一句」展开的独立 `/btw` 单徽章（不伪造纠偏/评论兄妹段）。
+    private var standaloneBtwModeBadge: some View {
+        Text(Self.dockModeSegmentLabels(isSettledExternal: false).sideAsk)
+            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .foregroundStyle(PulsePalette.violet)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(PulsePalette.mattePillActive)
+            )
+            .fixedSize()
+    }
+
+    private func activateBtwMode(openStandalone: Bool) {
+        if openStandalone {
+            isStandaloneBtwComposerOpen = true
+        }
+        isBtwModeActive = true
+        isEditingSoftSteering = false
+        isEditingFollowUpComment = false
+        isConfirmingHardBrake = false
+        Task { @MainActor in
+            focusedInlineField = .btwQuestion
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            if isBtwModeActive && focusedInlineField != .btwQuestion {
+                focusedInlineField = .btwQuestion
+            }
+        }
+    }
+
+    private func exitBtwMode(collapseStandalone: Bool = true) {
+        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+            isBtwModeActive = false
+            btwQuestionText = ""
+            if collapseStandalone {
+                isStandaloneBtwComposerOpen = false
+            }
+            if focusedInlineField == .btwQuestion {
+                focusedInlineField = nil
+            }
+        }
+        store.setInlineInputActive(id: "btw-input-\(wave.id)", active: false)
+    }
+
+    private func handleBtwEscape() {
+        if store.btwSession(for: wave.id)?.isInFlight == true {
+            store.cancelBtwAsk(waveId: wave.id)
+        } else {
+            exitBtwMode(collapseStandalone: true)
+        }
+    }
+
+    private func submitBtwQuestion() {
+        let trimmed = btwQuestionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.submitBtwAsk(
+            waveId: wave.id,
+            sessionId: btwResolvedSessionId,
+            question: trimmed
+        )
+        btwQuestionText = ""
+        if focusedInlineField == .btwQuestion {
+            focusedInlineField = nil
+        }
+    }
+
+    @ViewBuilder
+    private var btwSideAskStripSlot: some View {
+        if let btwSession = store.btwSession(for: wave.id), btwSession.isVisible {
+            BtwSideAskStrip(
+                session: btwSession,
+                canConvertToSteering: canConvertBtwToSteering,
+                isAnimating: !reduceMotion && store.isExpanded && store.visualExpanded,
+                onDismiss: {
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        store.dismissBtwSession(waveId: wave.id)
+                        if btwQuestionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            isStandaloneBtwComposerOpen = false
+                            if Self.shouldShowSettledBtwTrigger(for: wave, isStalled: statusKind == .stalled) {
+                                isBtwModeActive = false
+                            }
+                        }
+                    }
+                },
+                onCancel: {
+                    store.cancelBtwAsk(waveId: wave.id)
+                },
+                onCopyAnswer: { answer in
+                    store.copyToClipboard(answer, toast: "已复制 ✓")
+                },
+                onCopyFallback: { prompt in
+                    store.copyToClipboard(prompt, toast: "已复制带上下文提问 ✓")
+                },
+                onOpenModelSettings: {
+                    store.openModelsSettingsForBtw()
+                },
+                onRetry: { question in
+                    store.submitBtwAsk(
+                        waveId: wave.id,
+                        sessionId: btwResolvedSessionId,
+                        question: question
+                    )
+                },
+                onConvertToSteering: { question in
+                    let trimmed = question.trimmingCharacters(in: .whitespacesAndNewlines)
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        isBtwModeActive = false
+                        isStandaloneBtwComposerOpen = false
+                        if !trimmed.isEmpty {
+                            softSteeringText = trimmed
+                        }
+                        activateLiveSteeringInput()
+                    }
+                },
+                onFocusFollowUp: {
+                    let isStandalone = Self.shouldShowSettledBtwTrigger(for: wave, isStalled: statusKind == .stalled)
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        activateBtwMode(openStandalone: isStandalone)
+                    }
+                }
+            )
+            .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private func btwCommandDock(isSettledExternal: Bool, isStandalone: Bool) -> some View {
+        let trimmedQuestion = btwQuestionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isInFlight = store.btwSession(for: wave.id)?.isInFlight == true
+        let canSubmit = !trimmedQuestion.isEmpty
+        let microBadgeText = isSettledExternal ? "仅旁路 · 不发表公开评论" : "仅旁路 · 不打断任务"
+        let placeholderText: String = {
+            if isStandalone {
+                return "旁路问一句，仅查当前摘要…"
+            } else if isSettledExternal {
+                return "旁路问一句，不发表公开评论…"
+            } else {
+                return "旁路问一句，不打断当前任务…"
+            }
+        }()
+
+        let isBtwFocused = focusedInlineField == .btwQuestion || !trimmedQuestion.isEmpty
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(PulsePalette.violet)
+                    .frame(width: 4, height: 4)
+                Text(microBadgeText)
+                    .font(NotchTypography.microBadgeMedium)
+                    .foregroundStyle(PulsePalette.violet.opacity(0.92))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 2)
+
+            HStack(spacing: 6) {
+                if isStandalone {
+                    standaloneBtwModeBadge
+                } else {
+                    dockLeadingModeSwitcher(
+                        isSettledExternal: isSettledExternal,
+                        onSelectPrimary: {
+                            exitBtwMode(collapseStandalone: false)
+                            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                                if isSettledExternal {
+                                    activateFollowUpCommentInput()
+                                } else {
+                                    activateLiveSteeringInput()
+                                }
+                            }
+                        },
+                        onSelectBtw: {
+                            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                                activateBtwMode(openStandalone: false)
+                            }
+                        }
+                    )
+                }
+
+                ZStack(alignment: .leading) {
+                    if btwQuestionText.isEmpty {
+                        Text(placeholderText)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .allowsHitTesting(false)
+                    }
+                    TextField("", text: $btwQuestionText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12, weight: .regular))
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .focused($focusedInlineField, equals: .btwQuestion)
+                        .onSubmit {
+                            guard canSubmit else { return }
+                            submitBtwQuestion()
+                        }
+                        .onExitCommand {
+                            handleBtwEscape()
+                        }
+                }
+                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+
+                if isInFlight {
+                    SubtleStepLoadingSpinner(
+                        size: 10,
+                        lineWidth: 1.4,
+                        tint: PulsePalette.violet,
+                        isAnimating: !reduceMotion && store.isExpanded && store.visualExpanded
+                    )
+                }
+
+                Button {
+                    guard canSubmit else { return }
+                    submitBtwQuestion()
+                } label: {
+                    Text("问一句")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(canSubmit ? PulsePalette.darkButtonLabel : PulsePalette.secondaryText)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(canSubmit ? PulsePalette.violet : PulsePalette.mattePillActive)
+                        )
+                        .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+                .disabled(!canSubmit)
+                .opacity(canSubmit ? 1.0 : 0.55)
+
+                if isStandalone {
+                    Button {
+                        exitBtwMode(collapseStandalone: true)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .frame(width: 22, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("收起 /btw 旁路问答（Esc）")
+                }
+            }
+            .padding(.horizontal, 5)
+            .frame(minHeight: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isBtwFocused ? PulsePalette.matteDockFocused : PulsePalette.matteDock)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        isBtwFocused ? PulsePalette.violet.opacity(0.42) : Color.clear,
+                        lineWidth: 1.0
+                    )
+            )
+        }
+    }
+
+    private func activateLiveSteeringInput() {
+        store.setInlineInputActive(id: "headless-\(wave.id)", active: true)
+        isConfirmingHardBrake = false
+        isEditingSoftSteering = true
+        installInlinePasteKeyMonitorIfNeeded()
+        Task { @MainActor in
+            focusedInlineField = .softSteering
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            if isEditingSoftSteering && focusedInlineField != .softSteering {
+                focusedInlineField = .softSteering
+            }
+        }
+    }
+
+    private func activateFollowUpCommentInput() {
+        store.setInlineInputActive(id: "headless-\(wave.id)", active: true)
+        isEditingFollowUpComment = true
+        installInlinePasteKeyMonitorIfNeeded()
+        Task { @MainActor in
+            focusedInlineField = .followUpComment
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            if isEditingFollowUpComment && focusedInlineField != .followUpComment {
+                focusedInlineField = .followUpComment
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pinnedBottomCommandDock: some View {
+        let isStalled = statusKind == .stalled
+        if (wave.isRunning || isStalled) && wave.supportsLiveSteering {
+            if isBtwModeActive {
+                btwCommandDock(isSettledExternal: false, isStandalone: false)
+            } else {
+                liveSteeringBottomDock(isStalled: isStalled)
+            }
+        } else if Self.shouldShowSettledExternalTaskReworkTrigger(for: wave), let task = wave.externalTask {
+            if isBtwModeActive {
+                btwCommandDock(isSettledExternal: true, isStandalone: false)
+            } else {
+                settledReworkBottomDock(task: task)
+            }
+        } else if isStandaloneBtwComposerOpen {
+            btwCommandDock(isSettledExternal: false, isStandalone: true)
+        }
+    }
+
+    @ViewBuilder
+    private func liveSteeringBottomDock(isStalled: Bool) -> some View {
+        let workspaceCwd = steeringWorkspaceCwd
+        let resolvedSessionId = steeringSessionId
+        let isBusy = !workspaceCwd.isEmpty && store.isSteeringBusy(cwd: workspaceCwd, sessionId: resolvedSessionId)
+        let trimmedSteering = softSteeringText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canSend = !workspaceCwd.isEmpty && (!trimmedSteering.isEmpty || !softSteeringAttachments.isEmpty) && !isBusy
+        let placeholder = isStalled
+            ? "输入纠偏指令，发给卡住任务或排队插入…"
+            : "输入新要求，下次调工具自动插入…"
+        let submitLabel = isStalled ? "发纠偏" : "发送"
+        let isInputActive = isEditingSoftSteering
+            || focusedInlineField == .softSteering
+            || !trimmedSteering.isEmpty
+            || !softSteeringAttachments.isEmpty
+
+        if isConfirmingHardBrake && wave.canHardBrakeSteering {
+            HStack(spacing: 8) {
+                Text("AI 下次调工具时立即拦停并汇报现状？")
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button {
+                    guard !workspaceCwd.isEmpty, !isBusy else { return }
+                    store.enqueueHeadlessSteering(
+                        cwd: workspaceCwd,
+                        sessionId: resolvedSessionId,
+                        mode: .hardBrake,
+                        message: "请立即停止当前方向的改动，切勿提交或推送，先汇报现状",
+                        onResult: { ok in
+                            guard ok else { return }
+                            isConfirmingHardBrake = false
+                            isSteeringMenuExpanded = false
+                        }
+                    )
+                } label: {
+                    HStack(spacing: 4) {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.6)
+                                .frame(width: 9, height: 9)
+                        }
+                        Text("确认暂停")
+                            .font(NotchTypography.microBadgeMedium)
+                    }
+                    .foregroundStyle(Color.black.opacity(0.92))
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(PulsePalette.coral)
+                    )
+                    .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+                .disabled(workspaceCwd.isEmpty || isBusy)
+
+                Button {
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        isConfirmingHardBrake = false
+                    }
+                } label: {
+                    Text("取消")
+                        .font(NotchTypography.microBadgeMedium)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 6)
+                        .frame(height: 24)
+                        .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(PulsePalette.coral.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(PulsePalette.coral.opacity(0.28), lineWidth: 0.75)
+            )
+        } else if let pending = wave.pendingHeadlessSteering {
+            let isHardBrake = pending.mode == .hardBrake
+            let tint = isHardBrake ? PulsePalette.coral : PulsePalette.amber
+            let trimmedMsg = pending.message.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            HStack(spacing: 6) {
+                Text(isHardBrake ? "已排队拦停" : "已排队插话")
+                    .font(NotchTypography.microBadgeMedium)
+                    .foregroundStyle(tint)
+                    .fixedSize()
+
+                if !trimmedMsg.isEmpty {
+                    Text(trimmedMsg)
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                if Self.shouldShowHardBrakeUpgradeInPendingStrip(for: wave, pending: pending) {
+                    Button {
+                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                            isConfirmingHardBrake = true
+                        }
+                    } label: {
+                        Text("升级暂停")
+                            .font(NotchTypography.microBadgeMedium)
+                            .foregroundStyle(PulsePalette.coral)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(PulsePalette.coral.opacity(0.16))
+                            )
+                            .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(workspaceCwd.isEmpty || isBusy)
+                }
+
+                Button {
+                    store.clearHeadlessSteering(cwd: workspaceCwd, sessionId: resolvedSessionId)
+                } label: {
+                    HStack(spacing: 3) {
+                        if isBusy {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.6)
+                                .frame(width: 8, height: 8)
+                        }
+                        Text("撤回")
+                            .font(NotchTypography.microBadgeMedium)
+                    }
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                    .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+                .disabled(workspaceCwd.isEmpty || isBusy)
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(tint.opacity(0.10))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(tint.opacity(0.26), lineWidth: 0.75)
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 5) {
+                if !softSteeringAttachments.isEmpty {
+                    inlineAttachmentThumbnailStrip(softSteeringAttachments) { attachment in
+                        removeSoftSteeringAttachment(attachment)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    dockLeadingModeSwitcher(
+                        isSettledExternal: false,
+                        onSelectPrimary: {
+                            activateLiveSteeringInput()
+                        },
+                        onSelectBtw: {
+                            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                                activateBtwMode(openStandalone: false)
+                            }
+                        }
+                    )
+
+                    if isInputActive {
+                        ZStack(alignment: .leading) {
+                            if softSteeringText.isEmpty {
+                                Text(placeholder)
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundStyle(PulsePalette.metaText)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .allowsHitTesting(false)
+                            }
+                            TextField("", text: $softSteeringText)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(PulsePalette.primaryText)
+                                .focused($focusedInlineField, equals: .softSteering)
+                                .onSubmit {
+                                    guard canSend else { return }
+                                    submitSoftSteering(
+                                        workspaceCwd: workspaceCwd,
+                                        resolvedSessionId: resolvedSessionId,
+                                        message: trimmedSteering
+                                    )
+                                }
+                                .onExitCommand {
+                                    cancelSoftSteering()
+                                }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                    } else {
+                        Button {
+                            activateLiveSteeringInput()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(placeholder)
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundStyle(PulsePalette.metaText)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                if isBusy {
+                                    Text("后台投递中…")
+                                        .font(NotchTypography.microBadge)
+                                        .foregroundStyle(PulsePalette.metaText)
+                                        .fixedSize()
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help("点击输入插话指令（AI 下次调工具时自动插入，不中断当前步骤）")
+                    }
+
+                    inlineImageAttachmentButton(
+                        hasAttachments: !softSteeringAttachments.isEmpty,
+                        isBusy: isBusy
+                    ) {
+                        activateLiveSteeringInput()
+                        handleAddInlineImage(for: .softSteering)
+                    }
+
+                    if isInputActive {
+                        Button {
+                            guard canSend else { return }
+                            submitSoftSteering(
+                                workspaceCwd: workspaceCwd,
+                                resolvedSessionId: resolvedSessionId,
+                                message: trimmedSteering
+                            )
+                        } label: {
+                            HStack(spacing: 3) {
+                                if isBusy {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.6)
+                                        .frame(width: 9, height: 9)
+                                }
+                                Text(submitLabel)
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(canSend ? Color.black.opacity(0.92) : PulsePalette.secondaryText)
+                            .padding(.horizontal, 8)
+                            .frame(height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(canSend ? PulsePalette.sky : PulsePalette.mattePillActive)
+                            )
+                            .fixedSize()
+                        }
+                        .buttonStyle(TactileActionButtonStyle())
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .disabled(!canSend)
+                        .opacity(canSend ? 1.0 : 0.55)
+                    }
+
+                    if wave.canHardBrakeSteering {
+                        SchemeAPausePillButton(
+                            isDisabled: workspaceCwd.isEmpty || isBusy,
+                            helpText: "不强杀进程，下次调工具时安全拦停并汇报现状"
+                        ) {
+                            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                                isConfirmingHardBrake = true
+                                isEditingSoftSteering = false
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 5)
+                .frame(minHeight: 34)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(isInputActive ? PulsePalette.matteDockFocused : PulsePalette.matteDock)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(
+                            isInputActive ? Color.white.opacity(0.14) : Color.clear,
+                            lineWidth: 1.0
+                        )
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func settledReworkBottomDock(task: ExternalTaskContext) -> some View {
+        let trimmedIssueId = task.issueId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workspaceCwd = steeringWorkspaceCwd
+        let resolvedCwd = workspaceCwd.isEmpty ? nil : workspaceCwd
+        let busyKey = resolvedCwd ?? trimmedIssueId
+        let isBusy = store.headlessControlBusyCwds.contains(busyKey)
+        let trimmedComment = followUpCommentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canPost = (!trimmedComment.isEmpty || !followUpCommentAttachments.isEmpty) && !isBusy
+        let resolvedProvider = task.resolvedProvider
+            ?? owningWorkspace?.externalTaskProvider
+            ?? store.selectedWorkspace?.externalTaskProvider
+            ?? "external"
+        let providerDisplayName = task.displayProviderName
+        let issueIdent = task.identifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTarget = (issueIdent?.isEmpty == false) ? issueIdent! : providerDisplayName
+        let isCommentInputActive = isEditingFollowUpComment
+            || focusedInlineField == .followUpComment
+            || !trimmedComment.isEmpty
+            || !followUpCommentAttachments.isEmpty
+        let showPublicHint = isCommentInputActive
+
+        VStack(alignment: .leading, spacing: 4) {
+            if showPublicHint {
+                Text("发送后将公开发表到 \(displayTarget) 评论区并触发 AI 重跑")
+                    .font(NotchTypography.microBadge)
+                    .foregroundStyle(PulsePalette.amber.opacity(0.92))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 2)
+            }
+
+            if !followUpCommentAttachments.isEmpty {
+                inlineAttachmentThumbnailStrip(followUpCommentAttachments) { attachment in
+                    removeFollowUpCommentAttachment(attachment)
+                }
+            }
+
+            HStack(spacing: 6) {
+                dockLeadingModeSwitcher(
+                    isSettledExternal: true,
+                    onSelectPrimary: {
+                        activateFollowUpCommentInput()
+                    },
+                    onSelectBtw: {
+                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                            activateBtwMode(openStandalone: false)
+                        }
+                    }
+                )
+
+                if isCommentInputActive {
+                    ZStack(alignment: .leading) {
+                        if followUpCommentText.isEmpty {
+                            Text("写评论追问或返工要求…")
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(PulsePalette.metaText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .allowsHitTesting(false)
+                        }
+                        TextField("", text: $followUpCommentText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(PulsePalette.primaryText)
+                            .focused($focusedInlineField, equals: .followUpComment)
+                            .onSubmit {
+                                guard canPost else { return }
+                                submitFollowUpComment(
+                                    provider: resolvedProvider,
+                                    issueId: trimmedIssueId,
+                                    cwd: resolvedCwd,
+                                    content: trimmedComment
+                                )
+                            }
+                            .onExitCommand {
+                                cancelFollowUpComment()
+                            }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                } else {
+                    Button {
+                        activateFollowUpCommentInput()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("写评论追问或返工要求…")
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(PulsePalette.metaText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if isBusy {
+                                Text("后台投递中…")
+                                    .font(NotchTypography.microBadge)
+                                    .foregroundStyle(PulsePalette.metaText)
+                                    .fixedSize()
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("点击输入评论并触发 AI 跟进")
+                }
+
+                inlineImageAttachmentButton(
+                    hasAttachments: !followUpCommentAttachments.isEmpty,
+                    isBusy: isBusy
+                ) {
+                    activateFollowUpCommentInput()
+                    handleAddInlineImage(for: .followUpComment)
+                }
+
+                if isCommentInputActive {
+                    Button {
+                        guard canPost else { return }
+                        submitFollowUpComment(
+                            provider: resolvedProvider,
+                            issueId: trimmedIssueId,
+                            cwd: resolvedCwd,
+                            content: trimmedComment
+                        )
+                    } label: {
+                        HStack(spacing: 3) {
+                            if isBusy {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.6)
+                                    .frame(width: 9, height: 9)
+                            }
+                            Text("发评论")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(canPost ? Color.black.opacity(0.92) : PulsePalette.secondaryText)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(canPost ? PulsePalette.sky : PulsePalette.mattePillActive)
+                        )
+                        .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(!canPost)
+                    .opacity(canPost ? 1.0 : 0.55)
+                }
+            }
+            .padding(.horizontal, 5)
+            .frame(minHeight: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(isCommentInputActive ? PulsePalette.matteDockFocused : PulsePalette.matteDock)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(
+                        isCommentInputActive ? Color.white.opacity(0.14) : Color.clear,
+                        lineWidth: 1.0
+                    )
+            )
+        }
     }
 
     @ViewBuilder
@@ -4741,16 +6451,16 @@ struct WaveCard: View {
                         ? PulsePalette.sky
                         : PulsePalette.secondaryText
                 )
-                .frame(width: 24, height: 22)
+                .frame(width: 24, height: 24)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.white.opacity(0.055))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(PulsePalette.hairline, lineWidth: 0.5)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -4793,19 +6503,49 @@ struct WaveCard: View {
         cwd: String?,
         content: String
     ) {
-        let attachmentPaths = followUpCommentAttachments.map(\.filePath)
+        let submittedText = content
+        let submittedAttachments = followUpCommentAttachments
+        let attachmentPaths = submittedAttachments.map(\.filePath)
+
+        // 乐观 0ms 释放输入锁与焦点，后台投递失败时仅在用户未输入新草稿时恢复。
+        followUpCommentText = ""
+        followUpCommentAttachments = []
+        isEditingFollowUpComment = false
+        if focusedInlineField == .followUpComment {
+            focusedInlineField = nil
+        }
+        store.setInlineInputActive(id: "headless-\(wave.id)", active: false)
+        removeInlinePasteKeyMonitorIfUnused()
+
+        var callbackFired = false
         store.postOrchestratorComment(
             provider: provider,
             issueId: issueId,
             cwd: cwd,
             content: content,
-            attachments: attachmentPaths
+            attachments: attachmentPaths,
+            onResult: { ok in
+                callbackFired = true
+                guard !ok else { return }
+                if Self.shouldRestoreDraftAfterFailure(
+                    currentText: followUpCommentText,
+                    currentAttachmentCount: followUpCommentAttachments.count
+                ) {
+                    followUpCommentText = submittedText
+                    followUpCommentAttachments = submittedAttachments
+                    store.showToast("评论发送失败，草稿已保留")
+                }
+            }
         )
-        // 发送后保留磁盘上的托管临时文件，由 TS Daemon 发送完毕后清理
-        followUpCommentAttachments = []
-        followUpCommentText = ""
-        isEditingFollowUpComment = false
-        removeInlinePasteKeyMonitorIfUnused()
+
+        if !callbackFired {
+            store.showToast(
+                Self.optimisticSubmissionToast(
+                    isComment: true,
+                    attachmentCount: attachmentPaths.count
+                )
+            )
+        }
     }
 
     private func cancelFollowUpComment() {
@@ -4834,6 +6574,7 @@ struct WaveCard: View {
         switch target {
         case .softSteering: return softSteeringAttachments.count
         case .followUpComment: return followUpCommentAttachments.count
+        case .btwQuestion: return 0
         }
     }
 
@@ -4843,6 +6584,9 @@ struct WaveCard: View {
             softSteeringAttachments.append(attachment)
         case .followUpComment:
             followUpCommentAttachments.append(attachment)
+        case .btwQuestion:
+            // /btw 旁路问答为纯文本模式，不支持附加图片
+            break
         }
     }
 
@@ -4850,6 +6594,7 @@ struct WaveCard: View {
         switch target {
         case .softSteering: return isEditingSoftSteering
         case .followUpComment: return isEditingFollowUpComment
+        case .btwQuestion: return isBtwModeActive
         }
     }
 
@@ -4928,9 +6673,9 @@ struct WaveCard: View {
             }
             let consumed = MainActor.assumeIsolated { () -> Bool in
                 let activeTarget: InlineInputField?
-                if isEditingSoftSteering, focusedInlineField == .softSteering {
+                if !isBtwModeActive, isEditingSoftSteering, focusedInlineField == .softSteering {
                     activeTarget = .softSteering
-                } else if isEditingFollowUpComment, focusedInlineField == .followUpComment {
+                } else if !isBtwModeActive, isEditingFollowUpComment, focusedInlineField == .followUpComment {
                     activeTarget = .followUpComment
                 } else {
                     activeTarget = nil
@@ -5026,7 +6771,7 @@ struct WaveCard: View {
     }
 
     @ViewBuilder
-    private var progressNoteBlock: some View {
+    private func progressNoteBlock(asHeroIntent: Bool = false) -> some View {
         if wave.isRunning,
            let rawNote = wave.liveProgressNote?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawNote.isEmpty {
@@ -5034,21 +6779,11 @@ struct WaveCard: View {
             let displayNote = Self.insertingSoftBreaksForLongTokens(strippedNote)
             let canExpand = strippedNote.count > 70
             let endsWithEllipsis = strippedNote.hasSuffix("…") || strippedNote.hasSuffix("...")
-            let openQuote = Text("“")
-                .font(.system(size: 11.5, weight: .regular, design: .serif))
-                .foregroundColor(Color.white.opacity(0.32))
-            let bodyText = Text(displayNote)
-                .font(NotchTypography.rowPrimaryRegular)
-                .foregroundColor(Color.white.opacity(0.64))
-            let closeQuote = Text(endsWithEllipsis ? "" : "”")
-                .font(.system(size: 11.5, weight: .regular, design: .serif))
-                .foregroundColor(Color.white.opacity(0.32))
-            let content = (openQuote + bodyText + closeQuote)
-                .lineSpacing(2.5)
-                .lineLimit(isProgressExpanded ? nil : 2)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            let content = progressNoteContent(
+                displayNote: displayNote,
+                endsWithEllipsis: endsWithEllipsis,
+                asHeroIntent: asHeroIntent
+            )
 
             if canExpand {
                 Button {
@@ -5067,6 +6802,30 @@ struct WaveCard: View {
                 content
             }
         }
+    }
+
+    @ViewBuilder
+    private func progressNoteContent(
+        displayNote: String,
+        endsWithEllipsis: Bool,
+        asHeroIntent: Bool
+    ) -> some View {
+        let quoteSize: CGFloat = asHeroIntent ? 12.5 : 11.5
+        let openQuote = Text("“")
+            .font(.system(size: quoteSize, weight: .regular, design: .serif))
+            .foregroundColor(Color.white.opacity(asHeroIntent ? 0.36 : 0.32))
+        let bodyText = Text(displayNote)
+            .font(asHeroIntent ? NotchTypography.subagentDetail : NotchTypography.rowPrimaryRegular)
+            .foregroundColor(asHeroIntent ? Color(agentPulseHex: 0xC8CDD6) : Color.white.opacity(0.64))
+        let closeQuote = Text(endsWithEllipsis ? "" : "”")
+            .font(.system(size: quoteSize, weight: .regular, design: .serif))
+            .foregroundColor(Color.white.opacity(asHeroIntent ? 0.36 : 0.32))
+        (openQuote + bodyText + closeQuote)
+            .lineSpacing(asHeroIntent ? 3.0 : 2.5)
+            .lineLimit(isProgressExpanded ? nil : 2)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - ③ 内嵌告警条（红/琥珀左竖线 + 一句具体原因 + 可选复制纠偏指令）
@@ -5162,9 +6921,9 @@ struct WaveCard: View {
                         prompt: prompt
                     )
                 },
-                actionLabel: useExternalRework ? "发评论返工" : nil,
+                actionLabel: useExternalRework ? "写评论返工…" : nil,
                 actionIcon: useExternalRework ? "arrow.uturn.forward" : "arrow.up.forward.app",
-                actionHelp: useExternalRework ? "展开评论框，发送后将公开发表到 \(externalTaskProviderName) 任务并唤醒 AI 重跑" : nil,
+                actionHelp: useExternalRework ? "将返工说明填入底部评论框，确认后发表到 \(externalTaskProviderName) 任务并唤醒 AI 重跑" : nil,
                 onAction: useExternalRework
                     ? { openFollowUpComment(prefill: content.steeringPrompt ?? content.reason) }
                     : nil
@@ -5174,43 +6933,115 @@ struct WaveCard: View {
 
     // MARK: - ⑤ 实时沉淀微条（v2：低打扰 1 行建议 + 记为门禁/规范 & 不用）
 
+    static func shouldShowTestTamperingWarningStrip(
+        isRunning: Bool,
+        weakenedFindings: [SilentRiskFinding],
+        hasSettledDeliveryReceipt: Bool
+    ) -> Bool {
+        guard !isRunning else { return false }
+        let weakened = weakenedFindings.filter { $0.code == "test_assertion_weakened" }
+        guard !weakened.isEmpty else { return false }
+        let hasHigh = weakened.contains(where: \.isHigh)
+        return hasHigh || !hasSettledDeliveryReceipt
+    }
+
+    private static func shortTestFileName(from rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+        let last = normalized.split(separator: "/").last.map(String.init) ?? ""
+        return (last == "." || last == "..") ? "" : last
+    }
+
+    private static func asciiIdentifierCharCount(in text: String) -> Int {
+        text.unicodeScalars.reduce(into: 0) { count, scalar in
+            if scalar.isASCII && (
+                (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || scalar.value == 0x5F
+            ) {
+                count += 1
+            }
+        }
+    }
+
+    private static func cleanTestTamperingDetail(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if trimmed.hasPrefix("删去原有测试用例"), trimmed.contains("「") {
+            return "删减了原有测试用例"
+        }
+
+        var cleaned = trimmed
+        if let openIdx = cleaned.firstIndex(of: "「") {
+            let afterOpen = cleaned.index(after: openIdx)
+            let quotedContent: Substring
+            if let closeIdx = cleaned[afterOpen...].firstIndex(of: "」") {
+                quotedContent = cleaned[afterOpen..<closeIdx]
+            } else {
+                quotedContent = cleaned[afterOpen...]
+            }
+            if asciiIdentifierCharCount(in: String(quotedContent)) > 24 {
+                let prefix = cleaned[..<openIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !prefix.isEmpty {
+                    cleaned = prefix
+                }
+            }
+        }
+
+        if let colonIdx = cleaned.firstIndex(of: "：") {
+            let prefix = cleaned[..<colonIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffix = cleaned[cleaned.index(after: colonIdx)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty, asciiIdentifierCharCount(in: suffix) > 24 {
+                cleaned = prefix
+            }
+        }
+
+        return cleaned
+    }
+
     static func testTamperingWarningSummary(for findings: [SilentRiskFinding]) -> String? {
         let weakened = findings.filter { $0.code == "test_assertion_weakened" }
-        guard let primary = weakened.first else { return nil }
-
-        let trimmedPath = primary.filePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        let location: String? = {
-            if !trimmedPath.isEmpty, let line = primary.line, line > 0 {
-                return "\(trimmedPath):\(line)"
-            }
-            if !trimmedPath.isEmpty {
-                return trimmedPath
-            }
-            if let line = primary.line, line > 0 {
-                return "L\(line)"
-            }
+        guard !weakened.isEmpty else { return nil }
+        let hasHigh = weakened.contains(where: \.isHigh)
+        guard let primary = (hasHigh ? weakened.first(where: \.isHigh) : nil) ?? weakened.first else {
             return nil
-        }()
-        let trimmedDetail = primary.detail.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedLabel = primary.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let detailPart = !trimmedDetail.isEmpty ? trimmedDetail : trimmedLabel
+        }
+
+        let shortName = shortTestFileName(from: primary.filePath)
+        let rawDetail = primary.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawLabel = primary.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDetail = cleanTestTamperingDetail(!rawDetail.isEmpty ? rawDetail : rawLabel)
+
+        guard !shortName.isEmpty || !cleanDetail.isEmpty else { return nil }
+
+        if !hasHigh {
+            if weakened.count > 1 {
+                return shortName.isEmpty
+                    ? "\(weakened.count) 处测试变动，可点「看 Diff」确认"
+                    : "\(shortName) 等 \(weakened.count) 处测试变动，可点「看 Diff」确认"
+            }
+            let detailPhrase = cleanDetail.isEmpty ? "测试变动" : cleanDetail
+            return shortName.isEmpty
+                ? "\(detailPhrase)，可点「看 Diff」确认"
+                : "\(shortName) \(detailPhrase)，可点「看 Diff」确认"
+        }
 
         let core: String
-        switch (location, detailPart.isEmpty ? nil : detailPart) {
-        case let (.some(loc), .some(detail)):
-            core = "\(loc) · \(detail)"
-        case let (.some(loc), .none):
-            core = loc
+        switch (shortName.isEmpty ? nil : shortName, cleanDetail.isEmpty ? nil : cleanDetail) {
+        case let (.some(name), .some(detail)):
+            core = "\(name) · \(detail)"
+        case let (.some(name), .none):
+            core = name
         case let (.none, .some(detail)):
             core = detail
         case (.none, .none):
             return nil
         }
 
-        if weakened.count > 1 {
-            return "\(core)（共 \(weakened.count) 处）"
-        }
-        return core
+        return weakened.count > 1 ? "\(core)（共 \(weakened.count) 处）" : core
     }
 
     static func rollbackReason(for wave: WorkWave) -> String? {
@@ -5230,8 +7061,9 @@ struct WaveCard: View {
             }
         }
 
+        let verifiedPass = wave.deliveryReceipt?.isVerifiedPass == true
         if let silentRisk = wave.silentRisk,
-           silentRisk.hasSubstantiveRisk || silentRisk.hasFindings {
+           silentRisk.hasBlockingSubstantiveRisk(verifiedPass: verifiedPass) || (!verifiedPass && silentRisk.hasFindings) {
             if let tamperingSummary = testTamperingWarningSummary(for: silentRisk.findings) {
                 return tamperingSummary
             }
@@ -5685,7 +7517,7 @@ struct WaveCard: View {
     }
 }
 
-private struct TactileActionButtonStyle: ButtonStyle {
+struct TactileActionButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
@@ -5696,7 +7528,53 @@ private struct TactileActionButtonStyle: ButtonStyle {
     }
 }
 
-/// 状态行固定尺寸无位移 `↗` 跳转按钮：平时透明无框，悬停平滑显出柔和圆角底纹（零宽度跳动）。
+/// Scheme A 静音哑光暂停胶囊（零描边，hover 泛起柔和珊瑚红提示）。
+private struct SchemeAPausePillButton: View {
+    let isDisabled: Bool
+    let helpText: String
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(PulsePalette.coral)
+                    .frame(width: 5, height: 5)
+                Text("暂停")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(isHovered ? Color(agentPulseHex: 0xF58F89) : Color(agentPulseHex: 0xC6CBD5))
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHovered ? PulsePalette.coral.opacity(0.18) : PulsePalette.mattePausePill)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.45 : 1.0)
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(NotchMotion.hover) {
+                    isHovered = hovering
+                }
+            }
+        }
+        .help(helpText)
+    }
+}
+
+/// 状态行固定尺寸无位移 `↗` 跳转按钮：平时透明无框，悬停平滑显出柔和圆形底纹（零宽度跳动）。
 private struct JumpToHostInlineButton: View {
     var helpText: String = "点击切换到对应的 Agent 宿主窗口面板"
     let action: () -> Void
@@ -5707,20 +7585,21 @@ private struct JumpToHostInlineButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: "arrow.up.right")
-                .font(.system(size: 10, weight: isHovered ? .semibold : .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(
                     isHovered ? PulsePalette.primaryText : PulsePalette.metaText
                 )
-                .frame(width: 22, height: 22)
+                .frame(width: 26, height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isHovered ? PulsePalette.silkSubFillHover : Color.clear)
+                    Circle()
+                        .fill(isHovered ? Color.white.opacity(0.075) : Color.clear)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Circle())
         }
         .buttonStyle(TactileActionButtonStyle())
         .focusable(false)
         .focusEffectDisabled()
+        .padding(.trailing, -5)
         .fixedSize()
         .onHover { hovering in
             withAnimation(reduceMotion ? nil : NotchMotion.hover) {
@@ -5891,7 +7770,7 @@ private struct SettledExternalTaskReworkInlineButton: View {
                     Image(systemName: "arrow.uturn.forward")
                         .font(.system(size: 9, weight: .semibold))
                 }
-                Text("发评论返工")
+                Text("写评论返工…")
                     .font(NotchTypography.microBadge)
                     .lineLimit(1)
             }
@@ -6050,7 +7929,7 @@ private struct HygieneMicroIconButton: View {
 }
 
 /// 统一无边框裸 3D 手办按钮：左键点击直接切回原窗口（或外部任务页）。
-private struct InteractiveMascotFocusButton: View {
+struct InteractiveMascotFocusButton: View {
     let agentType: String
     let isProcessing: Bool
     var isVisible: Bool = true
@@ -6204,5 +8083,17 @@ private struct CommentAttachmentThumbnailItem: View {
         .onChange(of: attachment.filePath) { _, nextPath in
             thumbnail = CommentImageAttachmentStore.loadThumbnail(at: nextPath)
         }
+    }
+}
+
+/// 拓扑下钻 Push/Pop 水平微滑 + 透明度转场修饰器（无模糊、无离屏合成）。
+private struct HorizontalSlideOpacityModifier: ViewModifier {
+    let xOffset: CGFloat
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: xOffset)
+            .opacity(opacity)
     }
 }

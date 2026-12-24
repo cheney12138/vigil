@@ -101,6 +101,28 @@ describe('summarizeImmuneTracesByRule & graduation thresholds', () => {
         timestamp: BASE_TS - 10_000, // excluded when sinceMs === BASE_TS
         counterfactual: { status: 'confirmed_waste', extraWastedMs: 1000 },
       }),
+      // hygiene ignored_degraded: extraWastedMs is wasted time, NEVER savedMs
+      makeTrace({
+        traceId: 'it_h1',
+        ruleId: 'context_fill_high',
+        category: 'hygiene',
+        counterfactual: {
+          status: 'confirmed_waste',
+          outcomeCode: 'ignored_degraded',
+          extraWastedMs: 12_000,
+          note: '忽略后继续运行，响应进一步变慢或报错（ignored_degraded）',
+        },
+      }),
+      makeTrace({
+        traceId: 'it_h2',
+        ruleId: 'shadow_ignored_legacy',
+        category: 'immune_shadow',
+        counterfactual: {
+          status: 'confirmed_waste',
+          outcomeCode: 'ignored_degraded',
+          extraWastedMs: 7_500,
+        },
+      }),
     ];
 
     const allStats = summarizeImmuneTracesByRule(traces);
@@ -108,6 +130,8 @@ describe('summarizeImmuneTracesByRule & graduation thresholds', () => {
       'rule_c:3',
       'rule_a:2',
       'rule_b:2',
+      'context_fill_high:1',
+      'shadow_ignored_legacy:1',
     ]);
 
     const ruleA = allStats.find((r) => r.ruleId === 'rule_a')!;
@@ -121,6 +145,12 @@ describe('summarizeImmuneTracesByRule & graduation thresholds', () => {
     expect(ruleB.precisionRate).toBe(0.5);
     expect(ruleB.falsePositiveRate).toBe(0);
     expect(ruleB.totalEstimatedSavedMs).toBe(4000);
+
+    const hygIgnored = allStats.find((r) => r.ruleId === 'context_fill_high')!;
+    expect(hygIgnored.totalEstimatedSavedMs).toBe(0);
+
+    const shadowIgnored = allStats.find((r) => r.ruleId === 'shadow_ignored_legacy')!;
+    expect(shadowIgnored.totalEstimatedSavedMs).toBe(0);
 
     const sinceStats = summarizeImmuneTracesByRule(traces, { sinceMs: BASE_TS });
     const ruleCSince = sinceStats.find((r) => r.ruleId === 'rule_c')!;

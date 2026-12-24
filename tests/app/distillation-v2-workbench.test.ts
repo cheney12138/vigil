@@ -1758,8 +1758,8 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
             {
               id: 'guard-noisy-1',
               pattern: '\\bnpm\\s+run\\b',
-              action: 'confirm',
-              reason: '确认脚本',
+              action: 'deny',
+              reason: '禁止脚本',
               enabled: true,
               assetId: 'asset-l3-noisy',
             },
@@ -1820,13 +1820,13 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
       'asset-l3-noisy',
       'L3_HOOK',
       repoDir,
-      '确认 npm run',
+      '禁止 npm run',
       'fp:l3-noisy',
       null,
       JSON.stringify([rulesPath]),
       now - 5 * dayMs,
       now - 5 * dayMs,
-      JSON.stringify({ kind: 'commandGuard', rule: { id: 'guard-noisy-1', pattern: '\\bnpm\\s+run\\b', action: 'confirm' } }),
+      JSON.stringify({ kind: 'commandGuard', rule: { id: 'guard-noisy-1', pattern: '\\bnpm\\s+run\\b', action: 'deny' } }),
     );
     insertAsset.run(
       'asset-l3-unnec',
@@ -2649,9 +2649,9 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
     expect(cand!.draftContent).toContain('触发描述：');
     expect(cand!.draftContent).toContain('## 适用场景');
     expect(cand!.draftContent).toContain('## 失败排查');
-    expect(cand!.targetOptions?.[0]?.label).toContain('项目级可执行技能');
-    expect(cand!.targetOptions?.[0]?.label).toContain('.agents/skills/');
-    expect(cand!.previewDiff).toContain('.git/info/exclude');
+    expect(cand!.targetOptions?.[0]?.label).toContain('项目级工作流 Skill');
+    expect(cand!.targetOptions?.[0]?.label).toContain('~/.vigil/skills/');
+    expect(cand!.previewDiff).toContain('零 Git 污染');
 
     const slugMatch = /<!--\s*vigil-executable-skill\s+slug=([a-z0-9_-]+)\s*-->/u.exec(
       cand!.draftContent,

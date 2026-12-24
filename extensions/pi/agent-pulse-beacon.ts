@@ -217,6 +217,7 @@ const DEFAULT_PI_IMMUNE_RULE_MODES = Object.freeze({
   shadow_loop_breaker: 'soft_block',
   shadow_unverified_stop: 'shadow',
   shadow_evidence_tamper: 'soft_block',
+  shadow_checklist_incomplete: 'shadow',
 });
 
 function normalizePiImmuneMode(value, fallback) {
@@ -266,6 +267,10 @@ export function readPiImmuneRuleModesSync(options = {}) {
           shadow_evidence_tamper: normalizePiImmuneMode(
             modes.shadow_evidence_tamper,
             DEFAULT_PI_IMMUNE_RULE_MODES.shadow_evidence_tamper,
+          ),
+          shadow_checklist_incomplete: normalizePiImmuneMode(
+            modes.shadow_checklist_incomplete,
+            DEFAULT_PI_IMMUNE_RULE_MODES.shadow_checklist_incomplete,
           ),
         };
       }
@@ -1621,6 +1626,123 @@ export function resolveCanonicalProjectRootSync(cwd) {
   }
 }
 
+function stripPiTrailingSlashes(target) {
+  const stripped = target.replace(/[\\/]+$/u, '');
+  return stripped.length > 0 ? stripped : '/';
+}
+
+function piExcludeProjectList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    const str = nonEmptyTrimmed(item);
+    if (str === undefined) continue;
+    const normalized = stripPiTrailingSlashes(str);
+    if (!out.includes(normalized)) {
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function normalizePiExcludePathSync(rawPath, homeDir) {
+  const trimmed = nonEmptyTrimmed(rawPath);
+  if (trimmed === undefined) return '';
+  const resolvedHome = nonEmptyTrimmed(homeDir) ?? homedir();
+  let expanded = trimmed;
+  if (trimmed === '~') {
+    expanded = resolvedHome;
+  } else if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    expanded = join(resolvedHome, trimmed.slice(2));
+  }
+  const abs = resolve(expanded);
+  let canonical;
+  try {
+    canonical = realpathSync(abs);
+  } catch {
+    canonical = abs;
+  }
+  return stripPiTrailingSlashes(canonical);
+}
+
+function resolvePiProjectMatchPathsSync(cwd) {
+  const trimmed = nonEmptyTrimmed(cwd);
+  if (trimmed === undefined) return [];
+  const normalizedCwd = normalizePiExcludePathSync(trimmed);
+  const canonicalRoot = stripPiTrailingSlashes(resolveCanonicalProjectRootSync(trimmed));
+  let mainRepoRoot = '';
+
+  const dotGitPath = join(canonicalRoot, '.git');
+  try {
+    const info = statSync(dotGitPath);
+    if (info.isFile()) {
+      const raw = readFileSync(dotGitPath, 'utf8');
+      const match = /^gitdir:\s*(.+)$/mu.exec(raw);
+      const rawGitDir = match?.[1]?.trim();
+      if (rawGitDir !== undefined && rawGitDir.length > 0) {
+        const resolvedGitDir = isAbsolute(rawGitDir)
+          ? resolve(rawGitDir)
+          : resolve(canonicalRoot, rawGitDir);
+        const commondirPath = join(resolvedGitDir, 'commondir');
+        if (existsSync(commondirPath)) {
+          const commonRel = readFileSync(commondirPath, 'utf8').trim();
+          if (commonRel.length > 0) {
+            const resolvedCommon = isAbsolute(commonRel)
+              ? resolve(commonRel)
+              : resolve(resolvedGitDir, commonRel);
+            let canonicalCommon;
+            try {
+              canonicalCommon = realpathSync(resolvedCommon);
+            } catch {
+              canonicalCommon = resolvedCommon;
+            }
+            if (basename(canonicalCommon) === '.git') {
+              const parentDir = dirname(canonicalCommon);
+              let canonicalMain;
+              try {
+                canonicalMain = realpathSync(parentDir);
+              } catch {
+                canonicalMain = parentDir;
+              }
+              mainRepoRoot = stripPiTrailingSlashes(canonicalMain);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Fail-safe: ignore unreadable worktree metadata.
+  }
+
+  const out = [];
+  for (const candidate of [canonicalRoot, mainRepoRoot, normalizedCwd]) {
+    if (candidate.length > 0 && !out.includes(candidate)) {
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
+function isPiProjectExcludedSync(excludeProjects, projectPaths, homeDir) {
+  if (!Array.isArray(excludeProjects) || excludeProjects.length === 0 || !Array.isArray(projectPaths) || projectPaths.length === 0) {
+    return false;
+  }
+  for (const rawEntry of excludeProjects) {
+    const excluded = normalizePiExcludePathSync(rawEntry, homeDir);
+    if (excluded.length === 0) continue;
+    const prefix = excluded.endsWith(pathSep) ? excluded : `${excluded}${pathSep}`;
+    for (const rawCandidate of projectPaths) {
+      const trimmedCandidate = nonEmptyTrimmed(rawCandidate);
+      if (trimmedCandidate === undefined) continue;
+      const normCandidate = stripPiTrailingSlashes(trimmedCandidate);
+      if (normCandidate === excluded || normCandidate.startsWith(prefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function computeVigilProjectSlug(repoRoot) {
   const canonical = resolveCanonicalProjectRootSync(repoRoot);
 
@@ -1660,12 +1782,14 @@ function readCommandGuardFileSync(rulesPath, originScope) {
       } catch {
         continue;
       }
+      const excludeProjects = piExcludeProjectList(obj.excludeProjects);
       const assetId = nonEmptyTrimmed(obj.assetId);
       rules.push({
         id,
         pattern,
         action,
         reason,
+        ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
         enabled: obj.enabled !== false,
         ...(assetId === undefined ? {} : { assetId }),
         ...(originScope === undefined ? {} : { originScope }),
@@ -1748,10 +1872,15 @@ export function loadRepoCommandGuardsSync(cwd, options) {
   const globalPath = nonEmptyTrimmed(options?.globalPolicyPath) ?? join(home, '.agentpulse', 'rules.json');
   const trimmedCwd = nonEmptyTrimmed(cwd);
 
-  const globalRules = readCommandGuardFileSync(globalPath, 'global');
+  const rawGlobalRules = readCommandGuardFileSync(globalPath, 'global');
+  let globalRules = rawGlobalRules;
   let privateRules = [];
   let repoRules = [];
   if (trimmedCwd !== undefined) {
+    const projectPaths = resolvePiProjectMatchPathsSync(trimmedCwd);
+    globalRules = rawGlobalRules.filter(
+      (rule) => !isPiProjectExcludedSync(rule.excludeProjects, projectPaths, home),
+    );
     const canonicalRoot = resolveCanonicalProjectRootSync(trimmedCwd);
     const slug = computeVigilProjectSlug(canonicalRoot);
     const privatePath = join(resolveVigilRoot(options), 'projects', slug, 'rules.json');
@@ -1807,12 +1936,14 @@ function readCodeRuleFileSync(rulesPath) {
       if (forbidPattern !== undefined && !isValidPiRegex(forbidPattern)) continue;
 
       const exclude = nonEmptyStringList(obj.exclude);
+      const excludeProjects = piExcludeProjectList(obj.excludeProjects);
       const fixHint = nonEmptyTrimmed(obj.fixHint);
       const assetId = nonEmptyTrimmed(obj.assetId);
       rules.push({
         id,
         files,
         ...(exclude.length > 0 ? { exclude } : {}),
+        ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
         ...(forbidPattern === undefined ? {} : { forbidPattern }),
         ...(protectPath ? { protectPath: true } : {}),
         ...(typeof obj.ignoreCommentLines === 'boolean'
@@ -1840,10 +1971,15 @@ export function loadRepoCodeRulesSync(cwd, options) {
   const globalPath = nonEmptyTrimmed(options?.globalPolicyPath) ?? join(home, '.agentpulse', 'rules.json');
   const trimmedCwd = nonEmptyTrimmed(cwd);
 
-  const globalRules = readCodeRuleFileSync(globalPath);
+  const rawGlobalRules = readCodeRuleFileSync(globalPath);
+  let globalRules = rawGlobalRules;
   let privateRules = [];
   let repoRules = [];
   if (trimmedCwd !== undefined) {
+    const projectPaths = resolvePiProjectMatchPathsSync(trimmedCwd);
+    globalRules = rawGlobalRules.filter(
+      (rule) => !isPiProjectExcludedSync(rule.excludeProjects, projectPaths, home),
+    );
     const canonicalRoot = resolveCanonicalProjectRootSync(trimmedCwd);
     const slug = computeVigilProjectSlug(canonicalRoot);
     const privatePath = join(resolveVigilRoot(options), 'projects', slug, 'rules.json');
@@ -1855,12 +1991,88 @@ export function loadRepoCodeRulesSync(cwd, options) {
   return mergePiRulesLayers(globalRules, privateRules, repoRules, 'codeRules');
 }
 
+const PI_HANDBOOK_INLINE_MAX_RULES = 6;
+const PI_HANDBOOK_INLINE_MAX_CHARS = 1200;
+const PI_HANDBOOK_OVERFLOW_MAX_TITLES = 8;
+const PI_HANDBOOK_OVERFLOW_TITLE_MAX_CHARS = 60;
+const PI_HANDBOOK_RULE_BLOCK_RE =
+  /<!--\s*vigil-rule:start\s+id=([^\s]+)\s+source=(.+?)\s+topic=([^\s]+)\s+at=([^\s>]+)\s*-->\r?\n([\s\S]*?)<!--\s*vigil-rule:end\s*-->/gu;
+
+function normalizePiHandbookBodyWhitespace(raw) {
+  const lines = String(raw ?? '')
+    .replace(/\r\n?/gu, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd());
+  const out = [];
+  let pendingBlank = false;
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      if (out.length > 0) pendingBlank = true;
+      continue;
+    }
+    if (pendingBlank) {
+      out.push('');
+      pendingBlank = false;
+    }
+    out.push(line);
+  }
+  return out.join('\n').trim();
+}
+
+function parsePiHandbookRuleBlockInner(inner) {
+  const lines = String(inner ?? '').split(/\r?\n/u);
+  let title = '';
+  const bodyLines = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    if (title.length === 0 && trimmed.startsWith('### ')) {
+      title = trimmed.slice(4).trim();
+      continue;
+    }
+    if (/^-\s*\*来源：.+?（(.+?)）\*$/u.test(trimmed)) {
+      continue;
+    }
+    bodyLines.push(trimmed);
+  }
+  const normalizedBody =
+    bodyLines.length === 1 && bodyLines[0].startsWith('- ')
+      ? bodyLines[0].slice(2).trim()
+      : bodyLines.join('\n').trim();
+  return { title, body: normalizedBody };
+}
+
+function formatPiInlineRuleBullet(title, body) {
+  const hasTitle = title.length > 0;
+  const hasBody = body.length > 0;
+  if (hasTitle && hasBody && body !== title) {
+    const [firstLine = '', ...restLines] = body.split('\n');
+    const indentedRest = restLines.map((line) => (line.length > 0 ? `  ${line}` : ''));
+    return [`- **${title}**：${firstLine}`, ...indentedRest].join('\n');
+  }
+  const single = hasTitle ? title : body;
+  const [firstLine = '', ...restLines] = single.split('\n');
+  const indentedRest = restLines.map((line) => (line.length > 0 ? `  ${line}` : ''));
+  return [`- ${firstLine}`, ...indentedRest].join('\n');
+}
+
+function clipPiHandbookTitle(rawTitle) {
+  const singleLine = String(rawTitle ?? '').replace(/\s+/gu, ' ').trim();
+  if (singleLine.length <= PI_HANDBOOK_OVERFLOW_TITLE_MAX_CHARS) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, PI_HANDBOOK_OVERFLOW_TITLE_MAX_CHARS - 1).trimEnd()}…`;
+}
+
 /**
- * 检查当前工作区是否存在私密项目手册 `~/.vigil/handbook/projects/<slug>.md` 并生成轻量首轮提示。
+ * 检查当前工作区是否存在私密项目手册 `~/.vigil/handbook/projects/<slug>.md` 并生成首轮提示：
+ * - ≤6 条且 ≤1200 字直接内联干净正文；
+ * - 超限降级为标题清单 + 文件路径；
+ * - 兼容无 vigil-rule 标记的纯手工 markdown。
  */
 export function buildPrivateProjectHandbookHintSync(cwd, options) {
   const trimmedCwd = nonEmptyTrimmed(cwd);
-  if (trimmedCwd === undefined) return undefined;
+  if (trimmedCwd === undefined || trimmedCwd === '/') return undefined;
   const slug = computeVigilProjectSlug(trimmedCwd);
   const handbookPath = join(resolveVigilRoot(options), 'handbook', 'projects', `${slug}.md`);
   try {
@@ -1870,14 +2082,66 @@ export function buildPrivateProjectHandbookHintSync(cwd, options) {
     }
     const content = readFileSync(handbookPath, 'utf8');
     if (content.trim().length === 0) return undefined;
-    const matches = content.match(/<!--\s*vigil-rule\b/gu);
-    const ruleCount = matches !== null && matches.length > 0 ? matches.length : 1;
+
     const home = (nonEmptyTrimmed(options?.homeDir) ?? homedir()).replace(/[\\/]+$/u, '');
     const displayPath =
       home.length > 0 && (handbookPath.startsWith(home + '/') || handbookPath.startsWith(home + '\\'))
         ? '~' + handbookPath.slice(home.length)
         : handbookPath;
-    return `[Vigil] 本仓库私密手册含 ${ruleCount} 条规则，按需查阅 ${displayPath}。`;
+
+    const re = new RegExp(PI_HANDBOOK_RULE_BLOCK_RE.source, 'gu');
+    const rules = [];
+    let match;
+    while ((match = re.exec(content)) !== null) {
+      const parsed = parsePiHandbookRuleBlockInner(match[5] ?? '');
+      const title = parsed.title.trim();
+      const body = normalizePiHandbookBodyWhitespace(parsed.body);
+      if (title.length === 0 && body.length === 0) continue;
+      rules.push({ title, body });
+    }
+
+    if (rules.length > 0) {
+      const bulletLines = rules.map((r) => formatPiInlineRuleBullet(r.title, r.body));
+      const inlineBody = bulletLines.join('\n');
+      if (
+        rules.length <= PI_HANDBOOK_INLINE_MAX_RULES &&
+        inlineBody.length <= PI_HANDBOOK_INLINE_MAX_CHARS
+      ) {
+        return [
+          `[Vigil 项目手册] 当前项目有以下 ${rules.length} 条个人沉淀规范（仅对本项目生效，来源：${displayPath}）：`,
+          inlineBody,
+        ].join('\n');
+      }
+
+      const shownRules = rules.slice(0, PI_HANDBOOK_OVERFLOW_MAX_TITLES);
+      const indexLines = shownRules.map((r) => {
+        const fallback = r.title || r.body.split('\n')[0] || '';
+        return `- ${clipPiHandbookTitle(fallback)}`;
+      });
+      const remaining = rules.length - shownRules.length;
+      const lines = [
+        `[Vigil 项目手册] 本项目有 ${rules.length} 条个人沉淀规范（超出首轮内联上限，改码前按需查阅 ${displayPath}）：`,
+        ...indexLines,
+      ];
+      if (remaining > 0) {
+        lines.push(`（其余 ${remaining} 条详见上述文件）`);
+      }
+      return lines.join('\n');
+    }
+
+    // 兼容无标准 vigil-rule:start/end 标记的纯手工 markdown
+    const stripped = content
+      .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/u, '')
+      .replace(/<!--[\s\S]*?-->/gu, '');
+    const normalizedPlain = normalizePiHandbookBodyWhitespace(stripped);
+    if (normalizedPlain.length === 0) return undefined;
+    if (normalizedPlain.length <= PI_HANDBOOK_INLINE_MAX_CHARS) {
+      return [
+        `[Vigil 项目手册] 当前项目有以下个人沉淀规范（仅对本项目生效，来源：${displayPath}）：`,
+        normalizedPlain,
+      ].join('\n');
+    }
+    return `[Vigil 项目手册] 本项目有个人沉淀规范（超出首轮内联上限，改码前按需查阅 ${displayPath}）。`;
   } catch {
     return undefined;
   }
@@ -3801,6 +4065,7 @@ const sessionHandbookHinted = new Set();
 const piLargeReadLedger = new Map();
 const piErrorLoopState = new Map();
 const piToolCallCommands = new Map();
+const piToolUpdateHeartbeatAt = new Map();
 
 const PI_LARGE_READ_MIN_BYTES = 12_288;
 const PI_LARGE_READ_WINDOW_MS = 15 * 60_000;
@@ -3810,6 +4075,7 @@ const PI_ERROR_LOOP_WINDOW_MS = 5 * 60_000;
 const PI_ERROR_LOOP_MIN_FAILURES = 2;
 const PI_GIANT_CAT_MIN_BYTES = 65_536;
 const PI_MAX_TOOL_CALL_COMMANDS = 100;
+const TOOL_UPDATE_HEARTBEAT_MS = 5_000;
 const PI_LARGE_DIR_NAMES = [
   'node_modules',
   '.git',
@@ -5482,6 +5748,56 @@ function rememberPiToolCallCommand(toolCallId, command) {
     if (oldest !== undefined) piToolCallCommands.delete(oldest);
   }
   piToolCallCommands.set(cleanId, cleanCmd);
+}
+
+function rememberBoundedHeartbeatAt(callKey, ts) {
+  if (!piToolUpdateHeartbeatAt.has(callKey) && piToolUpdateHeartbeatAt.size >= PI_MAX_TOOL_CALL_COMMANDS) {
+    const oldest = piToolUpdateHeartbeatAt.keys().next().value;
+    if (oldest !== undefined) piToolUpdateHeartbeatAt.delete(oldest);
+  }
+  piToolUpdateHeartbeatAt.set(callKey, ts);
+}
+
+function resolveToolUpdateCallKey(sid, toolCallId, lowerTool) {
+  return toolCallId ? `${sid}:${toolCallId}` : `${sid}:${lowerTool ?? 'tool'}`;
+}
+
+function hasNonEmptyUpdateText(value) {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) {
+    return value.some((item) => hasNonEmptyUpdateText(item));
+  }
+  if (value && typeof value === 'object') {
+    return (
+      hasNonEmptyUpdateText(value.text) ||
+      hasNonEmptyUpdateText(value.content) ||
+      hasNonEmptyUpdateText(value.output) ||
+      hasNonEmptyUpdateText(value.stdout) ||
+      hasNonEmptyUpdateText(value.stderr)
+    );
+  }
+  return false;
+}
+
+function hasToolUpdateIncrementalOutput(event) {
+  if (!event || typeof event !== 'object') return false;
+  if (
+    hasNonEmptyUpdateText(event.delta) ||
+    hasNonEmptyUpdateText(event.output) ||
+    hasNonEmptyUpdateText(event.stdout) ||
+    hasNonEmptyUpdateText(event.stderr) ||
+    hasNonEmptyUpdateText(event.chunk) ||
+    hasNonEmptyUpdateText(event.text)
+  ) {
+    return true;
+  }
+  const partial = event.partialResult;
+  if (partial === undefined || partial === null) return false;
+  if (hasNonEmptyUpdateText(partial)) return true;
+  if (typeof partial === 'object' && partial.details && typeof partial.details === 'object') {
+    return Object.keys(partial.details).length > 0;
+  }
+  return false;
 }
 
 function rememberBounded(map, sessionId, setValue) {
@@ -8697,6 +9013,107 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     }
   };
 
+  const piChecklistLedgers = new Map();
+
+  const normalizePiChecklistTitle = (raw) =>
+    String(raw ?? '')
+      .replace(/^(?:\s*(?:step\s*\d+\s*[:：.\-)]\s*|第?\s*\d+\s*[步项、.．:：)\]]\s*|\d+\s*[.)、]\s*|\[[ xX\-✓✗]\]\s*|[-*•·]\s*))+/iu, '')
+      .trim()
+      .replace(/\s+/gu, ' ')
+      .toLowerCase();
+
+  const piChecklistGuardStatePath = (sid, cwd) => {
+    try {
+      const baseDir = join(guardOptions?.homeDir ?? homedir(), '.agentpulse', 'guard-state');
+      const digest = createHash('sha1').update(`${sid || 'unknown'}|${cwd || ''}`).digest('hex');
+      return join(baseDir, `immune-shadow-${digest}.json`);
+    } catch {
+      return undefined;
+    }
+  };
+
+  const readPiWaivedChecklistState = (sid, cwd) => {
+    const filePath = piChecklistGuardStatePath(sid, cwd);
+    if (!filePath) return undefined;
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const updatePiChecklistLedger = (sid, steps, nowMs) => {
+    const prev = piChecklistLedgers.get(sid);
+    const prevAllResolved =
+      !prev ||
+      prev.items.length === 0 ||
+      prev.items.every((item) => item.status === 'done' || item.waived === true);
+    if (prevAllResolved) {
+      const next = {
+        turnIndex: prev?.turnIndex ?? 0,
+        sawPrompt: false,
+        autoBlockCount: 0,
+        items: steps.map((s) => ({
+          norm: normalizePiChecklistTitle(s.title),
+          title: s.title,
+          status: s.status,
+          waived: false,
+        })),
+        updatedAt: nowMs,
+      };
+      piChecklistLedgers.set(sid, next);
+      return next;
+    }
+    const matchedIdx = new Set();
+    const nextItems = prev.items.map((item) => ({ ...item }));
+    for (const s of steps) {
+      const norm = normalizePiChecklistTitle(s.title);
+      let idx = nextItems.findIndex((it, i) => !matchedIdx.has(i) && it.norm === norm);
+      if (idx < 0 && norm.length >= 4) {
+        idx = nextItems.findIndex(
+          (it, i) =>
+            !matchedIdx.has(i) &&
+            it.norm.length >= 4 &&
+            (it.norm.includes(norm) || norm.includes(it.norm)),
+        );
+      }
+      if (idx >= 0) {
+        matchedIdx.add(idx);
+        nextItems[idx] = {
+          ...nextItems[idx],
+          title: s.title,
+          status: s.status,
+        };
+      } else {
+        nextItems.push({
+          norm,
+          title: s.title,
+          status: s.status,
+          waived: false,
+        });
+      }
+    }
+    if (steps.length > 0) {
+      for (let i = 0; i < prev.items.length; i += 1) {
+        if (matchedIdx.has(i)) continue;
+        const item = nextItems[i];
+        if (item.status !== 'done' && item.waived !== true) {
+          nextItems[i] = { ...item, status: 'dropped' };
+        }
+      }
+    }
+    const next = {
+      turnIndex: prev.turnIndex,
+      sawPrompt: false,
+      autoBlockCount: prev.autoBlockCount,
+      items: nextItems,
+      updatedAt: nowMs,
+    };
+    piChecklistLedgers.set(sid, next);
+    return next;
+  };
+
   if (typeof pi.registerTool === 'function') {
     try {
       pi.registerTool({
@@ -8713,6 +9130,8 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
         parameters: UPDATE_STEPS_PARAMETERS,
         async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
           const steps = normalizePlanSteps(params?.steps);
+          const sid = sessionIdOf(ctx);
+          updatePiChecklistLedger(sid, steps, nowMsFn());
           emitBeacon('plan_updated', ctx, { planSteps: steps });
           const doneCount = steps.filter((step) => step.status === 'done').length;
           const summary =
@@ -8738,6 +9157,11 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
 
   safeOn(pi, 'before_agent_start', (event, ctx) => {
     const sid = sessionIdOf(ctx);
+    const existingChecklist = piChecklistLedgers.get(sid);
+    if (existingChecklist) {
+      existingChecklist.turnIndex = (existingChecklist.turnIndex ?? 0) + 1;
+      existingChecklist.sawPrompt = true;
+    }
     activeAgentTurnSessions.add(sid);
     autoCompactPendingTurnBump.add(sid);
     startSteeringPoller(ctx);
@@ -8780,6 +9204,8 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     const lowerTool = toolName?.toLowerCase();
     if (lowerTool === UPDATE_STEPS_TOOL_NAME) return;
     const toolCallId = clip(event?.toolCallId);
+    const sid = sessionIdOf(ctx);
+    rememberBoundedHeartbeatAt(resolveToolUpdateCallKey(sid, toolCallId, lowerTool), nowMsFn());
     if (lowerTool === 'bash') {
       const cmd = messageText(event?.args?.command ?? event?.input?.command ?? event?.command);
       rememberPiToolCallCommand(toolCallId, cmd);
@@ -8816,6 +9242,34 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     });
   });
 
+  safeOn(pi, 'tool_execution_update', (event, ctx) => {
+    const toolName = clip(event?.toolName);
+    const lowerTool = toolName?.toLowerCase();
+    if (lowerTool === UPDATE_STEPS_TOOL_NAME) return;
+    if (!hasToolUpdateIncrementalOutput(event)) return;
+    const toolCallId = clip(event?.toolCallId);
+    const sid = sessionIdOf(ctx);
+    const callKey = resolveToolUpdateCallKey(sid, toolCallId, lowerTool);
+    const nowMs = nowMsFn();
+    const lastHeartbeatAt = piToolUpdateHeartbeatAt.get(callKey);
+    if (lastHeartbeatAt !== undefined && nowMs - lastHeartbeatAt < TOOL_UPDATE_HEARTBEAT_MS) {
+      return;
+    }
+    rememberBoundedHeartbeatAt(callKey, nowMs);
+    const argsExtra = describeToolArgs(event?.args);
+    if (argsExtra.commandSnippet === undefined && lowerTool === 'bash' && toolCallId) {
+      const rememberedCmd = clip(piToolCallCommands.get(toolCallId));
+      if (rememberedCmd !== undefined) {
+        argsExtra.commandSnippet = rememberedCmd;
+      }
+    }
+    emitBeacon('tool_start', ctx, {
+      toolName,
+      toolCallId,
+      ...argsExtra,
+    });
+  });
+
   safeOn(pi, 'tool_execution_end', async (event, ctx) => {
     const toolName = clip(event?.toolName);
     const lowerTool = toolName?.toLowerCase();
@@ -8823,6 +9277,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     const toolCallId = clip(event?.toolCallId);
     const isError = event?.isError === true;
     const sid = sessionIdOf(ctx);
+    piToolUpdateHeartbeatAt.delete(resolveToolUpdateCallKey(sid, toolCallId, lowerTool));
     const bashCommand =
       lowerTool === 'bash'
         ? (messageText(event?.args?.command ?? event?.input?.command ?? event?.command) ??
@@ -9362,6 +9817,66 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     activeAgentTurnSessions.delete(sid);
     forwardedUiPromptSessions.delete(sid);
     stopSteeringPoller(sid);
+    if (event?.aborted !== true) {
+      try {
+        const checklist = piChecklistLedgers.get(sid);
+        if (checklist && checklist.items.length > 0 && checklist.autoBlockCount < 1) {
+          const cwd = cwdOf(ctx);
+          const guardState = readPiWaivedChecklistState(sid, cwd);
+          const diskWaivedNorms = new Set();
+          for (const diskItem of guardState?.checklistLedger?.items ?? []) {
+            if (diskItem?.confirmation === 'waived' && typeof diskItem?.title === 'string') {
+              diskWaivedNorms.add(normalizePiChecklistTitle(diskItem.title));
+            }
+          }
+          const diskAutoBlocks =
+            typeof guardState?.checklistLedger?.autoBlockCount === 'number'
+              ? guardState.checklistLedger.autoBlockCount
+              : 0;
+          const unresolved = checklist.items.filter(
+            (item) =>
+              item.status !== 'done' &&
+              item.waived !== true &&
+              !diskWaivedNorms.has(item.norm),
+          );
+          const immuneModes = readPiImmuneRuleModesSync(guardOptions);
+          if (
+            unresolved.length > 0 &&
+            diskAutoBlocks < 1 &&
+            immuneModes.shadow_checklist_incomplete === 'soft_block'
+          ) {
+            checklist.autoBlockCount += 1;
+            const resolvedCount = checklist.items.length - unresolved.length;
+            const bullets = unresolved
+              .slice(0, 8)
+              .map(
+                (item) =>
+                  `- [${item.status === 'dropped' ? '已从清单移除' : item.status === 'failed' ? '失败' : item.status === 'skipped' ? '未确认跳过' : '未完成'}] ${item.title}`,
+              )
+              .join('\n');
+            const followUpPrompt =
+              `[Vigil 清单完备性闸门 · shadow_checklist_incomplete] 本波已声明 ${checklist.items.length} 项任务，目前仅结案 ${resolvedCount} 项，仍有 ${unresolved.length} 项未结案：\n${bullets}\n` +
+              '请先补完上述遗漏项并调用 update_steps 更新为 done；若确已取消请向用户明确说明。';
+            sendSoftPiMessage('vigil-checklist-gate', followUpPrompt, {
+              deliverAs: 'followUp',
+              triggerTurn: true,
+            });
+            try {
+              if (typeof ctx?.ui?.notify === 'function') {
+                ctx.ui.notify(
+                  `[Vigil] 清单尚有 ${unresolved.length} 项未结案，已自动提示补全`,
+                  'warning',
+                );
+              }
+            } catch {
+              /* fail-open */
+            }
+          }
+        }
+      } catch {
+        /* fail-open */
+      }
+    }
     emitBeacon('agent_settled', ctx, {
       stopReason: event?.aborted === true ? 'aborted' : 'settled',
     });
@@ -9399,6 +9914,13 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     sessionHandbookHinted.delete(sid);
     piLargeReadLedger.delete(sid);
     piErrorLoopState.delete(sid);
+    piChecklistLedgers.delete(sid);
+    const sidPrefix = `${sid}:`;
+    for (const key of piToolUpdateHeartbeatAt.keys()) {
+      if (key.startsWith(sidPrefix)) {
+        piToolUpdateHeartbeatAt.delete(key);
+      }
+    }
     autoCompactInFlightSessions.delete(sid);
     autoCompactMemoryStates.delete(sid);
     autoCompactTurnCounts.delete(sid);

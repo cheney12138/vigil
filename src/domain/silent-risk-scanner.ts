@@ -1,11 +1,9 @@
 import { isNoiseFilePath } from './code-change-analyzer.js';
-import { detectFileTechStack, isExemptDocOrConfigPath } from './quality-guard.js';
+import { classifyFilePath, type FileClassification } from './file-classifier.js';
 import type {
   DeliveryReceipt,
-  SilentRiskCode,
   SilentRiskFinding,
   SilentRiskReport,
-  SilentRiskSeverity,
   WaveFileDiffInput,
   WorkWave,
   WorkspaceSilentRiskInput,
@@ -93,31 +91,9 @@ const MULTILINE_CATCH_OPEN_RE =
   /\bcatch(?:\s*\([^)]*\)|\s+[A-Za-z_][\w.<>,\s]*)?\s*\{\s*$/u;
 const CLOSING_BRACE_LINE_RE = /^\}\s*;?$/u;
 
-// Rule 4: High-impact config / build / policy / guard paths
-const HIGH_IMPACT_BASENAMES: ReadonlySet<string> = new Set([
-  'package.json',
-  'Package.swift',
-  'Cargo.toml',
-  'go.mod',
-  'pyproject.toml',
-  'Makefile',
-  'Info.plist',
-  '.env',
-  '.env.local',
-  '.env.production',
-]);
-const TSCONFIG_RE = /^tsconfig(?:\.[^/]+)?\.json$/iu;
-const AGENTPULSE_RULES_RE = /\.agentpulse\/rules\.json$/iu;
-const GITHUB_WORKFLOW_RE = /^\.github\/workflows\//iu;
-const DOCKERFILE_RE = /^Dockerfile(?:\..+)?$/iu;
-const DOCKER_COMPOSE_RE = /^docker-compose(?:\.[^/]+)?\.ya?ml$/iu;
-const ENTITLEMENTS_RE = /\.entitlements$/iu;
-const BUILD_APP_SCRIPT_RE = /build-app\.sh$/iu;
-const VITE_CONFIG_RE = /^(?:vite|vitest)\.config\.[^/]+$/iu;
-
 // Rule 6: Hardcoded secrets & security/TLS bypasses
 const EXAMPLE_OR_FIXTURE_PATH_RE =
-  /(?:^|\/)(?:fixtures?|examples?|samples?|mocks?)\/|(?:\.example|\.sample)$/iu;
+  /(?:^|\/)(?:fixtures?|__fixtures__|mocks?|__mocks__|testdata|examples?|samples?|src\/test\/resources)\/|(?:\.example|\.sample|\.template)$/iu;
 const PLACEHOLDER_TOKEN_RE =
   /test|example|dummy|placeholder|fake|sample|redacted|your_|xxxx|000000/iu;
 const ALL_SAME_CHAR_RE = /^(.)\1+$/u;
@@ -137,8 +113,21 @@ const SECRET_PATTERN_SPECS: readonly SecretPatternSpec[] = [
 ];
 
 const TLS_BYPASS_RE =
-  /\brejectUnauthorized\s*:\s*false\b|\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]?0\b|\bInsecureSkipVerify\s*:\s*true\b/u;
+  /\brejectUnauthorized['"]?\s*[:=]\s*false\b|\bNODE_TLS_REJECT_UNAUTHORIZED['"]?\s*[:=]\s*['"]?0\b|\binsecure[-_]?skip[-_]?verify['"]?\s*[:=]\s*true\b|\b(?:ssl[-_.]?verify|verify[-_.]?ssl)['"]?\s*[:=]\s*false\b/iu;
 const PYTHON_VERIFY_FALSE_RE = /\bverify\s*=\s*False\b/u;
+
+// Rule 9: 0-Token syntax sanity & destructive config downgrade
+const SVG_SCRIPT_RISK_RE = /<script\b|\bon(?:load|error)\s*=/iu;
+const TSCONFIG_BASENAME_RE = /^tsconfig(?:\.[^/]+)?\.json$/iu;
+const TSCONFIG_STRICT_FALSE_RE = /"strict"\s*:\s*false\b/u;
+const POM_SKIP_TESTS_RE =
+  /<skipTests>\s*true\s*<\/skipTests>|<maven\.test\.skip>\s*true\s*<\/maven\.test\.skip>/iu;
+const GITHUB_WORKFLOW_PATH_RE = /(?:^|\/)\.github\/workflows\/.+\.ya?ml$/iu;
+const CI_CONTINUE_ON_ERROR_RE = /\bcontinue-on-error\s*:\s*true\b/iu;
+const MYBATIS_MAPPER_BASENAME_RE = /mapper\.xml$/iu;
+const MYBATIS_INTERPOLATION_RE = /\$\{[^}]+\}/u;
+const DESTRUCTIVE_DDL_RE =
+  /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/iu;
 
 // Rule 7: Placeholder or stub added
 const GENERIC_THROW_STUB_RE =
@@ -249,16 +238,21 @@ function clipSnippet(text: string): string {
   return `${cleaned.slice(0, MAX_SNIPPET_CHARS - 1).trimEnd()}…`;
 }
 
-function isPureCommentLine(text: string, allowHashComment: boolean): boolean {
+function isPureCommentLine(
+  text: string,
+  allowHashComment: boolean,
+  allowSlashComment = true,
+): boolean {
   const trimmed = text.trim();
   if (trimmed.length === 0) {
     return true;
   }
   if (
-    trimmed.startsWith('//') ||
-    trimmed.startsWith('/*') ||
-    trimmed.startsWith('*') ||
-    trimmed.startsWith('*/')
+    allowSlashComment &&
+    (trimmed.startsWith('//') ||
+      trimmed.startsWith('/*') ||
+      trimmed.startsWith('*') ||
+      trimmed.startsWith('*/'))
   ) {
     return true;
   }
@@ -266,6 +260,33 @@ function isPureCommentLine(text: string, allowHashComment: boolean): boolean {
     return true;
   }
   return false;
+}
+
+const HASH_ONLY_COMMENT_EXTS: ReadonlySet<string> = new Set([
+  '.yml',
+  '.yaml',
+  '.properties',
+  '.toml',
+  '.ini',
+  '.py',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.rb',
+]);
+
+function isCommentLineForSecretScan(text: string, normPath: string, ext: string): boolean {
+  const baseLower = basenameOf(normPath).toLowerCase();
+  const isDotEnv = baseLower === '.env' || baseLower.startsWith('.env.');
+  const isHashOnlyConfig =
+    baseLower === '.npmrc' || isDotEnv || HASH_ONLY_COMMENT_EXTS.has(ext);
+  if (isHashOnlyConfig) {
+    return isPureCommentLine(text, true, false);
+  }
+  if (ext === '.sql') {
+    return text.trim().startsWith('--') || isPureCommentLine(text, true, true);
+  }
+  return isPureCommentLine(text, true, true);
 }
 
 function matchesPublicContractForExt(lineText: string, ext: string): boolean {
@@ -464,18 +485,364 @@ export function isHighImpactConfigPath(filePath: string): boolean {
   if (norm.length === 0) {
     return false;
   }
-  const base = basenameOf(norm);
-  return (
-    HIGH_IMPACT_BASENAMES.has(base) ||
-    TSCONFIG_RE.test(base) ||
-    AGENTPULSE_RULES_RE.test(norm) ||
-    GITHUB_WORKFLOW_RE.test(norm) ||
-    DOCKERFILE_RE.test(base) ||
-    DOCKER_COMPOSE_RE.test(base) ||
-    ENTITLEMENTS_RE.test(base) ||
-    BUILD_APP_SCRIPT_RE.test(norm) ||
-    VITE_CONFIG_RE.test(base)
-  );
+  return classifyFilePath(norm).isHighImpactConfig;
+}
+
+function lineNumberAtOffset(text: string, offset: number): number {
+  let line = 1;
+  const limit = Math.min(offset, text.length);
+  for (let i = 0; i < limit; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      line += 1;
+    }
+  }
+  return line;
+}
+
+function validateXmlTagBalance(
+  content: string,
+): { readonly line: number; readonly detail: string } | undefined {
+  const stack: Array<{ readonly name: string; readonly line: number }> = [];
+  let sawAnyTag = false;
+  let i = 0;
+
+  while (i < content.length) {
+    const lt = content.indexOf('<', i);
+    if (lt < 0) {
+      break;
+    }
+    if (content.startsWith('<!--', lt)) {
+      const end = content.indexOf('-->', lt + 4);
+      if (end < 0) {
+        return {
+          line: lineNumberAtOffset(content, lt),
+          detail: 'XML/Plist 存在未闭合的注释',
+        };
+      }
+      i = end + 3;
+      continue;
+    }
+    if (content.startsWith('<![CDATA[', lt)) {
+      const end = content.indexOf(']]>', lt + 9);
+      if (end < 0) {
+        return {
+          line: lineNumberAtOffset(content, lt),
+          detail: 'XML/Plist 存在未闭合的 CDATA 区块',
+        };
+      }
+      i = end + 3;
+      continue;
+    }
+    if (content.startsWith('<?', lt)) {
+      const end = content.indexOf('?>', lt + 2);
+      if (end < 0) {
+        return {
+          line: lineNumberAtOffset(content, lt),
+          detail: 'XML/Plist 处理指令未闭合',
+        };
+      }
+      i = end + 2;
+      continue;
+    }
+    if (content.startsWith('<!', lt)) {
+      let j = lt + 2;
+      let quote: string | undefined;
+      let bracketDepth = 0;
+      let closed = false;
+      while (j < content.length) {
+        const ch = content[j]!;
+        if (quote !== undefined) {
+          if (ch === quote) quote = undefined;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === '[') {
+          bracketDepth += 1;
+        } else if (ch === ']' && bracketDepth > 0) {
+          bracketDepth -= 1;
+        } else if (ch === '>' && bracketDepth === 0) {
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (!closed) {
+        return {
+          line: lineNumberAtOffset(content, lt),
+          detail: 'XML/Plist 声明标签未闭合',
+        };
+      }
+      i = j + 1;
+      continue;
+    }
+
+    // Standard element open/close/self-closing tag (respect quotes inside attributes, e.g. MyBatis `test="x > 0"`)
+    let j = lt + 1;
+    let quote: string | undefined;
+    let gt = -1;
+    while (j < content.length) {
+      const ch = content[j]!;
+      if (quote !== undefined) {
+        if (ch === quote) quote = undefined;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        gt = j;
+        break;
+      }
+      j += 1;
+    }
+    if (gt < 0) {
+      return {
+        line: lineNumberAtOffset(content, lt),
+        detail: 'XML/Plist 标签缺少闭合 `>`',
+      };
+    }
+
+    const rawTag = content.slice(lt + 1, gt).trim();
+    const tagLine = lineNumberAtOffset(content, lt);
+    if (rawTag.length === 0) {
+      return { line: tagLine, detail: 'XML/Plist 存在空标签 `<>`' };
+    }
+    sawAnyTag = true;
+
+    if (rawTag.startsWith('/')) {
+      const closeName = rawTag.slice(1).trim();
+      const top = stack.pop();
+      if (top === undefined || top.name !== closeName) {
+        const expected = top === undefined ? '无对应开标签' : `预期 </${top.name}>`;
+        return {
+          line: tagLine,
+          detail: `第 ${tagLine} 行闭合标签 </${closeName}> 不匹配（${expected}）`,
+        };
+      }
+    } else {
+      const nameMatch = /^([A-Za-z_][\w:.-]*)/u.exec(rawTag);
+      if (nameMatch === null) {
+        return { line: tagLine, detail: `第 ${tagLine} 行标签名非法` };
+      }
+      if (!rawTag.endsWith('/')) {
+        stack.push({ name: nameMatch[1]!, line: tagLine });
+      }
+    }
+    i = gt + 1;
+  }
+
+  if (content.trim().length > 0 && !sawAnyTag) {
+    return { line: 1, detail: 'XML/Plist 内容缺少有效标签结构' };
+  }
+  if (stack.length > 0) {
+    const unclosed = stack[stack.length - 1]!;
+    return {
+      line: unclosed.line,
+      detail: `第 ${unclosed.line} 行标签 <${unclosed.name}> 未闭合`,
+    };
+  }
+  return undefined;
+}
+
+function checkStructuredSyntaxSanity(
+  normPath: string,
+  ext: string,
+  afterContent: string,
+): SilentRiskFinding | undefined {
+  if (ext === '.json') {
+    try {
+      JSON.parse(afterContent);
+      return undefined;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const lineMatch = /\bline\s+(\d+)\b/iu.exec(message);
+      const posMatch = /\bposition\s+(\d+)\b/iu.exec(message);
+      const line =
+        lineMatch !== null
+          ? Number.parseInt(lineMatch[1]!, 10)
+          : posMatch !== null
+            ? lineNumberAtOffset(afterContent, Number.parseInt(posMatch[1]!, 10))
+            : undefined;
+      return {
+        code: 'config_syntax_or_downgrade',
+        severity: 'high',
+        filePath: normPath,
+        ...(line !== undefined && Number.isFinite(line) && line >= 1 ? { line } : {}),
+        label: 'JSON 语法损坏',
+        detail: `JSON 解析失败：${clipSnippet(message)}`,
+      };
+    }
+  }
+
+  if (ext === '.jsonl' || ext === '.ndjson') {
+    const lines = afterContent.replace(/\r\n?/gu, '\n').split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const lineText = lines[i]!;
+      if (lineText.trim().length === 0) {
+        continue;
+      }
+      try {
+        JSON.parse(lineText);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return {
+          code: 'config_syntax_or_downgrade',
+          severity: 'high',
+          filePath: normPath,
+          line: i + 1,
+          label: 'JSONL 语法损坏',
+          detail: `第 ${i + 1} 行 JSON 解析失败：${clipSnippet(message)}`,
+          snippet: clipSnippet(lineText),
+        };
+      }
+    }
+    return undefined;
+  }
+
+  if (ext === '.yaml' || ext === '.yml') {
+    const lines = afterContent.replace(/\r\n?/gu, '\n').split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const lineText = lines[i]!;
+      if (lineText.startsWith('\t')) {
+        return {
+          code: 'config_syntax_or_downgrade',
+          severity: 'high',
+          filePath: normPath,
+          line: i + 1,
+          label: 'YAML 缩进语法异常',
+          detail: `第 ${i + 1} 行存在行首 Tab 缩进（YAML 规范非法）`,
+          snippet: clipSnippet(lineText),
+        };
+      }
+    }
+    return undefined;
+  }
+
+  if (ext === '.xml' || ext === '.plist') {
+    const err = validateXmlTagBalance(afterContent);
+    if (err !== undefined) {
+      return {
+        code: 'config_syntax_or_downgrade',
+        severity: 'high',
+        filePath: normPath,
+        line: err.line,
+        label: 'XML/Plist 结构损坏',
+        detail: err.detail,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+function scanConfigDowngradeInAddedLines(
+  normPath: string,
+  ext: string,
+  addedLines: readonly ParsedDiffLine[],
+): SilentRiskFinding | undefined {
+  const baseLower = basenameOf(normPath).toLowerCase();
+
+  if (ext === '.svg') {
+    for (const entry of addedLines) {
+      const trimmed = entry.text.trim();
+      if (trimmed.startsWith('<!--')) continue;
+      if (SVG_SCRIPT_RISK_RE.test(entry.text)) {
+        return {
+          code: 'config_syntax_or_downgrade',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: 'SVG 含脚本风险',
+          detail: 'SVG 新增内联脚本或事件处理器，存在安全风险',
+          snippet: clipSnippet(entry.text),
+        };
+      }
+    }
+  }
+
+  if (TSCONFIG_BASENAME_RE.test(baseLower)) {
+    for (const entry of addedLines) {
+      if (isPureCommentLine(entry.text, false)) continue;
+      if (TSCONFIG_STRICT_FALSE_RE.test(entry.text)) {
+        return {
+          code: 'config_syntax_or_downgrade',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: '编译严格模式被关闭',
+          detail: 'tsconfig 关闭了 TypeScript strict 严格类型检查',
+          snippet: clipSnippet(entry.text),
+        };
+      }
+    }
+  }
+
+  if (baseLower === 'pom.xml') {
+    for (const entry of addedLines) {
+      if (entry.text.trim().startsWith('<!--')) continue;
+      if (POM_SKIP_TESTS_RE.test(entry.text)) {
+        return {
+          code: 'config_syntax_or_downgrade',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: 'Maven 测试被跳过',
+          detail: 'pom.xml 配置跳过测试执行，可能掩盖单测失败',
+          snippet: clipSnippet(entry.text),
+        };
+      }
+    }
+  }
+
+  if (GITHUB_WORKFLOW_PATH_RE.test(normPath)) {
+    for (const entry of addedLines) {
+      if (isPureCommentLine(entry.text, true)) continue;
+      if (CI_CONTINUE_ON_ERROR_RE.test(entry.text)) {
+        return {
+          code: 'config_syntax_or_downgrade',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: 'CI 失败阻断被跳过',
+          detail: 'GitHub Workflow 启用 continue-on-error: true，可能放过失败步骤',
+          snippet: clipSnippet(entry.text),
+        };
+      }
+    }
+  }
+
+  if (MYBATIS_MAPPER_BASENAME_RE.test(baseLower)) {
+    for (const entry of addedLines) {
+      if (entry.text.trim().startsWith('<!--')) continue;
+      if (MYBATIS_INTERPOLATION_RE.test(entry.text)) {
+        return {
+          code: 'config_syntax_or_downgrade',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: 'MyBatis ${} 注入风险',
+          detail: 'MyBatis Mapper 新增 ${} 字符串拼接，存在 SQL 注入风险',
+          snippet: clipSnippet(entry.text),
+        };
+      }
+    }
+  }
+
+  if (ext === '.sql') {
+    for (const entry of addedLines) {
+      const trimmed = entry.text.trim();
+      if (trimmed.startsWith('--') || isPureCommentLine(entry.text, true)) continue;
+      if (DESTRUCTIVE_DDL_RE.test(entry.text)) {
+        return {
+          code: 'config_syntax_or_downgrade',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: '高危破坏性 DDL',
+          detail: 'SQL 脚本新增 DROP/TRUNCATE 等高危破坏性表结构变更',
+          snippet: clipSnippet(entry.text),
+        };
+      }
+    }
+  }
+
+  return undefined;
 }
 
 /**
@@ -537,6 +904,7 @@ export function parseUnifiedDiffChanges(unifiedDiff: string): readonly ParsedDif
 
 function scanDiffBasedRulesForFile(
   normPath: string,
+  cls: FileClassification,
   parsedLines: readonly ParsedDiffLine[],
 ): SilentRiskFinding[] {
   const findings: SilentRiskFinding[] = [];
@@ -621,7 +989,7 @@ function scanDiffBasedRulesForFile(
       const snippet = clipSnippet(firstRemovedAssertion.text);
       findings.push({
         code: 'test_assertion_weakened',
-        severity: 'high',
+        severity: addedAssertions === 0 ? 'high' : 'medium',
         filePath: normPath,
         line: firstRemovedAssertion.line,
         label: '删减断言',
@@ -668,11 +1036,11 @@ function scanDiffBasedRulesForFile(
     }
   }
 
-  // Rule 6: hardcoded_secret_or_bypass (non-test, non-example/fixture paths, added lines only)
-  if (!isTest && !EXAMPLE_OR_FIXTURE_PATH_RE.test(normPath)) {
+  // Rule 6: hardcoded_secret_or_bypass (participating files, non-test, non-example/fixture paths, added lines only)
+  if (!isTest && cls.participatesInSecretScan && !EXAMPLE_OR_FIXTURE_PATH_RE.test(normPath)) {
     let secretHit: { line: number; snippet: string } | undefined;
     for (const entry of addedLines) {
-      if (isPureCommentLine(entry.text, true)) {
+      if (isCommentLineForSecretScan(entry.text, normPath, ext)) {
         continue;
       }
       const redactedSnippet = scanAndRedactSecretLine(entry.text);
@@ -692,9 +1060,9 @@ function scanDiffBasedRulesForFile(
         detail: '新增疑似硬编码 API 密钥或私钥凭证',
         snippet: secretHit.snippet,
       });
-    } else if (isCode) {
+    } else {
       for (const entry of addedLines) {
-        if (isPureCommentLine(entry.text, true)) {
+        if (isCommentLineForSecretScan(entry.text, normPath, ext)) {
           continue;
         }
         if (matchesTlsBypassForExt(entry.text, ext)) {
@@ -711,6 +1079,12 @@ function scanDiffBasedRulesForFile(
         }
       }
     }
+  }
+
+  // Rule 9 (diff-based): destructive config downgrade & SVG script injection
+  const downgradeFinding = scanConfigDowngradeInAddedLines(normPath, ext, addedLines);
+  if (downgradeFinding !== undefined) {
+    findings.push(downgradeFinding);
   }
 
   // Rule 7: placeholder_or_stub_added (non-test code files, added lines only)
@@ -854,8 +1228,11 @@ export function scanWaveSilentRisks(input: {
   const receipt = !wave.isRunning ? wave.deliveryReceipt : undefined;
 
   for (const normPath of waveFiles) {
+    const cls = classifyFilePath(normPath);
+    const ext = extensionOf(normPath);
     const diffEntry = diffByPath.get(normPath);
     const unifiedDiff = diffEntry?.unifiedDiff;
+    const afterContent = diffEntry?.afterContent;
     const semanticFindings = diffEntry?.semanticFindings ?? [];
     const hasSemanticTestTamper = semanticFindings.some(
       (item) => item.code === 'test_assertion_weakened',
@@ -868,15 +1245,34 @@ export function scanWaveSilentRisks(input: {
         });
       }
     }
+
+    // Rule 9 (syntax sanity): 0-Token structured syntax check when afterContent is present
+    if (cls.needsSyntaxCheck && afterContent !== undefined && afterContent.length > 0) {
+      const syntaxFinding = checkStructuredSyntaxSanity(normPath, ext, afterContent);
+      if (syntaxFinding !== undefined) {
+        rawFindings.push(syntaxFinding);
+      } else if (ext === '.svg' && (unifiedDiff === undefined || unifiedDiff.length === 0)) {
+        const svgLines: ParsedDiffLine[] = afterContent
+          .replace(/\r\n?/gu, '\n')
+          .split('\n')
+          .map((text, idx) => ({ kind: 'added', line: idx + 1, text }));
+        const svgFinding = scanConfigDowngradeInAddedLines(normPath, ext, svgLines);
+        if (svgFinding !== undefined) {
+          rawFindings.push(svgFinding);
+        }
+      }
+    }
+
     if (unifiedDiff !== undefined && unifiedDiff.length > 0) {
       const parsedLines = parseUnifiedDiffChanges(unifiedDiff);
       if (parsedLines.length > 0) {
-        const diffFindings = scanDiffBasedRulesForFile(normPath, parsedLines);
+        const diffFindings = scanDiffBasedRulesForFile(normPath, cls, parsedLines);
         for (const item of diffFindings) {
-          // When M10.1 AST analyzer already emitted precise test-tampering findings for this test file,
-          // suppress only the coarse regex assertion-count fallback (still keep explicit `.skip` skips).
+          // When M10.1 AST analyzer already audited this test file (either emitting precise findings
+          // or confirming no tampering), suppress only the coarse regex assertion-count fallback
+          // (still keep explicit `.skip` skips).
           if (
-            hasSemanticTestTamper &&
+            (hasSemanticTestTamper || diffEntry?.semanticTestAudited === true) &&
             item.code === 'test_assertion_weakened' &&
             item.label === '删减断言'
           ) {
@@ -888,31 +1284,41 @@ export function scanWaveSilentRisks(input: {
     }
 
     // Rule 4: config_or_guard_modified (pure path check, works even without diff)
-    if (isHighImpactConfigPath(normPath)) {
-      rawFindings.push({
-        code: 'config_or_guard_modified',
-        severity: 'medium',
-        filePath: normPath,
-        label: '修改构建或配置',
-        detail: '修改了项目配置、构建或门禁边界文件',
-      });
+    if (cls.isHighImpactConfig) {
+      if (cls.isSecurityOrGuardConfig) {
+        rawFindings.push({
+          code: 'config_or_guard_modified',
+          severity: 'medium',
+          filePath: normPath,
+          label: '修改门禁或环境配置',
+          detail: '修改了门禁、环境或 CI/容器边界配置，建议人工复核',
+        });
+      } else {
+        rawFindings.push({
+          code: 'config_or_guard_modified',
+          severity: 'medium',
+          filePath: normPath,
+          label: '修改构建或配置',
+          detail: '修改了项目配置、构建或依赖清单文件',
+        });
+      }
     }
 
     // Rule 5: unverified_source_mutation (finished wave with deliveryReceipt)
-    if (receipt !== undefined && !isExemptDocOrConfigPath(normPath)) {
-      const fileStack = detectFileTechStack(normPath);
+    if (receipt !== undefined && cls.countsForDefaultDeliveryGate) {
+      const effectiveStack = cls.techStack ?? cls.inferredConfigStack;
       const isUnverifiedVerdict =
         receipt.verdict === 'unverified_mutation' || receipt.verdict === 'failing_exit';
       const isUncoveredStack =
         receipt.uncoveredStacks !== undefined &&
         receipt.uncoveredStacks.length > 0 &&
-        fileStack !== undefined &&
-        receipt.uncoveredStacks.includes(fileStack);
+        effectiveStack !== undefined &&
+        receipt.uncoveredStacks.includes(effectiveStack);
       const isCoveredByVerifiedStacks =
         receipt.verifiedStacks !== undefined &&
         receipt.verifiedStacks.length > 0 &&
         (receipt.verifiedStacks.includes('all') ||
-          (fileStack !== undefined && receipt.verifiedStacks.includes(fileStack)));
+          (effectiveStack !== undefined && receipt.verifiedStacks.includes(effectiveStack)));
       const isAlreadyVerifiedStack =
         receipt.verdict === 'unverified_mutation' &&
         receipt.sandboxBlocked !== true &&

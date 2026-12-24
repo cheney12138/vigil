@@ -221,6 +221,7 @@ final class DistillationV2ProtocolTests: XCTestCase {
             unreadCandidateCount,
             unreadCandidateIds,
             _,
+            _,
             ts
         ) = message else {
             return XCTFail("Expected .assetCandidatesUpdate")
@@ -328,6 +329,7 @@ final class DistillationV2ProtocolTests: XCTestCase {
             liveDistillPrompts,
             unreadCandidateCount,
             unreadCandidateIds,
+            _,
             _,
             ts
         ) = message else {
@@ -822,7 +824,7 @@ final class DistillationV2ProtocolTests: XCTestCase {
             _, _, _, _, _, _, _,
             decodedUnreadCount,
             decodedUnreadIds,
-            _, _
+            _, _, _
         ) = decoded else {
             return XCTFail("Expected .assetCandidatesUpdate")
         }

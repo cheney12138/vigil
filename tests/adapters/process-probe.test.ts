@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  classifyBlockingKind,
+  MacOsProcessProbeAdapter,
   parseLsofCwdOutput,
+  parseLsofInspectOutput,
+  parsePsCpuTimeMs,
+  parsePsOutput,
   probeEntriesForCommand,
   type PsProcessEntry,
 } from '../../src/adapters/process-probe/index.js';
@@ -697,5 +702,424 @@ describe('probeEntriesForCommand · 子树汇总 CPU 与打包工具识别', () 
 
     expect(result.verdict).toBe('active_build_tree');
     expect(result.pid).toBe(9503);
+  });
+});
+
+describe('parsePsCpuTimeMs & parsePsOutput · 7列 ps 采样与时间解析', () => {
+  it('parsePsCpuTimeMs 正确解析 MM:SS.cc / HH:MM:SS / D-HH:MM:SS / MM:SS 及非法值', () => {
+    expect(parsePsCpuTimeMs('0:01.23')).toBe(1230);
+    expect(parsePsCpuTimeMs('12:34.56')).toBe(754560);
+    expect(parsePsCpuTimeMs('01:02:03')).toBe(3723000);
+    expect(parsePsCpuTimeMs('1-00:00:05')).toBe(86405000);
+    expect(parsePsCpuTimeMs('05:12')).toBe(312000);
+    expect(parsePsCpuTimeMs('  0:00.00  ')).toBe(0);
+
+    expect(parsePsCpuTimeMs('')).toBeUndefined();
+    expect(parsePsCpuTimeMs('-')).toBeUndefined();
+    expect(parsePsCpuTimeMs('??')).toBeUndefined();
+    expect(parsePsCpuTimeMs('S+')).toBeUndefined();
+    expect(parsePsCpuTimeMs('12:75.00')).toBeUndefined();
+    expect(parsePsCpuTimeMs('1-25:00:00')).toBeUndefined();
+    expect(parsePsCpuTimeMs('-1:00.00')).toBeUndefined();
+  });
+
+  it('parsePsOutput 同时兼容旧 5 列格式与新 7 列（time= / tty=）格式', () => {
+    const legacy = parsePsOutput(
+      [
+        '  101     1  0.0 S    python3 fedo_prepare.py --env prod',
+        '  102   101 12.5 R+   node scripts/deploy.js',
+      ].join('\n'),
+    );
+    expect(legacy).toEqual([
+      {
+        pid: 101,
+        ppid: 1,
+        cpuPercent: 0,
+        state: 'S',
+        command: 'python3 fedo_prepare.py --env prod',
+      },
+      {
+        pid: 102,
+        ppid: 101,
+        cpuPercent: 12.5,
+        state: 'R+',
+        command: 'node scripts/deploy.js',
+      },
+    ]);
+
+    const modern = parsePsOutput(
+      [
+        '  201   100  0.0   0:01.23 ??       S    python3 fedo_prepare.py --env prod',
+        '  202   201  8.4   1-00:00:05 ttys003  R+   xcodebuild -scheme Vigil build',
+      ].join('\n'),
+    );
+    expect(modern).toEqual([
+      {
+        pid: 201,
+        ppid: 100,
+        cpuPercent: 0,
+        cpuTimeMs: 1230,
+        tty: '??',
+        state: 'S',
+        command: 'python3 fedo_prepare.py --env prod',
+      },
+      {
+        pid: 202,
+        ppid: 201,
+        cpuPercent: 8.4,
+        cpuTimeMs: 86405000,
+        tty: 'ttys003',
+        state: 'R+',
+        command: 'xcodebuild -scheme Vigil build',
+      },
+    ]);
+  });
+});
+
+describe('parseLsofInspectOutput & classifyBlockingKind · 阻塞根因四分类与 stdout/cwd 解析', () => {
+  it('解析 ESTABLISHED 网络等待、fcwd 路径与 stdout REG 字节数', () => {
+    const lsofOut = [
+      'p101',
+      'fcwd',
+      'tDIR',
+      's736',
+      'n/Users/dev/project-alpha',
+      'f0',
+      'tPIPE',
+      'n->0x1234',
+      'f1',
+      'tREG',
+      's4096',
+      'n/tmp/fedo.stdout.log',
+      'f2',
+      'tREG',
+      's512',
+      'n/tmp/fedo.stderr.log',
+      'f5',
+      'tIPv4',
+      'n192.168.1.10:55123->10.0.0.8:443',
+      'TST=ESTABLISHED',
+      'TQR=0',
+      'TQS=0',
+    ].join('\n');
+
+    const summary = parseLsofInspectOutput(lsofOut);
+    expect(summary.cwds).toEqual(['/Users/dev/project-alpha']);
+    expect(summary.cwdByPid.get(101)).toBe('/Users/dev/project-alpha');
+    expect(summary.hasStdinPipe).toBe(true);
+    expect(summary.hasTtyOpen).toBe(false);
+    expect(summary.establishedSockets).toEqual(['192.168.1.10:55123->10.0.0.8:443']);
+    expect(summary.synOrHalfCloseSockets).toEqual([]);
+    expect(summary.stdoutFileBytes).toBe(4608);
+
+    expect(
+      classifyBlockingKind({
+        matchedState: 'S',
+        matchedTty: '??',
+        lsof: summary,
+      }),
+    ).toBe('network_established');
+  });
+
+  it('识别 SYN_SENT / CLOSE_WAIT 建连或半关闭卡死为 network_syn_or_halfclose', () => {
+    const synOut = [
+      'p301',
+      'f4',
+      'tIPv4',
+      'n192.168.1.10:55124->10.0.0.9:443',
+      'TST=SYN_SENT',
+    ].join('\n');
+
+    const summary = parseLsofInspectOutput(synOut);
+    expect(summary.synOrHalfCloseSockets).toEqual(['192.168.1.10:55124->10.0.0.9:443(SYN_SENT)']);
+    expect(
+      classifyBlockingKind({
+        matchedState: 'S',
+        matchedTty: '??',
+        lsof: summary,
+      }),
+    ).toBe('network_syn_or_halfclose');
+  });
+
+  it('识别 state=T、/dev/tty 字符设备、及 f0 PIPE + tty 终端阻塞为 stdin_or_tty，其余为 disk_or_sleep', () => {
+    expect(
+      classifyBlockingKind({
+        matchedState: 'T+',
+        matchedTty: 'ttys002',
+      }),
+    ).toBe('stdin_or_tty');
+
+    const ttyOpenSummary = parseLsofInspectOutput(
+      ['p401', 'f0', 'tCHR', 'n/dev/ttys004', 'f1', 'tCHR', 'n/dev/ttys004'].join('\n'),
+    );
+    expect(ttyOpenSummary.hasTtyOpen).toBe(true);
+    expect(
+      classifyBlockingKind({
+        matchedState: 'S+',
+        matchedTty: '??',
+        lsof: ttyOpenSummary,
+      }),
+    ).toBe('stdin_or_tty');
+
+    const pipeTtySummary = parseLsofInspectOutput(['p402', 'f0', 'tPIPE', 'n->0xabc'].join('\n'));
+    expect(
+      classifyBlockingKind({
+        matchedState: 'S',
+        matchedTty: 'ttys001',
+        lsof: pipeTtySummary,
+      }),
+    ).toBe('stdin_or_tty');
+
+    expect(
+      classifyBlockingKind({
+        matchedState: 'S',
+        matchedTty: '??',
+        lsof: pipeTtySummary,
+      }),
+    ).toBe('disk_or_sleep');
+  });
+});
+
+describe('probeEntriesForCommand · 增量活性信号防误判 waiting_io_or_input', () => {
+  const cwd = '/Users/dev/train-exp';
+  const idleEntries: PsProcessEntry[] = [
+    {
+      pid: 501,
+      ppid: 100,
+      cpuPercent: 0.0,
+      cpuTimeMs: 1230,
+      tty: '??',
+      state: 'S',
+      command: 'python3 fedo_prepare.py --batch 1',
+    },
+  ];
+
+  it('瞬时 pcpu=0.0% + state=S 但 ΔcputimeMs=30ms 时反转为 running', () => {
+    const result = probeEntriesForCommand(idleEntries, {
+      command: 'python3 fedo_prepare.py --batch 1',
+      commandKey: 'python3',
+      cwd,
+      previousSample: {
+        sampledAt: 1000,
+        pid: 501,
+        cpuTimeMs: 1200,
+        subtreeFingerprint: '501:python3',
+      },
+      lsofInspect: parseLsofInspectOutput(
+        ['p501', `fcwd`, 'tDIR', `n${cwd}`, 'f3', 'tIPv4', 'n10.0.0.1:40000->10.0.0.2:443', 'TST=ESTABLISHED'].join('\n'),
+      ),
+    });
+
+    expect(result.verdict).toBe('running');
+    expect(result.cpuTimeMs).toBe(1230);
+    expect(result.cpuTimeDeltaMs).toBe(30);
+    expect(result.blockingKind).toBe('network_established');
+    expect(result.detail).toContain('累计 CPU +30ms');
+  });
+
+  it('ΔcputimeMs=10ms (<20ms) 且无其他进展时仍维持 waiting_io_or_input 并输出 blockingKind', () => {
+    const result = probeEntriesForCommand(idleEntries, {
+      command: 'python3 fedo_prepare.py --batch 1',
+      commandKey: 'python3',
+      cwd,
+      previousSample: {
+        sampledAt: 1000,
+        pid: 501,
+        cpuTimeMs: 1220,
+        subtreeFingerprint: '501:python3',
+        socketSignature: '10.0.0.1:40000->10.0.0.2:443',
+      },
+      lsofInspect: parseLsofInspectOutput(
+        ['p501', 'fcwd', 'tDIR', `n${cwd}`, 'f3', 'tIPv4', 'n10.0.0.1:40000->10.0.0.2:443', 'TST=ESTABLISHED'].join('\n'),
+      ),
+    });
+
+    expect(result.verdict).toBe('waiting_io_or_input');
+    expect(result.cpuTimeDeltaMs).toBe(10);
+    expect(result.socketChurn).toBe(false);
+    expect(result.blockingKind).toBe('network_established');
+  });
+
+  it('pidChurn=true 时从 waiting_io_or_input 反转为 running', () => {
+    const entriesWithChild: PsProcessEntry[] = [
+      ...idleEntries,
+      {
+        pid: 505,
+        ppid: 501,
+        cpuPercent: 0.2,
+        cpuTimeMs: 50,
+        tty: '??',
+        state: 'S',
+        command: 'git fetch origin',
+      },
+    ];
+    const result = probeEntriesForCommand(entriesWithChild, {
+      command: 'python3 fedo_prepare.py --batch 1',
+      commandKey: 'python3',
+      cwd,
+      previousSample: {
+        sampledAt: 1000,
+        pid: 501,
+        cpuTimeMs: 1280,
+        subtreeFingerprint: '501:python3',
+      },
+    });
+
+    expect(result.verdict).toBe('running');
+    expect(result.pidChurn).toBe(true);
+    expect(result.subtreeFingerprint).toBe('501:python3,505:git');
+    expect(result.detail).toContain('子进程推进');
+  });
+
+  it('socketChurn=true 时从 waiting_io_or_input 反转为 running', () => {
+    const result = probeEntriesForCommand(idleEntries, {
+      command: 'python3 fedo_prepare.py --batch 1',
+      commandKey: 'python3',
+      cwd,
+      previousSample: {
+        sampledAt: 1000,
+        pid: 501,
+        cpuTimeMs: 1230,
+        subtreeFingerprint: '501:python3',
+        socketSignature: '10.0.0.1:40000->10.0.0.2:443',
+      },
+      lsofInspect: parseLsofInspectOutput(
+        ['p501', 'fcwd', 'tDIR', `n${cwd}`, 'f4', 'tIPv4', 'n10.0.0.1:40001->10.0.0.3:443', 'TST=ESTABLISHED'].join('\n'),
+      ),
+    });
+
+    expect(result.verdict).toBe('running');
+    expect(result.socketChurn).toBe(true);
+    expect(result.socketSignature).toBe('10.0.0.1:40001->10.0.0.3:443');
+    expect(result.detail).toContain('网络连接切换');
+  });
+
+  it('stdoutBytesDelta > 0 时从 waiting_io_or_input 反转为 running', () => {
+    const result = probeEntriesForCommand(idleEntries, {
+      command: 'python3 fedo_prepare.py --batch 1',
+      commandKey: 'python3',
+      cwd,
+      previousSample: {
+        sampledAt: 1000,
+        pid: 501,
+        cpuTimeMs: 1230,
+        subtreeFingerprint: '501:python3',
+        stdoutFileBytes: 1024,
+      },
+      lsofInspect: parseLsofInspectOutput(
+        ['p501', 'fcwd', 'tDIR', `n${cwd}`, 'f1', 'tREG', 's2048', 'n/tmp/out.log'].join('\n'),
+      ),
+    });
+
+    expect(result.verdict).toBe('running');
+    expect(result.stdoutFileBytes).toBe(2048);
+    expect(result.stdoutBytesDelta).toBe(1024);
+    expect(result.blockingKind).toBe('disk_or_sleep');
+    expect(result.detail).toContain('输出增长 +1024B');
+  });
+});
+
+describe('hostPid 优先匹配与 lsof fcwd 跨工作区防串台', () => {
+  it('hostPid 存在时优先匹配后代树内的进程并标记 cwdVerified=true', () => {
+    const entries: PsProcessEntry[] = [
+      {
+        pid: 1000,
+        ppid: 1,
+        cpuPercent: 0.1,
+        cpuTimeMs: 500,
+        tty: '??',
+        state: 'S',
+        command: 'node /opt/agent/cli.js',
+      },
+      {
+        pid: 1001,
+        ppid: 1000,
+        cpuPercent: 0.0,
+        cpuTimeMs: 200,
+        tty: '??',
+        state: 'S',
+        command: 'python3 fedo_prepare.py',
+      },
+      {
+        pid: 2001,
+        ppid: 1,
+        cpuPercent: 1.2,
+        cpuTimeMs: 900,
+        tty: '??',
+        state: 'S',
+        command: 'python3 fedo_prepare.py',
+      },
+    ];
+
+    const result = probeEntriesForCommand(entries, {
+      command: 'python3 fedo_prepare.py',
+      commandKey: 'python3',
+      cwd: '/Users/dev/ws-alpha',
+      hostPid: 1000,
+    });
+
+    expect(result.verdict).toBe('waiting_io_or_input');
+    expect(result.pid).toBe(1001);
+    expect(result.cwdVerified).toBe(true);
+  });
+
+  it('无 hostPid 时通过 lsof fcwd 拒绝其他工作区同名脚本串台，并命中正确工作区候选', async () => {
+    const psSnapshot = [
+      '  601     1  0.4   0:01.00 ??       S    python3 fedo_prepare.py',
+      '  602     1  0.0   0:02.00 ??       S    python3 fedo_prepare.py',
+    ].join('\n');
+
+    let lsofCalls = 0;
+    const adapter = new MacOsProcessProbeAdapter({
+      runPs: async () => psSnapshot,
+      runLsofInspect: async (pids) => {
+        lsofCalls += 1;
+        expect(pids).toContain(601);
+        expect(pids).toContain(602);
+        return [
+          'p601',
+          'fcwd',
+          'tDIR',
+          'n/Users/dev/other-workspace',
+          'p602',
+          'fcwd',
+          'tDIR',
+          'n/Users/dev/target-workspace',
+          'f3',
+          'tIPv4',
+          'n10.0.0.5:51000->10.0.0.9:443',
+          'TST=ESTABLISHED',
+        ].join('\n');
+      },
+    });
+
+    const result = await adapter.probeCommand({
+      command: 'python3 fedo_prepare.py',
+      commandKey: 'python3',
+      cwd: '/Users/dev/target-workspace',
+    });
+
+    expect(lsofCalls).toBe(1);
+    expect(result.verdict).toBe('waiting_io_or_input');
+    expect(result.pid).toBe(602);
+    expect(result.cwdVerified).toBe(true);
+    expect(result.blockingKind).toBe('network_established');
+    expect(result.socketSignature).toBe('10.0.0.5:51000->10.0.0.9:443');
+  });
+
+  it('所有同名候选进程 fcwd 均属于其他工作区时，拒绝串台并返回 not_found', async () => {
+    const psSnapshot = '  701     1  0.2   0:01.00 ??       S    python3 fedo_prepare.py';
+    const adapter = new MacOsProcessProbeAdapter({
+      runPs: async () => psSnapshot,
+      runLsofInspect: async () => ['p701', 'fcwd', 'tDIR', 'n/Users/dev/unrelated-repo'].join('\n'),
+    });
+
+    const result = await adapter.probeCommand({
+      command: 'python3 fedo_prepare.py',
+      commandKey: 'python3',
+      cwd: '/Users/dev/target-workspace',
+    });
+
+    expect(result.verdict).toBe('not_found');
   });
 });

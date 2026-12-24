@@ -175,6 +175,21 @@ describe('extractVerificationSummary', () => {
     expect(summary!.length).toBeLessThanOrEqual(88);
   });
 
+  it('fast_run_checks 全通过输出「N/N 项检查通过」，部分失败绝不误报通过', () => {
+    expect(extractVerificationSummary('Duration: 5s\nChecks: 3/3 passed (wall: 5000ms)', false)).toBe(
+      '3/3 项检查通过',
+    );
+    expect(
+      extractVerificationSummary('Duration: 48s\nChecks: 1/2 passed, 1 failed (wall: 47497ms)', false),
+    ).toBe('1/2 项检查失败');
+    expect(
+      extractVerificationSummary(
+        'Duration: 48s\nChecks: 1/2 passed, 1 failed (wall: 47497ms)\n## [FAIL (exit 1) 47497ms] vitest-full',
+        true,
+      ),
+    ).toContain('[FAIL (exit 1)');
+  });
+
   it('没有可用信号时返回 undefined，绝不编造', () => {
     expect(extractVerificationSummary(undefined, false)).toBeUndefined();
     expect(extractVerificationSummary('   ', false)).toBeUndefined();

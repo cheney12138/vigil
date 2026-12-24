@@ -860,4 +860,416 @@ describe('buildAgentTopologyTree', () => {
     expect(noDiffTree?.nodes.find((n) => n.id === 'same-1')?.label).toBe('Theme C · Silk Horizon');
     expect(noDiffTree?.nodes.find((n) => n.id === 'same-2')?.label).toBe('Theme C · Silk Horizon');
   });
+
+  it('preserves distinct Swarm roster labels and avoids dangling # splits when disambiguating colliding siblings', () => {
+    const nowMs = BASE_TS + 60_000;
+    const tree = buildAgentTopologyTree({
+      waveId: 'wave-swarm-distinct-labels',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: 'coordinator',
+          startedAt: BASE_TS,
+          endedAt: nowMs,
+        }),
+        makeWorker({
+          sessionId: 'w-core',
+          role: 'worker',
+          label: 'fix-settings-core',
+          taskSnippet: [
+            'You are an implementation worker in `/Users/dev/work/agentBuild`.',
+            '',
+            '## Context & References',
+            'Read board message #4 (`read_board{seqs:[4]}`) for the full audit of A1 in `SettingsStore.swift`.',
+            'Persist the toggle state across launches in 「设置 → 通用」.',
+          ].join('\n'),
+          startedAt: BASE_TS + 1_000,
+          endedAt: BASE_TS + 20_000,
+        }),
+        makeWorker({
+          sessionId: 'w-llm',
+          role: 'worker',
+          label: 'fix-settings-llm',
+          taskSnippet: [
+            'You are an implementation worker in `/Users/dev/work/agentBuild`.',
+            '',
+            '## Context & References',
+            'Read board message #4 (`read_board{seqs:[4]}`) for the full audit of B1 in `LlmSettingsView.swift`.',
+            'Fix the inverted switch polarity in 「AI 模型与用途设置 → 单条经验复核与改写」.',
+          ].join('\n'),
+          startedAt: BASE_TS + 2_000,
+          endedAt: BASE_TS + 25_000,
+        }),
+        makeWorker({
+          sessionId: 'w-prose-a',
+          role: 'worker',
+          label: 'Antigravity Settings Core',
+          taskSnippet: 'Persist toggle state in SettingsStore.swift.',
+          startedAt: BASE_TS + 3_000,
+          endedAt: BASE_TS + 26_000,
+        }),
+        makeWorker({
+          sessionId: 'w-prose-b',
+          role: 'worker',
+          label: 'Antigravity Settings LLM',
+          taskSnippet: 'Fix inverted switch polarity in LlmSettingsView.swift.',
+          startedAt: BASE_TS + 4_000,
+          endedAt: BASE_TS + 27_000,
+        }),
+      ],
+    });
+
+    const labelOf = (id: string) => tree?.nodes.find((n) => n.id === id)?.label;
+    expect(labelOf('w-core')).toBe('fix-settings-core');
+    expect(labelOf('w-llm')).toBe('fix-settings-llm');
+    expect(labelOf('w-prose-a')).toBe('Antigravity Settings Core');
+    expect(labelOf('w-prose-b')).toBe('Antigravity Settings LLM');
+
+    // Duplicate explicit slug collides with itself (without pulling in a distinct slug),
+    // and shared `#N` prefixes never split between `#` and the digits.
+    const dupTree = buildAgentTopologyTree({
+      waveId: 'wave-swarm-dup-and-hash',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: 'coordinator',
+          startedAt: BASE_TS,
+          endedAt: nowMs,
+        }),
+        makeWorker({
+          sessionId: 'dup-1',
+          role: 'worker',
+          label: 'fix-settings-ui',
+          taskSnippet: '修复面板对齐问题 issue #12 顶栏按钮居中',
+          startedAt: BASE_TS + 1_000,
+        }),
+        makeWorker({
+          sessionId: 'dup-2',
+          role: 'worker',
+          label: 'fix-settings-ui',
+          taskSnippet: '修复面板对齐问题 issue #34 底部阴影裁剪',
+          startedAt: BASE_TS + 2_000,
+        }),
+        makeWorker({
+          sessionId: 'unique-slug',
+          role: 'worker',
+          label: 'fix-settings-llm',
+          taskSnippet: '修复开关极性问题',
+          startedAt: BASE_TS + 3_000,
+        }),
+      ],
+    });
+
+    const dupLabelOf = (id: string) => dupTree?.nodes.find((n) => n.id === id)?.label;
+    expect(dupLabelOf('unique-slug')).toBe('fix-settings-llm');
+    expect(dupLabelOf('dup-1')).toContain('issue #12');
+    expect(dupLabelOf('dup-2')).toContain('issue #34');
+    expect(dupLabelOf('dup-1')).not.toMatch(/(?:^|\s)12\b/u);
+    expect(dupLabelOf('dup-2')).not.toMatch(/(?:^|\s)34\b/u);
+  });
+
+  it('does not flag a single stalled child (no parallel peers) as bottlenecking the wave', () => {
+    const nowMs = BASE_TS + 240_000;
+    const singleBranchTree = buildAgentTopologyTree({
+      waveId: 'wave-single-stalled',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: '主控',
+          startedAt: BASE_TS,
+          endedAt: undefined,
+          isRunning: true,
+          liveState: 'executing_tool',
+        }),
+        makeWorker({
+          sessionId: 'only-child',
+          parentSessionId: 'orch',
+          label: '唯一子任务',
+          startedAt: BASE_TS + 5_000,
+          endedAt: undefined,
+          isRunning: true,
+          liveState: 'stalled',
+          stalledActionability: 'action_required',
+          stalledDetail: '命令无输出',
+          turn: makeTurn({ currentStepStartedAt: BASE_TS + 40_000 }),
+        }),
+      ],
+    });
+
+    expect(singleBranchTree).toBeDefined();
+    expect(singleBranchTree?.summary.stalledNodes).toBe(1);
+    expect(singleBranchTree?.summary.bottleneckNodeId).toBeUndefined();
+    expect(singleBranchTree?.summary.bottleneckSummary).toBeUndefined();
+    const onlyChild = singleBranchTree?.nodes.find((n) => n.id === 'only-child');
+    expect(onlyChild?.attribution.isBottleneck).toBe(false);
+    expect(onlyChild?.attribution.bottleneckReason).toBeUndefined();
+    expect(onlyChild?.stalledDetail).toBe('命令无输出');
+
+    // A 1-child -> 1-grandchild chain also has no parallel sibling peers.
+    const chainTree = buildAgentTopologyTree({
+      waveId: 'wave-chain-stalled',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: '主控',
+          startedAt: BASE_TS,
+          endedAt: undefined,
+          isRunning: true,
+          liveState: 'executing_tool',
+        }),
+        makeWorker({
+          sessionId: 'child-1',
+          parentSessionId: 'orch',
+          label: 'Child 1',
+          startedAt: BASE_TS + 2_000,
+          endedAt: undefined,
+          isRunning: true,
+          liveState: 'executing_tool',
+        }),
+        makeWorker({
+          sessionId: 'grandchild-1',
+          parentSessionId: 'child-1',
+          label: 'Grandchild 1',
+          startedAt: BASE_TS + 5_000,
+          endedAt: undefined,
+          isRunning: true,
+          liveState: 'stalled',
+          stalledActionability: 'action_required',
+        }),
+      ],
+    });
+    expect(chainTree?.summary.bottleneckNodeId).toBeUndefined();
+    expect(chainTree?.nodes.every((n) => !n.attribution.isBottleneck)).toBe(true);
+  });
+
+  it('computes durationShare strictly per direct sibling level without parent+grandchild double-counting', () => {
+    const nowMs = BASE_TS + 120_000;
+    const tree = buildAgentTopologyTree({
+      waveId: 'wave-sibling-share',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: 'Orch',
+          startedAt: BASE_TS,
+          endedAt: BASE_TS + 110_000, // 110s
+        }),
+        makeWorker({
+          sessionId: 'child-1',
+          parentSessionId: 'orch',
+          label: 'Child 1',
+          startedAt: BASE_TS + 5_000,
+          endedAt: BASE_TS + 100_000, // 95s
+        }),
+        makeWorker({
+          sessionId: 'grandchild-1',
+          parentSessionId: 'child-1',
+          label: 'Grandchild 1',
+          startedAt: BASE_TS + 10_000,
+          endedAt: BASE_TS + 90_000, // 80s (must NOT inflate depth-1 denominator!)
+        }),
+        makeWorker({
+          sessionId: 'child-2',
+          parentSessionId: 'orch',
+          label: 'Child 2',
+          startedAt: BASE_TS + 5_000,
+          endedAt: BASE_TS + 25_000, // 20s
+        }),
+      ],
+    });
+
+    expect(tree).toBeDefined();
+    const shareOf = (id: string) => tree?.nodes.find((n) => n.id === id)?.attribution.durationShare;
+    // Root uses waveSpanMs: 110s / 110s = 1
+    expect(shareOf('orch')).toBe(1);
+    // Depth-1 siblings share sum = 95s + 20s = 115s (NOT 95 + 20 + 80 = 195s!)
+    expect(shareOf('child-1')).toBe(0.8261);
+    expect(shareOf('child-2')).toBe(0.1739);
+    // Sole depth-2 child under child-1 has 100% of its own sibling group
+    expect(shareOf('grandchild-1')).toBe(1);
+
+    // child-1 (95s, 82.6%, >= 1.8 * median 57.5s? no, 95 < 103.5) -> add child-3 (20s) to verify Priority 2 uses sibling share
+    const outlierTree = buildAgentTopologyTree({
+      waveId: 'wave-nested-outlier',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: 'Orch',
+          startedAt: BASE_TS,
+          endedAt: BASE_TS + 110_000,
+        }),
+        makeWorker({
+          sessionId: 'child-1',
+          parentSessionId: 'orch',
+          label: 'Heavy Child',
+          startedAt: BASE_TS + 5_000,
+          endedAt: BASE_TS + 100_000, // 95s
+        }),
+        makeWorker({
+          sessionId: 'grandchild-1',
+          parentSessionId: 'child-1',
+          label: 'Grandchild 1',
+          startedAt: BASE_TS + 10_000,
+          endedAt: BASE_TS + 95_000, // 85s
+        }),
+        makeWorker({
+          sessionId: 'grandchild-2',
+          parentSessionId: 'child-1',
+          label: 'Grandchild 2',
+          startedAt: BASE_TS + 10_000,
+          endedAt: BASE_TS + 90_000, // 80s
+        }),
+        makeWorker({
+          sessionId: 'child-2',
+          parentSessionId: 'orch',
+          label: 'Fast Child 2',
+          startedAt: BASE_TS + 5_000,
+          endedAt: BASE_TS + 25_000, // 20s
+        }),
+        makeWorker({
+          sessionId: 'child-3',
+          parentSessionId: 'orch',
+          label: 'Fast Child 3',
+          startedAt: BASE_TS + 5_000,
+          endedAt: BASE_TS + 25_000, // 20s
+        }),
+      ],
+    });
+    // Without fix, child-1 share would be 95 / (95+85+80+20+20) = 31.7% < 45% (missed!).
+    // With sibling-level fix, child-1 share is 95 / (95+20+20) = 70.4% >= 45% and >= 1.8 * 20s.
+    expect(outlierTree?.summary.bottleneckNodeId).toBe('child-1');
+    expect(outlierTree?.nodes.find((n) => n.id === 'child-1')?.attribution.durationShare).toBe(
+      0.7037,
+    );
+  });
+
+  it('freezes node endedAt/elapsedMs/blockedMs and clears stale stalledDetail when waveEndedAt is set or node is terminal', () => {
+    const waveEndedAt = BASE_TS + 60_000;
+    const muchLaterNow = BASE_TS + 600_000;
+
+    const tree = buildAgentTopologyTree({
+      waveId: 'wave-settled',
+      nowMs: muchLaterNow,
+      waveEndedAt,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: '主控',
+          startedAt: BASE_TS,
+          endedAt: undefined,
+          isRunning: true,
+          liveState: 'executing_tool',
+          stalledDetail: '陈旧运行态详情',
+        }),
+        makeWorker({
+          sessionId: 'w-done',
+          label: '已完成分支',
+          startedAt: BASE_TS + 5_000,
+          endedAt: BASE_TS + 35_000,
+          stalledDetail: '终态不应保留',
+        }),
+        makeWorker({
+          sessionId: 'w-unclosed',
+          label: '未显式结束分支',
+          startedAt: BASE_TS + 10_000,
+          endedAt: undefined,
+          isRunning: true,
+          liveState: 'stalled',
+          stalledDetail: '结算后应清除',
+          turn: makeTurn({ currentStepStartedAt: BASE_TS + 20_000 }),
+        }),
+      ],
+    });
+
+    expect(tree).toBeDefined();
+    const orch = tree?.nodes.find((n) => n.id === 'orch');
+    const done = tree?.nodes.find((n) => n.id === 'w-done');
+    const unclosed = tree?.nodes.find((n) => n.id === 'w-unclosed');
+
+    expect(orch?.endedAt).toBe(waveEndedAt);
+    expect(orch?.attribution.elapsedMs).toBe(60_000);
+    expect(orch?.stalledDetail).toBeUndefined();
+
+    expect(done?.endedAt).toBe(BASE_TS + 35_000);
+    expect(done?.attribution.elapsedMs).toBe(30_000);
+    expect(done?.stalledDetail).toBeUndefined();
+
+    expect(unclosed?.endedAt).toBe(waveEndedAt);
+    expect(unclosed?.attribution.elapsedMs).toBe(50_000);
+    expect(unclosed?.attribution.blockedMs).toBe(40_000);
+    expect(unclosed?.stalledDetail).toBeUndefined();
+  });
+
+  it('uses cache-aware tiered pricing for topology node estimatedCostUsd', () => {
+    const nowMs = BASE_TS + 60_000;
+    const tree = buildAgentTopologyTree({
+      waveId: 'wave-cache-cost',
+      nowMs,
+      orchestratorSessionId: 'orch',
+      workers: [
+        makeWorker({
+          sessionId: 'orch',
+          role: 'orchestrator',
+          label: 'Cached Worker',
+          startedAt: BASE_TS,
+          endedAt: nowMs,
+          turn: makeTurn({
+            telemetry: {
+              inputTokens: 1_000_000,
+              outputTokens: 10_000,
+              totalTokens: 1_010_000,
+              llmCalls: 5,
+              latestModel: 'claude-opus-4-6', // $15/M in, $75/M out
+              uncachedInputTokens: 100_000, // 80k base uncached + 20k cacheWrite
+              cacheReadTokens: 900_000, // 90% cache hit
+              cacheWriteTokens: 20_000,
+            } as TurnProjection['telemetry'],
+          }),
+        }),
+        makeWorker({
+          sessionId: 'w-fallback',
+          label: 'Fallback Worker',
+          startedAt: BASE_TS + 1_000,
+          endedAt: BASE_TS + 31_000,
+          turn: makeTurn({
+            telemetry: {
+              inputTokens: 100_000,
+              outputTokens: 10_000,
+              totalTokens: 110_000,
+              llmCalls: 1,
+              latestModel: 'claude-opus-4-6',
+            },
+          }),
+        }),
+      ],
+    });
+
+    const cachedNode = tree?.nodes.find((n) => n.id === 'orch');
+    const fallbackNode = tree?.nodes.find((n) => n.id === 'w-fallback');
+
+    // Cached: (80k*1 + 20k*1.25 + 900k*0.1)*15/1e6 + 10k*75/1e6 = 195k*15/1e6 + 0.75 = 2.925 + 0.75 = 3.675
+    // (Naive flat would have been 15 + 0.75 = 15.75 — >4x overcount!)
+    expect(cachedNode?.attribution.estimatedCostUsd).toBe(3.675);
+    // Fallback without cache fields: 100k*15/1e6 + 10k*75/1e6 = 2.25
+    expect(fallbackNode?.attribution.estimatedCostUsd).toBe(2.25);
+  });
 });

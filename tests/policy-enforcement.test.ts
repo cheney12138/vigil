@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   evaluateCodeRules,
   evaluateCommandGuards,
+  evaluateDeliveryContractExemptions,
+  evaluateDeliveryContracts,
   mergePolicies,
   parsePolicyJson,
   type AgentPulsePolicy,
@@ -577,5 +579,179 @@ describe('evaluateCommandGuards 引号数据脱敏与防绕过', () => {
         sqlitePolicy,
       )?.rule.id,
     ).toBe('deny-force-push');
+  });
+});
+
+describe('deliveryContracts mode=exempt/syntax_only 与 policy-reconciler 计数/豁免对账', () => {
+  it('parsePolicyJson + evaluateDeliveryContracts + evaluateDeliveryContractExemptions 支持 mode=exempt/syntax_only', () => {
+    const policy = parsePolicyJson(
+      JSON.stringify({
+        deliveryContracts: [
+          {
+            id: 'exempt-custom-dsl',
+            whenModified: ['scripts/*.dsl'],
+            mode: 'exempt',
+            requireVerify: [],
+            verifyHint: '',
+          },
+          {
+            id: 'syntax-only-flow-json',
+            whenModified: ['flow_save_*.json'],
+            mode: 'syntax_only',
+            label: '仅做 JSON 语法检查',
+            requireVerify: [],
+            verifyHint: '',
+          },
+          {
+            id: 'require-locale-check',
+            whenModified: ['locales/*.json'],
+            mode: 'require_verify',
+            requireVerify: ['i18n:check'],
+            label: 'i18n 文案校验',
+            verifyHint: 'npm run i18n:check',
+          },
+        ],
+      }),
+    );
+
+    expect(policy.deliveryContracts).toHaveLength(3);
+    expect(policy.deliveryContracts[0]).toMatchObject({
+      id: 'exempt-custom-dsl',
+      mode: 'exempt',
+      requireVerify: [],
+      label: '项目契约豁免',
+      verifyHint: '',
+    });
+    expect(policy.deliveryContracts[1]).toMatchObject({
+      id: 'syntax-only-flow-json',
+      mode: 'syntax_only',
+      label: '仅做 JSON 语法检查',
+    });
+
+    // exempt/syntax_only 绝不产出 DeliveryContractGap；require_verify 正常产出 gap
+    const gaps = evaluateDeliveryContracts(
+      ['scripts/rule.dsl', 'flow_save_input.json', 'locales/zh.json'],
+      [],
+      policy,
+    );
+    expect(gaps.map((g) => g.contractId)).toEqual(['require-locale-check']);
+
+    // evaluateDeliveryContractExemptions 返回去重规范化路径
+    expect(
+      evaluateDeliveryContractExemptions(
+        ['./scripts/rule.dsl', 'scripts/rule.dsl', 'flow_save_input.json', 'locales/zh.json'],
+        policy,
+      ),
+    ).toEqual(['scripts/rule.dsl', 'flow_save_input.json']);
+  });
+
+  it('reconcileWaveWithPolicy 修复 contractGaps 命中普通 JSON 时不再输出 改 0 文件', () => {
+    const jsonOnlyWave = makeWave({
+      touchedFiles: ['locales/zh.json'],
+      codeChanges: [{ path: 'locales/zh.json', addedLines: 2, removedLines: 1, symbols: [], editCount: 1 }],
+      deliveryReceipt: {
+        verdict: 'read_only',
+        summary: '改 1 非代码文件',
+        mutatedSourceFiles: 0,
+        mutatedNonCodeFiles: 1,
+        verificationScope: 'none',
+      },
+    });
+
+    const reconciled = reconcileWaveWithPolicy(jsonOnlyWave, {
+      waveId: 'wave-1',
+      ruleCount: 1,
+      codeViolations: [],
+      contractGaps: [
+        {
+          contractId: 'require-locale-check',
+          label: 'i18n 文案校验',
+          missingPatterns: ['i18n:check'],
+          matchedFiles: ['locales/zh.json'],
+          verifyHint: 'npm run i18n:check',
+        },
+      ],
+    });
+
+    expect(reconciled.deliveryReceipt?.verdict).toBe('unverified_mutation');
+    expect(reconciled.deliveryReceipt?.mutatedSourceFiles).toBe(1);
+    expect(reconciled.deliveryReceipt?.summary).toBe('改 1 文件 · 缺少项目验收：i18n 文案校验');
+  });
+
+  it('FsPolicyEvaluator + reconcileWaveWithPolicy 支持契约豁免双向降级（仅当所有默认门禁文件都被豁免时）', async () => {
+    const repoDir = await makeTempDir();
+    await mkdir(path.join(repoDir, '.agentpulse'), { recursive: true });
+    await writeFile(
+      path.join(repoDir, '.agentpulse', 'rules.json'),
+      JSON.stringify({
+        deliveryContracts: [
+          {
+            id: 'exempt-dsl',
+            whenModified: ['custom/**/*.dsl'],
+            mode: 'exempt',
+            requireVerify: [],
+            label: '自定义 DSL 免编译',
+            verifyHint: '',
+          },
+        ],
+      }),
+      'utf8',
+    );
+
+    const evaluator = new FsPolicyEvaluator({
+      globalPolicyPath: path.join(repoDir, 'nonexistent-global.json'),
+    });
+
+    // 1. 仅改动被契约豁免的 custom/flow.dsl -> 降级为 read_only
+    const exemptWave = makeWave({
+      health: 'watch',
+      evidenceLevel: 'unverified_mutation',
+      touchedFiles: ['custom/flow.dsl'],
+      codeChanges: [
+        { path: 'custom/flow.dsl', addedLines: 3, removedLines: 0, symbols: [], editCount: 1 },
+      ],
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 1 文件 · 末次改动后未跑编译/测试',
+        mutatedSourceFiles: 1,
+        followUpPrompt: '请跑测试',
+      },
+    });
+    const evalExempt = await evaluator.evaluateWave(repoDir, exemptWave);
+    expect(evalExempt?.contractExemptFiles).toEqual(['custom/flow.dsl']);
+    expect(evalExempt?.contractGaps).toEqual([]);
+
+    const downgraded = reconcileWaveWithPolicy(exemptWave, evalExempt!, repoDir);
+    expect(downgraded.health).toBe('healthy');
+    expect(downgraded.evidenceLevel).toBe('static_only');
+    expect(downgraded.deliveryReceipt).toMatchObject({
+      verdict: 'read_only',
+      mutatedSourceFiles: 0,
+      mutatedNonCodeFiles: 1,
+      verificationScope: 'none',
+      summary: '改 1 文件 · 已由项目契约豁免编译验证',
+    });
+    expect(downgraded.deliveryReceipt?.followUpPrompt).toBeUndefined();
+
+    // 2. 同时改动了未豁免源码 src/domain/foo.ts -> 不得降级
+    const mixedWave = makeWave({
+      health: 'watch',
+      evidenceLevel: 'unverified_mutation',
+      touchedFiles: ['custom/flow.dsl', 'src/domain/foo.ts'],
+      codeChanges: [
+        { path: 'custom/flow.dsl', addedLines: 3, removedLines: 0, symbols: [], editCount: 1 },
+        { path: 'src/domain/foo.ts', addedLines: 2, removedLines: 0, symbols: [], editCount: 1 },
+      ],
+      deliveryReceipt: {
+        verdict: 'unverified_mutation',
+        summary: '改 2 文件 · 末次改动后未跑编译/测试',
+        mutatedSourceFiles: 2,
+      },
+    });
+    const evalMixed = await evaluator.evaluateWave(repoDir, mixedWave);
+    expect(evalMixed?.contractExemptFiles).toEqual(['custom/flow.dsl']);
+    const notDowngraded = reconcileWaveWithPolicy(mixedWave, evalMixed!, repoDir);
+    expect(notDowngraded.deliveryReceipt?.verdict).toBe('unverified_mutation');
+    expect(notDowngraded.deliveryReceipt?.mutatedSourceFiles).toBe(2);
   });
 });

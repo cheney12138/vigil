@@ -56,6 +56,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.panelController.refreshWindowPreferences()
             }
         }
+        store.onDoNotDisturbChanged = { [weak self] enabled in
+            MainActor.assumeIsolated {
+                self?.updateStatusItemAppearance(isDoNotDisturb: enabled, animated: true)
+            }
+        }
+        updateStatusItemAppearance(isDoNotDisturb: store.isDoNotDisturbEnabled, animated: false)
         store.onOpenSettingsRequested = { [weak self] request in
             Task { @MainActor [weak self] in
                 self?.handleOpenSettingsRequest(request)
@@ -231,21 +237,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.toolTip = "Vigil · Agent 心电监护仪"
             button.target = self
             button.action = #selector(statusBarButtonAction(_:))
-            button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
         statusItem = item
+        updateStatusItemAppearance(isDoNotDisturb: store.isDoNotDisturbEnabled, animated: false)
         let popoverController = StatusBarPopoverController(
             store: store,
             actions: makeStatusBarPopoverActions()
         )
+        popoverController.onVisibilityChanged = { [weak self] isVisible in
+            self?.statusItem?.button?.highlight(isVisible)
+        }
         statusBarPopoverController = popoverController
 
-        // 启动空闲后静默预热菜单栏面板（alpha=0 测完首帧布局与阴影缓存后立即 orderOut），
+        // 启动空闲后静默预热菜单栏面板（alpha=0 测完首帧布局后立即 orderOut），
         // 消除重启后第一次点开面板的冷启动掉帧。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self, weak item] in
             guard let self, let button = item?.button else { return }
             self.statusBarPopoverController?.prewarm(relativeTo: button)
+        }
+    }
+
+    private func updateStatusItemAppearance(isDoNotDisturb: Bool, animated: Bool) {
+        guard let button = statusItem?.button else { return }
+        button.toolTip = isDoNotDisturb
+            ? "Vigil · 免打扰中（仍保留高危审批）"
+            : "Vigil · Agent 心电监护仪"
+        let targetAlpha: CGFloat = isDoNotDisturb ? 0.45 : 1.0
+        let shouldAnimate = animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if shouldAnimate {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                button.animator().alphaValue = targetAlpha
+            }
+        } else {
+            button.alphaValue = targetAlpha
         }
     }
 
@@ -286,13 +314,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.settingsWindowController.show(
                     tab: .savingsAndCleanup,
                     workshopSubtab: .rulesAndCleanup,
+                    rulesCleanupFilter: self.store.totalPendingRuleReviewCount > 0 ? .pendingReview : nil,
                     expandRetrospective: self.store.unreadDistillCandidateCount > 0
                 )
             },
             onOpenLegacyAudit: { [weak self] in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
-                self.settingsWindowController.showWindow(tab: .about)
+                self.settingsWindowController.show(
+                    tab: .savingsAndCleanup,
+                    workshopSubtab: .localCleanup,
+                    rulesCleanupFilter: .unused
+                )
+                self.settingsWindowController.navigation.requestScroll(to: "vigil-managed-artifacts-inventory")
             },
             onOpenImmuneReady: { [weak self] in
                 guard let self else { return }
@@ -305,7 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.statusBarPopoverController?.close()
                 self.settingsWindowController.show(
                     tab: .savingsAndCleanup,
-                    workshopSubtab: .rulesAndCleanup,
+                    workshopSubtab: filter.targetWorkshopSubtab,
                     rulesCleanupFilter: filter
                 )
             },
@@ -386,12 +420,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func statusBarButtonAction(_ sender: Any?) {
         guard let button = statusItem?.button else { return }
         statusBarPopoverController?.toggle(relativeTo: button)
-        if statusBarPopoverController?.isShown == true {
-            // 延后到面板弹簧微弹彻底落定且资源采样稳定后再静默预热设置窗，避免主线程撞车掉帧。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
-                guard let self, self.statusBarPopoverController?.isShown == true else { return }
-                self.settingsWindowController.preloadWindowIfNeeded()
-            }
+        if let isShown = statusBarPopoverController?.isShown {
+            button.highlight(isShown)
         }
     }
 

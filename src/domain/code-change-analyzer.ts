@@ -197,6 +197,8 @@ export function extractVerificationSummary(
       /^FAIL\s+/u,
       /^✗\s+/u,
       /Command exited with code [1-9]\d*/u,
+      /^##\s*\[(?:FAIL|TIMEOUT|ERROR)\b/iu,
+      /^Checks:\s*\d+\/\d+\s+passed,\s*[1-9]\d*\s+(?:failed|timed\s*out)/iu,
     ];
     for (const pattern of errorPatterns) {
       const hit = lines.find((line) => pattern.test(line));
@@ -205,10 +207,19 @@ export function extractVerificationSummary(
     return clipOneLine(lines[0] ?? output, 88);
   }
 
-  // fast_run_checks summary: "Checks: 3/3 passed"
-  const checksMatch = /Checks:\s*(\d+)\/(\d+)\s+passed/iu.exec(output);
+  // fast_run_checks summary: "Checks: 3/3 passed"（部分失败绝不误报为通过）
+  const checksMatch = /Checks:\s*(\d+)\/(\d+)\s+passed(?:\s*,\s*(\d+)\s+failed)?/iu.exec(output);
   if (checksMatch !== null) {
-    return `${checksMatch[1]}/${checksMatch[2]} 项检查通过`;
+    const passed = Number(checksMatch[1] ?? '0');
+    const total = Number(checksMatch[2] ?? '0');
+    const failed = Number(checksMatch[3] ?? '0');
+    if (failed > 0 || (total > 0 && passed < total)) {
+      const failCount = Math.max(failed, total - passed);
+      return `${failCount}/${total} 项检查失败`;
+    }
+    if (total > 0) {
+      return `${passed}/${total} 项检查通过`;
+    }
   }
 
   const swiftTestMatch = /Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?/iu.exec(output);

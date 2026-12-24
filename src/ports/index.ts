@@ -23,7 +23,11 @@ import type {
   ImmuneTraceRecord,
   ImmuneUserFeedback,
   L2DiagnosisRequest,
+  LocalHookMutationAction,
+  LocalHookMutationResult,
+  LocalHooksSnapshot,
   ProcessProbeResult,
+  ProcessProbeSample,
   ProjectCausalDossier,
   ProjectRetrospectiveReport,
   ProjectRetrospectiveSnapshot,
@@ -116,6 +120,8 @@ export interface ProcessProbePort {
     readonly command: string;
     readonly commandKey: string;
     readonly cwd?: string;
+    readonly hostPid?: number;
+    readonly previousSample?: ProcessProbeSample;
   }): Promise<ProcessProbeResult>;
 }
 
@@ -409,6 +415,19 @@ export interface ContextAblationPort {
   }): Promise<ContextAblationSnapshot>;
   archiveAsset(assetId: string): Promise<ContextAblationActionResult>;
   restoreAsset(assetId: string): Promise<ContextAblationActionResult>;
+}
+
+/**
+ * Outbound Port: Host-wide Coding Agent hook inventory & safe reversible governance
+ * (mute / restore / backup-and-uninstall across Antigravity, Claude Code, Codex, WorkBuddy, DSH, Copilot, Pi).
+ */
+export interface LocalHookRegistryPort {
+  inspectSnapshot(options?: { readonly nowMs?: number }): Promise<LocalHooksSnapshot>;
+  mutateHook(input: {
+    readonly hookId: string;
+    readonly action: LocalHookMutationAction;
+    readonly nowMs?: number;
+  }): Promise<LocalHookMutationResult>;
 }
 
 export * from './live.js';

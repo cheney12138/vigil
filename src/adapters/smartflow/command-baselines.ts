@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { extractCommandKey, isValidCommandBaselineKey } from '../../domain/command-slo.js';
+import { extractCommandBaselineKeys, isValidCommandBaselineKey } from '../../domain/command-slo.js';
 import type { CommandBaselineStats } from '../../domain/types.js';
 import type { CommandBaselinesPort } from '../../ports/index.js';
 
@@ -47,6 +47,19 @@ interface RawTimestampSampleRow {
  */
 export function defaultSmartFlowTraceDbPath(): string {
   return join(homedir(), '.smartflow', 'trace.db');
+}
+
+function pushDuration(
+  durationsByKey: Map<string, number[]>,
+  key: string,
+  durationMs: number,
+): void {
+  let bucket = durationsByKey.get(key);
+  if (bucket === undefined) {
+    bucket = [];
+    durationsByKey.set(key, bucket);
+  }
+  bucket.push(durationMs);
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -162,7 +175,7 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
       const rows = db
         .prepare(
           [
-            "SELECT SUBSTR(COALESCE(NULLIF(TRIM(cmd_skeleton), ''), raw_command), 1, 160) AS cmd, duration_ms",
+            "SELECT SUBSTR(COALESCE(NULLIF(TRIM(raw_command), ''), cmd_skeleton), 1, 1024) AS cmd, duration_ms",
             'FROM tool_invocations',
             `WHERE LOWER(tool_name) IN (${COMMAND_BASELINE_TOOL_NAMES_SQL})`,
             '  AND duration_ms IS NOT NULL',
@@ -187,16 +200,19 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
           continue;
         }
 
-        const key = extractCommandKey(commandText);
-        if (key === 'shell' || !isValidCommandBaselineKey(key)) {
+        const { primaryKey, familyKey } = extractCommandBaselineKeys(commandText);
+        if (primaryKey === 'shell' || !isValidCommandBaselineKey(primaryKey)) {
           continue;
         }
-        let bucket = durationsByKey.get(key);
-        if (bucket === undefined) {
-          bucket = [];
-          durationsByKey.set(key, bucket);
+        pushDuration(durationsByKey, primaryKey, durationMs);
+        if (
+          familyKey !== undefined &&
+          familyKey !== primaryKey &&
+          familyKey !== 'shell' &&
+          isValidCommandBaselineKey(familyKey)
+        ) {
+          pushDuration(durationsByKey, familyKey, durationMs);
         }
-        bucket.push(durationMs);
       }
 
       const baselines = new Map<string, CommandBaselineStats>();

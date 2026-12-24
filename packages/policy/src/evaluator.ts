@@ -1281,6 +1281,7 @@ export function evaluateDeliveryContracts(
   const gaps: DeliveryContractGap[] = [];
   for (const contract of policy.deliveryContracts) {
     if (contract.enabled === false) continue;
+    if (contract.mode === 'exempt' || contract.mode === 'syntax_only') continue;
     const matchedFiles = normalizedFiles.filter(
       (filePath) =>
         matchAnyGlob(filePath, contract.whenModified) &&
@@ -1311,4 +1312,55 @@ export function evaluateDeliveryContracts(
   }
 
   return gaps;
+}
+
+/**
+ * Evaluates declarative delivery contract exemptions (`mode: 'exempt' | 'syntax_only'`).
+ * Returns deduplicated, normalized relative paths of mutated files matched by at least
+ * one enabled exemption contract.
+ */
+export function evaluateDeliveryContractExemptions(
+  mutatedFilePaths: readonly string[],
+  policy: AgentPulsePolicy | undefined,
+): string[] {
+  if (
+    policy === undefined ||
+    policy.deliveryContracts.length === 0 ||
+    mutatedFilePaths.length === 0
+  ) {
+    return [];
+  }
+
+  const normalizedFiles: string[] = [];
+  for (const rawPath of mutatedFilePaths) {
+    const norm = normalizePolicyPath(rawPath);
+    if (norm.length > 0 && !normalizedFiles.includes(norm)) {
+      normalizedFiles.push(norm);
+    }
+  }
+  if (normalizedFiles.length === 0) {
+    return [];
+  }
+
+  const exemptContracts = policy.deliveryContracts.filter(
+    (contract) =>
+      contract.enabled !== false &&
+      (contract.mode === 'exempt' || contract.mode === 'syntax_only'),
+  );
+  if (exemptContracts.length === 0) {
+    return [];
+  }
+
+  const exemptFiles: string[] = [];
+  for (const filePath of normalizedFiles) {
+    const matched = exemptContracts.some(
+      (contract) =>
+        matchAnyGlob(filePath, contract.whenModified) &&
+        !matchAnyGlob(filePath, contract.exclude),
+    );
+    if (matched) {
+      exemptFiles.push(filePath);
+    }
+  }
+  return exemptFiles;
 }

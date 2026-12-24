@@ -200,11 +200,11 @@ describe('hygiene session audit domain module', () => {
       expect(res.note).toContain('adopted_compacted');
     });
 
-    it('detects adopted_rolled_over when no work follows for >= 10 minutes', () => {
+    it('marks silent idle >= 10 minutes as inconclusive instead of adopted_rolled_over', () => {
       const res = evaluateHygieneCounterfactual(baseTrace, [], baseTs + 10 * 60_000);
-      expect(res.status).toBe('confirmed_waste');
-      expect(res.outcomeCode).toBe('adopted_rolled_over');
-      expect(res.note).toContain('adopted_rolled_over');
+      expect(res.status).toBe('inconclusive');
+      expect(res.outcomeCode).toBeUndefined();
+      expect(res.note).toContain('idle_ended');
     });
 
     it('detects ignored_degraded when post-alert latency degrades >= 1.25x and >= 8000ms', () => {
@@ -479,8 +479,8 @@ describe('hygiene session audit domain module', () => {
       expect(snapshot.ignoredDegradedCount).toBe(1);
       expect(snapshot.ignoredRecoveredCount).toBe(0);
       expect(snapshot.falsePositiveCount).toBe(1);
-      // 1 adopted / (1 adopted + 1 ignoredDegraded + 0 ignoredRecovered) = 0.5
-      expect(snapshot.adoptionRate).toBeCloseTo(0.5, 5);
+      // 1 adopted / (1 adopted + 1 ignoredDegraded + 0 ignoredRecovered + 1 falsePositive) = 1/3
+      expect(snapshot.adoptionRate).toBeCloseTo(1 / 3, 5);
       // 1 FP event / 5 total alerts = 0.2
       expect(snapshot.falsePositiveRate).toBeCloseTo(0.2, 5);
 

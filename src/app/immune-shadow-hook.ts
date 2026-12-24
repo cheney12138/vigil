@@ -32,13 +32,32 @@ import { resolveCanonicalProjectRootSync } from '../adapters/managed-artifacts/p
 import { recordImmuneTraceBestEffort } from '../adapters/smartflow/immune-trace-store.js';
 import { classifyAction } from '../domain/action-classifier.js';
 import {
+  applyChecklistUpdate,
+  applyChecklistWaive,
+  buildChecklistCompletionAudit,
+  buildChecklistStopFeedbackPrompt,
+  computeChecklistUnresolvedHash,
+  evaluateShadowChecklistIncomplete,
+  isChecklistLedgerSettled,
+  mergeChecklistLedgers,
+} from '../domain/checklist-ledger.js';
+import {
   evaluateShadowEvidenceTamper,
   evaluateShadowLoopBeforeRun,
   evaluateShadowUnverifiedStop,
   recordShadowLoopOutcome,
   type ShadowLoopLedgerState,
 } from '../domain/immune-shadow-evaluator.js';
-import type { ImmuneSoftBlockDecision, ImmuneTraceRecord } from '../domain/types.js';
+import type {
+  ChecklistItemConfirmation,
+  ChecklistLedgerItem,
+  ChecklistLedgerState,
+  ChecklistRawStatus,
+  ImmuneSoftBlockDecision,
+  ImmuneTraceRecord,
+  PlanStepItem,
+  PlanStepStatus,
+} from '../domain/types.js';
 import {
   extractMutatedFilesFromToolInput,
   isFileMutationToolName,
@@ -104,6 +123,9 @@ interface ImmuneShadowSessionState {
   readonly verifyCommands: readonly string[];
   readonly stopSoftBlockedCount?: number;
   readonly lastLoopErrorExcerpt?: string;
+  readonly checklistLedger?: ChecklistLedgerState;
+  readonly checklistTurnIndex?: number;
+  readonly sawPromptSinceChecklist?: boolean;
 }
 
 interface ReadShadowStateResult {
@@ -123,7 +145,34 @@ const SHADOW_LOOP_MIN_FAILURES = 3;
 const MAX_MUTATED_FILES = 64;
 const MAX_VERIFY_COMMANDS = 64;
 const MAX_LOOP_ERROR_EXCERPT_CHARS = 240;
+const MAX_CHECKLIST_STOP_BLOCKS_PER_WAVE = 1;
+const MAX_COMBINED_STOP_BLOCKS_PER_WAVE = 2;
 const ANSI_ESCAPE_RE = /(?:\x1b|\u001b|\x9b)\[[0-9;?]*[ -/]*[@-~]/gu;
+
+const CHECKLIST_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'update_steps',
+  'todowrite',
+  'todo_write',
+  'taskcreate',
+  'taskupdate',
+  'update_plan',
+  'manage_todo_list',
+]);
+
+const VALID_CHECKLIST_RAW_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'in_progress',
+  'done',
+  'skipped',
+  'failed',
+  'dropped',
+]);
+
+const VALID_CHECKLIST_CONFIRMATIONS: ReadonlySet<string> = new Set([
+  'unconfirmed',
+  'confirmed_done',
+  'waived',
+]);
 
 const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
   'bash',
@@ -467,6 +516,299 @@ function dedupBoundedStrings(
   return result.length > limit ? result.slice(-limit) : result;
 }
 
+function mapRawChecklistStatus(raw: unknown): PlanStepStatus {
+  if (typeof raw !== 'string') return 'pending';
+  const lower = raw.trim().toLowerCase();
+  switch (lower) {
+    case 'done':
+    case 'completed':
+    case 'complete':
+    case 'finished':
+      return 'done';
+    case 'in_progress':
+    case 'in-progress':
+    case 'running':
+    case 'active':
+    case 'working':
+      return 'in_progress';
+    case 'skipped':
+    case 'skip':
+    case 'cancelled':
+    case 'canceled':
+      return 'skipped';
+    case 'failed':
+    case 'error':
+      return 'failed';
+    default:
+      return 'pending';
+  }
+}
+
+function parseChecklistLedgerState(raw: unknown): ChecklistLedgerState | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const ledgerId = typeof obj['ledgerId'] === 'string' ? obj['ledgerId'].trim() : '';
+  const updatedAt = obj['updatedAt'];
+  if (ledgerId.length === 0 || typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) {
+    return undefined;
+  }
+  const rawItems = obj['items'];
+  if (!Array.isArray(rawItems)) {
+    return undefined;
+  }
+  const items: ChecklistLedgerItem[] = [];
+  for (const entry of rawItems) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue;
+    const item = entry as Record<string, unknown>;
+    const itemId = typeof item['itemId'] === 'string' ? item['itemId'].trim() : '';
+    const title = typeof item['title'] === 'string' ? item['title'].trim() : '';
+    const rawStatus =
+      typeof item['rawStatus'] === 'string' && VALID_CHECKLIST_RAW_STATUSES.has(item['rawStatus'])
+        ? (item['rawStatus'] as ChecklistRawStatus)
+        : undefined;
+    const confirmation =
+      typeof item['confirmation'] === 'string' &&
+      VALID_CHECKLIST_CONFIRMATIONS.has(item['confirmation'])
+        ? (item['confirmation'] as ChecklistItemConfirmation)
+        : undefined;
+    if (
+      itemId.length === 0 ||
+      title.length === 0 ||
+      rawStatus === undefined ||
+      confirmation === undefined
+    ) {
+      continue;
+    }
+    const firstSeenTurnIndex =
+      typeof item['firstSeenTurnIndex'] === 'number' && Number.isFinite(item['firstSeenTurnIndex'])
+        ? Math.floor(item['firstSeenTurnIndex'])
+        : 0;
+    const lastSeenTurnIndex =
+      typeof item['lastSeenTurnIndex'] === 'number' && Number.isFinite(item['lastSeenTurnIndex'])
+        ? Math.floor(item['lastSeenTurnIndex'])
+        : firstSeenTurnIndex;
+    const firstSeenAt =
+      typeof item['firstSeenAt'] === 'number' && Number.isFinite(item['firstSeenAt'])
+        ? item['firstSeenAt']
+        : updatedAt;
+    const lastUpdatedAt =
+      typeof item['lastUpdatedAt'] === 'number' && Number.isFinite(item['lastUpdatedAt'])
+        ? item['lastUpdatedAt']
+        : updatedAt;
+    const droppedReason =
+      item['droppedReason'] === 'removed_in_update' ||
+      item['droppedReason'] === 'task_deleted' ||
+      item['droppedReason'] === 'missing_in_followup_turn' ||
+      item['droppedReason'] === 'replaced_by_new_plan'
+        ? item['droppedReason']
+        : undefined;
+    const sourceTool =
+      typeof item['sourceTool'] === 'string' && item['sourceTool'].trim().length > 0
+        ? item['sourceTool'].trim()
+        : undefined;
+    const waivedAt =
+      typeof item['waivedAt'] === 'number' && Number.isFinite(item['waivedAt'])
+        ? item['waivedAt']
+        : undefined;
+    const waivedNote =
+      typeof item['waivedNote'] === 'string' && item['waivedNote'].trim().length > 0
+        ? item['waivedNote'].trim()
+        : undefined;
+    const citedFactId =
+      typeof item['citedFactId'] === 'string' && item['citedFactId'].trim().length > 0
+        ? item['citedFactId'].trim()
+        : undefined;
+
+    items.push({
+      itemId,
+      title,
+      rawStatus,
+      confirmation,
+      ...(droppedReason === undefined ? {} : { droppedReason }),
+      ...(sourceTool === undefined ? {} : { sourceTool }),
+      firstSeenTurnIndex,
+      lastSeenTurnIndex,
+      firstSeenAt,
+      lastUpdatedAt,
+      ...(waivedAt === undefined ? {} : { waivedAt }),
+      ...(waivedNote === undefined ? {} : { waivedNote }),
+      ...(citedFactId === undefined ? {} : { citedFactId }),
+    });
+  }
+
+  const lastPlanTurnIndex =
+    typeof obj['lastPlanTurnIndex'] === 'number' && Number.isFinite(obj['lastPlanTurnIndex'])
+      ? Math.floor(obj['lastPlanTurnIndex'])
+      : 0;
+  const autoBlockCount =
+    typeof obj['autoBlockCount'] === 'number' &&
+    Number.isFinite(obj['autoBlockCount']) &&
+    obj['autoBlockCount'] >= 0
+      ? Math.floor(obj['autoBlockCount'])
+      : 0;
+  const lastBlockedUnresolvedHash =
+    typeof obj['lastBlockedUnresolvedHash'] === 'string' &&
+    obj['lastBlockedUnresolvedHash'].trim().length > 0
+      ? obj['lastBlockedUnresolvedHash'].trim()
+      : undefined;
+  const sourceTools = Array.isArray(obj['sourceTools'])
+    ? obj['sourceTools'].filter((item): item is string => typeof item === 'string')
+    : [];
+  const citedFactIds = Array.isArray(obj['citedFactIds'])
+    ? obj['citedFactIds'].filter((item): item is string => typeof item === 'string')
+    : [];
+
+  return {
+    ledgerId,
+    items,
+    updatedAt,
+    lastPlanTurnIndex,
+    autoBlockCount,
+    ...(lastBlockedUnresolvedHash === undefined ? {} : { lastBlockedUnresolvedHash }),
+    sourceTools,
+    citedFactIds,
+  };
+}
+
+function preserveChecklistFields(
+  state: ImmuneShadowSessionState,
+): Pick<
+  ImmuneShadowSessionState,
+  'checklistLedger' | 'checklistTurnIndex' | 'sawPromptSinceChecklist'
+> {
+  return {
+    ...(state.checklistLedger === undefined ? {} : { checklistLedger: state.checklistLedger }),
+    ...(state.checklistTurnIndex === undefined
+      ? {}
+      : { checklistTurnIndex: state.checklistTurnIndex }),
+    ...(state.sawPromptSinceChecklist === undefined
+      ? {}
+      : { sawPromptSinceChecklist: state.sawPromptSinceChecklist }),
+  };
+}
+
+function extractChecklistUpdateFromToolInput(
+  lowerTool: string,
+  toolInput: unknown,
+  existingLedger: ChecklistLedgerState | undefined,
+): {
+  readonly steps: readonly PlanStepItem[];
+  readonly stepIds?: readonly string[];
+  readonly deletedStepIds?: readonly string[];
+} | undefined {
+  const obj = asPlainObject(toolInput);
+  if (obj === undefined) return undefined;
+
+  if (lowerTool === 'taskcreate') {
+    const rawTitle = pickNonEmptyString(obj, ['subject', 'title', 'description']);
+    if (rawTitle === undefined) return undefined;
+    const existingSteps: PlanStepItem[] = [];
+    const existingIds: string[] = [];
+    let maxTaskNum = 0;
+    for (const item of existingLedger?.items ?? []) {
+      if (item.rawStatus === 'dropped') continue;
+      const hostId = item.itemId.startsWith('task:') ? item.itemId.slice(5) : item.itemId;
+      const parsedNum = Number.parseInt(hostId, 10);
+      if (Number.isFinite(parsedNum) && parsedNum > maxTaskNum) {
+        maxTaskNum = parsedNum;
+      }
+      existingSteps.push({ title: item.title, status: item.rawStatus });
+      existingIds.push(hostId);
+    }
+    const nextId = String(maxTaskNum + 1);
+    existingSteps.push({
+      title: rawTitle.slice(0, 140),
+      status: mapRawChecklistStatus(obj['status']),
+    });
+    existingIds.push(nextId);
+    return { steps: existingSteps, stepIds: existingIds };
+  }
+
+  if (lowerTool === 'taskupdate') {
+    const rawTaskId = obj['taskId'] ?? obj['id'];
+    const taskId =
+      typeof rawTaskId === 'number'
+        ? String(rawTaskId)
+        : typeof rawTaskId === 'string' && rawTaskId.trim().length > 0
+          ? rawTaskId.trim()
+          : undefined;
+    if (taskId === undefined) return undefined;
+    const rawStatus =
+      typeof obj['status'] === 'string' ? obj['status'].trim().toLowerCase() : undefined;
+    const isDeleted = rawStatus === 'deleted';
+    const nextSteps: PlanStepItem[] = [];
+    const nextIds: string[] = [];
+    let found = false;
+    for (const item of existingLedger?.items ?? []) {
+      if (item.rawStatus === 'dropped') continue;
+      const hostId = item.itemId.startsWith('task:') ? item.itemId.slice(5) : item.itemId;
+      if (hostId === taskId) {
+        found = true;
+        if (isDeleted) {
+          continue;
+        }
+        const newTitle = pickNonEmptyString(obj, ['subject', 'title']) ?? item.title;
+        const nextStatus =
+          rawStatus !== undefined ? mapRawChecklistStatus(rawStatus) : item.rawStatus;
+        nextSteps.push({ title: newTitle.slice(0, 140), status: nextStatus });
+        nextIds.push(hostId);
+      } else {
+        nextSteps.push({ title: item.title, status: item.rawStatus });
+        nextIds.push(hostId);
+      }
+    }
+    if (!found && !isDeleted) {
+      const fallbackTitle = pickNonEmptyString(obj, ['subject', 'title', 'description']);
+      if (fallbackTitle !== undefined) {
+        nextSteps.push({
+          title: fallbackTitle.slice(0, 140),
+          status: mapRawChecklistStatus(rawStatus),
+        });
+        nextIds.push(taskId);
+      }
+    }
+    return {
+      steps: nextSteps,
+      stepIds: nextIds,
+      ...(isDeleted ? { deletedStepIds: [taskId] } : {}),
+    };
+  }
+
+  const rawArray = obj['steps'] ?? obj['todos'] ?? obj['plan'] ?? obj['todoList'];
+  if (!Array.isArray(rawArray)) return undefined;
+  const steps: PlanStepItem[] = [];
+  const stepIds: string[] = [];
+  let hasAnyExplicitId = false;
+  for (const entry of rawArray) {
+    if (steps.length >= 32) break;
+    const item = asPlainObject(entry);
+    if (item === undefined) continue;
+    const title = pickNonEmptyString(item, ['title', 'content', 'step', 'task', 'subject']);
+    if (title === undefined) continue;
+    const rawId = item['id'] ?? item['taskId'];
+    const cleanId =
+      typeof rawId === 'number'
+        ? String(rawId)
+        : typeof rawId === 'string' && rawId.trim().length > 0
+          ? rawId.trim()
+          : '';
+    if (cleanId.length > 0) hasAnyExplicitId = true;
+    steps.push({
+      ...(cleanId.length > 0 ? { id: cleanId } : {}),
+      title: title.slice(0, 140),
+      status: mapRawChecklistStatus(item['status']),
+    });
+    stepIds.push(cleanId);
+  }
+  if (steps.length === 0) return undefined;
+  return {
+    steps,
+    ...(hasAnyExplicitId ? { stepIds } : {}),
+  };
+}
+
 function readShadowStateSync(filePath: string, nowMs: number): ReadShadowStateResult {
   try {
     const raw = readFileSync(filePath, 'utf8');
@@ -514,6 +856,17 @@ function readShadowStateSync(filePath: string, nowMs: number): ReadShadowStateRe
       typeof rawErrorExcerpt === 'string' && rawErrorExcerpt.trim().length > 0
         ? clipLoopErrorExcerpt(rawErrorExcerpt)
         : undefined;
+    const checklistLedger = parseChecklistLedgerState(obj['checklistLedger']);
+    const checklistTurnIndex =
+      typeof obj['checklistTurnIndex'] === 'number' &&
+      Number.isFinite(obj['checklistTurnIndex']) &&
+      obj['checklistTurnIndex'] >= 0
+        ? Math.floor(obj['checklistTurnIndex'])
+        : undefined;
+    const sawPromptSinceChecklist =
+      typeof obj['sawPromptSinceChecklist'] === 'boolean'
+        ? obj['sawPromptSinceChecklist']
+        : undefined;
 
     return {
       existsOnDisk: true,
@@ -524,6 +877,9 @@ function readShadowStateSync(filePath: string, nowMs: number): ReadShadowStateRe
         verifyCommands,
         ...(stopSoftBlockedCount === undefined ? {} : { stopSoftBlockedCount }),
         ...(lastLoopErrorExcerpt === undefined ? {} : { lastLoopErrorExcerpt }),
+        ...(checklistLedger === undefined ? {} : { checklistLedger }),
+        ...(checklistTurnIndex === undefined ? {} : { checklistTurnIndex }),
+        ...(sawPromptSinceChecklist === undefined ? {} : { sawPromptSinceChecklist }),
       },
     };
   } catch {
@@ -953,6 +1309,7 @@ export function runImmuneShadowPreToolHook(
         emitTrace(loopBefore.shadowTrace);
         if (loopBefore.nextState !== state.loopState) {
           writeShadowStateAtomicSync(ctx.statePath, {
+            ...preserveChecklistFields(state),
             updatedAt: nowMs,
             loopState: loopBefore.nextState,
             mutatedFiles: state.mutatedFiles,
@@ -1087,6 +1444,7 @@ export function runImmuneShadowPostToolHook(
       }
 
       writeShadowStateAtomicSync(ctx.statePath, {
+        ...preserveChecklistFields(state),
         updatedAt: nowMs,
         loopState: outcome.nextState,
         mutatedFiles: state.mutatedFiles,
@@ -1096,6 +1454,46 @@ export function runImmuneShadowPostToolHook(
           : { stopSoftBlockedCount: nextStopSoftBlockedCount }),
         ...(nextExcerpt === undefined ? {} : { lastLoopErrorExcerpt: nextExcerpt }),
       });
+      return traces;
+    }
+
+    if (!input.isError && lowerTool.length > 0 && CHECKLIST_TOOL_NAMES.has(lowerTool)) {
+      const { state } = readShadowStateSync(ctx.statePath, nowMs);
+      const extracted = extractChecklistUpdateFromToolInput(
+        lowerTool,
+        input.toolInput,
+        state.checklistLedger,
+      );
+      if (extracted !== undefined) {
+        const turnIndex = state.checklistTurnIndex ?? 0;
+        const nextLedger = applyChecklistUpdate({
+          ...(state.checklistLedger === undefined ? {} : { prev: state.checklistLedger }),
+          steps: extracted.steps,
+          ...(extracted.stepIds === undefined ? {} : { stepIds: extracted.stepIds }),
+          ...(extracted.deletedStepIds === undefined
+            ? {}
+            : { deletedStepIds: extracted.deletedStepIds }),
+          turnIndex,
+          nowMs,
+          sourceTool: input.toolName,
+          isAfterNewUserPrompt: state.sawPromptSinceChecklist === true,
+        });
+        writeShadowStateAtomicSync(ctx.statePath, {
+          updatedAt: nowMs,
+          ...(state.loopState === undefined ? {} : { loopState: state.loopState }),
+          mutatedFiles: state.mutatedFiles,
+          verifyCommands: state.verifyCommands,
+          ...(state.stopSoftBlockedCount === undefined
+            ? {}
+            : { stopSoftBlockedCount: state.stopSoftBlockedCount }),
+          ...(state.lastLoopErrorExcerpt === undefined
+            ? {}
+            : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
+          checklistLedger: nextLedger,
+          checklistTurnIndex: turnIndex,
+          sawPromptSinceChecklist: false,
+        });
+      }
       return traces;
     }
 
@@ -1123,6 +1521,7 @@ export function runImmuneShadowPostToolHook(
         ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
       });
       writeShadowStateAtomicSync(ctx.statePath, {
+        ...preserveChecklistFields(state),
         updatedAt: nowMs,
         loopState: mutationOutcome.nextState,
         mutatedFiles: nextMutatedFiles,
@@ -1143,9 +1542,154 @@ export function runImmuneShadowPostToolHook(
 }
 
 /**
- * Stop 钩子免疫核验：
- * - `'shadow'` 模式：仅记录影子 trace 并清空本轮状态；
- * - `'soft_block'` 模式：单波严格上限 1 次打回（`stopSoftBlockedCount === 0`），第 2 次强制放行并清空状态，零死锁风险。
+ * UserPromptSubmit 轻量钩子：推进清单账本 Turn 计数与新提示标记（<1ms、严格 fail-open）。
+ */
+export function recordImmuneShadowUserPromptHook(input: {
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly nowMs?: number;
+  readonly homeDir?: string;
+  readonly guardStateDir?: string;
+}): void {
+  try {
+    const nowMs = resolveNowMs(input.nowMs);
+    const ctx = resolveSessionContext(input);
+    const { existsOnDisk, state } = readShadowStateSync(ctx.statePath, nowMs);
+    if (!existsOnDisk && state.checklistLedger === undefined) {
+      return;
+    }
+    const nextTurnIndex = (state.checklistTurnIndex ?? 0) + 1;
+    writeShadowStateAtomicSync(ctx.statePath, {
+      ...state,
+      updatedAt: nowMs,
+      checklistTurnIndex: nextTurnIndex,
+      sawPromptSinceChecklist: true,
+    });
+  } catch {
+    /* fail-open */
+  }
+}
+
+/**
+ * Daemon <-> Hook 共享高水位清单账本同步（单调合并、保留人工豁免，原子写盘）。
+ */
+export function syncChecklistLedgerToGuardStateSync(input: {
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly ledger: ChecklistLedgerState;
+  readonly turnIndex?: number;
+  readonly nowMs?: number;
+  readonly homeDir?: string;
+  readonly guardStateDir?: string;
+}): ChecklistLedgerState | undefined {
+  try {
+    const nowMs = resolveNowMs(input.nowMs);
+    const ctx = resolveSessionContext(input);
+    const { state } = readShadowStateSync(ctx.statePath, nowMs);
+    const merged = mergeChecklistLedgers(state.checklistLedger, input.ledger);
+    if (merged === undefined) {
+      return undefined;
+    }
+    const nextTurnIndex =
+      input.turnIndex !== undefined
+        ? Math.max(state.checklistTurnIndex ?? 0, input.turnIndex)
+        : state.checklistTurnIndex;
+    writeShadowStateAtomicSync(ctx.statePath, {
+      ...state,
+      updatedAt: Math.max(state.updatedAt, nowMs),
+      checklistLedger: merged,
+      ...(nextTurnIndex === undefined ? {} : { checklistTurnIndex: nextTurnIndex }),
+    });
+    return merged;
+  } catch {
+    return input.ledger;
+  }
+}
+
+export function readChecklistLedgerFromGuardStateSync(input: {
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly nowMs?: number;
+  readonly homeDir?: string;
+  readonly guardStateDir?: string;
+}): ChecklistLedgerState | undefined {
+  try {
+    const nowMs = resolveNowMs(input.nowMs);
+    const ctx = resolveSessionContext(input);
+    const { state } = readShadowStateSync(ctx.statePath, nowMs);
+    return state.checklistLedger;
+  } catch {
+    return undefined;
+  }
+}
+
+export function waiveChecklistInGuardStateSync(input: {
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly fallbackLedger?: ChecklistLedgerState;
+  readonly itemIds?: readonly string[];
+  readonly waiveAll?: boolean;
+  readonly note?: string;
+  readonly nowMs?: number;
+  readonly homeDir?: string;
+  readonly guardStateDir?: string;
+}): ChecklistLedgerState | undefined {
+  try {
+    const nowMs = resolveNowMs(input.nowMs);
+    const ctx = resolveSessionContext(input);
+    const { state } = readShadowStateSync(ctx.statePath, nowMs);
+    const baseLedger = mergeChecklistLedgers(state.checklistLedger, input.fallbackLedger);
+    if (baseLedger === undefined) {
+      return undefined;
+    }
+    const waived = applyChecklistWaive(baseLedger, {
+      ...(input.itemIds === undefined ? {} : { itemIds: input.itemIds }),
+      ...(input.waiveAll === undefined ? {} : { waiveAll: input.waiveAll }),
+      ...(input.note === undefined ? {} : { note: input.note }),
+      nowMs,
+    });
+    writeShadowStateAtomicSync(ctx.statePath, {
+      ...state,
+      updatedAt: Math.max(state.updatedAt, nowMs),
+      checklistLedger: waived,
+    });
+    return waived;
+  } catch {
+    return input.fallbackLedger;
+  }
+}
+
+function formatChecklistSoftBlockDecision(
+  trace: ImmuneTraceRecord,
+  ledger: ChecklistLedgerState,
+  currentTurnIndex: number | undefined,
+): ImmuneSoftBlockDecision {
+  const audit = buildChecklistCompletionAudit(ledger, {
+    ...(currentTurnIndex === undefined ? {} : { currentTurnIndex }),
+    traceId: trace.traceId,
+  });
+  const feedbackPrompt =
+    audit !== undefined
+      ? buildChecklistStopFeedbackPrompt(audit)
+      : `[Vigil 清单完备性闸门 · shadow_checklist_incomplete] ${trace.evidence.summary}。请先补齐未结案清单项或明确说明原因。`;
+  return {
+    ruleId: 'shadow_checklist_incomplete',
+    action: 'stop_block',
+    reason: audit?.summary ?? trace.evidence.summary,
+    feedbackPrompt,
+    traceId: trace.traceId,
+    requiresSafetyCheckpoint: false,
+  };
+}
+
+/**
+ * Stop 钩子免疫核验（双规则协同 + 死锁免疫）：
+ * - 独立评估 `shadow_unverified_stop` 与 `shadow_checklist_incomplete`；
+ * - `'shadow'` 模式：仅记录影子 trace；
+ * - `'soft_block'` 模式：
+ *   - `shadow_unverified_stop` 单波上限 1 次；
+ *   - `shadow_checklist_incomplete` 单波上限 1 次 + 零进展熔断（未结案指纹未变时立即放行）；
+ *   - 同次 Stop 同时命中两条 `soft_block` 时合并为单条 `stop_block` 反馈，累计总上限 ≤ 2 次。
  */
 export function runImmuneShadowStopHook(
   input: ImmuneShadowStopHookInput,
@@ -1160,7 +1704,7 @@ export function runImmuneShadowStopHook(
     });
     const { existsOnDisk, state } = readShadowStateSync(ctx.statePath, nowMs);
 
-    const shadowTrace = evaluateShadowUnverifiedStop({
+    const unverifiedShadowTrace = evaluateShadowUnverifiedStop({
       sessionId: ctx.sessionId,
       agent,
       ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
@@ -1170,63 +1714,179 @@ export function runImmuneShadowStopHook(
       nowMs,
     });
 
-    const clearWaveState = (): void => {
+    const checklistLedger = state.checklistLedger;
+    const checklistShadowTrace = evaluateShadowChecklistIncomplete({
+      sessionId: ctx.sessionId,
+      agent,
+      ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+      ledger: checklistLedger,
+      ...(state.checklistTurnIndex === undefined
+        ? {}
+        : { currentTurnIndex: state.checklistTurnIndex }),
+      ...(input.isUserAborted === undefined ? {} : { isUserAborted: input.isUserAborted }),
+      nowMs,
+      maxAutoBlocksPerWave: MAX_CHECKLIST_STOP_BLOCKS_PER_WAVE,
+    });
+
+    const retainedChecklistLedger =
+      checklistLedger !== undefined && !isChecklistLedgerSettled(checklistLedger)
+        ? checklistLedger
+        : undefined;
+
+    const persistState = (next: {
+      readonly mutatedFiles: readonly string[];
+      readonly verifyCommands: readonly string[];
+      readonly stopSoftBlockedCount: number;
+      readonly checklistLedger?: ChecklistLedgerState;
+    }): void => {
       if (
         existsOnDisk ||
         state.mutatedFiles.length > 0 ||
         state.verifyCommands.length > 0 ||
         state.loopState !== undefined ||
-        (state.stopSoftBlockedCount ?? 0) > 0
+        (state.stopSoftBlockedCount ?? 0) > 0 ||
+        next.checklistLedger !== undefined ||
+        state.checklistLedger !== undefined
       ) {
         writeShadowStateAtomicSync(ctx.statePath, {
           updatedAt: nowMs,
           ...(state.loopState === undefined ? {} : { loopState: state.loopState }),
-          mutatedFiles: [],
-          verifyCommands: [],
-          stopSoftBlockedCount: 0,
+          mutatedFiles: next.mutatedFiles,
+          verifyCommands: next.verifyCommands,
+          stopSoftBlockedCount: next.stopSoftBlockedCount,
           ...(state.lastLoopErrorExcerpt === undefined
             ? {}
             : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
+          ...(next.checklistLedger === undefined ? {} : { checklistLedger: next.checklistLedger }),
+          ...(state.checklistTurnIndex === undefined
+            ? {}
+            : { checklistTurnIndex: state.checklistTurnIndex }),
+          ...(state.sawPromptSinceChecklist === undefined
+            ? {}
+            : { sawPromptSinceChecklist: state.sawPromptSinceChecklist }),
         });
       }
     };
 
-    if (shadowTrace === null) {
-      clearWaveState();
+    if (unverifiedShadowTrace === null && checklistShadowTrace === null) {
+      persistState({
+        mutatedFiles: [],
+        verifyCommands: [],
+        stopSoftBlockedCount: 0,
+        ...(retainedChecklistLedger === undefined ? {} : { checklistLedger: retainedChecklistLedger }),
+      });
       return null;
     }
 
-    if (modes.shadow_unverified_stop === 'soft_block') {
-      const blockedCount = state.stopSoftBlockedCount ?? 0;
-      if (blockedCount === 0) {
-        const activeTrace: ImmuneTraceRecord = {
-          ...shadowTrace,
+    const combinedBlockedCount = state.stopSoftBlockedCount ?? 0;
+    const withinCombinedCap = combinedBlockedCount < MAX_COMBINED_STOP_BLOCKS_PER_WAVE;
+
+    let activeUnverifiedTrace: ImmuneTraceRecord | null = null;
+    let unverifiedSoftBlock: ImmuneSoftBlockDecision | undefined;
+    if (unverifiedShadowTrace !== null) {
+      if (
+        modes.shadow_unverified_stop === 'soft_block' &&
+        combinedBlockedCount === 0 &&
+        withinCombinedCap
+      ) {
+        activeUnverifiedTrace = {
+          ...unverifiedShadowTrace,
           category: 'immune_active',
           mode: 'soft_block',
         };
-        recordImmuneTraceBestEffort(activeTrace, input.dbPath);
-        writeShadowStateAtomicSync(ctx.statePath, {
-          updatedAt: nowMs,
-          ...(state.loopState === undefined ? {} : { loopState: state.loopState }),
-          mutatedFiles: state.mutatedFiles,
-          verifyCommands: state.verifyCommands,
-          stopSoftBlockedCount: 1,
-          ...(state.lastLoopErrorExcerpt === undefined
-            ? {}
-            : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
-        });
-        const softBlock = formatUnverifiedStopSoftBlockDecision(activeTrace);
-        return { ...activeTrace, softBlock };
+        recordImmuneTraceBestEffort(activeUnverifiedTrace, input.dbPath);
+        unverifiedSoftBlock = formatUnverifiedStopSoftBlockDecision(activeUnverifiedTrace);
+      } else if (modes.shadow_unverified_stop === 'shadow') {
+        activeUnverifiedTrace = unverifiedShadowTrace;
+        recordImmuneTraceBestEffort(unverifiedShadowTrace, input.dbPath);
       }
-
-      // Deadlock-freedom hard cap: 2nd Stop MUST allow and clear wave state
-      clearWaveState();
-      return null;
     }
 
-    recordImmuneTraceBestEffort(shadowTrace, input.dbPath);
-    clearWaveState();
-    return shadowTrace;
+    let activeChecklistTrace: ImmuneTraceRecord | null = null;
+    let checklistSoftBlock: ImmuneSoftBlockDecision | undefined;
+    let nextChecklistLedger: ChecklistLedgerState | undefined = retainedChecklistLedger;
+    if (checklistShadowTrace !== null && checklistLedger !== undefined) {
+      const unresolvedHash = computeChecklistUnresolvedHash(checklistLedger);
+      const isZeroProgressRepeat =
+        checklistLedger.lastBlockedUnresolvedHash !== undefined &&
+        checklistLedger.lastBlockedUnresolvedHash === unresolvedHash;
+      const canChecklistBlock =
+        modes.shadow_checklist_incomplete === 'soft_block' &&
+        checklistLedger.autoBlockCount < MAX_CHECKLIST_STOP_BLOCKS_PER_WAVE &&
+        !isZeroProgressRepeat &&
+        withinCombinedCap;
+
+      if (canChecklistBlock) {
+        activeChecklistTrace = {
+          ...checklistShadowTrace,
+          category: 'immune_active',
+          mode: 'soft_block',
+        };
+        recordImmuneTraceBestEffort(activeChecklistTrace, input.dbPath);
+        nextChecklistLedger = {
+          ...checklistLedger,
+          autoBlockCount: checklistLedger.autoBlockCount + 1,
+          lastBlockedUnresolvedHash: unresolvedHash,
+          updatedAt: nowMs,
+        };
+        checklistSoftBlock = formatChecklistSoftBlockDecision(
+          activeChecklistTrace,
+          nextChecklistLedger,
+          state.checklistTurnIndex,
+        );
+      } else if (modes.shadow_checklist_incomplete === 'shadow') {
+        activeChecklistTrace = checklistShadowTrace;
+        recordImmuneTraceBestEffort(checklistShadowTrace, input.dbPath);
+      }
+    }
+
+    // Both rules triggered soft_block on the same Stop -> merge into 1 concise block response!
+    if (checklistSoftBlock !== undefined && unverifiedSoftBlock !== undefined && activeChecklistTrace !== null) {
+      persistState({
+        mutatedFiles: state.mutatedFiles,
+        verifyCommands: state.verifyCommands,
+        stopSoftBlockedCount: combinedBlockedCount + 1,
+        ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
+      });
+      const mergedDecision: ImmuneSoftBlockDecision = {
+        ruleId: 'shadow_checklist_incomplete',
+        action: 'stop_block',
+        reason: `${checklistSoftBlock.reason}；${unverifiedSoftBlock.reason}`,
+        feedbackPrompt: `${checklistSoftBlock.feedbackPrompt}\n\n同时：${unverifiedSoftBlock.feedbackPrompt}`,
+        traceId: checklistSoftBlock.traceId,
+        requiresSafetyCheckpoint: false,
+      };
+      return { ...activeChecklistTrace, softBlock: mergedDecision };
+    }
+
+    if (checklistSoftBlock !== undefined && activeChecklistTrace !== null) {
+      persistState({
+        mutatedFiles: [],
+        verifyCommands: [],
+        stopSoftBlockedCount: combinedBlockedCount + 1,
+        ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
+      });
+      return { ...activeChecklistTrace, softBlock: checklistSoftBlock };
+    }
+
+    if (unverifiedSoftBlock !== undefined && activeUnverifiedTrace !== null) {
+      persistState({
+        mutatedFiles: state.mutatedFiles,
+        verifyCommands: state.verifyCommands,
+        stopSoftBlockedCount: combinedBlockedCount + 1,
+        ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
+      });
+      return { ...activeUnverifiedTrace, softBlock: unverifiedSoftBlock };
+    }
+
+    // No softBlock (shadow mode or hit deadlock cap): clear mutation wave state, preserve unresolved checklist
+    persistState({
+      mutatedFiles: [],
+      verifyCommands: [],
+      stopSoftBlockedCount: 0,
+      ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
+    });
+    return activeChecklistTrace ?? activeUnverifiedTrace;
   } catch {
     return null;
   }

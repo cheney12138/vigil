@@ -912,7 +912,7 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
             path: "/Users/dev/.claude/skills/multi/SKILL.md",
             hostSource: "antigravity · claude · pi · workbuddy"
         ))
-        XCTAssertEqual(multiHostTags.map(\.label), ["AGY", "Claude", "Pi", "workbuddy"])
+        XCTAssertEqual(multiHostTags.map(\.label), ["AGY", "Claude", "Pi", "WorkBuddy"])
         XCTAssertTrue(multiHostTags.allSatisfy { $0.tint == ContextAblationView.neutralTagTextColor })
     }
 
@@ -1756,6 +1756,39 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
         XCTAssertEqual(SessionHygieneAuditView.projectDisplayName(for: falsePositiveRow), "sess-fp-")
         XCTAssertEqual(SessionHygieneAuditView.formatRatePercent(nil), "—")
         XCTAssertEqual(SessionHygieneAuditView.formatRatePercent(0.33), "33%")
+
+        let degradedOnly = SessionHygieneAuditView.filterSessions([adoptedRow, falsePositiveRow], filter: .ignoredDegraded)
+        XCTAssertTrue(degradedOnly.isEmpty)
+        let fpOnly = SessionHygieneAuditView.filterSessions([adoptedRow, falsePositiveRow], filter: .falsePositive)
+        XCTAssertEqual(fpOnly.count, 1)
+        let adoptedOnly = SessionHygieneAuditView.filterSessions([adoptedRow, falsePositiveRow], filter: .adopted)
+        XCTAssertEqual(adoptedOnly.count, 1)
+
+        let fallbackSnapshot = ContextAblationSnapshot(
+            mechanicalCandidateCount: 11,
+            items: [
+                ContextAssetAuditItem(
+                    id: "doc-active",
+                    name: "AGENTS.md",
+                    verdict: .mechanicalCandidate,
+                    mechanicalCandidates: [MechanicalRuleCandidate(lineExcerpt: "e1", suggestedGuardKind: .commandGuard, reason: "r1")]
+                ),
+                ContextAssetAuditItem(
+                    id: "doc-archived",
+                    name: "OLD.md",
+                    verdict: .archived,
+                    mechanicalCandidates: [MechanicalRuleCandidate(lineExcerpt: "e2", suggestedGuardKind: .commandGuard, reason: "r2")]
+                ),
+            ]
+        )
+        XCTAssertEqual(fallbackSnapshot.resolvedMechanicalFileCount, 1)
+
+        let explicitSnapshot = ContextAblationSnapshot(
+            mechanicalCandidateCount: 11,
+            mechanicalFileCount: 4,
+            items: fallbackSnapshot.items
+        )
+        XCTAssertEqual(explicitSnapshot.resolvedMechanicalFileCount, 4)
     }
 
     func testM65ViewsContainNoForbiddenMacOS26ModifiersOrEmojis() throws {

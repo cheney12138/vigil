@@ -39,8 +39,7 @@ struct HarnessWorkshopView: View {
     let store: PulseStore
     let navigation: SettingsNavigationModel
 
-    @State private var isSoftHabitsExpanded: Bool
-    @State private var isRetrospectiveExpanded: Bool
+    @State private var initialSoftHabitsExpanded: Bool
     @State private var costAuditDays: Int = 7
 
     private static let costDayOptions: [Int] = [7, 14, 30]
@@ -53,25 +52,14 @@ struct HarnessWorkshopView: View {
     ) {
         self.store = store
         self.navigation = navigation
-        self._isSoftHabitsExpanded = State(initialValue: initialSoftHabitsExpanded)
-        self._isRetrospectiveExpanded = State(initialValue: initialRetrospectiveExpanded)
+        self._initialSoftHabitsExpanded = State(initialValue: initialSoftHabitsExpanded)
+        if initialRetrospectiveExpanded {
+            navigation.stageRulesCleanupFilter(.pendingReview)
+        }
     }
 
     private var workshop: HarnessWorkshopSnapshot? {
         store.harnessWorkshop
-    }
-
-    private var softHabitPlaybooks: [HarnessPlaybookItem] {
-        let items = workshop?.playbooks ?? []
-        return Array(items.prefix(2))
-    }
-
-    private var softHabitsSummary: String {
-        let count = softHabitPlaybooks.count
-        if count > 0 {
-            return "\(count) 项软习惯 · 仅在需要时写入指令文件"
-        }
-        return "2 项软习惯 · 仅在需要时写入指令文件"
     }
 
     var body: some View {
@@ -85,14 +73,7 @@ struct HarnessWorkshopView: View {
                     options: HarnessWorkshopSubtab.allCases,
                     selection: navigation.workshopSubtab,
                     titleForOption: { subtab in
-                        switch subtab {
-                        case .costAndHygiene, .hygieneAudit:
-                            return subtab.title
-                        case .rulesAndCleanup:
-                            return store.activeDistilledRuleCount > 0
-                                ? "规则与清理 (\(store.activeDistilledRuleCount))"
-                                : "规则与清理"
-                        }
+                        subtab.title
                     },
                     badgeForOption: { subtab in
                         switch subtab {
@@ -104,8 +85,15 @@ struct HarnessWorkshopView: View {
                                     ? "+99"
                                     : "+\(store.unreadNewlyEnabledAssetCount)"
                             }
-                            if let zombieCount = store.contextAblationSnapshot?.zombieCount, zombieCount > 0 {
-                                return zombieCount > 99 ? "99+" : "\(zombieCount)"
+                            let pendingCount = store.totalPendingRuleReviewCount
+                            if pendingCount > 0 {
+                                return pendingCount > 99 ? "99+" : "\(pendingCount)"
+                            }
+                            return nil
+                        case .localCleanup:
+                            let zombieCount = store.contextAblationSnapshot?.zombieCount ?? 0
+                            if zombieCount > 0 {
+                                return zombieCount > 999 ? "999+" : "\(zombieCount)"
                             }
                             return nil
                         }
@@ -113,7 +101,9 @@ struct HarnessWorkshopView: View {
                     badgeTintForOption: { subtab in
                         switch subtab {
                         case .rulesAndCleanup:
-                            return store.unreadNewlyEnabledAssetCount > 0 ? PulsePalette.emerald : PulsePalette.amber
+                            return store.unreadNewlyEnabledAssetCount > 0 ? PulsePalette.emerald : PulsePalette.sky
+                        case .localCleanup:
+                            return PulsePalette.amber
                         case .costAndHygiene, .hygieneAudit:
                             return PulsePalette.sky
                         }
@@ -177,7 +167,7 @@ struct HarnessWorkshopView: View {
                     .opacity(store.isHygieneSessionAuditLoading ? 0.65 : 1.0)
                     .help("刷新近 \(store.hygieneSessionAuditWindowDays) 天会话清理与重开记录")
 
-                case .rulesAndCleanup:
+                case .rulesAndCleanup, .localCleanup:
                     EmptyView()
                 }
             }
@@ -200,8 +190,10 @@ struct HarnessWorkshopView: View {
                 DistilledObservabilityView(
                     store: store,
                     navigation: navigation,
+                    initialSoftHabitsExpanded: initialSoftHabitsExpanded,
+                    workbenchMode: .rules,
                     onJumpToExperience: {
-                        expandAndScrollToRetrospective()
+                        openPendingReviewSection()
                     },
                     onOpenPendingCandidates: {
                         openPendingCandidatesSection()
@@ -209,11 +201,13 @@ struct HarnessWorkshopView: View {
                 )
                 .settingsTourAnchor(.workshopSummary)
 
-                softHabitsCollapsibleSection
-                    .id("vigil-soft-habits-section")
-
-                retrospectiveCollapsibleSection
-                    .id("vigil-retrospective-section")
+            case .localCleanup:
+                DistilledObservabilityView(
+                    store: store,
+                    navigation: navigation,
+                    initialTopFilter: .unused,
+                    workbenchMode: .localCleanup
+                )
             }
         }
         .onAppear {
@@ -243,19 +237,15 @@ struct HarnessWorkshopView: View {
         let shouldExpandFromStore = store.consumePendingExpandRetrospectiveSection()
         let shouldExpandFromNav = navigation.consumePendingExpandRetrospective()
         guard shouldExpandFromStore || shouldExpandFromNav else { return }
-        if navigation.workshopSubtab != .rulesAndCleanup {
-            navigation.selectWorkshopSubtab(.rulesAndCleanup)
-        }
-        isRetrospectiveExpanded = true
-        navigation.requestScroll(to: "vigil-retrospective-section")
+        openPendingReviewSection()
     }
 
-    private func expandAndScrollToRetrospective() {
+    private func openPendingReviewSection() {
         if navigation.workshopSubtab != .rulesAndCleanup {
             navigation.selectWorkshopSubtab(.rulesAndCleanup)
         }
-        isRetrospectiveExpanded = true
-        navigation.requestScroll(to: "vigil-retrospective-section")
+        navigation.stageRulesCleanupFilter(.pendingReview)
+        navigation.requestScroll(to: "settingsTopAnchor")
     }
 
     private func openPendingCandidatesSection() {
@@ -263,8 +253,8 @@ struct HarnessWorkshopView: View {
             navigation.selectWorkshopSubtab(.rulesAndCleanup)
         }
         store.requestOpenAutoCaptureFeed()
-        isRetrospectiveExpanded = true
-        navigation.requestScroll(to: Self.retrospectiveAnchorId)
+        navigation.stageRulesCleanupFilter(.pendingReview)
+        navigation.requestScroll(to: "settingsTopAnchor")
     }
 
     private func applyFocusedPlaybookIfNeeded() {
@@ -275,228 +265,8 @@ struct HarnessWorkshopView: View {
         if navigation.workshopSubtab != .rulesAndCleanup {
             navigation.selectWorkshopSubtab(.rulesAndCleanup)
         }
-        isSoftHabitsExpanded = true
+        navigation.stageRulesCleanupFilter(.activeRules)
         navigation.requestScroll(to: "playbook-\(targetId)")
-    }
-
-    // MARK: - 折叠区块 1：通用协作习惯（可选）
-
-    private var softHabitsCollapsibleSection: some View {
-        let items = softHabitPlaybooks
-
-        return VigilCollapsibleSection(
-            "通用协作习惯（可选）",
-            summary: softHabitsSummary,
-            topPadding: 20,
-            isExpanded: $isSoftHabitsExpanded
-        ) {
-            if items.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(store.isConnected ? "正在等待后台服务同步协作习惯…" : "尚未连接后台服务")
-                        .font(VigilSettingsTypography.rowTitle)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    Text("连接后台服务后可按需向各工具指令文件写入或移除通用协作习惯。")
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-            } else {
-                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                    if index > 0 {
-                        VigilSettingsDivider()
-                    }
-                    softHabitRow(item)
-                        .id("playbook-\(item.id)")
-                        .background(
-                            navigation.focusedPlaybookId == item.id
-                                ? PulsePalette.sky.opacity(0.06)
-                                : Color.clear
-                        )
-                }
-            }
-
-            feedbackBannerIfPresent
-        }
-    }
-
-    private func softHabitRow(_ item: HarnessPlaybookItem) -> some View {
-        let descriptionText = nonEmpty(item.subtitle) ?? nonEmpty(item.painPointHeadline) ?? ""
-
-        return VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(item.title)
-                    .font(VigilSettingsTypography.cardTitle)
-                    .foregroundStyle(VigilSettingsTheme.cardTitle)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if !descriptionText.isEmpty {
-                    Text(descriptionText)
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if !item.agents.isEmpty {
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 156, maximum: 220), spacing: 8)],
-                    alignment: .leading,
-                    spacing: 8
-                ) {
-                    ForEach(item.agents) { agent in
-                        softHabitAgentButton(agent: agent, playbookId: item.id)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-    }
-
-    private func softHabitAgentButton(agent: HarnessPlaybookAgentState, playbookId: String) -> some View {
-        let key = "\(agent.sourceId):\(playbookId)"
-        let isInFlight = store.inFlightPlaybookKeys.contains(key)
-        let compactName = Self.compactAgentName(for: agent.sourceId)
-        let displayName = Self.displayAgentName(for: agent.sourceId)
-        let hasCustomRule = !agent.enabled && (agent.customRuleDetected == true)
-
-        let buttonTooltip: String = {
-            if agent.enabled, let path = nonEmpty(agent.targetPath) {
-                return "已写入：\(path)"
-            }
-            if hasCustomRule {
-                if let excerpt = nonEmpty(agent.customRuleExcerpt) {
-                    return "已有自定义约定：\n\(excerpt)"
-                }
-                return "检测到该工具的指令文件中已有类似自定义约定"
-            }
-            if let path = nonEmpty(agent.targetPath) {
-                return "目标文件：\(path)"
-            }
-            return ""
-        }()
-
-        let fillColor: Color = agent.enabled
-            ? PulsePalette.emerald.opacity(0.14)
-            : VigilSettingsTheme.insetSurface
-
-        return Button {
-            store.setHarnessPlaybook(
-                sourceId: agent.sourceId,
-                playbookId: playbookId,
-                enabled: !agent.enabled
-            )
-        } label: {
-            HStack(spacing: 6) {
-                AgentLogoView(agentType: agent.sourceId, isProcessing: false, size: 14)
-
-                Text(compactName)
-                    .font(VigilSettingsTypography.controlStrong)
-                    .foregroundStyle(
-                        agent.enabled
-                            ? VigilSettingsTheme.rowTitle
-                            : VigilSettingsTheme.rowTitleMuted
-                    )
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-
-                Spacer(minLength: 2)
-
-                if isInFlight {
-                    ProgressView()
-                        .controlSize(.mini)
-                } else if agent.enabled {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(VigilSettingsTypography.controlStrong)
-                        .foregroundStyle(PulsePalette.emerald)
-                } else if hasCustomRule {
-                    Text("已有自定义约定")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    Image(systemName: "plus.circle")
-                        .font(VigilSettingsTypography.controlStrong)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                    .fill(fillColor)
-            )
-        }
-        .buttonStyle(.plain)
-        .help(buttonTooltip)
-        .disabled(isInFlight || store.isBatchApplyingPlaybooks)
-        .opacity((isInFlight || store.isBatchApplyingPlaybooks) ? 0.65 : 1.0)
-        .focusable(false)
-        .focusEffectDisabled()
-        .accessibilityLabel(
-            "\(displayName) \(agent.enabled ? "已开启" : (hasCustomRule ? "已有自定义约定" : "未开启"))"
-        )
-    }
-
-    @ViewBuilder
-    private var feedbackBannerIfPresent: some View {
-        if let feedback = store.harnessWorkshopFeedbackMessage, !feedback.isEmpty {
-            let isError = workshop?.status == .error || feedback.contains("失败") || feedback.contains("异常") || feedback.contains("超时")
-            VigilSettingsDivider()
-            HStack(spacing: 8) {
-                Image(systemName: isError ? "exclamationmark.triangle" : "checkmark.circle.fill")
-                    .font(VigilSettingsTypography.controlStrong)
-                Text(feedback)
-                    .font(VigilSettingsTypography.control)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(
-                isError
-                    ? PulsePalette.warn.opacity(0.95)
-                    : PulsePalette.emerald.opacity(0.95)
-            )
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-        }
-    }
-
-    // MARK: - 折叠区块 2：从历史对话提取规则与复盘
-
-    static let retrospectiveSectionTitle = "从历史对话提取规则与复盘"
-    static let retrospectiveAnchorId = "retrospectiveSectionAnchor"
-
-    static func retrospectiveSectionSummary(pendingCount: Int) -> String {
-        if pendingCount > 0 {
-            return "有 \(pendingCount) 条新捕捉建议待确认 · 点击展开启用或做项目复盘"
-        }
-        return "近期自动捕捉的待审建议与按需项目复盘"
-    }
-
-    private var retrospectiveCollapsibleSection: some View {
-        VigilCollapsibleSection(
-            Self.retrospectiveSectionTitle,
-            summary: Self.retrospectiveSectionSummary(pendingCount: store.assetCandidates.count),
-            topPadding: 14,
-            isExpanded: $isRetrospectiveExpanded
-        ) {
-            ExperienceDistillView(
-                store: store,
-                onOpenActiveRules: {
-                    navigation.requestScroll(to: "settingsTopAnchor")
-                },
-                onOpenModelSettings: {
-                    store.requestOpenSettings(tab: .toolsAndRuntime, dataSourcesSubtab: .models)
-                }
-            )
-            .padding(16)
-        }
-        .id(Self.retrospectiveAnchorId)
     }
 
     // MARK: - Agent 命名辅助

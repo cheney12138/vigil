@@ -430,7 +430,7 @@ final class ProjectRetrospectiveStoreAndUITests: XCTestCase {
         }
         XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .troubleshootingPlaybook), "常见问题")
         XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .engineeringRedline), "项目规范")
-        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .executableSkill), "快捷脚本")
+        XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .executableSkill), "工作流 Skill")
         XCTAssertEqual(ProjectRetrospectiveViewHelper.categoryLabel(for: .hardGuard), "命令拦截")
 
         let items = makeSampleDeliverables()

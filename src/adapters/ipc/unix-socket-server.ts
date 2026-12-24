@@ -33,6 +33,9 @@ import type {
   ImmuneRuleModeMap,
   ImmuneUserFeedback,
   LegacyAssetAuditCode,
+  LocalHookMutationAction,
+  LocalHookMutationResult,
+  LocalHooksSnapshot,
   ManagedArtifactCategory,
   PlanStepItem,
   PlanStepStatus,
@@ -48,6 +51,8 @@ import type {
   BeaconCompactionPayload,
   BeaconEvent,
   BeaconEventKind,
+  BtwAskResponder,
+  BtwEphemeralTurnDto,
   ClientFocusState,
   ForegroundDeferralMode,
   HarnessPlaybookId,
@@ -217,6 +222,7 @@ const ARTIFACT_UNINSTALL_MODES: ReadonlySet<string> = new Set([
 const FOREGROUND_DEFERRAL_MODES: ReadonlySet<string> = new Set(['all', 'gui_only', 'off']);
 const USER_PRESENCE_STATES: ReadonlySet<string> = new Set(['active', 'idle', 'away']);
 const OTLP_TOOL_ID_SET: ReadonlySet<string> = new Set(OTLP_TOOL_IDS);
+const LOCAL_HOOK_MUTATION_ACTIONS: ReadonlySet<string> = new Set(['mute', 'restore', 'uninstall']);
 /** 探测“残留 socket 文件背后是否还有活着的 Daemon”的超时（毫秒）。 */
 const SOCKET_PROBE_TIMEOUT_MS = 300;
 const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
@@ -229,6 +235,13 @@ export function defaultSocketPath(): string {
   const fromEnv = process.env.AGENT_PULSE_SOCKET_PATH;
   if (typeof fromEnv === 'string' && fromEnv.trim().length > 0) {
     return fromEnv.trim();
+  }
+  // 单元测试进程未显式指定 socket 时必须隔离，严禁误连宿主机线上 Daemon 产生幽灵任务卡片。
+  if (process.env.VITEST === 'true' || process.env.VITEST === '1') {
+    if (process.platform === 'win32') {
+      return `${WINDOWS_PIPE_PREFIX}agent-pulse-vitest-isolated-${process.pid}`;
+    }
+    return `/tmp/agent-pulse-vitest-isolated-${process.pid}.sock`;
   }
   if (process.platform === 'win32') {
     return `${WINDOWS_PIPE_PREFIX}agent-pulse`;
@@ -1339,6 +1352,15 @@ export class UnixSocketServer implements IpcServerPort {
       case 'immune_trace_feedback':
         this.handleImmuneTraceFeedback(state, message);
         return;
+      case 'checklist_waive':
+        this.handleChecklistWaive(state, message);
+        return;
+      case 'btw_ask':
+        this.handleBtwAsk(state, message);
+        return;
+      case 'btw_ask_cancel':
+        this.handleBtwAskCancel(message);
+        return;
       case 'immune_audit_summary':
         this.handleImmuneAuditSummary(state, message);
         return;
@@ -1386,6 +1408,12 @@ export class UnixSocketServer implements IpcServerPort {
         return;
       case 'otlp_tool_control':
         this.handleOtlpToolControl(state, message);
+        return;
+      case 'local_hooks_refresh':
+        this.handleLocalHooksRefresh(state);
+        return;
+      case 'local_hooks_mutate':
+        this.handleLocalHooksMutate(state, message);
         return;
       default:
         this.write(state, {
@@ -1448,6 +1476,14 @@ export class UnixSocketServer implements IpcServerPort {
       this.write(state, {
         type: 'cost_audit_snapshot',
         snapshot: costAuditSnapshot,
+      });
+    }
+    const localHooks = this.handlers?.getLocalHooksSnapshot?.();
+    if (localHooks !== undefined) {
+      this.write(state, {
+        type: 'local_hooks_update',
+        snapshot: localHooks,
+        ts: Date.now(),
       });
     }
   }
@@ -1791,6 +1827,9 @@ export class UnixSocketServer implements IpcServerPort {
         ? {}
         : {
             rejectedCandidates: snap.rejectedCandidates,
+            ...(snap.totalRejectedCount === undefined
+              ? {}
+              : { totalRejectedCount: snap.totalRejectedCount }),
             distillPolicy: snap.distillPolicy,
             ...(snap.migrationNotice === undefined
               ? {}
@@ -3169,6 +3208,7 @@ export class UnixSocketServer implements IpcServerPort {
         'shadow_loop_breaker',
         'shadow_unverified_stop',
         'shadow_evidence_tamper',
+        'shadow_checklist_incomplete',
       ]);
       const parsedModes: Partial<Record<GraduatableImmuneRuleId, 'shadow' | 'soft_block'>> = {};
       for (const [key, value] of Object.entries(rawImmuneRuleModes)) {
@@ -3850,6 +3890,192 @@ export class UnixSocketServer implements IpcServerPort {
       });
   }
 
+  private handleChecklistWaive(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'checklist_waive' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const sessionId = nonEmptyString(raw.sessionId);
+    const waveId = nonEmptyString(raw.waveId);
+    const waiveAll = raw.waiveAll === true;
+    const note = nonEmptyString(raw.note);
+    const itemIds = Array.isArray(raw.itemIds)
+      ? raw.itemIds
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0)
+      : undefined;
+
+    if (sessionId === undefined || (!waiveAll && (itemIds === undefined || itemIds.length === 0))) {
+      this.write(state, {
+        type: 'checklist_waive_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        sessionId: sessionId ?? '',
+        waivedCount: 0,
+        message: 'checklist_waive 缺少 sessionId 或豁免条目参数（需指定 itemIds 或 waiveAll: true）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onChecklistWaive;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'checklist_waive_result',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        sessionId,
+        waivedCount: 0,
+        message: '清单豁免处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          sessionId,
+          ...(waveId === undefined ? {} : { waveId }),
+          ...(itemIds === undefined ? {} : { itemIds }),
+          ...(waiveAll ? { waiveAll: true } : {}),
+          ...(note === undefined ? {} : { note }),
+        }),
+      )
+      .then((res) => {
+        this.write(state, {
+          type: 'checklist_waive_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: res.ok,
+          sessionId,
+          waivedCount: res.waivedCount,
+          message: res.message,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'checklist_waive_result',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          sessionId,
+          waivedCount: 0,
+          message: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleBtwAsk(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'btw_ask' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const waveId = nonEmptyString(raw.waveId);
+    const sessionId = nonEmptyString(raw.sessionId);
+    if (requestId === undefined || waveId === undefined || sessionId === undefined) {
+      return;
+    }
+
+    const question = typeof raw.question === 'string' ? raw.question : '';
+    const history: BtwEphemeralTurnDto[] = [];
+    if (Array.isArray(raw.history)) {
+      for (const item of raw.history) {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+        const turn = item as Record<string, unknown>;
+        if (
+          typeof turn.question !== 'string' ||
+          typeof turn.answer !== 'string' ||
+          typeof turn.createdAt !== 'number' ||
+          !Number.isFinite(turn.createdAt)
+        ) {
+          continue;
+        }
+        const modelLabel = nonEmptyString(turn.modelLabel);
+        history.push({
+          question: turn.question,
+          answer: turn.answer,
+          createdAt: turn.createdAt,
+          ...(modelLabel === undefined ? {} : { modelLabel }),
+        });
+      }
+    }
+
+    const handler = this.handlers?.onBtwAsk;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'btw_ask_result',
+        requestId,
+        waveId,
+        ok: false,
+        errorCode: 'network_error',
+        userMessage: '旁路问答处理器未注册',
+      });
+      return;
+    }
+
+    const responder: BtwAskResponder = {
+      emitChunk: (chunk) => {
+        this.write(state, {
+          type: 'btw_ask_chunk',
+          requestId: chunk.requestId,
+          waveId: chunk.waveId,
+          seq: chunk.seq,
+          delta: chunk.delta,
+        });
+      },
+      emitResult: (result) => {
+        this.write(state, {
+          type: 'btw_ask_result',
+          ...result,
+        });
+      },
+    };
+
+    try {
+      handler(
+        {
+          requestId,
+          waveId,
+          sessionId,
+          question,
+          ...(history.length === 0 ? {} : { history }),
+        },
+        responder,
+      );
+    } catch {
+      responder.emitResult({
+        requestId,
+        waveId,
+        ok: false,
+        errorCode: 'network_error',
+        userMessage: '模型请求失败，请检查网络或代理配置',
+      });
+    }
+  }
+
+  private handleBtwAskCancel(
+    message: Extract<IpcClientMessage, { type: 'btw_ask_cancel' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      return;
+    }
+    const waveId = nonEmptyString(raw.waveId);
+    try {
+      this.handlers?.onBtwAskCancel?.({
+        requestId,
+        ...(waveId === undefined ? {} : { waveId }),
+      });
+    } catch {
+      /* fail-open */
+    }
+  }
+
   private handleImmuneAuditSummary(
     state: ClientState,
     message: Extract<IpcClientMessage, { type: 'immune_audit_summary' }>,
@@ -4030,13 +4256,22 @@ export class UnixSocketServer implements IpcServerPort {
     void Promise.resolve()
       .then(() => handler({ assetId }))
       .then((result) => {
+        const ts = Date.now();
         this.write(state, {
           type: 'context_ablation_action_result',
           ...(requestId === undefined ? {} : { requestId }),
           ok: result.ok,
           result,
-          ts: Date.now(),
+          ts,
         });
+        if (result.ok && result.snapshot !== undefined) {
+          this.broadcast({
+            type: 'context_ablation_snapshot',
+            ok: true,
+            snapshot: result.snapshot,
+            ts,
+          });
+        }
       })
       .catch((error: unknown) => {
         this.write(state, {
@@ -4872,7 +5107,8 @@ export class UnixSocketServer implements IpcServerPort {
       !POLICY_RULE_SCOPES.has(scopeRaw) ||
       pattern === undefined ||
       actionRaw === undefined ||
-      !POLICY_RULE_ACTIONS.has(actionRaw)
+      !POLICY_RULE_ACTIONS.has(actionRaw) ||
+      (raw.excludeProjects !== undefined && !Array.isArray(raw.excludeProjects))
     ) {
       this.write(state, {
         type: 'ack',
@@ -4887,6 +5123,7 @@ export class UnixSocketServer implements IpcServerPort {
     const cwd = nonEmptyString(raw.cwd);
     const ruleId = nonEmptyString(raw.ruleId);
     const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : undefined;
+    const excludeProjects = normalizeStringArray(raw.excludeProjects);
 
     this.runPolicyMutationAck(
       state,
@@ -4900,6 +5137,7 @@ export class UnixSocketServer implements IpcServerPort {
           action: actionRaw as 'deny' | 'confirm' | 'allow',
           reason,
           ...(enabled === undefined ? {} : { enabled }),
+          ...(excludeProjects === undefined ? {} : { excludeProjects }),
         }),
       '策略规则保存失败',
     );
@@ -4955,7 +5193,8 @@ export class UnixSocketServer implements IpcServerPort {
       reason === undefined ||
       (protectPathRaw !== undefined && typeof protectPathRaw !== 'boolean') ||
       (!protectPath && forbidPattern === undefined) ||
-      (raw.exclude !== undefined && !Array.isArray(raw.exclude))
+      (raw.exclude !== undefined && !Array.isArray(raw.exclude)) ||
+      (raw.excludeProjects !== undefined && !Array.isArray(raw.excludeProjects))
     ) {
       this.write(state, {
         type: 'ack',
@@ -4970,6 +5209,7 @@ export class UnixSocketServer implements IpcServerPort {
 
     const ruleId = nonEmptyString(raw.ruleId);
     const exclude = normalizeStringArray(raw.exclude);
+    const excludeProjects = normalizeStringArray(raw.excludeProjects);
     const ignoreCommentLines =
       typeof raw.ignoreCommentLines === 'boolean' ? raw.ignoreCommentLines : undefined;
     const fixHint = nonEmptyString(raw.fixHint);
@@ -4992,6 +5232,7 @@ export class UnixSocketServer implements IpcServerPort {
           reason,
           ...(fixHint === undefined ? {} : { fixHint }),
           ...(enabled === undefined ? {} : { enabled }),
+          ...(excludeProjects === undefined ? {} : { excludeProjects }),
         }),
       '代码红线保存失败',
     );
@@ -5044,7 +5285,8 @@ export class UnixSocketServer implements IpcServerPort {
       requireVerify.length === 0 ||
       label === undefined ||
       verifyHint === undefined ||
-      (raw.exclude !== undefined && !Array.isArray(raw.exclude))
+      (raw.exclude !== undefined && !Array.isArray(raw.exclude)) ||
+      (raw.excludeProjects !== undefined && !Array.isArray(raw.excludeProjects))
     ) {
       this.write(state, {
         type: 'ack',
@@ -5059,6 +5301,7 @@ export class UnixSocketServer implements IpcServerPort {
 
     const ruleId = nonEmptyString(raw.ruleId);
     const exclude = normalizeStringArray(raw.exclude);
+    const excludeProjects = normalizeStringArray(raw.excludeProjects);
     const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : undefined;
 
     this.runPolicyMutationAck(
@@ -5075,6 +5318,7 @@ export class UnixSocketServer implements IpcServerPort {
           label,
           verifyHint,
           ...(enabled === undefined ? {} : { enabled }),
+          ...(excludeProjects === undefined ? {} : { excludeProjects }),
         }),
       '交付契约保存失败',
     );
@@ -6371,6 +6615,149 @@ export class UnixSocketServer implements IpcServerPort {
         this.write(state, {
           type: 'error',
           message: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private emitToRequesterAndSubscribers(state: ClientState, msg: IpcServerMessage): void {
+    this.write(state, msg);
+    let payload: string;
+    try {
+      payload = `${JSON.stringify(msg)}\n`;
+    } catch {
+      return;
+    }
+    for (const client of [...this.clients]) {
+      if (client === state || !client.subscribed) continue;
+      if (!this.writeRaw(client, payload)) {
+        this.dropClient(client);
+      }
+    }
+  }
+
+  private handleLocalHooksRefresh(state: ClientState): void {
+    const handler = this.handlers?.onLocalHooksRefresh;
+    if (handler === undefined) {
+      const msg = '当前服务未启用本机 Hook 盘点能力';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'local_hooks_refresh',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((snapshot) => {
+        const ts = Date.now();
+        this.emitToRequesterAndSubscribers(state, {
+          type: 'local_hooks_update',
+          snapshot,
+          ts,
+        });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'local_hooks_refresh',
+          ok: true,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'local_hooks_refresh',
+          ok: false,
+          detail: msg,
+          message: msg,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleLocalHooksMutate(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'local_hooks_mutate' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const hookId = nonEmptyString(raw.hookId);
+    if (hookId === undefined) {
+      const msg = 'local_hooks_mutate 参数 hookId 必须为非空字符串';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'local_hooks_mutate',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    if (typeof raw.action !== 'string' || !LOCAL_HOOK_MUTATION_ACTIONS.has(raw.action)) {
+      const msg = 'local_hooks_mutate 参数 action 非法（仅支持 mute | restore | uninstall）';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'local_hooks_mutate',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+    const action = raw.action as LocalHookMutationAction;
+
+    const handler = this.handlers?.onLocalHooksMutate;
+    if (handler === undefined) {
+      const msg = '当前服务未启用本机 Hook 治理能力';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'local_hooks_mutate',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler({ hookId, action }))
+      .then((result: LocalHookMutationResult) => {
+        const ts = Date.now();
+        this.emitToRequesterAndSubscribers(state, {
+          type: 'local_hooks_mutate_result',
+          result,
+          ts,
+        });
+        this.emitToRequesterAndSubscribers(state, {
+          type: 'local_hooks_update',
+          snapshot: result.snapshot,
+          ts,
+        });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'local_hooks_mutate',
+          ok: result.ok,
+          detail: result.message,
+          message: result.message,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'local_hooks_mutate',
+          ok: false,
+          detail: msg,
+          message: msg,
           ts: Date.now(),
         });
       });

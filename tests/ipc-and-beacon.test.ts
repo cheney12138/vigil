@@ -890,6 +890,7 @@ describe('agent-pulse-beacon 扩展', () => {
       'session_start',
       'before_agent_start',
       'tool_execution_start',
+      'tool_execution_update',
       'tool_execution_end',
       'tool_call',
       'ui_prompt_start',

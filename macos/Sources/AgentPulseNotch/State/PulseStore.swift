@@ -357,6 +357,13 @@ public final class PulseStore {
     public var visualExpanded: Bool = false
     /// 展开/收起弹簧动画期间的标记，供视图在动画帧期避免额外布局抖动。
     public var isAnimatingExpansion: Bool = false
+    /// 免打扰视觉退隐态：由 `NotchPanelController` 在 `orderOut` 前 / `orderFrontRegardless` 后一帧驱动，
+    /// 实现「入檐退隐」与「檐下轻落」两阶段合成层过渡，避免硬切闪现。
+    public var visualDndRetracted: Bool = false
+    /// 免打扰苏醒扫光计数器：仅在退出免打扰并真实回显折叠态时递增，驱动 `NotchRootView` 1px 地平线自检扫光。
+    public var dndWakeSweepNonce: Int = 0
+    /// 免打扰开关变更回调，供 `AppDelegate` 同步菜单栏图标降暗与提示文案。
+    public var onDoNotDisturbChanged: ((Bool) -> Void)?
     // MARK: - 用户设置偏好（持久化至 UserDefaults）
 
     public var screenPlacementMode: ScreenPlacementMode
@@ -376,11 +383,18 @@ public final class PulseStore {
     /// 当前处于展开编辑态的内联文本输入源 ID（如无窗单句纠偏/评论重跑），用于临时允许非激活灵动岛接键盘输入。
     public private(set) var activeInlineInputIds: Set<String> = []
     public var isInlineInputActive: Bool { !activeInlineInputIds.isEmpty }
+    /// 当前处于展开阅读态的浮层 ID 集合（如 Diff/报告浮层、Popover），避免自动收起打断阅读。
+    public private(set) var activeReadingOverlayIds: Set<String> = []
+    public var hasActiveReadingOverlay: Bool { !activeReadingOverlayIds.isEmpty }
+    /// 已点击「✓ 已阅」确认的已完成波次 ID 集合，避免重复高亮提醒。
+    public private(set) var acknowledgedWaveIds: Set<String> = []
     public var allowBackgroundTabSwitchApproval: Bool
     public var restorePanelAfterBackgroundApproval: Bool
     /// 网络中断（EOF / 超时等可重试报错）自动静默重试开关（默认开启）。
     public var autoRetryEnabled: Bool
     public var autoRetryLimitPreset: AutoRetryLimitPreset
+    /// 异常自动重试累计次数与最近明细（独立于偏好设置重置保留）。
+    public private(set) var autoRetryAudit: AutoRetryAuditSnapshot
     public var foregroundDeferralMode: ForegroundDeferralMode
     public var completedTabRetentionPreset: CompletedTabRetentionPreset
     public var maxWorkspaceTabsPreset: MaxWorkspaceTabsPreset
@@ -404,8 +418,8 @@ public final class PulseStore {
     public var coldCacheAlertEnabled: Bool
     /// 任务卡片状态栏是否显示会话累计 Token 与估算费用（默认关闭）。
     public var showSessionTokenUsage: Bool
-    /// 任务卡片运行中 / 待确认时是否显示实时示波器（默认关闭，关闭后改为简洁状态点与耗时）。
-    public var showInlinePulseMonitor: Bool
+    /// 任务卡片头部上下文用量指示器的显示模式（默认仅显示百分比圆环）。
+    public var contextDisplayMode: ContextDisplayMode
     @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
     @ObservationIgnored public var onExpandedIntentChanged: (() -> Void)?
     @ObservationIgnored public var onMandatoryApprovalAttentionRequested: (() -> Void)?
@@ -443,6 +457,7 @@ public final class PulseStore {
     public private(set) var assetReviewsByCandidateId: [String: AssetAiReview] = [:]
     /// Distillation v2 可观测状态：未通过原因明细、策略配置、迁移横幅、旧资产审计、预算、实时微条与未读计数。
     public private(set) var rejectedAssetCandidates: [RejectedAtomRecord] = []
+    public private(set) var totalRejectedCandidateCount: Int = 0
     public private(set) var distillPolicy: DistillPolicyConfig = .default
     public private(set) var distillMigrationNotice: UpgradeMigrationNotice? = nil
     public private(set) var legacyAssetAuditFindings: [LegacyAssetAuditFinding] = []
@@ -708,6 +723,13 @@ public final class PulseStore {
     public private(set) var updatingOtlpToolId: String? = nil
     public private(set) var otlpReceiverError: String?
 
+    /// 全本机 Coding Agent Hook 盘点与冲突治理状态。
+    public private(set) var localHooksSnapshot: LocalHooksSnapshot? = nil
+    public private(set) var isLocalHooksLoading: Bool = false
+    public private(set) var inFlightLocalHookIds: Set<String> = []
+    public private(set) var localHooksFeedbackMessage: String? = nil
+    public private(set) var localHooksFeedbackIsError: Bool = false
+
     /// M7: 多锚点飞行记录仪状态与免疫规则晋升运行模式（缓存上限受控）。
     public var flightTimelinesByKey: [String: FlightTimelineSnapshot] = [:]
     public var flightAnchorDiffsById: [String: FlightAnchorDiffResult] = [:]
@@ -746,8 +768,14 @@ public final class PulseStore {
         }.count
     }
 
+    /// 灵动岛旁路 `/btw` 轻量问答内存会话表（按 waveId 隔离，阅后即焚不落盘，上限 24 条）。
+    public private(set) var btwSessionsByWaveId: [String: BtwWaveSessionState] = [:]
+
     private static let maxCachedFlightTimelines = 20
     private static let maxCachedFlightDiffs = 16
+    private static let maxCachedBtwSessions = 24
+    public static let maxBtwHistoryTurns = 3
+    private static let btwAskTimeoutNanoseconds: UInt64 = 35_000_000_000
 
     // MARK: - Private wiring
 
@@ -779,12 +807,15 @@ public final class PulseStore {
     @ObservationIgnored private var pendingAuthorizeDistillRequestId: String?
     @ObservationIgnored private var authorizeDistillFallbackTask: Task<Void, Never>?
     @ObservationIgnored private var checkpointTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var checkpointCallbacksByRequestId: [String: (Bool) -> Void] = [:]
+    @ObservationIgnored private var checkpointRequestIdByWaveId: [String: String] = [:]
     @ObservationIgnored private var worktreeTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var worktreeBusyKeyByRequestId: [String: String] = [:]
     @ObservationIgnored private var worktreeCreateContextByRequestId: [String: WorktreeCreateContext] = [:]
     @ObservationIgnored private var headlessControlTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var headlessControlBusyKeyByRequestId: [String: String] = [:]
     @ObservationIgnored private var headlessControlCwdByRequestId: [String: String] = [:]
+    @ObservationIgnored private var headlessControlCallbacksByRequestId: [String: (Bool) -> Void] = [:]
     @ObservationIgnored private var headlessSteerAttachmentMetaByRequestId: [String: (attachmentCount: Int, isImageOnly: Bool)] = [:]
     @ObservationIgnored private var previousPendingSteeringByWaveKey: [String: PendingSteeringSnapshot] = [:]
     @ObservationIgnored private var userClearedSteeringUntilByKey: [String: Date] = [:]
@@ -806,6 +837,8 @@ public final class PulseStore {
     @ObservationIgnored private var llmUsageAuditTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var immuneTraceTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var previousImmuneFeedbackById: [String: String] = [:]
+    @ObservationIgnored private var immuneFeedbackTimeoutTasksByRequestId: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var immuneFeedbackRequestMetaByRequestId: [String: (traceId: String, previousValue: String)] = [:]
     @ObservationIgnored private var contextAblationTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var contextAblationActionTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var hygieneSessionAuditTimeoutTask: Task<Void, Never>?
@@ -813,12 +846,16 @@ public final class PulseStore {
     @ObservationIgnored private var contextPolicyActionTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var contextPolicyFeedbackTask: Task<Void, Never>?
     @ObservationIgnored private var otlpReceiverUpdateTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var localHooksRefreshTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var localHooksMutateTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var flightTimelineCacheOrder: [String] = []
     @ObservationIgnored private var flightDiffCacheOrder: [String] = []
     @ObservationIgnored private var flightRollbackCallbacksByRequestId: [String: (WaveCheckpointRollbackResultDTO) -> Void] = [:]
     @ObservationIgnored private var flightRollbackAnchorIdByRequestId: [String: String] = [:]
     @ObservationIgnored private var flightRollbackRequestMetaById: [String: (cwd: String, waveId: String?, checkpointId: String)] = [:]
     @ObservationIgnored private var flightRollbackTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var btwTimeoutTasksByWaveId: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var btwSessionOrder: [String] = []
     @ObservationIgnored private var pendingPlaybookBatchQueue: [HarnessPlaybookBatchTarget] = []
     @ObservationIgnored private var activeBatchPlaybookKey: String?
     @ObservationIgnored private var batchHadError: Bool = false
@@ -1018,11 +1055,29 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.autoRetryEnabled,
             defaultValue: true
         )
-        self.autoRetryLimitPreset = Self.readIntEnum(
+        let resolvedRetryLimitPreset: AutoRetryLimitPreset = Self.readIntEnum(
             from: userDefaults,
             forKey: VigilPreferenceKeys.autoRetryLimitPreset,
             defaultValue: .three
         )
+        self.autoRetryLimitPreset = resolvedRetryLimitPreset
+        let loadedAutoRetryAudit = Self.readAutoRetryAuditSnapshot(from: userDefaults)
+        if !Self.isRunningUnderXCTest,
+           !userDefaults.bool(forKey: VigilPreferenceKeys.autoRetryAuditBootstrappedFromTrace),
+           loadedAutoRetryAudit.totalTriggeredCount == 0 {
+            let bootstrapped = Self.bootstrapAutoRetryAuditFromTraceLogs(
+                defaultMaxAttempts: resolvedRetryLimitPreset.rawValue
+            )
+            if bootstrapped.totalTriggeredCount > 0 {
+                self.autoRetryAudit = bootstrapped
+                Self.persistAutoRetryAuditSnapshot(bootstrapped, to: userDefaults)
+            } else {
+                self.autoRetryAudit = loadedAutoRetryAudit
+            }
+            userDefaults.set(true, forKey: VigilPreferenceKeys.autoRetryAuditBootstrappedFromTrace)
+        } else {
+            self.autoRetryAudit = loadedAutoRetryAudit
+        }
         self.foregroundDeferralMode = Self.readRawEnum(
             from: userDefaults,
             forKey: VigilPreferenceKeys.foregroundDeferralMode,
@@ -1084,11 +1139,10 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.coldCacheAlertEnabled,
             defaultValue: true
         )
-        // 存量用户一次性迁移：默认关闭「卡片显示会话 Token 消耗」与「卡片显示实时示波」，
+        // 存量用户一次性迁移：默认关闭「卡片显示会话 Token 消耗」，
         // 迁移完成后保留用户后续手动开启的偏好。
         if !userDefaults.bool(forKey: VigilPreferenceKeys.migratedCardDisplayOptionalMetricsOffV1) {
             userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
-            userDefaults.set(false, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
             userDefaults.set(true, forKey: VigilPreferenceKeys.migratedCardDisplayOptionalMetricsOffV1)
         }
         self.showSessionTokenUsage = Self.readBool(
@@ -1096,10 +1150,10 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.showSessionTokenUsage,
             defaultValue: false
         )
-        self.showInlinePulseMonitor = Self.readBool(
+        self.contextDisplayMode = Self.readRawEnum(
             from: userDefaults,
-            forKey: VigilPreferenceKeys.showInlinePulseMonitor,
-            defaultValue: false
+            forKey: VigilPreferenceKeys.contextDisplayMode,
+            defaultValue: .ringPercent
         )
         let initialGuardConfigURL = guardConfigURL ?? (Self.isRunningUnderXCTest
             ? nil
@@ -1252,7 +1306,11 @@ public final class PulseStore {
             clearInFlightSources()
             clearInFlightLlmRequests()
             clearInFlightNotifyRequests()
+            clearInFlightCheckpointRequests()
+            clearInFlightHeadlessControlRequests()
+            clearInFlightImmuneFeedbackRequests()
             clearInFlightFlightRollbackRequests()
+            handleBtwOnDisconnect()
             resetCompletionPeekTracking()
             resetRedAlertSoundTracking()
             resetPendingSteeringTracking()
@@ -1274,6 +1332,9 @@ public final class PulseStore {
         presenceTimerTask = nil
         if !activeInlineInputIds.isEmpty {
             activeInlineInputIds.removeAll()
+        }
+        if !activeReadingOverlayIds.isEmpty {
+            activeReadingOverlayIds.removeAll()
         }
         foregroundSuppressedNativeAxIds.removeAll()
         if let frontmostAppObserver {
@@ -1298,7 +1359,11 @@ public final class PulseStore {
         clearInFlightLlmRequests()
         clearInFlightNotifyRequests()
         clearInFlightWorktreeRequests()
+        clearInFlightCheckpointRequests()
+        clearInFlightHeadlessControlRequests()
+        clearInFlightImmuneFeedbackRequests()
         clearInFlightFlightRollbackRequests()
+        handleBtwOnDisconnect()
         backgroundPrehydrationTask?.cancel()
         backgroundPrehydrationTask = nil
         pendingFlightPeerConflict = nil
@@ -1333,6 +1398,12 @@ public final class PulseStore {
     // MARK: - UI intents
 
     public func toggleExpanded() {
+        if !isExpanded {
+            let hasAliveInteractions = pendingInteractions.contains { !$0.isExpired() }
+            if hasAliveInteractions && !isPinned {
+                autoExpandedForInteraction = true
+            }
+        }
         setExpanded(!isExpanded)
     }
 
@@ -1366,6 +1437,9 @@ public final class PulseStore {
         } else {
             if !activeInlineInputIds.isEmpty {
                 activeInlineInputIds.removeAll()
+            }
+            if !activeReadingOverlayIds.isEmpty {
+                activeReadingOverlayIds.removeAll()
             }
             lastAutoExpandAt = nil
             autoExpandedForInteraction = false
@@ -1634,6 +1708,7 @@ public final class PulseStore {
             data: ["action": "set_do_not_disturb", "enabled": enabled ? "true" : "false"]
         )
         isDoNotDisturbEnabled = enabled
+        onDoNotDisturbChanged?(enabled)
         if enabled {
             if isExpanded && !hasMandatoryPendingInteraction {
                 setExpanded(false)
@@ -1831,6 +1906,18 @@ public final class PulseStore {
         }
     }
 
+    public func setReadingOverlayActive(_ active: Bool, id: String) {
+        if active {
+            activeReadingOverlayIds.insert(id)
+        } else {
+            activeReadingOverlayIds.remove(id)
+        }
+    }
+
+    public func isWaveAcknowledged(_ waveId: String) -> Bool {
+        acknowledgedWaveIds.contains(waveId)
+    }
+
     public func setAllowBackgroundTabSwitchApproval(_ enabled: Bool) {
         guard allowBackgroundTabSwitchApproval != enabled else { return }
         AppTraceRecorder.shared.record(
@@ -1878,6 +1965,108 @@ public final class PulseStore {
         )
         autoRetryLimitPreset = preset
         userDefaults.set(preset.rawValue, forKey: VigilPreferenceKeys.autoRetryLimitPreset)
+    }
+
+    public func recordAutoRetryTriggered(
+        sessionId: String?,
+        projectName: String,
+        attempt: Int,
+        maxAttempts: Int,
+        path: AutoRetryExecutionPath,
+        now: Date = Date()
+    ) {
+        autoRetryAudit.recordTriggered(
+            sessionId: sessionId,
+            projectName: projectName,
+            attempt: attempt,
+            maxAttempts: maxAttempts,
+            path: path,
+            now: now
+        )
+        Self.persistAutoRetryAuditSnapshot(autoRetryAudit, to: userDefaults)
+    }
+
+    public func recordAutoRetryRecovered(
+        sessionId: String?,
+        projectName: String,
+        attempts: Int,
+        now: Date = Date()
+    ) {
+        autoRetryAudit.recordRecovered(
+            sessionId: sessionId,
+            projectName: projectName,
+            attempts: attempts,
+            now: now
+        )
+        Self.persistAutoRetryAuditSnapshot(autoRetryAudit, to: userDefaults)
+    }
+
+    public func recordAutoRetryExhausted(
+        sessionId: String?,
+        projectName: String,
+        attempts: Int,
+        maxAttempts: Int,
+        path: AutoRetryExecutionPath,
+        now: Date = Date()
+    ) {
+        autoRetryAudit.recordExhausted(
+            sessionId: sessionId,
+            projectName: projectName,
+            attempts: attempts,
+            maxAttempts: maxAttempts,
+            path: path,
+            now: now
+        )
+        Self.persistAutoRetryAuditSnapshot(autoRetryAudit, to: userDefaults)
+    }
+
+    public func clearAutoRetryAudit() {
+        autoRetryAudit = AutoRetryAuditSnapshot()
+        userDefaults.set(true, forKey: VigilPreferenceKeys.autoRetryAuditBootstrappedFromTrace)
+        Self.persistAutoRetryAuditSnapshot(autoRetryAudit, to: userDefaults)
+        showToast("已清空自动重试审计记录")
+    }
+
+    private static func readAutoRetryAuditSnapshot(from defaults: UserDefaults) -> AutoRetryAuditSnapshot {
+        guard let data = defaults.data(forKey: VigilPreferenceKeys.autoRetryAuditSnapshot),
+              let decoded = try? JSONDecoder().decode(AutoRetryAuditSnapshot.self, from: data)
+        else {
+            return AutoRetryAuditSnapshot()
+        }
+        return decoded
+    }
+
+    private static func persistAutoRetryAuditSnapshot(
+        _ snapshot: AutoRetryAuditSnapshot,
+        to defaults: UserDefaults
+    ) {
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        defaults.set(data, forKey: VigilPreferenceKeys.autoRetryAuditSnapshot)
+    }
+
+    private static func bootstrapAutoRetryAuditFromTraceLogs(
+        defaultMaxAttempts: Int
+    ) -> AutoRetryAuditSnapshot {
+        let logDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Vigil", isDirectory: true)
+        let candidateURLs = [
+            logDir.appendingPathComponent("app-trace.1.jsonl", isDirectory: false),
+            logDir.appendingPathComponent("app-trace.jsonl", isDirectory: false),
+        ]
+        var chunks: [String] = []
+        for url in candidateURLs {
+            guard let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else {
+                continue
+            }
+            chunks.append(text)
+        }
+        guard !chunks.isEmpty else {
+            return AutoRetryAuditSnapshot()
+        }
+        return AutoRetryAuditSnapshot.parseFromTraceJSONLines(
+            chunks.joined(separator: "\n"),
+            defaultMaxAttempts: defaultMaxAttempts
+        )
     }
 
     public func setForegroundDeferralMode(_ mode: ForegroundDeferralMode) {
@@ -2021,14 +2210,14 @@ public final class PulseStore {
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.showSessionTokenUsage)
     }
 
-    public func setShowInlinePulseMonitor(_ enabled: Bool) {
-        guard showInlinePulseMonitor != enabled else { return }
+    public func setContextDisplayMode(_ mode: ContextDisplayMode) {
+        guard contextDisplayMode != mode else { return }
         AppTraceRecorder.shared.record(
             "user_action",
-            data: ["action": "toggle_show_inline_pulse_monitor", "enabled": enabled ? "true" : "false"]
+            data: ["action": "set_context_display_mode", "mode": mode.rawValue]
         )
-        showInlinePulseMonitor = enabled
-        userDefaults.set(enabled, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
+        contextDisplayMode = mode
+        userDefaults.set(mode.rawValue, forKey: VigilPreferenceKeys.contextDisplayMode)
     }
 
     public func isWorkspacePinned(_ workspaceId: String) -> Bool {
@@ -2073,7 +2262,7 @@ public final class PulseStore {
     }
 
     public var clearableCompletedWorkspaceCount: Int {
-        workspaces.filter { !$0.isBusy && !pinnedWorkspaceIds.contains($0.id) }.count
+        displayWorkspaces.filter { !$0.isBusy && !pinnedWorkspaceIds.contains($0.id) }.count
     }
 
     public var hasClearableCompletedWorkspaces: Bool {
@@ -2081,14 +2270,19 @@ public final class PulseStore {
     }
 
     public func clearCompletedWorkspaces() {
-        let clearableCount = clearableCompletedWorkspaceCount
+        let clearableIds = Set(
+            displayWorkspaces
+                .filter { !$0.isBusy && !pinnedWorkspaceIds.contains($0.id) }
+                .map(\.id)
+        )
+        let clearableCount = clearableIds.count
         guard clearableCount > 0 else { return }
         AppTraceRecorder.shared.record(
             "user_action",
             data: ["action": "clear_completed_workspaces", "count": "\(clearableCount)"]
         )
-        rawWorkspaces = rawWorkspaces.filter { $0.isBusy || self.pinnedWorkspaceIds.contains($0.id) }
-        workspaces = workspaces.filter { $0.isBusy || self.pinnedWorkspaceIds.contains($0.id) }
+        rawWorkspaces.removeAll { clearableIds.contains($0.id) }
+        workspaces.removeAll { clearableIds.contains($0.id) }
         let remainingStabilityKeys = Set(workspaces.map(Self.workspaceStabilityKey(for:)))
         stableWorkspaceOrderKeys.removeAll { !remainingStabilityKeys.contains($0) }
 
@@ -2144,7 +2338,7 @@ public final class PulseStore {
         secretGuardEnabled = true
         coldCacheAlertEnabled = true
         showSessionTokenUsage = false
-        showInlinePulseMonitor = false
+        contextDisplayMode = .ringPercent
 
         userDefaults.set(ScreenPlacementMode.followMouse.rawValue, forKey: VigilPreferenceKeys.screenPlacement)
         userDefaults.set(true, forKey: VigilPreferenceKeys.hoverToExpandEnabled)
@@ -2178,7 +2372,7 @@ public final class PulseStore {
         userDefaults.set(true, forKey: VigilPreferenceKeys.secretGuardEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.coldCacheAlertEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
-        userDefaults.set(false, forKey: VigilPreferenceKeys.showInlinePulseMonitor)
+        userDefaults.set(ContextDisplayMode.ringPercent.rawValue, forKey: VigilPreferenceKeys.contextDisplayMode)
         userDefaults.set(true, forKey: VigilWindowPreferenceKeys.hideInFullscreen)
         userDefaults.set(true, forKey: VigilWindowPreferenceKeys.menuBarIconAvoidance)
         writeGuardConfigFile()
@@ -2239,22 +2433,36 @@ public final class PulseStore {
         return owner == .mine
     }
 
-    /// 判断某个外部子单节点是否应当展示：必须存在匹配的本机本人波次，且节点自身归属不为他人/未知。
+    /// 判断某个外部子单节点是否应当展示：
+    /// 1. 明确归属他人/未知的节点始终隐藏；
+    /// 2. 存在匹配的本机本人波次时直接展示；
+    /// 3. 即使历史本地会话已淡出活跃内存，只要子节点自身明确归属本人（`ownership == .mine`）、
+    ///    处于已启动/待验收态（`in_progress` / `in_review` 等 `isInProgress` 且未关单），
+    ///    且父工作区归属本人或已被用户固定，仍保留在父需求子单条中聚合可见。
     public func isIssueNodeFocused(
         _ node: ExternalTaskNode,
         in waves: [WorkWave],
         workspace: WorkspaceSummary? = nil
     ) -> Bool {
-        let hasMatchingMineWave = waves.contains { wave in
-            ExternalTaskWaveMatcher.wave(wave, matches: node) && isWaveFocused(wave, in: workspace)
-        }
-        guard hasMatchingMineWave else {
-            return false
-        }
         if node.ownership == .others || node.ownership == .unknown {
             return false
         }
-        return true
+        let hasMatchingMineWave = waves.contains { wave in
+            ExternalTaskWaveMatcher.wave(wave, matches: node) && isWaveFocused(wave, in: workspace)
+        }
+        if hasMatchingMineWave {
+            return true
+        }
+        guard node.ownership == .mine,
+              node.depth >= 1,
+              node.isInProgress,
+              !node.isCompleted,
+              let workspace else {
+            return false
+        }
+        return pinnedWorkspaceIds.contains(workspace.id)
+            || workspace.ownership == .mine
+            || workspace.externalTaskRequirement?.ownership == .mine
     }
 
     /// 判断工作区是否应当展示：非外部无头工作区始终可见；外部任务工作区若已固定、存在本机待审批或有本人运行波次均可见。
@@ -2923,18 +3131,23 @@ public final class PulseStore {
 
     public var pendingAssetCount: Int { assetCandidates.count }
 
-    /// 项目深度复盘各项目的待审建议总数（与「经验资产库 -> 经验沉淀」首屏待审数保持一致）。
+    /// 项目深度复盘各项目的待审建议总数。
     public var retrospectivePendingItemCount: Int {
         (projectRetrospective?.projects ?? []).reduce(0) { partial, project in
             partial + max(0, project.pendingItemCount)
         }
     }
 
-    /// 侧边栏「经验资产库」角标计数：优先展示项目深度复盘待审总数；为 0 时兼容历史未读零散候选数。
+    /// 规则待审总数 = 自动捕捉实时待审 + 项目深度复盘待审（两者合并，不互相吞掉）。
+    public var totalPendingRuleReviewCount: Int {
+        assetCandidates.count + retrospectivePendingItemCount
+    }
+
+    /// 侧边栏/规则角标计数：合并实时待审候选与项目深度复盘待审；两者均为 0 时兼容历史未读计数。
     public var assetsPendingBadgeCount: Int {
-        let retroPending = retrospectivePendingItemCount
-        if retroPending > 0 {
-            return retroPending
+        let total = totalPendingRuleReviewCount
+        if total > 0 {
+            return total
         }
         return unreadDistillCandidateCount
     }
@@ -2987,10 +3200,6 @@ public final class PulseStore {
             tabs.append(AssetScopeTab(id: activeProject, label: activeProject, count: count))
         }
 
-        if globalCount > 0 {
-            tabs.append(AssetScopeTab(id: "global", label: "全局通用", count: globalCount))
-        }
-
         let remainingProjects = projectCounts
             .filter { $0.key != activeProject && $0.value > 0 }
             .sorted { lhs, rhs in
@@ -3000,6 +3209,10 @@ public final class PulseStore {
 
         for (project, count) in remainingProjects {
             tabs.append(AssetScopeTab(id: project, label: project, count: count))
+        }
+
+        if globalCount > 0 {
+            tabs.append(AssetScopeTab(id: "global", label: "全局通用", count: globalCount))
         }
 
         return tabs
@@ -3210,7 +3423,8 @@ public final class PulseStore {
         liveDistillPrompts: [LiveDistillPrompt]? = nil,
         unreadCandidateCount: Int? = nil,
         unreadCandidateIds: [String]? = nil,
-        distilledObservability: DistilledObservabilitySnapshot? = nil
+        distilledObservability: DistilledObservabilitySnapshot? = nil,
+        totalRejectedCount: Int? = nil
     ) {
         if !distillScanIncludedAi {
             distillScanTimeoutTask?.cancel()
@@ -3242,6 +3456,12 @@ public final class PulseStore {
         }
         if let rejectedCandidates, rejectedAssetCandidates != rejectedCandidates {
             rejectedAssetCandidates = rejectedCandidates
+        }
+        if totalRejectedCount != nil || rejectedCandidates != nil {
+            let nextTotalRejected = max(totalRejectedCount ?? 0, rejectedAssetCandidates.count)
+            if totalRejectedCandidateCount != nextTotalRejected {
+                totalRejectedCandidateCount = nextTotalRejected
+            }
         }
         if let distillPolicy, self.distillPolicy != distillPolicy {
             self.distillPolicy = distillPolicy
@@ -5060,7 +5280,7 @@ public final class PulseStore {
         let secretGuard = secretGuardEnabled
         let coldCacheEnabled = coldCacheAlertEnabled
         let ruleModesDict = immuneRuleModes.toWireDictionary()
-        let ruleModesSignature = "\(immuneRuleModes.shadowLoopBreaker.rawValue),\(immuneRuleModes.shadowUnverifiedStop.rawValue),\(immuneRuleModes.shadowEvidenceTamper.rawValue)"
+        let ruleModesSignature = "\(immuneRuleModes.shadowLoopBreaker.rawValue),\(immuneRuleModes.shadowUnverifiedStop.rawValue),\(immuneRuleModes.shadowEvidenceTamper.rawValue),\(immuneRuleModes.shadowChecklistIncomplete.rawValue)"
         let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(headlessGuardEnabled)|\(interactiveHangEnabled)|\(runawayCommandEnabled)|\(secretGuard)|\(coldCacheEnabled)|\(agyQuestionReplyEnabled)|\(ruleModesSignature)"
         if !force, lastSentRuntimeGuardrailConfigSignature == signature {
             return
@@ -5095,7 +5315,8 @@ public final class PulseStore {
             return ImmuneRuleModeMapDTO(
                 shadowLoopBreaker: defaultLoopBreaker,
                 shadowUnverifiedStop: .shadow,
-                shadowEvidenceTamper: .softBlock
+                shadowEvidenceTamper: .softBlock,
+                shadowChecklistIncomplete: .shadow
             )
         }
 
@@ -5110,7 +5331,8 @@ public final class PulseStore {
         return ImmuneRuleModeMapDTO(
             shadowLoopBreaker: parseMode(GraduatableImmuneRuleId.shadowLoopBreaker.rawValue, fallback: defaultLoopBreaker),
             shadowUnverifiedStop: parseMode(GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue, fallback: .shadow),
-            shadowEvidenceTamper: parseMode(GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .softBlock)
+            shadowEvidenceTamper: parseMode(GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .softBlock),
+            shadowChecklistIncomplete: parseMode(GraduatableImmuneRuleId.shadowChecklistIncomplete.rawValue, fallback: .shadow)
         )
     }
 
@@ -5195,6 +5417,7 @@ public final class PulseStore {
         updatingOtlpToolId = nil
         otlpReceiverUpdateTimeoutTask?.cancel()
         otlpReceiverUpdateTimeoutTask = nil
+        clearInFlightLocalHooksRequests()
     }
 
     private func clearInFlightPlaybooks(forSourceId sourceId: String? = nil) {
@@ -5245,7 +5468,8 @@ public final class PulseStore {
         pattern: String,
         action: String,
         reason: String,
-        enabled: Bool = true
+        enabled: Bool = true,
+        excludeProjects: [String]? = nil
     ) {
         AppTraceRecorder.shared.record(
             "user_action",
@@ -5263,7 +5487,8 @@ public final class PulseStore {
                 pattern: pattern,
                 action: action,
                 reason: reason,
-                enabled: enabled
+                enabled: enabled,
+                excludeProjects: excludeProjects
             )
         )
     }
@@ -5291,7 +5516,8 @@ public final class PulseStore {
         severity: String = "red",
         reason: String,
         fixHint: String? = nil,
-        enabled: Bool = true
+        enabled: Bool = true,
+        excludeProjects: [String]? = nil
     ) {
         AppTraceRecorder.shared.record(
             "user_action",
@@ -5314,7 +5540,8 @@ public final class PulseStore {
                 severity: severity,
                 reason: reason,
                 fixHint: fixHint,
-                enabled: enabled
+                enabled: enabled,
+                excludeProjects: excludeProjects
             )
         )
     }
@@ -5339,7 +5566,8 @@ public final class PulseStore {
         requireVerify: [String],
         label: String,
         verifyHint: String,
-        enabled: Bool = true
+        enabled: Bool = true,
+        excludeProjects: [String]? = nil
     ) {
         AppTraceRecorder.shared.record(
             "user_action",
@@ -5358,7 +5586,8 @@ public final class PulseStore {
                 requireVerify: requireVerify,
                 label: label,
                 verifyHint: verifyHint,
-                enabled: enabled
+                enabled: enabled,
+                excludeProjects: excludeProjects
             )
         )
     }
@@ -5482,12 +5711,19 @@ public final class PulseStore {
         waveId: String,
         checkpointId: String?,
         filePaths: [String]?,
-        reason: String? = nil
+        reason: String? = nil,
+        onResult: ((Bool) -> Void)? = nil
     ) {
         let trimmedWaveId = waveId.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedWaveId.isEmpty, !trimmedCwd.isEmpty else { return }
-        guard !checkpointBusyWaveIds.contains(trimmedWaveId) else { return }
+        guard !trimmedWaveId.isEmpty, !trimmedCwd.isEmpty else {
+            onResult?(false)
+            return
+        }
+        guard !checkpointBusyWaveIds.contains(trimmedWaveId) else {
+            onResult?(false)
+            return
+        }
 
         AppTraceRecorder.shared.record(
             "user_action",
@@ -5499,9 +5735,13 @@ public final class PulseStore {
             ]
         )
 
-        checkpointBusyWaveIds.insert(trimmedWaveId)
-        scheduleCheckpointTimeout(for: trimmedWaveId, timeoutMessage: "回退操作超时，请稍后重试")
         let requestId = UUID().uuidString
+        checkpointBusyWaveIds.insert(trimmedWaveId)
+        checkpointRequestIdByWaveId[trimmedWaveId] = requestId
+        if let onResult {
+            checkpointCallbacksByRequestId[requestId] = onResult
+        }
+        scheduleCheckpointTimeout(for: trimmedWaveId, requestId: requestId, timeoutMessage: "回退操作超时，请稍后重试")
         client.send(
             .rollbackWaveCheckpoint(
                 requestId: requestId,
@@ -5534,9 +5774,10 @@ public final class PulseStore {
             ]
         )
 
-        checkpointBusyWaveIds.insert(trimmedWaveId)
-        scheduleCheckpointTimeout(for: trimmedWaveId, timeoutMessage: "撤销回滚超时，请稍后重试")
         let requestId = UUID().uuidString
+        checkpointBusyWaveIds.insert(trimmedWaveId)
+        checkpointRequestIdByWaveId[trimmedWaveId] = requestId
+        scheduleCheckpointTimeout(for: trimmedWaveId, requestId: requestId, timeoutMessage: "撤销回滚超时，请稍后重试")
         client.send(
             .undoWaveRollback(
                 requestId: requestId,
@@ -5547,15 +5788,34 @@ public final class PulseStore {
         )
     }
 
-    private func scheduleCheckpointTimeout(for waveId: String, timeoutMessage: String) {
+    private func scheduleCheckpointTimeout(for waveId: String, requestId: String, timeoutMessage: String) {
         checkpointTimeoutTasks[waveId]?.cancel()
         checkpointTimeoutTasks[waveId] = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 30_000_000_000)
             guard !Task.isCancelled, let self else { return }
+            if self.checkpointRequestIdByWaveId[waveId] == requestId {
+                self.checkpointRequestIdByWaveId.removeValue(forKey: waveId)
+            }
+            let callback = self.checkpointCallbacksByRequestId.removeValue(forKey: requestId)
             if self.checkpointBusyWaveIds.remove(waveId) != nil {
                 self.showToast(timeoutMessage)
             }
             self.checkpointTimeoutTasks.removeValue(forKey: waveId)
+            callback?(false)
+        }
+    }
+
+    private func clearInFlightCheckpointRequests() {
+        for task in checkpointTimeoutTasks.values {
+            task.cancel()
+        }
+        checkpointTimeoutTasks.removeAll()
+        let callbacks = Array(checkpointCallbacksByRequestId.values)
+        checkpointCallbacksByRequestId.removeAll()
+        checkpointRequestIdByWaveId.removeAll()
+        checkpointBusyWaveIds.removeAll()
+        for callback in callbacks {
+            callback(false)
         }
     }
 
@@ -5816,17 +6076,25 @@ public final class PulseStore {
         sessionId: String?,
         mode: HeadlessSteeringMode,
         message: String,
-        attachments: [String] = []
+        attachments: [String] = [],
+        suppressOptimisticToast: Bool = false,
+        onResult: ((Bool) -> Void)? = nil
     ) {
         let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedMessage = message.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedAttachments = Self.normalizedImageAttachments(attachments)
-        guard !trimmedCwd.isEmpty, (!trimmedMessage.isEmpty || !normalizedAttachments.isEmpty) else { return }
+        guard !trimmedCwd.isEmpty, (!trimmedMessage.isEmpty || !normalizedAttachments.isEmpty) else {
+            onResult?(false)
+            return
+        }
 
         let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSessionId = (trimmedSessionId?.isEmpty == false) ? trimmedSessionId : nil
         let busyKey = Self.steeringBusyKey(cwd: trimmedCwd, sessionId: resolvedSessionId)
-        guard !steeringBusyKeys.contains(busyKey) else { return }
+        guard !steeringBusyKeys.contains(busyKey) else {
+            onResult?(false)
+            return
+        }
 
         let requestId = UUID().uuidString
         let resolvedMessage = trimmedMessage.isEmpty ? "（见附图）" : trimmedMessage
@@ -5852,15 +6120,20 @@ public final class PulseStore {
         headlessControlBusyCwds.insert(trimmedCwd)
         headlessControlBusyKeyByRequestId[requestId] = busyKey
         headlessControlCwdByRequestId[requestId] = trimmedCwd
+        if let onResult {
+            headlessControlCallbacksByRequestId[requestId] = onResult
+        }
         if !normalizedAttachments.isEmpty {
             headlessSteerAttachmentMetaByRequestId[requestId] = (
                 attachmentCount: normalizedAttachments.count,
                 isImageOnly: trimmedMessage.isEmpty
             )
-            if trimmedMessage.isEmpty {
-                showToast("已排队 \(normalizedAttachments.count) 张图片")
-            } else {
-                showToast("已排队（含 \(normalizedAttachments.count) 张图片）")
+            if !suppressOptimisticToast {
+                if trimmedMessage.isEmpty {
+                    showToast("已排队 \(normalizedAttachments.count) 张图片")
+                } else {
+                    showToast("已排队（含 \(normalizedAttachments.count) 张图片）")
+                }
             }
         }
         scheduleHeadlessControlTimeout(
@@ -5932,7 +6205,8 @@ public final class PulseStore {
         content: String,
         attachments: [String] = [],
         wave: WorkWave? = nil,
-        workspace: WorkspaceSummary? = nil
+        workspace: WorkspaceSummary? = nil,
+        onResult: ((Bool) -> Void)? = nil
     ) {
         let explicitProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedProvider: String = {
@@ -5952,10 +6226,16 @@ public final class PulseStore {
         let normalizedAttachments = Self.normalizedImageAttachments(attachments)
         let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCwd = (trimmedCwd?.isEmpty == false) ? trimmedCwd : nil
-        guard !trimmedIssueId.isEmpty, (!trimmedContent.isEmpty || !normalizedAttachments.isEmpty) else { return }
+        guard !trimmedIssueId.isEmpty, (!trimmedContent.isEmpty || !normalizedAttachments.isEmpty) else {
+            onResult?(false)
+            return
+        }
 
         let busyKey = resolvedCwd ?? trimmedIssueId
-        guard !headlessControlBusyCwds.contains(busyKey) else { return }
+        guard !headlessControlBusyCwds.contains(busyKey) else {
+            onResult?(false)
+            return
+        }
 
         let requestId = UUID().uuidString
         AppTraceRecorder.shared.record(
@@ -5971,6 +6251,9 @@ public final class PulseStore {
         headlessControlBusyCwds.insert(busyKey)
         headlessControlBusyKeyByRequestId[requestId] = busyKey
         headlessControlCwdByRequestId[requestId] = busyKey
+        if let onResult {
+            headlessControlCallbacksByRequestId[requestId] = onResult
+        }
         scheduleHeadlessControlTimeout(
             for: busyKey,
             cwd: busyKey,
@@ -6002,6 +6285,7 @@ public final class PulseStore {
             self.headlessControlBusyKeyByRequestId.removeValue(forKey: requestId)
             self.headlessControlCwdByRequestId.removeValue(forKey: requestId)
             self.headlessSteerAttachmentMetaByRequestId.removeValue(forKey: requestId)
+            let callback = self.headlessControlCallbacksByRequestId.removeValue(forKey: requestId)
             let removedSteering = self.steeringBusyKeys.remove(key) != nil
             let removedLegacy = self.headlessControlBusyCwds.contains(cwd)
             self.releaseLegacyHeadlessBusyCwdIfIdle(cwd)
@@ -6009,6 +6293,24 @@ public final class PulseStore {
                 self.showToast(timeoutMessage)
             }
             self.headlessControlTimeoutTasks.removeValue(forKey: key)
+            callback?(false)
+        }
+    }
+
+    private func clearInFlightHeadlessControlRequests() {
+        for task in headlessControlTimeoutTasks.values {
+            task.cancel()
+        }
+        headlessControlTimeoutTasks.removeAll()
+        let callbacks = Array(headlessControlCallbacksByRequestId.values)
+        headlessControlCallbacksByRequestId.removeAll()
+        headlessControlBusyKeyByRequestId.removeAll()
+        headlessControlCwdByRequestId.removeAll()
+        headlessSteerAttachmentMetaByRequestId.removeAll()
+        steeringBusyKeys.removeAll()
+        headlessControlBusyCwds.removeAll()
+        for callback in callbacks {
+            callback(false)
         }
     }
 
@@ -6817,6 +7119,9 @@ public final class PulseStore {
             lastSentFocusSignature = nil
             lastSentFocusAt = nil
             lastSentWorkspaceDisplayConfigSignature = nil
+            clearInFlightCheckpointRequests()
+            clearInFlightHeadlessControlRequests()
+            clearInFlightImmuneFeedbackRequests()
         }
         axApprovalBridge?.skipLiveAXTreeScanForTesting = true
         syncAxApprovalBridgePolling()
@@ -7455,6 +7760,7 @@ public final class PulseStore {
             unreadCandidateCount,
             unreadCandidateIds,
             distilledObservability,
+            totalRejectedCount,
             _
         ):
             applyAssetCandidatesUpdate(
@@ -7468,7 +7774,8 @@ public final class PulseStore {
                 liveDistillPrompts: liveDistillPrompts,
                 unreadCandidateCount: unreadCandidateCount,
                 unreadCandidateIds: unreadCandidateIds,
-                distilledObservability: distilledObservability
+                distilledObservability: distilledObservability,
+                totalRejectedCount: totalRejectedCount
             )
 
         case let .assetAiReviewResult(candidateId, ok, review, error, _):
@@ -7551,9 +7858,40 @@ public final class PulseStore {
                 }
             }
 
-        case let .immuneTraceFeedbackResult(_, ok, traceId, feedback, message):
+        case let .checklistWaiveResult(_, ok, _, _, message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ok {
+                showToast(trimmed.isEmpty ? "已忽略未完计划提醒 ✓" : trimmed)
+            } else if !trimmed.isEmpty {
+                showToast(trimmed)
+            }
+
+        case let .btwAskChunk(requestId, waveId, seq, delta):
+            handleBtwAskChunk(requestId: requestId, waveId: waveId, seq: seq, delta: delta)
+
+        case let .btwAskResult(result):
+            handleBtwAskResult(result)
+
+        case let .immuneTraceFeedbackResult(requestId, ok, traceId, feedback, message):
             let trimmedId = traceId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedId.isEmpty else { break }
+            var removedMeta: (traceId: String, previousValue: String)? = nil
+            if let requestId {
+                immuneFeedbackTimeoutTasksByRequestId.removeValue(forKey: requestId)?.cancel()
+                removedMeta = immuneFeedbackRequestMetaByRequestId.removeValue(forKey: requestId)
+            }
+            if removedMeta == nil {
+                let matchingReqIds = immuneFeedbackRequestMetaByRequestId
+                    .filter { $0.value.traceId == trimmedId }
+                    .map(\.key)
+                for matchedReqId in matchingReqIds {
+                    immuneFeedbackTimeoutTasksByRequestId.removeValue(forKey: matchedReqId)?.cancel()
+                    if let meta = immuneFeedbackRequestMetaByRequestId.removeValue(forKey: matchedReqId),
+                       removedMeta == nil {
+                        removedMeta = meta
+                    }
+                }
+            }
             if ok {
                 previousImmuneFeedbackById.removeValue(forKey: trimmedId)
                 immuneTraceFeedbackById[trimmedId] = feedback
@@ -7580,7 +7918,8 @@ public final class PulseStore {
                     feedback: ImmuneUserFeedback(rawValue: feedback)
                 )
             } else {
-                if let previous = previousImmuneFeedbackById.removeValue(forKey: trimmedId) {
+                let fallbackPrevious = previousImmuneFeedbackById.removeValue(forKey: trimmedId)
+                if let previous = removedMeta?.previousValue ?? fallbackPrevious {
                     immuneTraceFeedbackById[trimmedId] = previous
                 } else {
                     immuneTraceFeedbackById.removeValue(forKey: trimmedId)
@@ -7596,6 +7935,14 @@ public final class PulseStore {
         case let .waveCheckpointResult(result):
             checkpointTimeoutTasks.removeValue(forKey: result.waveId)?.cancel()
             checkpointBusyWaveIds.remove(result.waveId)
+            var checkpointCallback = checkpointCallbacksByRequestId.removeValue(forKey: result.requestId)
+            if let mappedReqId = checkpointRequestIdByWaveId[result.waveId],
+               mappedReqId == result.requestId {
+                checkpointRequestIdByWaveId.removeValue(forKey: result.waveId)
+            } else if checkpointCallback == nil,
+                      let fallbackReqId = checkpointRequestIdByWaveId.removeValue(forKey: result.waveId) {
+                checkpointCallback = checkpointCallbacksByRequestId.removeValue(forKey: fallbackReqId)
+            }
             if result.ok {
                 let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                 let fallback = result.action == "undo" ? "已撤销回滚" : "已回退本轮改动"
@@ -7611,11 +7958,13 @@ public final class PulseStore {
                     showToast("\(prefix)：\(detail)")
                 }
             }
+            checkpointCallback?(result.ok)
             refreshSnapshot()
 
         case let .headlessControlResult(result):
             let trackedKey = headlessControlBusyKeyByRequestId.removeValue(forKey: result.requestId)
             let trackedCwd = headlessControlCwdByRequestId.removeValue(forKey: result.requestId)
+            let headlessCallback = headlessControlCallbacksByRequestId.removeValue(forKey: result.requestId)
             let attachmentMeta = headlessSteerAttachmentMetaByRequestId.removeValue(forKey: result.requestId)
             let trimmedCwd = result.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
             if let trackedKey {
@@ -7690,6 +8039,7 @@ public final class PulseStore {
                 let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
                 showToast("操作失败：\(detail.isEmpty ? "未知错误" : detail)")
             }
+            headlessCallback?(result.ok)
             refreshSnapshot()
 
         case let .notifyConfigSnapshot(requestId, config, presenceState, error):
@@ -8014,6 +8364,12 @@ public final class PulseStore {
         case let .otlpReceiverStatus(status, _):
             applyOtlpReceiverStatus(status)
 
+        case let .localHooksUpdate(snapshot, _):
+            applyLocalHooksUpdate(snapshot)
+
+        case let .localHooksMutateResult(result, _):
+            applyLocalHooksMutateResult(result)
+
         case let .ack(requestType, ok, detail, _):
             let trimmedDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             switch requestType {
@@ -8052,7 +8408,7 @@ public final class PulseStore {
             case "distill_disable_asset":
                 inFlightDisableAssetIds.removeAll()
                 let msg = trimmedDetail.isEmpty
-                    ? (ok ? "已停用并移回「经验提取」待审列表，可随时重新启用" : "停用失败，请重试")
+                    ? (ok ? "已停用并退回「待审建议」，可随时重新启用" : "停用失败，请重试")
                     : trimmedDetail
                 showToast(msg)
                 showDistillObservabilityNotice(msg, ok: ok, showJumpToExperience: ok)
@@ -8190,6 +8546,24 @@ public final class PulseStore {
                 if !ok {
                     let msg = trimmedDetail.isEmpty ? "OTLP 接收器配置更新失败，请稍后重试" : trimmedDetail
                     otlpReceiverError = msg
+                    showToast(msg)
+                }
+            case "local_hooks_refresh":
+                isLocalHooksLoading = false
+                localHooksRefreshTimeoutTask?.cancel()
+                localHooksRefreshTimeoutTask = nil
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "扫描本机 Hook 配置失败，请稍后重试" : trimmedDetail
+                    localHooksFeedbackMessage = msg
+                    localHooksFeedbackIsError = true
+                    showToast(msg)
+                }
+            case "local_hooks_mutate":
+                if !ok {
+                    clearInFlightLocalHookMutations()
+                    let msg = trimmedDetail.isEmpty ? "Hook 操作失败，请稍后重试" : trimmedDetail
+                    localHooksFeedbackMessage = msg
+                    localHooksFeedbackIsError = true
                     showToast(msg)
                 }
             default:
@@ -9310,10 +9684,16 @@ public final class PulseStore {
         dismissCompletionPeek()
     }
 
-    public func acknowledgeCompletedWave() {
+    public func acknowledgeCompletedWave(waveId: String? = nil) {
+        if let trimmedWaveId = waveId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedWaveId.isEmpty {
+            acknowledgedWaveIds.insert(trimmedWaveId)
+        }
         dismissCompletionPeek()
         if !isPinned && !hasMandatoryPendingInteraction {
             setExpanded(false)
+        } else if isPinned {
+            showToast("已标为已阅")
         }
     }
 
@@ -9351,7 +9731,7 @@ public final class PulseStore {
     }
 
     private var currentRemainingBusyCount: Int {
-        let busyWorkspaceFloor = workspaces.reduce(0) { count, ws in
+        let busyWorkspaceFloor = displayWorkspaces.reduce(0) { count, ws in
             (ws.isBusy || ws.waves.contains(where: \.isRunning)) ? count + 1 : count
         }
         return max(activeWorkerCount, busyWorkspaceFloor)
@@ -10079,6 +10459,41 @@ public final class PulseStore {
         client.send(.immuneTraceGet(requestId: requestId, traceId: trimmed))
     }
 
+    public func waiveChecklist(
+        sessionId: String,
+        waveId: String? = nil,
+        itemIds: [String]? = nil,
+        waiveAll: Bool = false,
+        note: String? = nil
+    ) {
+        let trimmedSession = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSession.isEmpty else { return }
+        let cleanedItemIds = itemIds?
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard waiveAll || (cleanedItemIds?.isEmpty == false) else { return }
+
+        let requestId = UUID().uuidString
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "checklist_waive",
+                "sessionId": trimmedSession,
+                "waiveAll": waiveAll ? "true" : "false",
+                "requestId": requestId,
+            ]
+        )
+        client.send(.checklistWaive(
+            requestId: requestId,
+            sessionId: trimmedSession,
+            waveId: waveId,
+            itemIds: cleanedItemIds,
+            waiveAll: waiveAll,
+            note: note
+        ))
+        showToast("已忽略未完计划提醒 ✓")
+    }
+
     public func submitImmuneTraceFeedback(
         traceId: String,
         feedback: String,
@@ -10090,16 +10505,19 @@ public final class PulseStore {
         let trimmedFeedback = feedback.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty, !trimmedFeedback.isEmpty else { return }
 
+        let previousValue = immuneTraceFeedbackById[trimmedId]
+            ?? immuneTraceDetails[trimmedId]?.userFeedback
+            ?? "none"
         if previousImmuneFeedbackById[trimmedId] == nil {
-            previousImmuneFeedbackById[trimmedId] = immuneTraceFeedbackById[trimmedId]
-                ?? immuneTraceDetails[trimmedId]?.userFeedback
-                ?? "none"
+            previousImmuneFeedbackById[trimmedId] = previousValue
         }
         immuneTraceFeedbackById[trimmedId] = trimmedFeedback
 
         let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedNote = (trimmedNote?.isEmpty == false) ? trimmedNote : nil
         let requestId = UUID().uuidString
+        immuneFeedbackRequestMetaByRequestId[requestId] = (traceId: trimmedId, previousValue: previousValue)
+        scheduleImmuneFeedbackTimeout(requestId: requestId, traceId: trimmedId)
         AppTraceRecorder.shared.record(
             "user_action",
             data: [
@@ -10586,6 +11004,97 @@ public final class PulseStore {
                 self.otlpReceiverError = "OTLP 接收器配置同步超时，请稍后重试"
             }
         }
+    }
+
+    // MARK: - 全本机 Hook 盘点与冲突治理
+
+    public func refreshLocalHooks() {
+        guard isConnected else { return }
+        isLocalHooksLoading = true
+        localHooksRefreshTimeoutTask?.cancel()
+        localHooksRefreshTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.isLocalHooksLoading {
+                self.isLocalHooksLoading = false
+                self.localHooksRefreshTimeoutTask = nil
+            }
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "local_hooks_refresh"]
+        )
+        client.send(.localHooksRefresh)
+    }
+
+    public func mutateLocalHook(hookId: String, action: LocalHookMutationAction) {
+        let trimmedId = hookId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty, !inFlightLocalHookIds.contains(trimmedId) else { return }
+        inFlightLocalHookIds.insert(trimmedId)
+        localHooksFeedbackMessage = nil
+        localHooksFeedbackIsError = false
+        localHooksMutateTimeoutTasks[trimmedId]?.cancel()
+        localHooksMutateTimeoutTasks[trimmedId] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.inFlightLocalHookIds.remove(trimmedId) != nil {
+                self.localHooksMutateTimeoutTasks.removeValue(forKey: trimmedId)
+                self.localHooksFeedbackMessage = "Hook 操作响应超时，请稍后重试"
+                self.localHooksFeedbackIsError = true
+            }
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "local_hooks_mutate",
+                "hookId": trimmedId,
+                "mutationAction": action.rawValue,
+            ]
+        )
+        client.send(.localHooksMutate(hookId: trimmedId, action: action))
+    }
+
+    public func dismissLocalHooksFeedback() {
+        localHooksFeedbackMessage = nil
+        localHooksFeedbackIsError = false
+    }
+
+    public func applyLocalHooksUpdateForTesting(_ snapshot: LocalHooksSnapshot) {
+        applyLocalHooksUpdate(snapshot)
+    }
+
+    private func applyLocalHooksUpdate(_ snapshot: LocalHooksSnapshot) {
+        localHooksSnapshot = snapshot
+        isLocalHooksLoading = false
+        localHooksRefreshTimeoutTask?.cancel()
+        localHooksRefreshTimeoutTask = nil
+    }
+
+    private func applyLocalHooksMutateResult(_ result: LocalHookMutationResult) {
+        inFlightLocalHookIds.remove(result.hookId)
+        localHooksMutateTimeoutTasks.removeValue(forKey: result.hookId)?.cancel()
+        localHooksSnapshot = result.snapshot
+        isLocalHooksLoading = false
+        localHooksRefreshTimeoutTask?.cancel()
+        localHooksRefreshTimeoutTask = nil
+        let trimmed = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        localHooksFeedbackMessage = trimmed.isEmpty ? nil : trimmed
+        localHooksFeedbackIsError = !result.ok
+    }
+
+    private func clearInFlightLocalHookMutations() {
+        inFlightLocalHookIds.removeAll()
+        for task in localHooksMutateTimeoutTasks.values {
+            task.cancel()
+        }
+        localHooksMutateTimeoutTasks.removeAll()
+    }
+
+    private func clearInFlightLocalHooksRequests() {
+        isLocalHooksLoading = false
+        localHooksRefreshTimeoutTask?.cancel()
+        localHooksRefreshTimeoutTask = nil
+        clearInFlightLocalHookMutations()
     }
 
     private func reconcileHygieneSessionAuditFeedback(traceId: String, feedback: ImmuneUserFeedback) {
@@ -11137,6 +11646,40 @@ public final class PulseStore {
         }
     }
 
+    private func scheduleImmuneFeedbackTimeout(requestId: String, traceId: String) {
+        immuneFeedbackTimeoutTasksByRequestId[requestId]?.cancel()
+        immuneFeedbackTimeoutTasksByRequestId[requestId] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.immuneFeedbackTimeoutTasksByRequestId.removeValue(forKey: requestId)
+            guard let meta = self.immuneFeedbackRequestMetaByRequestId.removeValue(forKey: requestId) else {
+                return
+            }
+            let hasNewerInFlight = self.immuneFeedbackRequestMetaByRequestId.values.contains { $0.traceId == traceId }
+            if !hasNewerInFlight {
+                self.previousImmuneFeedbackById.removeValue(forKey: traceId)
+                self.immuneTraceFeedbackById[traceId] = meta.previousValue
+                self.showToast("反馈提交超时，已恢复原状态")
+            }
+        }
+    }
+
+    private func clearInFlightImmuneFeedbackRequests() {
+        for task in immuneFeedbackTimeoutTasksByRequestId.values {
+            task.cancel()
+        }
+        immuneFeedbackTimeoutTasksByRequestId.removeAll()
+        let pendingMeta = Array(immuneFeedbackRequestMetaByRequestId.values)
+        immuneFeedbackRequestMetaByRequestId.removeAll()
+        for meta in pendingMeta {
+            if let previous = previousImmuneFeedbackById.removeValue(forKey: meta.traceId) {
+                immuneTraceFeedbackById[meta.traceId] = previous
+            } else {
+                immuneTraceFeedbackById[meta.traceId] = meta.previousValue
+            }
+        }
+    }
+
     private func clearInFlightFlightRollbackRequests() {
         for task in flightRollbackTimeoutTasks.values {
             task.cancel()
@@ -11148,6 +11691,301 @@ public final class PulseStore {
         flightBusyAnchorIds.removeAll()
         flightDiffPreviewTimeoutTask?.cancel()
         flightDiffPreviewTimeoutTask = nil
+    }
+
+    // MARK: - Side-Channel /btw Ask
+
+    public func btwSession(for waveId: String) -> BtwWaveSessionState? {
+        let trimmed = waveId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return btwSessionsByWaveId[trimmed]
+    }
+
+    public func submitBtwAsk(waveId: String, sessionId: String, question: String) {
+        let trimmedWaveId = waveId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWaveId.isEmpty else { return }
+
+        let existing = btwSessionsByWaveId[trimmedWaveId]
+        let priorTurns = Array((existing?.turns ?? []).suffix(Self.maxBtwHistoryTurns))
+        let trimmedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !trimmedQuestion.isEmpty else {
+            let state = BtwWaveSessionState(
+                waveId: trimmedWaveId,
+                activeRequestId: nil,
+                phase: .failed,
+                currentQuestion: "",
+                streamingAnswer: "",
+                lastSeq: 0,
+                turns: priorTurns,
+                errorCode: "empty_question",
+                userMessage: "请输入你想确认的问题"
+            )
+            storeBtwSession(state)
+            return
+        }
+
+        if let oldReqId = existing?.activeRequestId, existing?.isInFlight == true {
+            btwTimeoutTasksByWaveId.removeValue(forKey: trimmedWaveId)?.cancel()
+            client.send(.btwAskCancel(requestId: oldReqId, waveId: trimmedWaveId))
+        }
+
+        guard isConnected else {
+            let state = BtwWaveSessionState(
+                waveId: trimmedWaveId,
+                activeRequestId: nil,
+                phase: .failed,
+                currentQuestion: trimmedQuestion,
+                streamingAnswer: "",
+                lastSeq: 0,
+                turns: priorTurns,
+                errorCode: "network_error",
+                userMessage: "守护进程未连接，请稍后重试"
+            )
+            storeBtwSession(state)
+            setReadingOverlayActive(false, id: Self.btwReadingOverlayId(for: trimmedWaveId))
+            return
+        }
+
+        let requestId = "btw-\(UUID().uuidString.prefix(12))"
+        let state = BtwWaveSessionState(
+            waveId: trimmedWaveId,
+            activeRequestId: requestId,
+            phase: .asking,
+            currentQuestion: trimmedQuestion,
+            streamingAnswer: "",
+            lastSeq: 0,
+            turns: priorTurns
+        )
+        storeBtwSession(state)
+        setReadingOverlayActive(true, id: Self.btwReadingOverlayId(for: trimmedWaveId))
+        scheduleBtwAskTimeout(waveId: trimmedWaveId, requestId: requestId)
+
+        let historyPayload: [BtwEphemeralTurnDTO]? = priorTurns.isEmpty ? nil : priorTurns
+        client.send(.btwAsk(
+            requestId: requestId,
+            waveId: trimmedWaveId,
+            sessionId: trimmedSessionId,
+            question: trimmedQuestion,
+            history: historyPayload
+        ))
+    }
+
+    public func cancelBtwAsk(waveId: String) {
+        let trimmedWaveId = waveId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWaveId.isEmpty else { return }
+
+        btwTimeoutTasksByWaveId.removeValue(forKey: trimmedWaveId)?.cancel()
+        guard var state = btwSessionsByWaveId[trimmedWaveId] else { return }
+
+        let wasInFlight = state.isInFlight
+        if wasInFlight, let activeRequestId = state.activeRequestId {
+            client.send(.btwAskCancel(requestId: activeRequestId, waveId: trimmedWaveId))
+        }
+        state.activeRequestId = nil
+
+        if wasInFlight {
+            setReadingOverlayActive(false, id: Self.btwReadingOverlayId(for: trimmedWaveId))
+            if !state.streamingAnswer.isEmpty {
+                state.phase = .done
+                state.errorCode = "cancelled"
+                state.userMessage = "已停止生成"
+                storeBtwSession(state)
+            } else if !state.turns.isEmpty {
+                state.phase = .done
+                state.currentQuestion = state.turns.last?.question ?? ""
+                state.errorCode = nil
+                state.userMessage = nil
+                storeBtwSession(state)
+            } else {
+                btwSessionsByWaveId.removeValue(forKey: trimmedWaveId)
+                btwSessionOrder.removeAll { $0 == trimmedWaveId }
+            }
+        } else {
+            setReadingOverlayActive(false, id: Self.btwReadingOverlayId(for: trimmedWaveId))
+            storeBtwSession(state)
+        }
+    }
+
+    public func dismissBtwSession(waveId: String) {
+        let trimmedWaveId = waveId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedWaveId.isEmpty else { return }
+
+        btwTimeoutTasksByWaveId.removeValue(forKey: trimmedWaveId)?.cancel()
+        if let state = btwSessionsByWaveId.removeValue(forKey: trimmedWaveId),
+           state.isInFlight,
+           let activeRequestId = state.activeRequestId {
+            client.send(.btwAskCancel(requestId: activeRequestId, waveId: trimmedWaveId))
+        }
+        btwSessionOrder.removeAll { $0 == trimmedWaveId }
+        setReadingOverlayActive(false, id: Self.btwReadingOverlayId(for: trimmedWaveId))
+        setInlineInputActive(id: Self.btwInlineInputId(for: trimmedWaveId), active: false)
+    }
+
+    public func openModelsSettingsForBtw() {
+        requestOpenSettings(tab: .toolsAndRuntime, dataSourcesSubtab: .models)
+    }
+
+    private func handleBtwAskChunk(requestId: String, waveId: String, seq: Int, delta: String) {
+        guard var state = btwSessionsByWaveId[waveId],
+              state.activeRequestId == requestId,
+              seq > state.lastSeq else {
+            return
+        }
+        state.lastSeq = seq
+        state.streamingAnswer += delta
+        state.phase = .streaming
+        btwSessionsByWaveId[waveId] = state
+    }
+
+    private func handleBtwAskResult(_ result: BtwAskResultDTO) {
+        guard var state = btwSessionsByWaveId[result.waveId],
+              state.activeRequestId == result.requestId else {
+            return
+        }
+        btwTimeoutTasksByWaveId.removeValue(forKey: result.waveId)?.cancel()
+        state.activeRequestId = nil
+        setReadingOverlayActive(false, id: Self.btwReadingOverlayId(for: result.waveId))
+
+        if result.ok {
+            let finalAnswer = result.answer ?? state.streamingAnswer
+            state.streamingAnswer = finalAnswer
+            let turn = BtwEphemeralTurnDTO(
+                question: state.currentQuestion,
+                answer: finalAnswer,
+                createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                modelLabel: result.modelLabel
+            )
+            var nextTurns = state.turns
+            nextTurns.append(turn)
+            state.turns = Array(nextTurns.suffix(Self.maxBtwHistoryTurns))
+            state.phase = .done
+            state.modelLabel = result.modelLabel
+            state.source = result.source
+            state.latencyMs = result.latencyMs
+            state.usage = result.usage
+            state.redactedCount = result.redactedCount ?? 0
+            state.errorCode = nil
+            state.userMessage = nil
+            state.fallbackPrompt = nil
+            storeBtwSession(state)
+            return
+        }
+
+        if result.errorCode == "no_credentials" || result.errorCode == "llm_disabled_by_policy" {
+            state.phase = .fallback
+            state.errorCode = result.errorCode
+            state.userMessage = result.userMessage ?? Self.defaultBtwUserMessage(for: result.errorCode)
+            state.fallbackPrompt = result.fallbackPrompt
+            state.redactedCount = result.redactedCount ?? 0
+            storeBtwSession(state)
+            return
+        }
+
+        if result.errorCode == "cancelled" {
+            if state.turns.isEmpty && state.streamingAnswer.isEmpty {
+                btwSessionsByWaveId.removeValue(forKey: result.waveId)
+                btwSessionOrder.removeAll { $0 == result.waveId }
+            } else {
+                state.phase = .done
+                state.errorCode = "cancelled"
+                state.userMessage = nil
+                storeBtwSession(state)
+            }
+            return
+        }
+
+        state.phase = .failed
+        state.errorCode = result.errorCode
+        state.userMessage = result.userMessage ?? Self.defaultBtwUserMessage(for: result.errorCode)
+        state.fallbackPrompt = result.fallbackPrompt
+        state.redactedCount = result.redactedCount ?? state.redactedCount
+        storeBtwSession(state)
+    }
+
+    private func scheduleBtwAskTimeout(waveId: String, requestId: String) {
+        btwTimeoutTasksByWaveId.removeValue(forKey: waveId)?.cancel()
+        btwTimeoutTasksByWaveId[waveId] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.btwAskTimeoutNanoseconds)
+            guard let self, !Task.isCancelled else { return }
+            self.btwTimeoutTasksByWaveId.removeValue(forKey: waveId)
+            guard var state = self.btwSessionsByWaveId[waveId],
+                  state.activeRequestId == requestId,
+                  state.isInFlight else {
+                return
+            }
+            state.activeRequestId = nil
+            state.phase = .failed
+            state.errorCode = "timeout"
+            state.userMessage = "回答超时（35s），可缩短问题或重试"
+            self.btwSessionsByWaveId[waveId] = state
+            self.setReadingOverlayActive(false, id: Self.btwReadingOverlayId(for: waveId))
+        }
+    }
+
+    private func handleBtwOnDisconnect() {
+        for task in btwTimeoutTasksByWaveId.values {
+            task.cancel()
+        }
+        btwTimeoutTasksByWaveId.removeAll()
+        for (waveId, var state) in btwSessionsByWaveId where state.isInFlight {
+            state.activeRequestId = nil
+            state.phase = .failed
+            state.errorCode = "network_error"
+            state.userMessage = "守护进程连接已断开，请稍后重试"
+            btwSessionsByWaveId[waveId] = state
+            setReadingOverlayActive(false, id: Self.btwReadingOverlayId(for: waveId))
+        }
+    }
+
+    private func storeBtwSession(_ state: BtwWaveSessionState) {
+        btwSessionOrder.removeAll { $0 == state.waveId }
+        btwSessionOrder.append(state.waveId)
+        btwSessionsByWaveId[state.waveId] = state
+
+        while btwSessionsByWaveId.count > Self.maxCachedBtwSessions {
+            let evictIndex = btwSessionOrder.firstIndex { candidate in
+                candidate != state.waveId && btwSessionsByWaveId[candidate]?.isInFlight != true
+            } ?? btwSessionOrder.firstIndex { $0 != state.waveId }
+            guard let evictIndex else { break }
+            let evictedWaveId = btwSessionOrder.remove(at: evictIndex)
+            btwTimeoutTasksByWaveId.removeValue(forKey: evictedWaveId)?.cancel()
+            btwSessionsByWaveId.removeValue(forKey: evictedWaveId)
+            setReadingOverlayActive(false, id: Self.btwReadingOverlayId(for: evictedWaveId))
+            setInlineInputActive(id: Self.btwInlineInputId(for: evictedWaveId), active: false)
+        }
+    }
+
+    private static func btwReadingOverlayId(for waveId: String) -> String {
+        "btw-\(waveId)"
+    }
+
+    private static func btwInlineInputId(for waveId: String) -> String {
+        "btw-input-\(waveId)"
+    }
+
+    private static func defaultBtwUserMessage(for errorCode: String?) -> String {
+        switch errorCode {
+        case "no_credentials":
+            return "未检测到可用模型凭证，已打包当前波次上下文"
+        case "llm_disabled_by_policy":
+            return "外部模型开关已关闭，开启后可直接旁路提问"
+        case "auth_failed":
+            return "模型凭证鉴权失败，请检查 Key 或代理配置"
+        case "quota_or_upstream":
+            return "模型服务暂时不可用或额度不足，请稍后重试"
+        case "timeout":
+            return "回答超时（30s），可缩短问题或重试"
+        case "rate_limited":
+            return "提问过于频繁，请稍等几秒再试"
+        case "wave_not_found":
+            return "当前波次上下文已归档或不存在"
+        case "empty_question":
+            return "请输入你想确认的问题"
+        default:
+            return "旁路问答请求失败，请稍后重试"
+        }
     }
 
     func showToast(_ text: String) {

@@ -3,15 +3,15 @@ import Foundation
 import AppKit
 
 // ============================================================================
-// WaveTopologyDrilldownView — 方案 C 岛内原地因果拓扑切面
+// WaveTopologyDrilldownView — 极简 OLED 岛内原地因果拓扑切面
 //
 // 设计原则：
-// 1. 0 额外弹窗：完全渲染在 WaveCard 原卡片容器内部，由 `‹ 返回` 或 `Esc` 秒回主卡；
-// 2. 双视图原地分段切换：
-//    - `.tree` 紧凑树：每节点 1 行定高（~28–30pt）+ 连续竖干/圆角拐角 + 行尾 36pt 微占比条，
-//      手风琴互斥（同一时间最多展开 1 个节点详情），内部滚动最大高度 ~268pt；
-//    - `.dag` DAG 脉络：按 depth 分层横向贝塞尔连线 + 底部固定 1 张精简 Inspector 卡（高度不跳动）；
-// 3. macOS 26 避坑：严禁 `.blur(` / `.compositingGroup()` / `.transition(.move(edge: .top))` /
+// 1. 0 额外弹窗：完全渲染在 WaveCard 原卡片容器内部，由 `‹` 返回按钮或 `Esc` 秒回主卡；
+// 2. 零重叠单通实色树轨：使用 100% 不透明色单次描边绘制（杜绝半透明节点叠深），
+//    混合运行态仅高亮当前执行分支及至其活跃子步骤的连续路径，告警态仅高亮告警分支；
+// 3. 零徽章噪声 & 状态驱动渐进折叠：运行中自动展开 1–3 条真实子步骤，已收口/告警自动收起为
+//    1 行结论；点击可展开完整轨迹与轻量操作按钮（依据 / 标为误报 / 复制纠偏）；
+// 4. macOS 26 避坑：严禁 `.blur(` / `.compositingGroup()` / `.transition(.move(edge: .top))` /
 //    `matchedGeometryEffect` / 系统 `Menu` / `.popover`；所有交互按钮均带 `.buttonStyle(.plain)` +
 //    `.focusable(false)` + `.focusEffectDisabled()`。
 // ============================================================================
@@ -132,104 +132,98 @@ struct TopologyDagEdge: Equatable, Sendable, Identifiable {
 
 /// 横向 DAG 布局结果（节点坐标、贝塞尔控制点与画布尺寸）。
 struct TopologyDagLayout: Equatable, Sendable {
-    static let healthyLeafCollapseThreshold: Int = 5
     static let dagMaxScrollHeight: CGFloat = 268
 
     let nodes: [TopologyDagNodeFrame]
     let edges: [TopologyDagEdge]
     let contentSize: CGSize
 
-    /// 按 depth 分层横向排列并计算节点矩形与三次贝塞尔控制点，同父健康已完成叶子超过阈值时自动聚合，保证任意层数节点互不重叠。
+    /// 按 depth 分层横向排列并计算节点矩形与三次贝塞尔控制点。
+    /// DAG 视图始终 1:1 完整展开所有真实节点与边，绝不合并/折叠兄弟节点，并按 DFS 父序分组以减少连线交叉。
     static func computeDagLayout(
         for topology: AgentTopologyTree,
         availableWidth: CGFloat,
-        healthyLeafCollapseThreshold: Int = TopologyDagLayout.healthyLeafCollapseThreshold,
+        healthyLeafCollapseThreshold: Int = 0,
         markedFalsePositiveIds: Set<String> = [],
         traceFeedbackLookup: ((String) -> String?)? = nil
     ) -> TopologyDagLayout {
+        _ = healthyLeafCollapseThreshold
+        _ = markedFalsePositiveIds
+        _ = traceFeedbackLookup
+
         guard !topology.nodes.isEmpty else {
             return TopologyDagLayout(nodes: [], edges: [], contentSize: .zero)
         }
 
         let nodeById = Dictionary(topology.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let parentNodeIds = Set(
-            topology.nodes.compactMap { node -> String? in
-                guard let parentId = node.parentId,
-                      parentId != node.id,
-                      nodeById[parentId] != nil else {
-                    return nil
-                }
-                return parentId
-            }
-        )
-
-        var healthyIndicesByParent: [String: [Int]] = [:]
-        var healthyIndexSet: Set<Int> = []
-        for (index, node) in topology.nodes.enumerated() {
-            if TopologyNodeVisuals.isHealthyCompletedLeaf(
-                node,
-                parentNodeIds: parentNodeIds,
-                markedFalsePositiveIds: markedFalsePositiveIds,
-                traceFeedbackLookup: traceFeedbackLookup
-            ) {
-                let parentKey = node.parentId ?? "__root__"
-                healthyIndicesByParent[parentKey, default: []].append(index)
-                healthyIndexSet.insert(index)
-            }
-        }
-
-        var collapsibleGroupsByFirstIndex: [Int: (parentKey: String, nodes: [AgentTopologyNode])] = [:]
-        var skippedIndices: Set<Int> = []
-        for (parentKey, indices) in healthyIndicesByParent where indices.count > healthyLeafCollapseThreshold {
-            guard let firstIndex = indices.first else { continue }
-            collapsibleGroupsByFirstIndex[firstIndex] = (
-                parentKey: parentKey,
-                nodes: indices.map { topology.nodes[$0] }
-            )
-            for idx in indices.dropFirst() {
-                skippedIndices.insert(idx)
-            }
-        }
-
-        struct DagDisplayEntry {
-            let node: AgentTopologyNode
-            let aggregatedHealthyNodes: [AgentTopologyNode]
-        }
-
-        var displayEntries: [DagDisplayEntry] = []
-        displayEntries.reserveCapacity(topology.nodes.count)
-        for (index, node) in topology.nodes.enumerated() {
-            if skippedIndices.contains(index) {
-                continue
-            }
-            if let group = collapsibleGroupsByFirstIndex[index] {
-                let aggregatedNode = TopologyNodeVisuals.makeAggregatedHealthyNode(
-                    id: "dag-healthy-group:\(group.parentKey)",
-                    parentId: group.nodes[0].parentId,
-                    depth: group.nodes[0].depth,
-                    nodes: group.nodes,
-                    title: "已完成 ×\(group.nodes.count)"
-                )
-                displayEntries.append(DagDisplayEntry(node: aggregatedNode, aggregatedHealthyNodes: group.nodes))
+        var rawChildrenByParent: [String: [AgentTopologyNode]] = [:]
+        var roots: [AgentTopologyNode] = []
+        for node in topology.nodes {
+            if let parentId = node.parentId,
+               parentId != node.id,
+               nodeById[parentId] != nil {
+                rawChildrenByParent[parentId, default: []].append(node)
             } else {
-                _ = healthyIndexSet.contains(index)
-                displayEntries.append(DagDisplayEntry(node: node, aggregatedHealthyNodes: []))
+                roots.append(node)
             }
+        }
+
+        // 计算确定性 DFS 前序排名，保证同父兄弟在各 depth 列内紧邻且顺序跟随父节点，避免多父/嵌套 DAG 无谓交叉。
+        var dfsOrderById: [String: Int] = [:]
+        dfsOrderById.reserveCapacity(topology.nodes.count)
+        var nextOrder = 0
+        func assignDfsOrder(_ node: AgentTopologyNode) {
+            guard dfsOrderById[node.id] == nil else { return }
+            dfsOrderById[node.id] = nextOrder
+            nextOrder += 1
+            for child in rawChildrenByParent[node.id] ?? [] {
+                assignDfsOrder(child)
+            }
+        }
+        for root in roots {
+            assignDfsOrder(root)
+        }
+        // 兜底覆盖任何环状未访问节点，确保 topology.nodes 100% 出现。
+        for node in topology.nodes where dfsOrderById[node.id] == nil {
+            assignDfsOrder(node)
         }
 
         let effectiveWidth = max(320, availableWidth)
-        var groupedByDepth: [Int: [DagDisplayEntry]] = [:]
-        for entry in displayEntries {
-            groupedByDepth[max(0, entry.node.depth), default: []].append(entry)
+        var groupedByDepth: [Int: [AgentTopologyNode]] = [:]
+        for node in topology.nodes {
+            groupedByDepth[max(0, node.depth), default: []].append(node)
         }
         let sortedDepths = groupedByDepth.keys.sorted()
+        for depth in sortedDepths {
+            groupedByDepth[depth]?.sort { lhs, rhs in
+                (dfsOrderById[lhs.id] ?? Int.max) < (dfsOrderById[rhs.id] ?? Int.max)
+            }
+        }
+
         let colCount = max(1, sortedDepths.count)
         let maxRows = sortedDepths.map { groupedByDepth[$0]?.count ?? 0 }.max() ?? 1
 
         let padX: CGFloat = 12
-        let padY: CGFloat = maxRows <= 2 ? 14 : 12
-        let nodeH: CGFloat = maxRows >= 4 ? 38 : 40
-        let rowGap: CGFloat = maxRows >= 4 ? 8 : (maxRows <= 2 ? 12 : 10)
+        let padY: CGFloat
+        let nodeH: CGFloat
+        let rowGap: CGFloat
+        if maxRows >= 6 {
+            nodeH = 34
+            rowGap = 6
+            padY = 10
+        } else if maxRows >= 4 {
+            nodeH = 36
+            rowGap = 7
+            padY = 11
+        } else if maxRows <= 2 {
+            nodeH = 40
+            rowGap = 12
+            padY = 14
+        } else {
+            nodeH = 38
+            rowGap = 9
+            padY = 12
+        }
         let innerWidth = max(296, effectiveWidth - padX * 2)
 
         let colGap: CGFloat
@@ -267,7 +261,7 @@ struct TopologyDagLayout: Equatable, Sendable {
         }
 
         var nodeFrames: [TopologyDagNodeFrame] = []
-        nodeFrames.reserveCapacity(displayEntries.count)
+        nodeFrames.reserveCapacity(topology.nodes.count)
         var frameById: [String: CGRect] = [:]
 
         for (colIndex, depth) in sortedDepths.enumerated() {
@@ -277,47 +271,57 @@ struct TopologyDagLayout: Equatable, Sendable {
             let x = colOriginX[colIndex]
             let width = colWidths[colIndex]
 
-            for (rowIndex, entry) in list.enumerated() {
+            for (rowIndex, node) in list.enumerated() {
                 let y = startY + CGFloat(rowIndex) * (nodeH + rowGap)
                 let rect = CGRect(x: x, y: y, width: width, height: nodeH)
                 nodeFrames.append(
                     TopologyDagNodeFrame(
-                        id: entry.node.id,
-                        node: entry.node,
+                        id: node.id,
+                        node: node,
                         frame: rect,
-                        aggregatedHealthyNodes: entry.aggregatedHealthyNodes
+                        aggregatedHealthyNodes: []
                     )
                 )
-                frameById[entry.node.id] = rect
+                frameById[node.id] = rect
             }
         }
 
-        var childIndicesByParent: [String: [Int]] = [:]
-        for (index, entry) in displayEntries.enumerated() {
-            let node = entry.node
+        // 按子节点最终 vertical 位置（midY）排序同父扇出端口，保证父节点右侧起连线互不交叉。
+        var childIdsByParent: [String: [String]] = [:]
+        for frame in nodeFrames {
+            let node = frame.node
             guard let parentId = node.parentId,
                   parentId != node.id,
                   frameById[parentId] != nil,
                   frameById[node.id] != nil else {
                 continue
             }
-            childIndicesByParent[parentId, default: []].append(index)
+            childIdsByParent[parentId, default: []].append(node.id)
+        }
+        for parentId in childIdsByParent.keys {
+            childIdsByParent[parentId]?.sort { lhsId, rhsId in
+                let lhsY = frameById[lhsId]?.midY ?? 0
+                let rhsY = frameById[rhsId]?.midY ?? 0
+                if lhsY != rhsY { return lhsY < rhsY }
+                return (dfsOrderById[lhsId] ?? Int.max) < (dfsOrderById[rhsId] ?? Int.max)
+            }
         }
 
         var edges: [TopologyDagEdge] = []
-        for (index, entry) in displayEntries.enumerated() {
-            let node = entry.node
+        edges.reserveCapacity(max(0, nodeFrames.count - 1))
+        for frame in nodeFrames {
+            let node = frame.node
             guard let parentId = node.parentId,
                   parentId != node.id,
                   let parentRect = frameById[parentId],
                   let childRect = frameById[node.id] else {
                 continue
             }
-            let siblings = childIndicesByParent[parentId] ?? [index]
-            let siblingRank = siblings.firstIndex(of: index) ?? 0
+            let siblings = childIdsByParent[parentId] ?? [node.id]
+            let siblingRank = siblings.firstIndex(of: node.id) ?? 0
             let siblingCount = siblings.count
             let spreadStep: CGFloat = siblingCount > 1
-                ? min(7.0, (parentRect.height * 0.46) / CGFloat(siblingCount - 1))
+                ? min(7.0, (parentRect.height * 0.58) / CGFloat(siblingCount - 1))
                 : 0
             let startOffsetY = (CGFloat(siblingRank) - CGFloat(siblingCount - 1) / 2.0) * spreadStep
             let start = CGPoint(x: parentRect.maxX, y: parentRect.midY + startOffsetY)
@@ -485,6 +489,10 @@ enum TopologyNodeVisuals {
         case urgentAlertPulse
     }
 
+    static func isNodeFinished(_ node: AgentTopologyNode, waveIsRunning: Bool) -> Bool {
+        node.status == .done || !waveIsRunning
+    }
+
     static func isSevereAlert(_ node: AgentTopologyNode, markedFalsePositive: Bool = false) -> Bool {
         guard !markedFalsePositive else { return false }
         return node.status == .stalled
@@ -494,8 +502,13 @@ enum TopologyNodeVisuals {
             || node.health == .alert
     }
 
-    static func isWarning(_ node: AgentTopologyNode, markedFalsePositive: Bool = false) -> Bool {
+    static func isWarning(_ node: AgentTopologyNode, markedFalsePositive: Bool = false, waveIsRunning: Bool = true) -> Bool {
         guard !markedFalsePositive else { return false }
+        let isFinished = isNodeFinished(node, waveIsRunning: waveIsRunning)
+        if isFinished {
+            return node.reconciliation.verdict == .unverifiedClaim
+                || (node.health == .watch && !node.attribution.isBottleneck && node.status != .slow && node.status != .done)
+        }
         return node.attribution.isBottleneck
             || node.status == .slow
             || node.status == .waitingUser
@@ -503,14 +516,14 @@ enum TopologyNodeVisuals {
             || node.health == .watch
     }
 
-    static func accentColor(for node: AgentTopologyNode, markedFalsePositive: Bool = false) -> Color {
+    static func accentColor(for node: AgentTopologyNode, markedFalsePositive: Bool = false, waveIsRunning: Bool = true) -> Color {
         if isSevereAlert(node, markedFalsePositive: markedFalsePositive) {
             return PulsePalette.coral
         }
-        if isWarning(node, markedFalsePositive: markedFalsePositive) {
+        if isWarning(node, markedFalsePositive: markedFalsePositive, waveIsRunning: waveIsRunning) {
             return PulsePalette.amber
         }
-        if node.status == .running {
+        if node.status == .running && waveIsRunning {
             return PulsePalette.sky
         }
         if node.status == .aborted {
@@ -519,7 +532,10 @@ enum TopologyNodeVisuals {
         return PulsePalette.emerald
     }
 
-    static func motionMode(for node: AgentTopologyNode, markedFalsePositive: Bool = false) -> NodeMotionMode {
+    static func motionMode(for node: AgentTopologyNode, markedFalsePositive: Bool = false, waveIsRunning: Bool = true) -> NodeMotionMode {
+        if isNodeFinished(node, waveIsRunning: waveIsRunning) {
+            return .still
+        }
         if isSevereAlert(node, markedFalsePositive: markedFalsePositive) {
             return .urgentAlertPulse
         }
@@ -532,7 +548,8 @@ enum TopologyNodeVisuals {
         return .still
     }
 
-    static func shortStatusLabel(for node: AgentTopologyNode, markedFalsePositive: Bool = false) -> String {
+    static func shortStatusLabel(for node: AgentTopologyNode, markedFalsePositive: Bool = false, waveIsRunning: Bool = true) -> String {
+        let isFinished = isNodeFinished(node, waveIsRunning: waveIsRunning)
         if isSevereAlert(node, markedFalsePositive: markedFalsePositive) {
             if hasConflict(node) { return "撞车" }
             if node.status == .stalled { return "卡住" }
@@ -540,14 +557,14 @@ enum TopologyNodeVisuals {
             return "失败"
         }
         if !markedFalsePositive {
-            if node.status == .waitingUser { return "待确认" }
-            if node.status == .slow { return "变慢" }
+            if !isFinished && node.status == .waitingUser { return "待确认" }
+            if !isFinished && node.status == .slow { return "变慢" }
             if node.reconciliation.verdict == .unverifiedClaim { return "未验真" }
-            if node.attribution.isBottleneck { return "拖慢" }
+            if !isFinished && node.attribution.isBottleneck { return "拖慢" }
         }
         switch node.status {
         case .running:
-            return "运行中"
+            return waveIsRunning ? "运行中" : "已完成"
         case .aborted:
             return "已中止"
         case .done:
@@ -557,17 +574,17 @@ enum TopologyNodeVisuals {
         case .failed:
             return "失败"
         case .slow:
-            return "变慢"
+            return isFinished ? "已完成" : "变慢"
         case .waitingUser:
-            return "待确认"
+            return isFinished ? "已完成" : "待确认"
         }
     }
 
-    static func criticalBranchColor(for node: AgentTopologyNode, markedFalsePositive: Bool = false) -> Color {
+    static func criticalBranchColor(for node: AgentTopologyNode, markedFalsePositive: Bool = false, waveIsRunning: Bool = true) -> Color {
         if isSevereAlert(node, markedFalsePositive: markedFalsePositive) {
             return PulsePalette.coral
         }
-        if isWarning(node, markedFalsePositive: markedFalsePositive) {
+        if isWarning(node, markedFalsePositive: markedFalsePositive, waveIsRunning: waveIsRunning) {
             return PulsePalette.amber
         }
         return PulsePalette.sky
@@ -759,7 +776,7 @@ enum TopologyNodeVisuals {
         let rawSuffix = mySnippet.hasPrefix(commonPrefix)
             ? String(mySnippet.dropFirst(commonPrefix.count))
             : mySnippet
-        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":：-—·•,，."))
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":：-—·•,，.。;；、!！?？"))
         let trimmedSuffix = rawSuffix.trimmingCharacters(in: trimSet)
         let diff = trimmedSuffix.isEmpty ? mySnippet : trimmedSuffix
 
@@ -930,21 +947,23 @@ enum TopologyNodeVisuals {
         for node: AgentTopologyNode,
         markedFalsePositive: Bool = false,
         animated: Bool = false,
-        phaseOffset: Double = 0
+        phaseOffset: Double = 0,
+        waveIsRunning: Bool = true
     ) -> some View {
-        let motion = motionMode(for: node, markedFalsePositive: markedFalsePositive)
+        let isFinished = isNodeFinished(node, waveIsRunning: waveIsRunning)
+        let motion = motionMode(for: node, markedFalsePositive: markedFalsePositive, waveIsRunning: waveIsRunning)
         if !markedFalsePositive && (node.status == .stalled || node.status == .failed || node.reconciliation.verdict == .failingClaim || hasConflict(node) || node.health == .alert) {
             TopologyPulseIndicator(
                 color: PulsePalette.coral,
                 coreDiameter: 5.5,
                 maxRingDiameter: 11.5,
                 motionMode: motion,
-                animated: animated,
+                animated: animated && !isFinished,
                 phaseOffset: phaseOffset,
                 hollow: false
             )
             .frame(width: 10, height: 10, alignment: .center)
-        } else if !markedFalsePositive && (node.status == .slow || node.status == .waitingUser || node.reconciliation.verdict == .unverifiedClaim || node.health == .watch) {
+        } else if !markedFalsePositive && !isFinished && (node.status == .slow || node.status == .waitingUser || node.reconciliation.verdict == .unverifiedClaim || node.health == .watch) {
             TopologyPulseIndicator(
                 color: PulsePalette.amber,
                 coreDiameter: 5.5,
@@ -955,7 +974,7 @@ enum TopologyNodeVisuals {
                 hollow: false
             )
             .frame(width: 10, height: 10, alignment: .center)
-        } else if node.status == .running {
+        } else if node.status == .running && waveIsRunning {
             TopologyPulseIndicator(
                 color: PulsePalette.sky,
                 coreDiameter: 5.5,
@@ -986,12 +1005,17 @@ enum TopologyNodeVisuals {
     }
 
     @ViewBuilder
-    static func statusPills(for node: AgentTopologyNode, markedFalsePositive: Bool = false) -> some View {
+    static func statusPills(
+        for node: AgentTopologyNode,
+        markedFalsePositive: Bool = false,
+        waveIsRunning: Bool = true
+    ) -> some View {
+        let isFinished = isNodeFinished(node, waveIsRunning: waveIsRunning)
         if markedFalsePositive {
             pill("已标误报", tint: PulsePalette.secondaryText, background: Color.white.opacity(0.08))
         } else {
             HStack(spacing: 4) {
-                if node.attribution.isBottleneck {
+                if !isFinished && node.attribution.isBottleneck {
                     pill("拖慢", tint: PulsePalette.amber, background: PulsePalette.amber.opacity(0.16))
                 }
                 if hasConflict(node) {
@@ -1006,6 +1030,27 @@ enum TopologyNodeVisuals {
                 }
             }
         }
+    }
+
+    /// 已完成节点详情内的中性占比说明（仅在 ≥ 2 个兄弟分支时展示，避免在行尾挂误导进度条）。
+    static func siblingDurationShareDetail(
+        for node: AgentTopologyNode,
+        in nodes: [AgentTopologyNode],
+        waveIsRunning: Bool
+    ) -> String? {
+        guard isNodeFinished(node, waveIsRunning: waveIsRunning),
+              node.depth > 0,
+              node.attribution.durationShare >= 0.15 else {
+            return nil
+        }
+        let siblings = nodes.filter { $0.depth > 0 && $0.parentId == node.parentId }
+        guard siblings.count >= 2 else { return nil }
+        let pct = Int((min(1.0, max(0.0, node.attribution.durationShare)) * 100.0).rounded())
+        let longest = siblings.max(by: { $0.attribution.elapsedMs < $1.attribution.elapsedMs })
+        if longest?.id == node.id {
+            return "耗时占比 \(pct)%（最长分支）"
+        }
+        return "耗时占比 \(pct)%"
     }
 
     private static func pill(_ text: String, tint: Color, background: Color) -> some View {
@@ -1121,12 +1166,469 @@ struct TopologyPulseIndicator: View {
     }
 }
 
-// MARK: - 岛内原地因果拓扑切面主视图
+// MARK: - 岛内原地极简 OLED 因果拓扑切面主视图
 
-private struct TopologyTreeContentHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = max(value, nextValue())
+enum TopologyOLED {
+    static let canvasBg = Color(agentPulseHex: 0x0D0F13)
+    static let canvasBorder = Color.white.opacity(0.07)
+    static let backBtnFill = Color.white.opacity(0.07)
+    static let backBtnHover = Color.white.opacity(0.11)
+
+    // 100% 不透明树轨实色（严格杜绝半透明交汇处叠深）
+    static let railNeutral = Color(agentPulseHex: 0x262B35)
+    static let railRunning = Color(agentPulseHex: 0x6F7CE6)
+    static let railAlert = Color(agentPulseHex: 0xC95367)
+    static let railAllDone = Color(agentPulseHex: 0x2B7A5A)
+
+    static let runningAccent = Color(agentPulseHex: 0x818CF8)
+    static let doneAccent = Color(agentPulseHex: 0x34D399)
+    static let doneText = Color(agentPulseHex: 0x6EE7B7)
+    static let alertAccent = Color(agentPulseHex: 0xFB7185)
+    static let alertText = Color(agentPulseHex: 0xFDA4AF)
+    static let activeSubText = Color(agentPulseHex: 0xDCE1EB)
+
+    static let rowHoverFill = Color.white.opacity(0.035)
+    static let rowExpandedFill = Color.white.opacity(0.045)
+}
+
+private enum TopologyWaveMood: Equatable {
+    case allDone
+    case running
+    case alert
+}
+
+private enum TopologyRailHighlight: Equatable {
+    case none
+    case allDone
+    case running
+    case alert
+}
+
+private enum TopologySubStepTone: Equatable {
+    case neutral
+    case active
+    case done
+    case alert
+}
+
+private struct TopologySubStepItem: Equatable, Identifiable {
+    let id: String
+    let iconName: String
+    let text: String
+    let tone: TopologySubStepTone
+}
+
+// MARK: - 零测高每行结构化树轨组件（纯 SwiftUI Shape，物理附着于每行视图树，零漂移）
+
+enum TopologyTreeRailGeometry {
+    static let levelStep: CGFloat = 24
+    static let glyphSize: CGFloat = 14
+    static let headerHeight: CGFloat = 24
+    static let headerGlyphMidY: CGFloat = headerHeight / 2
+    static let elbowEndGap: CGFloat = 3
+    static let maxElbowRadius: CGFloat = 8.0
+    static let lineWidth: CGFloat = 1.5
+    static let subStepSpineX: CGFloat = 7
+    static let subStepContentIndent: CGFloat = 22
+    static let subStepTopPadding: CGFloat = 4
+    static let subStepRowHeight: CGFloat = 18
+    static let subStepMaxRadius: CGFloat = 6.0
+
+    static func visualLevel(for depth: Int) -> Int {
+        min(max(1, depth), 3)
+    }
+
+    static func trunkX(forLevel level: Int) -> CGFloat {
+        let clamped = min(max(1, level), 3)
+        return 7 + CGFloat(clamped - 1) * levelStep
+    }
+
+    static func contentIndent(forLevel level: Int) -> CGFloat {
+        let clamped = min(max(1, level), 3)
+        return CGFloat(clamped) * levelStep
+    }
+}
+
+struct TopologyTreeRailRowMeta: Equatable {
+    let level: Int
+    let isLastSibling: Bool
+    let continuingAncestorLevels: Set<Int>
+    let hasVisibleDirectChild: Bool
+
+    static func compute(forLevels levels: [Int]) -> [TopologyTreeRailRowMeta] {
+        levels.enumerated().map { index, rawLevel in
+            let level = min(max(1, rawLevel), 3)
+
+            var isLastSibling = true
+            for j in (index + 1)..<levels.count {
+                let nextLevel = min(max(1, levels[j]), 3)
+                if nextLevel < level {
+                    isLastSibling = true
+                    break
+                }
+                if nextLevel == level {
+                    isLastSibling = false
+                    break
+                }
+            }
+
+            var continuingAncestors: Set<Int> = []
+            if level > 1 {
+                for ancestor in 1..<level {
+                    for j in (index + 1)..<levels.count {
+                        let nextLevel = min(max(1, levels[j]), 3)
+                        if nextLevel < ancestor {
+                            break
+                        }
+                        if nextLevel == ancestor {
+                            continuingAncestors.insert(ancestor)
+                            break
+                        }
+                    }
+                }
+            }
+
+            let hasVisibleDirectChild: Bool = {
+                guard index + 1 < levels.count else { return false }
+                let nextLevel = min(max(1, levels[index + 1]), 3)
+                return nextLevel > level
+            }()
+
+            return TopologyTreeRailRowMeta(
+                level: level,
+                isLastSibling: isLastSibling,
+                continuingAncestorLevels: continuingAncestors,
+                hasVisibleDirectChild: hasVisibleDirectChild
+            )
+        }
+    }
+}
+
+private struct TopologyTreeNeutralTrunkShape: Shape {
+    let level: Int
+    let topPadding: CGFloat
+    let isLastSibling: Bool
+    let continuingAncestorLevels: Set<Int>
+    let showDirectChildStub: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let currentX = TopologyTreeRailGeometry.trunkX(forLevel: level)
+        let indent = TopologyTreeRailGeometry.contentIndent(forLevel: level)
+        let endX = max(currentX + 2, indent - TopologyTreeRailGeometry.elbowEndGap)
+        let r = min(TopologyTreeRailGeometry.maxElbowRadius, max(0, (endX - currentX) * 0.55))
+        let elbowY = topPadding + TopologyTreeRailGeometry.headerGlyphMidY
+
+        if level > 1 {
+            for ancestor in 1..<level where continuingAncestorLevels.contains(ancestor) {
+                let ax = TopologyTreeRailGeometry.trunkX(forLevel: ancestor)
+                path.move(to: CGPoint(x: ax, y: 0))
+                path.addLine(to: CGPoint(x: ax, y: rect.height))
+            }
+        }
+
+        if isLastSibling {
+            let stopY = elbowY - r
+            if stopY > 0 {
+                path.move(to: CGPoint(x: currentX, y: 0))
+                path.addLine(to: CGPoint(x: currentX, y: stopY))
+            }
+        } else {
+            path.move(to: CGPoint(x: currentX, y: 0))
+            path.addLine(to: CGPoint(x: currentX, y: rect.height))
+        }
+
+        if showDirectChildStub && level < 3 {
+            let childTrunkX = TopologyTreeRailGeometry.trunkX(forLevel: level + 1)
+            let stubStartY = elbowY + 9
+            if rect.height > stubStartY {
+                path.move(to: CGPoint(x: childTrunkX, y: stubStartY))
+                path.addLine(to: CGPoint(x: childTrunkX, y: rect.height))
+            }
+        }
+
+        return path
+    }
+}
+
+private struct TopologyTreeElbowShape: Shape {
+    let level: Int
+    let topPadding: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let trunkX = TopologyTreeRailGeometry.trunkX(forLevel: level)
+        let indent = TopologyTreeRailGeometry.contentIndent(forLevel: level)
+        let endX = max(trunkX + 2, indent - TopologyTreeRailGeometry.elbowEndGap)
+        let r = min(TopologyTreeRailGeometry.maxElbowRadius, max(0, (endX - trunkX) * 0.55))
+        let elbowY = topPadding + TopologyTreeRailGeometry.headerGlyphMidY
+
+        path.move(to: CGPoint(x: trunkX, y: elbowY - r))
+        path.addQuadCurve(
+            to: CGPoint(x: trunkX + r, y: elbowY),
+            control: CGPoint(x: trunkX, y: elbowY)
+        )
+        path.addLine(to: CGPoint(x: endX, y: elbowY))
+        return path
+    }
+}
+
+/// 每行结构化树轨包裹容器：将 `topPadding` 与 `contentIndent` 内置在行内部，
+/// 使相邻行的垂直树干在 y=0/height 处无缝咬合（0.00px 漂移与断口）。
+struct TopologyTreeRailRow<Content: View>: View {
+    let meta: TopologyTreeRailRowMeta
+    let topPadding: CGFloat
+    let elbowColor: Color
+    let showDirectChildStub: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let indent = TopologyTreeRailGeometry.contentIndent(forLevel: meta.level)
+        content()
+            .padding(.top, topPadding)
+            .padding(.leading, indent)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    TopologyTreeNeutralTrunkShape(
+                        level: meta.level,
+                        topPadding: topPadding,
+                        isLastSibling: meta.isLastSibling,
+                        continuingAncestorLevels: meta.continuingAncestorLevels,
+                        showDirectChildStub: showDirectChildStub
+                    )
+                    .stroke(
+                        TopologyOLED.railNeutral,
+                        style: StrokeStyle(
+                            lineWidth: TopologyTreeRailGeometry.lineWidth,
+                            lineCap: .butt,
+                            lineJoin: .round
+                        )
+                    )
+
+                    TopologyTreeElbowShape(
+                        level: meta.level,
+                        topPadding: topPadding
+                    )
+                    .stroke(
+                        elbowColor,
+                        style: StrokeStyle(
+                            lineWidth: TopologyTreeRailGeometry.lineWidth,
+                            lineCap: .round,
+                            lineJoin: .round
+                        )
+                    )
+                }
+                .allowsHitTesting(false)
+            }
+    }
+}
+
+private enum TopologySubStepRailMode: Equatable {
+    case neutral
+    case aboveActive(Color)
+    case active(Color)
+}
+
+private struct TopologySubStepNeutralShape: Shape {
+    let topPadding: CGFloat
+    let rowHeight: CGFloat
+    let spineX: CGFloat
+    let contentIndent: CGFloat
+    let isLast: Bool
+    let mode: TopologySubStepRailMode
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let endX = max(spineX + 2, contentIndent - TopologyTreeRailGeometry.elbowEndGap)
+        let r = min(TopologyTreeRailGeometry.subStepMaxRadius, max(0, (endX - spineX) * 0.55))
+        let elbowY = topPadding + rowHeight / 2
+
+        func addElbow() {
+            path.move(to: CGPoint(x: spineX, y: elbowY - r))
+            path.addQuadCurve(
+                to: CGPoint(x: spineX + r, y: elbowY),
+                control: CGPoint(x: spineX, y: elbowY)
+            )
+            path.addLine(to: CGPoint(x: endX, y: elbowY))
+        }
+
+        switch mode {
+        case .aboveActive:
+            addElbow()
+        case .active:
+            if !isLast, rect.height > elbowY {
+                path.move(to: CGPoint(x: spineX, y: elbowY))
+                path.addLine(to: CGPoint(x: spineX, y: rect.height))
+            }
+        case .neutral:
+            if isLast {
+                let stopY = elbowY - r
+                if stopY > 0 {
+                    path.move(to: CGPoint(x: spineX, y: 0))
+                    path.addLine(to: CGPoint(x: spineX, y: stopY))
+                }
+            } else {
+                path.move(to: CGPoint(x: spineX, y: 0))
+                path.addLine(to: CGPoint(x: spineX, y: rect.height))
+            }
+            addElbow()
+        }
+
+        return path
+    }
+}
+
+private struct TopologySubStepHighlightShape: Shape {
+    let topPadding: CGFloat
+    let rowHeight: CGFloat
+    let spineX: CGFloat
+    let contentIndent: CGFloat
+    let mode: TopologySubStepRailMode
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let endX = max(spineX + 2, contentIndent - TopologyTreeRailGeometry.elbowEndGap)
+        let r = min(TopologyTreeRailGeometry.subStepMaxRadius, max(0, (endX - spineX) * 0.55))
+        let elbowY = topPadding + rowHeight / 2
+
+        switch mode {
+        case .aboveActive:
+            path.move(to: CGPoint(x: spineX, y: 0))
+            path.addLine(to: CGPoint(x: spineX, y: rect.height))
+        case .active:
+            let stopY = max(0, elbowY - r)
+            path.move(to: CGPoint(x: spineX, y: 0))
+            if stopY > 0 {
+                path.addLine(to: CGPoint(x: spineX, y: stopY))
+            }
+            path.addQuadCurve(
+                to: CGPoint(x: spineX + r, y: elbowY),
+                control: CGPoint(x: spineX, y: elbowY)
+            )
+            path.addLine(to: CGPoint(x: endX, y: elbowY))
+        case .neutral:
+            break
+        }
+
+        return path
+    }
+}
+
+private struct TopologyVerticalSpineShape: Shape {
+    let x: CGFloat
+    var startY: CGFloat = 0
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard rect.height > startY else { return path }
+        path.move(to: CGPoint(x: x, y: startY))
+        path.addLine(to: CGPoint(x: x, y: rect.height))
+        return path
+    }
+}
+
+private struct TopologySubStepRailRow<Content: View>: View {
+    let topPadding: CGFloat
+    let rowHeight: CGFloat
+    let spineX: CGFloat
+    let contentIndent: CGFloat
+    let isLast: Bool
+    let mode: TopologySubStepRailMode
+    @ViewBuilder let content: () -> Content
+
+    private var highlightColor: Color? {
+        switch mode {
+        case .neutral:
+            return nil
+        case let .aboveActive(color), let .active(color):
+            return color
+        }
+    }
+
+    var body: some View {
+        content()
+            .frame(height: rowHeight)
+            .padding(.top, topPadding)
+            .padding(.leading, contentIndent)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(alignment: .topLeading) {
+                ZStack(alignment: .topLeading) {
+                    TopologySubStepNeutralShape(
+                        topPadding: topPadding,
+                        rowHeight: rowHeight,
+                        spineX: spineX,
+                        contentIndent: contentIndent,
+                        isLast: isLast,
+                        mode: mode
+                    )
+                    .stroke(
+                        TopologyOLED.railNeutral,
+                        style: StrokeStyle(
+                            lineWidth: TopologyTreeRailGeometry.lineWidth,
+                            lineCap: .round,
+                            lineJoin: .round
+                        )
+                    )
+
+                    if let highlightColor {
+                        TopologySubStepHighlightShape(
+                            topPadding: topPadding,
+                            rowHeight: rowHeight,
+                            spineX: spineX,
+                            contentIndent: contentIndent,
+                            mode: mode
+                        )
+                        .stroke(
+                            highlightColor,
+                            style: StrokeStyle(
+                                lineWidth: TopologyTreeRailGeometry.lineWidth,
+                                lineCap: .round,
+                                lineJoin: .round
+                            )
+                        )
+                    }
+                }
+                .allowsHitTesting(false)
+            }
+    }
+}
+
+/// 14pt 极简运行态旋转弧环（无 TimelineView，隐藏或减弱动态效果时退化为静止弧环）。
+struct TopologyRunningArcRing: View {
+    let animated: Bool
+    @State private var spinning = false
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .stroke(TopologyOLED.runningAccent.opacity(0.22), lineWidth: 1.75)
+
+            Circle()
+                .trim(from: 0, to: 0.28)
+                .stroke(
+                    TopologyOLED.runningAccent,
+                    style: StrokeStyle(lineWidth: 1.75, lineCap: .round)
+                )
+                .rotationEffect(.degrees(animated ? (spinning ? 360 : 0) : -60))
+                .task(id: animated) {
+                    guard animated else {
+                        spinning = false
+                        return
+                    }
+                    spinning = false
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
+                        spinning = true
+                    }
+                }
+                .onDisappear {
+                    spinning = false
+                }
+        }
+        .frame(width: 13.5, height: 13.5)
+        .allowsHitTesting(false)
     }
 }
 
@@ -1151,13 +1653,11 @@ struct WaveTopologyDrilldownView: View {
     var onSubmitTraceFeedback: ((String, String) -> Void)? = nil
 
     static let dagMaxScrollHeight: CGFloat = TopologyDagLayout.dagMaxScrollHeight
-    private static let treeMaxScrollHeight: CGFloat = 268
 
     @State private var mode: TopologyDrilldownMode
     @State private var expandedNodeId: String?
     @State private var selectedDagNodeId: String?
     @State private var showAllCompletedInTree = false
-    @State private var treeContentHeight: CGFloat = 0
     @State private var dagContainerWidth: CGFloat = 468
     @State private var expandedEvidenceNodeIds: Set<String> = []
     @State private var localFalsePositiveNodeIds: Set<String> = []
@@ -1203,7 +1703,7 @@ struct WaveTopologyDrilldownView: View {
             ?? topology.nodes.first(where: { $0.depth > 0 })?.id
             ?? topology.nodes.first?.id
         _mode = State(initialValue: initialMode)
-        _expandedNodeId = State(initialValue: initialFocusNodeId ?? fallbackAnomalyId)
+        _expandedNodeId = State(initialValue: initialFocusNodeId)
         _selectedDagNodeId = State(initialValue: fallbackDagId)
     }
 
@@ -1405,6 +1905,130 @@ struct WaveTopologyDrilldownView: View {
             ?? topology.nodes.first
     }
 
+    private var childNodes: [AgentTopologyNode] {
+        let explicit = topology.nodes.filter { $0.depth > 0 }
+        if !explicit.isEmpty { return explicit }
+        return topology.nodes.filter { $0.id != topology.rootNodeId }
+    }
+
+    private var rootNode: AgentTopologyNode? {
+        topology.nodes.first(where: { $0.id == topology.rootNodeId })
+            ?? topology.nodes.first(where: { $0.depth == 0 })
+            ?? topology.nodes.first
+    }
+
+    private func isNodeMarkedFP(_ node: AgentTopologyNode) -> Bool {
+        TopologyNodeVisuals.isMarkedFalsePositive(
+            node,
+            localFalsePositiveNodeIds: localFalsePositiveNodeIds,
+            traceFeedbackLookup: traceFeedbackLookup
+        )
+    }
+
+    private func isNodeAlert(_ node: AgentTopologyNode) -> Bool {
+        TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isNodeMarkedFP(node))
+    }
+
+    private func isNodeActivelyRunning(_ node: AgentTopologyNode) -> Bool {
+        guard waveIsRunning, !isNodeAlert(node) else { return false }
+        return node.status == .running || node.status == .slow || node.status == .waitingUser
+    }
+
+    private var statusCounts: (done: Int, running: Int, alert: Int) {
+        var done = 0
+        var running = 0
+        var alert = 0
+        for node in childNodes {
+            if isNodeAlert(node) {
+                alert += 1
+            } else if isNodeActivelyRunning(node) {
+                running += 1
+            } else {
+                done += 1
+            }
+        }
+        return (done, running, alert)
+    }
+
+    private var waveMood: TopologyWaveMood {
+        let counts = statusCounts
+        if counts.alert > 0 { return .alert }
+        if counts.running > 0 { return .running }
+        return .allDone
+    }
+
+    /// 严格高亮集合：
+    /// - 告警态：仅告警节点亮珊瑚红 `#C95367`；
+    /// - 运行态：仅当前主执行节点亮靛蓝 `#6F7CE6`（其它完成分支保持中性灰 `#262B35`）；
+    /// - 全部完成态：所有子分支采用柔和翡翠绿 `#2B7A5A` 圆角拐角。
+    private var primaryRunningHighlightId: String? {
+        guard waveMood == .running else { return nil }
+        let running = childNodes.filter { isNodeActivelyRunning($0) }
+        guard !running.isEmpty else { return nil }
+        if let critical = running.first(where: { $0.attribution.isCriticalPath }) {
+            return critical.id
+        }
+        return running.max(by: { $0.startedAt < $1.startedAt })?.id ?? running.first?.id
+    }
+
+    private func railHighlight(for node: AgentTopologyNode) -> TopologyRailHighlight {
+        switch waveMood {
+        case .alert:
+            return isNodeAlert(node) ? .alert : .none
+        case .running:
+            return node.id == primaryRunningHighlightId ? .running : .none
+        case .allDone:
+            return .allDone
+        }
+    }
+
+    private var headerTitleText: String {
+        hasNesting ? "因果拓扑 · 1→\(childCount)" : "并行协作执行"
+    }
+
+    private var headerSubtitleText: String {
+        let counts = statusCounts
+        let total = childNodes.count
+        if counts.alert > 0 {
+            var parts: [String] = []
+            if counts.done > 0 { parts.append("\(counts.done) 完成") }
+            if counts.running > 0 { parts.append("\(counts.running) 运行中") }
+            parts.append("\(counts.alert) 项需处理")
+            return parts.joined(separator: " · ")
+        }
+        if counts.running > 0 {
+            var parts: [String] = []
+            if counts.done > 0 { parts.append("\(counts.done) 已完成") }
+            parts.append("\(counts.running) 运行中")
+            return parts.joined(separator: " · ")
+        }
+        return "\(max(total, 1)) 个子任务已全部完成"
+    }
+
+    private var headerStatusPillSpec: (text: String, tint: Color, fill: Color) {
+        let counts = statusCounts
+        switch waveMood {
+        case .alert:
+            return (
+                "\(counts.alert) 项需处理",
+                TopologyOLED.alertAccent,
+                TopologyOLED.alertAccent.opacity(0.14)
+            )
+        case .running:
+            return (
+                "\(counts.running) 运行中",
+                TopologyOLED.runningAccent,
+                TopologyOLED.runningAccent.opacity(0.14)
+            )
+        case .allDone:
+            return (
+                "全部完成",
+                TopologyOLED.doneAccent,
+                TopologyOLED.doneAccent.opacity(0.13)
+            )
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             topHeaderBar
@@ -1416,8 +2040,6 @@ struct WaveTopologyDrilldownView: View {
                 dagGraphBody
                     .transition(.opacity)
             }
-
-            legendFooter
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onExitCommand(perform: onBack)
@@ -1446,26 +2068,21 @@ struct WaveTopologyDrilldownView: View {
         }
     }
 
-    // MARK: - 1. 顶栏（‹ 返回 + 因果拓扑 · 1→N + 原地分段切换）
+    // MARK: - 1. 极简顶栏（‹ 图标 + 标题/实时摘要 + 单状态胶囊）
 
     private var topHeaderBar: some View {
-        HStack(alignment: .center, spacing: 8) {
+        let pill = headerStatusPillSpec
+        return HStack(alignment: .center, spacing: 10) {
             Button(action: onBack) {
-                HStack(spacing: 3) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 10, weight: .semibold))
-                    Text("返回")
-                        .font(NotchTypography.rowPrimary)
-                }
-                .foregroundStyle(isBackHovered ? PulsePalette.primaryText : PulsePalette.bodyText)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isBackHovered ? PulsePalette.silkSubFillHover : PulsePalette.silkSubFill)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .fixedSize()
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isBackHovered ? PulsePalette.primaryText : PulsePalette.bodyText)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isBackHovered ? TopologyOLED.backBtnHover : TopologyOLED.backBtnFill)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
             .buttonStyle(.plain)
             .focusable(false)
@@ -1477,45 +2094,51 @@ struct WaveTopologyDrilldownView: View {
             }
             .help("返回任务卡主视图 (Esc)")
 
-            HStack(spacing: 5) {
-                Text("因果拓扑 · 1→\(childCount)")
-                    .font(NotchTypography.compactTitle)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(headerTitleText)
+                    .font(.system(size: 13, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
 
-                if hasNesting {
-                    Text("嵌套")
-                        .font(NotchTypography.microBadgeMedium)
-                        .foregroundStyle(PulsePalette.sky)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(PulsePalette.sky.opacity(0.14))
-                        )
-                        .fixedSize()
-                }
+                Text(headerSubtitleText)
+                    .font(.system(size: 11, weight: .regular))
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.metaText)
+                    .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            segmentedModeSwitcher
-        }
-        .padding(.bottom, 8)
-        .overlay(alignment: .bottom) {
-            Hairline()
+            HStack(spacing: 6) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(pill.tint)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(pill.text)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(pill.tint)
+                        .fixedSize()
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule(style: .continuous).fill(pill.fill))
+                .fixedSize()
+
+                segmentedModeSwitcher
+            }
         }
     }
 
     private var segmentedModeSwitcher: some View {
-        HStack(spacing: 2) {
-            modeSegmentButton(title: "紧凑树", targetMode: .tree)
-            modeSegmentButton(title: "DAG 脉络", targetMode: .dag)
+        HStack(spacing: 1) {
+            modeSegmentButton(title: "树", targetMode: .tree)
+            modeSegmentButton(title: "DAG", targetMode: .dag)
         }
         .padding(2)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(PulsePalette.silkSubFill)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.white.opacity(0.04))
         )
         .fixedSize()
     }
@@ -1531,15 +2154,15 @@ struct WaveTopologyDrilldownView: View {
             }
         } label: {
             Text(title)
-                .font(isActive ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
-                .foregroundStyle(isActive ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+                .font(.system(size: 10, weight: isActive ? .semibold : .regular))
+                .foregroundStyle(isActive ? PulsePalette.bodyText : PulsePalette.metaText)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? PulsePalette.silkSliderFill : Color.clear)
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isActive ? Color.white.opacity(0.09) : Color.clear)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                 .fixedSize()
         }
         .buttonStyle(.plain)
@@ -1547,116 +2170,202 @@ struct WaveTopologyDrilldownView: View {
         .focusEffectDisabled()
     }
 
-    // MARK: - 2. 紧凑树（手风琴互斥，定高 28–30pt 单行，最高 ~268pt 内滚）
+    // MARK: - 2. 内嵌 OLED 树画布（单通不透明实色弧形树轨 + 零徽章噪声 + 渐进折叠）
 
     private var compactTreeBody: some View {
         let items = treeDisplayState.items
         let shouldAnimatePulse = drawerVisible && !reduceMotion
 
-        return ScrollView(.vertical, showsIndicators: treeContentHeight > Self.treeMaxScrollHeight) {
-            compactTreeStack(items: items, animated: shouldAnimatePulse)
+        // 不再嵌套纵向 ScrollView：由外层单通 DrawerVerticalScrollContainer 统一承载滚动，
+        // 每行树轨均由纯 SwiftUI Shape 物理附着在行内视图树中，零漂移、零滚轮困死。
+        return oledTreeCanvasContent(items: items, animated: shouldAnimatePulse)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
             .background(
-                GeometryReader { proxy in
-                    Color.clear.preference(key: TopologyTreeContentHeightKey.self, value: proxy.size.height)
-                }
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(TopologyOLED.canvasBg)
             )
-        }
-        .frame(height: treeContentHeight > 0 ? min(treeContentHeight, Self.treeMaxScrollHeight) : nil)
-        .frame(maxHeight: Self.treeMaxScrollHeight)
-        .onPreferenceChange(TopologyTreeContentHeightKey.self) { height in
-            guard height > 0, abs(height - treeContentHeight) >= 0.5 else { return }
-            treeContentHeight = height
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(TopologyOLED.canvasBorder, lineWidth: 1)
+            )
+    }
+
+    private func railColor(for highlight: TopologyRailHighlight) -> Color {
+        switch highlight {
+        case .none:
+            return TopologyOLED.railNeutral
+        case .allDone:
+            return TopologyOLED.railAllDone
+        case .running:
+            return TopologyOLED.railRunning
+        case .alert:
+            return TopologyOLED.railAlert
         }
     }
 
-    private func compactTreeStack(items: [TopologyTreeDisplayItem], animated: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+    private func oledTreeCanvasContent(items: [TopologyTreeDisplayItem], animated: Bool) -> some View {
+        let rootId = rootNode?.id
+        let childItems = items.filter { item in
+            if case let .node(node, _) = item {
+                return node.id != rootId && node.depth > 0
+            }
+            return true
+        }
+        let childLevels = childItems.map { item -> Int in
+            switch item {
+            case let .node(_, spec):
+                return TopologyTreeRailGeometry.visualLevel(for: max(1, spec.depth))
+            case let .foldedCompletedGroup(_, _, _, _, spec):
+                return TopologyTreeRailGeometry.visualLevel(for: max(1, spec.depth))
+            }
+        }
+        let railMetas = TopologyTreeRailRowMeta.compute(forLevels: childLevels)
+        let foldableCount = collapsedFoldableCount
+        let displayedChildrenCount = childItems.reduce(0) { acc, item in
+            switch item {
+            case .node:
+                return acc + 1
+            case let .foldedCompletedGroup(_, _, _, nodes, _):
+                return acc + nodes.count
+            }
+        }
+
+        return VStack(alignment: .leading, spacing: 0) {
+            if let root = rootNode {
+                oledRootIntentRow(root: root)
+                oledSplitRow(splitCount: max(childCount, displayedChildrenCount))
+            }
+
+            ForEach(Array(childItems.enumerated()), id: \.element.id) { index, item in
+                let topPadding: CGFloat = index == 0 ? 4 : 6
+                let meta = railMetas[index]
                 switch item {
-                case let .node(node, spec):
-                    compactTreeNodeBlock(
-                        node: node,
-                        spec: spec,
-                        animated: animated,
-                        phaseOffset: Double(index) * 0.23
-                    )
-                case let .foldedCompletedGroup(_, _, _, nodes, spec):
-                    compactFoldedCompletedRow(nodes: nodes, spec: spec)
+                case let .node(node, _):
+                    let isRunning = isNodeActivelyRunning(node)
+                    let isExpanded = expandedNodeId == node.id
+                    let showsSubSteps = isRunning || isExpanded
+                    let highlight = railHighlight(for: node)
+                    TopologyTreeRailRow(
+                        meta: meta,
+                        topPadding: topPadding,
+                        elbowColor: railColor(for: highlight),
+                        showDirectChildStub: meta.hasVisibleDirectChild && !showsSubSteps && meta.level < 3
+                    ) {
+                        oledTreeNodeRow(
+                            node: node,
+                            animated: animated,
+                            continuesToDirectChild: meta.hasVisibleDirectChild && meta.level < 3
+                        )
+                    }
+
+                case let .foldedCompletedGroup(_, _, _, nodes, _):
+                    let highlight: TopologyRailHighlight = waveMood == .allDone ? .allDone : .none
+                    TopologyTreeRailRow(
+                        meta: meta,
+                        topPadding: topPadding,
+                        elbowColor: railColor(for: highlight),
+                        showDirectChildStub: false
+                    ) {
+                        oledFoldedCompletedRow(nodes: nodes)
+                    }
                 }
             }
-        }
-    }
 
-    private func compactFoldedCompletedRow(nodes: [AgentTopologyNode], spec: TopologyTreeLineSpec) -> some View {
-        let guideWidth = TopologyTreeBranchGuide.guideWidth(for: spec.depth)
-        let summarySubtitle = TopologyNodeVisuals.formatAggregatedSummarySubtitle(for: nodes)
-
-        return Button {
-            withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
-                showAllCompletedInTree = true
-            }
-        } label: {
-            HStack(alignment: .center, spacing: 5) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(PulsePalette.mutedSage)
-                    .frame(width: 10, alignment: .center)
-
-                Text("已收口 \(nodes.count) 项 · 点击展开")
-                    .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if !summarySubtitle.isEmpty {
-                    Text(summarySubtitle)
-                        .font(NotchTypography.microBadgeMono)
+            if showAllCompletedInTree && foldableCount > 0 {
+                Button {
+                    withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+                        showAllCompletedInTree = false
+                    }
+                } label: {
+                    Text("收起已完成 \(foldableCount) 项")
+                        .font(.system(size: 11, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.metaText)
-                        .fixedSize()
+                        .padding(.leading, TopologyTreeRailGeometry.contentIndent(forLevel: 1))
+                        .padding(.top, 8)
+                        .contentShape(Rectangle())
                 }
-            }
-            .padding(.horizontal, 6)
-            .frame(minHeight: 28, maxHeight: 30)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(PulsePalette.silkSubFill)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .padding(.leading, guideWidth)
-        .background(alignment: .topLeading) {
-            if spec.depth > 0 {
-                TopologyTreeBranchGuide(spec: spec, criticalColor: PulsePalette.mutedSage, elbowY: 14)
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
-    private func compactTreeNodeBlock(
+    private func oledRootIntentRow(root: AgentTopologyNode) -> some View {
+        let title = readableWaveText(root.label) ?? root.label
+        return HStack(alignment: .center, spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(PulsePalette.secondaryText)
+                    .frame(width: 7, height: 7)
+            }
+            .frame(width: TopologyTreeRailGeometry.glyphSize, height: TopologyTreeRailGeometry.glyphSize)
+
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: 20)
+    }
+
+    private func oledSplitRow(splitCount: Int) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(PulsePalette.metaText)
+                .frame(width: TopologyTreeRailGeometry.glyphSize, height: TopologyTreeRailGeometry.glyphSize)
+
+            Text("拆分为 \(splitCount) 个并行子任务")
+                .font(.system(size: 11.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.metaText)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(height: 18)
+        .padding(.top, 5)
+        .padding(.bottom, 2)
+    }
+
+    private func oledTreeNodeRow(
         node: AgentTopologyNode,
-        spec: TopologyTreeLineSpec,
-        animated: Bool = false,
-        phaseOffset: Double = 0
+        animated: Bool,
+        continuesToDirectChild: Bool
     ) -> some View {
+        let isAlert = isNodeAlert(node)
+        let isRunning = isNodeActivelyRunning(node)
+        let isMarkedFP = isNodeMarkedFP(node)
         let isExpanded = expandedNodeId == node.id
-        let isMarkedFP = TopologyNodeVisuals.isMarkedFalsePositive(
-            node,
-            localFalsePositiveNodeIds: localFalsePositiveNodeIds,
-            traceFeedbackLookup: traceFeedbackLookup
-        )
-        let criticalColor = TopologyNodeVisuals.criticalBranchColor(for: node, markedFalsePositive: isMarkedFP)
-        let barColor = TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isMarkedFP)
-        let guideWidth = TopologyTreeBranchGuide.guideWidth(for: spec.depth)
-        let shareClamped = min(1.0, max(0.0, node.attribution.durationShare))
         let isRowHovered = hoveredRowNodeId == node.id
+        let highlight = railHighlight(for: node)
+        let subSteps = deriveRealSubSteps(for: node, isAlert: isAlert, isRunning: isRunning)
+        let showsSubSteps = isRunning || isExpanded
+        let activeSubIdx: Int? = showsSubSteps && !subSteps.isEmpty
+            ? (isRunning || isAlert ? (subSteps.lastIndex(where: { $0.tone == .alert || $0.tone == .active }) ?? subSteps.count - 1) : nil)
+            : nil
+        let activeHighlightColor: Color? = {
+            guard activeSubIdx != nil else { return nil }
+            if highlight == .alert { return TopologyOLED.railAlert }
+            if highlight == .running { return TopologyOLED.railRunning }
+            return nil
+        }()
+        let conclusion = !showsSubSteps ? deriveConclusionLine(for: node, isAlert: isAlert, isMarkedFP: isMarkedFP) : nil
+        let displayTitle = TopologyNodeVisuals.displayLabel(for: node, in: topology.nodes)
+        let durationText = WaveSubtasksSection.formatCompactTopologyDuration(node.attribution.elapsedMs)
+        let hasInteractiveDetails = !subSteps.isEmpty
+            || TopologyNodeVisuals.trimmedTraceId(for: node) != nil
+            || (!isMarkedFP && WaveSubtasksSection.shouldShowRemediationAction(for: node))
 
         return VStack(alignment: .leading, spacing: 0) {
             Button {
+                guard hasInteractiveDetails || !isRunning else { return }
                 let willExpand = expandedNodeId != node.id
                 withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
                     expandedNodeId = willExpand ? node.id : nil
@@ -1665,77 +2374,63 @@ struct WaveTopologyDrilldownView: View {
                     prefetchTraceDetailIfNeeded(for: node.id)
                 }
             } label: {
-                HStack(alignment: .center, spacing: 5) {
-                    TopologyNodeVisuals.statusGlyph(
-                        for: node,
-                        markedFalsePositive: isMarkedFP,
-                        animated: animated,
-                        phaseOffset: phaseOffset
+                HStack(alignment: .center, spacing: 8) {
+                    oledStatusGlyph(
+                        node: node,
+                        isAlert: isAlert,
+                        isRunning: isRunning,
+                        animated: animated
                     )
+                    .frame(width: TopologyTreeRailGeometry.glyphSize, height: TopologyTreeRailGeometry.glyphSize)
 
-                    Text(TopologyNodeVisuals.roleBadgeText(for: node))
-                        .font(NotchTypography.microBadgeMedium)
-                        .foregroundStyle(spec.depth == 0 ? PulsePalette.sky : PulsePalette.secondaryText)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(spec.depth == 0 ? PulsePalette.sky.opacity(0.15) : Color.white.opacity(0.06))
-                        )
-                        .fixedSize()
-
-                    if let depthBadge = TopologyNodeVisuals.depthBadgeText(for: node.depth) {
-                        Text(depthBadge)
-                            .font(NotchTypography.microBadgeMono)
-                            .monospacedDigit()
-                            .foregroundStyle(PulsePalette.sky)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(PulsePalette.sky.opacity(0.14))
-                            )
-                            .fixedSize()
-                    }
-
-                    Text(readableWaveText(node.label) ?? node.label)
-                        .font(spec.depth == 0 ? NotchTypography.rowPrimaryStrong : NotchTypography.rowPrimary)
-                        .foregroundStyle(spec.depth == 0 ? PulsePalette.primaryText : PulsePalette.bodyText)
+                    Text(displayTitle)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(PulsePalette.primaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     HStack(spacing: 5) {
-                        TopologyNodeVisuals.statusPills(for: node, markedFalsePositive: isMarkedFP)
-
-                        if spec.depth > 0 {
-                            ZStack(alignment: .leading) {
-                                Capsule(style: .continuous)
-                                    .fill(Color.white.opacity(0.08))
-                                if shareClamped > 0 {
-                                    Capsule(style: .continuous)
-                                        .fill(barColor)
-                                        .frame(width: max(2, 36 * shareClamped))
-                                }
-                            }
-                            .frame(width: 36, height: 3)
-                        }
-
-                        Text(WaveSubtasksSection.formatAttributionBadge(node.attribution, depth: spec.depth))
-                            .font(NotchTypography.microBadgeMono)
+                        Text(durationText)
+                            .font(.system(size: 11.5, weight: .regular, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundStyle(node.attribution.isCriticalPath ? PulsePalette.bodyText : PulsePalette.metaText)
+                            .foregroundStyle(isRunning && highlight == .running ? TopologyOLED.activeSubText : PulsePalette.metaText)
                             .fixedSize()
+
+                        if !isRunning && hasInteractiveDetails {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(PulsePalette.metaText.opacity(isRowHovered || isExpanded ? 0.95 : 0.65))
+                                .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                                .frame(width: 10, height: 10)
+                        }
                     }
                     .fixedSize(horizontal: true, vertical: false)
                 }
-                .padding(.horizontal, 6)
-                .frame(minHeight: 28, maxHeight: 30)
+                .padding(.trailing, 4)
+                .frame(height: TopologyTreeRailGeometry.headerHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(isExpanded ? PulsePalette.silkSliderFill : (isRowHovered ? PulsePalette.silkSubFillHover : Color.clear))
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isExpanded ? TopologyOLED.rowExpandedFill : (isRowHovered && !isRunning ? TopologyOLED.rowHoverFill : Color.clear))
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(alignment: .topLeading) {
+                    if showsSubSteps && (!subSteps.isEmpty || continuesToDirectChild) {
+                        TopologyVerticalSpineShape(
+                            x: TopologyTreeRailGeometry.subStepSpineX,
+                            startY: TopologyTreeRailGeometry.headerGlyphMidY + 9
+                        )
+                        .stroke(
+                            activeHighlightColor ?? TopologyOLED.railNeutral,
+                            style: StrokeStyle(
+                                lineWidth: TopologyTreeRailGeometry.lineWidth,
+                                lineCap: .butt,
+                                lineJoin: .round
+                            )
+                        )
+                        .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             .buttonStyle(.plain)
             .focusable(false)
@@ -1750,84 +2445,438 @@ struct WaveTopologyDrilldownView: View {
                 }
             }
 
-            if isExpanded {
-                compactNodeDetailCard(node: node, isMarkedFP: isMarkedFP)
-                    .padding(.top, 4)
-                    .padding(.bottom, 6)
-                    .padding(.leading, 4)
+            if let conclusion {
+                HStack(alignment: .center, spacing: 5) {
+                    Image(systemName: conclusion.iconName)
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(conclusion.color)
+                        .frame(width: 11, height: 11)
+
+                    Text(conclusion.text)
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(conclusion.color)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.leading, TopologyTreeRailGeometry.subStepContentIndent)
+                .padding(.top, 1)
+                .padding(.bottom, 1)
+            }
+
+            if showsSubSteps {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(subSteps.enumerated()), id: \.element.id) { stepIdx, step in
+                        let isActiveTarget = activeSubIdx == stepIdx
+                        let railMode: TopologySubStepRailMode = {
+                            guard let activeIdx = activeSubIdx, let activeColor = activeHighlightColor else {
+                                return .neutral
+                            }
+                            if stepIdx < activeIdx {
+                                return .aboveActive(activeColor)
+                            }
+                            if stepIdx == activeIdx {
+                                return .active(activeColor)
+                            }
+                            return .neutral
+                        }()
+                        let stepColor: Color = {
+                            if step.tone == .alert { return TopologyOLED.alertText }
+                            if step.tone == .active && isActiveTarget { return TopologyOLED.activeSubText }
+                            if step.tone == .done && isExpanded { return TopologyOLED.doneText }
+                            return PulsePalette.metaText
+                        }()
+                        let iconColor: Color = {
+                            if step.tone == .alert { return TopologyOLED.alertAccent }
+                            if step.tone == .active && isActiveTarget { return TopologyOLED.runningAccent }
+                            if step.tone == .done && isExpanded { return TopologyOLED.doneAccent }
+                            return PulsePalette.metaText
+                        }()
+
+                        TopologySubStepRailRow(
+                            topPadding: TopologyTreeRailGeometry.subStepTopPadding,
+                            rowHeight: TopologyTreeRailGeometry.subStepRowHeight,
+                            spineX: TopologyTreeRailGeometry.subStepSpineX,
+                            contentIndent: TopologyTreeRailGeometry.subStepContentIndent,
+                            isLast: stepIdx == subSteps.count - 1 && !continuesToDirectChild,
+                            mode: railMode
+                        ) {
+                            HStack(alignment: .center, spacing: 6) {
+                                Image(systemName: step.iconName)
+                                    .font(.system(size: 10.5, weight: isActiveTarget ? .medium : .regular))
+                                    .foregroundStyle(iconColor)
+                                    .frame(width: 13, height: 13)
+
+                                Text(step.text)
+                                    .font(.system(size: 11.5, weight: isActiveTarget && step.tone == .active ? .medium : .regular))
+                                    .foregroundStyle(stepColor)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+
+                    if isExpanded {
+                        compactNodeInlineActions(node: node, isMarkedFP: isMarkedFP)
+                            .padding(.leading, TopologyTreeRailGeometry.subStepContentIndent)
+                            .padding(.top, 4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(alignment: .topLeading) {
+                                if continuesToDirectChild {
+                                    TopologyVerticalSpineShape(x: TopologyTreeRailGeometry.subStepSpineX)
+                                        .stroke(
+                                            TopologyOLED.railNeutral,
+                                            style: StrokeStyle(
+                                                lineWidth: TopologyTreeRailGeometry.lineWidth,
+                                                lineCap: .butt,
+                                                lineJoin: .round
+                                            )
+                                        )
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                    }
+                }
+                .padding(.bottom, 2)
+                .background(alignment: .topLeading) {
+                    if continuesToDirectChild && subSteps.isEmpty && !isExpanded {
+                        TopologyVerticalSpineShape(x: TopologyTreeRailGeometry.subStepSpineX)
+                            .stroke(
+                                TopologyOLED.railNeutral,
+                                style: StrokeStyle(
+                                    lineWidth: TopologyTreeRailGeometry.lineWidth,
+                                    lineCap: .butt,
+                                    lineJoin: .round
+                                )
+                            )
+                            .allowsHitTesting(false)
+                    } else if continuesToDirectChild {
+                        // 补齐底部 2pt padding 衔接间隙，确保子步骤/操作区下方直连 child 树干无断口
+                        VStack(spacing: 0) {
+                            Color.clear
+                            TopologyVerticalSpineShape(x: TopologyTreeRailGeometry.subStepSpineX)
+                                .stroke(
+                                    TopologyOLED.railNeutral,
+                                    style: StrokeStyle(
+                                        lineWidth: TopologyTreeRailGeometry.lineWidth,
+                                        lineCap: .butt,
+                                        lineJoin: .round
+                                    )
+                                )
+                                .frame(height: 2)
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
+                .clipped()
+                .transition(
+                    reduceMotion
+                        ? .identity
+                        : .asymmetric(
+                            insertion: .opacity.animation(.easeOut(duration: 0.16)),
+                            removal: .opacity.animation(.easeOut(duration: 0.05))
+                        )
+                )
             }
         }
-        .padding(.leading, guideWidth)
-        .background(alignment: .topLeading) {
-            if spec.depth > 0 {
-                TopologyTreeBranchGuide(spec: spec, criticalColor: criticalColor, elbowY: 14)
-            }
-        }
+        .clipped()
     }
 
-    @ViewBuilder
-    private func compactNodeDetailCard(node: AgentTopologyNode, isMarkedFP: Bool) -> some View {
-        let traceId = TopologyNodeVisuals.trimmedTraceId(for: node)
-        let hasRemediation = !isMarkedFP && WaveSubtasksSection.shouldShowRemediationAction(for: node)
-        let prompt = node.remediationPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let reason = TopologyNodeVisuals.primaryReasonText(for: node)
-        let tokenCost = TopologyNodeVisuals.formatTokenAndCost(node.attribution)
-        let filesSummary = formatFilesLine(node)
-        let isEvidenceOpen = expandedEvidenceNodeIds.contains(node.id)
+    private func oledFoldedCompletedRow(
+        nodes: [AgentTopologyNode]
+    ) -> some View {
+        let summarySubtitle = TopologyNodeVisuals.formatAggregatedSummarySubtitle(for: nodes)
 
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 8) {
-                Text(reason ?? "执行正常")
-                    .font(NotchTypography.rowSecondaryRegular)
-                    .lineSpacing(2)
-                    .foregroundStyle(PulsePalette.bodyText)
-                    .lineLimit(3)
-                    .fixedSize(horizontal: false, vertical: true)
+        return Button {
+            withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+                showAllCompletedInTree = true
+            }
+        } label: {
+            HStack(alignment: .center, spacing: 8) {
+                ZStack {
+                    Circle()
+                        .fill(TopologyOLED.doneAccent.opacity(0.85))
+                        .frame(width: TopologyTreeRailGeometry.glyphSize, height: TopologyTreeRailGeometry.glyphSize)
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(TopologyOLED.canvasBg)
+                }
+                .frame(width: TopologyTreeRailGeometry.glyphSize, height: TopologyTreeRailGeometry.glyphSize)
+
+                Text("展开全部 \(nodes.count) 项已完成子任务")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                if let tokenCost {
-                    Text(tokenCost)
-                        .font(NotchTypography.microBadgeMono)
+                if !summarySubtitle.isEmpty {
+                    Text(summarySubtitle)
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.metaText)
                         .fixedSize()
                 }
             }
+            .padding(.trailing, 4)
+            .frame(height: TopologyTreeRailGeometry.headerHeight)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.white.opacity(0.025))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+    }
 
-            if let filesSummary {
-                Text("文件：\(filesSummary)")
-                    .font(NotchTypography.microBadgeMono)
-                    .foregroundStyle(PulsePalette.metaText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+    @ViewBuilder
+    private func oledStatusGlyph(
+        node: AgentTopologyNode,
+        isAlert: Bool,
+        isRunning: Bool,
+        animated: Bool
+    ) -> some View {
+        if isAlert {
+            ZStack {
+                Circle()
+                    .fill(TopologyOLED.alertAccent)
+                    .frame(width: 14, height: 14)
+                Image(systemName: "exclamationmark")
+                    .font(.system(size: 8, weight: .heavy))
+                    .foregroundStyle(TopologyOLED.canvasBg)
             }
-
-            if isEvidenceOpen, let traceId {
-                traceEvidenceBlock(node: node, traceId: traceId, isMarkedFP: isMarkedFP)
-            }
-
-            if traceId != nil || (hasRemediation && !prompt.isEmpty) {
-                HStack(spacing: 6) {
-                    Spacer(minLength: 0)
-
-                    if let traceId {
-                        evidenceToggleButton(nodeId: node.id, traceId: traceId, isOpen: isEvidenceOpen)
-                        if !isMarkedFP {
-                            markFalsePositiveButton(nodeId: node.id, traceId: traceId)
-                        }
-                    }
-
-                    if hasRemediation && !prompt.isEmpty {
-                        copyRemediationButton(nodeId: node.id, prompt: prompt, label: "复制纠偏")
-                    }
-                }
+        } else if isRunning {
+            TopologyRunningArcRing(animated: animated)
+        } else if node.status == .aborted {
+            Circle()
+                .stroke(PulsePalette.metaText, lineWidth: 1.35)
+                .frame(width: 12, height: 12)
+        } else {
+            ZStack {
+                Circle()
+                    .fill(TopologyOLED.doneAccent)
+                    .frame(width: 14, height: 14)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 7.5, weight: .heavy))
+                    .foregroundStyle(TopologyOLED.canvasBg)
             }
         }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(PulsePalette.silkSubFill)
-        )
+    }
+
+    @ViewBuilder
+    private func compactNodeInlineActions(node: AgentTopologyNode, isMarkedFP: Bool) -> some View {
+        let isFinished = TopologyNodeVisuals.isNodeFinished(node, waveIsRunning: waveIsRunning)
+        let traceId = TopologyNodeVisuals.trimmedTraceId(for: node)
+        let hasRemediation = !isFinished && !isMarkedFP && WaveSubtasksSection.shouldShowRemediationAction(for: node)
+        let prompt = node.remediationPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isEvidenceOpen = expandedEvidenceNodeIds.contains(node.id)
+
+        if isEvidenceOpen, let traceId {
+            traceEvidenceBlock(node: node, traceId: traceId, isMarkedFP: isMarkedFP)
+                .padding(.top, 2)
+        }
+
+        if traceId != nil || (hasRemediation && !prompt.isEmpty) {
+            HStack(spacing: 6) {
+                if let traceId {
+                    evidenceToggleButton(nodeId: node.id, traceId: traceId, isOpen: isEvidenceOpen)
+                    if !isMarkedFP {
+                        markFalsePositiveButton(nodeId: node.id, traceId: traceId)
+                    }
+                }
+                if hasRemediation && !prompt.isEmpty {
+                    copyRemediationButton(nodeId: node.id, prompt: prompt, label: "复制纠偏")
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 3)
+        }
+    }
+
+    // MARK: - 确定性真实子步骤与结论派生（严禁编造虚构文案）
+
+    private func conciseBasenames(_ paths: [String], maxCount: Int = 2) -> String {
+        var names: [String] = []
+        var seen: Set<String> = []
+        for path in paths {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let base = URL(fileURLWithPath: trimmed).lastPathComponent
+            let display = base.isEmpty ? trimmed : base
+            if seen.insert(display).inserted {
+                names.append(display)
+            }
+        }
+        if names.isEmpty { return "" }
+        let shown = names.prefix(maxCount).joined(separator: ", ")
+        return names.count > maxCount ? "\(shown) 等 \(names.count) 个文件" : shown
+    }
+
+    private func deriveConclusionLine(
+        for node: AgentTopologyNode,
+        isAlert: Bool,
+        isMarkedFP: Bool
+    ) -> (iconName: String, text: String, color: Color)? {
+        if isAlert {
+            if let stalled = readableWaveText(node.stalledDetail ?? ""), !stalled.isEmpty {
+                return ("exclamationmark.circle", stalled, TopologyOLED.alertText)
+            }
+            if let conflicts = node.conflictingFiles, !conflicts.isEmpty {
+                return ("exclamationmark.circle", "文件撞车：\(conciseBasenames(conflicts))", TopologyOLED.alertText)
+            }
+            if let summary = readableWaveText(node.reconciliation.summary), !summary.isEmpty {
+                return ("exclamationmark.circle", summary, TopologyOLED.alertText)
+            }
+            if let bottleneck = readableWaveText(node.attribution.bottleneckReason ?? ""), !bottleneck.isEmpty {
+                return ("exclamationmark.circle", bottleneck, TopologyOLED.alertText)
+            }
+            return ("exclamationmark.circle", "存在异常需处理", TopologyOLED.alertText)
+        }
+
+        if isMarkedFP {
+            return ("checkmark", "已标为误报", PulsePalette.mutedSage)
+        }
+        if node.status == .aborted {
+            return ("minus.circle", "已中止", PulsePalette.metaText)
+        }
+        if let summary = readableWaveText(node.reconciliation.summary), !summary.isEmpty {
+            return ("checkmark", summary, TopologyOLED.doneText)
+        }
+        if node.reconciliation.mutatedSourceFiles > 0 {
+            return ("checkmark", "已改动 \(node.reconciliation.mutatedSourceFiles) 个源码文件", TopologyOLED.doneText)
+        }
+        if !node.touchedFiles.isEmpty {
+            return ("checkmark", "涉及 \(conciseBasenames(node.touchedFiles))", TopologyOLED.doneText)
+        }
+        return ("checkmark", "已完成", TopologyOLED.doneText)
+    }
+
+    private func deriveRealSubSteps(
+        for node: AgentTopologyNode,
+        isAlert: Bool,
+        isRunning: Bool
+    ) -> [TopologySubStepItem] {
+        var steps: [TopologySubStepItem] = []
+        let baseTitle = readableWaveText(node.label) ?? node.label
+
+        if let snippet = readableWaveText(node.taskSnippet ?? ""),
+           !snippet.isEmpty,
+           snippet != baseTitle {
+            steps.append(
+                TopologySubStepItem(
+                    id: "\(node.id)-snippet",
+                    iconName: "magnifyingglass",
+                    text: snippet,
+                    tone: .neutral
+                )
+            )
+        }
+
+        if !node.touchedFiles.isEmpty {
+            let names = conciseBasenames(node.touchedFiles)
+            let isMutating = node.phase == .mutating || node.reconciliation.mutatedSourceFiles > 0
+            steps.append(
+                TopologySubStepItem(
+                    id: "\(node.id)-files",
+                    iconName: isMutating ? "chevron.left.forwardslash.chevron.right" : "doc.text",
+                    text: "\(isMutating ? "改动" : "涉及") \(names)",
+                    tone: isRunning && node.phase == .mutating ? .active : .neutral
+                )
+            )
+        }
+
+        if let conflicts = node.conflictingFiles, !conflicts.isEmpty {
+            steps.append(
+                TopologySubStepItem(
+                    id: "\(node.id)-conflict",
+                    iconName: "exclamationmark.circle",
+                    text: "文件撞车：\(conciseBasenames(conflicts))",
+                    tone: .alert
+                )
+            )
+        }
+
+        if isAlert {
+            let alertText = readableWaveText(node.stalledDetail ?? "")
+                ?? readableWaveText(node.reconciliation.summary)
+                ?? readableWaveText(node.attribution.bottleneckReason ?? "")
+                ?? "需处理异常"
+            if !alertText.isEmpty && !steps.contains(where: { $0.text == alertText }) {
+                steps.append(
+                    TopologySubStepItem(
+                        id: "\(node.id)-alert",
+                        iconName: "exclamationmark.circle",
+                        text: alertText,
+                        tone: .alert
+                    )
+                )
+            }
+        } else if isRunning {
+            let activeIcon: String
+            let activeText: String
+            switch node.phase {
+            case .verifying:
+                activeIcon = "checkmark.square"
+                activeText = "正在执行校验"
+            case .mutating:
+                activeIcon = "chevron.left.forwardslash.chevron.right"
+                activeText = node.touchedFiles.isEmpty ? "正在修改源码" : "继续修改 \(conciseBasenames(node.touchedFiles, maxCount: 1))"
+            case .recovering:
+                activeIcon = "exclamationmark.circle"
+                activeText = "正在排查异常并重试"
+            case .exploring:
+                activeIcon = "magnifyingglass"
+                activeText = "正在探索上下文"
+            }
+            if !steps.contains(where: { $0.text == activeText }) {
+                steps.append(
+                    TopologySubStepItem(
+                        id: "\(node.id)-active",
+                        iconName: activeIcon,
+                        text: activeText,
+                        tone: .active
+                    )
+                )
+            } else if let idx = steps.lastIndex(where: { $0.text == activeText }) {
+                steps[idx] = TopologySubStepItem(
+                    id: steps[idx].id,
+                    iconName: activeIcon,
+                    text: activeText,
+                    tone: .active
+                )
+            }
+        } else {
+            let summaryText = readableWaveText(node.reconciliation.summary)
+            if let summaryText, !summaryText.isEmpty, !steps.contains(where: { $0.text == summaryText }) {
+                steps.append(
+                    TopologySubStepItem(
+                        id: "\(node.id)-verify",
+                        iconName: "checkmark.square",
+                        text: summaryText,
+                        tone: .done
+                    )
+                )
+            } else if node.reconciliation.verifyPassCount > 0 {
+                steps.append(
+                    TopologySubStepItem(
+                        id: "\(node.id)-verify-count",
+                        iconName: "checkmark.square",
+                        text: "验证通过（\(node.reconciliation.verifyPassCount) 项）",
+                        tone: .done
+                    )
+                )
+            }
+        }
+
+        if steps.count > 3 {
+            let first = steps.first!
+            let tail = Array(steps.suffix(2))
+            return [first] + tail
+        }
+        return steps
     }
 
     // MARK: - 3. DAG 脉络（横向层级贝塞尔 + 垂直封顶 268pt + 底部固定 1 张 Inspector 卡）
@@ -1889,6 +2938,10 @@ struct WaveTopologyDrilldownView: View {
             return PulsePalette.sky
         }()
 
+        let overflowsVertically = layout.contentSize.height > canvasHeight + 1
+        let overflowsHorizontally = layout.contentSize.width > dagContainerWidth + 1
+        let showsScrollIndicators = overflowsVertically || overflowsHorizontally
+
         return VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .topLeading) {
                 Color.clear
@@ -1899,7 +2952,7 @@ struct WaveTopologyDrilldownView: View {
                         }
                     )
 
-                ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                ScrollView([.horizontal, .vertical], showsIndicators: showsScrollIndicators) {
                     dagGraphContent(
                         layout: layout,
                         activeFrame: activeFrame,
@@ -1915,6 +2968,20 @@ struct WaveTopologyDrilldownView: View {
                     .frame(width: layout.contentSize.width, height: layout.contentSize.height)
                 }
                 .frame(height: canvasHeight)
+                .overlay(alignment: .bottom) {
+                    if overflowsVertically {
+                        LinearGradient(
+                            colors: [
+                                PulsePalette.island.opacity(0),
+                                PulsePalette.island.opacity(0.9),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 22)
+                        .allowsHitTesting(false)
+                    }
+                }
             }
             .onPreferenceChange(TopologyDagWidthKey.self) { width in
                 guard width > 0, abs(width - dagContainerWidth) >= 1 else { return }
@@ -1964,7 +3031,7 @@ struct WaveTopologyDrilldownView: View {
         ZStack(alignment: .topLeading) {
             Group {
                 if animateEdges {
-                    TimelineView(.animation) { timeline in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
                         dagEdgesCanvas(
                             edges: layout.edges,
                             nodeById: nodeById,
@@ -2130,16 +3197,17 @@ struct WaveTopologyDrilldownView: View {
             localFalsePositiveNodeIds: localFalsePositiveNodeIds,
             traceFeedbackLookup: traceFeedbackLookup
         )
+        let isFinished = isAggregated || TopologyNodeVisuals.isNodeFinished(node, waveIsRunning: waveIsRunning)
         let accent = isAggregated
             ? PulsePalette.mutedSage
-            : TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isMarkedFP)
+            : TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isMarkedFP, waveIsRunning: waveIsRunning)
         let motion = isAggregated
             ? .still
-            : TopologyNodeVisuals.motionMode(for: node, markedFalsePositive: isMarkedFP)
+            : TopologyNodeVisuals.motionMode(for: node, markedFalsePositive: isMarkedFP, waveIsRunning: waveIsRunning)
         let isSevere = !isAggregated && TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isMarkedFP)
-        let isWarn = !isAggregated && TopologyNodeVisuals.isWarning(node, markedFalsePositive: isMarkedFP)
+        let isWarn = !isAggregated && TopologyNodeVisuals.isWarning(node, markedFalsePositive: isMarkedFP, waveIsRunning: waveIsRunning)
         let hasWarning = isSevere || isWarn
-        let isHealthyDone = isAggregated || (node.status != .running && node.status != .aborted && !hasWarning)
+        let isHealthyDone = isAggregated || (node.status == .done && !isSevere) || (!waveIsRunning && node.status != .aborted && !hasWarning)
         let borderColor: Color = isSelected
             ? PulsePalette.sky.opacity(0.45)
             : (hasWarning ? accent.opacity(0.42) : Color.white.opacity(0.07))
@@ -2153,10 +3221,15 @@ struct WaveTopologyDrilldownView: View {
             if isAggregated {
                 return TopologyNodeVisuals.formatAggregatedSummarySubtitle(for: item.aggregatedHealthyNodes)
             }
+            if isFinished {
+                return WaveSubtasksSection.formatAttributionBadge(node.attribution, depth: node.depth, isFinished: true)
+            }
             let durationText = WaveSubtasksSection.formatCompactTopologyDuration(node.attribution.elapsedMs)
             let sharePct = Int((min(1.0, max(0.0, node.attribution.durationShare)) * 100.0).rounded())
             return node.depth > 0 ? "\(durationText) · \(sharePct)%" : durationText
         }()
+
+        let isCompactHeight = item.frame.height <= 36
 
         return Button {
             withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
@@ -2166,12 +3239,12 @@ struct WaveTopologyDrilldownView: View {
                 prefetchTraceDetailIfNeeded(for: node.id)
             }
         } label: {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: isCompactHeight ? 2 : 3) {
                 HStack(spacing: 5) {
                     if isHealthyDone {
                         Image(systemName: "checkmark")
                             .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(PulsePalette.mutedSage)
+                            .foregroundStyle(isAggregated ? PulsePalette.mutedSage : PulsePalette.emerald.opacity(0.88))
                             .frame(width: 9, height: 9, alignment: .center)
                     } else {
                         TopologyPulseIndicator(
@@ -2200,7 +3273,7 @@ struct WaveTopologyDrilldownView: View {
                     .lineLimit(1)
             }
             .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.vertical, isCompactHeight ? 4 : 5)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .background(fillColor)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -2291,19 +3364,27 @@ struct WaveTopologyDrilldownView: View {
     }
 
     private func dagBottomInspectorCard(node: AgentTopologyNode) -> some View {
+        let isFinished = TopologyNodeVisuals.isNodeFinished(node, waveIsRunning: waveIsRunning)
         let isMarkedFP = TopologyNodeVisuals.isMarkedFalsePositive(
             node,
             localFalsePositiveNodeIds: localFalsePositiveNodeIds,
             traceFeedbackLookup: traceFeedbackLookup
         )
-        let accent = TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isMarkedFP)
+        let accent = TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isMarkedFP, waveIsRunning: waveIsRunning)
         let traceId = TopologyNodeVisuals.trimmedTraceId(for: node)
-        let hasRemediation = !isMarkedFP && WaveSubtasksSection.shouldShowRemediationAction(for: node)
+        let hasRemediation = !isFinished && !isMarkedFP && WaveSubtasksSection.shouldShowRemediationAction(for: node)
         let prompt = node.remediationPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let reason = TopologyNodeVisuals.primaryReasonText(for: node) ?? "运行正常"
         let filesSummary = formatFilesLine(node)
+        let shareDetail = TopologyNodeVisuals.siblingDurationShareDetail(
+            for: node,
+            in: topology.nodes,
+            waveIsRunning: waveIsRunning
+        )
         let isEvidenceOpen = expandedEvidenceNodeIds.contains(node.id)
-        let metricBadge = TopologyNodeVisuals.formatInspectorMetrics(node.attribution, depth: node.depth)
+        let metricBadge = isFinished
+            ? WaveSubtasksSection.formatAttributionBadge(node.attribution, depth: node.depth, isFinished: true)
+            : TopologyNodeVisuals.formatInspectorMetrics(node.attribution, depth: node.depth)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 6) {
@@ -2317,7 +3398,7 @@ struct WaveTopologyDrilldownView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                TopologyNodeVisuals.statusPills(for: node, markedFalsePositive: isMarkedFP)
+                TopologyNodeVisuals.statusPills(for: node, markedFalsePositive: isMarkedFP, waveIsRunning: waveIsRunning)
 
                 Spacer(minLength: 6)
 
@@ -2335,6 +3416,14 @@ struct WaveTopologyDrilldownView: View {
                 .lineLimit(2)
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
+
+            if let shareDetail {
+                Text(shareDetail)
+                    .font(NotchTypography.rowSecondaryRegular)
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.metaText)
+                    .lineLimit(1)
+            }
 
             if let filesSummary {
                 Text("改动：\(filesSummary)")
@@ -2373,78 +3462,7 @@ struct WaveTopologyDrilldownView: View {
         )
     }
 
-    // MARK: - 4. 极简图例底栏
-
-    private var legendFooter: some View {
-        let foldableCount = collapsedFoldableCount
-        return HStack(spacing: 10) {
-            HStack(spacing: 4) {
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(PulsePalette.sky)
-                    .frame(width: 10, height: 2)
-                Text("关键路径")
-                    .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(PulsePalette.metaText)
-            }
-
-            HStack(spacing: 4) {
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(PulsePalette.amber)
-                    .frame(width: 10, height: 2)
-                Text("瓶颈·待复核")
-                    .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(PulsePalette.metaText)
-            }
-
-            HStack(spacing: 4) {
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(PulsePalette.coral)
-                    .frame(width: 10, height: 2)
-                Text("撞车·卡住")
-                    .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(PulsePalette.metaText)
-            }
-
-            Spacer(minLength: 4)
-
-            if mode == .tree && foldableCount > 0 {
-                Button {
-                    withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
-                        showAllCompletedInTree.toggle()
-                    }
-                } label: {
-                    Text(showAllCompletedInTree ? "折叠已完成" : "展开全部 \(foldableCount) 项")
-                        .font(NotchTypography.microBadgeMedium)
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.sky)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(PulsePalette.sky.opacity(0.12))
-                        )
-                        .contentShape(Capsule(style: .continuous))
-                        .fixedSize()
-                }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
-            } else {
-                Text(mode == .tree ? "点击单行查详情 · Esc 返回" : "点击节点切换详情 · Esc 返回")
-                    .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(PulsePalette.tertiaryText)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.top, 6)
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(PulsePalette.hairline)
-                .frame(height: 0.5)
-        }
-    }
-
-    // MARK: - 5. 依据抽屉、误报与复制纠偏按钮
+    // MARK: - 4. 依据抽屉、误报与复制纠偏按钮
 
     @ViewBuilder
     private func traceEvidenceBlock(node: AgentTopologyNode, traceId: String, isMarkedFP: Bool) -> some View {
@@ -2530,7 +3548,8 @@ struct WaveTopologyDrilldownView: View {
         Button {
             withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                 localFalsePositiveNodeIds.insert(nodeId)
-                expandedEvidenceNodeIds.remove(nodeId)
+                // 保持当前选中节点与依据状态不蒸发，原地刷新为“已标误报”。
+                expandedEvidenceNodeIds.insert(nodeId)
             }
             onSubmitTraceFeedback?(traceId, "false_positive")
         } label: {

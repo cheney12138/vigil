@@ -5,7 +5,10 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { GitGroundTruthAdapter } from '../../src/adapters/git-ground-truth/index.js';
+import {
+  GitGroundTruthAdapter,
+  isVigilManagedWorktreePath,
+} from '../../src/adapters/git-ground-truth/index.js';
 import {
   detectFileConflicts,
   detectSiblingWorktreeOverlaps,
@@ -195,6 +198,62 @@ describe('GitGroundTruthAdapter · Worktree 只读探测', () => {
     expect(subTruth.isWorktree).toBe(true);
     expect(subTruth.mainRepoRoot).toBe(mainRepo);
   });
+
+  it('.vigil-worktrees 下的隔离 worktree 报告 isVigilManagedWorktree: true 与主仓真实分支', async () => {
+    const { parentDir, mainRepoRaw } = await initRepoWithCommit();
+    git(mainRepoRaw, 'checkout', '-q', '-B', 'master');
+    const vigilParent = path.join(parentDir, '.vigil-worktrees');
+    await mkdir(vigilParent, { recursive: true });
+    const vigilWtRaw = path.join(vigilParent, 'main-repo-fix-123');
+    git(mainRepoRaw, 'worktree', 'add', '-q', '-b', 'vigil/fix-123', vigilWtRaw);
+
+    const truth = await adapter.inspect(vigilWtRaw);
+    expect(truth.isGitRepo).toBe(true);
+    expect(truth.isWorktree).toBe(true);
+    expect(truth.isVigilManagedWorktree).toBe(true);
+    expect(truth.mainBranch).toBe('master');
+    expect(truth.branch).toBe('vigil/fix-123');
+  });
+
+  it('普通 sibling worktree (feature/foo) 报告 isVigilManagedWorktree: false 与主仓真实分支', async () => {
+    const { parentDir, mainRepoRaw } = await initRepoWithCommit();
+    const expectedMainBranch = git(mainRepoRaw, 'rev-parse', '--abbrev-ref', 'HEAD').trim();
+    const userWtRaw = path.join(parentDir, 'wt-user-feature');
+    git(mainRepoRaw, 'worktree', 'add', '-q', '-b', 'feature/foo', userWtRaw);
+
+    const truth = await adapter.inspect(userWtRaw);
+    expect(truth.isGitRepo).toBe(true);
+    expect(truth.isWorktree).toBe(true);
+    expect(truth.isVigilManagedWorktree).toBe(false);
+    expect(truth.mainBranch).toBe(expectedMainBranch);
+    expect(truth.branch).toBe('feature/foo');
+  });
+
+  it('主仓处于 detached HEAD 时省略 mainBranch，但保留 isVigilManagedWorktree 判断', async () => {
+    const { parentDir, mainRepoRaw } = await initRepoWithCommit();
+    const headSha = git(mainRepoRaw, 'rev-parse', 'HEAD').trim();
+    git(mainRepoRaw, 'checkout', '-q', '--detach', headSha);
+    const vigilBranchWtRaw = path.join(parentDir, 'wt-vigil-branch');
+    git(mainRepoRaw, 'worktree', 'add', '-q', '-b', 'vigil/conflict-1', vigilBranchWtRaw);
+
+    const truth = await adapter.inspect(vigilBranchWtRaw);
+    expect(truth.isGitRepo).toBe(true);
+    expect(truth.isWorktree).toBe(true);
+    expect(truth.isVigilManagedWorktree).toBe(true);
+    expect(truth.mainBranch).toBeUndefined();
+  });
+
+  it('isVigilManagedWorktreePath 正确识别路径段与 refs/heads/vigil/ 前缀', () => {
+    expect(isVigilManagedWorktreePath('/repo/.vigil-worktrees/wt-1', 'feature/a')).toBe(true);
+    expect(isVigilManagedWorktreePath('/repo/sibling', 'vigil/task-1')).toBe(true);
+    expect(isVigilManagedWorktreePath('/repo/sibling', 'refs/heads/vigil/task-2')).toBe(true);
+    expect(isVigilManagedWorktreePath('/repo/not-vigil-worktrees/wt-1', 'feature/foo')).toBe(
+      false,
+    );
+    expect(isVigilManagedWorktreePath('C:\\repo\\.vigil-worktrees\\wt-1', 'feature/foo')).toBe(
+      true,
+    );
+  });
 });
 
 describe('detectSiblingWorktreeOverlaps · 跨 Worktree 温和重叠提示', () => {
@@ -365,6 +424,8 @@ describe('buildWorkspaceSummaries · Worktree 关联与重叠透传', () => {
       isWorktree: true,
       mainRepoRoot: mainRepo,
       branch: 'feat/worker',
+      ...(mainTruth.branch === undefined ? {} : { mainBranch: mainTruth.branch }),
+      isVigilManaged: false,
       siblingWorkspaceIds: [mainSummary.id],
     });
 
@@ -418,5 +479,36 @@ describe('buildWorkspaceSummaries · Worktree 关联与重叠透传', () => {
     expect(summaries[0]?.siblingWorktreeOverlaps).toBeUndefined();
     expect(summaries[0]?.waves[0]?.worktreeMeta).toBeUndefined();
     expect(summaries[0]?.waves[0]?.siblingWorktreeOverlaps).toBeUndefined();
+  });
+
+  it('work-wave 将 mainBranch 与 isVigilManaged 透传至 workspace.worktreeMeta 与 wave.worktreeMeta', async () => {
+    const { parentDir, mainRepoRaw, mainRepo } = await initRepoWithCommit();
+    git(mainRepoRaw, 'checkout', '-q', '-B', 'main');
+    const vigilParent = path.join(parentDir, '.vigil-worktrees');
+    await mkdir(vigilParent, { recursive: true });
+    const wtRaw = path.join(vigilParent, 'repo-task-1');
+    git(mainRepoRaw, 'worktree', 'add', '-q', '-b', 'vigil/task-1', wtRaw);
+
+    const adapter = new GitGroundTruthAdapter();
+    const wtTruth = await adapter.inspect(wtRaw);
+
+    const summaries = buildWorkspaceSummaries(
+      [makeSessionInput('sess-vigil', wtRaw, 'repo-task-1', ['src/shared.ts'], true)],
+      {
+        gitTruthByCwd: new Map([[wtRaw, { latest: wtTruth }]]),
+      },
+    );
+
+    expect(summaries).toHaveLength(1);
+    const expectedMeta = {
+      isWorktree: true,
+      mainRepoRoot: mainRepo,
+      branch: 'vigil/task-1',
+      mainBranch: 'main',
+      isVigilManaged: true,
+      siblingWorkspaceIds: [],
+    };
+    expect(summaries[0]?.worktreeMeta).toEqual(expectedMeta);
+    expect(summaries[0]?.waves[0]?.worktreeMeta).toEqual(expectedMeta);
   });
 });

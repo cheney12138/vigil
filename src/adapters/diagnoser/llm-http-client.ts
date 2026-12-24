@@ -38,7 +38,12 @@ export interface LlmCompletionRequest {
   readonly maxTokens?: number;
   readonly jsonMode?: boolean;
   readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
   readonly fetchImpl?: typeof fetch;
+}
+
+export interface LlmStreamRequest extends LlmCompletionRequest {
+  readonly onDelta?: (delta: string) => void;
 }
 
 export interface LlmCompletionResponse {
@@ -60,26 +65,41 @@ export interface TestLlmEndpointRequest {
   readonly fetchImpl?: typeof fetch;
 }
 
+export interface LlmHttpErrorFlags {
+  readonly isCancelled?: boolean;
+  readonly isTimeout?: boolean;
+}
+
 export class LlmHttpError extends Error {
   readonly httpStatus?: number;
   readonly resolvedEndpoint: string;
   readonly usage?: LlmTokenUsage;
+  readonly isCancelled?: boolean;
+  readonly isTimeout?: boolean;
 
   constructor(
     message: string,
     resolvedEndpoint: string,
     httpStatus?: number,
     usage?: LlmTokenUsage,
+    flags?: LlmHttpErrorFlags,
   ) {
     super(message);
     this.name = 'LlmHttpError';
     this.resolvedEndpoint = resolvedEndpoint;
     this.httpStatus = httpStatus;
     this.usage = usage;
+    if (flags?.isCancelled !== undefined) {
+      this.isCancelled = flags.isCancelled;
+    }
+    if (flags?.isTimeout !== undefined) {
+      this.isTimeout = flags.isTimeout;
+    }
   }
 }
 
 const DEFAULT_TIMEOUT_MS = 25_000;
+const DEFAULT_STREAM_TIMEOUT_MS = 20_000;
 const DEFAULT_TEST_TIMEOUT_MS = 12_000;
 const ANTHROPIC_VERSION = '2023-06-01';
 
@@ -106,14 +126,113 @@ function isAbortError(error: unknown): boolean {
   return name === 'AbortError' || name === 'TimeoutError';
 }
 
+interface CombinedAbortControl {
+  readonly controller: AbortController;
+  readonly didTimeout: () => boolean;
+  readonly didCancel: () => boolean;
+  readonly cleanup: () => void;
+}
+
+function createCombinedAbortControl(
+  externalSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): CombinedAbortControl {
+  const controller = new AbortController();
+  let timedOut = false;
+  let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const onExternalAbort = (): void => {
+    if (!controller.signal.aborted) {
+      cancelled = true;
+      controller.abort(externalSignal?.reason);
+    }
+  };
+
+  if (externalSignal !== undefined) {
+    if (externalSignal.aborted) {
+      cancelled = true;
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  if (!cancelled) {
+    timer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        timedOut = true;
+        controller.abort(new DOMException(`Timeout after ${timeoutMs}ms`, 'TimeoutError'));
+      }
+    }, timeoutMs);
+  }
+
+  const cleanup = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (externalSignal !== undefined) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  return {
+    controller,
+    didTimeout: () => timedOut,
+    didCancel: () => cancelled,
+    cleanup,
+  };
+}
+
+function toAbortLlmError(
+  error: unknown,
+  resolvedEndpoint: string,
+  timeoutMs: number,
+  apiKey: string,
+  combined: CombinedAbortControl,
+  externalSignal?: AbortSignal,
+): LlmHttpError | undefined {
+  if (combined.didCancel()) {
+    return new LlmHttpError('LLM 请求已取消', resolvedEndpoint, undefined, undefined, {
+      isCancelled: true,
+    });
+  }
+  if (combined.didTimeout()) {
+    return new LlmHttpError(
+      scrubSecretFromText(`LLM 请求超过 ${timeoutMs}ms 超时`, apiKey),
+      resolvedEndpoint,
+      undefined,
+      undefined,
+      { isTimeout: true },
+    );
+  }
+  if (isAbortError(error)) {
+    if (externalSignal?.aborted) {
+      return new LlmHttpError('LLM 请求已取消', resolvedEndpoint, undefined, undefined, {
+        isCancelled: true,
+      });
+    }
+    return new LlmHttpError(
+      scrubSecretFromText(`LLM 请求超过 ${timeoutMs}ms 超时`, apiKey),
+      resolvedEndpoint,
+      undefined,
+      undefined,
+      { isTimeout: true },
+    );
+  }
+  return undefined;
+}
+
 function buildHeaders(
   apiKey: string,
   apiFormat: LlmApiFormat,
   authHeaderMode: LlmAuthHeaderMode,
+  accept = 'application/json',
 ): Record<string, string> {
   const headers: Record<string, string> = {
     'content-type': 'application/json',
-    accept: 'application/json',
+    accept,
   };
 
   const trimmedKey = apiKey.trim();
@@ -132,7 +251,11 @@ function buildHeaders(
   return headers;
 }
 
-function buildRequestBody(req: LlmCompletionRequest, apiFormat: LlmApiFormat): Record<string, unknown> {
+function buildRequestBody(
+  req: LlmCompletionRequest,
+  apiFormat: LlmApiFormat,
+  stream = false,
+): Record<string, unknown> {
   const model = req.model.trim();
 
   switch (apiFormat) {
@@ -146,6 +269,7 @@ function buildRequestBody(req: LlmCompletionRequest, apiFormat: LlmApiFormat): R
         ],
         ...(req.jsonMode ? { response_format: { type: 'json_object' } } : {}),
         ...(req.maxTokens !== undefined ? { max_tokens: req.maxTokens } : {}),
+        ...(stream ? { stream: true } : {}),
       };
     }
     case 'openai-responses': {
@@ -154,6 +278,7 @@ function buildRequestBody(req: LlmCompletionRequest, apiFormat: LlmApiFormat): R
         instructions: req.systemPrompt,
         input: req.userPrompt,
         ...(req.maxTokens !== undefined ? { max_output_tokens: req.maxTokens } : {}),
+        ...(stream ? { stream: true } : {}),
       };
     }
     case 'anthropic-messages': {
@@ -163,6 +288,7 @@ function buildRequestBody(req: LlmCompletionRequest, apiFormat: LlmApiFormat): R
         system: req.systemPrompt,
         messages: [{ role: 'user', content: req.userPrompt }],
         ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+        ...(stream ? { stream: true } : {}),
       };
     }
   }
@@ -395,8 +521,13 @@ export async function callLlmCompletion(req: LlmCompletionRequest): Promise<LlmC
   const headers = buildHeaders(req.apiKey, apiFormat, authHeaderMode);
   const requestBody = buildRequestBody(req, apiFormat);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const combined = createCombinedAbortControl(req.signal, timeoutMs);
+  if (combined.didCancel()) {
+    combined.cleanup();
+    throw new LlmHttpError('LLM 请求已取消', resolvedEndpoint, undefined, undefined, {
+      isCancelled: true,
+    });
+  }
 
   let httpStatus = 0;
   let parsedBody: unknown;
@@ -405,7 +536,7 @@ export async function callLlmCompletion(req: LlmCompletionRequest): Promise<LlmC
       method: 'POST',
       headers,
       body: JSON.stringify(requestBody),
-      signal: controller.signal,
+      signal: combined.controller.signal,
     });
 
     httpStatus = response.status;
@@ -429,8 +560,16 @@ export async function callLlmCompletion(req: LlmCompletionRequest): Promise<LlmC
     if (error instanceof LlmHttpError) {
       throw error;
     }
-    if (isAbortError(error)) {
-      throw new LlmHttpError(`LLM 请求超过 ${timeoutMs}ms 超时`, resolvedEndpoint);
+    const abortErr = toAbortLlmError(
+      error,
+      resolvedEndpoint,
+      timeoutMs,
+      req.apiKey,
+      combined,
+      req.signal,
+    );
+    if (abortErr !== undefined) {
+      throw abortErr;
     }
     const rawMsg = error instanceof Error && error.message.trim().length > 0
       ? error.message.trim()
@@ -439,7 +578,7 @@ export async function callLlmCompletion(req: LlmCompletionRequest): Promise<LlmC
         : '未知网络错误';
     throw new LlmHttpError(scrubSecretFromText(rawMsg, req.apiKey), resolvedEndpoint);
   } finally {
-    clearTimeout(timer);
+    combined.cleanup();
   }
 
   const usage = extractUsageFromResponse(parsedBody, apiFormat);
@@ -466,6 +605,623 @@ export async function callLlmCompletion(req: LlmCompletionRequest): Promise<LlmC
     ...(finishInfo.finishReason !== undefined ? { finishReason: finishInfo.finishReason } : {}),
     truncated: finishInfo.truncated,
   };
+}
+
+interface MutableStreamState {
+  text: string;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  promptCacheHitTokens: number;
+  hasUsage: boolean;
+  finishReason?: string;
+  truncated: boolean;
+  done: boolean;
+}
+
+function buildUsageFromState(state: MutableStreamState, apiFormat: LlmApiFormat): LlmTokenUsage {
+  if (!state.hasUsage) return EMPTY_USAGE;
+  const totalTokens =
+    apiFormat === 'anthropic-messages'
+      ? state.promptTokens + state.completionTokens
+      : state.totalTokens > 0
+        ? state.totalTokens
+        : state.promptTokens + state.completionTokens;
+  return {
+    promptTokens: state.promptTokens,
+    completionTokens: state.completionTokens,
+    totalTokens,
+    promptCacheHitTokens: state.promptCacheHitTokens,
+  };
+}
+
+function extractTextContent(content: unknown): string | undefined {
+  if (typeof content === 'string') {
+    return content.length > 0 ? content : undefined;
+  }
+  if (Array.isArray(content)) {
+    const joined = content
+      .map((part) => {
+        const partObj = asRecord(part);
+        if (partObj === undefined) return undefined;
+        const partType = partObj['type'];
+        if (partType !== undefined && partType !== 'text') return undefined;
+        return partObj['text'];
+      })
+      .filter((part): part is string => typeof part === 'string')
+      .join('');
+    return joined.length > 0 ? joined : undefined;
+  }
+  return undefined;
+}
+
+function extractStreamErrorMessage(root: Record<string, unknown>): string | undefined {
+  const nestedError = asRecord(root['error']);
+  const respError = asRecord(asRecord(root['response'])?.['error']);
+  const candidate = nestedError?.['message'] ?? respError?.['message'] ?? root['message'];
+  if (typeof candidate === 'string' && candidate.trim().length > 0) {
+    return candidate.trim().slice(0, 140);
+  }
+  if (typeof root['error'] === 'string' && root['error'].trim().length > 0) {
+    return root['error'].trim().slice(0, 140);
+  }
+  return undefined;
+}
+
+function isCompleteSseDataBlock(data: string): boolean {
+  const trimmed = data.trim();
+  if (trimmed === '[DONE]') return true;
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false;
+  try {
+    JSON.parse(trimmed);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function looksLikeSseStart(text: string): 'sse' | 'json' | 'pending' {
+  const trimmed = text.trimStart();
+  if (trimmed.length === 0) return 'pending';
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'json';
+  if (
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('event:') ||
+    trimmed.startsWith('id:') ||
+    trimmed.startsWith('retry:') ||
+    trimmed.startsWith(':')
+  ) {
+    return 'sse';
+  }
+  if (trimmed.includes('\n')) return 'sse';
+  if (trimmed.length < 6 && ('data:'.startsWith(trimmed) || 'event:'.startsWith(trimmed))) {
+    return 'pending';
+  }
+  return 'sse';
+}
+
+function applySseEvent(
+  eventName: string | undefined,
+  rawData: string,
+  apiFormat: LlmApiFormat,
+  state: MutableStreamState,
+  emitDelta: (delta: string) => void,
+  resolvedEndpoint: string,
+  httpStatus: number,
+  apiKey: string,
+): void {
+  const trimmed = rawData.trim();
+  if (trimmed.length === 0) return;
+  if (trimmed === '[DONE]') {
+    state.done = true;
+    return;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return;
+  }
+  const root = asRecord(parsed);
+  if (root === undefined) return;
+
+  const eventType = typeof root['type'] === 'string' ? root['type'] : eventName;
+
+  if (eventType === 'error' || eventName === 'error') {
+    const errMsg = extractStreamErrorMessage(root) ?? '流式响应返回错误';
+    throw new LlmHttpError(
+      scrubSecretFromText(`LLM 流式错误: ${errMsg}`, apiKey),
+      resolvedEndpoint,
+      httpStatus,
+      state.hasUsage ? buildUsageFromState(state, apiFormat) : undefined,
+    );
+  }
+
+  switch (apiFormat) {
+    case 'openai-completions': {
+      if (asRecord(root['usage']) !== undefined) {
+        const usage = extractUsageFromResponse(root, 'openai-completions');
+        state.promptTokens = usage.promptTokens;
+        state.completionTokens = usage.completionTokens;
+        state.totalTokens = usage.totalTokens;
+        state.promptCacheHitTokens = usage.promptCacheHitTokens;
+        state.hasUsage = true;
+      }
+
+      const errMsg =
+        root['error'] !== undefined ? extractStreamErrorMessage(root) : undefined;
+      if (errMsg !== undefined) {
+        throw new LlmHttpError(
+          scrubSecretFromText(`LLM 流式错误: ${errMsg}`, apiKey),
+          resolvedEndpoint,
+          httpStatus,
+          state.hasUsage ? buildUsageFromState(state, apiFormat) : undefined,
+        );
+      }
+
+      const choices = root['choices'];
+      if (Array.isArray(choices) && choices.length > 0) {
+        const choice = asRecord(choices[0]);
+        const deltaObj = asRecord(choice?.['delta']);
+        const messageObj = asRecord(choice?.['message']);
+        const deltaText =
+          extractTextContent(deltaObj?.['content']) ??
+          extractTextContent(messageObj?.['content']);
+        if (deltaText !== undefined) {
+          emitDelta(deltaText);
+        }
+
+        const rawReason = choice?.['finish_reason'];
+        if (typeof rawReason === 'string' && rawReason.trim().length > 0) {
+          state.finishReason = rawReason.trim();
+          state.truncated = state.finishReason === 'length';
+        }
+      }
+      break;
+    }
+
+    case 'openai-responses': {
+      if (eventType === 'response.output_text.delta') {
+        const delta = root['delta'];
+        if (typeof delta === 'string' && delta.length > 0) {
+          emitDelta(delta);
+        }
+        return;
+      }
+
+      if (eventType === 'response.output_text.done') {
+        if (state.text.length === 0 && typeof root['text'] === 'string' && root['text'].length > 0) {
+          emitDelta(root['text']);
+        }
+        return;
+      }
+
+      if (eventType === 'response.failed') {
+        const errMsg = extractStreamErrorMessage(root) ?? 'response.failed';
+        throw new LlmHttpError(
+          scrubSecretFromText(`LLM 流式错误: ${errMsg}`, apiKey),
+          resolvedEndpoint,
+          httpStatus,
+          state.hasUsage ? buildUsageFromState(state, apiFormat) : undefined,
+        );
+      }
+
+      if (eventType === 'response.completed' || eventType === 'response.incomplete') {
+        const respObj = asRecord(root['response']) ?? root;
+        if (asRecord(respObj['usage']) !== undefined) {
+          const usage = extractUsageFromResponse(respObj, 'openai-responses');
+          state.promptTokens = usage.promptTokens;
+          state.completionTokens = usage.completionTokens;
+          state.totalTokens = usage.totalTokens;
+          state.promptCacheHitTokens = usage.promptCacheHitTokens;
+          state.hasUsage = true;
+        }
+        const finishInfo = extractFinishInfoFromResponse(respObj, 'openai-responses');
+        if (finishInfo.finishReason !== undefined) {
+          state.finishReason = finishInfo.finishReason;
+        }
+        state.truncated = finishInfo.truncated;
+        if (state.text.length === 0) {
+          try {
+            const fallbackText = extractTextFromResponse(
+              respObj,
+              'openai-responses',
+              resolvedEndpoint,
+              httpStatus,
+            );
+            if (fallbackText.length > 0) {
+              emitDelta(fallbackText);
+            }
+          } catch {
+            // 若最终确实无文本，统一在流结束后抛错。
+          }
+        }
+        state.done = true;
+      }
+      break;
+    }
+
+    case 'anthropic-messages': {
+      if (eventType === 'message_start') {
+        const msgUsage = asRecord(asRecord(root['message'])?.['usage']);
+        if (msgUsage !== undefined) {
+          const inputTokens = readTokenCount(msgUsage['input_tokens']);
+          const cacheRead = readTokenCount(msgUsage['cache_read_input_tokens']);
+          const outputTokens = readTokenCount(msgUsage['output_tokens']);
+          if (inputTokens !== undefined) state.promptTokens = inputTokens;
+          if (cacheRead !== undefined) state.promptCacheHitTokens = cacheRead;
+          if (outputTokens !== undefined) state.completionTokens = outputTokens;
+          state.hasUsage = true;
+        }
+        return;
+      }
+
+      if (eventType === 'content_block_delta') {
+        const deltaObj = asRecord(root['delta']);
+        const deltaType = deltaObj?.['type'];
+        if (
+          (deltaType === 'text_delta' || deltaType === undefined) &&
+          typeof deltaObj?.['text'] === 'string' &&
+          deltaObj['text'].length > 0
+        ) {
+          emitDelta(deltaObj['text']);
+        }
+        return;
+      }
+
+      if (eventType === 'message_delta') {
+        const deltaObj = asRecord(root['delta']);
+        const stopReason = deltaObj?.['stop_reason'];
+        if (typeof stopReason === 'string' && stopReason.trim().length > 0) {
+          state.finishReason = stopReason.trim();
+          state.truncated = state.finishReason === 'max_tokens';
+        }
+        const deltaUsage = asRecord(root['usage']);
+        if (deltaUsage !== undefined) {
+          const outputTokens = readTokenCount(deltaUsage['output_tokens']);
+          const inputTokens = readTokenCount(deltaUsage['input_tokens']);
+          const cacheRead = readTokenCount(deltaUsage['cache_read_input_tokens']);
+          if (outputTokens !== undefined) state.completionTokens = outputTokens;
+          if (inputTokens !== undefined) state.promptTokens = inputTokens;
+          if (cacheRead !== undefined) state.promptCacheHitTokens = cacheRead;
+          state.hasUsage = true;
+        }
+        return;
+      }
+
+      if (eventType === 'message_stop') {
+        state.done = true;
+      }
+      break;
+    }
+  }
+}
+
+function finalizeJsonFallback(
+  rawText: string,
+  apiFormat: LlmApiFormat,
+  resolvedEndpoint: string,
+  httpStatus: number,
+  onDelta?: (delta: string) => void,
+): LlmCompletionResponse {
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(rawText);
+  } catch {
+    throw new LlmHttpError('LLM 响应体不是合法 JSON', resolvedEndpoint, httpStatus);
+  }
+
+  const usage = extractUsageFromResponse(parsedBody, apiFormat);
+  let text: string;
+  try {
+    text = extractTextFromResponse(parsedBody, apiFormat, resolvedEndpoint, httpStatus);
+  } catch (error) {
+    if (
+      error instanceof LlmHttpError &&
+      error.usage === undefined &&
+      (usage.totalTokens > 0 || usage.promptTokens > 0 || usage.completionTokens > 0)
+    ) {
+      throw new LlmHttpError(error.message, error.resolvedEndpoint, error.httpStatus, usage);
+    }
+    throw error;
+  }
+
+  onDelta?.(text);
+  const finishInfo = extractFinishInfoFromResponse(parsedBody, apiFormat);
+  return {
+    text,
+    resolvedEndpoint,
+    httpStatus,
+    usage,
+    ...(finishInfo.finishReason !== undefined ? { finishReason: finishInfo.finishReason } : {}),
+    truncated: finishInfo.truncated,
+  };
+}
+
+/**
+ * 统一向 OpenAI Chat Completions / OpenAI Responses / Anthropic Messages 发起流式请求（stream: true）。
+ * 支持 SSE 增量回调，也兼容忽略 stream: true 直接返回 application/json 的服务端。
+ */
+export async function callLlmCompletionStream(
+  req: LlmStreamRequest,
+): Promise<LlmCompletionResponse> {
+  const apiFormat = req.apiFormat ?? 'openai-completions';
+  const authHeaderMode = req.authHeaderMode ?? defaultAuthHeaderMode(apiFormat);
+  const resolvedEndpoint = resolveLlmEndpointUrl(req.baseUrl, apiFormat);
+  if (resolvedEndpoint.length === 0) {
+    throw new LlmHttpError('baseUrl 不能为空', '');
+  }
+  if (req.model.trim().length === 0) {
+    throw new LlmHttpError('model 不能为空', resolvedEndpoint);
+  }
+
+  const timeoutMs = req.timeoutMs ?? DEFAULT_STREAM_TIMEOUT_MS;
+  const fetchImpl = req.fetchImpl ?? globalThis.fetch;
+  const headers = buildHeaders(
+    req.apiKey,
+    apiFormat,
+    authHeaderMode,
+    'text/event-stream, application/json',
+  );
+  const requestBody = buildRequestBody(req, apiFormat, true);
+
+  const combined = createCombinedAbortControl(req.signal, timeoutMs);
+  if (combined.didCancel()) {
+    combined.cleanup();
+    throw new LlmHttpError('LLM 请求已取消', resolvedEndpoint, undefined, undefined, {
+      isCancelled: true,
+    });
+  }
+
+  let httpStatus = 0;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let onAbortCancelReader: (() => void) | undefined;
+
+  try {
+    const response = await fetchImpl(resolvedEndpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(requestBody),
+      signal: combined.controller.signal,
+    });
+
+    httpStatus = response.status;
+
+    if (!response.ok) {
+      const rawErr = await response.text().catch(() => '');
+      const detail = extractErrorDetail(rawErr);
+      const message = detail !== undefined
+        ? `LLM 服务返回 HTTP ${response.status}: ${detail}`
+        : `LLM 服务返回 HTTP ${response.status}`;
+      throw new LlmHttpError(scrubSecretFromText(message, req.apiKey), resolvedEndpoint, response.status);
+    }
+
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+    const explicitlySse = contentType.includes('text/event-stream');
+    const explicitlyJson = contentType.includes('application/json');
+
+    if (explicitlyJson || response.body === null) {
+      const raw = await response.text();
+      return finalizeJsonFallback(raw, apiFormat, resolvedEndpoint, httpStatus, req.onDelta);
+    }
+
+    reader = response.body.getReader();
+    const activeReader = reader;
+    onAbortCancelReader = (): void => {
+      void activeReader.cancel().catch(() => undefined);
+    };
+    if (combined.controller.signal.aborted) {
+      onAbortCancelReader();
+    } else {
+      combined.controller.signal.addEventListener('abort', onAbortCancelReader, { once: true });
+    }
+
+    const decoder = new TextDecoder('utf-8');
+    const state: MutableStreamState = {
+      text: '',
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      promptCacheHitTokens: 0,
+      hasUsage: false,
+      truncated: false,
+      done: false,
+    };
+
+    const emitDelta = (delta: string): void => {
+      state.text += delta;
+      req.onDelta?.(delta);
+    };
+
+    let mode: 'sse' | 'json' | 'pending' = explicitlySse ? 'sse' : 'pending';
+    let rawBuffer = '';
+    let lineBuffer = '';
+    let currentEvent: string | undefined;
+    let dataLines: string[] = [];
+
+    const dispatchEvent = (): void => {
+      if (dataLines.length === 0) {
+        currentEvent = undefined;
+        return;
+      }
+      const data = dataLines.join('\n');
+      const eventName = currentEvent;
+      currentEvent = undefined;
+      dataLines = [];
+      applySseEvent(
+        eventName,
+        data,
+        apiFormat,
+        state,
+        emitDelta,
+        resolvedEndpoint,
+        httpStatus,
+        req.apiKey,
+      );
+    };
+
+    const processLine = (rawLine: string): void => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (line === '') {
+        dispatchEvent();
+        return;
+      }
+      if (line.startsWith(':')) return;
+      if (line.startsWith('event:')) {
+        if (dataLines.length > 0 && isCompleteSseDataBlock(dataLines.join('\n'))) {
+          dispatchEvent();
+        }
+        const value = line.slice(6);
+        currentEvent = (value.startsWith(' ') ? value.slice(1) : value).trim();
+        return;
+      }
+      if (line.startsWith('data:')) {
+        if (dataLines.length > 0 && isCompleteSseDataBlock(dataLines.join('\n'))) {
+          dispatchEvent();
+        }
+        const value = line.slice(5);
+        dataLines.push(value.startsWith(' ') ? value.slice(1) : value);
+      }
+    };
+
+    const feedSseText = (chunk: string): void => {
+      lineBuffer += chunk;
+      let newlineIdx = lineBuffer.indexOf('\n');
+      while (newlineIdx >= 0 && !state.done) {
+        const line = lineBuffer.slice(0, newlineIdx);
+        lineBuffer = lineBuffer.slice(newlineIdx + 1);
+        processLine(line);
+        newlineIdx = lineBuffer.indexOf('\n');
+      }
+    };
+
+    while (!state.done) {
+      if (combined.controller.signal.aborted) {
+        const abortErr = toAbortLlmError(
+          combined.controller.signal.reason,
+          resolvedEndpoint,
+          timeoutMs,
+          req.apiKey,
+          combined,
+          req.signal,
+        );
+        throw abortErr ?? new LlmHttpError('LLM 请求已取消', resolvedEndpoint, undefined, undefined, { isCancelled: true });
+      }
+
+      const { value, done } = await activeReader.read();
+      if (combined.controller.signal.aborted) {
+        const abortErr = toAbortLlmError(
+          combined.controller.signal.reason,
+          resolvedEndpoint,
+          timeoutMs,
+          req.apiKey,
+          combined,
+          req.signal,
+        );
+        throw abortErr ?? new LlmHttpError('LLM 请求已取消', resolvedEndpoint, undefined, undefined, { isCancelled: true });
+      }
+
+      const decoded = done ? decoder.decode() : decoder.decode(value, { stream: true });
+      if (decoded.length > 0) {
+        if (mode === 'pending') {
+          rawBuffer += decoded;
+          const detected = looksLikeSseStart(rawBuffer);
+          if (detected === 'sse') {
+            mode = 'sse';
+            feedSseText(rawBuffer);
+            rawBuffer = '';
+          } else if (detected === 'json') {
+            mode = 'json';
+          }
+        } else if (mode === 'json') {
+          rawBuffer += decoded;
+        } else {
+          feedSseText(decoded);
+        }
+      }
+
+      if (done) break;
+    }
+
+    if (mode === 'json') {
+      return finalizeJsonFallback(rawBuffer, apiFormat, resolvedEndpoint, httpStatus, req.onDelta);
+    }
+
+    if (mode === 'pending') {
+      const trimmed = rawBuffer.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        return finalizeJsonFallback(rawBuffer, apiFormat, resolvedEndpoint, httpStatus, req.onDelta);
+      }
+      if (rawBuffer.length > 0) {
+        feedSseText(rawBuffer);
+        rawBuffer = '';
+      }
+    }
+
+    if (!state.done) {
+      if (lineBuffer.length > 0) {
+        const tail = lineBuffer;
+        lineBuffer = '';
+        processLine(tail);
+      }
+      if (!state.done && dataLines.length > 0) {
+        dispatchEvent();
+      }
+    }
+
+    const usage = buildUsageFromState(state, apiFormat);
+    if (state.text.length === 0) {
+      throw new LlmHttpError(
+        '模型流式返回内容为空',
+        resolvedEndpoint,
+        httpStatus,
+        state.hasUsage ? usage : undefined,
+      );
+    }
+
+    return {
+      text: state.text,
+      resolvedEndpoint,
+      httpStatus,
+      usage,
+      ...(state.finishReason !== undefined ? { finishReason: state.finishReason } : {}),
+      truncated: state.truncated,
+    };
+  } catch (error) {
+    if (error instanceof LlmHttpError) {
+      throw error;
+    }
+    const abortErr = toAbortLlmError(
+      error,
+      resolvedEndpoint,
+      timeoutMs,
+      req.apiKey,
+      combined,
+      req.signal,
+    );
+    if (abortErr !== undefined) {
+      throw abortErr;
+    }
+    const rawMsg = error instanceof Error && error.message.trim().length > 0
+      ? error.message.trim()
+      : error instanceof Error
+        ? error.name
+        : '未知网络错误';
+    throw new LlmHttpError(scrubSecretFromText(rawMsg, req.apiKey), resolvedEndpoint);
+  } finally {
+    if (onAbortCancelReader !== undefined) {
+      combined.controller.signal.removeEventListener('abort', onAbortCancelReader);
+    }
+    if (reader !== undefined) {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore release errors after cancellation
+      }
+    }
+    combined.cleanup();
+  }
 }
 
 /**

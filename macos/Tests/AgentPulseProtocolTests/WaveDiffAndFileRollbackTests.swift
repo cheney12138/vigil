@@ -15,7 +15,8 @@ final class WaveDiffAndFileRollbackTests: XCTestCase {
             FileChangeSummary(path: "/tmp/screenshot.png", addedLines: 1, removedLines: 0),
             FileChangeSummary(path: "/tmp/debug-helper.swift", addedLines: 10, removedLines: 0),
             FileChangeSummary(path: "/private/tmp/scratch.ts", addedLines: 5, removedLines: 2),
-            FileChangeSummary(path: "build/output.log", addedLines: 20, removedLines: 0),
+            FileChangeSummary(path: ".agent_context/output.log", addedLines: 20, removedLines: 0),
+            FileChangeSummary(path: "workdir/reply.md", addedLines: 8, removedLines: 0),
             FileChangeSummary(path: "   ", addedLines: 0, removedLines: 0),
         ]
         XCTAssertNil(

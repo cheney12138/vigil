@@ -775,6 +775,7 @@ export class CopilotSessionParser {
             parentId: this.previousFactId,
             ts,
             steps,
+            sourceTool: tool,
           };
           pushFact(planFact);
         }

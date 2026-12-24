@@ -1139,6 +1139,141 @@ final class SessionHygieneTests: XCTestCase {
         XCTAssertEqual(legacyDriftCopy.recommendedAction, .newSession)
     }
 
+    func testCompactSingleLineRolloverCopyDeduplicatesAndFormatsInlineContext() {
+        // P3_idle: idle cache cold deduplicates "对话已闲置" and appends idle minutes.
+        let idleHygiene = SessionHygieneReport(
+            sessionId: "sess-p3-idle",
+            level: "rollover_recommended",
+            headline: "对话已闲置，开新窗可避开冷重算",
+            summary: "当前占用 245K/512K (48%)，已闲置 16 分钟，前缀缓存已过期；继续追问需重算整段历史，建议复制交接包开新对话。",
+            compactionCount: 0,
+            contextFillRatio: 0.4785,
+            sessionAgeHours: 1.2,
+            turnCount: 18,
+            latestContextTokens: 245_000,
+            contextWindowTokens: 512_000,
+            activeWindowImageCount: 0,
+            idleMinutes: 16,
+            decision: SessionHygieneDecision(
+                decisionVersion: 1,
+                recommendedAction: .newSession,
+                severity: .advisory,
+                guidanceTier: .rolloverRecommended,
+                primaryReasonCode: .idleCacheCold,
+                surfaces: SessionHygieneSurfaceFlags(
+                    collapsedPill: false,
+                    completionPeek: true,
+                    runningCardStrip: false,
+                    settledCardCallout: true
+                ),
+                copy: SessionHygieneCopy(
+                    badgeTitle: "对话已闲置 · 开新窗更快",
+                    cardTitle: "对话已闲置，开新窗可避开冷重算",
+                    compactTitle: "闲置 16m · 开新窗更快",
+                    explanation: "当前占用 245K/512K (48%)，已闲置 16 分钟，前缀缓存已过期；继续追问需重算整段历史，建议复制交接包开新对话。",
+                    primaryActionTitle: "复制交接包",
+                    evidenceLines: []
+                ),
+                evidence: SessionHygieneDecisionEvidence()
+            )
+        )
+        let idleCopy = SessionHygieneRolloverCopy.resolve(for: idleHygiene)
+        XCTAssertEqual(idleCopy.compactBadgeTitle, "对话已闲置")
+        XCTAssertEqual(idleCopy.compactHeadline, "开新窗可避开冷重算")
+        XCTAssertFalse(idleCopy.compactHeadline.contains("对话已闲置"))
+        XCTAssertEqual(idleCopy.inlineContextSummary, "245K/512K (48%) · 闲置 16m")
+
+        // P1_floor: high compaction floor with zero images shows floor% and never mentions "图".
+        let floorHygiene = SessionHygieneReport(
+            sessionId: "sess-p1-floor",
+            level: "rollover_recommended",
+            headline: "底噪饱和，建议切新窗",
+            summary: "压缩后仍留 290K (57%)",
+            compactionCount: 3,
+            contextFillRatio: 0.84,
+            postCompactionFloorRatio: 0.566,
+            postCompactionFloorTokens: 290_000,
+            sessionAgeHours: 3.1,
+            turnCount: 31,
+            latestContextTokens: 430_000,
+            contextWindowTokens: 512_000,
+            activeWindowImageCount: 0,
+            decision: SessionHygieneDecision(
+                decisionVersion: 1,
+                recommendedAction: .newSession,
+                severity: .advisory,
+                guidanceTier: .rolloverRecommended,
+                primaryReasonCode: .compactionFloorHigh,
+                surfaces: SessionHygieneSurfaceFlags(
+                    collapsedPill: false,
+                    completionPeek: true,
+                    runningCardStrip: false,
+                    settledCardCallout: true
+                ),
+                copy: SessionHygieneCopy(
+                    badgeTitle: "底噪饱和 · 建议切新窗",
+                    cardTitle: "压缩后仍残留 57% 底噪，建议带交接包开新窗",
+                    compactTitle: "底噪 290K (57%) · 建议开新窗",
+                    explanation: "继续 /compact 可释放空间有限，建议开新窗继续。",
+                    primaryActionTitle: "复制交接包",
+                    secondaryActionTitle: "仍试 /compact",
+                    evidenceLines: []
+                ),
+                evidence: SessionHygieneDecisionEvidence()
+            )
+        )
+        let floorCopy = SessionHygieneRolloverCopy.resolve(for: floorHygiene)
+        XCTAssertEqual(floorCopy.compactBadgeTitle, "底噪饱和")
+        XCTAssertEqual(floorCopy.inlineContextSummary, "430K/512K (84%) · 底噪 57%")
+        XCTAssertFalse(floorCopy.inlineContextSummary?.contains("图") ?? false)
+
+        // P2_compact: shortens badge and removes duplicate "/compact" from headline.
+        let compactHygiene = SessionHygieneReport(
+            sessionId: "sess-p2-compact",
+            level: "watch",
+            headline: "上下文水位偏高，建议 /compact 减负",
+            summary: "底噪仅 50K (10%)",
+            compactionCount: 1,
+            contextFillRatio: 0.89,
+            postCompactionFloorRatio: 0.10,
+            postCompactionFloorTokens: 50_000,
+            sessionAgeHours: 0.8,
+            turnCount: 22,
+            latestContextTokens: 456_000,
+            contextWindowTokens: 512_000,
+            activeWindowImageCount: 0,
+            decision: SessionHygieneDecision(
+                decisionVersion: 1,
+                recommendedAction: .compact,
+                severity: .gentle,
+                guidanceTier: .compactRecoverable,
+                primaryReasonCode: .contextFillHigh,
+                surfaces: SessionHygieneSurfaceFlags(
+                    collapsedPill: false,
+                    completionPeek: false,
+                    runningCardStrip: false,
+                    settledCardCallout: true
+                ),
+                copy: SessionHygieneCopy(
+                    badgeTitle: "可 /compact 减负",
+                    cardTitle: "上下文水位偏高，建议 /compact 减负",
+                    compactTitle: "占用 456K/512K (89%)",
+                    explanation: "底噪仅 50K (10%)，执行 /compact 预计可释放 ~406K。",
+                    primaryActionTitle: "复制 /compact",
+                    secondaryActionTitle: "复制交接包",
+                    evidenceLines: []
+                ),
+                evidence: SessionHygieneDecisionEvidence()
+            )
+        )
+        let compactCopy = SessionHygieneRolloverCopy.resolve(for: compactHygiene)
+        XCTAssertEqual(compactCopy.compactBadgeTitle, "可 /compact")
+        XCTAssertEqual(compactCopy.compactHeadline, "上下文水位偏高，建议减负")
+        XCTAssertFalse(compactCopy.compactHeadline.contains("/compact"))
+        XCTAssertEqual(compactCopy.inlineContextSummary, "456K/512K (89%)")
+        XCTAssertFalse(compactCopy.inlineContextSummary?.contains("图") ?? false)
+    }
+
     @MainActor
     func testStickyRolloverCompletionPeekPersistsPerTurnAndReappearsNextTurn() async throws {
         let suiteName = "SessionHygieneTests.StickyPeek.\(UUID().uuidString)"

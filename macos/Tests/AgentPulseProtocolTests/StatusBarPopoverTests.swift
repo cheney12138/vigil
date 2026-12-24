@@ -804,6 +804,75 @@ final class StatusBarPopoverTests: XCTestCase {
         controller.prewarm()
         XCTAssertFalse(controller.isShown)
     }
+
+    // MARK: - Transparent Canvas & CoreAnimation Contract Tests
+
+    func testComputeCanvasFrameAndContentFrameInCanvas() {
+        XCTAssertEqual(StatusBarPopoverController.ShadowInsets.horizontal, 28)
+        XCTAssertEqual(StatusBarPopoverController.ShadowInsets.bottom, 30)
+        XCTAssertEqual(StatusBarPopoverController.ShadowInsets.top, 6)
+
+        let screenVisible = CGRect(x: 0, y: 0, width: 1440, height: 875)
+        let buttonFrame = CGRect(x: 1180, y: 875, width: 30, height: 25)
+        let contentFrame = StatusBarPopoverController.computePopoverFrame(
+            buttonFrameInScreen: buttonFrame,
+            screenVisibleFrame: screenVisible,
+            contentHeight: 430
+        )
+        let canvasFrame = StatusBarPopoverController.computeCanvasFrame(forContentFrame: contentFrame)
+
+        XCTAssertEqual(canvasFrame.origin.x, contentFrame.origin.x - 28, accuracy: 0.01)
+        XCTAssertEqual(canvasFrame.origin.y, contentFrame.origin.y - 30, accuracy: 0.01)
+        XCTAssertEqual(canvasFrame.width, contentFrame.width + 56, accuracy: 0.01)
+        XCTAssertEqual(canvasFrame.height, contentFrame.height + 36, accuracy: 0.01)
+        // 硬回归守卫：透明阴影画布顶边严禁侵入顶部菜单栏，确保隔壁图标首击直达不被吞
+        XCTAssertLessThanOrEqual(canvasFrame.maxY, screenVisible.maxY + 0.01)
+
+        let innerFrame = StatusBarPopoverController.contentFrameInCanvas(contentSize: contentFrame.size)
+        XCTAssertEqual(innerFrame.origin.x, 28, accuracy: 0.01)
+        XCTAssertEqual(innerFrame.origin.y, 30, accuracy: 0.01)
+        XCTAssertEqual(innerFrame.size, contentFrame.size)
+
+        // AppKit 非 flipped 坐标系下，画布原点 + 内边距偏移必须精确还原内容窗口在屏幕上的真实坐标
+        XCTAssertEqual(canvasFrame.origin.x + innerFrame.origin.x, contentFrame.origin.x, accuracy: 0.01)
+        XCTAssertEqual(canvasFrame.origin.y + innerFrame.origin.y, contentFrame.origin.y, accuracy: 0.01)
+    }
+
+    func testStatusBarPopoverMotionSpringParametersMatchResponseAndDampingFraction() {
+        let omegaN = (2.0 * Double.pi) / StatusBarPopoverMotion.openResponse
+        let expectedStiffness = omegaN * omegaN
+        let expectedDamping = 2.0 * StatusBarPopoverMotion.openDampingFraction * omegaN
+
+        XCTAssertEqual(Double(StatusBarPopoverMotion.springStiffness), expectedStiffness, accuracy: 0.01)
+        XCTAssertEqual(Double(StatusBarPopoverMotion.springDamping), expectedDamping, accuracy: 0.01)
+    }
+
+    func testStatusBarPopoverUsesCoreAnimationAndLeftMouseUpTrigger() throws {
+        let testsFile = URL(fileURLWithPath: #filePath)
+        let macosRoot = testsFile
+            .deletingLastPathComponent() // AgentPulseProtocolTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+
+        let controllerSource = try String(
+            contentsOf: macosRoot.appendingPathComponent("Sources/AgentPulseNotch/Window/StatusBarPopoverController.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(controllerSource.contains("CADisplayLink"))
+        XCTAssertFalse(controllerSource.contains("setFrameOrigin"))
+        XCTAssertFalse(controllerSource.contains("invalidateShadow"))
+        XCTAssertTrue(controllerSource.contains("CASpringAnimation"))
+        XCTAssertTrue(controllerSource.contains("shadowPath"))
+        XCTAssertTrue(controllerSource.contains("hasShadow = false"))
+
+        let appDelegateSource = try String(
+            contentsOf: macosRoot.appendingPathComponent("Sources/AgentPulseNotch/App/AppDelegate.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(appDelegateSource.contains(".leftMouseDown"))
+        XCTAssertTrue(appDelegateSource.contains(".leftMouseUp"))
+        XCTAssertFalse(appDelegateSource.contains("preloadWindowIfNeeded()"))
+    }
 }
 
 private final class MutableSendableBox<Value>: @unchecked Sendable {

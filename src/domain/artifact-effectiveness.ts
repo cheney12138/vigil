@@ -44,6 +44,8 @@ export interface L3GuardEffectivenessInput {
   readonly denyCount: number;
   readonly confirmCount: number;
   readonly overrideAllowCount: number;
+  /** 人工确认（confirm）规则经用户审查后点击允许的次数，属正常把关，不计入误拦。 */
+  readonly confirmAllowCount?: number;
   readonly lastHitAt?: number;
   readonly dormantMinDays?: number;
   readonly highNoiseMinOverrides?: number;
@@ -257,6 +259,7 @@ export function evaluateL3GuardEffectiveness(
   const activeDays = clampNonNegativeInt(input.activeDays);
   const denyCount = clampNonNegativeInt(input.denyCount);
   const confirmCount = clampNonNegativeInt(input.confirmCount);
+  const confirmAllowCount = clampNonNegativeInt(input.confirmAllowCount);
   const overrideAllowCount = clampNonNegativeInt(input.overrideAllowCount);
   const dormantMinDays = input.dormantMinDays ?? DEFAULT_DORMANT_MIN_DAYS;
   const highNoiseMinOverrides =
@@ -264,7 +267,8 @@ export function evaluateL3GuardEffectiveness(
   const highNoiseRateThreshold =
     input.highNoiseRateThreshold ?? DEFAULT_HIGH_NOISE_RATE_THRESHOLD;
 
-  const enforcedHits = denyCount + confirmCount;
+  const effectiveConfirmCount = confirmCount + confirmAllowCount;
+  const enforcedHits = denyCount + effectiveConfirmCount;
   const totalHits = enforcedHits + overrideAllowCount;
 
   if (totalHits === 0) {
@@ -283,7 +287,7 @@ export function evaluateL3GuardEffectiveness(
     return {
       status: 'observing',
       badgeLabel: activeDays > 0 ? `待命观察 (${activeDays}d)` : '已就绪待命',
-      detail: `门禁已挂载 ${activeDays} 天，暂未触发拦截，命中后将自动统计精准度`,
+      detail: `规则已生效 ${activeDays} 天，暂未触发，命中后将自动统计拦截与人工确认记录`,
       activeDays,
       denyCount: 0,
       confirmCount: 0,
@@ -302,12 +306,12 @@ export function evaluateL3GuardEffectiveness(
   ) {
     return {
       status: 'high_noise',
-      badgeLabel: `误放行 ${overridePct}% · 建议收窄`,
-      detail: `共触发 ${totalHits} 次，其中 ${overrideAllowCount} 次被你手动放行（精准度 ${precisionPct}%），规则偏严建议收窄条件或卸载`,
+      badgeLabel: `误拦偏高 ${overridePct}% · 建议收窄`,
+      detail: `共触发 ${totalHits} 次，其中强制拦截规则被人工放行 ${overrideAllowCount} 次（有效拦截率 ${precisionPct}%），规则偏严建议收窄条件或调整为确认`,
       suggestedAction: 'narrow_or_remove',
       activeDays,
       denyCount,
-      confirmCount,
+      confirmCount: effectiveConfirmCount,
       overrideAllowCount,
       precisionRate,
       ...(input.lastHitAt !== undefined && input.lastHitAt > 0
@@ -316,15 +320,35 @@ export function evaluateL3GuardEffectiveness(
     };
   }
 
-  const badgeLabel =
-    denyCount > 0
-      ? `已拦截 ${denyCount} 次${overrideAllowCount === 0 ? '' : ` · 精准 ${precisionPct}%`}`
-      : `精准确认 ${confirmCount} 次`;
+  let badgeLabel: string;
+  if (overrideAllowCount === 0) {
+    if (denyCount > 0 && effectiveConfirmCount > 0) {
+      badgeLabel = `已拦截 ${denyCount} 次 · 人工确认 ${effectiveConfirmCount} 次`;
+    } else if (denyCount > 0) {
+      badgeLabel = `已拦截 ${denyCount} 次`;
+    } else {
+      badgeLabel = `人工确认 ${effectiveConfirmCount} 次`;
+    }
+  } else {
+    badgeLabel =
+      denyCount > 0
+        ? `已拦截 ${denyCount} 次 · 有效率 ${precisionPct}%`
+        : `人工确认 ${effectiveConfirmCount} 次`;
+  }
+
   const detailParts: string[] = [];
-  if (denyCount > 0) detailParts.push(`硬拦截 ${denyCount} 次`);
-  if (confirmCount > 0) detailParts.push(`弹窗确认 ${confirmCount} 次`);
-  if (overrideAllowCount > 0) detailParts.push(`手动放行 ${overrideAllowCount} 次`);
-  const detail = `${detailParts.join(' · ')}（精准度 ${precisionPct}%）`;
+  if (denyCount > 0) detailParts.push(`直接拦截 ${denyCount} 次`);
+  if (confirmAllowCount > 0) detailParts.push(`人工确认放行 ${confirmAllowCount} 次`);
+  if (confirmCount > 0) {
+    detailParts.push(
+      `${confirmAllowCount > 0 ? '弹窗待确认' : '弹窗确认'} ${confirmCount} 次`,
+    );
+  }
+  if (overrideAllowCount > 0) detailParts.push(`强制规则豁免放行 ${overrideAllowCount} 次`);
+  const detail =
+    overrideAllowCount > 0
+      ? `${detailParts.join(' · ')}（有效率 ${precisionPct}%）`
+      : `${detailParts.join(' · ')}，正常把关生效中`;
 
   return {
     status: 'effective',
@@ -332,7 +356,7 @@ export function evaluateL3GuardEffectiveness(
     detail,
     activeDays,
     denyCount,
-    confirmCount,
+    confirmCount: effectiveConfirmCount,
     overrideAllowCount,
     precisionRate,
     ...(input.lastHitAt !== undefined && input.lastHitAt > 0

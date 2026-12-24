@@ -31,7 +31,34 @@ public struct NotchRootView: View {
     @State private var displayedPeek: PulseStore.CompletionPeekState?
     @State private var horizonSweepProgress: CGFloat = 0
     @State private var isHorizonSweeping = false
+    @State private var isWakeSweepActive = false
     @State private var horizonSweepTask: Task<Void, Never>?
+
+    /// 免打扰入檐退隐 / 檐下轻落纯合成层变换参数（严格仅动 scale / offset / opacity，无布局重排）。
+    nonisolated static func dndRetractTransform(
+        retracted: Bool,
+        reduceMotion: Bool
+    ) -> (offsetY: CGFloat, scaleX: CGFloat, scaleY: CGFloat, opacity: Double) {
+        guard retracted else {
+            return (0, 1.0, 1.0, 1.0)
+        }
+        if reduceMotion {
+            return (0, 1.0, 1.0, 0.0)
+        }
+        return (-14, 0.88, 0.72, 0.0)
+    }
+
+    /// 免打扰苏醒扫光色：按实时健康态给出极轻的底缘自检光。
+    nonisolated static func wakeSweepColor(
+        isConnected: Bool,
+        hasAlert: Bool,
+        isBusy: Bool
+    ) -> Color {
+        guard isConnected else { return Color(agentPulseHex: 0xE2EAF8) }
+        if hasAlert { return PulsePalette.coral }
+        if isBusy { return PulsePalette.sky }
+        return PulsePalette.emerald
+    }
 
     private enum IslandVisualState: Equatable {
         case collapsed
@@ -104,7 +131,7 @@ public struct NotchRootView: View {
     public var body: some View {
         let expanded = store.visualExpanded
         let activePeek = store.completionPeek ?? displayedPeek
-        let peeking = !expanded && store.visualPeek && store.completionPeek != nil
+        let peeking = !expanded && store.visualPeek && (store.completionPeek != nil || displayedPeek != nil)
         let isRolloverPeek = activePeek?.isPersistentRollover == true
         let peekSize = NotchGeometry.peekSize(for: metrics, isRollover: isRolloverPeek)
         // 展开态高度随内容自适应（见 ExpandedDrawerView 的 PreferenceKey 回调）：
@@ -134,52 +161,85 @@ public struct NotchRootView: View {
             }
         }()
 
+        let expandedHeightAnimation: Animation? = {
+            guard !reduceMotion && expanded && store.isExpanded else { return nil }
+            return store.isAnimatingExpansion ? NotchMotion.panelExpand : NotchMotion.contentResize
+        }()
+
+        let isDndRetracted = store.visualDndRetracted && !expanded && !store.isExpanded
+        let retractTransform = Self.dndRetractTransform(
+            retracted: isDndRetracted,
+            reduceMotion: reduceMotion
+        )
+        let dndMotionAnimation: Animation? = (expanded || store.isExpanded)
+            ? nil
+            : (reduceMotion
+                ? .easeInOut(duration: 0.12)
+                : (isDndRetracted ? NotchMotion.dndHide : NotchMotion.dndWake))
+
         ZStack(alignment: .top) {
             // 窗口画布：展开态与微展态左 / 右 / 下各有 18pt 透明呼吸区，纯承接不拦截点击。
             Color.clear
                 .allowsHitTesting(false)
 
+            // 保持 island 为 ZStack(alignment: .top) 直接子节点且 .animation(islandAnimation, value: visualState)
+            // 位于最外层，严禁在其外侧再包 .scaleEffect/.offset/.animation(..., value: isDndRetracted)，
+            // 否则展开时外层盒子无动画跳到目标左边界而内层 island 仍按旧宽度插值，导致整岛先左偏再拉回。
             island(shape: shape, size: islandSize, expanded: expanded, peeking: peeking, peekSize: peekSize, rimTone: rimTone)
                 .animation(islandAnimation, value: visualState)
-                .animation(
-                    (!reduceMotion && expanded && store.isExpanded && !store.isAnimatingExpansion)
-                        ? NotchMotion.contentResize
-                        : nil,
-                    value: expandedHeight
-                )
+                .animation(expandedHeightAnimation, value: expandedHeight)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .scaleEffect(x: retractTransform.scaleX, y: retractTransform.scaleY, anchor: .top)
+        .offset(y: retractTransform.offsetY)
+        .opacity(retractTransform.opacity)
+        .animation(dndMotionAnimation, value: isDndRetracted)
+        .allowsHitTesting(!isDndRetracted)
         .environment(store)
         .accessibilityElement(children: .contain)
         .onAppear {
-            if let current = store.completionPeek {
-                displayedPeek = current
-            }
+            syncDisplayedPeekIfSettled()
         }
-        .onChange(of: store.completionPeek) { _, next in
-            if let next {
-                displayedPeek = next
-            }
+        .onChange(of: store.completionPeek) { _, _ in
+            syncDisplayedPeekIfSettled()
+        }
+        .onChange(of: store.isAnimatingExpansion) { _, _ in
+            syncDisplayedPeekIfSettled()
         }
         .onChange(of: expanded) { oldValue, newValue in
             if !oldValue && newValue {
+                isWakeSweepActive = false
                 triggerHorizonSweep()
             } else if !newValue && !peeking {
                 cancelHorizonSweep()
             }
+            syncDisplayedPeekIfSettled()
         }
         .onChange(of: peeking) { oldValue, newValue in
             if !oldValue && newValue && !expanded {
+                isWakeSweepActive = false
                 triggerHorizonSweep()
             } else if !newValue && !expanded {
                 cancelHorizonSweep()
             }
+            syncDisplayedPeekIfSettled()
         }
         .onChange(of: rimTone) { oldTone, newTone in
             if expanded && oldTone.isExpandedTone && oldTone != newTone
                 && (newTone == .expandedWaiting || newTone == .expandedAlert) {
+                isWakeSweepActive = false
                 triggerHorizonSweep()
             }
+        }
+        .onChange(of: store.visualDndRetracted) { _, retracted in
+            if retracted {
+                cancelHorizonSweep()
+            }
+        }
+        .onChange(of: store.dndWakeSweepNonce) { _, _ in
+            guard !expanded, !peeking, !store.visualDndRetracted else { return }
+            isWakeSweepActive = true
+            triggerHorizonSweep(delayNanoseconds: 70_000_000)
         }
         .onDisappear {
             cancelHorizonSweep()
@@ -193,17 +253,22 @@ public struct NotchRootView: View {
     private func horizonRimTone(expanded: Bool, peeking: Bool) -> HorizonRimTone {
         if expanded {
             guard store.isConnected else { return .clear }
-            if store.workspaces.contains(where: { $0.hasActiveFileConflict || $0.hasVisibleRedAlert }) {
+            let visibleWorkspaces = store.displayWorkspaces
+            let visibleSelected: WorkspaceSummary? = {
+                guard let sel = store.selectedWorkspace else { return visibleWorkspaces.first }
+                return visibleWorkspaces.first(where: { $0.id == sel.id }) ?? visibleWorkspaces.first
+            }()
+            if visibleWorkspaces.contains(where: { $0.hasActiveFileConflict || $0.hasVisibleRedAlert }) {
                 return .expandedAlert
             }
-            if !store.pendingInteractions.isEmpty || store.selectedWorkspace?.hasWaitingUser == true {
+            if !store.pendingInteractions.isEmpty || visibleSelected?.hasWaitingUser == true {
                 return .expandedWaiting
             }
-            if store.selectedWorkspace?.hasVisibleAmberAlert == true {
+            if visibleSelected?.hasVisibleAmberAlert == true {
                 return .expandedWarn
             }
-            if store.selectedWorkspace?.isBusy == true
-                || store.workspaces.contains(where: { $0.isBusy && $0.waves.contains(where: \.isRunning) }) {
+            if visibleSelected?.isBusy == true
+                || visibleWorkspaces.contains(where: { $0.isBusy && $0.waves.contains(where: \.isRunning) }) {
                 return .expandedRunning
             }
             return .expandedSettled
@@ -219,11 +284,23 @@ public struct NotchRootView: View {
         return .clear
     }
 
-    private func triggerHorizonSweep() {
+    private func syncDisplayedPeekIfSettled() {
+        if let current = store.completionPeek {
+            displayedPeek = current
+        } else {
+            let currentlyPeeking = !store.visualExpanded && store.visualPeek && (store.completionPeek != nil || displayedPeek != nil)
+            if !currentlyPeeking && !store.isAnimatingExpansion {
+                displayedPeek = nil
+            }
+        }
+    }
+
+    private func triggerHorizonSweep(delayNanoseconds: UInt64 = 100_000_000) {
         horizonSweepTask?.cancel()
         horizonSweepTask = nil
         guard !reduceMotion else {
             isHorizonSweeping = false
+            isWakeSweepActive = false
             horizonSweepProgress = 0
             return
         }
@@ -234,7 +311,7 @@ public struct NotchRootView: View {
             horizonSweepProgress = 0
         }
         horizonSweepTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.52)) {
                 horizonSweepProgress = 1
@@ -245,6 +322,7 @@ public struct NotchRootView: View {
             settleTx.disablesAnimations = true
             withTransaction(settleTx) {
                 isHorizonSweeping = false
+                isWakeSweepActive = false
                 horizonSweepProgress = 0
             }
             horizonSweepTask = nil
@@ -258,6 +336,7 @@ public struct NotchRootView: View {
         resetTx.disablesAnimations = true
         withTransaction(resetTx) {
             isHorizonSweeping = false
+            isWakeSweepActive = false
             horizonSweepProgress = 0
         }
     }
@@ -270,10 +349,24 @@ public struct NotchRootView: View {
         peekSize: CGSize,
         rimTone: HorizonRimTone
     ) -> some View {
-        let showRim = expanded || peeking
-        let isSweepingRim = showRim && isHorizonSweeping
+        let showStandardRim = expanded || peeking
+        let showWakeRim = !showStandardRim && isWakeSweepActive && isHorizonSweeping
+        let isSweepingRim = (showStandardRim || showWakeRim) && isHorizonSweeping
         let activeSweep = isSweepingRim ? horizonSweepProgress : 0
-        let shouldRenderRimStroke = showRim && (rimTone.restingOpacity > 0.001 || isSweepingRim)
+        let resolvedRimColor: Color = {
+            if showWakeRim {
+                let hasAlert = store.workspaces.contains(where: { $0.hasActiveFileConflict || $0.hasVisibleRedAlert })
+                let isBusy = store.workspaces.contains(where: { $0.isBusy && $0.waves.contains(where: \.isRunning) })
+                return Self.wakeSweepColor(
+                    isConnected: store.isConnected,
+                    hasAlert: hasAlert,
+                    isBusy: isBusy
+                )
+            }
+            return rimTone.color
+        }()
+        let resolvedRestingOpacity = showStandardRim ? rimTone.restingOpacity : 0.0
+        let shouldRenderRimStroke = (showStandardRim && (rimTone.restingOpacity > 0.001 || isSweepingRim)) || showWakeRim
 
         return ZStack(alignment: .top) {
             // 物理刘海底色（贴身柔影仅挂在纯黑形状上，与内部 ScrollView 裁切解耦）
@@ -285,29 +378,48 @@ public struct NotchRootView: View {
                     y: expanded ? 3 : (peeking ? 2 : 0)
                 )
 
-            // 极淡的顶部微光，保持纯黑底座深邃通透（不用 blur）
-            shape.fill(
-                LinearGradient(
-                    colors: [Color(agentPulseHex: 0xEBF2FF).opacity(0.026), Color.clear],
-                    startPoint: .top,
-                    endPoint: .init(x: 0.5, y: 0.35)
+            // 展开态保持 True Dynamic Island 纯黑硬件一体感（零顶部高光洗灰）；仅折叠态/微展态保留极淡微光。
+            if !expanded {
+                shape.fill(
+                    LinearGradient(
+                        colors: [Color(agentPulseHex: 0xEBF2FF).opacity(0.026), Color.clear],
+                        startPoint: .top,
+                        endPoint: .init(x: 0.5, y: 0.35)
+                    )
                 )
-            )
+            }
 
             // 悬停微亮（仅折叠态/微展态，只局部作用在此高光层）
             shape.fill(Color(agentPulseHex: 0xEBF2FF).opacity(isHovered && !expanded ? 0.04 : 0))
                 .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
 
-            // 内容被水滴形状严密裁切，超出的部分（展开抽屉在折叠尺寸下）绝不外溢
-            drawerContent(expanded: expanded, peeking: peeking, peekSize: peekSize)
+            // 展开抽屉与微展底栏被水滴形状严密裁切，超出的部分绝不外溢；
+            // 折叠态耳翼内容完全落在刘海安全区内，放到独立不套 .clipShape(shape) 的层上，
+            // 切断 BreathingDot 向 NotchShape.path(in:) 的每帧裁切穿透。
+            clippedIslandContent(expanded: expanded, peeking: peeking, peekSize: peekSize)
                 .frame(width: size.width, height: size.height, alignment: .top)
                 .clipShape(shape)
+
+            let isFadingOutFromPeek = expanded && store.isAnimatingExpansion && (store.completionPeek != nil || displayedPeek != nil)
+            let pillUsesPeekGeometry = peeking || isFadingOutFromPeek
+            let collapsedOrPeekWidth = pillUsesPeekGeometry ? peekSize.width : metrics.collapsedSize.width
+            CollapsedPillView(
+                store: store,
+                metrics: metrics,
+                isHovered: isHovered,
+                onTap: handleCollapsedOrPeekTap,
+                containerWidth: collapsedOrPeekWidth,
+                topEarInset: pillUsesPeekGeometry ? 8 : NotchShape.collapsedEarWidth
+            )
+            .frame(width: collapsedOrPeekWidth, height: metrics.collapsedSize.height)
+            .opacity(expanded ? 0 : 1)
+            .allowsHitTesting(!expanded)
 
             // 紧贴底边内侧极薄 2.0pt 纵向渐变反射（仅瞬态扫光期间挂载，常态零层零额外矢量裁切）
             if isSweepingRim {
                 HorizonRimInnerReflectionLayer(
-                    rimColor: rimTone.color,
-                    horizontalPadding: expanded ? 18 : 12,
+                    rimColor: resolvedRimColor,
+                    horizontalPadding: expanded ? 18 : (peeking ? 12 : 10),
                     sweepProgress: activeSweep
                 )
                 .frame(width: size.width, height: size.height, alignment: .bottom)
@@ -325,8 +437,8 @@ public struct NotchRootView: View {
                 HorizonRimStrokeLayer(
                     topEarWidth: shape.topEarWidth,
                     bottomRadius: shape.bottomRadius,
-                    rimColor: rimTone.color,
-                    restingOpacity: rimTone.restingOpacity,
+                    rimColor: resolvedRimColor,
+                    restingOpacity: resolvedRestingOpacity,
                     sweepProgress: activeSweep
                 )
                 .frame(width: size.width, height: size.height, alignment: .top)
@@ -340,80 +452,74 @@ public struct NotchRootView: View {
         }
     }
 
-    // MARK: - 折叠 / 微展 / 展开内容（同一 ZStack，靠 opacity + 位移交叉过渡）
+    // MARK: - 折叠 / 微展 / 展开内容（微展与抽屉裁切入水滴，折叠耳翼独立放置零裁切穿透）
 
-    private func drawerContent(expanded: Bool, peeking: Bool, peekSize: CGSize) -> some View {
+    private func clippedIslandContent(expanded: Bool, peeking: Bool, peekSize: CGSize) -> some View {
         // 抽屉内部高度跟随内容自适应高度，不再硬编码死在 540。
         let drawerHeight = min(
             max(store.desiredExpandedHeight, NotchGeometry.minExpandedHeight),
             NotchGeometry.maxExpandedHeight
         )
-        let collapsedOrPeekWidth = peeking ? peekSize.width : metrics.collapsedSize.width
-        let collapsedOrPeekHeight = peeking ? peekSize.height : metrics.collapsedSize.height
+        let drawerHeightAnimation: Animation? = (!reduceMotion && expanded && store.isExpanded && !store.isAnimatingExpansion)
+            ? NotchMotion.contentResize
+            : nil
 
         return ZStack(alignment: .top) {
-            // 展开抽屉：固定 610 宽排版，内部视口一步到位（不随外框高度逐帧重排 NSScrollView），
-            // 由外层 NotchShape + clipShape 在 GPU 侧丝滑伸缩揭露/收回。
-            ExpandedDrawerView(
-                store: store,
-                metrics: metrics,
-                onCollapse: toggleExpanded
-            )
-            .frame(width: metrics.expandedSize.width, height: drawerHeight, alignment: .top)
-            .animation(nil, value: drawerHeight)
-            .offset(y: (expanded || reduceMotion) ? 0 : -6)
-            .scaleEffect((expanded || reduceMotion) ? 1 : 0.988, anchor: .top)
-            .animation(
-                reduceMotion ? nil : (expanded ? NotchMotion.panelExpand : NotchMotion.panelCollapse),
-                value: expanded
-            )
-            .opacity(expanded ? 1 : 0)
-            .animation(
-                reduceMotion ? nil : (expanded ? NotchMotion.panelExpand : NotchMotion.drawerCollapseFade),
-                value: expanded
-            )
-            .allowsHitTesting(expanded && store.isExpanded)
-
-            // 折叠 / 微展态：只在未视觉展开时可见，随展开快速淡出，不与抽屉重叠
-            VStack(spacing: 0) {
-                CollapsedPillView(
+            if expanded || store.isExpanded || store.isAnimatingExpansion {
+                // 展开抽屉：固定 580 宽排版。开合岛体期间保持 nil（不随外框高度逐帧重排 NSScrollView），
+                // 已展开态内部卡片展开/收起时与外层 NotchShape 同步走 NotchMotion.contentResize，避免底栏瞬跳留黑底。
+                ExpandedDrawerView(
                     store: store,
                     metrics: metrics,
-                    isHovered: isHovered,
-                    onTap: handleCollapsedOrPeekTap,
-                    containerWidth: collapsedOrPeekWidth,
-                    topEarInset: peeking ? 8 : NotchShape.collapsedEarWidth
+                    onCollapse: toggleExpanded
                 )
-                .frame(width: collapsedOrPeekWidth, height: metrics.collapsedSize.height)
-
-                if let peek = store.completionPeek ?? displayedPeek {
-                    let shelfHeight = peek.isPersistentRollover
-                        ? NotchGeometry.rolloverPeekShelfHeight
-                        : NotchGeometry.completionPeekShelfHeight
-                    CompletionPeekBarView(
-                        peek: peek,
-                        onTap: handleCollapsedOrPeekTap,
-                        onCopyFollowUp: { store.copyCompletionPeekFollowUp() },
-                        onJumpToHost: { store.jumpFromCompletionPeek() },
-                        onCopyRolloverHandoff: {
-                            store.copyCompletionPeekRolloverHandoff(dismissImmediately: true)
-                        },
-                        onDismissRolloverAfterCopy: {
-                            store.dismissCompletionPeek()
-                        },
-                        onDismissRollover: {
-                            store.dismissCompletionPeekRolloverForSession()
-                        }
-                    )
-                    .frame(width: peekSize.width, height: shelfHeight, alignment: .top)
-                    .opacity(peeking ? 1 : 0)
-                    .offset(y: (peeking || reduceMotion) ? 0 : -4)
-                    .allowsHitTesting(peeking)
-                }
+                .frame(width: metrics.expandedSize.width, height: drawerHeight, alignment: .top)
+                .animation(drawerHeightAnimation, value: drawerHeight)
+                .offset(y: (expanded || reduceMotion) ? 0 : -6)
+                .scaleEffect((expanded || reduceMotion) ? 1 : 0.988, anchor: .top)
+                .animation(
+                    reduceMotion ? nil : (expanded ? NotchMotion.panelExpand : NotchMotion.panelCollapse),
+                    value: expanded
+                )
+                .opacity(expanded ? 1 : 0)
+                .animation(
+                    reduceMotion ? nil : (expanded ? NotchMotion.panelExpand : NotchMotion.drawerCollapseFade),
+                    value: expanded
+                )
+                .allowsHitTesting(expanded && store.isExpanded)
             }
-            .frame(width: collapsedOrPeekWidth, height: collapsedOrPeekHeight, alignment: .top)
-            .opacity(expanded ? 0 : 1)
-            .allowsHitTesting(!expanded)
+
+            // 微展态底栏：只在未视觉展开时可见，随展开/收起平滑淡出并在落稳后移除
+            if let peek = store.completionPeek ?? displayedPeek {
+                let shelfHeight = peek.isPersistentRollover
+                    ? NotchGeometry.rolloverPeekShelfHeight
+                    : NotchGeometry.completionPeekShelfHeight
+                CompletionPeekBarView(
+                    peek: peek,
+                    isVisible: peeking,
+                    onTap: handleCollapsedOrPeekTap,
+                    onCopyFollowUp: { store.copyCompletionPeekFollowUp() },
+                    onJumpToHost: { store.jumpFromCompletionPeek() },
+                    onCopyRolloverHandoff: {
+                        store.copyCompletionPeekRolloverHandoff(dismissImmediately: true)
+                    },
+                    onDismissRolloverAfterCopy: {
+                        store.dismissCompletionPeek()
+                    },
+                    onDismissRollover: {
+                        store.dismissCompletionPeekRolloverForSession()
+                    }
+                )
+                .environment(\.vigilDrawerVisible, peeking)
+                .frame(width: peekSize.width, height: shelfHeight, alignment: .top)
+                .opacity(peeking ? 1 : 0)
+                .offset(y: (peeking || reduceMotion) ? 0 : -4)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: peeking)
+                .allowsHitTesting(peeking)
+                .padding(.top, metrics.collapsedSize.height)
+                .frame(width: peekSize.width, height: peekSize.height, alignment: .top)
+                .allowsHitTesting(!expanded && peeking)
+            }
         }
     }
 
@@ -443,6 +549,7 @@ public struct NotchRootView: View {
 
 struct CompletionPeekBarView: View {
     let peek: PulseStore.CompletionPeekState
+    var isVisible: Bool = true
     let onTap: () -> Void
     var onCopyFollowUp: (() -> Void)? = nil
     var onJumpToHost: (() -> Void)? = nil
@@ -692,7 +799,7 @@ struct CompletionPeekBarView: View {
             Color.clear
                 .frame(width: 32, height: 32)
                 .overlay(alignment: .center) {
-                    AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 40)
+                    AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 40, isVisible: isVisible)
                         .offset(x: -2, y: -2)
                 }
                 .fixedSize()
@@ -760,7 +867,7 @@ struct CompletionPeekBarView: View {
             Color.clear
                 .frame(width: 32, height: 36)
                 .overlay(alignment: .center) {
-                    AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 44)
+                    AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 44, isVisible: isVisible)
                         .offset(x: -2, y: -2)
                 }
                 .fixedSize()

@@ -423,10 +423,10 @@ describe('Phase 3 W3-B: 4 大高内聚 IPC 处理器模块单测', () => {
       });
       expect(rejectedEvolve.ok).toBe(false);
 
-      // 4) onDistillDisableAsset 联动复盘报告与策略重算
+      // 4) onDistillDisableAsset 联动复盘报告与策略重算（promote 与 disable 均联动广播复盘）
       const disableRes = await handlers.onDistillDisableAsset({ assetId: 'asset-active-1' });
       expect(disableRes.ok).toBe(true);
-      expect(broadcastRetro).toHaveBeenCalledTimes(1);
+      expect(broadcastRetro).toHaveBeenCalledTimes(2);
       expect(recomputePolicies).toHaveBeenCalledTimes(1);
       expect(broadcasts.some((m) => m.type === 'approval_audit_update')).toBe(true);
 
@@ -554,7 +554,7 @@ describe('Phase 3 W3-B: 4 大高内聚 IPC 处理器模块单测', () => {
       expect(adoptRes.ok).toBe(true);
       expect(refreshIncremental).toHaveBeenCalledWith({ refreshObservability: true });
       expect(broadcastCandidates).toHaveBeenCalledTimes(1);
-      expect(recomputePolicies).toHaveBeenCalledTimes(1);
+      expect(recomputePolicies).toHaveBeenCalledTimes(2);
       expect(refreshManagedArtifacts).toHaveBeenCalledTimes(1);
 
       expect(syncDisabledAssetsToRetrospectiveReports(service, ['a-1', 'a-2'])).toBe(true);

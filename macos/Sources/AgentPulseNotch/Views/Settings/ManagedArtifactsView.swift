@@ -17,11 +17,19 @@ import SwiftUI
 //    - 中性灰（.neutral）：刷新、查看原文、取消等次级操作。
 // ============================================================================
 
+enum ManagedArtifactsDisplayMode: Equatable, Sendable {
+    case full
+    case inventoryAndMigration
+    case uninstallOnly
+}
+
 struct ManagedArtifactsView: View {
     let store: PulseStore
     var showPageHeader: Bool = true
+    var displayMode: ManagedArtifactsDisplayMode = .full
     var onUpgradeToL3: ((PolicyRulePrefillDraft) -> Void)? = nil
     var onNarrowPolicyGuard: ((ManagedArtifactItem) -> Void)? = nil
+    var onOpenInventory: (() -> Void)? = nil
 
     @State private var expandedItemIds: Set<String> = []
     @State private var confirmingUninstallItemId: String?
@@ -41,11 +49,22 @@ struct ManagedArtifactsView: View {
                 SettingsPageHeader(title: "托管与卸载")
             }
 
-            overviewSection
+            switch displayMode {
+            case .full:
+                overviewSection
 
-            uninstallCenterSection
+                uninstallCenterSection
 
-            inventorySections
+                inventorySections
+            case .inventoryAndMigration:
+                overviewSection
+
+                inventorySections
+            case .uninstallOnly:
+                uninstallSummarySection
+
+                uninstallCenterSection
+            }
         }
         .onAppear {
             if store.isConnected && store.managedArtifacts == nil {
@@ -285,9 +304,9 @@ struct ManagedArtifactsView: View {
 
                 if !scriptItems.isEmpty {
                     artifactSection(
-                        title: "快捷脚本",
+                        title: "工作流 Skill",
                         items: scriptItems,
-                        actionLabel: "卸载脚本",
+                        actionLabel: "卸载 Skill",
                         categoryForBatchClear: nil
                     )
                 }
@@ -439,7 +458,7 @@ struct ManagedArtifactsView: View {
         let shownPath = nonEmpty(item.displayPath) ?? item.targetPath
         let canPreview = nonEmpty(item.preview) != nil || !shownPath.isEmpty
         let isScriptFlow = Self.isExecutableScriptArtifact(item)
-        let resolvedActionLabel = isScriptFlow ? "卸载脚本" : actionLabel
+        let resolvedActionLabel = isScriptFlow ? "卸载 Skill" : actionLabel
         let rowTooltip = artifactRowTooltip(for: item, shownPath: shownPath)
 
         return VStack(alignment: .leading, spacing: 7) {
@@ -486,7 +505,7 @@ struct ManagedArtifactsView: View {
                     if canPreview {
                         VigilDisclosureLink(
                             title: isScriptFlow
-                                ? (isExpanded ? "收起脚本" : "查看脚本")
+                                ? (isExpanded ? "收起 Skill" : "查看 Skill")
                                 : (isExpanded ? "收起原文" : "查看原文"),
                             isExpanded: isExpanded
                         ) {
@@ -941,6 +960,55 @@ struct ManagedArtifactsView: View {
 
     // MARK: - 分组 3：安全卸载中心
 
+    private var uninstallSummarySection: some View {
+        VigilSettingsSection("托管文件", isFirst: true) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    if let snapshot {
+                        let legacyCount = snapshot.summary.legacyCount
+                        let summaryText = legacyCount > 0
+                            ? "已安装 \(snapshot.summary.activeCount) 项 · 待迁移旧版 \(legacyCount) 项"
+                            : "已安装 \(snapshot.summary.activeCount) 项"
+                        Text(summaryText)
+                            .font(VigilSettingsTypography.rowTitleStrong)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    } else if store.isManagedArtifactsRefreshing {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在扫描本机托管状态…")
+                                .font(VigilSettingsTypography.rowTitle)
+                                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        }
+                    } else if !store.isConnected {
+                        Text("连接后查看本机托管文件明细")
+                            .font(VigilSettingsTypography.rowTitle)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    } else {
+                        Text("等待扫描托管清单")
+                            .font(VigilSettingsTypography.rowTitle)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    }
+
+                    Text("规则、文档与旧版迁移盘点已移至「省时与规则清理 → 本机清理」。")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let onOpenInventory {
+                    VigilGhostLinkButton(title: "前往本机清理盘点明细 →", icon: nil) {
+                        onOpenInventory()
+                    }
+                    .layoutPriority(1)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+        }
+    }
+
     @ViewBuilder
     private var uninstallCenterSection: some View {
         let isExternalUninstalling = store.inFlightManagedArtifactAction == "all:external_only"
@@ -993,7 +1061,7 @@ struct ManagedArtifactsView: View {
         switch category {
         case .hook: return "Hook 与后台服务"
         case .efficiencyFence: return "全局规则文件"
-        case .handbookSkill: return "快捷脚本"
+        case .handbookSkill: return "工作流 Skill"
         case .handbookRule: return "参考文档"
         case .policyGuard: return "命令拦截规则"
         case .launchAgent: return "后台服务"
@@ -1062,9 +1130,9 @@ struct ManagedArtifactsView: View {
     static func handbookSkillTagMeta(for item: ManagedArtifactItem) -> (title: String, tint: Color)? {
         guard item.category == .handbookSkill else { return nil }
         if isExecutableScriptArtifact(item) {
-            return ("快捷脚本", PulsePalette.violet)
+            return ("工作流 Skill", PulsePalette.violet)
         }
-        return ("规范手册", PulsePalette.emerald)
+        return ("托管手册", PulsePalette.emerald)
     }
 
     private func togglePreview(_ itemId: String) {

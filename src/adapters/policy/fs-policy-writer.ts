@@ -34,7 +34,11 @@ import type {
   PersistedDeliveryContractSummary,
   PolicyRuleScope,
 } from '../../domain/types.js';
-import { resolveVigilRoot, vigilProjectPolicyPath } from '../managed-artifacts/paths.js';
+import {
+  normalizeProjectExcludePathSync,
+  resolveVigilRoot,
+  vigilProjectPolicyPath,
+} from '../managed-artifacts/paths.js';
 import {
   defaultGlobalPolicyPath,
   privateProjectPolicyPath,
@@ -377,6 +381,7 @@ export interface UpsertCommandGuardRuleInput {
   readonly action: CommandGuardSummaryAction;
   readonly reason: string;
   readonly enabled?: boolean;
+  readonly excludeProjects?: readonly string[];
   readonly homeDir?: string;
   readonly vigilRoot?: string;
 }
@@ -416,6 +421,7 @@ export interface UpsertCodeRuleInput {
   readonly reason: string;
   readonly fixHint?: string;
   readonly enabled?: boolean;
+  readonly excludeProjects?: readonly string[];
   readonly homeDir?: string;
   readonly vigilRoot?: string;
 }
@@ -452,6 +458,7 @@ export interface UpsertDeliveryContractRuleInput {
   readonly label: string;
   readonly verifyHint: string;
   readonly enabled?: boolean;
+  readonly excludeProjects?: readonly string[];
   readonly homeDir?: string;
   readonly vigilRoot?: string;
 }
@@ -484,6 +491,7 @@ interface EditableCommandGuardRule {
   readonly action: CommandGuardSummaryAction;
   readonly reason: string;
   readonly enabled?: boolean;
+  readonly excludeProjects?: readonly string[];
   readonly assetId?: string;
   readonly source?: 'manual' | 'smartflow';
 }
@@ -513,6 +521,7 @@ function extractEditableGuards(rawGuards: readonly unknown[]): EditableCommandGu
     if (id === undefined || pattern === undefined || reason === undefined) continue;
     const action = normalizeGuardAction(obj['action']);
     const enabled = typeof obj['enabled'] === 'boolean' ? obj['enabled'] : undefined;
+    const excludeProjects = normalizeNonEmptyStrings(obj['excludeProjects']);
     const assetId = nonEmptyTrimmed(obj['assetId']);
     const source =
       obj['source'] === 'manual' || obj['source'] === 'smartflow' ? obj['source'] : undefined;
@@ -522,6 +531,7 @@ function extractEditableGuards(rawGuards: readonly unknown[]): EditableCommandGu
       action,
       reason,
       ...(enabled === undefined ? {} : { enabled }),
+      ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
       ...(assetId === undefined ? {} : { assetId }),
       ...(source === undefined ? {} : { source }),
     });
@@ -616,6 +626,10 @@ export function listPersistedPolicyRulesSync(
     const guards = extractEditableGuards(rawGuards);
 
     for (const guard of guards) {
+      const excludeProjects =
+        scope === 'global' && guard.excludeProjects !== undefined && guard.excludeProjects.length > 0
+          ? [...guard.excludeProjects]
+          : undefined;
       rules.push({
         id: guard.id,
         scope,
@@ -625,6 +639,7 @@ export function listPersistedPolicyRulesSync(
         action: normalizeGuardAction(guard.action),
         reason: guard.reason,
         enabled: guard.enabled !== false,
+        ...(excludeProjects === undefined ? {} : { excludeProjects }),
         hitCount: hitCounts?.get(guard.id) ?? 0,
       });
     }
@@ -657,6 +672,8 @@ export function listPersistedPolicyRulesSync(
       const source =
         obj['source'] === 'manual' || obj['source'] === 'smartflow' ? obj['source'] : undefined;
       const assetId = nonEmptyTrimmed(obj['assetId']);
+      const excludeProjects =
+        scope === 'global' ? normalizeNonEmptyStrings(obj['excludeProjects']) : [];
       codeRules.push({
         id,
         scope,
@@ -673,6 +690,7 @@ export function listPersistedPolicyRulesSync(
         enabled,
         ...(source === undefined ? {} : { source }),
         ...(assetId === undefined ? {} : { assetId }),
+        ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
         hitCount: hitCounts?.get(id) ?? 0,
       });
     }
@@ -702,6 +720,8 @@ export function listPersistedPolicyRulesSync(
       const source =
         obj['source'] === 'manual' || obj['source'] === 'smartflow' ? obj['source'] : undefined;
       const assetId = nonEmptyTrimmed(obj['assetId']);
+      const excludeProjects =
+        scope === 'global' ? normalizeNonEmptyStrings(obj['excludeProjects']) : [];
       deliveryContracts.push({
         id,
         scope,
@@ -715,6 +735,7 @@ export function listPersistedPolicyRulesSync(
         enabled,
         ...(source === undefined ? {} : { source }),
         ...(assetId === undefined ? {} : { assetId }),
+        ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
         hitCount: hitCounts?.get(id) ?? 0,
       });
     }
@@ -833,6 +854,13 @@ export function upsertCommandGuardRuleSync(
           reason,
           enabled,
         };
+        applyExcludeProjectsOnUpsert(
+          updated,
+          input.scope,
+          input.excludeProjects,
+          current['excludeProjects'],
+          input.homeDir,
+        );
         const nextGuards = rawGuards.map((rule, i) => (i === idx ? updated : rule));
         writeJsonAtomicSync(filePath, buildUpdatedPolicyPayload(baseDoc, nextGuards));
         return {
@@ -861,6 +889,13 @@ export function upsertCommandGuardRuleSync(
         reason,
         enabled,
       };
+      applyExcludeProjectsOnUpsert(
+        updated,
+        input.scope,
+        input.excludeProjects,
+        current['excludeProjects'],
+        input.homeDir,
+      );
       const nextGuards = rawGuards.map((rule, i) => (i === sameMatchIdx ? updated : rule));
       writeJsonAtomicSync(filePath, buildUpdatedPolicyPayload(baseDoc, nextGuards));
       return {
@@ -872,12 +907,17 @@ export function upsertCommandGuardRuleSync(
     }
 
     const ruleId = requestedRuleId ?? generateEditableRuleId(rawGuards);
+    const excludeProjects =
+      input.scope === 'global'
+        ? normalizeExcludeProjectsForPersist(input.excludeProjects, input.homeDir)
+        : [];
     const newRule: EditableCommandGuardRule = {
       id: ruleId,
       pattern,
       action,
       reason,
       enabled,
+      ...(excludeProjects.length > 0 ? { excludeProjects: [...excludeProjects] } : {}),
       source: 'manual',
     };
     writeJsonAtomicSync(
@@ -1118,6 +1158,13 @@ export function upsertCodeRuleSync(input: UpsertCodeRuleInput): UpsertCodeRuleRe
         } else {
           delete updated['fixHint'];
         }
+        applyExcludeProjectsOnUpsert(
+          updated,
+          input.scope,
+          input.excludeProjects,
+          current['excludeProjects'],
+          input.homeDir,
+        );
 
         const nextCodeRules = rawCodeRules.map((rule, i) => (i === idx ? updated : rule));
         writeJsonAtomicSync(
@@ -1134,6 +1181,10 @@ export function upsertCodeRuleSync(input: UpsertCodeRuleInput): UpsertCodeRuleRe
     }
 
     const ruleId = generatePrefixedRuleId(rawCodeRules, 'code');
+    const excludeProjects =
+      input.scope === 'global'
+        ? normalizeExcludeProjectsForPersist(input.excludeProjects, input.homeDir)
+        : [];
     const newRule: Record<string, unknown> = {
       id: ruleId,
       files,
@@ -1145,6 +1196,7 @@ export function upsertCodeRuleSync(input: UpsertCodeRuleInput): UpsertCodeRuleRe
       reason,
       ...(fixHint !== undefined ? { fixHint } : {}),
       enabled,
+      ...(excludeProjects.length > 0 ? { excludeProjects: [...excludeProjects] } : {}),
       source: 'manual',
     };
     writeJsonAtomicSync(
@@ -1268,6 +1320,13 @@ export function upsertDeliveryContractRuleSync(
         } else {
           delete updated['exclude'];
         }
+        applyExcludeProjectsOnUpsert(
+          updated,
+          input.scope,
+          input.excludeProjects,
+          current['excludeProjects'],
+          input.homeDir,
+        );
 
         const nextContracts = rawContracts.map((rule, i) => (i === idx ? updated : rule));
         writeJsonAtomicSync(
@@ -1284,6 +1343,10 @@ export function upsertDeliveryContractRuleSync(
     }
 
     const ruleId = generatePrefixedRuleId(rawContracts, 'contract');
+    const excludeProjects =
+      input.scope === 'global'
+        ? normalizeExcludeProjectsForPersist(input.excludeProjects, input.homeDir)
+        : [];
     const newContract: Record<string, unknown> = {
       id: ruleId,
       whenModified,
@@ -1292,6 +1355,7 @@ export function upsertDeliveryContractRuleSync(
       label,
       verifyHint,
       enabled,
+      ...(excludeProjects.length > 0 ? { excludeProjects: [...excludeProjects] } : {}),
       source: 'manual',
     };
     writeJsonAtomicSync(
@@ -1341,6 +1405,52 @@ function normalizeNonEmptyStrings(items: unknown): string[] {
     }
   }
   return out;
+}
+
+function normalizeExcludeProjectsForPersist(
+  raw: readonly string[] | undefined,
+  homeDir?: string,
+): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const trimmed = nonEmptyTrimmed(item);
+    if (trimmed === undefined) continue;
+    const normalized = normalizeProjectExcludePathSync(trimmed, homeDir);
+    if (normalized.length === 0 || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function applyExcludeProjectsOnUpsert(
+  target: Record<string, unknown>,
+  scope: 'global' | 'private_project',
+  inputExcludeProjects: readonly string[] | undefined,
+  currentExcludeProjects: unknown,
+  homeDir?: string,
+): void {
+  if (scope !== 'global') {
+    delete target['excludeProjects'];
+    return;
+  }
+  if (inputExcludeProjects !== undefined) {
+    const normalized = normalizeExcludeProjectsForPersist(inputExcludeProjects, homeDir);
+    if (normalized.length > 0) {
+      target['excludeProjects'] = [...normalized];
+    } else {
+      delete target['excludeProjects'];
+    }
+    return;
+  }
+  const existing = normalizeNonEmptyStrings(currentExcludeProjects);
+  if (existing.length > 0) {
+    target['excludeProjects'] = existing;
+  } else {
+    delete target['excludeProjects'];
+  }
 }
 
 function validateAndNormalizeDeliveryContract(

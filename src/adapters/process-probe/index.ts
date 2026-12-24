@@ -2,14 +2,21 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 
-import type { ProcessProbeResult } from '../../domain/types.js';
+import type {
+  ProcessBlockingKind,
+  ProcessProbeResult,
+  ProcessProbeSample,
+} from '../../domain/types.js';
 import type { ProcessProbePort } from '../../ports/index.js';
 
 const PS_TIMEOUT_MS = 1500;
+const LSOF_TIMEOUT_MS = 1500;
 const PS_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 const HIGH_CPU_THRESHOLD = 80;
 const ACTIVE_BUILD_CPU_THRESHOLD = 1;
 const IDLE_CPU_THRESHOLD = 1.5;
+const MIN_CPU_TIME_PROGRESS_MS = 20;
+const MAX_LSOF_INSPECT_PIDS = 12;
 
 const WRAPPER_BINS = new Set([
   'sudo',
@@ -221,7 +228,8 @@ const SHELL_SCRIPT_EXEC_RE =
 const MAX_LSOF_CWD_CANDIDATE_PIDS = 40;
 
 const WAITING_STATE_PREFIX_RE = /^[SITU]/u;
-const PS_LINE_RE = /^\s*(\d+)\s+(\d+)\s+(\d+(?:[.,]\d+)?)\s+(\S+)\s+(.+?)\s*$/u;
+const PS_LINE_5_RE = /^\s*(\d+)\s+(\d+)\s+(\d+(?:[.,]\d+)?)\s+(\S+)\s+(.+?)\s*$/u;
+const PS_LINE_7_RE = /^\s*(\d+)\s+(\d+)\s+(\d+(?:[.,]\d+)?)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+?)\s*$/u;
 
 export interface PsProcessEntry {
   readonly pid: number;
@@ -229,6 +237,19 @@ export interface PsProcessEntry {
   readonly cpuPercent: number;
   readonly state: string;
   readonly command: string;
+  readonly cpuTimeMs?: number;
+  readonly tty?: string;
+}
+
+export interface LsofInspectSummary {
+  readonly cwds: readonly string[];
+  readonly cwdByPid: ReadonlyMap<number, string>;
+  readonly hasTtyOpen: boolean;
+  readonly hasStdinPipe: boolean;
+  readonly hasAnyIpSocket: boolean;
+  readonly establishedSockets: readonly string[];
+  readonly synOrHalfCloseSockets: readonly string[];
+  readonly stdoutFileBytes?: number;
 }
 
 interface CommandQuerySignature {
@@ -246,8 +267,60 @@ interface ScoredMatch {
   readonly directBinMatch: boolean;
 }
 
+function parseFracMs(frac: string | undefined): number {
+  if (frac === undefined || frac.length === 0) {
+    return 0;
+  }
+  const value = Number.parseFloat(`0.${frac}`);
+  return Number.isFinite(value) ? Math.round(value * 1000) : 0;
+}
+
 /**
- * Pure parser for `ps -axo pid=,ppid=,pcpu=,state=,command=` output.
+ * Pure parser for `ps -o time=` cumulative CPU time strings across macOS / BSD / Linux formats:
+ * - `MM:SS.cc` (macOS default, e.g. `0:01.23`, `12:34.56`)
+ * - `HH:MM:SS` (e.g. `01:02:03`)
+ * - `D-HH:MM:SS` (e.g. `1-00:00:05`)
+ * - `MM:SS` (without fractional seconds)
+ */
+export function parsePsCpuTimeMs(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  const dayMatch = /^(\d+)-(\d{1,2}):([0-5]\d):([0-5]\d)(?:\.(\d+))?$/u.exec(trimmed);
+  if (dayMatch !== null) {
+    const days = Number.parseInt(dayMatch[1]!, 10);
+    const hours = Number.parseInt(dayMatch[2]!, 10);
+    const minutes = Number.parseInt(dayMatch[3]!, 10);
+    const seconds = Number.parseInt(dayMatch[4]!, 10);
+    if (hours >= 24) {
+      return undefined;
+    }
+    return (days * 86400 + hours * 3600 + minutes * 60 + seconds) * 1000 + parseFracMs(dayMatch[5]);
+  }
+
+  const hmsMatch = /^(\d+):([0-5]\d):([0-5]\d)(?:\.(\d+))?$/u.exec(trimmed);
+  if (hmsMatch !== null) {
+    const hours = Number.parseInt(hmsMatch[1]!, 10);
+    const minutes = Number.parseInt(hmsMatch[2]!, 10);
+    const seconds = Number.parseInt(hmsMatch[3]!, 10);
+    return (hours * 3600 + minutes * 60 + seconds) * 1000 + parseFracMs(hmsMatch[4]);
+  }
+
+  const msMatch = /^(\d+):([0-5]\d)(?:\.(\d+))?$/u.exec(trimmed);
+  if (msMatch !== null) {
+    const minutes = Number.parseInt(msMatch[1]!, 10);
+    const seconds = Number.parseInt(msMatch[2]!, 10);
+    return (minutes * 60 + seconds) * 1000 + parseFracMs(msMatch[3]);
+  }
+
+  return undefined;
+}
+
+/**
+ * Pure parser for `ps -axo pid=,ppid=,pcpu=,time=,tty=,state=,command=` output
+ * (backward-compatible with legacy 5-column `pid=,ppid=,pcpu=,state=,command=`).
  */
 export function parsePsOutput(output: string): PsProcessEntry[] {
   const entries: PsProcessEntry[] = [];
@@ -257,15 +330,38 @@ export function parsePsOutput(output: string): PsProcessEntry[] {
     if (line.trim().length === 0) {
       continue;
     }
-    const match = PS_LINE_RE.exec(line);
-    if (match === null) {
+
+    const match7 = PS_LINE_7_RE.exec(line);
+    if (match7 !== null) {
+      const cpuTimeMs = parsePsCpuTimeMs(match7[4]!);
+      if (cpuTimeMs !== undefined) {
+        const pid = Number.parseInt(match7[1]!, 10);
+        const ppid = Number.parseInt(match7[2]!, 10);
+        const cpuPercent = Number.parseFloat(match7[3]!.replace(',', '.'));
+        const tty = match7[5]!.trim();
+        const state = match7[6]!.trim();
+        const command = match7[7]!.trim();
+        if (
+          Number.isFinite(pid) &&
+          Number.isFinite(ppid) &&
+          Number.isFinite(cpuPercent) &&
+          command.length > 0
+        ) {
+          entries.push({ pid, ppid, cpuPercent, cpuTimeMs, tty, state, command });
+        }
+        continue;
+      }
+    }
+
+    const match5 = PS_LINE_5_RE.exec(line);
+    if (match5 === null) {
       continue;
     }
-    const pid = Number.parseInt(match[1]!, 10);
-    const ppid = Number.parseInt(match[2]!, 10);
-    const cpuPercent = Number.parseFloat(match[3]!.replace(',', '.'));
-    const state = match[4]!;
-    const command = match[5]!.trim();
+    const pid = Number.parseInt(match5[1]!, 10);
+    const ppid = Number.parseInt(match5[2]!, 10);
+    const cpuPercent = Number.parseFloat(match5[3]!.replace(',', '.'));
+    const state = match5[4]!;
+    const command = match5[5]!.trim();
 
     if (
       !Number.isFinite(pid) ||
@@ -288,7 +384,7 @@ function runPsSnapshot(): Promise<string | undefined> {
   return new Promise<string | undefined>((resolve) => {
     execFile(
       PS_BIN,
-      ['-axo', 'pid=,ppid=,pcpu=,state=,command='],
+      ['-axo', 'pid=,ppid=,pcpu=,time=,tty=,state=,command='],
       {
         timeout: PS_TIMEOUT_MS,
         maxBuffer: PS_MAX_BUFFER_BYTES,
@@ -1000,48 +1096,35 @@ function scoreProcessEntry(
   return { entry, score, directBinMatch };
 }
 
-function findBestMatch(
+function compareScoredMatches(a: ScoredMatch, b: ScoredMatch): number {
+  if (a.score !== b.score) {
+    return b.score - a.score;
+  }
+  if (a.directBinMatch !== b.directBinMatch) {
+    return a.directBinMatch ? -1 : 1;
+  }
+  if (a.entry.cpuPercent !== b.entry.cpuPercent) {
+    return b.entry.cpuPercent - a.entry.cpuPercent;
+  }
+  return b.entry.pid - a.entry.pid;
+}
+
+function findRankedMatches(
   entries: readonly PsProcessEntry[],
   sig: CommandQuerySignature,
-): PsProcessEntry | undefined {
-  let best: ScoredMatch | undefined;
-
+): ScoredMatch[] {
+  const candidates: ScoredMatch[] = [];
   for (const entry of entries) {
     if (entry.pid === process.pid || isSelfPsProcess(entry)) {
       continue;
     }
     const candidate = scoreProcessEntry(entry, sig);
-    if (candidate === undefined) {
-      continue;
-    }
-    if (best === undefined) {
-      best = candidate;
-      continue;
-    }
-    if (candidate.score !== best.score) {
-      if (candidate.score > best.score) {
-        best = candidate;
-      }
-      continue;
-    }
-    if (candidate.directBinMatch !== best.directBinMatch) {
-      if (candidate.directBinMatch) {
-        best = candidate;
-      }
-      continue;
-    }
-    if (candidate.entry.cpuPercent !== best.entry.cpuPercent) {
-      if (candidate.entry.cpuPercent > best.entry.cpuPercent) {
-        best = candidate;
-      }
-      continue;
-    }
-    if (candidate.entry.pid > best.entry.pid) {
-      best = candidate;
+    if (candidate !== undefined) {
+      candidates.push(candidate);
     }
   }
-
-  return best?.entry;
+  candidates.sort(compareScoredMatches);
+  return candidates;
 }
 
 function collectSubtree(
@@ -1282,24 +1365,298 @@ function collectWorkspaceFallbackCandidatePids(entries: readonly PsProcessEntry[
   return candidates.slice(0, MAX_LSOF_CWD_CANDIDATE_PIDS).map((entry) => entry.pid);
 }
 
-function resolveProcessCwds(pids: readonly number[]): Promise<ReadonlyMap<number, string>> {
-  if (pids.length === 0) {
-    return Promise.resolve(new Map());
+function isProcessCwdCompatible(procCwd: string, targetCwd: string): boolean {
+  const procNorm = normalizePosixDir(procCwd);
+  const targetNorm = normalizePosixDir(targetCwd);
+  if (targetNorm === '/') {
+    return true;
   }
-  return new Promise((resolve) => {
+  return procNorm === targetNorm || procNorm.startsWith(`${targetNorm}/`);
+}
+
+function hasRealTty(tty: string | undefined): boolean {
+  if (tty === undefined) {
+    return false;
+  }
+  const trimmed = tty.trim();
+  return trimmed.length > 0 && trimmed !== '??' && trimmed !== '?';
+}
+
+const SYN_OR_HALF_CLOSE_STATES = new Set([
+  'SYN_SENT',
+  'CLOSE_WAIT',
+  'FIN_WAIT_1',
+  'LAST_ACK',
+]);
+
+interface MutableFdRecord {
+  readonly fd: string;
+  type?: string;
+  size?: number;
+  name?: string;
+  tcpState?: string;
+}
+
+interface MutablePidInspect {
+  readonly cwds: string[];
+  hasTtyOpen: boolean;
+  hasStdinPipe: boolean;
+  hasAnyIpSocket: boolean;
+  readonly establishedSockets: Set<string>;
+  readonly synOrHalfCloseSockets: Set<string>;
+  stdoutBytesSum: number;
+  hasStdoutBytes: boolean;
+}
+
+function createMutablePidInspect(): MutablePidInspect {
+  return {
+    cwds: [],
+    hasTtyOpen: false,
+    hasStdinPipe: false,
+    hasAnyIpSocket: false,
+    establishedSockets: new Set<string>(),
+    synOrHalfCloseSockets: new Set<string>(),
+    stdoutBytesSum: 0,
+    hasStdoutBytes: false,
+  };
+}
+
+function flushFdRecord(acc: MutablePidInspect, rec: MutableFdRecord | undefined): void {
+  if (rec === undefined) {
+    return;
+  }
+  const type = rec.type?.trim();
+  const name = rec.name?.trim();
+  if (rec.fd === 'cwd' && name !== undefined && name.startsWith('/')) {
+    if (!acc.cwds.includes(name)) {
+      acc.cwds.push(name);
+    }
+    return;
+  }
+  if (type === 'CHR' && name !== undefined && (name.includes('/dev/tty') || name.includes('/dev/ttys'))) {
+    acc.hasTtyOpen = true;
+  }
+  if (rec.fd === '0' && (type === 'PIPE' || type === 'FIFO')) {
+    acc.hasStdinPipe = true;
+  }
+  if ((rec.fd === '1' || rec.fd === '2') && type === 'REG' && rec.size !== undefined) {
+    acc.stdoutBytesSum += rec.size;
+    acc.hasStdoutBytes = true;
+  }
+  if (type === 'IPv4' || type === 'IPv6') {
+    acc.hasAnyIpSocket = true;
+    const tcpState = rec.tcpState;
+    if (tcpState === 'ESTABLISHED') {
+      const endpoint = name && name.length > 0 ? name : `${type}:established`;
+      acc.establishedSockets.add(endpoint);
+    } else if (tcpState !== undefined && SYN_OR_HALF_CLOSE_STATES.has(tcpState)) {
+      const endpoint = name && name.length > 0 ? `${name}(${tcpState})` : tcpState;
+      acc.synOrHalfCloseSockets.add(endpoint);
+    }
+  }
+}
+
+function finalizePidInspect(pid: number, acc: MutablePidInspect): LsofInspectSummary {
+  const cwdByPid = new Map<number, string>();
+  if (acc.cwds[0] !== undefined) {
+    cwdByPid.set(pid, acc.cwds[0]);
+  }
+  return {
+    cwds: [...acc.cwds],
+    cwdByPid,
+    hasTtyOpen: acc.hasTtyOpen,
+    hasStdinPipe: acc.hasStdinPipe,
+    hasAnyIpSocket: acc.hasAnyIpSocket,
+    establishedSockets: [...acc.establishedSockets].sort(),
+    synOrHalfCloseSockets: [...acc.synOrHalfCloseSockets].sort(),
+    ...(acc.hasStdoutBytes ? { stdoutFileBytes: acc.stdoutBytesSum } : {}),
+  };
+}
+
+/**
+ * Pure parser for `lsof -nP -a -p <pids> -d ^txt -FftnTs`, keyed per PID.
+ */
+export function parseLsofInspectByPid(output: string): ReadonlyMap<number, LsofInspectSummary> {
+  const accumulators = new Map<number, MutablePidInspect>();
+  let currentPid: number | undefined;
+  let currentAcc: MutablePidInspect | undefined;
+  let currentFd: MutableFdRecord | undefined;
+
+  for (const rawLine of output.split(/\r?\n/u)) {
+    if (rawLine.length < 2) {
+      continue;
+    }
+    const prefix = rawLine[0]!;
+    const value = rawLine.slice(1).trim();
+    if (prefix === 'p') {
+      if (currentAcc !== undefined) {
+        flushFdRecord(currentAcc, currentFd);
+      }
+      currentFd = undefined;
+      const parsed = Number.parseInt(value, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        currentPid = parsed;
+        currentAcc = accumulators.get(parsed);
+        if (currentAcc === undefined) {
+          currentAcc = createMutablePidInspect();
+          accumulators.set(parsed, currentAcc);
+        }
+      } else {
+        currentPid = undefined;
+        currentAcc = undefined;
+      }
+      continue;
+    }
+    if (currentPid === undefined || currentAcc === undefined) {
+      continue;
+    }
+    if (prefix === 'f') {
+      flushFdRecord(currentAcc, currentFd);
+      currentFd = { fd: value };
+      continue;
+    }
+    if (currentFd === undefined) {
+      continue;
+    }
+    if (prefix === 't') {
+      currentFd.type = value;
+    } else if (prefix === 's') {
+      const parsedSize = Number.parseInt(value, 10);
+      if (Number.isFinite(parsedSize) && parsedSize >= 0) {
+        currentFd.size = parsedSize;
+      }
+    } else if (prefix === 'n') {
+      currentFd.name = value;
+    } else if (prefix === 'T' && value.startsWith('ST=')) {
+      currentFd.tcpState = value.slice(3).trim();
+    }
+  }
+
+  if (currentAcc !== undefined) {
+    flushFdRecord(currentAcc, currentFd);
+  }
+
+  const out = new Map<number, LsofInspectSummary>();
+  for (const [pid, acc] of accumulators) {
+    out.set(pid, finalizePidInspect(pid, acc));
+  }
+  return out;
+}
+
+export function mergeLsofInspectSummaries(
+  summaries: readonly LsofInspectSummary[],
+): LsofInspectSummary {
+  const cwds: string[] = [];
+  const cwdByPid = new Map<number, string>();
+  const established = new Set<string>();
+  const synOrHalfClose = new Set<string>();
+  let hasTtyOpen = false;
+  let hasStdinPipe = false;
+  let hasAnyIpSocket = false;
+  let stdoutSum = 0;
+  let hasStdout = false;
+
+  for (const summary of summaries) {
+    for (const dir of summary.cwds) {
+      if (!cwds.includes(dir)) {
+        cwds.push(dir);
+      }
+    }
+    for (const [pid, dir] of summary.cwdByPid) {
+      cwdByPid.set(pid, dir);
+    }
+    if (summary.hasTtyOpen) hasTtyOpen = true;
+    if (summary.hasStdinPipe) hasStdinPipe = true;
+    if (summary.hasAnyIpSocket) hasAnyIpSocket = true;
+    for (const sock of summary.establishedSockets) {
+      established.add(sock);
+    }
+    for (const sock of summary.synOrHalfCloseSockets) {
+      synOrHalfClose.add(sock);
+    }
+    if (summary.stdoutFileBytes !== undefined) {
+      stdoutSum += summary.stdoutFileBytes;
+      hasStdout = true;
+    }
+  }
+
+  return {
+    cwds,
+    cwdByPid,
+    hasTtyOpen,
+    hasStdinPipe,
+    hasAnyIpSocket,
+    establishedSockets: [...established].sort(),
+    synOrHalfCloseSockets: [...synOrHalfClose].sort(),
+    ...(hasStdout ? { stdoutFileBytes: stdoutSum } : {}),
+  };
+}
+
+/**
+ * Pure parser for `lsof -nP -a -p <pids> -d ^txt -FftnTs` output.
+ */
+export function parseLsofInspectOutput(output: string): LsofInspectSummary {
+  return mergeLsofInspectSummaries([...parseLsofInspectByPid(output).values()]);
+}
+
+/**
+ * Pure 4-way blocking root-cause classifier for quiescent processes.
+ */
+export function classifyBlockingKind(params: {
+  readonly matchedState: string;
+  readonly matchedTty?: string;
+  readonly lsof?: LsofInspectSummary;
+}): ProcessBlockingKind {
+  const { matchedState, matchedTty, lsof } = params;
+  if (matchedState.includes('T')) {
+    return 'stdin_or_tty';
+  }
+  if (lsof !== undefined) {
+    if (lsof.synOrHalfCloseSockets.length > 0 && lsof.establishedSockets.length === 0) {
+      return 'network_syn_or_halfclose';
+    }
+    if (lsof.establishedSockets.length > 0) {
+      return 'network_established';
+    }
+    if (lsof.hasTtyOpen && lsof.establishedSockets.length === 0) {
+      return 'stdin_or_tty';
+    }
+    if (
+      !lsof.hasAnyIpSocket &&
+      lsof.hasStdinPipe &&
+      /^[SIU]/u.test(matchedState) &&
+      hasRealTty(matchedTty)
+    ) {
+      return 'stdin_or_tty';
+    }
+  }
+  return 'disk_or_sleep';
+}
+
+function runLsofInspect(pids: readonly number[]): Promise<string | undefined> {
+  const uniquePids = [...new Set(pids.filter((pid) => Number.isFinite(pid) && pid > 0))].slice(
+    0,
+    MAX_LSOF_INSPECT_PIDS,
+  );
+  if (uniquePids.length === 0) {
+    return Promise.resolve(undefined);
+  }
+  return new Promise<string | undefined>((resolve) => {
     execFile(
       LSOF_BIN,
-      ['-a', '-d', 'cwd', '-Fn', '-p', pids.join(',')],
+      ['-nP', '-a', '-p', uniquePids.join(','), '-d', '^txt', '-FftnTs'],
       {
-        timeout: PS_TIMEOUT_MS,
+        timeout: LSOF_TIMEOUT_MS,
         maxBuffer: PS_MAX_BUFFER_BYTES,
+        encoding: 'utf8',
+        windowsHide: true,
       },
       (error, stdout) => {
         if (error !== null && (!stdout || stdout.trim().length === 0)) {
-          resolve(new Map());
+          resolve(undefined);
           return;
         }
-        resolve(parseLsofCwdOutput(stdout));
+        resolve(typeof stdout === 'string' ? stdout : String(stdout));
       },
     );
   });
@@ -1600,13 +1957,212 @@ function findWorkspaceActiveBuildFallback(
   return best;
 }
 
+function resolveProcessCwds(pids: readonly number[]): Promise<ReadonlyMap<number, string>> {
+  if (pids.length === 0) {
+    return Promise.resolve(new Map());
+  }
+  return new Promise((resolve) => {
+    execFile(
+      LSOF_BIN,
+      ['-a', '-d', 'cwd', '-Fn', '-p', pids.join(',')],
+      {
+        timeout: PS_TIMEOUT_MS,
+        maxBuffer: PS_MAX_BUFFER_BYTES,
+      },
+      (error, stdout) => {
+        if (error !== null && (!stdout || stdout.trim().length === 0)) {
+          resolve(new Map());
+          return;
+        }
+        resolve(parseLsofCwdOutput(stdout));
+      },
+    );
+  });
+}
+
+function subtreeMentionsCwd(subtree: readonly PsProcessEntry[], cwd: string): boolean {
+  return subtree.some((entry) => entry.command.includes(cwd));
+}
+
+function computeSubtreeCpuTimeMs(subtree: readonly PsProcessEntry[]): number | undefined {
+  let sum = 0;
+  let hasAny = false;
+  for (const proc of subtree) {
+    if (proc.cpuTimeMs !== undefined && Number.isFinite(proc.cpuTimeMs)) {
+      sum += proc.cpuTimeMs;
+      hasAny = true;
+    }
+  }
+  return hasAny ? sum : undefined;
+}
+
+function buildSubtreeFingerprint(subtree: readonly PsProcessEntry[]): string {
+  return [...subtree]
+    .sort((a, b) => a.pid - b.pid)
+    .map((proc) => `${proc.pid}:${formatProcessBin(proc.command)}`)
+    .join(',');
+}
+
+interface ResolvedMatch {
+  readonly matched: PsProcessEntry;
+  readonly subtree: readonly PsProcessEntry[];
+  readonly matchedViaHostPid: boolean;
+  readonly cwdVerified: boolean | undefined;
+}
+
+function getKnownCwdForPid(
+  pid: number,
+  cwdByPid?: ReadonlyMap<number, string>,
+  lsofByPid?: ReadonlyMap<number, LsofInspectSummary>,
+  lsofInspect?: LsofInspectSummary,
+): string | undefined {
+  return (
+    lsofByPid?.get(pid)?.cwds[0] ??
+    lsofInspect?.cwdByPid.get(pid) ??
+    cwdByPid?.get(pid)
+  );
+}
+
+function resolveCandidateSelection(
+  entries: readonly PsProcessEntry[],
+  signature: CommandQuerySignature,
+  options: {
+    readonly command: string;
+    readonly commandKey: string;
+    readonly hostPid?: number;
+    readonly cwdByPid?: ReadonlyMap<number, string>;
+    readonly lsofByPid?: ReadonlyMap<number, LsofInspectSummary>;
+    readonly lsofInspect?: LsofInspectSummary;
+  },
+): ResolvedMatch | undefined {
+  const { command, commandKey, hostPid, cwdByPid, lsofByPid, lsofInspect } = options;
+
+  if (hostPid !== undefined && Number.isFinite(hostPid) && hostPid > 0) {
+    const hostEntry = entries.find((entry) => entry.pid === hostPid);
+    if (hostEntry !== undefined) {
+      const descendants = collectSubtree(hostEntry, entries).filter(
+        (entry) => entry.pid !== hostEntry.pid,
+      );
+      if (descendants.length > 0) {
+        const hostRanked = findRankedMatches(descendants, signature);
+        const hostMatch =
+          hostRanked[0]?.entry ??
+          (isWorkspaceBuildFallbackAllowed(command, commandKey)
+            ? findWorkspaceActiveBuildFallback(descendants, signature.cwd, cwdByPid, command)
+            : undefined);
+        if (hostMatch !== undefined) {
+          return {
+            matched: hostMatch,
+            subtree: collectSubtree(hostMatch, entries),
+            matchedViaHostPid: true,
+            cwdVerified: true,
+          };
+        }
+      }
+    }
+  }
+
+  const ranked = findRankedMatches(entries, signature);
+  for (const scored of ranked) {
+    const candidate = scored.entry;
+    const subtree = collectSubtree(candidate, entries);
+    if (signature.cwd !== undefined) {
+      const procCwd = getKnownCwdForPid(candidate.pid, cwdByPid, lsofByPid, lsofInspect);
+      if (procCwd !== undefined) {
+        if (!isProcessCwdCompatible(procCwd, signature.cwd)) {
+          continue;
+        }
+        return {
+          matched: candidate,
+          subtree,
+          matchedViaHostPid: false,
+          cwdVerified: true,
+        };
+      }
+      if (subtreeMentionsCwd(subtree, signature.cwd)) {
+        return {
+          matched: candidate,
+          subtree,
+          matchedViaHostPid: false,
+          cwdVerified: true,
+        };
+      }
+      return {
+        matched: candidate,
+        subtree,
+        matchedViaHostPid: false,
+        cwdVerified: false,
+      };
+    }
+
+    return {
+      matched: candidate,
+      subtree,
+      matchedViaHostPid: false,
+      cwdVerified: undefined,
+    };
+  }
+
+  if (isWorkspaceBuildFallbackAllowed(command, commandKey)) {
+    const fallback = findWorkspaceActiveBuildFallback(
+      entries,
+      signature.cwd,
+      cwdByPid,
+      command,
+    );
+    if (fallback !== undefined) {
+      return {
+        matched: fallback,
+        subtree: collectSubtree(fallback, entries),
+        matchedViaHostPid: false,
+        cwdVerified: signature.cwd !== undefined ? true : undefined,
+      };
+    }
+  }
+
+  return undefined;
+}
+
+function mergeCwdMaps(
+  cwdByPid?: ReadonlyMap<number, string>,
+  lsofByPid?: ReadonlyMap<number, LsofInspectSummary>,
+  lsofInspect?: LsofInspectSummary,
+): ReadonlyMap<number, string> | undefined {
+  if (cwdByPid === undefined && lsofByPid === undefined && lsofInspect === undefined) {
+    return undefined;
+  }
+  const merged = new Map<number, string>();
+  if (cwdByPid !== undefined) {
+    for (const [pid, dir] of cwdByPid) {
+      merged.set(pid, dir);
+    }
+  }
+  if (lsofInspect !== undefined) {
+    for (const [pid, dir] of lsofInspect.cwdByPid) {
+      merged.set(pid, dir);
+    }
+  }
+  if (lsofByPid !== undefined) {
+    for (const [pid, summary] of lsofByPid) {
+      if (summary.cwds[0] !== undefined) {
+        merged.set(pid, summary.cwds[0]);
+      }
+    }
+  }
+  return merged;
+}
+
 export function probeEntriesForCommand(
   entries: readonly PsProcessEntry[],
   input: {
     readonly command: string;
     readonly commandKey: string;
     readonly cwd?: string;
+    readonly hostPid?: number;
+    readonly previousSample?: ProcessProbeSample;
     readonly cwdByPid?: ReadonlyMap<number, string>;
+    readonly lsofInspect?: LsofInspectSummary;
+    readonly lsofByPid?: ReadonlyMap<number, LsofInspectSummary>;
   },
 ): ProcessProbeResult {
   const command = typeof input.command === 'string' ? input.command : '';
@@ -1626,28 +2182,193 @@ export function probeEntriesForCommand(
   ) {
     return { verdict: 'not_found' };
   }
-  const matched =
-    findBestMatch(entries, signature) ??
-    (isWorkspaceBuildFallbackAllowed(command, commandKey)
-      ? findWorkspaceActiveBuildFallback(entries, signature.cwd, input.cwdByPid, command)
-      : undefined);
-  if (matched === undefined) {
+
+  const effectiveCwdByPid = mergeCwdMaps(input.cwdByPid, input.lsofByPid, input.lsofInspect);
+  const resolved = resolveCandidateSelection(entries, signature, {
+    command,
+    commandKey,
+    ...(input.hostPid === undefined ? {} : { hostPid: input.hostPid }),
+    ...(effectiveCwdByPid === undefined ? {} : { cwdByPid: effectiveCwdByPid }),
+    ...(input.lsofByPid === undefined ? {} : { lsofByPid: input.lsofByPid }),
+    ...(input.lsofInspect === undefined ? {} : { lsofInspect: input.lsofInspect }),
+  });
+  if (resolved === undefined) {
     return { verdict: 'not_found' };
   }
-  const subtree = collectSubtree(matched, entries);
-  return evaluateSubtree(matched, subtree);
+
+  const { matched, subtree, cwdVerified } = resolved;
+  const base = evaluateSubtree(matched, subtree);
+
+  let subtreeLsof: LsofInspectSummary | undefined = input.lsofInspect;
+  if (input.lsofByPid !== undefined) {
+    const summaries: LsofInspectSummary[] = [];
+    for (const proc of subtree) {
+      const item = input.lsofByPid.get(proc.pid);
+      if (item !== undefined) {
+        summaries.push(item);
+      }
+    }
+    if (summaries.length > 0) {
+      subtreeLsof = mergeLsofInspectSummaries(summaries);
+    }
+  }
+
+  const cpuTimeMs = computeSubtreeCpuTimeMs(subtree);
+  const subtreeFingerprint = buildSubtreeFingerprint(subtree);
+  const prev = input.previousSample;
+
+  let cpuTimeDeltaMs: number | undefined;
+  if (
+    prev !== undefined &&
+    prev.pid === matched.pid &&
+    prev.cpuTimeMs !== undefined &&
+    cpuTimeMs !== undefined
+  ) {
+    cpuTimeDeltaMs = Math.max(0, cpuTimeMs - prev.cpuTimeMs);
+  }
+
+  let pidChurn: boolean | undefined;
+  if (prev !== undefined) {
+    const fingerprintChanged =
+      prev.subtreeFingerprint !== undefined && subtreeFingerprint !== prev.subtreeFingerprint;
+    const pidChangedSameSession =
+      prev.pid !== undefined && prev.pid !== matched.pid && cwdVerified === true;
+    if (fingerprintChanged || pidChangedSameSession) {
+      pidChurn = true;
+    } else if (
+      prev.subtreeFingerprint !== undefined ||
+      (prev.pid !== undefined && cwdVerified === true)
+    ) {
+      pidChurn = false;
+    }
+  }
+
+  const socketSignature =
+    subtreeLsof !== undefined ? subtreeLsof.establishedSockets.join(',') : undefined;
+  let socketChurn: boolean | undefined;
+  if (prev?.socketSignature !== undefined && socketSignature !== undefined) {
+    socketChurn = prev.socketSignature !== socketSignature;
+  }
+
+  const stdoutFileBytes = subtreeLsof?.stdoutFileBytes;
+  let stdoutBytesDelta: number | undefined;
+  if (prev?.stdoutFileBytes !== undefined && stdoutFileBytes !== undefined) {
+    stdoutBytesDelta = Math.max(0, stdoutFileBytes - prev.stdoutFileBytes);
+  }
+
+  const blockingKind: ProcessBlockingKind | undefined =
+    base.verdict === 'waiting_io_or_input'
+      ? classifyBlockingKind({
+          matchedState: matched.state,
+          ...(matched.tty === undefined ? {} : { matchedTty: matched.tty }),
+          ...(subtreeLsof === undefined ? {} : { lsof: subtreeLsof }),
+        })
+      : undefined;
+
+  const incrementalFields = {
+    ...(cpuTimeMs === undefined ? {} : { cpuTimeMs }),
+    ...(cpuTimeDeltaMs === undefined ? {} : { cpuTimeDeltaMs }),
+    subtreeFingerprint,
+    ...(pidChurn === undefined ? {} : { pidChurn }),
+    ...(socketSignature === undefined ? {} : { socketSignature }),
+    ...(socketChurn === undefined ? {} : { socketChurn }),
+    ...(stdoutFileBytes === undefined ? {} : { stdoutFileBytes }),
+    ...(stdoutBytesDelta === undefined ? {} : { stdoutBytesDelta }),
+    ...(blockingKind === undefined ? {} : { blockingKind }),
+    ...(cwdVerified === undefined ? {} : { cwdVerified }),
+  };
+
+  if (base.verdict === 'waiting_io_or_input' && prev !== undefined) {
+    const progressReasons: string[] = [];
+    if (cpuTimeDeltaMs !== undefined && cpuTimeDeltaMs >= MIN_CPU_TIME_PROGRESS_MS) {
+      progressReasons.push(`累计 CPU +${cpuTimeDeltaMs}ms`);
+    }
+    if (pidChurn === true) {
+      progressReasons.push('子进程推进');
+    }
+    if (socketChurn === true) {
+      progressReasons.push('网络连接切换');
+    }
+    if (stdoutBytesDelta !== undefined && stdoutBytesDelta > 0) {
+      progressReasons.push(`输出增长 +${stdoutBytesDelta}B`);
+    }
+    if (progressReasons.length > 0) {
+      return {
+        verdict: 'running',
+        pid: matched.pid,
+        cpuPercent: matched.cpuPercent,
+        state: matched.state,
+        detail: `运行中 (${progressReasons.join(' · ')}) · CPU ${matched.cpuPercent.toFixed(1)}% · pid ${matched.pid} (${formatProcessBin(matched.command)})`,
+        ...incrementalFields,
+      };
+    }
+  }
+
+  return {
+    ...base,
+    ...incrementalFields,
+  };
+}
+
+export interface MacOsProcessProbeDeps {
+  readonly runPs?: () => Promise<string | undefined>;
+  readonly runLsofInspect?: (pids: readonly number[]) => Promise<string | undefined>;
+  readonly resolveProcessCwds?: (pids: readonly number[]) => Promise<ReadonlyMap<number, string>>;
+}
+
+function collectInspectPids(
+  entries: readonly PsProcessEntry[],
+  signature: CommandQuerySignature,
+  topSubtree: readonly PsProcessEntry[],
+  includeOtherRanked: boolean,
+): number[] {
+  const pids: number[] = [];
+  const seen = new Set<number>();
+  const addPid = (pid: number): void => {
+    if (!seen.has(pid) && pid > 0 && pids.length < MAX_LSOF_INSPECT_PIDS) {
+      seen.add(pid);
+      pids.push(pid);
+    }
+  };
+
+  if (topSubtree[0] !== undefined) {
+    addPid(topSubtree[0].pid);
+  }
+  if (includeOtherRanked) {
+    const ranked = findRankedMatches(entries, signature);
+    for (const item of ranked.slice(0, 4)) {
+      addPid(item.entry.pid);
+    }
+  }
+  for (const proc of topSubtree) {
+    addPid(proc.pid);
+  }
+  return pids;
 }
 
 /**
- * On-demand macOS OS process probe adapter using `ps -axo pid=,ppid=,pcpu=,state=,command=`.
+ * On-demand macOS OS process probe adapter using
+ * `ps -axo pid=,ppid=,pcpu=,time=,tty=,state=,command=` and bounded `lsof -nP -d ^txt -FftnTs`.
  *
  * Strictly read-only, non-polling, and fail-safe (never throws).
  */
 export class MacOsProcessProbeAdapter implements ProcessProbePort {
+  private readonly runPsFn: () => Promise<string | undefined>;
+  private readonly runLsofInspectFn: (pids: readonly number[]) => Promise<string | undefined>;
+  private readonly resolveCwdsFn: (pids: readonly number[]) => Promise<ReadonlyMap<number, string>>;
+
+  constructor(deps: MacOsProcessProbeDeps = {}) {
+    this.runPsFn = deps.runPs ?? runPsSnapshot;
+    this.runLsofInspectFn = deps.runLsofInspect ?? runLsofInspect;
+    this.resolveCwdsFn = deps.resolveProcessCwds ?? resolveProcessCwds;
+  }
+
   async probeCommand(input: {
     readonly command: string;
     readonly commandKey: string;
     readonly cwd?: string;
+    readonly hostPid?: number;
+    readonly previousSample?: ProcessProbeSample;
   }): Promise<ProcessProbeResult> {
     try {
       const command = typeof input.command === 'string' ? input.command : '';
@@ -1656,35 +2377,98 @@ export class MacOsProcessProbeAdapter implements ProcessProbePort {
         return { verdict: 'not_found' };
       }
 
-      const rawPs = await runPsSnapshot();
+      const rawPs = await this.runPsFn();
       if (rawPs === undefined || rawPs.trim().length === 0) {
         return { verdict: 'not_found' };
       }
 
       const entries = parsePsOutput(rawPs);
-      const initial = probeEntriesForCommand(entries, input);
-      if (initial.verdict !== 'not_found') {
-        return initial;
+      if (entries.length === 0) {
+        return { verdict: 'not_found' };
       }
 
-      const trimmedCwd = typeof input.cwd === 'string' ? input.cwd.trim() : '';
-      if (trimmedCwd.length < 6 || !isWorkspaceBuildFallbackAllowed(command, commandKey)) {
-        return initial;
+      const signature = buildQuerySignature(command, commandKey, input.cwd);
+      if (
+        signature.bins.length === 0 &&
+        signature.quotedTokens.length === 0 &&
+        signature.pathTokens.length === 0 &&
+        signature.argTokens.length === 0
+      ) {
+        return { verdict: 'not_found' };
       }
 
-      const candidatePids = collectWorkspaceFallbackCandidatePids(entries);
-      if (candidatePids.length === 0) {
-        return initial;
+      const initialResolved = resolveCandidateSelection(entries, signature, {
+        command,
+        commandKey,
+        ...(input.hostPid === undefined ? {} : { hostPid: input.hostPid }),
+      });
+
+      if (initialResolved === undefined) {
+        const trimmedCwd = typeof input.cwd === 'string' ? input.cwd.trim() : '';
+        if (trimmedCwd.length < 6 || !isWorkspaceBuildFallbackAllowed(command, commandKey)) {
+          return { verdict: 'not_found' };
+        }
+
+        const candidatePids = collectWorkspaceFallbackCandidatePids(entries);
+        if (candidatePids.length === 0) {
+          return { verdict: 'not_found' };
+        }
+
+        if (candidatePids.length <= MAX_LSOF_INSPECT_PIDS) {
+          const rawLsof = await this.runLsofInspectFn(candidatePids);
+          if (rawLsof === undefined || rawLsof.trim().length === 0) {
+            return { verdict: 'not_found' };
+          }
+          const lsofByPid = parseLsofInspectByPid(rawLsof);
+          if (lsofByPid.size === 0) {
+            return { verdict: 'not_found' };
+          }
+          return probeEntriesForCommand(entries, {
+            ...input,
+            lsofByPid,
+          });
+        }
+
+        const cwdByPid = await this.resolveCwdsFn(candidatePids);
+        if (cwdByPid.size === 0) {
+          return { verdict: 'not_found' };
+        }
+
+        return probeEntriesForCommand(entries, {
+          ...input,
+          cwdByPid,
+        });
       }
 
-      const cwdByPid = await resolveProcessCwds(candidatePids);
-      if (cwdByPid.size === 0) {
-        return initial;
+      const initialVerdict = evaluateSubtree(
+        initialResolved.matched,
+        initialResolved.subtree,
+      ).verdict;
+      const needCwdVerify =
+        !initialResolved.matchedViaHostPid &&
+        signature.cwd !== undefined &&
+        !subtreeMentionsCwd(initialResolved.subtree, signature.cwd);
+      const needBlockingInspect = initialVerdict === 'waiting_io_or_input';
+
+      if (!needCwdVerify && !needBlockingInspect) {
+        return probeEntriesForCommand(entries, input);
       }
+
+      const pidsToInspect = collectInspectPids(
+        entries,
+        signature,
+        initialResolved.subtree,
+        needCwdVerify,
+      );
+      const rawLsof = await this.runLsofInspectFn(pidsToInspect);
+      const lsofByPid =
+        rawLsof !== undefined && rawLsof.trim().length > 0
+          ? parseLsofInspectByPid(rawLsof)
+          : undefined;
 
       return probeEntriesForCommand(entries, {
         ...input,
-        cwdByPid,
+        ...(lsofByPid === undefined ? {} : { lsofByPid }),
       });
     } catch {
       return { verdict: 'not_found' };

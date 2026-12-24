@@ -377,7 +377,7 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
     expect(guards.map((g: { id: string }) => g.id)).toEqual(['g1', 'g2', 'p1', 'r1']);
     expect(guards.find((g: { id: string }) => g.id === 'g2')?.reason).toBe('private');
 
-    // 私密项目手册首轮提示：统计 <!-- vigil-rule 数量（无标记时按 1 计）
+    // 私密项目手册首轮提示：兼容纯手工 markdown 内联，以及标准 vigil-rule 块内联与超长降级
     const handbookPath = vigilProjectHandbookPath(repoDir, { vigilRoot });
     await mkdir(path.dirname(handbookPath), { recursive: true });
     await writeFile(
@@ -386,12 +386,48 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
       'utf8',
     );
 
-    const hintWithMarkers = buildPrivateProjectHandbookHintSync(repoDir, {
+    const hintPlain = buildPrivateProjectHandbookHintSync(repoDir, {
       homeDir: fakeHome,
       vigilRoot,
     });
-    expect(hintWithMarkers).toContain('2 条规则');
-    expect(hintWithMarkers).toContain('~/.vigil/handbook/projects/');
+    expect(hintPlain).toContain('[Vigil 项目手册]');
+    expect(hintPlain).toContain('Rule A');
+    expect(hintPlain).toContain('Rule B');
+    expect(hintPlain).toContain('~/.vigil/handbook/projects/');
+
+    // 标准 vigil-rule:start/end 块直接内联标题与正文，并剥离注释与来源元数据
+    await writeFile(
+      handbookPath,
+      [
+        '---',
+        'managed_by: vigil',
+        'scope: project',
+        '---',
+        '',
+        '<!-- vigil-rule:start id=r1 source=沉淀工坊 topic=boundary at=2026-12-01T00:00:00.000Z -->',
+        '### 严禁跳过类型检查',
+        '- 交付前必须运行 npm run typecheck',
+        '- *来源：沉淀工坊（2026-12-01）*',
+        '<!-- vigil-rule:end -->',
+        '',
+        '<!-- vigil-rule:start id=r2 source=沉淀工坊 topic=trap at=2026-12-02T00:00:00.000Z -->',
+        '### ESM 相对路径带后缀',
+        '- 相对导入必须保留 .js 扩展名',
+        '- *来源：沉淀工坊（2026-12-02）*',
+        '<!-- vigil-rule:end -->',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const hintInline = buildPrivateProjectHandbookHintSync(repoDir, {
+      homeDir: fakeHome,
+      vigilRoot,
+    });
+    expect(hintInline).toContain('当前项目有以下 2 条个人沉淀规范');
+    expect(hintInline).toContain('- **严禁跳过类型检查**：交付前必须运行 npm run typecheck');
+    expect(hintInline).toContain('- **ESM 相对路径带后缀**：相对导入必须保留 .js 扩展名');
+    expect(hintInline).not.toContain('vigil-rule:start');
+    expect(hintInline).not.toContain('*来源：');
 
     // 通过 VIGIL_HOME 沙盒测试 before_agent_start 钩子：首轮注入，次轮返回 undefined，shutdown 后重置
     process.env.VIGIL_HOME = vigilRoot;
@@ -414,7 +450,8 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
       | undefined;
     expect(firstTurn?.message?.customType).toBe('vigil-project-handbook');
     expect(firstTurn?.message?.display).toBe(false);
-    expect(firstTurn?.message?.content).toContain('2 条规则');
+    expect(firstTurn?.message?.content).toContain('严禁跳过类型检查');
+    expect(firstTurn?.message?.content).toContain('ESM 相对路径带后缀');
 
     const secondTurn = beforeStart({ prompt: 'follow up', systemPrompt: 'sys' }, ctx);
     expect(secondTurn).toBeUndefined();
@@ -424,7 +461,26 @@ describe('3 层策略合并（Global → Private Project → Repo）', () => {
     const afterRestart = beforeStart({ prompt: 'new turn', systemPrompt: 'sys' }, ctx) as
       | { message?: { content?: string } }
       | undefined;
-    expect(afterRestart?.message?.content).toContain('2 条规则');
+    expect(afterRestart?.message?.content).toContain('严禁跳过类型检查');
+
+    // 超出 6 条规则时降级为标题清单 + 路径
+    const overflowBlocks = Array.from({ length: 8 }, (_, idx) =>
+      [
+        `<!-- vigil-rule:start id=o${idx + 1} source=沉淀工坊 topic=workflow at=2026-12-03T00:00:00.000Z -->`,
+        `### 溢出标题_${idx + 1}`,
+        `- 溢出正文_${idx + 1}`,
+        '- *来源：沉淀工坊（2026-12-03）*',
+        '<!-- vigil-rule:end -->',
+      ].join('\n'),
+    ).join('\n\n');
+    await writeFile(handbookPath, overflowBlocks, 'utf8');
+    const hintOverflow = buildPrivateProjectHandbookHintSync(repoDir, {
+      homeDir: fakeHome,
+      vigilRoot,
+    });
+    expect(hintOverflow).toContain('[Vigil 项目手册] 本项目有 8 条个人沉淀规范（超出首轮内联上限，改码前按需查阅');
+    expect(hintOverflow).toContain('- 溢出标题_1');
+    expect(hintOverflow).not.toContain('溢出正文_1');
   });
 
   it('evaluateCommandGuards 忽略裸 # 注释与 --comment/--reason/--label，不误伤正常字符并仍拦截真实执行', () => {

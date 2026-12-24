@@ -196,6 +196,26 @@ describe('Domain Artifact Effectiveness Pure Functions', () => {
     expect(highNoise.status).toBe('high_noise');
     expect(highNoise.suggestedAction).toBe('narrow_or_remove');
     expect(highNoise.precisionRate).toBeCloseTo(0.4, 4);
+    expect(highNoise.badgeLabel).toContain('误拦偏高');
+    expect(highNoise.badgeLabel).not.toContain('误放行');
+
+    // Human-confirmed approvals on confirm-action rules must count as effective, NOT high_noise / 误放行
+    const humanConfirmGate = evaluateL3GuardEffectiveness({
+      activeDays: 10,
+      denyCount: 12,
+      confirmCount: 10,
+      confirmAllowCount: 161,
+      overrideAllowCount: 0,
+    });
+    expect(humanConfirmGate.status).toBe('effective');
+    expect(humanConfirmGate.suggestedAction).toBeUndefined();
+    expect(humanConfirmGate.precisionRate).toBe(1);
+    expect(humanConfirmGate.confirmCount).toBe(171);
+    expect(humanConfirmGate.overrideAllowCount).toBe(0);
+    expect(humanConfirmGate.badgeLabel).toContain('已拦截 12 次');
+    expect(humanConfirmGate.badgeLabel).toContain('人工确认 171 次');
+    expect(humanConfirmGate.detail).toContain('人工确认放行 161 次');
+    expect(humanConfirmGate.detail).not.toContain('误放行');
 
     const dormant = evaluateL3GuardEffectiveness({
       activeDays: 20,
@@ -229,7 +249,7 @@ describe('SQLite Post-Enable Effectiveness Evaluator & FsArtifactRegistry Integr
       JSON.stringify({
         version: 1,
         commandGuards: [
-          { id: 'guard-push', pattern: 'git push', action: 'confirm', reason: 'confirm push' },
+          { id: 'guard-push', pattern: 'git push', action: 'deny', reason: 'block push' },
         ],
         codeRules: [{ id: 'code-no-eval', files: ['**/*.ts'], forbidPattern: 'eval\\(', severity: 'red', reason: 'no eval' }],
         deliveryContracts: [],
@@ -565,7 +585,7 @@ describe('SQLite Post-Enable Effectiveness Evaluator & FsArtifactRegistry Integr
     expect(fromEmptyDb.items[0]?.effectiveness?.status).toBe('observing');
   });
 
-  it('wires snapshotEnricher into FsArtifactRegistry.inspectSnapshot() with fail-open guard', async () => {
+  it('wires snapshotEnricher into FsArtifactRegistry.inspectSnapshot() and separates confirm approvals from deny overrides', async () => {
     const home = await makeTempDir('vigil-registry-enricher-');
     const agentPulseDir = join(home, '.agentpulse');
     await mkdir(agentPulseDir, { recursive: true });
@@ -573,7 +593,10 @@ describe('SQLite Post-Enable Effectiveness Evaluator & FsArtifactRegistry Integr
       join(agentPulseDir, 'rules.json'),
       JSON.stringify({
         version: 1,
-        commandGuards: [{ id: 'g-confirm', pattern: 'git push', action: 'confirm', reason: 'r' }],
+        commandGuards: [
+          { id: 'g-confirm', pattern: 'git push', action: 'confirm', reason: 'r' },
+          { id: 'g-deny-strict', pattern: 'rm -rf', action: 'deny', reason: 'd' },
+        ],
       }),
       'utf8',
     );
@@ -581,11 +604,15 @@ describe('SQLite Post-Enable Effectiveness Evaluator & FsArtifactRegistry Integr
     const dbPath = join(home, 'trace.db');
     const db = new DatabaseSync(dbPath);
     createTraceSchema(db);
+    // 5 human approvals on confirm rule -> valid human confirmation (effective, NOT high_noise)
     db.prepare(
       `INSERT INTO policy_hits (hit_id, timestamp, agent, project_key, rule_id, rule_kind, decision)
        VALUES ('hit-1', ?, 'claude-code', NULL, 'g-confirm', 'command_guard', 'allow'),
-              ('hit-2', ?, 'claude-code', NULL, 'g-confirm', 'command_guard', 'allow')`,
-    ).run(Date.now() - 1_000, Date.now());
+              ('hit-2', ?, 'claude-code', NULL, 'g-confirm', 'command_guard', 'allow'),
+              ('hit-3', ?, 'claude-code', NULL, 'g-confirm', 'command_guard', 'allow'),
+              ('hit-4', ?, 'claude-code', NULL, 'g-confirm', 'command_guard', 'allow'),
+              ('hit-5', ?, 'claude-code', NULL, 'g-confirm', 'command_guard', 'allow')`,
+    ).run(Date.now() - 5_000, Date.now() - 4_000, Date.now() - 3_000, Date.now() - 2_000, Date.now() - 1_000);
     db.close();
 
     const handbookStore = new FsHandbookStore({ homeDir: home });
@@ -597,9 +624,32 @@ describe('SQLite Post-Enable Effectiveness Evaluator & FsArtifactRegistry Integr
 
     const snapshot = await registry.inspectSnapshot();
     const globalPolicy = snapshot.items.find((i) => i.id === 'policy:global');
-    expect(globalPolicy?.effectiveness?.status).toBe('high_noise');
-    expect(globalPolicy?.effectiveness?.overrideAllowCount).toBe(2);
-    expect(snapshot.summary.attentionCount).toBe(1);
+    expect(globalPolicy?.effectiveness?.status).toBe('effective');
+    expect(globalPolicy?.effectiveness?.confirmCount).toBe(5);
+    expect(globalPolicy?.effectiveness?.overrideAllowCount).toBe(0);
+    expect(globalPolicy?.effectiveness?.badgeLabel).toContain('人工确认 5 次');
+    expect(globalPolicy?.effectiveness?.detail).toContain('人工确认放行 5 次');
+    expect(globalPolicy?.effectiveness?.detail).not.toContain('误放行');
+    expect(snapshot.summary.effectiveCount).toBe(1);
+    expect(snapshot.summary.attentionCount).toBe(0);
+
+    // Now add 3 manual overrides on a hard-deny rule -> should flag high_noise with accurate copy
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare(
+      `INSERT INTO policy_hits (hit_id, timestamp, agent, project_key, rule_id, rule_kind, decision)
+       VALUES ('deny-ov-1', ?, 'claude-code', NULL, 'g-deny-strict', 'command_guard', 'allow'),
+              ('deny-ov-2', ?, 'claude-code', NULL, 'g-deny-strict', 'command_guard', 'allow'),
+              ('deny-ov-3', ?, 'claude-code', NULL, 'g-deny-strict', 'command_guard', 'allow')`,
+    ).run(Date.now() - 300, Date.now() - 200, Date.now() - 100);
+    db2.close();
+
+    const noisySnapshot = await registry.inspectSnapshot();
+    const noisyGlobal = noisySnapshot.items.find((i) => i.id === 'policy:global');
+    expect(noisyGlobal?.effectiveness?.status).toBe('high_noise');
+    expect(noisyGlobal?.effectiveness?.overrideAllowCount).toBe(3);
+    expect(noisyGlobal?.effectiveness?.badgeLabel).toContain('误拦偏高');
+    expect(noisyGlobal?.effectiveness?.badgeLabel).not.toContain('误放行');
+    expect(noisySnapshot.summary.attentionCount).toBe(1);
 
     const throwingRegistry = new FsArtifactRegistry({
       homeDir: home,

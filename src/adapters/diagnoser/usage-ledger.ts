@@ -103,6 +103,14 @@ const KNOWN_REASON_MAP = new Map<string, LlmUsageReasonDescriptor>([
       triggerNote: '在设置页点击测试连通时触发',
     },
   ],
+  [
+    'btw_side_ask',
+    {
+      reason: 'btw_side_ask',
+      label: '灵动岛旁路提问',
+      triggerNote: '仅主动输入 /btw 或点击「问一句」时触发',
+    },
+  ],
 ]);
 
 const OTHER_REASON_DESCRIPTOR: LlmUsageReasonDescriptor = {

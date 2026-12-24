@@ -867,7 +867,7 @@ function buildMergedWorkflowSkillCandidate(
     `触发描述：${guide.description}`,
     ...(fileScopesLine !== undefined ? ['', fileScopesLine] : []),
     '',
-    `固化脚本：\`~/.vigil/skills/${slug}/scripts/run.sh\`（按项目隔离软链至 \`.agents/skills/\`，自动写入 \`.git/info/exclude\`，支持 \`--dry-run\` 预演）`,
+    `工作流 Skill：\`~/.vigil/skills/${slug}/SKILL.md\`（附带固化步骤脚本 \`scripts/run.sh\`，仅存仓外零 Git 污染；默认按需复用与软提醒，不会默认硬拦截；支持 \`--dry-run\` 预演）`,
     '',
     '## 适用场景',
     guide.triggerHint,
@@ -883,8 +883,8 @@ function buildMergedWorkflowSkillCandidate(
   ].join('\n');
 
   const previewDiff = [
-    `+ 生效方式：固化为可执行脚本 Skill (vigil-${slug})`,
-    `+ 分发范围：项目级软链（自动写入 .git/info/exclude，不污染 git status）`,
+    `+ 生效方式：保存为项目级工作流 Skill (vigil-${slug})（默认软提醒，不自动硬拦截）`,
+    `+ 存储隔离：仅存仓外 ~/.vigil/skills/${slug}/，零 Git 污染`,
     ...(merged.fileScopes.length > 0
       ? [`+ 关联范围：${merged.fileScopes.join(', ')}`]
       : []),
@@ -898,7 +898,7 @@ function buildMergedWorkflowSkillCandidate(
 
   const executableOption: AssetTargetOption = {
     id: 'vigil:skill:executable',
-    label: `项目级可执行技能（~/.vigil/skills/${slug}/ · 自动软链至本项目 .agents/skills/，零 Git 污染）`,
+    label: `项目级工作流 Skill（~/.vigil/skills/${slug}/ · 零 Git 污染，默认按需复用）`,
     exportKind: 'l2_skill',
     targetPath: skillMdPath,
     displayTargetPath: formatDisplayPath(skillMdPath, ctx.homeDir),

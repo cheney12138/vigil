@@ -557,6 +557,23 @@ final class DistillationV2SettingsUITests: XCTestCase {
         XCTAssertFalse(ExperienceCandidateRow.shouldShowCollapsedReplayBadge(emptyUnverifiedReplay))
         XCTAssertFalse(ExperienceCandidateRow.shouldShowCollapsedReplayBadge(emptyVerifiedReplay))
         XCTAssertTrue(ExperienceCandidateRow.shouldShowCollapsedReplayBadge(matchedReplay))
+        XCTAssertNil(ExperienceCandidateRow.collapsedReplayBadge(for: emptyUnverifiedReplay, exportKind: .l3Hook))
+        XCTAssertNil(ExperienceCandidateRow.collapsedReplayBadge(for: emptyVerifiedReplay, exportKind: .l2Skill))
+
+        let hookBadge = ExperienceCandidateRow.collapsedReplayBadge(for: matchedReplay, exportKind: .l3Hook)
+        XCTAssertEqual(hookBadge?.title, "可拦 4 次")
+        XCTAssertEqual(hookBadge?.tint, PulsePalette.emerald)
+
+        let skillBadge = ExperienceCandidateRow.collapsedReplayBadge(for: matchedReplay, exportKind: .l2Skill)
+        XCTAssertEqual(skillBadge?.title, "历史出现 4 次")
+        XCTAssertEqual(skillBadge?.tint, PulsePalette.sky)
+        XCTAssertFalse(skillBadge?.title.contains("可拦") ?? true)
+        XCTAssertTrue(ExperienceCandidateRow.shouldShowCollapsedReplayBadge(matchedReplay, exportKind: .l2Skill))
+
+        XCTAssertNil(ExperienceCandidateRow.collapsedReplayBadge(for: matchedReplay, exportKind: .l1Rule))
+        XCTAssertNil(ExperienceCandidateRow.collapsedReplayBadge(for: matchedReplay, exportKind: .featureBrief))
+        XCTAssertFalse(ExperienceCandidateRow.shouldShowCollapsedReplayBadge(matchedReplay, exportKind: .l1Rule))
+        XCTAssertFalse(ExperienceCandidateRow.shouldShowCollapsedReplayBadge(matchedReplay, exportKind: .featureBrief))
 
         let hardGuardWithHit = AssetCandidate(
             id: "cand-mix-l3-hit",
@@ -1039,7 +1056,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
         }
         """
         let updateMessage = try JSONDecoder().decode(IpcServerMessage.self, from: Data(updateJson.utf8))
-        guard case let .assetCandidatesUpdate(_, _, _, _, _, _, _, _, _, _, decodedUpdateObs, _) = updateMessage else {
+        guard case let .assetCandidatesUpdate(_, _, _, _, _, _, _, _, _, _, decodedUpdateObs, _, _) = updateMessage else {
             return XCTFail("Expected .assetCandidatesUpdate")
         }
         let updateObs = try XCTUnwrap(decodedUpdateObs)
@@ -1175,7 +1192,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
             ExperienceCapabilityFilter.allCases,
             [.all, .hardGuard, .skill, .ruleHandbook]
         )
-        XCTAssertEqual(ExperienceCapabilityFilter.skill.title, "快捷脚本")
+        XCTAssertEqual(ExperienceCapabilityFilter.skill.title, "工作流 Skill")
         XCTAssertEqual(ExperienceCapabilityFilter.skill.dotColor, PulsePalette.sky)
 
         XCTAssertFalse(DistillPolicyConfig.default.autoL2ScriptsEnabled)
@@ -1195,7 +1212,8 @@ final class DistillationV2SettingsUITests: XCTestCase {
         XCTAssertEqual(ExperienceDistillView.detectorItems.count, 6)
         XCTAssertEqual(ExperienceDistillView.detectorDisplayName(for: "workflow_skill"), "高频多步工作流")
         let workflowSkillDescription = ExperienceDistillView.detectorItems.first(where: { $0.id == "workflow_skill" })?.description ?? ""
-        XCTAssertTrue(workflowSkillDescription.contains("可选开启"))
+        XCTAssertTrue(workflowSkillDescription.contains("工作流 Skill"))
+        XCTAssertTrue(workflowSkillDescription.contains("不会默认硬拦截"))
         XCTAssertTrue(workflowSkillDescription.contains("默认关闭"))
 
         XCTAssertEqual(
@@ -1232,7 +1250,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
         )
         XCTAssertEqual(
             ExperienceCandidateRow.aiReviewButtonTooltip(for: .l2Skill, hasReview: false),
-            "按需调用模型润色这条快捷脚本的触发条件、适用场景与失败排查说明（不会改动脚本命令，不自动消耗 Token）"
+            "按需调用模型润色这条工作流 Skill 的触发条件、适用场景与失败排查说明（不会改动命令步骤，不自动消耗 Token）"
         )
         XCTAssertEqual(
             ExperienceCandidateRow.aiReviewRetryButtonTitle(for: .l2Skill),
@@ -1411,7 +1429,7 @@ final class DistillationV2SettingsUITests: XCTestCase {
             exportKind: .l2Skill,
             scope: "project",
             projectName: "agentBuild",
-            title: "存量快捷脚本",
+            title: "存量工作流 Skill",
             draftContent: "echo ok",
             targetPath: "/tmp/run.sh",
             displayTargetPath: "~/.vigil/skills/run.sh",
@@ -1536,19 +1554,8 @@ final class DistillationV2SettingsUITests: XCTestCase {
         let workshopSource = try String(contentsOf: workshopFileURL, encoding: .utf8)
 
         XCTAssertFalse(workshopSource.contains("仅维护"))
-        XCTAssertTrue(workshopSource.contains("从历史对话提取规则与复盘"))
-        XCTAssertTrue(workshopSource.contains("retrospectiveSectionAnchor"))
-
-        XCTAssertEqual(HarnessWorkshopView.retrospectiveSectionTitle, "从历史对话提取规则与复盘")
-        XCTAssertEqual(HarnessWorkshopView.retrospectiveAnchorId, "retrospectiveSectionAnchor")
-        XCTAssertEqual(
-            HarnessWorkshopView.retrospectiveSectionSummary(pendingCount: 0),
-            "近期自动捕捉的待审建议与按需项目复盘"
-        )
-        XCTAssertEqual(
-            HarnessWorkshopView.retrospectiveSectionSummary(pendingCount: 3),
-            "有 3 条新捕捉建议待确认 · 点击展开启用或做项目复盘"
-        )
+        XCTAssertFalse(workshopSource.contains("retrospectiveCollapsibleSection"))
+        XCTAssertFalse(workshopSource.contains("softHabitsCollapsibleSection"))
 
         let store = makeIsolatedStore()
         let nav = SettingsNavigationModel(initialTab: .savingsAndCleanup, initialWorkshopSubtab: .rulesAndCleanup)
@@ -1565,5 +1572,306 @@ final class DistillationV2SettingsUITests: XCTestCase {
         let renderer = ImageRenderer(content: view)
         renderer.scale = 1.0
         XCTAssertNotNil(renderer.cgImage)
+    }
+
+    func testByProjectGroupingSortingPrefixStrippingAndOffscreenRendering() throws {
+        // 1) 验证 groupCandidatesByProject：活跃项目置顶 -> 其余按条数降序 -> 全局排最后，且组内 l3Hook -> l2Skill -> l1Rule 稳定排序
+        let globalHook = AssetCandidate(
+            id: "grp-global-l3",
+            fingerprint: "fp-grp-global-l3",
+            exportKind: .l3Hook,
+            scope: "global",
+            projectName: "global",
+            title: "禁止直接清理根目录",
+            draftContent: #"{"kind":"commandGuard","rule":{"id":"g-1","action":"deny","pattern":"rm\\s+-rf\\s+/"}}"#,
+            targetPath: "/tmp/rules.json",
+            displayTargetPath: "~/.vigil/rules.json"
+        )
+        let globalRule = AssetCandidate(
+            id: "grp-global-l1",
+            fingerprint: "fp-grp-global-l1",
+            exportKind: .l1Rule,
+            scope: "project",
+            projectName: "   ",
+            title: "空白项目名归入全局通用",
+            draftContent: "- 空白项目名应归入全局",
+            targetPath: "/tmp/global.md",
+            displayTargetPath: "~/.vigil/handbook/global.md"
+        )
+        let activeRule = AssetCandidate(
+            id: "grp-active-l1",
+            fingerprint: "fp-grp-active-l1",
+            exportKind: .l1Rule,
+            scope: "project",
+            projectName: "agentBuild",
+            title: "agentBuild · 修改后运行校验",
+            draftContent: "- npm run typecheck",
+            targetPath: "/tmp/a1.md",
+            displayTargetPath: "~/.vigil/handbook/projects/agentBuild/a1.md"
+        )
+        let activeHook = AssetCandidate(
+            id: "grp-active-l3",
+            fingerprint: "fp-grp-active-l3",
+            exportKind: .l3Hook,
+            scope: "project",
+            projectName: "agentBuild",
+            title: "拦截危险推主干",
+            draftContent: #"{"kind":"commandGuard","rule":{"id":"a-1","action":"deny","pattern":"git\\s+push\\s+--force"}}"#,
+            targetPath: "/tmp/rules.json",
+            displayTargetPath: "~/.vigil/rules.json"
+        )
+        let glanceRule1 = AssetCandidate(
+            id: "grp-glance-l1-a",
+            fingerprint: "fp-grp-glance-l1-a",
+            exportKind: .l1Rule,
+            scope: "project",
+            projectName: "glance",
+            title: "glance · 第一条文本规范",
+            draftContent: "- rule a",
+            targetPath: "/tmp/g1.md",
+            displayTargetPath: "~/.vigil/handbook/projects/glance/g1.md"
+        )
+        let glanceSkill = AssetCandidate(
+            id: "grp-glance-l2",
+            fingerprint: "fp-grp-glance-l2",
+            exportKind: .l2Skill,
+            scope: "project",
+            projectName: "glance",
+            title: "glance · 多步脚本工作流 (6 步)",
+            draftContent: "#!/usr/bin/env bash\necho ok",
+            targetPath: "/tmp/run.sh",
+            displayTargetPath: "~/.vigil/skills/glance/run.sh"
+        )
+        let glanceRule2 = AssetCandidate(
+            id: "grp-glance-l1-b",
+            fingerprint: "fp-grp-glance-l1-b",
+            exportKind: .featureBrief,
+            scope: "project",
+            projectName: "glance",
+            title: "glance·第二条手册",
+            draftContent: "- rule b",
+            targetPath: "/tmp/g2.md",
+            displayTargetPath: "~/.vigil/handbook/projects/glance/g2.md"
+        )
+        let glanceHook = AssetCandidate(
+            id: "grp-glance-l3",
+            fingerprint: "fp-grp-glance-l3",
+            exportKind: .l3Hook,
+            scope: "project",
+            projectName: "glance",
+            title: "拦截 glance 误操作",
+            draftContent: #"{"kind":"commandGuard","rule":{"id":"gl-1","action":"deny","pattern":"rm\\s+-rf"}}"#,
+            targetPath: "/tmp/rules.json",
+            displayTargetPath: "~/.vigil/rules.json"
+        )
+        let alphaRule = AssetCandidate(
+            id: "grp-alpha-l1",
+            fingerprint: "fp-grp-alpha-l1",
+            exportKind: .l1Rule,
+            scope: "project",
+            projectName: "alpha",
+            title: "alpha 规范",
+            draftContent: "- alpha",
+            targetPath: "/tmp/alpha.md",
+            displayTargetPath: "~/.vigil/handbook/projects/alpha/alpha.md"
+        )
+
+        let groups = ExperienceDistillView.groupCandidatesByProject(
+            [globalRule, globalHook, activeRule, glanceRule1, glanceSkill, glanceRule2, glanceHook, activeHook, alphaRule],
+            activeProjectName: "agentBuild"
+        )
+
+        XCTAssertEqual(groups.map(\.id), ["agentBuild", "glance", "alpha", "global"])
+        XCTAssertTrue(groups[0].isActiveWorkspace)
+        XCTAssertFalse(groups[0].isGlobal)
+        XCTAssertEqual(groups[0].isolationHint, "启用后仅在 agentBuild 生效 · 不污染其他项目")
+        XCTAssertEqual(groups[0].candidates.map(\.id), ["grp-active-l3", "grp-active-l1"])
+
+        XCTAssertFalse(groups[1].isActiveWorkspace)
+        XCTAssertEqual(groups[1].candidates.map(\.id), ["grp-glance-l3", "grp-glance-l2", "grp-glance-l1-a", "grp-glance-l1-b"])
+
+        XCTAssertEqual(groups[2].candidates.map(\.id), ["grp-alpha-l1"])
+
+        XCTAssertTrue(groups[3].isGlobal)
+        XCTAssertFalse(groups[3].isActiveWorkspace)
+        XCTAssertEqual(groups[3].title, "全局通用")
+        XCTAssertEqual(groups[3].isolationHint, "跨项目通用 · 启用后对所有项目生效")
+        XCTAssertEqual(groups[3].candidates.map(\.id), ["grp-global-l3", "grp-global-l1"])
+
+        // 2) 验证 displayTitle(_:strippingProjectPrefix:) 前缀去重与边界保护
+        XCTAssertEqual(
+            ExperienceDistillView.displayTitle("glance · 多步脚本工作流 (6 步)", strippingProjectPrefix: "glance"),
+            "多步脚本工作流 (6 步)"
+        )
+        XCTAssertEqual(
+            ExperienceDistillView.displayTitle("GLANCE · 多步脚本工作流 (6 步)", strippingProjectPrefix: "glance"),
+            "多步脚本工作流 (6 步)"
+        )
+        XCTAssertEqual(
+            ExperienceDistillView.displayTitle("glance·多步脚本工作流", strippingProjectPrefix: "glance"),
+            "多步脚本工作流"
+        )
+        XCTAssertEqual(
+            ExperienceDistillView.displayTitle("honour · 多步脚本工作流 (6 步)", strippingProjectPrefix: "glance"),
+            "honour · 多步脚本工作流 (6 步)"
+        )
+        XCTAssertEqual(
+            ExperienceDistillView.displayTitle("glance · 多步脚本工作流 (6 步)", strippingProjectPrefix: nil),
+            "glance · 多步脚本工作流 (6 步)"
+        )
+        XCTAssertEqual(
+            ExperienceDistillView.displayTitle("glance · ab", strippingProjectPrefix: "glance"),
+            "glance · ab"
+        )
+        XCTAssertEqual(
+            ExperienceDistillView.displayTitle("glancePro · 多步脚本工作流", strippingProjectPrefix: "glance"),
+            "glancePro · 多步脚本工作流"
+        )
+
+        // 3) 多项目 + 全局混合列表与单项目隔离态离屏渲染（含 fresh 与常规分组、展开与收起卡片）
+        let store = makeIsolatedStore()
+        store.applyAssetCandidatesUpdate(
+            [globalHook, activeRule, glanceSkill, glanceRule1, glanceHook],
+            unreadCandidateCount: 1,
+            unreadCandidateIds: [activeRule.id]
+        )
+
+        let allProjectsView = ExperienceDistillView(store: store)
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+        let allProjectsRenderer = ImageRenderer(content: allProjectsView)
+        allProjectsRenderer.scale = 1.0
+        XCTAssertNotNil(allProjectsRenderer.cgImage)
+
+        store.selectAssetScope("glance")
+        let singleProjectView = ExperienceDistillView(store: store)
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+        let singleProjectRenderer = ImageRenderer(content: singleProjectView)
+        singleProjectRenderer.scale = 1.0
+        XCTAssertNotNil(singleProjectRenderer.cgImage)
+
+        store.selectAssetScope("global")
+        let globalScopeView = ExperienceDistillView(store: store)
+            .padding(24)
+            .frame(width: 780, alignment: .topLeading)
+            .background(VigilSettingsTheme.contentBackground)
+            .environment(\.colorScheme, .dark)
+        let globalScopeRenderer = ImageRenderer(content: globalScopeView)
+        globalScopeRenderer.scale = 1.0
+        XCTAssertNotNil(globalScopeRenderer.cgImage)
+
+        let groupedCollapsedRow = ExperienceCandidateRow(
+            store: store,
+            candidate: glanceSkill,
+            isExpanded: false,
+            isGroupedUnderProject: true,
+            groupedProjectName: "glance",
+            onToggle: {}
+        )
+        .padding(16)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let groupedCollapsedRenderer = ImageRenderer(content: groupedCollapsedRow)
+        groupedCollapsedRenderer.scale = 1.0
+        XCTAssertNotNil(groupedCollapsedRenderer.cgImage)
+
+        let groupedExpandedRow = ExperienceCandidateRow(
+            store: store,
+            candidate: glanceSkill,
+            isExpanded: true,
+            isGroupedUnderProject: true,
+            groupedProjectName: "glance",
+            onToggle: {}
+        )
+        .padding(16)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let groupedExpandedRenderer = ImageRenderer(content: groupedExpandedRow)
+        groupedExpandedRenderer.scale = 1.0
+        XCTAssertNotNil(groupedExpandedRenderer.cgImage)
+
+        let ungroupedFreshRow = ExperienceCandidateRow(
+            store: store,
+            candidate: globalHook,
+            isExpanded: true,
+            isFresh: true,
+            isGroupedUnderProject: false,
+            groupedProjectName: nil,
+            onToggle: {}
+        )
+        .padding(16)
+        .frame(width: 780, alignment: .topLeading)
+        .background(VigilSettingsTheme.contentBackground)
+        .environment(\.colorScheme, .dark)
+        let ungroupedFreshRenderer = ImageRenderer(content: ungroupedFreshRow)
+        ungroupedFreshRenderer.scale = 1.0
+        XCTAssertNotNil(ungroupedFreshRenderer.cgImage)
+    }
+
+    func testGroupCandidatesByProjectPreferredGroupOrderPreservesLockedOrder() {
+        func makeCandidate(id: String, project: String, scope: String = "project") -> AssetCandidate {
+            AssetCandidate(
+                id: id,
+                fingerprint: "fp-\(id)",
+                exportKind: .l1Rule,
+                scope: scope,
+                projectName: project,
+                title: "\(project) · \(id)",
+                draftContent: "- \(id)",
+                targetPath: "/tmp/\(id).md",
+                displayTargetPath: "~/.vigil/handbook/\(id).md"
+            )
+        }
+
+        // 初始：projA (6 条) > projB (5 条) > global (1 条)
+        let projAInitial = (1...6).map { makeCandidate(id: "a-\($0)", project: "projA") }
+        let projBInitial = (1...5).map { makeCandidate(id: "b-\($0)", project: "projB") }
+        let globalInitial = [makeCandidate(id: "g-1", project: "global", scope: "global")]
+
+        let initialGroups = ExperienceDistillView.groupCandidatesByProject(
+            projAInitial + projBInitial + globalInitial
+        )
+        let lockedOrder = initialGroups.map(\.id)
+        XCTAssertEqual(lockedOrder, ["projA", "projB", "global"])
+
+        // 启用两条后 projA 降为 4 条（低于 projB 的 5 条）：
+        // 1) 未传 preferredGroupOrder 时维持默认按条数降序
+        let projAAfter = Array(projAInitial.dropFirst(2))
+        let naturalAfter = ExperienceDistillView.groupCandidatesByProject(
+            projAAfter + projBInitial + globalInitial
+        )
+        XCTAssertEqual(naturalAfter.map(\.id), ["projB", "projA", "global"])
+
+        // 2) 传入 lockedOrder 时保持 projA 在 projB 之上，防止组间重排跳动
+        let lockedAfter = ExperienceDistillView.groupCandidatesByProject(
+            projAAfter + projBInitial + globalInitial,
+            preferredGroupOrder: lockedOrder
+        )
+        XCTAssertEqual(lockedAfter.map(\.id), ["projA", "projB", "global"])
+        XCTAssertEqual(lockedAfter[0].candidates.count, 4)
+        XCTAssertEqual(lockedAfter[1].candidates.count, 5)
+
+        // 3) 新增未知项目组按自然顺序追加在已锁定项目之后、global 之前；清空的组自动消失
+        let projNewSmall = [makeCandidate(id: "new-s-1", project: "projNewSmall")]
+        let projNewBig = (1...3).map { makeCandidate(id: "new-b-\($0)", project: "projNewBig") }
+        let withNewAndEmpty = ExperienceDistillView.groupCandidatesByProject(
+            projAAfter + projNewSmall + projNewBig + globalInitial,
+            preferredGroupOrder: lockedOrder
+        )
+        XCTAssertEqual(withNewAndEmpty.map(\.id), ["projA", "projNewBig", "projNewSmall", "global"])
+
+        // 4) 若 global 在 lockedOrder 中被显式锁定在非全局项目之前，仍遵守锁定顺序且保持全局排尾给新组以外的严格弱序
+        let explicitGlobalFirst = ExperienceDistillView.groupCandidatesByProject(
+            projAAfter + projBInitial + projNewSmall + globalInitial,
+            preferredGroupOrder: ["global", "projA", "projB"]
+        )
+        XCTAssertEqual(explicitGlobalFirst.map(\.id), ["global", "projA", "projB", "projNewSmall"])
     }
 }

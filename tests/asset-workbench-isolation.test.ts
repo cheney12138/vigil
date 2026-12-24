@@ -553,4 +553,289 @@ describe('SqliteAssetWorkbenchAdapter Vigil isolation & corpus deduplication', (
     const content = await readFile(realAgentsPath, 'utf8');
     expect(content).toContain('保留 dotfiles 软链接');
   });
+
+  it('enforces Project-First ownership for single-project global_stage verdicts and gates non-core origins', async () => {
+    const home = await makeTempDir();
+    const coreRepoA = path.join(home, 'work', 'core-alpha');
+    const coreRepoB = path.join(home, 'work', 'core-beta');
+    const tempScratchDir = path.join(home, 'scratch-tmp-dir');
+    await mkdir(path.join(coreRepoA, '.git'), { recursive: true });
+    await mkdir(path.join(coreRepoB, '.git'), { recursive: true });
+    await mkdir(tempScratchDir, { recursive: true });
+    await mkdir(path.join(home, '.smartflow'), { recursive: true });
+
+    await writeFile(
+      path.join(home, '.smartflow', 'config.json'),
+      JSON.stringify({
+        workspaces: {
+          pin: [coreRepoA, coreRepoB],
+        },
+      }),
+      'utf8',
+    );
+
+    const dbPath = path.join(home, '.smartflow', 'trace.db');
+    const db = createTraceDb(dbPath);
+    const now = Date.now();
+
+    const insertSession = db.prepare(
+      'INSERT INTO sessions (session_id, agent, project_key, cwd, started_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    insertSession.run('s-a1', 'claude', 'core-alpha', coreRepoA, now - 10_000, now);
+    insertSession.run('s-a2', 'codex', 'core-alpha', coreRepoA, now - 9_000, now);
+    insertSession.run('s-b1', 'claude', 'core-beta', coreRepoB, now - 8_000, now);
+    insertSession.run('s-tmp1', 'claude', 'scratch-tmp-dir', tempScratchDir, now - 7_000, now);
+    insertSession.run('s-tmp2', 'codex', 'scratch-tmp-dir', tempScratchDir, now - 6_000, now);
+
+    const insertVerdict = db.prepare(
+      `INSERT INTO interaction_verdicts
+       (episode_id, session_id, project_key, user_turn_id, tier, category, scope, canonical_topic, human_summary, export_target, draft_content, confidence, evidence_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    // 1) Single core project verdicts mislabeled as global_stage/global -> forced to project
+    insertVerdict.run(
+      'ep-single-core-1',
+      's-a1',
+      'core-alpha',
+      't1',
+      'global_stage',
+      'boundary',
+      'global',
+      'alpha-strict-boundary',
+      '核心仓 Alpha 模块改动前必须先核对接口契约',
+      'GLOBAL_AGENTS_MD',
+      '核心仓 Alpha 模块改动前必须先核对接口契约',
+      0.93,
+      JSON.stringify({
+        episodeId: 'ep-single-core-1',
+        sessionId: 's-a1',
+        timestamp: now - 5_000,
+        userText: 'Alpha 改动前核对接口契约',
+      }),
+      now - 5_000,
+    );
+    insertVerdict.run(
+      'ep-single-core-2',
+      's-a2',
+      'core-alpha',
+      't2',
+      'global_stage',
+      'boundary',
+      'global',
+      'alpha-strict-boundary',
+      '核心仓 Alpha 模块改动前必须先核对接口契约',
+      'GLOBAL_AGENTS_MD',
+      '核心仓 Alpha 模块改动前必须先核对接口契约',
+      0.94,
+      JSON.stringify({
+        episodeId: 'ep-single-core-2',
+        sessionId: 's-a2',
+        timestamp: now - 4_500,
+        userText: 'Alpha 一定要先核对接口契约',
+      }),
+      now - 4_500,
+    );
+
+    // 2) Single non-core/temp project verdicts mislabeled as global_stage -> must NOT leak to global
+    insertVerdict.run(
+      'ep-temp-1',
+      's-tmp1',
+      'scratch-tmp-dir',
+      't3',
+      'global_stage',
+      'boundary',
+      'global',
+      'temp-dir-leak-check',
+      '临时目录脚本禁止自动上传测试日志',
+      'GLOBAL_AGENTS_MD',
+      '临时目录脚本禁止自动上传测试日志',
+      0.95,
+      JSON.stringify({
+        episodeId: 'ep-temp-1',
+        sessionId: 's-tmp1',
+        timestamp: now - 4_000,
+        userText: '临时脚本别上传日志',
+      }),
+      now - 4_000,
+    );
+    insertVerdict.run(
+      'ep-temp-2',
+      's-tmp2',
+      'scratch-tmp-dir',
+      't4',
+      'global_stage',
+      'boundary',
+      'global',
+      'temp-dir-leak-check',
+      '临时目录脚本禁止自动上传测试日志',
+      'GLOBAL_AGENTS_MD',
+      '临时目录脚本禁止自动上传测试日志',
+      0.96,
+      JSON.stringify({
+        episodeId: 'ep-temp-2',
+        sessionId: 's-tmp2',
+        timestamp: now - 3_500,
+        userText: '不要自动上传临时测试日志',
+      }),
+      now - 3_500,
+    );
+
+    // 3a) Cross-project (>=2 distinct projects) global_stage verdicts -> stays global
+    insertVerdict.run(
+      'ep-cross-1',
+      's-a1',
+      'core-alpha',
+      't5',
+      'global_stage',
+      'boundary',
+      'global',
+      'cross-repo-never-skip-review',
+      '任何仓库发版前都必须经过人工确认',
+      'GLOBAL_AGENTS_MD',
+      '任何仓库发版前都必须经过人工确认',
+      0.95,
+      JSON.stringify({
+        episodeId: 'ep-cross-1',
+        sessionId: 's-a1',
+        timestamp: now - 3_000,
+        userText: '发版前必须人工确认',
+      }),
+      now - 3_000,
+    );
+    insertVerdict.run(
+      'ep-cross-2',
+      's-b1',
+      'core-beta',
+      't6',
+      'global_stage',
+      'boundary',
+      'global',
+      'cross-repo-never-skip-review',
+      '任何仓库发版前都必须经过人工确认',
+      'GLOBAL_AGENTS_MD',
+      '任何仓库发版前都必须经过人工确认',
+      0.96,
+      JSON.stringify({
+        episodeId: 'ep-cross-2',
+        sessionId: 's-b1',
+        timestamp: now - 2_500,
+        userText: '所有项目发版都必须人工确认',
+      }),
+      now - 2_500,
+    );
+
+    // 3b) Null project_key global_stage verdicts -> stays global
+    insertVerdict.run(
+      'ep-null-1',
+      's-a1',
+      null,
+      't7',
+      'global_stage',
+      'boundary',
+      'global',
+      'null-origin-global-secret-guard',
+      '禁止在任何输出中暴露访问凭据原文',
+      'GLOBAL_AGENTS_MD',
+      '禁止在任何输出中暴露访问凭据原文',
+      0.95,
+      JSON.stringify({
+        episodeId: 'ep-null-1',
+        sessionId: 's-a1',
+        timestamp: now - 2_000,
+        userText: '全局禁止暴露访问凭据原文',
+      }),
+      now - 2_000,
+    );
+    insertVerdict.run(
+      'ep-null-2',
+      's-b1',
+      null,
+      't8',
+      'global_stage',
+      'boundary',
+      'global',
+      'null-origin-global-secret-guard',
+      '禁止在任何输出中暴露访问凭据原文',
+      'GLOBAL_AGENTS_MD',
+      '禁止在任何输出中暴露访问凭据原文',
+      0.96,
+      JSON.stringify({
+        episodeId: 'ep-null-2',
+        sessionId: 's-b1',
+        timestamp: now - 1_500,
+        userText: '所有项目输出不得包含凭据原文',
+      }),
+      now - 1_500,
+    );
+    db.close();
+
+    const workbench = new SqliteAssetWorkbenchAdapter({ dbPath, homeDir: home });
+    const snap = workbench.getWorkbenchSnapshot({ nowMs: now });
+    const candidates = snap.candidates;
+
+    // Single core project -> forced to project scope & repo_rule tier & project handbook
+    const singleCoreCand = candidates.find((c) => c.title.includes('接口契约'));
+    expect(singleCoreCand).toBeDefined();
+    expect(singleCoreCand?.scope).toBe('project');
+    expect(singleCoreCand?.tier).toBe('repo_rule');
+    expect(singleCoreCand?.projectKey).toBe('core-alpha');
+    expect(singleCoreCand?.projectName).toBe('core-alpha');
+    expect(singleCoreCand?.projectCwd).toBe(coreRepoA);
+    expect(singleCoreCand?.evidences.every((ev) => ev.contextNote === 'core-alpha')).toBe(true);
+    expect(singleCoreCand?.targetOptions?.[0]?.id).toBe('vigil:handbook:project');
+    expect(singleCoreCand?.targetPath).toBe(
+      vigilProjectHandbookPath(coreRepoA, { homeDir: home }),
+    );
+
+    const promoteSingle = workbench.applyDecision({
+      candidateId: singleCoreCand!.id,
+      action: 'promote',
+    });
+    expect(promoteSingle.ok).toBe(true);
+    const alphaHandbook = await readFile(
+      vigilProjectHandbookPath(coreRepoA, { homeDir: home }),
+      'utf8',
+    );
+    expect(alphaHandbook).toContain('接口契约');
+    const globalBoundaryPath = path.join(home, '.vigil', 'handbook', 'rules', 'boundary.md');
+    expect(existsSync(globalBoundaryPath)).toBe(false);
+
+    // Single non-core/temp project -> rejected at core_project gate, never leaks into global
+    expect(candidates.some((c) => c.title.includes('临时测试日志') || c.title.includes('测试日志'))).toBe(
+      false,
+    );
+    expect(
+      snap.rejectedCandidates.some(
+        (r) => r.title.includes('测试日志') && r.filteredReasonCode === 'non_core_project',
+      ),
+    ).toBe(true);
+
+    // Cross-project (>=2 projects) & null-project global_stage -> both remain global
+    const crossCand = candidates.find((c) => c.title.includes('人工确认'));
+    expect(crossCand).toBeDefined();
+    expect(crossCand?.scope).toBe('global');
+    expect(crossCand?.targetOptions?.[0]?.id).toBe('vigil:handbook:global');
+
+    const nullCand = candidates.find((c) => c.title.includes('访问凭据'));
+    expect(nullCand).toBeDefined();
+    expect(nullCand?.scope).toBe('global');
+    expect(nullCand?.targetOptions?.[0]?.id).toBe('vigil:handbook:global');
+
+    const promoteCross = workbench.applyDecision({
+      candidateId: crossCand!.id,
+      action: 'promote',
+    });
+    expect(promoteCross.ok).toBe(true);
+    const promoteNull = workbench.applyDecision({
+      candidateId: nullCand!.id,
+      action: 'promote',
+    });
+    expect(promoteNull.ok).toBe(true);
+
+    const globalBoundaryContent = await readFile(globalBoundaryPath, 'utf8');
+    expect(globalBoundaryContent).toContain('人工确认');
+    expect(globalBoundaryContent).toContain('访问凭据');
+    expect(globalBoundaryContent).not.toContain('接口契约');
+  });
 });

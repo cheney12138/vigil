@@ -450,6 +450,7 @@ export function buildContextAblationSnapshot(
   let zombieCount = 0;
   let zombieEstimatedTokens = 0;
   let mechanicalCandidateCount = 0;
+  let mechanicalFileCount = 0;
   const zombieItems: ContextAssetAuditItem[] = [];
 
   for (const item of sortedItems) {
@@ -460,6 +461,9 @@ export function buildContextAblationSnapshot(
       ? item.estimatedTokens
       : item.indexEstimatedTokens;
     mechanicalCandidateCount += item.mechanicalCandidates.length;
+    if (item.mechanicalCandidates.length > 0) {
+      mechanicalFileCount += 1;
+    }
     if (item.verdict === 'zombie_unused') {
       zombieCount += 1;
       zombieEstimatedTokens += item.indexEstimatedTokens;
@@ -487,6 +491,7 @@ export function buildContextAblationSnapshot(
     zombieCount,
     zombieEstimatedTokens,
     mechanicalCandidateCount,
+    mechanicalFileCount,
     archivedCount: archivedItems.length,
     items: sortedItems,
     ablationPrompt,

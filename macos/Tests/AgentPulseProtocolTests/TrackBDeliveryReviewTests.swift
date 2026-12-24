@@ -493,6 +493,47 @@ final class TrackBDeliveryReviewTests: XCTestCase {
         XCTAssertEqual(fallbackCommit?.repoPath, "/Users/dev/directRepo")
         XCTAssertEqual(fallbackCommit?.repoDisplayName, "directRepo")
         XCTAssertEqual(fallbackCommit?.actionKind, .commit)
+
+        // 多行反斜杠续行符（&& \<newline> 与命令内 \<newline>）不得截断 git / cd 解析
+        let multilineBackslashChain = """
+        cd /Users/dev/project/macos-app-kit && \\
+          git add -A && \\
+          git commit -m "feat: update docs and guide skill" && \\
+          git push origin master && \\
+          git status --short
+        """
+        let multilineTarget = ApprovalGitDiffInspector.extractInspectableGitRepo(
+            command: multilineBackslashChain,
+            fallbackCwd: "/Users/dev/project"
+        )
+        XCTAssertEqual(multilineTarget?.repoPath, "/Users/dev/project/macos-app-kit")
+        XCTAssertEqual(multilineTarget?.repoDisplayName, "macos-app-kit")
+        XCTAssertEqual(multilineTarget?.actionKind, .push)
+        XCTAssertEqual(multilineTarget?.includesWorkingTreeAction, true)
+        XCTAssertEqual(multilineTarget?.includesPush, true)
+
+        let splitGitSubcommand = """
+        git \\
+          -C /Users/dev/project/demo \\
+          push origin main
+        """
+        let splitGitTarget = ApprovalGitDiffInspector.extractInspectableGitRepo(
+            command: splitGitSubcommand,
+            fallbackCwd: "/Users/dev/project"
+        )
+        XCTAssertEqual(splitGitTarget?.repoPath, "/Users/dev/project/demo")
+        XCTAssertEqual(splitGitTarget?.repoDisplayName, "demo")
+        XCTAssertEqual(splitGitTarget?.actionKind, .push)
+        XCTAssertEqual(splitGitTarget?.includesWorkingTreeAction, false)
+        XCTAssertEqual(splitGitTarget?.includesPush, true)
+
+        let escapedSpacePath = ApprovalGitDiffInspector.extractInspectableGitRepo(
+            command: "cd /Users/dev/my\\ repo && git push origin main",
+            fallbackCwd: "/Users/dev"
+        )
+        XCTAssertEqual(escapedSpacePath?.repoPath, "/Users/dev/my repo")
+        XCTAssertEqual(escapedSpacePath?.repoDisplayName, "my repo")
+        XCTAssertEqual(escapedSpacePath?.actionKind, .push)
     }
 
     func testApprovalGitDiffInspectorLoadsUncommittedAndPendingPushChanges() async throws {

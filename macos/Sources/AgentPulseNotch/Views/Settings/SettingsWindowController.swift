@@ -396,7 +396,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 }
                 if let rulesCleanupFilter {
                     navigation.selectedTab = .savingsAndCleanup
-                    navigation.workshopSubtab = .rulesAndCleanup
+                    navigation.workshopSubtab = rulesCleanupFilter.targetWorkshopSubtab
                     navigation.stageRulesCleanupFilter(rulesCleanupFilter)
                 }
             }

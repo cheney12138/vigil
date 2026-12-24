@@ -9,6 +9,7 @@ import {
   lookupModelSpec,
   resolveEffectiveContextWindow,
 } from '../../src/domain/index.js';
+import { estimateTelemetryCostUsd } from '../../src/domain/wave-telemetry.js';
 import type { WorkWaveSessionInput } from '../../src/domain/work-wave.js';
 import type { FactEvent, TurnProjection } from '../../src/domain/types.js';
 
@@ -1091,5 +1092,124 @@ describe('End-to-end SessionEngine -> buildWorkspaceSummaries', () => {
     expect(noMasterCtx?.latestContextTokens).toBeUndefined();
     expect(noMasterCtx?.contextFillRatio).toBeUndefined();
     expect(noMasterCtx?.budgetAlert).toBeUndefined();
+  });
+
+  it('aggregates cache token breakdown and applies tiered cache-aware USD pricing without double-charging cacheWriteTokens', () => {
+    const facts: FactEvent[] = [
+      {
+        id: 'c-step-1',
+        parentId: null,
+        ts: TS,
+        kind: 'assistant_note',
+        text: 'step 1',
+        hasThinking: false,
+        model: 'anthropic/claude-sonnet-4',
+        // Adapter invariant: uncachedInputTokens = rawInput (10k) + cacheWriteTokens (40k) = 50k
+        uncachedInputTokens: 50_000,
+        cacheReadTokens: 450_000,
+        cacheWriteTokens: 40_000,
+        outputTokens: 5_000,
+        totalTokens: 505_000,
+      },
+      {
+        id: 'c-step-2',
+        parentId: 'c-step-1',
+        ts: TS + 100,
+        kind: 'assistant_note',
+        text: 'step 2',
+        hasThinking: false,
+        model: 'anthropic/claude-sonnet-4',
+        uncachedInputTokens: 10_000,
+        cacheReadTokens: 490_000,
+        outputTokens: 5_000,
+        totalTokens: 505_000,
+      },
+    ];
+
+    const telemetry = aggregateTurnTelemetry(facts);
+    expect(telemetry).toEqual({
+      inputTokens: 1_000_000,
+      outputTokens: 10_000,
+      totalTokens: 1_010_000,
+      uncachedInputTokens: 60_000,
+      cacheReadTokens: 940_000,
+      cacheWriteTokens: 40_000,
+      llmCalls: 2,
+      latestContextTokens: 500_000,
+      latestModel: 'anthropic/claude-sonnet-4',
+    });
+
+    // Claude Sonnet 4: $3/M in, $15/M out
+    // baseUncached = 60k - 40k = 20k -> 20k * 1.0 = 20k
+    // cacheWrite   = 40k            -> 40k * 1.25 = 50k
+    // cacheRead    = 940k           -> 940k * 0.1 = 94k
+    // effectiveIn  = 164k -> 164k * $3 / 1e6 = $0.492
+    // output       = 10k  -> 10k * $15 / 1e6 = $0.15
+    // total        = $0.642 (vs naive flat $3.15 — ~4.9x lower!)
+    const sonnetSpec = lookupModelSpec('claude-sonnet-4')!;
+    expect(estimateTelemetryCostUsd(telemetry!, sonnetSpec)).toBeCloseTo(0.642, 6);
+
+    const live = buildWaveLiveTelemetry([makeTurn({ telemetry })]);
+    expect(live?.estimatedCostUsd).toBe(0.642);
+    expect(live?.uncachedInputTokens).toBe(60_000);
+    expect(live?.cacheReadTokens).toBe(940_000);
+    expect(live?.cacheWriteTokens).toBe(40_000);
+
+    // Pure 95% cache hit with zero cache writes: ~6.9x cheaper on input than naive flat pricing
+    const highHitCost = estimateTelemetryCostUsd(
+      {
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        totalTokens: 1_000_000,
+        llmCalls: 1,
+        uncachedInputTokens: 50_000,
+        cacheReadTokens: 950_000,
+      },
+      sonnetSpec,
+    );
+    expect(highHitCost).toBeCloseTo(0.435, 6); // (50k + 95k) * $3 / 1e6
+
+    // Fallback when cache fields are absent matches legacy flat formula exactly
+    const flatCost = estimateTelemetryCostUsd(
+      {
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        totalTokens: 1_000_000,
+        llmCalls: 1,
+      },
+      sonnetSpec,
+    );
+    expect(flatCost).toBe(3);
+
+    // Mixed turn: step without cache breakdown is treated as uncached input
+    const mixed = aggregateTurnTelemetry([
+      {
+        id: 'm1',
+        parentId: null,
+        ts: TS,
+        kind: 'assistant_note',
+        text: 'legacy step',
+        hasThinking: false,
+        model: 'claude-sonnet-4',
+        outputTokens: 1_000,
+        totalTokens: 21_000,
+      },
+      {
+        id: 'm2',
+        parentId: 'm1',
+        ts: TS + 100,
+        kind: 'assistant_note',
+        text: 'cached step',
+        hasThinking: false,
+        model: 'claude-sonnet-4',
+        uncachedInputTokens: 5_000,
+        cacheReadTokens: 45_000,
+        outputTokens: 1_000,
+        totalTokens: 51_000,
+      },
+    ]);
+    expect(mixed?.uncachedInputTokens).toBe(25_000);
+    expect(mixed?.cacheReadTokens).toBe(45_000);
+    expect(mixed?.inputTokens).toBe(70_000);
   });
 });

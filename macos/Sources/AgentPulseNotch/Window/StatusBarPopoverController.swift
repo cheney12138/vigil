@@ -7,15 +7,15 @@ import SwiftUI
 // StatusBarPopoverController — 无边框深色 NSPanel 菜单栏面板控制器
 //
 // 彻底替代系统原生白色 NSMenu / NSPopover，杜绝 macOS 26 灰白箭头与材质串色：
-// - 固定 316pt 精确宽度与 AppKit 原生窗口阴影（hasShadow = true），零透明画布与阴影裁切边；
+// - 采用固定透明画布 NSPanel（hasShadow = false）+ 显式矢量 shadowPath，彻底消灭 WindowServer 阴影重算；
 // - 精确定位在状态栏图标正下方 6pt，重写 constrainFrameRect 防止系统额外下推顶边；
-// - 点开时由原生 CADisplayLink 驱动解析二阶物理弹簧做窗口级微弹滑落 + 淡入（零 SwiftUI 重绘，
-//   120fps 不卡顿），关闭时轻收淡出并立即透传点击；
-// - 打开高亮状态栏图标，点击外部 / Esc / 屏幕参数变化 / 退出自动关闭并彻底释放全部监听。
+// - 点开与关闭均由 CoreAnimation 图层动画（CASpringAnimation / CABasicAnimation）在 Render Server
+//   离线驱动（窗口 frame 全程纹丝不动），与主线程解耦零冻结，支持连点打断丝滑接续；
+// - 透明阴影边距点击透传并自动关闭，打开高亮状态栏图标，点击外部 / Esc / 屏幕参数变化 / 退出自动关闭。
 // ============================================================================
 
 enum StatusBarPopoverMotion {
-    /// 打开起手位置相对目标位的向上偏移（AppKit 屏幕坐标系 +Y 向上，贴近菜单栏下沿落出）。
+    /// 打开起手位置相对目标位的向上偏移（AppKit 非 flipped 坐标系 +Y 向上，贴近菜单栏下沿落出）。
     static let openStartOffsetY: CGFloat = 15.0
     /// 欠阻尼二阶弹簧周期与阻尼比：约 13% 柔和过冲（~2pt 清晰微弹），无二次晃动。
     static let openResponse: TimeInterval = 0.29
@@ -28,6 +28,17 @@ enum StatusBarPopoverMotion {
     /// 关闭轻收淡出参数（短促利落，立即透传点击）。
     static let closeEndOffsetY: CGFloat = 6.0
     static let closeDuration: TimeInterval = 0.10
+
+    /// 与 `openResponse` / `openDampingFraction` 对齐的 `CASpringAnimation` 物理参数（单一事实源）。
+    static var springStiffness: CGFloat {
+        let omegaN = (2.0 * Double.pi) / openResponse
+        return CGFloat(omegaN * omegaN)
+    }
+
+    static var springDamping: CGFloat {
+        let omegaN = (2.0 * Double.pi) / openResponse
+        return CGFloat(2.0 * openDampingFraction * omegaN)
+    }
 
     /// 二阶欠阻尼弹簧归一化进度：t=0 为 0，约 0.17s 达微弹峰值（~1.13），0.34s 收敛到 1.0。
     static func springProgress(elapsed: TimeInterval) -> Double {
@@ -61,21 +72,6 @@ enum StatusBarPopoverMotion {
     }
 }
 
-private final class DisplayLinkProxy: NSObject {
-    private let onTick: @MainActor (CADisplayLink) -> Void
-
-    init(onTick: @escaping @MainActor (CADisplayLink) -> Void) {
-        self.onTick = onTick
-        super.init()
-    }
-
-    @objc func handleTick(_ link: CADisplayLink) {
-        MainActor.assumeIsolated {
-            onTick(link)
-        }
-    }
-}
-
 private final class StatusBarPopoverPanel: NSPanel {
     var onEscapePressed: (() -> Void)?
 
@@ -84,12 +80,97 @@ private final class StatusBarPopoverPanel: NSPanel {
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         // 面板位置已由 computePopoverFrame 精确钳制在 screen.visibleFrame 内，
-        // 禁止 AppKit 在刘海屏或弹簧起手偏移时自动额外下推窗口顶边。
+        // 禁止 AppKit 在刘海屏或透明画布外扩边距时自动额外下推窗口顶边。
         frameRect
     }
 
     override func cancelOperation(_ sender: Any?) {
         onEscapePressed?()
+    }
+}
+
+private final class StatusBarPopoverCanvasView: NSView {
+    weak var motionContainerView: StatusBarPopoverMotionContainerView?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        guard let motionContainerView else { return }
+        let contentWidth = max(0, bounds.width - StatusBarPopoverController.ShadowInsets.horizontal * 2.0)
+        let contentHeight = max(
+            0,
+            bounds.height - StatusBarPopoverController.ShadowInsets.bottom - StatusBarPopoverController.ShadowInsets.top
+        )
+        let insetRect = StatusBarPopoverController.contentFrameInCanvas(
+            contentSize: CGSize(width: contentWidth, height: contentHeight)
+        )
+        if motionContainerView.frame != insetRect {
+            motionContainerView.frame = insetRect
+        }
+        motionContainerView.updateShadowPath()
+    }
+
+    func isPointInContentArea(_ pointInCanvas: NSPoint) -> Bool {
+        guard let motionContainerView else { return false }
+        let contentRect = motionContainerView.frame
+        guard contentRect.contains(pointInCanvas) else { return false }
+        let corner = min(StatusBarPopoverLayout.cornerRadius, min(contentRect.width, contentRect.height) / 2.0)
+        let roundedPath = CGPath(roundedRect: contentRect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+        return roundedPath.contains(pointInCanvas)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let pointInCanvas = superview.map { convert(point, from: $0) } ?? point
+        guard isPointInContentArea(pointInCanvas) else {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+}
+
+private final class StatusBarPopoverMotionContainerView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.48
+        layer?.shadowRadius = 20
+        layer?.shadowOffset = CGSize(width: 0, height: -8)
+        updateShadowPath()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        updateShadowPath()
+    }
+
+    func updateShadowPath() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let corner = min(StatusBarPopoverLayout.cornerRadius, min(bounds.width, bounds.height) / 2.0)
+        layer?.shadowPath = CGPath(
+            roundedRect: bounds,
+            cornerWidth: corner,
+            cornerHeight: corner,
+            transform: nil
+        )
     }
 }
 
@@ -125,22 +206,27 @@ private struct StatusBarPopoverHostContainer: View {
 @MainActor
 final class StatusBarPopoverController: NSObject {
 
+    enum ShadowInsets {
+        static let horizontal: CGFloat = 28
+        static let bottom: CGFloat = 30
+        /// 严格 <= `computePopoverFrame` 的菜单栏下沿间距（6pt）：
+        /// 保证 `.popUpMenu` 层级透明阴影画布顶边永不侵入菜单栏（`canvasFrame.maxY <= visibleFrame.maxY`），
+        /// 避免半透明阴影像素覆盖隔壁菜单栏图标导致 WindowServer 吞掉第一下点击。
+        static let top: CGFloat = 6
+    }
+
     private enum WindowAnimationKind {
-        case opening(
-            startOffsetY: CGFloat,
-            startAlpha: CGFloat
-        )
-        case closing(
-            startOffsetY: CGFloat,
-            startAlpha: CGFloat,
-            generation: UInt64
-        )
+        case none
+        case opening
+        case closing
     }
 
     private let store: PulseStore
     private let actions: StatusBarPopoverActions
     private let resourceMonitor = VigilResourceMonitor()
     private var panel: StatusBarPopoverPanel?
+    private var canvasView: StatusBarPopoverCanvasView?
+    private var motionContainerView: StatusBarPopoverMotionContainerView?
     private var hostingView: StatusBarPopoverHostingView<StatusBarPopoverHostContainer>?
 
     private weak var anchorButton: NSStatusBarButton?
@@ -150,15 +236,10 @@ final class StatusBarPopoverController: NSObject {
     private var currentSettledFrame: NSRect = .zero
     private var presentationGeneration: UInt64 = 0
     private var hasPrewarmed: Bool = false
-    private var hasValidShadowCache: Bool = false
     private var prewarmDismissTask: Task<Void, Never>?
-    private var needsShadowInvalidationOnOpenEnd: Bool = false
-    private var pendingResourceSamplingAfterOpen: Bool = false
-
-    private var activeAnimation: WindowAnimationKind?
-    private var animationStartTimestamp: CFTimeInterval?
-    private var displayLink: CADisplayLink?
-    private var displayLinkProxy: DisplayLinkProxy?
+    private var hasPendingHeightSync: Bool = false
+    private var isAnimatingWindow: Bool = false
+    private var activeAnimation: WindowAnimationKind = .none
 
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
@@ -167,10 +248,14 @@ final class StatusBarPopoverController: NSObject {
     private var appWillTerminateObserver: NSObjectProtocol?
     private var appDidResignActiveObserver: NSObjectProtocol?
 
+    var onVisibilityChanged: (@MainActor (Bool) -> Void)?
     private(set) var isShown: Bool = false
 
     var panelFrame: NSRect {
-        panel?.frame ?? .zero
+        if isShown, currentSettledFrame != .zero {
+            return currentSettledFrame
+        }
+        return panel?.frame ?? .zero
     }
 
     private static var isRunningTests: Bool {
@@ -185,7 +270,6 @@ final class StatusBarPopoverController: NSObject {
     }
 
     deinit {
-        displayLink?.invalidate()
         prewarmDismissTask?.cancel()
         if let globalClickMonitor {
             NSEvent.removeMonitor(globalClickMonitor)
@@ -329,7 +413,7 @@ final class StatusBarPopoverController: NSObject {
 
     // MARK: - Public Lifecycle
 
-    /// 启动后静默预热：提前完成 SwiftUI 首帧建树、精准高度测量、Metal 着色器与 WindowServer 阴影缓存，
+    /// 启动后静默预热：提前完成 SwiftUI 首帧建树、精准高度测量与 Metal 着色器预热，
     /// 随后立即 `orderOut`，消除重启后第一次点开菜单栏面板时的冷启动掉帧。
     func prewarm(relativeTo button: NSStatusBarButton? = nil) {
         guard !Self.isRunningTests, !hasPrewarmed, !isShown else { return }
@@ -343,14 +427,15 @@ final class StatusBarPopoverController: NSObject {
             measuredContentHeight = fitHeight
         }
 
-        let warmupFrame = currentTargetFrame(contentHeight: measuredContentHeight)
+        let contentFrame = currentTargetFrame(contentHeight: measuredContentHeight)
+        currentSettledFrame = contentFrame
+        let canvasFrame = applyCanvasLayout(forContentFrame: contentFrame)
+
         targetPanel.ignoresMouseEvents = true
         targetPanel.alphaValue = 0.0
-        targetPanel.setFrame(warmupFrame, display: true)
+        targetPanel.setFrame(canvasFrame, display: true)
         targetPanel.orderFrontRegardless()
         targetPanel.displayIfNeeded()
-        targetPanel.invalidateShadow()
-        hasValidShadowCache = true
 
         prewarmDismissTask?.cancel()
         prewarmDismissTask = Task { @MainActor [weak self, weak targetPanel] in
@@ -374,21 +459,24 @@ final class StatusBarPopoverController: NSObject {
         prewarmDismissTask?.cancel()
         prewarmDismissTask = nil
         hasPrewarmed = true
-        needsShadowInvalidationOnOpenEnd = false
-        pendingResourceSamplingAfterOpen = false
+        hasPendingHeightSync = false
 
         let targetPanel = ensurePanel()
-        let wasClosingVisible: Bool = {
-            if case .closing = activeAnimation, targetPanel.isVisible {
-                return true
-            }
-            return false
-        }()
-        let interruptedOriginY = targetPanel.frame.origin.y
-        let interruptedAlpha = targetPanel.alphaValue
+        guard let motionLayer = motionContainerView?.layer else { return }
 
-        stopWindowAnimation()
+        let wasClosingVisible = (activeAnimation == .closing) && targetPanel.isVisible
+        let presentationLayer = motionLayer.presentation()
+        let interruptedTy = (presentationLayer?.value(forKeyPath: "transform.translation.y") as? NSNumber)
+            .map { CGFloat($0.doubleValue) }
+            ?? presentationLayer?.affineTransform().ty
+        let interruptedOpacity = presentationLayer?.opacity
+
         presentationGeneration &+= 1
+        let generation = presentationGeneration
+        motionLayer.removeAllAnimations()
+        activeAnimation = .none
+        isAnimatingWindow = false
+
         anchorButton = button
         captureAnchor(relativeTo: button, useMouseLocation: !Self.isRunningTests)
 
@@ -404,60 +492,95 @@ final class StatusBarPopoverController: NSObject {
             }
         }
 
-        let targetFrame = currentTargetFrame(contentHeight: measuredContentHeight)
-        currentSettledFrame = targetFrame
+        let contentFrame = currentTargetFrame(contentHeight: measuredContentHeight)
+        currentSettledFrame = contentFrame
+        let canvasFrame = applyCanvasLayout(forContentFrame: contentFrame)
         let shouldAnimate = !Self.isRunningTests && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
         targetPanel.ignoresMouseEvents = false
-
         isShown = true
         button.highlight(true)
-        // AppKit 在左键松手后可能重置按钮高亮，下一轮主线程再同步一次确保打开态高亮稳定。
-        DispatchQueue.main.async { [weak self, weak button] in
-            guard let self, self.isShown else { return }
-            button?.highlight(true)
-        }
+        onVisibilityChanged?(true)
 
         installDismissMonitors()
 
+        // 固定透明画布一次性到位，整个动画期间窗口 frame 绝不改动。
+        let frameNeedsUpdate = abs(targetPanel.frame.origin.x - canvasFrame.origin.x) >= 0.5
+            || abs(targetPanel.frame.origin.y - canvasFrame.origin.y) >= 0.5
+            || abs(targetPanel.frame.width - canvasFrame.width) >= 0.5
+            || abs(targetPanel.frame.height - canvasFrame.height) >= 0.5
+        if frameNeedsUpdate {
+            targetPanel.setFrame(canvasFrame, display: !shouldAnimate)
+        }
+        canvasView?.layoutSubtreeIfNeeded()
+        targetPanel.alphaValue = 1.0
+
         guard !Self.isRunningTests else {
-            targetPanel.setFrame(targetFrame, display: true)
-            targetPanel.alphaValue = 1.0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            motionLayer.transform = CATransform3DIdentity
+            motionLayer.opacity = 1.0
+            CATransaction.commit()
             return
         }
 
         if shouldAnimate {
-            let startOffsetY: CGFloat = wasClosingVisible
-                ? max(4.0, interruptedOriginY - targetFrame.origin.y)
+            let startTy: CGFloat = wasClosingVisible
+                ? (interruptedTy ?? StatusBarPopoverMotion.openStartOffsetY)
                 : StatusBarPopoverMotion.openStartOffsetY
-            let startAlpha: CGFloat = wasClosingVisible ? interruptedAlpha : 0.0
+            let startAlpha: Float = wasClosingVisible
+                ? (interruptedOpacity ?? 0.0)
+                : 0.0
 
-            var initialFrame = targetFrame
-            initialFrame.origin.y += startOffsetY
-            let sizeChanged = abs(targetPanel.frame.width - initialFrame.width) >= 0.5
-                || abs(targetPanel.frame.height - initialFrame.height) >= 0.5
+            activeAnimation = .opening
+            isAnimatingWindow = true
 
-            targetPanel.alphaValue = startAlpha
-            if sizeChanged || !hasValidShadowCache {
-                targetPanel.setFrame(initialFrame, display: false)
-                needsShadowInvalidationOnOpenEnd = true
-            } else {
-                // 尺寸与阴影缓存未变：仅移动窗口原点，避免首帧强制全树 displayIfNeeded + 阴影重算掉帧。
-                targetPanel.setFrameOrigin(initialFrame.origin)
+            let springAnim = CASpringAnimation(keyPath: "transform.translation.y")
+            springAnim.mass = 1.0
+            springAnim.stiffness = StatusBarPopoverMotion.springStiffness
+            springAnim.damping = StatusBarPopoverMotion.springDamping
+            springAnim.initialVelocity = 0.0
+            springAnim.fromValue = startTy
+            springAnim.toValue = 0.0
+            springAnim.duration = min(0.45, max(StatusBarPopoverMotion.openTotalDuration, springAnim.settlingDuration))
+            springAnim.fillMode = .backwards
+
+            let alphaAnim = CABasicAnimation(keyPath: "opacity")
+            alphaAnim.fromValue = startAlpha
+            alphaAnim.toValue = Float(1.0)
+            alphaAnim.duration = StatusBarPopoverMotion.openAlphaDuration
+            alphaAnim.timingFunction = CAMediaTimingFunction(controlPoints: 0.215, 0.61, 0.355, 1.0)
+            alphaAnim.fillMode = .backwards
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            CATransaction.setCompletionBlock { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.presentationGeneration == generation,
+                          self.isShown else { return }
+                    self.activeAnimation = .none
+                    self.isAnimatingWindow = false
+                    if self.hasPendingHeightSync {
+                        self.hasPendingHeightSync = false
+                        self.applySettledFrame(animated: false)
+                    }
+                    self.startResourceMonitoringIfShown()
+                }
             }
-            targetPanel.orderFrontRegardless()
+            motionLayer.transform = CATransform3DIdentity
+            motionLayer.opacity = 1.0
+            motionLayer.add(springAnim, forKey: "popover.open.translationY")
+            motionLayer.add(alphaAnim, forKey: "popover.open.opacity")
+            CATransaction.commit()
 
-            // 资源采样延后到入场弹簧落定后启动，杜绝点击瞬间同步 proc_pidinfo 与 @Observable 重绘抢帧。
-            pendingResourceSamplingAfterOpen = true
-            startWindowAnimation(
-                on: targetPanel,
-                kind: .opening(startOffsetY: startOffsetY, startAlpha: startAlpha)
-            )
+            targetPanel.orderFrontRegardless()
         } else {
-            targetPanel.alphaValue = 1.0
-            targetPanel.setFrame(targetFrame, display: true)
-            targetPanel.invalidateShadow()
-            hasValidShadowCache = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            motionLayer.transform = CATransform3DIdentity
+            motionLayer.opacity = 1.0
+            CATransaction.commit()
             targetPanel.orderFrontRegardless()
             startResourceMonitoringIfShown()
         }
@@ -472,16 +595,30 @@ final class StatusBarPopoverController: NSObject {
 
     func close(immediate: Bool = false) {
         let wasShown = isShown
-        stopWindowAnimation()
+        let wasVisible = panel?.isVisible ?? false
+
+        let presentationLayer = motionContainerView?.layer?.presentation()
+        let currentTy = (presentationLayer?.value(forKeyPath: "transform.translation.y") as? NSNumber)
+            .map { CGFloat($0.doubleValue) }
+            ?? presentationLayer?.affineTransform().ty
+            ?? 0.0
+        let currentOpacity = presentationLayer?.opacity ?? 1.0
+
         presentationGeneration &+= 1
         let generation = presentationGeneration
+        motionContainerView?.layer?.removeAllAnimations()
+        activeAnimation = .none
+        isAnimatingWindow = false
+        hasPendingHeightSync = false
 
-        pendingResourceSamplingAfterOpen = false
         resourceMonitor.stopSampling()
         removeDismissMonitors()
         anchorButton?.highlight(false)
         anchorButton = nil
         isShown = false
+        if wasShown {
+            onVisibilityChanged?(false)
+        }
 
         guard let panel else { return }
         panel.ignoresMouseEvents = true
@@ -490,114 +627,59 @@ final class StatusBarPopoverController: NSObject {
             && wasShown
             && !Self.isRunningTests
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            && panel.isVisible
+            && wasVisible
 
-        if shouldAnimateDismiss {
-            let currentOffsetY = panel.frame.origin.y - currentSettledFrame.origin.y
-            startWindowAnimation(
-                on: panel,
-                kind: .closing(
-                    startOffsetY: currentOffsetY,
-                    startAlpha: panel.alphaValue,
-                    generation: generation
-                )
-            )
+        if shouldAnimateDismiss, let motionLayer = motionContainerView?.layer {
+            activeAnimation = .closing
+            isAnimatingWindow = true
+
+            let translateAnim = CABasicAnimation(keyPath: "transform.translation.y")
+            translateAnim.fromValue = currentTy
+            translateAnim.toValue = StatusBarPopoverMotion.closeEndOffsetY
+            translateAnim.duration = StatusBarPopoverMotion.closeDuration
+            translateAnim.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.46, 0.45, 0.94)
+            translateAnim.fillMode = .backwards
+
+            let alphaAnim = CABasicAnimation(keyPath: "opacity")
+            alphaAnim.fromValue = currentOpacity
+            alphaAnim.toValue = Float(0.0)
+            alphaAnim.duration = StatusBarPopoverMotion.closeDuration
+            alphaAnim.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.46, 0.45, 0.94)
+            alphaAnim.fillMode = .backwards
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            CATransaction.setCompletionBlock { [weak self, weak panel] in
+                Task { @MainActor [weak self, weak panel] in
+                    guard let self,
+                          !self.isShown,
+                          self.presentationGeneration == generation else { return }
+                    self.activeAnimation = .none
+                    self.isAnimatingWindow = false
+                    panel?.orderOut(nil)
+                    if let layer = self.motionContainerView?.layer {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        layer.transform = CATransform3DIdentity
+                        layer.opacity = 1.0
+                        CATransaction.commit()
+                    }
+                }
+            }
+            motionLayer.transform = CATransform3DMakeTranslation(0, StatusBarPopoverMotion.closeEndOffsetY, 0)
+            motionLayer.opacity = 0.0
+            motionLayer.add(translateAnim, forKey: "popover.close.translationY")
+            motionLayer.add(alphaAnim, forKey: "popover.close.opacity")
+            CATransaction.commit()
         } else {
             panel.orderOut(nil)
             panel.alphaValue = 1.0
-        }
-    }
-
-    // MARK: - DisplayLink Window Animation
-
-    private func startWindowAnimation(on panel: StatusBarPopoverPanel, kind: WindowAnimationKind) {
-        stopWindowAnimation()
-        activeAnimation = kind
-        // 首帧回调时再锚定 t = 0，避免 orderFrontRegardless() 提交耗时吃掉前几帧造成跳帧卡顿。
-        animationStartTimestamp = nil
-
-        let proxy = DisplayLinkProxy { [weak self] link in
-            self?.stepWindowAnimation(link)
-        }
-        let link = panel.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleTick(_:)))
-        link.add(to: .main, forMode: .common)
-        displayLinkProxy = proxy
-        displayLink = link
-    }
-
-    private func stopWindowAnimation() {
-        displayLink?.invalidate()
-        displayLink = nil
-        displayLinkProxy = nil
-        activeAnimation = nil
-        animationStartTimestamp = nil
-    }
-
-    private func stepWindowAnimation(_ link: CADisplayLink) {
-        guard let panel, let kind = activeAnimation else {
-            stopWindowAnimation()
-            return
-        }
-
-        let startTs: CFTimeInterval
-        if let existing = animationStartTimestamp {
-            startTs = existing
-        } else {
-            // 首帧给半帧起步（~6ms）避免静止多停留一帧，同时完整走完弹簧曲线。
-            startTs = link.timestamp - 0.006
-            animationStartTimestamp = startTs
-        }
-
-        let elapsed = max(0, link.timestamp - startTs)
-
-        switch kind {
-        case .opening(let startOffsetY, let startAlpha):
-            let progress = StatusBarPopoverMotion.springProgress(elapsed: elapsed)
-            let alphaProgress = StatusBarPopoverMotion.openAlpha(elapsed: elapsed)
-            let currentOffsetY = startOffsetY * CGFloat(1.0 - progress)
-            let currentAlpha = startAlpha + (1.0 - startAlpha) * alphaProgress
-
-            panel.alphaValue = currentAlpha
-            panel.setFrameOrigin(NSPoint(
-                x: currentSettledFrame.origin.x,
-                y: currentSettledFrame.origin.y + currentOffsetY
-            ))
-
-            if elapsed >= StatusBarPopoverMotion.openTotalDuration {
-                panel.alphaValue = 1.0
-                panel.setFrameOrigin(currentSettledFrame.origin)
-                if needsShadowInvalidationOnOpenEnd {
-                    needsShadowInvalidationOnOpenEnd = false
-                    panel.invalidateShadow()
-                    hasValidShadowCache = true
-                }
-                let shouldStartSampling = pendingResourceSamplingAfterOpen
-                pendingResourceSamplingAfterOpen = false
-                stopWindowAnimation()
-                if shouldStartSampling {
-                    startResourceMonitoringIfShown()
-                }
-            }
-
-        case .closing(let startOffsetY, let startAlpha, let generation):
-            guard !isShown, presentationGeneration == generation else {
-                stopWindowAnimation()
-                return
-            }
-            let progress = StatusBarPopoverMotion.closeProgress(elapsed: elapsed)
-            let currentOffsetY = startOffsetY + (StatusBarPopoverMotion.closeEndOffsetY - startOffsetY) * CGFloat(progress)
-            let currentAlpha = startAlpha * CGFloat(1.0 - progress)
-
-            panel.alphaValue = currentAlpha
-            panel.setFrameOrigin(NSPoint(
-                x: currentSettledFrame.origin.x,
-                y: currentSettledFrame.origin.y + currentOffsetY
-            ))
-
-            if elapsed >= StatusBarPopoverMotion.closeDuration {
-                stopWindowAnimation()
-                panel.orderOut(nil)
-                panel.alphaValue = 1.0
+            if let motionLayer = motionContainerView?.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                motionLayer.transform = CATransform3DIdentity
+                motionLayer.opacity = 1.0
+                CATransaction.commit()
             }
         }
     }
@@ -622,6 +704,29 @@ final class StatusBarPopoverController: NSObject {
 
         let originY = topEdgeY - clampedHeight
         return CGRect(x: clampedX, y: originY, width: width, height: clampedHeight)
+    }
+
+    static func computeCanvasFrame(forContentFrame contentFrame: CGRect) -> CGRect {
+        CGRect(
+            x: contentFrame.origin.x - ShadowInsets.horizontal,
+            y: contentFrame.origin.y - ShadowInsets.bottom,
+            width: contentFrame.width + ShadowInsets.horizontal * 2.0,
+            height: contentFrame.height + ShadowInsets.bottom + ShadowInsets.top
+        )
+    }
+
+    static func contentFrameInCanvas(contentSize: CGSize) -> CGRect {
+        CGRect(
+            x: ShadowInsets.horizontal,
+            y: ShadowInsets.bottom,
+            width: contentSize.width,
+            height: contentSize.height
+        )
+    }
+
+    @discardableResult
+    private func applyCanvasLayout(forContentFrame contentFrame: CGRect) -> CGRect {
+        Self.computeCanvasFrame(forContentFrame: contentFrame)
     }
 
     private func currentTargetFrame(contentHeight: CGFloat) -> NSRect {
@@ -649,44 +754,43 @@ final class StatusBarPopoverController: NSObject {
         )
     }
 
+    private func applySettledFrame(animated: Bool) {
+        guard isShown, let panel else { return }
+        let contentFrame = currentTargetFrame(contentHeight: measuredContentHeight)
+        let previousSettled = currentSettledFrame
+        currentSettledFrame = contentFrame
+
+        guard abs(previousSettled.height - contentFrame.height) >= 0.5
+            || abs(previousSettled.origin.y - contentFrame.origin.y) >= 0.5
+            || abs(previousSettled.width - contentFrame.width) >= 0.5 else {
+            return
+        }
+
+        let canvasFrame = applyCanvasLayout(forContentFrame: contentFrame)
+        if !animated || Self.isRunningTests || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.setFrame(canvasFrame, display: true)
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.18
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().setFrame(canvasFrame, display: true)
+            }
+        }
+    }
+
     private func handleMeasuredHeightChange(_ newHeight: CGFloat) {
         guard newHeight > 0, abs(newHeight - measuredContentHeight) >= 0.5 else { return }
         measuredContentHeight = newHeight
 
-        guard isShown, let panel else { return }
-        let targetFrame = currentTargetFrame(contentHeight: newHeight)
-        let previousSettled = currentSettledFrame
-        currentSettledFrame = targetFrame
+        guard isShown else { return }
 
-        guard abs(previousSettled.height - targetFrame.height) >= 0.5
-            || abs(previousSettled.origin.y - targetFrame.origin.y) >= 0.5 else {
+        // 开/关动画进行期间严禁调整窗口 frame，仅缓存待同步标记，待动画结束后统一落位。
+        if isAnimatingWindow {
+            hasPendingHeightSync = true
             return
         }
 
-        // 若正在播入场微弹动画，保留当前弹性偏移并静默同步高度，把阴影重算推迟到落定帧避免中途掉帧。
-        if case .opening = activeAnimation {
-            let currentOffsetY = panel.frame.origin.y - previousSettled.origin.y
-            var adjusted = targetFrame
-            adjusted.origin.y += currentOffsetY
-            panel.setFrame(adjusted, display: false)
-            needsShadowInvalidationOnOpenEnd = true
-            return
-        }
-
-        if Self.isRunningTests || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            panel.setFrame(targetFrame, display: true)
-            panel.invalidateShadow()
-        } else {
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.18
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(targetFrame, display: true)
-            }, completionHandler: { [weak panel] in
-                Task { @MainActor in
-                    panel?.invalidateShadow()
-                }
-            })
-        }
+        applySettledFrame(animated: true)
     }
 
     // MARK: - Panel Setup
@@ -696,15 +800,21 @@ final class StatusBarPopoverController: NSObject {
             return panel
         }
 
+        let initialContentSize = CGSize(width: StatusBarPopoverLayout.width, height: measuredContentHeight)
+        let initialCanvasSize = CGSize(
+            width: initialContentSize.width + ShadowInsets.horizontal * 2.0,
+            height: initialContentSize.height + ShadowInsets.bottom + ShadowInsets.top
+        )
+
         let created = StatusBarPopoverPanel(
-            contentRect: NSRect(x: 0, y: 0, width: StatusBarPopoverLayout.width, height: measuredContentHeight),
+            contentRect: NSRect(origin: .zero, size: initialCanvasSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         created.isOpaque = false
         created.backgroundColor = .clear
-        created.hasShadow = true
+        created.hasShadow = false
         created.level = .popUpMenu
         created.appearance = NSAppearance(named: .darkAqua)
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
@@ -715,6 +825,12 @@ final class StatusBarPopoverController: NSObject {
             self?.close()
         }
 
+        let canvas = StatusBarPopoverCanvasView(frame: NSRect(origin: .zero, size: initialCanvasSize))
+        let motionContainer = StatusBarPopoverMotionContainerView(
+            frame: Self.contentFrameInCanvas(contentSize: initialContentSize)
+        )
+        motionContainer.autoresizingMask = []
+
         let host = StatusBarPopoverHostingView(rootView: makeRootContainer())
         if #available(macOS 13.0, *) {
             host.sizingOptions = []
@@ -722,9 +838,15 @@ final class StatusBarPopoverController: NSObject {
         host.wantsLayer = true
         host.layer?.backgroundColor = NSColor.clear.cgColor
         host.autoresizingMask = [.width, .height]
-        host.frame = created.contentView?.bounds ?? NSRect(x: 0, y: 0, width: StatusBarPopoverLayout.width, height: measuredContentHeight)
+        host.frame = motionContainer.bounds
 
-        created.contentView = host
+        motionContainer.addSubview(host)
+        canvas.addSubview(motionContainer)
+        canvas.motionContainerView = motionContainer
+        created.contentView = canvas
+
+        self.canvasView = canvas
+        self.motionContainerView = motionContainer
         self.hostingView = host
         self.panel = created
         return created
@@ -751,7 +873,7 @@ final class StatusBarPopoverController: NSObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.isShown else { return }
                     let clickPoint = NSEvent.mouseLocation
-                    if self.lastAnchorButtonFrame.insetBy(dx: -8, dy: -4).contains(clickPoint) {
+                    if self.lastAnchorButtonFrame.insetBy(dx: 0, dy: -2).contains(clickPoint) {
                         return
                     }
                     if let buttonFrame = self.anchorButton?.window?.frame,
@@ -771,6 +893,16 @@ final class StatusBarPopoverController: NSObject {
                 MainActor.assumeIsolated {
                     guard self.isShown else { return }
                     if event.window === self.panel {
+                        if let canvasView = self.canvasView {
+                            let pointInCanvas = canvasView.convert(event.locationInWindow, from: nil)
+                            if canvasView.isPointInContentArea(pointInCanvas) {
+                                return
+                            }
+                        }
+                        self.close()
+                        return
+                    }
+                    if self.lastAnchorButtonFrame.insetBy(dx: 0, dy: -2).contains(NSEvent.mouseLocation) {
                         return
                     }
                     if let anchorButton = self.anchorButton,

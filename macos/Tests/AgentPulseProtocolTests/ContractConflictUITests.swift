@@ -233,8 +233,9 @@ final class ContractConflictUITests: XCTestCase {
         )
 
         let warningSummary = try XCTUnwrap(WaveCard.testTamperingWarningSummary(for: [finding]))
-        XCTAssertTrue(warningSummary.contains("tests/pay.test.ts:42"))
-        XCTAssertTrue(warningSummary.contains("测试断言强度降级：toBe(128.5) → toBeDefined()"))
+        XCTAssertEqual(warningSummary, "pay.test.ts · 测试断言强度降级：toBe(128.5) → toBeDefined()")
+        XCTAssertFalse(warningSummary.contains("tests/pay.test.ts"))
+        XCTAssertFalse(warningSummary.contains(":42"))
 
         let prompt = try XCTUnwrap(SilentRiskFixPromptBuilder.build(findings: [finding], waveTitle: "修复支付测试"))
         XCTAssertTrue(prompt.contains("tests/pay.test.ts:L42"))

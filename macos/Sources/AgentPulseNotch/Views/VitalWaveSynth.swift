@@ -3,8 +3,7 @@ import Foundation
 // ============================================================================
 // VitalWaveSynth — C^2 连续五次样条与心电复合波共享数学合成器
 //
-// 供灵动岛实时生命体征示波器（VigilPulseMonitorView / WaveInlinePulseMonitorView）
-// 与设置页「关于」Hero 心电扫频图谱（SettingsSchematics）共同复用，保证零重复实现。
+// 供设置页「关于」Hero 心电扫频图谱（SettingsSchematics）使用。
 // ============================================================================
 
 enum VitalWaveSynth {

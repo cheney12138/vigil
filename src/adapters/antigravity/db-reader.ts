@@ -48,8 +48,14 @@ export interface AntigravityDbReaderOptions {
   readonly onHealth?: (status: AdapterHealthStatus) => void;
 }
 
+export interface AntigravityDbReadResult {
+  readonly status: 'ok' | 'missing' | 'error';
+  readonly metas: readonly AntigravityConversationMeta[];
+}
+
 const RUNNING_STATUS = 'CASCADE_RUN_STATUS_RUNNING';
 const DEFAULT_LIMIT = 64;
+const SQLITE_BUSY_TIMEOUT_MS = 150;
 /** 数据库缺失等错误的统一空结果（调用方无需 try/catch）。 */
 const EMPTY: readonly AntigravityConversationMeta[] = [];
 
@@ -177,14 +183,14 @@ function toMeta(row: SqlRow): AntigravityConversationMeta | undefined {
 // ----------------------------------------------------------------------------
 
 /**
- * 读取 AGY 近期会话元信息（只读）。
- *
- * 任何异常（文件不存在、SQLITE_BUSY 锁表、表缺失、schema 漂移）都返回空数组，
- * 由上层决定回退策略。调用方不需要 try/catch。
+ * 读取 AGY 近期会话元信息（只读），同时区分：
+ * - `ok`：数据库存在且查询成功（`metas` 为空代表库健康但无未杀会话，上层不应扫盘复活）；
+ * - `missing`：数据库文件不存在（上层可回退到 brain 目录扫描）；
+ * - `error`：数据库存在但发生瞬态锁（SQLITE_BUSY）、权限或结构异常（上层应保留上次快照并重试）。
  */
-export function readAntigravityConversations(
+export function readAntigravityConversationsDetailed(
   options?: AntigravityDbReaderOptions,
-): readonly AntigravityConversationMeta[] {
+): AntigravityDbReadResult {
   const dbPath =
     options?.dbPath ?? defaultAntigravityDbPath(options?.antigravityRoot ?? defaultAntigravityRoot());
   const limit =
@@ -194,21 +200,21 @@ export function readAntigravityConversations(
 
   const probe = probeSqliteFileReadable(dbPath);
   if (probe === 'missing') {
-    return EMPTY;
+    return { status: 'missing', metas: EMPTY };
   }
   if (probe !== 'ok') {
     const classified = classifySqliteReadError(probe.error, {
       label: 'Antigravity',
-      detailHint: 'Antigravity 仍可通过 brain 目录扫描继续观测，仅状态增强退化',
+      detailHint: '将保留上次成功读取的会话快照，并在下轮轮询重试',
     });
     const health = reportAdapterHealthFailure('antigravity', classified);
     options?.onHealth?.(health);
-    return EMPTY;
+    return { status: 'error', metas: EMPTY };
   }
 
   let db: DatabaseSync | undefined;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: SQLITE_BUSY_TIMEOUT_MS });
     const tableInfo = db
       .prepare('PRAGMA table_info(conversation_summaries)')
       .all() as readonly SqlRow[];
@@ -241,16 +247,16 @@ export function readAntigravityConversations(
     }
     const health = reportAdapterHealthSuccess('antigravity');
     options?.onHealth?.(health);
-    return metas.length === 0 ? EMPTY : metas;
+    return { status: 'ok', metas: metas.length === 0 ? EMPTY : metas };
   } catch (error) {
     // 只读观测绝不能把宿主（CLI / 测试）拖崩，但必须上报结构漂移或权限异常。
     const classified = classifySqliteReadError(error, {
       label: 'Antigravity',
-      detailHint: 'Antigravity 仍可通过 brain 目录扫描继续观测，仅状态增强退化',
+      detailHint: '将保留上次成功读取的会话快照，并在下轮轮询重试',
     });
     const health = reportAdapterHealthFailure('antigravity', classified);
     options?.onHealth?.(health);
-    return EMPTY;
+    return { status: 'error', metas: EMPTY };
   } finally {
     try {
       db?.close();
@@ -258,4 +264,16 @@ export function readAntigravityConversations(
       // 关闭失败同样忽略。
     }
   }
+}
+
+/**
+ * 读取 AGY 近期会话元信息（只读）。
+ *
+ * 任何异常（文件不存在、SQLITE_BUSY 锁表、表缺失、schema 漂移）都返回空数组，
+ * 调用方不需要 try/catch。需要区分缺失/错误/健康空库时请用 `readAntigravityConversationsDetailed`。
+ */
+export function readAntigravityConversations(
+  options?: AntigravityDbReaderOptions,
+): readonly AntigravityConversationMeta[] {
+  return readAntigravityConversationsDetailed(options).metas;
 }

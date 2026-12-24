@@ -46,6 +46,9 @@ import {
   type LlmConfigSnapshot,
   type LlmConfigTestRequest,
   type LlmConnectivityTestResult,
+  type LocalHookMutationAction,
+  type LocalHookMutationResult,
+  type LocalHooksSnapshot,
   type ManagedAgentSourceId,
   type ManagedArtifactCategory,
   type ManagedArtifactsSnapshot,
@@ -855,6 +858,59 @@ export interface PolicyRuleMutationResult {
   readonly error?: string;
 }
 
+export interface BtwEphemeralTurnDto {
+  readonly question: string;
+  readonly answer: string;
+  readonly createdAt: number;
+  readonly modelLabel?: string;
+}
+
+export type BtwAskErrorCodeDto =
+  | 'no_credentials'
+  | 'llm_disabled_by_policy'
+  | 'rate_limited'
+  | 'timeout'
+  | 'cancelled'
+  | 'network_error'
+  | 'auth_failed'
+  | 'quota_or_upstream'
+  | 'wave_not_found'
+  | 'empty_question';
+
+export interface BtwAskUsageDto {
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly cacheHitTokens?: number;
+}
+
+export interface BtwAskChunkPayload {
+  readonly requestId: string;
+  readonly waveId: string;
+  readonly seq: number;
+  readonly delta: string;
+}
+
+export interface BtwAskResultPayload {
+  readonly requestId: string;
+  readonly waveId: string;
+  readonly ok: boolean;
+  readonly answer?: string;
+  readonly channel?: 'http_direct' | 'copy_fallback';
+  readonly modelLabel?: string;
+  readonly source?: string;
+  readonly latencyMs?: number;
+  readonly usage?: BtwAskUsageDto;
+  readonly errorCode?: BtwAskErrorCodeDto;
+  readonly userMessage?: string;
+  readonly fallbackPrompt?: string;
+  readonly redactedCount?: number;
+}
+
+export interface BtwAskResponder {
+  emitChunk(chunk: BtwAskChunkPayload): void;
+  emitResult(result: BtwAskResultPayload): void;
+}
+
 export type IpcClientMessage =
   | { readonly type: 'subscribe' }
   | { readonly type: 'get_snapshot' }
@@ -988,6 +1044,7 @@ export type IpcClientMessage =
       readonly action: 'deny' | 'confirm' | 'allow';
       readonly reason: string;
       readonly enabled?: boolean;
+      readonly excludeProjects?: readonly string[];
     }
   | {
       readonly type: 'policy_rule_delete';
@@ -1008,6 +1065,7 @@ export type IpcClientMessage =
       readonly reason: string;
       readonly fixHint?: string;
       readonly enabled?: boolean;
+      readonly excludeProjects?: readonly string[];
     }
   | {
       readonly type: 'policy_code_rule_delete';
@@ -1025,6 +1083,7 @@ export type IpcClientMessage =
       readonly label: string;
       readonly verifyHint: string;
       readonly enabled?: boolean;
+      readonly excludeProjects?: readonly string[];
     }
   | {
       readonly type: 'policy_delivery_contract_delete';
@@ -1177,6 +1236,28 @@ export type IpcClientMessage =
       readonly note?: string;
     }
   | {
+      readonly type: 'checklist_waive';
+      readonly requestId?: string;
+      readonly sessionId: string;
+      readonly waveId?: string;
+      readonly itemIds?: readonly string[];
+      readonly waiveAll?: boolean;
+      readonly note?: string;
+    }
+  | {
+      readonly type: 'btw_ask';
+      readonly requestId: string;
+      readonly waveId: string;
+      readonly sessionId: string;
+      readonly question: string;
+      readonly history?: readonly BtwEphemeralTurnDto[];
+    }
+  | {
+      readonly type: 'btw_ask_cancel';
+      readonly requestId: string;
+      readonly waveId?: string;
+    }
+  | {
       readonly type: 'immune_audit_summary';
       readonly requestId?: string;
       readonly sinceDays?: number;
@@ -1264,6 +1345,14 @@ export type IpcClientMessage =
       readonly type: 'otlp_tool_control';
       readonly toolId: OtlpToolId;
       readonly action: OtlpToolControlAction;
+    }
+  | {
+      readonly type: 'local_hooks_refresh';
+    }
+  | {
+      readonly type: 'local_hooks_mutate';
+      readonly hookId: string;
+      readonly action: LocalHookMutationAction;
     };
 
 export type IpcServerMessage =
@@ -1322,6 +1411,7 @@ export type IpcServerMessage =
       readonly assetCandidates: readonly AssetCandidate[];
       readonly lastDecision?: AssetDecisionResult;
       readonly rejectedCandidates?: readonly RejectedAtomRecord[];
+      readonly totalRejectedCount?: number;
       readonly distillPolicy?: DistillPolicyConfig;
       readonly migrationNotice?: UpgradeMigrationNotice;
       readonly legacyAuditFindings?: readonly LegacyAssetAuditFinding[];
@@ -1495,6 +1585,21 @@ export type IpcServerMessage =
       readonly ts: number;
     }
   | {
+      readonly type: 'checklist_waive_result';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly sessionId: string;
+      readonly waivedCount: number;
+      readonly message: string;
+      readonly ts: number;
+    }
+  | ({
+      readonly type: 'btw_ask_chunk';
+    } & BtwAskChunkPayload)
+  | ({
+      readonly type: 'btw_ask_result';
+    } & BtwAskResultPayload)
+  | {
       readonly type: 'immune_audit_summary_result';
       readonly requestId?: string;
       readonly ok: boolean;
@@ -1561,6 +1666,16 @@ export type IpcServerMessage =
   | {
       readonly type: 'otlp_receiver_status';
       readonly status: OtlpReceiverStatus;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'local_hooks_update';
+      readonly snapshot: LocalHooksSnapshot;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'local_hooks_mutate_result';
+      readonly result: LocalHookMutationResult;
       readonly ts: number;
     };
 
@@ -1826,6 +1941,7 @@ export interface IpcServerHandlers {
     readonly action: 'deny' | 'confirm' | 'allow';
     readonly reason: string;
     readonly enabled?: boolean;
+    readonly excludeProjects?: readonly string[];
   }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
   readonly onPolicyRuleDelete?: (payload: {
     readonly filePath: string;
@@ -1844,6 +1960,7 @@ export interface IpcServerHandlers {
     readonly reason: string;
     readonly fixHint?: string;
     readonly enabled?: boolean;
+    readonly excludeProjects?: readonly string[];
   }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
   readonly onPolicyCodeRuleDelete?: (payload: {
     readonly filePath: string;
@@ -1859,6 +1976,7 @@ export interface IpcServerHandlers {
     readonly label: string;
     readonly verifyHint: string;
     readonly enabled?: boolean;
+    readonly excludeProjects?: readonly string[];
   }) => PolicyRuleMutationResult | Promise<PolicyRuleMutationResult>;
   readonly onPolicyDeliveryContractDelete?: (payload: {
     readonly filePath: string;
@@ -2050,6 +2168,29 @@ export interface IpcServerHandlers {
   }) =>
     | Promise<{ readonly ok: boolean; readonly message: string }>
     | { readonly ok: boolean; readonly message: string };
+  readonly onChecklistWaive?: (req: {
+    readonly sessionId: string;
+    readonly waveId?: string;
+    readonly itemIds?: readonly string[];
+    readonly waiveAll?: boolean;
+    readonly note?: string;
+  }) =>
+    | Promise<{ readonly ok: boolean; readonly waivedCount: number; readonly message: string }>
+    | { readonly ok: boolean; readonly waivedCount: number; readonly message: string };
+  readonly onBtwAsk?: (
+    req: {
+      readonly requestId: string;
+      readonly waveId: string;
+      readonly sessionId: string;
+      readonly question: string;
+      readonly history?: readonly BtwEphemeralTurnDto[];
+    },
+    responder: BtwAskResponder,
+  ) => void;
+  readonly onBtwAskCancel?: (req: {
+    readonly requestId: string;
+    readonly waveId?: string;
+  }) => void;
   readonly onImmuneAuditSummary?: (req: {
     readonly sinceDays?: number;
   }) => Promise<ImmuneAuditSummarySnapshot> | ImmuneAuditSummarySnapshot;
@@ -2124,6 +2265,12 @@ export interface IpcServerHandlers {
   readonly onOtlpToolControl?: (
     req: OtlpToolControlRequest,
   ) => Promise<OtlpReceiverStatus> | OtlpReceiverStatus;
+  readonly getLocalHooksSnapshot?: () => LocalHooksSnapshot | undefined;
+  readonly onLocalHooksRefresh?: () => Promise<LocalHooksSnapshot> | LocalHooksSnapshot;
+  readonly onLocalHooksMutate?: (req: {
+    readonly hookId: string;
+    readonly action: LocalHookMutationAction;
+  }) => Promise<LocalHookMutationResult> | LocalHookMutationResult;
 }
 
 export type HygieneSnoozeMode = 'session' | 'false_positive' | 'cooldown' | 'clear';

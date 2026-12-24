@@ -1058,15 +1058,19 @@ final class AgentMascotRoutingTests: XCTestCase {
         let multiLine = WaveCard.headerMascotMetrics(hasSecondaryHeaderContent: true)
         let singleLine = WaveCard.headerMascotMetrics(hasSecondaryHeaderContent: false)
 
-        // 1. 严格 4pt/8pt 网格与右侧正文轴线锁死在 x = 64pt
+        // 1. 严格 4pt/8pt 网格与右侧正文轴线锁死在 x = 64pt；单双行统一 48pt 视觉尺寸
         XCTAssertEqual(multiLine.layoutWidth, 40)
-        XCTAssertEqual(multiLine.layoutHeight, 44)
-        XCTAssertEqual(multiLine.visualSize, 56)
+        XCTAssertEqual(multiLine.layoutHeight, 40)
+        XCTAssertEqual(multiLine.visualSize, 48)
+        XCTAssertEqual(multiLine.opticalOffsetX, -4)
+        XCTAssertEqual(multiLine.opticalOffsetY, -2)
         XCTAssertEqual(cardPaddingX + multiLine.layoutWidth + headerSpacing, rightColumnAxis)
 
         XCTAssertEqual(singleLine.layoutWidth, 40)
         XCTAssertEqual(singleLine.layoutHeight, 36)
         XCTAssertEqual(singleLine.visualSize, 48)
+        XCTAssertEqual(singleLine.opticalOffsetX, -4)
+        XCTAssertEqual(singleLine.opticalOffsetY, -2)
         XCTAssertEqual(cardPaddingX + singleLine.layoutWidth + headerSpacing, rightColumnAxis)
 
         // 2. 视觉尺寸解耦放大，但布局盒绝不撑高头部

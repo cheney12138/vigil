@@ -437,6 +437,9 @@ export class ClaudeCodeSessionParser {
           readonly lineNo: number;
           readonly ts: number;
           readonly steps: readonly PlanStepItem[];
+          readonly stepIds?: readonly string[];
+          readonly sourceTool?: string;
+          readonly deletedStepIds?: readonly string[];
         }
       | {
           readonly kind: 'action_started';
@@ -538,6 +541,9 @@ export class ClaudeCodeSessionParser {
             parentId: this.previousFactId,
             ts: item.ts,
             steps: [...item.steps],
+            ...(item.stepIds === undefined ? {} : { stepIds: [...item.stepIds] }),
+            ...(item.sourceTool === undefined ? {} : { sourceTool: item.sourceTool }),
+            ...(item.deletedStepIds === undefined ? {} : { deletedStepIds: [...item.deletedStepIds] }),
           });
         } else {
           pushFact({
@@ -896,6 +902,7 @@ export class ClaudeCodeSessionParser {
                     lineNo,
                     ts,
                     steps,
+                    sourceTool: tool,
                   });
                 }
                 continue;
@@ -920,13 +927,15 @@ export class ClaudeCodeSessionParser {
                     status: mapTodoStatus(asString(input['status'])),
                   });
                   this.pendingTaskCreateIds.set(callId, taskId);
-                  const steps = this.snapshotTaskSteps();
-                  if (steps.length > 0) {
+                  const snap = this.snapshotTaskStepsWithIds();
+                  if (snap.steps.length > 0) {
                     lineQueuedTools.push({
                       kind: 'plan_updated',
                       lineNo,
                       ts,
-                      steps,
+                      steps: snap.steps,
+                      stepIds: snap.stepIds,
+                      sourceTool: tool,
                     });
                   }
                 }
@@ -942,8 +951,10 @@ export class ClaudeCodeSessionParser {
                     : nonEmptyString(asString(rawTaskId));
                 const rawStatus = nonEmptyString(asString(input['status']))?.toLowerCase();
                 if (taskId !== undefined) {
+                  let deletedStepIds: string[] | undefined;
                   if (rawStatus === 'deleted') {
                     this.tasksMap.delete(taskId);
+                    deletedStepIds = [taskId];
                   } else {
                     const existing = this.tasksMap.get(taskId);
                     const newTitle =
@@ -967,13 +978,16 @@ export class ClaudeCodeSessionParser {
                       });
                     }
                   }
-                  const steps = this.snapshotTaskSteps();
-                  if (steps.length > 0 || rawStatus === 'deleted') {
+                  const snap = this.snapshotTaskStepsWithIds();
+                  if (snap.steps.length > 0 || rawStatus === 'deleted') {
                     lineQueuedTools.push({
                       kind: 'plan_updated',
                       lineNo,
                       ts,
-                      steps,
+                      steps: snap.steps,
+                      stepIds: snap.stepIds,
+                      sourceTool: tool,
+                      ...(deletedStepIds === undefined ? {} : { deletedStepIds }),
                     });
                   }
                 }
@@ -1124,13 +1138,15 @@ export class ClaudeCodeSessionParser {
     return { events, warnings };
   }
 
-  private snapshotTaskSteps(): PlanStepItem[] {
+  private snapshotTaskStepsWithIds(): { steps: PlanStepItem[]; stepIds: string[] } {
     const steps: PlanStepItem[] = [];
-    for (const item of this.tasksMap.values()) {
+    const stepIds: string[] = [];
+    for (const [id, item] of this.tasksMap.entries()) {
       if (steps.length >= MAX_PLAN_STEPS) break;
       steps.push({ title: item.title, status: item.status });
+      stepIds.push(id);
     }
-    return steps;
+    return { steps, stepIds };
   }
 
   private uniqueId(base: string): string {

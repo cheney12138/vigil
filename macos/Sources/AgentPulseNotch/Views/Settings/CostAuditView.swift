@@ -10,18 +10,6 @@ import SwiftUI
 // 4. 所有动效响应 `@Environment(\.accessibilityReduceMotion)`，所有交互控件 `.focusable(false).focusEffectDisabled()`。
 // ============================================================================
 
-private enum CostAuditSubView: String, CaseIterable, Hashable {
-    case consumption
-    case sessionHygieneAudit
-
-    var title: String {
-        switch self {
-        case .consumption: return "消耗分析"
-        case .sessionHygieneAudit: return "会话清理与重开记录"
-        }
-    }
-}
-
 private enum CostAuditSortMode: String, CaseIterable, Hashable {
     case wasteFirst
     case totalFirst
@@ -64,7 +52,6 @@ struct CostAuditView: View {
     var externalSelectedDays: Int? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var selectedSubView: CostAuditSubView = .consumption
     @State private var selectedDays: Int = 7
 
     private var effectiveSelectedDays: Int {
@@ -76,6 +63,7 @@ struct CostAuditView: View {
     @State private var expandedTaskIds: Set<String> = []
     @State private var expandedDevDetailsTaskIds: Set<String> = []
     @State private var isHistoryDetailsExpanded: Bool = false
+    @State private var visibleTaskLimit: Int = 10
 
     private static let dayOptions: [Int] = [7, 14, 30]
 
@@ -88,7 +76,7 @@ struct CostAuditView: View {
         case enablePlaybook(playbookId: String, buttonTitle: String)
         /// 关联效率约定已启用：静默标注已配置。
         case playbookActive(badgeTitle: String)
-        /// 去经验提取。
+        /// 前往「待审建议」查看或确认。
         case distillAsset
         case none
     }
@@ -301,9 +289,19 @@ struct CostAuditView: View {
         let cacheHitPct: Int? = totalInput > 0
             ? Int((Double(snap.totals.cacheRead) / Double(totalInput) * 100).rounded())
             : nil
-        let rawCliffTokens = snap.behaviorInsights.first(where: { $0.kind == "cache_cliff" })?.estimatedSaveableBurnTokens ?? 0
+        let rawCliffTokens: Int
+        if let exactCliff = snap.totals.cacheCliffBurnTokens {
+            rawCliffTokens = exactCliff
+        } else {
+            rawCliffTokens = snap.behaviorInsights.first(where: { $0.kind == "cache_cliff" })?.estimatedSaveableBurnTokens ?? 0
+        }
         let cacheCliffTokens = min(snap.totals.estimatedWastedBurnTokens, max(0, rawCliffTokens))
-        let actionableWasteTokens = max(0, snap.totals.estimatedWastedBurnTokens - cacheCliffTokens)
+        let actionableWasteTokens: Int
+        if let exactActionable = snap.totals.actionableWastedBurnTokens {
+            actionableWasteTokens = max(0, exactActionable)
+        } else {
+            actionableWasteTokens = max(0, snap.totals.estimatedWastedBurnTokens - cacheCliffTokens)
+        }
         return ResolvedPanoramaMetrics(
             inputTokens: snap.totals.burnInput,
             outputTokens: snap.totals.burnOutput,
@@ -330,6 +328,12 @@ struct CostAuditView: View {
         for task in tasks {
             let taskWaste = max(0, task.estimatedWastedBurnTokens)
             guard taskWaste > 0 else { continue }
+            if let exactActionable = task.actionableWastedBurnTokens,
+               let exactCliff = task.cacheCliffBurnTokens {
+                totalTaskCliff += max(0, exactCliff)
+                totalTaskNonCliff += max(0, exactActionable)
+                continue
+            }
             let cliffFindings = task.findings
                 .filter { $0.kind == "cache_cliff" }
                 .reduce(0) { $0 + max(0, $1.wastedBurnTokens) }
@@ -347,48 +351,45 @@ struct CostAuditView: View {
     }
 
     var body: some View {
+        let metrics = panoramaMetrics
         VStack(alignment: .leading, spacing: 0) {
             if showPageHeader {
                 SettingsPageHeader(title: "省时防浪费")
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                if !embedInWorkshop {
-                    topToolbarSection
-                } else if snapshot?.status == .error {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(VigilSettingsTypography.controlStrong)
-                            .foregroundStyle(PulsePalette.amber)
-                        Text(sanitizeJargon(snapshot?.errorMessage ?? "近期记录统计未完成，请稍后重试。"))
-                            .font(VigilSettingsTypography.body)
-                            .foregroundStyle(PulsePalette.amber.opacity(0.95))
-                            .fixedSize(horizontal: false, vertical: true)
+                if embedInWorkshop {
+                    if snapshot?.status == .error {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(VigilSettingsTypography.controlStrong)
+                                .foregroundStyle(PulsePalette.amber)
+                            Text(sanitizeJargon(snapshot?.errorMessage ?? "近期记录统计未完成，请稍后重试。"))
+                                .font(VigilSettingsTypography.body)
+                                .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.top, 12)
                     }
-                    .padding(.top, 12)
+                } else {
+                    topToolbarSection
                 }
 
-                if embedInWorkshop || selectedSubView == .consumption {
-                    scorecardSection
-                }
+                scorecardSection(metrics: metrics)
             }
             .settingsTourAnchor(.costControls)
 
-            if embedInWorkshop || selectedSubView == .consumption {
-                if !scorecard.recentHits.isEmpty {
-                    VigilCollapsibleSection(
-                        "最近拦截记录",
-                        summary: "\(scorecard.recentHits.count) 条记录",
-                        topPadding: 10
-                    ) {
-                        recentHitsList(Array(scorecard.recentHits.prefix(5)))
-                    }
+            if !scorecard.recentHits.isEmpty {
+                VigilCollapsibleSection(
+                    "最近拦截记录",
+                    summary: "\(scorecard.recentHits.count) 条记录",
+                    topPadding: 10
+                ) {
+                    recentHitsList(Array(scorecard.recentHits.prefix(5)))
                 }
-
-                historyDetailsSection
-            } else {
-                SessionHygieneAuditView(store: store, showHeaderControls: false)
             }
+
+            historyDetailsSection(metrics: metrics)
         }
         .onAppear {
             if store.isConnected && (store.costAudit == nil || store.costAudit?.status == .idle) {
@@ -404,95 +405,65 @@ struct CostAuditView: View {
                 selectedAgentFilter = nil
             }
         }
+        .onChange(of: selectedAgentFilter) { _, _ in
+            visibleTaskLimit = 10
+        }
+        .onChange(of: activeInsightFilter) { _, _ in
+            visibleTaskLimit = 10
+        }
+        .onChange(of: effectiveSelectedDays) { _, _ in
+            visibleTaskLimit = 10
+        }
     }
 
-    // MARK: - 顶部合并栏（子 Tab + 时间窗 + 刷新同行）
+    // MARK: - 独立挂载时的轻量时间窗工具条
 
     private var topToolbarSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
-                VigilSegmentedPicker(
-                    options: CostAuditSubView.allCases,
-                    selection: selectedSubView,
-                    titleForOption: \.title,
-                    expands: false
-                ) { subView in
-                    selectedSubView = subView
-                }
-
                 Spacer(minLength: 8)
 
-                switch selectedSubView {
-                case .consumption:
-                    if isAnalyzing {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("统计中…")
-                                .font(VigilSettingsTypography.captionMedium)
-                                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        }
-                    } else if let updatedAt = snapshot?.updatedAt, updatedAt > 0 {
-                        Text("更新于 \(formattedTime(updatedAt))")
-                            .font(VigilSettingsTypography.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .lineLimit(1)
+                if isAnalyzing {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("统计中…")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
                     }
-
-                    VigilSegmentedPicker(
-                        options: Self.dayOptions,
-                        selection: selectedDays,
-                        titleForOption: { "\($0) 天" },
-                        expands: false
-                    ) { days in
-                        guard selectedDays != days else { return }
-                        selectedDays = days
-                        store.refreshCostAudit(days: days, sync: false)
-                    }
-
-                    VigilActionButton(
-                        title: isAnalyzing ? "统计中…" : "刷新",
-                        icon: isAnalyzing ? "hourglass" : "arrow.clockwise",
-                        tone: .neutral,
-                        compact: true
-                    ) {
-                        store.refreshCostAudit(days: selectedDays, sync: true)
-                    }
-                    .disabled(isAnalyzing)
-                    .opacity(isAnalyzing ? 0.65 : 1.0)
-                    .help("刷新近 \(selectedDays) 天防浪费与消耗统计")
-
-                case .sessionHygieneAudit:
-                    VigilSettingsInfoTipButton(
-                        text: "按会话追踪每次上下文压缩与开新窗建议的实际效果，校准提醒阈值并识别误报。"
-                    )
-
-                    VigilSegmentedPicker(
-                        options: SessionHygieneAuditView.windowOptions,
-                        selection: store.hygieneSessionAuditWindowDays,
-                        titleForOption: { "\($0) 天" },
-                        expands: false
-                    ) { days in
-                        guard store.hygieneSessionAuditWindowDays != days || store.hygieneSessionAudit == nil else { return }
-                        store.refreshHygieneSessionAudit(sinceDays: days)
-                    }
-
-                    VigilActionButton(
-                        title: store.isHygieneSessionAuditLoading ? "刷新中…" : "刷新",
-                        icon: store.isHygieneSessionAuditLoading ? "hourglass" : "arrow.clockwise",
-                        tone: .neutral,
-                        compact: true
-                    ) {
-                        store.refreshHygieneSessionAudit(sinceDays: store.hygieneSessionAuditWindowDays)
-                    }
-                    .disabled(store.isHygieneSessionAuditLoading)
-                    .opacity(store.isHygieneSessionAuditLoading ? 0.65 : 1.0)
-                    .help("刷新近 \(store.hygieneSessionAuditWindowDays) 天会话清理与重开记录")
+                } else if let updatedAt = snapshot?.updatedAt, updatedAt > 0 {
+                    Text("更新于 \(formattedTime(updatedAt))")
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
                 }
+
+                VigilSegmentedPicker(
+                    options: Self.dayOptions,
+                    selection: selectedDays,
+                    titleForOption: { "\($0) 天" },
+                    expands: false
+                ) { days in
+                    guard selectedDays != days else { return }
+                    selectedDays = days
+                    store.refreshCostAudit(days: days, sync: false)
+                }
+
+                VigilActionButton(
+                    title: isAnalyzing ? "统计中…" : "刷新",
+                    icon: isAnalyzing ? "hourglass" : "arrow.clockwise",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    store.refreshCostAudit(days: selectedDays, sync: true)
+                }
+                .disabled(isAnalyzing)
+                .opacity(isAnalyzing ? 0.65 : 1.0)
+                .help("刷新近 \(selectedDays) 天防浪费与消耗统计")
             }
 
-            if selectedSubView == .consumption, snapshot?.status == .error {
+            if snapshot?.status == .error {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(VigilSettingsTypography.controlStrong)
@@ -625,17 +596,18 @@ struct CostAuditView: View {
         let contextColumn: ScorecardColumnModel = {
             if let ablation {
                 if ablation.archivedCount > 0 {
-                    let sub = ablation.zombieCount > 0
-                        ? "仍有 \(ablation.zombieCount) 项闲置可清理"
+                    let hasRemaining = ablation.zombieCount > 0
+                    let sub = hasRemaining
+                        ? "仍有 \(ablation.zombieCount) 份闲置可清理"
                         : "常驻 \(VigilSettingsFormat.tokens(ablation.totalAlwaysInPromptTokens))"
                     return ScorecardColumnModel(
                         title: "常驻上下文瘦身",
-                        value: "已归档 \(ablation.archivedCount) 项",
-                        tone: .positive,
+                        value: "已归档 \(ablation.archivedCount) 份",
+                        tone: hasRemaining ? .warning : .positive,
                         badgeTitle: nil,
                         badgeTone: nil,
                         subtitle: sub,
-                        tooltip: "统计常驻系统提示词中的规则与技能体积，以及可归档清理的闲置项"
+                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「本机冗余清理」"
                     )
                 }
                 if ablation.zombieCount > 0 {
@@ -645,8 +617,8 @@ struct CostAuditView: View {
                         tone: .warning,
                         badgeTitle: nil,
                         badgeTone: nil,
-                        subtitle: "发现 \(ablation.zombieCount) 项闲置规则/技能",
-                        tooltip: "统计常驻系统提示词中的规则与技能体积，以及可归档清理的闲置项"
+                        subtitle: "发现 \(ablation.zombieCount) 份闲置文件",
+                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「本机冗余清理」"
                     )
                 }
                 return ScorecardColumnModel(
@@ -677,8 +649,7 @@ struct CostAuditView: View {
         )
     }
 
-    private var scorecardSection: some View {
-        let metrics = panoramaMetrics
+    private func scorecardSection(metrics: ResolvedPanoramaMetrics) -> some View {
         let presentation = Self.resolveScorecardPresentation(
             scorecard: scorecard,
             cacheHitPct: metrics.cacheHitPct,
@@ -707,19 +678,31 @@ struct CostAuditView: View {
                     valueTint: presentation.cacheReuse.tone.color,
                     badge: presentation.cacheReuse.badgeTitle.map { ($0, (presentation.cacheReuse.badgeTone ?? .positive).color) },
                     subtitle: presentation.cacheReuse.subtitle,
-                    tooltip: presentation.cacheReuse.tooltip
+                    tooltip: presentation.cacheReuse.tooltip,
+                    badgeAction: scorecard.coldCacheHandoffCount > 0
+                        ? { navigation.selectWorkshopSubtab(.hygieneAudit) }
+                        : nil
                 )
 
                 verticalDivider
 
-                metricColumn(
-                    title: presentation.contextSlimming.title,
-                    value: presentation.contextSlimming.value,
-                    valueTint: presentation.contextSlimming.tone.color,
-                    badge: nil,
-                    subtitle: presentation.contextSlimming.subtitle,
-                    tooltip: presentation.contextSlimming.tooltip
-                )
+                Button {
+                    navigation.openRulesCleanup(filter: .unused)
+                } label: {
+                    metricColumn(
+                        title: presentation.contextSlimming.title,
+                        value: presentation.contextSlimming.value,
+                        valueTint: presentation.contextSlimming.tone.color,
+                        badge: nil,
+                        subtitle: presentation.contextSlimming.subtitle,
+                        tooltip: presentation.contextSlimming.tooltip
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .help("前往「省时与规则清理 → 本机清理」查看闲置文件")
             }
             .padding(.vertical, 12)
         }
@@ -774,8 +757,7 @@ struct CostAuditView: View {
 
     // MARK: - 区块二：历史消耗与任务明细（次级折叠参考）
 
-    private var historyDetailsSection: some View {
-        let metrics = panoramaMetrics
+    private func historyDetailsSection(metrics: ResolvedPanoramaMetrics) -> some View {
         let totalCostTokens = metrics.inputTokens + metrics.outputTokens
         let costSuffix: String = {
             guard let cost = metrics.costUsd, cost > 0 else { return "" }
@@ -954,7 +936,8 @@ struct CostAuditView: View {
         valueTint: Color,
         badge: (text: String, tint: Color)?,
         subtitle: String,
-        tooltip: String? = nil
+        tooltip: String? = nil,
+        badgeAction: (() -> Void)? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
@@ -977,8 +960,19 @@ struct CostAuditView: View {
                     .minimumScaleFactor(0.8)
 
                 if let badge {
-                    VigilSoftTag(title: badge.text, tint: badge.tint, fillOpacity: 0.14)
-                        .monospacedDigit()
+                    if let badgeAction {
+                        Button(action: badgeAction) {
+                            VigilSoftTag(title: badge.text, tint: badge.tint, fillOpacity: 0.14)
+                                .monospacedDigit()
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help("点击查看「换窗记录」明细")
+                    } else {
+                        VigilSoftTag(title: badge.text, tint: badge.tint, fillOpacity: 0.14)
+                            .monospacedDigit()
+                    }
                 }
             }
 
@@ -1160,18 +1154,33 @@ struct CostAuditView: View {
                             fillOpacity: 0.08
                         )
                     case .enableGuardrail(let title):
-                        VigilSoftTag(
+                        VigilActionButton(
                             title: title,
-                            tint: PulsePalette.emerald,
-                            fillOpacity: 0.14
-                        )
-                    case .enablePlaybook(_, let title):
-                        VigilSoftTag(
+                            icon: "shield",
+                            tone: .accent,
+                            compact: true
+                        ) {
+                            navigation.selectRulesSubtab(.autoGuards)
+                        }
+                    case .enablePlaybook(let playbookId, let title):
+                        VigilActionButton(
                             title: title,
-                            tint: PulsePalette.sky,
-                            fillOpacity: 0.14
-                        )
-                    case .distillAsset, .none:
+                            icon: "list.bullet.rectangle",
+                            tone: .neutral,
+                            compact: true
+                        ) {
+                            navigation.focusPlaybook(playbookId)
+                        }
+                    case .distillAsset:
+                        VigilActionButton(
+                            title: "去待审建议",
+                            icon: "square.stack.3d.up",
+                            tone: .neutral,
+                            compact: true
+                        ) {
+                            navigation.openRulesCleanup(filter: .pendingReview)
+                        }
+                    case .none:
                         EmptyView()
                     }
 
@@ -1318,10 +1327,36 @@ struct CostAuditView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 16)
             } else {
+                let visibleTasks = Array(tasks.prefix(visibleTaskLimit))
+                let remainingCount = max(0, tasks.count - visibleTasks.count)
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(tasks) { task in
+                    ForEach(visibleTasks) { task in
                         VigilSettingsDivider()
                         taskRow(task)
+                    }
+
+                    if remainingCount > 0 {
+                        VigilSettingsDivider()
+                        HStack(spacing: 10) {
+                            VigilActionButton(
+                                title: "展开更多任务（剩余 \(remainingCount) 个）",
+                                icon: "chevron.down",
+                                tone: .neutral,
+                                compact: true
+                            ) {
+                                visibleTaskLimit += 15
+                            }
+                            VigilGhostLinkButton(title: "全部展开", icon: nil) {
+                                visibleTaskLimit = tasks.count
+                            }
+                            Spacer(minLength: 0)
+                            Text("已显示 \(visibleTasks.count) / \(tasks.count)")
+                                .font(VigilSettingsTypography.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                     }
                 }
             }
@@ -1547,91 +1582,98 @@ struct CostAuditView: View {
                     lightHairline
                 }
 
-                DisclosureGroup(isExpanded: devDetailsExpandedBinding(for: task.taskId)) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if !topTools.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                anatomySubheader("高频且输出较大的工具")
-
-                                ForEach(topTools) { toolRow in
-                                    HStack(spacing: 10) {
-                                        Text(toolRow.tool)
-                                            .font(VigilSettingsTypography.codeMedium)
-                                            .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                                            .frame(minWidth: 110, alignment: .leading)
-                                            .lineLimit(1)
-
-                                        Text("\(toolRow.calls) 次")
-                                            .font(VigilSettingsTypography.captionMedium)
-                                            .monospacedDigit()
-                                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                            .frame(width: 52, alignment: .trailing)
-
-                                        Text("均耗 \(formatTokens(toolRow.avgBurnPerCall))")
-                                            .font(VigilSettingsTypography.caption)
-                                            .monospacedDigit()
-                                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                            .frame(width: 88, alignment: .trailing)
-
-                                        Text("输出 \(formatBytes(toolRow.totalResultBytes))")
-                                            .font(VigilSettingsTypography.caption)
-                                            .monospacedDigit()
-                                            .foregroundStyle(VigilSettingsTheme.metaText)
-
-                                        Spacer(minLength: 0)
-                                    }
-                                }
-                            }
-                        }
-
-                        if !keyTurns.isEmpty {
-                            if !topTools.isEmpty {
-                                lightHairline
-                            }
-
-                            VStack(alignment: .leading, spacing: 6) {
-                                anatomySubheader("消耗骤增的对话轮次")
-
-                                ForEach(keyTurns) { turn in
-                                    turnDetailRow(turn)
-                                }
-                            }
-                        }
-
-                        if !amplifiedCacheFindings.isEmpty {
-                            if !topTools.isEmpty || !keyTurns.isEmpty {
-                                lightHairline
-                            }
-
-                            VStack(alignment: .leading, spacing: 5) {
-                                anatomySubheader("缓存未命中详情")
-
-                                ForEach(amplifiedCacheFindings) { finding in
-                                    HStack(spacing: 8) {
-                                        Text(sanitizeJargon(finding.title))
-                                            .font(VigilSettingsTypography.captionMedium)
-                                            .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
-                                            .lineLimit(1)
-
-                                        Text("额外缓存消耗 \(formatTokens(finding.amplifiedCacheTokens))")
-                                            .font(VigilSettingsTypography.code)
-                                            .monospacedDigit()
-                                            .foregroundStyle(VigilSettingsTheme.metaText)
-
-                                        Spacer(minLength: 0)
-                                    }
-                                }
-                            }
+                VStack(alignment: .leading, spacing: 8) {
+                    VigilDisclosureLink(
+                        title: expandedDevDetailsTaskIds.contains(task.taskId) ? "收起调用明细" : "查看调用明细",
+                        isExpanded: expandedDevDetailsTaskIds.contains(task.taskId)
+                    ) {
+                        if expandedDevDetailsTaskIds.contains(task.taskId) {
+                            expandedDevDetailsTaskIds.remove(task.taskId)
+                        } else {
+                            expandedDevDetailsTaskIds.insert(task.taskId)
                         }
                     }
-                    .padding(.top, 8)
-                } label: {
-                    Text("查看调用明细")
-                        .font(VigilSettingsTypography.captionStrong)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
+
+                    if expandedDevDetailsTaskIds.contains(task.taskId) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if !topTools.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    anatomySubheader("高频且输出较大的工具")
+
+                                    ForEach(topTools) { toolRow in
+                                        HStack(spacing: 10) {
+                                            Text(toolRow.tool)
+                                                .font(VigilSettingsTypography.codeMedium)
+                                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                                .frame(minWidth: 110, alignment: .leading)
+                                                .lineLimit(1)
+
+                                            Text("\(toolRow.calls) 次")
+                                                .font(VigilSettingsTypography.captionMedium)
+                                                .monospacedDigit()
+                                                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                                .frame(width: 52, alignment: .trailing)
+
+                                            Text("均耗 \(formatTokens(toolRow.avgBurnPerCall))")
+                                                .font(VigilSettingsTypography.caption)
+                                                .monospacedDigit()
+                                                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                                .frame(width: 88, alignment: .trailing)
+
+                                            Text("输出 \(formatBytes(toolRow.totalResultBytes))")
+                                                .font(VigilSettingsTypography.caption)
+                                                .monospacedDigit()
+                                                .foregroundStyle(VigilSettingsTheme.metaText)
+
+                                            Spacer(minLength: 0)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !keyTurns.isEmpty {
+                                if !topTools.isEmpty {
+                                    lightHairline
+                                }
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    anatomySubheader("消耗骤增的对话轮次")
+
+                                    ForEach(keyTurns) { turn in
+                                        turnDetailRow(turn)
+                                    }
+                                }
+                            }
+
+                            if !amplifiedCacheFindings.isEmpty {
+                                if !topTools.isEmpty || !keyTurns.isEmpty {
+                                    lightHairline
+                                }
+
+                                VStack(alignment: .leading, spacing: 5) {
+                                    anatomySubheader("缓存未命中详情")
+
+                                    ForEach(amplifiedCacheFindings) { finding in
+                                        HStack(spacing: 8) {
+                                            Text(sanitizeJargon(finding.title))
+                                                .font(VigilSettingsTypography.captionMedium)
+                                                .foregroundStyle(VigilSettingsTheme.rowTitleMuted)
+                                                .lineLimit(1)
+
+                                            Text("额外缓存消耗 \(formatTokens(finding.amplifiedCacheTokens))")
+                                                .font(VigilSettingsTypography.code)
+                                                .monospacedDigit()
+                                                .foregroundStyle(VigilSettingsTheme.metaText)
+
+                                            Spacer(minLength: 0)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
                 }
-                .focusable(false)
-                .focusEffectDisabled()
             }
 
             if task.findings.isEmpty && task.subagents.isEmpty && !hasDeveloperDetails {
@@ -1643,19 +1685,6 @@ struct CostAuditView: View {
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
         .background(VigilSettingsTheme.insetSurface)
-    }
-
-    private func devDetailsExpandedBinding(for taskId: String) -> Binding<Bool> {
-        Binding(
-            get: { expandedDevDetailsTaskIds.contains(taskId) },
-            set: { expanded in
-                if expanded {
-                    expandedDevDetailsTaskIds.insert(taskId)
-                } else {
-                    expandedDevDetailsTaskIds.remove(taskId)
-                }
-            }
-        )
     }
 
     private func anatomySubheader(_ title: String) -> some View {
@@ -1754,12 +1783,12 @@ struct CostAuditView: View {
                 }
             case .distillAsset:
                 VigilActionButton(
-                    title: "去经验提取",
+                    title: "去待审建议",
                     icon: "square.stack.3d.up",
                     tone: .neutral,
                     compact: true
                 ) {
-                    navigation.openExperienceDistill()
+                    navigation.openRulesCleanup(filter: .pendingReview)
                 }
             case .none:
                 EmptyView()

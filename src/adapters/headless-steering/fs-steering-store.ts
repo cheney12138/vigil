@@ -29,6 +29,7 @@ export const DEFAULT_IMMUNE_RULE_MODES: ImmuneRuleModeMap = Object.freeze({
   shadow_loop_breaker: 'soft_block',
   shadow_unverified_stop: 'shadow',
   shadow_evidence_tamper: 'soft_block',
+  shadow_checklist_incomplete: 'shadow',
 });
 
 const DEFAULT_STEERING_TTL_MS = 15 * 60 * 1000;
@@ -436,6 +437,10 @@ function normalizeImmuneRuleModes(
       obj['shadow_evidence_tamper'],
       DEFAULT_IMMUNE_RULE_MODES.shadow_evidence_tamper,
     ),
+    shadow_checklist_incomplete: normalizeImmuneRuleExecutionMode(
+      obj['shadow_checklist_incomplete'],
+      DEFAULT_IMMUNE_RULE_MODES.shadow_checklist_incomplete,
+    ),
   };
 }
 
@@ -532,6 +537,13 @@ export function persistGuardConfigFieldsSync(
           : normalizeImmuneRuleExecutionMode(
               patch.immuneRuleModes.shadow_evidence_tamper,
               DEFAULT_IMMUNE_RULE_MODES.shadow_evidence_tamper,
+            ),
+      shadow_checklist_incomplete:
+        patch.immuneRuleModes.shadow_checklist_incomplete === undefined
+          ? existingModes.shadow_checklist_incomplete
+          : normalizeImmuneRuleExecutionMode(
+              patch.immuneRuleModes.shadow_checklist_incomplete,
+              DEFAULT_IMMUNE_RULE_MODES.shadow_checklist_incomplete,
             ),
     };
   }

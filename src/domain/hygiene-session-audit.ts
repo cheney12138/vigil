@@ -147,10 +147,9 @@ export function evaluateHygieneCounterfactual(
 
   if (!hasUserOrWorkAfter && nowMs - trace.timestamp >= ROLLOVER_IDLE_CONFIRM_MS) {
     return {
-      status: 'confirmed_waste',
-      outcomeCode: 'adopted_rolled_over',
+      status: 'inconclusive',
       evaluatedAt: nowMs,
-      note: '会话在提醒后结束或切换新窗（adopted_rolled_over）',
+      note: '提醒后会话静默结束，未检测到显式压缩或切窗采纳证据（idle_ended）',
     };
   }
 
@@ -548,7 +547,8 @@ export function buildSessionHygieneAuditSnapshot(
     return left.sessionId.localeCompare(right.sessionId);
   });
 
-  const decidedSessions = adoptedCount + ignoredDegradedCount + ignoredRecoveredCount;
+  const decidedSessions =
+    adoptedCount + ignoredDegradedCount + ignoredRecoveredCount + falsePositiveCount;
   const adoptionRate = decidedSessions > 0 ? adoptedCount / decidedSessions : null;
   const falsePositiveRate = totalAlerts > 0 ? totalFpEvents / totalAlerts : null;
 

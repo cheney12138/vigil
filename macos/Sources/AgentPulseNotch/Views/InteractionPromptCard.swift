@@ -334,6 +334,9 @@ private struct InteractionCardBody: View {
         .onAppear {
             axProcessTrusted = AXIsProcessTrusted()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            axProcessTrusted = AXIsProcessTrusted()
+        }
         .onChange(of: request.requestId) { _, _ in
             axProcessTrusted = AXIsProcessTrusted()
             isCommandExpanded = false
@@ -1138,104 +1141,197 @@ private struct InteractionCardBody: View {
     }
 
     private func gitChangesSummaryStrip(target: ApprovalGitDiffTarget) -> some View {
-        Button {
-            ApprovalDiffReviewWindowController.shared.show(
-                request: request,
-                target: target,
-                store: store,
-                initialSnapshot: gitDiffSnapshot
-            )
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(PulsePalette.sky)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                ApprovalDiffReviewWindowController.shared.show(
+                    request: request,
+                    target: target,
+                    store: store,
+                    initialSnapshot: gitDiffSnapshot
+                )
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: (gitDiffSnapshot?.prePushWarning != nil && gitDiffSnapshot?.files.isEmpty == true)
+                        ? "exclamationmark.triangle.fill"
+                        : "arrow.triangle.branch")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle((gitDiffSnapshot?.prePushWarning != nil && gitDiffSnapshot?.files.isEmpty == true)
+                            ? PulsePalette.amber
+                            : PulsePalette.sky)
 
-                if let snapshot = gitDiffSnapshot {
-                    if snapshot.files.isEmpty {
-                        Text("工作区暂无文本改动")
-                            .font(NotchTypography.rowSecondaryRegular)
-                            .foregroundStyle(PulsePalette.secondaryText)
-                            .lineLimit(1)
-                    } else {
-                        let prefix = target.actionKind == .push ? "即将推送" : "待提交"
-                        let fileCount = snapshot.hasTruncatedFiles ? snapshot.totalFileCount : snapshot.files.count
-                        let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
-                        let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
+                    if let snapshot = gitDiffSnapshot {
+                        if snapshot.files.isEmpty {
+                            if snapshot.prePushWarning != nil {
+                                Text("含未落盘的内联改文件脚本")
+                                    .font(NotchTypography.rowSecondaryStrong)
+                                    .foregroundStyle(PulsePalette.amber)
+                                    .lineLimit(1)
+                            } else {
+                                Text("工作区暂无文本改动")
+                                    .font(NotchTypography.rowSecondaryRegular)
+                                    .foregroundStyle(PulsePalette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                        } else {
+                            let prefix = target.actionKind == .push ? "即将推送" : "待提交"
+                            let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
+                            let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
 
-                        HStack(spacing: 5) {
-                            Text("\(prefix) \(fileCount) 个文件")
-                                .font(NotchTypography.rowSecondaryStrong)
-                                .monospacedDigit()
-                                .foregroundStyle(PulsePalette.primaryText)
+                            if snapshot.hasTruncatedFiles {
+                                HStack(spacing: 4) {
+                                    Text("\(prefix) \(snapshot.totalFileCount) 个文件（前 \(snapshot.files.count) 个")
+                                        .font(NotchTypography.rowSecondaryStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.primaryText)
+
+                                    Text("+\(added)")
+                                        .font(NotchTypography.rowSecondaryMonoStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.emerald)
+
+                                    Text("-\(removed)）")
+                                        .font(NotchTypography.rowSecondaryMonoStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.coral)
+                                }
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            } else {
+                                HStack(spacing: 5) {
+                                    Text("\(prefix) \(snapshot.files.count) 个文件")
+                                        .font(NotchTypography.rowSecondaryStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.primaryText)
+                                        .lineLimit(1)
 
-                            Text("·")
+                                    Text("·")
+                                        .font(NotchTypography.rowSecondary)
+                                        .foregroundStyle(PulsePalette.tertiaryText)
+
+                                    Text("+\(added)")
+                                        .font(NotchTypography.rowSecondaryMonoStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.emerald)
+
+                                    Text("-\(removed)")
+                                        .font(NotchTypography.rowSecondaryMonoStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.coral)
+                                }
+                                .lineLimit(1)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 5) {
+                            if isLoadingGitDiff {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
+                            Text("正在读取待提交改动…")
                                 .font(NotchTypography.rowSecondary)
-                                .foregroundStyle(PulsePalette.tertiaryText)
-
-                            Text("+\(added)")
-                                .font(NotchTypography.rowSecondaryMonoStrong)
-                                .monospacedDigit()
-                                .foregroundStyle(PulsePalette.emerald)
-
-                            Text("-\(removed)")
-                                .font(NotchTypography.rowSecondaryMonoStrong)
-                                .monospacedDigit()
-                                .foregroundStyle(PulsePalette.coral)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
                         }
-                        .lineLimit(1)
                     }
-                } else {
-                    HStack(spacing: 5) {
-                        if isLoadingGitDiff {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
-                        Text("正在读取待提交改动…")
+
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 3) {
+                        Text("审阅")
                             .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.secondaryText)
-                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
                     }
+                    .foregroundStyle(isDiffStripHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .fixedSize()
                 }
-
-                Spacer(minLength: 6)
-
-                HStack(spacing: 3) {
-                    Text("审阅")
-                        .font(NotchTypography.rowSecondary)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                }
-                .foregroundStyle(isDiffStripHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                .fixedSize()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.black.opacity(isDiffStripHovered ? 0.48 : 0.32))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(
+                            isDiffStripHovered ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
+                            lineWidth: 0.5
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.black.opacity(isDiffStripHovered ? 0.48 : 0.32))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(
-                        isDiffStripHovered ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
-                        lineWidth: 0.5
-                    )
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
+            .onHover { hovering in
+                isDiffStripHovered = hovering
+            }
+            .help("点击打开只读 Diff 审阅窗，逐文件查看改动并可直接退回修改或放行")
+            .task(id: "\(request.requestId)|\(target.repoPath)|\(target.actionKind.rawValue)") {
+                await loadGitDiffSummary(target: target)
+            }
+
+            if let warning = gitDiffSnapshot?.prePushWarning, !warning.isEmpty {
+                prePushWarningBanner(warning)
+            }
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .onHover { hovering in
-            isDiffStripHovered = hovering
+    }
+
+    private func prePushWarningBanner(_ warning: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(PulsePalette.amber)
+
+            Text(warning)
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !isAxDrivenTransport && !isOpenHostOnlyMode {
+                Button {
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        denyReasonText = ApprovalDiffReviewSession.splitStepFeedbackTemplate
+                        showDenyReasonField = true
+                    }
+                    isDenyReasonFocused = true
+                } label: {
+                    Text("退回拆步")
+                        .font(NotchTypography.microBadgeMedium)
+                        .foregroundStyle(PulsePalette.amber)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(PulsePalette.amber.opacity(0.16))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(PulsePalette.amber.opacity(0.32), lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .fixedSize()
+                .help("预填拆步意见并退回 AI，先落盘改动再推送")
+            }
         }
-        .help("点击打开只读 Diff 审阅窗，逐文件查看改动并可直接退回修改或放行")
-        .task(id: "\(request.requestId)|\(target.repoPath)|\(target.actionKind.rawValue)") {
-            await loadGitDiffSummary(target: target)
-        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(PulsePalette.amber.opacity(0.11))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(PulsePalette.amber.opacity(0.28), lineWidth: 0.5)
+        )
     }
 
     private func loadGitDiffSummary(target: ApprovalGitDiffTarget) async {

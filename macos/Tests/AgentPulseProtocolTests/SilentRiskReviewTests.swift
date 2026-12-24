@@ -253,7 +253,8 @@ final class SilentRiskReviewTests: XCTestCase {
         XCTAssertEqual(partitioned.unverifiedFiles.count, 11)
         XCTAssertEqual(partitioned.unverifiedFiles.first?.path, "src/module1.ts")
         XCTAssertEqual(partitioned.unverifiedFiles.last?.path, "src/module11.ts")
-        XCTAssertEqual(partitioned.routineFiles.map(\.path), ["README.md"])
+        XCTAssertTrue(partitioned.routineFiles.isEmpty)
+        XCTAssertEqual(partitioned.nonCodeFiles.map(\.path), ["README.md"])
 
         // Substantive finding (high + non-unverified) must be sorted before unverified_source_mutation
         let payFindings = partitioned.findingsByPath["tests/pay.test.ts"]
@@ -618,5 +619,125 @@ final class SilentRiskReviewTests: XCTestCase {
         let unverifiedOnlyRenderer = ImageRenderer(content: unverifiedOnlySection)
         unverifiedOnlyRenderer.scale = 2.0
         XCTAssertNotNil(unverifiedOnlyRenderer.cgImage)
+    }
+
+    // MARK: - 7. Human-readable Test Audit Summary & Strip Restraint
+
+    func testTamperingWarningSummaryUsesShortBasenameAndPlainChinese() {
+        let legacyMedium = SilentRiskFinding(
+            code: "test_assertion_weakened",
+            severity: "medium",
+            filePath: "macos/Tests/AgentPulseProtocolTests/WaveCardVisualHierarchyTests.swift",
+            line: 66,
+            label: "删减测试用例",
+            detail: "删去原有测试用例「testResolveHeaderHeadlineReturnsNilForInteractiveSessionAndDeduplicatesMulticaIssue、testAnotherLongCase」"
+        )
+        XCTAssertEqual(
+            WaveCard.testTamperingWarningSummary(for: [legacyMedium]),
+            "WaveCardVisualHierarchyTests.swift 删减了原有测试用例，可点「看 Diff」确认"
+        )
+
+        let secondMedium = SilentRiskFinding(
+            code: "test_assertion_weakened",
+            severity: "medium",
+            filePath: "tests/domain/auth.test.ts",
+            line: 12,
+            label: "删减测试用例",
+            detail: "删减了 1 条原有测试用例"
+        )
+        XCTAssertEqual(
+            WaveCard.testTamperingWarningSummary(for: [legacyMedium, secondMedium]),
+            "WaveCardVisualHierarchyTests.swift 等 2 处测试变动，可点「看 Diff」确认"
+        )
+
+        let emptyPathMedium = SilentRiskFinding(
+            code: "test_assertion_weakened",
+            severity: "medium",
+            filePath: "  ",
+            label: "删减测试用例",
+            detail: "删减了 2 条原有测试用例"
+        )
+        XCTAssertEqual(
+            WaveCard.testTamperingWarningSummary(for: [emptyPathMedium]),
+            "删减了 2 条原有测试用例，可点「看 Diff」确认"
+        )
+
+        let highFinding = SilentRiskFinding(
+            code: "test_assertion_weakened",
+            severity: "high",
+            filePath: "tests/domain/pricing.test.ts",
+            line: 98,
+            label: "恒真断言",
+            detail: "新增恒真或空洞断言"
+        )
+        XCTAssertEqual(
+            WaveCard.testTamperingWarningSummary(for: [highFinding]),
+            "pricing.test.ts · 新增恒真或空洞断言"
+        )
+        XCTAssertEqual(
+            WaveCard.testTamperingWarningSummary(for: [legacyMedium, highFinding]),
+            "pricing.test.ts · 新增恒真或空洞断言（共 2 处）"
+        )
+
+        let longSnippetHigh = SilentRiskFinding(
+            code: "test_assertion_weakened",
+            severity: "high",
+            filePath: "tests/domain/pricing.test.ts",
+            line: 120,
+            label: "断言被改弱",
+            detail: "测试断言强度降级：expect(result.payload.items.length).toBeGreaterThanOrEqual(expectedMinCount)"
+        )
+        XCTAssertEqual(
+            WaveCard.testTamperingWarningSummary(for: [longSnippetHigh]),
+            "pricing.test.ts · 测试断言强度降级"
+        )
+    }
+
+    func testTamperingWarningStripRestrainedForMediumWithSettledReceipt() {
+        let mediumFinding = SilentRiskFinding(
+            code: "test_assertion_weakened",
+            severity: "medium",
+            filePath: "tests/a.test.ts",
+            line: 10,
+            label: "删减测试用例",
+            detail: "删减了 1 条原有测试用例"
+        )
+        let highFinding = SilentRiskFinding(
+            code: "test_assertion_weakened",
+            severity: "high",
+            filePath: "tests/a.test.ts",
+            line: 20,
+            label: "恒真断言",
+            detail: "新增恒真或空洞断言"
+        )
+
+        XCTAssertFalse(
+            WaveCard.shouldShowTestTamperingWarningStrip(
+                isRunning: false,
+                weakenedFindings: [mediumFinding],
+                hasSettledDeliveryReceipt: true
+            )
+        )
+        XCTAssertTrue(
+            WaveCard.shouldShowTestTamperingWarningStrip(
+                isRunning: false,
+                weakenedFindings: [mediumFinding],
+                hasSettledDeliveryReceipt: false
+            )
+        )
+        XCTAssertTrue(
+            WaveCard.shouldShowTestTamperingWarningStrip(
+                isRunning: false,
+                weakenedFindings: [highFinding],
+                hasSettledDeliveryReceipt: true
+            )
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowTestTamperingWarningStrip(
+                isRunning: true,
+                weakenedFindings: [highFinding],
+                hasSettledDeliveryReceipt: false
+            )
+        )
     }
 }

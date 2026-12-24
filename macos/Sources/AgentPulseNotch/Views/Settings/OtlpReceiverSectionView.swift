@@ -80,21 +80,21 @@ enum OtlpReceiverPresentation {
 
     static func statusSummary(for status: OtlpReceiverStatus?) -> (text: String, isHealthy: Bool, isWarning: Bool) {
         guard let status else {
-            return ("正在读取本地接收器状态…", false, false)
+            return ("正在读取接收服务状态…", false, false)
         }
         switch status.state {
         case .listening:
             return ("监听中 · \(status.endpoint)", true, false)
         case .disabled:
-            return ("已停用 · 仅按需开启本机回环接收", false, false)
+            return ("已停用 · 仅按需接收本机工具状态", false, false)
         case .portConflict:
             return ("端口 \(status.port) 被占用 · 请更换端口后保存", false, true)
         case .error:
             let detail = status.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !detail.isEmpty {
-                return ("接收器异常 · \(detail)", false, true)
+                return ("接收服务异常 · \(detail)", false, true)
             }
-            return ("接收器启动异常 · 请检查端口与权限", false, true)
+            return ("接收服务启动异常 · 请检查端口与权限", false, true)
         }
     }
 
@@ -106,7 +106,7 @@ enum OtlpReceiverPresentation {
             }
             return summary
         }
-        return "等待外部 Agent 推送 · 支持 JSON / Protobuf"
+        return "等待其他 AI 工具推送 · 仅限本机访问"
     }
 
     static func integrationMetaText(for item: OtlpToolIntegrationStatus) -> String {
@@ -239,7 +239,7 @@ struct OtlpReceiverSectionView: View {
     }
 
     var body: some View {
-        VigilSettingsSection("通用协议接入（OTLP）") {
+        VigilSettingsSection("其他 AI 工具接入") {
             statusHeaderRow
 
             if effectiveEnabled {
@@ -249,6 +249,11 @@ struct OtlpReceiverSectionView: View {
                 toolIntegrationsRow
                 VigilSettingsDivider()
                 manualSnippetRow
+            }
+        }
+        .onAppear {
+            if store.otlpReceiverStatus == nil && store.isConnected {
+                store.refreshOtlpReceiverStatus()
             }
         }
         .onChange(of: store.otlpReceiverStatus?.port) { _, newPort in
@@ -269,11 +274,11 @@ struct OtlpReceiverSectionView: View {
         return HStack(alignment: .center, spacing: 16) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .center, spacing: 5) {
-                    Text("本地 OTLP/HTTP 接收器")
+                    Text("本机协议接收服务")
                         .font(VigilSettingsTypography.rowTitle)
                         .foregroundStyle(VigilSettingsTheme.rowTitle)
                     VigilSettingsInfoTipButton(
-                        text: "仅监听 127.0.0.1 本机回环端口，零云端上传。为未原生适配的 OTLP 工具（如 Qwen Code、OpenCode、Goose、CodeBuddy 等）提供安全一键接入（不污染全局 OTel 环境变量）；主力 7 工具继续走上方原生监听与 Hook 通道。"
+                        text: "仅监听 127.0.0.1 本机地址，零云端上传。为未内置原生监听的工具（如 Qwen Code、OpenCode、Goose、CodeBuddy 等）提供安全一键接入（不改动全局环境变量）；主力 7 工具继续走上方原生监听。"
                     )
                 }
 
@@ -304,7 +309,7 @@ struct OtlpReceiverSectionView: View {
 
             VigilAnimatedToggle(
                 isOn: effectiveEnabled,
-                accessibilityTitle: "本地 OTLP/HTTP 接收器",
+                accessibilityTitle: "本机协议接收服务",
                 isDisabled: store.isOtlpReceiverUpdating
             ) { enabled in
                 store.setOtlpReceiverEnabled(enabled)
@@ -398,17 +403,17 @@ struct OtlpReceiverSectionView: View {
     private var toolIntegrationsRow: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("一键接入其他 OTLP 工具")
+                Text("一键接入其他 AI 工具")
                     .font(VigilSettingsTypography.rowTitle)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
-                Text("按工具作用域安全写入（独立配置文件或命令级包装），不修改全局 OTel 变量")
+                Text("按工具独立配置或命令级包装安全接入，不改动全局环境变量")
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if visibleIntegrations.isEmpty {
-                Text("暂未在本机探测到其他已安装的 OTLP 工具")
+                Text("暂未在本机探测到其他已安装的可接入工具")
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .padding(.vertical, 2)

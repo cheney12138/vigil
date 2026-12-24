@@ -5,6 +5,11 @@ import {
   evaluateHygieneCounterfactual,
 } from '../../domain/hygiene-session-audit.js';
 import {
+  computeChecklistUnresolvedHash,
+  evaluateShadowChecklistIncomplete,
+  isChecklistLedgerStaleForTurn,
+} from '../../domain/checklist-ledger.js';
+import {
   evaluateShadowCounterfactual,
   evaluateShadowUnverifiedStop,
   recordShadowLoopOutcome,
@@ -19,6 +24,7 @@ import { evaluateTopologyShadowTraces } from '../../domain/subagent-reconciler.j
 import type {
   ActionStartedFact,
   AgentTopologyNode,
+  ChecklistLedgerState,
   Episode,
   FactEvent,
   ImmuneAuditSummarySnapshot,
@@ -660,6 +666,67 @@ export class ImmuneTraceCoordinator {
       return shadowTrace;
     } catch (error) {
       this.logError('evaluateSettledWaveShadowStop', error);
+      return null;
+    }
+  }
+
+  /**
+   * Evaluates a settled wave for `shadow_checklist_incomplete` (for hosts without
+   * a Stop Hook such as Antigravity, Copilot, DSH, WorkBuddy, or Pi fallback),
+   * deduplicated per `(waveId, unresolvedHash)`.
+   */
+  evaluateSettledWaveChecklistIncomplete(input: {
+    readonly sessionId: string;
+    readonly waveId: string;
+    readonly agent: string;
+    readonly projectKey?: string;
+    readonly ledger: ChecklistLedgerState | undefined;
+    readonly currentTurnIndex?: number;
+    readonly isUserAborted?: boolean;
+    readonly isSubagent?: boolean;
+    readonly nowMs?: number;
+  }): ImmuneTraceRecord | null {
+    try {
+      if (input.isSubagent === true || input.isUserAborted === true || input.ledger === undefined) {
+        return null;
+      }
+      const unresolvedHash = computeChecklistUnresolvedHash(input.ledger);
+      const dedupKey = `checklist:${input.waveId}:${unresolvedHash}`;
+      if (this.evaluatedWaveIds.has(dedupKey)) {
+        return null;
+      }
+      const nowMs = input.nowMs ?? this.now();
+      if (
+        isChecklistLedgerStaleForTurn(input.ledger, {
+          ...(input.currentTurnIndex === undefined
+            ? {}
+            : { currentTurnIndex: input.currentTurnIndex }),
+          referenceTsMs: nowMs,
+        })
+      ) {
+        return null;
+      }
+      const shadowTrace = evaluateShadowChecklistIncomplete({
+        sessionId: input.sessionId,
+        waveId: input.waveId,
+        agent: input.agent,
+        ...(input.projectKey === undefined ? {} : { projectKey: input.projectKey }),
+        ledger: input.ledger,
+        ...(input.currentTurnIndex === undefined
+          ? {}
+          : { currentTurnIndex: input.currentTurnIndex }),
+        isUserAborted: false,
+        nowMs,
+      });
+      if (shadowTrace === null) {
+        return null;
+      }
+      this.markSeen(this.evaluatedWaveIds, dedupKey);
+      this.markSeen(this.recordedTraceIds, shadowTrace.traceId);
+      this.safeRecord(shadowTrace);
+      return shadowTrace;
+    } catch (error) {
+      this.logError('evaluateSettledWaveChecklistIncomplete', error);
       return null;
     }
   }

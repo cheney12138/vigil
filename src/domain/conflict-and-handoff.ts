@@ -1,4 +1,5 @@
 import { getExternalTaskProviderAgentLabel } from './external-task.js';
+import { classifyFilePath } from './file-classifier.js';
 import { isExemptDocOrConfigPath } from './quality-guard.js';
 import type {
   FileChangeSummary,
@@ -91,7 +92,7 @@ function normalizeParticipantFile(
   if (norm.length === 0 || norm === '.') {
     return undefined;
   }
-  if (isExemptDocOrConfigPath(norm)) {
+  if (!classifyFilePath(norm).participatesInConflict) {
     return undefined;
   }
 
@@ -115,7 +116,7 @@ function normalizeParticipantFile(
   if (norm.length === 0 || norm === '.') {
     return undefined;
   }
-  if (isExemptDocOrConfigPath(norm)) {
+  if (!classifyFilePath(norm).participatesInConflict) {
     return undefined;
   }
 
@@ -656,6 +657,14 @@ function resolveHandoffStatusLabel(wave: WorkWave): string {
   }
   if (verdict === 'unverified_mutation') {
     return '⚠️ 改动后未跑测试';
+  }
+  if (verdict === 'read_only') {
+    const hasNonCodeChanges =
+      (wave.deliveryReceipt?.mutatedNonCodeFiles ?? 0) > 0 ||
+      (wave.codeChanges?.length ?? 0) > 0;
+    return hasNonCodeChanges
+      ? '📄 仅数据/文档改动（无需编译验证）'
+      : '✅ 只读调研完成';
   }
   if (wave.health === 'alert' || wave.evidenceLevel === 'failing_loop') {
     return '❌ 结束（测试未通过）';

@@ -103,7 +103,7 @@ export class FsContextAblationAdapter implements ContextAblationPort {
         : DEFAULT_CACHE_TTL_MS;
   }
 
-  private invalidateCache(): void {
+  invalidateCache(): void {
     this.cachedScan = undefined;
     this.inFlightScans.clear();
     this.scanEpoch += 1;

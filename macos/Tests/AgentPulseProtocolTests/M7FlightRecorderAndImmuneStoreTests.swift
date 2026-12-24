@@ -204,11 +204,13 @@ final class M7FlightRecorderAndImmuneStoreTests: XCTestCase {
         XCTAssertEqual(modeMap.shadowLoopBreaker, .softBlock)
         XCTAssertEqual(modeMap.shadowUnverifiedStop, .shadow)
         XCTAssertEqual(modeMap.shadowEvidenceTamper, .softBlock)
+        XCTAssertEqual(modeMap.shadowChecklistIncomplete, .shadow)
         XCTAssertEqual(modeMap[.shadowLoopBreaker], .softBlock)
         XCTAssertEqual(modeMap.toWireDictionary(), [
             "shadow_loop_breaker": "soft_block",
             "shadow_unverified_stop": "shadow",
             "shadow_evidence_tamper": "soft_block",
+            "shadow_checklist_incomplete": "shadow",
         ])
 
         let auditJson = """

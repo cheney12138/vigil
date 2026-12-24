@@ -114,6 +114,350 @@ public enum AutoRetryLimitPreset: Int, CaseIterable, Equatable, Sendable {
     public var title: String { "\(rawValue) 次" }
 }
 
+/// 自动重试触发时的执行路径（前台直点 / 后台切会话代点）。
+public enum AutoRetryExecutionPath: String, Codable, Equatable, Sendable {
+    case foreground
+    case background
+
+    public var shortLabel: String {
+        switch self {
+        case .foreground: return "前台"
+        case .background: return "后台"
+        }
+    }
+}
+
+/// 自动重试审计记录状态。
+public enum AutoRetryAuditOutcome: String, Codable, Equatable, Sendable {
+    case triggered
+    case recovered
+    case exhausted
+
+    public var label: String {
+        switch self {
+        case .triggered: return "已重试"
+        case .recovered: return "已恢复"
+        case .exhausted: return "达上限"
+        }
+    }
+}
+
+/// 单次异常自动重试审计明细条目。
+public struct AutoRetryAuditEntry: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let timestampMs: Double
+    public let sessionId: String?
+    public let projectName: String
+    public let attempt: Int
+    public let maxAttempts: Int
+    public let path: AutoRetryExecutionPath
+    public var outcome: AutoRetryAuditOutcome
+
+    public init(
+        id: String = UUID().uuidString,
+        timestampMs: Double,
+        sessionId: String?,
+        projectName: String,
+        attempt: Int,
+        maxAttempts: Int,
+        path: AutoRetryExecutionPath,
+        outcome: AutoRetryAuditOutcome
+    ) {
+        self.id = id
+        self.timestampMs = timestampMs
+        self.sessionId = sessionId
+        self.projectName = projectName
+        self.attempt = attempt
+        self.maxAttempts = maxAttempts
+        self.path = path
+        self.outcome = outcome
+    }
+}
+
+/// 异常自动重试累计统计与最近明细快照（持久化至 UserDefaults）。
+public struct AutoRetryAuditSnapshot: Codable, Equatable, Sendable {
+    public static let maxRecentEntries = 50
+
+    public var totalTriggeredCount: Int
+    public var recoveredRoundCount: Int
+    public var exhaustedRoundCount: Int
+    public var lastTriggeredAtMs: Double?
+    public var todayDateKey: String?
+    public var todayTriggeredCountValue: Int
+    public var recentEntries: [AutoRetryAuditEntry]
+
+    public init(
+        totalTriggeredCount: Int = 0,
+        recoveredRoundCount: Int = 0,
+        exhaustedRoundCount: Int = 0,
+        lastTriggeredAtMs: Double? = nil,
+        todayDateKey: String? = nil,
+        todayTriggeredCountValue: Int = 0,
+        recentEntries: [AutoRetryAuditEntry] = []
+    ) {
+        self.totalTriggeredCount = max(0, totalTriggeredCount)
+        self.recoveredRoundCount = max(0, recoveredRoundCount)
+        self.exhaustedRoundCount = max(0, exhaustedRoundCount)
+        self.lastTriggeredAtMs = lastTriggeredAtMs
+        self.todayDateKey = todayDateKey
+        self.todayTriggeredCountValue = max(0, todayTriggeredCountValue)
+        self.recentEntries = Array(recentEntries.prefix(Self.maxRecentEntries))
+    }
+
+    public static func dateKey(for date: Date, calendar: Calendar = .current) -> String {
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(
+            format: "%04d-%02d-%02d",
+            components.year ?? 0,
+            components.month ?? 0,
+            components.day ?? 0
+        )
+    }
+
+    public func todayTriggeredCount(now: Date = Date(), calendar: Calendar = .current) -> Int {
+        let currentKey = Self.dateKey(for: now, calendar: calendar)
+        if let todayDateKey {
+            return todayDateKey == currentKey ? max(0, todayTriggeredCountValue) : 0
+        }
+        return recentEntries.reduce(0) { partial, entry in
+            let entryDate = Date(timeIntervalSince1970: entry.timestampMs / 1000.0)
+            return partial + (calendar.isDate(entryDate, inSameDayAs: now) ? 1 : 0)
+        }
+    }
+
+    public mutating func recordTriggered(
+        sessionId: String?,
+        projectName: String,
+        attempt: Int,
+        maxAttempts: Int,
+        path: AutoRetryExecutionPath,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) {
+        let tsMs = now.timeIntervalSince1970 * 1000.0
+        let key = Self.dateKey(for: now, calendar: calendar)
+        totalTriggeredCount += 1
+        if todayDateKey == key {
+            todayTriggeredCountValue += 1
+        } else {
+            todayDateKey = key
+            todayTriggeredCountValue = 1
+        }
+        if let existing = lastTriggeredAtMs {
+            lastTriggeredAtMs = max(existing, tsMs)
+        } else {
+            lastTriggeredAtMs = tsMs
+        }
+
+        let normalizedSessionId = Self.normalizedSessionId(sessionId)
+        let entry = AutoRetryAuditEntry(
+            id: "\(Int64(tsMs))-\(max(1, attempt))-\(UUID().uuidString.prefix(8))",
+            timestampMs: tsMs,
+            sessionId: normalizedSessionId,
+            projectName: Self.normalizedProjectName(projectName),
+            attempt: max(1, attempt),
+            maxAttempts: max(1, maxAttempts),
+            path: path,
+            outcome: .triggered
+        )
+        recentEntries.insert(entry, at: 0)
+        if recentEntries.count > Self.maxRecentEntries {
+            recentEntries = Array(recentEntries.prefix(Self.maxRecentEntries))
+        }
+    }
+
+    public mutating func recordRecovered(
+        sessionId: String?,
+        projectName: String,
+        attempts: Int,
+        now: Date = Date()
+    ) {
+        recoveredRoundCount += 1
+        let normalizedSessionId = Self.normalizedSessionId(sessionId)
+        if let idx = recentEntries.firstIndex(where: {
+            $0.outcome == .triggered && Self.matchesSession(entrySessionId: $0.sessionId, targetSessionId: normalizedSessionId)
+        }) {
+            recentEntries[idx].outcome = .recovered
+        }
+    }
+
+    public mutating func recordExhausted(
+        sessionId: String?,
+        projectName: String,
+        attempts: Int,
+        maxAttempts: Int,
+        path: AutoRetryExecutionPath,
+        now: Date = Date()
+    ) {
+        exhaustedRoundCount += 1
+        let normalizedSessionId = Self.normalizedSessionId(sessionId)
+        if let idx = recentEntries.firstIndex(where: {
+            $0.outcome == .triggered && Self.matchesSession(entrySessionId: $0.sessionId, targetSessionId: normalizedSessionId)
+        }) {
+            recentEntries[idx].outcome = .exhausted
+        } else {
+            let tsMs = now.timeIntervalSince1970 * 1000.0
+            let entry = AutoRetryAuditEntry(
+                id: "\(Int64(tsMs))-ex-\(UUID().uuidString.prefix(8))",
+                timestampMs: tsMs,
+                sessionId: normalizedSessionId,
+                projectName: Self.normalizedProjectName(projectName),
+                attempt: max(1, attempts),
+                maxAttempts: max(1, maxAttempts),
+                path: path,
+                outcome: .exhausted
+            )
+            recentEntries.insert(entry, at: 0)
+            if recentEntries.count > Self.maxRecentEntries {
+                recentEntries = Array(recentEntries.prefix(Self.maxRecentEntries))
+            }
+        }
+    }
+
+    /// 从 `AppTraceRecorder` 落盘的平铺 JSONL 日志恢复历史自动重试统计。
+    public static func parseFromTraceJSONLines(
+        _ content: String,
+        defaultMaxAttempts: Int = 3,
+        calendar: Calendar = .current,
+        now: Date = Date()
+    ) -> AutoRetryAuditSnapshot {
+        struct ParsedEvent {
+            let order: Int
+            let tsMs: Double
+            let event: String
+            let sessionId: String?
+            let projectName: String
+            let attempt: Int
+            let path: AutoRetryExecutionPath
+        }
+
+        var events: [ParsedEvent] = []
+        let lines = content.split(whereSeparator: \.isNewline)
+        for (index, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let data = trimmed.data(using: .utf8),
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let eventName = object["event"] as? String
+            else {
+                continue
+            }
+
+            guard eventName == "auto_retry_triggered"
+                || eventName == "auto_retry_exhausted"
+                || eventName == "auto_retry_recovered"
+            else {
+                continue
+            }
+
+            let tsMs = parseDouble(object["ts"]) ?? (now.timeIntervalSince1970 * 1000.0)
+            let sessionId = (object["sessionId"] as? String)
+            let projectName = (object["projectName"] as? String) ?? "Antigravity"
+            let rawAttempt = parseInt(object["attempt"]) ?? parseInt(object["attempts"]) ?? 1
+            let pathRaw = (object["path"] as? String)?.lowercased()
+            let path: AutoRetryExecutionPath = (pathRaw == "background") ? .background : .foreground
+
+            events.append(
+                ParsedEvent(
+                    order: index,
+                    tsMs: tsMs,
+                    event: eventName,
+                    sessionId: sessionId,
+                    projectName: projectName,
+                    attempt: max(1, rawAttempt),
+                    path: path
+                )
+            )
+        }
+
+        events.sort { lhs, rhs in
+            if lhs.tsMs != rhs.tsMs { return lhs.tsMs < rhs.tsMs }
+            return lhs.order < rhs.order
+        }
+
+        var snapshot = AutoRetryAuditSnapshot()
+        let fallbackMax = max(1, defaultMaxAttempts)
+        for item in events {
+            let eventDate = Date(timeIntervalSince1970: item.tsMs / 1000.0)
+            switch item.event {
+            case "auto_retry_triggered":
+                snapshot.recordTriggered(
+                    sessionId: item.sessionId,
+                    projectName: item.projectName,
+                    attempt: item.attempt,
+                    maxAttempts: max(fallbackMax, item.attempt),
+                    path: item.path,
+                    now: eventDate,
+                    calendar: calendar
+                )
+            case "auto_retry_recovered":
+                snapshot.recordRecovered(
+                    sessionId: item.sessionId,
+                    projectName: item.projectName,
+                    attempts: item.attempt,
+                    now: eventDate
+                )
+            case "auto_retry_exhausted":
+                snapshot.recordExhausted(
+                    sessionId: item.sessionId,
+                    projectName: item.projectName,
+                    attempts: item.attempt,
+                    maxAttempts: max(fallbackMax, item.attempt),
+                    path: item.path,
+                    now: eventDate
+                )
+            default:
+                break
+            }
+        }
+        return snapshot
+    }
+
+    private static func normalizedSessionId(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func normalizedProjectName(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "Antigravity" : trimmed
+    }
+
+    private static func matchesSession(entrySessionId: String?, targetSessionId: String?) -> Bool {
+        if let targetSessionId {
+            return entrySessionId == targetSessionId
+        }
+        return true
+    }
+
+    private static func parseDouble(_ value: Any?) -> Double? {
+        if let number = value as? NSNumber {
+            return number.doubleValue
+        }
+        if let text = value as? String {
+            return Double(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    private static func parseInt(_ value: Any?) -> Int? {
+        if let intVal = value as? Int {
+            return intVal
+        }
+        if let number = value as? NSNumber {
+            return number.intValue
+        }
+        if let text = value as? String {
+            return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+}
+
 /// 前台聚焦宿主时的授权弹窗退让策略。
 public enum ForegroundDeferralMode: String, CaseIterable, Equatable, Sendable, Codable {
     case all = "all"
@@ -281,6 +625,21 @@ public enum WaveHeaderMascotLayout: String, CaseIterable, Identifiable, Equatabl
     }
 }
 
+/// 任务卡片头部上下文用量指示器的显示模式。
+public enum ContextDisplayMode: String, CaseIterable, Equatable, Sendable {
+    case hidden = "hidden"
+    case ringPercent = "ring_percent"
+    case ringPercentTokens = "ring_percent_tokens"
+
+    public var title: String {
+        switch self {
+        case .hidden: return "关闭"
+        case .ringPercent: return "百分比圆环"
+        case .ringPercentTokens: return "含 Token 数值"
+        }
+    }
+}
+
 /// 灵动岛首次展开 3 步微型交互引导步骤。
 public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sendable {
     case mascotNarrate = 0
@@ -345,6 +704,8 @@ public enum VigilPreferenceKeys {
     public static let restorePanelAfterBackgroundApproval = "vigil.restorePanelAfterBackgroundApproval"
     public static let autoRetryEnabled = "vigil.autoRetryNetworkErrors"
     public static let autoRetryLimitPreset = "vigil.autoRetryLimitPreset"
+    public static let autoRetryAuditSnapshot = "vigil.autoRetryAuditSnapshot"
+    public static let autoRetryAuditBootstrappedFromTrace = "vigil.autoRetryAuditBootstrappedFromTrace"
     public static let foregroundDeferralMode = "vigil.foregroundDeferralMode"
     public static let completedTabRetentionMinutes = "vigil.completedTabRetentionMinutes"
     public static let maxWorkspaceTabs = "vigil.maxWorkspaceTabs"
@@ -359,7 +720,7 @@ public enum VigilPreferenceKeys {
     public static let hasCompletedOnboardingGuide = "vigil.hasCompletedOnboardingGuide"
     public static let hasCompletedSettingsTour = "vigil.hasCompletedSettingsTour"
     public static let showSessionTokenUsage = "vigil.showSessionTokenUsage"
-    public static let showInlinePulseMonitor = "vigil.showInlinePulseMonitor"
+    public static let contextDisplayMode = "vigil.contextDisplayMode"
     public static let migratedCardDisplayOptionalMetricsOffV1 = "vigil.migration.cardDisplayOptionalMetricsOff.v1"
     public static let agyIslandQuestionReplyEnabled = "vigil.agyIslandQuestionReplyEnabled"
     public static let jitSnoozeUnusedRulesUntil = "vigil.jitSnoozeUnusedRulesUntil"

@@ -47,8 +47,8 @@ public enum NotchGeometry {
 
     // MARK: Layout constants
 
-    /// 展开态尺寸：610 × 540，顶部严丝合缝贴齐屏幕 `maxY`。
-    public static let expandedSize = CGSize(width: 610, height: 540)
+    /// 展开态尺寸：580 × 540，顶部严丝合缝贴齐屏幕 `maxY`。
+    public static let expandedSize = CGSize(width: 580, height: 540)
     /// 展开态高度下限：兼容外接无刘海屏的紧凑空态（约 100pt），绝不把底边硬撑出多余纯黑空洞，同时保底 NotchShape 曲线完整。
     public static let minExpandedHeight: CGFloat = 96
     /// 展开态高度上限：多轮长会话到顶就内部滚动，不再继续侵占屏幕。
@@ -290,6 +290,23 @@ public enum NotchGeometry {
             y: metrics.screenFrame.maxY - peek.height,
             width: peek.width,
             height: peek.height + 4
+        )
+    }
+
+    /// 微展态下位于分割线上方的顶栏主条悬停展开热区（高度取 `max(28, metrics.notchHeight)`，顶边向上 +4pt 容差，水平与微展岛对齐）。
+    public static func peekTopBarExpandHitRect(
+        for metrics: NotchMetrics,
+        horizontalOffset: CGFloat = 0,
+        isRollover: Bool = false
+    ) -> CGRect {
+        let peek = peekSize(for: metrics, isRollover: isRollover)
+        let panel = peekPanelFrame(for: metrics, horizontalOffset: horizontalOffset, isRollover: isRollover)
+        let topBarHeight = max(28, metrics.notchHeight)
+        return CGRect(
+            x: panel.minX + shadowMargin,
+            y: metrics.screenFrame.maxY - topBarHeight,
+            width: peek.width,
+            height: topBarHeight + 4
         )
     }
 

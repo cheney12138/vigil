@@ -826,6 +826,7 @@ export class DshSessionParser {
             parentId: this.previousFactId,
             ts,
             steps,
+            sourceTool: tool,
           };
           pushFact(planFact);
         }

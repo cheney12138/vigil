@@ -223,6 +223,46 @@ describe('classifyAction · 视觉与构建验证命令扩展', () => {
     expect(classifyAction('bash', { command: 'bash Tools/repro.sh' })).toBe('probe');
     expect(classifyAction('bash', { command: 'cat ci/run.sh' })).toBe('inspect');
   });
+
+  it('配置与数据语法校验命令归类为 verify，普通查询 jq / plutil -p 仍保持 inspect', () => {
+    const syntaxVerifyCmds = [
+      'jq empty flow_save_input.json',
+      "jq 'empty' config.json",
+      "jq -e '.status == \"ok\"' flow_save_input.json",
+      'plutil -lint macos/Info.plist',
+      'python3 -m json.tool flow_save_input.json',
+      'python -m json.tool data.json',
+      'xmllint --noout pom.xml',
+      'xmllint --schema schema.xsd doc.xml',
+      'xmllint --valid doc.xml',
+      'yamllint application.yml',
+      'actionlint .github/workflows/ci.yml',
+      'sqlfluff lint db/schema.sql',
+      'buf lint',
+      'buf breaking --against .git#branch=main',
+      'helm lint charts/app',
+      'nginx -t',
+      'docker compose config',
+      'docker-compose config',
+      'bash -n scripts/deploy.sh',
+      'sh -n scripts/build.sh',
+      'zsh -n scripts/env.zsh',
+    ];
+    for (const command of syntaxVerifyCmds) {
+      expect(classifyAction('bash', { command }), command).toBe('verify');
+    }
+
+    const inspectCmds = [
+      "jq '.foo' data.json",
+      "jq '.empty' data.json",
+      'cat big.json | jq .items',
+      'plutil -p macos/Info.plist',
+    ];
+    for (const command of inspectCmds) {
+      expect(classifyAction('bash', { command }), command).toBe('inspect');
+    }
+    expect(classifyAction('bash', { command: 'bash -c "echo ok"' })).not.toBe('verify');
+  });
 });
 
 // ============================================================================
@@ -319,7 +359,7 @@ describe('evaluateDeliveryReceipt', () => {
     expect(receipt.followUpPrompt).toContain('TS2339');
   });
 
-  it('只改 .md / AGENTS.md / /tmp/foo.ts -> read_only（豁免文档与临时文件）', () => {
+  it('只改 .md / AGENTS.md / /tmp/foo.ts -> read_only 且仅统计可见非源码改动；纯噪音仍保持空摘要', () => {
     const facts = new FactBuilder()
       .edit(`${CWD}/README.md`)
       .edit(`${CWD}/AGENTS.md`)
@@ -329,8 +369,112 @@ describe('evaluateDeliveryReceipt', () => {
     const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
     expect(receipt.verdict).toBe('read_only');
     expect(receipt.mutatedSourceFiles).toBe(0);
-    expect(receipt.summary).toBe('');
+    expect(receipt.mutatedNonCodeFiles).toBe(2);
+    expect(receipt.verificationScope).toBe('none');
+    expect(receipt.summary).toBe('改 2 数据/文档 · 无需编译验证');
     expect(receipt.followUpPrompt).toBeUndefined();
+
+    const pureNoiseFacts = new FactBuilder().edit('/tmp/foo.ts').facts;
+    const pureNoiseReceipt = evaluateDeliveryReceipt({ facts: pureNoiseFacts, cwd: CWD });
+    expect(pureNoiseReceipt.verdict).toBe('read_only');
+    expect(pureNoiseReceipt.mutatedSourceFiles).toBe(0);
+    expect(pureNoiseReceipt.mutatedNonCodeFiles).toBeUndefined();
+    expect(pureNoiseReceipt.summary).toBe('');
+  });
+
+  it('纯改 flow_save_input.json：DeliveryReceipt 保持 read_only，TurnProjection 不落入 unverified_mutation', () => {
+    const builder = new FactBuilder()
+      .meta(CWD)
+      .prompt('生成输入数据')
+      .edit(`${CWD}/flow_save_input.json`)
+      .finishNote('已生成 flow_save_input.json');
+
+    const receipt = evaluateDeliveryReceipt({ facts: builder.facts, cwd: CWD });
+    expect(receipt.verdict).toBe('read_only');
+    expect(receipt.mutatedSourceFiles).toBe(0);
+    expect(receipt.mutatedNonCodeFiles).toBe(1);
+    expect(receipt.verificationScope).toBe('none');
+    expect(receipt.summary).toBe('改 1 数据/文档 · 无需编译验证');
+
+    const engine = new SessionEngine();
+    engine.appendAll(builder.facts);
+    const turn = engine.getProjection().turns[0]!;
+    expect(turn.deliveryReceipt?.verdict).toBe('read_only');
+    expect(turn.evidenceLevel).toBe('static_only');
+    expect(turn.codeChanges?.[0]?.fileCategory).toBe('data_or_doc');
+  });
+
+  it('混合波次与配置波次：准确区分 mutatedSourceFiles / mutatedNonCodeFiles 与 verificationScope', () => {
+    const mixedFacts = new FactBuilder()
+      .edit(`${CWD}/src/a.ts`)
+      .edit(`${CWD}/flow_save_input.json`)
+      .facts;
+    const mixedReceipt = evaluateDeliveryReceipt({ facts: mixedFacts, cwd: CWD });
+    expect(mixedReceipt.verdict).toBe('unverified_mutation');
+    expect(mixedReceipt.mutatedSourceFiles).toBe(1);
+    expect(mixedReceipt.mutatedNonCodeFiles).toBe(1);
+    expect(mixedReceipt.verificationScope).toBe('code');
+    expect(mixedReceipt.summary).toBe('改 1 文件 · 末次改动后未跑编译/测试');
+
+    const configOnlyFacts = new FactBuilder().edit(`${CWD}/package.json`).facts;
+    const configReceipt = evaluateDeliveryReceipt({ facts: configOnlyFacts, cwd: CWD });
+    expect(configReceipt.verdict).toBe('unverified_mutation');
+    expect(configReceipt.mutatedSourceFiles).toBe(1);
+    expect(configReceipt.verificationScope).toBe('config');
+    expect(configReceipt.summary).toBe('改 1 构建/运行配置 · 建议验证生效');
+  });
+
+  it('先跑 mvn test 通过后再写 flow_save_input.json：不降级，保持 verified_pass', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/src/Main.java`)
+      .verify('mvn test', { isError: false, outputSummary: '校验通过' })
+      .edit(`${CWD}/flow_save_input.json`)
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('verified_pass');
+    expect(receipt.mutatedSourceFiles).toBe(1);
+    expect(receipt.mutatedNonCodeFiles).toBe(1);
+    expect(receipt.verificationScope).toBe('code');
+    expect(receipt.verifiedStacks).toEqual(['java']);
+    expect(receipt.followUpPrompt).toBeUndefined();
+  });
+
+  it('跨栈构建配置追踪：改 package.json + App.swift 仅跑 swift test -> 检出 uncoveredStacks: ["ts"]', () => {
+    const facts = new FactBuilder()
+      .edit(`${CWD}/package.json`)
+      .edit(`${CWD}/macos/Sources/App.swift`)
+      .verify('swift test', { isError: false, outputSummary: '校验通过' })
+      .facts;
+
+    const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+    expect(receipt.verdict).toBe('unverified_mutation');
+    expect(receipt.mutatedSourceFiles).toBe(2);
+    expect(receipt.uncoveredStacks).toEqual(['ts']);
+    expect(receipt.verificationScope).toBe('code');
+  });
+
+  it('shortVerifyCommandName 为新增配置校验命令生成简洁展示名', () => {
+    const cmds: ReadonlyArray<readonly [string, string, string]> = [
+      ['macos/Info.plist', 'plutil -lint macos/Info.plist', 'plutil -lint'],
+      ['src/a.ts', 'jq empty flow_save_input.json', 'jq'],
+      ['src/a.ts', 'yamllint application.yml', 'yamllint'],
+      ['src/a.ts', 'xmllint --noout doc.xml', 'xmllint'],
+      ['src/a.ts', 'actionlint .github/workflows/ci.yml', 'actionlint'],
+      ['src/a.ts', 'buf lint', 'buf lint'],
+      ['src/a.ts', 'bash -n scripts/deploy.sh', 'bash -n'],
+      ['src/a.ts', 'docker compose config', 'docker compose config'],
+      ['src/a.ts', 'helm lint charts/app', 'helm lint'],
+    ];
+    for (const [target, command, shortName] of cmds) {
+      const facts = new FactBuilder()
+        .edit(`${CWD}/${target}`)
+        .verify(command, { isError: false, outputSummary: '校验通过' })
+        .facts;
+      const receipt = evaluateDeliveryReceipt({ facts, cwd: CWD });
+      expect(receipt.verdict, command).toBe('verified_pass');
+      expect(receipt.summary, command).toBe(`改 1 文件 · ${shortName} 通过`);
+    }
   });
 
   it('源码改动后运行视觉截图或 macOS 构建脚本 -> 识别为 verify 并给出 verified_pass', () => {

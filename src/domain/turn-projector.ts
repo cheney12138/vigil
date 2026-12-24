@@ -22,6 +22,11 @@ import type {
 import { cleanPromptText, summarizeAssistantNote } from './prompt-cleaner.js';
 import { isNoiseFilePath, isVerificationOutputFeature } from './code-change-analyzer.js';
 import { extractCommandKey } from './command-slo.js';
+import { classifyFilePath } from './file-classifier.js';
+import {
+  extractCommandMentionedBasenames,
+  extractCommandReferencedRepos,
+} from './git-reconciler.js';
 import { evaluateDeliveryReceipt, evaluateRuntimeGuardrails } from './quality-guard.js';
 import { evaluateStopAttribution } from './stop-attribution.js';
 import { aggregateTurnTelemetry } from './wave-telemetry.js';
@@ -239,7 +244,7 @@ function computeTurnEvidenceLevel(
   if (totals.probeCount > 0) {
     return 'runtime_probed';
   }
-  if (totals.mutationCount > 0) {
+  if (totals.mutationCount > 0 && deliveryReceipt?.verdict !== 'read_only') {
     return 'unverified_mutation';
   }
   return 'static_only';
@@ -700,6 +705,7 @@ function buildCodeChanges(pairs: readonly ActionPair[]): FileChangeSummary[] {
       symbols: entry.symbols,
       editCount: entry.editCount,
       lastMutatedAt: entry.lastMutatedAt,
+      fileCategory: classifyFilePath(path).fileCategory,
     }))
     .sort((left, right) => {
       if (right.editCount !== left.editCount) {
@@ -1411,6 +1417,27 @@ function buildTurn(
       })
     : undefined;
   const telemetry = hasTurnFacts ? aggregateTurnTelemetry(mergedTurnFacts) : undefined;
+  const shellCommands: string[] = [];
+  for (const pair of pairs) {
+    const cmd = nonEmptyText(pair.started.command);
+    if (cmd !== undefined) {
+      shellCommands.push(cmd);
+    }
+  }
+  const normTurnCwd =
+    cwd === undefined
+      ? ''
+      : cwd.trim().replace(/\\/gu, '/').replace(/\/+/gu, '/').replace(/\/+$/u, '');
+  const referencedRepos =
+    shellCommands.length > 0
+      ? extractCommandReferencedRepos(shellCommands).filter(
+          (ref) => normTurnCwd.length === 0 || ref.repoDir !== normTurnCwd,
+        )
+      : [];
+  const commandMentionedBasenames =
+    referencedRepos.length > 0
+      ? [...extractCommandMentionedBasenames(shellCommands)].slice(0, 32)
+      : [];
   const evidenceLevel = computeTurnEvidenceLevel(episodes, totals, activeAlerts, deliveryReceipt);
 
   let activeGuardrail: GuardrailAlert | undefined;
@@ -1493,6 +1520,8 @@ function buildTurn(
     ...(activeGuardrail === undefined ? {} : { activeGuardrail }),
     ...(stopAttribution === undefined ? {} : { stopAttribution }),
     ...(telemetry === undefined ? {} : { telemetry }),
+    ...(referencedRepos.length === 0 ? {} : { referencedRepos }),
+    ...(commandMentionedBasenames.length === 0 ? {} : { commandMentionedBasenames }),
   };
 }
 

@@ -288,11 +288,11 @@ struct ContextAblationView: View {
                 overheadBreakdownBar(for: snapshot)
             }
 
-            // 底层：3 列极简行内统计
+            // 底层：3 列极简行内统计（统一以“份”为文件口径）
             HStack(spacing: 0) {
                 overviewStatColumn(
                     label: "长期未用的 Skill",
-                    value: "\(snapshot.zombieCount) 个",
+                    value: "\(snapshot.zombieCount) 份",
                     valueColor: snapshot.zombieCount > 0 ? PulsePalette.amber : Color.white.opacity(0.92),
                     detail: "可省 \(Self.formatTokenCount(snapshot.zombieEstimatedTokens))"
                 )
@@ -304,8 +304,9 @@ struct ContextAblationView: View {
 
                 overviewStatColumn(
                     label: "可转为拦截规则",
-                    value: "\(snapshot.mechanicalCandidateCount) 条",
-                    valueColor: Color.white.opacity(0.92)
+                    value: "\(snapshot.resolvedMechanicalFileCount) 份",
+                    valueColor: Color.white.opacity(0.92),
+                    detail: snapshot.mechanicalCandidateCount > 0 ? "\(snapshot.mechanicalCandidateCount) 条可转" : nil
                 )
 
                 Rectangle()
@@ -614,7 +615,7 @@ struct ContextAblationView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                // 右侧单动作区
+                // 右侧单动作区（固定右列宽度，保证按钮对齐不左右跳动）
                 if item.verdict == .archived {
                     neutralActionButton(
                         title: isItemInFlight ? "还原中…" : "还原",
@@ -624,6 +625,7 @@ struct ContextAblationView: View {
                     ) {
                         store.restoreContextAsset(assetId: item.id)
                     }
+                    .frame(minWidth: 92, alignment: .trailing)
                     .help("从 ~/.vigil/ablation-archive/ 一键还原至原位置")
                 } else if item.canArchive {
                     neutralActionButton(
@@ -634,9 +636,11 @@ struct ContextAblationView: View {
                     ) {
                         store.archiveContextAsset(assetId: item.id)
                     }
+                    .frame(minWidth: 92, alignment: .trailing)
                     .help(Self.archiveButtonHelp(for: item))
                 } else if !item.mechanicalCandidates.isEmpty {
                     candidateToggleButton(for: item, isExpanded: isCandidatesExpanded)
+                        .frame(minWidth: 92, alignment: .trailing)
                 }
             }
 
@@ -683,6 +687,7 @@ struct ContextAblationView: View {
             .foregroundStyle(Color.white.opacity(0.86))
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
+            .frame(minWidth: 80)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color.white.opacity(0.05))
@@ -1579,7 +1584,7 @@ struct ContextAblationView: View {
         case "copilot":
             label = "Copilot"
         case "workbuddy":
-            label = "workbuddy"
+            label = "WorkBuddy"
         case "project":
             label = "项目"
         default:

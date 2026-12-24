@@ -87,6 +87,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     // Missing config
@@ -127,6 +128,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'shadow',
       shadow_unverified_stop: 'shadow',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     // Legacy migration: preventRunawayCommandEnabled: true + missing immuneRuleModes.shadow_loop_breaker -> loop='soft_block', tamper='soft_block'
@@ -139,6 +141,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     // Explicit shadow_loop_breaker: 'shadow' overrides even if preventRunawayCommandEnabled is true; missing shadow_evidence_tamper defaults to 'soft_block'
@@ -154,6 +157,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'shadow',
       shadow_unverified_stop: 'shadow',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     // Explicit shadow_loop_breaker: 'soft_block' overrides even if preventRunawayCommandEnabled is false
@@ -169,6 +173,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     // Explicit shadow mode for all three rules -> zero softBlock
@@ -282,6 +287,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'shadow',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     // Partial update of another immune rule preserves shadow_loop_breaker and existing flags
@@ -296,6 +302,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'soft_block',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     // Updating an unrelated field preserves immuneRuleModes
@@ -312,6 +319,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'soft_block',
       shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'shadow',
     });
 
     // Explicit shadow_evidence_tamper: 'shadow' is respected and survives partial updates
@@ -324,6 +332,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       shadow_loop_breaker: 'soft_block',
       shadow_unverified_stop: 'soft_block',
       shadow_evidence_tamper: 'shadow',
+      shadow_checklist_incomplete: 'shadow',
     });
     persistGuardConfigFieldsSync(
       { preventRunawayCommandEnabled: true },

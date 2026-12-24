@@ -42,11 +42,13 @@ enum StatusBarBannerTone: Equatable, Sendable {
 enum StatusBarBannerAction: Equatable, Sendable {
     case startDaemon
     case expandNotch
-    case openExperience
-    case openLegacyAudit
-    case openImmuneReady
-    case openUnusedRulesCleanup(RulesCleanupTopFilter)
     case none
+}
+
+enum StatusBarExperienceRoute: Equatable, Sendable {
+    case unusedRulesCleanup(RulesCleanupTopFilter)
+    case workflowRecommendation(String)
+    case experience
 }
 
 struct StatusBarLiveBanner: Equatable, Sendable {
@@ -207,7 +209,7 @@ struct StatusBarPopoverView: View {
     }
 
     private var busyWorkspaceCount: Int {
-        store.workspaces.filter { $0.isBusy || $0.waves.contains(where: \.isRunning) }.count
+        store.displayWorkspaces.filter { $0.isBusy || $0.waves.contains(where: \.isRunning) }.count
     }
 
     private var completedWorkspaceCount: Int {
@@ -231,7 +233,42 @@ struct StatusBarPopoverView: View {
             || store.secretGuardEnabled
     }
 
+    static func resolveExperienceRoute(for store: PulseStore) -> StatusBarExperienceRoute {
+        if store.totalPendingRuleReviewCount > 0 || store.unreadDistillCandidateCount > 0 {
+            return .unusedRulesCleanup(.pendingReview)
+        }
+        if let ablation = store.contextAblationSnapshot, ablation.zombieCount > 0 {
+            return .unusedRulesCleanup(.unused)
+        }
+        if let ablation = store.contextAblationSnapshot,
+           ablation.mechanicalCandidateCount > 0 || ablation.resolvedMechanicalFileCount > 0 {
+            return .unusedRulesCleanup(.convertible)
+        }
+        if !store.legacyAssetAuditFindings.isEmpty {
+            return .experience
+        }
+        if !store.isJitTriggerSnoozed(.workflowRecommendation),
+           let firstPlaybookId = store.pendingWorkflowRecommendations.first?.id {
+            return .workflowRecommendation(firstPlaybookId)
+        }
+        return .experience
+    }
+
     static func resolveExperienceBadge(for store: PulseStore) -> (text: String, tint: Color, fill: Color) {
+        if store.unreadDistillCandidateCount > 0 {
+            return (
+                "+\(store.unreadDistillCandidateCount) 新",
+                PulsePalette.sky,
+                PulsePalette.sky.opacity(0.16)
+            )
+        }
+        if store.totalPendingRuleReviewCount > 0 {
+            return (
+                "\(store.totalPendingRuleReviewCount) 待审",
+                PulsePalette.bodyText,
+                Color.white.opacity(0.08)
+            )
+        }
         if let ablation = store.contextAblationSnapshot, ablation.zombieCount > 0 {
             return (
                 "\(ablation.zombieCount) 项闲置",
@@ -246,18 +283,11 @@ struct StatusBarPopoverView: View {
                 PulsePalette.sky.opacity(0.16)
             )
         }
-        if store.unreadDistillCandidateCount > 0 {
+        if let ablation = store.contextAblationSnapshot, ablation.resolvedMechanicalFileCount > 0 {
             return (
-                "+\(store.unreadDistillCandidateCount) 新",
+                "\(ablation.resolvedMechanicalFileCount) 份可转",
                 PulsePalette.sky,
                 PulsePalette.sky.opacity(0.16)
-            )
-        }
-        if !store.assetCandidates.isEmpty {
-            return (
-                "\(store.assetCandidates.count) 待审",
-                PulsePalette.bodyText,
-                Color.white.opacity(0.08)
             )
         }
         if !store.legacyAssetAuditFindings.isEmpty {
@@ -308,14 +338,18 @@ struct StatusBarPopoverView: View {
     }
 
     private var experienceSubtitle: String {
+        if store.unreadDistillCandidateCount > 0 {
+            return "有新规则待审阅"
+        }
+        if store.totalPendingRuleReviewCount > 0 {
+            return "有规则建议待审阅"
+        }
         if let ablation = store.contextAblationSnapshot, ablation.zombieCount > 0 {
             return "长期未用技能可归档"
         }
-        if let ablation = store.contextAblationSnapshot, ablation.mechanicalCandidateCount > 0 {
+        if let ablation = store.contextAblationSnapshot,
+           ablation.mechanicalCandidateCount > 0 || ablation.resolvedMechanicalFileCount > 0 {
             return "文档条款可转为硬拦截"
-        }
-        if store.unreadDistillCandidateCount > 0 {
-            return "有新规则待审阅"
         }
         if !store.legacyAssetAuditFindings.isEmpty {
             return "冗余规则 · 建议复检清理"
@@ -426,6 +460,10 @@ struct StatusBarPopoverView: View {
             outerShape
                 .stroke(Color.white.opacity(0.11), lineWidth: 1)
         )
+        .overlay(alignment: .bottom) {
+            toastLayer
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: store.toastMessage)
         .background(
             GeometryReader { proxy in
                 Color.clear
@@ -578,16 +616,34 @@ struct StatusBarPopoverView: View {
             actions.onDaemonLifecycle()
         case .expandNotch:
             actions.onToggleNotch()
-        case .openExperience:
-            actions.onOpenExperience()
-        case .openLegacyAudit:
-            actions.onOpenLegacyAudit()
-        case .openImmuneReady:
-            actions.onOpenImmuneReady()
-        case .openUnusedRulesCleanup(let filter):
-            actions.onOpenUnusedRulesCleanup(filter)
         case .none:
             break
+        }
+    }
+
+    @ViewBuilder
+    private var toastLayer: some View {
+        if let message = store.toastMessage, !message.isEmpty {
+            Text(message)
+                .font(NotchTypography.rowPrimaryStrong)
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(PulsePalette.elevatedSurface.opacity(0.96))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(0.55), radius: 8, x: 0, y: 3)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 42)
+                .transition(.opacity)
+                .allowsHitTesting(false)
         }
     }
 
@@ -676,15 +732,19 @@ struct StatusBarPopoverView: View {
             return "灵动岛正常显示"
         }()
 
-        let hasPendingWorkflowRec = (store.contextAblationSnapshot?.zombieCount ?? 0) == 0
-            && (store.contextAblationSnapshot?.mechanicalCandidateCount ?? 0) == 0
-            && store.unreadDistillCandidateCount == 0
-            && store.assetCandidates.isEmpty
-            && store.legacyAssetAuditFindings.isEmpty
-            && !store.isJitTriggerSnoozed(.workflowRecommendation)
-        let firstRecommendedPlaybookId = hasPendingWorkflowRec
-            ? store.pendingWorkflowRecommendations.first?.id
-            : nil
+        let expRoute = Self.resolveExperienceRoute(for: store)
+        let expIconTint: Color = {
+            switch expRoute {
+            case .unusedRulesCleanup(.unused):
+                return PulsePalette.amber
+            case .unusedRulesCleanup(.pendingReview),
+                 .unusedRulesCleanup(.convertible),
+                 .workflowRecommendation:
+                return PulsePalette.sky
+            case .unusedRulesCleanup, .experience:
+                return PulsePalette.bodyText
+            }
+        }()
 
         return VStack(spacing: 8) {
             HStack(spacing: 8) {
@@ -699,14 +759,15 @@ struct StatusBarPopoverView: View {
                     isPrimaryAccent: isDnd,
                     accentColor: PulsePalette.amber,
                     isMonospaceBadge: false,
+                    iconRotationDegrees: isDnd ? 0 : -16,
+                    iconScale: isDnd ? 1.04 : 0.96,
+                    animateStateTransition: true,
                     action: actions.onToggleDoNotDisturb
                 )
 
                 StatusBarQuickCard(
                     icon: "square.stack.3d.up",
-                    iconTint: (store.unreadDistillCandidateCount > 0 || firstRecommendedPlaybookId != nil)
-                        ? PulsePalette.sky
-                        : PulsePalette.bodyText,
+                    iconTint: expIconTint,
                     title: "规则与清理",
                     subtitle: experienceSubtitle,
                     badgeText: expBadge.text,
@@ -715,9 +776,12 @@ struct StatusBarPopoverView: View {
                     isPrimaryAccent: false,
                     isMonospaceBadge: false,
                     action: {
-                        if let playbookId = firstRecommendedPlaybookId {
+                        switch expRoute {
+                        case .unusedRulesCleanup(let filter):
+                            actions.onOpenUnusedRulesCleanup(filter)
+                        case .workflowRecommendation(let playbookId):
                             actions.onOpenWorkflowRecommendation(playbookId)
-                        } else {
+                        case .experience:
                             actions.onOpenExperience()
                         }
                     }
@@ -741,7 +805,7 @@ struct StatusBarPopoverView: View {
                 StatusBarQuickCard(
                     icon: "flame",
                     iconTint: PulsePalette.warn,
-                    title: "耗能与换窗",
+                    title: "消耗分析",
                     subtitle: "Token 消耗与耗时",
                     badgeText: auditBadge.text,
                     badgeTint: auditBadge.tint,
@@ -878,13 +942,19 @@ struct StatusBarPopoverView: View {
                 isDisabled: false,
                 hoveredRowId: $hoveredRowId,
                 trailing: {
+                    let count = store.autoRetryAudit.totalTriggeredCount
                     HStack(spacing: 4) {
                         Circle()
                             .fill(store.autoRetryEnabled ? PulsePalette.emerald : PulsePalette.tertiaryText)
                             .frame(width: 6, height: 6)
-                        Text(store.autoRetryEnabled ? "已开启" : "已关闭")
-                            .font(NotchTypography.microBadgeMedium)
-                            .foregroundStyle(store.autoRetryEnabled ? PulsePalette.emerald : PulsePalette.metaText)
+                        Text(
+                            count > 0
+                                ? (store.autoRetryEnabled ? "已开启 · \(count) 次" : "已关闭 · \(count) 次")
+                                : (store.autoRetryEnabled ? "已开启" : "已关闭")
+                        )
+                        .font(NotchTypography.microBadgeMedium)
+                        .monospacedDigit()
+                        .foregroundStyle(store.autoRetryEnabled ? PulsePalette.emerald : PulsePalette.metaText)
                     }
                 },
                 action: actions.onToggleAutoRetry
@@ -1186,8 +1256,12 @@ private struct StatusBarQuickCard: View {
     let isPrimaryAccent: Bool
     var accentColor: Color = PulsePalette.sky
     let isMonospaceBadge: Bool
+    var iconRotationDegrees: Double = 0
+    var iconScale: CGFloat = 1.0
+    var animateStateTransition: Bool = false
     let action: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -1198,6 +1272,9 @@ private struct StatusBarQuickCard: View {
         let borderColor = isPrimaryAccent
             ? accentColor.opacity(isHovered ? 0.38 : 0.24)
             : Color.white.opacity(isHovered ? 0.16 : 0.085)
+        let toggleAnimation: Animation? = (animateStateTransition && !reduceMotion)
+            ? NotchMotion.dndToggleFeedback
+            : nil
 
         Button(action: action) {
             VStack(alignment: .leading, spacing: 0) {
@@ -1205,6 +1282,9 @@ private struct StatusBarQuickCard: View {
                     Image(systemName: icon)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(iconTint)
+                        .rotationEffect(.degrees(reduceMotion ? 0 : iconRotationDegrees))
+                        .scaleEffect(reduceMotion ? 1.0 : iconScale)
+                        .animation(toggleAnimation, value: isPrimaryAccent)
 
                     Spacer(minLength: 4)
 
@@ -1240,8 +1320,16 @@ private struct StatusBarQuickCard: View {
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity)
             .frame(height: StatusBarPopoverLayout.gridCardHeight)
-            .background(shape.fill(baseFill))
-            .overlay(shape.stroke(borderColor, lineWidth: 1))
+            .background(
+                shape
+                    .fill(baseFill)
+                    .animation(toggleAnimation, value: isPrimaryAccent)
+            )
+            .overlay(
+                shape
+                    .stroke(borderColor, lineWidth: 1)
+                    .animation(toggleAnimation, value: isPrimaryAccent)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

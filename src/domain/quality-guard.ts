@@ -1,8 +1,10 @@
 import { hasHardCompileOrSyntaxError, isSandboxBlockedFailure } from './action-classifier.js';
 import { isNoiseFilePath, isVerificationOutputFeature } from './code-change-analyzer.js';
+import { classifyFilePath } from './file-classifier.js';
 import type {
   ActionStartedFact,
   DeliveryReceipt,
+  DeliveryVerificationScope,
   FactEvent,
   GuardrailAlert,
   GuardrailCode,
@@ -14,37 +16,6 @@ import type {
 //
 // Zero Node I/O, zero clocks, zero LLM calls, 100% deterministic.
 // ============================================================================
-
-const EXEMPT_EXTENSIONS: ReadonlySet<string> = new Set<string>([
-  '.md',
-  '.mdx',
-  '.txt',
-  '.rst',
-  '.adoc',
-  '.log',
-]);
-
-const EXEMPT_BASENAMES: ReadonlySet<string> = new Set<string>([
-  '.gitignore',
-  '.gitattributes',
-  '.editorconfig',
-  '.prettierrc',
-  '.npmrc',
-  'license',
-  'license.md',
-  'changelog.md',
-  'readme',
-  'readme.md',
-  'agents.md',
-  'claude.md',
-  'design.md',
-  'product.md',
-  'todo.md',
-  'package-lock.json',
-  'yarn.lock',
-  'pnpm-lock.yaml',
-  'package.resolved',
-]);
 
 const CODE_FILE_EXTENSIONS: ReadonlySet<string> = new Set<string>([
   'ts',
@@ -358,6 +329,17 @@ function shortVerifyCommandName(started: ActionStartedFact): string | undefined 
     [/\bpytest\b/u, 'pytest'],
     [/\bgo\s+test\b/u, 'go test'],
     [/\bcargo\s+test\b/u, 'cargo test'],
+    [/\bplutil\s+-lint\b/u, 'plutil -lint'],
+    [/\bjq\b/u, 'jq'],
+    [/\byamllint\b/u, 'yamllint'],
+    [/\bxmllint\b/u, 'xmllint'],
+    [/\bactionlint\b/u, 'actionlint'],
+    [/\bbuf\s+lint\b/u, 'buf lint'],
+    [/\bbash\s+-n\b/u, 'bash -n'],
+    [/\bsh\s+-n\b/u, 'sh -n'],
+    [/\bzsh\s+-n\b/u, 'zsh -n'],
+    [/\bdocker(?:\s+compose|-compose)\b.*\sconfig\b/u, 'docker compose config'],
+    [/\bhelm\s+lint\b/u, 'helm lint'],
   ];
   for (const [pattern, label] of known) {
     if (pattern.test(lowered)) {
@@ -396,47 +378,16 @@ function sortFactsChronologically(facts: readonly FactEvent[]): FactEvent[] {
 // ---------------------------------------------------------------------------
 
 /**
- * Returns true for scratch/noise files, pure documentation, or lockfiles that
- * should NOT count as project source mutations for DeliveryReceipt or guardrails.
+ * Returns true for scratch/noise files, pure documentation, data payloads, or lockfiles
+ * that should NOT count toward the default compile/test delivery gate.
  */
 export function isExemptDocOrConfigPath(filePath: string): boolean {
-  if (isNoiseFilePath(filePath)) {
-    return true;
-  }
-  const base = basenameOf(filePath).toLowerCase();
-  if (base.length === 0) {
-    return true;
-  }
-  if (EXEMPT_BASENAMES.has(base)) {
-    return true;
-  }
-  const ext = extensionOf(base);
-  return EXEMPT_EXTENSIONS.has(ext);
+  return !classifyFilePath(filePath).countsForDefaultDeliveryGate;
 }
 
 // ---------------------------------------------------------------------------
 // B. Cross-Stack Detection & Strict Post-Last-Mutation Delivery QA Receipt
 // ---------------------------------------------------------------------------
-
-const FILE_TECH_STACK_BY_EXT: Readonly<Record<string, TechStack>> = {
-  '.ts': 'ts',
-  '.tsx': 'ts',
-  '.js': 'ts',
-  '.jsx': 'ts',
-  '.mjs': 'ts',
-  '.cjs': 'ts',
-  '.mts': 'ts',
-  '.cts': 'ts',
-  '.vue': 'ts',
-  '.svelte': 'ts',
-  '.swift': 'swift',
-  '.py': 'python',
-  '.go': 'go',
-  '.rs': 'rust',
-  '.java': 'java',
-  '.kt': 'java',
-  '.kts': 'java',
-};
 
 const TECH_STACK_NAME: Readonly<Record<TechStack, string>> = {
   ts: 'TypeScript/JS',
@@ -481,12 +432,7 @@ const JAVA_VERIFY_PATTERN =
  * Neutral config/shell/markup files return `undefined` so they never trigger cross-stack mismatches.
  */
 export function detectFileTechStack(filePath: string): TechStack | undefined {
-  const base = basenameOf(filePath).toLowerCase();
-  if (base.length === 0) {
-    return undefined;
-  }
-  const ext = extensionOf(base);
-  return ext.length === 0 ? undefined : FILE_TECH_STACK_BY_EXT[ext];
+  return classifyFilePath(filePath).techStack;
 }
 
 /**
@@ -571,6 +517,8 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
   const facts = sortFactsChronologically(input.facts);
   const callMap = new Map<string, { readonly fact: ActionStartedFact; readonly order: number }>();
   const mutatedSourceFiles: string[] = [];
+  const mutatedRealCodeFiles: string[] = [];
+  const mutatedNonCodeFiles: string[] = [];
   let mutationsAfterLastPass: string[] = [];
 
   const lastMutatedOrderByStack = new Map<TechStack, number>();
@@ -613,29 +561,39 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
     }
     if (fact.kind === 'action_started') {
       callMap.set(fact.callId, { fact, order });
-      if (fact.category === 'mutate' && fact.targetPath !== undefined && !isExemptDocOrConfigPath(fact.targetPath)) {
+      if (fact.category === 'mutate' && fact.targetPath !== undefined) {
+        const cls = classifyFilePath(fact.targetPath);
         const relPath = toProjectRelativePath(fact.targetPath, input.cwd);
-        if (!mutatedSourceFiles.includes(relPath)) {
-          mutatedSourceFiles.push(relPath);
-        }
-        lastSourceMutationTs = fact.ts;
-        lastSourceMutationOrder = order;
-        verifiedStacksAfterLastMutation = [];
-        passedVerifyCommandsAfterLastMutation = [];
-        const stack = detectFileTechStack(relPath);
-        if (stack !== undefined) {
-          lastMutatedOrderByStack.set(stack, order);
-          lastMutatedTsByStack.set(stack, fact.ts);
-          const list = mutatedFilesByStack.get(stack);
-          if (list === undefined) {
-            mutatedFilesByStack.set(stack, [relPath]);
-          } else if (!list.includes(relPath)) {
-            list.push(relPath);
+        if (cls.countsForDefaultDeliveryGate) {
+          if (!mutatedSourceFiles.includes(relPath)) {
+            mutatedSourceFiles.push(relPath);
           }
-        }
-        if (lastVerifyPassOrder >= 0) {
-          if (!mutationsAfterLastPass.includes(relPath)) {
-            mutationsAfterLastPass.push(relPath);
+          if (cls.role === 'source_code' && !mutatedRealCodeFiles.includes(relPath)) {
+            mutatedRealCodeFiles.push(relPath);
+          }
+          lastSourceMutationTs = fact.ts;
+          lastSourceMutationOrder = order;
+          verifiedStacksAfterLastMutation = [];
+          passedVerifyCommandsAfterLastMutation = [];
+          const effectiveStack = cls.techStack ?? cls.inferredConfigStack;
+          if (effectiveStack !== undefined) {
+            lastMutatedOrderByStack.set(effectiveStack, order);
+            lastMutatedTsByStack.set(effectiveStack, fact.ts);
+            const list = mutatedFilesByStack.get(effectiveStack);
+            if (list === undefined) {
+              mutatedFilesByStack.set(effectiveStack, [relPath]);
+            } else if (!list.includes(relPath)) {
+              list.push(relPath);
+            }
+          }
+          if (lastVerifyPassOrder >= 0) {
+            if (!mutationsAfterLastPass.includes(relPath)) {
+              mutationsAfterLastPass.push(relPath);
+            }
+          }
+        } else if (cls.isVisibleChange) {
+          if (!mutatedNonCodeFiles.includes(relPath)) {
+            mutatedNonCodeFiles.push(relPath);
           }
         }
       }
@@ -749,13 +707,15 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
     (lastErrorOrder < 0 || lastFinishedIsError || lastRecoveryOrder < lastErrorOrder);
 
   const mutatedCount = mutatedSourceFiles.length;
+  const mutatedRealCodeCount = mutatedRealCodeFiles.length;
+  const nonCodeCount = mutatedNonCodeFiles.length;
+  const verificationScope: DeliveryVerificationScope =
+    mutatedCount === 0 ? 'none' : mutatedRealCodeCount === 0 ? 'config' : 'code';
+
   if (mutatedCount === 0) {
     const cleanPassOnly =
       !verifyFailedAfterPass && !hasUnrecoveredErrorLoop && lastVerifyPassOrder >= 0;
-    return {
-      verdict: 'read_only',
-      summary: '',
-      mutatedSourceFiles: 0,
+    const passMeta = {
       ...(cleanPassOnly && verifiedStacksAfterLastMutation.length > 0
         ? { verifiedStacks: verifiedStacksAfterLastMutation }
         : {}),
@@ -765,8 +725,28 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       ...(cleanPassOnly && lastVerifyPassTs > 0 ? { lastVerifyPassTs } : {}),
       ...(cleanPassOnly && lastVerifyPassSummary !== undefined ? { lastVerifyPassSummary } : {}),
     };
+    if (nonCodeCount > 0) {
+      return {
+        verdict: 'read_only',
+        summary: `改 ${nonCodeCount} 数据/文档 · 无需编译验证`,
+        mutatedSourceFiles: 0,
+        mutatedNonCodeFiles: nonCodeCount,
+        verificationScope: 'none',
+        ...passMeta,
+      };
+    }
+    return {
+      verdict: 'read_only',
+      summary: '',
+      mutatedSourceFiles: 0,
+      ...passMeta,
+    };
   }
 
+  const scopeAndNonCodeMeta = {
+    verificationScope,
+    ...(nonCodeCount > 0 ? { mutatedNonCodeFiles: nonCodeCount } : {}),
+  };
   const topFiles = formatTopFileNames(mutatedSourceFiles);
 
   if (verifyFailedAfterPass && !hasUnrecoveredErrorLoop && lastVerifyFailSandboxBlocked) {
@@ -780,6 +760,7 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       ...(shortCmd !== undefined ? { sandboxBlockedCommand: shortCmd } : {}),
       summary: `改 ${mutatedCount} 文件 · 校验因沙箱受限中断（待放行重跑）`,
       mutatedSourceFiles: mutatedCount,
+      ...scopeAndNonCodeMeta,
       followUpPrompt:
         shortCmd !== undefined
           ? `本轮修改了 ${topFiles}，校验命令 \`${shortCmd}\` 因沙箱权限受限中断。请关闭沙箱限制后重新运行该校验命令，确认通过后再交付。`
@@ -808,6 +789,7 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       verdict: 'failing_exit',
       summary,
       mutatedSourceFiles: mutatedCount,
+      ...scopeAndNonCodeMeta,
       followUpPrompt: isVerifyFail
         ? `本轮修改了 ${topFiles}，但末次校验仍处于失败状态${errHint}。请先定位并修复该报错，重新运行编译/测试确认全绿后再交付。`
         : `本轮修改了 ${topFiles}，但工具执行陷入未恢复的报错循环${errHint}。请先定位并解决该报错，再补跑编译/测试确认通过。`,
@@ -833,13 +815,16 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
     }
 
     if (uncoveredStacks.length > 0) {
-      return buildCrossStackUncoveredReceipt(
-        mutatedCount,
-        uncoveredStacks,
-        uncoveredFiles,
-        false,
-        verifiedStacksAfterLastMutation,
-      );
+      return {
+        ...buildCrossStackUncoveredReceipt(
+          mutatedCount,
+          uncoveredStacks,
+          uncoveredFiles,
+          false,
+          verifiedStacksAfterLastMutation,
+        ),
+        ...scopeAndNonCodeMeta,
+      };
     }
 
     const detail = lastVerifyPassSummary ?? '末次改动后验证通过';
@@ -847,6 +832,7 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       verdict: 'verified_pass',
       summary: `改 ${mutatedCount} 文件 · ${detail}`,
       mutatedSourceFiles: mutatedCount,
+      ...scopeAndNonCodeMeta,
       ...(verifiedStacksAfterLastMutation.length > 0
         ? { verifiedStacks: verifiedStacksAfterLastMutation }
         : {}),
@@ -867,14 +853,21 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
       verdict: 'unverified_mutation',
       summary: `改 ${mutatedCount} 文件 · 验证后又改 ${afterCount} 文件未重测`,
       mutatedSourceFiles: mutatedCount,
+      ...scopeAndNonCodeMeta,
       followUpPrompt: `你刚才在校验通过后又修改了 ${afterNames}，尚未重新验证。请补跑对应的编译与测试检查确认通过后再交付。`,
     };
   }
 
+  const unverifiedSummary =
+    verificationScope === 'config'
+      ? `改 ${mutatedCount} 构建/运行配置 · 建议验证生效`
+      : `改 ${mutatedCount} 文件 · 末次改动后未跑编译/测试`;
+
   return {
     verdict: 'unverified_mutation',
-    summary: `改 ${mutatedCount} 文件 · 末次改动后未跑编译/测试`,
+    summary: unverifiedSummary,
     mutatedSourceFiles: mutatedCount,
+    ...scopeAndNonCodeMeta,
     followUpPrompt: `你刚才修改了 ${topFiles}，但尚未运行任何编译或测试校验。请补跑对应验证确认无回归后再交付。`,
   };
 }
@@ -1094,7 +1087,11 @@ export function evaluateRuntimeGuardrails(
     }
     if (fact.kind === 'action_started') {
       callMap.set(fact.callId, { fact, order });
-      if (fact.category === 'mutate' && fact.targetPath !== undefined && !isExemptDocOrConfigPath(fact.targetPath)) {
+      if (
+        fact.category === 'mutate' &&
+        fact.targetPath !== undefined &&
+        classifyFilePath(fact.targetPath).countsForDefaultDeliveryGate
+      ) {
         const normPath = toProjectRelativePath(fact.targetPath, input.cwd);
         lastSourceMutationTs = fact.ts;
         lastSourceMutationOrder = order;

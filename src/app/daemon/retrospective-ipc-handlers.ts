@@ -6,8 +6,10 @@ import type {
 } from '../../adapters/smartflow/project-retrospective-service.js';
 import type { ProjectRetrospectiveSnapshot } from '../../domain/distillation/retrospective-types.js';
 import type {
+  ApprovalAuditSnapshot,
   AssetWorkbenchPort,
   IpcServerHandlers,
+  IpcServerMessage,
   IpcServerPort,
 } from '../../ports/index.js';
 
@@ -29,6 +31,11 @@ export interface RetrospectiveIpcHandlersContext {
   readonly broadcastAssetCandidatesUpdate: () => void;
   readonly recomputeAllWorkspacePolicies: () => void;
   readonly refreshManagedArtifacts: () => Promise<unknown>;
+  readonly buildApprovalAuditSnapshot?: () => ApprovalAuditSnapshot;
+  readonly broadcastIpc?: (message: IpcServerMessage) => void;
+  readonly invalidateContextAblationCache?: () => void;
+  readonly scheduleContextAblationRefresh?: () => void;
+  readonly now?: () => number;
   readonly getAssetWorkbenchWithSync: () =>
     | (AssetWorkbenchPort & AssetWorkbenchSyncExtension)
     | undefined;
@@ -149,6 +156,22 @@ export function createRetrospectiveIpcHandlers(
             `refreshManagedArtifacts after retrospectiveDecideItem failed: ${errorMessage(error)}`,
           );
         });
+        if (ctx.buildApprovalAuditSnapshot !== undefined && ctx.broadcastIpc !== undefined) {
+          try {
+            ctx.broadcastIpc({
+              type: 'approval_audit_update',
+              audit: ctx.buildApprovalAuditSnapshot(),
+              ...(res.message ? { lastRuleNotice: res.message } : {}),
+              ts: ctx.now?.() ?? Date.now(),
+            });
+          } catch (error) {
+            ctx.log(
+              `approval_audit_update after retrospective adopt failed: ${errorMessage(error)}`,
+            );
+          }
+        }
+        ctx.invalidateContextAblationCache?.();
+        ctx.scheduleContextAblationRefresh?.();
       } else if (res.ok && req.action === 'dismiss') {
         const targetItem =
           res.snapshot?.reportsByProjectKey?.[req.projectKey]?.items.find(
@@ -164,6 +187,23 @@ export function createRetrospectiveIpcHandlers(
               : { pattern: targetItem.guardPattern }),
           });
         }
+        ctx.recomputeAllWorkspacePolicies();
+        if (ctx.buildApprovalAuditSnapshot !== undefined && ctx.broadcastIpc !== undefined) {
+          try {
+            ctx.broadcastIpc({
+              type: 'approval_audit_update',
+              audit: ctx.buildApprovalAuditSnapshot(),
+              ...(res.message ? { lastRuleNotice: res.message } : {}),
+              ts: ctx.now?.() ?? Date.now(),
+            });
+          } catch (error) {
+            ctx.log(
+              `approval_audit_update after retrospective dismiss failed: ${errorMessage(error)}`,
+            );
+          }
+        }
+        ctx.invalidateContextAblationCache?.();
+        ctx.scheduleContextAblationRefresh?.();
       }
       return res;
     },

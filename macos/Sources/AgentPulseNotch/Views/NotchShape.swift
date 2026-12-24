@@ -7,7 +7,7 @@ import SwiftUI
 // 1. 顶部整条边与屏幕物理上边缘无缝贴合（y == minY 处从 minX 直到 maxX）；
 // 2. 左右上角是「反向小外耳」——顶部比岛体宽 `topEarWidth`，用三次贝塞尔
 //    向内下方收到岛体侧边，形成经典灵动岛/刘海肩部；
-// 3. 底部圆角随折叠/展开插值（14pt → 22pt），`animatableData` 保证过渡丝滑。
+// 3. 底部圆角随折叠/展开插值（14pt → 20pt），`animatableData` 保证过渡丝滑。
 //
 // macOS 26 避坑：本文件不使用任何 `.blur(...)` / `.compositingGroup()`，
 // 所有质感动效仅依赖 fill / stroke / shadow（安全路径）。
@@ -20,7 +20,7 @@ public struct NotchShape: Shape {
     public var bottomRadius: CGFloat
 
     public static let collapsedCornerRadius: CGFloat = 14
-    public static let expandedCornerRadius: CGFloat = 22
+    public static let expandedCornerRadius: CGFloat = 20
     public static let collapsedEarWidth: CGFloat = 6
     public static let expandedEarWidth: CGFloat = 10
 
@@ -175,28 +175,28 @@ public struct NotchBottomRimShape: Shape {
 
 enum PulsePalette {
     /// 健康：清润翡翠绿（低刺眼度，与冷调绸光融合）
-    static let emerald = Color(agentPulseHex: 0x34D399)
+    static let emerald = Color(agentPulseHex: 0x4BC48A)
     /// 待确认暖金（去掉刺眼荧光橙感，专用于等待用户确认授权/回答问题）
-    static let amber = Color(agentPulseHex: 0xE8B04B)
+    static let amber = Color(agentPulseHex: 0xE2AA50)
     /// 温和提示色（低饱和暖香槟/柔沙金，专用于未跑编译/测试、轻度关注等温和提示）
     static let warn = Color(agentPulseHex: 0xD1B884)
     /// 告警：Apple systemRed dark（利落珊瑚红）
-    static let coral = Color(agentPulseHex: 0xFF6961)
+    static let coral = Color(agentPulseHex: 0xE7635B)
     /// 次要强调：Silk Horizon 空气冰蓝（比高饱和荧光蓝更轻盈耐看）
-    static let sky = Color(agentPulseHex: 0x7DD3FC)
+    static let sky = Color(agentPulseHex: 0x6CB8F6)
     /// 次要强调：柔雾淡紫（降低刺眼荧光感）
     static let violet = Color(agentPulseHex: 0xB794F6)
 
     /// 主底色（与 MacBook 物理刘海同色，保证 XDR 屏无缝融合）
     static let island = Color.black
     /// 一级可读白字（微冷调象牙白，仅用于主标题与选中 Tab）
-    static let primaryText = Color(agentPulseHex: 0xF2F5FA)
+    static let primaryText = Color(agentPulseHex: 0xF5F6F8)
     /// 正文与列表主行（与主标题拉开清晰灰阶层级，减少压迫感）
-    static let bodyText = Color(agentPulseHex: 0xEBF0F8).opacity(0.78)
+    static let bodyText = Color(agentPulseHex: 0xE5E7ED)
     /// 次级灰（分区头 / 副行 / 标签）
-    static let secondaryText = Color(agentPulseHex: 0xDCE4F2).opacity(0.56)
+    static let secondaryText = Color(agentPulseHex: 0x9DA2AD)
     /// 可读元数据底线（OLED 纯黑底保证可读对比度）
-    static let metaText = Color(agentPulseHex: 0xDCE4F2).opacity(0.46)
+    static let metaText = Color(agentPulseHex: 0x6C717D)
     /// 三级灰（仅用于 `·` 分隔符与装饰性小图标，勿用于可读文案）
     static let tertiaryText = Color(agentPulseHex: 0xDCE4F2).opacity(0.30)
     /// 1px 细腻描边（冷调轻雾）
@@ -212,8 +212,18 @@ enum PulsePalette {
     static let silkSubFillHover = Color(agentPulseHex: 0xEBF2FF).opacity(0.048)
     /// Silk 轻浮抬面（审批卡 / 顶部轻横幅，配合左侧 2pt 语义竖线取代整圈硬框）
     static let silkElevatedFill = Color(agentPulseHex: 0xEBF2FF).opacity(0.036)
+    /// Scheme A (True Dynamic Island) 纯平哑光微层级底色（零高光、零玻璃描边）
+    static let matteTile = Color(agentPulseHex: 0x141518)
+    static let matteTileHover = Color(agentPulseHex: 0x1B1D22)
+    static let matteTileActive = Color(agentPulseHex: 0x202229)
+    static let matteDrawer = Color(agentPulseHex: 0x0E0F12)
+    static let matteDock = Color(agentPulseHex: 0x141518)
+    static let matteDockFocused = Color(agentPulseHex: 0x181A1F)
+    static let mattePillActive = Color(agentPulseHex: 0x272930)
+    static let mattePausePill = Color(agentPulseHex: 0x1F2127)
+    static let matteTabActive = Color(agentPulseHex: 0x18191D)
     /// Silk 顶栏无框空气滑块胶囊
-    static let silkSliderFill = Color(agentPulseHex: 0xEBF2FF).opacity(0.082)
+    static let silkSliderFill = matteTabActive
     /// Silk 外壳极细冷调轻边
     static let silkShellBorder = Color(agentPulseHex: 0xE2EAF8).opacity(0.075)
     /// Silk 深墨底（DAG 节点 / 代码命令块）
@@ -235,6 +245,12 @@ enum NotchMotion {
     static let panelCollapse: Animation = .spring(response: 0.19, dampingFraction: 0.94)
     static let drawerCollapseFade: Animation = .easeOut(duration: 0.09)
     static let contentResize: Animation = .spring(response: 0.26, dampingFraction: 0.90)
+    /// 免打扰入檐退隐：200ms 干脆收进刘海/顶边，零拖泥带水。
+    static let dndHide: Animation = .easeIn(duration: 0.20)
+    /// 退出免打扰檐下轻落：300ms 轻阻尼弹簧落回原位，与 Silk Horizon 手感一致。
+    static let dndWake: Animation = .spring(response: 0.30, dampingFraction: 0.86)
+    /// 快捷面板免打扰月亮图标与色彩微反馈。
+    static let dndToggleFeedback: Animation = .spring(response: 0.22, dampingFraction: 0.82)
 }
 
 /// 灵动岛统一 6 级整数 pt 字阶（彻底消除 `.5pt` 碎片与 `<= 8pt` 不可读文字）。
@@ -270,6 +286,31 @@ enum NotchTypography {
     static let microBadgeRounded = Font.system(size: 9, weight: .bold, design: .rounded)
     static let microBadgeMono = Font.system(size: 9, weight: .medium, design: .monospaced)
     static let microBadgeMonoStrong = Font.system(size: 9, weight: .semibold, design: .monospaced)
+
+    // MARK: - Scheme A (True Dynamic Island · SF Pro .default Tabular Numerals)
+    /// 17pt Medium：指标大数字（配合 `.monospacedDigit()` + `.tracking(-0.35)`）
+    static let tileFigure = Font.system(size: 17, weight: .medium)
+    /// 13pt Regular：指标分母（如 `/5`）
+    static let tileDenom = Font.system(size: 13, weight: .regular)
+    /// 14.5pt Regular：全宽 12 列主意图 Hero Intent（CoreText 纯黑 OLED 上 Regular 呈现最贴近 Apple 清晰度，避免 PingFang Medium 偏粗）
+    static let heroIntent = Font.system(size: 14.5, weight: .regular)
+    /// 12.5pt Medium：状态词 / 顶部计时器
+    static let statusInline = Font.system(size: 12.5, weight: .medium)
+    /// 12.5pt Regular：底部命令输入文本
+    static let dockInput = Font.system(size: 12.5, weight: .regular)
+    /// 12.5pt Medium：文件改动 +add / -del 等宽数字
+    static let tileDelta = Font.system(size: 12.5, weight: .medium)
+    /// 12pt Medium：顶栏胶囊标签
+    static let tabPillSelected = Font.system(size: 12, weight: .medium)
+    static let tabPillIdle = Font.system(size: 12, weight: .medium)
+    /// 12pt Mono / Regular：子任务代码角色名与说明
+    static let subagentCode = Font.system(size: 12, weight: .medium, design: .monospaced)
+    static let subagentDetail = Font.system(size: 12, weight: .regular)
+    /// 11.5pt：次级元信息（上下文百分比、本步耗时、子任务状态）
+    static let metricMeta = Font.system(size: 11.5, weight: .regular)
+    static let metricMetaStrong = Font.system(size: 11.5, weight: .medium)
+    /// 11pt Medium：磁贴标题与静谧辅助标签
+    static let tileLabel = Font.system(size: 11, weight: .medium)
 }
 
 extension Color {

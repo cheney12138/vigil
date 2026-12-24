@@ -155,10 +155,15 @@ final class Phase2ObservabilityAndUiTests: XCTestCase {
         // 「规则与清理」角标优先展示实时新规则（"+4 新"），不再被已冻结的旧项目复盘待审数抢占
         XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "+4 新")
 
-        // 当未读新规则清零且无待审候选时，已冻结的复盘待审数也不会冒充活跃角标
+        // 当未读新规则清零但仍有项目复盘待审项时，统一收口到「待审建议」口径（与规则与清理顶栏数字严格一致）
         store.applyAssetCandidatesUpdate([], unreadCandidateCount: 0)
         XCTAssertEqual(store.retrospectivePendingItemCount, 5)
-        XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "已同步")
+        XCTAssertEqual(store.totalPendingRuleReviewCount, 5)
+        XCTAssertEqual(StatusBarPopoverView.resolveExperienceBadge(for: store).text, "5 待审")
+        XCTAssertEqual(
+            StatusBarPopoverView.resolveExperienceRoute(for: store),
+            .unusedRulesCleanup(.pendingReview)
+        )
     }
 
     // MARK: - 5. 「去升为硬拦截」预填与 Token 胶囊直达 AI 用量审计导航

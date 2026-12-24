@@ -279,6 +279,24 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
         probe: { verdict: 'not_found' },
       }),
     ).toBe('action_required');
+
+    // grep -r / find . 等反模式即使 OS probe 返回 running / active_build_tree，也绝不能降级为 wait_for_timeout
+    expect(
+      classifyStalledActionability({
+        toolName: 'bash',
+        evaluation: antiEval,
+        elapsedMs: 30_000,
+        probe: { verdict: 'running' },
+      }),
+    ).toBe('action_required');
+    expect(
+      classifyStalledActionability({
+        toolName: 'bash',
+        evaluation: evaluateCommandSlo('find . -name "*.ts"', CWD),
+        elapsedMs: 30_000,
+        probe: { verdict: 'active_build_tree' },
+      }),
+    ).toBe('action_required');
   });
 });
 
@@ -354,6 +372,51 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
       expect(diag.actionability).toBe('action_required');
       expect(diag.actionHint).toBe('不会自动恢复 · 切终端按 Esc 中断，再粘纠偏');
     }
+  });
+
+  it('action_required + Multica / headless 无头宿主给出协作平台返工提示，并按 probe.blockingKind 渲染精细文案', () => {
+    const scriptEval = evaluateCommandSlo('python3 scripts/fedo_prepare.py', CWD);
+
+    const stdinDiag = buildStalledCommandDiagnosis({
+      command: 'python3 scripts/fedo_prepare.py',
+      evaluation: scriptEval,
+      elapsedMs: 75_000,
+      toolName: 'bash',
+      agentType: 'claude',
+      isHeadlessExternalTask: true,
+      probe: { verdict: 'waiting_io_or_input', blockingKind: 'stdin_or_tty' },
+    });
+    expect(stdinDiag.actionHint).toBe('无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑');
+    expect(stdinDiag.diagnosisHeadline).toContain('python3 fedo_prepare.py 已运行 1m 15s');
+    expect(stdinDiag.diagnosisHeadline).toContain('进程阻塞在终端输入或交互确认（CPU 0%）');
+
+    const synDiag = buildStalledCommandDiagnosis({
+      command: 'python3 scripts/fedo_prepare.py',
+      evaluation: scriptEval,
+      elapsedMs: 75_000,
+      agentType: 'headless-runner',
+      probe: { verdict: 'waiting_io_or_input', blockingKind: 'network_syn_or_halfclose' },
+    });
+    expect(synDiag.actionHint).toBe('无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑');
+    expect(synDiag.diagnosisHeadline).toContain('网络连接超时或半关闭僵死（CPU 0%）');
+
+    const estDiag = buildStalledCommandDiagnosis({
+      command: 'python3 scripts/fedo_prepare.py',
+      evaluation: scriptEval,
+      elapsedMs: 75_000,
+      agentType: 'multica',
+      probe: { verdict: 'waiting_io_or_input', blockingKind: 'network_established' },
+    });
+    expect(estDiag.diagnosisHeadline).toContain('远端接口长时间无响应（连接已建立但零推进）');
+
+    const sleepDiag = buildStalledCommandDiagnosis({
+      command: 'python3 scripts/fedo_prepare.py',
+      evaluation: scriptEval,
+      elapsedMs: 75_000,
+      agentType: 'multica',
+      probe: { verdict: 'waiting_io_or_input', blockingKind: 'disk_or_sleep' },
+    });
+    expect(sleepDiag.diagnosisHeadline).toContain('进程持续静默无进展（CPU 0%），疑似死锁或外部无响应');
   });
 });
 

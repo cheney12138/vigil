@@ -227,12 +227,14 @@ export function buildAnnotatorMessages(
 1. "feature_brief"（Tier 1 · 需求活手册，短期几天~2周，需求上线即过期）：
    - 绑定当前某个具体需求/迭代的对齐事实、新旧配置切换、前后端版控/联调约定、临时 mock 方案等。
    - 判例：“代支付走新配置 security_and_refund，别改老安心退改”“待支付页发版 version 必须匹配 holdseat 上线版本”“本地验证需 mock mrn_bundle_version”。
-2. "repo_rule"（Tier 2 · 仓库长期规范，数月~永久）：
+2. "repo_rule"（Tier 2 · 仓库长期规范，数月~永久，默认优先）：
+   - 凡是在具体项目开发会话中提出的规矩、避坑、架构边界或工作流习惯，**默认归属当前项目 "repo_rule" + scope: "project"**，避免不同项目规则混入全局污染上下文。
    - 不随单个需求消亡的仓库长期架构事实、命名规矩、模块归属、仓库专属脚本/CLI 约束。
    - 判例：“禁止直接修改 Thrift 生成的 Java”“honour 新增模块字段禁止后端 JSON 映射成蛇形命名”“cross 收入目前只有一个 dashboard 没有 nocode”。
-3. "global_stage"（Tier 3 · 个人通用 Stage，永久 · 跨所有项目）：
+3. "global_stage"（Tier 3 · 个人通用 Stage，永久 · 跨所有项目，严格克制）：
+   - **仅当用户显式声明跨所有项目生效**（如明确说出“全局规矩”“以后所有项目都…”“通用原则”）且不依赖具体项目上下文时才标为 "global_stage" + scope: "global"；否则一律优先标为 "repo_rule" + scope: "project"。
    - 跨项目通用的个人研发方法论、协作红线、通用 SOP/Skill 与工具路由。
-   - 判例：“并行开发新需求必须用 git worktree”“未经人 review 前禁止擅自 commit”“改动先本地预览再动用户脚本”“建需求用 traffic-biz-requirement”。
+   - 判例：“以后所有项目都禁止未经人 review 擅自 commit”“全局规矩：并行开发新需求必须用 git worktree”“通用原则：改动先本地预览再动用户脚本”。
 4. "none"：一次性需求（one_off）或口水话（chatter），不进入任何产出物。
 
 ### 二、内容语义（category）
@@ -250,7 +252,7 @@ export function buildAnnotatorMessages(
   - "tier": "feature_brief" | "repo_rule" | "global_stage" | "none"
   - "feature_key": 仅当 tier="feature_brief" 时填写简洁英文 kebab-case 需求标识（可优先从输入 branch 提取，如 "secure-refund-tobepay" 或 "multi-insurance-tier"）；非 feature_brief 填 ""
   - "category": "boundary" | "domain_context" | "human_sop" | "tool_routing" | "one_off" | "chatter"
-  - "scope": "project" | "global"（tier="global_stage" 时为 "global"，其余为 "project"）
+  - "scope": "project" | "global"（仅当显式跨所有项目生效且 tier="global_stage" 时为 "global"，其余默认一律为 "project"）
   - "canonical_topic": 简洁英文 kebab-case 标识符（如 "use-new-refund-config"、"no-auto-commit"）。**必须优先复用以下已有 topic 避免发散**：${knownTopicsLine}
   - "human_summary": 给资深工程师看的一句话精炼人话（≤45字），说清“对齐了什么事实 / 立了什么规矩”
   - "export_target": tier="feature_brief" 时填 "FEATURE_BRIEF"；one_off/chatter/none 填 "NONE"；其他按实际推荐 "L1_RULE" | "L2_SKILL" | "L3_HOOK"

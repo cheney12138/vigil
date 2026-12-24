@@ -18,6 +18,8 @@ export interface CommandGuardRule {
   readonly action: CommandGuardAction;
   /** Concise Chinese/English explanation surfaced to user & fed back to the agent. */
   readonly reason: string;
+  /** Optional absolute or `~/`-prefixed project directories excluded from this global rule (covers subdirs and git worktrees). */
+  readonly excludeProjects?: readonly string[];
   readonly enabled?: boolean;
   readonly assetId?: string;
   readonly source?: PolicyRuleSource;
@@ -30,6 +32,8 @@ export interface CodeRedlineRule {
   readonly files: readonly string[];
   /** Optional project-relative glob patterns excluded from this rule. */
   readonly exclude?: readonly string[];
+  /** Optional absolute or `~/`-prefixed project directories excluded from this global rule (covers subdirs and git worktrees). */
+  readonly excludeProjects?: readonly string[];
   /** RegExp source forbidden inside matching files (scanned line-by-line). */
   readonly forbidPattern?: string;
   /** When true, ANY mutation to matching files triggers this rule without needing forbidPattern. */
@@ -44,13 +48,19 @@ export interface CodeRedlineRule {
   readonly source?: PolicyRuleSource;
 }
 
+export type DeliveryContractMode = 'require_verify' | 'syntax_only' | 'exempt';
+
 export interface DeliveryContractRule {
   readonly id: string;
   /** Project-relative globs: contract activates when at least one mutated source file matches. */
   readonly whenModified: readonly string[];
   /** Optional project-relative globs excluded from activating this contract. */
   readonly exclude?: readonly string[];
-  /** Each entry is a RegExp source; at least one passing verify command must match EACH entry. */
+  /** Optional absolute or `~/`-prefixed project directories excluded from this global rule (covers subdirs and git worktrees). */
+  readonly excludeProjects?: readonly string[];
+  /** Override mode: default 'require_verify' enforces requireVerify; 'syntax_only'/'exempt' exempts matched paths from the default compile/test gate. */
+  readonly mode?: DeliveryContractMode;
+  /** Each entry is a RegExp source; at least one passing verify command must match EACH entry (required when mode is 'require_verify'). */
   readonly requireVerify: readonly string[];
   /** Short human label shown in receipt summary, e.g. "Swift 单测与构建校验". */
   readonly label: string;

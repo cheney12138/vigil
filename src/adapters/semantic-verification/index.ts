@@ -61,6 +61,7 @@ export interface FileSemanticAnalysisResult {
   readonly semanticFindings: readonly SilentRiskFinding[];
   readonly contractChanges: readonly ExportedContractChange[];
   readonly symbolReferences: readonly SymbolReferenceRecord[];
+  readonly semanticTestAudited?: boolean;
 }
 
 export function isSemanticAuditableCodePath(filePath: string): boolean {
@@ -83,6 +84,7 @@ export function analyzeFileSemantics(
   let semanticFindings: readonly SilentRiskFinding[] = [];
   let contractChanges: readonly ExportedContractChange[] = [];
   let symbolReferences: readonly SymbolReferenceRecord[] = [];
+  let semanticTestAudited = false;
 
   try {
     if (isTest) {
@@ -100,6 +102,7 @@ export function analyzeFileSemantics(
           ...(input.unifiedDiff === undefined ? {} : { unifiedDiff: input.unifiedDiff }),
         });
       }
+      semanticTestAudited = true;
     } else if (input.beforeContent.length > 0 && input.beforeContent !== input.afterContent) {
       contractChanges = extractExportedContractChanges({
         filePath: input.filePath,
@@ -122,5 +125,6 @@ export function analyzeFileSemantics(
     semanticFindings,
     contractChanges,
     symbolReferences,
+    ...(semanticTestAudited ? { semanticTestAudited: true } : {}),
   };
 }

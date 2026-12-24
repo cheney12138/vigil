@@ -20,6 +20,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -41,6 +42,8 @@ import {
   normalizeSessionId,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
+import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
+import { computeVigilProjectSlug } from '../adapters/managed-artifacts/paths.js';
 import {
   recordPolicyHitBestEffort,
   type PolicyHitRecordInput,
@@ -109,8 +112,10 @@ const AGY_FILE_HINT_HOOK_TIMEOUT_SECONDS = 5;
 const MAX_AGY_HOOK_STDIN_BYTES = 4 * 1024 * 1024;
 const AGY_PENDING_HINT_TTL_MS = 5 * 60 * 1000;
 const MAX_AGY_PENDING_HINTS = 8;
-const MAX_AGY_PRE_INVOCATION_CHARS = 1200;
-const MAX_AGY_PRE_INVOCATION_WITH_STEERING_CHARS = 2000;
+const MAX_AGY_PRE_INVOCATION_CHARS = 2400;
+const MAX_AGY_PRE_INVOCATION_WITH_STEERING_CHARS = 2800;
+const AGY_HANDBOOK_DELIVERED_TTL_MS = 4 * 60 * 60 * 1000;
+const AGY_HANDBOOK_CLEANUP_LIMIT = 24;
 
 interface AgyPendingHintEntry {
   readonly ruleId: string;
@@ -139,18 +144,141 @@ function shouldBypassAgyPendingHintsInTestEnv(deps: AgyHookDeps): boolean {
   );
 }
 
+function resolveAgyGuardStateBaseDir(deps: AgyHookDeps): string {
+  if (typeof deps.guardStateDir === 'string' && deps.guardStateDir.trim().length > 0) {
+    return deps.guardStateDir.trim();
+  }
+  if (typeof deps.homeDir === 'string' && deps.homeDir.trim().length > 0) {
+    return join(deps.homeDir.trim(), '.agentpulse', 'guard-state');
+  }
+  if (typeof deps.vigilRoot === 'string' && deps.vigilRoot.trim().length > 0) {
+    return join(deps.vigilRoot.trim(), 'guard-state');
+  }
+  return join(homedir(), '.agentpulse', 'guard-state');
+}
+
 function resolveAgyPendingHintPath(sessionId: string, deps: AgyHookDeps): string {
   const normSid = normalizeSessionId(sessionId) ?? 'default';
   const digest = createHash('sha256').update(normSid).digest('hex');
-  const baseDir =
-    typeof deps.guardStateDir === 'string' && deps.guardStateDir.trim().length > 0
-      ? deps.guardStateDir.trim()
-      : typeof deps.homeDir === 'string' && deps.homeDir.trim().length > 0
-        ? join(deps.homeDir.trim(), '.agentpulse', 'guard-state')
-        : typeof deps.vigilRoot === 'string' && deps.vigilRoot.trim().length > 0
-          ? join(deps.vigilRoot.trim(), 'guard-state')
-          : join(homedir(), '.agentpulse', 'guard-state');
-  return join(baseDir, 'agy-pending-hints', `${digest}.json`);
+  return join(resolveAgyGuardStateBaseDir(deps), 'agy-pending-hints', `${digest}.json`);
+}
+
+function writeJsonAtomicSync(filePath: string, data: unknown): boolean {
+  const dir = dirname(filePath);
+  let tmpPath: string | undefined;
+  try {
+    mkdirSync(dir, { recursive: true });
+    tmpPath = join(dir, `.tmp-${process.pid}-${randomUUID()}.json`);
+    writeFileSync(tmpPath, JSON.stringify(data), 'utf8');
+    renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    if (tmpPath !== undefined) {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    return false;
+  }
+}
+
+function cleanupExpiredAgyHandbookMarkersSync(
+  markerDir: string,
+  nowMs: number,
+  currentMarkerPath: string,
+): void {
+  try {
+    const files = readdirSync(markerDir);
+    let checked = 0;
+    for (const file of files) {
+      if (checked >= AGY_HANDBOOK_CLEANUP_LIMIT) break;
+      if (!file.endsWith('.json') || file.startsWith('.tmp-')) continue;
+      const fullPath = join(markerDir, file);
+      if (fullPath === currentMarkerPath) continue;
+      checked += 1;
+      try {
+        const parsed = asRecord(JSON.parse(readFileSync(fullPath, 'utf8')) as unknown);
+        const deliveredAt = parsed?.deliveredAt;
+        if (
+          typeof deliveredAt !== 'number' ||
+          !Number.isFinite(deliveredAt) ||
+          nowMs - deliveredAt >= AGY_HANDBOOK_DELIVERED_TTL_MS
+        ) {
+          rmSync(fullPath, { force: true });
+        }
+      } catch {
+        rmSync(fullPath, { force: true });
+      }
+    }
+  } catch {
+    /* fail-open */
+  }
+}
+
+/**
+ * Antigravity PreInvocation 按项目首轮内联激活私密项目手册（<2ms，会话+项目级幂等去重，内容变更可重投）。
+ */
+function consumeFirstTurnProjectHandbookForAgy(input: {
+  readonly sessionId: string;
+  readonly cwd: string | undefined;
+  readonly nowMs: number;
+  readonly deps: AgyHookDeps;
+}): string | undefined {
+  const { sessionId, cwd, nowMs, deps } = input;
+  if (shouldBypassAgyPendingHintsInTestEnv(deps)) return undefined;
+  try {
+    const normSid = normalizeSessionId(sessionId);
+    const effectiveCwd = cwd?.trim() ?? '';
+    if (normSid === undefined || effectiveCwd.length === 0 || effectiveCwd === '/') {
+      return undefined;
+    }
+
+    const handbookHint = buildPrivateProjectHandbookHintSync(effectiveCwd, {
+      ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+      ...(deps.vigilRoot === undefined ? {} : { vigilRoot: deps.vigilRoot }),
+    });
+    if (handbookHint === undefined) {
+      return undefined;
+    }
+
+    const digest = createHash('sha1').update(handbookHint).digest('hex').slice(0, 12);
+    const projectSlug = computeVigilProjectSlug(effectiveCwd);
+    const sessionHash = createHash('sha1').update(normSid).digest('hex').slice(0, 16);
+    const markerDir = join(resolveAgyGuardStateBaseDir(deps), 'agy-handbook-delivered');
+    const markerPath = join(markerDir, `${sessionHash}-${projectSlug}.json`);
+
+    try {
+      const parsed = asRecord(JSON.parse(readFileSync(markerPath, 'utf8')) as unknown);
+      const prevDigest = typeof parsed?.digest === 'string' ? parsed.digest : undefined;
+      const deliveredAt = parsed?.deliveredAt;
+      if (
+        prevDigest === digest &&
+        typeof deliveredAt === 'number' &&
+        Number.isFinite(deliveredAt) &&
+        nowMs - deliveredAt < AGY_HANDBOOK_DELIVERED_TTL_MS
+      ) {
+        return undefined;
+      }
+    } catch {
+      // 标记不存在或损坏，按首次投递处理
+    }
+
+    const wrote = writeJsonAtomicSync(markerPath, {
+      sessionId: normSid,
+      projectSlug,
+      digest,
+      deliveredAt: nowMs,
+    });
+    if (!wrote) {
+      return undefined;
+    }
+    cleanupExpiredAgyHandbookMarkersSync(markerDir, nowMs, markerPath);
+    return handbookHint;
+  } catch {
+    return undefined;
+  }
 }
 
 function readAgyPendingHintLedgerSync(
@@ -1910,10 +2038,21 @@ export function handleAgyPreInvocation(
             ...(steeringDir === undefined ? {} : { steeringDir }),
           })
         : undefined;
+    const effectiveHandbookCwd =
+      cwd !== undefined && cwd.length > 0 ? cwd : steeringCwd;
+    const projectHandbookHint = consumeFirstTurnProjectHandbookForAgy({
+      sessionId,
+      cwd: effectiveHandbookCwd,
+      nowMs,
+      deps,
+    });
 
     const parts: string[] = [];
     if (softInjectDirective !== undefined) {
       parts.push(softInjectDirective.formattedHookMessage);
+    }
+    if (projectHandbookHint !== undefined) {
+      parts.push(projectHandbookHint);
     }
     if (fileHintResult.hasHints && fileHintResult.systemMessage !== undefined) {
       parts.push(fileHintResult.systemMessage);
@@ -1922,13 +2061,18 @@ export function handleAgyPreInvocation(
       parts.push(hint.message);
     }
     if (parts.length > 0) {
+      const baseMaxChars =
+        projectHandbookHint !== undefined
+          ? Math.max(MAX_AGY_PRE_INVOCATION_CHARS, 2400)
+          : MAX_AGY_PRE_INVOCATION_CHARS;
       const maxChars =
         softInjectDirective !== undefined
           ? Math.max(
               MAX_AGY_PRE_INVOCATION_WITH_STEERING_CHARS,
               softInjectDirective.formattedHookMessage.length,
+              baseMaxChars,
             )
-          : MAX_AGY_PRE_INVOCATION_CHARS;
+          : baseMaxChars;
       const joined = parts.join('\n');
       const systemMessage =
         joined.length <= maxChars

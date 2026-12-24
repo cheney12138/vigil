@@ -438,7 +438,7 @@ final class SettingsTourTests: XCTestCase {
 
         controller.show(rulesCleanupFilter: .unused)
         XCTAssertEqual(controller.navigation.selectedTab, .savingsAndCleanup)
-        XCTAssertEqual(controller.navigation.workshopSubtab, .rulesAndCleanup)
+        XCTAssertEqual(controller.navigation.workshopSubtab, .localCleanup)
         XCTAssertEqual(controller.navigation.consumePendingRulesCleanupFilter(), .unused)
         XCTAssertNil(controller.navigation.consumePendingRulesCleanupFilter())
 

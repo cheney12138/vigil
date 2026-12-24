@@ -88,6 +88,7 @@ final class ApprovalDiffReviewSession {
     static let minDiffPaneWidth: CGFloat = 360
     static let sidebarWidthDefaultsKey = "vigil.diffReview.sidebarWidth"
     static let sidebarCollapsedDefaultsKey = "vigil.diffReview.sidebarCollapsed"
+    static let splitStepFeedbackTemplate = "请先将改文件/提交与 git push 拆成两步执行：先落盘修改让我审阅 Diff，确认无误后再推送。"
 
     private static let softWrapExtensions: Set<String> = [
         "md", "markdown", "mdx", "txt", "rst", "adoc", "org", "log",
@@ -107,11 +108,13 @@ final class ApprovalDiffReviewSession {
     var snapshot: ApprovalRepoDiffSnapshot?
     var originalPathByDisplayPath: [String: String] = [:]
     var waveTargetRepo: String? = nil
+    var waveExtraRepoRoots: [String] = []
     var isLoading: Bool = false
     var selectedFilePath: String?
     var feedbackDraft: String = ""
     var isFeedbackComposerVisible: Bool = false
     var isSubmitting: Bool = false
+    var isRequestInvalidated: Bool = false
     var isCommandExpanded: Bool = false
     var persistDenyRuleChecked: Bool = false
     var isWindowVisible: Bool = false
@@ -155,6 +158,22 @@ final class ApprovalDiffReviewSession {
 
     var hasFeedbackText: Bool {
         !feedbackDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 区分「仅点文件生成的空白前缀（如 `请修改 Pay.swift：`）」与「用户真实输入/选定的意见草稿」，
+    /// 避免仅点开过前缀而未输入实质内容时阻止审批浮窗在外部处理后自动关闭。
+    var hasSubstantiveFeedbackDraft: Bool {
+        let trimmed = feedbackDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lines = trimmed
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return false }
+        return lines.contains { line in
+            !(line.hasPrefix("请修改 ") && line.hasSuffix("："))
+                && line != "请修改当前文件："
+        }
     }
 
     func clampedSidebarWidth(_ candidate: CGFloat, availableWidth: CGFloat? = nil) -> CGFloat {
@@ -272,8 +291,10 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
     let session = ApprovalDiffReviewSession()
 
     private weak var boundStore: PulseStore?
+    private weak var hostedStore: PulseStore?
     private var window: ApprovalDiffReviewWindow?
     private var loadTask: Task<Void, Never>?
+    private var deferredCollapseTask: Task<Void, Never>?
     private var observationGeneration: Int = 0
     private var loadGeneration: Int = 0
     private var sawRequestInPending: Bool = false
@@ -324,7 +345,9 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         session.target = target
         session.originalPathByDisplayPath = [:]
         session.waveTargetRepo = nil
+        session.waveExtraRepoRoots = []
         session.isSubmitting = false
+        session.isRequestInvalidated = false
         session.isWindowVisible = true
 
         if !isSameRequest {
@@ -371,6 +394,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         initialSelectedPath: String? = nil,
         waveStartedAt: Double? = nil,
         targetRepo: String? = nil,
+        extraRepoRoots: [String] = [],
         store: PulseStore,
         onCopyHandoff: (() -> Void)? = nil
     ) {
@@ -400,11 +424,13 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         session.target = nil
         session.originalPathByDisplayPath = [:]
         session.waveTargetRepo = targetRepo?.trimmingCharacters(in: .whitespacesAndNewlines)
+        session.waveExtraRepoRoots = extraRepoRoots
         session.feedbackDraft = ""
         session.isFeedbackComposerVisible = false
         session.isCommandExpanded = false
         session.persistDenyRuleChecked = false
         session.isSubmitting = false
+        session.isRequestInvalidated = false
         session.isWindowVisible = true
 
         let resolvedInitialSelection: String? = {
@@ -477,11 +503,13 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         session.target = nil
         session.originalPathByDisplayPath = [:]
         session.waveTargetRepo = nil
+        session.waveExtraRepoRoots = []
         session.feedbackDraft = ""
         session.isFeedbackComposerVisible = false
         session.isCommandExpanded = false
         session.persistDenyRuleChecked = false
         session.isSubmitting = false
+        session.isRequestInvalidated = false
         session.isWindowVisible = true
         session.isLoading = isLoading
 
@@ -626,13 +654,49 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
     }
 
     private func presentWindowIfAllowed(_ targetWindow: ApprovalDiffReviewWindow, store: PulseStore) {
-        // 弹出独立审阅窗口时自动收起灵动岛，避免顶部抽屉与审阅窗口互相遮挡或争抢视线。
-        store.setExpanded(false)
-        if !Self.isRunningTests {
-            centerWindowOnActiveScreen(targetWindow, store: store)
-            NSApp?.activate(ignoringOtherApps: true)
-            targetWindow.makeKeyAndOrderFront(nil)
-            targetWindow.orderFrontRegardless()
+        deferredCollapseTask?.cancel()
+        deferredCollapseTask = nil
+
+        if Self.isRunningTests {
+            // 单元测试环境保持同步确定性语义（钉住常驻时尊重用户意图，不强行收起）。
+            if !store.isPinned {
+                store.setExpanded(false)
+            }
+            return
+        }
+
+        // 上屏前在禁用隐式动画的 CATransaction 中完成定位与首帧布局，
+        // 再交错 110ms 触发灵动岛弹簧收起，避免窗口激活/后备缓冲创建与灵动岛弹簧同帧抢占主线程掉帧。
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        centerWindowOnActiveScreen(targetWindow, store: store)
+        targetWindow.contentView?.needsLayout = true
+        targetWindow.contentView?.layoutSubtreeIfNeeded()
+        targetWindow.displayIfNeeded()
+        CATransaction.commit()
+
+        NSApp?.activate(ignoringOtherApps: true)
+        targetWindow.makeKeyAndOrderFront(nil)
+
+        if !store.isPinned && store.isExpanded {
+            deferredCollapseTask = Task { @MainActor [weak self, weak store] in
+                try? await Task.sleep(nanoseconds: 110_000_000)
+                guard !Task.isCancelled, let self, let store else { return }
+                self.deferredCollapseTask = nil
+                if !store.isPinned && store.isExpanded {
+                    store.setExpanded(false)
+                }
+            }
+        }
+    }
+
+    /// 若灵动岛此刻正处于收起/展开弹簧动画途中，短暂让出最多 240ms 待弹簧落稳后再提交重型 Diff 列表渲染，避免动画中段掉帧。
+    private func waitForNotchExpansionSettledIfNeeded() async {
+        guard !Self.isRunningTests else { return }
+        var waitedSteps = 0
+        while !Task.isCancelled, boundStore?.isAnimatingExpansion == true, waitedSteps < 15 {
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            waitedSteps += 1
         }
     }
 
@@ -645,7 +709,8 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
                 workspaceCwd: workspaceCwd,
                 changes: changes,
                 waveStartedAt: waveStartedAt,
-                targetRepo: session.waveTargetRepo
+                targetRepo: session.waveTargetRepo,
+                extraRepoRoots: session.waveExtraRepoRoots
             )
         case .flightAnchorRollback(_, _, _, _, _, let onRefresh):
             onRefresh?()
@@ -674,6 +739,12 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
                   self.session.request?.requestId == capturedRequestId else {
                 return
             }
+            await self.waitForNotchExpansionSettledIfNeeded()
+            guard !Task.isCancelled,
+                  self.loadGeneration == capturedGeneration,
+                  self.session.request?.requestId == capturedRequestId else {
+                return
+            }
             self.session.snapshot = snapshot
             if let current = self.session.selectedFilePath,
                snapshot.files.contains(where: { $0.relativePath == current }) {
@@ -689,7 +760,8 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         workspaceCwd: String,
         changes: [FileChangeSummary],
         waveStartedAt: Double? = nil,
-        targetRepo: String? = nil
+        targetRepo: String? = nil,
+        extraRepoRoots: [String] = []
     ) {
         loadTask?.cancel()
         loadGeneration += 1
@@ -699,7 +771,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         let repoDisplayName = Self.meaningfulRepoDisplayName(from: trimmedCwd)
         let filteredChanges = changes.filter { !WaveCodeChangesSection.isTemporaryPath($0.path) }
 
-        guard !trimmedCwd.isEmpty, (!filteredChanges.isEmpty || waveStartedAt != nil) else {
+        guard !trimmedCwd.isEmpty, (!filteredChanges.isEmpty || waveStartedAt != nil || !extraRepoRoots.isEmpty) else {
             session.originalPathByDisplayPath = [:]
             session.selectedFilePath = nil
             session.snapshot = ApprovalRepoDiffSnapshot(
@@ -796,6 +868,11 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
                     totalFileCount: adjustedTotalFileCount,
                     maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
                 )
+                await self.waitForNotchExpansionSettledIfNeeded()
+                guard !Task.isCancelled,
+                      self.loadGeneration == capturedGeneration else {
+                    return
+                }
                 self.session.snapshot = snapshot
                 self.session.selectedFilePath = Self.resolveSelectedWaveFilePath(
                     requestedInitialPath: requestedInitialPath,
@@ -809,11 +886,17 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             let fallback = await FileDiffReader.loadWaveRepoDiffFallback(
                 workspaceCwd: trimmedCwd,
                 targetRepo: targetRepo,
+                extraRepoRoots: extraRepoRoots,
                 committedAfterEpochMs: waveStartedAt,
                 maxFiles: ApprovalDiffReviewSession.fullLoadMaxFiles,
                 maxLinesPerFile: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
             )
 
+            guard !Task.isCancelled,
+                  self.loadGeneration == capturedGeneration else {
+                return
+            }
+            await self.waitForNotchExpansionSettledIfNeeded()
             guard !Task.isCancelled,
                   self.loadGeneration == capturedGeneration else {
                 return
@@ -916,9 +999,12 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         loadGeneration += 1
         loadTask?.cancel()
         loadTask = nil
+        deferredCollapseTask?.cancel()
+        deferredCollapseTask = nil
         session.isLoading = false
         session.isWindowVisible = false
         session.isSubmitting = false
+        session.isRequestInvalidated = false
         window?.orderOut(nil)
     }
 
@@ -929,9 +1015,12 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         loadGeneration += 1
         loadTask?.cancel()
         loadTask = nil
+        deferredCollapseTask?.cancel()
+        deferredCollapseTask = nil
         session.isLoading = false
         session.isWindowVisible = false
         session.isSubmitting = false
+        session.isRequestInvalidated = false
     }
 
     // MARK: - Decision Submission
@@ -948,6 +1037,11 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             return
         }
         session.isSubmitting = true
+        deferredCollapseTask?.cancel()
+        deferredCollapseTask = nil
+        if !store.isPinned && store.isExpanded {
+            store.setExpanded(false)
+        }
         store.respondToInteraction(
             InteractionResponse(
                 requestId: request.requestId,
@@ -967,6 +1061,11 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             return
         }
         session.isSubmitting = true
+        deferredCollapseTask?.cancel()
+        deferredCollapseTask = nil
+        if !store.isPinned && store.isExpanded {
+            store.setExpanded(false)
+        }
         store.respondToNativeAxInteraction(requestId: request.requestId, choice: choice)
         close()
     }
@@ -1021,8 +1120,14 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         }
         if stillPending {
             sawRequestInPending = true
+            session.isRequestInvalidated = false
         } else if sawRequestInPending {
-            close()
+            if session.hasSubstantiveFeedbackDraft {
+                session.isRequestInvalidated = true
+                session.isFeedbackComposerVisible = true
+            } else {
+                close()
+            }
         }
     }
 
@@ -1031,15 +1136,19 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             existing.onToggleSidebar = { [weak self] in
                 self?.session.toggleSidebar()
             }
-            let rootView = ApprovalDiffReviewHostView(
-                controller: self,
-                session: session,
-                store: store
-            )
-            if let hosting = existing.contentViewController as? NSHostingController<ApprovalDiffReviewHostView> {
-                hosting.rootView = rootView
-            } else {
-                existing.contentViewController = NSHostingController(rootView: rootView)
+            // 同一个 PulseStore 复用既有 SwiftUI 宿主视图，避免每次点击「审阅 Diff」重建整棵 NSHostingView 视图树引发卡顿。
+            if hostedStore !== store || !(existing.contentViewController is NSHostingController<ApprovalDiffReviewHostView>) {
+                let rootView = ApprovalDiffReviewHostView(
+                    controller: self,
+                    session: session,
+                    store: store
+                )
+                if let hosting = existing.contentViewController as? NSHostingController<ApprovalDiffReviewHostView> {
+                    hosting.rootView = rootView
+                } else {
+                    existing.contentViewController = NSHostingController(rootView: rootView)
+                }
+                hostedStore = store
             }
             return existing
         }
@@ -1056,6 +1165,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         newWindow.appearance = NSAppearance(named: .darkAqua)
         newWindow.titleVisibility = .hidden
         newWindow.titlebarAppearsTransparent = true
+        newWindow.animationBehavior = .utilityWindow
         newWindow.isMovableByWindowBackground = false
         newWindow.isReleasedWhenClosed = false
         newWindow.isRestorable = false
@@ -1081,6 +1191,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         centerWindowOnActiveScreen(newWindow, store: store, preferredSize: defaultSize)
 
         self.window = newWindow
+        self.hostedStore = store
         return newWindow
     }
 
@@ -1236,6 +1347,8 @@ struct ApprovalDiffReviewView: View {
 
     @FocusState private var isFeedbackFocused: Bool
     @State private var didCopyHandoff: Bool = false
+    @State private var didCopyCommand: Bool = false
+    @State private var didCopyFeedbackDraft: Bool = false
     @State private var copyFeedbackResetTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1438,6 +1551,14 @@ struct ApprovalDiffReviewView: View {
                 .fill(PulsePalette.hairline)
                 .frame(height: 1)
 
+            if session.isRequestInvalidated {
+                requestInvalidatedBanner
+
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 1)
+            }
+
             if case .flightAnchorRollback(_, _, _, let anchorTitle, let capturedAt, _) = mode {
                 flightRollbackBannerStrip(anchorTitle: anchorTitle, capturedAt: capturedAt)
 
@@ -1446,13 +1567,22 @@ struct ApprovalDiffReviewView: View {
                     .frame(height: 1)
             } else {
                 let hasCommitSummary = !(session.snapshot?.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                if isApprovalMode || hasCommitSummary {
+                let hasPushTargetLabel = !(session.snapshot?.pushTargetLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if isApprovalMode || hasCommitSummary || hasPushTargetLabel {
                     commandAndCommitStrip
 
                     Rectangle()
                         .fill(PulsePalette.hairline)
                         .frame(height: 1)
                 }
+            }
+
+            if let prePushWarning = session.snapshot?.prePushWarning, !prePushWarning.isEmpty {
+                prePushWarningBanner(prePushWarning)
+
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 1)
             }
 
             splitReviewContent
@@ -1673,13 +1803,104 @@ struct ApprovalDiffReviewView: View {
         .background(Color.black.opacity(0.24))
     }
 
+    private var requestInvalidatedBanner: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(PulsePalette.amber)
+
+            Text("原审批请求已失效，下方意见已保留，可一键复制")
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            InteractionSecondaryChromeButton(
+                title: didCopyFeedbackDraft ? "已复制" : "复制意见",
+                systemImage: didCopyFeedbackDraft ? "checkmark" : "doc.on.doc",
+                font: NotchTypography.rowSecondaryStrong,
+                horizontalPadding: 9,
+                verticalPadding: 4.5
+            ) {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                pasteboard.setString(session.feedbackDraft, forType: .string)
+                didCopyFeedbackDraft = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_400_000_000)
+                    didCopyFeedbackDraft = false
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(PulsePalette.amber.opacity(0.11))
+    }
+
+    private func prePushWarningBanner(_ warning: String) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(PulsePalette.amber)
+
+            Text(warning)
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isApprovalMode && !isOpenHostOnlyMode && !isAxDrivenTransport && !session.isRequestInvalidated {
+                InteractionActionButton(
+                    title: "退回拆步",
+                    tint: PulsePalette.amber,
+                    style: .filled,
+                    isDisabled: session.isSubmitting
+                ) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.9)) {
+                        session.feedbackDraft = ApprovalDiffReviewSession.splitStepFeedbackTemplate
+                        session.openFeedbackComposer()
+                    }
+                    isFeedbackFocused = true
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(PulsePalette.amber.opacity(0.11))
+    }
+
     @ViewBuilder
     private var commandAndCommitStrip: some View {
         let rawCommand = (approvalRequest?.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let commitSummary = session.snapshot?.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let pushTargetLabel = session.snapshot?.pushTargetLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let triggerSummary = resolvedApprovalTriggerSummary
 
-        if !rawCommand.isEmpty || !commitSummary.isEmpty {
+        if !rawCommand.isEmpty || !commitSummary.isEmpty || !pushTargetLabel.isEmpty || !triggerSummary.isEmpty {
             VStack(alignment: .leading, spacing: 5) {
+                if !triggerSummary.isEmpty {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("触发原因")
+                            .font(NotchTypography.microBadge)
+                            .foregroundStyle(PulsePalette.amber)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(PulsePalette.amber.opacity(0.14))
+                            )
+                            .fixedSize()
+
+                        Text(triggerSummary)
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.bodyText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
                 if !rawCommand.isEmpty {
                     let isLongCommand = rawCommand.count > 96 || rawCommand.contains("\n")
                     HStack(alignment: .top, spacing: 8) {
@@ -1715,6 +1936,28 @@ struct ApprovalDiffReviewView: View {
                             .buttonStyle(.plain)
                             .fixedSize()
                         }
+                    }
+                }
+
+                if !pushTargetLabel.isEmpty {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text("目标分支")
+                            .font(NotchTypography.microBadge)
+                            .foregroundStyle(PulsePalette.amber)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(PulsePalette.amber.opacity(0.14))
+                            )
+                            .fixedSize()
+
+                        Text("目标 \(pushTargetLabel)")
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(PulsePalette.bodyText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
 
@@ -1834,15 +2077,28 @@ struct ApprovalDiffReviewView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if files.isEmpty {
+                let hasRawCommand = isApprovalMode
+                    && !(approvalRequest?.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 VStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle")
+                    Image(systemName: hasRawCommand ? "terminal" : "checkmark.circle")
                         .font(.system(size: 18))
                         .foregroundStyle(PulsePalette.metaText)
-                    Text(session.snapshot?.emptyReason ?? "暂无可展示的文件改动")
-                        .font(NotchTypography.rowSecondaryRegular)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16)
+                    Text(
+                        hasRawCommand
+                            ? "工作区暂无已落盘改动"
+                            : (session.snapshot?.emptyReason ?? "暂无可展示的文件改动")
+                    )
+                    .font(NotchTypography.rowSecondaryRegular)
+                    .foregroundStyle(PulsePalette.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+                    if hasRawCommand {
+                        Text("右侧已展开待执行完整命令")
+                            .font(NotchTypography.microBadge)
+                            .foregroundStyle(PulsePalette.metaText)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -2025,16 +2281,139 @@ struct ApprovalDiffReviewView: View {
                     .foregroundStyle(PulsePalette.secondaryText)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if isApprovalMode,
+                  let rawCommand = approvalRequest?.command?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawCommand.isEmpty {
+            approvalCommandFallbackPane(rawCommand: rawCommand)
         } else {
+            let hasPrePushWarning = session.snapshot?.prePushWarning != nil
             VStack(spacing: 8) {
-                Image(systemName: "doc.plaintext")
+                Image(systemName: hasPrePushWarning ? "exclamationmark.triangle.fill" : "doc.plaintext")
                     .font(.system(size: 22))
-                    .foregroundStyle(PulsePalette.metaText)
+                    .foregroundStyle(hasPrePushWarning ? PulsePalette.amber : PulsePalette.metaText)
                 Text(session.snapshot?.emptyReason ?? "请选择左侧文件查看详细改动")
                     .font(NotchTypography.rowPrimaryRegular)
-                    .foregroundStyle(PulsePalette.secondaryText)
+                    .foregroundStyle(hasPrePushWarning ? PulsePalette.amber.opacity(0.95) : PulsePalette.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 460)
             }
+            .padding(24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var resolvedApprovalTriggerSummary: String {
+        guard isApprovalMode, let request = approvalRequest else { return "" }
+        let headline = (request.brief?.headline ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let ruleLabel = (request.policyRuleLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = (request.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [String] = []
+        for candidate in [ruleLabel, headline, reason] where !candidate.isEmpty {
+            if !parts.contains(where: { $0.contains(candidate) || candidate.contains($0) }) {
+                parts.append(candidate)
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func approvalCommandFallbackPane(rawCommand: String) -> some View {
+        let lines = rawCommand
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+        let triggerSummary = resolvedApprovalTriggerSummary
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "terminal")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(PulsePalette.amber)
+
+                Text("待执行完整命令（尚未落盘，可直接审阅改动脚本）")
+                    .font(NotchTypography.rowSecondaryStrong)
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if !triggerSummary.isEmpty {
+                    Text(triggerSummary)
+                        .font(NotchTypography.microBadge)
+                        .foregroundStyle(PulsePalette.metaText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 6)
+
+                Text("\(lines.count) 行")
+                    .font(NotchTypography.microBadgeMono)
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.metaText)
+                    .fixedSize()
+
+                InteractionSecondaryChromeButton(
+                    title: didCopyCommand ? "已复制" : "复制命令",
+                    systemImage: didCopyCommand ? "checkmark" : "doc.on.doc",
+                    font: NotchTypography.rowSecondaryStrong,
+                    horizontalPadding: 8,
+                    verticalPadding: 4
+                ) {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(rawCommand, forType: .string)
+                    didCopyCommand = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        didCopyCommand = false
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .background(Color.black.opacity(0.20))
+
+            Rectangle()
+                .fill(PulsePalette.hairline)
+                .frame(height: 1)
+
+            ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                        let lower = line.lowercased()
+                        let isPushLine = lower.contains("git push")
+                        let isCommitLine = !isPushLine && (lower.contains("git commit") || lower.contains("git add"))
+                        let rowBg: Color = {
+                            if isPushLine { return PulsePalette.amber.opacity(0.14) }
+                            if isCommitLine { return PulsePalette.sky.opacity(0.09) }
+                            return Color.clear
+                        }()
+                        let textColor: Color = {
+                            if isPushLine { return PulsePalette.amber }
+                            if isCommitLine { return PulsePalette.sky }
+                            return PulsePalette.bodyText
+                        }()
+
+                        HStack(alignment: .top, spacing: 10) {
+                            Text("\(index + 1)")
+                                .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.tertiaryText)
+                                .frame(width: 30, alignment: .trailing)
+
+                            Text(line.isEmpty ? " " : line)
+                                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                                .foregroundStyle(textColor)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 2)
+                        .background(rowBg)
+                    }
+                }
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
         }
     }
 
@@ -2523,7 +2902,7 @@ struct ApprovalDiffReviewView: View {
                             title: "拒绝",
                             tint: PulsePalette.coral,
                             style: .ghostDestructive,
-                            isDisabled: session.isSubmitting
+                            isDisabled: session.isSubmitting || session.isRequestInvalidated
                         ) {
                             submitDeny(withReason: false)
                         }
@@ -2533,7 +2912,7 @@ struct ApprovalDiffReviewView: View {
                             title: "发送意见并退回",
                             tint: hasFeedback ? PulsePalette.coral : PulsePalette.bodyText,
                             style: hasFeedback ? .filled : .neutral,
-                            isDisabled: !hasFeedback || session.isSubmitting
+                            isDisabled: !hasFeedback || session.isSubmitting || session.isRequestInvalidated
                         ) {
                             submitDeny(withReason: true)
                         }
@@ -2542,7 +2921,7 @@ struct ApprovalDiffReviewView: View {
                             title: "直接拒绝",
                             tint: PulsePalette.coral,
                             style: .ghostDestructive,
-                            isDisabled: session.isSubmitting
+                            isDisabled: session.isSubmitting || session.isRequestInvalidated
                         ) {
                             submitDeny(withReason: false)
                         }
@@ -2560,7 +2939,7 @@ struct ApprovalDiffReviewView: View {
                         InteractionActionButton(
                             title: "本会话同类免审",
                             style: .neutral,
-                            isDisabled: session.isSubmitting
+                            isDisabled: session.isSubmitting || session.isRequestInvalidated
                         ) {
                             onSubmitProtocol(.alwaysAllow, nil, nil, nil)
                         }
@@ -2570,7 +2949,7 @@ struct ApprovalDiffReviewView: View {
                         title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
                         tint: PulsePalette.emerald,
                         style: (session.isFeedbackComposerVisible && hasFeedback) ? .neutral : .filled,
-                        isDisabled: session.isSubmitting
+                        isDisabled: session.isSubmitting || session.isRequestInvalidated
                     ) {
                         onSubmitProtocol(.allow, nil, nil, nil)
                     }

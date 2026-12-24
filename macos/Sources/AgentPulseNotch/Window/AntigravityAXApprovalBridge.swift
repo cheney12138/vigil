@@ -1227,6 +1227,18 @@ final class AntigravityAXApprovalBridge {
                 if !state.exhaustedNotified && elapsedSinceLast >= 1.0 {
                     state.exhaustedNotified = true
                     retryStreaks[streakKey] = state
+                    let projectLabel = Self.resolveProjectLabel(
+                        session: candidate.matchedSession,
+                        sessionId: candidate.resolvedSessionId,
+                        workspaces: workspaces
+                    )
+                    store.recordAutoRetryExhausted(
+                        sessionId: candidate.resolvedSessionId ?? streakKey,
+                        projectName: projectLabel,
+                        attempts: maxAttempts,
+                        maxAttempts: maxAttempts,
+                        path: .foreground
+                    )
                     store.showToast("网络连续中断，自动重试 \(maxAttempts) 次未果，请检查网络")
                     AppTraceRecorder.shared.record(
                         "auto_retry_exhausted",
@@ -1234,6 +1246,7 @@ final class AntigravityAXApprovalBridge {
                             "sessionId": candidate.resolvedSessionId ?? streakKey,
                             "attempts": "\(maxAttempts)",
                             "path": "foreground",
+                            "projectName": projectLabel,
                         ]
                     )
                 }
@@ -1271,12 +1284,20 @@ final class AntigravityAXApprovalBridge {
                     sessionId: candidate.resolvedSessionId,
                     workspaces: workspaces
                 )
+                store.recordAutoRetryTriggered(
+                    sessionId: candidate.resolvedSessionId ?? streakKey,
+                    projectName: projectLabel,
+                    attempt: latestState.attemptCount,
+                    maxAttempts: maxAutoRetryAttempts,
+                    path: .foreground
+                )
                 AppTraceRecorder.shared.record(
                     "auto_retry_triggered",
                     data: [
                         "attempt": "\(latestState.attemptCount)",
                         "sessionId": candidate.resolvedSessionId ?? streakKey,
                         "path": "foreground",
+                        "projectName": projectLabel,
                     ]
                 )
                 store.showToast("\(projectLabel) 网络波动，已自动重试 (\(latestState.attemptCount)/\(maxAutoRetryAttempts))")
@@ -1313,6 +1334,15 @@ final class AntigravityAXApprovalBridge {
                 if !state.exhaustedNotified && elapsedSinceLast >= 2.5 {
                     state.exhaustedNotified = true
                     retryStreaks[streakKey] = state
+                    let trimmedProject = candidate.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let projectLabel = trimmedProject.isEmpty ? "Antigravity" : trimmedProject
+                    store.recordAutoRetryExhausted(
+                        sessionId: candidate.sessionId,
+                        projectName: projectLabel,
+                        attempts: maxAttempts,
+                        maxAttempts: maxAttempts,
+                        path: .background
+                    )
                     store.showToast("网络连续中断，自动重试 \(maxAttempts) 次未果，请检查网络")
                     AppTraceRecorder.shared.record(
                         "auto_retry_exhausted",
@@ -1320,6 +1350,7 @@ final class AntigravityAXApprovalBridge {
                             "sessionId": candidate.sessionId,
                             "attempts": "\(maxAttempts)",
                             "path": "background",
+                            "projectName": projectLabel,
                         ]
                     )
                 }
@@ -1425,12 +1456,20 @@ final class AntigravityAXApprovalBridge {
 
             let trimmedProject = candidate.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
             let projectLabel = trimmedProject.isEmpty ? "Antigravity" : trimmedProject
+            store.recordAutoRetryTriggered(
+                sessionId: candidate.sessionId,
+                projectName: projectLabel,
+                attempt: latestState.attemptCount,
+                maxAttempts: maxAutoRetryAttempts,
+                path: .background
+            )
             AppTraceRecorder.shared.record(
                 "auto_retry_triggered",
                 data: [
                     "attempt": "\(latestState.attemptCount)",
                     "sessionId": candidate.sessionId,
                     "path": "background",
+                    "projectName": projectLabel,
                 ]
             )
             store.showToast("\(projectLabel) 网络波动，已自动重试 (\(latestState.attemptCount)/\(maxAutoRetryAttempts))")
@@ -1462,6 +1501,26 @@ final class AntigravityAXApprovalBridge {
                     let since = state.healthySince ?? now
                     state.healthySince = since
                     if now.timeIntervalSince(since) >= Self.healthyResetSeconds {
+                        if state.attemptCount > 0 && !state.exhaustedNotified {
+                            let projectLabel = Self.resolveProjectLabel(
+                                session: session,
+                                sessionId: key,
+                                workspaces: workspaces
+                            )
+                            store?.recordAutoRetryRecovered(
+                                sessionId: key,
+                                projectName: projectLabel,
+                                attempts: state.attemptCount
+                            )
+                            AppTraceRecorder.shared.record(
+                                "auto_retry_recovered",
+                                data: [
+                                    "sessionId": key,
+                                    "attempts": "\(state.attemptCount)",
+                                    "projectName": projectLabel,
+                                ]
+                            )
+                        }
                         retryStreaks.removeValue(forKey: key)
                     } else {
                         retryStreaks[key] = state

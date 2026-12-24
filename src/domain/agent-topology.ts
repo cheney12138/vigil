@@ -21,7 +21,11 @@ import type {
   SubagentReconciliationReport,
   TurnProjection,
 } from './types.js';
-import { lookupModelSpec } from './wave-telemetry.js';
+import {
+  estimateTelemetryCostUsd,
+  lookupModelSpec,
+  type TurnTelemetryWithCache,
+} from './wave-telemetry.js';
 
 /**
  * Pure 0-token Multi-Agent Causal Execution Tree, Critical-Path & Attribution
@@ -74,6 +78,7 @@ export interface TopologyNodeReconcileInput {
 export interface BuildAgentTopologyTreeInput {
   readonly waveId: string;
   readonly nowMs: number;
+  readonly waveEndedAt?: number;
   readonly waveTitle?: string;
   readonly orchestratorSessionId?: string;
   readonly orchestratorDeliveryReceipt?: DeliveryReceipt;
@@ -95,6 +100,7 @@ const OUTLIER_MIN_MEDIAN_RATIO = 1.8;
 const MAX_TOPOLOGY_NODE_LABEL_CHARS = 40;
 const MIN_COLLISION_PREFIX_CHARS = 10;
 const ASCII_WORD_CHAR_RE = /[A-Za-z0-9]/u;
+const IDENTIFIER_SLUG_RE = /^[a-z0-9]+(?:[-_][a-z0-9]+)+$/iu;
 
 function nonEmptyText(value: string | undefined): string | undefined {
   if (value === undefined) {
@@ -272,6 +278,10 @@ function isSoftActiveStatus(status: AgentTopologyNodeStatus): boolean {
   );
 }
 
+function isTerminalStatus(status: AgentTopologyNodeStatus): boolean {
+  return status === 'done' || status === 'failed' || status === 'aborted';
+}
+
 function buildDefaultReconciliation(
   input: TopologyNodeReconcileInput,
 ): SubagentReconciliationReport {
@@ -385,6 +395,9 @@ function hasSiblingLabelCollision(left: string, right: string): boolean {
   if (left.toLowerCase() === right.toLowerCase()) {
     return true;
   }
+  if (IDENTIFIER_SLUG_RE.test(left) && IDENTIFIER_SLUG_RE.test(right)) {
+    return false;
+  }
   const rawLen = commonPrefixLength(left, right);
   if (rawLen < MIN_COLLISION_PREFIX_CHARS) {
     return false;
@@ -429,6 +442,18 @@ function findBoundaryCommonPrefix(strings: readonly string[]): string {
     strings.some((s) => /^(?:\d+(?:\b|\s|[·•:：.\-]|$)|[A-Z](?:\s|[·•:：.\-]|$))/u.test(s.slice(rawLen)))
   ) {
     rawLen = prefix.replace(/[A-Za-z]+\s+$/u, '').length;
+    prefix = first.slice(0, rawLen);
+  } else if (
+    /[#@]$/u.test(prefix) &&
+    strings.some((s) => /^[A-Za-z0-9]/u.test(s.slice(rawLen)))
+  ) {
+    rawLen = prefix.replace(/(?:[A-Za-z]+\s+)?[#@]$/u, '').length;
+    prefix = first.slice(0, rawLen);
+  } else if (
+    /[([{`（【「『]$/u.test(prefix) &&
+    strings.some((s) => s.length > rawLen)
+  ) {
+    rawLen -= 1;
     prefix = first.slice(0, rawLen);
   } else if (
     prefix.endsWith('第') &&
@@ -486,8 +511,18 @@ function disambiguateSiblingCluster(
       if (item === undefined || item.label.endsWith('…')) {
         return false;
       }
+      const labelKey = normalizeLabelForCompare(item.label);
+      if (GENERIC_SUBAGENT_NAMES.has(labelKey)) {
+        return false;
+      }
       const snippet = cleanedSnippetByIdx.get(idx);
-      return snippet === undefined || snippet === item.label;
+      if (snippet === undefined || snippet === item.label) {
+        return true;
+      }
+      const isTruncatedSnippetPrefix =
+        snippet.length > labelKey.length &&
+        snippet.toLowerCase().startsWith(labelKey.toLowerCase());
+      return !isTruncatedSnippetPrefix;
     });
   if (allAlreadyDistinct) {
     return;
@@ -641,7 +676,7 @@ interface NodeTelemetryMetrics {
 }
 
 function extractNodeTelemetryMetrics(worker: TopologyWorkerInput | undefined): NodeTelemetryMetrics {
-  const telemetry = worker?.turn?.telemetry;
+  const telemetry = worker?.turn?.telemetry as TurnTelemetryWithCache | undefined;
   if (telemetry === undefined) {
     return {};
   }
@@ -650,10 +685,7 @@ function extractNodeTelemetryMetrics(worker: TopologyWorkerInput | undefined): N
   const spec = lookupModelSpec(telemetry.latestModel);
   const estimatedCostUsd =
     hasUsage && spec !== undefined
-      ? round4(
-          (telemetry.inputTokens * spec.inputPerM + telemetry.outputTokens * spec.outputPerM) /
-            1_000_000,
-        )
+      ? round4(estimateTelemetryCostUsd(telemetry, spec))
       : undefined;
 
   const explicitWindow =
@@ -837,12 +869,30 @@ function detectBottleneck(
   blockedById: ReadonlyMap<string, number>,
   durationShareById: ReadonlyMap<string, number>,
 ): BottleneckSelection | undefined {
-  if (candidates.length === 0) {
+  if (candidates.length < 2) {
     return undefined;
   }
 
-  // Priority 1: Stalled candidate (largest blockedMs, tie-break largest elapsedMs).
-  const stalledCandidates = candidates.filter((item) => item.status === 'stalled');
+  const siblingGroups = new Map<string, OrderedTopologyItem[]>();
+  for (const candidate of candidates) {
+    const key = candidate.parentId ?? '__root__';
+    let group = siblingGroups.get(key);
+    if (group === undefined) {
+      group = [];
+      siblingGroups.set(key, group);
+    }
+    group.push(candidate);
+  }
+
+  // Priority 1: Stalled candidate among >= 2 parallel peers in the same sibling group
+  // (largest blockedMs, tie-break largest elapsedMs).
+  const stalledCandidates = candidates.filter((item) => {
+    if (item.status !== 'stalled') {
+      return false;
+    }
+    const group = siblingGroups.get(item.parentId ?? '__root__');
+    return group !== undefined && group.length >= 2;
+  });
   if (stalledCandidates.length > 0) {
     const sortedStalled = [...stalledCandidates].sort((left, right) => {
       const leftBlocked = blockedById.get(left.id) ?? 0;
@@ -870,17 +920,6 @@ function detectBottleneck(
   }
 
   // Priority 2: Slow outlier among >= 2 siblings at the same level.
-  const siblingGroups = new Map<string, OrderedTopologyItem[]>();
-  for (const candidate of candidates) {
-    const key = candidate.parentId ?? '__root__';
-    let group = siblingGroups.get(key);
-    if (group === undefined) {
-      group = [];
-      siblingGroups.set(key, group);
-    }
-    group.push(candidate);
-  }
-
   const outlierWinners: Array<{
     readonly item: OrderedTopologyItem;
     readonly elapsedMs: number;
@@ -1147,23 +1186,25 @@ export function buildAgentTopologyTree(
   // Duration, blocked, active, and wave span computation.
   const elapsedById = new Map<string, number>();
   const endById = new Map<string, number>();
+  const frozenEndById = new Map<string, number | undefined>();
   const blockedById = new Map<string, number>();
   const activeById = new Map<string, number>();
+  const siblingElapsedSumByKey = new Map<string, number>();
 
   let minStart = Number.POSITIVE_INFINITY;
   let maxEnd = Number.NEGATIVE_INFINITY;
   let hasChildNodes = false;
-  let childElapsedSum = 0;
-  let allElapsedSum = 0;
 
   for (const item of orderedItems) {
-    const endAt = item.endedAt ?? input.nowMs;
+    const effectiveEndAt = item.endedAt ?? input.waveEndedAt;
+    const endAt = effectiveEndAt ?? input.nowMs;
     const elapsedMs = Math.max(0, endAt - item.startedAt);
-    const blockedMs = computeBlockedMs(item, elapsedMs, input.nowMs);
+    const blockedMs = computeBlockedMs(item, elapsedMs, endAt);
     const activeMs = Math.max(0, elapsedMs - blockedMs);
 
     elapsedById.set(item.id, elapsedMs);
     endById.set(item.id, endAt);
+    frozenEndById.set(item.id, effectiveEndAt);
     blockedById.set(item.id, blockedMs);
     activeById.set(item.id, activeMs);
 
@@ -1173,10 +1214,13 @@ export function buildAgentTopologyTree(
     if (endAt > maxEnd) {
       maxEnd = endAt;
     }
-    allElapsedSum += elapsedMs;
+    const siblingKey = item.parentId ?? '__root__';
+    siblingElapsedSumByKey.set(
+      siblingKey,
+      (siblingElapsedSumByKey.get(siblingKey) ?? 0) + elapsedMs,
+    );
     if (item.depth >= 1) {
       hasChildNodes = true;
-      childElapsedSum += elapsedMs;
     }
   }
 
@@ -1187,14 +1231,11 @@ export function buildAgentTopologyTree(
   for (const item of orderedItems) {
     const elapsedMs = elapsedById.get(item.id) ?? 0;
     let share: number;
-    if (hasChildNodes) {
-      if (item.depth === 0) {
-        share = elapsedMs > 0 ? clamp(round4(elapsedMs / Math.max(waveSpanMs, elapsedMs)), 0, 1) : 0;
-      } else {
-        share = childElapsedSum > 0 ? clamp(round4(elapsedMs / childElapsedSum), 0, 1) : 0;
-      }
+    if (hasChildNodes && item.depth === 0) {
+      share = elapsedMs > 0 ? clamp(round4(elapsedMs / Math.max(waveSpanMs, elapsedMs)), 0, 1) : 0;
     } else {
-      share = allElapsedSum > 0 ? clamp(round4(elapsedMs / allElapsedSum), 0, 1) : 0;
+      const siblingSum = siblingElapsedSumByKey.get(item.parentId ?? '__root__') ?? 0;
+      share = siblingSum > 0 ? clamp(round4(elapsedMs / siblingSum), 0, 1) : 0;
     }
     durationShareById.set(item.id, share);
   }
@@ -1287,6 +1328,11 @@ export function buildAgentTopologyTree(
       ...(isBottleneck && bottleneck !== undefined ? { bottleneckReason: bottleneck.reason } : {}),
     };
 
+    const effectiveEndAt = frozenEndById.get(item.id);
+    const clearStaleRuntimeDetail =
+      input.waveEndedAt !== undefined || isTerminalStatus(item.status);
+    const stalledDetail = clearStaleRuntimeDetail ? undefined : item.stalledDetail;
+
     const reconcileInput: TopologyNodeReconcileInput = {
       id: item.id,
       ...(item.parentId === undefined ? {} : { parentId: item.parentId }),
@@ -1296,7 +1342,7 @@ export function buildAgentTopologyTree(
       label: item.label,
       status: item.status,
       startedAt: item.startedAt,
-      ...(item.endedAt === undefined ? {} : { endedAt: item.endedAt }),
+      ...(effectiveEndAt === undefined ? {} : { endedAt: effectiveEndAt }),
       touchedFiles: item.touchedFiles,
       verifyPassCount: item.verifyPassCount,
       verifyFailCount: item.verifyFailCount,
@@ -1337,13 +1383,13 @@ export function buildAgentTopologyTree(
       phase: item.phase,
       health: item.health,
       startedAt: item.startedAt,
-      ...(item.endedAt === undefined ? {} : { endedAt: item.endedAt }),
+      ...(effectiveEndAt === undefined ? {} : { endedAt: effectiveEndAt }),
       errorCount: item.errorCount,
       touchedFiles: item.touchedFiles,
       ...(conflictingFiles !== undefined && conflictingFiles.length > 0
         ? { conflictingFiles }
         : {}),
-      ...(item.stalledDetail === undefined ? {} : { stalledDetail: item.stalledDetail }),
+      ...(stalledDetail === undefined ? {} : { stalledDetail }),
       attribution,
       reconciliation,
     };

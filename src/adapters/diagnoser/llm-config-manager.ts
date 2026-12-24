@@ -811,6 +811,130 @@ export class LlmConfigManager {
     return this.resolveActiveAssetReviewInternal().endpoint;
   }
 
+  /**
+   * 旁路 /btw 提问专用的可用端点解析（决策 5A）：
+   * 即使 this.enabled == false，只要用户主动触发且本机存在可调用凭证/本地代理，仍按优先级直连。
+   * 不会修改 resolveActiveDiagnosis() 或 getSnapshot() 的行为。
+   */
+  resolveActiveBtwEndpoint(): ResolvedLlmEndpoint | undefined {
+    const allProfiles = this.getAllInternalProfiles();
+
+    // 1) 显式 assetReview 绑定
+    if (this.assetReview !== undefined) {
+      const boundProfile = allProfiles.find((p) => p.id === this.assetReview!.profileId);
+      if (boundProfile !== undefined) {
+        const candidate = this.buildEndpointFromProfile(
+          boundProfile,
+          this.assetReview.model,
+          this.assetReview.apiFormat,
+        );
+        if (this.isCallableEndpoint(candidate)) return candidate;
+      }
+    }
+
+    // 1b) 若主诊断已启用且无显式 assetReview 覆盖，优先复用主诊断完全相同的可用端点
+    if (this.enabled && this.assetReview === undefined) {
+      const diag = this.resolveActiveDiagnosis();
+      if (diag !== undefined && this.isCallableEndpoint(diag)) {
+        return diag;
+      }
+    }
+
+    // 2) 显式 diagnosis 绑定
+    if (this.diagnosis !== undefined) {
+      const boundProfile = allProfiles.find((p) => p.id === this.diagnosis!.profileId);
+      if (boundProfile !== undefined) {
+        const candidate = this.buildEndpointFromProfile(
+          boundProfile,
+          this.diagnosis.model,
+          this.diagnosis.apiFormat,
+        );
+        if (this.isCallableEndpoint(candidate)) return candidate;
+      }
+    }
+
+    // 3) CLI / 调用方显式覆盖
+    const overrideBaseUrl = readNonEmpty(this.explicitOverride?.baseUrl);
+    const overrideModel = readNonEmpty(this.explicitOverride?.model);
+    if (overrideBaseUrl !== undefined && overrideModel !== undefined) {
+      const apiFormat = this.explicitOverride?.apiFormat ?? 'openai-completions';
+      const candidate: ResolvedLlmEndpoint = {
+        profileId: 'override:explicit',
+        providerName: 'CLI 显式覆盖',
+        baseUrl: overrideBaseUrl,
+        apiKey: this.explicitOverride?.apiKey ?? '',
+        model: overrideModel,
+        apiFormat,
+        authHeaderMode: defaultAuthHeaderMode(apiFormat),
+        source: 'env',
+        sourceDetail: 'explicit-override',
+      };
+      if (this.isCallableEndpoint(candidate)) return candidate;
+    }
+
+    // 4) 用户自定义 vigil-config profile
+    for (const profile of allProfiles) {
+      if (profile.source !== 'vigil-config') continue;
+      if (profile.baseUrl.length === 0 || profile.defaultModel.length === 0) continue;
+      const candidate = this.buildEndpointFromProfile(profile, profile.defaultModel);
+      if (this.isCallableEndpoint(candidate)) return candidate;
+    }
+
+    // 5) env:agent-pulse
+    const envPulse = allProfiles.find((p) => p.id === 'discovered:env:agent-pulse');
+    if (envPulse !== undefined && envPulse.defaultModel.length > 0) {
+      const candidate = this.buildEndpointFromProfile(envPulse, envPulse.defaultModel);
+      if (this.isCallableEndpoint(candidate)) return candidate;
+    }
+
+    // 6a) 优先复用与主诊断完全一致的 Pi profile（避免切换到未经验证的其它模型）
+    const piDiagCandidate = this.pickBestPiProfile(allProfiles, overrideModel);
+    if (piDiagCandidate !== undefined && this.isCallableEndpoint(piDiagCandidate)) {
+      return piDiagCandidate;
+    }
+
+    // 6b) 兜底：当主诊断偏好未命中可用 Pi 模型（如无 deepseek）时，再打分优选快速/本地 Pi profile
+    const piBest = this.pickBestBtwPiProfile(allProfiles, overrideModel);
+    if (piBest !== undefined) return piBest;
+
+    // 7) 环境变量 providers + 8) claude:settings
+    const fallbackOrder = [
+      'discovered:env:deepseek',
+      'discovered:env:anthropic',
+      'discovered:env:openai',
+      'discovered:claude:settings',
+    ];
+    for (const id of fallbackOrder) {
+      const found = allProfiles.find((p) => p.id === id);
+      if (found === undefined || found.defaultModel.length === 0) continue;
+      const candidate = this.buildEndpointFromProfile(found, found.defaultModel);
+      if (this.isCallableEndpoint(candidate)) return candidate;
+    }
+
+    // 9) codex-config
+    for (const profile of allProfiles) {
+      if (profile.source !== 'codex-config' || profile.defaultModel.length === 0) continue;
+      const candidate = this.buildEndpointFromProfile(profile, profile.defaultModel);
+      if (this.isCallableEndpoint(candidate)) return candidate;
+    }
+
+    // 10) 其余 pi-models-json
+    for (const profile of allProfiles) {
+      if (profile.source !== 'pi-models-json' || profile.defaultModel.length === 0) continue;
+      const candidate = this.buildEndpointFromProfile(profile, profile.defaultModel);
+      if (this.isCallableEndpoint(candidate)) return candidate;
+    }
+
+    // 11) cc-switch
+    for (const profile of allProfiles) {
+      if (profile.source !== 'cc-switch' || profile.defaultModel.length === 0) continue;
+      const candidate = this.buildEndpointFromProfile(profile, profile.defaultModel);
+      if (this.isCallableEndpoint(candidate)) return candidate;
+    }
+
+    return undefined;
+  }
+
   save(req: LlmConfigSaveRequest): LlmConfigSaveResult {
     let savedProfileId: string | undefined;
     let secretsDirty = false;
@@ -1198,6 +1322,73 @@ export class LlmConfigManager {
     }
 
     return undefined;
+  }
+
+  private isCallableEndpoint(endpoint: ResolvedLlmEndpoint): boolean {
+    if (endpoint.baseUrl.trim().length === 0 || endpoint.model.trim().length === 0) {
+      return false;
+    }
+    if (endpoint.apiKey.trim().length > 0) return true;
+    if (endpoint.authHeaderMode === 'none') return true;
+    return LOCAL_HOST_PATTERN.test(endpoint.baseUrl);
+  }
+
+  private pickBestBtwPiProfile(
+    allProfiles: readonly InternalProfile[],
+    overrideModel?: string,
+  ): ResolvedLlmEndpoint | undefined {
+    const piProfiles = allProfiles.filter((p) => p.source === 'pi-models-json');
+    if (piProfiles.length === 0) return undefined;
+
+    if (overrideModel !== undefined) {
+      const lowerOverride = overrideModel.toLowerCase();
+      const matched: { endpoint: ResolvedLlmEndpoint; compat: number; order: number }[] = [];
+      for (const profile of piProfiles) {
+        for (const m of profile.models) {
+          if (m.id.toLowerCase() !== lowerOverride) continue;
+          const endpoint = this.buildEndpointFromProfile(profile, m.id);
+          if (!this.isCallableEndpoint(endpoint)) continue;
+          matched.push({
+            endpoint,
+            compat: endpoint.apiFormat === 'openai-completions' ? 0 : 1,
+            order: profile.discoveryOrder,
+          });
+        }
+      }
+      matched.sort((a, b) => a.compat - b.compat || a.order - b.order);
+      if (matched[0] !== undefined) return matched[0].endpoint;
+    }
+
+    const candidates: { endpoint: ResolvedLlmEndpoint; score: number; order: number }[] = [];
+    for (const profile of piProfiles) {
+      const modelIds = new Set<string>();
+      if (profile.defaultModel.length > 0) modelIds.add(profile.defaultModel);
+      for (const m of profile.models) {
+        if (m.id.trim().length > 0) modelIds.add(m.id.trim());
+      }
+      for (const modelId of modelIds) {
+        const endpoint = this.buildEndpointFromProfile(profile, modelId);
+        if (!this.isCallableEndpoint(endpoint)) continue;
+        const lowerId = modelId.toLowerCase();
+        let score = scorePiCandidate(profile, modelId);
+        if (
+          lowerId.includes('mini') ||
+          lowerId.includes('haiku') ||
+          lowerId.includes('lite') ||
+          lowerId.includes('nano')
+        ) {
+          score += 1;
+        }
+        if (lowerId.includes('deepseek')) score += 1;
+        candidates.push({ endpoint, score, order: profile.discoveryOrder });
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score;
+      return a.order - b.order;
+    });
+    return candidates[0]?.endpoint;
   }
 
   private getAllInternalProfiles(): InternalProfile[] {

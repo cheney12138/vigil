@@ -372,17 +372,18 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
     const adapter = new SqliteCommandBaselinesAdapter({ dbPath, lookbackDays: 60 });
     const baselines = adapter.loadBaselines();
 
-    // Total samples kept across all commands must not exceed 25,000
-    let totalSamples = 0;
-    for (const stats of baselines.values()) {
-      totalSamples += stats.sampleCount;
-    }
-    expect(totalSamples).toBe(25_000);
-    expect(baselines.get('npm run typecheck')).toEqual({
+    // SQL LIMIT 25000 keeps 24,995 `npm run legacy` + 5 `npm run typecheck` rows
+    // (each row also feeds its `npm run` family bucket, so primary keys sum to 25,000).
+    const legacyStats = baselines.get('npm run legacy');
+    const typecheckStats = baselines.get('npm run typecheck');
+    expect(legacyStats?.sampleCount).toBe(24_995);
+    expect(typecheckStats).toEqual({
       sampleCount: 5,
       p50Ms: 1400,
       p95Ms: 1920,
     });
+    expect((legacyStats?.sampleCount ?? 0) + (typecheckStats?.sampleCount ?? 0)).toBe(25_000);
+    expect(baselines.get('npm')?.sampleCount).toBe(25_000);
   });
 
   it('4. SqliteAssetWorkbenchAdapter.getWorkbenchSnapshot() shares 30-day replay samples and applies 90-day delivery contract bounds', () => {

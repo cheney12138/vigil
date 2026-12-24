@@ -29,12 +29,6 @@ struct DrawerHeaderView: View {
     let store: PulseStore
     let onCollapse: () -> Void
 
-    private var zoneDivider: some View {
-        Rectangle()
-            .fill(Color(agentPulseHex: 0xE2EAF8).opacity(0.08))
-            .frame(width: 0.75, height: 11)
-    }
-
     private var hasVisibleTopSwitcherContent: Bool {
         if store.workspaces.isEmpty {
             return store.notchState == nil && store.topLevelSessions.count > 1
@@ -47,10 +41,7 @@ struct DrawerHeaderView: View {
             // 左中区（项目 / 作用域上下文导航）：纯平哑光原生滑块（零高光、零渐变、零光晕）
             if hasVisibleTopSwitcherContent {
                 topSwitcher
-                    .padding(.trailing, 8)
-
-                zoneDivider
-                    .padding(.trailing, 8)
+                Spacer(minLength: 8)
             } else {
                 Spacer(minLength: 0)
             }
@@ -63,11 +54,12 @@ struct DrawerHeaderView: View {
                     }
                 }
                 HeaderCollapseIconButton(systemName: "chevron.up", help: "收起", action: onCollapse)
+                    .padding(.trailing, -5)
             }
             .fixedSize()
         }
         .frame(height: 28, alignment: .center)
-        .padding(.horizontal, NotchShape.expandedEarWidth + 12)
+        .padding(.horizontal, NotchShape.expandedEarWidth + 16)
     }
 
     private func openExperienceDistillSettings() {
@@ -573,9 +565,9 @@ internal struct StageSpotlightCanvas: View, Animatable {
     var body: some View {
         Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
             let width = max(1, size.width)
-            let height = max(24, size.height)
-            let pillHeight: CGFloat = 24
-            let pillRadius: CGFloat = 8
+            let height = max(26, size.height)
+            let pillHeight: CGFloat = 26
+            let pillRadius: CGFloat = 13
             let pillWidth = min(width, max(32, floorWidth))
 
             let rawX = floorX - pillWidth * 0.5
@@ -584,7 +576,7 @@ internal struct StageSpotlightCanvas: View, Animatable {
             let pillRect = CGRect(x: pillMinX, y: pillMinY, width: pillWidth, height: pillHeight)
             let pillPath = Path(roundedRect: pillRect, cornerRadius: pillRadius, style: .continuous)
 
-            context.fill(pillPath, with: .color(PulsePalette.silkSliderFill))
+            context.fill(pillPath, with: .color(PulsePalette.matteTabActive))
         }
     }
 }
@@ -687,17 +679,17 @@ private struct HeaderTabChip: View {
                 HStack(spacing: 6) {
                     tabStatusDot
 
-                    // 隐藏 semibold 撑宽，保证选中/未选中切换字重时整排 0px 抖动
+                    // 隐藏 medium 撑宽，保证选中/未选中切换时整排 0px 抖动
                     ZStack(alignment: .leading) {
                         Text(title)
-                            .font(NotchTypography.tabSelected)
+                            .font(NotchTypography.tabPillSelected)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
                             .hidden()
                             .accessibilityHidden(true)
 
                         Text(title)
-                            .font(isSelected ? NotchTypography.tabSelected : NotchTypography.tabIdle)
+                            .font(isSelected ? NotchTypography.tabPillSelected : NotchTypography.tabPillIdle)
                             .foregroundStyle(textColor)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
@@ -714,7 +706,7 @@ private struct HeaderTabChip: View {
                             .fixedSize()
                     }
                 }
-                .frame(height: 24, alignment: .center)
+                .frame(height: 26, alignment: .center)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -742,16 +734,16 @@ private struct HeaderTabChip: View {
                 .accessibilityLabel(isPinned ? "取消固定标签" : "固定标签")
             }
         }
-        .padding(.horizontal, 9)
-        .frame(height: 24, alignment: .center)
+        .padding(.horizontal, 11)
+        .frame(height: 26, alignment: .center)
         .background {
             if !isSelected {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isHovered ? PulsePalette.silkSubFillHover : Color.clear)
+                Capsule(style: .continuous)
+                    .fill(isHovered ? Color.white.opacity(0.05) : Color.clear)
             }
         }
         .frame(height: 28, alignment: .center)
-        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .contentShape(Capsule(style: .continuous))
         .onHover { hovering in
             isHovered = hovering
         }
@@ -768,40 +760,23 @@ private struct HeaderTabChip: View {
     }
 
     private var pinColor: Color {
-        if isPinned {
-            if isPinHovered {
-                return PulsePalette.sky.opacity(1.0)
-            }
-            return isSelected ? PulsePalette.sky.opacity(0.92) : PulsePalette.sky.opacity(0.68)
-        }
-        if isPinHovered {
-            return Color.white.opacity(0.92)
-        }
-        return isHovered ? Color.white.opacity(0.50) : Color.white.opacity(0.28)
+        isPinHovered ? Color.white.opacity(0.76) : Color.white.opacity(0.30)
     }
 
-    /// 光学等径状态点（固定 6×6 占位盒，核心 5pt；运行态仅极克制微环，绝不糊成发光球）。
+    /// 光学等径 5pt 纯平圆点（Scheme A：移除光晕环，保持利落 OLED 质感）。
     private var tabStatusDot: some View {
-        let core = max(4.5, dotSize)
-        return ZStack {
-            if dotGlowing {
-                Circle()
-                    .fill(dotColor.opacity(0.16))
-                    .frame(width: core + 2.0, height: core + 2.0)
-            }
-            Circle()
-                .fill(dotColor)
-                .frame(width: core, height: core)
-        }
-        .frame(width: 7, height: 7)
-        .opacity(isSelected || dotGlowing || isHovered ? 1.0 : 0.85)
+        Circle()
+            .fill(dotColor)
+            .frame(width: 5, height: 5)
+            .frame(width: 6, height: 6)
+            .opacity(isSelected || dotGlowing || isHovered ? 1.0 : 0.85)
     }
 
     private var textColor: Color {
         if isSelected {
             return PulsePalette.primaryText
         }
-        return isHovered ? Color.white.opacity(0.80) : Color.white.opacity(0.48)
+        return isHovered ? Color(agentPulseHex: 0xCFD4DE) : PulsePalette.metaText
     }
 }
 
@@ -816,14 +791,14 @@ struct HeaderCollapseIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(isHovered ? PulsePalette.primaryText : Color.white.opacity(0.52))
-                .frame(width: 24, height: 24)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.metaText)
+                .frame(width: 26, height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(isHovered ? PulsePalette.silkSubFillHover : Color.clear)
+                    Circle()
+                        .fill(isHovered ? Color.white.opacity(0.075) : Color.clear)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .focusable(false)

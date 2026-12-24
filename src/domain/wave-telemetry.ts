@@ -24,6 +24,68 @@ import type {
 
 export { isClaude45Or46Model, lookupModelSpec, type ModelSpec };
 
+export interface CacheTokenBreakdown {
+  readonly uncachedInputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheWriteTokens?: number;
+}
+
+export type TurnTelemetryWithCache = TurnTelemetry & CacheTokenBreakdown;
+export type WaveLiveTelemetryWithCache = WaveLiveTelemetry & CacheTokenBreakdown;
+
+/**
+ * Estimates USD cost for aggregated turn/wave telemetry using cache-aware
+ * tiered prompt pricing when cache token breakdown is available:
+ *   - non-cache-write uncached input tokens: 1.0 * inputPerM
+ *   - cacheWriteTokens (included in `uncachedInputTokens` by adapters): 1.25 * inputPerM
+ *   - cacheReadTokens: 0.1 * inputPerM
+ *   - outputTokens: outputPerM
+ *
+ * Falls back gracefully to `inputTokens * inputPerM + outputTokens * outputPerM`
+ * when no cache breakdown is present.
+ */
+export function estimateTelemetryCostUsd(
+  telemetry: TurnTelemetryWithCache,
+  spec: ModelSpec,
+): number {
+  const hasCacheBreakdown =
+    telemetry.uncachedInputTokens !== undefined ||
+    telemetry.cacheReadTokens !== undefined ||
+    telemetry.cacheWriteTokens !== undefined;
+  if (!hasCacheBreakdown) {
+    return (
+      (telemetry.inputTokens * spec.inputPerM + telemetry.outputTokens * spec.outputPerM) /
+      1_000_000
+    );
+  }
+
+  const rawCacheRead = toNonNegativeInt(telemetry.cacheReadTokens);
+  const rawCacheWrite = toNonNegativeInt(telemetry.cacheWriteTokens);
+  const totalInput = toNonNegativeInt(telemetry.inputTokens);
+  const cacheRead = totalInput > 0 ? Math.min(rawCacheRead, totalInput) : rawCacheRead;
+
+  let baseUncachedInput: number;
+  let cacheWrite: number;
+  if (telemetry.uncachedInputTokens !== undefined) {
+    const reportedUncached = toNonNegativeInt(telemetry.uncachedInputTokens);
+    const maxNonRead =
+      totalInput > 0 ? Math.max(0, totalInput - cacheRead) : reportedUncached + rawCacheWrite;
+    const clampedUncached = Math.min(reportedUncached, maxNonRead);
+    cacheWrite = Math.min(rawCacheWrite, clampedUncached);
+    baseUncachedInput = Math.max(0, clampedUncached - cacheWrite);
+  } else {
+    const remaining = Math.max(0, totalInput - cacheRead);
+    cacheWrite = Math.min(rawCacheWrite, remaining);
+    baseUncachedInput = Math.max(0, remaining - cacheWrite);
+  }
+
+  const accounted = baseUncachedInput + cacheWrite + cacheRead;
+  const residualUncached = totalInput > accounted ? totalInput - accounted : 0;
+  const effectiveInput =
+    (baseUncachedInput + residualUncached) * 1.0 + cacheWrite * 1.25 + cacheRead * 0.1;
+  return (effectiveInput * spec.inputPerM + telemetry.outputTokens * spec.outputPerM) / 1_000_000;
+}
+
 function nonEmptyText(value: string | undefined): string | undefined {
   if (value === undefined) {
     return undefined;
@@ -76,10 +138,17 @@ export function resolveEffectiveContextWindow(params: {
  * facts (`assistant_note` + `compaction`). Returns `undefined` when no usage
  * data is present so telemetry-free turns stay clean.
  */
-export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemetry | undefined {
+export function aggregateTurnTelemetry(
+  facts: readonly FactEvent[],
+): TurnTelemetryWithCache | undefined {
   let inputTokens = 0;
   let outputTokens = 0;
   let totalTokens = 0;
+  let uncachedInputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let hasAnyCacheBreakdown = false;
+  let hasAnyCacheWrite = false;
   let llmCalls = 0;
   let latestContextTokens: number | undefined;
   let latestModel: string | undefined;
@@ -117,13 +186,43 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
 
     const out = toNonNegativeInt(fact.outputTokens);
     const tot = toNonNegativeInt(fact.totalTokens);
-    if (tot > 0 || out > 0) {
+    const hasCacheBreakdown =
+      fact.uncachedInputTokens !== undefined ||
+      fact.cacheReadTokens !== undefined ||
+      fact.cacheWriteTokens !== undefined;
+    const factUncached = toNonNegativeInt(fact.uncachedInputTokens);
+    const factCacheRead = toNonNegativeInt(fact.cacheReadTokens);
+    const factCacheWrite = toNonNegativeInt(fact.cacheWriteTokens);
+
+    if (tot > 0 || out > 0 || factUncached > 0 || factCacheRead > 0 || factCacheWrite > 0) {
       llmCalls += 1;
-      const stepInput = tot >= out ? tot - out : 0;
+      const stepInput =
+        tot > 0 || out > 0
+          ? tot >= out
+            ? tot - out
+            : 0
+          : Math.max(factUncached, factCacheWrite) + factCacheRead;
       const stepTotal = Math.max(tot, stepInput + out);
       inputTokens += stepInput;
       outputTokens += out;
       totalTokens += stepTotal;
+
+      if (hasCacheBreakdown) {
+        hasAnyCacheBreakdown = true;
+        cacheReadTokens += factCacheRead;
+        if (fact.cacheWriteTokens !== undefined) {
+          hasAnyCacheWrite = true;
+          cacheWriteTokens += factCacheWrite;
+        }
+        uncachedInputTokens +=
+          fact.uncachedInputTokens !== undefined
+            ? factUncached
+            : Math.max(stepInput - factCacheRead, factCacheWrite);
+      } else if (stepInput > 0) {
+        // Steps without cache breakdown in a mixed turn are treated as uncached input.
+        uncachedInputTokens += stepInput;
+      }
+
       if (fact.stopReason !== 'error') {
         if (stepInput > 0) {
           latestContextTokens = stepInput;
@@ -142,6 +241,8 @@ export function aggregateTurnTelemetry(facts: readonly FactEvent[]): TurnTelemet
     inputTokens,
     outputTokens,
     totalTokens,
+    ...(hasAnyCacheBreakdown ? { uncachedInputTokens, cacheReadTokens } : {}),
+    ...(hasAnyCacheWrite ? { cacheWriteTokens } : {}),
     llmCalls,
     ...(latestContextTokens === undefined ? {} : { latestContextTokens }),
     ...(latestModel === undefined ? {} : { latestModel }),
@@ -245,17 +346,22 @@ export interface BuildWaveLiveTelemetryOptions {
 export function buildWaveLiveTelemetry(
   turns: readonly TurnProjection[],
   options?: BuildWaveLiveTelemetryOptions,
-): WaveLiveTelemetry | undefined {
+): WaveLiveTelemetryWithCache | undefined {
   let inputTokens = 0;
   let outputTokens = 0;
   let totalTokens = 0;
+  let uncachedInputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheWriteTokens = 0;
+  let hasAnyCacheBreakdown = false;
+  let hasAnyCacheWrite = false;
   let llmCalls = 0;
   let latestModel: string | undefined;
   let latestModelContextWindow: number | undefined;
   let latestModelSortKey = Number.NEGATIVE_INFINITY;
 
   for (const turn of turns) {
-    const telemetry = turn.telemetry;
+    const telemetry = turn.telemetry as TurnTelemetryWithCache | undefined;
     if (telemetry === undefined) {
       continue;
     }
@@ -263,6 +369,27 @@ export function buildWaveLiveTelemetry(
     outputTokens += telemetry.outputTokens;
     totalTokens += telemetry.totalTokens;
     llmCalls += telemetry.llmCalls;
+
+    const turnHasCache =
+      telemetry.uncachedInputTokens !== undefined ||
+      telemetry.cacheReadTokens !== undefined ||
+      telemetry.cacheWriteTokens !== undefined;
+    if (turnHasCache) {
+      hasAnyCacheBreakdown = true;
+      const turnCacheRead = toNonNegativeInt(telemetry.cacheReadTokens);
+      const turnCacheWrite = toNonNegativeInt(telemetry.cacheWriteTokens);
+      cacheReadTokens += turnCacheRead;
+      if (telemetry.cacheWriteTokens !== undefined) {
+        hasAnyCacheWrite = true;
+        cacheWriteTokens += turnCacheWrite;
+      }
+      uncachedInputTokens +=
+        telemetry.uncachedInputTokens !== undefined
+          ? toNonNegativeInt(telemetry.uncachedInputTokens)
+          : Math.max(telemetry.inputTokens - turnCacheRead, turnCacheWrite);
+    } else if (telemetry.inputTokens > 0) {
+      uncachedInputTokens += telemetry.inputTokens;
+    }
 
     const turnModel = nonEmptyText(telemetry.latestModel);
     const turnWindow =
@@ -293,16 +420,14 @@ export function buildWaveLiveTelemetry(
   let hasKnownCost = false;
 
   for (const turn of turns) {
-    const telemetry = turn.telemetry;
+    const telemetry = turn.telemetry as TurnTelemetryWithCache | undefined;
     if (telemetry === undefined) {
       continue;
     }
     const turnModel = nonEmptyText(telemetry.latestModel) ?? latestModel;
     const turnSpec = (turnModel === undefined ? undefined : lookupModelSpec(turnModel)) ?? latestSpec;
     if (turnSpec !== undefined) {
-      costSum +=
-        (telemetry.inputTokens * turnSpec.inputPerM + telemetry.outputTokens * turnSpec.outputPerM) /
-        1_000_000;
+      costSum += estimateTelemetryCostUsd(telemetry, turnSpec);
       hasKnownCost = true;
     }
   }
@@ -456,6 +581,8 @@ export function buildWaveLiveTelemetry(
     inputTokens,
     outputTokens,
     totalTokens,
+    ...(hasAnyCacheBreakdown ? { uncachedInputTokens, cacheReadTokens } : {}),
+    ...(hasAnyCacheWrite ? { cacheWriteTokens } : {}),
     llmCalls,
     ...(estimatedCostUsd === undefined ? {} : { estimatedCostUsd }),
     ...(latestContextTokens === undefined ? {} : { latestContextTokens }),

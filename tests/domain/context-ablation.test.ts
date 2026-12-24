@@ -184,6 +184,7 @@ describe('context ablation domain evaluator', () => {
       expect(snapshot.zombieCount).toBe(2);
       expect(snapshot.zombieEstimatedTokens).toBe(140);
       expect(snapshot.mechanicalCandidateCount).toBe(3);
+      expect(snapshot.mechanicalFileCount).toBe(1);
       // 1800 (alwaysInPrompt doc) + 45 + 55 + 30 + 110 (skill index tokens) = 2040
       expect(snapshot.totalAlwaysInPromptTokens).toBe(2040);
 

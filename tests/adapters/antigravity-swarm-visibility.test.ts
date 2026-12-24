@@ -8,10 +8,12 @@ import { afterAll, describe, expect, it } from 'vitest';
 import {
   parseAntigravityTimestamp,
   readAntigravityConversations,
+  readAntigravityConversationsDetailed,
 } from '../../src/adapters/antigravity/db-reader.js';
 import { AntigravityLiveTailer } from '../../src/adapters/antigravity/live-tailer.js';
 import {
   AntigravityTranscriptParser,
+  extractInferredSwarmParentDetail,
   extractParentWakeupMessage,
 } from '../../src/adapters/antigravity/parser.js';
 import type { LiveFactsBatch } from '../../src/ports/live.js';
@@ -314,5 +316,326 @@ describe('Antigravity Swarm worker 漏显与标题解析回归测试', () => {
     expect(prompt?.kind === 'user_prompt' ? prompt.text : undefined).toBe(
       '你是【前端卡片修复工程师】。\n请核查 worker.roleTitle 展示。',
     );
+  });
+
+  it('(d) DB 健康为空（全部 killed=1）或瞬态 SQLITE_BUSY 锁表时绝不回退 discoverFromBrain 复活已杀 worker，且锁解除后下轮自动重试', async () => {
+    const root = await makeTempDir('agy-db-lock-');
+    const dbPath = path.join(root, 'conversation_summaries.db');
+    const nowMs = Date.parse('2026-12-24T04:00:00Z');
+
+    // 1) missing DB
+    expect(readAntigravityConversationsDetailed({ dbPath })).toEqual({
+      status: 'missing',
+      metas: [],
+    });
+
+    // 2) 创建含 1 个 alive + 1 个 killed 会话的 DB，同时两者 brain transcript 均新鲜存在
+    const db = new DatabaseSync(dbPath);
+    createSummariesTable(db, true);
+    db.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, agent_name, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'alive-coord',
+      'Alive Coordinator',
+      '',
+      'CASCADE_RUN_STATUS_RUNNING',
+      1,
+      agyTimestamp(nowMs - 1_000),
+      JSON.stringify([`file://${CWD}`]),
+      '',
+      0,
+    );
+    db.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, agent_name, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      'killed-worker',
+      'Killed Worker',
+      'fix-views',
+      'CASCADE_RUN_STATUS_IDLE',
+      0,
+      agyTimestamp(nowMs - 1_000),
+      JSON.stringify([`file://${CWD}`]),
+      'alive-coord',
+      1,
+    );
+    db.close();
+
+    await writeTranscript(root, 'alive-coord', [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(nowMs - 1_000).toISOString(),
+        content: 'coord start',
+      },
+    ]);
+    await writeTranscript(root, 'killed-worker', [
+      {
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(nowMs - 1_000).toISOString(),
+        content: 'killed worker task',
+      },
+    ]);
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: root,
+      dbPath,
+      pollIntervalMs: 60_000,
+      now: () => nowMs,
+    });
+    await tailer.start((batch) => batches.push(batch));
+
+    // 首轮仅发现 alive-coord，不复活 killed-worker
+    expect(batches.map((b) => b.sessionId)).toEqual(['alive-coord']);
+
+    // 3) 把 alive-coord 也标成 killed=1 → DB 健康但空，仍绝不从 brain/ 复活任何会话
+    const killer = new DatabaseSync(dbPath);
+    killer.prepare('UPDATE conversation_summaries SET killed = 1 WHERE conversation_id = ?').run('alive-coord');
+    killer.close();
+
+    const emptyHealthy = readAntigravityConversationsDetailed({ dbPath });
+    expect(emptyHealthy.status).toBe('ok');
+    expect(emptyHealthy.metas).toEqual([]);
+
+    batches.length = 0;
+    await tailer.pollOnce();
+    expect(batches).toEqual([]);
+    await tailer.stop();
+
+    // 4) 模拟瞬态 SQLITE_BUSY：先正常读出 alive-coord（建立 lastGoodDbMetas），随后施加 EXCLUSIVE 锁并修改 DB 文件 mtime
+    const lockDbPath = path.join(root, 'lock_summaries.db');
+    const setupDb = new DatabaseSync(lockDbPath);
+    createSummariesTable(setupDb, true);
+    setupDb
+      .prepare(
+        `INSERT INTO conversation_summaries
+         (conversation_id, title, agent_name, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      )
+      .run(
+        'alive-coord',
+        'Alive Coordinator',
+        '',
+        'CASCADE_RUN_STATUS_RUNNING',
+        1,
+        agyTimestamp(nowMs - 1_000),
+        JSON.stringify([`file://${CWD}`]),
+        '',
+      );
+    setupDb.close();
+
+    const lockBatches: LiveFactsBatch[] = [];
+    const lockTailer = new AntigravityLiveTailer({
+      antigravityRoot: root,
+      dbPath: lockDbPath,
+      pollIntervalMs: 60_000,
+      now: () => nowMs,
+    });
+    await lockTailer.start((batch) => lockBatches.push(batch));
+    expect(lockBatches.map((b) => b.sessionId)).toEqual(['alive-coord']);
+
+    // 持 EXCLUSIVE 写锁并更新一条记录，触发 stat gate 变化 + SQLITE_BUSY
+    const locker = new DatabaseSync(lockDbPath);
+    locker.exec('BEGIN EXCLUSIVE;');
+    locker
+      .prepare('UPDATE conversation_summaries SET status = ?, not_fully_idle = ? WHERE conversation_id = ?')
+      .run('CASCADE_RUN_STATUS_IDLE', 0, 'alive-coord');
+
+    const busyResult = readAntigravityConversationsDetailed({ dbPath: lockDbPath });
+    expect(busyResult.status).toBe('error');
+
+    // 瞬态错误下：保留 lastGoodDbMetas（仍不复活 killed-worker），且不缓存签名
+    lockBatches.length = 0;
+    await lockTailer.pollOnce();
+    expect(lockBatches.some((b) => b.sessionId === 'killed-worker')).toBe(false);
+
+    // 释放锁提交修改后，下轮 pollOnce 必须自动重试并观测到 IDLE 状态
+    locker.exec('COMMIT;');
+    locker.close();
+
+    await lockTailer.pollOnce();
+    const idleBatch = lockBatches.find((b) => b.sessionId === 'alive-coord');
+    expect(idleBatch?.events.some((e) => e.kind === 'lifecycle' && e.state === 'idle')).toBe(true);
+    expect(lockBatches.some((b) => b.sessionId === 'killed-worker')).toBe(false);
+    await lockTailer.stop();
+
+    // 5) 首轮即遇 EXCLUSIVE 锁（无 lastGoodDbMetas）时也绝不回退 discoverFromBrain
+    const firstLockDbPath = path.join(root, 'first_lock.db');
+    const firstSetup = new DatabaseSync(firstLockDbPath);
+    createSummariesTable(firstSetup, true);
+    firstSetup.close();
+
+    const firstLocker = new DatabaseSync(firstLockDbPath);
+    firstLocker.exec('BEGIN EXCLUSIVE;');
+    const firstLockBatches: LiveFactsBatch[] = [];
+    const firstLockTailer = new AntigravityLiveTailer({
+      antigravityRoot: root,
+      dbPath: firstLockDbPath,
+      pollIntervalMs: 60_000,
+      now: () => nowMs,
+    });
+    try {
+      await firstLockTailer.start((batch) => firstLockBatches.push(batch));
+      expect(firstLockBatches).toEqual([]);
+    } finally {
+      firstLocker.exec('ROLLBACK;');
+      firstLocker.close();
+      await firstLockTailer.stop();
+    }
+  });
+
+  it('(e) 未传 parentSessionId 时从 Swarm 派单 SYSTEM_MESSAGE 自动推断 parentSessionId 与 workerName（普通消息绝不误判）', async () => {
+    const swarmContent = [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=2026-12-24T04:00:00Z sender=${PARENT_ID} priority=MESSAGE_PRIORITY_HIGH content=You have just started. Your assignment (recorded on the board as #145 for @fix-agy-orphan-views):`,
+      '',
+      '请修复 phantom Views top-level tab bug。',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+
+    expect(extractInferredSwarmParentDetail(swarmContent, 'worker-self')).toEqual({
+      parentSessionId: PARENT_ID,
+      workerName: 'fix-agy-orphan-views',
+      text: '请修复 phantom Views top-level tab bug。',
+    });
+
+    // 非 Swarm 样板的普通消息（主控会话收到的回报等）绝不误推断
+    const normalMsg = [
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=2026-12-24T04:01:00Z sender=some-worker priority=MESSAGE_PRIORITY_HIGH content=[done] 已经修好了`,
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+    expect(extractInferredSwarmParentDetail(normalMsg, 'coord-self')).toBeUndefined();
+
+    // sender 为 system / user / selfSessionId 时绝不误推断
+    const selfMsg = swarmContent.replace(`sender=${PARENT_ID}`, 'sender=worker-self');
+    expect(extractInferredSwarmParentDetail(selfMsg, 'worker-self')).toBeUndefined();
+    const systemMsg = swarmContent.replace(`sender=${PARENT_ID}`, 'sender=system');
+    expect(extractInferredSwarmParentDetail(systemMsg, 'worker-self')).toBeUndefined();
+    const userMsg = swarmContent.replace(`sender=${PARENT_ID}`, 'sender=user');
+    expect(extractInferredSwarmParentDetail(userMsg, 'worker-self')).toBeUndefined();
+
+    // AntigravityTranscriptParser 未传 parentSessionId 时自动推断
+    const parser = new AntigravityTranscriptParser({
+      sessionId: 'worker-inferred',
+      cwd: CWD,
+    });
+    const { events } = parser.feed(
+      `${JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-24T04:00:00Z',
+        content: swarmContent,
+      })}\n`,
+    );
+    expect(parser.detectedParentSessionId).toBe(PARENT_ID);
+    expect(parser.detectedWorkerName).toBe('fix-agy-orphan-views');
+    const prompt = events.find((e) => e.kind === 'user_prompt');
+    expect(prompt?.kind === 'user_prompt' ? prompt.text : undefined).toBe(
+      '请修复 phantom Views top-level tab bug。',
+    );
+
+    // 主控会话 feeding 非 Swarm 消息时 detectedParentSessionId 保持 undefined
+    const coordParser = new AntigravityTranscriptParser({
+      sessionId: 'coord-self',
+      cwd: CWD,
+    });
+    const coordRes = coordParser.feed(
+      `${JSON.stringify({
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-24T04:01:00Z',
+        content: normalMsg,
+      })}\n`,
+    );
+    expect(coordParser.detectedParentSessionId).toBeUndefined();
+    expect(coordRes.events.some((e) => e.kind === 'user_prompt')).toBe(false);
+  });
+
+  it('(f) 兜底 cwd 从深层文件路径向上解析至最近 Git 根目录（含 .git 目录与 worktree .git 文件），绝不生成 Views 伪顶层 Tab', async () => {
+    const root = await makeTempDir('agy-git-root-');
+    const repoDir = path.join(root, 'fake-repo');
+    const viewsDir = path.join(repoDir, 'macos', 'Sources', 'AgentPulseNotch', 'Views');
+    const viewFile = path.join(viewsDir, 'NotchContentView.swift');
+    await mkdir(path.join(repoDir, '.git'), { recursive: true });
+    await mkdir(viewsDir, { recursive: true });
+    await writeFile(viewFile, 'struct NotchContentView {}\n', 'utf8');
+
+    const wtDir = path.join(root, 'fake-worktree');
+    const wtSubDir = path.join(wtDir, 'macos', 'Sources', 'AgentPulseNotch', 'Views');
+    const wtViewFile = path.join(wtSubDir, 'BarView.swift');
+    await mkdir(wtSubDir, { recursive: true });
+    await writeFile(path.join(wtDir, '.git'), 'gitdir: /somewhere/else\n', 'utf8');
+    await writeFile(wtViewFile, 'struct BarView {}\n', 'utf8');
+
+    const nowMs = Date.now();
+    await writeTranscript(root, 'worker-git-dir', [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(nowMs - 1_000).toISOString(),
+        tool_calls: [{ name: 'read_file', args: { Path: JSON.stringify(viewFile) } }],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: new Date(nowMs - 500).toISOString(),
+        content: 'ok',
+      },
+    ]);
+    await writeTranscript(root, 'worker-git-wt', [
+      {
+        step_index: 0,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(nowMs - 1_000).toISOString(),
+        tool_calls: [{ name: 'read_file', args: { Path: JSON.stringify(wtViewFile) } }],
+      },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: new Date(nowMs - 500).toISOString(),
+        content: 'ok',
+      },
+    ]);
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: root,
+      dbPath: path.join(root, 'missing.db'),
+      pollIntervalMs: 60_000,
+      now: () => nowMs,
+    });
+    await tailer.start((batch) => batches.push(batch));
+    await tailer.stop();
+
+    const dirBatch = batches.find((b) => b.sessionId === 'worker-git-dir');
+    const wtBatch = batches.find((b) => b.sessionId === 'worker-git-wt');
+    expect(dirBatch?.cwd).toBe(repoDir);
+    expect(path.basename(dirBatch?.cwd ?? '')).toBe('fake-repo');
+    expect(wtBatch?.cwd).toBe(wtDir);
+    expect(path.basename(wtBatch?.cwd ?? '')).toBe('fake-worktree');
   });
 });

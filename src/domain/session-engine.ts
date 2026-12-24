@@ -5,12 +5,14 @@ import {
 } from './anomaly-engine.js';
 import type { AnomalyThresholds } from './anomaly-engine.js';
 import { DEFAULT_MAX_CLOSED_EPISODES, EpisodeProjector } from './episode-projector.js';
+import { applyChecklistUpdate } from './checklist-ledger.js';
 import { LifecycleFSM } from './lifecycle-fsm.js';
 import { buildSteeringGuidance } from './steering-guidance.js';
 import { extractSessionHygieneTelemetry, foldHygieneBaseline } from './session-hygiene.js';
 import { buildTurnProjections } from './turn-projector.js';
 import type {
   ArchivedHygieneBaseline,
+  ChecklistLedgerState,
   Episode,
   FactEvent,
   L2DiagnosisRequest,
@@ -82,6 +84,8 @@ export class SessionEngine {
   private readonly anomalyEngine: AnomalyEngine;
   private readonly annotations: SemanticAnnotation[] = [];
   private readonly turnLastErrorMessages = new Map<number, string>();
+  private checklistLedger: ChecklistLedgerState | undefined;
+  private sawUserPromptSinceLastPlan = false;
   private archivedHygieneBaseline: ArchivedHygieneBaseline | undefined;
   private archivedFactCount = 0;
   private evictedPromptCount = 0;
@@ -147,6 +151,22 @@ export class SessionEngine {
     this.fsm.apply(fact);
     this.projector.apply(fact);
     const turnIndex = this.projector.getCurrentTurnIndex();
+    if (fact.kind === 'user_prompt') {
+      this.sawUserPromptSinceLastPlan = true;
+    } else if (fact.kind === 'plan_updated') {
+      this.checklistLedger = applyChecklistUpdate({
+        ...(this.checklistLedger === undefined ? {} : { prev: this.checklistLedger }),
+        steps: fact.steps,
+        ...(fact.stepIds === undefined ? {} : { stepIds: fact.stepIds }),
+        ...(fact.deletedStepIds === undefined ? {} : { deletedStepIds: fact.deletedStepIds }),
+        turnIndex,
+        nowMs: fact.ts,
+        ...(fact.sourceTool === undefined ? {} : { sourceTool: fact.sourceTool }),
+        factId: fact.id,
+        isAfterNewUserPrompt: this.sawUserPromptSinceLastPlan,
+      });
+      this.sawUserPromptSinceLastPlan = false;
+    }
     if (fact.kind === 'user_prompt' || fact.kind === 'action_started') {
       this.turnLastErrorMessages.delete(turnIndex);
     } else if (fact.kind === 'assistant_note') {
@@ -232,6 +252,8 @@ export class SessionEngine {
     this.archivedExploredDirs.clear();
     this.annotations.length = 0;
     this.turnLastErrorMessages.clear();
+    this.checklistLedger = undefined;
+    this.sawUserPromptSinceLastPlan = false;
     this.fsm.reset();
     this.projector.reset();
     this.anomalyEngine.reset();
@@ -334,6 +356,7 @@ export class SessionEngine {
       })),
       summary: this.projector.getSummary(),
       hygieneTelemetry,
+      ...(this.checklistLedger === undefined ? {} : { checklistLedger: this.checklistLedger }),
       pendingL2Triggers: this.anomalyEngine.getPendingTriggers(),
     };
     this.cachedProjection = projection;

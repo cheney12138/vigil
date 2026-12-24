@@ -27,6 +27,19 @@ export type {
   PendingHeadlessSteeringSummary,
   WaveSteeringCapabilities,
 } from './headless-control.js';
+export type {
+  LocalHookAgentId,
+  LocalHookConflictCode,
+  LocalHookConflictInfo,
+  LocalHookItem,
+  LocalHookMutationAction,
+  LocalHookMutationResult,
+  LocalHookOriginKind,
+  LocalHookRiskLevel,
+  LocalHooksSnapshot,
+  LocalHookStatus,
+  LocalHooksSummary,
+} from './local-hooks.js';
 
 export type ActionCategory = 'inspect' | 'probe' | 'mutate' | 'verify' | 'other';
 
@@ -147,6 +160,8 @@ export interface BranchSwitchedFact extends FactBase {
 export type PlanStepStatus = 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
 
 export interface PlanStepItem {
+  /** Optional stable task identifier from host checklist tools (e.g. Claude `TaskCreate`/`TaskUpdate`). */
+  readonly id?: string;
   readonly title: string;
   readonly status: PlanStepStatus;
 }
@@ -154,6 +169,71 @@ export interface PlanStepItem {
 export interface PlanUpdatedFact extends FactBase {
   readonly kind: 'plan_updated';
   readonly steps: readonly PlanStepItem[];
+  /** Optional parallel host task IDs aligned with `steps` (e.g. Claude `TaskCreate`/`TaskUpdate`). */
+  readonly stepIds?: readonly string[];
+  /** Optional host tool name that produced this checklist snapshot (e.g. `update_steps`, `TodoWrite`, `update_plan`). */
+  readonly sourceTool?: string;
+  /** Optional host task IDs explicitly deleted in this update (e.g. Claude `TaskUpdate(status='deleted')`). */
+  readonly deletedStepIds?: readonly string[];
+}
+
+export type ChecklistRawStatus = PlanStepStatus | 'dropped';
+
+export type ChecklistItemConfirmation = 'unconfirmed' | 'confirmed_done' | 'waived';
+
+export type ChecklistDroppedReason =
+  | 'removed_in_update'
+  | 'task_deleted'
+  | 'missing_in_followup_turn'
+  | 'replaced_by_new_plan';
+
+export interface ChecklistLedgerItem {
+  readonly itemId: string;
+  readonly title: string;
+  readonly rawStatus: ChecklistRawStatus;
+  readonly confirmation: ChecklistItemConfirmation;
+  readonly droppedReason?: ChecklistDroppedReason;
+  readonly sourceTool?: string;
+  readonly firstSeenTurnIndex: number;
+  readonly lastSeenTurnIndex: number;
+  readonly firstSeenAt: number;
+  readonly lastUpdatedAt: number;
+  readonly waivedAt?: number;
+  readonly waivedNote?: string;
+  readonly citedFactId?: string;
+}
+
+export interface ChecklistLedgerState {
+  readonly ledgerId: string;
+  readonly items: readonly ChecklistLedgerItem[];
+  readonly updatedAt: number;
+  readonly lastPlanTurnIndex: number;
+  readonly autoBlockCount: number;
+  readonly lastBlockedUnresolvedHash?: string;
+  readonly sourceTools: readonly string[];
+  readonly citedFactIds: readonly string[];
+}
+
+export interface ChecklistCompletionAudit {
+  readonly highWaterTotal: number;
+  readonly resolvedCount: number;
+  readonly unresolvedCount: number;
+  readonly unfinishedCount: number;
+  readonly failedCount: number;
+  readonly unconfirmedSkippedCount: number;
+  readonly droppedCount: number;
+  readonly waivedCount: number;
+  readonly autoBlockCount: number;
+  readonly isGateViolated: boolean;
+  readonly items: readonly ChecklistLedgerItem[];
+  readonly summary: string;
+  readonly followUpPrompt?: string;
+  readonly traceId?: string;
+}
+
+export interface ChecklistSessionOverlay {
+  readonly ledger?: ChecklistLedgerState;
+  readonly traceId?: string;
 }
 
 export interface LifecycleFact extends FactBase {
@@ -257,6 +337,12 @@ export interface TurnTimelineStep {
   readonly durationMs?: number;
 }
 
+/** High-level file role surfaced over IPC to clients (macOS UI / CLI). */
+export type FileChangeCategory = 'source' | 'config_high_impact' | 'data_or_doc';
+
+/** What kind of verification expectation applies to mutated files in a delivery receipt. */
+export type DeliveryVerificationScope = 'code' | 'config' | 'none';
+
 /** 单文件 0-Token 代码级改动汇总（增删行数 + 触达的函数/类/结构体符号）。 */
 export interface FileChangeSummary {
   readonly path: string;
@@ -267,6 +353,8 @@ export interface FileChangeSummary {
   readonly lastMutatedAt?: number;
   /** True when this file or its line delta was reconciled from read-only Git worktree truth. */
   readonly fromGit?: boolean;
+  /** Semantic file role computed by domain file-classifier (optional for wire compatibility). */
+  readonly fileCategory?: FileChangeCategory;
 }
 
 /** 会话内置 subagent 活动（如 Pi 的 `subagent` 工具）。 */
@@ -314,6 +402,10 @@ export interface DeliveryReceipt {
   readonly sandboxBlocked?: boolean;
   /** Clipped command line of the sandbox-blocked verification command, when available. */
   readonly sandboxBlockedCommand?: string;
+  /** Count of mutated non-code files (data/doc/runtime config outside default compile gate). */
+  readonly mutatedNonCodeFiles?: number;
+  /** Verification expectation of this wave's mutations: 'code', 'config', or 'none'. */
+  readonly verificationScope?: DeliveryVerificationScope;
 }
 
 export type GuardrailCode =
@@ -371,6 +463,8 @@ export interface WorkspacePolicyEvaluation {
   readonly codeViolations: readonly PolicyViolationItem[];
   readonly contractGaps: readonly DeliveryContractGapItem[];
   readonly ruleCount: number;
+  /** Project-relative paths explicitly exempted from the default compile gate via `deliveryContracts` (`mode: 'exempt' | 'syntax_only'`). */
+  readonly contractExemptFiles?: readonly string[];
 }
 
 export interface FileConflictDetail {
@@ -695,6 +789,7 @@ export type SilentRiskCode =
   | 'test_assertion_weakened'
   | 'error_or_check_suppressed'
   | 'config_or_guard_modified'
+  | 'config_syntax_or_downgrade'
   | 'unverified_source_mutation'
   | 'hardcoded_secret_or_bypass'
   | 'placeholder_or_stub_added'
@@ -768,8 +863,12 @@ export interface ContractConflictDetail {
 export interface WaveFileDiffInput {
   readonly filePath: string;
   readonly unifiedDiff: string;
+  /** Optional bounded UTF-8 file content (<=128KB) for 0-Token JSON/YAML/XML syntax validation. */
+  readonly afterContent?: string;
   /** Optional M10.1 AST-level test-tampering semantic findings pre-extracted by read-only adapter (0-LLM). */
   readonly semanticFindings?: readonly SilentRiskFinding[];
+  /** True when the M10.1 test-file semantic analyzer completed without throwing for this file. */
+  readonly semanticTestAudited?: boolean;
   /** Optional M10.2 breaking exported contract changes extracted from before/after AST. */
   readonly contractChanges?: readonly ExportedContractChange[];
   /** Optional M10.2 consumer symbol/call/member references extracted from current file AST. */
@@ -873,6 +972,13 @@ export interface TurnProjection {
   readonly lastErrorMessage?: string;
   /** Pure 0-token live LLM token & context telemetry for this turn. */
   readonly telemetry?: TurnTelemetry;
+  /** External local Git repository directories referenced by shell commands in this turn (`cd <abs>` / `git -C <abs>`). */
+  readonly referencedRepos?: readonly {
+    readonly repoDir: string;
+    readonly hasWriteCommand: boolean;
+  }[];
+  /** Source/doc/asset basenames mentioned in shell commands targeting referenced repos (max 32). */
+  readonly commandMentionedBasenames?: readonly string[];
 }
 
 export type SteeringDecision = 'observe' | 'intervene';
@@ -969,6 +1075,10 @@ export interface WorkspaceGroundTruth {
   readonly gitCommonDir?: string;
   readonly isWorktree?: boolean;
   readonly mainRepoRoot?: string;
+  /** Checked-out local branch of `mainRepoRoot` when `isWorktree === true` (omitted when detached/unreadable). */
+  readonly mainBranch?: string;
+  /** True when the worktree lives under `.vigil-worktrees` or its branch starts with `vigil/`. */
+  readonly isVigilManagedWorktree?: boolean;
   readonly modifiedFiles: readonly string[];
   readonly untrackedFiles: readonly string[];
   /** Per-file line deltas from `git diff --numstat` (+ capped line counts for untracked text files). */
@@ -999,6 +1109,8 @@ export interface WorktreeMeta {
   readonly isWorktree: boolean;
   readonly mainRepoRoot: string;
   readonly branch?: string;
+  readonly mainBranch?: string;
+  readonly isVigilManaged?: boolean;
   readonly siblingWorkspaceIds: readonly string[];
 }
 
@@ -1029,6 +1141,7 @@ export interface SessionProjection {
   readonly annotations: readonly SemanticAnnotation[];
   readonly summary: SessionSummary;
   readonly hygieneTelemetry?: SessionHygieneTelemetry;
+  readonly checklistLedger?: ChecklistLedgerState;
   readonly pendingL2Triggers: readonly L2DiagnosisRequest[];
 }
 
@@ -1135,6 +1248,8 @@ export interface WorkWave {
   readonly liveProgressNote?: string;
   /** Latest 0-token checklist steps (e.g. from AGY `update_steps`). */
   readonly planSteps?: readonly PlanStepItem[];
+  /** Cross-turn high-water checklist completion audit & per-item waive/dropped tracking (0-Token). */
+  readonly checklistAudit?: ChecklistCompletionAudit;
   /** Deterministic 3-second delivery QA receipt (0-Token, post-last-mutation strict verdict). */
   readonly deliveryReceipt?: DeliveryReceipt;
   /** Highest-priority active runtime guardrail while running (red/amber tiered). */
@@ -1318,6 +1433,11 @@ export type CommandBudgetTier =
   | 'T3_build_test'
   | 'T4_daemon_wait';
 
+export type CommandHazardClass =
+  | 'H0_clean'
+  | 'H1_unbounded_scan'
+  | 'H2_blocking_hang';
+
 export type CommandAntiPatternCode =
   | 'broad_dir_unexcluded_scan'
   | 'unexcluded_recursive_grep'
@@ -1333,15 +1453,27 @@ export interface CommandBaselineStats {
 }
 
 export interface CommandSloEvaluation {
-  /** Normalized command key (e.g. 'grep', 'git diff', 'swift build', 'npm run test'). */
+  /** Normalized command key (e.g. 'grep', 'git diff', 'script:fedo_prepare.py', 'python3:inline'). */
   readonly commandKey: string;
   readonly tier: CommandBudgetTier;
   /** True for intentional daemons / explicit long waits (never auto-marked stalled). */
   readonly exempt: boolean;
   readonly baseBudgetMs: number;
   readonly historicalP95Ms?: number;
-  /** Final dynamic timeout threshold in milliseconds. */
+  /** Only populated when an exact commandKey baseline (not coarse family fallback) matched; safe for UI 「平时 <Xs」 copy. */
+  readonly exactBaselineP95Ms?: number;
+  /** Final dynamic timeout threshold in milliseconds (初检观察窗或反模式压顶上限). */
   readonly effectiveTimeoutMs: number;
+  /** Hard stall ceiling for slow network/orchestration commands while passive network wait is healthy. */
+  readonly hardCeilingMs?: number;
+  /** Human-readable command label for diagnosis copy (e.g. 'python3 fedo_prepare.py'). */
+  readonly displayLabel?: string;
+  /** Static hazard polarity separating runaway scans / blocking hangs from clean commands. */
+  readonly hazardClass?: CommandHazardClass;
+  /** Whether a running CPU verdict (1.5%~80%) may extend timeout 3x. Strictly false for H1_unbounded_scan. */
+  readonly allowCpuRunningExtension?: boolean;
+  /** Whether passive network sleep (ESTABLISHED TCP socket, CPU 0%) should stay in slow-observe state before hardCeilingMs. */
+  readonly allowPassiveNetworkWait?: boolean;
   readonly antiPatterns: readonly CommandAntiPatternCode[];
   /** Optional concise Chinese attribution for why this command is expected to hang/run away. */
   readonly reasonSummary?: string;
@@ -1356,12 +1488,47 @@ export type ProcessProbeVerdict =
   | 'running'
   | 'not_found';
 
+export type ProcessBlockingKind =
+  | 'stdin_or_tty'
+  | 'network_established'
+  | 'network_syn_or_halfclose'
+  | 'disk_or_sleep';
+
+export interface ProcessProbeSample {
+  readonly sampledAt: number;
+  readonly pid?: number;
+  readonly cpuTimeMs?: number;
+  readonly subtreeFingerprint?: string;
+  readonly socketSignature?: string;
+  readonly stdoutFileBytes?: number;
+}
+
 export interface ProcessProbeResult {
   readonly verdict: ProcessProbeVerdict;
   readonly pid?: number;
   readonly cpuPercent?: number;
   readonly state?: string;
   readonly detail?: string;
+  /** Cumulative CPU time (utime + stime) in milliseconds across the matched process subtree (from `ps -o time=`). */
+  readonly cpuTimeMs?: number;
+  /** Delta of cumulative subtree CPU time since `previousSample` (ms). */
+  readonly cpuTimeDeltaMs?: number;
+  /** Deterministic fingerprint of live subtree PIDs/bins to detect child process progression (`pidChurn`). */
+  readonly subtreeFingerprint?: string;
+  /** True when the matched subtree spawned or rotated child processes compared to `previousSample`. */
+  readonly pidChurn?: boolean;
+  /** Deterministic fingerprint of active TCP sockets (endpoints & states) to detect multi-step RPC progression. */
+  readonly socketSignature?: string;
+  /** True when active TCP endpoints/FDs changed compared to `previousSample`. */
+  readonly socketChurn?: boolean;
+  /** Total byte size of stdout/stderr regular-file redirections when detectable via lsof. */
+  readonly stdoutFileBytes?: number;
+  /** Positive byte delta of stdout/stderr file redirections since `previousSample`. */
+  readonly stdoutBytesDelta?: number;
+  /** Root-cause classification when the process tree appears quiescent (`Δcputime == 0`). */
+  readonly blockingKind?: ProcessBlockingKind;
+  /** Whether OS `cwd` (via lsof) or `hostPid` lineage confirmed the matched process belongs to this session. */
+  readonly cwdVerified?: boolean;
 }
 
 export interface StalledCommandDiagnosis {
@@ -1496,6 +1663,8 @@ export interface DistillIdleBudgetStatus {
 export interface AssetWorkbenchSnapshot {
   readonly candidates: readonly AssetCandidate[];
   readonly rejectedCandidates: readonly RejectedAtomRecord[];
+  /** True total number of rejected atoms (even when `rejectedCandidates` is capped for wire size). */
+  readonly totalRejectedCount?: number;
   readonly distillPolicy: DistillPolicyConfig;
   readonly migrationNotice?: UpgradeMigrationNotice;
   readonly legacyAuditFindings: readonly LegacyAssetAuditFinding[];
@@ -1642,6 +1811,7 @@ export type ImmuneRuleId =
   | 'shadow_loop_breaker'
   | 'shadow_unverified_stop'
   | 'shadow_evidence_tamper'
+  | 'shadow_checklist_incomplete'
   | 'shadow_subagent_unverified_claim'
   | 'shadow_subagent_silent_stall'
   | (string & {});
@@ -1901,6 +2071,8 @@ export interface ContextAblationSnapshot {
   readonly zombieCount: number;
   readonly zombieEstimatedTokens: number;
   readonly mechanicalCandidateCount: number;
+  /** Number of unarchived files containing at least one mechanical rule candidate. */
+  readonly mechanicalFileCount?: number;
   readonly archivedCount: number;
   readonly items: readonly ContextAssetAuditItem[];
   readonly ablationPrompt: string;
@@ -2069,12 +2241,14 @@ export type ImmuneRuleExecutionMode = 'shadow' | 'soft_block';
 export type GraduatableImmuneRuleId =
   | 'shadow_loop_breaker'
   | 'shadow_unverified_stop'
-  | 'shadow_evidence_tamper';
+  | 'shadow_evidence_tamper'
+  | 'shadow_checklist_incomplete';
 
 export interface ImmuneRuleModeMap {
   readonly shadow_loop_breaker: ImmuneRuleExecutionMode;
   readonly shadow_unverified_stop: ImmuneRuleExecutionMode;
   readonly shadow_evidence_tamper: ImmuneRuleExecutionMode;
+  readonly shadow_checklist_incomplete: ImmuneRuleExecutionMode;
 }
 
 export type ImmuneSoftBlockAction = 'deny' | 'confirm' | 'stop_block';

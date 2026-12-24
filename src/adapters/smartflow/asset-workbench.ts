@@ -344,6 +344,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       return {
         candidates: [],
         rejectedCandidates: [],
+        totalRejectedCount: 0,
         distillPolicy: policy,
         legacyAuditFindings: [],
         idleBudgetStatus: this.policyStore.getIdleBudgetStatus(hasLlmConfigured, nowMs, {
@@ -372,7 +373,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
         }
         return cachedReplaySamples;
       };
-      const activeAssets = loadLegacyActiveAssets(db, fileCache);
+      const activeAssets = loadLegacyActiveAssets(db, fileCache, this.reconcilerCtx);
       const historyCommands =
         activeAssets.length > 0
           ? loadHistoricalCommandSamples(db, nowMs, getReplaySamples() ?? [])
@@ -594,6 +595,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       const snapshot: AssetWorkbenchSnapshot = {
         candidates: finalCandidates,
         rejectedCandidates: cappedRejected,
+        totalRejectedCount: sortedRejected.length,
         distillPolicy: policy,
         ...(migrationNotice === undefined ? {} : { migrationNotice }),
         legacyAuditFindings,
@@ -611,6 +613,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       return {
         candidates: [],
         rejectedCandidates: [],
+        totalRejectedCount: 0,
         distillPolicy: policy,
         legacyAuditFindings: [],
         idleBudgetStatus: this.policyStore.getIdleBudgetStatus(hasLlmConfigured, nowMs, {
@@ -794,9 +797,47 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
       pendingSemanticCount: this.lastPendingSemanticBatch.length,
     });
 
+    let nextRejectedCandidates = prev.rejectedCandidates;
+    let nextTotalRejectedCount = prev.totalRejectedCount ?? prev.rejectedCandidates.length;
+    if (
+      options?.removedCandidateId !== undefined ||
+      options?.restoredAssetId !== undefined ||
+      options?.refreshObservability !== false
+    ) {
+      const savedPending = this.lastPendingSemanticBatch;
+      const savedPrompts = this.lastLivePrompts;
+      const savedCandidates = this.lastSnapshotCandidates;
+      const savedSnapshot = this.lastWorkbenchSnapshot;
+      const savedAtomFps = new Map(this.candidateAtomFingerprints);
+      const savedMergedFps = new Map(this.mergedCandidateFingerprints);
+      try {
+        const freshRejected = this.getWorkbenchSnapshot({ hasLlmConfigured, nowMs });
+        nextRejectedCandidates = freshRejected.rejectedCandidates;
+        nextTotalRejectedCount =
+          freshRejected.totalRejectedCount ?? freshRejected.rejectedCandidates.length;
+      } catch {
+        // Keep previous rejected list on transient read error
+      } finally {
+        this.lastPendingSemanticBatch = savedPending;
+        this.lastLivePrompts = savedPrompts;
+        this.lastSnapshotCandidates = savedCandidates;
+        this.lastWorkbenchSnapshot = savedSnapshot;
+        this.candidateAtomFingerprints.clear();
+        for (const [k, v] of savedAtomFps) {
+          this.candidateAtomFingerprints.set(k, v);
+        }
+        this.mergedCandidateFingerprints.clear();
+        for (const [k, v] of savedMergedFps) {
+          this.mergedCandidateFingerprints.set(k, v);
+        }
+      }
+    }
+
     const nextSnapshot: AssetWorkbenchSnapshot = {
       ...prev,
       candidates: nextCandidates,
+      rejectedCandidates: nextRejectedCandidates,
+      totalRejectedCount: nextTotalRejectedCount,
       idleBudgetStatus,
       livePrompts: nextLivePrompts,
       unreadCandidateCount,

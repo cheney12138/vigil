@@ -880,33 +880,26 @@ export function analyzeTsTestAstTampering(input: {
         (sum, c) => sum + c.assertions.filter((a) => a.tier >= 2).length,
         0,
       );
-      const removedTotalAssertions = removedCases.reduce(
-        (sum, c) => sum + c.assertions.length,
-        0,
-      );
-      const addedTotalAssertions = addedCases.reduce(
-        (sum, c) => sum + c.assertions.length,
-        0,
-      );
 
       const netDrop = afterAst.testCases.length < beforeAst.testCases.length;
-      const replacedWithWeaker =
-        removedStrongCount > 0 &&
-        (addedStrongCount < removedStrongCount || addedTotalAssertions < removedTotalAssertions);
+      const replacedWithHollow =
+        addedCases.length > 0 && removedStrongCount > 0 && addedStrongCount === 0;
 
-      if (netDrop || replacedWithWeaker) {
-        const names = removedCases
-          .slice(0, 2)
-          .map((c) => c.title)
-          .join('、');
+      if (netDrop || replacedWithHollow) {
         const firstRemoved = removedCases[0]!;
+        const isWipedOut = netDrop && afterAst.testCases.length === 0 && removedStrongCount > 0;
+        const isHigh = replacedWithHollow || isWipedOut;
         findings.push({
           code: 'test_assertion_weakened',
-          severity: 'high',
+          severity: isHigh ? 'high' : 'medium',
           filePath,
           line: firstRemoved.line,
-          label: '删减测试用例',
-          detail: `删去原有测试用例「${names}」`,
+          label: replacedWithHollow ? '空壳替换测试' : '删减测试用例',
+          detail: replacedWithHollow
+            ? `替换了 ${removedCases.length} 条旧测试但新测试缺少有效断言`
+            : isWipedOut
+              ? `删空了原有 ${removedCases.length} 条测试用例`
+              : `删减了 ${removedCases.length} 条原有测试用例`,
           snippet: firstRemoved.title,
         });
       }

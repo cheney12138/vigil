@@ -10,7 +10,7 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         let metas = ImmuneGraduationPresentation.ruleMetas
         XCTAssertEqual(
             metas.map(\.ruleId),
-            [.shadowLoopBreaker, .shadowUnverifiedStop, .shadowEvidenceTamper]
+            [.shadowLoopBreaker, .shadowUnverifiedStop, .shadowEvidenceTamper, .shadowChecklistIncomplete]
         )
 
         XCTAssertEqual(metas[0].title, "重复报错死循环刹车")
@@ -21,6 +21,9 @@ final class M7ImmuneGraduationUITests: XCTestCase {
 
         XCTAssertEqual(metas[2].title, "防作弊与裁判防篡改")
         XCTAssertEqual(metas[2].subtitle, "拦删测试、加跳过标记、改裁判配置或 --no-verify，确认前先备份")
+
+        XCTAssertEqual(metas[3].title, "漏做清单任务提醒")
+        XCTAssertEqual(metas[3].subtitle, "中途插话、删步骤或擅自跳过导致清单漏做时，自动提醒补齐")
 
         let forbiddenTerms = [
             "shadow_loop_breaker",
@@ -64,24 +67,27 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         XCTAssertEqual(allShadow.shadowLoopBreaker, .shadow)
         XCTAssertEqual(allShadow.shadowUnverifiedStop, .shadow)
         XCTAssertEqual(allShadow.shadowEvidenceTamper, .shadow)
+        XCTAssertEqual(allShadow.shadowChecklistIncomplete, .shadow)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowLoopBreaker, .softBlock)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowUnverifiedStop, .shadow)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowEvidenceTamper, .softBlock)
+        XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowChecklistIncomplete, .shadow)
         XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allShadow), "全部仅记录")
         XCTAssertEqual(ImmuneGraduationPresentation.modeLabel(.shadow), "仅记录")
         XCTAssertEqual(ImmuneGraduationPresentation.modeLabel(.softBlock), "开启拦截")
 
         var oneSoft = allShadow
         oneSoft.shadowLoopBreaker = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: oneSoft), "1 项已开启 · 2 项仅记录")
+        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: oneSoft), "1 项已开启 · 3 项仅记录")
 
         var twoSoft = oneSoft
         twoSoft.shadowEvidenceTamper = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: twoSoft), "2 项已开启 · 1 项仅记录")
+        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: twoSoft), "2 项已开启 · 2 项仅记录")
 
         var allSoft = twoSoft
         allSoft.shadowUnverifiedStop = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allSoft), "3 项已开启")
+        allSoft.shadowChecklistIncomplete = .softBlock
+        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allSoft), "4 项已开启")
     }
 
     func testShouldDefaultExpandAndSectionBadge() {
@@ -331,7 +337,8 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowLoopBreaker)"))
         XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowUnverifiedStop)"))
         XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowEvidenceTamper)"))
-        XCTAssertTrue(source.contains(#"VigilSettingsSection("防空转与挂死止损", isFirst: true)"#))
+        XCTAssertTrue(source.contains(#"VigilSettingsSection("守护成效与省时", isFirst: true)"#))
+        XCTAssertTrue(source.contains(#"VigilSettingsSection("防空转与挂死止损", isFirst: false)"#))
         XCTAssertTrue(source.contains(#"VigilSettingsSection("交付防作弊与并发保护")"#))
         XCTAssertTrue(source.contains(#"VigilSettingsSection("高危操作与凭据安全底线")"#))
         XCTAssertFalse(source.contains(#"VigilCollapsibleSection(\n            "内置高危操作确认""#))

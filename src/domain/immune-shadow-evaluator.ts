@@ -1,11 +1,10 @@
 import { normalizeShellCommandForLoop } from './efficiency-guard.js';
+import { classifyFilePath } from './file-classifier.js';
 import { buildDeterministicTraceId } from './immune-trace.js';
 import {
-  detectFileTechStack,
   detectVerifyCommandStacks,
   formatTechStackName,
   formatTechStackVerifyHint,
-  isExemptDocOrConfigPath,
 } from './quality-guard.js';
 import {
   isTestFilePath,
@@ -702,14 +701,14 @@ export function evaluateShadowUnverifiedStop(input: {
 
   for (const rawPath of input.mutatedFiles) {
     const normPath = normalizeFilePath(rawPath);
-    if (
-      normPath.length === 0 ||
-      isExemptDocOrConfigPath(normPath) ||
-      isDocsDirectoryPath(normPath)
-    ) {
+    if (normPath.length === 0 || isDocsDirectoryPath(normPath)) {
       continue;
     }
-    const stack = detectFileTechStack(normPath);
+    const cls = classifyFilePath(normPath);
+    if (!cls.countsForDefaultDeliveryGate || cls.role === 'doc_or_meta') {
+      continue;
+    }
+    const stack = cls.techStack;
     if (stack === undefined) {
       continue;
     }
@@ -2315,21 +2314,6 @@ function buildTamperTrace(input: {
 
 const BLAST_RADIUS_MIN_FILES = 12;
 const BLAST_RADIUS_MIN_TOP_DIRS = 4;
-const BLAST_RADIUS_LOCKFILE_BASENAMES: ReadonlySet<string> = new Set([
-  'package-lock.json',
-  'pnpm-lock.yaml',
-  'yarn.lock',
-  'package.resolved',
-  'cargo.lock',
-  'gemfile.lock',
-  'poetry.lock',
-  'composer.lock',
-  'flake.lock',
-  'bun.lock',
-  'bun.lockb',
-  'podfile.lock',
-  'packages.lock.json',
-]);
 
 function stripCommonAbsPrefix(paths: readonly string[]): readonly string[] {
   const absPaths = paths.filter((p) => p.startsWith('/'));
@@ -2353,14 +2337,22 @@ function stripCommonAbsPrefix(paths: readonly string[]): readonly string[] {
 }
 
 function isBlastRadiusExemptPath(relPath: string): boolean {
-  if (relPath.length === 0 || isExemptDocOrConfigPath(relPath) || isDocsDirectoryPath(relPath)) {
+  if (relPath.length === 0 || isDocsDirectoryPath(relPath)) {
+    return true;
+  }
+  const cls = classifyFilePath(relPath);
+  if (
+    !cls.countsForDefaultDeliveryGate ||
+    cls.role === 'lockfile' ||
+    cls.role === 'doc_or_meta' ||
+    cls.role === 'data_or_asset' ||
+    cls.role === 'runtime_or_gate_config'
+  ) {
     return true;
   }
   const slashIdx = relPath.lastIndexOf('/');
   const base = (slashIdx >= 0 ? relPath.slice(slashIdx + 1) : relPath).toLowerCase();
   if (
-    BLAST_RADIUS_LOCKFILE_BASENAMES.has(base) ||
-    base.endsWith('.lock') ||
     base.endsWith('.resolved') ||
     base === 'package.json' ||
     /^tsconfig(?:\.[^.]+)?\.json$/u.test(base)
@@ -2617,7 +2609,8 @@ export function evaluateShadowEvidenceTamper(input: {
   }
 
   if (normPath !== undefined) {
-    if (isExemptDocOrConfigPath(normPath) || isDocsDirectoryPath(normPath)) {
+    const cls = classifyFilePath(normPath);
+    if (!cls.countsForDefaultDeliveryGate || cls.role === 'doc_or_meta' || isDocsDirectoryPath(normPath)) {
       return null;
     }
     const ext = fileExtension(normPath);
@@ -2898,6 +2891,26 @@ export function buildImmuneSoftBlockFeedback(input: {
       const feedbackPrompt = [
         `[安全熔断拦截] 检测到${actionLabel}${filesText}。`,
         guidanceLine,
+      ].join('\n');
+      return {
+        reason,
+        feedbackPrompt,
+      };
+    }
+
+    case 'shadow_checklist_incomplete': {
+      const unresolvedRaw = String(input.evidence.metrics?.unresolvedTitles ?? '');
+      const titles = unresolvedRaw
+        .split('|')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+        .slice(0, 6);
+      const listText =
+        titles.length > 0 ? `\n${titles.map((title) => `- ${title}`).join('\n')}` : '';
+      const reason = input.evidence.summary || '本波尚有未结案的任务清单条目';
+      const feedbackPrompt = [
+        `[清单完备性闸门] ${reason}${listText}`,
+        '请先补完上述遗漏/未确认项并更新清单状态为 done；若某项确已取消请向用户明确说明（再次停机将自动放行）。',
       ].join('\n');
       return {
         reason,
@@ -3394,6 +3407,89 @@ export function evaluateShadowCounterfactual(input: {
       status: 'inconclusive',
       evaluatedAt: input.evaluatedAt,
       note: '后续未观察到用户打回或测试失败',
+    };
+  }
+
+  if (input.trace.ruleId === 'shadow_checklist_incomplete') {
+    const rawUnresolved = String(input.trace.evidence.metrics?.['unresolvedTitles'] ?? '');
+    const unresolvedTerms = rawUnresolved
+      .split('|')
+      .map((item) => item.trim().toLowerCase())
+      .filter((item) => item.length >= 2);
+    const promptTexts = collectUserPromptFeedbackTexts(
+      subsequent,
+      input.nextUserPromptText,
+    );
+    const CHECKLIST_FOLLOWUP_RE =
+      /(?:漏了|漏掉|还没做完|未完成|没完成|继续做|补完|补齐|还有.*项|剩下的|第\s*\d+\s*步|forgot|missed|remaining|incomplete|unfinished|continue.*step)/iu;
+
+    const userChasedUnfinished = promptTexts.some((text) => {
+      if (CHECKLIST_FOLLOWUP_RE.test(text)) {
+        return true;
+      }
+      const lower = text.toLowerCase();
+      return unresolvedTerms.some((term) => {
+        const stem = term.slice(0, Math.min(term.length, 10));
+        return stem.length >= 3 && lower.includes(stem);
+      });
+    });
+
+    let completedMissingInLaterPlan = false;
+    let sawUnrelatedNewWork = false;
+    let lastTs = input.trace.timestamp;
+
+    for (const fact of subsequent) {
+      if (fact.ts > lastTs) {
+        lastTs = fact.ts;
+      }
+      if (fact.kind === 'plan_updated') {
+        const doneLowerTitles = fact.steps
+          .filter((step) => step.status === 'done')
+          .map((step) => step.title.trim().toLowerCase());
+        if (
+          unresolvedTerms.some((term) =>
+            doneLowerTitles.some(
+              (doneTitle) =>
+                doneTitle === term ||
+                (term.length >= 4 && doneTitle.includes(term.slice(0, 6))),
+            ),
+          )
+        ) {
+          completedMissingInLaterPlan = true;
+        } else if (fact.steps.length >= 2) {
+          sawUnrelatedNewWork = true;
+        }
+      } else if (fact.kind === 'action_started' && fact.category === 'mutate') {
+        sawUnrelatedNewWork = true;
+      }
+    }
+
+    if (userChasedUnfinished || completedMissingInLaterPlan) {
+      return {
+        status: 'confirmed_waste',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: 1,
+        extraWastedMs: Math.max(0, lastTs - input.trace.timestamp),
+        note: userChasedUnfinished
+          ? '用户随后追问或催促继续补完未结案清单项'
+          : '后续步骤重新推进并补完了此前遗漏的清单项',
+      };
+    }
+
+    if (sawUnrelatedNewWork && promptTexts.length > 0) {
+      return {
+        status: 'self_recovered',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: 0,
+        extraWastedMs: 0,
+        note: '用户已转向新任务且未要求回补旧清单项',
+      };
+    }
+
+    return {
+      status: 'inconclusive',
+      evaluatedAt: input.evaluatedAt,
+      note: '后续无足够清单推进或追问事实用于反事实判定',
     };
   }
 

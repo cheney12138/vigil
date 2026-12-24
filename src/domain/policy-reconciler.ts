@@ -1,9 +1,6 @@
 import { buildWaveHandoffSummary } from './conflict-and-handoff.js';
-import {
-  formatTopFileNames,
-  GUARDRAIL_PRIORITY,
-  isExemptDocOrConfigPath,
-} from './quality-guard.js';
+import { classifyFilePath } from './file-classifier.js';
+import { formatTopFileNames, GUARDRAIL_PRIORITY } from './quality-guard.js';
 import type {
   DeliveryReceipt,
   EvidenceLevel,
@@ -20,15 +17,122 @@ import type {
 // Zero Node I/O, zero clocks, zero LLM calls, 100% deterministic.
 // ============================================================================
 
-function countMutatedSourceFiles(wave: WorkWave): number {
+function normalizePolicyFilePath(filePath: string, workspaceCwd?: string): string {
+  let norm = filePath
+    .trim()
+    .replace(/\\/gu, '/')
+    .replace(/^\.\//u, '')
+    .replace(/\/+/gu, '/');
+  if (norm.length === 0) {
+    return '';
+  }
+  const cwd = workspaceCwd?.trim().replace(/\\/gu, '/').replace(/\/+/gu, '/').replace(/\/+$/u, '');
+  if (cwd !== undefined && cwd.length > 0) {
+    if (norm.startsWith(`${cwd}/`)) {
+      norm = norm.slice(cwd.length + 1);
+    } else {
+      const altCwd = cwd.startsWith('/private/')
+        ? cwd.slice('/private'.length)
+        : `/private${cwd}`;
+      if (norm.startsWith(`${altCwd}/`)) {
+        norm = norm.slice(altCwd.length + 1);
+      }
+    }
+  }
+  return norm.replace(/^\.\//u, '');
+}
+
+function addPathDeduplicated(target: Set<string>, candidate: string): void {
+  if (candidate.length === 0 || target.has(candidate)) {
+    return;
+  }
+  const candidateIsAbs = candidate.startsWith('/');
+  for (const existing of target) {
+    const existingIsAbs = existing.startsWith('/');
+    if (!candidateIsAbs && existingIsAbs && existing.endsWith(`/${candidate}`)) {
+      return;
+    }
+    if (candidateIsAbs && !existingIsAbs && candidate.endsWith(`/${existing}`)) {
+      target.delete(existing);
+      target.add(candidate);
+      return;
+    }
+  }
+  target.add(candidate);
+}
+
+function matchesNormalizedPathSet(candidate: string, pathSet: ReadonlySet<string>): boolean {
+  if (pathSet.has(candidate)) {
+    return true;
+  }
+  const candidateIsAbs = candidate.startsWith('/');
+  for (const entry of pathSet) {
+    const entryIsAbs = entry.startsWith('/');
+    if (candidateIsAbs && !entryIsAbs && candidate.endsWith(`/${entry}`)) {
+      return true;
+    }
+    if (!candidateIsAbs && entryIsAbs && entry.endsWith(`/${candidate}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectVisibleMutatedFiles(wave: WorkWave, workspaceCwd?: string): string[] {
+  const seen = new Set<string>();
+  for (const change of wave.codeChanges ?? []) {
+    const norm = normalizePolicyFilePath(change.path, workspaceCwd);
+    if (norm.length > 0 && classifyFilePath(norm).isVisibleChange) {
+      addPathDeduplicated(seen, norm);
+    }
+  }
+  for (const filePath of wave.touchedFiles) {
+    const norm = normalizePolicyFilePath(filePath, workspaceCwd);
+    if (norm.length > 0 && classifyFilePath(norm).isVisibleChange) {
+      addPathDeduplicated(seen, norm);
+    }
+  }
+  return [...seen];
+}
+
+function countMutatedSourceFiles(
+  wave: WorkWave,
+  evaluation: WorkspacePolicyEvaluation,
+  workspaceCwd?: string,
+): number {
   const fromReceipt = wave.deliveryReceipt?.mutatedSourceFiles ?? 0;
-  const fromCodeChanges = (wave.codeChanges ?? []).filter(
-    (change) => !isExemptDocOrConfigPath(change.path),
-  ).length;
-  const fromTouched = wave.touchedFiles.filter(
-    (filePath) => !isExemptDocOrConfigPath(filePath),
-  ).length;
-  return Math.max(fromReceipt, fromCodeChanges, fromTouched);
+  const unionPaths = new Set<string>();
+
+  for (const change of wave.codeChanges ?? []) {
+    const norm = normalizePolicyFilePath(change.path, workspaceCwd);
+    if (norm.length > 0 && classifyFilePath(norm).countsForDefaultDeliveryGate) {
+      addPathDeduplicated(unionPaths, norm);
+    }
+  }
+  for (const filePath of wave.touchedFiles) {
+    const norm = normalizePolicyFilePath(filePath, workspaceCwd);
+    if (norm.length > 0 && classifyFilePath(norm).countsForDefaultDeliveryGate) {
+      addPathDeduplicated(unionPaths, norm);
+    }
+  }
+  for (const gap of evaluation.contractGaps) {
+    for (const matchedFile of gap.matchedFiles) {
+      const norm = normalizePolicyFilePath(matchedFile, workspaceCwd);
+      if (norm.length > 0) {
+        addPathDeduplicated(unionPaths, norm);
+      }
+    }
+  }
+  for (const violation of evaluation.codeViolations) {
+    if (violation.filePath !== undefined) {
+      const norm = normalizePolicyFilePath(violation.filePath, workspaceCwd);
+      if (norm.length > 0) {
+        addPathDeduplicated(unionPaths, norm);
+      }
+    }
+  }
+
+  return Math.max(fromReceipt, unionPaths.size);
 }
 
 function buildContractViolationItem(
@@ -129,7 +233,7 @@ function reconcileFinishedWave(
   allViolations: readonly PolicyViolationItem[],
   workspaceCwd?: string,
 ): WorkWave {
-  const mutatedSourceFiles = countMutatedSourceFiles(wave);
+  const mutatedSourceFiles = countMutatedSourceFiles(wave, evaluation, workspaceCwd);
   const existingReceipt = wave.deliveryReceipt;
   let updatedWave: WorkWave;
 
@@ -209,6 +313,60 @@ function reconcileFinishedWave(
       deliveryReceipt: nextReceipt,
       policyViolations: allViolations,
     };
+  } else if (
+    allViolations.length === 0 &&
+    existingReceipt?.verdict === 'unverified_mutation' &&
+    (evaluation.contractExemptFiles?.length ?? 0) > 0
+  ) {
+    const exemptSet = new Set(
+      (evaluation.contractExemptFiles ?? [])
+        .map((p) => normalizePolicyFilePath(p, workspaceCwd))
+        .filter((p) => p.length > 0),
+    );
+    const visibleFiles = collectVisibleMutatedFiles(wave, workspaceCwd);
+    const defaultGateFiles = visibleFiles.filter(
+      (filePath) => classifyFilePath(filePath).countsForDefaultDeliveryGate,
+    );
+    const allDefaultGateExempt =
+      defaultGateFiles.length > 0
+        ? defaultGateFiles.every((filePath) => matchesNormalizedPathSet(filePath, exemptSet))
+        : (existingReceipt.mutatedSourceFiles ?? 0) === 0 &&
+          visibleFiles.some((filePath) => matchesNormalizedPathSet(filePath, exemptSet));
+
+    if (!allDefaultGateExempt) {
+      return wave;
+    }
+
+    const totalVisibleCount = visibleFiles.length;
+    const {
+      followUpPrompt: _ignoredFollowUpPrompt,
+      uncoveredStacks: _ignoredUncoveredStacks,
+      sandboxBlocked: _ignoredSandboxBlocked,
+      sandboxBlockedCommand: _ignoredSandboxBlockedCommand,
+      ...baseReceipt
+    } = existingReceipt;
+    const nextReceipt: DeliveryReceipt = {
+      ...baseReceipt,
+      verdict: 'read_only',
+      mutatedSourceFiles: 0,
+      mutatedNonCodeFiles: totalVisibleCount,
+      verificationScope: 'none',
+      summary: `改 ${totalVisibleCount} 文件 · 已由项目契约豁免编译验证`,
+    };
+    const nextHealth: HealthLevel =
+      wave.health === 'watch' &&
+      wave.activeGuardrail === undefined &&
+      wave.stopAttribution?.blame !== 'llm'
+        ? 'healthy'
+        : wave.health;
+    const nextEvidenceLevel: EvidenceLevel =
+      wave.evidenceLevel === 'unverified_mutation' ? 'static_only' : wave.evidenceLevel;
+    updatedWave = {
+      ...wave,
+      health: nextHealth,
+      evidenceLevel: nextEvidenceLevel,
+      deliveryReceipt: nextReceipt,
+    };
   } else if (existingReceipt !== undefined) {
     updatedWave = {
       ...wave,
@@ -246,7 +404,12 @@ export function reconcileWaveWithPolicy(
   if (evaluation.waveId !== wave.id) {
     return wave;
   }
-  if (evaluation.codeViolations.length === 0 && evaluation.contractGaps.length === 0) {
+  const hasExemptFiles = (evaluation.contractExemptFiles?.length ?? 0) > 0;
+  if (
+    evaluation.codeViolations.length === 0 &&
+    evaluation.contractGaps.length === 0 &&
+    (!hasExemptFiles || wave.isRunning)
+  ) {
     return wave;
   }
 
@@ -263,7 +426,7 @@ export function reconcileWaveWithPolicy(
     }
   }
 
-  if (allViolations.length === 0) {
+  if (allViolations.length === 0 && (!hasExemptFiles || wave.isRunning)) {
     return wave;
   }
 

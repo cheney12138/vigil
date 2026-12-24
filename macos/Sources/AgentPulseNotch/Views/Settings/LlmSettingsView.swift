@@ -144,14 +144,18 @@ enum LlmUsageAuditHelper {
         return tail.isEmpty ? "未知模型" : tail
     }
 
+    private static let recordTimestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter
+    }()
+
     static func formatRecordTimestamp(_ ts: Double) -> String {
         guard ts > 0 else { return "—" }
         let seconds = ts > 10_000_000_000 ? ts / 1000.0 : ts
         let date = Date(timeIntervalSince1970: seconds)
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "MM-dd HH:mm"
-        return formatter.string(from: date)
+        return recordTimestampFormatter.string(from: date)
     }
 
     static func remoteCallSummary(for stats: LlmUsageWindowStats) -> (
@@ -218,6 +222,61 @@ enum LlmUsageAuditHelper {
                 return recordReason == activeCategory
             }
             return true
+        }
+    }
+}
+
+enum AssetReviewModelMode: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case sharedWithDiagnosis
+    case dedicated
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .sharedWithDiagnosis: return "共用默认模型"
+        case .dedicated: return "独立指定"
+        }
+    }
+
+    var sharesWithDiagnosis: Bool {
+        self == .sharedWithDiagnosis
+    }
+
+    func description(sharedSummary: String) -> String {
+        switch self {
+        case .sharedWithDiagnosis:
+            return "共用 \(sharedSummary)"
+        case .dedicated:
+            return "单独指定复核与改写模型"
+        }
+    }
+
+    static func from(shareWithDiagnosis: Bool) -> AssetReviewModelMode {
+        shareWithDiagnosis ? .sharedWithDiagnosis : .dedicated
+    }
+
+    static func from(snapshot: LlmConfigSnapshot?) -> AssetReviewModelMode {
+        from(shareWithDiagnosis: snapshot?.assetReview == nil)
+    }
+
+    static func assetReviewPayloadValue(
+        mode: AssetReviewModelMode,
+        profileId: String,
+        model: String,
+        apiFormat: String
+    ) -> Any? {
+        switch mode {
+        case .sharedWithDiagnosis:
+            return NSNull()
+        case .dedicated:
+            let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !profileId.isEmpty, !trimmedModel.isEmpty else { return nil }
+            return [
+                "profileId": profileId,
+                "model": trimmedModel,
+                "apiFormat": apiFormat,
+            ]
         }
     }
 }
@@ -408,19 +467,24 @@ struct LlmSettingsView: View {
                 VigilSettingsDivider()
 
                 // Row 3：单条经验复核与改写
+                let assetReviewMode = AssetReviewModelMode.from(shareWithDiagnosis: shareAssetReviewWithDiagnosis)
+                let isAssignmentControlDisabled = !store.isConnected || store.isLlmConfigSaving
                 VigilSettingsRow(
                     title: "单条经验复核与改写",
-                    description: shareAssetReviewWithDiagnosis
-                        ? "共用 \(sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile))"
-                        : "独立指定推理模型（仅手动点击时调用）"
+                    description: assetReviewMode.description(
+                        sharedSummary: sharedDiagnosisSummary(diagnosisProfile: diagnosisProfile)
+                    )
                 ) {
-                    VigilAnimatedToggle(
-                        isOn: shareAssetReviewWithDiagnosis,
-                        accessibilityTitle: "与项目深度复盘及经验蒸馏共用同一模型",
-                        isDisabled: !store.isConnected || store.isLlmConfigSaving
-                    ) { nextValue in
-                        shareAssetReviewWithDiagnosis = nextValue
-                        if !nextValue && draftAssetReviewProfileId.isEmpty {
+                    VigilSegmentedPicker(
+                        options: AssetReviewModelMode.allCases,
+                        selection: assetReviewMode,
+                        titleForOption: { $0.title },
+                        expands: false
+                    ) { nextMode in
+                        guard nextMode != assetReviewMode else { return }
+                        let nextShare = nextMode.sharesWithDiagnosis
+                        shareAssetReviewWithDiagnosis = nextShare
+                        if !nextShare && draftAssetReviewProfileId.isEmpty {
                             if let first = profile(forId: draftDiagnosisProfileId) ?? profiles.first {
                                 draftAssetReviewProfileId = first.id
                                 draftAssetReviewModel = first.defaultModel
@@ -429,9 +493,11 @@ struct LlmSettingsView: View {
                         }
                         applyRoleAssignmentsIfValid()
                     }
+                    .disabled(isAssignmentControlDisabled)
+                    .opacity(isAssignmentControlDisabled ? 0.60 : 1.0)
                 }
 
-                if !shareAssetReviewWithDiagnosis {
+                if assetReviewMode == .dedicated {
                     VigilSettingsDivider()
                     roleAssignmentBlock(
                         title: "独立经验复核模型",
@@ -1362,7 +1428,8 @@ struct LlmSettingsView: View {
         VigilCollapsibleSection(
             "自动读取到的本机模型",
             summary: autoDiscoveredProfiles.isEmpty ? "暂未发现" : "\(autoDiscoveredProfiles.count) 个可用（只读）",
-            topPadding: 10
+            topPadding: 10,
+            defaultExpanded: true
         ) {
             if autoDiscoveredProfiles.isEmpty {
                 emptyListRow("暂未在本机发现已登录渠道，可点击上方「刷新」重试。")
@@ -2026,7 +2093,7 @@ struct LlmSettingsView: View {
         let diagProfileChanged = draftDiagnosisProfileId != (currentDiag?.profileId ?? "")
         let diagModelChanged = draftDiagnosisModel.trimmingCharacters(in: .whitespacesAndNewlines) != (currentDiag?.model ?? "")
 
-        let currentShares = snapshot.assetReview == nil
+        let currentShares = AssetReviewModelMode.from(snapshot: snapshot).sharesWithDiagnosis
         let shareChanged = shareAssetReviewWithDiagnosis != currentShares
 
         if shareAssetReviewWithDiagnosis {
@@ -2105,22 +2172,24 @@ struct LlmSettingsView: View {
             "diagnosis": diagBinding,
         ]
 
-        if shareAssetReviewWithDiagnosis {
-            payload["assetReview"] = NSNull()
-        } else {
-            let reviewModel = draftAssetReviewModel.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !draftAssetReviewProfileId.isEmpty, !reviewModel.isEmpty else { return }
-            let resolvedReviewFmt = resolvedApiFormat(
+        let assetReviewMode = AssetReviewModelMode.from(shareWithDiagnosis: shareAssetReviewWithDiagnosis)
+        let reviewModel = draftAssetReviewModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedReviewFmt = assetReviewMode.sharesWithDiagnosis
+            ? ""
+            : resolvedApiFormat(
                 explicit: draftAssetReviewApiFormat,
                 modelId: reviewModel,
                 profile: profile(forId: draftAssetReviewProfileId)
             )
-            payload["assetReview"] = [
-                "profileId": draftAssetReviewProfileId,
-                "model": reviewModel,
-                "apiFormat": resolvedReviewFmt,
-            ]
+        guard let assetReviewPayload = AssetReviewModelMode.assetReviewPayloadValue(
+            mode: assetReviewMode,
+            profileId: draftAssetReviewProfileId,
+            model: reviewModel,
+            apiFormat: resolvedReviewFmt
+        ) else {
+            return
         }
+        payload["assetReview"] = assetReviewPayload
 
         lastSaveOrigin = .assignment
         store.saveLlmConfig(payload)

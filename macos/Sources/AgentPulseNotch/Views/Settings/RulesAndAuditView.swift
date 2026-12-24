@@ -289,7 +289,7 @@ enum PolicyRulePrefillBuilder {
         let displayTitle = title ?? desc ?? item.id
         let originLabel: String = switch item.category {
         case .handbookRule: "规范手册"
-        case .handbookSkill: "脚本工具流"
+        case .handbookSkill: "工作流 Skill"
         case .efficiencyFence: "效率策略"
         case .policyGuard: "拦截规则"
         default: "规则"
@@ -1566,6 +1566,7 @@ struct RulesAndAuditView: View {
     @State private var selectedPresetId: String?
     @State private var addScope: RuleAddScopeOption = .global
     @State private var addProjectCwd: String?
+    @State private var addExcludeProjects: [String] = []
     @State private var addAction: RuleActionOption = .confirm
     @State private var newPattern = ""
     @State private var newReason = ""
@@ -1577,9 +1578,11 @@ struct RulesAndAuditView: View {
     @State private var addAdvancedModeNotice = false
 
     @State private var editingRuleKey: String?
+    @State private var confirmingDeleteRuleKey: String?
     @State private var editingRule: PersistedCommandGuardSummary?
     @State private var editScope: RuleAddScopeOption = .global
     @State private var editProjectCwd: String?
+    @State private var editExcludeProjects: [String] = []
     @State private var editAction: RuleActionOption = .confirm
     @State private var editPattern = ""
     @State private var editReason = ""
@@ -1592,6 +1595,7 @@ struct RulesAndAuditView: View {
 
     @State private var packScope: RuleAddScopeOption = .global
     @State private var packProjectCwd: String?
+    @State private var packExcludedProjects: [String] = []
     @State private var deselectedPackRuleIds: Set<String> = []
     @State private var isPresetPackExpanded = false
     @State private var isRepoRulesExpanded = false
@@ -1747,6 +1751,7 @@ struct RulesAndAuditView: View {
             pendingInspectCodeRuleIdForSection = nil
             pendingDeliveryContractDraftForSection = nil
             pendingInspectDeliveryContractIdForSection = nil
+            confirmingDeleteRuleKey = nil
             resetEditRuleForm()
         }
         .onChange(of: navigation?.policyRuleHandoffNonce ?? 0) { _, _ in
@@ -1773,6 +1778,7 @@ struct RulesAndAuditView: View {
         }
         .onChange(of: isAddingRule) { _, isShowing in
             if isShowing {
+                confirmingDeleteRuleKey = nil
                 resetEditRuleForm()
             } else {
                 resetAddRuleForm()
@@ -1781,6 +1787,7 @@ struct RulesAndAuditView: View {
         .onChange(of: activeSubtab) { _, next in
             if next != .customRules {
                 isNewRulePopoverPresented = false
+                confirmingDeleteRuleKey = nil
                 if isAddingRule {
                     isAddingRule = false
                 }
@@ -1839,6 +1846,147 @@ struct RulesAndAuditView: View {
         let tone: AutoGuardEvidenceTone
     }
 
+    struct AutoGuardSavingsPresentation: Equatable {
+        let savedTimeValue: String
+        let savedTimeSubtitle: String
+        let interceptValue: String
+        let interceptSubtitle: String
+        let savedResourceValue: String
+        let savedResourceSubtitle: String
+        let hasPositiveSavings: Bool
+    }
+
+    static func resolveAutoGuardSavingsPresentation(
+        scorecard: EfficiencyGuardScorecard,
+        autoRetryAudit: AutoRetryAuditSnapshot,
+        auditDays: Int,
+        activeGuardCount: Int
+    ) -> AutoGuardSavingsPresentation {
+        let safeDays = max(1, auditDays)
+        let safeActiveGuards = max(0, activeGuardCount)
+        let hangHits = max(0, scorecard.interactiveHangIntercepts)
+        let runawayHits = max(0, scorecard.runawayCommandIntercepts)
+        let errorLoopHits = max(0, scorecard.errorLoopBrakeIntercepts)
+        let secretHits = max(0, scorecard.secretGuardIntercepts)
+        let clobberHits = max(0, scorecard.worktreeClobberIntercepts)
+        let repeatReadHits = max(0, scorecard.repeatLargeReadIntercepts)
+        let coldHandoffs = max(0, scorecard.coldCacheHandoffCount)
+        let savedTokens = max(0, scorecard.estimatedSavedTokens)
+        let savedBytes = max(0, scorecard.savedReadBytes)
+        let autoRetryTriggered = max(0, autoRetryAudit.totalTriggeredCount)
+        let recoveredRounds = max(0, autoRetryAudit.recoveredRoundCount)
+
+        let stopLossIntercepts = runawayHits
+            + hangHits
+            + errorLoopHits
+            + secretHits
+            + clobberHits
+            + repeatReadHits
+        let totalIntercepts = stopLossIntercepts + autoRetryTriggered
+        let effectiveSavedMinutes = max(0, scorecard.estimatedSavedMinutes) + Double(recoveredRounds) * 1.0
+
+        let savedTimeValue: String
+        if effectiveSavedMinutes >= 60 {
+            let hours = effectiveSavedMinutes / 60.0
+            let formatted = String(format: "%.1f", hours)
+            let clean = formatted.hasSuffix(".0") ? String(formatted.dropLast(2)) : formatted
+            savedTimeValue = "约 \(clean) 小时"
+        } else if effectiveSavedMinutes >= 1 {
+            savedTimeValue = "约 \(Int(effectiveSavedMinutes.rounded())) 分钟"
+        } else if effectiveSavedMinutes > 0 {
+            savedTimeValue = "约 \(max(1, Int((effectiveSavedMinutes * 60).rounded()))) 秒"
+        } else {
+            savedTimeValue = "守护就绪"
+        }
+
+        let savedTimeSubtitle: String
+        if effectiveSavedMinutes > 0 {
+            if recoveredRounds > 0 {
+                savedTimeSubtitle = "近 \(safeDays) 天免去卡顿与返工 · 含 \(recoveredRounds) 轮断网自恢复"
+            } else {
+                savedTimeSubtitle = "近 \(safeDays) 天免去卡顿、重试与返工等待"
+            }
+        } else {
+            savedTimeSubtitle = "已开启 \(safeActiveGuards) 项自动保护 · 近 \(safeDays) 天零异常"
+        }
+
+        var interceptParts: [String] = []
+        if hangHits > 0 { interceptParts.append("挂死 \(hangHits)") }
+        if runawayHits > 0 { interceptParts.append("慢搜 \(runawayHits)") }
+        if errorLoopHits > 0 { interceptParts.append("死循环 \(errorLoopHits)") }
+        if secretHits > 0 { interceptParts.append("凭据 \(secretHits)") }
+        if clobberHits > 0 { interceptParts.append("并发 \(clobberHits)") }
+        if repeatReadHits > 0 { interceptParts.append("重读 \(repeatReadHits)") }
+        if autoRetryTriggered > 0 { interceptParts.append("自动重试 \(autoRetryTriggered)") }
+
+        let interceptValue = "\(totalIntercepts) 次"
+        let interceptSubtitle = interceptParts.isEmpty
+            ? "持续守护，命中后自动止损"
+            : interceptParts.joined(separator: " · ")
+
+        let savedResourceValue: String
+        if savedTokens > 0 {
+            savedResourceValue = VigilSettingsFormat.tokens(savedTokens, approximate: true)
+        } else if savedBytes > 0 {
+            savedResourceValue = "少读 \(formatSavedBytes(savedBytes))"
+        } else if coldHandoffs > 0 {
+            savedResourceValue = "换窗 \(coldHandoffs) 次"
+        } else {
+            savedResourceValue = "状态良好"
+        }
+
+        let savedResourceSubtitle: String
+        if coldHandoffs > 0 {
+            savedResourceSubtitle = "减少无效上下文 · 含 \(coldHandoffs) 次冷对话换窗"
+        } else {
+            savedResourceSubtitle = "减少无效上下文与重复读取"
+        }
+
+        let hasPositiveSavings = effectiveSavedMinutes > 0
+            || stopLossIntercepts > 0
+            || autoRetryTriggered > 0
+            || savedTokens > 0
+
+        return AutoGuardSavingsPresentation(
+            savedTimeValue: savedTimeValue,
+            savedTimeSubtitle: savedTimeSubtitle,
+            interceptValue: interceptValue,
+            interceptSubtitle: interceptSubtitle,
+            savedResourceValue: savedResourceValue,
+            savedResourceSubtitle: savedResourceSubtitle,
+            hasPositiveSavings: hasPositiveSavings
+        )
+    }
+
+    private static func formatSavedBytes(_ bytes: Int) -> String {
+        let clamped = max(0, bytes)
+        if clamped >= 1_048_576 {
+            let mb = Double(clamped) / 1_048_576.0
+            let formatted = String(format: "%.1f", mb)
+            let clean = formatted.hasSuffix(".0") ? String(formatted.dropLast(2)) : formatted
+            return "\(clean) MB"
+        }
+        if clamped >= 1024 {
+            return "\(max(1, Int((Double(clamped) / 1024.0).rounded()))) KB"
+        }
+        return "\(clamped) B"
+    }
+
+    private var activeAutoGuardCount: Int {
+        let toggleCount = [
+            store.preventInteractiveHangEnabled,
+            store.preventRunawayCommandEnabled,
+            store.secretGuardEnabled,
+            store.dangerousCommandGuardEnabled,
+            store.headlessGitGuardEnabled,
+            store.runtimeGuardrailHintsEnabled,
+        ].filter { $0 }.count
+        let immuneActiveCount = GraduatableImmuneRuleId.allCases.filter {
+            store.immuneRuleModes[$0] == .softBlock
+        }.count
+        return toggleCount + immuneActiveCount
+    }
+
     static func resolveAutoGuardEvidence(
         isEnabled: Bool,
         interceptCount: Int,
@@ -1861,6 +2009,12 @@ struct RulesAndAuditView: View {
     private var autoGuardsContent: some View {
         let auditDays = max(1, store.costAudit?.days ?? 7)
         let scorecard = store.costAudit?.guardrailScorecard ?? EfficiencyGuardScorecard()
+        let savingsPresentation = Self.resolveAutoGuardSavingsPresentation(
+            scorecard: scorecard,
+            autoRetryAudit: store.autoRetryAudit,
+            auditDays: auditDays,
+            activeGuardCount: activeAutoGuardCount
+        )
 
         let hangEvidence = Self.resolveAutoGuardEvidence(
             isEnabled: store.preventInteractiveHangEnabled,
@@ -1888,7 +2042,9 @@ struct RulesAndAuditView: View {
         )
 
         VStack(alignment: .leading, spacing: 0) {
-            VigilSettingsSection("防空转与挂死止损", isFirst: true) {
+            autoGuardSavingsScorecardSection(savingsPresentation)
+
+            VigilSettingsSection("防空转与挂死止损", isFirst: false) {
                 autoGuardToggleRow(
                     title: "常驻与交互挂死拦截",
                     description: "拦停裸 vitest / --watch / tail -f 与裸 REPL，自动放行后台服务",
@@ -1924,6 +2080,10 @@ struct RulesAndAuditView: View {
 
                 VigilSettingsDivider()
 
+                ImmuneSingleRuleRow(store: store, ruleId: .shadowChecklistIncomplete)
+
+                VigilSettingsDivider()
+
                 ImmuneSingleRuleRow(store: store, ruleId: .shadowEvidenceTamper)
 
                 VigilSettingsDivider()
@@ -1939,6 +2099,7 @@ struct RulesAndAuditView: View {
                     )
                 )
             }
+            .id("vigil-immune-graduation-section")
 
             VigilSettingsSection("高危操作与凭据安全底线") {
                 autoGuardToggleRow(
@@ -1984,7 +2145,112 @@ struct RulesAndAuditView: View {
             if store.immuneAuditSummary == nil {
                 store.fetchImmuneAuditSummary(sinceDays: 30)
             }
+            if store.isConnected && (store.costAudit == nil || store.costAudit?.status == .idle) {
+                store.refreshCostAudit(days: 7, sync: false)
+            }
         }
+    }
+
+    private func autoGuardSavingsScorecardSection(
+        _ presentation: AutoGuardSavingsPresentation
+    ) -> some View {
+        let savedTimeTint = presentation.savedTimeValue != "守护就绪"
+            ? PulsePalette.emerald
+            : VigilSettingsTheme.rowTitle
+        let interceptTint = presentation.interceptValue != "0 次"
+            ? PulsePalette.emerald
+            : VigilSettingsTheme.rowTitle
+        let resourceTint = presentation.savedResourceValue != "状态良好"
+            ? PulsePalette.emerald
+            : VigilSettingsTheme.rowTitle
+
+        return VigilSettingsSection("守护成效与省时", isFirst: true) {
+            HStack(alignment: .top, spacing: 0) {
+                autoGuardScorecardColumn(
+                    title: "预计帮你省回",
+                    value: presentation.savedTimeValue,
+                    valueTint: savedTimeTint,
+                    subtitle: presentation.savedTimeSubtitle
+                )
+
+                Rectangle()
+                    .fill(VigilSettingsTheme.rowDivider)
+                    .frame(width: 1)
+                    .padding(.vertical, 4)
+
+                autoGuardScorecardColumn(
+                    title: "累计自动止损",
+                    value: presentation.interceptValue,
+                    valueTint: interceptTint,
+                    subtitle: presentation.interceptSubtitle
+                )
+
+                Rectangle()
+                    .fill(VigilSettingsTheme.rowDivider)
+                    .frame(width: 1)
+                    .padding(.vertical, 4)
+
+                autoGuardScorecardColumn(
+                    title: "累计减少浪费",
+                    value: presentation.savedResourceValue,
+                    valueTint: resourceTint,
+                    subtitle: presentation.savedResourceSubtitle,
+                    footerLinkTitle: "查看消耗明细 →"
+                ) {
+                    navigation?.navigate(
+                        to: .savingsAndCleanup,
+                        workshopSubtab: .costAndHygiene
+                    )
+                }
+            }
+            .padding(.vertical, 14)
+        }
+    }
+
+    private func autoGuardScorecardColumn(
+        title: String,
+        value: String,
+        valueTint: Color,
+        subtitle: String,
+        footerLinkTitle: String? = nil,
+        footerAction: (() -> Void)? = nil
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .lineLimit(1)
+
+            Text(value)
+                .font(VigilSettingsTypography.kpi)
+                .monospacedDigit()
+                .foregroundStyle(valueTint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+
+            Text(subtitle)
+                .font(VigilSettingsTypography.caption)
+                .monospacedDigit()
+                .foregroundStyle(VigilSettingsTheme.metaText)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let footerLinkTitle, let footerAction {
+                Button(action: footerAction) {
+                    Text(footerLinkTitle)
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.sky)
+                        .lineLimit(1)
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .padding(.top, 2)
+                .help("前往「省时与规则清理 → 消耗与体检」查看明细")
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func autoGuardToggleRow(
@@ -2384,6 +2650,19 @@ struct RulesAndAuditView: View {
         let totalPresetCount = BalancedGuardrailPack.rules.count
         let installedCount = totalPresetCount - missing.count
         let canInstallPack = !selectedToInstall.isEmpty && (packScope == .global || resolvedPackCwd != nil)
+        let normalizedPackExcluded = VigilRuleExcludeProjectsPicker.normalizedPaths(packExcludedProjects)
+        let presetIds = Set(BalancedGuardrailPack.rules.map(\.id))
+        let installedGlobalPresetRules: [PersistedCommandGuardSummary] = packScope == .global
+            ? userRules.filter { rule in
+                guard rule.scope == .global else { return false }
+                let trimmedPattern = rule.pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+                return presetIds.contains(rule.id)
+                    || BalancedGuardrailPack.rules.contains { $0.pattern == trimmedPattern }
+            }
+            : []
+        let outOfSyncGlobalPresets = installedGlobalPresetRules.filter {
+            VigilRuleExcludeProjectsPicker.normalizedPaths($0.normalizedExcludeProjects) != normalizedPackExcluded
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             if showHeader {
@@ -2408,6 +2687,7 @@ struct RulesAndAuditView: View {
                         guard canInstallPack else { return }
                         let targetScope: PolicyRuleScope = packScope == .privateProject ? .privateProject : .global
                         let targetCwd: String? = targetScope == .privateProject ? resolvedPackCwd : nil
+                        let targetExclude: [String]? = targetScope == .global ? normalizedPackExcluded : nil
                         for preset in selectedToInstall {
                             store.upsertPolicyRule(
                                 scope: targetScope,
@@ -2416,12 +2696,18 @@ struct RulesAndAuditView: View {
                                 pattern: preset.pattern,
                                 action: preset.action,
                                 reason: preset.reason,
-                                enabled: true
+                                enabled: true,
+                                excludeProjects: targetExclude
                             )
                         }
-                        let scopeLabel = targetScope == .global
-                            ? "全局生效"
-                            : (knownProjects.first(where: { $0.cwd == targetCwd })?.name ?? "指定项目")
+                        let scopeLabel: String = {
+                            if targetScope == .global {
+                                return normalizedPackExcluded.isEmpty
+                                    ? "全局生效"
+                                    : "全局（排除 \(normalizedPackExcluded.count) 个项目）"
+                            }
+                            return knownProjects.first(where: { $0.cwd == targetCwd })?.name ?? "指定项目"
+                        }()
                         store.showToast("已添加\(scopeLabel)常用规则（\(selectedToInstall.count) 条）")
                     }
                     .monospacedDigit()
@@ -2525,6 +2811,49 @@ struct RulesAndAuditView: View {
                         set: { packProjectCwd = $0 }
                     )
                 )
+
+                if packScope == .global {
+                    VigilRuleExcludeProjectsPicker(
+                        knownProjects: knownProjects,
+                        excludedPaths: packExcludedProjects,
+                        compact: false,
+                        onChange: { packExcludedProjects = $0 },
+                        onPickCustomFolder: {
+                            pickProjectDirectory(initialPath: defaultProjectCwd) { picked in
+                                packExcludedProjects = VigilRuleExcludeProjectsPicker.adding(
+                                    picked.cwd,
+                                    to: packExcludedProjects
+                                )
+                            }
+                        }
+                    )
+
+                    if !outOfSyncGlobalPresets.isEmpty {
+                        VigilActionButton(
+                            title: "同步到已装的 \(outOfSyncGlobalPresets.count) 条模板",
+                            icon: "arrow.triangle.2.circlepath",
+                            tone: .neutral,
+                            compact: true
+                        ) {
+                            for rule in outOfSyncGlobalPresets {
+                                store.upsertPolicyRule(
+                                    scope: .global,
+                                    cwd: nil,
+                                    ruleId: rule.id,
+                                    pattern: rule.pattern,
+                                    action: rule.action,
+                                    reason: rule.reason,
+                                    enabled: rule.enabled,
+                                    excludeProjects: normalizedPackExcluded
+                                )
+                            }
+                            store.showToast("已同步排除项目到 \(outOfSyncGlobalPresets.count) 条模板规则")
+                        }
+                        .monospacedDigit()
+                        .layoutPriority(1)
+                        .help("将当前排除项目列表应用到已安装的全局模板规则")
+                    }
+                }
 
                 Spacer(minLength: 0)
             }
@@ -2641,6 +2970,7 @@ struct RulesAndAuditView: View {
                     get: { resolvedAddCwd },
                     set: { addProjectCwd = $0 }
                 ),
+                excludeProjects: $addExcludeProjects,
                 scopeOptions: availableScopeOptions,
                 patternMode: $addPatternMode,
                 chipState: $addChipState,
@@ -2684,6 +3014,9 @@ struct RulesAndAuditView: View {
                         ? .privateProject
                         : .global
                     let resolvedCwd = resolvedScope == .privateProject ? resolvedAddCwd : nil
+                    let resolvedExclude: [String]? = resolvedScope == .global
+                        ? VigilRuleExcludeProjectsPicker.normalizedPaths(addExcludeProjects)
+                        : nil
                     store.upsertPolicyRule(
                         scope: resolvedScope,
                         cwd: resolvedCwd,
@@ -2691,7 +3024,8 @@ struct RulesAndAuditView: View {
                         pattern: trimmedPattern,
                         action: addAction.rawValue,
                         reason: trimmedReason,
-                        enabled: true
+                        enabled: true,
+                        excludeProjects: resolvedExclude
                     )
                     resetAddRuleForm()
                     isAddingRule = false
@@ -2734,6 +3068,11 @@ struct RulesAndAuditView: View {
         let normalizedResolvedCwd = resolvedCwd.map(Self.normalizedProjectPath) ?? ""
         let cwdChanged = resolvedScope == .privateProject && normalizedResolvedCwd != normalizedOriginalCwd
         let missingProjectTarget = resolvedScope == .privateProject && normalizedResolvedCwd.isEmpty
+        let origExcluded = VigilRuleExcludeProjectsPicker.normalizedPaths(originalRule.normalizedExcludeProjects)
+        let nextExcluded = resolvedScope == .global
+            ? VigilRuleExcludeProjectsPicker.normalizedPaths(editExcludeProjects)
+            : []
+        let excludeChanged = resolvedScope == .global && nextExcluded != origExcluded
 
         let hasChanges =
             trimmedReason != originalRule.reason.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2741,6 +3080,7 @@ struct RulesAndAuditView: View {
             || editAction != originalAction
             || selectedScopeOption != originalScopeOption
             || cwdChanged
+            || excludeChanged
         let canSave = !trimmedPattern.isEmpty && regexValidation.isValid && !trimmedReason.isEmpty && hasChanges && !missingProjectTarget
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -2762,6 +3102,7 @@ struct RulesAndAuditView: View {
                     get: { resolvedCwd },
                     set: { editProjectCwd = $0 }
                 ),
+                excludeProjects: $editExcludeProjects,
                 scopeOptions: editScopeOptions,
                 patternMode: $editPatternMode,
                 chipState: $editChipState,
@@ -2813,7 +3154,8 @@ struct RulesAndAuditView: View {
                         pattern: trimmedPattern,
                         action: editAction.rawValue,
                         reason: trimmedReason,
-                        enabled: liveRule.enabled
+                        enabled: liveRule.enabled,
+                        excludeProjects: resolvedScope == .global ? nextExcluded : nil
                     )
                     if scopeChanged, !originalRule.filePath.isEmpty {
                         store.deletePolicyRule(filePath: originalRule.filePath, ruleId: originalRule.id)
@@ -2841,6 +3183,7 @@ struct RulesAndAuditView: View {
         action: Binding<RuleActionOption>,
         scope: Binding<RuleAddScopeOption>,
         selectedProjectCwd: Binding<String?>,
+        excludeProjects: Binding<[String]>,
         scopeOptions: [RuleAddScopeOption],
         patternMode: Binding<RulePatternEditorMode>,
         chipState: Binding<CommandGuardPatternHelper.ParsedChipState>,
@@ -2896,6 +3239,23 @@ struct RulesAndAuditView: View {
                     scope: scope,
                     selectedCwd: selectedProjectCwd
                 )
+
+                if scope.wrappedValue == .global {
+                    VigilRuleExcludeProjectsPicker(
+                        knownProjects: knownProjects,
+                        excludedPaths: excludeProjects.wrappedValue,
+                        compact: false,
+                        onChange: { excludeProjects.wrappedValue = $0 },
+                        onPickCustomFolder: {
+                            pickProjectDirectory(initialPath: defaultProjectCwd) { picked in
+                                excludeProjects.wrappedValue = VigilRuleExcludeProjectsPicker.adding(
+                                    picked.cwd,
+                                    to: excludeProjects.wrappedValue
+                                )
+                            }
+                        }
+                    )
+                }
 
                 Spacer(minLength: 0)
             }
@@ -3214,6 +3574,7 @@ struct RulesAndAuditView: View {
         let actionMeta = Self.ruleActionMeta(rule.action)
         let editKey = Self.ruleEditKey(for: rule)
         let isEditing = !isReadOnlyRepo && editingRuleKey == editKey
+        let isConfirmingDelete = !isReadOnlyRepo && confirmingDeleteRuleKey == editKey
         let trimmedReason = rule.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let primaryHeadline = trimmedReason.isEmpty ? rule.pattern : trimmedReason
         let projectLabel = rule.projectName?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3248,11 +3609,49 @@ struct RulesAndAuditView: View {
                         fillOpacity: 0.14
                     )
 
-                    VigilSoftTag(
-                        title: scopeBadgeTitle,
-                        tint: VigilSettingsTheme.rowDescription,
-                        fillOpacity: 0.06
-                    )
+                    if rule.scope == .global && !isReadOnlyRepo {
+                        VigilRuleExcludeProjectsPicker(
+                            knownProjects: knownProjects,
+                            excludedPaths: rule.normalizedExcludeProjects,
+                            compact: true,
+                            onChange: { nextExcluded in
+                                store.upsertPolicyRule(
+                                    scope: rule.scope,
+                                    cwd: rule.cwd,
+                                    ruleId: rule.id,
+                                    pattern: rule.pattern,
+                                    action: rule.action,
+                                    reason: rule.reason,
+                                    enabled: rule.enabled,
+                                    excludeProjects: nextExcluded
+                                )
+                            },
+                            onPickCustomFolder: {
+                                pickProjectDirectory(initialPath: defaultProjectCwd) { picked in
+                                    let nextExcluded = VigilRuleExcludeProjectsPicker.adding(
+                                        picked.cwd,
+                                        to: rule.normalizedExcludeProjects
+                                    )
+                                    store.upsertPolicyRule(
+                                        scope: rule.scope,
+                                        cwd: rule.cwd,
+                                        ruleId: rule.id,
+                                        pattern: rule.pattern,
+                                        action: rule.action,
+                                        reason: rule.reason,
+                                        enabled: rule.enabled,
+                                        excludeProjects: nextExcluded
+                                    )
+                                }
+                            }
+                        )
+                    } else {
+                        VigilSoftTag(
+                            title: scopeBadgeTitle,
+                            tint: VigilSettingsTheme.rowDescription,
+                            fillOpacity: 0.06
+                        )
+                    }
 
                     if rule.hitCount > 0 {
                         Text("命中 \(rule.hitCount) 次")
@@ -3305,14 +3704,43 @@ struct RulesAndAuditView: View {
                     }
 
                     RuleEditIconButton(isActive: isEditing) {
+                        confirmingDeleteRuleKey = nil
                         toggleEditRule(rule)
                     }
 
-                    RuleDeleteIconButton {
-                        if editingRuleKey == editKey {
-                            resetEditRuleForm()
+                    if isConfirmingDelete {
+                        HStack(spacing: 6) {
+                            Text("确认删除？")
+                                .font(VigilSettingsTypography.captionMedium)
+                                .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                                .fixedSize()
+
+                            VigilActionButton(
+                                title: "确认删除",
+                                icon: "checkmark",
+                                tone: .destructive,
+                                compact: true
+                            ) {
+                                confirmingDeleteRuleKey = nil
+                                if editingRuleKey == editKey {
+                                    resetEditRuleForm()
+                                }
+                                store.deletePolicyRule(filePath: rule.filePath, ruleId: rule.id)
+                                store.showToast("已删除拦截规则")
+                            }
+
+                            VigilActionButton(
+                                title: "取消",
+                                tone: .neutral,
+                                compact: true
+                            ) {
+                                confirmingDeleteRuleKey = nil
+                            }
                         }
-                        store.deletePolicyRule(filePath: rule.filePath, ruleId: rule.id)
+                    } else {
+                        RuleDeleteIconButton {
+                            confirmingDeleteRuleKey = editKey
+                        }
                     }
                 }
             }
@@ -3568,6 +3996,7 @@ struct RulesAndAuditView: View {
         editScope = rule.scope == .privateProject ? .privateProject : .global
         let normalizedRuleCwd = rule.cwd.map(Self.normalizedProjectPath).flatMap { $0.isEmpty ? nil : $0 }
         editProjectCwd = rule.scope == .privateProject ? (normalizedRuleCwd ?? defaultProjectCwd) : defaultProjectCwd
+        editExcludeProjects = rule.normalizedExcludeProjects
         editChipInput = ""
         editTestCommand = ""
         isEditSandboxExpanded = false
@@ -3741,6 +4170,7 @@ struct RulesAndAuditView: View {
         editAction = .confirm
         editScope = .global
         editProjectCwd = nil
+        editExcludeProjects = []
         editPatternMode = .visualChips
         editChipState = CommandGuardPatternHelper.ParsedChipState(options: [], selectedIds: [])
         editChipInput = ""
@@ -3756,6 +4186,7 @@ struct RulesAndAuditView: View {
         addAction = .confirm
         addScope = .global
         addProjectCwd = nil
+        addExcludeProjects = []
         addPatternMode = .visualChips
         addChipState = CommandGuardPatternHelper.ParsedChipState(options: [], selectedIds: [])
         addChipInput = ""
@@ -4045,7 +4476,6 @@ struct RuleEditIconButton: View {
     let isActive: Bool
     let action: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -4078,7 +4508,6 @@ struct RuleEditIconButton: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
         .help("编辑此规则")
         .accessibilityLabel(isActive ? "收起编辑此规则" : "编辑此规则")
     }
@@ -4087,7 +4516,6 @@ struct RuleEditIconButton: View {
 struct RuleDeleteIconButton: View {
     let action: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
 
     var body: some View {
@@ -4113,7 +4541,6 @@ struct RuleDeleteIconButton: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHovered)
         .help("删除此规则")
     }
 }

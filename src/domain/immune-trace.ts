@@ -92,6 +92,7 @@ const GRADUATABLE_IMMUNE_RULE_IDS: ReadonlySet<string> = new Set<GraduatableImmu
   'shadow_loop_breaker',
   'shadow_unverified_stop',
   'shadow_evidence_tamper',
+  'shadow_checklist_incomplete',
 ]);
 
 function isGraduatableImmuneRuleId(ruleId: string): ruleId is GraduatableImmuneRuleId {
@@ -204,9 +205,14 @@ export function summarizeImmuneTracesByRule(
       agg.neg += 1;
     }
 
+    const isIgnoredHygieneWaste =
+      trace.category === 'hygiene' ||
+      trace.counterfactual.outcomeCode === 'ignored_degraded' ||
+      (trace.counterfactual.note?.includes('ignored_degraded') ?? false);
     if (
       trace.userFeedback !== 'false_positive' &&
-      trace.counterfactual.status === 'confirmed_waste'
+      trace.counterfactual.status === 'confirmed_waste' &&
+      !isIgnoredHygieneWaste
     ) {
       const wasted = trace.counterfactual.extraWastedMs ?? 0;
       if (Number.isFinite(wasted) && wasted > 0) {

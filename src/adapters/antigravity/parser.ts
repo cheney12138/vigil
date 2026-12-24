@@ -126,7 +126,27 @@ const AGY_APPLY_EDITS_TOOLS: ReadonlySet<string> = new Set<string>([
 
 const AGY_RUN_CHECKS_TOOLS: ReadonlySet<string> = new Set<string>([
   'mcp_agy_fast_fast_run_checks',
+  'fast_run_checks',
+  'run_checks',
 ]);
+
+function hasRunChecksFailureOutput(tool: string, content: string): boolean {
+  if (!AGY_RUN_CHECKS_TOOLS.has(normalizeToolName(tool))) {
+    return false;
+  }
+  const checksSummary = /Checks:\s*(\d+)\/(\d+)\s+passed(?:\s*,\s*(\d+)\s+(?:failed|timed\s*out|error))?/iu.exec(
+    content,
+  );
+  if (checksSummary !== null) {
+    const passed = Number(checksSummary[1] ?? '0');
+    const total = Number(checksSummary[2] ?? '0');
+    const failed = Number(checksSummary[3] ?? '0');
+    if (failed > 0 || (total > 0 && passed < total)) {
+      return true;
+    }
+  }
+  return /^##\s*\[(?:FAIL|TIMEOUT|ERROR)\b/imu.test(content);
+}
 
 const FILE_APPROVAL_TOOLS: ReadonlySet<string> = new Set<string>([
   'read_file',
@@ -523,6 +543,59 @@ function extractParentWakeupDetail(
   return undefined;
 }
 
+export interface InferredSwarmParentDetail {
+  readonly parentSessionId: string;
+  readonly workerName: string;
+  readonly text: string;
+}
+
+/**
+ * 在缺失 DB `parent_conversation_id` 元信息时，从 Swarm worker 首条 `SYSTEM_MESSAGE`
+ * 严格匹配 `[Message] ... sender=<parentId> ... content=You have just started. Your assignment (recorded on the board as #N for @<workerName>): ...`
+ * 自动推断父会话 ID 与 worker 角色名。
+ * 必须命中 `SWARM_ASSIGNMENT_HEADER_RE`（含 `@workerName`），防止普通主控会话收到消息时误判。
+ */
+export function extractInferredSwarmParentDetail(
+  content: string,
+  selfSessionId?: string,
+): InferredSwarmParentDetail | undefined {
+  if (extractFinishedBackgroundTaskId(content) !== undefined) return undefined;
+
+  for (const match of content.matchAll(MESSAGE_BLOCK_START_RE)) {
+    const header = match[1] ?? '';
+    const senderMatch = /\bsender=([^\s\r\n]+)/u.exec(header);
+    const sender = senderMatch?.[1]?.trim();
+    if (sender === undefined || sender.length === 0) continue;
+    const lowerSender = sender.toLowerCase();
+    if (
+      lowerSender === 'system' ||
+      lowerSender === 'user' ||
+      (selfSessionId !== undefined && sender === selfSessionId)
+    ) {
+      continue;
+    }
+
+    const bodyStart = (match.index ?? 0) + match[0].length;
+    const rawBody = content.slice(bodyStart);
+    const closeIdx = rawBody.search(
+      /(?:\r?\n)?<\/SYSTEM_MESSAGE>\s*(?=$|The following is a <SYSTEM_MESSAGE>|<SYSTEM_MESSAGE>)/iu,
+    );
+    const unwrapped = closeIdx >= 0 ? rawBody.slice(0, closeIdx) : rawBody;
+    const cleaned = cleanAgyUserContent(unwrapped);
+    const headerMatch = SWARM_ASSIGNMENT_HEADER_RE.exec(cleaned);
+    if (headerMatch === null) continue;
+    const workerName = headerMatch[1]?.trim();
+    if (workerName === undefined || workerName.length === 0) continue;
+    const text = cleaned.slice(headerMatch[0].length).trimStart().trim();
+    return {
+      parentSessionId: sender,
+      workerName,
+      text,
+    };
+  }
+  return undefined;
+}
+
 /**
  * 从子代理的 `SYSTEM_MESSAGE` 中提取父会话 `send_message` 唤醒正文：
  * 格式为 `[Message] ... sender=<id> ... content=<body...>`。
@@ -641,6 +714,10 @@ export class AntigravityTranscriptParser {
 
   get detectedWorkerName(): string | undefined {
     return this.swarmWorkerName;
+  }
+
+  get detectedParentSessionId(): string | undefined {
+    return this.parentSessionId;
   }
 
   get lastTimestamp(): number {
@@ -892,6 +969,17 @@ export class AntigravityTranscriptParser {
             }
             this.emitUserPrompt(stepBase, ts, wakeup.text, events);
           }
+        } else {
+          const inferred = extractInferredSwarmParentDetail(content, this.sessionId);
+          if (inferred !== undefined) {
+            this.parentSessionId = inferred.parentSessionId;
+            if (this.swarmWorkerName === undefined) {
+              this.swarmWorkerName = inferred.workerName;
+            }
+            if (!isNoisePrompt(inferred.text)) {
+              this.emitUserPrompt(stepBase, ts, inferred.text, events);
+            }
+          }
         }
         return { events, warnings };
       }
@@ -1129,7 +1217,8 @@ export class AntigravityTranscriptParser {
           !isIslandAnswerRelay &&
           (status === 'ERROR' ||
             errorText.length > 0 ||
-            /Command exited with code [1-9]\d*/u.test(content));
+            /Command exited with code [1-9]\d*/u.test(content) ||
+            hasRunChecksFailureOutput(pending.tool, content));
         const killSucceeded =
           pending.subagentKill !== undefined &&
           !isError &&
@@ -1267,6 +1356,7 @@ export class AntigravityTranscriptParser {
             parentId: this.previousFactId,
             ts,
             steps,
+            sourceTool: 'update_steps',
           };
           return { callIds: [], tool, skipped: true, startedFacts: [], extraFacts: [planFact] };
         }

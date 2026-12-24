@@ -157,117 +157,6 @@ final class P1SwiftUIHygieneTests: XCTestCase {
         XCTAssertTrue(envDefaults.vigilDrawerVisible)
     }
 
-    func testWaveInlinePulseMonitorPausesWhenCollapsedOrReduceMotion() throws {
-        let runningWave = try makeSampleWave(isRunning: true)
-        let idleWave = try makeSampleWave(isRunning: false)
-
-        XCTAssertTrue(
-            WaveInlinePulseMonitorView.shouldAnimate(
-                wave: runningWave,
-                hasPendingInteraction: false,
-                mode: .thinking,
-                reduceMotion: false,
-                isPaused: false
-            )
-        )
-        XCTAssertFalse(
-            WaveInlinePulseMonitorView.shouldAnimate(
-                wave: runningWave,
-                hasPendingInteraction: false,
-                mode: .thinking,
-                reduceMotion: false,
-                isPaused: true
-            )
-        )
-        XCTAssertFalse(
-            WaveInlinePulseMonitorView.shouldAnimate(
-                wave: runningWave,
-                hasPendingInteraction: false,
-                mode: .thinking,
-                reduceMotion: true,
-                isPaused: false
-            )
-        )
-        XCTAssertFalse(
-            WaveInlinePulseMonitorView.shouldAnimate(
-                wave: idleWave,
-                hasPendingInteraction: false,
-                mode: .idle(verified: true),
-                reduceMotion: false,
-                isPaused: false
-            )
-        )
-    }
-
-    func testVigilPulseMonitorShouldPauseRespectsVisibilityAndReduceMotion() {
-        // Active mode when expanded & visible -> not paused
-        XCTAssertFalse(
-            VigilPulseMonitorView.shouldPause(
-                mode: .thinking,
-                reduceMotion: false,
-                isExpanded: true,
-                visualExpanded: true,
-                isVisible: true,
-                drawerVisible: true
-            )
-        )
-        // Explicit isVisible == false -> paused
-        XCTAssertTrue(
-            VigilPulseMonitorView.shouldPause(
-                mode: .thinking,
-                reduceMotion: false,
-                isExpanded: true,
-                visualExpanded: true,
-                isVisible: false,
-                drawerVisible: true
-            )
-        )
-        // Drawer hidden in environment -> paused
-        XCTAssertTrue(
-            VigilPulseMonitorView.shouldPause(
-                mode: .thinking,
-                reduceMotion: false,
-                isExpanded: true,
-                visualExpanded: true,
-                isVisible: true,
-                drawerVisible: false
-            )
-        )
-        // Collapsed store -> paused
-        XCTAssertTrue(
-            VigilPulseMonitorView.shouldPause(
-                mode: .thinking,
-                reduceMotion: false,
-                isExpanded: false,
-                visualExpanded: false,
-                isVisible: true,
-                drawerVisible: true
-            )
-        )
-        // Reduce motion -> paused
-        XCTAssertTrue(
-            VigilPulseMonitorView.shouldPause(
-                mode: .executing(workers: 2, watch: false),
-                reduceMotion: true,
-                isExpanded: true,
-                visualExpanded: true,
-                isVisible: true,
-                drawerVisible: true
-            )
-        )
-        // Idle mode -> paused
-        XCTAssertTrue(
-            VigilPulseMonitorView.shouldPause(
-                mode: .idle(verified: true),
-                reduceMotion: false,
-                isExpanded: true,
-                visualExpanded: true,
-                isVisible: true,
-                drawerVisible: true
-            )
-        )
-    }
-
     func testAgentLogoViewShouldAnimatePausesWhenHiddenCollapsedOrReduceMotion() {
         XCTAssertTrue(
             AgentLogoView.shouldAnimate(
@@ -328,13 +217,6 @@ final class P1SwiftUIHygieneTests: XCTestCase {
             notchHost.layoutSubtreeIfNeeded()
             XCTAssertEqual(notchHost.frame.width, 640)
 
-            let monitor = VigilPulseMonitorView(store: store, isVisible: expanded)
-                .environment(\.vigilDrawerVisible, expanded)
-            let monitorHost = NSHostingView(rootView: monitor)
-            monitorHost.frame = NSRect(x: 0, y: 0, width: 60, height: 24)
-            monitorHost.layoutSubtreeIfNeeded()
-            XCTAssertEqual(monitorHost.frame.width, 60)
-
             let dot = BreathingDot(
                 color: PulsePalette.coral,
                 diameter: 7,
@@ -378,5 +260,98 @@ final class P1SwiftUIHygieneTests: XCTestCase {
             violations.isEmpty,
             "设置页禁止手写不可点击的静态 info.circle 提示图标，请统一使用 VigilSettingsInfoTipButton：\(violations)"
         )
+    }
+
+    @MainActor
+    func testDoNotDisturbRetractAndWakeMotionHelpersAndOffscreenRender() {
+        let normal = NotchRootView.dndRetractTransform(retracted: false, reduceMotion: false)
+        XCTAssertEqual(normal.offsetY, 0)
+        XCTAssertEqual(normal.scaleX, 1.0)
+        XCTAssertEqual(normal.scaleY, 1.0)
+        XCTAssertEqual(normal.opacity, 1.0)
+
+        let retracted = NotchRootView.dndRetractTransform(retracted: true, reduceMotion: false)
+        XCTAssertLessThan(retracted.offsetY, 0)
+        XCTAssertLessThan(retracted.scaleX, 1.0)
+        XCTAssertLessThan(retracted.scaleY, 1.0)
+        XCTAssertEqual(retracted.opacity, 0.0)
+
+        let reduced = NotchRootView.dndRetractTransform(retracted: true, reduceMotion: true)
+        XCTAssertEqual(reduced.offsetY, 0)
+        XCTAssertEqual(reduced.scaleX, 1.0)
+        XCTAssertEqual(reduced.scaleY, 1.0)
+        XCTAssertEqual(reduced.opacity, 0.0)
+
+        XCTAssertEqual(NotchPanelController.dndHideSettlementDelayNanoseconds(reduceMotion: false), 220_000_000)
+        XCTAssertEqual(NotchPanelController.dndHideSettlementDelayNanoseconds(reduceMotion: true), 135_000_000)
+        XCTAssertTrue(
+            NotchPanelController.shouldAnimateDndWake(
+                wasHiddenForDnd: true,
+                wasVisuallyRetracted: false,
+                isFullscreenHidden: false
+            )
+        )
+        XCTAssertTrue(
+            NotchPanelController.shouldAnimateDndWake(
+                wasHiddenForDnd: false,
+                wasVisuallyRetracted: true,
+                isFullscreenHidden: false
+            )
+        )
+        XCTAssertFalse(
+            NotchPanelController.shouldAnimateDndWake(
+                wasHiddenForDnd: true,
+                wasVisuallyRetracted: true,
+                isFullscreenHidden: true
+            )
+        )
+
+        let store = makeIsolatedStore()
+        var callbackHistory: [Bool] = []
+        store.onDoNotDisturbChanged = { callbackHistory.append($0) }
+        store.setDoNotDisturbEnabled(true)
+        store.setDoNotDisturbEnabled(true)
+        store.setDoNotDisturbEnabled(false)
+        XCTAssertEqual(callbackHistory, [true, false])
+
+        // 离屏渲染退隐态与苏醒扫光态，确认零崩溃与无非法布局约束
+        store.visualDndRetracted = true
+        let retractedView = NotchRootView(store: store, metrics: defaultNotchMetrics, onToggleExpanded: {})
+            .frame(width: 640, height: 60)
+            .environment(\.colorScheme, .dark)
+        let host = NSHostingView(rootView: retractedView)
+        host.frame = NSRect(x: 0, y: 0, width: 640, height: 60)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 640)
+
+        store.visualDndRetracted = false
+        store.dndWakeSweepNonce &+= 1
+        host.rootView = NotchRootView(store: store, metrics: defaultNotchMetrics, onToggleExpanded: {})
+            .frame(width: 640, height: 60)
+            .environment(\.colorScheme, .dark)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 640)
+
+        // 结构守卫：免打扰合成层变换必须挂在外层定宽 ZStack 画布之后，
+        // 严禁套在 island(...) 的 visualState 展开动画外侧，防止展开首帧左偏。
+        let rootViewPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/NotchRootView.swift")
+        let rootSource = (try? String(contentsOf: rootViewPath, encoding: .utf8)) ?? ""
+        let canvasFrameAnchor = ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)"
+        let dndScaleAnchor = ".scaleEffect(x: retractTransform.scaleX, y: retractTransform.scaleY, anchor: .top)"
+        let canvasRange = rootSource.range(of: canvasFrameAnchor)
+        let dndScaleRange = rootSource.range(of: dndScaleAnchor)
+        XCTAssertNotNil(canvasRange, "未找到外层 ZStack 画布 frame 声明")
+        XCTAssertNotNil(dndScaleRange, "未找到免打扰 scaleEffect 声明")
+        if let canvasRange, let dndScaleRange {
+            XCTAssertGreaterThan(
+                dndScaleRange.lowerBound,
+                canvasRange.upperBound,
+                "免打扰变换必须位于外层 ZStack 画布 frame 之后，避免截断 island 居中展开动画事务"
+            )
+        }
     }
 }

@@ -13,6 +13,7 @@ import { execFile } from 'node:child_process';
 import { lstat, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 
+import { isStructuredSyntaxCheckPath } from '../../domain/file-classifier.js';
 import type { WaveFileDiffInput } from '../../domain/types.js';
 import type { WaveDiffFetchInput, WaveDiffFetcherPort } from '../../ports/index.js';
 import {
@@ -640,7 +641,23 @@ export class GitWaveDiffFetcher implements WaveDiffFetcherPort {
 
       const results = await Promise.all(
         candidateItems.map(async (item): Promise<WaveFileDiffInput> => {
+          const needsSyntaxContent = isStructuredSyntaxCheckPath(item.cwdPath);
           if (!isSemanticAuditableCodePath(item.cwdPath)) {
+            if (needsSyntaxContent) {
+              const afterContent = await readSafeWorkspaceTextFile(
+                resolvedCwd,
+                realCwd,
+                item.cwdPath,
+                131_072,
+              );
+              if (afterContent.length > 0) {
+                return {
+                  filePath: item.cwdPath,
+                  unifiedDiff: item.unifiedDiff,
+                  afterContent,
+                };
+              }
+            }
             return {
               filePath: item.cwdPath,
               unifiedDiff: item.unifiedDiff,
@@ -675,9 +692,11 @@ export class GitWaveDiffFetcher implements WaveDiffFetcherPort {
           return {
             filePath: item.cwdPath,
             unifiedDiff: item.unifiedDiff,
+            ...(needsSyntaxContent && afterContent.length > 0 ? { afterContent } : {}),
             ...(semantics.semanticFindings.length > 0
               ? { semanticFindings: semantics.semanticFindings }
               : {}),
+            ...(semantics.semanticTestAudited ? { semanticTestAudited: true } : {}),
             ...(semantics.contractChanges.length > 0
               ? { contractChanges: semantics.contractChanges }
               : {}),

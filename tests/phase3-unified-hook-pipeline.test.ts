@@ -487,6 +487,13 @@ describe('Phase 3 Unified Hook Pipeline', () => {
     const env = await setupGitRepoWithSkillAndHints();
 
     // --- 3A. Antigravity ---
+    const agyIsolatedDeps = {
+      socketPath: path.join(env.root, 'isolated.sock'),
+      sendBeacon: () => undefined,
+      homeDir: env.homeDir,
+      guardStateDir: env.stateDir,
+      policyDbPath: env.dbPath,
+    };
     const agyRed = await handleAgyPreToolUse(
       {
         conversationId: 'p3-agy',
@@ -496,7 +503,7 @@ describe('Phase 3 Unified Hook Pipeline', () => {
           args: { TargetFile: path.join(env.repoDir, 'src', 'bad.ts'), CodeContent: 'eval("1")' },
         },
       },
-      { policy: sharedPolicy, homeDir: env.homeDir, guardStateDir: env.stateDir, policyDbPath: env.dbPath },
+      { policy: sharedPolicy, ...agyIsolatedDeps },
     );
     expect(agyRed.decision).toBe('deny');
 
@@ -510,7 +517,7 @@ describe('Phase 3 Unified Hook Pipeline', () => {
           args: { TargetFile: path.join(env.nestedDir, 'App.swift'), ReplacementContent: 'let marker = "TODO_TEMP"' },
         },
       },
-      { policy: sharedPolicy, homeDir: env.homeDir, guardStateDir: env.stateDir, policyDbPath: env.dbPath },
+      { policy: sharedPolicy, ...agyIsolatedDeps },
     );
     expect(agyWarn).toEqual({ decision: 'ask' });
     handleAgyPostToolUse(
@@ -519,11 +526,11 @@ describe('Phase 3 Unified Hook Pipeline', () => {
         workspacePaths: [env.repoDir],
         toolCall: { name: 'read_file', args: { Path: path.join(env.nestedDir, 'App.swift') } },
       },
-      { homeDir: env.homeDir, guardStateDir: env.stateDir, policyDbPath: env.dbPath },
+      agyIsolatedDeps,
     );
     const agyPreInv = handleAgyPreInvocation(
       { conversationId: 'p3-agy', workspacePaths: [env.repoDir] },
-      { homeDir: env.homeDir, guardStateDir: env.stateDir, policyDbPath: env.dbPath },
+      agyIsolatedDeps,
     ) as { injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }> };
     const agyMsg = agyPreInv.injectSteps?.[0]?.systemMessage?.systemMessage ?? '';
     expect(agyMsg).toContain('MainActor');
@@ -539,9 +546,7 @@ describe('Phase 3 Unified Hook Pipeline', () => {
       },
       {
         policy: sharedPolicy,
-        homeDir: env.homeDir,
-        guardStateDir: env.stateDir,
-        policyDbPath: env.dbPath,
+        ...agyIsolatedDeps,
         requestInteraction: async (req) => {
           agySeenLabels.push(req.policyRuleLabel ?? '');
           return { requestId: req.requestId, action: 'deny', reason: '需先跑构建' };

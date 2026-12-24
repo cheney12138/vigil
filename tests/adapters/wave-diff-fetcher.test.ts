@@ -285,6 +285,30 @@ describe('GitWaveDiffFetcher', () => {
     expect(totalBytes).toBeLessThanOrEqual(140);
   });
 
+  it('为需要语法检查的配置文件附带 128KB 以内的 afterContent，跳过普通源码与超大文件', async () => {
+    const repo = await initRepoWithFiles({
+      'flow_save_input.json': '{"ok": true}\n',
+      'config/application.yml': 'server:\n  port: 8080\n',
+      'src/app.ts': 'export const app = 1;\n',
+    });
+
+    await writeFile(path.join(repo, 'flow_save_input.json'), '{"ok":\n', 'utf8');
+    await writeFile(path.join(repo, 'config/application.yml'), 'server:\n\tport: 8080\n', 'utf8');
+    await writeFile(path.join(repo, 'src/app.ts'), 'export const app = 2;\n', 'utf8');
+    await writeFile(path.join(repo, 'huge.json'), `{"d":"${'x'.repeat(140 * 1024)}"}\n`, 'utf8');
+
+    const diffs = await fetcher.fetchWaveDiffs({
+      cwd: repo,
+      filePaths: ['flow_save_input.json', 'config/application.yml', 'src/app.ts', 'huge.json'],
+    });
+
+    const byPath = new Map(diffs.map((d) => [d.filePath, d]));
+    expect(byPath.get('flow_save_input.json')?.afterContent).toBe('{"ok":\n');
+    expect(byPath.get('config/application.yml')?.afterContent).toBe('server:\n\tport: 8080\n');
+    expect(byPath.get('src/app.ts')?.afterContent).toBeUndefined();
+    expect(byPath.get('huge.json')?.afterContent).toBeUndefined();
+  });
+
   it('非 git 目录、不存在目录与空 cwd 均安全降级返回空数组', async () => {
     const nonRepo = await makeTempDir('non-repo-');
     await writeFile(path.join(nonRepo, 'file.ts'), 'export const a = 1;\n', 'utf8');

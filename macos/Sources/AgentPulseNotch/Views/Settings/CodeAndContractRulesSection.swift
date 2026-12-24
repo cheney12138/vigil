@@ -424,6 +424,7 @@ private struct CodeRuleFormState: Equatable {
     var ignoreCommentLines: Bool = true
     var severity: CodeRuleSeverityOption = .red
     var fixHint: String = ""
+    var excludeProjects: [String] = []
     var sampleLine: String = ""
     var isSandboxExpanded: Bool = false
 
@@ -462,6 +463,7 @@ private struct CodeRuleFormState: Equatable {
             ignoreCommentLines: rule.ignoreCommentLines,
             severity: CodeRuleSeverityOption(rawSeverity: rule.severity),
             fixHint: rule.fixHint ?? "",
+            excludeProjects: rule.normalizedExcludeProjects,
             sampleLine: "",
             isSandboxExpanded: false
         )
@@ -476,6 +478,7 @@ private struct DeliveryContractFormState: Equatable {
     var excludeRaw: String = ""
     var verifyHint: String = ""
     var requireVerifyRaw: String = ""
+    var excludeProjects: [String] = []
 
     static func fromDraft(_ draft: DeliveryContractPrefillDraft, defaultProjectCwd: String?) -> DeliveryContractFormState {
         let normalizedCwd = draft.cwd.map(CodeAndContractPolicyValidator.normalizedProjectPath)
@@ -512,7 +515,8 @@ private struct DeliveryContractFormState: Equatable {
             whenModifiedRaw: contract.whenModified.joined(separator: ", "),
             excludeRaw: contract.exclude.joined(separator: ", "),
             verifyHint: contract.verifyHint,
-            requireVerifyRaw: contract.requireVerify.joined(separator: "\n")
+            requireVerifyRaw: contract.requireVerify.joined(separator: "\n"),
+            excludeProjects: contract.normalizedExcludeProjects
         )
     }
 }
@@ -860,11 +864,429 @@ struct VigilDarkRuleScopePicker: View {
     }
 }
 
+// MARK: - 深色排除项目（黑名单）多选 Popover（用于全局规则与模板）
+
+struct VigilRuleExcludeProjectsPicker: View {
+    let knownProjects: [KnownProjectOption]
+    let excludedPaths: [String]
+    var compact: Bool = false
+    let onChange: ([String]) -> Void
+    let onPickCustomFolder: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPresented = false
+    @State private var isTriggerHovered = false
+    @State private var searchQuery = ""
+
+    static func normalizedPaths(_ paths: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in paths {
+            let normalized = CodeAndContractPolicyValidator.normalizedProjectPath(raw)
+            guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
+            result.append(normalized)
+        }
+        return result
+    }
+
+    static func adding(_ path: String, to paths: [String]) -> [String] {
+        normalizedPaths(paths + [path])
+    }
+
+    static func toggling(_ path: String, in paths: [String]) -> [String] {
+        let normalizedTarget = CodeAndContractPolicyValidator.normalizedProjectPath(path)
+        guard !normalizedTarget.isEmpty else { return normalizedPaths(paths) }
+        var current = normalizedPaths(paths)
+        if let index = current.firstIndex(of: normalizedTarget) {
+            current.remove(at: index)
+        } else {
+            current.append(normalizedTarget)
+        }
+        return current
+    }
+
+    static func projectDisplayName(
+        for path: String,
+        knownProjects: [KnownProjectOption]
+    ) -> String {
+        let normalized = CodeAndContractPolicyValidator.normalizedProjectPath(path)
+        guard !normalized.isEmpty else { return path }
+        if let matched = knownProjects.first(where: {
+            CodeAndContractPolicyValidator.normalizedProjectPath($0.cwd) == normalized
+        }) {
+            let trimmedName = matched.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty {
+                return trimmedName
+            }
+        }
+        let last = URL(fileURLWithPath: normalized).lastPathComponent
+        return last.isEmpty ? normalized : last
+    }
+
+    static func summaryLabel(
+        for excludedPaths: [String],
+        knownProjects: [KnownProjectOption],
+        compact: Bool = false
+    ) -> String {
+        let normalized = normalizedPaths(excludedPaths)
+        guard let first = normalized.first else {
+            return compact ? "全局生效" : "不排除项目"
+        }
+        let firstName = projectDisplayName(for: first, knownProjects: knownProjects)
+        if normalized.count == 1 {
+            return compact ? "全局 · 排除 \(firstName)" : "排除 \(firstName)"
+        }
+        return compact
+            ? "全局 · 排除 \(normalized.count) 个项目"
+            : "排除 \(normalized.count) 个项目（\(firstName) 等）"
+    }
+
+    static func mergedOptions(
+        knownProjects: [KnownProjectOption],
+        excludedPaths: [String]
+    ) -> [KnownProjectOption] {
+        var seen: Set<String> = []
+        var options: [KnownProjectOption] = []
+        for project in knownProjects {
+            let normalized = CodeAndContractPolicyValidator.normalizedProjectPath(project.cwd)
+            guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
+            let trimmedName = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackName = URL(fileURLWithPath: normalized).lastPathComponent
+            options.append(KnownProjectOption(
+                cwd: normalized,
+                name: trimmedName.isEmpty ? (fallbackName.isEmpty ? normalized : fallbackName) : trimmedName
+            ))
+        }
+        for raw in excludedPaths {
+            let normalized = CodeAndContractPolicyValidator.normalizedProjectPath(raw)
+            guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
+            let name = projectDisplayName(for: normalized, knownProjects: knownProjects)
+            options.append(KnownProjectOption(cwd: normalized, name: name))
+        }
+        return options
+    }
+
+    private var normalizedExcluded: [String] {
+        Self.normalizedPaths(excludedPaths)
+    }
+
+    private var hasExclusions: Bool {
+        !normalizedExcluded.isEmpty
+    }
+
+    private var excludedSet: Set<String> {
+        Set(normalizedExcluded)
+    }
+
+    private var allOptions: [KnownProjectOption] {
+        Self.mergedOptions(knownProjects: knownProjects, excludedPaths: normalizedExcluded)
+    }
+
+    private var filteredOptions: [KnownProjectOption] {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return allOptions }
+        return allOptions.filter {
+            $0.name.lowercased().contains(trimmed)
+                || $0.cwd.lowercased().contains(trimmed)
+        }
+    }
+
+    private var triggerTitle: String {
+        Self.summaryLabel(
+            for: normalizedExcluded,
+            knownProjects: knownProjects,
+            compact: compact
+        )
+    }
+
+    private var triggerHelpText: String {
+        if hasExclusions {
+            let names = normalizedExcluded.map {
+                Self.projectDisplayName(for: $0, knownProjects: knownProjects)
+            }.joined(separator: "、")
+            return "全局生效，已排除：\(names)（及其 worktree）；点击调整"
+        }
+        return "全局生效；点击可选择排除不触发此规则的项目（及其 worktree）"
+    }
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            if compact {
+                compactTriggerLabel
+            } else {
+                regularTriggerLabel
+            }
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .fixedSize(horizontal: true, vertical: false)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { isTriggerHovered = $0 }
+        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isTriggerHovered)
+        .help(triggerHelpText)
+        .onChange(of: isPresented) { _, presented in
+            if !presented {
+                searchQuery = ""
+            }
+        }
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            popoverContent
+                .presentationBackground(VigilSettingsTheme.popoverBackground)
+        }
+    }
+
+    private var regularTriggerLabel: some View {
+        let accentTint = PulsePalette.amber
+        let strokeColor: Color = {
+            if hasExclusions {
+                return accentTint.opacity((isTriggerHovered || isPresented) ? 0.56 : 0.36)
+            }
+            return (isTriggerHovered || isPresented)
+                ? Color.white.opacity(0.18)
+                : VigilSettingsTheme.groupBorder
+        }()
+
+        return HStack(spacing: 6) {
+            Image(systemName: hasExclusions ? "minus.circle.fill" : "minus.circle")
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(hasExclusions ? accentTint : VigilSettingsTheme.metaText)
+
+            Text(triggerTitle)
+                .font(VigilSettingsTypography.control)
+                .foregroundStyle(hasExclusions ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowDescription)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(hasExclusions ? accentTint.opacity(0.9) : VigilSettingsTheme.metaText)
+                .rotationEffect(.degrees(isPresented ? 180 : 0))
+                .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isPresented)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(hasExclusions ? accentTint.opacity(0.12) : VigilSettingsTheme.codeSurface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .fill(
+                            Color.white.opacity(
+                                isPresented ? 0.06 : (isTriggerHovered ? 0.04 : 0.0)
+                            )
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .stroke(strokeColor, lineWidth: 1)
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+    }
+
+    private var compactTriggerLabel: some View {
+        let accentTint = PulsePalette.amber
+        let foreground = hasExclusions ? accentTint : VigilSettingsTheme.rowDescription
+        let fillColor = hasExclusions
+            ? accentTint.opacity(isPresented ? 0.22 : (isTriggerHovered ? 0.18 : 0.14))
+            : Color.white.opacity(isPresented ? 0.12 : (isTriggerHovered ? 0.10 : 0.06))
+        let strokeColor = hasExclusions
+            ? accentTint.opacity((isTriggerHovered || isPresented) ? 0.48 : 0.28)
+            : Color.white.opacity((isTriggerHovered || isPresented) ? 0.18 : 0.08)
+
+        return HStack(spacing: 4) {
+            if hasExclusions {
+                Image(systemName: "minus.circle.fill")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(accentTint)
+            }
+
+            Text(triggerTitle)
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(foreground)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Image(systemName: "chevron.down")
+                .font(.system(size: 7.5, weight: .semibold))
+                .foregroundStyle(hasExclusions ? accentTint.opacity(0.85) : VigilSettingsTheme.metaText)
+                .rotationEffect(.degrees(isPresented ? 180 : 0))
+                .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isPresented)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(fillColor)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(strokeColor, lineWidth: 1)
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private var popoverContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("排除项目（黑名单）")
+                    .font(VigilSettingsTypography.controlStrong)
+                    .foregroundStyle(VigilSettingsTheme.cardTitle)
+
+                Text("全局生效，以下项目及 worktree 不触发此规则")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 4)
+
+            if allOptions.count > 5 {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+
+                    TextField("搜索项目名或路径", text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+
+                    if !searchQuery.isEmpty {
+                        Button {
+                            searchQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                        }
+                        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+                        .focusable(false)
+                        .focusEffectDisabled()
+                    }
+                }
+                .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
+            }
+
+            Rectangle()
+                .fill(VigilSettingsTheme.rowDivider)
+                .frame(height: 1)
+
+            if filteredOptions.isEmpty {
+                Text(allOptions.isEmpty ? "暂无已知项目，请点击下方选择文件夹" : "未找到匹配的项目")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 12)
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(filteredOptions) { option in
+                            excludeProjectRow(option)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+            }
+
+            Rectangle()
+                .fill(VigilSettingsTheme.rowDivider)
+                .frame(height: 1)
+
+            HStack(spacing: 8) {
+                Button {
+                    isPresented = false
+                    onPickCustomFolder()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(VigilSettingsTypography.control)
+                            .foregroundStyle(PulsePalette.sky)
+
+                        Text("选择其他文件夹…")
+                            .font(VigilSettingsTypography.control)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+                }
+                .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+                .focusable(false)
+                .focusEffectDisabled()
+
+                Spacer(minLength: 4)
+
+                if hasExclusions {
+                    Button {
+                        onChange([])
+                    } label: {
+                        Text("清空排除")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(PulsePalette.amber)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+                    }
+                    .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: 326)
+    }
+
+    private func excludeProjectRow(_ option: KnownProjectOption) -> some View {
+        let isExcluded = excludedSet.contains(option.cwd)
+        let abbreviated = CodeAndContractPolicyValidator.abbreviatedPath(option.cwd)
+
+        return Button {
+            let next = Self.toggling(option.cwd, in: normalizedExcluded)
+            onChange(next)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isExcluded ? "checkmark.square.fill" : "square")
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(isExcluded ? PulsePalette.amber : VigilSettingsTheme.metaText)
+                    .frame(width: 16, alignment: .center)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.name)
+                        .font(isExcluded ? VigilSettingsTypography.controlStrong : VigilSettingsTypography.control)
+                        .foregroundStyle(isExcluded ? VigilSettingsTheme.cardTitle : VigilSettingsTheme.rowTitle)
+                        .lineLimit(1)
+
+                    Text(abbreviated)
+                        .font(VigilSettingsTypography.code)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(isExcluded ? PulsePalette.amber.opacity(0.12) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .focusable(false)
+        .focusEffectDisabled()
+    }
+}
+
 // MARK: - 共享表单辅助视图
 
 private struct PolicyScopePickerRow: View {
     @Binding var scope: PolicyScopeOption
     @Binding var projectCwd: String?
+    @Binding var excludeProjects: [String]
     let knownProjects: [KnownProjectOption]
     let defaultProjectCwd: String?
     let onPickProjectFolder: (String?, @escaping (KnownProjectOption) -> Void) -> Void
@@ -900,6 +1322,23 @@ private struct PolicyScopePickerRow: View {
                     }
                 }
             )
+
+            if scope == .global {
+                VigilRuleExcludeProjectsPicker(
+                    knownProjects: knownProjects,
+                    excludedPaths: excludeProjects,
+                    compact: false,
+                    onChange: { excludeProjects = $0 },
+                    onPickCustomFolder: {
+                        onPickProjectFolder(defaultProjectCwd) { picked in
+                            excludeProjects = VigilRuleExcludeProjectsPicker.adding(
+                                picked.cwd,
+                                to: excludeProjects
+                            )
+                        }
+                    }
+                )
+            }
 
             Spacer(minLength: 0)
         }
@@ -1270,6 +1709,7 @@ struct CodeRulesManagementSection: View {
             PolicyScopePickerRow(
                 scope: form.scope,
                 projectCwd: form.projectCwd,
+                excludeProjects: form.excludeProjects,
                 knownProjects: knownProjects,
                 defaultProjectCwd: defaultProjectCwd,
                 onPickProjectFolder: onPickProjectFolder
@@ -1537,11 +1977,59 @@ struct CodeRulesManagementSection: View {
                         fillOpacity: 0.14
                     )
 
-                    VigilSoftTag(
-                        title: scopeTitle,
-                        tint: VigilSettingsTheme.rowDescription,
-                        fillOpacity: 0.06
-                    )
+                    if rule.scope == .global && !isReadOnlyRepo {
+                        VigilRuleExcludeProjectsPicker(
+                            knownProjects: knownProjects,
+                            excludedPaths: rule.normalizedExcludeProjects,
+                            compact: true,
+                            onChange: { nextExcluded in
+                                store.upsertCodeRule(
+                                    scope: rule.scope,
+                                    cwd: rule.cwd,
+                                    ruleId: rule.id,
+                                    files: rule.files,
+                                    exclude: rule.exclude,
+                                    forbidPattern: rule.protectPath ? nil : rule.forbidPattern,
+                                    protectPath: rule.protectPath,
+                                    ignoreCommentLines: rule.ignoreCommentLines,
+                                    severity: rule.severity,
+                                    reason: rule.reason,
+                                    fixHint: rule.fixHint,
+                                    enabled: rule.enabled,
+                                    excludeProjects: nextExcluded
+                                )
+                            },
+                            onPickCustomFolder: {
+                                onPickProjectFolder(defaultProjectCwd) { picked in
+                                    let nextExcluded = VigilRuleExcludeProjectsPicker.adding(
+                                        picked.cwd,
+                                        to: rule.normalizedExcludeProjects
+                                    )
+                                    store.upsertCodeRule(
+                                        scope: rule.scope,
+                                        cwd: rule.cwd,
+                                        ruleId: rule.id,
+                                        files: rule.files,
+                                        exclude: rule.exclude,
+                                        forbidPattern: rule.protectPath ? nil : rule.forbidPattern,
+                                        protectPath: rule.protectPath,
+                                        ignoreCommentLines: rule.ignoreCommentLines,
+                                        severity: rule.severity,
+                                        reason: rule.reason,
+                                        fixHint: rule.fixHint,
+                                        enabled: rule.enabled,
+                                        excludeProjects: nextExcluded
+                                    )
+                                }
+                            }
+                        )
+                    } else {
+                        VigilSoftTag(
+                            title: scopeTitle,
+                            tint: VigilSettingsTheme.rowDescription,
+                            fillOpacity: 0.06
+                        )
+                    }
 
                     if rule.source == "smartflow" {
                         VigilSoftTag(
@@ -1698,6 +2186,10 @@ struct CodeRulesManagementSection: View {
             let nextCwd = resolvedCwd ?? ""
             let origPattern = originalRule.forbidPattern?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let origFixHint = originalRule.fixHint?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let origExcluded = VigilRuleExcludeProjectsPicker.normalizedPaths(originalRule.normalizedExcludeProjects)
+            let nextExcluded = resolvedScope == .global
+                ? VigilRuleExcludeProjectsPicker.normalizedPaths(form.excludeProjects)
+                : []
             hasChanges = reason != originalRule.reason.trimmingCharacters(in: .whitespacesAndNewlines)
                 || files != originalRule.files
                 || exclude != originalRule.exclude
@@ -1708,6 +2200,7 @@ struct CodeRulesManagementSection: View {
                 || fixHint != origFixHint
                 || form.scope != origScope
                 || (resolvedScope == .privateProject && nextCwd != origCwd)
+                || (resolvedScope == .global && nextExcluded != origExcluded)
         } else {
             hasChanges = true
         }
@@ -1753,6 +2246,9 @@ struct CodeRulesManagementSection: View {
         let trimmedReason = form.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedFixHint = form.fixHint.trimmingCharacters(in: .whitespacesAndNewlines)
         let isProtect = form.mode == .protectPath
+        let resolvedExcludeProjects: [String]? = resolvedScope == .global
+            ? VigilRuleExcludeProjectsPicker.normalizedPaths(form.excludeProjects)
+            : nil
 
         store.upsertCodeRule(
             scope: resolvedScope,
@@ -1766,7 +2262,8 @@ struct CodeRulesManagementSection: View {
             severity: form.severity.rawValue,
             reason: trimmedReason,
             fixHint: trimmedFixHint.isEmpty ? nil : trimmedFixHint,
-            enabled: enabled
+            enabled: enabled,
+            excludeProjects: resolvedExcludeProjects
         )
 
         if let originalRule {
@@ -2125,6 +2622,7 @@ struct DeliveryContractsManagementSection: View {
             PolicyScopePickerRow(
                 scope: form.scope,
                 projectCwd: form.projectCwd,
+                excludeProjects: form.excludeProjects,
                 knownProjects: knownProjects,
                 defaultProjectCwd: defaultProjectCwd,
                 onPickProjectFolder: onPickProjectFolder
@@ -2283,11 +2781,53 @@ struct DeliveryContractsManagementSection: View {
                         fillOpacity: 0.14
                     )
 
-                    VigilSoftTag(
-                        title: scopeTitle,
-                        tint: VigilSettingsTheme.rowDescription,
-                        fillOpacity: 0.06
-                    )
+                    if contract.scope == .global && !isReadOnlyRepo {
+                        VigilRuleExcludeProjectsPicker(
+                            knownProjects: knownProjects,
+                            excludedPaths: contract.normalizedExcludeProjects,
+                            compact: true,
+                            onChange: { nextExcluded in
+                                store.upsertDeliveryContract(
+                                    scope: contract.scope,
+                                    cwd: contract.cwd,
+                                    ruleId: contract.id,
+                                    whenModified: contract.whenModified,
+                                    exclude: contract.exclude,
+                                    requireVerify: contract.requireVerify,
+                                    label: contract.label,
+                                    verifyHint: contract.verifyHint,
+                                    enabled: contract.enabled,
+                                    excludeProjects: nextExcluded
+                                )
+                            },
+                            onPickCustomFolder: {
+                                onPickProjectFolder(defaultProjectCwd) { picked in
+                                    let nextExcluded = VigilRuleExcludeProjectsPicker.adding(
+                                        picked.cwd,
+                                        to: contract.normalizedExcludeProjects
+                                    )
+                                    store.upsertDeliveryContract(
+                                        scope: contract.scope,
+                                        cwd: contract.cwd,
+                                        ruleId: contract.id,
+                                        whenModified: contract.whenModified,
+                                        exclude: contract.exclude,
+                                        requireVerify: contract.requireVerify,
+                                        label: contract.label,
+                                        verifyHint: contract.verifyHint,
+                                        enabled: contract.enabled,
+                                        excludeProjects: nextExcluded
+                                    )
+                                }
+                            }
+                        )
+                    } else {
+                        VigilSoftTag(
+                            title: scopeTitle,
+                            tint: VigilSettingsTheme.rowDescription,
+                            fillOpacity: 0.06
+                        )
+                    }
 
                     if contract.source == "smartflow" {
                         VigilSoftTag(
@@ -2420,6 +2960,10 @@ struct DeliveryContractsManagementSection: View {
             let origScope: PolicyScopeOption = originalContract.scope == .privateProject ? .privateProject : .global
             let origCwd = originalCwd ?? ""
             let nextCwd = resolvedCwd ?? ""
+            let origExcluded = VigilRuleExcludeProjectsPicker.normalizedPaths(originalContract.normalizedExcludeProjects)
+            let nextExcluded = resolvedScope == .global
+                ? VigilRuleExcludeProjectsPicker.normalizedPaths(form.excludeProjects)
+                : []
             hasChanges = label != originalContract.label.trimmingCharacters(in: .whitespacesAndNewlines)
                 || whenModified != originalContract.whenModified
                 || exclude != originalContract.exclude
@@ -2427,6 +2971,7 @@ struct DeliveryContractsManagementSection: View {
                 || requireVerify != originalContract.requireVerify
                 || form.scope != origScope
                 || (resolvedScope == .privateProject && nextCwd != origCwd)
+                || (resolvedScope == .global && nextExcluded != origExcluded)
         } else {
             hasChanges = true
         }
@@ -2480,6 +3025,9 @@ struct DeliveryContractsManagementSection: View {
         let requireVerify = parseRequireVerifyLines(form.requireVerifyRaw)
         let trimmedLabel = form.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedVerifyHint = form.verifyHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedExcludeProjects: [String]? = resolvedScope == .global
+            ? VigilRuleExcludeProjectsPicker.normalizedPaths(form.excludeProjects)
+            : nil
 
         store.upsertDeliveryContract(
             scope: resolvedScope,
@@ -2490,7 +3038,8 @@ struct DeliveryContractsManagementSection: View {
             requireVerify: requireVerify,
             label: trimmedLabel,
             verifyHint: trimmedVerifyHint,
-            enabled: enabled
+            enabled: enabled,
+            excludeProjects: resolvedExcludeProjects
         )
 
         if let originalContract {

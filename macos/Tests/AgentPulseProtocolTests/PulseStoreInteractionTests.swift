@@ -4003,7 +4003,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         XCTAssertEqual(headerImage.height, 36 * 2)
     }
 
-    func testWaveInlinePulseMonitorModeMappingAndUnifiedLeftLayoutRender() throws {
+    func testWaveCardUnifiedLeftLayoutRendersOffscreen() throws {
         let wavesJson = """
         [
           {
@@ -4074,56 +4074,6 @@ final class PulseStoreInteractionTests: XCTestCase {
         let execWave = waves[1]
         let alertWave = waves[2]
         let doneWave = waves[3]
-
-        XCTAssertEqual(
-            WaveInlinePulseMonitorView.resolveMode(wave: thinkingWave, hasPendingInteraction: false, isAlert: false),
-            .thinking
-        )
-        XCTAssertEqual(
-            WaveInlinePulseMonitorView.resolveMode(wave: execWave, hasPendingInteraction: false, isAlert: false),
-            .executing(workers: 2, watch: false)
-        )
-        XCTAssertEqual(
-            WaveInlinePulseMonitorView.resolveMode(wave: thinkingWave, hasPendingInteraction: true, isAlert: false),
-            .waitingUser
-        )
-        XCTAssertEqual(
-            WaveInlinePulseMonitorView.resolveMode(wave: alertWave, hasPendingInteraction: false, isAlert: true),
-            .alert
-        )
-        XCTAssertEqual(
-            WaveInlinePulseMonitorView.resolveMode(wave: doneWave, hasPendingInteraction: false, isAlert: false),
-            .idle(verified: true)
-        )
-
-        // 非运行状态与减动效模式下均不得启动 TimelineView 动画
-        XCTAssertTrue(
-            WaveInlinePulseMonitorView.shouldAnimate(
-                wave: execWave,
-                hasPendingInteraction: false,
-                mode: .executing(workers: 2, watch: false),
-                reduceMotion: false,
-                isPaused: false
-            )
-        )
-        XCTAssertFalse(
-            WaveInlinePulseMonitorView.shouldAnimate(
-                wave: execWave,
-                hasPendingInteraction: false,
-                mode: .executing(workers: 2, watch: false),
-                reduceMotion: true,
-                isPaused: false
-            )
-        )
-        XCTAssertFalse(
-            WaveInlinePulseMonitorView.shouldAnimate(
-                wave: doneWave,
-                hasPendingInteraction: false,
-                mode: .alert,
-                reduceMotion: false,
-                isPaused: false
-            )
-        )
 
         let store = makeStore()
         store.setExpanded(true)
@@ -5605,5 +5555,57 @@ final class PulseStoreInteractionTests: XCTestCase {
         let failedRenderer = ImageRenderer(content: failedBar)
         failedRenderer.scale = 2.0
         XCTAssertNotNil(failedRenderer.cgImage, "CompletionPeekBarView (.actionReceipt failed) 应可正常离屏渲染")
+    }
+
+    func testContextDisplayModeDefaultsAndPersists() {
+        let defaults = makeIsolatedDefaults()
+        let store = makeStore(userDefaults: defaults)
+        XCTAssertEqual(store.contextDisplayMode, .ringPercent, "默认应仅显示百分比圆环")
+
+        store.setContextDisplayMode(.ringPercentTokens)
+        XCTAssertEqual(store.contextDisplayMode, .ringPercentTokens)
+        XCTAssertEqual(
+            defaults.string(forKey: VigilPreferenceKeys.contextDisplayMode),
+            ContextDisplayMode.ringPercentTokens.rawValue
+        )
+
+        let restored = makeStore(userDefaults: defaults)
+        XCTAssertEqual(restored.contextDisplayMode, .ringPercentTokens)
+
+        restored.setContextDisplayMode(.hidden)
+        XCTAssertEqual(restored.contextDisplayMode, .hidden)
+        XCTAssertEqual(
+            defaults.string(forKey: VigilPreferenceKeys.contextDisplayMode),
+            ContextDisplayMode.hidden.rawValue
+        )
+    }
+
+    func testPeekTopBarExpandHitRectCoversTopBarOnly() {
+        let metrics = NotchMetrics(
+            screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            hasNotch: true,
+            notchWidth: 180,
+            notchHeight: 32,
+            collapsedSize: CGSize(width: 252, height: 32),
+            expandedSize: NotchGeometry.expandedSize
+        )
+
+        for isRollover in [false, true] {
+            let peekRect = NotchGeometry.peekHitRect(for: metrics, horizontalOffset: 0, isRollover: isRollover)
+            let topBarRect = NotchGeometry.peekTopBarExpandHitRect(for: metrics, horizontalOffset: 0, isRollover: isRollover)
+
+            XCTAssertEqual(topBarRect.minX, peekRect.minX, accuracy: 0.001)
+            XCTAssertEqual(topBarRect.width, peekRect.width, accuracy: 0.001)
+            XCTAssertEqual(topBarRect.maxY, peekRect.maxY, accuracy: 0.001)
+            XCTAssertEqual(topBarRect.height, max(28, metrics.notchHeight) + 4, accuracy: 0.001)
+
+            let topBarPoint = CGPoint(x: topBarRect.midX, y: metrics.screenFrame.maxY - metrics.notchHeight / 2)
+            XCTAssertTrue(topBarRect.contains(topBarPoint))
+            XCTAssertTrue(peekRect.contains(topBarPoint))
+
+            let bodyPoint = CGPoint(x: peekRect.midX, y: metrics.screenFrame.maxY - metrics.notchHeight - 12)
+            XCTAssertTrue(peekRect.contains(bodyPoint))
+            XCTAssertFalse(topBarRect.contains(bodyPoint))
+        }
     }
 }

@@ -7,6 +7,7 @@ import {
   type AgentPulsePolicy,
   type CodeRedlineRule,
   type CommandGuardRule,
+  type DeliveryContractMode,
   type DeliveryContractRule,
   type PolicyRuleSource,
   type PolicySeverity,
@@ -38,6 +39,21 @@ function stringList(value: unknown): string[] {
     const str = nonEmptyString(item);
     if (str !== undefined && !out.includes(str)) {
       out.push(str);
+    }
+  }
+  return out;
+}
+
+function excludeProjectList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    const str = nonEmptyString(item);
+    if (str === undefined) continue;
+    const stripped = str.replace(/[\\/]+$/u, '');
+    const normalized = stripped.length > 0 ? stripped : '/';
+    if (!out.includes(normalized)) {
+      out.push(normalized);
     }
   }
   return out;
@@ -462,6 +478,7 @@ function parseCommandGuards(raw: unknown): CommandGuardRule[] {
       continue;
     }
     if (!isValidRegex(pattern)) continue;
+    const excludeProjects = excludeProjectList(obj['excludeProjects']);
     const enabled = typeof obj['enabled'] === 'boolean' ? obj['enabled'] : undefined;
     const assetId = nonEmptyString(obj['assetId']);
     const source = parseSource(obj['source']);
@@ -470,6 +487,7 @@ function parseCommandGuards(raw: unknown): CommandGuardRule[] {
       pattern,
       action,
       reason,
+      ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
       ...(enabled === undefined ? {} : { enabled }),
       ...(assetId === undefined ? {} : { assetId }),
       ...(source === undefined ? {} : { source }),
@@ -493,6 +511,7 @@ function parseCodeRules(raw: unknown): CodeRedlineRule[] {
     if (!protectPath && (forbidPattern === undefined || !isValidRegex(forbidPattern))) continue;
     if (forbidPattern !== undefined && !isValidRegex(forbidPattern)) continue;
     const exclude = stringList(obj['exclude']);
+    const excludeProjects = excludeProjectList(obj['excludeProjects']);
     const ignoreCommentLines =
       typeof obj['ignoreCommentLines'] === 'boolean' ? obj['ignoreCommentLines'] : undefined;
     const fixHint = nonEmptyString(obj['fixHint']);
@@ -503,6 +522,7 @@ function parseCodeRules(raw: unknown): CodeRedlineRule[] {
       id,
       files,
       ...(exclude.length > 0 ? { exclude } : {}),
+      ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
       ...(forbidPattern === undefined ? {} : { forbidPattern }),
       ...(protectPath ? { protectPath: true } : {}),
       ...(ignoreCommentLines === undefined ? {} : { ignoreCommentLines }),
@@ -517,6 +537,12 @@ function parseCodeRules(raw: unknown): CodeRedlineRule[] {
   return rules;
 }
 
+function parseDeliveryContractMode(value: unknown): DeliveryContractMode | undefined {
+  return value === 'require_verify' || value === 'syntax_only' || value === 'exempt'
+    ? value
+    : undefined;
+}
+
 function parseDeliveryContracts(raw: unknown): DeliveryContractRule[] {
   if (!Array.isArray(raw)) return [];
   const rules: DeliveryContractRule[] = [];
@@ -525,19 +551,26 @@ function parseDeliveryContracts(raw: unknown): DeliveryContractRule[] {
     if (obj === undefined) continue;
     const id = nonEmptyString(obj['id']);
     const whenModified = stringList(obj['whenModified']);
+    const mode = parseDeliveryContractMode(obj['mode']);
+    const isExemptMode = mode === 'exempt' || mode === 'syntax_only';
     const requireVerify = stringList(obj['requireVerify']).filter(isValidRegex);
-    const label = nonEmptyString(obj['label']);
-    const verifyHint = nonEmptyString(obj['verifyHint']);
+    const label = nonEmptyString(obj['label']) ?? (isExemptMode ? '项目契约豁免' : undefined);
+    const verifyHint = isExemptMode
+      ? typeof obj['verifyHint'] === 'string'
+        ? obj['verifyHint'].trim()
+        : ''
+      : nonEmptyString(obj['verifyHint']);
     if (
       id === undefined ||
       whenModified.length === 0 ||
-      requireVerify.length === 0 ||
+      (!isExemptMode && requireVerify.length === 0) ||
       label === undefined ||
       verifyHint === undefined
     ) {
       continue;
     }
     const exclude = stringList(obj['exclude']);
+    const excludeProjects = excludeProjectList(obj['excludeProjects']);
     const enabled = typeof obj['enabled'] === 'boolean' ? obj['enabled'] : undefined;
     const assetId = nonEmptyString(obj['assetId']);
     const source = parseSource(obj['source']);
@@ -545,6 +578,8 @@ function parseDeliveryContracts(raw: unknown): DeliveryContractRule[] {
       id,
       whenModified,
       ...(exclude.length > 0 ? { exclude } : {}),
+      ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
+      ...(mode === undefined ? {} : { mode }),
       requireVerify,
       label,
       verifyHint,

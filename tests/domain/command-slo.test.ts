@@ -3,11 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   buildStalledCommandDiagnosis,
   evaluateCommandSlo,
+  extractCommandBaselineKeys,
   extractCommandKey,
   isValidCommandBaselineKey,
 } from '../../src/domain/command-slo.js';
 import { EpisodeProjector, buildTurnProjections } from '../../src/domain/index.js';
-import type { FactEvent, LifecycleState } from '../../src/domain/types.js';
+import type { CommandBaselineStats, FactEvent, LifecycleState } from '../../src/domain/types.js';
 
 const TS = 1_735_000_000_000;
 const MVN_PIPELINE_CMD =
@@ -71,10 +72,12 @@ describe('command-slo · 复合长命令识别与分级', () => {
     expect(slo.antiPatterns).toEqual([]);
   });
 
-  it('cd /dir && python3 run.py 跳过 cd setup，主命令识别为 python3 (T2_script_net)', () => {
+  it('cd /dir && python3 run.py 跳过 cd setup，主命令识别为 script:run.py (T2_script_net)', () => {
     const slo = evaluateCommandSlo('cd /workspace/order-service && python3 run.py', '/workspace/order-service');
-    expect(slo.commandKey).toBe('python3');
+    expect(slo.commandKey).toBe('script:run.py');
+    expect(slo.displayLabel).toBe('python3 run.py');
     expect(slo.tier).toBe('T2_script_net');
+    expect(slo.hardCeilingMs).toBe(240_000);
   });
 
   it('带前置带参 flag（-s/-pl/-f/-C）的 mvn/mvnw/gradlew/git/cargo 跳过参数值提取真实子命令', () => {
@@ -128,7 +131,7 @@ describe('command-slo · 复合长命令识别与分级', () => {
       'python3 check.py | rg ERROR | sed -n "1,5p"',
       '/workspace/order-service',
     );
-    expect(pipedPy.commandKey).toBe('python3');
+    expect(pipedPy.commandKey).toBe('script:check.py');
     expect(pipedPy.tier).toBe('T2_script_net');
   });
 
@@ -152,11 +155,11 @@ describe('command-slo · 复合长命令识别与分级', () => {
       '  return 1',
       'EOF',
     ].join('\n');
-    expect(extractCommandKey(heredocPy)).toBe('python3');
+    expect(extractCommandKey(heredocPy)).toBe('python3:heredoc');
     expect(evaluateCommandSlo(heredocPy, undefined).tier).toBe('T2_script_net');
 
     const truncatedHeredocPy = ["python3 - << 'EOF'", 'import json', 'print(123)'].join('\n');
-    expect(extractCommandKey(truncatedHeredocPy)).toBe('python3');
+    expect(extractCommandKey(truncatedHeredocPy)).toBe('python3:heredoc');
 
     expect(extractCommandKey('# only comment')).toBe('shell');
     expect(extractCommandKey('import json\nfor x in items:')).toBe('shell');
@@ -254,11 +257,11 @@ describe('command-slo · 复合长命令识别与分级', () => {
 
   it('通用 <cli> build/compile 与 npx/pnpx/bunx 构建工具识别为 T3_build_test，保持 npx tsc/eslint/vitest 键名稳定', () => {
     expect(evaluateCommandSlo('mrn build', undefined)).toMatchObject({
-      commandKey: 'mrn',
+      commandKey: 'mrn build',
       tier: 'T3_build_test',
     });
     expect(evaluateCommandSlo('custom-cli compile', undefined)).toMatchObject({
-      commandKey: 'custom-cli',
+      commandKey: 'custom-cli compile',
       tier: 'T3_build_test',
     });
     expect(evaluateCommandSlo('pnpx max-app build', undefined)).toMatchObject({
@@ -330,5 +333,176 @@ describe('TurnProjector · 运行中命令标签精简展示', () => {
     expect(diag.diagnosisHeadline).toMatch(/^命令已运行 45s/);
     expect(diag.diagnosisHeadline).not.toContain('shell 已跑');
     expect(diag.steeringPrompt).not.toContain('已手动中止');
+  });
+});
+
+describe('command-slo · 解释器拆族、通用 CLI 动词、冷启动护栏与反模式压顶', () => {
+  it('python3 -c 短内联与 python3 fedo_prepare.py / ./scripts/fedo_prepare.py 彻底分桶隔离且不拿裸 python3 展示「平时 <Xs」', () => {
+    const inlineKeys = extractCommandBaselineKeys("python3 -c 'import json; print(1)'");
+    expect(inlineKeys).toEqual({
+      primaryKey: 'python3:inline',
+      displayLabel: 'python3 -c',
+    });
+    const inlineSlo = evaluateCommandSlo("python3 -c 'import json; print(1)'", undefined);
+    expect(inlineSlo.tier).toBe('T0_instant');
+    expect(inlineSlo.antiPatterns).toEqual([]);
+
+    const scriptKeys1 = extractCommandBaselineKeys('python3 a/b/fedo_prepare.py --env prod');
+    const scriptKeys2 = extractCommandBaselineKeys('./scripts/fedo_prepare.py --env prod');
+    expect(scriptKeys1).toEqual({
+      primaryKey: 'script:fedo_prepare.py',
+      familyKey: 'python3:script',
+      displayLabel: 'python3 fedo_prepare.py',
+    });
+    expect(scriptKeys2).toEqual({
+      primaryKey: 'script:fedo_prepare.py',
+      familyKey: 'python3:script',
+      displayLabel: 'fedo_prepare.py',
+    });
+
+    // 遗留 cmd_skeleton 兼容
+    expect(extractCommandBaselineKeys('python3 <PATH:.py>')).toEqual({
+      primaryKey: 'python3:script',
+      displayLabel: 'python3 script',
+    });
+
+    // 仅存在裸 python3 与 python3:inline 基线时，新脚本绝不继承裸 python3 基线
+    const contaminatedBaselines = new Map<string, CommandBaselineStats>([
+      ['python3', { sampleCount: 100, p50Ms: 3_000, p95Ms: 20_000 }],
+      ['python3:inline', { sampleCount: 50, p50Ms: 200, p95Ms: 800 }],
+    ]);
+    const coldScriptSlo = evaluateCommandSlo(
+      'python3 scripts/fedo_prepare.py',
+      '/workspace/app',
+      contaminatedBaselines,
+    );
+    expect(coldScriptSlo.historicalP95Ms).toBeUndefined();
+    expect(coldScriptSlo.exactBaselineP95Ms).toBeUndefined();
+    expect(coldScriptSlo.effectiveTimeoutMs).toBe(60_000);
+    expect(coldScriptSlo.hardCeilingMs).toBe(240_000);
+
+    // 仅有 familyKey (python3:script) 命中时，可用于自适应初检窗，但严禁渲染「平时 <Xs」
+    const familyBaselines = new Map<string, CommandBaselineStats>([
+      ...contaminatedBaselines,
+      ['python3:script', { sampleCount: 12, p50Ms: 5_000, p95Ms: 20_000 }],
+    ]);
+    const familySlo = evaluateCommandSlo(
+      'python3 scripts/fedo_prepare.py',
+      '/workspace/app',
+      familyBaselines,
+    );
+    expect(familySlo.exactBaselineP95Ms).toBeUndefined();
+    expect(familySlo.historicalP95Ms).toBe(20_000);
+    const familyDiag = buildStalledCommandDiagnosis({
+      command: 'python3 scripts/fedo_prepare.py',
+      evaluation: familySlo,
+      elapsedMs: 68_000,
+    });
+    expect(familyDiag.diagnosisHeadline).toMatch(/^python3 fedo_prepare\.py 已运行 1m 8s/);
+    expect(familyDiag.diagnosisHeadline).not.toContain('平时 <');
+    expect(familyDiag.expectedP95Ms).toBeUndefined();
+
+    // exact script 样本 >= 8 时才填充 exactBaselineP95Ms 并展示「平时 <Xs」
+    const exactBaselines = new Map<string, CommandBaselineStats>([
+      ['script:fedo_prepare.py', { sampleCount: 8, p50Ms: 12_000, p95Ms: 35_000 }],
+    ]);
+    const exactSlo = evaluateCommandSlo(
+      'python3 scripts/fedo_prepare.py',
+      '/workspace/app',
+      exactBaselines,
+    );
+    expect(exactSlo.exactBaselineP95Ms).toBe(35_000);
+    const exactDiag = buildStalledCommandDiagnosis({
+      command: 'python3 scripts/fedo_prepare.py',
+      evaluation: exactSlo,
+      elapsedMs: 120_000,
+    });
+    expect(exactDiag.diagnosisHeadline).toContain('python3 fedo_prepare.py 已运行 2m（平时 <35s）');
+    expect(exactDiag.expectedP95Ms).toBe(35_000);
+  });
+
+  it('python3 -m 与 uv run 与通用 CLI 动词提取正确拆桶', () => {
+    const pyMod = extractCommandBaselineKeys('python3 -m pytest -q tests/');
+    expect(pyMod).toEqual({
+      primaryKey: 'python3 -m pytest',
+      familyKey: 'python3:module',
+      displayLabel: 'python3 -m pytest',
+    });
+    expect(evaluateCommandSlo('python3 -m pytest -q tests/', undefined).tier).toBe('T3_build_test');
+    expect(evaluateCommandSlo('python3 -m mypy src/', undefined).tier).toBe('T3_build_test');
+
+    expect(evaluateCommandSlo('uv run pytest -q', undefined)).toMatchObject({
+      commandKey: 'uv run pytest',
+      tier: 'T3_build_test',
+    });
+    expect(evaluateCommandSlo('uv run scripts/sync_data.py', undefined)).toMatchObject({
+      commandKey: 'script:sync_data.py',
+      tier: 'T2_script_net',
+    });
+
+    expect(extractCommandBaselineKeys('mtdev dms --app demo')).toEqual({
+      primaryKey: 'mtdev dms',
+      familyKey: 'mtdev',
+      displayLabel: 'mtdev dms',
+    });
+    expect(extractCommandBaselineKeys('gh pr view 12')).toEqual({
+      primaryKey: 'gh pr',
+      familyKey: 'gh',
+      displayLabel: 'gh pr',
+    });
+    // 基础文件/搜索工具不抽取位置参数作为动词
+    expect(extractCommandKey('ls src')).toBe('ls');
+    expect(extractCommandKey('grep pattern src')).toBe('grep');
+  });
+
+  it('find . 与 rg -u 标出 broad_dir_unexcluded_scan + H1_unbounded_scan + 零宽限压顶', () => {
+    const findDot = evaluateCommandSlo('find . -name "*.ts"', '/workspace/app');
+    expect(findDot.antiPatterns).toContain('broad_dir_unexcluded_scan');
+    expect(findDot.effectiveTimeoutMs).toBeLessThanOrEqual(25_000);
+    expect(findDot.hardCeilingMs).toBe(findDot.effectiveTimeoutMs);
+    expect(findDot.hazardClass).toBe('H1_unbounded_scan');
+    expect(findDot.allowCpuRunningExtension).toBe(false);
+    expect(findDot.allowPassiveNetworkWait).toBe(false);
+
+    const rgUnrestricted = evaluateCommandSlo('rg -uu needle', '/workspace/app');
+    expect(rgUnrestricted.antiPatterns).toContain('broad_dir_unexcluded_scan');
+    expect(rgUnrestricted.effectiveTimeoutMs).toBeLessThanOrEqual(25_000);
+    expect(rgUnrestricted.hazardClass).toBe('H1_unbounded_scan');
+    expect(rgUnrestricted.allowCpuRunningExtension).toBe(false);
+
+    const rgNoIgnore = evaluateCommandSlo('rg --no-ignore needle .', '/workspace/app');
+    expect(rgNoIgnore.antiPatterns).toContain('broad_dir_unexcluded_scan');
+
+    // 正常 rg 与带 -maxdepth 的 find 不误伤
+    const cleanFind = evaluateCommandSlo('find . -maxdepth 2 -name "*.ts"', '/workspace/app');
+    expect(cleanFind.antiPatterns).toEqual([]);
+    expect(cleanFind.hazardClass).toBe('H0_clean');
+    expect(cleanFind.allowCpuRunningExtension).toBe(true);
+  });
+
+  it('裸 python3 / node / sqlite3 触发 missing_input_stdin_wait，不误伤 --version 与 -c', () => {
+    for (const bareCmd of ['python3', 'python', 'node', 'sqlite3', 'bash', 'sh']) {
+      const slo = evaluateCommandSlo(bareCmd, '/workspace/app');
+      expect(slo.antiPatterns).toContain('missing_input_stdin_wait');
+      expect(slo.effectiveTimeoutMs).toBeLessThanOrEqual(12_000);
+      expect(slo.hazardClass).toBe('H2_blocking_hang');
+      expect(slo.allowCpuRunningExtension).toBe(false);
+      expect(slo.allowPassiveNetworkWait).toBe(false);
+    }
+
+    for (const safeCmd of [
+      'python3 --version',
+      'python3 -V',
+      'python3 --help',
+      'python3 -h',
+      "python3 -c 'print(1)'",
+      'node -v',
+      'node -e "console.log(1)"',
+      'echo "print(1)" | python3',
+      'sqlite3 dev.db "SELECT 1"',
+    ]) {
+      const slo = evaluateCommandSlo(safeCmd, '/workspace/app');
+      expect(slo.antiPatterns).not.toContain('missing_input_stdin_wait');
+    }
   });
 });

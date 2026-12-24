@@ -209,6 +209,15 @@ flowchart LR
 
 ## 七、横向待办清单（Backlog / TODO）
 
+- [x] **（高优先级 · 已交付）清单完备性闸门（Checklist Completion Gate：防漏任务 & 插话打断自动打回）**（详见 `docs/PRD_CHECKLIST_GATE.md`）：
+  - **痛点**：长任务拆出多步清单（如 7 项任务）后，中途被用户插话/纠偏打断，或模型偷懒/忘记继续推进，导致仅完成部分步骤（例如 `6/7`，某项停在 `pending`/`skipped` 或被悄悄从清单删掉）就直接收工汇报“已完成”，极易演变为线上漏改开发事故。
+  - **核心机制（0-Token 确定性闭环）**：
+    1. **高水位任务清单账本（High-Water Checklist Ledger）**：在领域层跨 turn 持久化追踪本波所有声明过的 task（含跨工具来源的 `update_steps` / `TodoWrite` / `update_plan`），不仅识别 `pending` / `in_progress` / `failed` 与未经人工确认的 `skipped`，还识别**被插话打断后从清单悄悄蒸发/丢弃的历史条目**；
+    2. **每项任务显式确认标志（Per-Task Confirmation Flag）**：每项 task 须收敛到 `done` 或经用户显式勾选/批注 `waived / confirmed_skip`，否则视为未结案；
+    3. **`Stop` Hook 自动打回（Auto-Reject Gate）**：在 Claude Code / Codex / Pi（含 Multica 无头任务）的 `Stop` 钩子命中未结案清单时自动 `stop_block` 打回（单波严格限流最多 1–2 次防止死循环），向模型回传精准缺失清单列表要求补齐或显式说明；无原生 `Stop` 拦截能力的宿主（如 Antigravity）在灵动岛交付回执与微展强标红告警，并提供一键「复制漏项追问」与「人工豁免结案」按钮；
+    4. **Trace 审计 & 灰度开关**：遵循 Trace-First 铁律，所有打回记录落盘 `immune_traces`，默认支持按规则开关与一键豁免。
+- [x] **（已交付 Phase 1）灵动岛旁路 `/btw` 轻量问答（Side-Channel Ask）**（详见 `docs/PRD_BTW_SIDE_ASK.md` & `docs/TASKS_BTW_SIDE_ASK.md`）：
+  - 基于纯领域零污染打包（`src/domain/btw-context.ts`，`<= 8,000 chars` + 凭证脱敏）、3 协议 SSE 流式直连与免配发现通道（`resolveActiveBtwEndpoint()` + `btw_side_ask` 用量审计）、独立只读 IPC（`btw_ask` / `btw_ask_chunk` / `btw_ask_result` / `btw_ask_cancel`）及灵动岛底栏 `/btw` 原地模式切换与阅后即焚浮条（单波最多 3 轮内存追问、已结束卡片轻按钮按需展开、无凭证复制上下文降级）。
 - [x] **（性能优化 · 已交付第一阶段）存储与 Daemon 瘦身（`trace.db` & 常驻内存压降）**：
   - 已将 `~/.smartflow/trace.db` 的 `turns_fts` / `invocations_fts` 切换为 FTS5 外部内容表（`content='turns'` / `content='tool_invocations'` + 自动同步触发器），清除 ~106 MB 重复正文存储；写入与存量去重 `exec` 的 `args_json`、`file_mutate` 仅保留路径与多文件结构、单轮 `text_content` 限 6,000 字符，新增 `sf compact [--retain-days 45]`（保留全部 `assets`/`interaction_verdicts`/`harness_adoptions`）与 24h 自动维护及 `auto_vacuum = INCREMENTAL`。实机保留 45 天（1,432 会话）下 `trace.db` 已从 **471.4 MB → 267.8 MB（-43.2%）**。
   - 已优化 7 个宿主尾随器为 256 KB 分块流式回放、节流 Codex/WorkBuddy SQLite 轮询、压缩 `SqliteAssetWorkbenchAdapter` / `SqliteCommandBaselinesAdapter` 查询投影与行数上限，并补齐 `LiveDaemon` `record.facts` 裁剪（600→400）、不活跃会话 LRU 上限（16 条）与启动重复扫描去重。实机 Daemon 物理内存从 **320 MB → 248 MB**、峰值从 **576.7 MB / 444 MB → 343 MB**（后续如需进一步压向 ~100 MB，可推进 `SessionEngine` 历史 `ledger`/`factsById` 滑动窗口归档）。

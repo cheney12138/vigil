@@ -163,26 +163,97 @@ export function extractL3PatternFromContentOrFiles(
   return undefined;
 }
 
+function isImplicitConfirmRuleId(ruleId: string | undefined): boolean {
+  if (ruleId === undefined) return false;
+  return ruleId.includes('-confirm-') || ruleId.startsWith('skill-gate:');
+}
+
+function isConfirmActionInContentOrFiles(
+  assetId: string,
+  finalContent: string,
+  targetPaths: readonly string[],
+  fileCache: Map<string, string | null>,
+): boolean {
+  const checkJsonText = (raw: string): boolean => {
+    if (!raw.trim().startsWith('{')) return false;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed.kind === 'deliveryContract') return true;
+      if (parsed.action === 'confirm') return true;
+      const ruleObj = asRecord(parsed.rule);
+      if (ruleObj !== undefined && ruleObj.action === 'confirm') {
+        return true;
+      }
+      if (Array.isArray(parsed.commandGuards)) {
+        for (const g of parsed.commandGuards) {
+          const rec = asRecord(g);
+          if (
+            rec !== undefined &&
+            (rec.assetId === assetId || rec.id === assetId) &&
+            rec.action === 'confirm'
+          ) {
+            return true;
+          }
+        }
+      }
+      if (Array.isArray(parsed.deliveryContracts)) {
+        for (const d of parsed.deliveryContracts) {
+          const rec = asRecord(d);
+          if (rec !== undefined && (rec.assetId === assetId || rec.id === assetId)) {
+            return true;
+          }
+        }
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  };
+
+  if (checkJsonText(finalContent)) return true;
+  for (const tp of targetPaths) {
+    const content = readTargetFileCached(tp, fileCache);
+    if (content !== null && checkJsonText(content)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function loadLegacyActiveAssets(
   db: DatabaseSync,
   fileCache: Map<string, string | null>,
+  paths?: Pick<WorkbenchPathContext, 'homeDir' | 'pathOpts'>,
 ): LegacyActiveAssetInput[] {
   if (!tableExists(db, 'assets')) {
     return [];
   }
 
-  const hitStats = new Map<string, { triggerCount: number; manualAllowCount: number }>();
+  interface GroupedAssetHit {
+    readonly ruleId?: string;
+    readonly decision: string;
+    readonly cnt: number;
+  }
+  const hitsByAsset = new Map<string, GroupedAssetHit[]>();
   if (tableExists(db, 'policy_hits')) {
     try {
+      const pCols = getTableColumns(db, 'policy_hits');
+      const hasRuleId = pCols.has('rule_id');
       const hitRows = db
         .prepare(
-          `SELECT asset_id, decision, COUNT(*) AS cnt
-           FROM policy_hits
-           WHERE asset_id IS NOT NULL AND TRIM(asset_id) != ''
-           GROUP BY asset_id, decision`,
+          hasRuleId
+            ? `SELECT asset_id, rule_id, decision, COUNT(*) AS cnt
+               FROM policy_hits
+               WHERE asset_id IS NOT NULL AND TRIM(asset_id) != ''
+               GROUP BY asset_id, rule_id, decision`
+            : `SELECT asset_id, decision, COUNT(*) AS cnt
+               FROM policy_hits
+               WHERE asset_id IS NOT NULL AND TRIM(asset_id) != ''
+               GROUP BY asset_id, decision`,
         )
         .all() as ReadonlyArray<{
         readonly asset_id?: unknown;
+        readonly rule_id?: unknown;
         readonly decision?: unknown;
         readonly cnt?: unknown;
       }>;
@@ -190,13 +261,11 @@ export function loadLegacyActiveAssets(
         const aid = asNonEmptyString(hr.asset_id);
         const decision = asNonEmptyString(hr.decision);
         const cnt = asFiniteNumber(hr.cnt) ?? 0;
-        if (aid === undefined || cnt <= 0) continue;
-        const entry = hitStats.get(aid) ?? { triggerCount: 0, manualAllowCount: 0 };
-        entry.triggerCount += cnt;
-        if (decision === 'allow') {
-          entry.manualAllowCount += cnt;
-        }
-        hitStats.set(aid, entry);
+        if (aid === undefined || decision === undefined || cnt <= 0) continue;
+        const ruleId = hasRuleId ? asNonEmptyString(hr.rule_id) : undefined;
+        const list = hitsByAsset.get(aid) ?? [];
+        list.push({ ...(ruleId === undefined ? {} : { ruleId }), decision, cnt });
+        hitsByAsset.set(aid, list);
       }
     } catch {
       // Fail-open
@@ -205,10 +274,11 @@ export function loadLegacyActiveAssets(
 
   const cols = getTableColumns(db, 'assets');
   const selectFinalContent = cols.has('final_content') ? ', final_content' : '';
+  const selectMetaJson = cols.has('meta_json') ? ', meta_json' : '';
   const rows = db
     .prepare(
       `SELECT asset_id, level, scope, project_key, title, target_paths_json,
-              violation_count, last_hit_at, created_at${selectFinalContent}
+              violation_count, last_hit_at, created_at${selectFinalContent}${selectMetaJson}
        FROM assets
        WHERE status = 'active'`,
     )
@@ -234,11 +304,49 @@ export function loadLegacyActiveAssets(
         draftContent = fileText;
       }
     }
-    const pattern =
-      targetLayer === 'L3'
-        ? extractL3PatternFromContentOrFiles(assetId, draftContent, targetPaths, fileCache)
-        : undefined;
-    const stats = hitStats.get(assetId);
+    let pattern: string | undefined;
+    let isConfirmRule = isImplicitConfirmRuleId(assetId);
+    if (targetLayer === 'L3') {
+      if (paths !== undefined) {
+        const meta = extractL3ObservabilityMeta(
+          paths,
+          assetId,
+          asNonEmptyString(row.final_content) ?? draftContent,
+          targetPaths,
+          fileCache,
+          scope,
+          projectKey,
+          row.meta_json,
+        );
+        pattern = meta.pattern;
+        if (meta.guardAction === 'confirm') {
+          isConfirmRule = true;
+        }
+      }
+      if (pattern === undefined) {
+        pattern = extractL3PatternFromContentOrFiles(assetId, draftContent, targetPaths, fileCache);
+      }
+      if (!isConfirmRule) {
+        isConfirmRule = isConfirmActionInContentOrFiles(
+          assetId,
+          draftContent,
+          targetPaths,
+          fileCache,
+        );
+      }
+    }
+    let triggerCount = 0;
+    let manualAllowCount = 0;
+    for (const hit of hitsByAsset.get(assetId) ?? []) {
+      triggerCount += hit.cnt;
+      if (
+        hit.decision === 'allow' &&
+        !isConfirmRule &&
+        !isImplicitConfirmRuleId(hit.ruleId)
+      ) {
+        manualAllowCount += hit.cnt;
+      }
+    }
     const createdAt = asFiniteNumber(row.created_at) ?? 0;
     const lastTriggeredAt = asFiniteNumber(row.last_hit_at);
 
@@ -251,9 +359,9 @@ export function loadLegacyActiveAssets(
       ...(pattern === undefined ? {} : { pattern }),
       draftContent,
       createdAt,
-      triggerCount: stats?.triggerCount ?? 0,
-      falsePositiveCount: stats?.manualAllowCount ?? 0,
-      manualAllowCount: stats?.manualAllowCount ?? 0,
+      triggerCount,
+      falsePositiveCount: manualAllowCount,
+      manualAllowCount,
       ...(lastTriggeredAt === undefined ? {} : { lastTriggeredAt }),
     });
   }
@@ -834,9 +942,15 @@ export function buildDistilledObservabilitySnapshot(
           outcome = 'confirmed';
           detail = '已触发确认';
         } else if (hit.decision === 'allow') {
-          overrideAllowCount += 1;
-          outcome = 'override_allow';
-          detail = '人工放行';
+          if (guardAction === 'confirm' || isImplicitConfirmRuleId(hit.ruleId)) {
+            confirmCount += 1;
+            outcome = 'confirmed';
+            detail = '已确认放行';
+          } else {
+            overrideAllowCount += 1;
+            outcome = 'override_allow';
+            detail = '人工放行';
+          }
         } else if (hit.decision === 'warn') {
           warnCount += 1;
           outcome = 'warned';

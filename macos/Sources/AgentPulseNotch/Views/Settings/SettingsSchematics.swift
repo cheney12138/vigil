@@ -751,7 +751,7 @@ struct TelemetryTopologySchematicBanner: View {
 
                     topologyNode(
                         icon: "cable.connector",
-                        label: "本地通信 (Socket)",
+                        label: "本机通信地址",
                         active: isConnected,
                         tint: PulsePalette.emerald,
                         x: xs[1],
@@ -880,6 +880,324 @@ struct TelemetryTopologySchematicBanner: View {
             context.stroke(
                 line,
                 with: .color(PulsePalette.amber.opacity(0.55)),
+                style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [4, 3.5])
+            )
+        }
+    }
+}
+
+// MARK: - Tab 3: 按项目按需加载隔离机制示意图
+
+struct ProjectScopedLoadingSchematicModel: Equatable {
+    let focusProjectName: String?
+    let isGlobalFocus: Bool
+    let focusRuleCount: Int
+    let dormantProjectSampleName: String?
+    let dormantProjectCount: Int
+    let dormantRuleCount: Int
+    let globalRuleCount: Int
+}
+
+struct ProjectScopedLoadingSchematicBanner: View {
+    let model: ProjectScopedLoadingSchematicModel
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var focusProjectLabel: String {
+        let trimmed = model.focusProjectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "当前项目" : trimmed
+    }
+
+    private var leftNodeLabel: String {
+        if model.isGlobalFocus {
+            return "任意项目会话"
+        }
+        return "进入 \(focusProjectLabel)"
+    }
+
+    private var middleNodeLabel: String {
+        model.isGlobalFocus ? "全局规则库" : "按目录自动匹配"
+    }
+
+    private var activeBranchTitle: String {
+        if model.isGlobalFocus {
+            return model.focusRuleCount > 0 ? "全局通用规则 (\(model.focusRuleCount) 条)" : "全局通用规则"
+        }
+        return model.focusRuleCount > 0
+            ? "\(focusProjectLabel) 规则 (\(model.focusRuleCount) 条)"
+            : "\(focusProjectLabel) 规则"
+    }
+
+    private var activeBranchStatus: String {
+        model.isGlobalFocus ? "全项目生效" : "按需加载"
+    }
+
+    private var dormantBranchTitle: String {
+        if model.isGlobalFocus {
+            if model.dormantProjectCount > 0 && model.dormantRuleCount > 0 {
+                return "\(model.dormantProjectCount) 个项目专属规则 (\(model.dormantRuleCount) 条)"
+            }
+            return "各项目专属规则"
+        }
+        let sample = model.dormantProjectSampleName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if model.dormantProjectCount == 1, !sample.isEmpty {
+            return model.dormantRuleCount > 0 ? "\(sample) 规则 (\(model.dormantRuleCount) 条)" : "\(sample) 规则"
+        }
+        if model.dormantProjectCount > 1, !sample.isEmpty {
+            return model.dormantRuleCount > 0
+                ? "\(sample) 等 \(model.dormantProjectCount) 个项目 (\(model.dormantRuleCount) 条)"
+                : "\(sample) 等 \(model.dormantProjectCount) 个项目"
+        }
+        if model.dormantRuleCount > 0 {
+            return "其他项目规则 (\(model.dormantRuleCount) 条)"
+        }
+        return "其他项目规则"
+    }
+
+    private var dormantBranchStatus: String {
+        model.isGlobalFocus ? "仍按目录隔离" : "静默 · 0 占用"
+    }
+
+    private var schematicCaption: String {
+        if model.isGlobalFocus {
+            return "全局规则对本机所有项目生效  ·  可展开下方带来源标记的规则一键退回原项目"
+        }
+        if model.globalRuleCount > 0 {
+            return "仅进入对应项目目录时才按需加载（不改项目 Git），其余项目静默不占上下文  ·  另有全局通用 \(model.globalRuleCount) 条"
+        }
+        return "仅进入对应项目目录时才按需加载与拦截（不改项目 Git），其他项目规则零上下文占用"
+    }
+
+    var body: some View {
+        VigilSchematicFrame(height: 146) {
+            GeometryReader { geo in
+                let w = max(360, geo.size.width)
+                let leftMargin: CGFloat = 62
+                let rightMargin: CGFloat = 22
+                let node0X = leftMargin
+                let node1X = max(node0X + 124, w * 0.33)
+                let rightCardLeftX = max(node1X + 58, w * 0.52)
+                let rightCardWidth = max(168, w - rightMargin - rightCardLeftX)
+                let rightCardCenterX = rightCardLeftX + rightCardWidth / 2.0
+
+                let midY: CGFloat = 56
+                let topBranchY: CGFloat = 34
+                let botBranchY: CGFloat = 78
+
+                ZStack(alignment: .topLeading) {
+                    Canvas { context, _ in
+                        // 左节点 -> 中间路由节点
+                        drawHorizontalLink(
+                            in: &context,
+                            fromX: node0X + 22,
+                            toX: node1X - 22,
+                            y: midY
+                        )
+
+                        // 中间路由节点 -> 上分支（当前项目按需激活，翠绿实线）
+                        drawBranchCurve(
+                            in: &context,
+                            from: CGPoint(x: node1X + 22, y: midY),
+                            to: CGPoint(x: rightCardLeftX - 4, y: topBranchY),
+                            active: true
+                        )
+
+                        // 中间路由节点 -> 下分支（其他项目静默隔离，虚线）
+                        drawBranchCurve(
+                            in: &context,
+                            from: CGPoint(x: node1X + 22, y: midY),
+                            to: CGPoint(x: rightCardLeftX - 4, y: botBranchY),
+                            active: false
+                        )
+                    }
+
+                    schematicNode(
+                        icon: "terminal",
+                        label: leftNodeLabel,
+                        dotTint: PulsePalette.sky,
+                        x: node0X,
+                        iconCenterY: midY
+                    )
+
+                    schematicNode(
+                        icon: model.isGlobalFocus ? "globe" : "arrow.triangle.branch",
+                        label: middleNodeLabel,
+                        dotTint: PulsePalette.emerald,
+                        x: node1X,
+                        iconCenterY: midY
+                    )
+
+                    branchCard(
+                        icon: model.isGlobalFocus ? "globe" : "folder.fill",
+                        title: activeBranchTitle,
+                        status: activeBranchStatus,
+                        active: true,
+                        width: rightCardWidth
+                    )
+                    .position(x: rightCardCenterX, y: topBranchY)
+
+                    branchCard(
+                        icon: "folder",
+                        title: dormantBranchTitle,
+                        status: dormantBranchStatus,
+                        active: false,
+                        width: rightCardWidth
+                    )
+                    .position(x: rightCardCenterX, y: botBranchY)
+
+                    Text(schematicCaption)
+                        .font(VigilSettingsTypography.captionMedium)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 16)
+                        .frame(width: w)
+                        .position(x: w / 2.0, y: 124)
+                }
+            }
+            .animation(
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
+                value: model
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func schematicNode(
+        icon: String,
+        label: String,
+        dotTint: Color,
+        x: CGFloat,
+        iconCenterY: CGFloat
+    ) -> some View {
+        ZStack(alignment: .topTrailing) {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.white.opacity(0.055))
+                .frame(width: 36, height: 36)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1.0)
+                )
+                .overlay {
+                    Image(systemName: icon)
+                        .font(VigilSettingsTypography.cardTitle)
+                        .foregroundStyle(Color.white.opacity(0.88))
+                }
+
+            Circle()
+                .fill(dotTint)
+                .frame(width: 5, height: 5)
+                .padding(4.5)
+        }
+        .frame(width: 36, height: 36)
+        .position(x: x, y: iconCenterY)
+
+        Text(label)
+            .font(VigilSettingsTypography.captionMedium)
+            .foregroundStyle(Color.white.opacity(0.84))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: 112)
+            .position(x: x, y: iconCenterY + 29)
+    }
+
+    private func branchCard(
+        icon: String,
+        title: String,
+        status: String,
+        active: Bool,
+        width: CGFloat
+    ) -> some View {
+        HStack(alignment: .center, spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(active ? PulsePalette.emerald : Color.white.opacity(0.38))
+
+            Text(title)
+                .font(VigilSettingsTypography.captionMedium)
+                .monospacedDigit()
+                .foregroundStyle(Color.white.opacity(active ? 0.90 : 0.46))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 4) {
+                if active {
+                    Circle()
+                        .fill(PulsePalette.emerald)
+                        .frame(width: 4.5, height: 4.5)
+                }
+                Text(status)
+                    .font(active ? VigilSettingsTypography.captionStrong : VigilSettingsTypography.caption)
+                    .foregroundStyle(active ? PulsePalette.emerald : Color.white.opacity(0.42))
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 11)
+        .frame(width: width, height: 34)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(active ? PulsePalette.emerald.opacity(0.085) : Color.white.opacity(0.024))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .stroke(
+                            active ? PulsePalette.emerald.opacity(0.34) : Color.white.opacity(0.13),
+                            style: StrokeStyle(
+                                lineWidth: 1.0,
+                                dash: active ? [] : [3.5, 3.0]
+                            )
+                        )
+                )
+        )
+    }
+
+    private func drawHorizontalLink(
+        in context: inout GraphicsContext,
+        fromX: CGFloat,
+        toX: CGFloat,
+        y: CGFloat
+    ) {
+        guard toX > fromX else { return }
+        var line = Path()
+        line.move(to: CGPoint(x: fromX, y: y))
+        line.addLine(to: CGPoint(x: toX, y: y))
+        context.stroke(
+            line,
+            with: .color(PulsePalette.emerald.opacity(0.65)),
+            style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+        )
+    }
+
+    private func drawBranchCurve(
+        in context: inout GraphicsContext,
+        from start: CGPoint,
+        to end: CGPoint,
+        active: Bool
+    ) {
+        guard end.x > start.x else { return }
+        let midX = start.x + (end.x - start.x) * 0.5
+        var curve = Path()
+        curve.move(to: start)
+        curve.addCurve(
+            to: end,
+            control1: CGPoint(x: midX, y: start.y),
+            control2: CGPoint(x: midX, y: end.y)
+        )
+
+        if active {
+            context.stroke(
+                curve,
+                with: .color(PulsePalette.emerald.opacity(0.75)),
+                style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
+            )
+            let dotRect = CGRect(x: end.x - 2.5, y: end.y - 2.5, width: 5, height: 5)
+            context.fill(Path(ellipseIn: dotRect), with: .color(PulsePalette.emerald))
+        } else {
+            context.stroke(
+                curve,
+                with: .color(Color.white.opacity(0.22)),
                 style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [4, 3.5])
             )
         }

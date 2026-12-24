@@ -752,6 +752,8 @@ struct DeliveryReceiptStrip: View {
     var handoffSummary: String? = nil
     var lineDelta: (added: Int, removed: Int)? = nil
     var changedFileCount: Int = 1
+    var isNonCodeOnly: Bool = false
+    var isConfigOnly: Bool = false
     var isDiffActive: Bool = false
     var onToggleDiff: (() -> Void)? = nil
     var onCopyFollowUp: (String) -> Void
@@ -773,6 +775,13 @@ struct DeliveryReceiptStrip: View {
     var onOpenRollbackOptions: (() -> Void)? = nil
     var onRollbackToAnchor: ((FlightAnchorEntry, Bool) -> Void)? = nil
     var onPreviewAnchorDiff: ((FlightAnchorEntry) -> Void)? = nil
+    var onConfirmingRollbackChange: ((Bool) -> Void)? = nil
+    var incompletePlanHeadline: String? = nil
+    var incompletePlanDetail: String? = nil
+    var incompletePlanFollowUpPrompt: String? = nil
+    var incompletePlanHasFailed: Bool = false
+    var incompletePlanIsGateViolated: Bool = false
+    var onWaiveChecklist: (() -> Void)? = nil
     var embeddedInHeader: Bool = false
     var headerDurationText: String? = nil
     var headerTrailingView: AnyView? = nil
@@ -787,6 +796,8 @@ struct DeliveryReceiptStrip: View {
         handoffSummary: String? = nil,
         lineDelta: (added: Int, removed: Int)? = nil,
         changedFileCount: Int = 1,
+        isNonCodeOnly: Bool = false,
+        isConfigOnly: Bool = false,
         isDiffActive: Bool = false,
         onToggleDiff: (() -> Void)? = nil,
         onCopyFollowUp: @escaping (String) -> Void,
@@ -808,6 +819,13 @@ struct DeliveryReceiptStrip: View {
         onOpenRollbackOptions: (() -> Void)? = nil,
         onRollbackToAnchor: ((FlightAnchorEntry, Bool) -> Void)? = nil,
         onPreviewAnchorDiff: ((FlightAnchorEntry) -> Void)? = nil,
+        onConfirmingRollbackChange: ((Bool) -> Void)? = nil,
+        incompletePlanHeadline: String? = nil,
+        incompletePlanDetail: String? = nil,
+        incompletePlanFollowUpPrompt: String? = nil,
+        incompletePlanHasFailed: Bool = false,
+        incompletePlanIsGateViolated: Bool = false,
+        onWaiveChecklist: (() -> Void)? = nil,
         embeddedInHeader: Bool = false,
         headerDurationText: String? = nil,
         headerTrailingView: AnyView? = nil
@@ -816,6 +834,8 @@ struct DeliveryReceiptStrip: View {
         self.handoffSummary = handoffSummary
         self.lineDelta = lineDelta
         self.changedFileCount = changedFileCount
+        self.isNonCodeOnly = isNonCodeOnly
+        self.isConfigOnly = isConfigOnly
         self.isDiffActive = isDiffActive
         self.onToggleDiff = onToggleDiff
         self.onCopyFollowUp = onCopyFollowUp
@@ -837,12 +857,46 @@ struct DeliveryReceiptStrip: View {
         self.onOpenRollbackOptions = onOpenRollbackOptions
         self.onRollbackToAnchor = onRollbackToAnchor
         self.onPreviewAnchorDiff = onPreviewAnchorDiff
+        self.onConfirmingRollbackChange = onConfirmingRollbackChange
+        self.incompletePlanHeadline = incompletePlanHeadline
+        self.incompletePlanDetail = incompletePlanDetail
+        self.incompletePlanFollowUpPrompt = incompletePlanFollowUpPrompt
+        self.incompletePlanHasFailed = incompletePlanHasFailed
+        self.incompletePlanIsGateViolated = incompletePlanIsGateViolated
+        self.onWaiveChecklist = onWaiveChecklist
         self.embeddedInHeader = embeddedInHeader
         self.headerDurationText = headerDurationText
         self.headerTrailingView = headerTrailingView
     }
 
+    private var trimmedIncompletePlanHeadline: String? {
+        guard let raw = incompletePlanHeadline?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var trimmedIncompletePlanDetail: String? {
+        guard let raw = incompletePlanDetail?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    private var hasIncompletePlan: Bool {
+        trimmedIncompletePlanHeadline != nil
+    }
+
+    private var hasHigherPriorityDeliveryWarning: Bool {
+        receipt?.isFailingExit == true
+            || receipt?.isUnverifiedMutation == true
+            || receipt?.hasUncoveredStacks == true
+            || hasHighSilentRisk
+            || hasSubstantiveSilentRisk
+    }
+
     private var isGentleWarn: Bool {
+        if hasIncompletePlan && !incompletePlanHasFailed && !incompletePlanIsGateViolated && !hasHigherPriorityDeliveryWarning {
+            return true
+        }
         guard let receipt else { return false }
         return !receipt.isFailingExit && !receipt.isVerifiedPass && !hasHighSilentRisk
             && (receipt.isUnverifiedMutation || receipt.hasUncoveredStacks)
@@ -855,6 +909,7 @@ struct DeliveryReceiptStrip: View {
             || hasSilentRisk
             || hasHighSilentRisk
             || hasSubstantiveSilentRisk
+            || hasIncompletePlan
     }
 
     private var canUndoRollback: Bool {
@@ -920,12 +975,15 @@ struct DeliveryReceiptStrip: View {
     }
 
     private var tint: Color {
-        if receipt?.isFailingExit == true || hasHighSilentRisk {
+        if receipt?.isFailingExit == true
+            || hasHighSilentRisk
+            || (hasIncompletePlan && incompletePlanHasFailed) {
             return PulsePalette.coral
         }
         if receipt?.isUnverifiedMutation == true
             || receipt?.hasUncoveredStacks == true
-            || hasSubstantiveSilentRisk {
+            || hasSubstantiveSilentRisk
+            || hasIncompletePlan {
             return PulsePalette.warn
         }
         if receipt?.isVerifiedPass == true {
@@ -953,23 +1011,101 @@ struct DeliveryReceiptStrip: View {
         return "info.circle.fill"
     }
 
+    private var effectiveIsNonCodeOnly: Bool {
+        isNonCodeOnly || receipt?.isNonCodeOnlyMutation == true
+    }
+
     private var summaryText: String {
+        if !hasHigherPriorityDeliveryWarning, let planHeadline = trimmedIncompletePlanHeadline {
+            return planHeadline
+        }
+        return Self.formatSummaryText(
+            receipt: receipt,
+            checkpoint: checkpoint,
+            changedFileCount: changedFileCount,
+            isNonCodeOnly: effectiveIsNonCodeOnly,
+            isConfigOnly: isConfigOnly,
+            embeddedInHeader: embeddedInHeader
+        )
+    }
+
+    static func formatSummaryText(
+        receipt: DeliveryReceipt?,
+        checkpoint: WaveCheckpointInfo? = nil,
+        changedFileCount: Int = 1,
+        isNonCodeOnly: Bool = false,
+        isConfigOnly: Bool = false,
+        embeddedInHeader: Bool = false
+    ) -> String {
+        let effectiveNonCodeOnly = isNonCodeOnly || receipt?.isNonCodeOnlyMutation == true
         if let receipt {
             let trimmed = receipt.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return Self.compactReceiptSummary(trimmed, forEmbeddedHeader: embeddedInHeader)
+            if effectiveNonCodeOnly {
+                if !trimmed.isEmpty {
+                    return Self.compactReceiptSummary(trimmed, forEmbeddedHeader: embeddedInHeader)
+                }
+                let count = max(1, receipt.mutatedNonCodeFiles ?? changedFileCount)
+                return "已更新 \(count) 数据/配置文件 · 无需编译验证"
             }
+            if !trimmed.isEmpty {
+                let compacted = Self.compactReceiptSummary(trimmed, forEmbeddedHeader: embeddedInHeader)
+                return Self.appendMixedNonCodeAnnotationIfNeeded(compacted, receipt: receipt)
+            }
+            if receipt.mutatedSourceFiles > 0,
+               let nonCode = receipt.mutatedNonCodeFiles,
+               nonCode > 0 {
+                return "改 \(receipt.mutatedSourceFiles) 源码（另改 \(nonCode) 数据/文档）"
+            }
+        }
+        if effectiveNonCodeOnly {
+            let count = max(1, changedFileCount)
+            return "已更新 \(count) 数据/配置文件 · 无需编译验证"
+        }
+        if isConfigOnly {
+            let count = max(1, changedFileCount)
+            return "已完成本轮配置与文件改动（\(count) 文件）"
         }
         if let checkpoint {
             if checkpoint.status == .rolledBack {
                 let actionSummary = checkpoint.lastActionSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return actionSummary.isEmpty ? "已撤销本轮代码改动" : actionSummary
+                return actionSummary.isEmpty ? "已撤销本轮改动" : actionSummary
             }
             if checkpoint.rollbackFileCount > 0 {
                 return "本轮改动 \(checkpoint.rollbackFileCount) 个文件"
             }
         }
-        return "已完成本轮代码改动"
+        return "已完成本轮改动"
+    }
+
+    /// 混合改动波次账目守恒：当同时改动源码与数据/文档但摘要未写明非源码数量时，补充附属标注。
+    private static func appendMixedNonCodeAnnotationIfNeeded(
+        _ text: String,
+        receipt: DeliveryReceipt
+    ) -> String {
+        let sourceCount = receipt.mutatedSourceFiles
+        guard sourceCount > 0,
+              let nonCodeCount = receipt.mutatedNonCodeFiles,
+              nonCodeCount > 0 else {
+            return text
+        }
+        if text.contains("数据/文档") || text.contains("非源码") || text.contains("另改") {
+            return text
+        }
+        let annotation = "（另改 \(nonCodeCount) 数据/文档）"
+        let prefixCandidates = [
+            "改 \(sourceCount) 源码",
+            "改 \(sourceCount) 个文件",
+            "改 \(sourceCount) 文件",
+        ]
+        for candidate in prefixCandidates {
+            if let range = text.range(of: candidate) {
+                return text.replacingCharacters(in: range, with: "改 \(sourceCount) 源码\(annotation)")
+            }
+        }
+        if let sepRange = text.range(of: " · ") {
+            return text.replacingCharacters(in: sepRange, with: "\(annotation) · ")
+        }
+        return "\(text)\(annotation)"
     }
 
     private var fullSummaryHelpText: String? {
@@ -1028,11 +1164,19 @@ struct DeliveryReceiptStrip: View {
     }
 
     private var followUpPrompt: String? {
-        guard let receipt,
-              receipt.isUnverifiedMutation || receipt.isFailingExit || receipt.hasUncoveredStacks else { return nil }
-        guard let prompt = receipt.followUpPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !prompt.isEmpty else { return nil }
-        return prompt
+        if !(effectiveIsNonCodeOnly && !hasHighSilentRisk && !hasSubstantiveSilentRisk),
+           let receipt,
+           receipt.isUnverifiedMutation || receipt.isFailingExit || receipt.hasUncoveredStacks,
+           let prompt = receipt.followUpPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !prompt.isEmpty {
+            return prompt
+        }
+        if hasIncompletePlan,
+           let planPrompt = incompletePlanFollowUpPrompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !planPrompt.isEmpty {
+            return planPrompt
+        }
+        return nil
     }
 
     private var trimmedHandoff: String? {
@@ -1055,8 +1199,8 @@ struct DeliveryReceiptStrip: View {
         onToggleDiff != nil
             || canRiskFix
             || followUpPrompt != nil
+            || (hasIncompletePlan && onWaiveChecklist != nil)
             || (trimmedHandoff != nil && onCopyHandoff != nil)
-            || onAcknowledge != nil
             || canRollback
             || canUndoRollback
     }
@@ -1125,12 +1269,18 @@ struct DeliveryReceiptStrip: View {
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(tint)
         case .fileDiff:
-            VigilFileDiffIcon(size: 12.5, color: PulsePalette.bodyText)
+            VigilFileDiffIcon(
+                size: 12.5,
+                color: effectiveIsNonCodeOnly ? PulsePalette.secondaryText : PulsePalette.bodyText
+            )
         }
     }
 
     @ViewBuilder
     private func summaryRow(singleLine: Bool, includeDelta: Bool = true) -> some View {
+        let textColor = (effectiveIsNonCodeOnly && !isRiskyDelivery)
+            ? PulsePalette.secondaryText
+            : Color.white.opacity(singleLine ? 0.88 : 0.86)
         HStack(alignment: singleLine ? .center : .top, spacing: 6) {
             summaryLeadingGlyph
                 .padding(.top, singleLine ? 0 : 2)
@@ -1139,7 +1289,7 @@ struct DeliveryReceiptStrip: View {
                 Text(summaryText)
                     .font(NotchTypography.rowPrimary)
                     .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.88))
+                    .foregroundStyle(textColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: includeDelta, vertical: true)
@@ -1153,7 +1303,7 @@ struct DeliveryReceiptStrip: View {
                         .font(NotchTypography.rowPrimary)
                         .monospacedDigit()
                         .lineSpacing(2)
-                        .foregroundStyle(Color.white.opacity(0.86))
+                        .foregroundStyle(textColor)
                         .lineLimit(2)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1205,24 +1355,35 @@ struct DeliveryReceiptStrip: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Group {
-                    if hasAnyActionButton {
-                        HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if hasAnyActionButton {
+                            HStack(alignment: .center, spacing: 10) {
+                                ViewThatFits(in: .horizontal) {
+                                    summaryRow(singleLine: true, includeDelta: true)
+                                    summaryRow(singleLine: false, includeDelta: true)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                HStack(alignment: .center, spacing: 6) {
+                                    actionButtonsRow
+                                }
+                                .fixedSize()
+                                .layoutPriority(1)
+                            }
+                        } else {
                             ViewThatFits(in: .horizontal) {
                                 summaryRow(singleLine: true, includeDelta: true)
                                 summaryRow(singleLine: false, includeDelta: true)
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                            HStack(alignment: .center, spacing: 6) {
-                                actionButtonsRow
-                            }
-                            .fixedSize()
-                            .layoutPriority(1)
                         }
-                    } else {
-                        ViewThatFits(in: .horizontal) {
-                            summaryRow(singleLine: true, includeDelta: true)
-                            summaryRow(singleLine: false, includeDelta: true)
+
+                        if !hasHigherPriorityDeliveryWarning, let detail = trimmedIncompletePlanDetail {
+                            Text(detail)
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .padding(.leading, 16)
                         }
                     }
                 }
@@ -1285,19 +1446,24 @@ struct DeliveryReceiptStrip: View {
 
     @ViewBuilder
     private var actionButtonsRow: some View {
-        let hasToggleDiff = onToggleDiff != nil
-        let hasRiskFix = canRiskFix
-        // 严禁把「复制修复指令」与「复制追问」并排成两个彩色按钮：有隐患修复入口时收口为单一主操作。
-        let showSeparateFollowUp = !hasRiskFix && followUpPrompt != nil
-        let hasHandoff = trimmedHandoff != nil && onCopyHandoff != nil
-        let hasCheckpointAction = canRollback || canUndoRollback
-        let showAcknowledge = onAcknowledge != nil
-            && ((hasToggleDiff ? 1 : 0) + (hasRiskFix ? 1 : 0) + (showSeparateFollowUp ? 1 : 0) + (hasHandoff ? 1 : 0) + (hasCheckpointAction ? 1 : 0) < 4)
-
         if let label = trimmedRiskFixLabel, let onRiskFix {
             riskFixButton(label: label, action: onRiskFix)
         } else if let prompt = followUpPrompt {
             followUpCopyButton(prompt)
+        }
+        if hasIncompletePlan, let onWaiveChecklist {
+            ReceiptGhostActionButton(
+                icon: nil,
+                iconSize: 9,
+                title: "忽略提醒",
+                foreground: PulsePalette.secondaryText,
+                hoverForeground: PulsePalette.primaryText,
+                defaultFill: Color.clear,
+                hoverFill: PulsePalette.silkSubFillHover,
+                strokeColor: nil,
+                helpText: "忽略这些未完项提醒，消除提示且后续停机不再打回",
+                action: onWaiveChecklist
+            )
         }
         if let onToggleDiff {
             diffToggleButton(action: onToggleDiff)
@@ -1309,9 +1475,6 @@ struct DeliveryReceiptStrip: View {
             undoRollbackButton()
         } else if canRollback {
             rollbackButton()
-        }
-        if showAcknowledge, let onAcknowledge {
-            acknowledgeButton(action: onAcknowledge)
         }
     }
 
@@ -1348,7 +1511,7 @@ struct DeliveryReceiptStrip: View {
         return ReceiptGhostActionButton(
             icon: nil,
             iconSize: 9,
-            title: "撤销",
+            title: "撤销改动…",
             foreground: foreground,
             hoverForeground: hoverForeground,
             defaultFill: defaultFill,
@@ -1360,6 +1523,7 @@ struct DeliveryReceiptStrip: View {
         ) {
             let nextConfirming = !isConfirmingRollback
             isConfirmingRollback = nextConfirming
+            onConfirmingRollbackChange?(nextConfirming)
             if nextConfirming {
                 selectedRollbackAnchorId = nil
                 onOpenRollbackOptions?()
@@ -1525,6 +1689,7 @@ struct DeliveryReceiptStrip: View {
 
                 Button {
                     isConfirmingRollback = false
+                    onConfirmingRollbackChange?(false)
                 } label: {
                     Text("取消")
                         .font(NotchTypography.rowSecondary)
@@ -1549,6 +1714,7 @@ struct DeliveryReceiptStrip: View {
                 if let anchor = selectedAnchor {
                     Button {
                         isConfirmingRollback = false
+                        onConfirmingRollbackChange?(false)
                         onRollbackToAnchor?(anchor, true)
                     } label: {
                         Text("撤回并复制接力")
@@ -1574,6 +1740,7 @@ struct DeliveryReceiptStrip: View {
 
                 Button {
                     isConfirmingRollback = false
+                    onConfirmingRollbackChange?(false)
                     if let anchor = selectedAnchor {
                         onRollbackToAnchor?(anchor, false)
                     } else {
@@ -1693,21 +1860,6 @@ struct DeliveryReceiptStrip: View {
         ) {
             onCopyFollowUp(prompt)
         }
-    }
-
-    private func acknowledgeButton(action: @escaping () -> Void) -> some View {
-        ReceiptGhostActionButton(
-            icon: "checkmark",
-            iconSize: 9,
-            title: "已阅",
-            foreground: PulsePalette.emerald.opacity(0.92),
-            hoverForeground: PulsePalette.emerald,
-            defaultFill: .clear,
-            hoverFill: PulsePalette.emerald.opacity(0.14),
-            strokeColor: nil,
-            helpText: "确认本轮交付并收起抽屉",
-            action: action
-        )
     }
 }
 
@@ -2202,23 +2354,34 @@ struct LiveElapsedText: View {
     /// 传入整波开始时间时，当总耗时 > 60s 且与本步耗时差值 ≥ 10s，自动切换为「本步 XXs」。
     var waveStartedAtMs: Double? = nil
     var isPaused: Bool = false
+    var font: Font = NotchTypography.rowSecondaryMono
+    var useClockFormat: Bool = false
 
     @Environment(PulseStore.self) private var store: PulseStore?
 
     var body: some View {
         let effectivelyPaused = isPaused || !(store?.visualExpanded ?? true)
-        TimelineView(.animation(minimumInterval: 1.0, paused: effectivelyPaused)) { context in
-            let nowSeconds = context.date.timeIntervalSince1970
-            let elapsed = max(0, nowSeconds - startedAtMs / 1000.0)
-            let stuck = elapsed > stuckThresholdSeconds
-            let effectivePrefix = resolvedPrefix(stepElapsed: elapsed, nowSeconds: nowSeconds)
-            Text("\(effectivePrefix)\(compactDurationText(elapsed))")
-                .font(NotchTypography.rowSecondaryMono)
-                .monospacedDigit()
-                .foregroundStyle(stuck ? PulsePalette.warn : tint)
-                .lineLimit(1)
-                .fixedSize()
+        if effectivelyPaused {
+            elapsedLabel(at: Date())
+        } else {
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                elapsedLabel(at: context.date)
+            }
         }
+    }
+
+    private func elapsedLabel(at date: Date) -> some View {
+        let nowSeconds = date.timeIntervalSince1970
+        let elapsed = max(0, nowSeconds - startedAtMs / 1000.0)
+        let stuck = elapsed > stuckThresholdSeconds
+        let effectivePrefix = resolvedPrefix(stepElapsed: elapsed, nowSeconds: nowSeconds)
+        let durationText = useClockFormat ? clockDurationText(elapsed) : compactDurationText(elapsed)
+        return Text("\(effectivePrefix)\(durationText)")
+            .font(font)
+            .monospacedDigit()
+            .foregroundStyle(stuck ? PulsePalette.warn : tint)
+            .lineLimit(1)
+            .fixedSize()
     }
 
     private func resolvedPrefix(stepElapsed: Double, nowSeconds: Double) -> String {
@@ -2261,6 +2424,18 @@ func compactDurationText(_ seconds: Double) -> String {
     if total < 60 { return "\(total)s" }
     if total < 3600 { return "\(total / 60)m \(total % 60)s" }
     return "\(total / 3600)h \((total % 3600) / 60)m"
+}
+
+/// Scheme A 统一时钟格式：`0:01` / `0:43` / `3:35` / `1:03:12`（专配 SF Pro `.monospacedDigit()`）。
+func clockDurationText(_ seconds: Double) -> String {
+    let total = Int(max(0, seconds).rounded())
+    if total >= 3600 {
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        let s = total % 60
+        return String(format: "%d:%02d:%02d", h, m, s)
+    }
+    return String(format: "%d:%02d", total / 60, total % 60)
 }
 
 func singleLinePrompt(_ text: String) -> String {

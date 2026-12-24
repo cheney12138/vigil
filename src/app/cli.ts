@@ -1887,6 +1887,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     runtimeStateStore,
     hygieneSnoozeStore,
     ...llmConfigHandlers,
+    resolveBtwEndpoint: () => llmConfigManager.resolveActiveBtwEndpoint(),
     enableCodexAppServer: options.codex,
     codexRoot,
     ...(options.antigravityRoot === undefined ? {} : { antigravityRoot: options.antigravityRoot }),
@@ -3238,6 +3239,7 @@ export function runImmuneStatusCommand(options: {
     shadow_loop_breaker: '死循环自动止血',
     shadow_unverified_stop: '改码零验真温和打回',
     shadow_evidence_tamper: '毁证据 / 失控爆改熔断',
+    shadow_checklist_incomplete: '清单完备性闸门（防漏任务）',
   };
   const statsByRule = new Map(summary.rules.map((rule) => [rule.ruleId, rule]));
   const lines: string[] = [

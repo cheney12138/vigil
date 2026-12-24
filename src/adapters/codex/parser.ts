@@ -781,6 +781,7 @@ export class CodexRolloutParser {
               parentId: this.previousFactId,
               ts,
               steps,
+              sourceTool: 'plan_update',
             };
             pushFact(planFact);
           }
@@ -955,6 +956,7 @@ export class CodexRolloutParser {
                 parentId: this.previousFactId,
                 ts,
                 steps,
+                sourceTool: 'update_plan',
               };
               pushFact(planFact);
             }

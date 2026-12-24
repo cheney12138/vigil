@@ -123,6 +123,7 @@ export interface PersistedCommandGuardSummary {
   readonly action: 'deny' | 'confirm' | 'allow';
   readonly reason: string;
   readonly enabled: boolean;
+  readonly excludeProjects?: readonly string[];
   readonly hitCount: number;
 }
 
@@ -143,6 +144,7 @@ export interface PersistedCodeRuleSummary {
   readonly enabled: boolean;
   readonly source?: 'manual' | 'smartflow';
   readonly assetId?: string;
+  readonly excludeProjects?: readonly string[];
   readonly hitCount: number;
 }
 
@@ -160,6 +162,7 @@ export interface PersistedDeliveryContractSummary {
   readonly enabled: boolean;
   readonly source?: 'manual' | 'smartflow';
   readonly assetId?: string;
+  readonly excludeProjects?: readonly string[];
   readonly hitCount: number;
 }
 

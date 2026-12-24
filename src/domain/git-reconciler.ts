@@ -1,11 +1,9 @@
 import { isNoiseFilePath } from './code-change-analyzer.js';
 import { buildWaveHandoffSummary } from './conflict-and-handoff.js';
-import {
-  buildCrossStackUncoveredReceipt,
-  detectFileTechStack,
-  isExemptDocOrConfigPath,
-} from './quality-guard.js';
+import { classifyFilePath } from './file-classifier.js';
+import { buildCrossStackUncoveredReceipt } from './quality-guard.js';
 import type {
+  DeliveryVerificationScope,
   FileChangeSummary,
   GitFileDelta,
   TechStack,
@@ -18,6 +16,441 @@ import type {
 // ============================================================================
 // Pure Git Ground-Truth Reconciler (0-Token, Zero Node I/O, Deterministic)
 // ============================================================================
+
+export interface CommandRepoReference {
+  readonly repoDir: string;
+  readonly hasWriteCommand: boolean;
+}
+
+export interface ReconcileWaveGitOptions {
+  readonly externalRepoRoot?: string;
+  readonly hasWriteCommandInRepo?: boolean;
+  readonly commandMentionedBasenames?: ReadonlySet<string>;
+}
+
+const MAX_COMMAND_REFERENCED_REPOS = 8;
+const MAX_POST_RESTART_EXTERNAL_DIRTY_FILES = 20;
+
+const EXCLUDED_REPO_PREFIXES: readonly string[] = [
+  '/tmp',
+  '/var',
+  '/dev',
+  '/etc',
+  '/usr',
+  '/System',
+  '/Library',
+];
+
+const INTERNAL_DOTDIR_SEGMENT_RE = /(?:^|\/)\.(?:agentpulse|claude|codex)(?:\/|$)/u;
+
+const SHELL_MUTATION_CMD_RE =
+  /(?:^|[\s|&(])(?:python3?|node|ruby)\b|\bperl\s+(?:-[^\s]*i|--in-place)\b|\bsed\s+(?:-[^\s]*i|--in-place)\b|\btee\s+|\bapply_patch\b|\bpatch\s+|\b(?:cp|mv|rm)\s+|\bgit\s+(?:-[^\s]+\s+)*(?:add|commit|rm|mv|apply|cherry-pick|merge|rebase)\b/u;
+
+const GIT_WRITE_SUBCOMMAND_RE =
+  /^(?:add|commit|rm|mv|apply|cherry-pick|merge|rebase)\b/u;
+
+const COMMAND_BASENAME_RE =
+  /[\w.-]+\.(?:java|kt|ts|tsx|js|jsx|mjs|cjs|swift|py|go|rs|rb|php|cs|c|cc|cpp|h|hpp|json|yaml|yml|toml|xml|md|css|scss|less|html|svg|sql|sh|proto|thrift)\b/giu;
+
+function normalizeAbsDir(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  const norm = trimmed
+    .replace(/\\/gu, '/')
+    .replace(/\/+/gu, '/')
+    .replace(/\/+$/u, '');
+  if (norm.length === 0) {
+    return '/';
+  }
+  return norm;
+}
+
+function isValidExternalRepoDir(rawDir: string): string | undefined {
+  const norm = normalizeAbsDir(rawDir);
+  if (!norm.startsWith('/') || norm === '/') {
+    return undefined;
+  }
+  if (/[$`*?\r\n\0]/u.test(norm)) {
+    return undefined;
+  }
+  for (const prefix of EXCLUDED_REPO_PREFIXES) {
+    if (norm === prefix || norm.startsWith(`${prefix}/`)) {
+      return undefined;
+    }
+  }
+  if (INTERNAL_DOTDIR_SEGMENT_RE.test(norm)) {
+    return undefined;
+  }
+  return norm;
+}
+
+function unquoteShellToken(rawToken: string): string {
+  const trimmed = rawToken.trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if (first === "'" && last === "'") {
+      return trimmed.slice(1, -1);
+    }
+    if (first === '"' && last === '"') {
+      return trimmed.slice(1, -1).replace(/\\(["\\$`])/gu, '$1');
+    }
+  }
+  return trimmed.replace(/\\([ ])/gu, '$1');
+}
+
+function readShellTokenAt(input: string, startIndex: number): { value: string; nextIndex: number } | undefined {
+  let i = startIndex;
+  while (i < input.length && (input[i] === ' ' || input[i] === '\t')) {
+    i += 1;
+  }
+  if (i >= input.length) {
+    return undefined;
+  }
+  const quote = input[i];
+  if (quote === "'" || quote === '"') {
+    i += 1;
+    let buf = '';
+    while (i < input.length) {
+      const ch = input[i]!;
+      if (quote === '"' && ch === '\\' && i + 1 < input.length) {
+        buf += ch + input[i + 1]!;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        return { value: unquoteShellToken(`${quote}${buf}${quote}`), nextIndex: i + 1 };
+      }
+      buf += ch;
+      i += 1;
+    }
+    return undefined;
+  }
+  let buf = '';
+  while (i < input.length) {
+    const ch = input[i]!;
+    if (ch === '\\' && i + 1 < input.length) {
+      buf += ch + input[i + 1]!;
+      i += 2;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === ';' || ch === '&' || ch === '|' || ch === '\n' || ch === '\r') {
+      break;
+    }
+    buf += ch;
+    i += 1;
+  }
+  if (buf.length === 0) {
+    return undefined;
+  }
+  return { value: unquoteShellToken(buf), nextIndex: i };
+}
+
+function collectHeredocDelimiters(line: string): string[] {
+  const delimiters: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === '\\' && !inSingle && i + 1 < line.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) {
+      continue;
+    }
+    if (ch === '<' && line[i + 1] === '<' && line[i + 2] !== '<') {
+      let pos = i + 2;
+      if (line[pos] === '-') {
+        pos += 1;
+      }
+      const token = readShellTokenAt(line, pos);
+      if (token !== undefined && token.value.length > 0) {
+        delimiters.push(token.value);
+        i = token.nextIndex - 1;
+      }
+    }
+  }
+  return delimiters;
+}
+
+function splitShellLineIntoSegments(line: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === '\\' && !inSingle && i + 1 < line.length) {
+      current += ch + line[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      current += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === ';') {
+        const trimmed = current.trim();
+        if (trimmed.length > 0) {
+          segments.push(trimmed);
+        }
+        current = '';
+        continue;
+      }
+      if ((ch === '&' && line[i + 1] === '&') || (ch === '|' && line[i + 1] === '|')) {
+        const trimmed = current.trim();
+        if (trimmed.length > 0) {
+          segments.push(trimmed);
+        }
+        current = '';
+        i += 1;
+        continue;
+      }
+    }
+    current += ch;
+  }
+  const tail = current.trim();
+  if (tail.length > 0) {
+    segments.push(tail);
+  }
+  return segments;
+}
+
+function splitCommandIntoSegments(command: string): string[] {
+  const lines = command.split(/\r?\n/u);
+  const segments: string[] = [];
+  const pendingHeredocs: string[] = [];
+  for (const line of lines) {
+    if (pendingHeredocs.length > 0) {
+      const targetDelim = pendingHeredocs[0]!;
+      const trimmed = line.trim();
+      if (trimmed === targetDelim) {
+        pendingHeredocs.shift();
+      } else if (
+        trimmed.startsWith(`${targetDelim} &&`) ||
+        trimmed.startsWith(`${targetDelim} ||`) ||
+        trimmed.startsWith(`${targetDelim};`)
+      ) {
+        pendingHeredocs.shift();
+        const rest = trimmed.slice(targetDelim.length).trim();
+        if (rest.length > 0) {
+          segments.push(...splitShellLineIntoSegments(rest));
+        }
+      }
+      continue;
+    }
+    const delims = collectHeredocDelimiters(line);
+    if (delims.length > 0) {
+      pendingHeredocs.push(...delims);
+    }
+    segments.push(...splitShellLineIntoSegments(line));
+  }
+  return segments;
+}
+
+function hasUnquotedFileRedirect(segment: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (ch === '\\' && !inSingle && i + 1 < segment.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) {
+      continue;
+    }
+    if (ch !== '>') {
+      continue;
+    }
+    const prev = i > 0 ? segment[i - 1] : '';
+    const next = i + 1 < segment.length ? segment[i + 1] : '';
+    // Ignore arrows, comparisons, fd duplications (2>&1), and <>
+    if (prev === '-' || prev === '=' || prev === '<' || next === '=' || next === '&') {
+      continue;
+    }
+    let pos = i + 1;
+    if (segment[pos] === '>') {
+      pos += 1;
+    }
+    const target = readShellTokenAt(segment, pos);
+    if (target === undefined) {
+      continue;
+    }
+    if (target.value === '/dev/null' || target.value.startsWith('&')) {
+      i = target.nextIndex - 1;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function segmentHasWriteCommand(segment: string): boolean {
+  // Strip quoted strings before testing command mutation keywords so echo "python3" doesn't false-trigger.
+  let unquoted = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (ch === '\\' && !inSingle && i + 1 < segment.length) {
+      unquoted += '  ';
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      unquoted += ' ';
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      unquoted += ' ';
+      continue;
+    }
+    unquoted += inSingle || inDouble ? ' ' : ch;
+  }
+  return SHELL_MUTATION_CMD_RE.test(unquoted) || hasUnquotedFileRedirect(segment);
+}
+
+function extractCdTarget(segment: string): string | undefined {
+  const match = /^\s*cd(?:\s+(?:-[PL]|--))*\s+/u.exec(segment);
+  if (match === null) {
+    return undefined;
+  }
+  const token = readShellTokenAt(segment, match[0].length);
+  if (token === undefined) {
+    return undefined;
+  }
+  return isValidExternalRepoDir(token.value);
+}
+
+function extractGitDashCTargets(segment: string): Array<{ repoDir: string; isWrite: boolean }> {
+  const results: Array<{ repoDir: string; isWrite: boolean }> = [];
+  const gitRe = /(?:^|[\s|&(])git\s+-C\s+/gu;
+  let match: RegExpExecArray | null;
+  while ((match = gitRe.exec(segment)) !== null) {
+    const token = readShellTokenAt(segment, match.index + match[0].length);
+    if (token === undefined) {
+      continue;
+    }
+    const repoDir = isValidExternalRepoDir(token.value);
+    if (repoDir === undefined) {
+      continue;
+    }
+    const rest = segment.slice(token.nextIndex).trimStart();
+    const isWrite = GIT_WRITE_SUBCOMMAND_RE.test(rest) || segmentHasWriteCommand(rest);
+    results.push({ repoDir, isWrite });
+  }
+  return results;
+}
+
+/**
+ * Extracts local absolute repository paths referenced by shell commands via
+ * `cd <abs_path>` or `git -C <abs_path>`, together with whether any shell
+ * mutation command targeted each repository.
+ */
+export function extractCommandReferencedRepos(
+  commands: readonly string[],
+): CommandRepoReference[] {
+  const byRepo = new Map<string, boolean>();
+  const recordRepo = (repoDir: string, hasWrite: boolean): void => {
+    const prev = byRepo.get(repoDir);
+    if (prev === undefined) {
+      if (byRepo.size >= MAX_COMMAND_REFERENCED_REPOS) {
+        return;
+      }
+      byRepo.set(repoDir, hasWrite);
+    } else if (hasWrite && !prev) {
+      byRepo.set(repoDir, true);
+    }
+  };
+
+  for (const command of commands) {
+    if (command.trim().length === 0) {
+      continue;
+    }
+    const segments = splitCommandIntoSegments(command);
+    let currentCdDir: string | undefined;
+    for (const segment of segments) {
+      const cdDir = extractCdTarget(segment);
+      if (cdDir !== undefined) {
+        currentCdDir = cdDir;
+        recordRepo(cdDir, false);
+        continue;
+      }
+      const gitTargets = extractGitDashCTargets(segment);
+      if (gitTargets.length > 0) {
+        for (const target of gitTargets) {
+          recordRepo(target.repoDir, target.isWrite);
+        }
+        continue;
+      }
+      if (currentCdDir !== undefined && segmentHasWriteCommand(segment)) {
+        recordRepo(currentCdDir, true);
+      }
+    }
+  }
+
+  return [...byRepo.entries()].map(([repoDir, hasWriteCommand]) => ({
+    repoDir,
+    hasWriteCommand,
+  }));
+}
+
+/**
+ * Scans shell commands (including heredoc bodies) for explicit source/doc/asset
+ * basenames (e.g. `DacheEntranceService.java`, `TrainInfoComp.tsx`, `taxi_icon.svg`).
+ */
+export function extractCommandMentionedBasenames(commands: readonly string[]): Set<string> {
+  const names = new Set<string>();
+  for (const command of commands) {
+    if (command.length === 0) {
+      continue;
+    }
+    COMMAND_BASENAME_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = COMMAND_BASENAME_RE.exec(command)) !== null) {
+      const raw = match[0];
+      if (raw.startsWith('..')) {
+        continue;
+      }
+      const dotIdx = raw.lastIndexOf('.');
+      const stem = dotIdx > 0 ? raw.slice(0, dotIdx) : raw;
+      if (!/[A-Za-z0-9_]/u.test(stem)) {
+        continue;
+      }
+      names.add(raw);
+    }
+  }
+  return names;
+}
 
 function normalizeRelPath(rawPath: string, workspaceCwd?: string): string {
   const trimmed = rawPath.trim();
@@ -237,8 +670,17 @@ function matchDeltaForPath(
   latestDeltas: readonly GitFileDelta[],
   byExactPath: ReadonlyMap<string, GitFileDelta>,
   basenameCounts: ReadonlyMap<string, number>,
+  externalRepoRoot?: string,
 ): GitFileDelta | undefined {
-  const rel = normalizeRelPath(rawPath, workspaceCwd);
+  if (externalRepoRoot !== undefined) {
+    const normAbs = normalizeAbsDir(rawPath);
+    const prefix = externalRepoRoot === '/' ? '/' : `${externalRepoRoot}/`;
+    if (!normAbs.startsWith(prefix)) {
+      return undefined;
+    }
+  }
+  const matchRoot = externalRepoRoot ?? workspaceCwd;
+  const rel = normalizeRelPath(rawPath, matchRoot);
   if (rel.length === 0 || rel === '.') {
     return undefined;
   }
@@ -272,8 +714,17 @@ function pathsMatchInWave(
   rightRelPath: string,
   workspaceCwd: string,
   basenameCounts: ReadonlyMap<string, number>,
+  externalRepoRoot?: string,
 ): boolean {
-  const leftRel = normalizeRelPath(leftPath, workspaceCwd);
+  if (externalRepoRoot !== undefined) {
+    const normAbs = normalizeAbsDir(leftPath);
+    const prefix = externalRepoRoot === '/' ? '/' : `${externalRepoRoot}/`;
+    if (!normAbs.startsWith(prefix)) {
+      return false;
+    }
+  }
+  const matchRoot = externalRepoRoot ?? workspaceCwd;
+  const leftRel = normalizeRelPath(leftPath, matchRoot);
   if (leftRel.length === 0 || leftRel === '.') {
     return false;
   }
@@ -291,11 +742,58 @@ function pathsMatchInWave(
   return basenameOf(leftRel) === base && basenameCounts.get(base) === 1;
 }
 
+function collectUncoveredStacksForFiles(
+  filePaths: readonly string[],
+  verifiedStacks: readonly (TechStack | 'all')[],
+): { readonly uncoveredStacks: TechStack[]; readonly uncoveredFiles: string[] } {
+  const uncoveredStacks: TechStack[] = [];
+  const uncoveredFiles: string[] = [];
+  if (verifiedStacks.includes('all')) {
+    return { uncoveredStacks, uncoveredFiles };
+  }
+  for (const filePath of filePaths) {
+    const cls = classifyFilePath(filePath);
+    const stack = cls.techStack ?? cls.inferredConfigStack;
+    if (stack !== undefined && !verifiedStacks.includes(stack)) {
+      if (!uncoveredStacks.includes(stack)) {
+        uncoveredStacks.push(stack);
+      }
+      if (!uncoveredFiles.includes(filePath)) {
+        uncoveredFiles.push(filePath);
+      }
+    }
+  }
+  return { uncoveredStacks, uncoveredFiles };
+}
+
+function selectPostRestartExternalDeltas(
+  latestDeltas: readonly GitFileDelta[],
+  mentionedBasenames: ReadonlySet<string> | undefined,
+): GitFileDelta[] {
+  const discoverable = latestDeltas.filter((entry) => classifyFilePath(entry.path).isGitDiscoverable);
+  if (discoverable.length === 0) {
+    return [];
+  }
+  if (discoverable.length <= MAX_POST_RESTART_EXTERNAL_DIRTY_FILES) {
+    return discoverable;
+  }
+  if (mentionedBasenames !== undefined && mentionedBasenames.size > 0) {
+    const lowered = new Set([...mentionedBasenames].map((name) => name.toLowerCase()));
+    const matched = discoverable.filter((entry) => lowered.has(basenameOf(entry.path).toLowerCase()));
+    if (matched.length > 0) {
+      return matched;
+    }
+  }
+  return [];
+}
+
 /**
  * Reconciles the latest WorkWave against read-only Git worktree truth:
  *  1. Hydrates `0/0` truncated `codeChanges` line deltas from `latest.fileDeltas`.
  *  2. Discovers unlogged source edits (e.g. bash redirects/scripts) ONLY when
- *     `baseline` matches this wave via `baselineWaveKey`.
+ *     `baseline` matches this wave via `baselineWaveKey` (or, for external repos
+ *     explicitly targeted by a write command after daemon restart, when `baseline`
+ *     is undefined).
  *  3. Updates `deliveryReceipt`, `evidenceLevel`, `health`, and `handoffSummary`
  *     (including cross-stack downgrade when Git reveals an unverified stack).
  */
@@ -303,10 +801,26 @@ export function reconcileWaveWithGitTruth(
   wave: WorkWave,
   gitInput: WorkspaceGitInput,
   workspaceCwd: string,
+  options?: ReconcileWaveGitOptions,
 ): WorkWave {
   if (!gitInput.latest.isGitRepo) {
     return wave;
   }
+
+  const normalizedExternalRoot =
+    options?.externalRepoRoot !== undefined ? normalizeAbsDir(options.externalRepoRoot) : undefined;
+  const externalRoot =
+    normalizedExternalRoot !== undefined &&
+    normalizedExternalRoot.length > 0 &&
+    normalizedExternalRoot.startsWith('/')
+      ? normalizedExternalRoot
+      : undefined;
+  const emitPath = (relPath: string): string =>
+    externalRoot === undefined
+      ? relPath
+      : externalRoot === '/'
+        ? `/${relPath}`
+        : `${externalRoot}/${relPath}`;
 
   const latestDeltas = extractFileDeltas(gitInput.latest);
   const byExactPath = new Map<string, GitFileDelta>();
@@ -321,12 +835,14 @@ export function reconcileWaveWithGitTruth(
   let hydratedAny = false;
 
   for (const change of existingChanges) {
+    const fileCategory = change.fileCategory ?? classifyFilePath(change.path).fileCategory;
     const matched = matchDeltaForPath(
       change.path,
       workspaceCwd,
       latestDeltas,
       byExactPath,
       basenameCounts,
+      externalRoot,
     );
     if (matched !== undefined) {
       matchedDeltaPaths.add(matched.path);
@@ -341,11 +857,12 @@ export function reconcileWaveWithGitTruth(
           addedLines: matched.addedLines,
           removedLines: matched.removedLines,
           fromGit: true,
+          fileCategory,
         });
         continue;
       }
     }
-    nextCodeChanges.push(change);
+    nextCodeChanges.push(change.fileCategory === undefined ? { ...change, fileCategory } : change);
   }
 
   const baselineMatchesWave =
@@ -354,44 +871,69 @@ export function reconcileWaveWithGitTruth(
     (gitInput.baselineWaveKey === wave.id ||
       (wave.primaryTurnId !== undefined && gitInput.baselineWaveKey === wave.primaryTurnId));
 
-  const discoveredFiles: string[] = [];
+  const postRestartExternalWriteDiscovery =
+    externalRoot !== undefined &&
+    options?.hasWriteCommandInRepo === true &&
+    gitInput.baseline === undefined;
+
+  const discoveredGateFiles: string[] = [];
+  const discoveredNonCodeFiles: string[] = [];
   const nextTouchedFiles = [...wave.touchedFiles];
   const existingTouchedNorm = new Set(
-    nextTouchedFiles.map((filePath) => normalizeRelPath(filePath, workspaceCwd)),
+    nextTouchedFiles.map((filePath) =>
+      externalRoot !== undefined ? normalizeAbsDir(filePath) : normalizeRelPath(filePath, workspaceCwd),
+    ),
   );
 
+  let candidateDeltas: GitFileDelta[] = [];
   if (baselineMatchesWave && gitInput.baseline !== undefined) {
-    const deltaSinceBaseline = diffGitGroundTruth(gitInput.baseline, gitInput.latest);
-    for (const entry of deltaSinceBaseline) {
-      if (isNoiseFilePath(entry.path) || isExemptDocOrConfigPath(entry.path)) {
-        continue;
-      }
-      if (matchedDeltaPaths.has(entry.path)) {
-        continue;
-      }
-      const alreadyInChanges = nextCodeChanges.some((change) =>
-        pathsMatchInWave(change.path, entry.path, workspaceCwd, basenameCounts),
-      );
-      if (alreadyInChanges) {
-        continue;
-      }
-      discoveredFiles.push(entry.path);
-      nextCodeChanges.push({
-        path: entry.path,
-        addedLines: entry.addedLines,
-        removedLines: entry.removedLines,
-        symbols: [],
-        editCount: 1,
-        fromGit: true,
-      });
-      if (!existingTouchedNorm.has(entry.path)) {
-        existingTouchedNorm.add(entry.path);
-        nextTouchedFiles.push(entry.path);
-      }
+    candidateDeltas = diffGitGroundTruth(gitInput.baseline, gitInput.latest);
+  } else if (postRestartExternalWriteDiscovery) {
+    candidateDeltas = selectPostRestartExternalDeltas(
+      latestDeltas,
+      options?.commandMentionedBasenames,
+    );
+  }
+
+  for (const entry of candidateDeltas) {
+    const cls = classifyFilePath(entry.path);
+    if (!cls.isGitDiscoverable) {
+      continue;
+    }
+    if (matchedDeltaPaths.has(entry.path)) {
+      continue;
+    }
+    const alreadyInChanges = nextCodeChanges.some((change) =>
+      pathsMatchInWave(change.path, entry.path, workspaceCwd, basenameCounts, externalRoot),
+    );
+    if (alreadyInChanges) {
+      continue;
+    }
+    const emittedPath = emitPath(entry.path);
+    if (cls.countsForDefaultDeliveryGate) {
+      discoveredGateFiles.push(emittedPath);
+    } else {
+      discoveredNonCodeFiles.push(emittedPath);
+    }
+    nextCodeChanges.push({
+      path: emittedPath,
+      addedLines: entry.addedLines,
+      removedLines: entry.removedLines,
+      symbols: [],
+      editCount: 1,
+      fromGit: true,
+      fileCategory: cls.fileCategory,
+    });
+    const touchedKey = externalRoot !== undefined ? normalizeAbsDir(emittedPath) : emittedPath;
+    if (!existingTouchedNorm.has(touchedKey)) {
+      existingTouchedNorm.add(touchedKey);
+      nextTouchedFiles.push(emittedPath);
     }
   }
 
-  const discoveredAny = discoveredFiles.length > 0;
+  const discoveredGateAny = discoveredGateFiles.length > 0;
+  const discoveredNonCodeAny = discoveredNonCodeFiles.length > 0;
+  const discoveredAny = discoveredGateAny || discoveredNonCodeAny;
   const confirmedByGit = matchedDeltaPaths.size > 0;
   if (!hydratedAny && !discoveredAny && !confirmedByGit) {
     return wave;
@@ -405,51 +947,152 @@ export function reconcileWaveWithGitTruth(
       return wave;
     }
   } else {
-    const codeChangeSourceCount = nextCodeChanges.filter(
-      (change) => !isExemptDocOrConfigPath(change.path),
+    const gateChanges = nextCodeChanges.filter(
+      (change) => classifyFilePath(change.path).countsForDefaultDeliveryGate,
+    );
+    const origGateCount = existingChanges.filter(
+      (change) => classifyFilePath(change.path).countsForDefaultDeliveryGate,
     ).length;
-    const origSourceCount = existingChanges.filter(
-      (change) => !isExemptDocOrConfigPath(change.path),
-    ).length;
-    const priorCount = wave.deliveryReceipt?.mutatedSourceFiles ?? 0;
-    const mutatedSourceFiles =
-      codeChangeSourceCount + Math.max(0, priorCount - origSourceCount);
+    const priorGateCount = wave.deliveryReceipt?.mutatedSourceFiles ?? 0;
+    const mutatedSourceFiles = gateChanges.length + Math.max(0, priorGateCount - origGateCount);
 
-    if (nextReceipt === undefined || nextReceipt.verdict === 'read_only') {
-      const topDiscovered = formatTopDiscoveredNames(discoveredFiles, 3);
-      nextReceipt = {
-        verdict: 'unverified_mutation',
-        summary: `改 ${mutatedSourceFiles} 文件 · Git 检测到源码改动但未跑编译/测试`,
-        mutatedSourceFiles,
-        followUpPrompt: `Git 工作区检测到 ${topDiscovered} 有未经校验的源码改动，请补跑对应编译或测试确认无回归后再交付。`,
-        gitReconciled: true,
-      };
-    } else if (nextReceipt.verdict === 'verified_pass') {
-      const verifiedStacks = nextReceipt.verifiedStacks;
-      const uncoveredStacks: TechStack[] = [];
-      const uncoveredFiles: string[] = [];
-      if (verifiedStacks !== undefined && !verifiedStacks.includes('all')) {
-        for (const filePath of discoveredFiles) {
-          const stack = detectFileTechStack(filePath);
-          if (stack !== undefined && !verifiedStacks.includes(stack)) {
-            if (!uncoveredStacks.includes(stack)) {
-              uncoveredStacks.push(stack);
-            }
-            if (!uncoveredFiles.includes(filePath)) {
-              uncoveredFiles.push(filePath);
-            }
-          }
-        }
+    const nonCodeChangeCount = nextCodeChanges.filter((change) => {
+      const cls = classifyFilePath(change.path);
+      return cls.isVisibleChange && !cls.countsForDefaultDeliveryGate;
+    }).length;
+    const origNonCodeCount = existingChanges.filter((change) => {
+      const cls = classifyFilePath(change.path);
+      return cls.isVisibleChange && !cls.countsForDefaultDeliveryGate;
+    }).length;
+    const priorNonCodeCount = wave.deliveryReceipt?.mutatedNonCodeFiles ?? 0;
+    const mutatedNonCodeFiles =
+      nonCodeChangeCount + Math.max(0, priorNonCodeCount - origNonCodeCount);
+
+    const hasRealCode = gateChanges.some(
+      (change) => classifyFilePath(change.path).role === 'source_code',
+    );
+    const verificationScope: DeliveryVerificationScope =
+      mutatedSourceFiles === 0 ? 'none' : hasRealCode ? 'code' : 'config';
+
+    if (!discoveredGateAny) {
+      if (nextReceipt === undefined || nextReceipt.verdict === 'read_only') {
+        nextReceipt = {
+          ...(nextReceipt?.verifiedStacks !== undefined
+            ? { verifiedStacks: nextReceipt.verifiedStacks }
+            : {}),
+          ...(nextReceipt?.passedVerifyCommands !== undefined
+            ? { passedVerifyCommands: nextReceipt.passedVerifyCommands }
+            : {}),
+          ...(nextReceipt?.lastVerifyPassTs !== undefined
+            ? { lastVerifyPassTs: nextReceipt.lastVerifyPassTs }
+            : {}),
+          ...(nextReceipt?.lastVerifyPassSummary !== undefined
+            ? { lastVerifyPassSummary: nextReceipt.lastVerifyPassSummary }
+            : {}),
+          verdict: 'read_only',
+          summary: `改 ${mutatedNonCodeFiles} 数据/文档 · 无需编译验证`,
+          mutatedSourceFiles: 0,
+          mutatedNonCodeFiles,
+          verificationScope: 'none',
+          gitReconciled: true,
+        };
+      } else {
+        nextReceipt = {
+          ...nextReceipt,
+          ...(mutatedNonCodeFiles > 0 ? { mutatedNonCodeFiles } : {}),
+          gitReconciled: true,
+        };
       }
-
-      if (uncoveredStacks.length > 0) {
-        nextReceipt = buildCrossStackUncoveredReceipt(
-          mutatedSourceFiles,
-          uncoveredStacks,
-          uncoveredFiles,
-          true,
+    } else if (nextReceipt === undefined || nextReceipt.verdict === 'read_only') {
+      const verifiedStacks = nextReceipt?.verifiedStacks;
+      if (verifiedStacks !== undefined && verifiedStacks.length > 0) {
+        const { uncoveredStacks, uncoveredFiles } = collectUncoveredStacksForFiles(
+          discoveredGateFiles,
           verifiedStacks,
         );
+        const passMeta = {
+          ...(nextReceipt?.passedVerifyCommands !== undefined
+            ? { passedVerifyCommands: nextReceipt.passedVerifyCommands }
+            : {}),
+          ...(nextReceipt?.lastVerifyPassTs !== undefined
+            ? { lastVerifyPassTs: nextReceipt.lastVerifyPassTs }
+            : {}),
+          ...(nextReceipt?.lastVerifyPassSummary !== undefined
+            ? { lastVerifyPassSummary: nextReceipt.lastVerifyPassSummary }
+            : {}),
+        };
+        if (uncoveredStacks.length > 0) {
+          nextReceipt = {
+            ...buildCrossStackUncoveredReceipt(
+              mutatedSourceFiles,
+              uncoveredStacks,
+              uncoveredFiles,
+              true,
+              verifiedStacks,
+            ),
+            ...passMeta,
+            ...(mutatedNonCodeFiles > 0 ? { mutatedNonCodeFiles } : {}),
+            verificationScope,
+          };
+        } else {
+          const passSummary = nextReceipt?.lastVerifyPassSummary?.trim();
+          nextReceipt = {
+            verdict: 'verified_pass',
+            summary:
+              passSummary !== undefined && passSummary.length > 0
+                ? `改 ${mutatedSourceFiles} 文件 · ${passSummary}`
+                : `改 ${mutatedSourceFiles} 文件 · 已通过校验`,
+            mutatedSourceFiles,
+            ...(mutatedNonCodeFiles > 0 ? { mutatedNonCodeFiles } : {}),
+            verificationScope,
+            verifiedStacks,
+            ...passMeta,
+            gitReconciled: true,
+          };
+        }
+      } else {
+        const topDiscovered = formatTopDiscoveredNames(discoveredGateFiles, 3);
+        nextReceipt = {
+          verdict: 'unverified_mutation',
+          summary:
+            verificationScope === 'config'
+              ? `改 ${mutatedSourceFiles} 构建/运行配置 · 建议验证生效`
+              : `改 ${mutatedSourceFiles} 文件 · Git 检测到源码改动但未跑编译/测试`,
+          mutatedSourceFiles,
+          ...(mutatedNonCodeFiles > 0 ? { mutatedNonCodeFiles } : {}),
+          verificationScope,
+          followUpPrompt: `Git 工作区检测到 ${topDiscovered} 有未经校验的源码改动，请补跑对应编译或测试确认无回归后再交付。`,
+          gitReconciled: true,
+        };
+      }
+    } else if (nextReceipt.verdict === 'verified_pass') {
+      const verifiedStacks = nextReceipt.verifiedStacks;
+      const { uncoveredStacks, uncoveredFiles } =
+        verifiedStacks !== undefined
+          ? collectUncoveredStacksForFiles(discoveredGateFiles, verifiedStacks)
+          : { uncoveredStacks: [] as TechStack[], uncoveredFiles: [] as string[] };
+
+      if (uncoveredStacks.length > 0) {
+        nextReceipt = {
+          ...buildCrossStackUncoveredReceipt(
+            mutatedSourceFiles,
+            uncoveredStacks,
+            uncoveredFiles,
+            true,
+            verifiedStacks,
+          ),
+          ...(nextReceipt.passedVerifyCommands !== undefined
+            ? { passedVerifyCommands: nextReceipt.passedVerifyCommands }
+            : {}),
+          ...(nextReceipt.lastVerifyPassTs !== undefined
+            ? { lastVerifyPassTs: nextReceipt.lastVerifyPassTs }
+            : {}),
+          ...(nextReceipt.lastVerifyPassSummary !== undefined
+            ? { lastVerifyPassSummary: nextReceipt.lastVerifyPassSummary }
+            : {}),
+          ...(mutatedNonCodeFiles > 0 ? { mutatedNonCodeFiles } : {}),
+          verificationScope,
+        };
       } else {
         const updatedSummary = /^改 \d+ 文件/u.test(nextReceipt.summary)
           ? nextReceipt.summary.replace(/^改 \d+ 文件/u, `改 ${mutatedSourceFiles} 文件`)
@@ -457,6 +1100,8 @@ export function reconcileWaveWithGitTruth(
         nextReceipt = {
           ...nextReceipt,
           mutatedSourceFiles,
+          ...(mutatedNonCodeFiles > 0 ? { mutatedNonCodeFiles } : {}),
+          verificationScope,
           summary: updatedSummary,
           gitReconciled: true,
         };
@@ -468,6 +1113,8 @@ export function reconcileWaveWithGitTruth(
       nextReceipt = {
         ...nextReceipt,
         mutatedSourceFiles,
+        ...(mutatedNonCodeFiles > 0 ? { mutatedNonCodeFiles } : {}),
+        verificationScope,
         summary: updatedSummary,
         gitReconciled: true,
       };
@@ -477,11 +1124,18 @@ export function reconcileWaveWithGitTruth(
   const nextEvidenceLevel =
     nextReceipt?.verdict === 'unverified_mutation' && wave.evidenceLevel !== 'failing_loop'
       ? 'unverified_mutation'
-      : wave.evidenceLevel;
+      : nextReceipt?.verdict === 'verified_pass' && wave.evidenceLevel !== 'failing_loop'
+        ? 'verified_pass'
+        : wave.evidenceLevel;
   const nextHealth =
     !wave.isRunning && nextReceipt?.verdict === 'unverified_mutation'
       ? 'watch'
-      : wave.health;
+      : !wave.isRunning &&
+          nextReceipt?.verdict === 'verified_pass' &&
+          wave.evidenceLevel === 'unverified_mutation' &&
+          wave.health === 'watch'
+        ? 'healthy'
+        : wave.health;
 
   const updatedWave: WorkWave = {
     ...wave,

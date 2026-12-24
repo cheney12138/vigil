@@ -126,6 +126,31 @@ async function resolveGitDirPath(
   return realpathSafe(path.resolve(target, rawRel));
 }
 
+function stripHeadsPrefix(raw: string): string {
+  return raw.startsWith('refs/heads/') ? raw.slice('refs/heads/'.length) : raw;
+}
+
+/**
+ * Pure predicate distinguishing Vigil-managed temporary isolation worktrees
+ * (created under `.vigil-worktrees/` or on a `vigil/` branch) from user worktrees.
+ */
+export function isVigilManagedWorktreePath(
+  canonicalRepoRoot: string,
+  branch?: string,
+): boolean {
+  const segments = canonicalRepoRoot.split(/[\\/]+/u);
+  if (segments.includes('.vigil-worktrees')) {
+    return true;
+  }
+  if (branch !== undefined) {
+    const normalizedBranch = stripHeadsPrefix(branch.trim());
+    if (normalizedBranch.startsWith('vigil/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function sortPaths(paths: Iterable<string>): string[] {
   return [...paths].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
@@ -454,6 +479,22 @@ export class GitGroundTruthAdapter implements GroundTruthPort {
               : resolvedGitCommonDir
             : undefined;
 
+      let mainBranch: string | undefined;
+      let isVigilManagedWorktree: boolean | undefined;
+      if (isWorktree === true && mainRepoRoot !== undefined) {
+        const mainBranchResult = await runGit(
+          mainRepoRoot,
+          ['rev-parse', '--abbrev-ref', 'HEAD'],
+          this.timeoutMs,
+        );
+        const rawMainBranch = mainBranchResult.ok
+          ? stripHeadsPrefix(mainBranchResult.stdout.trim())
+          : '';
+        mainBranch =
+          rawMainBranch.length > 0 && rawMainBranch !== 'HEAD' ? rawMainBranch : undefined;
+        isVigilManagedWorktree = isVigilManagedWorktreePath(canonicalRepoRoot, branch);
+      }
+
       const digest: StatusDigest = statusResult.ok
         ? parsePorcelainStatus(statusResult.stdout)
         : { modifiedFiles: [], untrackedFiles: [], statusesByPath: new Map() };
@@ -503,6 +544,8 @@ export class GitGroundTruthAdapter implements GroundTruthPort {
         ...(resolvedGitCommonDir !== undefined ? { gitCommonDir: resolvedGitCommonDir } : {}),
         ...(isWorktree !== undefined ? { isWorktree } : {}),
         ...(mainRepoRoot !== undefined ? { mainRepoRoot } : {}),
+        ...(mainBranch !== undefined ? { mainBranch } : {}),
+        ...(isVigilManagedWorktree !== undefined ? { isVigilManagedWorktree } : {}),
         modifiedFiles: digest.modifiedFiles,
         untrackedFiles: digest.untrackedFiles,
         fileDeltas,

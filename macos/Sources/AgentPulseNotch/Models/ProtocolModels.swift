@@ -368,7 +368,7 @@ public struct TurnTimelineStep: Codable, Sendable, Identifiable, Equatable {
 }
 
 /// 单个文件的 0-Token 代码级改动汇总（增删行数 + 触达的符号名）。
-/// 只由 daemon 下发「项目源码文件」，`/tmp/*.png` 这类噪音在 UI 侧还会再过滤一次。
+/// 只由 daemon 下发「项目改动文件」，`/tmp/*.png` 这类噪音在 UI 侧还会再过滤一次。
 public struct FileChangeSummary: Codable, Sendable, Identifiable, Equatable {
     public var id: String { path }
 
@@ -378,6 +378,7 @@ public struct FileChangeSummary: Codable, Sendable, Identifiable, Equatable {
     public let symbols: [String]
     public let editCount: Int
     public let fromGit: Bool?
+    public let fileCategory: String?
 
     public init(
         path: String,
@@ -385,7 +386,8 @@ public struct FileChangeSummary: Codable, Sendable, Identifiable, Equatable {
         removedLines: Int,
         symbols: [String] = [],
         editCount: Int = 0,
-        fromGit: Bool? = nil
+        fromGit: Bool? = nil,
+        fileCategory: String? = nil
     ) {
         self.path = path
         self.addedLines = addedLines
@@ -393,10 +395,11 @@ public struct FileChangeSummary: Codable, Sendable, Identifiable, Equatable {
         self.symbols = symbols
         self.editCount = editCount
         self.fromGit = fromGit
+        self.fileCategory = fileCategory
     }
 
     private enum CodingKeys: String, CodingKey {
-        case path, addedLines, removedLines, symbols, editCount, fromGit
+        case path, addedLines, removedLines, symbols, editCount, fromGit, fileCategory
     }
 
     public init(from decoder: Decoder) throws {
@@ -407,7 +410,44 @@ public struct FileChangeSummary: Codable, Sendable, Identifiable, Equatable {
         symbols = container.tolerant([String].self, forKey: .symbols) ?? []
         editCount = container.tolerant(Int.self, forKey: .editCount) ?? 0
         fromGit = container.tolerant(Bool.self, forKey: .fromGit)
+        fileCategory = container.tolerant(String.self, forKey: .fileCategory)
     }
+
+    private static let dataOrDocExtensions: Set<String> = [
+        "md", "markdown", "txt", "rst", "adoc", "log",
+        "json", "jsonl", "ndjson", "csv", "tsv",
+        "svg", "css", "html", "htm", "lock",
+    ]
+
+    /// 解析文件语义分类：优先信任 daemon 下发的 `fileCategory`；老 daemon 未传时按文件名与扩展名容错回落推断。
+    public var resolvedFileCategory: String {
+        if let explicit = fileCategory?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        let normalized = path
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        let basename = (normalized as NSString).lastPathComponent.lowercased()
+        let ext = (basename as NSString).pathExtension.lowercased()
+
+        if basename == "package.json"
+            || (basename.hasPrefix("tsconfig") && basename.hasSuffix(".json"))
+            || basename == "pom.xml"
+            || basename == "project.yml"
+            || basename == "info.plist"
+            || basename.hasPrefix(".env")
+            || basename.hasPrefix("dockerfile") {
+            return "config_high_impact"
+        }
+        if Self.dataOrDocExtensions.contains(ext) {
+            return "data_or_doc"
+        }
+        return "source"
+    }
+
+    public var isDataOrDocCategory: Bool { resolvedFileCategory == "data_or_doc" }
+    public var isHighImpactConfigCategory: Bool { resolvedFileCategory == "config_high_impact" }
 }
 
 /// 会话内置 subagent 活动（Pi 的 `subagent` 工具 / herdr 子终端）。
@@ -496,6 +536,8 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
     public let policyViolationCount: Int?
     public let sandboxBlocked: Bool?
     public let sandboxBlockedCommand: String?
+    public let mutatedNonCodeFiles: Int?
+    public let verificationScope: String?
 
     public init(
         verdict: String,
@@ -506,7 +548,9 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
         gitReconciled: Bool? = nil,
         policyViolationCount: Int? = nil,
         sandboxBlocked: Bool? = nil,
-        sandboxBlockedCommand: String? = nil
+        sandboxBlockedCommand: String? = nil,
+        mutatedNonCodeFiles: Int? = nil,
+        verificationScope: String? = nil
     ) {
         self.verdict = verdict
         self.summary = summary
@@ -517,11 +561,14 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
         self.policyViolationCount = policyViolationCount
         self.sandboxBlocked = sandboxBlocked
         self.sandboxBlockedCommand = sandboxBlockedCommand
+        self.mutatedNonCodeFiles = mutatedNonCodeFiles
+        self.verificationScope = verificationScope
     }
 
     private enum CodingKeys: String, CodingKey {
         case verdict, summary, mutatedSourceFiles, followUpPrompt, uncoveredStacks, gitReconciled
         case policyViolationCount, sandboxBlocked, sandboxBlockedCommand
+        case mutatedNonCodeFiles, verificationScope
     }
 
     public init(from decoder: Decoder) throws {
@@ -535,6 +582,8 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
         policyViolationCount = container.tolerant(Int.self, forKey: .policyViolationCount)
         sandboxBlocked = container.tolerant(Bool.self, forKey: .sandboxBlocked)
         sandboxBlockedCommand = container.tolerant(String.self, forKey: .sandboxBlockedCommand)
+        mutatedNonCodeFiles = container.tolerant(Int.self, forKey: .mutatedNonCodeFiles)
+        verificationScope = container.tolerant(String.self, forKey: .verificationScope)
     }
 
     public var parsedVerdict: DeliveryVerdict {
@@ -547,6 +596,8 @@ public struct DeliveryReceipt: Codable, Equatable, Sendable {
     public var isFailingExit: Bool { verdict == "failing_exit" }
     public var isReadOnly: Bool { verdict == "read_only" }
     public var hasUncoveredStacks: Bool { !(uncoveredStacks ?? []).isEmpty }
+    public var isNonCodeOnlyMutation: Bool { isReadOnly && (mutatedNonCodeFiles ?? 0) > 0 }
+    public var isConfigVerificationScope: Bool { verificationScope == "config" }
 }
 
 /// 运行期预算与上下文水位告警（0-Token 确定性护栏）。
@@ -2109,9 +2160,17 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
     public let zombieCount: Int
     public let zombieEstimatedTokens: Int
     public let mechanicalCandidateCount: Int
+    public let mechanicalFileCount: Int?
     public let archivedCount: Int
     public let items: [ContextAssetAuditItem]
     public let ablationPrompt: String
+
+    public var resolvedMechanicalFileCount: Int {
+        if let mechanicalFileCount {
+            return max(0, mechanicalFileCount)
+        }
+        return items.filter { $0.verdict != .archived && !$0.mechanicalCandidates.isEmpty }.count
+    }
 
     public init(
         scannedAt: Double = 0,
@@ -2122,6 +2181,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
         zombieCount: Int = 0,
         zombieEstimatedTokens: Int = 0,
         mechanicalCandidateCount: Int = 0,
+        mechanicalFileCount: Int? = nil,
         archivedCount: Int = 0,
         items: [ContextAssetAuditItem] = [],
         ablationPrompt: String = ""
@@ -2134,6 +2194,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
         self.zombieCount = zombieCount
         self.zombieEstimatedTokens = zombieEstimatedTokens
         self.mechanicalCandidateCount = mechanicalCandidateCount
+        self.mechanicalFileCount = mechanicalFileCount
         self.archivedCount = archivedCount
         self.items = items
         self.ablationPrompt = ablationPrompt
@@ -2142,7 +2203,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case scannedAt, windowDays, scannedSessionsCount, totalAssets
         case totalAlwaysInPromptTokens, zombieCount, zombieEstimatedTokens
-        case mechanicalCandidateCount, archivedCount, items, ablationPrompt
+        case mechanicalCandidateCount, mechanicalFileCount, archivedCount, items, ablationPrompt
     }
 
     public init(from decoder: Decoder) throws {
@@ -2155,6 +2216,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
         zombieCount = container.tolerant(Int.self, forKey: .zombieCount) ?? 0
         zombieEstimatedTokens = container.tolerant(Int.self, forKey: .zombieEstimatedTokens) ?? 0
         mechanicalCandidateCount = container.tolerant(Int.self, forKey: .mechanicalCandidateCount) ?? 0
+        mechanicalFileCount = container.tolerant(Int.self, forKey: .mechanicalFileCount)
         archivedCount = container.tolerant(Int.self, forKey: .archivedCount) ?? 0
         items = container.lossyArray(ContextAssetAuditItem.self, forKey: .items)
         ablationPrompt = container.tolerant(String.self, forKey: .ablationPrompt) ?? ""
@@ -2539,6 +2601,10 @@ public struct SilentRiskFinding: Codable, Equatable, Sendable, Identifiable {
     public var id: String { "\(filePath)#\(code)#\(line ?? 0)" }
     public var isHigh: Bool { severity == "high" }
     public var isUnverifiedOnlyCode: Bool { code == "unverified_source_mutation" }
+    public var isAdvisoryBuildConfigOnly: Bool {
+        code == "config_or_guard_modified" && severity != "high" && label == "修改构建或配置"
+    }
+    public var isSyntaxOrDowngrade: Bool { code == "config_syntax_or_downgrade" }
 
     public init(
         code: String,
@@ -2591,6 +2657,17 @@ public struct SilentRiskReport: Codable, Equatable, Sendable {
     /// 是否存在高危风险或任一实质性代码/配置静默风险。
     public var hasSubstantiveRisk: Bool {
         hasHighRisk || !substantiveFindings.isEmpty
+    }
+
+    /// 结合交付验证结果判定是否存在仍应阻断绿标/弹出修复入口的实质性静默风险。
+    /// 已实测通过时放行纯「改后未验证」提示与非高危普通构建/运行配置修改（「修改构建或配置」）；
+    /// 安全门禁配置（「修改门禁或环境配置」）、语法损坏/降级、密钥泄露及所有代码隐患仍保持阻断。
+    public func hasBlockingSubstantiveRisk(verifiedPass: Bool) -> Bool {
+        guard verifiedPass else {
+            return hasSubstantiveRisk
+        }
+        let blockingFindings = findings.filter { !$0.isUnverifiedOnlyCode && !$0.isAdvisoryBuildConfigOnly }
+        return hasHighRisk || !blockingFindings.isEmpty
     }
 
     public init(
@@ -5152,6 +5229,283 @@ public struct OtlpReceiverStatus: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - 全本机 Hook 盘点与冲突治理 DTO
+
+public enum LocalHookOriginKind: String, Codable, Equatable, Sendable {
+    case vigil
+    case userConfig = "user_config"
+    case plugin
+    case piExtension = "pi_extension"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "user_config"
+        self = LocalHookOriginKind(rawValue: raw) ?? .userConfig
+    }
+}
+
+public enum LocalHookStatus: String, Codable, Equatable, Sendable {
+    case active
+    case muted
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "active"
+        self = LocalHookStatus(rawValue: raw) ?? .active
+    }
+}
+
+public enum LocalHookRiskLevel: String, Codable, Equatable, Sendable {
+    case none
+    case info
+    case warn
+    case high
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "none"
+        self = LocalHookRiskLevel(rawValue: raw) ?? .none
+    }
+}
+
+public enum LocalHookMutationAction: String, Codable, Equatable, Sendable {
+    case mute
+    case restore
+    case uninstall
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "mute"
+        self = LocalHookMutationAction(rawValue: raw) ?? .mute
+    }
+}
+
+public struct LocalHookConflictInfo: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { code }
+    public let code: String
+    public let level: LocalHookRiskLevel
+    public let label: String
+    public let reason: String
+
+    public init(
+        code: String,
+        level: LocalHookRiskLevel = .warn,
+        label: String,
+        reason: String
+    ) {
+        self.code = code
+        self.level = level
+        self.label = label
+        self.reason = reason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case code, level, label, reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        code = container.tolerant(String.self, forKey: .code) ?? ""
+        level = container.tolerant(LocalHookRiskLevel.self, forKey: .level) ?? .info
+        label = container.tolerant(String.self, forKey: .label) ?? ""
+        reason = container.tolerant(String.self, forKey: .reason) ?? ""
+    }
+}
+
+public struct LocalHookItem: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let agentType: String
+    public let originKind: LocalHookOriginKind
+    public let pluginName: String?
+    public let status: LocalHookStatus
+    public let isVigil: Bool
+    public let events: [String]
+    public let matchers: [String]
+    public let commandPreview: String
+    public let scriptPath: String?
+    public let configPath: String
+    public let displayConfigPath: String
+    public let entryCount: Int
+    public let riskLevel: LocalHookRiskLevel
+    public let conflicts: [LocalHookConflictInfo]
+    public let mutedAt: Double?
+    public let canMute: Bool
+    public let canUninstall: Bool
+    public let note: String?
+
+    public init(
+        id: String,
+        name: String,
+        agentType: String,
+        originKind: LocalHookOriginKind = .userConfig,
+        pluginName: String? = nil,
+        status: LocalHookStatus = .active,
+        isVigil: Bool = false,
+        events: [String] = [],
+        matchers: [String] = [],
+        commandPreview: String = "",
+        scriptPath: String? = nil,
+        configPath: String = "",
+        displayConfigPath: String = "",
+        entryCount: Int = 1,
+        riskLevel: LocalHookRiskLevel = .none,
+        conflicts: [LocalHookConflictInfo] = [],
+        mutedAt: Double? = nil,
+        canMute: Bool = true,
+        canUninstall: Bool = true,
+        note: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.agentType = agentType
+        self.originKind = originKind
+        self.pluginName = pluginName
+        self.status = status
+        self.isVigil = isVigil
+        self.events = events
+        self.matchers = matchers
+        self.commandPreview = commandPreview
+        self.scriptPath = scriptPath
+        self.configPath = configPath
+        self.displayConfigPath = displayConfigPath
+        self.entryCount = entryCount
+        self.riskLevel = riskLevel
+        self.conflicts = conflicts
+        self.mutedAt = mutedAt
+        self.canMute = canMute
+        self.canUninstall = canUninstall
+        self.note = note
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, agentType, originKind, pluginName, status, isVigil
+        case events, matchers, commandPreview, scriptPath, configPath, displayConfigPath
+        case entryCount, riskLevel, conflicts, mutedAt, canMute, canUninstall, note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? ""
+        name = container.tolerant(String.self, forKey: .name) ?? ""
+        agentType = container.tolerant(String.self, forKey: .agentType) ?? "antigravity"
+        originKind = container.tolerant(LocalHookOriginKind.self, forKey: .originKind) ?? .userConfig
+        pluginName = container.tolerant(String.self, forKey: .pluginName)
+        status = container.tolerant(LocalHookStatus.self, forKey: .status) ?? .active
+        isVigil = container.tolerant(Bool.self, forKey: .isVigil) ?? false
+        events = container.lossyArray(String.self, forKey: .events)
+        matchers = container.lossyArray(String.self, forKey: .matchers)
+        commandPreview = container.tolerant(String.self, forKey: .commandPreview) ?? ""
+        scriptPath = container.tolerant(String.self, forKey: .scriptPath)
+        configPath = container.tolerant(String.self, forKey: .configPath) ?? ""
+        displayConfigPath = container.tolerant(String.self, forKey: .displayConfigPath) ?? ""
+        entryCount = container.tolerant(Int.self, forKey: .entryCount) ?? 1
+        riskLevel = container.tolerant(LocalHookRiskLevel.self, forKey: .riskLevel) ?? .none
+        conflicts = container.lossyArray(LocalHookConflictInfo.self, forKey: .conflicts)
+        mutedAt = container.tolerant(Double.self, forKey: .mutedAt)
+        canMute = container.tolerant(Bool.self, forKey: .canMute) ?? !isVigil
+        canUninstall = container.tolerant(Bool.self, forKey: .canUninstall) ?? !isVigil
+        note = container.tolerant(String.self, forKey: .note)
+    }
+}
+
+public struct LocalHooksSummary: Codable, Equatable, Sendable {
+    public let totalCount: Int
+    public let externalCount: Int
+    public let vigilCount: Int
+    public let mutedCount: Int
+    public let conflictCount: Int
+    public let blockingStopCount: Int
+
+    public init(
+        totalCount: Int = 0,
+        externalCount: Int = 0,
+        vigilCount: Int = 0,
+        mutedCount: Int = 0,
+        conflictCount: Int = 0,
+        blockingStopCount: Int = 0
+    ) {
+        self.totalCount = totalCount
+        self.externalCount = externalCount
+        self.vigilCount = vigilCount
+        self.mutedCount = mutedCount
+        self.conflictCount = conflictCount
+        self.blockingStopCount = blockingStopCount
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case totalCount, externalCount, vigilCount, mutedCount, conflictCount, blockingStopCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        totalCount = container.tolerant(Int.self, forKey: .totalCount) ?? 0
+        externalCount = container.tolerant(Int.self, forKey: .externalCount) ?? 0
+        vigilCount = container.tolerant(Int.self, forKey: .vigilCount) ?? 0
+        mutedCount = container.tolerant(Int.self, forKey: .mutedCount) ?? 0
+        conflictCount = container.tolerant(Int.self, forKey: .conflictCount) ?? 0
+        blockingStopCount = container.tolerant(Int.self, forKey: .blockingStopCount) ?? 0
+    }
+}
+
+public struct LocalHooksSnapshot: Codable, Equatable, Sendable {
+    public let scannedAt: Double
+    public let summary: LocalHooksSummary
+    public let items: [LocalHookItem]
+
+    public init(
+        scannedAt: Double = 0,
+        summary: LocalHooksSummary = LocalHooksSummary(),
+        items: [LocalHookItem] = []
+    ) {
+        self.scannedAt = scannedAt
+        self.summary = summary
+        self.items = items
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case scannedAt, summary, items
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        scannedAt = container.tolerant(Double.self, forKey: .scannedAt) ?? 0
+        summary = container.tolerant(LocalHooksSummary.self, forKey: .summary) ?? LocalHooksSummary()
+        items = container.lossyArray(LocalHookItem.self, forKey: .items)
+    }
+}
+
+public struct LocalHookMutationResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let action: LocalHookMutationAction
+    public let hookId: String
+    public let message: String
+    public let snapshot: LocalHooksSnapshot
+
+    public init(
+        ok: Bool,
+        action: LocalHookMutationAction,
+        hookId: String,
+        message: String,
+        snapshot: LocalHooksSnapshot
+    ) {
+        self.ok = ok
+        self.action = action
+        self.hookId = hookId
+        self.message = message
+        self.snapshot = snapshot
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, action, hookId, message, snapshot
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+        action = container.tolerant(LocalHookMutationAction.self, forKey: .action) ?? .mute
+        hookId = container.tolerant(String.self, forKey: .hookId) ?? ""
+        message = container.tolerant(String.self, forKey: .message) ?? ""
+        snapshot = container.tolerant(LocalHooksSnapshot.self, forKey: .snapshot) ?? LocalHooksSnapshot()
+    }
+}
+
 /// 一轮「任务波次」：单轮任务，或一个主 Agent 并行派发的一组子任务。
 public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let id: String
@@ -5247,6 +5601,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let autoCompactReceipt: AutoCompactReceipt?
     /// M10.2: 跨 Worktree / 跨 Agent 导出接口契约破坏性变更冲突列表。旧版 daemon 不发 → nil。
     public let contractConflicts: [ContractConflictDetail]?
+    /// 清单完备性闸门：跨 Turn 高水位任务清单审计与逐项豁免状态。旧版 daemon 不发 → nil。
+    public let checklistAudit: ChecklistCompletionAudit?
 
     private enum CodingKeys: String, CodingKey {
         case id, mode, title, summary, decisionNote, userPrompt, agentTypes, orchestratorAgentType
@@ -5261,6 +5617,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         case externalTask, liveTelemetry, sessionHygiene, silentRisk, checkpoint
         case executionSurface, pendingHeadlessSteering, steeringCapabilities, worktreeMeta
         case siblingWorktreeOverlaps, primarySourcePath, topology, autoCompactReceipt, contractConflicts
+        case checklistAudit
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -5342,6 +5699,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         } else {
             contractConflicts = nil
         }
+        checklistAudit = container.tolerant(ChecklistCompletionAudit.self, forKey: .checklistAudit)
     }
 
     public var isHeadlessOrchestrated: Bool {
@@ -5440,6 +5798,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         }
         if deliveryReceipt?.isFailingExit == true { return true }
         if let attr = stopAttribution, attr.isLlmFault && attr.isRed { return true }
+        if checklistAudit?.isGateViolated == true { return true }
         return false
     }
 
@@ -5516,7 +5875,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             primarySourcePath: primarySourcePath,
             topology: topology,
             autoCompactReceipt: autoCompactReceipt,
-            contractConflicts: contractConflicts
+            contractConflicts: contractConflicts,
+            checklistAudit: checklistAudit
         )
     }
 
@@ -5579,7 +5939,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         primarySourcePath: String? = nil,
         topology: AgentTopologyTree? = nil,
         autoCompactReceipt: AutoCompactReceipt? = nil,
-        contractConflicts: [ContractConflictDetail]? = nil
+        contractConflicts: [ContractConflictDetail]? = nil,
+        checklistAudit: ChecklistCompletionAudit? = nil
     ) {
         self.id = id
         self.mode = mode
@@ -5640,6 +6001,159 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         self.topology = topology
         self.autoCompactReceipt = autoCompactReceipt
         self.contractConflicts = contractConflicts
+        self.checklistAudit = checklistAudit
+    }
+}
+
+// ============================================================================
+// 清单完备性闸门 DTO（高水位任务账本与逐项豁免）
+// ============================================================================
+
+public struct ChecklistLedgerItemDTO: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { itemId }
+
+    public let itemId: String
+    public let title: String
+    public let rawStatus: String
+    public let confirmation: String
+    public let droppedReason: String?
+    public let sourceTool: String?
+    public let firstSeenTurnIndex: Int
+    public let lastSeenTurnIndex: Int
+    public let firstSeenAt: Double
+    public let lastUpdatedAt: Double
+    public let waivedAt: Double?
+    public let waivedNote: String?
+
+    public var isWaived: Bool { confirmation == "waived" }
+    public var isDone: Bool { rawStatus == "done" || confirmation == "confirmed_done" }
+    public var isResolved: Bool { isDone || isWaived }
+    public var isDropped: Bool { rawStatus == "dropped" && !isWaived }
+    public var isFailed: Bool { rawStatus == "failed" && !isWaived }
+    public var isUnconfirmedSkipped: Bool { rawStatus == "skipped" && !isWaived }
+    public var isInProgress: Bool { rawStatus == "in_progress" && !isWaived }
+
+    private enum CodingKeys: String, CodingKey {
+        case itemId, title, rawStatus, confirmation, droppedReason, sourceTool
+        case firstSeenTurnIndex, lastSeenTurnIndex, firstSeenAt, lastUpdatedAt
+        case waivedAt, waivedNote
+    }
+
+    public init(
+        itemId: String,
+        title: String,
+        rawStatus: String,
+        confirmation: String = "unconfirmed",
+        droppedReason: String? = nil,
+        sourceTool: String? = nil,
+        firstSeenTurnIndex: Int = 0,
+        lastSeenTurnIndex: Int = 0,
+        firstSeenAt: Double = 0,
+        lastUpdatedAt: Double = 0,
+        waivedAt: Double? = nil,
+        waivedNote: String? = nil
+    ) {
+        self.itemId = itemId
+        self.title = title
+        self.rawStatus = rawStatus
+        self.confirmation = confirmation
+        self.droppedReason = droppedReason
+        self.sourceTool = sourceTool
+        self.firstSeenTurnIndex = firstSeenTurnIndex
+        self.lastSeenTurnIndex = lastSeenTurnIndex
+        self.firstSeenAt = firstSeenAt
+        self.lastUpdatedAt = lastUpdatedAt
+        self.waivedAt = waivedAt
+        self.waivedNote = waivedNote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        itemId = container.tolerant(String.self, forKey: .itemId) ?? UUID().uuidString
+        title = container.tolerant(String.self, forKey: .title) ?? ""
+        rawStatus = container.tolerant(String.self, forKey: .rawStatus) ?? "pending"
+        confirmation = container.tolerant(String.self, forKey: .confirmation) ?? "unconfirmed"
+        droppedReason = container.tolerant(String.self, forKey: .droppedReason)
+        sourceTool = container.tolerant(String.self, forKey: .sourceTool)
+        firstSeenTurnIndex = container.tolerant(Int.self, forKey: .firstSeenTurnIndex) ?? 0
+        lastSeenTurnIndex = container.tolerant(Int.self, forKey: .lastSeenTurnIndex) ?? firstSeenTurnIndex
+        firstSeenAt = container.tolerant(Double.self, forKey: .firstSeenAt) ?? 0
+        lastUpdatedAt = container.tolerant(Double.self, forKey: .lastUpdatedAt) ?? firstSeenAt
+        waivedAt = container.tolerant(Double.self, forKey: .waivedAt)
+        waivedNote = container.tolerant(String.self, forKey: .waivedNote)
+    }
+}
+
+public struct ChecklistCompletionAudit: Codable, Equatable, Sendable {
+    public let highWaterTotal: Int
+    public let resolvedCount: Int
+    public let unresolvedCount: Int
+    public let unfinishedCount: Int
+    public let failedCount: Int
+    public let unconfirmedSkippedCount: Int
+    public let droppedCount: Int
+    public let waivedCount: Int
+    public let autoBlockCount: Int
+    public let isGateViolated: Bool
+    public let items: [ChecklistLedgerItemDTO]
+    public let summary: String
+    public let followUpPrompt: String?
+    public let traceId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case highWaterTotal, resolvedCount, unresolvedCount, unfinishedCount, failedCount
+        case unconfirmedSkippedCount, droppedCount, waivedCount, autoBlockCount
+        case isGateViolated, items, summary, followUpPrompt, traceId
+    }
+
+    public init(
+        highWaterTotal: Int,
+        resolvedCount: Int,
+        unresolvedCount: Int,
+        unfinishedCount: Int = 0,
+        failedCount: Int = 0,
+        unconfirmedSkippedCount: Int = 0,
+        droppedCount: Int = 0,
+        waivedCount: Int = 0,
+        autoBlockCount: Int = 0,
+        isGateViolated: Bool,
+        items: [ChecklistLedgerItemDTO],
+        summary: String,
+        followUpPrompt: String? = nil,
+        traceId: String? = nil
+    ) {
+        self.highWaterTotal = highWaterTotal
+        self.resolvedCount = resolvedCount
+        self.unresolvedCount = unresolvedCount
+        self.unfinishedCount = unfinishedCount
+        self.failedCount = failedCount
+        self.unconfirmedSkippedCount = unconfirmedSkippedCount
+        self.droppedCount = droppedCount
+        self.waivedCount = waivedCount
+        self.autoBlockCount = autoBlockCount
+        self.isGateViolated = isGateViolated
+        self.items = items
+        self.summary = summary
+        self.followUpPrompt = followUpPrompt
+        self.traceId = traceId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        highWaterTotal = container.tolerant(Int.self, forKey: .highWaterTotal) ?? 0
+        resolvedCount = container.tolerant(Int.self, forKey: .resolvedCount) ?? 0
+        unresolvedCount = container.tolerant(Int.self, forKey: .unresolvedCount) ?? 0
+        unfinishedCount = container.tolerant(Int.self, forKey: .unfinishedCount) ?? 0
+        failedCount = container.tolerant(Int.self, forKey: .failedCount) ?? 0
+        unconfirmedSkippedCount = container.tolerant(Int.self, forKey: .unconfirmedSkippedCount) ?? 0
+        droppedCount = container.tolerant(Int.self, forKey: .droppedCount) ?? 0
+        waivedCount = container.tolerant(Int.self, forKey: .waivedCount) ?? 0
+        autoBlockCount = container.tolerant(Int.self, forKey: .autoBlockCount) ?? 0
+        isGateViolated = container.tolerant(Bool.self, forKey: .isGateViolated) ?? false
+        items = container.lossyOptionalArray(ChecklistLedgerItemDTO.self, forKey: .items) ?? []
+        summary = container.tolerant(String.self, forKey: .summary) ?? ""
+        followUpPrompt = container.tolerant(String.self, forKey: .followUpPrompt)
+        traceId = container.tolerant(String.self, forKey: .traceId)
     }
 }
 
@@ -5948,22 +6462,28 @@ public struct WorktreeMeta: Codable, Equatable, Sendable {
     public let isWorktree: Bool
     public let mainRepoRoot: String
     public let branch: String?
+    public let mainBranch: String?
+    public let isVigilManaged: Bool?
     public let siblingWorkspaceIds: [String]
 
     public init(
         isWorktree: Bool = false,
         mainRepoRoot: String = "",
         branch: String? = nil,
+        mainBranch: String? = nil,
+        isVigilManaged: Bool? = nil,
         siblingWorkspaceIds: [String] = []
     ) {
         self.isWorktree = isWorktree
         self.mainRepoRoot = mainRepoRoot
         self.branch = branch
+        self.mainBranch = mainBranch
+        self.isVigilManaged = isVigilManaged
         self.siblingWorkspaceIds = siblingWorkspaceIds
     }
 
     private enum CodingKeys: String, CodingKey {
-        case isWorktree, mainRepoRoot, branch, siblingWorkspaceIds
+        case isWorktree, mainRepoRoot, branch, mainBranch, isVigilManaged, siblingWorkspaceIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -5971,6 +6491,8 @@ public struct WorktreeMeta: Codable, Equatable, Sendable {
         isWorktree = container.tolerant(Bool.self, forKey: .isWorktree) ?? false
         mainRepoRoot = container.tolerant(String.self, forKey: .mainRepoRoot) ?? ""
         branch = container.tolerant(String.self, forKey: .branch)
+        mainBranch = container.tolerant(String.self, forKey: .mainBranch)
+        isVigilManaged = container.tolerant(Bool.self, forKey: .isVigilManaged)
         siblingWorkspaceIds = container.tolerant([String].self, forKey: .siblingWorkspaceIds) ?? []
     }
 }
@@ -6861,9 +7383,16 @@ public struct PersistedCommandGuardSummary: Codable, Sendable, Equatable, Identi
     public let reason: String
     public let enabled: Bool
     public let hitCount: Int
+    public let excludeProjects: [String]?
+
+    public var normalizedExcludeProjects: [String] {
+        (excludeProjects ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
 
     private enum CodingKeys: String, CodingKey {
-        case id, scope, filePath, projectName, cwd, pattern, action, reason, enabled, hitCount
+        case id, scope, filePath, projectName, cwd, pattern, action, reason, enabled, hitCount, excludeProjects
     }
 
     public static func fallbackStableId(
@@ -6886,7 +7415,8 @@ public struct PersistedCommandGuardSummary: Codable, Sendable, Equatable, Identi
         action: String = "confirm",
         reason: String = "",
         enabled: Bool = true,
-        hitCount: Int = 0
+        hitCount: Int = 0,
+        excludeProjects: [String]? = nil
     ) {
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.id = trimmedId.isEmpty
@@ -6907,6 +7437,7 @@ public struct PersistedCommandGuardSummary: Codable, Sendable, Equatable, Identi
         self.reason = reason
         self.enabled = enabled
         self.hitCount = hitCount
+        self.excludeProjects = excludeProjects
     }
 
     public init(from decoder: Decoder) throws {
@@ -6920,6 +7451,7 @@ public struct PersistedCommandGuardSummary: Codable, Sendable, Equatable, Identi
         let decodedReason = container.tolerant(String.self, forKey: .reason) ?? ""
         let decodedEnabled = container.tolerant(Bool.self, forKey: .enabled) ?? true
         let decodedHitCount = container.tolerant(Int.self, forKey: .hitCount) ?? 0
+        let decodedExcludeProjects = container.tolerant([String].self, forKey: .excludeProjects)
         let decodedId = container.tolerant(String.self, forKey: .id)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -6941,6 +7473,22 @@ public struct PersistedCommandGuardSummary: Codable, Sendable, Equatable, Identi
         reason = decodedReason
         enabled = decodedEnabled
         hitCount = decodedHitCount
+        excludeProjects = decodedExcludeProjects
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(scope, forKey: .scope)
+        try container.encode(filePath, forKey: .filePath)
+        try container.encodeIfPresent(projectName, forKey: .projectName)
+        try container.encodeIfPresent(cwd, forKey: .cwd)
+        try container.encode(pattern, forKey: .pattern)
+        try container.encode(action, forKey: .action)
+        try container.encode(reason, forKey: .reason)
+        try container.encode(enabled, forKey: .enabled)
+        try container.encode(hitCount, forKey: .hitCount)
+        try container.encodeIfPresent(excludeProjects, forKey: .excludeProjects)
     }
 }
 
@@ -6962,11 +7510,18 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
     public let source: String? // "manual" | "smartflow"
     public let assetId: String?
     public let hitCount: Int
+    public let excludeProjects: [String]?
+
+    public var normalizedExcludeProjects: [String] {
+        (excludeProjects ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, scope, filePath, projectName, cwd, files, exclude
         case forbidPattern, protectPath, ignoreCommentLines, severity
-        case reason, fixHint, enabled, source, assetId, hitCount
+        case reason, fixHint, enabled, source, assetId, hitCount, excludeProjects
     }
 
     public static func fallbackStableId(
@@ -6997,7 +7552,8 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         enabled: Bool = true,
         source: String? = nil,
         assetId: String? = nil,
-        hitCount: Int = 0
+        hitCount: Int = 0,
+        excludeProjects: [String]? = nil
     ) {
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.id = trimmedId.isEmpty
@@ -7026,6 +7582,7 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         self.source = source
         self.assetId = assetId
         self.hitCount = hitCount
+        self.excludeProjects = excludeProjects
     }
 
     public init(from decoder: Decoder) throws {
@@ -7046,6 +7603,7 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         let decodedSource = container.tolerant(String.self, forKey: .source)
         let decodedAssetId = container.tolerant(String.self, forKey: .assetId)
         let decodedHitCount = container.tolerant(Int.self, forKey: .hitCount) ?? 0
+        let decodedExcludeProjects = container.tolerant([String].self, forKey: .excludeProjects)
         let decodedId = container.tolerant(String.self, forKey: .id)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -7075,6 +7633,29 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         source = decodedSource
         assetId = decodedAssetId
         hitCount = decodedHitCount
+        excludeProjects = decodedExcludeProjects
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(scope, forKey: .scope)
+        try container.encode(filePath, forKey: .filePath)
+        try container.encodeIfPresent(projectName, forKey: .projectName)
+        try container.encodeIfPresent(cwd, forKey: .cwd)
+        try container.encode(files, forKey: .files)
+        try container.encode(exclude, forKey: .exclude)
+        try container.encodeIfPresent(forbidPattern, forKey: .forbidPattern)
+        try container.encode(protectPath, forKey: .protectPath)
+        try container.encode(ignoreCommentLines, forKey: .ignoreCommentLines)
+        try container.encode(severity, forKey: .severity)
+        try container.encode(reason, forKey: .reason)
+        try container.encodeIfPresent(fixHint, forKey: .fixHint)
+        try container.encode(enabled, forKey: .enabled)
+        try container.encodeIfPresent(source, forKey: .source)
+        try container.encodeIfPresent(assetId, forKey: .assetId)
+        try container.encode(hitCount, forKey: .hitCount)
+        try container.encodeIfPresent(excludeProjects, forKey: .excludeProjects)
     }
 }
 
@@ -7093,11 +7674,18 @@ public struct PersistedDeliveryContractSummary: Codable, Sendable, Identifiable,
     public let source: String?
     public let assetId: String?
     public let hitCount: Int
+    public let excludeProjects: [String]?
+
+    public var normalizedExcludeProjects: [String] {
+        (excludeProjects ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, scope, filePath, projectName, cwd
         case whenModified, exclude, requireVerify, label, verifyHint
-        case enabled, source, assetId, hitCount
+        case enabled, source, assetId, hitCount, excludeProjects
     }
 
     public static func fallbackStableId(
@@ -7124,7 +7712,8 @@ public struct PersistedDeliveryContractSummary: Codable, Sendable, Identifiable,
         enabled: Bool = true,
         source: String? = nil,
         assetId: String? = nil,
-        hitCount: Int = 0
+        hitCount: Int = 0,
+        excludeProjects: [String]? = nil
     ) {
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         self.id = trimmedId.isEmpty
@@ -7149,6 +7738,7 @@ public struct PersistedDeliveryContractSummary: Codable, Sendable, Identifiable,
         self.source = source
         self.assetId = assetId
         self.hitCount = hitCount
+        self.excludeProjects = excludeProjects
     }
 
     public init(from decoder: Decoder) throws {
@@ -7166,6 +7756,7 @@ public struct PersistedDeliveryContractSummary: Codable, Sendable, Identifiable,
         let decodedSource = container.tolerant(String.self, forKey: .source)
         let decodedAssetId = container.tolerant(String.self, forKey: .assetId)
         let decodedHitCount = container.tolerant(Int.self, forKey: .hitCount) ?? 0
+        let decodedExcludeProjects = container.tolerant([String].self, forKey: .excludeProjects)
         let decodedId = container.tolerant(String.self, forKey: .id)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -7191,6 +7782,26 @@ public struct PersistedDeliveryContractSummary: Codable, Sendable, Identifiable,
         source = decodedSource
         assetId = decodedAssetId
         hitCount = decodedHitCount
+        excludeProjects = decodedExcludeProjects
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(scope, forKey: .scope)
+        try container.encode(filePath, forKey: .filePath)
+        try container.encodeIfPresent(projectName, forKey: .projectName)
+        try container.encodeIfPresent(cwd, forKey: .cwd)
+        try container.encode(whenModified, forKey: .whenModified)
+        try container.encode(exclude, forKey: .exclude)
+        try container.encode(requireVerify, forKey: .requireVerify)
+        try container.encode(label, forKey: .label)
+        try container.encode(verifyHint, forKey: .verifyHint)
+        try container.encode(enabled, forKey: .enabled)
+        try container.encodeIfPresent(source, forKey: .source)
+        try container.encodeIfPresent(assetId, forKey: .assetId)
+        try container.encode(hitCount, forKey: .hitCount)
+        try container.encodeIfPresent(excludeProjects, forKey: .excludeProjects)
     }
 }
 
@@ -10919,6 +11530,8 @@ public struct CostAuditTotals: Codable, Sendable, Equatable {
     public let cacheWrite: Int
     public let subagentBurnTokens: Int
     public let estimatedWastedBurnTokens: Int
+    public let actionableWastedBurnTokens: Int?
+    public let cacheCliffBurnTokens: Int?
     public let wasteRatio: Double
     public let costUsd: Double?
 
@@ -10932,6 +11545,8 @@ public struct CostAuditTotals: Codable, Sendable, Equatable {
         cacheWrite: Int = 0,
         subagentBurnTokens: Int = 0,
         estimatedWastedBurnTokens: Int = 0,
+        actionableWastedBurnTokens: Int? = nil,
+        cacheCliffBurnTokens: Int? = nil,
         wasteRatio: Double = 0,
         costUsd: Double? = nil
     ) {
@@ -10944,6 +11559,8 @@ public struct CostAuditTotals: Codable, Sendable, Equatable {
         self.cacheWrite = cacheWrite
         self.subagentBurnTokens = subagentBurnTokens
         self.estimatedWastedBurnTokens = estimatedWastedBurnTokens
+        self.actionableWastedBurnTokens = actionableWastedBurnTokens
+        self.cacheCliffBurnTokens = cacheCliffBurnTokens
         self.wasteRatio = wasteRatio
         self.costUsd = costUsd
     }
@@ -10951,7 +11568,7 @@ public struct CostAuditTotals: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case taskCount, sessionCount, subagentCallCount
         case burnInput, burnOutput, cacheRead, cacheWrite
-        case subagentBurnTokens, estimatedWastedBurnTokens, wasteRatio, costUsd
+        case subagentBurnTokens, estimatedWastedBurnTokens, actionableWastedBurnTokens, cacheCliffBurnTokens, wasteRatio, costUsd
     }
 
     public init(from decoder: Decoder) throws {
@@ -10965,6 +11582,8 @@ public struct CostAuditTotals: Codable, Sendable, Equatable {
         cacheWrite = container.tolerant(Int.self, forKey: .cacheWrite) ?? 0
         subagentBurnTokens = container.tolerant(Int.self, forKey: .subagentBurnTokens) ?? 0
         estimatedWastedBurnTokens = container.tolerant(Int.self, forKey: .estimatedWastedBurnTokens) ?? 0
+        actionableWastedBurnTokens = container.tolerant(Int.self, forKey: .actionableWastedBurnTokens)
+        cacheCliffBurnTokens = container.tolerant(Int.self, forKey: .cacheCliffBurnTokens)
         wasteRatio = container.tolerant(Double.self, forKey: .wasteRatio) ?? 0
         costUsd = container.tolerant(Double.self, forKey: .costUsd)
     }
@@ -11302,6 +11921,8 @@ public struct TaskCostUnit: Codable, Sendable, Equatable, Identifiable {
     public let failedSubagentCount: Int
     public let duplicateReadCount: Int
     public let estimatedWastedBurnTokens: Int
+    public let actionableWastedBurnTokens: Int?
+    public let cacheCliffBurnTokens: Int?
     public let wasteRatio: Double
     public let findings: [CostWasteFinding]
     public let topTools: [TaskTopToolRow]
@@ -11334,6 +11955,8 @@ public struct TaskCostUnit: Codable, Sendable, Equatable, Identifiable {
         failedSubagentCount: Int = 0,
         duplicateReadCount: Int = 0,
         estimatedWastedBurnTokens: Int = 0,
+        actionableWastedBurnTokens: Int? = nil,
+        cacheCliffBurnTokens: Int? = nil,
         wasteRatio: Double = 0,
         findings: [CostWasteFinding] = [],
         topTools: [TaskTopToolRow] = [],
@@ -11365,6 +11988,8 @@ public struct TaskCostUnit: Codable, Sendable, Equatable, Identifiable {
         self.failedSubagentCount = failedSubagentCount
         self.duplicateReadCount = duplicateReadCount
         self.estimatedWastedBurnTokens = estimatedWastedBurnTokens
+        self.actionableWastedBurnTokens = actionableWastedBurnTokens
+        self.cacheCliffBurnTokens = cacheCliffBurnTokens
         self.wasteRatio = wasteRatio
         self.findings = findings
         self.topTools = topTools
@@ -11377,7 +12002,7 @@ public struct TaskCostUnit: Codable, Sendable, Equatable, Identifiable {
         case mainBurnInput, mainBurnOutput, mainCacheRead, mainCacheWrite
         case totalBurnInput, totalBurnOutput, totalCacheRead, totalCacheWrite, costUsd
         case subagents, subagentBurnTokens, failedSubagentCount, duplicateReadCount
-        case estimatedWastedBurnTokens, wasteRatio, findings, topTools, turnTimeline
+        case estimatedWastedBurnTokens, actionableWastedBurnTokens, cacheCliffBurnTokens, wasteRatio, findings, topTools, turnTimeline
     }
 
     public init(from decoder: Decoder) throws {
@@ -11408,6 +12033,8 @@ public struct TaskCostUnit: Codable, Sendable, Equatable, Identifiable {
         failedSubagentCount = container.tolerant(Int.self, forKey: .failedSubagentCount) ?? 0
         duplicateReadCount = container.tolerant(Int.self, forKey: .duplicateReadCount) ?? 0
         estimatedWastedBurnTokens = container.tolerant(Int.self, forKey: .estimatedWastedBurnTokens) ?? 0
+        actionableWastedBurnTokens = container.tolerant(Int.self, forKey: .actionableWastedBurnTokens)
+        cacheCliffBurnTokens = container.tolerant(Int.self, forKey: .cacheCliffBurnTokens)
         wasteRatio = container.tolerant(Double.self, forKey: .wasteRatio) ?? 0
         findings = container.tolerant([CostWasteFinding].self, forKey: .findings) ?? []
         topTools = container.tolerant([TaskTopToolRow].self, forKey: .topTools) ?? []
@@ -13296,12 +13923,14 @@ public enum GraduatableImmuneRuleId: String, Codable, Hashable, CaseIterable, Se
     case shadowLoopBreaker = "shadow_loop_breaker"
     case shadowUnverifiedStop = "shadow_unverified_stop"
     case shadowEvidenceTamper = "shadow_evidence_tamper"
+    case shadowChecklistIncomplete = "shadow_checklist_incomplete"
 
     public var displayTitle: String {
         switch self {
         case .shadowLoopBreaker: return "重复报错死循环刹车"
         case .shadowUnverifiedStop: return "未跑验证禁止收工"
         case .shadowEvidenceTamper: return "防作弊与裁判防篡改"
+        case .shadowChecklistIncomplete: return "清单完备性闸门"
         }
     }
 }
@@ -13311,28 +13940,33 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
     public var shadowLoopBreaker: ImmuneRuleExecutionMode
     public var shadowUnverifiedStop: ImmuneRuleExecutionMode
     public var shadowEvidenceTamper: ImmuneRuleExecutionMode
+    public var shadowChecklistIncomplete: ImmuneRuleExecutionMode
 
     public static let `default` = ImmuneRuleModeMapDTO()
     public static let allShadow = ImmuneRuleModeMapDTO(
         shadowLoopBreaker: .shadow,
         shadowUnverifiedStop: .shadow,
-        shadowEvidenceTamper: .shadow
+        shadowEvidenceTamper: .shadow,
+        shadowChecklistIncomplete: .shadow
     )
 
     private enum CodingKeys: String, CodingKey {
         case shadowLoopBreaker = "shadow_loop_breaker"
         case shadowUnverifiedStop = "shadow_unverified_stop"
         case shadowEvidenceTamper = "shadow_evidence_tamper"
+        case shadowChecklistIncomplete = "shadow_checklist_incomplete"
     }
 
     public init(
         shadowLoopBreaker: ImmuneRuleExecutionMode = .softBlock,
         shadowUnverifiedStop: ImmuneRuleExecutionMode = .shadow,
-        shadowEvidenceTamper: ImmuneRuleExecutionMode = .softBlock
+        shadowEvidenceTamper: ImmuneRuleExecutionMode = .softBlock,
+        shadowChecklistIncomplete: ImmuneRuleExecutionMode = .shadow
     ) {
         self.shadowLoopBreaker = shadowLoopBreaker
         self.shadowUnverifiedStop = shadowUnverifiedStop
         self.shadowEvidenceTamper = shadowEvidenceTamper
+        self.shadowChecklistIncomplete = shadowChecklistIncomplete
     }
 
     public init(from decoder: Decoder) throws {
@@ -13340,6 +13974,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
         shadowLoopBreaker = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowLoopBreaker) ?? .softBlock
         shadowUnverifiedStop = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowUnverifiedStop) ?? .shadow
         shadowEvidenceTamper = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowEvidenceTamper) ?? .softBlock
+        shadowChecklistIncomplete = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowChecklistIncomplete) ?? .shadow
     }
 
     public init(fromWireObject dict: [String: Any]) {
@@ -13353,7 +13988,8 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
         self.init(
             shadowLoopBreaker: mode(for: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue, fallback: .softBlock),
             shadowUnverifiedStop: mode(for: GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue, fallback: .shadow),
-            shadowEvidenceTamper: mode(for: GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .softBlock)
+            shadowEvidenceTamper: mode(for: GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .softBlock),
+            shadowChecklistIncomplete: mode(for: GraduatableImmuneRuleId.shadowChecklistIncomplete.rawValue, fallback: .shadow)
         )
     }
 
@@ -13363,6 +13999,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
             case .shadowLoopBreaker: return shadowLoopBreaker
             case .shadowUnverifiedStop: return shadowUnverifiedStop
             case .shadowEvidenceTamper: return shadowEvidenceTamper
+            case .shadowChecklistIncomplete: return shadowChecklistIncomplete
             }
         }
         set {
@@ -13370,6 +14007,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
             case .shadowLoopBreaker: shadowLoopBreaker = newValue
             case .shadowUnverifiedStop: shadowUnverifiedStop = newValue
             case .shadowEvidenceTamper: shadowEvidenceTamper = newValue
+            case .shadowChecklistIncomplete: shadowChecklistIncomplete = newValue
             }
         }
     }
@@ -13379,6 +14017,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
             GraduatableImmuneRuleId.shadowLoopBreaker.rawValue: shadowLoopBreaker.rawValue,
             GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue: shadowUnverifiedStop.rawValue,
             GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue: shadowEvidenceTamper.rawValue,
+            GraduatableImmuneRuleId.shadowChecklistIncomplete.rawValue: shadowChecklistIncomplete.rawValue,
         ]
     }
 }
@@ -13504,6 +14143,205 @@ public struct ImmuneAuditSummarySnapshotDTO: Codable, Equatable, Sendable {
 }
 
 // ============================================================================
+// Side-Channel /btw Ask DTOs & Ephemeral UI State
+// ============================================================================
+
+public struct BtwEphemeralTurnDTO: Codable, Hashable, Sendable, Identifiable {
+    public let question: String
+    public let answer: String
+    public let createdAt: Int64
+    public let modelLabel: String?
+
+    public var id: String { "\(createdAt)|\(question)|\(answer.count)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case question, answer, createdAt, modelLabel
+    }
+
+    public init(
+        question: String,
+        answer: String,
+        createdAt: Int64,
+        modelLabel: String? = nil
+    ) {
+        self.question = question
+        self.answer = answer
+        self.createdAt = createdAt
+        self.modelLabel = modelLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        question = container.tolerant(String.self, forKey: .question) ?? ""
+        answer = container.tolerant(String.self, forKey: .answer) ?? ""
+        createdAt = container.tolerant(Int64.self, forKey: .createdAt)
+            ?? container.tolerant(Double.self, forKey: .createdAt).map(Int64.init)
+            ?? 0
+        modelLabel = container.tolerant(String.self, forKey: .modelLabel)
+    }
+}
+
+public struct BtwAskUsageDTO: Codable, Hashable, Sendable {
+    public let promptTokens: Int
+    public let completionTokens: Int
+    public let cacheHitTokens: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case promptTokens, completionTokens, cacheHitTokens
+    }
+
+    public init(
+        promptTokens: Int,
+        completionTokens: Int,
+        cacheHitTokens: Int? = nil
+    ) {
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.cacheHitTokens = cacheHitTokens
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        promptTokens = container.tolerant(Int.self, forKey: .promptTokens) ?? 0
+        completionTokens = container.tolerant(Int.self, forKey: .completionTokens) ?? 0
+        cacheHitTokens = container.tolerant(Int.self, forKey: .cacheHitTokens)
+    }
+}
+
+public struct BtwAskResultDTO: Codable, Hashable, Sendable {
+    public let requestId: String
+    public let waveId: String
+    public let ok: Bool
+    public let answer: String?
+    public let channel: String?
+    public let modelLabel: String?
+    public let source: String?
+    public let latencyMs: Int?
+    public let usage: BtwAskUsageDTO?
+    public let errorCode: String?
+    public let userMessage: String?
+    public let fallbackPrompt: String?
+    public let redactedCount: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case requestId, waveId, ok, answer, channel, modelLabel, source
+        case latencyMs, usage, errorCode, userMessage, fallbackPrompt, redactedCount
+    }
+
+    public init(
+        requestId: String,
+        waveId: String,
+        ok: Bool,
+        answer: String? = nil,
+        channel: String? = nil,
+        modelLabel: String? = nil,
+        source: String? = nil,
+        latencyMs: Int? = nil,
+        usage: BtwAskUsageDTO? = nil,
+        errorCode: String? = nil,
+        userMessage: String? = nil,
+        fallbackPrompt: String? = nil,
+        redactedCount: Int? = nil
+    ) {
+        self.requestId = requestId
+        self.waveId = waveId
+        self.ok = ok
+        self.answer = answer
+        self.channel = channel
+        self.modelLabel = modelLabel
+        self.source = source
+        self.latencyMs = latencyMs
+        self.usage = usage
+        self.errorCode = errorCode
+        self.userMessage = userMessage
+        self.fallbackPrompt = fallbackPrompt
+        self.redactedCount = redactedCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        requestId = container.tolerant(String.self, forKey: .requestId) ?? ""
+        waveId = container.tolerant(String.self, forKey: .waveId) ?? ""
+        ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+        answer = container.tolerant(String.self, forKey: .answer)
+        channel = container.tolerant(String.self, forKey: .channel)
+        modelLabel = container.tolerant(String.self, forKey: .modelLabel)
+        source = container.tolerant(String.self, forKey: .source)
+        latencyMs = container.tolerant(Int.self, forKey: .latencyMs)
+            ?? container.tolerant(Double.self, forKey: .latencyMs).map(Int.init)
+        usage = container.tolerant(BtwAskUsageDTO.self, forKey: .usage)
+        errorCode = container.tolerant(String.self, forKey: .errorCode)
+        userMessage = container.tolerant(String.self, forKey: .userMessage)
+        fallbackPrompt = container.tolerant(String.self, forKey: .fallbackPrompt)
+        redactedCount = container.tolerant(Int.self, forKey: .redactedCount)
+    }
+}
+
+public enum BtwSessionPhase: Equatable, Sendable {
+    case idle
+    case asking
+    case streaming
+    case done
+    case fallback
+    case failed
+}
+
+public struct BtwWaveSessionState: Equatable, Sendable {
+    public let waveId: String
+    public var activeRequestId: String?
+    public var phase: BtwSessionPhase
+    public var currentQuestion: String
+    public var streamingAnswer: String
+    public var lastSeq: Int
+    public var turns: [BtwEphemeralTurnDTO]
+    public var modelLabel: String?
+    public var source: String?
+    public var latencyMs: Int?
+    public var usage: BtwAskUsageDTO?
+    public var redactedCount: Int
+    public var errorCode: String?
+    public var userMessage: String?
+    public var fallbackPrompt: String?
+
+    public var isVisible: Bool { phase != .idle || !turns.isEmpty }
+    public var isInFlight: Bool { phase == .asking || phase == .streaming }
+
+    public init(
+        waveId: String,
+        activeRequestId: String? = nil,
+        phase: BtwSessionPhase = .idle,
+        currentQuestion: String = "",
+        streamingAnswer: String = "",
+        lastSeq: Int = 0,
+        turns: [BtwEphemeralTurnDTO] = [],
+        modelLabel: String? = nil,
+        source: String? = nil,
+        latencyMs: Int? = nil,
+        usage: BtwAskUsageDTO? = nil,
+        redactedCount: Int = 0,
+        errorCode: String? = nil,
+        userMessage: String? = nil,
+        fallbackPrompt: String? = nil
+    ) {
+        self.waveId = waveId
+        self.activeRequestId = activeRequestId
+        self.phase = phase
+        self.currentQuestion = currentQuestion
+        self.streamingAnswer = streamingAnswer
+        self.lastSeq = lastSeq
+        self.turns = turns
+        self.modelLabel = modelLabel
+        self.source = source
+        self.latencyMs = latencyMs
+        self.usage = usage
+        self.redactedCount = redactedCount
+        self.errorCode = errorCode
+        self.userMessage = userMessage
+        self.fallbackPrompt = fallbackPrompt
+    }
+}
+
+// ============================================================================
 // NDJSON IPC Wire Messages
 // ============================================================================
 
@@ -13557,6 +14395,7 @@ public enum IpcServerMessage: Sendable, Equatable {
         unreadCandidateCount: Int? = nil,
         unreadCandidateIds: [String]? = nil,
         distilledObservability: DistilledObservabilitySnapshot? = nil,
+        totalRejectedCount: Int? = nil,
         ts: Double
     )
     /// 按需 AI 复核 / 追问精修返回结果。
@@ -13645,6 +14484,14 @@ public enum IpcServerMessage: Sendable, Equatable {
         feedback: String,
         message: String
     )
+    /// 清单完备性闸门人工豁免回执。
+    case checklistWaiveResult(
+        requestId: String?,
+        ok: Bool,
+        sessionId: String,
+        waivedCount: Int,
+        message: String
+    )
     /// 全盘上下文消融体检结果快照。
     case contextAblationSnapshot(
         requestId: String?,
@@ -13705,6 +14552,14 @@ public enum IpcServerMessage: Sendable, Equatable {
     case contextPolicySnapshot(ContextPolicySnapshot)
     /// 本地 Loopback OTLP/HTTP 通用接收器状态回执（M9.1）。
     case otlpReceiverStatus(status: OtlpReceiverStatus, ts: Double)
+    /// 全本机 Coding Agent Hook 盘点与冲突治理快照。
+    case localHooksUpdate(snapshot: LocalHooksSnapshot, ts: Double)
+    /// 单条本机外部 Hook 屏蔽 / 恢复 / 卸载操作回执。
+    case localHooksMutateResult(result: LocalHookMutationResult, ts: Double)
+    /// 灵动岛旁路 `/btw` 流式回答增量片段。
+    case btwAskChunk(requestId: String, waveId: String, seq: Int, delta: String)
+    /// 灵动岛旁路 `/btw` 终止回执（成功 / 降级 / 取消 / 失败）。
+    case btwAskResult(BtwAskResultDTO)
 }
 
 extension IpcServerMessage: Decodable {
@@ -13712,7 +14567,7 @@ extension IpcServerMessage: Decodable {
         case type, sessions, session, sessionId, requestType, ok, detail, message, ts, llmUsage
         case workspaces, pendingInteractions, notch, request, requestId, action, response
         case assetCandidates, lastDecision, agentSources, lastResult
-        case rejectedCandidates, distillPolicy, migrationNotice
+        case rejectedCandidates, totalRejectedCount, distillPolicy, migrationNotice
         case legacyAuditFindings, idleBudgetStatus, liveDistillPrompts, unreadCandidateCount, unreadCandidateIds
         case distilledObservability, projectRetrospective, contextPolicy, otlpReceiver, status
         case candidateId, review, error
@@ -13723,6 +14578,8 @@ extension IpcServerMessage: Decodable {
         case config, presenceState, summary, results, payload, notification
         case traceId, trace, feedback, mode
         case diff, timeline
+        case waivedCount
+        case waveId, seq, delta
     }
 
     public init(from decoder: Decoder) throws {
@@ -13806,6 +14663,7 @@ extension IpcServerMessage: Decodable {
             let candidates = container.lossyArray(AssetCandidate.self, forKey: .assetCandidates)
             let lastDecision = container.tolerant(AssetDecisionResult.self, forKey: .lastDecision)
             let rejectedCandidates = container.lossyOptionalArray(RejectedAtomRecord.self, forKey: .rejectedCandidates)
+            let totalRejectedCount = container.tolerant(Int.self, forKey: .totalRejectedCount)
             let distillPolicy = container.tolerant(DistillPolicyConfig.self, forKey: .distillPolicy)
             let migrationNotice = container.tolerant(UpgradeMigrationNotice.self, forKey: .migrationNotice)
             let legacyAuditFindings = container.lossyOptionalArray(LegacyAssetAuditFinding.self, forKey: .legacyAuditFindings)
@@ -13826,6 +14684,7 @@ extension IpcServerMessage: Decodable {
                 unreadCandidateCount: unreadCandidateCount,
                 unreadCandidateIds: unreadCandidateIds,
                 distilledObservability: distilledObservability,
+                totalRejectedCount: totalRejectedCount,
                 ts: ts
             )
         case "asset_ai_review_result":
@@ -13995,6 +14854,19 @@ extension IpcServerMessage: Decodable {
                 feedback: feedback,
                 message: message
             )
+        case "checklist_waive_result":
+            let requestId = container.tolerant(String.self, forKey: .requestId)
+            let ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+            let sessionId = container.tolerant(String.self, forKey: .sessionId) ?? ""
+            let waivedCount = container.tolerant(Int.self, forKey: .waivedCount) ?? 0
+            let message = container.tolerant(String.self, forKey: .message) ?? ""
+            self = .checklistWaiveResult(
+                requestId: requestId,
+                ok: ok,
+                sessionId: sessionId,
+                waivedCount: waivedCount,
+                message: message
+            )
         case "context_ablation_snapshot":
             let requestId = container.tolerant(String.self, forKey: .requestId)
             let ok = container.tolerant(Bool.self, forKey: .ok) ?? false
@@ -14094,6 +14966,41 @@ extension IpcServerMessage: Decodable {
             let status = container.tolerant(OtlpReceiverStatus.self, forKey: .status)
                 ?? OtlpReceiverStatus.placeholderDisabled
             self = .otlpReceiverStatus(status: status, ts: ts)
+        case "local_hooks_update":
+            let snapshot = container.tolerant(LocalHooksSnapshot.self, forKey: .snapshot)
+                ?? LocalHooksSnapshot()
+            self = .localHooksUpdate(snapshot: snapshot, ts: ts)
+        case "local_hooks_mutate_result":
+            let result = container.tolerant(LocalHookMutationResult.self, forKey: .result)
+                ?? LocalHookMutationResult(
+                    ok: false,
+                    action: .mute,
+                    hookId: "",
+                    message: "操作响应解析失败",
+                    snapshot: LocalHooksSnapshot()
+                )
+            self = .localHooksMutateResult(result: result, ts: ts)
+        case "btw_ask_chunk":
+            let requestId = container.tolerant(String.self, forKey: .requestId) ?? ""
+            let waveId = container.tolerant(String.self, forKey: .waveId) ?? ""
+            let seq = container.tolerant(Int.self, forKey: .seq) ?? 0
+            let delta = container.tolerant(String.self, forKey: .delta) ?? ""
+            self = .btwAskChunk(
+                requestId: requestId,
+                waveId: waveId,
+                seq: seq,
+                delta: delta
+            )
+        case "btw_ask_result":
+            let result = (try? BtwAskResultDTO(from: decoder))
+                ?? BtwAskResultDTO(
+                    requestId: container.tolerant(String.self, forKey: .requestId) ?? "",
+                    waveId: container.tolerant(String.self, forKey: .waveId) ?? "",
+                    ok: container.tolerant(Bool.self, forKey: .ok) ?? false,
+                    errorCode: "network_error",
+                    userMessage: "旁路问答响应解析失败"
+                )
+            self = .btwAskResult(result)
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -14209,7 +15116,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         pattern: String,
         action: String,
         reason: String,
-        enabled: Bool?
+        enabled: Bool?,
+        excludeProjects: [String]? = nil
     )
     /// Phase 4 (P4): 删除持久化命令门禁规则。
     case policyRuleDelete(filePath: String, ruleId: String)
@@ -14226,7 +15134,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         severity: String,
         reason: String,
         fixHint: String?,
-        enabled: Bool?
+        enabled: Bool?,
+        excludeProjects: [String]? = nil
     )
     /// 删除持久化代码红线规则（codeRules）。
     case policyCodeRuleDelete(filePath: String, ruleId: String)
@@ -14240,7 +15149,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         requireVerify: [String],
         label: String,
         verifyHint: String,
-        enabled: Bool?
+        enabled: Bool?,
+        excludeProjects: [String]? = nil
     )
     /// 删除持久化提交前必检契约（deliveryContracts）。
     case policyDeliveryContractDelete(filePath: String, ruleId: String)
@@ -14328,6 +15238,15 @@ public enum IpcClientMessage: Sendable, Encodable {
     case immuneTraceGet(requestId: String? = nil, traceId: String)
     /// 提交免疫追溯用户反馈（如误报 / 有帮助 / 暂缓）。
     case immuneTraceFeedback(requestId: String? = nil, traceId: String, feedback: String, note: String? = nil)
+    /// 人工豁免当前会话/波次的未结案任务清单项（单项或整波一键豁免结案）。
+    case checklistWaive(
+        requestId: String? = nil,
+        sessionId: String,
+        waveId: String? = nil,
+        itemIds: [String]? = nil,
+        waiveAll: Bool = false,
+        note: String? = nil
+    )
     /// 触发全盘上下文消融体检扫描。
     case contextAblationScan(requestId: String? = nil, windowDays: Int? = nil)
     /// 将僵尸 Skill 或独立规则可逆归档停用。
@@ -14392,6 +15311,20 @@ public enum IpcClientMessage: Sendable, Encodable {
     case otlpReceiverConfig(enabled: Bool? = nil, port: Int? = nil)
     /// 一键安装或卸载长尾 OTLP 工具接入。
     case otlpToolControl(toolId: String, action: String)
+    /// 扫描本机所有 Coding Agent 的 Hook 配置与冲突。
+    case localHooksRefresh
+    /// 对指定本机外部 Hook 执行屏蔽 / 恢复 / 卸载操作。
+    case localHooksMutate(hookId: String, action: LocalHookMutationAction)
+    /// 灵动岛旁路 `/btw` 轻量问答请求（不打断任务、不落盘）。
+    case btwAsk(
+        requestId: String,
+        waveId: String,
+        sessionId: String,
+        question: String,
+        history: [BtwEphemeralTurnDTO]? = nil
+    )
+    /// 取消在途的旁路 `/btw` 请求。
+    case btwAskCancel(requestId: String, waveId: String? = nil)
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -14404,7 +15337,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case ruleKey, clearAll
         case cwd, waveId, checkpointId, compareToCheckpointId, filePaths, allowPeerOverlap
         case scope, ruleId, pattern, action, reason, filePath
-        case files, exclude, forbidPattern, protectPath, ignoreCommentLines, severity, fixHint
+        case files, exclude, excludeProjects, forbidPattern, protectPath, ignoreCommentLines, severity, fixHint
         case whenModified, requireVerify, label, verifyHint
         case kind, agent, projectName, title, detail, command
         case message, provider, issueId, content, attachments
@@ -14417,10 +15350,12 @@ public enum IpcClientMessage: Sendable, Encodable {
         case projectKey, itemId
         case limit
         case traceId, feedback, note
+        case itemIds, waiveAll
         case windowDays, sinceDays
         case turns, durationMs, contextFillRatio
         case sourceId, preset, forceTakeover
-        case port, toolId
+        case port, toolId, hookId
+        case question, history
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -14562,7 +15497,7 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode(cwd, forKey: .cwd)
             try container.encode(waveId, forKey: .waveId)
             try container.encodeIfPresent(checkpointId, forKey: .checkpointId)
-        case let .policyRuleUpsert(scope, cwd, ruleId, pattern, action, reason, enabled):
+        case let .policyRuleUpsert(scope, cwd, ruleId, pattern, action, reason, enabled, excludeProjects):
             try container.encode("policy_rule_upsert", forKey: .type)
             try container.encode(scope, forKey: .scope)
             try container.encodeIfPresent(cwd, forKey: .cwd)
@@ -14571,6 +15506,7 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode(action, forKey: .action)
             try container.encode(reason, forKey: .reason)
             try container.encodeIfPresent(enabled, forKey: .enabled)
+            try container.encodeIfPresent(excludeProjects, forKey: .excludeProjects)
         case let .policyRuleDelete(filePath, ruleId):
             try container.encode("policy_rule_delete", forKey: .type)
             try container.encode(filePath, forKey: .filePath)
@@ -14587,7 +15523,8 @@ public enum IpcClientMessage: Sendable, Encodable {
             severity,
             reason,
             fixHint,
-            enabled
+            enabled,
+            excludeProjects
         ):
             try container.encode("policy_code_rule_upsert", forKey: .type)
             try container.encode(scope, forKey: .scope)
@@ -14604,6 +15541,7 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode(reason, forKey: .reason)
             try container.encodeIfPresent(fixHint, forKey: .fixHint)
             try container.encodeIfPresent(enabled, forKey: .enabled)
+            try container.encodeIfPresent(excludeProjects, forKey: .excludeProjects)
         case let .policyCodeRuleDelete(filePath, ruleId):
             try container.encode("policy_code_rule_delete", forKey: .type)
             try container.encode(filePath, forKey: .filePath)
@@ -14617,7 +15555,8 @@ public enum IpcClientMessage: Sendable, Encodable {
             requireVerify,
             label,
             verifyHint,
-            enabled
+            enabled,
+            excludeProjects
         ):
             try container.encode("policy_delivery_contract_upsert", forKey: .type)
             try container.encode(scope, forKey: .scope)
@@ -14631,6 +15570,7 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode(label, forKey: .label)
             try container.encode(verifyHint, forKey: .verifyHint)
             try container.encodeIfPresent(enabled, forKey: .enabled)
+            try container.encodeIfPresent(excludeProjects, forKey: .excludeProjects)
         case let .policyDeliveryContractDelete(filePath, ruleId):
             try container.encode("policy_delivery_contract_delete", forKey: .type)
             try container.encode(filePath, forKey: .filePath)
@@ -14753,6 +15693,16 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode(traceId, forKey: .traceId)
             try container.encode(feedback, forKey: .feedback)
             try container.encodeIfPresent(note, forKey: .note)
+        case let .checklistWaive(requestId, sessionId, waveId, itemIds, waiveAll, note):
+            try container.encode("checklist_waive", forKey: .type)
+            try container.encodeIfPresent(requestId, forKey: .requestId)
+            try container.encode(sessionId, forKey: .sessionId)
+            try container.encodeIfPresent(waveId, forKey: .waveId)
+            try container.encodeIfPresent(itemIds, forKey: .itemIds)
+            if waiveAll {
+                try container.encode(true, forKey: .waiveAll)
+            }
+            try container.encodeIfPresent(note, forKey: .note)
         case let .contextAblationScan(requestId, windowDays):
             try container.encode("context_ablation_scan", forKey: .type)
             try container.encodeIfPresent(requestId, forKey: .requestId)
@@ -14831,6 +15781,23 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode("otlp_tool_control", forKey: .type)
             try container.encode(toolId, forKey: .toolId)
             try container.encode(action, forKey: .action)
+        case .localHooksRefresh:
+            try container.encode("local_hooks_refresh", forKey: .type)
+        case let .localHooksMutate(hookId, action):
+            try container.encode("local_hooks_mutate", forKey: .type)
+            try container.encode(hookId, forKey: .hookId)
+            try container.encode(action.rawValue, forKey: .action)
+        case let .btwAsk(requestId, waveId, sessionId, question, history):
+            try container.encode("btw_ask", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(waveId, forKey: .waveId)
+            try container.encode(sessionId, forKey: .sessionId)
+            try container.encode(question, forKey: .question)
+            try container.encodeIfPresent(history, forKey: .history)
+        case let .btwAskCancel(requestId, waveId):
+            try container.encode("btw_ask_cancel", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encodeIfPresent(waveId, forKey: .waveId)
         }
     }
 }

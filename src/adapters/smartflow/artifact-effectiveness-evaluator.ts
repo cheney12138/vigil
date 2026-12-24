@@ -52,9 +52,12 @@ interface RawSignalAggRow {
 }
 
 interface RawPolicyHitRow {
+  readonly rule_id?: unknown;
   readonly decision?: unknown;
   readonly timestamp?: unknown;
 }
+
+type PolicyRuleActionKind = 'confirm' | 'deny' | 'warn';
 
 interface RawCountRow {
   readonly cnt?: unknown;
@@ -113,35 +116,57 @@ function tryFileMtimeMs(filePath: string): number | undefined {
   }
 }
 
-function collectRuleIdsFromArray(value: unknown, target: Set<string>): void {
+function collectRuleActionsFromArray(
+  value: unknown,
+  defaultAction: PolicyRuleActionKind,
+  target: Map<string, PolicyRuleActionKind>,
+): void {
   if (!Array.isArray(value)) return;
   for (const entry of value) {
     if (typeof entry !== 'object' || entry === null) continue;
-    const id = asNonEmptyString((entry as Record<string, unknown>)['id']);
-    if (id !== undefined) {
-      target.add(id);
+    const record = entry as Record<string, unknown>;
+    const id = asNonEmptyString(record['id']);
+    if (id === undefined) continue;
+    const rawAction = asNonEmptyString(record['action'])?.toLowerCase();
+    const rawSeverity = asNonEmptyString(record['severity'])?.toLowerCase();
+    let resolved: PolicyRuleActionKind = defaultAction;
+    if (rawAction === 'confirm' || rawAction === 'deny' || rawAction === 'warn') {
+      resolved = rawAction;
+    } else if (rawSeverity === 'yellow') {
+      resolved = 'warn';
+    } else if (rawSeverity === 'red') {
+      resolved = 'deny';
     }
+    target.set(id, resolved);
   }
 }
 
-function extractPolicyRuleIds(filePath: string): string[] {
+function extractPolicyRuleActions(filePath: string): Map<string, PolicyRuleActionKind> {
+  const actions = new Map<string, PolicyRuleActionKind>();
   try {
-    if (!filePath || !existsSync(filePath)) return [];
+    if (!filePath || !existsSync(filePath)) return actions;
     const raw = readFileSync(filePath, 'utf8');
-    if (raw.trim().length === 0) return [];
+    if (raw.trim().length === 0) return actions;
     const parsed = JSON.parse(raw) as unknown;
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      return [];
+      return actions;
     }
     const obj = parsed as Record<string, unknown>;
-    const ids = new Set<string>();
-    collectRuleIdsFromArray(obj['commandGuards'], ids);
-    collectRuleIdsFromArray(obj['codeRules'], ids);
-    collectRuleIdsFromArray(obj['deliveryContracts'], ids);
-    return Array.from(ids);
+    collectRuleActionsFromArray(obj['commandGuards'], 'deny', actions);
+    collectRuleActionsFromArray(obj['codeRules'], 'deny', actions);
+    collectRuleActionsFromArray(obj['deliveryContracts'], 'confirm', actions);
+    return actions;
   } catch {
-    return [];
+    return actions;
   }
+}
+
+function isImplicitConfirmRuleId(ruleId: string | undefined): boolean {
+  if (ruleId === undefined) return false;
+  return (
+    ruleId.includes('-confirm-') ||
+    ruleId.startsWith('skill-gate:')
+  );
 }
 
 function evaluatePolicyGuardItem(
@@ -150,12 +175,14 @@ function evaluatePolicyGuardItem(
   nowMs: number,
   hasPolicyHits: boolean,
 ): ArtifactEffectivenessReport {
-  const ruleIds = extractPolicyRuleIds(item.targetPath);
+  const ruleActions = extractPolicyRuleActions(item.targetPath);
+  const ruleIds = Array.from(ruleActions.keys());
   const anchorMs = normalizeTimestampMs(item.updatedAt) ?? tryFileMtimeMs(item.targetPath);
   const activeDays = computeActiveDays(anchorMs, nowMs);
 
   let denyCount = 0;
   let confirmCount = 0;
+  let confirmAllowCount = 0;
   let overrideAllowCount = 0;
   let lastHitAt: number | undefined;
 
@@ -164,26 +191,32 @@ function evaluatePolicyGuardItem(
     if (ruleIds.length > 0) {
       const placeholders = ruleIds.map(() => '?').join(', ');
       rows = db
-        .prepare(`SELECT decision, timestamp FROM policy_hits WHERE rule_id IN (${placeholders})`)
+        .prepare(`SELECT rule_id, decision, timestamp FROM policy_hits WHERE rule_id IN (${placeholders})`)
         .all(...ruleIds) as readonly RawPolicyHitRow[];
     } else if (item.scope === 'project' && item.projectName !== undefined && item.projectName.length > 0) {
       rows = db
-        .prepare('SELECT decision, timestamp FROM policy_hits WHERE project_key = ?')
+        .prepare('SELECT rule_id, decision, timestamp FROM policy_hits WHERE project_key = ?')
         .all(item.projectName) as readonly RawPolicyHitRow[];
     } else if (item.scope === 'global') {
       rows = db
-        .prepare("SELECT decision, timestamp FROM policy_hits WHERE project_key IS NULL OR project_key = ''")
+        .prepare("SELECT rule_id, decision, timestamp FROM policy_hits WHERE project_key IS NULL OR project_key = ''")
         .all() as readonly RawPolicyHitRow[];
     }
 
     for (const row of rows) {
+      const ruleId = asNonEmptyString(row.rule_id);
       const decision = asNonEmptyString(row.decision);
       if (decision === 'deny') {
         denyCount += 1;
       } else if (decision === 'confirm') {
         confirmCount += 1;
       } else if (decision === 'allow') {
-        overrideAllowCount += 1;
+        const ruleAction = ruleId !== undefined ? ruleActions.get(ruleId) : undefined;
+        if (ruleAction === 'confirm' || (ruleAction === undefined && isImplicitConfirmRuleId(ruleId))) {
+          confirmAllowCount += 1;
+        } else {
+          overrideAllowCount += 1;
+        }
       }
       const ts = normalizeTimestampMs(row.timestamp);
       if (ts !== undefined && (lastHitAt === undefined || ts > lastHitAt)) {
@@ -196,6 +229,7 @@ function evaluatePolicyGuardItem(
     activeDays,
     denyCount,
     confirmCount,
+    confirmAllowCount,
     overrideAllowCount,
     ...(lastHitAt !== undefined ? { lastHitAt } : {}),
   });

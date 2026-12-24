@@ -1381,6 +1381,57 @@ describe('GENERIC 结果的 0-Token 摘要', () => {
     expect(result?.errorFingerprint).toBeDefined();
   });
 
+  it('fast_run_checks 在 status=DONE 下部分检查失败时必须判为 isError=true，绝不误判为验证通过', () => {
+    const { events } = parse([
+      planner(1, [
+        {
+          name: 'mcp_agy-fast_fast_run_checks',
+          args: agyArgs([
+            [
+              'commands',
+              [
+                { name: 'build', command: 'npm run typecheck && npm run build' },
+                { name: 'vitest', command: 'npx vitest run' },
+              ],
+            ],
+          ]),
+        },
+      ]),
+      generic(
+        2,
+        [
+          'Duration: 48s',
+          'Checks: 1/2 passed, 1 failed (wall: 47497ms)',
+          '- [PASS 34162ms] build',
+          '## [FAIL (exit 1) 47497ms] vitest',
+          'FAIL  tests/app/worktree-clobber-pretool-guard.test.ts',
+        ].join('\n'),
+      ),
+    ]);
+
+    const [result] = finished(events);
+    expect(result?.isError).toBe(true);
+    expect(result?.outputSummary).toContain('FAIL');
+    expect(result?.outputSummary).not.toContain('项检查通过');
+    expect(result?.errorFingerprint).toBeDefined();
+  });
+
+  it('fast_run_checks 全部通过时正常输出「N/N 项检查通过」且 isError=false', () => {
+    const { events } = parse([
+      planner(1, [
+        {
+          name: 'mcp_agy-fast_fast_run_checks',
+          args: agyArgs([['commands', [{ name: 'purity', command: 'npm run check:purity' }, { name: 'test', command: 'npm test' }]]]),
+        },
+      ]),
+      generic(2, 'Duration: 5s\nChecks: 2/2 passed (wall: 5000ms)\n- [PASS] purity\n- [PASS] test'),
+    ]);
+
+    const [result] = finished(events);
+    expect(result?.isError).toBe(false);
+    expect(result?.outputSummary).toBe('2/2 项检查通过');
+  });
+
   it('普通成功输出（无验证信号）不伪造 outputSummary', () => {
     const { events } = parse([
       planner(1, [{ name: 'run_command', args: agyArgs([['CommandLine', 'ls -la src']]) }]),

@@ -370,8 +370,59 @@ function countRuleBlocks(content: string): number {
   return matches === null ? 0 : matches.length;
 }
 
+export const PROJECT_HANDBOOK_INLINE_MAX_RULES = 6;
+export const PROJECT_HANDBOOK_INLINE_MAX_CHARS = 1200;
+const PROJECT_HANDBOOK_OVERFLOW_MAX_TITLES = 8;
+const PROJECT_HANDBOOK_OVERFLOW_TITLE_MAX_CHARS = 60;
+
+function normalizeHandbookBodyWhitespace(raw: string): string {
+  const lines = raw
+    .replace(/\r\n?/gu, '\n')
+    .split('\n')
+    .map((line) => line.trimEnd());
+  const out: string[] = [];
+  let pendingBlank = false;
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      if (out.length > 0) {
+        pendingBlank = true;
+      }
+      continue;
+    }
+    if (pendingBlank) {
+      out.push('');
+      pendingBlank = false;
+    }
+    out.push(line);
+  }
+  return out.join('\n').trim();
+}
+
+function formatInlineRuleBullet(title: string, body: string): string {
+  const hasTitle = title.length > 0;
+  const hasBody = body.length > 0;
+  if (hasTitle && hasBody && body !== title) {
+    const [firstLine = '', ...restLines] = body.split('\n');
+    const indentedRest = restLines.map((line) => (line.length > 0 ? `  ${line}` : ''));
+    return [`- **${title}**：${firstLine}`, ...indentedRest].join('\n');
+  }
+  const single = hasTitle ? title : body;
+  const [firstLine = '', ...restLines] = single.split('\n');
+  const indentedRest = restLines.map((line) => (line.length > 0 ? `  ${line}` : ''));
+  return [`- ${firstLine}`, ...indentedRest].join('\n');
+}
+
+function clipHandbookOverflowTitle(rawTitle: string): string {
+  const singleLine = rawTitle.replace(/\s+/gu, ' ').trim();
+  if (singleLine.length <= PROJECT_HANDBOOK_OVERFLOW_TITLE_MAX_CHARS) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, PROJECT_HANDBOOK_OVERFLOW_TITLE_MAX_CHARS - 1).trimEnd()}…`;
+}
+
 /**
  * 极速构建当前工作区的 Vigil 私密项目手册首轮提示（<1ms，只读不写磁盘）。
+ * 规则条数与正文总长在阈值内时直接精简内联正文；超长时降级为标题清单 + 文件路径。
  */
 export function buildPrivateProjectHandbookHintSync(
   cwd: string,
@@ -390,17 +441,58 @@ export function buildPrivateProjectHandbookHintSync(
   };
 
   const filePath = vigilProjectHandbookPath(trimmed, pathOpts);
+  let content: string;
   try {
-    const content = readFileSync(filePath, 'utf8');
-    const count = countRuleBlocks(content);
-    if (count <= 0) {
-      return undefined;
-    }
-    const displayPath = formatDisplayPath(filePath, homeDir);
-    return `[Vigil 项目手册] 本项目有 ${count} 条个人沉淀规范，改码前按需查阅 ${displayPath}`;
+    content = readFileSync(filePath, 'utf8');
   } catch {
     return undefined;
   }
+
+  const re = new RegExp(RULE_BLOCK_RE.source, 'gu');
+  const rules: Array<{ readonly title: string; readonly body: string }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(content)) !== null) {
+    const inner = match[5] ?? '';
+    const parsedInner = parseRuleBlockInner(inner);
+    const title = parsedInner.title.trim();
+    const body = normalizeHandbookBodyWhitespace(parsedInner.body);
+    if (title.length === 0 && body.length === 0) {
+      continue;
+    }
+    rules.push({ title, body });
+  }
+  if (rules.length === 0) {
+    return undefined;
+  }
+
+  const displayPath = formatDisplayPath(filePath, homeDir);
+  const bulletLines = rules.map((rule) => formatInlineRuleBullet(rule.title, rule.body));
+  const inlineBody = bulletLines.join('\n');
+
+  if (
+    rules.length <= PROJECT_HANDBOOK_INLINE_MAX_RULES &&
+    inlineBody.length <= PROJECT_HANDBOOK_INLINE_MAX_CHARS
+  ) {
+    return [
+      `[Vigil 项目手册] 当前项目有以下 ${rules.length} 条个人沉淀规范（仅对本项目生效，来源：${displayPath}）：`,
+      inlineBody,
+    ].join('\n');
+  }
+
+  const shownRules = rules.slice(0, PROJECT_HANDBOOK_OVERFLOW_MAX_TITLES);
+  const indexLines = shownRules.map((rule) => {
+    const fallback = rule.title || rule.body.split('\n')[0] || '';
+    return `- ${clipHandbookOverflowTitle(fallback)}`;
+  });
+  const remaining = rules.length - shownRules.length;
+  const lines = [
+    `[Vigil 项目手册] 本项目有 ${rules.length} 条个人沉淀规范（超出首轮内联上限，改码前按需查阅 ${displayPath}）：`,
+    ...indexLines,
+  ];
+  if (remaining > 0) {
+    lines.push(`（其余 ${remaining} 条详见上述文件）`);
+  }
+  return lines.join('\n');
 }
 
 export class FsHandbookStore implements HandbookStorePort {
@@ -575,13 +667,10 @@ export class FsHandbookStore implements HandbookStorePort {
 
     const activeTopicLabels = VALID_TOPICS.filter((t) => (globalByTopic.get(t)?.length ?? 0) > 0)
       .map((t) => `${TOPIC_META[t].title}(${t})`);
-    const projectNames = [...projectGroups.values()].map((g) => g.projectName);
 
     const topicsSummary =
       activeTopicLabels.length > 0 ? activeTopicLabels.join('、') : '暂无';
-    const projectsSummary =
-      projectNames.length > 0 ? projectNames.join('、') : '暂无';
-    const description = `Vigil 托管的个人与项目 RD 开发手册（渐进式披露，按需读取 rules/ 与 projects/）。覆盖主题：${topicsSummary}；覆盖项目：${projectsSummary}。`;
+    const description = `Vigil 托管的个人通用开发手册（全局渐进披露；项目级私密规范由 Hook 按当前工作区自动内联激活）。覆盖全局主题：${topicsSummary}。`;
 
     const lines: string[] = [
       '---',
@@ -620,6 +709,10 @@ export class FsHandbookStore implements HandbookStorePort {
     if (sortedProjects.length === 0) {
       lines.push('暂无项目级私密规范。', '');
     } else {
+      lines.push(
+        '项目级规范已由 Vigil Hook 按当前工作区自动内联激活；非当前工作区切勿读取其他项目条目。',
+        '',
+      );
       lines.push('| 项目名 | 工作路径 | 相对路径 | 规则数 |');
       lines.push('| :--- | :--- | :--- | :---: |');
       for (const proj of sortedProjects) {
