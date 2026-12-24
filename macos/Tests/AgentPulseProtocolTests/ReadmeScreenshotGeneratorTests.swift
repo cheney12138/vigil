@@ -48,7 +48,9 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
     private func renderToPng<V: View>(
         _ view: V,
         size: CGSize,
-        to url: URL
+        to url: URL,
+        settleTicks: Int = 6,
+        tickSeconds: TimeInterval = 0.06
     ) throws {
         _ = NSApplication.shared
         let hostingView = NSHostingView(rootView: view)
@@ -72,11 +74,11 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             window.orderOut(nil)
         }
 
-        // Pump run loop briefly so SwiftUI ScrollViews and layout passes settle.
-        for _ in 0..<3 {
+        // Pump run loop briefly so SwiftUI ScrollViews, async probes, and layout transitions settle.
+        for _ in 0..<settleTicks {
             hostingView.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.04))
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: tickSeconds))
         }
 
         let pixelWidth = Int(size.width * 2.0)
@@ -162,6 +164,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
     private func settingsPresentationStage<Content: View>(
         width: CGFloat = 940,
         height: CGFloat = 660,
+        embedInScrollView: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
         let windowShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -196,7 +199,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
         }
         .frame(width: width + 40, height: height + 40)
         .environment(\.colorScheme, .dark)
-        .environment(\.vigilEmbedInScrollView, false)
+        .environment(\.vigilEmbedInScrollView, embedInScrollView)
     }
 
     // MARK: - Entry Point
@@ -208,6 +211,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
 
         try generateNotchApprovalHero()
         try generateNotchQaAndHygiene()
+        try generateNotchTopologyTree()
         try generateSettingsRulesWorkbench()
         try generateSettingsCostAudit()
         try generateSettingsExperienceAssets()
@@ -520,18 +524,20 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             notchWidth: 180,
             notchHeight: 28,
             collapsedSize: CGSize(width: 240, height: 28),
-            expandedSize: CGSize(width: 620, height: 470)
+            expandedSize: CGSize(width: 620, height: 425)
         )
 
-        let view = notchPresentationStage(width: 620, height: 470) {
+        let view = notchPresentationStage(width: 620, height: 425) {
             ExpandedDrawerView(store: store, metrics: metrics, onCollapse: {})
                 .environment(store)
         }
 
         try renderToPng(
             view,
-            size: CGSize(width: 620 + 56, height: 470 + 28),
-            to: outputURL(filename: "notch-approval-hero.png")
+            size: CGSize(width: 620 + 56, height: 425 + 28),
+            to: outputURL(filename: "notch-approval-hero.png"),
+            settleTicks: 10,
+            tickSeconds: 0.06
         )
     }
 
@@ -548,7 +554,8 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             issueId: "issue-pay-42",
             identifier: "PAY-42",
             title: "结算网关韧性与测试加固",
-            issueTree: nil
+            issueTree: nil,
+            ownership: .mine
         )
 
         let settledPassWave = WorkWave(
@@ -609,7 +616,8 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             externalTask: ExternalTaskContext(
                 issueId: "issue-pay-43",
                 identifier: "PAY-43",
-                title: "订单幂等重试与限流器单测"
+                title: "订单幂等重试与限流器单测",
+                ownership: .mine
             ),
             hasAiNarrative: false,
             liveTelemetry: nil,
@@ -695,7 +703,8 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             externalTask: ExternalTaskContext(
                 issueId: "issue-pay-44",
                 identifier: "PAY-44",
-                title: "Webhook 签名验签中间件迁移"
+                title: "Webhook 签名验签中间件迁移",
+                ownership: .mine
             ),
             hasAiNarrative: false
         )
@@ -740,18 +749,243 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             notchWidth: 180,
             notchHeight: 28,
             collapsedSize: CGSize(width: 240, height: 28),
-            expandedSize: CGSize(width: 620, height: 450)
+            expandedSize: CGSize(width: 620, height: 365)
         )
 
-        let view = notchPresentationStage(width: 620, height: 450) {
+        let view = notchPresentationStage(width: 620, height: 365) {
             ExpandedDrawerView(store: store, metrics: metrics, onCollapse: {})
                 .environment(store)
         }
 
         try renderToPng(
             view,
-            size: CGSize(width: 620 + 56, height: 450 + 28),
+            size: CGSize(width: 620 + 56, height: 365 + 28),
             to: outputURL(filename: "notch-qa-and-hygiene.png")
+        )
+    }
+
+    // MARK: - 3. notch-topology-tree.png
+
+    private func generateNotchTopologyTree() throws {
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let rootNode = AgentTopologyNode(
+            id: "node-root",
+            parentId: nil,
+            depth: 0,
+            kind: .orchestrator,
+            sessionId: "sess-topo-root",
+            agentType: "claude-code",
+            label: "重构审批门禁并补齐单测",
+            taskSnippet: nil,
+            status: .running,
+            phase: .verifying,
+            health: .healthy,
+            startedAt: nowMs - 68_000,
+            endedAt: nil,
+            errorCount: 0,
+            touchedFiles: [],
+            attribution: AgentTopologyNodeAttribution(
+                elapsedMs: 68_000,
+                activeMs: 62_000,
+                blockedMs: 0,
+                durationShare: 1.0,
+                isCriticalPath: true
+            ),
+            reconciliation: SubagentReconciliationReport(
+                verdict: .inProgress,
+                summary: "",
+                claimedCompleted: false,
+                mutatedSourceFiles: 0
+            )
+        )
+
+        let runningWorker = AgentTopologyNode(
+            id: "node-worker-running",
+            parentId: "node-root",
+            depth: 1,
+            kind: .worker,
+            sessionId: "sess-topo-run",
+            agentType: "claude-code",
+            label: "实现策略解析与求值",
+            taskSnippet: nil,
+            status: .running,
+            phase: .verifying,
+            health: .healthy,
+            startedAt: nowMs - 38_000,
+            endedAt: nil,
+            errorCount: 0,
+            touchedFiles: [
+                "/Users/dev/payments-api/src/policy/parser.ts",
+                "/Users/dev/payments-api/src/policy/evaluator.ts",
+            ],
+            attribution: AgentTopologyNodeAttribution(
+                elapsedMs: 38_000,
+                activeMs: 38_000,
+                blockedMs: 0,
+                durationShare: 0.56,
+                isCriticalPath: true
+            ),
+            reconciliation: SubagentReconciliationReport(
+                verdict: .inProgress,
+                summary: "",
+                claimedCompleted: false,
+                mutatedSourceFiles: 2,
+                verifyPassCount: 0,
+                verifyFailCount: 0
+            )
+        )
+
+        let doneWorker = AgentTopologyNode(
+            id: "node-worker-done",
+            parentId: "node-root",
+            depth: 1,
+            kind: .worker,
+            sessionId: "sess-topo-done",
+            agentType: "codex",
+            label: "补齐门禁判定与边界单测",
+            taskSnippet: nil,
+            status: .done,
+            phase: .verifying,
+            health: .healthy,
+            startedAt: nowMs - 54_000,
+            endedAt: nowMs - 3_000,
+            errorCount: 0,
+            touchedFiles: [
+                "/Users/dev/payments-api/src/policy/parser.ts",
+                "/Users/dev/payments-api/tests/policy.test.ts",
+            ],
+            attribution: AgentTopologyNodeAttribution(
+                elapsedMs: 51_000,
+                activeMs: 49_000,
+                blockedMs: 0,
+                durationShare: 0.75,
+                isCriticalPath: false
+            ),
+            reconciliation: SubagentReconciliationReport(
+                verdict: .verifiedPass,
+                summary: "改 2 源码 · Vitest 42/42 通过",
+                claimedCompleted: true,
+                mutatedSourceFiles: 2,
+                verifyPassCount: 42,
+                verifyFailCount: 0
+            )
+        )
+
+        let alertWorker = AgentTopologyNode(
+            id: "node-worker-alert",
+            parentId: "node-root",
+            depth: 1,
+            kind: .worker,
+            sessionId: "sess-topo-alert",
+            agentType: "antigravity",
+            label: "更新审批钩子与超时回退",
+            taskSnippet: nil,
+            status: .failed,
+            phase: .mutating,
+            health: .alert,
+            startedAt: nowMs - 24_000,
+            endedAt: nowMs - 2_000,
+            errorCount: 1,
+            touchedFiles: [
+                "/Users/dev/payments-api/src/hooks/gate.ts",
+            ],
+            attribution: AgentTopologyNodeAttribution(
+                elapsedMs: 22_000,
+                activeMs: 22_000,
+                blockedMs: 0,
+                durationShare: 0.32,
+                isCriticalPath: false
+            ),
+            reconciliation: SubagentReconciliationReport(
+                verdict: .unverifiedClaim,
+                summary: "改源码未跑测试",
+                claimedCompleted: true,
+                mutatedSourceFiles: 1,
+                verifyPassCount: 0,
+                verifyFailCount: 0
+            ),
+            remediationPrompt: "请补跑 npx vitest run tests/gate.test.ts 验证审批钩子改动"
+        )
+
+        let topology = AgentTopologyTree(
+            waveId: "wave-topo-hero",
+            rootNodeId: "node-root",
+            nodes: [rootNode, runningWorker, doneWorker, alertWorker],
+            summary: AgentTopologySummary(
+                totalNodes: 4,
+                maxDepth: 1,
+                runningNodes: 1,
+                stalledNodes: 0,
+                discrepancyNodes: 1,
+                criticalPathNodeIds: ["node-root", "node-worker-running"],
+                criticalPathMs: 68_000
+            )
+        )
+
+        let width: CGFloat = 620
+        let height: CGFloat = 340
+
+        let view = notchPresentationStage(width: width, height: height) {
+            VStack(alignment: .leading, spacing: 0) {
+                // 匹配真实灵动岛顶栏视觉层级
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(PulsePalette.amber)
+                            .frame(width: 6, height: 6)
+                        Text("payments-api")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(PulsePalette.primaryText)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(Color.white.opacity(0.11), lineWidth: 1)
+                    )
+
+                    Text("infra-k8s")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(PulsePalette.metaText)
+
+                    Spacer(minLength: 0)
+
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(PulsePalette.metaText)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+
+                WaveTopologyDrilldownView(
+                    topology: topology,
+                    waveIsRunning: true,
+                    onBack: {}
+                )
+                .padding(14)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.white.opacity(0.03))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
+            }
+            .environment(\.vigilDrawerVisible, false)
+        }
+
+        try renderToPng(
+            view,
+            size: CGSize(width: width + 56, height: height + 28),
+            to: outputURL(filename: "notch-topology-tree.png")
         )
     }
 
@@ -907,8 +1141,47 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             agentSources: agentSources,
             approvalAudit: auditSnapshot
         )
+        store.handle(
+            .costAuditSnapshot(
+                CostAuditSnapshot(
+                    status: .ready,
+                    days: 7,
+                    updatedAt: 1_765_087_900_000,
+                    totals: CostAuditTotals(
+                        taskCount: 24,
+                        sessionCount: 9,
+                        subagentCallCount: 11,
+                        burnInput: 360_000,
+                        burnOutput: 84_000,
+                        cacheRead: 8_460_000,
+                        cacheWrite: 180_000,
+                        subagentBurnTokens: 118_000,
+                        estimatedWastedBurnTokens: 74_200,
+                        wasteRatio: 0.167,
+                        costUsd: 6.84
+                    ),
+                    byAgent: [],
+                    behaviorInsights: [],
+                    topTasks: [],
+                    guardrailScorecard: EfficiencyGuardScorecard(
+                        totalIntercepts: 14,
+                        repeatLargeReadIntercepts: 5,
+                        runawayCommandIntercepts: 4,
+                        errorLoopBrakeIntercepts: 2,
+                        coldCacheHandoffCount: 1,
+                        savedReadBytes: 1_420_000,
+                        estimatedSavedTokens: 168_400,
+                        estimatedSavedMinutes: 26,
+                        recentHits: [],
+                        interactiveHangIntercepts: 2,
+                        secretGuardIntercepts: 1,
+                        worktreeClobberIntercepts: 0
+                    )
+                )
+            )
+        )
 
-        let view = settingsPresentationStage(width: 940, height: 805) {
+        let view = settingsPresentationStage(width: 940, height: 870, embedInScrollView: true) {
             SettingsView(
                 store: store,
                 accessibilityMonitor: AccessibilityTrustMonitor(),
@@ -919,7 +1192,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
 
         try renderToPng(
             view,
-            size: CGSize(width: 940 + 40, height: 805 + 40),
+            size: CGSize(width: 940 + 40, height: 870 + 40),
             to: outputURL(filename: "settings-rules-workbench.png")
         )
     }
@@ -1118,12 +1391,70 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
                     estimatedWastedBurnTokens: 10_200,
                     wasteRatio: 0.170
                 ),
-            ]
+            ],
+            guardrailScorecard: EfficiencyGuardScorecard(
+                totalIntercepts: 14,
+                repeatLargeReadIntercepts: 5,
+                runawayCommandIntercepts: 4,
+                errorLoopBrakeIntercepts: 2,
+                coldCacheHandoffCount: 1,
+                savedReadBytes: 1_420_000,
+                estimatedSavedTokens: 168_400,
+                estimatedSavedMinutes: 26,
+                recentHits: [
+                    EfficiencyGuardHitItem(
+                        hitId: "hit-1",
+                        timestamp: nowMs - 900_000,
+                        agent: "claude-code",
+                        projectKey: "/Users/dev/payments-api",
+                        ruleId: "repeat-large-read",
+                        targetLabel: "tests/checkout.log",
+                        actionLabel: "裁剪重复大日志",
+                        savedBytes: 420_000,
+                        estimatedSavedTokens: 64_200
+                    ),
+                    EfficiencyGuardHitItem(
+                        hitId: "hit-2",
+                        timestamp: nowMs - 2_700_000,
+                        agent: "codex",
+                        projectKey: "/Users/dev/infra-k8s",
+                        ruleId: "interactive-hang",
+                        targetLabel: "vitest --watch",
+                        actionLabel: "拦截常驻挂死",
+                        savedBytes: nil,
+                        estimatedSavedTokens: 38_000
+                    ),
+                ],
+                interactiveHangIntercepts: 2,
+                secretGuardIntercepts: 1,
+                worktreeClobberIntercepts: 0
+            )
         )
 
         store.handle(.costAuditSnapshot(costSnapshot))
+        store.handle(
+            .contextAblationSnapshot(
+                requestId: nil,
+                ok: true,
+                snapshot: ContextAblationSnapshot(
+                    scannedAt: nowMs - 1_200_000,
+                    windowDays: 30,
+                    scannedSessionsCount: 48,
+                    totalAssets: 19,
+                    totalAlwaysInPromptTokens: 18_400,
+                    zombieCount: 4,
+                    zombieEstimatedTokens: 6_200,
+                    mechanicalCandidateCount: 2,
+                    archivedCount: 1,
+                    items: [],
+                    ablationPrompt: ""
+                ),
+                error: nil,
+                ts: nowMs
+            )
+        )
 
-        let view = settingsPresentationStage(width: 940, height: 865) {
+        let view = settingsPresentationStage(width: 940, height: 610, embedInScrollView: true) {
             SettingsView(
                 store: store,
                 accessibilityMonitor: AccessibilityTrustMonitor(),
@@ -1135,7 +1466,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
 
         try renderToPng(
             view,
-            size: CGSize(width: 940 + 40, height: 865 + 40),
+            size: CGSize(width: 940 + 40, height: 610 + 40),
             to: outputURL(filename: "settings-cost-audit.png")
         )
     }
@@ -1263,8 +1594,9 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
             initialTab: .savingsAndCleanup,
             initialWorkshopSubtab: .rulesAndCleanup
         )
+        navigation.stageRulesCleanupFilter(.pendingReview)
 
-        let view = settingsPresentationStage(width: 940, height: 860) {
+        let view = settingsPresentationStage(width: 940, height: 730, embedInScrollView: true) {
             SettingsView(
                 store: store,
                 accessibilityMonitor: AccessibilityTrustMonitor(),
@@ -1275,7 +1607,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
 
         try renderToPng(
             view,
-            size: CGSize(width: 940 + 40, height: 860 + 40),
+            size: CGSize(width: 940 + 40, height: 730 + 40),
             to: outputURL(filename: "settings-experience-assets.png")
         )
     }
