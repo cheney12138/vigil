@@ -102,6 +102,12 @@ struct ExpandedDrawerView: View {
     let store: PulseStore
     let metrics: NotchMetrics
     let onCollapse: () -> Void
+    var topInsetOverride: CGFloat? = nil
+    var horizontalEarInset: CGFloat = NotchShape.expandedEarWidth
+    var titleBarDragEnabled: Bool = false
+    var onTitleBarDoubleClick: (() -> Void)? = nil
+    var onTitleBarDragStarted: (() -> Void)? = nil
+    var onTitleBarDragEnded: (() -> Void)? = nil
 
     private static let drawerCommand = "npm run replay -- daemon --llm auto"
     /// 灵动岛高度有限：旧版会话视图只展示最近 4 轮，更早的收敛成一行提示。
@@ -119,7 +125,8 @@ struct ExpandedDrawerView: View {
 
     /// 展开态内容需要避开屏幕顶部的物理刘海（尽量贴紧刘海下缘，不留多余黑带）。
     private var topInset: CGFloat {
-        metrics.hasNotch ? max(10, metrics.notchHeight + 2) : 12
+        if let topInsetOverride { return topInsetOverride }
+        return metrics.hasNotch ? max(10, metrics.notchHeight + 2) : 12
     }
 
     /// 展开态读取实时未过期交互队列；一旦进入收起态（`isExpanded == false`），
@@ -226,7 +233,10 @@ struct ExpandedDrawerView: View {
     }
 
     private var shouldRenderHeaderBar: Bool {
-        Self.shouldRenderDrawerHeader(
+        if titleBarDragEnabled {
+            return true
+        }
+        return Self.shouldRenderDrawerHeader(
             hasWorkspaces: !store.displayWorkspaces.isEmpty,
             hasClearableCompletedWorkspaces: store.hasClearableCompletedWorkspaces,
             hasLegacyMultiSessionSwitcher: store.workspaces.isEmpty && store.notchState == nil && store.topLevelSessions.count > 1,
@@ -244,10 +254,42 @@ struct ExpandedDrawerView: View {
         let showHeaderBar = shouldRenderHeaderBar
         VStack(spacing: 0) {
             if showHeaderBar {
-                DrawerHeaderView(store: store, onCollapse: onCollapse)
-                    .frame(width: drawerWidth, alignment: .leading)
-                    .clipped()
-                    .background(sectionHeightReader(DrawerHeaderHeightKey.self))
+                if titleBarDragEnabled {
+                    DrawerHeaderView(
+                        store: store,
+                        onCollapse: onCollapse,
+                        horizontalEarInset: horizontalEarInset,
+                        titleBarDragEnabled: true,
+                        onTitleBarDoubleClick: onTitleBarDoubleClick,
+                        onTitleBarDragStarted: onTitleBarDragStarted,
+                        onTitleBarDragEnded: onTitleBarDragEnded
+                    )
+                        .frame(width: drawerWidth, alignment: .leading)
+                        .clipped()
+                        .background(sectionHeightReader(DrawerHeaderHeightKey.self))
+                        .padding(.top, topInset)
+                        .background {
+                            WindowShadeDragRegionView(
+                                triggerOnSingleClick: false,
+                                onTrigger: { onTitleBarDoubleClick?() },
+                                onDragStarted: onTitleBarDragStarted,
+                                onDragEnded: onTitleBarDragEnded
+                            )
+                        }
+                } else {
+                    DrawerHeaderView(
+                        store: store,
+                        onCollapse: onCollapse,
+                        horizontalEarInset: horizontalEarInset,
+                        titleBarDragEnabled: false,
+                        onTitleBarDoubleClick: onTitleBarDoubleClick,
+                        onTitleBarDragStarted: onTitleBarDragStarted,
+                        onTitleBarDragEnded: onTitleBarDragEnded
+                    )
+                        .frame(width: drawerWidth, alignment: .leading)
+                        .clipped()
+                        .background(sectionHeightReader(DrawerHeaderHeightKey.self))
+                }
             }
 
             DrawerVerticalScrollContainer(
@@ -312,8 +354,8 @@ struct ExpandedDrawerView: View {
                         emptyState
                     }
                 }
-                // NotchShape 左右外耳各占 expandedEarWidth(10pt)，外圆角 20pt - 卡片圆角 14pt = 6pt 同心边距，三边严格等距 6pt。
-                .padding(.horizontal, NotchShape.expandedEarWidth + 6)
+                // NotchShape 左右外耳各占 expandedEarWidth(10pt)，外圆角 20pt - 卡片圆角 14pt = 6pt 同心边距，三边严格等距 6pt；浮窗模式无外耳时用 14pt 保持 552pt 内容宽。
+                .padding(.horizontal, horizontalEarInset > 0 ? (horizontalEarInset + 6) : 14)
                 .padding(.top, Self.contentTopPadding(showHeaderBar: showHeaderBar, hasNotch: metrics.hasNotch))
                 .padding(.bottom, 8)
                 .frame(width: drawerWidth, alignment: .leading)
@@ -325,7 +367,7 @@ struct ExpandedDrawerView: View {
                 .background(sectionHeightReader(DrawerScrollContentHeightKey.self))
             }
         }
-        .padding(.top, topInset)
+        .padding(.top, titleBarDragEnabled ? 0 : topInset)
         .frame(width: drawerWidth, alignment: .top)
         .frame(maxHeight: .infinity, alignment: .top)
         .clipped()

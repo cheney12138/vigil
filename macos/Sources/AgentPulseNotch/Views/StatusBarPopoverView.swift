@@ -75,6 +75,7 @@ struct StatusBarLiveBanner: Equatable, Sendable {
 
 struct StatusBarPopoverActions {
     var onToggleNotch: () -> Void
+    var onToggleWindowFormFactor: (() -> Void)?
     var onToggleDoNotDisturb: () -> Void
     var onOpenExperience: () -> Void
     var onOpenLegacyAudit: () -> Void
@@ -98,6 +99,7 @@ struct StatusBarPopoverActions {
 
     init(
         onToggleNotch: @escaping () -> Void = {},
+        onToggleWindowFormFactor: (() -> Void)? = nil,
         onToggleDoNotDisturb: @escaping () -> Void = {},
         onOpenExperience: @escaping () -> Void = {},
         onOpenLegacyAudit: @escaping () -> Void = {},
@@ -120,6 +122,7 @@ struct StatusBarPopoverActions {
         onQuit: @escaping () -> Void = {}
     ) {
         self.onToggleNotch = onToggleNotch
+        self.onToggleWindowFormFactor = onToggleWindowFormFactor
         self.onToggleDoNotDisturb = onToggleDoNotDisturb
         self.onOpenExperience = onOpenExperience
         self.onOpenLegacyAudit = onOpenLegacyAudit
@@ -729,7 +732,7 @@ struct StatusBarPopoverView: View {
             if busyWorkspaceCount > 0 {
                 return "运行中 · \(busyWorkspaceCount) 个项目"
             }
-            return "灵动岛正常显示"
+            return store.windowFormFactor == .floatingWindow ? "悬浮窗条正常显示" : "灵动岛正常显示"
         }()
 
         let expRoute = Self.resolveExperienceRoute(for: store)
@@ -818,10 +821,60 @@ struct StatusBarPopoverView: View {
         }
     }
 
+    @MainActor
+    static func performWindowFormFactorToggle(
+        store: PulseStore,
+        actions: StatusBarPopoverActions
+    ) {
+        if let customToggle = actions.onToggleWindowFormFactor {
+            customToggle()
+        } else {
+            store.setWindowFormFactor(
+                store.windowFormFactor == .notch ? .floatingWindow : .notch
+            )
+        }
+    }
+
     // MARK: - Zone 4: 精简快捷列表
 
     private var quickListZone: some View {
         VStack(alignment: .leading, spacing: 2) {
+            // 0. 显示形态快捷切换
+            StatusBarMenuRow(
+                id: "window_form_factor",
+                icon: store.windowFormFactor == .floatingWindow ? "macwindow.on.rectangle" : "menubar.rectangle",
+                title: "显示形态",
+                isDisabled: false,
+                hoveredRowId: $hoveredRowId,
+                trailing: {
+                    HStack(spacing: 5) {
+                        Text(store.windowFormFactor.title)
+                            .font(NotchTypography.rowSecondaryMonoStrong)
+                            .foregroundStyle(
+                                store.windowFormFactor == .floatingWindow
+                                    ? PulsePalette.sky
+                                    : PulsePalette.bodyText
+                            )
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule()
+                                    .fill(
+                                        store.windowFormFactor == .floatingWindow
+                                            ? PulsePalette.sky.opacity(0.14)
+                                            : Color.white.opacity(0.08)
+                                    )
+                            )
+                        Image(systemName: "arrow.left.arrow.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(PulsePalette.tertiaryText)
+                    }
+                },
+                action: {
+                    Self.performWindowFormFactorToggle(store: store, actions: actions)
+                }
+            )
+
             // 1. 清空已结束任务
             StatusBarMenuRow(
                 id: "clear_completed",
@@ -928,7 +981,7 @@ struct StatusBarPopoverView: View {
             StatusBarSubRow(
                 id: "reposition_notch",
                 icon: "display",
-                title: "重新定位灵动岛",
+                title: store.windowFormFactor == .floatingWindow ? "重置悬浮窗位置" : "重新定位灵动岛",
                 isDisabled: false,
                 hoveredRowId: $hoveredRowId,
                 trailing: { EmptyView() },

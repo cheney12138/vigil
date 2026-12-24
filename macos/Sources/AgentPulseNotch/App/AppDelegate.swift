@@ -14,7 +14,8 @@ extension Notification.Name {
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let store: PulseStore
-    private let panelController: NotchPanelController
+    private var activeFormFactor: WindowFormFactor
+    private var activeOverlayController: DesktopOverlayController
     private var loadedSettingsWindowController: SettingsWindowController?
     private var settingsWindowController: SettingsWindowController {
         if let existing = loadedSettingsWindowController {
@@ -37,8 +38,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     override init() {
         let store = PulseStore()
         self.store = store
-        self.panelController = NotchPanelController(store: store)
+        self.activeFormFactor = store.windowFormFactor
+        self.activeOverlayController = Self.makeOverlayController(for: store.windowFormFactor, store: store)
         super.init()
+    }
+
+    private static func makeOverlayController(
+        for formFactor: WindowFormFactor,
+        store: PulseStore
+    ) -> DesktopOverlayController {
+        switch formFactor {
+        case .notch:
+            return NotchPanelController(store: store)
+        case .floatingWindow:
+            return FloatingWindowPanelController(store: store)
+        }
+    }
+
+    private func switchOverlayController(to formFactor: WindowFormFactor) {
+        guard activeFormFactor != formFactor else {
+            activeOverlayController.refreshWindowPreferences()
+            return
+        }
+        activeOverlayController.hide()
+        store.isExpanded = false
+        store.visualExpanded = false
+        store.isFloatingWindowShaded = false
+        activeFormFactor = formFactor
+        let nextController = Self.makeOverlayController(for: formFactor, store: store)
+        activeOverlayController = nextController
+        nextController.show()
     }
 
     // MARK: NSApplicationDelegate
@@ -51,9 +80,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setUpMainMenu()
         setUpStatusItem()
         VigilUpdater.shared.startIfNeeded()
+        store.onWindowFormFactorChanged = { [weak self] formFactor in
+            MainActor.assumeIsolated {
+                self?.switchOverlayController(to: formFactor)
+            }
+        }
         store.onWindowPreferencesChanged = { [weak self] in
             MainActor.assumeIsolated {
-                self?.panelController.refreshWindowPreferences()
+                self?.activeOverlayController.refreshWindowPreferences()
+            }
+        }
+        store.onResetFloatingWindowPositionRequested = { [weak self] in
+            MainActor.assumeIsolated {
+                self?.activeOverlayController.reposition()
             }
         }
         store.onDoNotDisturbChanged = { [weak self] enabled in
@@ -68,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         VigilSoundManager.shared.startMonitoring()
-        panelController.show()
+        activeOverlayController.show()
         store.start()
         installSigtermHandler()
 
@@ -118,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.stop()
         statusBarPopoverController?.close()
         loadedSettingsWindowController?.closeSilently()
-        panelController.hide()
+        activeOverlayController.hide()
     }
 
     func applicationShouldSaveApplicationState(_ app: NSApplication) -> Bool {
@@ -305,6 +344,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.statusBarPopoverController?.close()
                 self.store.toggleExpanded()
             },
+            onToggleWindowFormFactor: { [weak self] in
+                guard let self else { return }
+                self.statusBarPopoverController?.close()
+                self.store.setWindowFormFactor(
+                    self.store.windowFormFactor == .notch ? .floatingWindow : .notch
+                )
+            },
             onToggleDoNotDisturb: { [weak self] in
                 self?.store.toggleDoNotDisturb()
             },
@@ -390,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onRepositionNotch: { [weak self] in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
-                self.panelController.reposition()
+                self.activeOverlayController.reposition()
             },
             onToggleAutoRetry: { [weak self] in
                 self?.store.toggleAutoRetryEnabled()

@@ -367,6 +367,11 @@ public final class PulseStore {
     // MARK: - 用户设置偏好（持久化至 UserDefaults）
 
     public var screenPlacementMode: ScreenPlacementMode
+    public var windowFormFactor: WindowFormFactor
+    public var floatingWindowAlwaysOnTop: Bool
+    public var floatingBarExpandGesture: FloatingBarExpandGesture
+    public var floatingWindowAutoShadeOnClickOutside: Bool
+    public var isFloatingWindowShaded: Bool = false
     public var hoverToExpandEnabled: Bool
     public var hoverExpandDelayPreset: HoverDelayPreset
     /// 开发调试常驻开关：开启后点击窗口外部不会自动收起。
@@ -421,6 +426,8 @@ public final class PulseStore {
     /// 任务卡片头部上下文用量指示器的显示模式（默认仅显示百分比圆环）。
     public var contextDisplayMode: ContextDisplayMode
     @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
+    @ObservationIgnored public var onWindowFormFactorChanged: ((WindowFormFactor) -> Void)?
+    @ObservationIgnored public var onResetFloatingWindowPositionRequested: (() -> Void)?
     @ObservationIgnored public var onExpandedIntentChanged: (() -> Void)?
     @ObservationIgnored public var onMandatoryApprovalAttentionRequested: (() -> Void)?
     @ObservationIgnored public var onWindowPreferencesChanged: (() -> Void)?
@@ -994,6 +1001,26 @@ public final class PulseStore {
             from: userDefaults,
             forKey: VigilPreferenceKeys.screenPlacement,
             defaultValue: .followMouse
+        )
+        self.windowFormFactor = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.windowFormFactor,
+            defaultValue: .notch
+        )
+        self.floatingWindowAlwaysOnTop = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.floatingWindowAlwaysOnTop,
+            defaultValue: true
+        )
+        self.floatingBarExpandGesture = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.floatingBarExpandGesture,
+            defaultValue: .doubleClick
+        )
+        self.floatingWindowAutoShadeOnClickOutside = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.floatingWindowAutoShadeOnClickOutside,
+            defaultValue: false
         )
         self.hoverToExpandEnabled = Self.readBool(
             from: userDefaults,
@@ -1744,6 +1771,59 @@ public final class PulseStore {
         onScreenPlacementChanged?()
     }
 
+    public func setWindowFormFactor(_ mode: WindowFormFactor) {
+        guard windowFormFactor != mode else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_window_form_factor", "mode": mode.rawValue]
+        )
+        windowFormFactor = mode
+        userDefaults.set(mode.rawValue, forKey: VigilPreferenceKeys.windowFormFactor)
+        onWindowFormFactorChanged?(mode)
+        onWindowPreferencesChanged?()
+    }
+
+    public func setFloatingWindowAlwaysOnTop(_ enabled: Bool) {
+        guard floatingWindowAlwaysOnTop != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_floating_window_always_on_top", "enabled": enabled ? "true" : "false"]
+        )
+        floatingWindowAlwaysOnTop = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.floatingWindowAlwaysOnTop)
+        onWindowPreferencesChanged?()
+    }
+
+    public func setFloatingBarExpandGesture(_ gesture: FloatingBarExpandGesture) {
+        guard floatingBarExpandGesture != gesture else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_floating_bar_expand_gesture", "gesture": gesture.rawValue]
+        )
+        floatingBarExpandGesture = gesture
+        userDefaults.set(gesture.rawValue, forKey: VigilPreferenceKeys.floatingBarExpandGesture)
+        onWindowPreferencesChanged?()
+    }
+
+    public func setFloatingWindowAutoShadeOnClickOutside(_ enabled: Bool) {
+        guard floatingWindowAutoShadeOnClickOutside != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_floating_window_auto_shade_on_click_outside", "enabled": enabled ? "true" : "false"]
+        )
+        floatingWindowAutoShadeOnClickOutside = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.floatingWindowAutoShadeOnClickOutside)
+        onWindowPreferencesChanged?()
+    }
+
+    public func requestResetFloatingWindowPosition() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "reset_floating_window_position"]
+        )
+        onResetFloatingWindowPositionRequested?()
+    }
+
     public func setHoverToExpandEnabled(_ enabled: Bool) {
         guard hoverToExpandEnabled != enabled else { return }
         AppTraceRecorder.shared.record(
@@ -2312,7 +2392,13 @@ public final class PulseStore {
             "user_action",
             data: ["action": "reset_preferences"]
         )
+        let previousFormFactor = windowFormFactor
         screenPlacementMode = .followMouse
+        windowFormFactor = .notch
+        floatingWindowAlwaysOnTop = true
+        floatingBarExpandGesture = .doubleClick
+        floatingWindowAutoShadeOnClickOutside = false
+        isFloatingWindowShaded = false
         hoverToExpandEnabled = true
         hoverExpandDelayPreset = .standard
         isPinned = false
@@ -2341,6 +2427,14 @@ public final class PulseStore {
         contextDisplayMode = .ringPercent
 
         userDefaults.set(ScreenPlacementMode.followMouse.rawValue, forKey: VigilPreferenceKeys.screenPlacement)
+        userDefaults.set(WindowFormFactor.notch.rawValue, forKey: VigilPreferenceKeys.windowFormFactor)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.floatingWindowAlwaysOnTop)
+        userDefaults.set(
+            FloatingBarExpandGesture.doubleClick.rawValue,
+            forKey: VigilPreferenceKeys.floatingBarExpandGesture
+        )
+        userDefaults.set(false, forKey: VigilPreferenceKeys.floatingWindowAutoShadeOnClickOutside)
+        FloatingWindowGeometry.clearSavedFrames(in: userDefaults)
         userDefaults.set(true, forKey: VigilPreferenceKeys.hoverToExpandEnabled)
         userDefaults.set(HoverDelayPreset.standard.rawValue, forKey: VigilPreferenceKeys.hoverExpandDelayPreset)
         userDefaults.set(false, forKey: VigilPreferenceKeys.isPinned)
@@ -2381,6 +2475,9 @@ public final class PulseStore {
         pushWorkspaceDisplayConfig(force: true)
         pushRuntimeGuardrailConfig(force: true)
         onScreenPlacementChanged?()
+        if previousFormFactor != .notch {
+            onWindowFormFactorChanged?(.notch)
+        }
         notifyWindowPreferencesChanged()
         syncAxApprovalBridgePolling()
     }

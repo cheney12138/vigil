@@ -460,10 +460,6 @@ struct ExternalTaskAllOverviewTreeCard: View {
                         .foregroundStyle(PulsePalette.primaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
-
-                    Spacer(minLength: 6)
-
-                    parentHeaderRightMeta(for: model)
                 }
 
                 parentHeaderSubtitle(for: model)
@@ -495,70 +491,6 @@ struct ExternalTaskAllOverviewTreeCard: View {
             .help("查看父任务完整执行记录与 Diff")
         } else {
             headerBody
-        }
-    }
-
-    @ViewBuilder
-    private func parentHeaderRightMeta(for model: ExternalTaskOverviewTreeModel) -> some View {
-        if let parentWave = model.parentWave {
-            HStack(alignment: .center, spacing: 6) {
-                if parentWave.isRunning {
-                    LiveElapsedText(
-                        startedAtMs: parentWave.startedAt,
-                        tint: PulsePalette.metaText,
-                        prefix: "",
-                        font: .system(size: 11.5, weight: .regular, design: .monospaced),
-                        useClockFormat: true
-                    )
-                } else if let duration = parentWave.durationSeconds {
-                    Text(clockDurationText(duration))
-                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(PulsePalette.metaText)
-                        .fixedSize()
-                }
-
-                if store.contextDisplayMode != .hidden,
-                   let ring = ExternalTaskOverviewTreeModel.contextRingPayload(for: parentWave) {
-                    SchemeAContextRingView(
-                        usedTokens: ring.used,
-                        windowTokens: ring.window,
-                        ratio: ring.ratio,
-                        showsTokenRatio: store.contextDisplayMode == .ringPercentTokens
-                    )
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(PulsePalette.metaText.opacity(isParentHeaderHovered ? 0.95 : 0.6))
-                    .frame(width: 10, height: 10)
-            }
-            .fixedSize(horizontal: true, vertical: false)
-        } else if model.alertCount > 0 {
-            Text("\(model.alertCount) 需关注")
-                .font(.system(size: 11.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(TopologyOLED.alertAccent)
-                .fixedSize()
-        } else if model.runningCount > 0 {
-            Text("\(model.runningCount) 运行中")
-                .font(.system(size: 11.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(TopologyOLED.runningAccent)
-                .fixedSize()
-        } else if model.isAllDone {
-            let allClosed = model.children.allSatisfy { $0.liveStatus == .completed }
-            Text("\(model.doneCount)/\(model.children.count) \(allClosed ? "已关单" : "待验收")")
-                .font(.system(size: 11.5, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(TopologyOLED.doneAccent)
-                .fixedSize()
-        } else {
-            Text("\(model.children.count) 子任务")
-                .font(.system(size: 11.5, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(PulsePalette.metaText)
-                .fixedSize()
         }
     }
 

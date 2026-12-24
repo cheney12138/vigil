@@ -27,6 +27,46 @@ public enum ScreenPlacementMode: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+/// 桌面窗口呈现形态：顶边刘海灵动岛或自由拖拽悬浮窗条。
+public enum WindowFormFactor: String, CaseIterable, Equatable, Sendable {
+    case notch = "notch"
+    case floatingWindow = "floating_window"
+
+    public var title: String {
+        switch self {
+        case .notch: return "灵动岛"
+        case .floatingWindow: return "悬浮窗条"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .notch: return "贴合屏幕顶边居中展示，悬停或点击展开抽屉"
+        case .floatingWindow: return "桌面任意位置常驻，双击顶栏原地折叠为 34pt 静默长条"
+        }
+    }
+}
+
+/// 悬浮窗条在静默折叠态下的展开手势。
+public enum FloatingBarExpandGesture: String, CaseIterable, Equatable, Sendable {
+    case doubleClick = "double_click"
+    case singleClick = "single_click"
+
+    public var title: String {
+        switch self {
+        case .doubleClick: return "双击展开"
+        case .singleClick: return "单击展开"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .doubleClick: return "拖拽零误触，双击长条或点右侧箭头展开"
+        case .singleClick: return "单击长条立即展开，按住拖动超过 4pt 自动切换为拖拽"
+        }
+    }
+}
+
 /// 鼠标悬停在折叠态刘海时自动展开的驻留延迟预设。
 public enum HoverDelayPreset: String, CaseIterable, Equatable, Sendable {
     case fast = "fast"
@@ -689,6 +729,11 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
 /// 统一管理 `UserDefaults` 持久化 Key，确保既有 key 向后兼容。
 public enum VigilPreferenceKeys {
     public static let screenPlacement = "vigil.screenPlacement"
+    public static let windowFormFactor = "vigil.windowFormFactor"
+    public static let floatingWindowAlwaysOnTop = "vigil.floatingWindow.alwaysOnTop"
+    public static let floatingBarExpandGesture = "vigil.floatingWindow.barExpandGesture"
+    public static let floatingWindowAutoShadeOnClickOutside = "vigil.floatingWindow.autoShadeOnClickOutside"
+    public static let floatingWindowFrameByDisplay = "vigil.floatingWindow.frameByDisplay"
     public static let hoverToExpandEnabled = "vigil.hoverToExpandEnabled"
     public static let hoverExpandDelayPreset = "vigil.hoverExpandDelayPreset"
     public static let isPinned = "AgentPulse.isPinned"

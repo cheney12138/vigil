@@ -9,6 +9,183 @@ import SwiftUI
 //   - 无刘海屏：紧凑小药丸，同样只放「状态灯」+ 可选微标。
 // ============================================================================
 
+// MARK: - 共享状态快照（CollapsedPillView 与 SilentBarView 复用）
+
+struct CollapsedStatusSnapshot {
+    let pulseColor: Color
+    let dotMotionStyle: BreathingDot.MotionStyle
+    let activeWorkspace: WorkspaceSummary?
+    let workerCount: Int
+    let isAlerting: Bool
+    let isWaitingUser: Bool
+    let isWatching: Bool
+    let isBusy: Bool
+    let hasActiveFileConflict: Bool
+    let statusSummaryText: String
+
+    @MainActor
+    static func resolve(for store: PulseStore) -> CollapsedStatusSnapshot {
+        let visibleWorkspaces = CollapsedPillView.visibleWorkspaces(for: store)
+        let focus = store.selectedSession
+        let focusWorkspace = store.selectedWorkspace
+
+        let activeWorkspace: WorkspaceSummary? = {
+            if let busy = visibleWorkspaces.first(where: { $0.isBusy || $0.waves.contains(where: \.isRunning) }) {
+                return busy
+            }
+            if let focusWorkspace, visibleWorkspaces.contains(where: { $0.id == focusWorkspace.id }) {
+                return focusWorkspace
+            }
+            return visibleWorkspaces.first
+        }()
+
+        let isConnected = store.isConnected
+        let hasActiveFileConflict = isConnected && visibleWorkspaces.contains(where: \.hasActiveFileConflict)
+
+        let isAlerting: Bool = {
+            guard isConnected else { return false }
+            if hasActiveFileConflict { return true }
+            if !visibleWorkspaces.isEmpty {
+                return visibleWorkspaces.contains(where: \.hasVisibleRedAlert)
+            }
+            if !store.workspaces.isEmpty {
+                return false
+            }
+            if let notch = store.notchState {
+                return notch.dotTone == .alert
+            }
+            if let focus { return focus.projection.health == .alert }
+            return store.overallHealth == .alert
+        }()
+
+        let isWaitingUser: Bool = {
+            guard isConnected, !isAlerting else { return false }
+            if !store.pendingInteractions.isEmpty { return true }
+            if !visibleWorkspaces.isEmpty {
+                return visibleWorkspaces.contains(where: \.hasWaitingUser)
+            }
+            if !store.workspaces.isEmpty {
+                return false
+            }
+            if let focus { return focus.liveState == .waitingUser }
+            return store.sessions.contains(where: { $0.liveState == .waitingUser })
+        }()
+
+        let isWatching: Bool = {
+            guard isConnected, !isAlerting, !isWaitingUser else { return false }
+            if !visibleWorkspaces.isEmpty {
+                let busyWorkspaces = visibleWorkspaces.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
+                if !busyWorkspaces.isEmpty {
+                    return busyWorkspaces.contains(where: \.hasVisibleAmberAlert)
+                }
+                return activeWorkspace?.hasVisibleAmberAlert == true
+            }
+            if !store.workspaces.isEmpty {
+                return false
+            }
+            if let notch = store.notchState {
+                return notch.dotTone == .watch
+            }
+            if let focus { return focus.projection.health == .watch }
+            return store.overallHealth == .watch
+        }()
+
+        let workerCount: Int = {
+            guard isConnected else { return 0 }
+            if let notch = store.notchState {
+                return notch.activeTaskCount
+            }
+            return store.activeWorkerCount
+        }()
+
+        let isBusy: Bool = {
+            guard isConnected else { return false }
+            if let notch = store.notchState {
+                return notch.isBouncing
+            }
+            if !visibleWorkspaces.isEmpty {
+                return visibleWorkspaces.contains(where: { $0.isBusy || $0.waves.contains(where: \.isRunning) })
+            }
+            if !store.workspaces.isEmpty {
+                return false
+            }
+            return store.sessions.contains(where: { $0.liveState.isBusy })
+        }()
+
+        let pulseColor: Color = {
+            guard isConnected else { return PulsePalette.tertiaryText }
+            if isAlerting { return PulsePalette.coral }
+            if isWaitingUser { return PulsePalette.amber }
+            // 运行中轻度关注或已结束未跑编译/测试：保持温润克制的柔沙金色，不与危险告警混淆。
+            if isWatching { return PulsePalette.warn }
+            return isBusy ? PulsePalette.emerald : PulsePalette.tertiaryText
+        }()
+
+        let dotMotionStyle = CollapsedPillView.resolvedDotMotionStyle(
+            isConnected: isConnected,
+            isAlerting: isAlerting,
+            isWaitingUser: isWaitingUser,
+            isWatching: isWatching,
+            isBusy: isBusy,
+            hasActiveFileConflict: hasActiveFileConflict
+        )
+
+        let alivePendingCount = store.pendingInteractions.filter { !$0.isExpired() }.count
+        let statusSummaryText = Self.resolvedStatusSummaryText(
+            isConnected: isConnected,
+            hasActiveFileConflict: hasActiveFileConflict,
+            isAlerting: isAlerting,
+            isWaitingUser: isWaitingUser,
+            alivePendingCount: alivePendingCount,
+            isWatching: isWatching,
+            isBusy: isBusy,
+            workerCount: workerCount
+        )
+
+        return CollapsedStatusSnapshot(
+            pulseColor: pulseColor,
+            dotMotionStyle: dotMotionStyle,
+            activeWorkspace: activeWorkspace,
+            workerCount: workerCount,
+            isAlerting: isAlerting,
+            isWaitingUser: isWaitingUser,
+            isWatching: isWatching,
+            isBusy: isBusy,
+            hasActiveFileConflict: hasActiveFileConflict,
+            statusSummaryText: statusSummaryText
+        )
+    }
+
+    nonisolated static func resolvedStatusSummaryText(
+        isConnected: Bool,
+        hasActiveFileConflict: Bool,
+        isAlerting: Bool,
+        isWaitingUser: Bool,
+        alivePendingCount: Int,
+        isWatching: Bool,
+        isBusy: Bool,
+        workerCount: Int
+    ) -> String {
+        guard isConnected else { return "后台服务未连接" }
+        if hasActiveFileConflict || isAlerting {
+            return hasActiveFileConflict ? "存在文件冲突/告警" : "存在高危告警"
+        }
+        if isWaitingUser {
+            return alivePendingCount > 0 ? "\(alivePendingCount) 项待审批" : "等待你的确认"
+        }
+        if isBusy {
+            if workerCount > 1 {
+                return "\(workerCount) 任务运行中 · 执行中"
+            }
+            return isWatching ? "运行中 · 待验证" : "运行中 · 执行中"
+        }
+        if isWatching {
+            return "改动待验证"
+        }
+        return "全部空闲"
+    }
+}
+
 struct CollapsedPillView: View {
     let store: PulseStore
     let metrics: NotchMetrics
@@ -22,122 +199,25 @@ struct CollapsedPillView: View {
 
     // MARK: - Derived
 
-    private var focus: LiveSessionSnapshot? { store.selectedSession }
-
-    private var focusWorkspace: WorkspaceSummary? { store.selectedWorkspace }
-
-    /// 统一健康色调评估：CollapsedPillView 与 NotchRootView.horizonRimTone 共用同一可见工作区集合，
+    /// 统一健康色调评估：CollapsedPillView、SilentBarView 与 NotchRootView.horizonRimTone 共用同一可见工作区集合，
     /// 避免出现“收起绿灯 → 展开红边”的颜色跳变。
     @MainActor
     static func visibleWorkspaces(for store: PulseStore) -> [WorkspaceSummary] {
         store.displayWorkspaces
     }
 
-    /// 收起态要代言的工作区（严格限定在可见工作区内）。
-    private var visibleWorkspaces: [WorkspaceSummary] {
-        Self.visibleWorkspaces(for: store)
+    private var status: CollapsedStatusSnapshot {
+        CollapsedStatusSnapshot.resolve(for: store)
     }
 
-    private var activeWorkspace: WorkspaceSummary? {
-        let pool = visibleWorkspaces
-        if let busy = pool.first(where: { $0.isBusy || $0.waves.contains(where: \.isRunning) }) {
-            return busy
-        }
-        if let focus = focusWorkspace, pool.contains(where: { $0.id == focus.id }) {
-            return focus
-        }
-        return pool.first
-    }
-
-    private var pulseColor: Color {
-        guard store.isConnected else { return PulsePalette.tertiaryText }
-        if isAlerting { return PulsePalette.coral }
-        if isWaitingUser { return PulsePalette.amber }
-        // 运行中轻度关注或已结束未跑编译/测试：保持温润克制的柔沙金色，不与危险告警混淆。
-        if isWatching { return PulsePalette.warn }
-        return logoIsProcessing ? PulsePalette.emerald : PulsePalette.tertiaryText
-    }
-
-    private var hasActiveFileConflict: Bool {
-        guard store.isConnected else { return false }
-        return visibleWorkspaces.contains(where: \.hasActiveFileConflict)
-    }
-
-    private var isAlerting: Bool {
-        guard store.isConnected else { return false }
-        if hasActiveFileConflict { return true }
-        let pool = visibleWorkspaces
-        if !pool.isEmpty {
-            return pool.contains(where: \.hasVisibleRedAlert)
-        }
-        if !store.workspaces.isEmpty {
-            return false
-        }
-        if let notch = store.notchState {
-            return notch.dotTone == .alert
-        }
-        if let focus { return focus.projection.health == .alert }
-        return store.overallHealth == .alert
-    }
-
-    private var isWaitingUser: Bool {
-        guard store.isConnected, !isAlerting else { return false }
-        if !store.pendingInteractions.isEmpty { return true }
-        let pool = visibleWorkspaces
-        if !pool.isEmpty {
-            return pool.contains(where: \.hasWaitingUser)
-        }
-        if !store.workspaces.isEmpty {
-            return false
-        }
-        if let focus { return focus.liveState == .waitingUser }
-        return store.sessions.contains(where: { $0.liveState == .waitingUser })
-    }
-
-    private var isWatching: Bool {
-        guard store.isConnected else { return false }
-        guard !isAlerting && !isWaitingUser else { return false }
-        let pool = visibleWorkspaces
-        if !pool.isEmpty {
-            let busyWorkspaces = pool.filter { $0.isBusy && $0.waves.contains(where: \.isRunning) }
-            if !busyWorkspaces.isEmpty {
-                return busyWorkspaces.contains(where: \.hasVisibleAmberAlert)
-            }
-            return activeWorkspace?.hasVisibleAmberAlert == true
-        }
-        if !store.workspaces.isEmpty {
-            return false
-        }
-        if let notch = store.notchState {
-            return notch.dotTone == .watch
-        }
-        if let focus { return focus.projection.health == .watch }
-        return store.overallHealth == .watch
-    }
-
-    /// 并行 worker 总数：> 1 时右耳微标亮起 ×N。
-    private var workerCount: Int {
-        guard store.isConnected else { return 0 }
-        if let notch = store.notchState {
-            return notch.activeTaskCount
-        }
-        return store.activeWorkerCount
-    }
-
-    private var logoIsProcessing: Bool {
-        guard store.isConnected else { return false }
-        if let notch = store.notchState {
-            return notch.isBouncing
-        }
-        let pool = visibleWorkspaces
-        if !pool.isEmpty {
-            return pool.contains(where: { $0.isBusy || $0.waves.contains(where: \.isRunning) })
-        }
-        if !store.workspaces.isEmpty {
-            return false
-        }
-        return store.sessions.contains(where: { $0.liveState.isBusy })
-    }
+    private var pulseColor: Color { status.pulseColor }
+    private var hasActiveFileConflict: Bool { status.hasActiveFileConflict }
+    private var isAlerting: Bool { status.isAlerting }
+    private var isWaitingUser: Bool { status.isWaitingUser }
+    private var isWatching: Bool { status.isWatching }
+    private var workerCount: Int { status.workerCount }
+    private var logoIsProcessing: Bool { status.isBusy }
+    private var dotMotionStyle: BreathingDot.MotionStyle { status.dotMotionStyle }
 
     nonisolated static func resolvedDotMotionStyle(
         isConnected: Bool,
@@ -158,17 +238,6 @@ struct CollapsedPillView: View {
             return isWatching ? .urgentBreath : .calmBreath
         }
         return .still
-    }
-
-    private var dotMotionStyle: BreathingDot.MotionStyle {
-        Self.resolvedDotMotionStyle(
-            isConnected: store.isConnected,
-            isAlerting: isAlerting,
-            isWaitingUser: isWaitingUser,
-            isWatching: isWatching,
-            isBusy: logoIsProcessing,
-            hasActiveFileConflict: hasActiveFileConflict
-        )
     }
 
     private var collapsedHelpText: String {

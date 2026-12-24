@@ -28,6 +28,17 @@ struct WorkspaceTabIndicatorStyle: Equatable {
 struct DrawerHeaderView: View {
     let store: PulseStore
     let onCollapse: () -> Void
+    var horizontalEarInset: CGFloat = NotchShape.expandedEarWidth
+    var titleBarDragEnabled: Bool = false
+    var onTitleBarDoubleClick: (() -> Void)? = nil
+    var onTitleBarDragStarted: (() -> Void)? = nil
+    var onTitleBarDragEnded: (() -> Void)? = nil
+
+    private var showsClearableButtonInTrailingGroup: Bool {
+        titleBarDragEnabled
+            && !(store.workspaces.isEmpty && store.notchState == nil)
+            && store.hasClearableCompletedWorkspaces
+    }
 
     private var hasVisibleTopSwitcherContent: Bool {
         if store.workspaces.isEmpty {
@@ -41,6 +52,21 @@ struct DrawerHeaderView: View {
             // 左中区（项目 / 作用域上下文导航）：纯平哑光原生滑块（零高光、零渐变、零光晕）
             if hasVisibleTopSwitcherContent {
                 topSwitcher
+                if showsClearableButtonInTrailingGroup {
+                    Spacer().frame(width: 4)
+                } else {
+                    Spacer(minLength: 8)
+                }
+            } else if titleBarDragEnabled {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(store.isConnected ? PulsePalette.emerald : PulsePalette.tertiaryText)
+                        .frame(width: 6, height: 6)
+                    Text("Vigil")
+                        .font(NotchTypography.rowSecondaryStrong)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                }
+                .allowsHitTesting(false)
                 Spacer(minLength: 8)
             } else {
                 Spacer(minLength: 0)
@@ -53,13 +79,26 @@ struct DrawerHeaderView: View {
                         openExperienceDistillSettings()
                     }
                 }
-                HeaderCollapseIconButton(systemName: "chevron.up", help: "收起", action: onCollapse)
-                    .padding(.trailing, -5)
+                HeaderCollapseIconButton(
+                    systemName: "chevron.up",
+                    help: titleBarDragEnabled ? "收起为静默长条" : "收起",
+                    action: onCollapse
+                )
             }
             .fixedSize()
         }
         .frame(height: 28, alignment: .center)
-        .padding(.horizontal, NotchShape.expandedEarWidth + 16)
+        .padding(.horizontal, horizontalEarInset > 0 ? (horizontalEarInset + 6) : 14)
+        .background {
+            if titleBarDragEnabled {
+                WindowShadeDragRegionView(
+                    triggerOnSingleClick: false,
+                    onTrigger: { onTitleBarDoubleClick?() },
+                    onDragStarted: onTitleBarDragStarted,
+                    onDragEnded: onTitleBarDragEnded
+                )
+            }
+        }
     }
 
     private func openExperienceDistillSettings() {
@@ -90,19 +129,27 @@ struct DrawerHeaderView: View {
     // MARK: - 项目工作区 Tab（同名项目永不重复）
 
     private var workspaceSwitcher: some View {
-        HStack(alignment: .center, spacing: 8) {
-            HeaderTabScrollContainer(selectedScrollId: store.selectedWorkspaceId) {
-                HeaderStageSpotlightTrack(selectedId: store.selectedWorkspaceId) {
-                    HStack(spacing: 4) {
-                        ForEach(uniqueWorkspaces) { workspace in
-                            workspaceTab(workspace)
-                                .headerStageTabAnchor(id: workspace.id)
-                                .id(workspace.id)
+        HStack(alignment: .center, spacing: showsClearableButtonInTrailingGroup ? 0 : 8) {
+            if !uniqueWorkspaces.isEmpty {
+                HeaderTabScrollContainer(
+                    selectedScrollId: store.selectedWorkspaceId,
+                    shrinkToFitContent: titleBarDragEnabled
+                ) {
+                    HeaderStageSpotlightTrack(selectedId: store.selectedWorkspaceId) {
+                        HStack(spacing: 4) {
+                            ForEach(uniqueWorkspaces) { workspace in
+                                workspaceTab(workspace)
+                                    .headerStageTabAnchor(id: workspace.id)
+                                    .id(workspace.id)
+                            }
                         }
                     }
                 }
             }
             if store.hasClearableCompletedWorkspaces {
+                if titleBarDragEnabled {
+                    Spacer(minLength: 16)
+                }
                 ClearCompletedWorkspacesButton(
                     count: store.clearableCompletedWorkspaceCount,
                     action: {
@@ -257,7 +304,10 @@ struct DrawerHeaderView: View {
     private var sessionSwitcher: some View {
         let visibleSessions = Array(store.topLevelSessions.prefix(6))
         if visibleSessions.count > 1 {
-            HeaderTabScrollContainer(selectedScrollId: store.selectedSessionId) {
+            HeaderTabScrollContainer(
+                selectedScrollId: store.selectedSessionId,
+                shrinkToFitContent: titleBarDragEnabled
+            ) {
                 HeaderStageSpotlightTrack(selectedId: store.selectedSessionId) {
                     HStack(spacing: 4) {
                         ForEach(visibleSessions) { session in
@@ -383,15 +433,24 @@ private struct HeaderTabScrollBoundsKey: PreferenceKey {
     }
 }
 
+private struct HeaderTabNaturalWidthKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// 顶栏横向 Tab 容器：在 macOS 15+ 使用原生 `.onScrollGeometryChange` 逐帧追踪滚动偏移（macOS 14 走 PreferenceKey 兜底），
 /// 溢出侧按需平滑拉出 36pt 纯黑四阶柔边渐隐（零 `.mask` / `.compositingGroup`），点击边缘 Tab 自动居中滚入。
 private struct HeaderTabScrollContainer<Content: View>: View {
     let selectedScrollId: String?
+    var shrinkToFitContent: Bool = false
     @ViewBuilder let content: () -> Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showLeadingFade = false
     @State private var showTrailingFade = false
+    @State private var naturalWidth: CGFloat = 0
 
     private let coordinateSpaceName = "vigilHeaderTabScroll"
     private let fadeWidth: CGFloat = 28
@@ -399,9 +458,12 @@ private struct HeaderTabScrollContainer<Content: View>: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let viewportWidth = proxy.size.width
+            let availableWidth = proxy.size.width
+            let effectiveWidth = (shrinkToFitContent && naturalWidth > 0)
+                ? min(availableWidth, ceil(naturalWidth))
+                : availableWidth
             ScrollViewReader { scrollProxy in
-                scrollBody(viewportWidth: viewportWidth)
+                scrollBody(viewportWidth: effectiveWidth)
                     .onChange(of: selectedScrollId) { _, nextId in
                         guard let nextId, !nextId.isEmpty else { return }
                         if reduceMotion {
@@ -446,16 +508,46 @@ private struct HeaderTabScrollContainer<Content: View>: View {
                     }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(
+            maxWidth: (shrinkToFitContent && naturalWidth > 0) ? ceil(naturalWidth) : .infinity,
+            alignment: .leading
+        )
         .frame(height: barHeight)
+        .onPreferenceChange(HeaderTabNaturalWidthKey.self) { width in
+            guard shrinkToFitContent else { return }
+            if abs(width - naturalWidth) > 0.5 {
+                naturalWidth = width
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var measuredContent: some View {
+        if shrinkToFitContent {
+            content()
+                .background(
+                    GeometryReader { contentGeo in
+                        Color.clear.preference(
+                            key: HeaderTabNaturalWidthKey.self,
+                            value: contentGeo.size.width
+                        )
+                    }
+                )
+        } else {
+            content()
+        }
     }
 
     @ViewBuilder
     private func scrollBody(viewportWidth: CGFloat) -> some View {
         if #available(macOS 15.0, *) {
             ScrollView(.horizontal, showsIndicators: false) {
-                content()
-                    .frame(minWidth: viewportWidth, alignment: .leading)
+                if shrinkToFitContent {
+                    measuredContent
+                } else {
+                    content()
+                        .frame(minWidth: viewportWidth, alignment: .leading)
+                }
             }
             .frame(width: viewportWidth, height: barHeight)
             .onScrollGeometryChange(for: HeaderTabScrollOverflow.self) { geo in
@@ -475,17 +567,30 @@ private struct HeaderTabScrollContainer<Content: View>: View {
             }
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
-                content()
-                    .background(
-                        GeometryReader { contentGeo in
-                            let frame = contentGeo.frame(in: .named(coordinateSpaceName))
-                            Color.clear.preference(
-                                key: HeaderTabScrollBoundsKey.self,
-                                value: HeaderTabScrollBounds(minX: frame.minX, maxX: frame.maxX)
-                            )
-                        }
-                    )
-                    .frame(minWidth: viewportWidth, alignment: .leading)
+                if shrinkToFitContent {
+                    measuredContent
+                        .background(
+                            GeometryReader { contentGeo in
+                                let frame = contentGeo.frame(in: .named(coordinateSpaceName))
+                                Color.clear.preference(
+                                    key: HeaderTabScrollBoundsKey.self,
+                                    value: HeaderTabScrollBounds(minX: frame.minX, maxX: frame.maxX)
+                                )
+                            }
+                        )
+                } else {
+                    content()
+                        .background(
+                            GeometryReader { contentGeo in
+                                let frame = contentGeo.frame(in: .named(coordinateSpaceName))
+                                Color.clear.preference(
+                                    key: HeaderTabScrollBoundsKey.self,
+                                    value: HeaderTabScrollBounds(minX: frame.minX, maxX: frame.maxX)
+                                )
+                            }
+                        )
+                        .frame(minWidth: viewportWidth, alignment: .leading)
+                }
             }
             .coordinateSpace(name: coordinateSpaceName)
             .frame(width: viewportWidth, height: barHeight)
@@ -734,7 +839,7 @@ private struct HeaderTabChip: View {
                 .accessibilityLabel(isPinned ? "取消固定标签" : "固定标签")
             }
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 9)
         .frame(height: 26, alignment: .center)
         .background {
             if !isSelected {

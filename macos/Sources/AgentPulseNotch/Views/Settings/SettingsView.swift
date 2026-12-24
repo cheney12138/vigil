@@ -1735,7 +1735,9 @@ struct IslandScreenSettingsTab: View {
                     placementMode: store.screenPlacementMode,
                     hoverToExpandEnabled: store.hoverToExpandEnabled,
                     hoverDelayPreset: store.hoverExpandDelayPreset,
-                    isPinned: store.isPinned
+                    isPinned: store.isPinned,
+                    formFactor: store.windowFormFactor,
+                    expandGesture: store.floatingBarExpandGesture
                 )
             }
         }
@@ -1764,21 +1766,21 @@ struct IslandScreenSettingsTab: View {
 
     @ViewBuilder
     private var notchAndSoundContent: some View {
-        VigilSettingsSection("屏幕停靠与全屏", isFirst: true) {
-            VigilSettingsStackedRow(title: "屏幕停靠位置") {
+        VigilSettingsSection("屏幕停靠与形态", isFirst: true) {
+            VigilSettingsStackedRow(title: "显示形态") {
                 VigilSegmentedPicker(
-                    options: ScreenPlacementMode.allCases,
-                    selection: store.screenPlacementMode,
+                    options: WindowFormFactor.allCases,
+                    selection: store.windowFormFactor,
                     titleForOption: \.title
                 ) { mode in
-                    store.setScreenPlacementMode(mode)
+                    store.setWindowFormFactor(mode)
                 }
             } footer: {
                 HStack(spacing: 6) {
                     Image(systemName: "info.circle")
                         .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(PulsePalette.sky.opacity(0.85))
-                    Text(store.screenPlacementMode.summary)
+                    Text(store.windowFormFactor.summary)
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .lineSpacing(3)
@@ -1788,13 +1790,69 @@ struct IslandScreenSettingsTab: View {
 
             VigilSettingsDivider()
 
+            if store.windowFormFactor == .notch {
+                VigilSettingsStackedRow(title: "屏幕停靠位置") {
+                    VigilSegmentedPicker(
+                        options: ScreenPlacementMode.allCases,
+                        selection: store.screenPlacementMode,
+                        titleForOption: \.title
+                    ) { mode in
+                        store.setScreenPlacementMode(mode)
+                    }
+                } footer: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(PulsePalette.sky.opacity(0.85))
+                        Text(store.screenPlacementMode.summary)
+                            .font(VigilSettingsTypography.body)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .lineSpacing(3)
+                    }
+                    .padding(.top, 2)
+                }
+            } else {
+                VigilSettingsRow(
+                    title: "始终置顶显示",
+                    description: "悬浮在其他应用窗口上方（不遮挡系统菜单栏）；关闭后仅必答审批自动浮出"
+                ) {
+                    VigilAnimatedToggle(
+                        isOn: store.floatingWindowAlwaysOnTop,
+                        accessibilityTitle: "始终置顶显示"
+                    ) { enabled in
+                        store.setFloatingWindowAlwaysOnTop(enabled)
+                    }
+                }
+
+                VigilSettingsDivider()
+
+                VigilSettingsRow(
+                    title: "窗口位置",
+                    description: "按显示器自动记忆停靠位置，拔插外接屏自动归位"
+                ) {
+                    VigilActionButton(
+                        title: "重置位置",
+                        icon: "arrow.counterclockwise",
+                        tone: .neutral,
+                        compact: true
+                    ) {
+                        store.requestResetFloatingWindowPosition()
+                    }
+                }
+            }
+
+            VigilSettingsDivider()
+
+            let hideFullscreenTitle = store.windowFormFactor == .floatingWindow
+                ? "全屏应用时自动隐藏悬浮窗"
+                : "全屏应用时自动隐藏灵动岛"
             VigilSettingsRow(
-                title: "全屏应用时自动隐藏灵动岛",
+                title: hideFullscreenTitle,
                 description: "看视频或全屏写代码时自动收起，有待处理审批时仍会弹出"
             ) {
                 VigilAnimatedToggle(
                     isOn: hideInFullscreen,
-                    accessibilityTitle: "全屏应用时自动隐藏灵动岛"
+                    accessibilityTitle: hideFullscreenTitle
                 ) { enabled in
                     hideInFullscreen = enabled
                     store.notifyWindowPreferencesChanged()
@@ -1805,32 +1863,63 @@ struct IslandScreenSettingsTab: View {
         .settingsTourAnchor(.islandPlacement)
 
         VigilSettingsSection("展开与交互方式") {
-            VigilSettingsRow(
-                title: "鼠标悬停自动展开",
-                description: "关闭后仅点击展开，防顶部菜单栏误触"
-            ) {
-                VigilSegmentedPicker(
-                    options: HoverExpandMergedOption.allCases,
-                    selection: HoverExpandMergedOption.current(from: store),
-                    titleForOption: \.title,
-                    expands: false
-                ) { option in
-                    HoverExpandMergedOption.apply(option, to: store)
+            if store.windowFormFactor == .notch {
+                VigilSettingsRow(
+                    title: "鼠标悬停自动展开",
+                    description: "关闭后仅点击展开，防顶部菜单栏误触"
+                ) {
+                    VigilSegmentedPicker(
+                        options: HoverExpandMergedOption.allCases,
+                        selection: HoverExpandMergedOption.current(from: store),
+                        titleForOption: \.title,
+                        expands: false
+                    ) { option in
+                        HoverExpandMergedOption.apply(option, to: store)
+                    }
+                    .accessibilityLabel("鼠标悬停自动展开")
                 }
-                .accessibilityLabel("鼠标悬停自动展开")
-            }
 
-            VigilSettingsDivider()
+                VigilSettingsDivider()
 
-            VigilSettingsRow(
-                title: "常驻钉住面板",
-                description: "展开后不自动收起，适合副屏持续监看"
-            ) {
-                VigilAnimatedToggle(
-                    isOn: store.isPinned,
-                    accessibilityTitle: "常驻钉住面板"
-                ) { pinned in
-                    store.setPinned(pinned, showFeedbackToast: false)
+                VigilSettingsRow(
+                    title: "常驻钉住面板",
+                    description: "展开后不自动收起，适合副屏持续监看"
+                ) {
+                    VigilAnimatedToggle(
+                        isOn: store.isPinned,
+                        accessibilityTitle: "常驻钉住面板"
+                    ) { pinned in
+                        store.setPinned(pinned, showFeedbackToast: false)
+                    }
+                }
+            } else {
+                VigilSettingsRow(
+                    title: "静默长条展开手势",
+                    description: store.floatingBarExpandGesture.summary
+                ) {
+                    VigilSegmentedPicker(
+                        options: FloatingBarExpandGesture.allCases,
+                        selection: store.floatingBarExpandGesture,
+                        titleForOption: \.title,
+                        expands: false
+                    ) { gesture in
+                        store.setFloatingBarExpandGesture(gesture)
+                    }
+                    .accessibilityLabel("静默长条展开手势")
+                }
+
+                VigilSettingsDivider()
+
+                VigilSettingsRow(
+                    title: "点击外部自动收起为长条",
+                    description: "关闭后常驻屏幕适合余光盯盘；开启后点回 IDE 自动卷收"
+                ) {
+                    VigilAnimatedToggle(
+                        isOn: store.floatingWindowAutoShadeOnClickOutside,
+                        accessibilityTitle: "点击外部自动收起为长条"
+                    ) { enabled in
+                        store.setFloatingWindowAutoShadeOnClickOutside(enabled)
+                    }
                 }
             }
         }
@@ -2112,15 +2201,17 @@ struct IslandScreenSettingsTab: View {
                 }
             }
 
-            VigilSettingsDivider()
+            if store.windowFormFactor == .notch {
+                VigilSettingsDivider()
 
-            VigilSettingsRow(title: "外接屏自动避让菜单栏图标") {
-                VigilAnimatedToggle(
-                    isOn: menuBarIconAvoidance,
-                    accessibilityTitle: "外接屏自动避让菜单栏图标"
-                ) { enabled in
-                    menuBarIconAvoidance = enabled
-                    store.notifyWindowPreferencesChanged()
+                VigilSettingsRow(title: "外接屏自动避让菜单栏图标") {
+                    VigilAnimatedToggle(
+                        isOn: menuBarIconAvoidance,
+                        accessibilityTitle: "外接屏自动避让菜单栏图标"
+                    ) { enabled in
+                        menuBarIconAvoidance = enabled
+                        store.notifyWindowPreferencesChanged()
+                    }
                 }
             }
         }

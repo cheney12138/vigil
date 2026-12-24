@@ -15,6 +15,7 @@
    - Layer 3 (`SemanticAnnotation`)：外挂概率性批注，只能贴标签，严禁覆写 Layer 1/2 状态，且必须经过内核 `verifyAnnotation` 反查校验。
 3. **代码质量与仓库规范**：
    - 全程 TypeScript `strict: true`，ESM（`NodeNext` 相对路径带 `.js` 扩展名）。
+   - **严禁在 `main` 分支直接开发**：开始任何新功能、重构或缺陷修复前，必须先从最新 `main` 切出独立功能分支（`feat/<topic>` / `fix/<topic>` / `refactor/<topic>`），确保 `main` 始终保持可随时发布的干净状态；验收确认后再合回 `main`。
    - 严禁擅自执行 `git commit` 或 `git push`。
    - 改动完成后必须通过 `npm run typecheck` 和对应 `npx vitest run`。
 4. **发版与 Sparkle 更新日志规范**：

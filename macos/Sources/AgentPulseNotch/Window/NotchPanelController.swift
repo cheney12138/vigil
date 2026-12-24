@@ -2086,7 +2086,7 @@ final class NotchPanelController {
 
 /// 仅供展开态灵动岛临时占用的纯 `Tab` 键 Carbon 热键桥（修饰键 = 0，不碰 `⌘Tab`/`⌃Tab`/`⌥Tab`）。
 @MainActor
-private final class ExpandedTabHotKeyBridge {
+final class ExpandedTabHotKeyBridge {
     private static let signature: OSType = 0x56475442 // "VGTB"
     private static let hotKeyNumericID: UInt32 = 1
 

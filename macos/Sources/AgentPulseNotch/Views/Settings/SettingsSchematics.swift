@@ -383,6 +383,8 @@ struct IslandScreenSchematicBanner: View {
     let hoverToExpandEnabled: Bool
     let hoverDelayPreset: HoverDelayPreset
     let isPinned: Bool
+    var formFactor: WindowFormFactor = .notch
+    var expandGesture: FloatingBarExpandGesture = .doubleClick
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -400,80 +402,21 @@ struct IslandScreenSchematicBanner: View {
 
     var body: some View {
         VigilSchematicFrame(height: 84) {
-            GeometryReader { geo in
-                let midX = geo.size.width / 2
-                let leftCenterX = midX - 96
-                let rightCenterX = midX + 96
-                let leftTopY: CGFloat = 10
-                let rightTopY: CGFloat = 8
-                let islandX = targetsRightScreen ? rightCenterX : leftCenterX
-                let islandTopY = targetsRightScreen ? rightTopY : leftTopY
-
-                ZStack(alignment: .topLeading) {
-                    // 双屏线框 + 飞线轨迹 + 感应波纹
-                    Canvas { context, _ in
-                        drawMacBookScreen(
-                            in: &context,
-                            centerX: leftCenterX,
-                            topY: leftTopY,
-                            isHighlighted: placementMode == .builtInNotch || placementMode == .followMouse,
-                            isPrimaryTarget: placementMode == .builtInNotch
-                        )
-
-                        drawExternalDisplay(
-                            in: &context,
-                            centerX: rightCenterX,
-                            topY: rightTopY,
-                            isHighlighted: placementMode == .primaryDisplay || placementMode == .followMouse,
-                            isPrimaryTarget: placementMode == .primaryDisplay
-                        )
-
-                        if placementMode == .followMouse {
-                            drawFollowMouseTrajectory(
-                                in: &context,
-                                from: CGPoint(x: leftCenterX + 16, y: leftTopY + 24),
-                                to: CGPoint(x: rightCenterX - 22, y: rightTopY + 13)
-                            )
-                        }
-
-                        if hoverToExpandEnabled {
-                            drawHoverRipples(
-                                in: &context,
-                                origin: CGPoint(x: islandX, y: islandTopY + (isPinned ? 12 : 5)),
-                                spread: hoverSpreadFactor
-                            )
-                        }
-                    }
-
-                    // 显示器底部标签
-                    Text("内建刘海屏")
-                        .font(VigilSettingsTypography.captionMedium)
-                        .foregroundStyle(
-                            Color.white.opacity(placementMode == .builtInNotch || placementMode == .followMouse ? 0.72 : 0.48)
-                        )
-                        .frame(width: 112)
-                        .position(x: leftCenterX, y: 73)
-
-                    Text(placementMode == .primaryDisplay ? "主显示器 · 已锁定" : "外接显示器")
-                        .font(VigilSettingsTypography.captionMedium)
-                        .foregroundStyle(
-                            Color.white.opacity(placementMode != .builtInNotch ? 0.72 : 0.48)
-                        )
-                        .frame(width: 124)
-                        .position(x: rightCenterX, y: 73)
-
-                    // 实时弹簧迁移的灵动岛矢量胶囊
-                    SchematicIslandPill(
-                        isPinned: isPinned,
-                        hoverEnabled: hoverToExpandEnabled,
-                        accent: placementMode == .builtInNotch ? PulsePalette.emerald : PulsePalette.sky
-                    )
-                    .position(
-                        x: islandX,
-                        y: islandTopY + (isPinned ? 13 : 4.5)
-                    )
+            Group {
+                if formFactor == .floatingWindow {
+                    floatingWindowSchematic
+                } else {
+                    notchSchematic
                 }
             }
+            .animation(
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
+                value: formFactor
+            )
+            .animation(
+                reduceMotion ? nil : VigilSettingsMotion.stateChange,
+                value: expandGesture
+            )
             .animation(
                 reduceMotion ? nil : VigilSettingsMotion.stateChange,
                 value: placementMode
@@ -490,6 +433,255 @@ struct IslandScreenSchematicBanner: View {
                 reduceMotion ? nil : VigilSettingsMotion.stateChange,
                 value: hoverDelayPreset
             )
+        }
+    }
+
+    private var notchSchematic: some View {
+        GeometryReader { geo in
+            let midX = geo.size.width / 2
+            let leftCenterX = midX - 96
+            let rightCenterX = midX + 96
+            let leftTopY: CGFloat = 10
+            let rightTopY: CGFloat = 8
+            let islandX = targetsRightScreen ? rightCenterX : leftCenterX
+            let islandTopY = targetsRightScreen ? rightTopY : leftTopY
+
+            ZStack(alignment: .topLeading) {
+                // 双屏线框 + 飞线轨迹 + 感应波纹
+                Canvas { context, _ in
+                    drawMacBookScreen(
+                        in: &context,
+                        centerX: leftCenterX,
+                        topY: leftTopY,
+                        isHighlighted: placementMode == .builtInNotch || placementMode == .followMouse,
+                        isPrimaryTarget: placementMode == .builtInNotch
+                    )
+
+                    drawExternalDisplay(
+                        in: &context,
+                        centerX: rightCenterX,
+                        topY: rightTopY,
+                        isHighlighted: placementMode == .primaryDisplay || placementMode == .followMouse,
+                        isPrimaryTarget: placementMode == .primaryDisplay
+                    )
+
+                    if placementMode == .followMouse {
+                        drawFollowMouseTrajectory(
+                            in: &context,
+                            from: CGPoint(x: leftCenterX + 16, y: leftTopY + 24),
+                            to: CGPoint(x: rightCenterX - 22, y: rightTopY + 13)
+                        )
+                    }
+
+                    if hoverToExpandEnabled {
+                        drawHoverRipples(
+                            in: &context,
+                            origin: CGPoint(x: islandX, y: islandTopY + (isPinned ? 12 : 5)),
+                            spread: hoverSpreadFactor
+                        )
+                    }
+                }
+
+                // 显示器底部标签
+                Text("内建刘海屏")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(
+                        Color.white.opacity(placementMode == .builtInNotch || placementMode == .followMouse ? 0.72 : 0.48)
+                    )
+                    .frame(width: 112)
+                    .position(x: leftCenterX, y: 73)
+
+                Text(placementMode == .primaryDisplay ? "主显示器 · 已锁定" : "外接显示器")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .foregroundStyle(
+                        Color.white.opacity(placementMode != .builtInNotch ? 0.72 : 0.48)
+                    )
+                    .frame(width: 124)
+                    .position(x: rightCenterX, y: 73)
+
+                // 实时弹簧迁移的灵动岛矢量胶囊
+                SchematicIslandPill(
+                    isPinned: isPinned,
+                    hoverEnabled: hoverToExpandEnabled,
+                    accent: placementMode == .builtInNotch ? PulsePalette.emerald : PulsePalette.sky
+                )
+                .position(
+                    x: islandX,
+                    y: islandTopY + (isPinned ? 13 : 4.5)
+                )
+            }
+        }
+    }
+
+    private var floatingWindowSchematic: some View {
+        GeometryReader { geo in
+            let midX = geo.size.width / 2
+            let monitorW: CGFloat = 186
+            let monitorH: CGFloat = 58
+            let monitorTopY: CGFloat = 8
+            let barCenterY: CGFloat = monitorTopY + 17
+            let expandedCenterY: CGFloat = monitorTopY + 42
+
+            ZStack(alignment: .topLeading) {
+                Canvas { context, _ in
+                    let screenRect = CGRect(
+                        x: midX - monitorW / 2,
+                        y: monitorTopY,
+                        width: monitorW,
+                        height: monitorH
+                    )
+                    let screenPath = Path(roundedRect: screenRect, cornerRadius: 6)
+                    context.fill(screenPath, with: .color(Color.white.opacity(0.025)))
+                    context.stroke(
+                        screenPath,
+                        with: .color(Color.white.opacity(0.28)),
+                        lineWidth: 1.15
+                    )
+
+                    // 顶部系统菜单栏细带（表明悬浮窗不遮挡菜单栏）
+                    let menuBarRect = CGRect(
+                        x: screenRect.minX + 1.5,
+                        y: screenRect.minY + 1.5,
+                        width: monitorW - 3,
+                        height: 6
+                    )
+                    context.fill(
+                        Path(roundedRect: menuBarRect, cornerRadius: 2.5),
+                        with: .color(Color.white.opacity(0.06))
+                    )
+
+                    // 底座
+                    let neck = CGRect(x: midX - 6, y: monitorTopY + monitorH, width: 12, height: 5)
+                    context.fill(Path(neck), with: .color(Color.white.opacity(0.16)))
+                    let foot = CGRect(x: midX - 22, y: monitorTopY + monitorH + 5, width: 44, height: 2.2)
+                    context.fill(
+                        Path(roundedRect: foot, cornerRadius: 1.1),
+                        with: .color(Color.white.opacity(0.22))
+                    )
+
+                    // 左侧引线：静默长条 · 34pt
+                    var barLeader = Path()
+                    barLeader.move(to: CGPoint(x: screenRect.minX - 10, y: barCenterY))
+                    barLeader.addLine(to: CGPoint(x: midX - 50, y: barCenterY))
+                    context.stroke(
+                        barLeader,
+                        with: .color(PulsePalette.emerald.opacity(0.55)),
+                        style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [2.5, 2.5])
+                    )
+
+                    // 右侧引线：悬浮工作窗 · 580pt
+                    var windowLeader = Path()
+                    windowLeader.move(to: CGPoint(x: midX + 64, y: expandedCenterY))
+                    windowLeader.addLine(to: CGPoint(x: screenRect.maxX + 10, y: expandedCenterY))
+                    context.stroke(
+                        windowLeader,
+                        with: .color(PulsePalette.sky.opacity(0.58)),
+                        style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [2.5, 2.5])
+                    )
+
+                    // 双箭头 WindowShade 卷收/展开指示符
+                    let chevronCenterY = (barCenterY + 5.5 + expandedCenterY - 12.5) / 2
+                    for offset: CGFloat in [-2.0, 1.8] {
+                        var chevron = Path()
+                        chevron.move(to: CGPoint(x: midX - 4.5, y: chevronCenterY + offset - 1.4))
+                        chevron.addLine(to: CGPoint(x: midX, y: chevronCenterY + offset + 1.4))
+                        chevron.addLine(to: CGPoint(x: midX + 4.5, y: chevronCenterY + offset - 1.4))
+                        context.stroke(
+                            chevron,
+                            with: .color(PulsePalette.sky.opacity(offset > 0 ? 0.90 : 0.48)),
+                            style: StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
+                        )
+                    }
+                }
+
+                // 34pt OLED 静默长条矢量胶囊
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(PulsePalette.emerald)
+                        .frame(width: 4, height: 4)
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(Color.white.opacity(0.55))
+                        .frame(width: 34, height: 2.2)
+                    Spacer(minLength: 0)
+                    Circle()
+                        .fill(PulsePalette.sky.opacity(0.9))
+                        .frame(width: 3.5, height: 3.5)
+                }
+                .padding(.horizontal, 6)
+                .frame(width: 92, height: 11)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(Color.black)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .stroke(Color.white.opacity(0.32), lineWidth: 1.0)
+                        )
+                )
+                .position(x: midX, y: barCenterY)
+
+                // 580pt 悬浮工作窗矢量缩影
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(PulsePalette.emerald)
+                            .frame(width: 3.5, height: 3.5)
+                        RoundedRectangle(cornerRadius: 1, style: .continuous)
+                            .fill(Color.white.opacity(0.58))
+                            .frame(width: 24, height: 2.2)
+                        RoundedRectangle(cornerRadius: 1, style: .continuous)
+                            .fill(PulsePalette.sky.opacity(0.55))
+                            .frame(width: 18, height: 2.2)
+                        Spacer(minLength: 0)
+                        RoundedRectangle(cornerRadius: 0.75, style: .continuous)
+                            .fill(Color.white.opacity(0.28))
+                            .frame(width: 10, height: 1.8)
+                    }
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(Color.white.opacity(0.11))
+                            .frame(height: 11)
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(PulsePalette.emerald.opacity(0.18))
+                            .frame(width: 36, height: 11)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .frame(width: 120, height: 25)
+                .background(
+                    RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                        .fill(Color.black)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                .stroke(PulsePalette.sky.opacity(0.50), lineWidth: 1.0)
+                        )
+                )
+                .position(x: midX, y: expandedCenterY)
+
+                // 左侧标注
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("静默长条 · 34pt")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.emerald.opacity(0.92))
+                    Text(expandGesture.title)
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.52))
+                }
+                .frame(width: 112, alignment: .trailing)
+                .position(x: midX - monitorW / 2 - 68, y: barCenterY + 5)
+
+                // 右侧标注
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("悬浮工作窗 · 580pt")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.sky.opacity(0.94))
+                    Text("顶边锚定 · 自由拖拽")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.52))
+                }
+                .frame(width: 126, alignment: .leading)
+                .position(x: midX + monitorW / 2 + 76, y: expandedCenterY - 2)
+            }
         }
     }
 
