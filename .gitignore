@@ -25,6 +25,8 @@ macos/Info.plist
 Thumbs.db
 coverage/
 .vitest/
+__pycache__/
+*.pyc
 
 # Local personal validation reports (keep local only)
 docs/smartflow/VALIDATION_REPORT_30D.md
