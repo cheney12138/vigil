@@ -2196,7 +2196,8 @@ function buildAgentPulseHookEntry(
         hooks: [
           {
             type: 'command',
-            timeout: AGY_FILE_HINT_HOOK_TIMEOUT_SECONDS,
+            // 文件修改也会触发阻塞式人工确认（如受保护裁判/规则路径防篡改），必须使用长超时避免 5 秒超时 fail-open 放行
+            timeout: HOOK_TIMEOUT_SECONDS,
             command: buildHookCommand(cliDistPath, nodeExecutable),
           },
         ],
@@ -2260,16 +2261,35 @@ function matcherCoversRequiredTokens(matcher: unknown, requiredMatcher: string):
   return true;
 }
 
-function groupHasVigilCommand(group: unknown, subcommand: string): boolean {
+function hookMeetsMinTimeout(hookRec: Record<string, unknown>, minTimeoutSeconds?: number): boolean {
+  if (minTimeoutSeconds === undefined) return true;
+  if (typeof hookRec.timeout === 'number') {
+    return Number.isFinite(hookRec.timeout) && hookRec.timeout >= minTimeoutSeconds;
+  }
+  return true;
+}
+
+function groupHasVigilCommand(
+  group: unknown,
+  subcommand: string,
+  minTimeoutSeconds?: number,
+): boolean {
   const groupRec = asRecord(group);
   if (groupRec === undefined) return false;
   if (Array.isArray(groupRec.hooks)) {
     return groupRec.hooks.some((hookItem) => {
       const hookRec = asRecord(hookItem);
-      return hookRec !== undefined && isVigilAgyCommand(hookRec.command, subcommand);
+      return (
+        hookRec !== undefined &&
+        isVigilAgyCommand(hookRec.command, subcommand) &&
+        hookMeetsMinTimeout(hookRec, minTimeoutSeconds)
+      );
     });
   }
-  return isVigilAgyCommand(groupRec.command, subcommand);
+  return (
+    isVigilAgyCommand(groupRec.command, subcommand) &&
+    hookMeetsMinTimeout(groupRec, minTimeoutSeconds)
+  );
 }
 
 /**
@@ -2312,7 +2332,7 @@ export function isAgyHookInstalled(options: IsAgyHookInstalledOptions = {}): boo
     return (
       rec !== undefined &&
       matcherCoversRequiredTokens(rec.matcher, HOOK_MATCHER) &&
-      groupHasVigilCommand(rec, 'pre-tool')
+      groupHasVigilCommand(rec, 'pre-tool', HOOK_TIMEOUT_SECONDS)
     );
   });
   if (!hasCommandGuardPreTool) return false;
@@ -2322,7 +2342,7 @@ export function isAgyHookInstalled(options: IsAgyHookInstalledOptions = {}): boo
     return (
       rec !== undefined &&
       matcherCoversRequiredTokens(rec.matcher, AGY_CODE_RULE_PRE_TOOL_MATCHER) &&
-      groupHasVigilCommand(rec, 'pre-tool')
+      groupHasVigilCommand(rec, 'pre-tool', HOOK_TIMEOUT_SECONDS)
     );
   });
   if (!hasCodeRulePreTool) return false;

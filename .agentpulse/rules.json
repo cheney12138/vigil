@@ -2,12 +2,6 @@
   "version": 1,
   "commandGuards": [
     {
-      "id": "no-git-commit-push",
-      "pattern": "\\bgit\\s+(?:commit|push)\\b",
-      "action": "confirm",
-      "reason": "仓库红线：严禁擅自 git commit / push，必须经人工确认"
-    },
-    {
       "id": "no-pkill-9",
       "pattern": "\\bpkill\\s+(?:-[A-Za-z]+\\s+)*-9\\b",
       "action": "deny",

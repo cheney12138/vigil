@@ -1132,7 +1132,7 @@ describe('installAgyHook', () => {
           hooks: [
             {
               type: 'command',
-              timeout: 5,
+              timeout: 86400,
               command: '/opt/homebrew/bin/node /opt/agent-pulse/dist/app/cli.js hook pre-tool',
             },
           ],
@@ -1450,6 +1450,42 @@ describe('installAgyHook', () => {
       'utf8',
     );
     expect(isAgyHookInstalled({ hooksJsonPath: absPath })).toBe(true);
+
+    // 旧版文件修改 PreToolUse 若显式配置了 5s 短超时，必须判为 false 以触发升级到 86400s
+    const shortTimeoutFilePreToolPath = path.join(dir, 'short-timeout-file-pretool-hooks.json');
+    await writeFile(
+      shortTimeoutFilePreToolPath,
+      JSON.stringify({
+        'agent-pulse': {
+          PreToolUse: [
+            {
+              matcher: HOOK_MATCHER,
+              hooks: [{ type: 'command', timeout: 86400, command: 'node /opt/cli.js hook pre-tool' }],
+            },
+            {
+              matcher: AGY_CODE_RULE_PRE_TOOL_MATCHER,
+              hooks: [{ type: 'command', timeout: 5, command: 'node /opt/cli.js hook pre-tool' }],
+            },
+          ],
+          PostToolUse: [
+            {
+              matcher: AGY_FILE_HINT_POST_TOOL_MATCHER,
+              hooks: [{ type: 'command', timeout: 5, command: 'node /opt/cli.js hook agy-post-tool' }],
+            },
+          ],
+          PreInvocation: [
+            { type: 'command', timeout: 5, command: 'node /opt/cli.js hook agy-pre-invocation' },
+          ],
+        },
+      }),
+      'utf8',
+    );
+    expect(isAgyHookInstalled({ hooksJsonPath: shortTimeoutFilePreToolPath })).toBe(false);
+    await installAgyHook({
+      hooksJsonPath: shortTimeoutFilePreToolPath,
+      cliDistPath: '/opt/cli.js',
+    });
+    expect(isAgyHookInstalled({ hooksJsonPath: shortTimeoutFilePreToolPath })).toBe(true);
 
     const unrelatedPath = path.join(dir, 'unrelated-hooks.json');
     await writeFile(
