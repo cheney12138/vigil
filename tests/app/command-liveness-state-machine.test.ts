@@ -204,6 +204,7 @@ describe('三段式命令活性状态机（S0 → S1 → S2）与红警自愈', 
           return responses[idx++] ?? { verdict: 'waiting_io_or_input', blockingKind: 'network_established' };
         },
       },
+      isPidAlive: () => true,
       now: () => now,
     });
     await daemon.start();

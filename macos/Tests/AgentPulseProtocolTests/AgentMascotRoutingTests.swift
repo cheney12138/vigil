@@ -21,199 +21,59 @@ final class AgentMascotRoutingTests: XCTestCase {
         XCTAssertTrue(AgentLogoView.shouldUseMascot(forSize: 40))
     }
 
-    // MARK: - Claude 双形态路由
+    // MARK: - 7 大品牌光学眼眸映射与紧凑图标资源校验
 
-    func testClaudeMascotRouting() {
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .claude,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_claude-code"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .claude,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_claude-code_lamp"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .claude,
-                isProcessing: true,
-                claudeVariant: .classic,
-                piVariant: .triColor
-            ),
-            "agent_mascot_claude-code"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .claude,
-                isProcessing: false,
-                claudeVariant: .classic,
-                piVariant: .triColor
-            ),
-            "agent_mascot_claude-code"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .claude,
-                isProcessing: false,
-                claudeVariant: .lamp,
-                piVariant: .triColor
-            ),
-            "agent_mascot_claude-code_lamp"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .claude,
-                isProcessing: true,
-                claudeVariant: .lamp,
-                piVariant: .triColor
-            ),
-            "agent_mascot_claude-code_lamp"
-        )
-    }
-
-    // MARK: - Pi 双配色路由
-
-    func testPiMascotRouting() {
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .pi,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_pi"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .pi,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_pi"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .pi,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .monochrome
-            ),
-            "agent_mascot_pi_mono"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .pi,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .monochrome
-            ),
-            "agent_mascot_pi_mono"
-        )
-    }
-
-    // MARK: - 其余品牌路由与 7 张资源加载
-
-    func testRemainingBrandsAndAllBundledMascotAssetsLoadCleanly() throws {
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .gemini,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_antigravity"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .codex,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_codex"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .workbuddy,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_workbuddy"
-        )
-
-        let expectedAssets = [
-            "agent_mascot_antigravity",
-            "agent_mascot_claude-code",
-            "agent_mascot_claude-code_lamp",
-            "agent_mascot_codex",
-            "agent_mascot_copilot",
-            "agent_mascot_copilot_hover",
-            "agent_mascot_dsh",
-            "agent_mascot_dsh_girl",
-            "agent_mascot_pi",
-            "agent_mascot_pi_mono",
-            "agent_mascot_workbuddy",
+    func testRemainingBrandsAndOpticalEyeSpecimensMapCleanly() throws {
+        let expectedSpecimens: [(AgentBrand, OpticalEyeSpecimen)] = [
+            (.gemini, .antigravity),
+            (.claude, .claudeCode),
+            (.codex, .codex),
+            (.copilot, .copilot),
+            (.dsh, .deepseek),
+            (.pi, .pi),
+            (.workbuddy, .workbuddy),
         ]
 
-        for assetName in expectedAssets {
-            let image = try XCTUnwrap(
-                AgentLogoView.bundledMascotImage(named: assetName),
-                "缺少 3D 手办透明底 PNG 资源: \(assetName)"
+        for (brand, specimen) in expectedSpecimens {
+            XCTAssertEqual(
+                OpticalEyeSpecimen.resolve(brand: brand, isRecognized: true, fallback: .prime),
+                specimen,
+                "品牌 \(brand) 应映射到光学眼眸 \(specimen)"
             )
-            XCTAssertTrue(image.isValid, "\(assetName) 图像无效")
-            XCTAssertGreaterThanOrEqual(image.size.width, 128, "\(assetName) 宽度过小")
-            XCTAssertGreaterThanOrEqual(image.size.height, 128, "\(assetName) 高度过小")
+            XCTAssertEqual(
+                OpticalEyeSpecimen.resolve(brand: brand, isRecognized: true, fallback: .lynx),
+                specimen,
+                "已识别品牌 \(brand) 不受兜底原型影响"
+            )
+        }
 
-            let hasHighResRep = image.representations.contains { rep in
-                rep.pixelsWide >= 256 && rep.pixelsHigh >= 256
-            }
-            XCTAssertTrue(hasHighResRep, "\(assetName) 应为 256×256 级别高清图像")
+        // < 20pt 官方厂商紧凑图标须完好保留在 Resources 中
+        let resourcesURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources")
+        let compactIcons = [
+            "claude_logo.png",
+            "codex_logo.png",
+            "copilot_logo.png",
+            "dsh_logo.png",
+            "gemini_aurora.png",
+            "workbuddy_logo.png",
+        ]
+        for iconName in compactIcons {
+            let iconURL = resourcesURL.appendingPathComponent(iconName)
+            let image = try XCTUnwrap(
+                NSImage(contentsOf: iconURL),
+                "缺少紧凑厂商图标资源: \(iconName)"
+            )
+            XCTAssertTrue(image.isValid, "\(iconName) 图像无效")
         }
     }
 
-    // MARK: - 枚举循环切换完整性
+    // MARK: - DeepSeek Harness (dsh) 品牌识别与光学眼眸映射
 
-    func testMascotVariantCycleCompleteness() {
-        XCTAssertEqual(ClaudeMascotVariant.auto.next, .classic)
-        XCTAssertEqual(ClaudeMascotVariant.classic.next, .lamp)
-        XCTAssertEqual(ClaudeMascotVariant.lamp.next, .auto)
-
-        var visitedClaude: Set<ClaudeMascotVariant> = []
-        var currentClaude = ClaudeMascotVariant.auto
-        for _ in 0..<ClaudeMascotVariant.allCases.count {
-            visitedClaude.insert(currentClaude)
-            currentClaude = currentClaude.next
-        }
-        XCTAssertEqual(visitedClaude, Set(ClaudeMascotVariant.allCases))
-        XCTAssertEqual(currentClaude, .auto)
-
-        XCTAssertEqual(PiMascotVariant.triColor.next, .monochrome)
-        XCTAssertEqual(PiMascotVariant.monochrome.next, .triColor)
-
-        var visitedPi: Set<PiMascotVariant> = []
-        var currentPi = PiMascotVariant.triColor
-        for _ in 0..<PiMascotVariant.allCases.count {
-            visitedPi.insert(currentPi)
-            currentPi = currentPi.next
-        }
-        XCTAssertEqual(visitedPi, Set(PiMascotVariant.allCases))
-        XCTAssertEqual(currentPi, .triColor)
-    }
-
-    // MARK: - DeepSeek Harness (dsh) 双皮肤路由与资源校验
-
-    func testDshMascotRoutingAndVariantCycle() throws {
+    func testDshBrandAndOpticalEyeRouting() {
         XCTAssertEqual(AgentBrand(agentType: "dsh"), .dsh)
         XCTAssertEqual(AgentBrand(agentType: "deepseek"), .dsh)
         XCTAssertEqual(AgentBrand(agentType: "deepseek-harness"), .dsh)
@@ -221,66 +81,13 @@ final class AgentMascotRoutingTests: XCTestCase {
         XCTAssertEqual(AgentBrand.displayName(for: "dsh"), "DeepSeek Harness")
         XCTAssertEqual(AgentBrand.displayName(for: "deepseek-harness"), "DeepSeek Harness")
 
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .dsh,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_dsh"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .dsh,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor,
-                dshVariant: .whale
-            ),
-            "agent_mascot_dsh"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .dsh,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .triColor,
-                dshVariant: .whaleGirl
-            ),
-            "agent_mascot_dsh_girl"
-        )
-
-        XCTAssertEqual(DshMascotVariant.whale.title, "深海小蓝鲸")
-        XCTAssertEqual(DshMascotVariant.whaleGirl.title, "鲸鱼娘")
-        XCTAssertEqual(DshMascotVariant.whale.next, .whaleGirl)
-        XCTAssertEqual(DshMascotVariant.whaleGirl.next, .whale)
-
-        var visitedDsh: Set<DshMascotVariant> = []
-        var currentDsh = DshMascotVariant.whale
-        for _ in 0..<DshMascotVariant.allCases.count {
-            visitedDsh.insert(currentDsh)
-            currentDsh = currentDsh.next
-        }
-        XCTAssertEqual(visitedDsh, Set(DshMascotVariant.allCases))
-        XCTAssertEqual(currentDsh, .whale)
-
-        for assetName in ["agent_mascot_dsh", "agent_mascot_dsh_girl"] {
-            let image = try XCTUnwrap(
-                AgentLogoView.bundledMascotImage(named: assetName),
-                "缺少 dsh 3D 手办透明底 PNG 资源: \(assetName)"
-            )
-            XCTAssertTrue(image.isValid, "\(assetName) 图像无效")
-            let hasHighResRep = image.representations.contains { rep in
-                rep.pixelsWide >= 256 && rep.pixelsHigh >= 256
-            }
-            XCTAssertTrue(hasHighResRep, "\(assetName) 应为 256×256 级别高清图像")
-        }
+        XCTAssertEqual(OpticalEyeSpecimen.resolve(agentType: "dsh"), .deepseek)
+        XCTAssertEqual(OpticalEyeSpecimen.resolve(agentType: "deepseek-harness"), .deepseek)
     }
 
-    // MARK: - GitHub Copilot 双形态路由与资源校验
+    // MARK: - GitHub Copilot 品牌识别、光学眼眸映射与紧凑图标校验
 
-    func testCopilotMascotRoutingAndVariantCycle() throws {
+    func testCopilotBrandOpticalEyeAndCompactIcon() throws {
         XCTAssertEqual(AgentBrand(agentType: "copilot"), .copilot)
         XCTAssertEqual(AgentBrand(agentType: "github-copilot"), .copilot)
         XCTAssertEqual(AgentBrand(agentType: "github_copilot"), .copilot)
@@ -290,113 +97,8 @@ final class AgentMascotRoutingTests: XCTestCase {
         XCTAssertEqual(AgentBrand.displayName(for: "github-copilot"), "Copilot")
         XCTAssertEqual(AgentBrand.displayName(for: "gh-copilot"), "Copilot")
 
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .copilot,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_copilot"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .copilot,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .triColor
-            ),
-            "agent_mascot_copilot_hover"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .copilot,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor,
-                copilotVariant: .auto
-            ),
-            "agent_mascot_copilot"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .copilot,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .triColor,
-                copilotVariant: .auto
-            ),
-            "agent_mascot_copilot_hover"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .copilot,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor,
-                copilotVariant: .classic
-            ),
-            "agent_mascot_copilot"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .copilot,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .triColor,
-                copilotVariant: .classic
-            ),
-            "agent_mascot_copilot"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .copilot,
-                isProcessing: false,
-                claudeVariant: .auto,
-                piVariant: .triColor,
-                copilotVariant: .hover
-            ),
-            "agent_mascot_copilot_hover"
-        )
-        XCTAssertEqual(
-            AgentLogoView.mascotResourceName(
-                for: .copilot,
-                isProcessing: true,
-                claudeVariant: .auto,
-                piVariant: .triColor,
-                copilotVariant: .hover
-            ),
-            "agent_mascot_copilot_hover"
-        )
-
-        XCTAssertEqual(VigilPreferenceKeys.copilotMascotVariant, "AgentPulse.copilotMascotVariant")
-        XCTAssertEqual(CopilotMascotVariant.auto.title, "自动切换")
-        XCTAssertEqual(CopilotMascotVariant.classic.title, "飞行员平视")
-        XCTAssertEqual(CopilotMascotVariant.hover.title, "浮空仰视")
-        XCTAssertEqual(CopilotMascotVariant.auto.next, .classic)
-        XCTAssertEqual(CopilotMascotVariant.classic.next, .hover)
-        XCTAssertEqual(CopilotMascotVariant.hover.next, .auto)
-
-        var visitedCopilot: Set<CopilotMascotVariant> = []
-        var currentCopilot = CopilotMascotVariant.auto
-        for _ in 0..<CopilotMascotVariant.allCases.count {
-            visitedCopilot.insert(currentCopilot)
-            currentCopilot = currentCopilot.next
-        }
-        XCTAssertEqual(visitedCopilot, Set(CopilotMascotVariant.allCases))
-        XCTAssertEqual(currentCopilot, .auto)
-
-        for assetName in ["agent_mascot_copilot", "agent_mascot_copilot_hover"] {
-            let image = try XCTUnwrap(
-                AgentLogoView.bundledMascotImage(named: assetName),
-                "缺少 copilot 3D 手办透明底 PNG 资源: \(assetName)"
-            )
-            XCTAssertTrue(image.isValid, "\(assetName) 图像无效")
-            let hasHighResRep = image.representations.contains { rep in
-                rep.pixelsWide >= 256 && rep.pixelsHigh >= 256
-            }
-            XCTAssertTrue(hasHighResRep, "\(assetName) 应为 256×256 级别高清图像")
-        }
+        XCTAssertEqual(OpticalEyeSpecimen.resolve(agentType: "copilot"), .copilot)
+        XCTAssertEqual(OpticalEyeSpecimen.resolve(agentType: "github-copilot"), .copilot)
 
         let copilotLogoURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // AgentPulseProtocolTests
@@ -463,43 +165,11 @@ final class AgentMascotRoutingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(smallPeakLift, 3.0)
     }
 
-    // MARK: - 双层「玉守」像素精灵与 3D 展示台分层路由
+    // MARK: - 光学眼眸呈现样式与兜底路由
 
-    func testShouldUsePixelSpriteThresholdsAcrossAllStyles() {
-        XCTAssertEqual(AgentLogoView.showcase3DSizeThreshold, 72)
-
-        let belowThresholdSizes: [CGFloat] = [15, 19]
-        let pixelBandSizes: [CGFloat] = [20, 32, 48, 71]
-        let showcaseBandSizes: [CGFloat] = [72, 90]
-
-        for size in belowThresholdSizes {
-            XCTAssertFalse(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .auto))
-            XCTAssertFalse(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .pixelSprite))
-            XCTAssertFalse(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .showcase3D))
-        }
-
-        for size in pixelBandSizes {
-            XCTAssertTrue(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .auto))
-            XCTAssertTrue(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .pixelSprite))
-            XCTAssertFalse(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .showcase3D))
-        }
-
-        for size in showcaseBandSizes {
-            XCTAssertFalse(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .auto))
-            XCTAssertTrue(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .pixelSprite))
-            XCTAssertFalse(AgentLogoView.shouldUsePixelSprite(forSize: size, style: .showcase3D))
-        }
-
+    func testPresentationStyleDefaultsAndShowcaseOverride() {
         let defaultLogo = AgentLogoView(agentType: "claude", isProcessing: false)
         XCTAssertEqual(defaultLogo.presentationStyle, .auto)
-        let pixelLogo = AgentLogoView(
-            agentType: "codex",
-            isProcessing: true,
-            size: 90,
-            isVisible: true,
-            presentationStyle: .pixelSprite
-        )
-        XCTAssertEqual(pixelLogo.presentationStyle, .pixelSprite)
         let showcaseLogo = AgentLogoView(
             agentType: "gemini",
             isProcessing: false,
@@ -510,181 +180,62 @@ final class AgentMascotRoutingTests: XCTestCase {
         XCTAssertEqual(showcaseLogo.presentationStyle, .showcase3D)
     }
 
-    func testCanonicalMascotResourceNamesAndFallbackBaseAsset() throws {
-        let expectedCanonical: [(AgentBrand, String)] = [
-            (.gemini, "agent_mascot_antigravity"),
-            (.claude, "agent_mascot_claude-code"),
-            (.codex, "agent_mascot_codex"),
-            (.pi, "agent_mascot_pi"),
-            (.workbuddy, "agent_mascot_workbuddy"),
-            (.dsh, "agent_mascot_dsh"),
-            (.copilot, "agent_mascot_copilot"),
+    @MainActor
+    func testOpticalEyeFallbackRouting() {
+        let expectedSpecimens: [(AgentBrand, OpticalEyeSpecimen)] = [
+            (.gemini, .antigravity),
+            (.claude, .claudeCode),
+            (.codex, .codex),
+            (.pi, .pi),
+            (.workbuddy, .workbuddy),
+            (.dsh, .deepseek),
+            (.copilot, .copilot),
         ]
 
-        for (brand, expectedName) in expectedCanonical {
-            let resolved = AgentLogoView.canonicalMascotResourceName(for: brand)
-            XCTAssertEqual(resolved, expectedName)
-            let image = try XCTUnwrap(
-                AgentLogoView.bundledMascotImage(named: resolved),
-                "缺少规范 3D 手办资源: \(resolved)"
+        for (brand, expectedSpecimen) in expectedSpecimens {
+            XCTAssertEqual(
+                OpticalEyeSpecimen.resolve(brand: brand, isRecognized: true, fallback: .prime),
+                expectedSpecimen
             )
-            XCTAssertTrue(image.isValid)
         }
 
-        XCTAssertEqual(AgentLogoView.fallbackMascotResourceName, "agent_mascot_base")
-        let fallbackImage = try XCTUnwrap(
-            AgentLogoView.bundledMascotImage(named: AgentLogoView.fallbackMascotResourceName),
-            "缺少兜底「玉守」base 3D 手办资源: agent_mascot_base"
+        XCTAssertEqual(
+            OpticalEyeSpecimen.resolve(agentType: "unknown-otlp-host", fallback: .prime),
+            .vigilPrime
         )
-        XCTAssertTrue(fallbackImage.isValid, "agent_mascot_base 图像无效")
-        let hasHighResRep = fallbackImage.representations.contains { rep in
-            rep.pixelsWide >= 256 && rep.pixelsHigh >= 256
-        }
-        XCTAssertTrue(hasHighResRep, "agent_mascot_base 应为 >= 256×256 高清图像")
+        XCTAssertEqual(
+            OpticalEyeSpecimen.resolve(agentType: "unknown-otlp-host", fallback: .lynx),
+            .vigilLynx
+        )
     }
 
-    func testAll16PixelSpriteStripsSliceCleanlyInto8Valid64x64Frames() throws {
-        let slugs = [
-            "base",
-            "antigravity",
-            "claude-code",
-            "codex",
-            "pi",
-            "workbuddy",
-            "dsh",
-            "copilot",
-        ]
-        XCTAssertEqual(AgentLogoView.pixelSpriteFrameCount, 8)
+    @MainActor
+    func testAllOpticalEyeSpecimensRenderCleanlyAcrossWorkAndIdleStates() throws {
+        XCTAssertEqual(OpticalEyeSpecimen.allCases.count, 9)
 
-        for slug in slugs {
-            for state in ["work", "idle"] {
-                let stripName = "agent_pixel_\(slug)_\(state)"
-                let frames = try XCTUnwrap(
-                    AgentLogoView.bundledPixelSpriteFrames(named: stripName),
-                    "缺少或无法切片 64×64 像素精灵图条: \(stripName)"
+        for specimen in OpticalEyeSpecimen.allCases {
+            for emotion in [OpticalEyeEmotion.idle, .working] {
+                let view = OpticalEyesView(
+                    specimen: specimen,
+                    emotion: emotion,
+                    engine: .scanline,
+                    width: 48,
+                    height: 30,
+                    isVisible: false
                 )
-                XCTAssertEqual(frames.count, 8, "\(stripName) 帧数应严格等于 8")
-                for (index, frame) in frames.enumerated() {
-                    XCTAssertTrue(frame.isValid, "\(stripName) 第 \(index) 帧无效")
-                    XCTAssertEqual(frame.size.width, 64, accuracy: 0.001, "\(stripName)[\(index)] 宽度应为 64")
-                    XCTAssertEqual(frame.size.height, 64, accuracy: 0.001, "\(stripName)[\(index)] 高度应为 64")
-                    let cgFrame = try XCTUnwrap(
-                        frame.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                        "\(stripName)[\(index)] 无法提取 CGImage"
-                    )
-                    XCTAssertEqual(cgFrame.width, 64, "\(stripName)[\(index)] CGImage 宽度应为 64")
-                    XCTAssertEqual(cgFrame.height, 64, "\(stripName)[\(index)] CGImage 高度应为 64")
-                }
+                .background(Color.black)
+                .environment(\.colorScheme, .dark)
+
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 2.0
+                let cgImage = try XCTUnwrap(
+                    renderer.cgImage,
+                    "光学眼眸离屏渲染失败: \(specimen.slug) / \(emotion.code)"
+                )
+                XCTAssertEqual(cgImage.width, 48 * 2)
+                XCTAssertEqual(cgImage.height, 30 * 2)
             }
         }
-    }
-
-    func testPixelSpriteStripNameMapsAllBrandsForWorkAndIdle() {
-        let expected: [(AgentBrand, String, String)] = [
-            (.gemini, "agent_pixel_antigravity_work", "agent_pixel_antigravity_idle"),
-            (.claude, "agent_pixel_claude-code_work", "agent_pixel_claude-code_idle"),
-            (.codex, "agent_pixel_codex_work", "agent_pixel_codex_idle"),
-            (.pi, "agent_pixel_pi_work", "agent_pixel_pi_idle"),
-            (.workbuddy, "agent_pixel_workbuddy_work", "agent_pixel_workbuddy_idle"),
-            (.dsh, "agent_pixel_dsh_work", "agent_pixel_dsh_idle"),
-            (.copilot, "agent_pixel_copilot_work", "agent_pixel_copilot_idle"),
-        ]
-
-        for (brand, workName, idleName) in expected {
-            XCTAssertEqual(AgentLogoView.pixelSpriteStripName(for: brand, isProcessing: true), workName)
-            XCTAssertEqual(AgentLogoView.pixelSpriteStripName(for: brand, isProcessing: false), idleName)
-        }
-    }
-
-    func testShouldAnimatePixelSpriteVisibilityAndReduceMotionGates() {
-        XCTAssertTrue(
-            AgentLogoView.shouldAnimatePixelSprite(
-                isVisible: true,
-                drawerVisible: true,
-                reduceMotion: false
-            )
-        )
-        XCTAssertFalse(
-            AgentLogoView.shouldAnimatePixelSprite(
-                isVisible: false,
-                drawerVisible: true,
-                reduceMotion: false
-            )
-        )
-        XCTAssertFalse(
-            AgentLogoView.shouldAnimatePixelSprite(
-                isVisible: true,
-                drawerVisible: false,
-                reduceMotion: false
-            )
-        )
-        XCTAssertFalse(
-            AgentLogoView.shouldAnimatePixelSprite(
-                isVisible: true,
-                drawerVisible: true,
-                reduceMotion: true
-            )
-        )
-        XCTAssertFalse(
-            AgentLogoView.shouldAnimatePixelSprite(
-                isVisible: false,
-                drawerVisible: false,
-                reduceMotion: true
-            )
-        )
-    }
-
-    func testPixelFrameIndexCyclesAtWorkingAndIdleFPSIncludingBeforeEpoch() {
-        XCTAssertEqual(AgentLogoView.pixelWorkingFPS, 7.5, accuracy: 0.0001)
-        XCTAssertEqual(AgentLogoView.pixelIdleFPS, 2.5, accuracy: 0.0001)
-        XCTAssertEqual(AgentLogoView.pixelSpriteFrameInterval(isProcessing: true), 1.0 / 7.5, accuracy: 0.0001)
-        XCTAssertEqual(AgentLogoView.pixelSpriteFrameInterval(isProcessing: false), 1.0 / 2.5, accuracy: 0.0001)
-
-        let epoch = Date(timeIntervalSinceReferenceDate: 0)
-
-        // Working: 7.5 FPS -> 16 consecutive steps cycle 0..7 twice cleanly
-        let workingInterval = 1.0 / 7.5
-        for step in 0..<16 {
-            let date = epoch.addingTimeInterval(Double(step) * workingInterval)
-            XCTAssertEqual(
-                AgentLogoView.pixelFrameIndex(at: date, isProcessing: true),
-                step % 8,
-                "Working 7.5 FPS step \(step) 应落在帧 \(step % 8)"
-            )
-        }
-
-        // Idle: 2.5 FPS -> 16 consecutive steps cycle 0..7 twice cleanly
-        let idleInterval = 1.0 / 2.5
-        for step in 0..<16 {
-            let date = epoch.addingTimeInterval(Double(step) * idleInterval)
-            XCTAssertEqual(
-                AgentLogoView.pixelFrameIndex(at: date, isProcessing: false),
-                step % 8,
-                "Idle 2.5 FPS step \(step) 应落在帧 \(step % 8)"
-            )
-        }
-
-        // Before-epoch dates wrap via positive modulo into 0..<8
-        for step in 1...10 {
-            let workBefore = epoch.addingTimeInterval(-Double(step) * workingInterval + 0.01)
-            let workIdx = AgentLogoView.pixelFrameIndex(at: workBefore, isProcessing: true)
-            XCTAssertTrue((0..<8).contains(workIdx))
-
-            let idleBefore = epoch.addingTimeInterval(-Double(step) * idleInterval + 0.01)
-            let idleIdx = AgentLogoView.pixelFrameIndex(at: idleBefore, isProcessing: false)
-            XCTAssertTrue((0..<8).contains(idleIdx))
-        }
-
-        // Specific before-epoch modulo check: -0.1s at 2.5 FPS => floor(-0.25) = -1 => frame 7
-        XCTAssertEqual(
-            AgentLogoView.pixelFrameIndex(at: epoch.addingTimeInterval(-0.1), isProcessing: false),
-            7
-        )
-        // -0.45s at 2.5 FPS => floor(-1.125) = -2 => frame 6
-        XCTAssertEqual(
-            AgentLogoView.pixelFrameIndex(at: epoch.addingTimeInterval(-0.45), isProcessing: false),
-            6
-        )
     }
 
     // MARK: - 工具与运行一体式工作台策略（Master-Detail Workbench）
@@ -994,10 +545,10 @@ final class AgentMascotRoutingTests: XCTestCase {
         }
     }
 
-    // MARK: - 未知 / 长尾 OTLP 宿主全尺寸兜底素体玉守
+    // MARK: - 未知 / 长尾 OTLP 宿主全尺寸兜底光学眼眸
 
     @MainActor
-    func testUnrecognizedOtlpAgentsFallbackToBaseYushouAcrossSizesColorsAndGrouping() throws {
+    func testUnrecognizedOtlpAgentsFallbackToOpticalEyesAcrossSizesColorsAndGrouping() throws {
         let otlpAgents = [
             ("opencode", "OpenCode"),
             ("qwen-code", "Qwen Code"),
@@ -1010,7 +561,9 @@ final class AgentMascotRoutingTests: XCTestCase {
 
         let piAccent = AgentBrand.accentColor(for: "pi")
         for (slug, expectedName) in otlpAgents {
-            XCTAssertFalse(AgentLogoView.isRecognizedBrand(agentType: slug), "\(slug) 应走素体玉守兜底")
+            XCTAssertFalse(AgentLogoView.isRecognizedBrand(agentType: slug), "\(slug) 应走通用光学眼眸兜底")
+            XCTAssertEqual(OpticalEyeSpecimen.resolve(agentType: slug, fallback: .prime), .vigilPrime)
+            XCTAssertEqual(OpticalEyeSpecimen.resolve(agentType: slug, fallback: .lynx), .vigilLynx)
             XCTAssertEqual(AgentBrand.displayName(for: slug), expectedName)
             XCTAssertNotEqual(AgentBrand.accentColor(for: slug), piAccent, "\(slug) 不得复用 Pi 珊瑚红")
             XCTAssertEqual(
@@ -1020,7 +573,7 @@ final class AgentMascotRoutingTests: XCTestCase {
             )
         }
 
-        // 三个尺寸档位（< 20pt 折叠态小标 / 36pt 像素动画 / 96pt 3D 手办）均须无崩溃离屏渲染
+        // 三个尺寸档位（< 20pt 折叠态 / 36pt 标准光学眼眸 / 96pt 展示态光学眼眸）均须无崩溃离屏渲染
         for (size, style): (CGFloat, AgentMascotPresentationStyle) in [
             (15, .auto),
             (36, .auto),
@@ -1041,154 +594,73 @@ final class AgentMascotRoutingTests: XCTestCase {
             renderer.scale = 2.0
             XCTAssertNotNil(
                 renderer.cgImage,
-                "素体玉守在 size=\(size) style=\(style) 下离屏渲染失败"
+                "通用光学眼眸在 size=\(size) style=\(style) 下离屏渲染失败"
             )
         }
     }
 
-    // MARK: - 灵动岛任务卡 8pt 网格与玉守布局盒解耦防裁切校验
+    // MARK: - 灵动岛任务卡 8pt 网格与光学眼眸居中布局校验
 
-    func testWaveCardHeaderMascotDecoupledGridHasZeroClippingAcrossAllSprites() throws {
+    @MainActor
+    func testWaveCardHeaderMascotOpticalEyesCenteredMetricsAndRender() throws {
         let cardPaddingX: CGFloat = 16
-        let cardPaddingY: CGFloat = 12
         let headerSpacing: CGFloat = 8
-        let cardContentSpacing: CGFloat = 8
-        let rightColumnAxis: CGFloat = 64
+        let rightColumnAxis: CGFloat = 82
 
         let multiLine = WaveCard.headerMascotMetrics(hasSecondaryHeaderContent: true)
         let singleLine = WaveCard.headerMascotMetrics(hasSecondaryHeaderContent: false)
 
-        // 1. 严格 4pt/8pt 网格与右侧正文轴线锁死在 x = 64pt；单双行统一 48pt 视觉尺寸
-        XCTAssertEqual(multiLine.layoutWidth, 40)
-        XCTAssertEqual(multiLine.layoutHeight, 40)
-        XCTAssertEqual(multiLine.visualSize, 48)
-        XCTAssertEqual(multiLine.opticalOffsetX, -4)
-        XCTAssertEqual(multiLine.opticalOffsetY, -2)
+        // 1. 双目宽画幅饱满居中对齐：布局宽 58pt，视觉尺寸 60pt，零不对称透明留白偏移
+        XCTAssertEqual(multiLine.layoutWidth, 58)
+        XCTAssertEqual(multiLine.layoutHeight, 42)
+        XCTAssertEqual(multiLine.visualSize, 60)
+        XCTAssertEqual(multiLine.opticalOffsetX, 0)
+        XCTAssertEqual(multiLine.opticalOffsetY, 0)
         XCTAssertEqual(cardPaddingX + multiLine.layoutWidth + headerSpacing, rightColumnAxis)
 
-        XCTAssertEqual(singleLine.layoutWidth, 40)
-        XCTAssertEqual(singleLine.layoutHeight, 36)
-        XCTAssertEqual(singleLine.visualSize, 48)
-        XCTAssertEqual(singleLine.opticalOffsetX, -4)
-        XCTAssertEqual(singleLine.opticalOffsetY, -2)
+        XCTAssertEqual(singleLine.layoutWidth, 58)
+        XCTAssertEqual(singleLine.layoutHeight, 38)
+        XCTAssertEqual(singleLine.visualSize, 60)
+        XCTAssertEqual(singleLine.opticalOffsetX, 0)
+        XCTAssertEqual(singleLine.opticalOffsetY, 0)
         XCTAssertEqual(cardPaddingX + singleLine.layoutWidth + headerSpacing, rightColumnAxis)
 
-        // 2. 视觉尺寸解耦放大，但布局盒绝不撑高头部
-        XCTAssertGreaterThan(multiLine.visualSize, multiLine.layoutHeight)
-        XCTAssertGreaterThan(singleLine.visualSize, singleLine.layoutHeight)
-
-        // 3. 遍历全部 16 套像素精灵帧的实际非透明像素包围盒，验证上下左右均不裁切且不与 x=64pt 正文碰撞
-        let stripNames = [
-            "agent_pixel_base_idle", "agent_pixel_base_work",
-            "agent_pixel_antigravity_idle", "agent_pixel_antigravity_work",
-            "agent_pixel_claude-code_idle", "agent_pixel_claude-code_work",
-            "agent_pixel_codex_idle", "agent_pixel_codex_work",
-            "agent_pixel_pi_idle", "agent_pixel_pi_work",
-            "agent_pixel_workbuddy_idle", "agent_pixel_workbuddy_work",
-            "agent_pixel_dsh_idle", "agent_pixel_dsh_work",
-            "agent_pixel_copilot_idle", "agent_pixel_copilot_work",
-        ]
-
-        for stripName in stripNames {
-            let frames = try XCTUnwrap(
-                AgentLogoView.bundledPixelSpriteFrames(named: stripName),
-                "缺少像素精灵帧: \(stripName)"
+        // 2. 光学眼眸在双行/单行头槽内离屏渲染不越界、不崩溃
+        for metrics in [multiLine, singleLine] {
+            let slotView = OpticalEyesView(
+                specimen: .claudeCode,
+                emotion: .working,
+                engine: .scanline,
+                width: metrics.visualSize,
+                height: min(metrics.layoutHeight, 34),
+                isVisible: false
             )
-            XCTAssertFalse(frames.isEmpty, "\(stripName) 帧为空")
+            .frame(width: metrics.layoutWidth, height: metrics.layoutHeight, alignment: .center)
+            .background(Color.black)
+            .environment(\.colorScheme, .dark)
 
-            var unionMinX = Int.max
-            var unionMinY = Int.max
-            var unionMaxX = Int.min
-            var unionMaxY = Int.min
-            var frameDim = 64
-
-            for frame in frames {
-                let cg = try XCTUnwrap(frame.cgImage(forProposedRect: nil, context: nil, hints: nil))
-                frameDim = cg.height
-                let width = cg.width
-                let height = cg.height
-                var rgba = [UInt8](repeating: 0, count: width * height * 4)
-                let colorSpace = CGColorSpaceCreateDeviceRGB()
-                let ctx = try XCTUnwrap(
-                    CGContext(
-                        data: &rgba,
-                        width: width,
-                        height: height,
-                        bitsPerComponent: 8,
-                        bytesPerRow: width * 4,
-                        space: colorSpace,
-                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                    )
-                )
-                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-                for y in 0..<height {
-                    for x in 0..<width {
-                        if rgba[(y * width + x) * 4 + 3] > 0 {
-                            if x < unionMinX { unionMinX = x }
-                            if y < unionMinY { unionMinY = y }
-                            if x + 1 > unionMaxX { unionMaxX = x + 1 }
-                            if y + 1 > unionMaxY { unionMaxY = y + 1 }
-                        }
-                    }
-                }
-            }
-
-            XCTAssertLessThan(unionMinX, unionMaxX, "\(stripName) 未找到非透明像素")
-            let dim = CGFloat(frameDim)
-
-            for (label, metrics) in [("multiLine", multiLine), ("singleLine", singleLine)] {
-                let scale = metrics.visualSize / dim
-                let centerX = cardPaddingX + metrics.layoutWidth / 2 + metrics.opticalOffsetX
-                let centerY = cardPaddingY + metrics.layoutHeight / 2 + metrics.opticalOffsetY
-                let spriteOriginX = centerX - metrics.visualSize / 2
-                let spriteOriginY = centerY - metrics.visualSize / 2
-
-                let opaqueLeft = spriteOriginX + CGFloat(unionMinX) * scale
-                let opaqueRight = spriteOriginX + CGFloat(unionMaxX) * scale
-                let opaqueTop = spriteOriginY + CGFloat(unionMinY) * scale
-                let opaqueBottom = spriteOriginY + CGFloat(unionMaxY) * scale
-                let minCardHeight = cardPaddingY * 2 + metrics.layoutHeight
-                let hairlineY = cardPaddingY + metrics.layoutHeight + cardContentSpacing
-
-                XCTAssertGreaterThanOrEqual(
-                    opaqueLeft, 4.0,
-                    "\(stripName) (\(label)) 左缘越界: \(opaqueLeft)"
-                )
-                XCTAssertLessThanOrEqual(
-                    opaqueRight, rightColumnAxis - 4.0,
-                    "\(stripName) (\(label)) 右缘侵入 x=64pt 正文列: \(opaqueRight)"
-                )
-                XCTAssertGreaterThanOrEqual(
-                    opaqueTop, 4.0,
-                    "\(stripName) (\(label)) 顶部耳尖/特效过近或被裁切: \(opaqueTop)"
-                )
-                XCTAssertLessThanOrEqual(
-                    opaqueBottom, minCardHeight - 4.0,
-                    "\(stripName) (\(label)) 底部越界: \(opaqueBottom) vs \(minCardHeight)"
-                )
-                XCTAssertLessThanOrEqual(
-                    opaqueBottom, hairlineY - 2.0,
-                    "\(stripName) (\(label)) 脚底紧贴或侵入分割线: \(opaqueBottom) vs \(hairlineY)"
-                )
-            }
+            let renderer = ImageRenderer(content: slotView)
+            renderer.scale = 2.0
+            let cgImage = try XCTUnwrap(renderer.cgImage, "任务卡头部光学眼眸离屏渲染失败")
+            XCTAssertEqual(cgImage.width, Int(metrics.layoutWidth) * 2)
+            XCTAssertEqual(cgImage.height, Int(metrics.layoutHeight) * 2)
         }
     }
 
-    // MARK: - 空闲态随机三位玉守舞台与旧回落屏蔽校验
+    // MARK: - 空闲态随机三位光学眼眸舞台与旧回落屏蔽校验
 
     @MainActor
     func testIdleYushouStageCardTrioSelectionAnimationGatingAndRender() throws {
-        // 1. 所有 7 位候选玉守均具备 8 帧空闲像素精灵
+        // 1. 所有 7 位候选 Agent 均映射到唯一非兜底的光学眼眸标本
         XCTAssertEqual(IdleYushouStageCard.candidateAgentTypes.count, 7)
+        var resolvedSpecimens: Set<OpticalEyeSpecimen> = []
         for agentType in IdleYushouStageCard.candidateAgentTypes {
-            let frames = IdleYushouStageCard.idleFrames(for: agentType)
-            XCTAssertEqual(
-                frames.count,
-                AgentLogoView.pixelSpriteFrameCount,
-                "空闲玉守候选 \(agentType) 缺少完整 8 帧 idle 动画"
-            )
+            let specimen = OpticalEyeSpecimen.resolve(agentType: agentType, fallback: .prime)
+            XCTAssertNotEqual(specimen, .vigilPrime, "候选 \(agentType) 不应落到 prime 兜底")
+            XCTAssertNotEqual(specimen, .vigilLynx, "候选 \(agentType) 不应落到 lynx 兜底")
+            resolvedSpecimens.insert(specimen)
         }
+        XCTAssertEqual(resolvedSpecimens.count, 7)
 
         // 2. 随机抽选始终返回 3 个互不重复的合法玉守，且换班尽量避免完全相同三人组
         let firstTrio = IdleYushouStageCard.pickRandomTrio()

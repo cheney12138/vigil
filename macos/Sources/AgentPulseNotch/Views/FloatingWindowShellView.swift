@@ -13,16 +13,113 @@ import SwiftUI
 final class FloatingWindowShadeState {
     var isShadedTarget: Bool
     var isTransitioning: Bool = false
+    var isPanelVisible: Bool = true
     var horizontalAnchor: HorizontalAlignment = .leading
+    var dockedEdge: FloatingDockEdge = .none
+    var isSideStripCollapsed: Bool = false
+    var isSideStripCurtain: Bool = false
+    var curtainProgress: CGFloat
+    var isCollapsingCurtain: Bool = false
+    var curtainBarLocalRect: CGRect = .zero
+    var curtainExpandedLocalRect: CGRect = .zero
+    var magneticPreviewEdge: FloatingDockEdge = .none
+    var magneticPreviewIntensity: CGFloat = 0
+    var magneticPreviewLocked: Bool = false
+    var magneticLatchPulseGeneration: UInt64 = 0
 
     init(
         isShadedTarget: Bool,
         isTransitioning: Bool = false,
-        horizontalAnchor: HorizontalAlignment = .leading
+        isPanelVisible: Bool = true,
+        horizontalAnchor: HorizontalAlignment = .leading,
+        dockedEdge: FloatingDockEdge = .none,
+        isSideStripCollapsed: Bool = false,
+        curtainProgress: CGFloat? = nil,
+        isCollapsingCurtain: Bool = false,
+        curtainBarLocalRect: CGRect = .zero,
+        curtainExpandedLocalRect: CGRect = .zero
     ) {
         self.isShadedTarget = isShadedTarget
         self.isTransitioning = isTransitioning
+        self.isPanelVisible = isPanelVisible
         self.horizontalAnchor = horizontalAnchor
+        self.dockedEdge = dockedEdge
+        self.isSideStripCollapsed = isSideStripCollapsed
+        self.curtainProgress = curtainProgress ?? (isShadedTarget ? 0 : 1)
+        self.isCollapsingCurtain = isCollapsingCurtain
+        self.curtainBarLocalRect = curtainBarLocalRect
+        self.curtainExpandedLocalRect = curtainExpandedLocalRect
+    }
+}
+
+struct AnimatableUnevenRoundedRect: InsettableShape {
+    var topLeading: CGFloat
+    var bottomLeading: CGFloat
+    var bottomTrailing: CGFloat
+    var topTrailing: CGFloat
+    var insetAmount: CGFloat = 0
+
+    init(radii: RectangleCornerRadii, insetAmount: CGFloat = 0) {
+        self.topLeading = radii.topLeading
+        self.bottomLeading = radii.bottomLeading
+        self.bottomTrailing = radii.bottomTrailing
+        self.topTrailing = radii.topTrailing
+        self.insetAmount = insetAmount
+    }
+
+    var animatableData: AnimatablePair<
+        AnimatablePair<CGFloat, CGFloat>,
+        AnimatablePair<CGFloat, CGFloat>
+    > {
+        get {
+            AnimatablePair(
+                AnimatablePair(topLeading, bottomLeading),
+                AnimatablePair(bottomTrailing, topTrailing)
+            )
+        }
+        set {
+            topLeading = newValue.first.first
+            bottomLeading = newValue.first.second
+            bottomTrailing = newValue.second.first
+            topTrailing = newValue.second.second
+        }
+    }
+
+    func inset(by amount: CGFloat) -> AnimatableUnevenRoundedRect {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let insetRect = rect.insetBy(dx: insetAmount, dy: insetAmount)
+        guard insetRect.width > 0, insetRect.height > 0 else { return Path() }
+        let maxRadius = min(insetRect.width, insetRect.height) * 0.5
+        func adjusted(_ r: CGFloat) -> CGFloat {
+            guard r > 0 else { return 0 }
+            return min(maxRadius, max(0, r - insetAmount))
+        }
+        let clamped = RectangleCornerRadii(
+            topLeading: adjusted(topLeading),
+            bottomLeading: adjusted(bottomLeading),
+            bottomTrailing: adjusted(bottomTrailing),
+            topTrailing: adjusted(topTrailing)
+        )
+        return UnevenRoundedRectangle(cornerRadii: clamped, style: .continuous).path(in: insetRect)
+    }
+}
+
+private struct CornerRadiiKey: Equatable {
+    let topLeading: CGFloat
+    let bottomLeading: CGFloat
+    let bottomTrailing: CGFloat
+    let topTrailing: CGFloat
+
+    init(_ radii: RectangleCornerRadii) {
+        self.topLeading = radii.topLeading
+        self.bottomLeading = radii.bottomLeading
+        self.bottomTrailing = radii.bottomTrailing
+        self.topTrailing = radii.topTrailing
     }
 }
 
@@ -45,7 +142,11 @@ struct FloatingWindowShellView: View {
     let onExpandFromBar: () -> Void
     let onCollapseToBar: () -> Void
     let onDragStarted: (() -> Void)?
+    let onDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)?
     let onDragEnded: () -> Void
+    let onSideStripHoverChanged: ((Bool) -> Void)?
+    let onSideStripClickSlideOut: (() -> Void)?
+    let onExpandWithWorkspace: ((String?) -> Void)?
 
     init(
         store: PulseStore,
@@ -55,7 +156,11 @@ struct FloatingWindowShellView: View {
         onExpandFromBar: @escaping () -> Void,
         onCollapseToBar: @escaping () -> Void,
         onDragStarted: (() -> Void)? = nil,
-        onDragEnded: @escaping () -> Void
+        onDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil,
+        onDragEnded: @escaping () -> Void,
+        onSideStripHoverChanged: ((Bool) -> Void)? = nil,
+        onSideStripClickSlideOut: (() -> Void)? = nil,
+        onExpandWithWorkspace: ((String?) -> Void)? = nil
     ) {
         self.store = store
         self.metrics = metrics
@@ -64,10 +169,62 @@ struct FloatingWindowShellView: View {
         self.onExpandFromBar = onExpandFromBar
         self.onCollapseToBar = onCollapseToBar
         self.onDragStarted = onDragStarted
+        self.onDragMoved = onDragMoved
         self.onDragEnded = onDragEnded
+        self.onSideStripHoverChanged = onSideStripHoverChanged
+        self.onSideStripClickSlideOut = onSideStripClickSlideOut
+        self.onExpandWithWorkspace = onExpandWithWorkspace
+    }
+
+    static func cornerRadii(
+        isShaded: Bool,
+        dockedEdge: FloatingDockEdge,
+        isSideStripCollapsed: Bool
+    ) -> RectangleCornerRadii {
+        guard isShaded else {
+            let r = FloatingWindowGeometry.cornerRadiusExpanded
+            switch dockedEdge {
+            case .top:
+                return RectangleCornerRadii(topLeading: 0, bottomLeading: r, bottomTrailing: r, topTrailing: 0)
+            case .left:
+                return RectangleCornerRadii(topLeading: 0, bottomLeading: 0, bottomTrailing: r, topTrailing: r)
+            case .right:
+                return RectangleCornerRadii(topLeading: r, bottomLeading: r, bottomTrailing: 0, topTrailing: 0)
+            case .none, .bottom:
+                return RectangleCornerRadii(topLeading: r, bottomLeading: r, bottomTrailing: r, topTrailing: r)
+            }
+        }
+
+        if isSideStripCollapsed {
+            let outer = FloatingWindowGeometry.sideStripOuterCornerRadius
+            switch dockedEdge {
+            case .left:
+                return RectangleCornerRadii(topLeading: 0, bottomLeading: 0, bottomTrailing: outer, topTrailing: outer)
+            case .right:
+                return RectangleCornerRadii(topLeading: outer, bottomLeading: outer, bottomTrailing: 0, topTrailing: 0)
+            default:
+                return RectangleCornerRadii(topLeading: outer, bottomLeading: outer, bottomTrailing: outer, topTrailing: outer)
+            }
+        }
+
+        let flat = FloatingWindowGeometry.dockedCornerFlatRadius
+        let bar = FloatingWindowGeometry.cornerRadiusBar
+        switch dockedEdge {
+        case .none:
+            return RectangleCornerRadii(topLeading: bar, bottomLeading: bar, bottomTrailing: bar, topTrailing: bar)
+        case .top:
+            return RectangleCornerRadii(topLeading: 0, bottomLeading: 16, bottomTrailing: 16, topTrailing: 0)
+        case .bottom:
+            return RectangleCornerRadii(topLeading: 16, bottomLeading: flat, bottomTrailing: flat, topTrailing: 16)
+        case .left:
+            return RectangleCornerRadii(topLeading: flat, bottomLeading: flat, bottomTrailing: bar, topTrailing: bar)
+        case .right:
+            return RectangleCornerRadii(topLeading: bar, bottomLeading: bar, bottomTrailing: flat, topTrailing: flat)
+        }
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var opticalGazeTracker = OpticalEyesGazeTracker()
     @State private var isHovered = false
 
     private var hasAlivePendingApproval: Bool {
@@ -82,13 +239,37 @@ struct FloatingWindowShellView: View {
         store.isDoNotDisturbEnabled && !isHovered && !hasAlivePendingApproval
     }
 
-    private var shellShape: RoundedRectangle {
-        RoundedRectangle(
-            cornerRadius: shadeState.isShadedTarget
-                ? FloatingWindowGeometry.cornerRadiusBar
-                : FloatingWindowGeometry.cornerRadiusExpanded,
-            style: .continuous
+    private var isSideStripActive: Bool {
+        shadeState.isShadedTarget && shadeState.isSideStripCollapsed && !shadeState.isTransitioning
+    }
+
+    private var isCurtainViewportActive: Bool {
+        shadeState.isTransitioning
+            && shadeState.curtainBarLocalRect.width > 0
+            && shadeState.curtainExpandedLocalRect.width > 0
+    }
+
+    private var effectiveVisualDockedEdge: FloatingDockEdge {
+        if shadeState.magneticPreviewLocked && shadeState.magneticPreviewEdge.isDocked {
+            return shadeState.magneticPreviewEdge
+        }
+        return shadeState.dockedEdge
+    }
+
+    private var effectiveCornerRadii: RectangleCornerRadii {
+        Self.cornerRadii(
+            isShaded: shadeState.isShadedTarget,
+            dockedEdge: effectiveVisualDockedEdge,
+            isSideStripCollapsed: shadeState.isSideStripCollapsed && !shadeState.isTransitioning
         )
+    }
+
+    private var effectiveCornerRadiiKey: CornerRadiiKey {
+        CornerRadiiKey(effectiveCornerRadii)
+    }
+
+    private var shellShape: AnimatableUnevenRoundedRect {
+        AnimatableUnevenRoundedRect(radii: effectiveCornerRadii)
     }
 
     private var shellBorderColor: Color {
@@ -106,73 +287,177 @@ struct FloatingWindowShellView: View {
         return PulsePalette.silkShellBorder
     }
 
-    var body: some View {
-        shellContent
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(shellShape.fill(PulsePalette.island))
-            .clipShape(shellShape)
-            .overlay {
-                shellShape
-                    .stroke(shellBorderColor, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-            .overlay(alignment: .bottom) {
-                if !shadeState.isShadedTarget {
-                    fallbackToastOverlay
-                }
-            }
-            .opacity(isDndDimmed ? 0.35 : 1.0)
-            .onHover { hovering in
-                isHovered = hovering
-            }
-            .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
-            .animation(reduceMotion ? nil : NotchMotion.hover, value: isDndDimmed)
-            .environment(\.colorScheme, .dark)
+    private var rotorAccentColor: Color {
+        FloatingWindowPanelController.resolvedMagneticAccentColor(
+            for: CollapsedStatusSnapshot.resolve(for: store)
+        )
     }
 
-    private var shellContent: some View {
-        Color.clear
-            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
-            .overlay(alignment: Alignment(horizontal: shadeState.horizontalAnchor, vertical: .top)) {
+    var body: some View {
+        let barRadii = Self.cornerRadii(
+            isShaded: true,
+            dockedEdge: effectiveVisualDockedEdge,
+            isSideStripCollapsed: shadeState.isSideStripCurtain
+        )
+        let expandedRadii = Self.cornerRadii(
+            isShaded: false,
+            dockedEdge: effectiveVisualDockedEdge,
+            isSideStripCollapsed: false
+        )
+
+        GeometryReader { proxy in
+            let fullRect = CGRect(origin: .zero, size: proxy.size)
+            let activeCurtain = isCurtainViewportActive
+            let resolvedBarRect = activeCurtain ? shadeState.curtainBarLocalRect : fullRect
+            let resolvedExpandedRect = activeCurtain ? shadeState.curtainExpandedLocalRect : fullRect
+            let resolvedDrawerSize = activeCurtain
+                ? shadeState.curtainExpandedLocalRect.size
+                : CGSize(width: FloatingWindowGeometry.expandedWidth, height: proxy.size.height)
+
+            ZStack(alignment: .topLeading) {
+                // 单一不变视图槽位：收起首帧与展开末帧绝不销毁重建 ExpandedDrawerView 与 Metal 眼眸
                 if !shadeState.isShadedTarget || shadeState.isTransitioning {
-                    ExpandedDrawerView(
-                        store: store,
-                        metrics: metrics,
-                        onCollapse: onCollapseToBar,
-                        topInsetOverride: 6,
-                        horizontalEarInset: 0,
-                        titleBarDragEnabled: true,
-                        onTitleBarDoubleClick: onCollapseToBar,
-                        onTitleBarDragStarted: onDragStarted,
-                        onTitleBarDragEnded: onDragEnded
-                    )
-                    .frame(width: FloatingWindowGeometry.expandedWidth, alignment: .top)
-                    .opacity(shadeState.isShadedTarget ? 0 : 1)
-                    .allowsHitTesting(!shadeState.isShadedTarget)
-                    .animation(
-                        reduceMotion ? nil : .easeOut(duration: shadeState.isShadedTarget ? 0.11 : 0.16),
-                        value: shadeState.isShadedTarget
-                    )
+                    expandedDrawerContent
+                        .frame(
+                            width: resolvedDrawerSize.width,
+                            height: activeCurtain ? resolvedDrawerSize.height : nil,
+                            alignment: .top
+                        )
+                        .frame(
+                            maxHeight: activeCurtain ? nil : .infinity,
+                            alignment: .top
+                        )
+                        .modifier(
+                            WindowShadeDrawerRollModifier(
+                                progress: shadeState.curtainProgress,
+                                isTransitioning: activeCurtain,
+                                barRect: resolvedBarRect,
+                                expandedRect: resolvedExpandedRect,
+                                isCollapsing: shadeState.isCollapsingCurtain,
+                                isSideStripCurtain: shadeState.isSideStripCurtain,
+                                dockedEdge: effectiveVisualDockedEdge
+                            )
+                        )
+                        .allowsHitTesting(!shadeState.isShadedTarget && !shadeState.isTransitioning)
                 }
-            }
-            .overlay(alignment: .top) {
-                if shadeState.isShadedTarget || shadeState.isTransitioning {
-                    SilentBarView(
+
+                if isSideStripActive || (activeCurtain && shadeState.isSideStripCurtain) {
+                    SideDockedMagneticStripView(
                         store: store,
+                        dockedEdge: effectiveVisualDockedEdge,
                         onExpand: onExpandFromBar,
+                        onSlideOut: {
+                            if let onSideStripClickSlideOut {
+                                onSideStripClickSlideOut()
+                            } else {
+                                onSideStripHoverChanged?(true)
+                            }
+                        },
                         onDragStarted: onDragStarted,
+                        onDragMoved: onDragMoved,
                         onDragEnded: onDragEnded,
-                        drawsChrome: false
+                        drawsChrome: !activeCurtain
                     )
-                    .frame(maxWidth: .infinity, alignment: .top)
-                    .opacity(shadeState.isShadedTarget ? 1 : 0)
-                    .allowsHitTesting(shadeState.isShadedTarget)
-                    .animation(
-                        reduceMotion ? nil : .easeInOut(duration: shadeState.isShadedTarget ? 0.12 : 0.08),
-                        value: shadeState.isShadedTarget
+                    .modifier(
+                        WindowShadeSideStripRollModifier(
+                            progress: shadeState.curtainProgress,
+                            isTransitioning: activeCurtain,
+                            barRect: resolvedBarRect,
+                            expandedRect: resolvedExpandedRect,
+                            isCollapsing: shadeState.isCollapsingCurtain,
+                            dockedEdge: effectiveVisualDockedEdge
+                        )
                     )
+                    .allowsHitTesting(isSideStripActive)
+                } else if shadeState.isShadedTarget || shadeState.isTransitioning {
+                    silentBarContent
+                        .modifier(
+                            WindowShadeBarRollModifier(
+                                progress: shadeState.curtainProgress,
+                                isTransitioning: activeCurtain,
+                                barRect: resolvedBarRect,
+                                expandedRect: resolvedExpandedRect,
+                                isCollapsing: shadeState.isCollapsingCurtain
+                            )
+                        )
+                        .allowsHitTesting(shadeState.isShadedTarget && !shadeState.isTransitioning)
                 }
             }
+            .modifier(
+                WindowShadeCurtainFrameModifier(
+                    progress: shadeState.curtainProgress,
+                    isTransitioning: activeCurtain,
+                    fullSize: proxy.size,
+                    barRect: resolvedBarRect,
+                    expandedRect: resolvedExpandedRect,
+                    isCollapsing: shadeState.isCollapsingCurtain,
+                    barRadii: barRadii,
+                    expandedRadii: expandedRadii,
+                    settledRadii: effectiveCornerRadii,
+                    settledRadiiKey: effectiveCornerRadiiKey,
+                    reduceMotion: reduceMotion,
+                    borderColor: shellBorderColor,
+                    isSideStripActive: isSideStripActive,
+                    magneticPreviewEdge: shadeState.magneticPreviewEdge,
+                    dockedEdge: shadeState.dockedEdge,
+                    magneticPreviewIntensity: shadeState.magneticPreviewIntensity,
+                    magneticPreviewLocked: shadeState.magneticPreviewLocked,
+                    magneticLatchPulseGeneration: shadeState.magneticLatchPulseGeneration,
+                    rotorAccentColor: rotorAccentColor,
+                    fallbackToast: {
+                        if !shadeState.isShadedTarget && !shadeState.isTransitioning {
+                            fallbackToastOverlay
+                        }
+                    }
+                )
+            )
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+        }
+        .opacity(isDndDimmed ? 0.35 : 1.0)
+        .onHover { hovering in
+            isHovered = hovering
+            onSideStripHoverChanged?(hovering)
+        }
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
+        .animation(reduceMotion ? nil : NotchMotion.hover, value: isDndDimmed)
+        .opticalEyesGazeScope(
+            tracker: opticalGazeTracker,
+            enabled: store.opticalEyesGazeEnabled && !shadeState.isShadedTarget && !shadeState.isTransitioning
+        )
+        .environment(\.vigilOpticalEyeEngine, store.opticalEyeRenderEngine)
+        .environment(\.vigilOpticalEyeFallbackArchetype, store.opticalEyeFallbackArchetype)
+        .environment(\.vigilOpticalEyesGazeEnabled, store.opticalEyesGazeEnabled)
+        .environment(\.vigilOpticalEyesGazeTracker, opticalGazeTracker)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var expandedDrawerContent: some View {
+        ExpandedDrawerView(
+            store: store,
+            metrics: metrics,
+            onCollapse: onCollapseToBar,
+            topInsetOverride: 14,
+            horizontalEarInset: 0,
+            titleBarDragEnabled: true,
+            onTitleBarDoubleClick: onCollapseToBar,
+            onTitleBarDragStarted: onDragStarted,
+            onTitleBarDragMoved: onDragMoved,
+            onTitleBarDragEnded: onDragEnded
+        )
+    }
+
+    private var silentBarContent: some View {
+        SilentBarView(
+            store: store,
+            onExpand: onExpandFromBar,
+            dockedEdge: effectiveVisualDockedEdge,
+            onDragStarted: onDragStarted,
+            onDragMoved: onDragMoved,
+            onDragEnded: onDragEnded,
+            drawsChrome: false,
+            isActiveSurface: shadeState.isPanelVisible && shadeState.isShadedTarget && !shadeState.isTransitioning,
+            onExpandWithWorkspace: onExpandWithWorkspace
+        )
     }
 
     @ViewBuilder
@@ -197,6 +482,397 @@ struct FloatingWindowShellView: View {
                 .padding(.bottom, 34)
                 .transition(.opacity)
                 .allowsHitTesting(false)
+        }
+    }
+}
+
+// ============================================================================
+// 120Hz GPU 机械卷帘门 AnimatableModifier 组（不重建子树、零逐帧 resize）
+// ============================================================================
+
+private struct WindowShadeDrawerRollModifier: ViewModifier, Animatable {
+    var progress: CGFloat
+    let isTransitioning: Bool
+    let barRect: CGRect
+    let expandedRect: CGRect
+    let isCollapsing: Bool
+    let isSideStripCurtain: Bool
+    let dockedEdge: FloatingDockEdge
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private var scaleAnchor: UnitPoint {
+        guard isSideStripCurtain else { return .top }
+        switch dockedEdge {
+        case .right: return .trailing
+        case .left: return .leading
+        default: return .top
+        }
+    }
+
+    func body(content: Content) -> some View {
+        if isTransitioning {
+            let snap = FloatingWindowGeometry.curtainSnapshot(
+                barRect: barRect,
+                expandedRect: expandedRect,
+                progress: progress,
+                isCollapsing: isCollapsing
+            )
+            let p = snap.heightProgress
+            // 与灵动岛 NotchRootView 同源：收起干脆快速淡出防挤压，展开随壳体丝滑浮现
+            let drawerOpacity: Double = isCollapsing
+                ? min(1.0, max(0.0, Double((p - 0.55) / 0.45)))
+                : min(1.0, max(0.0, Double((p - 0.14) / 0.64)))
+            let offsetX = expandedRect.minX - snap.frame.minX
+            let offsetY: CGFloat = isSideStripCurtain
+                ? (expandedRect.minY - snap.frame.minY) * 0.35
+                : -(1.0 - p) * 6.0
+            let scale = 0.988 + 0.012 * p
+            content
+                .scaleEffect(scale, anchor: scaleAnchor)
+                .offset(x: offsetX, y: offsetY)
+                .opacity(drawerOpacity)
+        } else {
+            content
+        }
+    }
+}
+
+private struct WindowShadeSideStripRollModifier: ViewModifier, Animatable {
+    var progress: CGFloat
+    let isTransitioning: Bool
+    let barRect: CGRect
+    let expandedRect: CGRect
+    let isCollapsing: Bool
+    let dockedEdge: FloatingDockEdge
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        if isTransitioning {
+            let snap = FloatingWindowGeometry.curtainSnapshot(
+                barRect: barRect,
+                expandedRect: expandedRect,
+                progress: progress,
+                isCollapsing: isCollapsing
+            )
+            let p = snap.heightProgress
+            let stripOpacity: Double = isCollapsing
+                ? max(0.0, min(1.0, Double((0.42 - p) / 0.42)))
+                : max(0.0, min(1.0, Double(1.0 - p / 0.28)))
+            let alignment: Alignment = (dockedEdge == .right) ? .trailing : .leading
+            content
+                .frame(width: snap.frame.width, height: snap.frame.height, alignment: alignment)
+                .opacity(stripOpacity)
+        } else {
+            content
+        }
+    }
+}
+
+private struct WindowShadeBarRollModifier: ViewModifier, Animatable {
+    var progress: CGFloat
+    let isTransitioning: Bool
+    let barRect: CGRect
+    let expandedRect: CGRect
+    let isCollapsing: Bool
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        if isTransitioning {
+            let snap = FloatingWindowGeometry.curtainSnapshot(
+                barRect: barRect,
+                expandedRect: expandedRect,
+                progress: progress,
+                isCollapsing: isCollapsing
+            )
+            let p = snap.heightProgress
+            let barOpacity: Double = isCollapsing
+                ? max(0.0, min(1.0, Double((0.45 - p) / 0.45)))
+                : max(0.0, min(1.0, Double(1.0 - p / 0.35)))
+            content
+                .frame(width: snap.frame.width, height: FloatingWindowGeometry.silentBarHeight, alignment: .top)
+                .opacity(barOpacity)
+        } else {
+            content
+                .frame(maxWidth: .infinity, alignment: .top)
+        }
+    }
+}
+
+private struct WindowShadeCurtainFrameModifier<Toast: View>: ViewModifier, Animatable {
+    var progress: CGFloat
+    let isTransitioning: Bool
+    let fullSize: CGSize
+    let barRect: CGRect
+    let expandedRect: CGRect
+    let isCollapsing: Bool
+    let barRadii: RectangleCornerRadii
+    let expandedRadii: RectangleCornerRadii
+    let settledRadii: RectangleCornerRadii
+    let settledRadiiKey: CornerRadiiKey
+    let reduceMotion: Bool
+    let borderColor: Color
+    let isSideStripActive: Bool
+    let magneticPreviewEdge: FloatingDockEdge
+    let dockedEdge: FloatingDockEdge
+    let magneticPreviewIntensity: CGFloat
+    let magneticPreviewLocked: Bool
+    let magneticLatchPulseGeneration: UInt64
+    let rotorAccentColor: Color
+    @ViewBuilder let fallbackToast: () -> Toast
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    private static func interpolateRadii(
+        from bar: RectangleCornerRadii,
+        to expanded: RectangleCornerRadii,
+        t: CGFloat
+    ) -> RectangleCornerRadii {
+        let k = min(1, max(0, t))
+        return RectangleCornerRadii(
+            topLeading: bar.topLeading + (expanded.topLeading - bar.topLeading) * k,
+            bottomLeading: bar.bottomLeading + (expanded.bottomLeading - bar.bottomLeading) * k,
+            bottomTrailing: bar.bottomTrailing + (expanded.bottomTrailing - bar.bottomTrailing) * k,
+            topTrailing: bar.topTrailing + (expanded.topTrailing - bar.topTrailing) * k
+        )
+    }
+
+    func body(content: Content) -> some View {
+        let snap: FloatingWindowGeometry.FloatingCurtainSnapshot? = isTransitioning
+            ? FloatingWindowGeometry.curtainSnapshot(
+                barRect: barRect,
+                expandedRect: expandedRect,
+                progress: progress,
+                isCollapsing: isCollapsing
+            )
+            : nil
+
+        let frameWidth = snap?.frame.width ?? fullSize.width
+        let frameHeight = snap?.frame.height ?? fullSize.height
+        let frameOffsetX = snap?.frame.minX ?? 0
+        let frameOffsetY = snap?.frame.minY ?? 0
+
+        let activeRadii = snap.map {
+            Self.interpolateRadii(from: barRadii, to: expandedRadii, t: $0.heightProgress)
+        } ?? settledRadii
+        let shape = AnimatableUnevenRoundedRect(radii: activeRadii)
+
+        ZStack(alignment: .topLeading) {
+            // 单次硬件抗锯齿实心黑底（不对黑底做二次 .clipShape，消除圆弧边缘阶梯毛边）
+            shape.fill(PulsePalette.island)
+
+            content
+                .frame(width: frameWidth, height: frameHeight, alignment: .topLeading)
+                .clipShape(shape)
+
+            if !isTransitioning {
+                MagneticRotorEdgeOverlay(
+                    edge: magneticPreviewEdge,
+                    dockedEdge: dockedEdge,
+                    intensity: magneticPreviewIntensity,
+                    isLocked: magneticPreviewLocked,
+                    latchPulseGeneration: magneticLatchPulseGeneration,
+                    accentColor: rotorAccentColor
+                )
+                .clipShape(shape)
+                .allowsHitTesting(false)
+            }
+
+            // 严格向内绘制 1pt 描边（strokeBorder），0px 溢出胶囊外缘，白底零毛边
+            if !isSideStripActive || isTransitioning {
+                shape
+                    .strokeBorder(borderColor, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: frameWidth, height: frameHeight, alignment: .topLeading)
+        .animation(
+                (reduceMotion || isTransitioning) ? nil : .spring(response: 0.24, dampingFraction: 0.80),
+                value: settledRadiiKey
+            )
+            .overlay(alignment: .bottom) {
+                fallbackToast()
+            }
+            .offset(x: frameOffsetX, y: frameOffsetY)
+    }
+}
+
+// ============================================================================
+// MagneticRotorEdgeOverlay — 浮窗转子边电磁耦合微光（零裸定时驱动）
+// ============================================================================
+
+private struct MagneticRotorEdgeOverlay: View {
+    let edge: FloatingDockEdge
+    let dockedEdge: FloatingDockEdge
+    let intensity: CGFloat
+    let isLocked: Bool
+    let latchPulseGeneration: UInt64
+    let accentColor: Color
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var latchPulseProgress: CGFloat = 0
+    @State private var lastPulseGeneration: UInt64 = 0
+
+    var body: some View {
+        MagneticRotorEdgeCanvas(
+            previewEdge: edge,
+            dockedEdge: dockedEdge,
+            intensity: min(1, max(0, intensity)),
+            lockedProgress: isLocked ? 1 : 0,
+            latchPulseProgress: latchPulseProgress,
+            accentColor: accentColor
+        )
+        .allowsHitTesting(false)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: intensity)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isLocked)
+        .onChange(of: latchPulseGeneration) { _, newValue in
+            guard newValue != 0, newValue != lastPulseGeneration else { return }
+            lastPulseGeneration = newValue
+            guard !reduceMotion else {
+                latchPulseProgress = 0
+                return
+            }
+            let needsResetTick = latchPulseProgress > 0.001
+            if needsResetTick {
+                var resetTx = Transaction()
+                resetTx.disablesAnimations = true
+                withTransaction(resetTx) {
+                    latchPulseProgress = 0
+                }
+                DispatchQueue.main.async {
+                    guard lastPulseGeneration == newValue else { return }
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        latchPulseProgress = 1
+                    }
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    latchPulseProgress = 1
+                }
+            }
+        }
+    }
+}
+
+private struct MagneticRotorEdgeCanvas: View, Animatable {
+    let previewEdge: FloatingDockEdge
+    let dockedEdge: FloatingDockEdge
+    var intensity: CGFloat
+    var lockedProgress: CGFloat
+    var latchPulseProgress: CGFloat
+    let accentColor: Color
+
+    private static let iceWhite = Color(agentPulseHex: 0xEAF4FF)
+
+    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
+        get {
+            AnimatablePair(intensity, AnimatablePair(lockedProgress, latchPulseProgress))
+        }
+        set {
+            intensity = newValue.first
+            lockedProgress = newValue.second.first
+            latchPulseProgress = newValue.second.second
+        }
+    }
+
+    var body: some View {
+        Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
+            let clampedPulse = min(1, max(0, latchPulseProgress))
+            let flashOpacity: CGFloat = (clampedPulse > 0.001 && clampedPulse < 0.999)
+                ? (1 - clampedPulse) * (1 - clampedPulse)
+                : 0
+            let edge: FloatingDockEdge = previewEdge != .none
+                ? previewEdge
+                : (flashOpacity > 0.005 ? dockedEdge : .none)
+            guard edge != .none else { return }
+            let baseStrength = min(1, max(0, max(intensity, flashOpacity * 0.9)))
+            guard baseStrength > 0.005 else { return }
+
+            let axisLength = edge.isHorizontalEdge ? size.width : size.height
+            let halfSpan = max(12, axisLength * 0.44)
+            let centerAlong = axisLength * 0.5
+
+            func point(along offset: CGFloat, inset: CGFloat) -> CGPoint {
+                switch edge {
+                case .top:
+                    return CGPoint(x: centerAlong + offset, y: inset)
+                case .bottom:
+                    return CGPoint(x: centerAlong + offset, y: size.height - inset)
+                case .left:
+                    return CGPoint(x: inset, y: centerAlong + offset)
+                case .right:
+                    return CGPoint(x: size.width - inset, y: centerAlong + offset)
+                case .none:
+                    return .zero
+                }
+            }
+
+            let start = point(along: -halfSpan, inset: 1.0)
+            let end = point(along: halfSpan, inset: 1.0)
+
+            // 3pt 低透明副光
+            let haloGradient = Gradient(stops: [
+                .init(color: accentColor.opacity(0), location: 0.0),
+                .init(color: accentColor.opacity(0.24 * baseStrength), location: 0.25),
+                .init(color: accentColor.opacity(0.32 * baseStrength), location: 0.5),
+                .init(color: accentColor.opacity(0.24 * baseStrength), location: 0.75),
+                .init(color: accentColor.opacity(0), location: 1.0),
+            ])
+            var haloPath = Path()
+            haloPath.move(to: start)
+            haloPath.addLine(to: end)
+            context.stroke(
+                haloPath,
+                with: .linearGradient(haloGradient, startPoint: start, endPoint: end),
+                style: StrokeStyle(lineWidth: 3.0, lineCap: .round)
+            )
+
+            // 1.5pt 丝光主线
+            let silkAlpha = min(1, baseStrength * (0.62 + 0.34 * lockedProgress + 0.38 * flashOpacity))
+            let silkGradient = Gradient(stops: [
+                .init(color: accentColor.opacity(0), location: 0.0),
+                .init(color: accentColor.opacity(0.48 * silkAlpha), location: 0.22),
+                .init(color: Self.iceWhite.opacity(0.95 * silkAlpha), location: 0.5),
+                .init(color: accentColor.opacity(0.48 * silkAlpha), location: 0.78),
+                .init(color: accentColor.opacity(0), location: 1.0),
+            ])
+            context.stroke(
+                haloPath,
+                with: .linearGradient(silkGradient, startPoint: start, endPoint: end),
+                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
+            )
+
+            // 锁定态或闭合闪光时中心亮起短高光核心
+            let coreStrength = min(1, max(lockedProgress, flashOpacity))
+            if coreStrength > 0.02 {
+                let coreLength: CGFloat = min(halfSpan * 1.2, 26 + 10 * flashOpacity)
+                let thickness: CGFloat = 2.0
+                let p = point(along: 0, inset: 1.0)
+                let rect: CGRect
+                if edge.isHorizontalEdge {
+                    rect = CGRect(x: p.x - coreLength * 0.5, y: p.y - thickness * 0.5, width: coreLength, height: thickness)
+                } else {
+                    rect = CGRect(x: p.x - thickness * 0.5, y: p.y - coreLength * 0.5, width: thickness, height: coreLength)
+                }
+                context.fill(
+                    Path(roundedRect: rect, cornerRadius: 1, style: .continuous),
+                    with: .color(Self.iceWhite.opacity(0.92 * coreStrength))
+                )
+            }
         }
     }
 }

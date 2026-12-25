@@ -4940,6 +4940,261 @@ public struct ContextPolicySnapshot: Codable, Sendable, Equatable {
 }
 
 // ============================================================================
+// 无头自动整理审计记录（Auto Compact Audit）
+// ============================================================================
+
+public enum AutoCompactAuditOutcome: String, Codable, Equatable, Sendable, CaseIterable {
+    case succeeded = "succeeded"
+    case failed = "failed"
+    case timedOut = "timed_out"
+    case skipped = "skipped"
+    case circuitBroken = "circuit_broken"
+    case unknown = "unknown"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        self = AutoCompactAuditOutcome(rawValue: raw) ?? .unknown
+    }
+
+    public var label: String {
+        switch self {
+        case .succeeded: return "成功"
+        case .failed: return "失败"
+        case .timedOut: return "超时"
+        case .skipped: return "跳过"
+        case .circuitBroken: return "熔断"
+        case .unknown: return "未知"
+        }
+    }
+
+    public var isFailureOrTimeout: Bool {
+        self == .failed || self == .timedOut || self == .circuitBroken
+    }
+
+    /// 语义色调键（供 UI 层映射至调色板，保持协议模型与 SwiftUI 解耦）。
+    public var semanticTone: String {
+        switch self {
+        case .succeeded: return "emerald"
+        case .failed, .timedOut: return "coral"
+        case .circuitBroken: return "amber"
+        case .skipped, .unknown: return "neutral"
+        }
+    }
+}
+
+public struct AutoCompactAuditRecord: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let ts: Double
+    public let sessionId: String
+    public let agentType: String
+    public let projectName: String?
+    public let externalTaskIdentifier: String?
+    public let triggerSource: String
+    public let outcome: AutoCompactAuditOutcome
+    public let skipReason: String?
+    public let circuitState: String?
+    public let circuitReason: String?
+    public let turnIndex: Int?
+    public let tokensBefore: Int?
+    public let tokensAfter: Int?
+    public let reclaimedTokens: Int?
+    public let reclaimedRatio: Double?
+    public let thresholdTokens: Int?
+    public let durationMs: Double?
+    public let timedOut: Bool?
+    public let errorMessage: String?
+
+    public init(
+        id: String,
+        ts: Double,
+        sessionId: String = "",
+        agentType: String = "pi",
+        projectName: String? = nil,
+        externalTaskIdentifier: String? = nil,
+        triggerSource: String = "vigil_auto",
+        outcome: AutoCompactAuditOutcome = .unknown,
+        skipReason: String? = nil,
+        circuitState: String? = nil,
+        circuitReason: String? = nil,
+        turnIndex: Int? = nil,
+        tokensBefore: Int? = nil,
+        tokensAfter: Int? = nil,
+        reclaimedTokens: Int? = nil,
+        reclaimedRatio: Double? = nil,
+        thresholdTokens: Int? = nil,
+        durationMs: Double? = nil,
+        timedOut: Bool? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.ts = ts
+        self.sessionId = sessionId
+        self.agentType = agentType
+        self.projectName = projectName
+        self.externalTaskIdentifier = externalTaskIdentifier
+        self.triggerSource = triggerSource
+        self.outcome = outcome
+        self.skipReason = skipReason
+        self.circuitState = circuitState
+        self.circuitReason = circuitReason
+        self.turnIndex = turnIndex
+        self.tokensBefore = tokensBefore
+        self.tokensAfter = tokensAfter
+        self.reclaimedTokens = reclaimedTokens
+        self.reclaimedRatio = reclaimedRatio
+        self.thresholdTokens = thresholdTokens
+        self.durationMs = durationMs
+        self.timedOut = timedOut
+        self.errorMessage = errorMessage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, ts, sessionId, agentType, projectName, externalTaskIdentifier
+        case triggerSource, outcome, skipReason, circuitState, circuitReason
+        case turnIndex, tokensBefore, tokensAfter, reclaimedTokens, reclaimedRatio
+        case thresholdTokens, durationMs, timedOut, errorMessage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        ts = container.tolerant(Double.self, forKey: .ts) ?? 0
+        sessionId = container.tolerant(String.self, forKey: .sessionId) ?? ""
+        agentType = container.tolerant(String.self, forKey: .agentType) ?? "pi"
+        projectName = container.tolerant(String.self, forKey: .projectName)
+        externalTaskIdentifier = container.tolerant(String.self, forKey: .externalTaskIdentifier)
+        triggerSource = container.tolerant(String.self, forKey: .triggerSource) ?? "vigil_auto"
+        outcome = container.tolerant(AutoCompactAuditOutcome.self, forKey: .outcome) ?? .unknown
+        skipReason = container.tolerant(String.self, forKey: .skipReason)
+        circuitState = container.tolerant(String.self, forKey: .circuitState)
+        circuitReason = container.tolerant(String.self, forKey: .circuitReason)
+        turnIndex = container.tolerant(Int.self, forKey: .turnIndex)
+        tokensBefore = container.tolerant(Int.self, forKey: .tokensBefore)
+        tokensAfter = container.tolerant(Int.self, forKey: .tokensAfter)
+        reclaimedTokens = container.tolerant(Int.self, forKey: .reclaimedTokens)
+        reclaimedRatio = container.tolerant(Double.self, forKey: .reclaimedRatio)
+        thresholdTokens = container.tolerant(Int.self, forKey: .thresholdTokens)
+        durationMs = container.tolerant(Double.self, forKey: .durationMs)
+        timedOut = container.tolerant(Bool.self, forKey: .timedOut)
+        errorMessage = container.tolerant(String.self, forKey: .errorMessage)
+    }
+}
+
+public struct AutoCompactAuditSummary: Codable, Equatable, Sendable {
+    public let windowDays: Int
+    public let totalTriggered: Int
+    public let succeededCount: Int
+    public let failedCount: Int
+    public let timedOutCount: Int
+    public let skippedCount: Int
+    public let circuitBrokenCount: Int
+    public let totalReclaimedTokens: Int
+    public let averageReclaimedRatio: Double?
+    public let averageDurationMs: Double?
+    public let lastAttemptAt: Double?
+
+    public init(
+        windowDays: Int = 14,
+        totalTriggered: Int = 0,
+        succeededCount: Int = 0,
+        failedCount: Int = 0,
+        timedOutCount: Int = 0,
+        skippedCount: Int = 0,
+        circuitBrokenCount: Int = 0,
+        totalReclaimedTokens: Int = 0,
+        averageReclaimedRatio: Double? = nil,
+        averageDurationMs: Double? = nil,
+        lastAttemptAt: Double? = nil
+    ) {
+        self.windowDays = windowDays
+        self.totalTriggered = totalTriggered
+        self.succeededCount = succeededCount
+        self.failedCount = failedCount
+        self.timedOutCount = timedOutCount
+        self.skippedCount = skippedCount
+        self.circuitBrokenCount = circuitBrokenCount
+        self.totalReclaimedTokens = totalReclaimedTokens
+        self.averageReclaimedRatio = averageReclaimedRatio
+        self.averageDurationMs = averageDurationMs
+        self.lastAttemptAt = lastAttemptAt
+    }
+
+    public static func empty(windowDays: Int = 14) -> AutoCompactAuditSummary {
+        AutoCompactAuditSummary(windowDays: windowDays)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case windowDays, totalTriggered, succeededCount, failedCount, timedOutCount
+        case skippedCount, circuitBrokenCount, totalReclaimedTokens
+        case averageReclaimedRatio, averageDurationMs, lastAttemptAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        windowDays = container.tolerant(Int.self, forKey: .windowDays) ?? 14
+        totalTriggered = container.tolerant(Int.self, forKey: .totalTriggered) ?? 0
+        succeededCount = container.tolerant(Int.self, forKey: .succeededCount) ?? 0
+        failedCount = container.tolerant(Int.self, forKey: .failedCount) ?? 0
+        timedOutCount = container.tolerant(Int.self, forKey: .timedOutCount) ?? 0
+        skippedCount = container.tolerant(Int.self, forKey: .skippedCount) ?? 0
+        circuitBrokenCount = container.tolerant(Int.self, forKey: .circuitBrokenCount) ?? 0
+        totalReclaimedTokens = container.tolerant(Int.self, forKey: .totalReclaimedTokens) ?? 0
+        averageReclaimedRatio = container.tolerant(Double.self, forKey: .averageReclaimedRatio)
+        averageDurationMs = container.tolerant(Double.self, forKey: .averageDurationMs)
+        lastAttemptAt = container.tolerant(Double.self, forKey: .lastAttemptAt)
+    }
+}
+
+public struct AutoCompactAuditSnapshot: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let generatedAt: Double
+    public let windowDays: Int
+    public let summary: AutoCompactAuditSummary
+    public let records: [AutoCompactAuditRecord]
+
+    public init(
+        schemaVersion: Int = 1,
+        generatedAt: Double = 0,
+        windowDays: Int = 14,
+        summary: AutoCompactAuditSummary? = nil,
+        records: [AutoCompactAuditRecord] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.generatedAt = generatedAt
+        self.windowDays = windowDays
+        self.summary = summary ?? .empty(windowDays: windowDays)
+        self.records = records
+    }
+
+    public static func empty(windowDays: Int = 14) -> AutoCompactAuditSnapshot {
+        AutoCompactAuditSnapshot(
+            schemaVersion: 1,
+            generatedAt: 0,
+            windowDays: windowDays,
+            summary: .empty(windowDays: windowDays),
+            records: []
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, generatedAt, windowDays, summary, records
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = container.tolerant(Int.self, forKey: .schemaVersion) ?? 1
+        generatedAt = container.tolerant(Double.self, forKey: .generatedAt) ?? 0
+        let decodedWindowDays = container.tolerant(Int.self, forKey: .windowDays) ?? 14
+        windowDays = decodedWindowDays
+        summary = container.tolerant(AutoCompactAuditSummary.self, forKey: .summary)
+            ?? .empty(windowDays: decodedWindowDays)
+        records = container.lossyArray(AutoCompactAuditRecord.self, forKey: .records)
+    }
+}
+
+// ============================================================================
 // Local Loopback OTLP/HTTP Receiver Status (M9.1)
 // ============================================================================
 
@@ -5603,6 +5858,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
     public let contractConflicts: [ContractConflictDetail]?
     /// 清单完备性闸门：跨 Turn 高水位任务清单审计与逐项豁免状态。旧版 daemon 不发 → nil。
     public let checklistAudit: ChecklistCompletionAudit?
+    /// 多仓提示：本波次涉及/引用的额外仓库根目录路径列表。旧版 daemon 不发 → nil。
+    public let referencedRepoRoots: [String]?
 
     private enum CodingKeys: String, CodingKey {
         case id, mode, title, summary, decisionNote, userPrompt, agentTypes, orchestratorAgentType
@@ -5617,7 +5874,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         case externalTask, liveTelemetry, sessionHygiene, silentRisk, checkpoint
         case executionSurface, pendingHeadlessSteering, steeringCapabilities, worktreeMeta
         case siblingWorktreeOverlaps, primarySourcePath, topology, autoCompactReceipt, contractConflicts
-        case checklistAudit
+        case checklistAudit, referencedRepoRoots
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -5700,6 +5957,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             contractConflicts = nil
         }
         checklistAudit = container.tolerant(ChecklistCompletionAudit.self, forKey: .checklistAudit)
+        referencedRepoRoots = container.lossyOptionalArray(String.self, forKey: .referencedRepoRoots)
     }
 
     public var isHeadlessOrchestrated: Bool {
@@ -5798,7 +6056,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         }
         if deliveryReceipt?.isFailingExit == true { return true }
         if let attr = stopAttribution, attr.isLlmFault && attr.isRed { return true }
-        if checklistAudit?.isGateViolated == true { return true }
+        if let audit = checklistAudit, audit.isGateViolated, audit.failedCount > 0 { return true }
         return false
     }
 
@@ -5812,6 +6070,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         }
         if deliveryReceipt?.isUnverifiedMutation == true { return true }
         if let attr = stopAttribution, attr.isLlmFault && !attr.isRed { return true }
+        if let audit = checklistAudit, audit.isGateViolated, audit.failedCount == 0 { return true }
         return false
     }
 
@@ -5876,7 +6135,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
             topology: topology,
             autoCompactReceipt: autoCompactReceipt,
             contractConflicts: contractConflicts,
-            checklistAudit: checklistAudit
+            checklistAudit: checklistAudit,
+            referencedRepoRoots: referencedRepoRoots
         )
     }
 
@@ -5940,7 +6200,8 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         topology: AgentTopologyTree? = nil,
         autoCompactReceipt: AutoCompactReceipt? = nil,
         contractConflicts: [ContractConflictDetail]? = nil,
-        checklistAudit: ChecklistCompletionAudit? = nil
+        checklistAudit: ChecklistCompletionAudit? = nil,
+        referencedRepoRoots: [String]? = nil
     ) {
         self.id = id
         self.mode = mode
@@ -6002,6 +6263,7 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         self.autoCompactReceipt = autoCompactReceipt
         self.contractConflicts = contractConflicts
         self.checklistAudit = checklistAudit
+        self.referencedRepoRoots = referencedRepoRoots
     }
 }
 
@@ -6236,7 +6498,7 @@ public struct PendingHeadlessSteeringSummary: Codable, Sendable, Equatable {
 /// Phase 5: Daemon 回执的无窗纠偏排队 / 撤回 / 平台评论结果。
 public struct HeadlessControlActionResult: Codable, Sendable, Equatable {
     public let requestId: String
-    public let action: String // "steer_enqueue" | "steer_clear" | "post_comment"
+    public let action: String // "steer_enqueue" | "steer_clear" | "post_comment" | "force_settle"
     public let cwd: String
     public let ok: Bool
     public let summary: String
@@ -14550,6 +14812,8 @@ public enum IpcServerMessage: Sendable, Equatable {
     )
     /// 上下文容量与自动整理策略快照。
     case contextPolicySnapshot(ContextPolicySnapshot)
+    /// 无头自动整理审计记录快照（独立下发，保持 snapshot 关联值结构向后兼容）。
+    case autoCompactAuditSnapshot(snapshot: AutoCompactAuditSnapshot, ts: Double)
     /// 本地 Loopback OTLP/HTTP 通用接收器状态回执（M9.1）。
     case otlpReceiverStatus(status: OtlpReceiverStatus, ts: Double)
     /// 全本机 Coding Agent Hook 盘点与冲突治理快照。
@@ -14962,6 +15226,10 @@ extension IpcServerMessage: Decodable {
             let snapshot = container.tolerant(ContextPolicySnapshot.self, forKey: .snapshot)
                 ?? ContextPolicySnapshot()
             self = .contextPolicySnapshot(snapshot)
+        case "auto_compact_audit_snapshot":
+            let snapshot = container.tolerant(AutoCompactAuditSnapshot.self, forKey: .snapshot)
+                ?? .empty()
+            self = .autoCompactAuditSnapshot(snapshot: snapshot, ts: ts)
         case "otlp_receiver_status":
             let status = container.tolerant(OtlpReceiverStatus.self, forKey: .status)
                 ?? OtlpReceiverStatus.placeholderDisabled
@@ -15079,6 +15347,8 @@ public enum IpcClientMessage: Sendable, Encodable {
     )
     /// Phase 5 (S4) / 6A: 撤回排队中的实时纠偏指令（可选按 sessionId 精准定位）。
     case headlessSteerClear(requestId: String, cwd: String, sessionId: String? = nil)
+    /// 人工兜底：强制收口卡死/远端已停止的本地会话运行态并清空排队指令。
+    case sessionForceSettle(requestId: String, cwd: String, sessionId: String? = nil, reason: String? = nil)
     /// Phase 5 (S4): 任务结束后直接向外部编排平台回写评论唤醒重跑（可选附带本地图片路径，最多 8 张）。
     case orchestratorPostComment(
         requestId: String,
@@ -15305,6 +15575,10 @@ public enum IpcClientMessage: Sendable, Encodable {
     case contextPolicyResetAgent(sourceId: String)
     /// 保留指定工具的外部手动修改值并重新对齐状态。
     case contextPolicyAdoptExternal(sourceId: String)
+    /// 查询无头自动整理审计记录快照。
+    case autoCompactAuditGet(windowDays: Int? = nil, limit: Int? = nil)
+    /// 清空无头自动整理审计记录。
+    case autoCompactAuditClear
     /// 查询本地 Loopback OTLP/HTTP 接收器状态。
     case otlpReceiverGet
     /// 更新本地 Loopback OTLP/HTTP 接收器开关或端口。
@@ -15462,6 +15736,18 @@ public enum IpcClientMessage: Sendable, Encodable {
             if let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !trimmedSessionId.isEmpty {
                 try container.encode(trimmedSessionId, forKey: .sessionId)
+            }
+        case let .sessionForceSettle(requestId, cwd, sessionId, reason):
+            try container.encode("session_force_settle", forKey: .type)
+            try container.encode(requestId, forKey: .requestId)
+            try container.encode(cwd, forKey: .cwd)
+            if let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmedSessionId.isEmpty {
+                try container.encode(trimmedSessionId, forKey: .sessionId)
+            }
+            if let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmedReason.isEmpty {
+                try container.encode(trimmedReason, forKey: .reason)
             }
         case let .orchestratorPostComment(requestId, provider, issueId, cwd, content, attachments):
             try container.encode("orchestrator_post_comment", forKey: .type)
@@ -15771,6 +16057,12 @@ public enum IpcClientMessage: Sendable, Encodable {
         case let .contextPolicyAdoptExternal(sourceId):
             try container.encode("context_policy_adopt_external", forKey: .type)
             try container.encode(sourceId, forKey: .sourceId)
+        case let .autoCompactAuditGet(windowDays, limit):
+            try container.encode("auto_compact_audit_get", forKey: .type)
+            try container.encodeIfPresent(windowDays, forKey: .windowDays)
+            try container.encodeIfPresent(limit, forKey: .limit)
+        case .autoCompactAuditClear:
+            try container.encode("auto_compact_audit_clear", forKey: .type)
         case .otlpReceiverGet:
             try container.encode("otlp_receiver_get", forKey: .type)
         case let .otlpReceiverConfig(enabled, port):

@@ -107,6 +107,7 @@ struct ExpandedDrawerView: View {
     var titleBarDragEnabled: Bool = false
     var onTitleBarDoubleClick: (() -> Void)? = nil
     var onTitleBarDragStarted: (() -> Void)? = nil
+    var onTitleBarDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil
     var onTitleBarDragEnded: (() -> Void)? = nil
 
     private static let drawerCommand = "npm run replay -- daemon --llm auto"
@@ -207,6 +208,36 @@ struct ExpandedDrawerView: View {
         store.selectedWorkspace == nil && !isShowingLegacySessionFallback
     }
 
+    /// 仅当顶部确实存在 `ExternalTaskRequirementStrip`（或选中了子单节点）时才将需求编号/标题作为 banner 上下文传给主卡去重；
+    /// 独立无子树的单条外部任务顶部不渲染需求条，此时返回 `(nil, nil)` 以保留卡片自身的 `↗` 看板直达按钮与无头标识。
+    static func resolvedSingleWaveBannerContext(
+        showsExternalTaskStrip: Bool,
+        activeIssueNode: ExternalTaskNode?,
+        showMultiItemContextHeader: Bool,
+        primaryWaves: [WorkWave],
+        remoteNodes: [ExternalTaskNode],
+        requirement: ExternalTaskContext?
+    ) -> (identifier: String?, title: String?) {
+        if let activeIssueNode {
+            return (activeIssueNode.identifier, activeIssueNode.title)
+        }
+        guard showsExternalTaskStrip else {
+            return (nil, nil)
+        }
+        if showMultiItemContextHeader {
+            return (nil, nil)
+        }
+        if primaryWaves.count == 1,
+           remoteNodes.isEmpty,
+           let req = requirement,
+           let reqId = Self.nonEmptyTrimmed(req.identifier),
+           let waveId = Self.nonEmptyTrimmed(primaryWaves[0].externalTask?.identifier),
+           reqId.caseInsensitiveCompare(waveId) == .orderedSame {
+            return (req.identifier, req.title)
+        }
+        return (nil, nil)
+    }
+
     /// 外接无刘海屏在隐藏顶栏时顶边已有 `topInset = 12pt`，不再叠 2pt，确保四边严格等距 12pt。
     nonisolated static func contentTopPadding(showHeaderBar: Bool, hasNotch: Bool) -> CGFloat {
         if showHeaderBar { return 8 }
@@ -262,17 +293,27 @@ struct ExpandedDrawerView: View {
                         titleBarDragEnabled: true,
                         onTitleBarDoubleClick: onTitleBarDoubleClick,
                         onTitleBarDragStarted: onTitleBarDragStarted,
+                        onTitleBarDragMoved: onTitleBarDragMoved,
                         onTitleBarDragEnded: onTitleBarDragEnded
                     )
                         .frame(width: drawerWidth, alignment: .leading)
                         .clipped()
                         .background(sectionHeightReader(DrawerHeaderHeightKey.self))
                         .padding(.top, topInset)
+                        .overlay(alignment: .top) {
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.18))
+                                .frame(width: 32, height: 3)
+                                .padding(.top, max(3, (topInset - 3) * 0.5))
+                                .allowsHitTesting(false)
+                        }
                         .background {
                             WindowShadeDragRegionView(
-                                triggerOnSingleClick: false,
+                                triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
+                                triggerGesture: store.floatingBarExpandGesture,
                                 onTrigger: { onTitleBarDoubleClick?() },
                                 onDragStarted: onTitleBarDragStarted,
+                                onDragMoved: onTitleBarDragMoved,
                                 onDragEnded: onTitleBarDragEnded
                             )
                         }
@@ -284,6 +325,7 @@ struct ExpandedDrawerView: View {
                         titleBarDragEnabled: false,
                         onTitleBarDoubleClick: onTitleBarDoubleClick,
                         onTitleBarDragStarted: onTitleBarDragStarted,
+                        onTitleBarDragMoved: onTitleBarDragMoved,
                         onTitleBarDragEnded: onTitleBarDragEnded
                     )
                         .frame(width: drawerWidth, alignment: .leading)
@@ -364,6 +406,19 @@ struct ExpandedDrawerView: View {
                     (!reduceMotion && store.isExpanded && store.visualExpanded) ? NotchMotion.contentResize : nil,
                     value: interactionLayoutKey
                 )
+                .background {
+                    if titleBarDragEnabled {
+                        // 抽屉主体空白留白与非按钮卡片头部区域原生穿透拖窗（triggerGesture: .hover 保证单击正文绝不误收起，按钮 100% 原生直达）。
+                        WindowShadeDragRegionView(
+                            triggerOnSingleClick: false,
+                            triggerGesture: .hover,
+                            onTrigger: {},
+                            onDragStarted: onTitleBarDragStarted,
+                            onDragMoved: onTitleBarDragMoved,
+                            onDragEnded: onTitleBarDragEnded
+                        )
+                    }
+                }
                 .background(sectionHeightReader(DrawerScrollContentHeightKey.self))
             }
         }
@@ -371,7 +426,7 @@ struct ExpandedDrawerView: View {
         .frame(width: drawerWidth, alignment: .top)
         .frame(maxHeight: .infinity, alignment: .top)
         .clipped()
-        .environment(\.vigilDrawerVisible, store.isExpanded)
+        .environment(\.vigilDrawerVisible, store.isExpanded && !store.isAnimatingExpansion)
         .overlay(alignment: .bottom) {
             toastLayer
                 .animation(
@@ -931,23 +986,14 @@ struct ExpandedDrawerView: View {
                 let showMultiItemContextHeader = activeIssueNode == nil
                     && workspace.externalTaskRequirement != nil
                     && ((primaryWaves.count + remoteNodes.count) > 1 || subIssueTabs.count >= 2)
-                let activeBannerContext: (identifier: String?, title: String?) = {
-                    if let activeIssueNode {
-                        return (activeIssueNode.identifier, activeIssueNode.title)
-                    }
-                    if showMultiItemContextHeader {
-                        return (nil, nil)
-                    }
-                    if primaryWaves.count == 1,
-                       remoteNodes.isEmpty,
-                       let req = workspace.externalTaskRequirement,
-                       let reqId = Self.nonEmptyTrimmed(req.identifier),
-                       let waveId = Self.nonEmptyTrimmed(primaryWaves[0].externalTask?.identifier),
-                       reqId.caseInsensitiveCompare(waveId) == .orderedSame {
-                        return (req.identifier, req.title)
-                    }
-                    return (nil, nil)
-                }()
+                let activeBannerContext = Self.resolvedSingleWaveBannerContext(
+                    showsExternalTaskStrip: showsExternalTaskStrip,
+                    activeIssueNode: activeIssueNode,
+                    showMultiItemContextHeader: showMultiItemContextHeader,
+                    primaryWaves: primaryWaves,
+                    remoteNodes: remoteNodes,
+                    requirement: workspace.externalTaskRequirement
+                )
                 ForEach(Array(primaryWaves.enumerated()), id: \.element.id) { item in
                     // 仅运行中的焦点卡才允许回落继承工作区级运行时告警 / 纠偏建议；
                     // 已确定性收口完成（!isRunning）的卡片绝不继承同工作区其他会话或残留的 stalled 告警。
@@ -2048,6 +2094,7 @@ struct ExternalTaskRemoteNodeCard: View {
         return label.isEmpty ? nil : label
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var commentDraft: String = ""
     @FocusState private var isCommentFocused: Bool
 
@@ -2197,6 +2244,7 @@ struct ExternalTaskRemoteNodeCard: View {
                     .focusable(false)
                     .focusEffectDisabled()
                     .accessibilityLabel("发送评论")
+                    .transition(.opacity)
                 }
             }
             .padding(.horizontal, 5)
@@ -2227,8 +2275,10 @@ struct ExternalTaskRemoteNodeCard: View {
         let targetId = node.id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetId.isEmpty else { return }
         let savedDraft = content
-        commentDraft = ""
-        isCommentFocused = false
+        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+            commentDraft = ""
+            isCommentFocused = false
+        }
         store.setInlineInputActive(id: "remote-node-\(node.id)", active: false)
 
         store.postOrchestratorComment(
@@ -2387,12 +2437,11 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
 }
 
 // ============================================================================
-// IdleYushouStageCard — 空闲值守舞台（随机 3 只玉守错相播放像素空闲动画）
+// IdleYushouStageCard — 空闲值守舞台（3 组光学眼眸错相值班 + 悬停同步视线跟随）
 //
 // 布局遵循 4pt/8pt 网格：
-// - 横向 566pt 宽卡采用左舞台 + 右两行克制文案，整卡锁定 ~80pt 紧凑高度（绝不侵占半屏）；
-// - 3 只玉守共用单一 2.5 FPS TimelineView(.periodic)，以 [0, 3, 5] 错开呼吸/眨眼相位，
-//   收起或开启减弱动态效果时彻底卸载定时器（零空转）。
+// - 横向 566pt 宽卡采用左舞台 + 右两行克制文案，整卡锁定紧凑高度（绝不侵占半屏）；
+// - 3 组光学眼眸各自按 0Hz 空闲 + 错相 1.4s 定时 180ms 眨眼，纯 OLED 无边框悬浮。
 // ============================================================================
 
 struct IdleYushouStageCard: View {
@@ -2413,15 +2462,15 @@ struct IdleYushouStageCard: View {
 
     nonisolated static let trioCount: Int = 3
     static let staggeredFrameOffsets: [Int] = [0, 3, 5]
-    static let slotWidth: CGFloat = 44
-    static let slotHeight: CGFloat = 48
-    static let mascotVisualSize: CGFloat = 56
-    static let opticalOffsetY: CGFloat = -3
-
-    private static let epoch = Date(timeIntervalSinceReferenceDate: 0)
+    static let slotWidth: CGFloat = 56
+    static let slotHeight: CGFloat = 36
+    static let eyeWidth: CGFloat = 54
+    static let eyeHeight: CGFloat = 34
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilDrawerVisible) private var drawerVisible
+    @Environment(\.vigilOpticalEyeEngine) private var opticalEyeEngine
+    @Environment(\.vigilOpticalEyeFallbackArchetype) private var fallbackArchetype
     @State private var selectedAgents: [String] = IdleYushouStageCard.pickRandomTrio()
     @State private var isStageHovered = false
 
@@ -2471,7 +2520,7 @@ struct IdleYushouStageCard: View {
             .buttonStyle(.plain)
             .focusable(false)
             .focusEffectDisabled()
-            .help("点击换三位玉守值班")
+            .help("点击换三位 Agent 眼眸值班")
             .onHover { hovering in
                 isStageHovered = hovering
                 if hovering {
@@ -2528,77 +2577,29 @@ struct IdleYushouStageCard: View {
         }
     }
 
-    @ViewBuilder
     private var trioStage: some View {
-        if shouldRunAnimation {
-            TimelineView(
-                .periodic(
-                    from: Self.epoch,
-                    by: AgentLogoView.pixelSpriteFrameInterval(isProcessing: false)
-                )
-            ) { context in
-                let baseIndex = AgentLogoView.pixelFrameIndex(at: context.date, isProcessing: false)
-                trioRow(baseFrameIndex: baseIndex)
-            }
-        } else {
-            trioRow(baseFrameIndex: 0)
-        }
-    }
-
-    private func trioRow(baseFrameIndex: Int) -> some View {
-        HStack(alignment: .center, spacing: 4) {
+        HStack(alignment: .center, spacing: 8) {
             ForEach(Array(activeAgents.enumerated()), id: \.offset) { idx, agentType in
-                let offset = idx < Self.staggeredFrameOffsets.count
-                    ? Self.staggeredFrameOffsets[idx]
-                    : 0
-                let frames = Self.idleFrames(for: agentType)
-                let frameImage = frames.isEmpty
-                    ? nil
-                    : frames[(baseFrameIndex + offset) % frames.count]
-
                 Color.clear
                     .frame(width: Self.slotWidth, height: Self.slotHeight)
                     .overlay(alignment: .center) {
-                        ZStack(alignment: .center) {
-                            Ellipse()
-                                .fill(Color.black.opacity(0.32))
-                                .frame(width: 24, height: 4)
-                                .offset(y: 23)
-
-                            if let frameImage {
-                                Image(nsImage: frameImage)
-                                    .resizable()
-                                    .interpolation(.none)
-                                    .antialiased(false)
-                                    .aspectRatio(contentMode: .fit)
-                                    .frame(width: Self.mascotVisualSize, height: Self.mascotVisualSize)
-                                    .offset(y: Self.opticalOffsetY)
-                            } else {
-                                AgentLogoView(
-                                    agentType: agentType,
-                                    isProcessing: false,
-                                    size: Self.mascotVisualSize,
-                                    isVisible: false
-                                )
-                                .offset(y: Self.opticalOffsetY)
-                            }
-                        }
+                        OpticalEyesView(
+                            specimen: OpticalEyeSpecimen.resolve(agentType: agentType, fallback: fallbackArchetype),
+                            emotion: isStageHovered ? .happy : .idle,
+                            engine: opticalEyeEngine,
+                            width: Self.eyeWidth,
+                            height: Self.eyeHeight,
+                            isVisible: isVisible && drawerVisible,
+                            blinkPhaseOffset: Double(idx) * 1.4
+                        )
                     }
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("三位玉守空闲值守动画")
+        .accessibilityLabel("三位光学眼眸空闲值守")
     }
 
     private func shuffleTrio() {
         selectedAgents = Self.pickRandomTrio(excluding: selectedAgents)
-    }
-
-    static func idleFrames(for agentType: String) -> [NSImage] {
-        let brand = AgentBrand(agentType: agentType)
-        let stripName = AgentLogoView.pixelSpriteStripName(for: brand, isProcessing: false)
-        return AgentLogoView.bundledPixelSpriteFrames(named: stripName)
-            ?? AgentLogoView.bundledPixelSpriteFrames(named: "agent_pixel_base_idle")
-            ?? []
     }
 }

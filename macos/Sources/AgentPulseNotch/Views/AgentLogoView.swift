@@ -17,8 +17,8 @@ import SwiftUI
 //
 // 动效：`TimelineView(.animation(paused: !isProcessing))` 逐帧推进。
 //   - 空闲时整个时间线暂停 → 0 CPU 消耗；
-//   - 2D 矢量标（size < 20）：0.86s 跳跃循环（蓄力下蹲 → 抛物线起跳 → 落地缓冲 → 站立呼吸）；
-//   - 3D 硬件手办（size >= 20）：2.4s 刚体微失重悬浮（零形变 + ±1.2° 呼吸侧倾）+ 底座品牌色通电呼吸光盘。
+//   - 2D 矢量标（size < 20）：平滑轻浮微动效；
+//   - 光学眼眸（size >= 20 或未知宿主）：Metal 实时渲染，按需视线跟随。
 //
 // macOS 26 渲染红线：本文件不出现 `.blur(...)` / `.compositingGroup()`，
 // 柔光与接地影全部用 RadialGradient / Ellipse，动效只用
@@ -538,7 +538,7 @@ struct LogoPose: Equatable {
     var rotation: Double = 0
     /// 0 = 双脚沾地，1 = 抛物线最高点（接地影据此收窄淡出）。
     var airborne: CGFloat = 0
-    /// 3D 手办底座呼吸脉冲（0.55 ... 1.0；非活跃或 2D 图标为 0）。
+    /// 大尺寸刚体呼吸脉冲（0.45 ... 1.0；非活跃或 2D 图标为 0）。
     var energyPulse: Double = 0
 }
 
@@ -546,7 +546,6 @@ struct LogoPose: Equatable {
 
 public enum AgentMascotPresentationStyle: Equatable, Sendable {
     case auto
-    case pixelSprite
     case showcase3D
 }
 
@@ -558,30 +557,33 @@ public struct AgentLogoView: View {
     public var size: CGFloat = 15
     public var isVisible: Bool = true
     public let presentationStyle: AgentMascotPresentationStyle
+    public let emotion: OpticalEyeEmotion?
 
     public static let mascotSizeThreshold: CGFloat = 20
-    public static let showcase3DSizeThreshold: CGFloat = 72
-    public static let fallbackMascotResourceName = "agent_mascot_base"
-
-    public static let pixelSpriteFrameCount: Int = 8
-    public static let pixelWorkingFPS: Double = 7.5
-    public static let pixelIdleFPS: Double = 2.5
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilDrawerVisible) private var drawerVisible
+    @Environment(\.vigilOpticalEyeEngine) private var opticalEyeEngine
+    @Environment(\.vigilOpticalEyeFallbackArchetype) private var fallbackArchetype
 
     public init(
         agentType: String,
         isProcessing: Bool,
         size: CGFloat = 15,
         isVisible: Bool = true,
-        presentationStyle: AgentMascotPresentationStyle = .auto
+        presentationStyle: AgentMascotPresentationStyle = .auto,
+        emotion: OpticalEyeEmotion? = nil
     ) {
         self.agentType = agentType
         self.isProcessing = isProcessing
         self.size = size
         self.isVisible = isVisible
         self.presentationStyle = presentationStyle
+        self.emotion = emotion
+    }
+
+    private var resolvedEmotion: OpticalEyeEmotion {
+        emotion ?? (isProcessing ? .working : .idle)
     }
 
     public static func shouldAnimate(
@@ -593,14 +595,14 @@ public struct AgentLogoView: View {
         isProcessing && isVisible && drawerVisible && !reduceMotion
     }
 
-    /// 帧率上限：3D 手办保持 60fps 丝滑，20pt 以下紧凑图标降为 30fps，避免 120Hz ProMotion 无谓布局刷新。
+    /// 帧率上限：大尺寸保持 60fps 丝滑，20pt 以下紧凑图标降为 30fps，避免 120Hz ProMotion 无谓布局刷新。
     public static func animationFrameInterval(forSize size: CGFloat) -> TimeInterval {
         shouldUseMascot(forSize: size) ? (1.0 / 60.0) : (1.0 / 30.0)
     }
 
     /// 2D 图标平滑漂浮周期：1.12s 轻盈律动
     private static let period: Double = 1.12
-    /// 3D 硬件手办性格化微悬浮周期（1.36s–1.65s，兼顾 120Hz 亚像素丝滑与克制精致感）
+    /// 大尺寸刚体微悬浮性格化周期（1.36s–1.65s，兼顾 120Hz 亚像素丝滑与克制精致感）
     private static func mascotPeriod(for brand: AgentBrand) -> Double {
         switch brand {
         case .gemini:
@@ -622,7 +624,7 @@ public struct AgentLogoView: View {
     private var isRecognizedKnownAgent: Bool { Self.isRecognizedBrand(agentType: agentType) }
 
     /// 区分 7 大已精装宿主与未来通过 OTLP / 通用 Hook 接入的未知宿主：
-    /// 未知宿主在 3D / 像素态统一使用纯白素体「玉守」（`agent_mascot_base` / `agent_pixel_base_*`），避免冒充 Pi。
+    /// 未知宿主统一切换为通用光学眼眸兜底原型（`OpticalEyeFallbackArchetype`），避免冒充 Pi。
     public static func isRecognizedBrand(agentType: String) -> Bool {
         let lowered = agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lowered.isEmpty {
@@ -647,138 +649,35 @@ public struct AgentLogoView: View {
         size >= mascotSizeThreshold
     }
 
-    public static func shouldUsePixelSprite(
-        forSize size: CGFloat,
-        style: AgentMascotPresentationStyle = .auto
-    ) -> Bool {
-        switch style {
-        case .pixelSprite:
-            return size >= mascotSizeThreshold
-        case .showcase3D:
-            return false
-        case .auto:
-            return size >= mascotSizeThreshold && size < showcase3DSizeThreshold
+    private var opticalEyeWidth: CGFloat {
+        presentationStyle == .showcase3D ? (size * 1.40) : (size * 1.08)
+    }
+
+    private var opticalEyeHeight: CGFloat {
+        (opticalEyeWidth / 1.60).rounded()
+    }
+
+    // 布局盒高度严格等于目标渲染尺寸，让静止态视觉中心与同排状态灯/文字 0px 严丝合缝对齐；
+    // 双目光学眼眸（size >= 20 或未知宿主）使用宽画幅自适应比例，干净居中无多余透明留白。
+    private var canvasWidth: CGFloat {
+        if Self.shouldUseMascot(forSize: size) {
+            return opticalEyeWidth
         }
-    }
-
-    public static func canonicalMascotResourceName(for brand: AgentBrand) -> String {
-        switch brand {
-        case .gemini:
-            return "agent_mascot_antigravity"
-        case .claude:
-            return "agent_mascot_claude-code"
-        case .codex:
-            return "agent_mascot_codex"
-        case .pi:
-            return "agent_mascot_pi"
-        case .workbuddy:
-            return "agent_mascot_workbuddy"
-        case .dsh:
-            return "agent_mascot_dsh"
-        case .copilot:
-            return "agent_mascot_copilot"
+        if !isRecognizedKnownAgent {
+            return max(18, size * 1.25)
         }
+        return size * 1.15
     }
 
-    public static func pixelSpriteStripName(for brand: AgentBrand, isProcessing: Bool) -> String {
-        let slug: String
-        switch brand {
-        case .gemini:
-            slug = "antigravity"
-        case .claude:
-            slug = "claude-code"
-        case .codex:
-            slug = "codex"
-        case .pi:
-            slug = "pi"
-        case .workbuddy:
-            slug = "workbuddy"
-        case .dsh:
-            slug = "dsh"
-        case .copilot:
-            slug = "copilot"
+    private var canvasHeight: CGFloat {
+        if Self.shouldUseMascot(forSize: size) {
+            return opticalEyeHeight
         }
-        return "agent_pixel_\(slug)_\(isProcessing ? "work" : "idle")"
-    }
-
-    public static func pixelSpriteFrameInterval(isProcessing: Bool) -> TimeInterval {
-        isProcessing ? (1.0 / pixelWorkingFPS) : (1.0 / pixelIdleFPS)
-    }
-
-    public static func pixelFrameIndex(at date: Date, isProcessing: Bool) -> Int {
-        let elapsed = date.timeIntervalSince(epoch)
-        guard elapsed.isFinite else { return 0 }
-        let fps = isProcessing ? pixelWorkingFPS : pixelIdleFPS
-        let rawStep = floor(elapsed * fps + 1e-9)
-        var mod = Int(rawStep.truncatingRemainder(dividingBy: Double(pixelSpriteFrameCount)))
-        if mod < 0 {
-            mod += pixelSpriteFrameCount
+        if !isRecognizedKnownAgent {
+            return max(11, size * 0.78)
         }
-        return mod
+        return size
     }
-
-    public static func shouldAnimatePixelSprite(
-        isVisible: Bool = true,
-        drawerVisible: Bool = true,
-        reduceMotion: Bool
-    ) -> Bool {
-        isVisible && drawerVisible && !reduceMotion
-    }
-
-    public static func mascotResourceName(
-        for brand: AgentBrand,
-        isProcessing: Bool,
-        claudeVariant: ClaudeMascotVariant,
-        piVariant: PiMascotVariant,
-        dshVariant: DshMascotVariant = .whale,
-        copilotVariant: CopilotMascotVariant = .auto
-    ) -> String {
-        switch brand {
-        case .gemini:
-            return "agent_mascot_antigravity"
-        case .claude:
-            switch claudeVariant {
-            case .auto:
-                return isProcessing ? "agent_mascot_claude-code_lamp" : "agent_mascot_claude-code"
-            case .classic:
-                return "agent_mascot_claude-code"
-            case .lamp:
-                return "agent_mascot_claude-code_lamp"
-            }
-        case .codex:
-            return "agent_mascot_codex"
-        case .pi:
-            switch piVariant {
-            case .triColor:
-                return "agent_mascot_pi"
-            case .monochrome:
-                return "agent_mascot_pi_mono"
-            }
-        case .workbuddy:
-            return "agent_mascot_workbuddy"
-        case .dsh:
-            switch dshVariant {
-            case .whale:
-                return "agent_mascot_dsh"
-            case .whaleGirl:
-                return "agent_mascot_dsh_girl"
-            }
-        case .copilot:
-            switch copilotVariant {
-            case .auto:
-                return isProcessing ? "agent_mascot_copilot_hover" : "agent_mascot_copilot"
-            case .classic:
-                return "agent_mascot_copilot"
-            case .hover:
-                return "agent_mascot_copilot_hover"
-            }
-        }
-    }
-
-    // 布局盒高度严格等于图标自身 `size`，让静止态视觉中心与同排状态灯/文字 0px 严丝合缝对齐；
-    // 跳跃时的上移（小尺寸最大 0.30 * size，3D 手办位克制为 0.16 * size）直接利用父容器留白溢出渲染，不拉高自身占位导致整体下沉。
-    private var canvasWidth: CGFloat { size * 1.15 }
-    private var canvasHeight: CGFloat { size }
 
     public var body: some View {
         let shouldAnimate = Self.shouldAnimate(
@@ -787,36 +686,19 @@ public struct AgentLogoView: View {
             drawerVisible: drawerVisible,
             reduceMotion: reduceMotion
         )
-        let pixelFrames = Self.resolvedPixelSpriteFrames(
-            for: brand,
-            isRecognizedKnownAgent: isRecognizedKnownAgent,
-            isProcessing: isProcessing,
-            size: size,
-            style: presentationStyle
-        )
-        // 仅在真正需要动效时才挂载 TimelineView（像素态 7.5/2.5 FPS，3D 手办 60fps / 紧凑标 30fps）；
-        // 空闲、隐藏、收起或减动效时直接渲染静态内容，彻底消除 CVDisplayLink / 120Hz 空转。
+        // size >= 20 或未知宿主全面切入 OpticalEyesView（Metal 60-120Hz + 按需视线跟随）；
+        // < 20pt 已知厂商图标保留原有紧凑路径，仅在真正需要动效时才挂载 TimelineView。
         Group {
-            if let frames = pixelFrames, !frames.isEmpty {
-                let shouldAnimatePixel = Self.shouldAnimatePixelSprite(
-                    isVisible: isVisible,
-                    drawerVisible: drawerVisible,
-                    reduceMotion: reduceMotion
+            if Self.shouldUseMascot(forSize: size) {
+                opticalEyesContent(
+                    width: opticalEyeWidth,
+                    height: opticalEyeHeight
                 )
-                if shouldAnimatePixel {
-                    TimelineView(
-                        .periodic(
-                            from: Self.epoch,
-                            by: Self.pixelSpriteFrameInterval(isProcessing: isProcessing)
-                        )
-                    ) { context in
-                        let idx = Self.pixelFrameIndex(at: context.date, isProcessing: isProcessing)
-                        let frameImage = frames[idx < frames.count ? idx : 0]
-                        pixelSpriteImage(frameImage)
-                    }
-                } else {
-                    pixelSpriteImage(frames[0])
-                }
+            } else if !isRecognizedKnownAgent {
+                opticalEyesContent(
+                    width: max(18, size * 1.25),
+                    height: max(11, size * 0.78)
+                )
             } else {
                 if shouldAnimate {
                     TimelineView(
@@ -837,32 +719,29 @@ public struct AgentLogoView: View {
         .allowsHitTesting(false)
     }
 
-    private func pixelSpriteImage(_ frameImage: NSImage) -> some View {
-        Image(nsImage: frameImage)
-            .resizable()
-            .interpolation(.none)
-            .antialiased(false)
-            .aspectRatio(contentMode: .fit)
-            .frame(width: size, height: size)
+    private func opticalEyesContent(width: CGFloat, height: CGFloat) -> some View {
+        OpticalEyesView(
+            specimen: OpticalEyeSpecimen.resolve(agentType: agentType, fallback: fallbackArchetype),
+            emotion: resolvedEmotion,
+            engine: opticalEyeEngine,
+            width: width,
+            height: height,
+            isVisible: isVisible && drawerVisible
+        )
     }
 
     @ViewBuilder
     private func logoContent(pose: LogoPose, animated: Bool) -> some View {
         ZStack(alignment: .center) {
             if animated {
-                if Self.shouldUseMascot(forSize: size) {
-                    mascotEnergyBase(pose: pose)
-                        .offset(y: size * 0.44)
-                } else {
-                    groundShadow(pose: pose)
-                        .offset(y: size * 0.54)
-                }
+                groundShadow(pose: pose)
+                    .offset(y: size * 0.54)
             }
 
             mark
                 .frame(width: size, height: size)
                 .scaleEffect(x: pose.scaleX, y: pose.scaleY, anchor: .bottom)
-                .rotationEffect(.degrees(pose.rotation), anchor: Self.shouldUseMascot(forSize: size) ? .center : .bottom)
+                .rotationEffect(.degrees(pose.rotation), anchor: .bottom)
                 .transformEffect(CGAffineTransform(translationX: 0, y: -pose.lift))
         }
         .frame(width: canvasWidth, height: canvasHeight, alignment: .center)
@@ -929,147 +808,19 @@ public struct AgentLogoView: View {
     private static let dshLogoImage: NSImage? = loadCompactLogoImage(named: "dsh_logo")
     private static let copilotLogoImage: NSImage? = loadCompactLogoImage(named: "copilot_logo")
 
-    private static let mascotImageCache: [String: NSImage] = {
-        let resourceNames = [
-            "agent_mascot_base",
-            "agent_mascot_antigravity",
-            "agent_mascot_claude-code",
-            "agent_mascot_claude-code_lamp",
-            "agent_mascot_codex",
-            "agent_mascot_copilot",
-            "agent_mascot_copilot_hover",
-            "agent_mascot_dsh",
-            "agent_mascot_dsh_girl",
-            "agent_mascot_pi",
-            "agent_mascot_pi_mono",
-            "agent_mascot_workbuddy",
-        ]
-        var cache: [String: NSImage] = [:]
-        for name in resourceNames {
-            if let image = loadBundledLogoImage(named: name) {
-                cache[name] = image
-            }
-        }
-        return cache
-    }()
-
-    public static func bundledMascotImage(named name: String) -> NSImage? {
-        mascotImageCache[name]
-    }
-
-    private static let pixelSpriteStripNames: [String] = [
-        "agent_pixel_base_work",
-        "agent_pixel_base_idle",
-        "agent_pixel_antigravity_work",
-        "agent_pixel_antigravity_idle",
-        "agent_pixel_claude-code_work",
-        "agent_pixel_claude-code_idle",
-        "agent_pixel_codex_work",
-        "agent_pixel_codex_idle",
-        "agent_pixel_pi_work",
-        "agent_pixel_pi_idle",
-        "agent_pixel_workbuddy_work",
-        "agent_pixel_workbuddy_idle",
-        "agent_pixel_dsh_work",
-        "agent_pixel_dsh_idle",
-        "agent_pixel_copilot_work",
-        "agent_pixel_copilot_idle",
-    ]
-
-    private static let pixelSpriteFramesCache: [String: [NSImage]] = {
-        var cache: [String: [NSImage]] = [:]
-        for stripName in pixelSpriteStripNames {
-            guard let stripImage = loadBundledLogoImage(named: stripName),
-                  let cgImage = stripImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                continue
-            }
-            let frameHeight = cgImage.height
-            guard frameHeight > 0, cgImage.width == frameHeight * pixelSpriteFrameCount else {
-                continue
-            }
-            var frames: [NSImage] = []
-            frames.reserveCapacity(pixelSpriteFrameCount)
-            for idx in 0..<pixelSpriteFrameCount {
-                let cropRect = CGRect(
-                    x: idx * frameHeight,
-                    y: 0,
-                    width: frameHeight,
-                    height: frameHeight
-                )
-                guard let cropped = cgImage.cropping(to: cropRect) else {
-                    frames.removeAll()
-                    break
-                }
-                frames.append(
-                    NSImage(
-                        cgImage: cropped,
-                        size: NSSize(width: frameHeight, height: frameHeight)
-                    )
-                )
-            }
-            if frames.count == pixelSpriteFrameCount {
-                cache[stripName] = frames
-            }
-        }
-        return cache
-    }()
-
-    public static func bundledPixelSpriteFrames(named stripName: String) -> [NSImage]? {
-        pixelSpriteFramesCache[stripName]
-    }
-
-    private static func resolvedPixelSpriteFrames(
-        for brand: AgentBrand,
-        isRecognizedKnownAgent: Bool = true,
-        isProcessing: Bool,
-        size: CGFloat,
-        style: AgentMascotPresentationStyle
-    ) -> [NSImage]? {
-        guard shouldUsePixelSprite(forSize: size, style: style) else {
-            return nil
-        }
-        let fallbackStrip = isProcessing ? "agent_pixel_base_work" : "agent_pixel_base_idle"
-        guard isRecognizedKnownAgent else {
-            return bundledPixelSpriteFrames(named: fallbackStrip)
-        }
-        return bundledPixelSpriteFrames(named: pixelSpriteStripName(for: brand, isProcessing: isProcessing))
-            ?? bundledPixelSpriteFrames(named: fallbackStrip)
-    }
-
-    // MARK: 品牌官方图像 / 3D 手办 / 矢量兜底
+    // MARK: 品牌官方图像 / 矢量兜底
 
     @ViewBuilder
     private var mark: some View {
-        let mascotName = isRecognizedKnownAgent
-            ? Self.canonicalMascotResourceName(for: brand)
-            : Self.fallbackMascotResourceName
-        if Self.shouldUseMascot(forSize: size),
-           let mascotImage = Self.bundledMascotImage(named: mascotName)
-            ?? Self.bundledMascotImage(named: Self.fallbackMascotResourceName) {
-            Image(nsImage: mascotImage)
-                .resizable()
-                .interpolation(.high)
-                .antialiased(true)
-                .aspectRatio(contentMode: .fit)
-        } else {
-            compactMark
-        }
+        compactMark
     }
 
     @ViewBuilder
     private var compactMark: some View {
         if !isRecognizedKnownAgent {
-            if let fallbackImage = Self.bundledMascotImage(named: Self.fallbackMascotResourceName) {
-                Image(nsImage: fallbackImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .antialiased(true)
-                    .aspectRatio(contentMode: .fit)
-            } else {
-                Image(systemName: "terminal")
-                    .font(.system(size: max(10, size * 0.68), weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.68))
-            }
+            Image(systemName: "terminal")
+                .font(.system(size: max(10, size * 0.68), weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.68))
         } else {
             switch brand {
         case .pi:
@@ -1226,31 +977,6 @@ public struct AgentLogoView: View {
 
     // MARK: 底座接地微影（零发光盘 / 零 blur）
 
-    private func mascotEnergyBase(pose: LogoPose) -> some View {
-        let airborne = min(max(pose.airborne, 0), 1)
-        let shadowWidth = max(1, size * 0.54)
-        let shadowHeight = max(1, size * 0.11)
-        let shadowScale = 1.0 - 0.22 * airborne
-        let shadowOpacity = 1.0 - 0.35 * Double(airborne)
-
-        return Ellipse()
-            .fill(
-                RadialGradient(
-                    colors: [
-                        Color.black.opacity(0.32),
-                        Color.black.opacity(0.10),
-                        Color.clear,
-                    ],
-                    center: .center,
-                    startRadius: 0,
-                    endRadius: shadowWidth * 0.5
-                )
-            )
-            .frame(width: shadowWidth, height: shadowHeight)
-            .scaleEffect(x: shadowScale, y: 1.0 - 0.12 * airborne)
-            .opacity(shadowOpacity)
-    }
-
     private func groundShadow(pose: LogoPose) -> some View {
         let airborne = min(max(pose.airborne, 0), 1)
         let baseWidth = max(1, size * 0.60)
@@ -1290,7 +1016,7 @@ public struct AgentLogoView: View {
     }
 
     /// 相位 → 姿态。
-    /// - 3D 手办（size >= 20）：严格刚体零形变（`scaleX/Y = 1`），保留 >= 3.8pt 充足行程与克制微倾
+    /// - 大尺寸标识（size >= 20）：严格刚体零形变（`scaleX/Y = 1`），保留 >= 3.8pt 充足行程与克制微倾
     ///   （`±4.5°..±6.5°`），全程 C∞ 平滑余弦律动，彻底杜绝小尺寸步进卡顿感；
     /// - 2D 矢量标（size < 20）：刚体平滑轻浮（>= 3.2pt 行程，零卡通压扁）。
     static func pose(forPhase phase: CGFloat, brand: AgentBrand, size: CGFloat) -> LogoPose {

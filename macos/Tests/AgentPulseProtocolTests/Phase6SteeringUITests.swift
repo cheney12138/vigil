@@ -611,6 +611,51 @@ final class Phase6SteeringUITests: XCTestCase {
         XCTAssertTrue(WaveCard.shouldShowJumpToHostButton(wave: interactiveWave, matchesExternalTaskBanner: true))
         XCTAssertTrue(WaveCard.shouldShowJumpToHostButton(wave: interactiveWave, matchesExternalTaskBanner: false))
 
+        // Standalone Multica issue without requirement strip must NOT pass banner context,
+        // so WaveCard keeps its own `↗` jump-to-board button.
+        let standaloneBanner = ExpandedDrawerView.resolvedSingleWaveBannerContext(
+            showsExternalTaskStrip: false,
+            activeIssueNode: nil,
+            showMultiItemContextHeader: false,
+            primaryWaves: [headlessWave],
+            remoteNodes: [],
+            requirement: issue
+        )
+        XCTAssertNil(standaloneBanner.identifier)
+        XCTAssertNil(standaloneBanner.title)
+        let standaloneMatchesBanner = WaveCard.matchesExternalTaskBanner(
+            task: headlessWave.externalTask,
+            bannerIdentifier: standaloneBanner.identifier,
+            bannerTitle: standaloneBanner.title
+        )
+        XCTAssertFalse(standaloneMatchesBanner)
+        XCTAssertTrue(
+            WaveCard.shouldShowJumpToHostButton(
+                wave: headlessWave,
+                matchesExternalTaskBanner: standaloneMatchesBanner,
+                hasExternalTaskBanner: false
+            )
+        )
+
+        // When requirement strip IS visible, matching single wave suppresses duplicate `↗` button.
+        let stripVisibleBanner = ExpandedDrawerView.resolvedSingleWaveBannerContext(
+            showsExternalTaskStrip: true,
+            activeIssueNode: nil,
+            showMultiItemContextHeader: false,
+            primaryWaves: [headlessWave],
+            remoteNodes: [],
+            requirement: issue
+        )
+        XCTAssertEqual(stripVisibleBanner.identifier, "VIG-42")
+        XCTAssertEqual(stripVisibleBanner.title, "修复灵动岛重复编号与标题")
+        XCTAssertFalse(
+            WaveCard.shouldShowJumpToHostButton(
+                wave: headlessWave,
+                matchesExternalTaskBanner: true,
+                hasExternalTaskBanner: true
+            )
+        )
+
         // shouldShowMulticaIdentifierBadge: hides duplicate identifier (case-insensitive)
         XCTAssertFalse(WaveCard.shouldShowExternalTaskIdentifierBadge(task: issue, bannerIdentifier: "vig-42 "))
         XCTAssertTrue(WaveCard.shouldShowExternalTaskIdentifierBadge(task: issue, bannerIdentifier: "VIG-10"))

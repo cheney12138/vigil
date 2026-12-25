@@ -318,7 +318,11 @@ final class SettingsNavigationModel {
     }
 
     func selectIslandScreenSubtab(_ subtab: IslandScreenSubtab) {
+        let changed = islandScreenSubtab != subtab
         islandScreenSubtab = subtab
+        if changed {
+            requestScroll(to: "settingsTopAnchor")
+        }
     }
 
     func selectDataSourcesSubtab(_ subtab: DataSourcesSubtab) {
@@ -1190,6 +1194,23 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
             : (max(0, docHeight - clipHeight) - clampedTop)
     }
 
+    /// 关闭 macOS 26（Tahoe）在 `.fullSizeContentView` + 透明标题栏下自动挂入的 `NSScrollPocket`
+    /// （内含 5× `CABackdropLayer` + 2× `CAPortalLayer` 实时模糊门户层），彻底消除含输入框/深色卡片页的滚动掉帧。
+    /// 通过运行时 `responds(to:)` 动态探测，macOS 14/15 自动无害跳过，零 SDK 版本耦合。
+    @MainActor
+    static func disableMacOS26ScrollPocketIfPresent(on scrollView: NSScrollView) {
+        typealias EdgeMaskSetter = @convention(c) (AnyObject, Selector, UInt) -> Void
+        let selectors = [
+            NSSelectorFromString("setAllowedPocketEdges:"),
+            NSSelectorFromString("setAlwaysShownPocketEdges:"),
+        ]
+        for selector in selectors where scrollView.responds(to: selector) {
+            let imp = scrollView.method(for: selector)
+            let setter = unsafeBitCast(imp, to: EdgeMaskSetter.self)
+            setter(scrollView, selector, 0)
+        }
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator(initialProgrammaticScrollNonce: programmaticScrollNonce)
     }
@@ -1276,6 +1297,12 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
             observedScrollView = scrollView
             observedClipView = clipView
             observedDocumentView = documentView
+
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    SettingsScrollViewTopStabilizer.disableMacOS26ScrollPocketIfPresent(on: scrollView)
+                }
+            }
 
             clipView.postsBoundsChangedNotifications = true
             documentView.postsFrameChangedNotifications = true
@@ -1827,6 +1854,20 @@ struct IslandScreenSettingsTab: View {
                 VigilSettingsDivider()
 
                 VigilSettingsRow(
+                    title: "边缘磁吸停靠",
+                    description: "拖动靠近屏幕边缘触发电磁感应吸附；贴左、右侧壁时自动半收为极细磁条，鼠标掠过滑出"
+                ) {
+                    VigilAnimatedToggle(
+                        isOn: store.floatingWindowMagneticSnapEnabled,
+                        accessibilityTitle: "边缘磁吸停靠"
+                    ) { enabled in
+                        store.setFloatingWindowMagneticSnapEnabled(enabled)
+                    }
+                }
+
+                VigilSettingsDivider()
+
+                VigilSettingsRow(
                     title: "窗口位置",
                     description: "按显示器自动记忆停靠位置，拔插外接屏自动归位"
                 ) {
@@ -1894,7 +1935,7 @@ struct IslandScreenSettingsTab: View {
                 }
             } else {
                 VigilSettingsRow(
-                    title: "静默长条展开手势",
+                    title: "展开 / 收起方式",
                     description: store.floatingBarExpandGesture.summary
                 ) {
                     VigilSegmentedPicker(
@@ -1905,20 +1946,51 @@ struct IslandScreenSettingsTab: View {
                     ) { gesture in
                         store.setFloatingBarExpandGesture(gesture)
                     }
-                    .accessibilityLabel("静默长条展开手势")
+                    .accessibilityLabel("展开 / 收起方式")
                 }
 
                 VigilSettingsDivider()
 
-                VigilSettingsRow(
-                    title: "点击外部自动收起为长条",
-                    description: "关闭后常驻屏幕适合余光盯盘；开启后点回 IDE 自动卷收"
-                ) {
-                    VigilAnimatedToggle(
-                        isOn: store.floatingWindowAutoShadeOnClickOutside,
-                        accessibilityTitle: "点击外部自动收起为长条"
-                    ) { enabled in
-                        store.setFloatingWindowAutoShadeOnClickOutside(enabled)
+                if store.floatingBarExpandGesture == .hover {
+                    VigilSettingsRow(
+                        title: "悬停展开延迟",
+                        description: "与灵动岛共享灵敏度；防误触模式可避免光标掠过时意外展开"
+                    ) {
+                        VigilSegmentedPicker(
+                            options: HoverDelayPreset.allCases,
+                            selection: store.hoverExpandDelayPreset,
+                            titleForOption: \.title,
+                            expands: false
+                        ) { preset in
+                            store.setHoverExpandDelayPreset(preset)
+                        }
+                        .accessibilityLabel("悬停展开延迟")
+                    }
+
+                    VigilSettingsDivider()
+
+                    VigilSettingsRow(
+                        title: "常驻钉住面板",
+                        description: "展开后移开光标不自动收起，适合副屏持续监看"
+                    ) {
+                        VigilAnimatedToggle(
+                            isOn: store.isPinned,
+                            accessibilityTitle: "常驻钉住面板"
+                        ) { pinned in
+                            store.setPinned(pinned, showFeedbackToast: false)
+                        }
+                    }
+                } else {
+                    VigilSettingsRow(
+                        title: "点击外部自动收起为长条",
+                        description: "关闭后常驻屏幕适合余光盯盘；开启后点回 IDE 自动卷收"
+                    ) {
+                        VigilAnimatedToggle(
+                            isOn: store.floatingWindowAutoShadeOnClickOutside,
+                            accessibilityTitle: "点击外部自动收起为长条"
+                        ) { enabled in
+                            store.setFloatingWindowAutoShadeOnClickOutside(enabled)
+                        }
                     }
                 }
             }
@@ -2155,20 +2227,7 @@ struct IslandScreenSettingsTab: View {
 
             VigilSettingsDivider()
 
-            VigilSettingsRow(title: "清理已完成任务 Tab") {
-                VigilActionButton(
-                    title: store.hasClearableCompletedWorkspaces
-                        ? "清理 \(store.clearableCompletedWorkspaceCount) 个已完成"
-                        : "暂无可清理项",
-                    icon: "eraser",
-                    tone: .neutral
-                ) {
-                    store.clearCompletedWorkspaces()
-                }
-                .disabled(!store.hasClearableCompletedWorkspaces)
-                .opacity(store.hasClearableCompletedWorkspaces ? 1.0 : 0.45)
-            }
-            .monospacedDigit()
+            ClearCompletedWorkspacesSettingsRow(store: store)
 
             VigilSettingsDivider()
 
@@ -2215,6 +2274,58 @@ struct IslandScreenSettingsTab: View {
                 }
             }
         }
+
+        VigilSettingsSection("光学眼眸外观") {
+            VigilSettingsStackedRow(title: "光学渲染引擎") {
+                VigilSegmentedPicker(
+                    options: OpticalEyeRenderEngine.allCases,
+                    selection: store.opticalEyeRenderEngine,
+                    titleForOption: \.title
+                ) { engine in
+                    store.setOpticalEyeRenderEngine(engine)
+                }
+                .accessibilityLabel("光学渲染引擎")
+            } footer: {
+                Text(store.opticalEyeRenderEngine.summary)
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineSpacing(3)
+                    .padding(.top, 2)
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "视线跟随",
+                description: "仅展开或悬停时 60–120Hz 跟手，收起态零全局鼠标监听"
+            ) {
+                VigilAnimatedToggle(
+                    isOn: store.opticalEyesGazeEnabled,
+                    accessibilityTitle: "视线跟随"
+                ) { enabled in
+                    store.setOpticalEyesGazeEnabled(enabled)
+                }
+            }
+
+            VigilSettingsDivider()
+
+            VigilSettingsStackedRow(title: "通用兜底原型") {
+                VigilSegmentedPicker(
+                    options: OpticalEyeFallbackArchetype.allCases,
+                    selection: store.opticalEyeFallbackArchetype,
+                    titleForOption: \.title
+                ) { archetype in
+                    store.setOpticalEyeFallbackArchetype(archetype)
+                }
+                .accessibilityLabel("通用兜底原型")
+            } footer: {
+                Text("用于未来 OTLP / 未知 Agent 接入：\(store.opticalEyeFallbackArchetype.summary)")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .lineSpacing(3)
+                    .padding(.top, 2)
+            }
+        }
     }
 
     private func triggerPreview() {
@@ -2226,6 +2337,28 @@ struct IslandScreenSettingsTab: View {
             guard !Task.isCancelled else { return }
             showPreviewToast = false
         }
+    }
+}
+
+/// 隔离 `store.workspaces` 高频观测，避免运行中任务心跳触发整个 `IslandScreenSettingsTab` 重绘。
+private struct ClearCompletedWorkspacesSettingsRow: View {
+    let store: PulseStore
+
+    var body: some View {
+        VigilSettingsRow(title: "清理已完成任务 Tab") {
+            VigilActionButton(
+                title: store.hasClearableCompletedWorkspaces
+                    ? "清理 \(store.clearableCompletedWorkspaceCount) 个已完成"
+                    : "暂无可清理项",
+                icon: "eraser",
+                tone: .neutral
+            ) {
+                store.clearCompletedWorkspaces()
+            }
+            .disabled(!store.hasClearableCompletedWorkspaces)
+            .opacity(store.hasClearableCompletedWorkspaces ? 1.0 : 0.45)
+        }
+        .monospacedDigit()
     }
 }
 
@@ -3024,195 +3157,31 @@ private struct RemoteNotifySettingsSection: View {
             topPadding: 10,
             defaultExpanded: true
         ) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("启用钉钉互动审批卡片")
-                            .font(VigilSettingsTypography.rowTitle)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        Text("零公网端口，支持在手机钉钉执行单次「允许本次 / 拒绝 / 紧急刹车」。")
-                            .font(VigilSettingsTypography.body)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    HStack(spacing: 8) {
-                        if !stream.targetUserIds.isEmpty {
-                            VigilSoftTag(title: "已绑 \(stream.targetUserIds.count) 人", tint: PulsePalette.emerald)
-                                .monospacedDigit()
-                        }
-                        VigilAnimatedToggle(
-                            isOn: stream.enabled,
-                            accessibilityTitle: "启用钉钉互动审批卡片"
-                        ) { next in
-                            updateDingtalkStream { $0.enabled = next }
-                        }
-                    }
+            DingtalkStreamCredentialFieldsView(
+                streamEnabled: stream.enabled,
+                targetUserCount: stream.targetUserIds.count,
+                allowHighRiskRemoteAllow: stream.allowHighRiskRemoteAllow,
+                tokenTtlSec: normalizedOption(stream.tokenTtlSec, in: Self.dingtalkTokenTtlOptions, fallback: 120),
+                tokenTtlOptions: Self.dingtalkTokenTtlOptions,
+                notifyActionBusy: store.notifyActionBusy,
+                revealSecret: $revealDingtalkStreamSecret,
+                clientId: clientIdBinding,
+                clientSecret: clientSecretBinding,
+                cardTemplateId: cardTemplateIdBinding,
+                targetUserIdsText: targetUserIdsBinding,
+                onToggleEnabled: { next in
+                    updateDingtalkStream { $0.enabled = next }
+                },
+                onToggleAllowHighRisk: { allowHighRisk in
+                    updateDingtalkStream { $0.allowHighRiskRemoteAllow = allowHighRisk }
+                },
+                onSelectTokenTtl: { ttl in
+                    updateDingtalkStream { $0.tokenTtlSec = ttl }
+                },
+                onSendTestCard: {
+                    triggerTestNotification(channelId: "dingtalk_stream")
                 }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    channelFieldRow(label: "Client ID (AppKey)", labelWidth: 116) {
-                        TextField("dingxxxxxxxxxxxx 或 ${DINGTALK_CLIENT_ID}", text: clientIdBinding)
-                            .textFieldStyle(.plain)
-                            .font(VigilSettingsTypography.bodyCode)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .vigilInputSurface()
-                    }
-
-                    channelFieldRow(label: "Client Secret", labelWidth: 116) {
-                        HStack(spacing: 6) {
-                            Group {
-                                if revealDingtalkStreamSecret {
-                                    TextField("支持 ${ENV_VAR}，已保存密钥以脱敏形式展示", text: clientSecretBinding)
-                                } else {
-                                    SecureField("支持 ${ENV_VAR}，已保存密钥以脱敏形式展示", text: clientSecretBinding)
-                                }
-                            }
-                            .textFieldStyle(.plain)
-                            .font(VigilSettingsTypography.bodyCode)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .vigilInputSurface()
-
-                            Button {
-                                revealDingtalkStreamSecret.toggle()
-                            } label: {
-                                Image(systemName: revealDingtalkStreamSecret ? "eye.slash" : "eye")
-                                    .font(VigilSettingsTypography.control)
-                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                    .frame(width: 14, height: 15)
-                                    .vigilInputSurface()
-                            }
-                            .buttonStyle(.plain)
-                            .focusable(false)
-                            .focusEffectDisabled()
-                        }
-                    }
-
-                    channelFieldRow(label: "卡片模板 ID", labelWidth: 116) {
-                        TextField("xxxxxxxx.schema", text: cardTemplateIdBinding)
-                            .textFieldStyle(.plain)
-                            .font(VigilSettingsTypography.bodyCode)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .vigilInputSurface()
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        channelFieldRow(label: "接收用户 Staff ID", labelWidth: 116) {
-                            TextField("例如：manager01, user02（逗号分隔）", text: targetUserIdsBinding)
-                                .textFieldStyle(.plain)
-                                .font(VigilSettingsTypography.bodyCode)
-                                .foregroundStyle(VigilSettingsTheme.rowTitle)
-                                .vigilInputSurface()
-                        }
-
-                        Text("开启并保存后，直接在手机钉钉给 Vigil 机器人发一句「绑定」即可自动填入，无需手抄。")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.leading, 126)
-                    }
-
-                    Divider()
-                        .overlay(VigilSettingsTheme.rowDivider)
-
-                    HStack(alignment: .center, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("高危不可逆操作仅允许远程拒绝（推荐）")
-                                .font(VigilSettingsTypography.controlStrong)
-                                .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            Text("开启时，删除、强推等高危动作在手机钉钉仅显示「拒绝 / 紧急刹车」，禁止远程放行。")
-                                .font(VigilSettingsTypography.caption)
-                                .foregroundStyle(VigilSettingsTheme.metaText)
-                                .lineSpacing(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        VigilAnimatedToggle(
-                            isOn: !stream.allowHighRiskRemoteAllow,
-                            accessibilityTitle: "高危不可逆操作仅允许远程拒绝（推荐）"
-                        ) { rejectOnly in
-                            updateDingtalkStream { $0.allowHighRiskRemoteAllow = !rejectOnly }
-                        }
-                    }
-
-                    if stream.allowHighRiskRemoteAllow {
-                        HStack(alignment: .top, spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(VigilSettingsTypography.captionStrong)
-                                .foregroundStyle(PulsePalette.amber)
-                                .padding(.top, 1)
-                            Text("风控提示：当前已允许在手机钉钉远程放行高危不可逆操作（仍严禁触发「始终允许」）。请确认仅向受信任的 Staff ID 推送卡片。")
-                                .font(VigilSettingsTypography.caption)
-                                .foregroundStyle(PulsePalette.amber.opacity(0.95))
-                                .lineSpacing(3)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                .fill(PulsePalette.amber.opacity(0.10))
-                        )
-                    }
-
-                    HStack(alignment: .center, spacing: 10) {
-                        Text("卡片审批有效期")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .frame(width: 116, alignment: .leading)
-
-                        VigilSegmentedPicker(
-                            options: Self.dingtalkTokenTtlOptions,
-                            selection: normalizedOption(stream.tokenTtlSec, in: Self.dingtalkTokenTtlOptions, fallback: 120),
-                            titleForOption: { "\($0)s" },
-                            expands: false
-                        ) { ttl in
-                            updateDingtalkStream { $0.tokenTtlSec = ttl }
-                        }
-
-                        Spacer(minLength: 8)
-
-                        VigilActionButton(
-                            title: "发送互动测试卡片",
-                            icon: "paperplane",
-                            tone: .neutral,
-                            compact: true
-                        ) {
-                            triggerTestNotification(channelId: "dingtalk_stream")
-                        }
-                        .disabled(store.notifyActionBusy)
-                        .opacity(store.notifyActionBusy ? 0.55 : 1.0)
-                    }
-                }
-                .padding(12)
-                .background(
-                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
-                        .fill(VigilSettingsTheme.insetSurface)
-                )
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-        }
-    }
-
-    private func channelFieldRow<Field: View>(
-        label: String,
-        labelWidth: CGFloat = 96,
-        @ViewBuilder field: () -> Field
-    ) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            Text(label)
-                .font(VigilSettingsTypography.captionMedium)
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .lineLimit(1)
-                .frame(width: labelWidth, alignment: .leading)
-            field()
+            )
         }
     }
 
@@ -3327,6 +3296,274 @@ private struct RemoteNotifySettingsSection: View {
         case "macos_local": return "macOS 本地"
         case "dingtalk_stream": return "钉钉互动卡片"
         default: return kind
+        }
+    }
+}
+
+/// 隔离钉钉互动卡片凭证表单叶视图：
+/// 1. 避免单个输入框失焦/键入触发外层 `RemoteNotifySettingsSection` 整块重绘；
+/// 2. 所有技术令牌字段关闭自动纠错与系统 AutoFill 启发式扫描；
+/// 3. `Client Secret` 浏览/滚动态使用零 AppKit 安全层开销的纯 SwiftUI 脱敏态占位，点击编辑时再按需挂载 `SecureField`。
+private struct DingtalkStreamCredentialFieldsView: View {
+    let streamEnabled: Bool
+    let targetUserCount: Int
+    let allowHighRiskRemoteAllow: Bool
+    let tokenTtlSec: Int
+    let tokenTtlOptions: [Int]
+    let notifyActionBusy: Bool
+    @Binding var revealSecret: Bool
+    @Binding var clientId: String
+    @Binding var clientSecret: String
+    @Binding var cardTemplateId: String
+    @Binding var targetUserIdsText: String
+    let onToggleEnabled: (Bool) -> Void
+    let onToggleAllowHighRisk: (Bool) -> Void
+    let onSelectTokenTtl: (Int) -> Void
+    let onSendTestCard: () -> Void
+
+    @State private var isEditingSecret = false
+    @FocusState private var isSecretFocused: Bool
+
+    private static let secretPlaceholder = "支持 ${ENV_VAR}，已保存密钥以脱敏形式展示"
+
+    private var maskedSecretPreview: String {
+        let count = clientSecret.count
+        if count == 0 { return "" }
+        return String(repeating: "•", count: min(max(count, 6), 12))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("启用钉钉互动审批卡片")
+                        .font(VigilSettingsTypography.rowTitle)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    Text("零公网端口，支持在手机钉钉执行单次「允许本次 / 拒绝 / 紧急刹车」。")
+                        .font(VigilSettingsTypography.body)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 8) {
+                    if targetUserCount > 0 {
+                        VigilSoftTag(title: "已绑 \(targetUserCount) 人", tint: PulsePalette.emerald)
+                            .monospacedDigit()
+                    }
+                    VigilAnimatedToggle(
+                        isOn: streamEnabled,
+                        accessibilityTitle: "启用钉钉互动审批卡片"
+                    ) { next in
+                        onToggleEnabled(next)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                fieldRow(label: "Client ID (AppKey)", labelWidth: 116) {
+                    TextField("dingxxxxxxxxxxxx 或 ${DINGTALK_CLIENT_ID}", text: $clientId)
+                        .textFieldStyle(.plain)
+                        .textContentType(nil)
+                        .autocorrectionDisabled(true)
+                        .font(VigilSettingsTypography.bodyCode)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .vigilInputSurface()
+                }
+
+                fieldRow(label: "Client Secret", labelWidth: 116) {
+                    HStack(spacing: 6) {
+                        Group {
+                            if revealSecret {
+                                TextField(Self.secretPlaceholder, text: $clientSecret)
+                                    .textFieldStyle(.plain)
+                                    .textContentType(nil)
+                                    .autocorrectionDisabled(true)
+                                    .focused($isSecretFocused)
+                            } else if isEditingSecret {
+                                SecureField(Self.secretPlaceholder, text: $clientSecret)
+                                    .textFieldStyle(.plain)
+                                    .textContentType(nil)
+                                    .autocorrectionDisabled(true)
+                                    .focused($isSecretFocused)
+                            } else {
+                                HStack(spacing: 0) {
+                                    if maskedSecretPreview.isEmpty {
+                                        Text(Self.secretPlaceholder)
+                                            .foregroundStyle(VigilSettingsTheme.metaText)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    } else {
+                                        Text(maskedSecretPreview)
+                                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 15, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    isEditingSecret = true
+                                    DispatchQueue.main.async {
+                                        isSecretFocused = true
+                                    }
+                                }
+                            }
+                        }
+                        .font(VigilSettingsTypography.bodyCode)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .vigilInputSurface(isFocused: isSecretFocused)
+
+                        Button {
+                            revealSecret.toggle()
+                            if revealSecret {
+                                isEditingSecret = false
+                            }
+                        } label: {
+                            Image(systemName: revealSecret ? "eye.slash" : "eye")
+                                .font(VigilSettingsTypography.control)
+                                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                .frame(width: 14, height: 15)
+                                .vigilInputSurface()
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                    }
+                    .onChange(of: isSecretFocused) { _, focused in
+                        if !focused && isEditingSecret {
+                            isEditingSecret = false
+                        }
+                    }
+                }
+
+                fieldRow(label: "卡片模板 ID", labelWidth: 116) {
+                    TextField("xxxxxxxx.schema", text: $cardTemplateId)
+                        .textFieldStyle(.plain)
+                        .textContentType(nil)
+                        .autocorrectionDisabled(true)
+                        .font(VigilSettingsTypography.bodyCode)
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .vigilInputSurface()
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    fieldRow(label: "接收用户 Staff ID", labelWidth: 116) {
+                        TextField("例如：manager01, user02（逗号分隔）", text: $targetUserIdsText)
+                            .textFieldStyle(.plain)
+                            .textContentType(nil)
+                            .autocorrectionDisabled(true)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .vigilInputSurface()
+                    }
+
+                    Text("开启并保存后，直接在手机钉钉给 Vigil 机器人发一句「绑定」即可自动填入，无需手抄。")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 126)
+                }
+
+                Divider()
+                    .overlay(VigilSettingsTheme.rowDivider)
+
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("高危不可逆操作仅允许远程拒绝（推荐）")
+                            .font(VigilSettingsTypography.controlStrong)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        Text("开启时，删除、强推等高危动作在手机钉钉仅显示「拒绝 / 紧急刹车」，禁止远程放行。")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    VigilAnimatedToggle(
+                        isOn: !allowHighRiskRemoteAllow,
+                        accessibilityTitle: "高危不可逆操作仅允许远程拒绝（推荐）"
+                    ) { rejectOnly in
+                        onToggleAllowHighRisk(!rejectOnly)
+                    }
+                }
+
+                if allowHighRiskRemoteAllow {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(VigilSettingsTypography.captionStrong)
+                            .foregroundStyle(PulsePalette.amber)
+                            .padding(.top, 1)
+                        Text("风控提示：当前已允许在手机钉钉远程放行高危不可逆操作（仍严禁触发「始终允许」）。请确认仅向受信任的 Staff ID 推送卡片。")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(PulsePalette.amber.opacity(0.95))
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                            .fill(PulsePalette.amber.opacity(0.10))
+                    )
+                }
+
+                HStack(alignment: .center, spacing: 10) {
+                    Text("卡片审批有效期")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .frame(width: 116, alignment: .leading)
+
+                    VigilSegmentedPicker(
+                        options: tokenTtlOptions,
+                        selection: tokenTtlSec,
+                        titleForOption: { "\($0)s" },
+                        expands: false
+                    ) { ttl in
+                        onSelectTokenTtl(ttl)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    VigilActionButton(
+                        title: "发送互动测试卡片",
+                        icon: "paperplane",
+                        tone: .neutral,
+                        compact: true
+                    ) {
+                        onSendTestCard()
+                    }
+                    .disabled(notifyActionBusy)
+                    .opacity(notifyActionBusy ? 0.55 : 1.0)
+                }
+            }
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.insetSurface)
+            )
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func fieldRow<Field: View>(
+        label: String,
+        labelWidth: CGFloat = 96,
+        @ViewBuilder field: () -> Field
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(label)
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .lineLimit(1)
+                .frame(width: labelWidth, alignment: .leading)
+            field()
         }
     }
 }
@@ -3912,6 +4149,32 @@ private struct AgentFleetSectionView: View {
     @State private var copiedDiagnosticSourceId: String?
     @State private var diagnosticCopyResetTask: Task<Void, Never>?
     @State private var confirmingUninstallHookToolId: String?
+    @State private var stageGazeTracker = OpticalEyesGazeTracker()
+    @State private var previewEmotion: OpticalEyeEmotion = .working
+
+    private static let previewEmotions: [OpticalEyeEmotion] = [
+        .idle,
+        .working,
+        .waiting,
+        .alert,
+        .suspicious,
+        .verified,
+        .happy,
+        .sleep,
+    ]
+
+    private static func previewLabel(for emotion: OpticalEyeEmotion) -> String {
+        switch emotion {
+        case .idle: return "值守"
+        case .working: return "执行"
+        case .waiting: return "待批"
+        case .alert: return "急刹"
+        case .suspicious: return "抓作弊"
+        case .verified: return "验真"
+        case .happy: return "开心"
+        case .sleep: return "休眠"
+        }
+    }
 
     var body: some View {
         let sources = orderedAgentSources
@@ -4110,7 +4373,7 @@ private struct AgentFleetSectionView: View {
         return ("未安装", VigilSettingsTheme.metaText)
     }
 
-    // MARK: - 顶部全员用量总览条 + 一体式工具清单与玉守单尊展台
+    // MARK: - 顶部全员用量总览条 + 一体式工具清单与光学眼眸展台
 
     private struct ResolvedAgentUsage {
         let trackedSessions: Int
@@ -4266,7 +4529,7 @@ private struct AgentFleetSectionView: View {
         }
     }
 
-    // MARK: - 一体式工具清单与单尊 3D 玉守展台（Master-Detail Workbench）
+    // MARK: - 一体式工具清单与光学眼眸展台（Master-Detail Workbench）
 
     private func agentFleetWorkbench(
         allSources: [AgentSourceStatus],
@@ -4324,7 +4587,7 @@ private struct AgentFleetSectionView: View {
             }
             .frame(minWidth: 160, maxWidth: .infinity, alignment: .topLeading)
 
-            // 右栏：整页唯一高光主角 — 120pt 3D「玉守」白玉展台 + 精准详情操作区
+            // 右栏：OLED 光学镜面展台 + 精准详情操作区
             if let selectedSource {
                 let selectedUsage = usageBySourceId[selectedSource.id]
                     ?? resolvedUsage(for: selectedSource, groupedUsageByBrand: groupedUsageByBrand)
@@ -4615,10 +4878,10 @@ private struct AgentFleetSectionView: View {
         )
 
         return VStack(alignment: .leading, spacing: 0) {
-            // 顶部纯净单尊 3D「玉守」白玉展台（静谧陈列零 60 FPS TimelineView，保障整页 120Hz 顺滑滚动）
+            // 顶部深邃 OLED 光学镜面展台（支持视线跟随与 7 态物理眼睑实时预览）
             inspectorShowcaseStage(source: source)
-            .frame(maxWidth: .infinity)
-            .frame(height: 144)
+                .frame(maxWidth: .infinity)
+                .frame(height: 176)
 
             // 下半区：克制仪器铭牌 + 对齐指标 + 统一控制行
             VStack(alignment: .leading, spacing: 10) {
@@ -4783,70 +5046,116 @@ private struct AgentFleetSectionView: View {
             topTrailingRadius: VigilSettingsRadius.card,
             style: .continuous
         )
+        let specimen = OpticalEyeSpecimen.resolve(
+            agentType: source.id,
+            fallback: store.opticalEyeFallbackArchetype
+        )
 
         return ZStack {
-            // 极克制的无色中性暗场纵深：上端略深自然过渡到底板，仅塑形右上角避免外层大面积 clipShape 遮罩
+            // 纯深邃 OLED 光学镜面底板（零光晕、零模糊）
             stageTopShape
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color(agentPulseHex: 0x11151F),
-                            VigilSettingsTheme.groupBackground,
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
+                .fill(Color.black)
 
-            // 极轻中性展馆顶光（纯白低透明，绝不掺色污染白玉通透感）
-            stageTopShape
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color.white.opacity(0.055),
-                            Color.white.opacity(0.015),
-                            Color.clear,
-                        ],
-                        center: UnitPoint(x: 0.5, y: 0.34),
-                        startRadius: 8,
-                        endRadius: 108
-                    )
-                )
-                .allowsHitTesting(false)
-
-            // 单层贴地柔和阴影，赋予 3D 白玉手办真实案头重量感（无彩色底座光斑、无 .blur）
             VStack(spacing: 0) {
-                Spacer(minLength: 0)
-                Ellipse()
-                    .fill(
-                        RadialGradient(
-                            colors: [
-                                Color.black.opacity(0.42),
-                                Color.black.opacity(0.14),
-                                Color.clear,
-                            ],
-                            center: .center,
-                            startRadius: 4,
-                            endRadius: 42
-                        )
-                    )
-                    .frame(width: 80, height: 11)
-                    .padding(.bottom, 10)
-            }
-            .allowsHitTesting(false)
+                // 顶部右侧：光学渲染引擎紧凑切换条
+                HStack(alignment: .center, spacing: 8) {
+                    Text(specimen.displayName)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.42))
+                        .lineLimit(1)
 
-            // 整页唯一高光主角：120pt 静态 3D「玉守」白玉手办（设置展台静置陈列，不启 60 FPS TimelineView 抢占滚动帧预算）
-            AgentLogoView(
-                agentType: source.id,
-                isProcessing: false,
-                size: 120,
-                isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime,
-                presentationStyle: .showcase3D
-            )
-            .help("玉守 3D 展示手办（灵动岛常态为 64×64 双态像素循环动画）")
-            .padding(.top, 12)
-            .padding(.bottom, 12)
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 2) {
+                        stageEnginePill(title: "扫描线", engine: .scanline)
+                        stageEnginePill(title: "点阵", engine: .dotMatrix)
+                    }
+                    .padding(2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+
+                Spacer(minLength: 4)
+
+                OpticalEyesView(
+                    specimen: specimen,
+                    emotion: previewEmotion,
+                    engine: store.opticalEyeRenderEngine,
+                    width: 168,
+                    height: 96,
+                    isVisible: settingsWindowVisible && navigation.selectedTab == .toolsAndRuntime,
+                    gazeEnabled: store.opticalEyesGazeEnabled
+                )
+                .help(specimen.summary)
+
+                Spacer(minLength: 4)
+
+                // 底部：7 态物理眼睑实时预览胶囊行
+                HStack(spacing: 3) {
+                    ForEach(Self.previewEmotions) { emotion in
+                        let isSelected = previewEmotion == emotion
+                        Button {
+                            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
+                                previewEmotion = emotion
+                            }
+                        } label: {
+                            Text(Self.previewLabel(for: emotion))
+                                .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(
+                                    isSelected
+                                        ? Color.black.opacity(0.92)
+                                        : Color.white.opacity(0.56)
+                                )
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(isSelected ? Color.white.opacity(0.92) : Color.white.opacity(0.07))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .accessibilityLabel("预览\(Self.previewLabel(for: emotion))情绪")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 10)
+            }
         }
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 1)
+        }
+        .opticalEyesGazeScope(tracker: stageGazeTracker, enabled: store.opticalEyesGazeEnabled)
+    }
+
+    private func stageEnginePill(title: String, engine: OpticalEyeRenderEngine) -> some View {
+        let isSelected = store.opticalEyeRenderEngine == engine
+        return Button {
+            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
+                store.setOpticalEyeRenderEngine(engine)
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? Color.white.opacity(0.95) : Color.white.opacity(0.5))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .fill(isSelected ? Color.white.opacity(0.18) : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .accessibilityLabel("切换为\(engine.title)")
     }
 
     private func inspectorMetricRow(
@@ -5303,6 +5612,9 @@ struct ContextPolicySectionView: View {
                 VigilSettingsDivider()
                 observeOnlyFooterRow(sourceIds: [])
             }
+
+            VigilSettingsDivider()
+            AutoCompactAuditSubsection(store: store)
         }
         .onAppear {
             if store.contextPolicy == nil && store.isConnected && !store.isContextPolicyLoading {
@@ -5971,6 +6283,648 @@ private struct ContextPolicyThresholdBar: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: 6)
+    }
+}
+
+// MARK: - 无头自动整理记录（Auto Compact Audit）
+
+private enum AutoCompactAuditFilter: String, CaseIterable, Hashable {
+    case all
+    case succeeded
+    case failureOrTimeout
+    case skipped
+
+    var title: String {
+        switch self {
+        case .all: return "全部"
+        case .succeeded: return "成功"
+        case .failureOrTimeout: return "失败·超时"
+        case .skipped: return "跳过"
+        }
+    }
+
+    func matches(_ record: AutoCompactAuditRecord) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .succeeded:
+            return record.outcome == .succeeded
+        case .failureOrTimeout:
+            return record.outcome.isFailureOrTimeout
+        case .skipped:
+            return record.outcome == .skipped
+        }
+    }
+}
+
+struct AutoCompactAuditSubsection: View {
+    let store: PulseStore
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isExpanded = false
+    @State private var isChevronHovered = false
+    @State private var selectedFilter: AutoCompactAuditFilter = .all
+    @State private var isConfirmingClear = false
+    @State private var confirmResetTask: Task<Void, Never>?
+
+    private static let windowOptions: [Int] = [7, 14, 30]
+    private static let maxDisplayedRecords = 20
+
+    private var snapshot: AutoCompactAuditSnapshot? {
+        store.autoCompactAudit
+    }
+
+    private var activeWindowDays: Int {
+        if let days = snapshot?.windowDays, days > 0 {
+            return days
+        }
+        return store.autoCompactAuditWindowDays > 0 ? store.autoCompactAuditWindowDays : 14
+    }
+
+    private var summary: AutoCompactAuditSummary {
+        snapshot?.summary ?? .empty(windowDays: activeWindowDays)
+    }
+
+    private var allRecords: [AutoCompactAuditRecord] {
+        snapshot?.records ?? []
+    }
+
+    private var filteredRecords: [AutoCompactAuditRecord] {
+        allRecords.filter { selectedFilter.matches($0) }
+    }
+
+    private var displayedRecords: [AutoCompactAuditRecord] {
+        Array(filteredRecords.prefix(Self.maxDisplayedRecords))
+    }
+
+    private var hasAnyData: Bool {
+        !allRecords.isEmpty || summary.totalTriggered > 0 || summary.skippedCount > 0
+    }
+
+    private var summaryDescription: String {
+        Self.summaryLine(
+            for: snapshot,
+            fallbackWindowDays: store.autoCompactAuditWindowDays,
+            isLoading: store.isAutoCompactAuditLoading
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerRow
+
+            VigilCollapsibleSubRow(isVisible: isExpanded) {
+                expandedContent
+            }
+        }
+        .onDisappear {
+            resetClearConfirmation()
+        }
+    }
+
+    private var headerRow: some View {
+        VigilSettingsRow(
+            title: "无头自动整理记录",
+            description: summaryDescription
+        ) {
+            HStack(spacing: 8) {
+                if summary.circuitBrokenCount > 0 {
+                    VigilSoftTag(
+                        title: "熔断 \(summary.circuitBrokenCount) 次",
+                        tint: PulsePalette.amber,
+                        fillOpacity: 0.14
+                    )
+                }
+
+                Text(summary.totalTriggered > 0 ? "\(summary.totalTriggered) 次" : "暂无")
+                    .font(VigilSettingsTypography.captionMedium)
+                    .monospacedDigit()
+                    .foregroundStyle(
+                        summary.totalTriggered > 0
+                            ? PulsePalette.emerald
+                            : VigilSettingsTheme.metaText
+                    )
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(
+                                summary.totalTriggered > 0
+                                    ? PulsePalette.emerald.opacity(0.14)
+                                    : Color.white.opacity(0.06)
+                            )
+                    )
+
+                Button {
+                    let willExpand = !isExpanded
+                    withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
+                        isExpanded = willExpand
+                        if !willExpand {
+                            resetClearConfirmation()
+                        }
+                    }
+                    if willExpand && store.autoCompactAudit == nil {
+                        store.refreshAutoCompactAudit()
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(
+                            isExpanded
+                                ? Color.white.opacity(isChevronHovered ? 0.90 : 0.66)
+                                : Color.white.opacity(isChevronHovered ? 0.96 : 0.78)
+                        )
+                        .frame(width: 24, height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(
+                                    Color.white.opacity(
+                                        isExpanded
+                                            ? (isChevronHovered ? 0.08 : 0.04)
+                                            : (isChevronHovered ? 0.12 : 0.065)
+                                    )
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(
+                                            Color.white.opacity(
+                                                isExpanded
+                                                    ? (isChevronHovered ? 0.15 : 0.07)
+                                                    : (isChevronHovered ? 0.20 : 0.10)
+                                            ),
+                                            lineWidth: 1
+                                        )
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .onHover { isChevronHovered = $0 }
+                .accessibilityLabel(isExpanded ? "收起无头自动整理记录" : "展开无头自动整理记录")
+            }
+        }
+    }
+
+    private var expandedContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            toolbarRow
+            kpiRow
+            filterPillsRow
+            recordsBody
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var toolbarRow: some View {
+        HStack(alignment: .center, spacing: 8) {
+            VigilSegmentedPicker(
+                options: Self.windowOptions,
+                selection: store.autoCompactAuditWindowDays,
+                titleForOption: { "\($0) 天" },
+                expands: false
+            ) { days in
+                guard days != store.autoCompactAuditWindowDays else { return }
+                store.refreshAutoCompactAudit(windowDays: days)
+            }
+            .accessibilityLabel("无头自动整理记录时间窗")
+
+            Spacer(minLength: 8)
+
+            VigilActionButton(
+                title: store.isAutoCompactAuditLoading ? "读取中…" : "刷新",
+                icon: "arrow.clockwise",
+                tone: .neutral,
+                compact: true
+            ) {
+                store.refreshAutoCompactAudit()
+            }
+            .disabled(store.isAutoCompactAuditLoading)
+            .opacity(store.isAutoCompactAuditLoading ? 0.6 : 1.0)
+            .focusable(false)
+            .focusEffectDisabled()
+
+            if hasAnyData {
+                Button {
+                    if isConfirmingClear {
+                        resetClearConfirmation()
+                        withAnimation(reduceMotion ? nil : VigilSettingsMotion.stateChange) {
+                            selectedFilter = .all
+                        }
+                        store.clearAutoCompactAudit()
+                    } else {
+                        armClearConfirmation()
+                    }
+                } label: {
+                    Text(isConfirmingClear ? "确认清空" : "清空记录")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(
+                            isConfirmingClear
+                                ? PulsePalette.amber
+                                : VigilSettingsTheme.rowDescription
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(
+                                    isConfirmingClear
+                                        ? PulsePalette.amber.opacity(0.14)
+                                        : Color.white.opacity(0.05)
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+            }
+        }
+    }
+
+    private var kpiRow: some View {
+        HStack(spacing: 8) {
+            kpiTile(title: "触发次数", value: "\(summary.totalTriggered)", tint: VigilSettingsTheme.rowTitle)
+            kpiTile(title: "成功率", value: Self.formatSuccessRate(summary), tint: PulsePalette.emerald)
+            kpiTile(
+                title: "累计省回",
+                value: summary.totalReclaimedTokens > 0
+                    ? WaveTelemetryFormatter.compactWindowTokenCount(summary.totalReclaimedTokens)
+                    : "--",
+                tint: PulsePalette.sky
+            )
+            kpiTile(
+                title: "平均耗时",
+                value: Self.formatDuration(summary.averageDurationMs) ?? "--",
+                tint: VigilSettingsTheme.bodyEmphasis
+            )
+        }
+    }
+
+    private func kpiTile(title: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
+            Text(value)
+                .font(VigilSettingsTypography.kpiCompact)
+                .monospacedDigit()
+                .foregroundStyle(tint)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
+    }
+
+    private var filterPillsRow: some View {
+        HStack(spacing: 6) {
+            ForEach(AutoCompactAuditFilter.allCases, id: \.self) { filter in
+                let count = allRecords.reduce(into: 0) { total, record in
+                    if filter.matches(record) {
+                        total += 1
+                    }
+                }
+                VigilFilterPill(
+                    title: filter.title,
+                    count: allRecords.isEmpty ? nil : count,
+                    isSelected: selectedFilter == filter
+                ) {
+                    withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
+                        selectedFilter = filter
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            if filteredRecords.count > Self.maxDisplayedRecords {
+                Text("展示最近 \(Self.maxDisplayedRecords) 条")
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var recordsBody: some View {
+        if store.isAutoCompactAuditLoading && snapshot == nil {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在读取近 \(activeWindowDays) 天无头自动整理记录…")
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(VigilSettingsTheme.insetSurface)
+            )
+        } else if displayedRecords.isEmpty {
+            Text(
+                selectedFilter == .all
+                    ? "近 \(activeWindowDays) 天暂无无头自动整理记录。"
+                    : "当前筛选下暂无记录。"
+            )
+            .font(VigilSettingsTypography.caption)
+            .foregroundStyle(VigilSettingsTheme.metaText)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                    .fill(VigilSettingsTheme.insetSurface)
+            )
+        } else {
+            VStack(spacing: 4) {
+                ForEach(displayedRecords) { record in
+                    recordRow(record)
+                }
+            }
+        }
+    }
+
+    private func recordRow(_ record: AutoCompactAuditRecord) -> some View {
+        let toneColor = Self.outcomeColor(record.outcome)
+        let titleText = Self.recordTitle(record)
+        let effectText = Self.formatCompactEffect(record)
+        let durationText = Self.formatDuration(record.durationMs)
+        let noteText = Self.secondaryNote(for: record)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 8) {
+                Circle()
+                    .fill(toneColor)
+                    .frame(width: 6, height: 6)
+
+                VigilSoftTag(
+                    title: record.outcome.label,
+                    tint: toneColor,
+                    fillOpacity: 0.14
+                )
+
+                Text(titleText)
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 8)
+
+                if let effectText {
+                    Text(effectText)
+                        .font(VigilSettingsTypography.code)
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            record.outcome == .succeeded
+                                ? PulsePalette.emerald.opacity(0.92)
+                                : VigilSettingsTheme.rowDescription
+                        )
+                        .lineLimit(1)
+                }
+
+                if let durationText {
+                    Text(durationText)
+                        .font(VigilSettingsTypography.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .lineLimit(1)
+                }
+
+                Text(Self.formatTimestamp(record.ts))
+                    .font(VigilSettingsTypography.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.metaText)
+                    .frame(minWidth: 68, alignment: .trailing)
+            }
+
+            if let noteText {
+                Text(noteText)
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(
+                        record.outcome == .failed || record.outcome == .timedOut
+                            ? PulsePalette.coral.opacity(0.86)
+                            : (record.outcome == .circuitBroken
+                                ? PulsePalette.amber.opacity(0.88)
+                                : VigilSettingsTheme.metaText)
+                    )
+                    .lineLimit(2)
+                    .padding(.leading, 14)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
+    }
+
+    private func armClearConfirmation() {
+        confirmResetTask?.cancel()
+        withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
+            isConfirmingClear = true
+        }
+        confirmResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : VigilSettingsMotion.hover) {
+                isConfirmingClear = false
+            }
+            confirmResetTask = nil
+        }
+    }
+
+    private func resetClearConfirmation() {
+        confirmResetTask?.cancel()
+        confirmResetTask = nil
+        isConfirmingClear = false
+    }
+
+    // MARK: - Formatting Helpers
+
+    static func summaryLine(
+        for snapshot: AutoCompactAuditSnapshot?,
+        fallbackWindowDays: Int = 14,
+        isLoading: Bool = false
+    ) -> String {
+        let days = {
+            if let snapshotDays = snapshot?.windowDays, snapshotDays > 0 {
+                return snapshotDays
+            }
+            return fallbackWindowDays > 0 ? fallbackWindowDays : 14
+        }()
+        guard let snapshot else {
+            return isLoading
+                ? "正在读取近 \(days) 天无头自动整理记录…"
+                : "展开后查看近 \(days) 天无头自动整理记录"
+        }
+        let summary = snapshot.summary
+        if summary.totalTriggered == 0 && summary.skippedCount == 0 && snapshot.records.isEmpty {
+            return "近 \(days) 天暂无无头自动整理记录"
+        }
+        if summary.totalTriggered == 0 {
+            if summary.skippedCount > 0 {
+                return "近 \(days) 天暂无触发 · 已跳过 \(summary.skippedCount) 次"
+            }
+            return "近 \(days) 天暂无触发 · 共 \(snapshot.records.count) 条记录"
+        }
+        var parts = [
+            "近 \(days) 天触发 \(summary.totalTriggered) 次",
+            "成功 \(summary.succeededCount)",
+        ]
+        let failAndTimeout = summary.failedCount + summary.timedOutCount
+        if failAndTimeout > 0 {
+            parts.append("失败/超时 \(failAndTimeout)")
+        }
+        if summary.totalReclaimedTokens > 0 {
+            let saved = WaveTelemetryFormatter.compactWindowTokenCount(summary.totalReclaimedTokens)
+            parts.append("省回 \(saved) token")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    static func formatSuccessRate(_ summary: AutoCompactAuditSummary) -> String {
+        guard summary.totalTriggered > 0 else { return "--" }
+        let ratio = max(0, min(1, Double(summary.succeededCount) / Double(summary.totalTriggered)))
+        return "\(Int((ratio * 100.0).rounded()))%"
+    }
+
+    static func formatDuration(_ durationMs: Double?) -> String? {
+        guard let durationMs, durationMs.isFinite, durationMs >= 0 else { return nil }
+        if durationMs < 1_000 {
+            return "\(Int(durationMs.rounded()))ms"
+        }
+        let seconds = durationMs / 1_000.0
+        if seconds < 60 {
+            return seconds < 10
+                ? String(format: "%.1fs", seconds)
+                : "\(Int(seconds.rounded()))s"
+        }
+        let minutes = seconds / 60.0
+        return String(format: "%.1fm", minutes)
+    }
+
+    static func formatCompactEffect(_ record: AutoCompactAuditRecord) -> String? {
+        guard let before = record.tokensBefore, before > 0,
+              let after = record.tokensAfter, after >= 0 else {
+            return nil
+        }
+        let beforeText = WaveTelemetryFormatter.compactWindowTokenCount(before)
+        let afterText = WaveTelemetryFormatter.compactWindowTokenCount(after)
+        let ratio: Double? = {
+            if let explicit = record.reclaimedRatio, explicit.isFinite {
+                return max(0, min(1, explicit))
+            }
+            if before > after {
+                return Double(before - after) / Double(before)
+            }
+            return nil
+        }()
+        if let ratio {
+            let pct = Int((ratio * 100.0).rounded())
+            return "\(beforeText) → \(afterText) (-\(pct)%)"
+        }
+        return "\(beforeText) → \(afterText)"
+    }
+
+    static func friendlyReasonText(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        switch trimmed.lowercased() {
+        case "cooldown":
+            return "冷却期内暂缓整理"
+        case "insufficient_growth":
+            return "净增长未达阈值"
+        case "floor_saturated":
+            return "压缩收益过低已熔断"
+        case "repeated_failure":
+            return "连续失败已熔断"
+        case "below_threshold":
+            return "未达整理阈值"
+        case "turn_active", "busy":
+            return "回合进行中已跳过"
+        case "circuit_open", "circuit_broken":
+            return "熔断保护期间暂缓"
+        case "timeout", "timed_out":
+            return "执行超时已中止"
+        case "disabled":
+            return "当前未启用自动整理"
+        case "no_context":
+            return "暂无可整理上下文"
+        default:
+            return trimmed
+        }
+    }
+
+    static func secondaryNote(for record: AutoCompactAuditRecord) -> String? {
+        switch record.outcome {
+        case .succeeded:
+            return nil
+        case .skipped:
+            return friendlyReasonText(record.skipReason) ?? friendlyReasonText(record.errorMessage)
+        case .circuitBroken:
+            let parts = [
+                friendlyReasonText(record.circuitReason),
+                friendlyReasonText(record.skipReason),
+                friendlyReasonText(record.errorMessage),
+            ].compactMap { $0 }
+            return parts.isEmpty ? "已触发熔断保护" : parts.joined(separator: " · ")
+        case .failed, .timedOut, .unknown:
+            let parts = [
+                friendlyReasonText(record.errorMessage),
+                friendlyReasonText(record.circuitReason),
+            ].compactMap { $0 }
+            if !parts.isEmpty {
+                return parts.joined(separator: " · ")
+            }
+            return record.outcome == .timedOut ? "执行超时已中止" : nil
+        }
+    }
+
+    private static func recordTitle(_ record: AutoCompactAuditRecord) -> String {
+        let project = ContextPolicySectionView.trimmedNonEmpty(record.projectName)
+            ?? ContextPolicySectionView.displayAgentName(for: record.agentType)
+        if let issue = ContextPolicySectionView.trimmedNonEmpty(record.externalTaskIdentifier) {
+            return "\(project) · \(issue)"
+        }
+        return project
+    }
+
+    private static func outcomeColor(_ outcome: AutoCompactAuditOutcome) -> Color {
+        switch outcome.semanticTone {
+        case "emerald": return PulsePalette.emerald
+        case "coral": return PulsePalette.coral
+        case "amber": return PulsePalette.amber
+        default: return VigilSettingsTheme.metaText
+        }
+    }
+
+    private static func formatTimestamp(_ timestampMs: Double, now: Date = Date(), calendar: Calendar = .current) -> String {
+        guard timestampMs.isFinite, timestampMs > 0 else { return "--" }
+        let date = Date(timeIntervalSince1970: timestampMs / 1000.0)
+        let components = calendar.dateComponents([.month, .day, .hour, .minute], from: date)
+        guard let month = components.month,
+              let day = components.day,
+              let hour = components.hour,
+              let minute = components.minute else {
+            return "--"
+        }
+        if calendar.isDate(date, inSameDayAs: now) {
+            return String(format: "%02d:%02d", hour, minute)
+        }
+        if calendar.isDateInYesterday(date) {
+            return String(format: "昨天 %02d:%02d", hour, minute)
+        }
+        return String(format: "%02d-%02d %02d:%02d", month, day, hour, minute)
     }
 }
 

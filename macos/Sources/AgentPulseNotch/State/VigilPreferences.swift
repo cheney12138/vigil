@@ -47,22 +47,25 @@ public enum WindowFormFactor: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-/// 悬浮窗条在静默折叠态下的展开手势。
+/// 悬浮窗条的展开 / 收起触发方式（双击、单击、悬停三档互斥）。
 public enum FloatingBarExpandGesture: String, CaseIterable, Equatable, Sendable {
     case doubleClick = "double_click"
     case singleClick = "single_click"
+    case hover = "hover"
 
     public var title: String {
         switch self {
-        case .doubleClick: return "双击展开"
-        case .singleClick: return "单击展开"
+        case .doubleClick: return "双击切换"
+        case .singleClick: return "单击切换"
+        case .hover: return "悬停展开"
         }
     }
 
     public var summary: String {
         switch self {
-        case .doubleClick: return "拖拽零误触，双击长条或点右侧箭头展开"
-        case .singleClick: return "单击长条立即展开，按住拖动超过 4pt 自动切换为拖拽"
+        case .doubleClick: return "拖拽零误触，双击长条或展开顶栏空白处切换"
+        case .singleClick: return "单击长条或展开顶栏空白处立即切换，按住拖动自动移窗"
+        case .hover: return "与灵动岛一致：鼠标悬停自动展开，移出后自动收起；侧壁磁条无缝直展（禁用点击展开）"
         }
     }
 }
@@ -548,119 +551,48 @@ public enum MaxWorkspaceTabsPreset: Int, CaseIterable, Equatable, Sendable {
     public var title: String { "\(rawValue) 个" }
 }
 
-/// Claude 3D 手办形态预设（自动亮灯 / 固定原版陶土 / 固定星芒台灯）。
-public enum ClaudeMascotVariant: String, CaseIterable, Equatable, Sendable {
-    case auto = "auto"
-    case classic = "classic"
-    case lamp = "lamp"
-
-    public var title: String {
-        switch self {
-        case .auto: return "自动亮灯"
-        case .classic: return "呆萌陶土"
-        case .lamp: return "星芒台灯"
-        }
-    }
-
-    public var next: ClaudeMascotVariant {
-        switch self {
-        case .auto: return .classic
-        case .classic: return .lamp
-        case .lamp: return .auto
-        }
-    }
-}
-
-/// Pi 3D 手办积木配色预设（官方三色 / 官方黑白）。
-public enum PiMascotVariant: String, CaseIterable, Equatable, Sendable {
-    case triColor = "tricolor"
-    case monochrome = "monochrome"
-
-    public var title: String {
-        switch self {
-        case .triColor: return "三色积木"
-        case .monochrome: return "黑白积木"
-        }
-    }
-
-    public var next: PiMascotVariant {
-        switch self {
-        case .triColor: return .monochrome
-        case .monochrome: return .triColor
-        }
-    }
-}
-
-/// DeepSeek Harness (`dsh`) 3D 手办双皮肤预设（深海小蓝鲸 / 鲸鱼娘）。
-public enum DshMascotVariant: String, CaseIterable, Equatable, Sendable {
-    case whale = "whale"
-    case whaleGirl = "whale_girl"
-
-    public var title: String {
-        switch self {
-        case .whale: return "深海小蓝鲸"
-        case .whaleGirl: return "鲸鱼娘"
-        }
-    }
-
-    public var next: DshMascotVariant {
-        switch self {
-        case .whale: return .whaleGirl
-        case .whaleGirl: return .whale
-        }
-    }
-}
-
-/// GitHub Copilot 3D 手办形态预设（自动切换 / 固定飞行员平视 / 固定浮空仰视）。
-public enum CopilotMascotVariant: String, CaseIterable, Equatable, Sendable {
-    case auto = "auto"
-    case classic = "classic"
-    case hover = "hover"
-
-    public var title: String {
-        switch self {
-        case .auto: return "自动切换"
-        case .classic: return "飞行员平视"
-        case .hover: return "浮空仰视"
-        }
-    }
-
-    public var next: CopilotMascotVariant {
-        switch self {
-        case .auto: return .classic
-        case .classic: return .hover
-        case .hover: return .auto
-        }
-    }
-}
-
-/// 任务卡片顶部 3D 手办与标题信息流布局预设（方案 C 右上伴生 / 方案 A 左侧 Hero）。
-public enum WaveHeaderMascotLayout: String, CaseIterable, Identifiable, Equatable, Sendable {
-    case rightCompanion = "right_companion"
-    case leftHero = "left_hero"
+/// 光学眼眸渲染引擎预设（微光扫描线光学 / 高密度精密点阵）。
+public enum OpticalEyeRenderEngine: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case scanline = "scanline"
+    case dotMatrix = "dot_matrix"
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .rightCompanion: return "图标放右上角"
-        case .leftHero: return "图标放左上角"
+        case .scanline: return "微光扫描线光学"
+        case .dotMatrix: return "高密度精密点阵"
         }
     }
 
-    public var subtitle: String {
+    public var summary: String {
         switch self {
-        case .rightCompanion: return "左侧信息统一对齐，右上角显示 56pt 工具图标"
-        case .leftHero: return "左上角显示 50pt 立体图标，下方信息通栏展示"
+        case .scanline: return "微米级 OLED 荧光条纹与曲面光感，默认推荐。"
+        case .dotMatrix: return "高密度 LED 微点阵随光场平滑缩放，极客硬件质感。"
         }
     }
 
-    public var summary: String { subtitle }
+    public var shaderModeValue: Float { self == .scanline ? 0 : 1 }
+}
 
-    public var toggled: WaveHeaderMascotLayout {
+/// 未知 OTLP / 通用 Agent 接入时的光学眼眸兜底原型。
+public enum OpticalEyeFallbackArchetype: String, CaseIterable, Identifiable, Equatable, Sendable {
+    case prime = "prime"
+    case lynx = "lynx"
+
+    public var id: String { rawValue }
+
+    public var title: String {
         switch self {
-        case .rightCompanion: return .leftHero
-        case .leftHero: return .rightCompanion
+        case .prime: return "守望原型 · Prime"
+        case .lynx: return "警觉猫瞳 · Lynx"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .prime: return "纯白微弧光学双眸配眉心一点克制朱砂，未知 OTLP 宿主默认形象。"
+        case .lynx: return "微挑锐角琥珀光眸配垂直狭缝瞳核，突出盯梢与审计张力。"
         }
     }
 }
@@ -733,6 +665,7 @@ public enum VigilPreferenceKeys {
     public static let floatingWindowAlwaysOnTop = "vigil.floatingWindow.alwaysOnTop"
     public static let floatingBarExpandGesture = "vigil.floatingWindow.barExpandGesture"
     public static let floatingWindowAutoShadeOnClickOutside = "vigil.floatingWindow.autoShadeOnClickOutside"
+    public static let floatingWindowMagneticSnapEnabled = "vigil.floatingWindow.magneticSnapEnabled"
     public static let floatingWindowFrameByDisplay = "vigil.floatingWindow.frameByDisplay"
     public static let hoverToExpandEnabled = "vigil.hoverToExpandEnabled"
     public static let hoverExpandDelayPreset = "vigil.hoverExpandDelayPreset"
@@ -757,11 +690,9 @@ public enum VigilPreferenceKeys {
     public static let runtimeGuardrailHintsEnabled = "vigil.runtimeGuardrailHintsEnabled"
     public static let dangerousCommandGuardEnabled = "vigil.dangerousCommandGuardEnabled"
     public static let headlessGitGuardEnabled = "vigil.headlessGitGuardEnabled"
-    public static let claudeMascotVariant = "vigil.claudeMascotVariant"
-    public static let piMascotVariant = "vigil.piMascotVariant"
-    public static let dshMascotVariant = "vigil.dshMascotVariant"
-    public static let copilotMascotVariant = "AgentPulse.copilotMascotVariant"
-    public static let waveHeaderMascotLayout = "vigil.waveHeaderMascotLayout"
+    public static let opticalEyeRenderEngine = "vigil.opticalEyeRenderEngine"
+    public static let opticalEyeFallbackArchetype = "vigil.opticalEyeFallbackArchetype"
+    public static let opticalEyesGazeEnabled = "vigil.opticalEyesGazeEnabled"
     public static let hasCompletedOnboardingGuide = "vigil.hasCompletedOnboardingGuide"
     public static let hasCompletedSettingsTour = "vigil.hasCompletedSettingsTour"
     public static let showSessionTokenUsage = "vigil.showSessionTokenUsage"

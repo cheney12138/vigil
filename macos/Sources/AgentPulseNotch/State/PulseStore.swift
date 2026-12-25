@@ -371,6 +371,7 @@ public final class PulseStore {
     public var floatingWindowAlwaysOnTop: Bool
     public var floatingBarExpandGesture: FloatingBarExpandGesture
     public var floatingWindowAutoShadeOnClickOutside: Bool
+    public var floatingWindowMagneticSnapEnabled: Bool
     public var isFloatingWindowShaded: Bool = false
     public var hoverToExpandEnabled: Bool
     public var hoverExpandDelayPreset: HoverDelayPreset
@@ -425,6 +426,12 @@ public final class PulseStore {
     public var showSessionTokenUsage: Bool
     /// 任务卡片头部上下文用量指示器的显示模式（默认仅显示百分比圆环）。
     public var contextDisplayMode: ContextDisplayMode
+    /// 光学眼眸默认渲染引擎（微光扫描线光学 / 高密度精密点阵）。
+    public var opticalEyeRenderEngine: OpticalEyeRenderEngine
+    /// 未知 OTLP / 通用 Agent 接入时的光学眼眸兜底原型。
+    public var opticalEyeFallbackArchetype: OpticalEyeFallbackArchetype
+    /// 是否启用展开或悬停态下的光学眼眸视线跟随。
+    public var opticalEyesGazeEnabled: Bool
     @ObservationIgnored public var onScreenPlacementChanged: (() -> Void)?
     @ObservationIgnored public var onWindowFormFactorChanged: ((WindowFormFactor) -> Void)?
     @ObservationIgnored public var onResetFloatingWindowPositionRequested: (() -> Void)?
@@ -724,6 +731,11 @@ public final class PulseStore {
     public private(set) var contextPolicyFeedbackMessage: String?
     public private(set) var contextPolicyFeedbackIsError: Bool = false
 
+    /// 无头自动整理审计快照（由后台 SSOT 持久化与下发）。
+    public private(set) var autoCompactAudit: AutoCompactAuditSnapshot?
+    public var autoCompactAuditWindowDays: Int = 14
+    public private(set) var isAutoCompactAuditLoading: Bool = false
+
     /// 本地 Loopback OTLP/HTTP 通用接收器状态（M9.1）。
     public private(set) var otlpReceiverStatus: OtlpReceiverStatus?
     public private(set) var isOtlpReceiverUpdating: Bool = false
@@ -852,6 +864,7 @@ public final class PulseStore {
     @ObservationIgnored private var contextPolicyRefreshTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var contextPolicyActionTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var contextPolicyFeedbackTask: Task<Void, Never>?
+    @ObservationIgnored private var autoCompactAuditTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var otlpReceiverUpdateTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var localHooksRefreshTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var localHooksMutateTimeoutTasks: [String: Task<Void, Never>] = [:]
@@ -1022,6 +1035,11 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.floatingWindowAutoShadeOnClickOutside,
             defaultValue: false
         )
+        self.floatingWindowMagneticSnapEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.floatingWindowMagneticSnapEnabled,
+            defaultValue: true
+        )
         self.hoverToExpandEnabled = Self.readBool(
             from: userDefaults,
             forKey: VigilPreferenceKeys.hoverToExpandEnabled,
@@ -1182,6 +1200,21 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.contextDisplayMode,
             defaultValue: .ringPercent
         )
+        self.opticalEyeRenderEngine = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.opticalEyeRenderEngine,
+            defaultValue: .scanline
+        )
+        self.opticalEyeFallbackArchetype = Self.readRawEnum(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.opticalEyeFallbackArchetype,
+            defaultValue: .prime
+        )
+        self.opticalEyesGazeEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.opticalEyesGazeEnabled,
+            defaultValue: true
+        )
         let initialGuardConfigURL = guardConfigURL ?? (Self.isRunningUnderXCTest
             ? nil
             : FileManager.default.homeDirectoryForCurrentUser
@@ -1332,6 +1365,7 @@ public final class PulseStore {
             inFlightRetrospectiveItemIds.removeAll()
             clearInFlightSources()
             clearInFlightLlmRequests()
+            clearInFlightAutoCompactAuditRequests()
             clearInFlightNotifyRequests()
             clearInFlightCheckpointRequests()
             clearInFlightHeadlessControlRequests()
@@ -1384,6 +1418,7 @@ public final class PulseStore {
         clearInFlightLegacyAuditActions()
         clearInFlightSources()
         clearInFlightLlmRequests()
+        clearInFlightAutoCompactAuditRequests()
         clearInFlightNotifyRequests()
         clearInFlightWorktreeRequests()
         clearInFlightCheckpointRequests()
@@ -1813,6 +1848,17 @@ public final class PulseStore {
         )
         floatingWindowAutoShadeOnClickOutside = enabled
         userDefaults.set(enabled, forKey: VigilPreferenceKeys.floatingWindowAutoShadeOnClickOutside)
+        onWindowPreferencesChanged?()
+    }
+
+    public func setFloatingWindowMagneticSnapEnabled(_ enabled: Bool) {
+        guard floatingWindowMagneticSnapEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_floating_window_magnetic_snap_enabled", "enabled": enabled ? "true" : "false"]
+        )
+        floatingWindowMagneticSnapEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.floatingWindowMagneticSnapEnabled)
         onWindowPreferencesChanged?()
     }
 
@@ -2300,6 +2346,36 @@ public final class PulseStore {
         userDefaults.set(mode.rawValue, forKey: VigilPreferenceKeys.contextDisplayMode)
     }
 
+    public func setOpticalEyeRenderEngine(_ engine: OpticalEyeRenderEngine) {
+        guard opticalEyeRenderEngine != engine else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_optical_eye_render_engine", "engine": engine.rawValue]
+        )
+        opticalEyeRenderEngine = engine
+        userDefaults.set(engine.rawValue, forKey: VigilPreferenceKeys.opticalEyeRenderEngine)
+    }
+
+    public func setOpticalEyeFallbackArchetype(_ archetype: OpticalEyeFallbackArchetype) {
+        guard opticalEyeFallbackArchetype != archetype else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_optical_eye_fallback_archetype", "archetype": archetype.rawValue]
+        )
+        opticalEyeFallbackArchetype = archetype
+        userDefaults.set(archetype.rawValue, forKey: VigilPreferenceKeys.opticalEyeFallbackArchetype)
+    }
+
+    public func setOpticalEyesGazeEnabled(_ enabled: Bool) {
+        guard opticalEyesGazeEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_optical_eyes_gaze_enabled", "enabled": enabled ? "true" : "false"]
+        )
+        opticalEyesGazeEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.opticalEyesGazeEnabled)
+    }
+
     public func isWorkspacePinned(_ workspaceId: String) -> Bool {
         pinnedWorkspaceIds.contains(workspaceId)
     }
@@ -2398,6 +2474,7 @@ public final class PulseStore {
         floatingWindowAlwaysOnTop = true
         floatingBarExpandGesture = .doubleClick
         floatingWindowAutoShadeOnClickOutside = false
+        floatingWindowMagneticSnapEnabled = true
         isFloatingWindowShaded = false
         hoverToExpandEnabled = true
         hoverExpandDelayPreset = .standard
@@ -2425,6 +2502,9 @@ public final class PulseStore {
         coldCacheAlertEnabled = true
         showSessionTokenUsage = false
         contextDisplayMode = .ringPercent
+        opticalEyeRenderEngine = .scanline
+        opticalEyeFallbackArchetype = .prime
+        opticalEyesGazeEnabled = true
 
         userDefaults.set(ScreenPlacementMode.followMouse.rawValue, forKey: VigilPreferenceKeys.screenPlacement)
         userDefaults.set(WindowFormFactor.notch.rawValue, forKey: VigilPreferenceKeys.windowFormFactor)
@@ -2434,6 +2514,7 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.floatingBarExpandGesture
         )
         userDefaults.set(false, forKey: VigilPreferenceKeys.floatingWindowAutoShadeOnClickOutside)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.floatingWindowMagneticSnapEnabled)
         FloatingWindowGeometry.clearSavedFrames(in: userDefaults)
         userDefaults.set(true, forKey: VigilPreferenceKeys.hoverToExpandEnabled)
         userDefaults.set(HoverDelayPreset.standard.rawValue, forKey: VigilPreferenceKeys.hoverExpandDelayPreset)
@@ -2467,6 +2548,9 @@ public final class PulseStore {
         userDefaults.set(true, forKey: VigilPreferenceKeys.coldCacheAlertEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
         userDefaults.set(ContextDisplayMode.ringPercent.rawValue, forKey: VigilPreferenceKeys.contextDisplayMode)
+        userDefaults.set(OpticalEyeRenderEngine.scanline.rawValue, forKey: VigilPreferenceKeys.opticalEyeRenderEngine)
+        userDefaults.set(OpticalEyeFallbackArchetype.prime.rawValue, forKey: VigilPreferenceKeys.opticalEyeFallbackArchetype)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.opticalEyesGazeEnabled)
         userDefaults.set(true, forKey: VigilWindowPreferenceKeys.hideInFullscreen)
         userDefaults.set(true, forKey: VigilWindowPreferenceKeys.menuBarIconAvoidance)
         writeGuardConfigFile()
@@ -6295,6 +6379,70 @@ public final class PulseStore {
         )
     }
 
+    public func forceSettleSession(
+        cwd: String,
+        sessionId: String? = nil,
+        reason: String? = nil,
+        onResult: ((Bool) -> Void)? = nil
+    ) {
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty else {
+            onResult?(false)
+            return
+        }
+
+        let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSessionId = (trimmedSessionId?.isEmpty == false) ? trimmedSessionId : nil
+        let trimmedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedReason = (trimmedReason?.isEmpty == false) ? trimmedReason : nil
+        let busyKey = Self.steeringBusyKey(cwd: trimmedCwd, sessionId: resolvedSessionId)
+        guard !steeringBusyKeys.contains(busyKey) else {
+            onResult?(false)
+            return
+        }
+
+        let requestId = UUID().uuidString
+        var traceData: [String: String] = [
+            "action": "session_force_settle",
+            "cwd": trimmedCwd,
+        ]
+        if let resolvedSessionId {
+            traceData["sessionId"] = resolvedSessionId
+        }
+        if let resolvedReason {
+            traceData["reason"] = resolvedReason
+        }
+        AppTraceRecorder.shared.record("user_action", data: traceData)
+
+        let clearSuppressionExpiry = Date().addingTimeInterval(15)
+        userClearedSteeringUntilByKey[busyKey] = clearSuppressionExpiry
+        if resolvedSessionId == nil {
+            userClearedSteeringUntilByKey[trimmedCwd] = clearSuppressionExpiry
+        }
+
+        steeringBusyKeys.insert(busyKey)
+        headlessControlBusyCwds.insert(trimmedCwd)
+        headlessControlBusyKeyByRequestId[requestId] = busyKey
+        headlessControlCwdByRequestId[requestId] = trimmedCwd
+        if let onResult {
+            headlessControlCallbacksByRequestId[requestId] = onResult
+        }
+        scheduleHeadlessControlTimeout(
+            for: busyKey,
+            cwd: trimmedCwd,
+            requestId: requestId,
+            timeoutMessage: "结束本地会话超时，请稍后重试"
+        )
+        client.send(
+            .sessionForceSettle(
+                requestId: requestId,
+                cwd: trimmedCwd,
+                sessionId: resolvedSessionId,
+                reason: resolvedReason
+            )
+        )
+    }
+
     public func postOrchestratorComment(
         provider: String? = nil,
         issueId: String,
@@ -8093,7 +8241,7 @@ public final class PulseStore {
                     headlessControlBusyCwds.remove(normalizedCwd)
                 }
             }
-            if result.action == "steer_clear" {
+            if result.action == "steer_clear" || result.action == "force_settle" {
                 let targetKey = trackedKey ?? (trimmedCwd.isEmpty ? nil : trimmedCwd)
                 if result.ok {
                     if let targetKey {
@@ -8130,7 +8278,8 @@ public final class PulseStore {
                         showToast("\(summary)（含 \(attachmentMeta.attachmentCount) 张图片）")
                     }
                 } else {
-                    showToast(summary.isEmpty ? "操作已生效" : summary)
+                    let fallbackToast = result.action == "force_settle" ? "已标为已结束" : "操作已生效"
+                    showToast(summary.isEmpty ? fallbackToast : summary)
                 }
             } else {
                 let detail = (result.error ?? result.summary).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -8458,6 +8607,9 @@ public final class PulseStore {
         case let .contextPolicySnapshot(snapshot):
             applyContextPolicySnapshot(snapshot)
 
+        case let .autoCompactAuditSnapshot(snapshot, _):
+            applyAutoCompactAuditSnapshot(snapshot)
+
         case let .otlpReceiverStatus(status, _):
             applyOtlpReceiverStatus(status)
 
@@ -8634,6 +8786,17 @@ public final class PulseStore {
                 } else if !trimmedDetail.isEmpty {
                     showContextPolicyFeedback(trimmedDetail, isError: false)
                     showToast(trimmedDetail)
+                }
+            case "auto_compact_audit_get":
+                clearInFlightAutoCompactAuditRequests()
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "读取无头自动整理记录失败，请稍后重试" : trimmedDetail
+                    showToast(msg)
+                }
+            case "auto_compact_audit_clear":
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "清空无头自动整理记录失败，请稍后重试" : trimmedDetail
+                    showToast(msg)
                 }
             case "otlp_receiver_get", "otlp_receiver_config", "otlp_tool_control":
                 isOtlpReceiverUpdating = false
@@ -10990,6 +11153,56 @@ public final class PulseStore {
         contextPolicyRefreshTimeoutTask?.cancel()
         contextPolicyRefreshTimeoutTask = nil
         clearInFlightContextPolicyActionRequests()
+    }
+
+    // MARK: - 无头自动整理审计（Auto Compact Audit）
+
+    public func refreshAutoCompactAudit(windowDays: Int? = nil, limit: Int = 80) {
+        let targetDays = windowDays ?? autoCompactAuditWindowDays
+        autoCompactAuditWindowDays = targetDays
+        isAutoCompactAuditLoading = true
+        autoCompactAuditTimeoutTask?.cancel()
+        autoCompactAuditTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.isAutoCompactAuditLoading {
+                self.isAutoCompactAuditLoading = false
+                self.autoCompactAuditTimeoutTask = nil
+            }
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "auto_compact_audit_get",
+                "windowDays": String(targetDays),
+                "limit": String(limit),
+            ]
+        )
+        client.send(.autoCompactAuditGet(windowDays: targetDays, limit: limit))
+    }
+
+    public func clearAutoCompactAudit() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "auto_compact_audit_clear"]
+        )
+        client.send(.autoCompactAuditClear)
+    }
+
+    public func applyAutoCompactAuditSnapshot(_ snapshot: AutoCompactAuditSnapshot) {
+        autoCompactAudit = snapshot
+        if snapshot.windowDays > 0 {
+            autoCompactAuditWindowDays = snapshot.windowDays
+        }
+        isAutoCompactAuditLoading = false
+        autoCompactAuditTimeoutTask?.cancel()
+        autoCompactAuditTimeoutTask = nil
+    }
+
+    private func clearInFlightAutoCompactAuditRequests() {
+        isAutoCompactAuditLoading = false
+        autoCompactAuditTimeoutTask?.cancel()
+        autoCompactAuditTimeoutTask = nil
     }
 
     // MARK: - 本地 Loopback OTLP/HTTP 接收器（M9.1）

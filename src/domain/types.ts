@@ -1212,6 +1212,8 @@ export interface WorkWave {
   readonly verifyFailCount: number;
   readonly touchedFiles: readonly string[];
   readonly inspectedFiles: readonly string[];
+  /** Distinct normalized external repository roots referenced by this wave's turns or verify commands. */
+  readonly referencedRepoRoots?: readonly string[];
   /** Primary session/turn metadata for single-turn cards & manual re-diagnose */
   readonly primarySessionId: string;
   readonly primarySourcePath?: string;

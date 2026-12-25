@@ -588,9 +588,84 @@ export function applyChecklistWaive(
   };
 }
 
+function ledgerMinFirstSeenTurnIndex(ledger: ChecklistLedgerState): number {
+  let min = Number.POSITIVE_INFINITY;
+  for (const item of ledger.items) {
+    if (item.firstSeenTurnIndex < min) {
+      min = item.firstSeenTurnIndex;
+    }
+  }
+  return Number.isFinite(min) ? min : ledger.lastPlanTurnIndex;
+}
+
+function ledgerMinFirstSeenAt(ledger: ChecklistLedgerState): number {
+  let min = Number.POSITIVE_INFINITY;
+  for (const item of ledger.items) {
+    if (item.firstSeenAt < min) {
+      min = item.firstSeenAt;
+    }
+  }
+  return Number.isFinite(min) ? min : ledger.updatedAt;
+}
+
+function ledgersShareAnyItem(a: ChecklistLedgerState, b: ChecklistLedgerState): boolean {
+  const aIds = new Set(a.items.map((item) => item.itemId));
+  for (const item of b.items) {
+    if (aIds.has(item.itemId)) {
+      return true;
+    }
+  }
+  for (const itemA of a.items) {
+    for (const itemB of b.items) {
+      if (
+        checklistTitleSimilarity(itemA.title, itemB.title) >=
+        DEFAULT_CHECKLIST_SIMILARITY_THRESHOLD
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function pruneCrossCycleStaleItems(
+  primary: ChecklistLedgerState,
+  secondary: ChecklistLedgerState,
+  mergedItems: readonly ChecklistLedgerItem[],
+): readonly ChecklistLedgerItem[] {
+  if (
+    primary.ledgerId !== secondary.ledgerId ||
+    primary.items.length >= MAX_CHECKLIST_LEDGER_ITEMS ||
+    secondary.items.length >= MAX_CHECKLIST_LEDGER_ITEMS
+  ) {
+    return mergedItems;
+  }
+
+  const minTurnPrimary = ledgerMinFirstSeenTurnIndex(primary);
+  const minTurnSecondary = ledgerMinFirstSeenTurnIndex(secondary);
+  if (minTurnPrimary === minTurnSecondary) {
+    return mergedItems;
+  }
+
+  const clean = minTurnPrimary > minTurnSecondary ? primary : secondary;
+  const cleanIds = new Set(clean.items.map((item) => item.itemId));
+  const cleanMinTurn = ledgerMinFirstSeenTurnIndex(clean);
+  const cleanMinAt = ledgerMinFirstSeenAt(clean);
+
+  // Self-heal historically polluted same-ledgerId snapshots that merged pre-birth items from earlier plans.
+  return mergedItems.filter(
+    (item) =>
+      cleanIds.has(item.itemId) ||
+      item.lastSeenTurnIndex >= cleanMinTurn ||
+      item.firstSeenAt >= cleanMinAt,
+  );
+}
+
 /**
  * Monotonic merge between Hook guard-state ledger and Daemon projection ledger:
- * - Always preserves user `waived` confirmations from either side (union);
+ * - Never stitches two distinct plan cycles (`ledgerId` mismatch after settle, TTL expiry, or disjoint fresh multi-step cycle);
+ * - Self-heals pre-birth stale items if a previously merged snapshot carries items older than the current ledger cycle;
+ * - Always preserves user `waived` confirmations from either side (union) within the same plan cycle;
  * - Preserves max `autoBlockCount` and newest status/title per item.
  */
 export function mergeChecklistLedgers(
@@ -602,12 +677,25 @@ export function mergeChecklistLedgers(
   if (a.items.length === 0) return b;
   if (b.items.length === 0) return a;
 
-  // If one side settled an older ledger and the other started a genuinely newer cycle, prefer newer.
   if (a.ledgerId !== b.ledgerId) {
-    const newer = a.updatedAt >= b.updatedAt ? a : b;
-    const older = a.updatedAt >= b.updatedAt ? b : a;
-    if (isChecklistLedgerSettled(older) && newer.updatedAt > older.updatedAt) {
-      return newer;
+    const byTimeNewer = a.updatedAt >= b.updatedAt ? a : b;
+    const byTimeOlder = a.updatedAt >= b.updatedAt ? b : a;
+    if (
+      (isChecklistLedgerSettled(byTimeOlder) && byTimeNewer.updatedAt > byTimeOlder.updatedAt) ||
+      byTimeNewer.updatedAt - byTimeOlder.updatedAt > DEFAULT_CHECKLIST_LEDGER_TTL_MS
+    ) {
+      return byTimeNewer;
+    }
+
+    const byTurnNewer = a.lastPlanTurnIndex >= b.lastPlanTurnIndex ? a : b;
+    const byTurnOlder = a.lastPlanTurnIndex >= b.lastPlanTurnIndex ? b : a;
+    if (
+      byTurnNewer.lastPlanTurnIndex > byTurnOlder.lastPlanTurnIndex &&
+      byTurnNewer.items.length >= 2 &&
+      ledgerMinFirstSeenTurnIndex(byTurnNewer) > byTurnOlder.lastPlanTurnIndex &&
+      !ledgersShareAnyItem(byTurnOlder, byTurnNewer)
+    ) {
+      return byTurnNewer;
     }
   }
 
@@ -661,9 +749,11 @@ export function mergeChecklistLedgers(
   const lastBlockedUnresolvedHash =
     primary.lastBlockedUnresolvedHash ?? secondary.lastBlockedUnresolvedHash;
 
+  const finalItems = pruneCrossCycleStaleItems(primary, secondary, [...byId.values()]);
+
   return {
     ledgerId: primary.ledgerId,
-    items: boundLedgerItems([...byId.values()]),
+    items: boundLedgerItems(finalItems),
     updatedAt: Math.max(a.updatedAt, b.updatedAt),
     lastPlanTurnIndex: Math.max(a.lastPlanTurnIndex, b.lastPlanTurnIndex),
     autoBlockCount,

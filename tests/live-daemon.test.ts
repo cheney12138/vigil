@@ -1995,4 +1995,83 @@ describe('LiveDaemon · V2 Evidence-Based Stall Pipeline', () => {
     await Promise.resolve();
     expect(daemon.getSnapshots()[0]!.liveState).toBe('stalled');
   });
+
+  it('records vigil_auto compaction beacons into autoCompactAuditStore and broadcasts snapshots', () => {
+    const { daemon, ipc } = createHarness();
+    // harness_native must NOT pollute the vigil_auto audit ledger
+    daemon.handleBeacon(
+      beacon({
+        kind: 'compact_end',
+        ts: TS + 1_000,
+        compaction: {
+          triggerSource: 'harness_native',
+          outcome: 'succeeded',
+          tokensBefore: 200_000,
+          tokensAfter: 80_000,
+        },
+      }),
+    );
+    expect(ipc.messages.filter((m) => m.type === 'auto_compact_audit_snapshot')).toHaveLength(0);
+
+    // succeeded
+    daemon.handleBeacon(
+      beacon({
+        kind: 'compact_end',
+        ts: TS + 5_000,
+        compaction: {
+          triggerSource: 'vigil_auto',
+          outcome: 'succeeded',
+          tokensBefore: 480_000,
+          tokensAfter: 120_000,
+          thresholdTokens: 460_000,
+          durationMs: 4_500,
+          circuitState: 'cooldown',
+        },
+      }),
+    );
+    // failed with timedOut: true -> classified as 'timed_out'
+    daemon.handleBeacon(
+      beacon({
+        kind: 'compact_end',
+        ts: TS + 10_000,
+        compaction: {
+          triggerSource: 'vigil_auto',
+          outcome: 'failed',
+          timedOut: true,
+          errorMessage: 'auto-compact timed out after 30000ms',
+          tokensBefore: 490_000,
+          thresholdTokens: 460_000,
+          durationMs: 30_000,
+          circuitState: 'backoff',
+        },
+      }),
+    );
+    // skipped
+    daemon.handleBeacon(
+      beacon({
+        kind: 'compact_skipped',
+        ts: TS + 15_000,
+        compaction: {
+          triggerSource: 'vigil_auto',
+          outcome: 'skipped',
+          skipReason: 'turn_or_time_cooldown',
+          circuitState: 'cooldown',
+        },
+      }),
+    );
+
+    const auditBroadcasts = ipc.messages.filter((m) => m.type === 'auto_compact_audit_snapshot');
+    expect(auditBroadcasts).toHaveLength(3);
+    const last = auditBroadcasts[auditBroadcasts.length - 1]!;
+    if (last.type !== 'auto_compact_audit_snapshot') throw new Error('unreachable');
+    expect(last.snapshot.summary.totalTriggered).toBe(2);
+    expect(last.snapshot.summary.succeededCount).toBe(1);
+    expect(last.snapshot.summary.timedOutCount).toBe(1);
+    expect(last.snapshot.summary.skippedCount).toBe(1);
+    expect(last.snapshot.summary.totalReclaimedTokens).toBe(360_000);
+    const timedOutRec = last.snapshot.records.find((r) => r.outcome === 'timed_out');
+    expect(timedOutRec?.timedOut).toBe(true);
+    expect(timedOutRec?.errorMessage).toContain('timed out');
+    expect(timedOutRec?.projectName).toBe('api-server');
+  });
 });

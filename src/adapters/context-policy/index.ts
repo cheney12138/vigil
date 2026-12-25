@@ -15,6 +15,16 @@ export {
 } from './auto-compact-state-store.js';
 
 export {
+  FsAutoCompactAuditStore,
+  MAX_AUTO_COMPACT_AUDIT_RECORDS,
+  AUTO_COMPACT_AUDIT_DEDUPE_WINDOW_MS,
+  AUTO_COMPACT_AUDIT_SKIP_THROTTLE_MS,
+  defaultAutoCompactAuditPath,
+  sanitizeAutoCompactAuditRecord,
+  type FsAutoCompactAuditStoreOptions,
+} from './auto-compact-audit-store.js';
+
+export {
   FsHarnessWindowProbe,
   PI_LARGE_MODEL_MIN_WINDOW,
   type DetailedProbedHarnessContextInfo,

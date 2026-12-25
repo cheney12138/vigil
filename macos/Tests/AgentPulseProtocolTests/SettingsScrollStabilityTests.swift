@@ -378,4 +378,57 @@ final class SettingsScrollStabilityTests: XCTestCase {
         XCTAssertEqual(host.frame.width, 960)
         XCTAssertEqual(host.frame.height, 640)
     }
+
+    // MARK: - 5. macOS 26 NSScrollPocket Suppression & Remote Notify Scroll Hygiene
+
+    @MainActor
+    func testDisableMacOS26ScrollPocketClearsBackdropAndPortalLayers() {
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 760, height: 600))
+        SettingsScrollViewTopStabilizer.disableMacOS26ScrollPocketIfPresent(on: scrollView)
+
+        func countBackdropAndPortalLayers(_ view: NSView) -> (backdrops: Int, portals: Int) {
+            var backdrops = (view.layer.map { String(describing: type(of: $0)) } == "CABackdropLayer") ? 1 : 0
+            var portals = (view.layer.map { String(describing: type(of: $0)) } == "CAPortalLayer") ? 1 : 0
+            for sub in view.subviews {
+                let child = countBackdropAndPortalLayers(sub)
+                backdrops += child.backdrops
+                portals += child.portals
+            }
+            return (backdrops, portals)
+        }
+
+        let counts = countBackdropAndPortalLayers(scrollView)
+        XCTAssertEqual(counts.backdrops, 0)
+        XCTAssertEqual(counts.portals, 0)
+    }
+
+    @MainActor
+    func testSelectIslandScreenSubtabRequestsScrollToTopAndRemoteNotifyAvoidsEagerSecureField() {
+        let store = makeIsolatedStore()
+        let navigation = SettingsNavigationModel(initialTab: .islandScreen, initialIslandScreenSubtab: .notchAndSound)
+        let nonceBefore = navigation.scrollTargetNonce
+
+        navigation.selectIslandScreenSubtab(.remoteNotify)
+        XCTAssertEqual(navigation.islandScreenSubtab, .remoteNotify)
+        XCTAssertEqual(navigation.scrollTargetId, "settingsTopAnchor")
+        XCTAssertGreaterThan(navigation.scrollTargetNonce, nonceBefore)
+
+        let host = NSHostingView(
+            rootView: IslandScreenSettingsTab(store: store, navigation: navigation)
+                .frame(width: 680)
+                .environment(\.colorScheme, .dark)
+                .environment(\.vigilSettingsWindowVisible, true)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 680, height: 760)
+        host.layoutSubtreeIfNeeded()
+
+        func containsSecureTextField(_ view: NSView) -> Bool {
+            if view is NSSecureTextField { return true }
+            return view.subviews.contains(where: containsSecureTextField)
+        }
+        XCTAssertFalse(
+            containsSecureTextField(host),
+            "离桌远程通知在非编辑态浏览/滚动期间不应常驻挂载 NSSecureTextField，防止拖慢 ScrollView 合成"
+        )
+    }
 }

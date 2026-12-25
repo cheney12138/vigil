@@ -1,4 +1,6 @@
 import type {
+  AutoCompactAuditRecord,
+  AutoCompactAuditSnapshot,
   ContextCompactPresetId,
   ContextPolicyConfig,
   ContextPolicySnapshot,
@@ -83,4 +85,18 @@ export interface AutoCompactStateStorePort {
   saveSessionStatus(status: SessionAutoCompactStatus): void;
   clearSessionStatus(sessionId: string): boolean;
   pruneExpired(nowMs?: number): number;
+}
+
+/**
+ * Outbound Port: Persistent audit ledger for headless auto-compact executions
+ * and skips (`~/.agentpulse/auto-compact-audit.jsonl`).
+ */
+export interface AutoCompactAuditStorePort {
+  record(entry: AutoCompactAuditRecord): boolean;
+  getSnapshot(options?: {
+    readonly windowDays?: number;
+    readonly limit?: number;
+    readonly nowMs?: number;
+  }): AutoCompactAuditSnapshot;
+  clear(): void;
 }

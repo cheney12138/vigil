@@ -259,4 +259,165 @@ final class WaveDiffVisibilityAndMultiRepoTests: XCTestCase {
         XCTAssertTrue(paths.contains("\(repoB.lastPathComponent)/B.swift"), "Missing B.swift in \(paths)")
         controller.close()
     }
+
+    func testExtractReferencedLocalRepoDirsSupportsRelativePathsAndLineContinuations() throws {
+        let parentDir = try makeTempDir(prefix: "rel-cont-parent")
+        let appsDir = parentDir.appendingPathComponent("apps", isDirectory: true)
+        let repoB = appsDir.appendingPathComponent("repoB", isDirectory: true)
+        let repoC = appsDir.appendingPathComponent("repoC", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoC, withIntermediateDirectories: true)
+        try runGitSync(in: repoB, ["init"])
+        try runGitSync(in: repoC, ["init"])
+
+        let commands = [
+            "cd apps/repoB && git status",
+            "git \\\n  -C apps/repoC commit -m \"feat\"",
+        ]
+        let extracted = FileDiffReader.extractReferencedLocalRepoDirs(
+            from: commands,
+            baseCwd: parentDir.path
+        )
+        XCTAssertEqual(
+            extracted,
+            [
+                repoB.resolvingSymlinksInPath().path,
+                repoC.resolvingSymlinksInPath().path,
+            ]
+        )
+    }
+
+    @MainActor
+    func testWaveDiffMergesBothCommittedSubReposWithoutSingleFileShortCircuit() async throws {
+        let parentDir = try makeTempDir(prefix: "wave-no-short-circuit")
+        let repoA = parentDir.appendingPathComponent("repoA", isDirectory: true)
+        let repoB = parentDir.appendingPathComponent("repoB", isDirectory: true)
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let waveStartedAt = nowMs - 120_000.0
+
+        for (repo, fileName, initial, updated, msg) in [
+            (repoA, "README.md", "# A v1\n", "# A v2\n", "feat: update A"),
+            (repoB, "README.md", "# B v1\n", "# B v2\n", "feat: update B"),
+        ] {
+            try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+            try runGitSync(in: repo, ["init"])
+            try runGitSync(in: repo, ["config", "user.email", "vigil@example.com"])
+            try runGitSync(in: repo, ["config", "user.name", "Vigil Test"])
+            let fileURL = repo.appendingPathComponent(fileName)
+            try initial.write(to: fileURL, atomically: true, encoding: .utf8)
+            try runGitSync(in: repo, ["add", "."])
+            try runGitSync(in: repo, ["commit", "-m", "chore: base"], isoDate: "2020-01-01T00:00:00Z")
+            try updated.write(to: fileURL, atomically: true, encoding: .utf8)
+            try runGitSync(in: repo, ["add", "."])
+            try runGitSync(in: repo, ["commit", "-m", msg])
+        }
+
+        let nonGitDoc = parentDir.appendingPathComponent("reply.md")
+        try "# summary\n".write(to: nonGitDoc, atomically: true, encoding: .utf8)
+
+        let suiteName = "WaveDiffVisibilityAndMultiRepoTests.noShortCircuit.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let socketPath = "/tmp/agent-pulse-noshort-\(UUID().uuidString).sock"
+        let store = PulseStore(
+            socketPath: socketPath,
+            client: PulseSocketClient(socketPath: socketPath),
+            userDefaults: defaults
+        )
+        let controller = ApprovalDiffReviewWindowController.shared
+        addTeardownBlock {
+            Task { @MainActor in
+                controller.close()
+            }
+        }
+
+        // 场景 A：codeChanges 仅含 repoA 的 README.md，合并后仍须包含 repoB/README.md 且物理路径不串
+        controller.showWaveDiff(
+            title: "双子仓均已提交",
+            agentType: "pi",
+            workspaceCwd: parentDir.path,
+            changes: [FileChangeSummary(path: "repoA/README.md", addedLines: 1, removedLines: 1)],
+            waveStartedAt: waveStartedAt,
+            store: store
+        )
+        for _ in 0..<250 {
+            if !controller.session.isLoading && controller.session.snapshot != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let snapA = try XCTUnwrap(controller.session.snapshot)
+        XCTAssertTrue(snapA.isMultiRepo)
+        XCTAssertEqual(snapA.repoGroups.count, 2)
+        XCTAssertEqual(Set(snapA.files.map(\.relativePath)), ["repoA/README.md", "repoB/README.md"])
+        XCTAssertEqual(
+            FileDiffReader.canonicalizePath(controller.session.originalPathByDisplayPath["repoA/README.md"] ?? ""),
+            FileDiffReader.canonicalizePath(repoA.appendingPathComponent("README.md").path)
+        )
+        XCTAssertEqual(
+            FileDiffReader.canonicalizePath(controller.session.originalPathByDisplayPath["repoB/README.md"] ?? ""),
+            FileDiffReader.canonicalizePath(repoB.appendingPathComponent("README.md").path)
+        )
+
+        // 场景 B：codeChanges 仅含非 Git 文件 reply.md，合并后仍须同时包含 repoA 与 repoB 提交 diff
+        controller.showWaveDiff(
+            title: "仅非 Git 文档改动",
+            agentType: "pi",
+            workspaceCwd: parentDir.path,
+            changes: [FileChangeSummary(path: "reply.md", addedLines: 1, removedLines: 0)],
+            waveStartedAt: waveStartedAt,
+            store: store
+        )
+        for _ in 0..<250 {
+            if !controller.session.isLoading && controller.session.snapshot != nil { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let snapB = try XCTUnwrap(controller.session.snapshot)
+        let pathsB = Set(snapB.files.map(\.relativePath))
+        XCTAssertTrue(pathsB.contains("repoA/README.md"), "Missing repoA/README.md in \(pathsB)")
+        XCTAssertTrue(pathsB.contains("repoB/README.md"), "Missing repoB/README.md in \(pathsB)")
+        XCTAssertTrue(pathsB.contains(where: { $0.hasSuffix("reply.md") }), "Missing reply.md in \(pathsB)")
+        controller.close()
+    }
+
+    @MainActor
+    func testWaveDiffMixedDirtyPrimaryRepoAndCommittedExtraRepoKeepsBoth() async throws {
+        let repoA = try makeTempDir(prefix: "mixed-primary-a")
+        let repoB = try makeTempDir(prefix: "mixed-extra-b")
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        let waveStartedAt = nowMs - 120_000.0
+
+        for (repo, fileName, initial) in [
+            (repoA, "Primary.swift", "let a = 1\n"),
+            (repoB, "Extra.swift", "let b = 1\n"),
+        ] {
+            try runGitSync(in: repo, ["init"])
+            try runGitSync(in: repo, ["config", "user.email", "vigil@example.com"])
+            try runGitSync(in: repo, ["config", "user.name", "Vigil Test"])
+            try initial.write(to: repo.appendingPathComponent(fileName), atomically: true, encoding: .utf8)
+            try runGitSync(in: repo, ["add", "."])
+            try runGitSync(in: repo, ["commit", "-m", "base"], isoDate: "2020-01-01T00:00:00Z")
+        }
+
+        // repoA 为未提交脏改动，repoB 为本轮新提交
+        try "let a = 2\n".write(to: repoA.appendingPathComponent("Primary.swift"), atomically: true, encoding: .utf8)
+        try "let b = 2\n".write(to: repoB.appendingPathComponent("Extra.swift"), atomically: true, encoding: .utf8)
+        try runGitSync(in: repoB, ["add", "Extra.swift"])
+        try runGitSync(in: repoB, ["commit", "-m", "feat: commit B"])
+
+        let rawFallback = await FileDiffReader.loadWaveRepoDiffFallback(
+            workspaceCwd: repoA.path,
+            extraRepoRoots: [repoB.path],
+            committedAfterEpochMs: waveStartedAt
+        )
+        let fallback = try XCTUnwrap(rawFallback)
+        let repoAName = repoA.resolvingSymlinksInPath().lastPathComponent
+        let repoBName = repoB.resolvingSymlinksInPath().lastPathComponent
+        XCTAssertEqual(fallback.repoGroups.count, 2)
+        XCTAssertEqual(
+            Set(fallback.files.map(\.relativePath)),
+            ["\(repoAName)/Primary.swift", "\(repoBName)/Extra.swift"]
+        )
+    }
 }

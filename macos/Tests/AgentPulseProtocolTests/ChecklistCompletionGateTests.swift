@@ -16,7 +16,8 @@ final class ChecklistCompletionGateTests: XCTestCase {
     private func makeSampleAudit(
         isGateViolated: Bool = true,
         droppedCount: Int = 1,
-        waivedCount: Int = 0
+        waivedCount: Int = 0,
+        failedCount: Int = 0
     ) -> ChecklistCompletionAudit {
         let items: [ChecklistLedgerItemDTO] = [
             ChecklistLedgerItemDTO(
@@ -44,7 +45,7 @@ final class ChecklistCompletionGateTests: XCTestCase {
             resolvedCount: isGateViolated ? 1 : 3,
             unresolvedCount: isGateViolated ? 2 : 0,
             unfinishedCount: 0,
-            failedCount: 0,
+            failedCount: isGateViolated ? failedCount : 0,
             unconfirmedSkippedCount: isGateViolated ? 1 : 0,
             droppedCount: isGateViolated ? droppedCount : 0,
             waivedCount: waivedCount,
@@ -155,8 +156,15 @@ final class ChecklistCompletionGateTests: XCTestCase {
 
     @MainActor
     func testChecklistViolationDrivesRedAlertPeekAndIncompleteSummaryAndClearsAfterWaive() {
-        let violatedWave = makeWave(audit: makeSampleAudit(isGateViolated: true))
-        XCTAssertTrue(violatedWave.hasVisibleRedAlert())
+        // Unfinished / dropped items without hard failure stay amber (matching card ⚠️ & domain watch), never false red alert
+        let violatedWave = makeWave(audit: makeSampleAudit(isGateViolated: true, failedCount: 0))
+        XCTAssertFalse(violatedWave.hasVisibleRedAlert())
+        XCTAssertTrue(violatedWave.hasVisibleAmberAlert)
+
+        // Genuine failed plan step escalates to red alert
+        let failedWave = makeWave(audit: makeSampleAudit(isGateViolated: true, failedCount: 1))
+        XCTAssertTrue(failedWave.hasVisibleRedAlert())
+        XCTAssertFalse(failedWave.hasVisibleAmberAlert)
 
         let summary = WaveCard.resolveIncompletePlanSummary(for: violatedWave)
         XCTAssertNotNil(summary)
@@ -172,10 +180,40 @@ final class ChecklistCompletionGateTests: XCTestCase {
         XCTAssertTrue(peekSubtitle.contains("还有 2 项计划未完成"))
         XCTAssertTrue(peekSubtitle.contains("含 1 项已删去"))
 
-        // After user waives all unresolved items -> red alert & incomplete summary vanish
+        // After user waives all unresolved items -> amber/red alerts & incomplete summary vanish
         let waivedWave = makeWave(audit: makeSampleAudit(isGateViolated: false, droppedCount: 0, waivedCount: 2))
         XCTAssertFalse(waivedWave.hasVisibleRedAlert())
+        XCTAssertFalse(waivedWave.hasVisibleAmberAlert)
         XCTAssertNil(WaveCard.resolveIncompletePlanSummary(for: waivedWave))
+
+        // Collapsed status bar uses truthful copy for unfinished plan vs real anomaly
+        XCTAssertEqual(
+            CollapsedStatusSnapshot.resolvedStatusSummaryText(
+                isConnected: true,
+                hasActiveFileConflict: false,
+                isAlerting: false,
+                isWaitingUser: false,
+                alivePendingCount: 0,
+                isWatching: true,
+                isBusy: false,
+                workerCount: 0,
+                hasIncompletePlanWatchOnly: true
+            ),
+            "有计划未完成"
+        )
+        XCTAssertEqual(
+            CollapsedStatusSnapshot.resolvedStatusSummaryText(
+                isConnected: true,
+                hasActiveFileConflict: false,
+                isAlerting: true,
+                isWaitingUser: false,
+                alivePendingCount: 0,
+                isWatching: false,
+                isBusy: false,
+                workerCount: 0
+            ),
+            "存在异常告警"
+        )
     }
 
     private final class SendLineRecorder: @unchecked Sendable {

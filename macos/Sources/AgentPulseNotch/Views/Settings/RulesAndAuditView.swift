@@ -1597,7 +1597,7 @@ struct RulesAndAuditView: View {
     @State private var packProjectCwd: String?
     @State private var packExcludedProjects: [String] = []
     @State private var deselectedPackRuleIds: Set<String> = []
-    @State private var isPresetPackExpanded = false
+    @State private var isPresetPackExpanded = true
     @State private var isRepoRulesExpanded = false
     @State private var customProjects: [KnownProjectOption] = []
 
@@ -1743,7 +1743,7 @@ struct RulesAndAuditView: View {
             isAddingRule = false
             isNewRulePopoverPresented = false
             hoveredNewRuleOptionIndex = nil
-            isPresetPackExpanded = false
+            isPresetPackExpanded = true
             isRepoRulesExpanded = false
             pendingInspectArtifactForLoad = nil
             pendingInspectRuleIdForLoad = nil

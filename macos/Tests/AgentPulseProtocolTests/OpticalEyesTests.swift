@@ -1,0 +1,568 @@
+import AppKit
+import SwiftUI
+import XCTest
+
+@testable import AgentPulseNotch
+
+final class OpticalEyesTests: XCTestCase {
+
+    // MARK: - 1. 9 款光学眼眸标本路由与兜底原型分流
+
+    func testAllNineSpecimensRoutingAndFallbackArchetype() {
+        XCTAssertEqual(OpticalEyeSpecimen.allCases.count, 9)
+
+        let knownMappings: [(String, OpticalEyeSpecimen)] = [
+            ("copilot", .copilot),
+            ("github-copilot", .copilot),
+            ("claude-code", .claudeCode),
+            ("claude", .claudeCode),
+            ("codex", .codex),
+            ("antigravity", .antigravity),
+            ("gemini", .antigravity),
+            ("pi", .pi),
+            ("pi-coding-agent", .pi),
+            ("workbuddy", .workbuddy),
+            ("dsh", .deepseek),
+            ("deepseek", .deepseek),
+            ("deepseek-harness", .deepseek),
+        ]
+
+        for (agentType, expected) in knownMappings {
+            XCTAssertEqual(
+                OpticalEyeSpecimen.resolve(agentType: agentType, fallback: .prime),
+                expected,
+                "\(agentType) 在 prime 兜底策略下仍应路由到 \(expected)"
+            )
+            XCTAssertEqual(
+                OpticalEyeSpecimen.resolve(agentType: agentType, fallback: .lynx),
+                expected,
+                "\(agentType) 在 lynx 兜底策略下仍应路由到 \(expected)"
+            )
+        }
+
+        let unknownHosts = ["opencode", "qwen-code", "goose", "kilo-code", "otel-agent-1", "custom-agent"]
+        for host in unknownHosts {
+            XCTAssertEqual(
+                OpticalEyeSpecimen.resolve(agentType: host, fallback: .prime),
+                .vigilPrime,
+                "未知 OTLP 宿主 \(host) 在 .prime 下应路由到 .vigilPrime"
+            )
+            XCTAssertEqual(
+                OpticalEyeSpecimen.resolve(agentType: host, fallback: .lynx),
+                .vigilLynx,
+                "未知 OTLP 宿主 \(host) 在 .lynx 下应路由到 .vigilLynx"
+            )
+        }
+
+        XCTAssertEqual(
+            OpticalEyeSpecimen.resolve(brand: .pi, isRecognized: false, fallback: .prime),
+            .vigilPrime
+        )
+        XCTAssertEqual(
+            OpticalEyeSpecimen.resolve(brand: .pi, isRecognized: false, fallback: .lynx),
+            .vigilLynx
+        )
+
+        XCTAssertEqual(OpticalEyeRenderEngine.scanline.shaderModeValue, 0)
+        XCTAssertEqual(OpticalEyeRenderEngine.dotMatrix.shaderModeValue, 1)
+    }
+
+    // MARK: - 2. 8 态语义情绪眼睑参数差异、色彩平滑过渡与一阶阻尼收敛
+
+    func testAllSevenEmotionsLidPosesAndDampingConvergence() {
+        XCTAssertEqual(OpticalEyeEmotion.allCases.count, 8)
+
+        let poses = Dictionary(uniqueKeysWithValues: OpticalEyeEmotion.allCases.map { ($0, $0.lidPose) })
+
+        // 不同情绪的眼睑姿态应具有明确区分度
+        XCTAssertEqual(Set(poses.values).count, 8, "8 种情绪（含悬停开心）的眼睑姿态必须互不相同")
+
+        let idle = OpticalEyeEmotion.idle.lidPose
+        let alert = OpticalEyeEmotion.alert.lidPose
+        let suspicious = OpticalEyeEmotion.suspicious.lidPose
+        let verified = OpticalEyeEmotion.verified.lidPose
+        let happy = OpticalEyeEmotion.happy.lidPose
+        let sleep = OpticalEyeEmotion.sleep.lidPose
+
+        // alert 紧压上睑且瞳孔收缩、带斜切与狭缝
+        XCTAssertGreaterThan(alert.topL, idle.topL)
+        XCTAssertGreaterThan(alert.slopeL, 0.25)
+        XCTAssertLessThan(alert.pupilScale, idle.pupilScale)
+        XCTAssertGreaterThan(alert.slit, 0.2)
+
+        // suspicious 单侧挑眉不对称且瞳孔侧移
+        XCTAssertNotEqual(suspicious.topL, suspicious.topR)
+        XCTAssertNotEqual(suspicious.pupilShiftX, 0)
+
+        // verified 笑弧上扬且无瞳孔
+        XCTAssertGreaterThan(verified.botArc, 0.5)
+        XCTAssertEqual(verified.pupilScale, 0)
+
+        // happy 原色开心弯月笑眼：保留原生品牌色（tintMix == 0）且饱满笑弧 + 轻扬眉角
+        XCTAssertGreaterThanOrEqual(happy.botArc, 0.70)
+        XCTAssertLessThan(happy.slopeL, 0)
+        XCTAssertEqual(happy.pupilScale, 0)
+        XCTAssertEqual(OpticalEyeEmotion.happy.tintPose.tintMix, 0, accuracy: 0.0001)
+        XCTAssertEqual(OpticalEyeEmotion.happy.tintPose.sleepMix, 0, accuracy: 0.0001)
+
+        // 色彩平滑交叉渐变防泥泞验证：从 verified 绿渐回 happy 原生色时，RGB 应保持原翡翠色只衰减 tintMix
+        let midFadeToNative = OpticalEyeEmotion.verified.tintPose.lerped(
+            toward: OpticalEyeEmotion.happy.tintPose,
+            factor: 0.5
+        )
+        XCTAssertEqual(midFadeToNative.tintMix, 0.5, accuracy: 0.001)
+        XCTAssertEqual(midFadeToNative.r1, OpticalEyeEmotion.verified.tintPose.r1, accuracy: 0.001)
+        XCTAssertEqual(midFadeToNative.g1, OpticalEyeEmotion.verified.tintPose.g1, accuracy: 0.001)
+        XCTAssertEqual(midFadeToNative.b1, OpticalEyeEmotion.verified.tintPose.b1, accuracy: 0.001)
+
+        // 从 idle 原生色渐入 alert 红色时，应立刻采纳目标红 RGB 并仅平滑抬升 tintMix
+        let midFadeToAlert = OpticalEyeEmotion.idle.tintPose.lerped(
+            toward: OpticalEyeEmotion.alert.tintPose,
+            factor: 0.5
+        )
+        XCTAssertEqual(midFadeToAlert.tintMix, 0.5, accuracy: 0.001)
+        XCTAssertEqual(midFadeToAlert.r1, OpticalEyeEmotion.alert.tintPose.r1, accuracy: 0.001)
+        XCTAssertEqual(midFadeToAlert.g1, OpticalEyeEmotion.alert.tintPose.g1, accuracy: 0.001)
+
+        // sleep 眼睑闭合且明显压暗
+        XCTAssertGreaterThan(sleep.topL, 0.8)
+        XCTAssertLessThan(sleep.dim, 0.5)
+        XCTAssertEqual(sleep.pupilScale, 0)
+
+        // 一阶指数阻尼迭代收敛验证
+        let dt = 1.0 / 60.0
+        let factor = Float(1.0 - exp(-7.5 * dt))
+        var current = idle
+        for _ in 0..<120 {
+            current = current.lerped(toward: alert, factor: factor)
+        }
+        XCTAssertTrue(
+            current.isApproximatelyEqual(to: alert, tolerance: 0.002),
+            "120 帧阻尼迭代后应收敛到目标 alert 姿态"
+        )
+
+        // 边界 clamp 验证
+        XCTAssertEqual(idle.lerped(toward: verified, factor: -0.5), idle)
+        XCTAssertEqual(idle.lerped(toward: verified, factor: 1.5), verified)
+    }
+
+    // MARK: - 3. 自适应帧率策略（0 Hz 空闲 / 120 Hz 瞬态 / 双引擎运行态）
+
+    func testAdaptiveCadencePolicyZeroHzIdleAndProMotionTransient() throws {
+        // 不可见 / 抽屉收起 / Reduce Motion 一律 0 Hz (nil)
+        for emotion in OpticalEyeEmotion.allCases {
+            for engine in OpticalEyeRenderEngine.allCases {
+                XCTAssertNil(
+                    OpticalEyesCadencePolicy.frameInterval(
+                        emotion: emotion,
+                        engine: engine,
+                        isVisible: false,
+                        drawerVisible: true,
+                        reduceMotion: false,
+                        isTransientActive: true
+                    )
+                )
+                XCTAssertNil(
+                    OpticalEyesCadencePolicy.frameInterval(
+                        emotion: emotion,
+                        engine: engine,
+                        isVisible: true,
+                        drawerVisible: false,
+                        reduceMotion: false,
+                        isTransientActive: true
+                    )
+                )
+                XCTAssertNil(
+                    OpticalEyesCadencePolicy.frameInterval(
+                        emotion: emotion,
+                        engine: engine,
+                        isVisible: true,
+                        drawerVisible: true,
+                        reduceMotion: true,
+                        isTransientActive: true
+                    )
+                )
+            }
+        }
+
+        // 静止 Idle / Sleep / Verified / Suspicious 均为 0 Hz (nil)
+        for quietEmotion in [OpticalEyeEmotion.idle, .sleep, .verified, .suspicious] {
+            for engine in OpticalEyeRenderEngine.allCases {
+                XCTAssertNil(
+                    OpticalEyesCadencePolicy.frameInterval(
+                        emotion: quietEmotion,
+                        engine: engine,
+                        isVisible: true,
+                        drawerVisible: true,
+                        reduceMotion: false,
+                        isTransientActive: false
+                    ),
+                    "\(quietEmotion.code) 在静止态应保持 0 Hz"
+                )
+            }
+        }
+
+        // 瞬态（眨眼 / 悬停跟随 / 情绪切换）直拉 120 Hz ProMotion
+        let transientInterval = OpticalEyesCadencePolicy.frameInterval(
+            emotion: .idle,
+            engine: .dotMatrix,
+            isVisible: true,
+            drawerVisible: true,
+            reduceMotion: false,
+            isTransientActive: true
+        )
+        XCTAssertEqual(try XCTUnwrap(transientInterval), 1.0 / 120.0, accuracy: 0.0001)
+
+        // 运行态：Scanline 30 Hz，DotMatrix 12 Hz
+        for activeEmotion in [OpticalEyeEmotion.working, .alert, .waiting] {
+            let scanline = OpticalEyesCadencePolicy.frameInterval(
+                emotion: activeEmotion,
+                engine: .scanline,
+                isVisible: true,
+                drawerVisible: true,
+                reduceMotion: false,
+                isTransientActive: false
+            )
+            XCTAssertEqual(try XCTUnwrap(scanline), 1.0 / 30.0, accuracy: 0.0001)
+
+            let dotMatrix = OpticalEyesCadencePolicy.frameInterval(
+                emotion: activeEmotion,
+                engine: .dotMatrix,
+                isVisible: true,
+                drawerVisible: true,
+                reduceMotion: false,
+                isTransientActive: false
+            )
+            XCTAssertEqual(try XCTUnwrap(dotMatrix), 1.0 / 12.0, accuracy: 0.0001)
+        }
+    }
+
+    // MARK: - 4. 按需视线追踪器限幅与重置（零全局监听）
+
+    @MainActor
+    func testGazeTrackerClampingAndResetWithoutGlobalMonitor() {
+        let tracker = OpticalEyesGazeTracker()
+        XCTAssertFalse(tracker.isPointerActive)
+        XCTAssertEqual(tracker.targetGaze, .zero)
+
+        // 越界输入严格限幅在 [-1, 1]
+        tracker.updatePointer(normalizedX: 2.5, normalizedY: -3.2, active: true)
+        XCTAssertTrue(tracker.isPointerActive)
+        XCTAssertEqual(tracker.targetGaze.x, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(tracker.targetGaze.y, -1.0, accuracy: 0.0001)
+
+        // 非有限数值归零保护
+        tracker.updatePointer(normalizedX: .nan, normalizedY: .infinity, active: true)
+        XCTAssertEqual(tracker.targetGaze.x, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(tracker.targetGaze.y, 0.0, accuracy: 0.0001)
+
+        // 正常坐标透传
+        tracker.updatePointer(normalizedX: -0.42, normalizedY: 0.65, active: true)
+        XCTAssertEqual(tracker.targetGaze.x, -0.42, accuracy: 0.0001)
+        XCTAssertEqual(tracker.targetGaze.y, 0.65, accuracy: 0.0001)
+
+        // 失活与重置
+        tracker.updatePointer(normalizedX: 0.2, normalizedY: -0.1, active: false)
+        XCTAssertFalse(tracker.isPointerActive)
+
+        tracker.updatePointer(normalizedX: 0.8, normalizedY: 0.7, active: true)
+        tracker.reset()
+        XCTAssertFalse(tracker.isPointerActive)
+        XCTAssertEqual(tracker.targetGaze, .zero)
+    }
+
+    // MARK: - 5. PulseStore 三个光学眼眸偏好读写、持久化与重置
+
+    @MainActor
+    func testPulseStoreOpticalEyesPreferencesPersistAndReset() {
+        let suiteName = "OpticalEyesPreferencesTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PulseStore(userDefaults: defaults)
+        XCTAssertEqual(store.opticalEyeRenderEngine, .scanline)
+        XCTAssertEqual(store.opticalEyeFallbackArchetype, .prime)
+        XCTAssertTrue(store.opticalEyesGazeEnabled)
+
+        store.setOpticalEyeRenderEngine(.dotMatrix)
+        store.setOpticalEyeFallbackArchetype(.lynx)
+        store.setOpticalEyesGazeEnabled(false)
+
+        XCTAssertEqual(store.opticalEyeRenderEngine, .dotMatrix)
+        XCTAssertEqual(store.opticalEyeFallbackArchetype, .lynx)
+        XCTAssertFalse(store.opticalEyesGazeEnabled)
+
+        // 重新构造实例验证持久化生效
+        let reloaded = PulseStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.opticalEyeRenderEngine, .dotMatrix)
+        XCTAssertEqual(reloaded.opticalEyeFallbackArchetype, .lynx)
+        XCTAssertFalse(reloaded.opticalEyesGazeEnabled)
+
+        // 恢复默认设置
+        reloaded.resetPreferencesToDefaults()
+        XCTAssertEqual(reloaded.opticalEyeRenderEngine, .scanline)
+        XCTAssertEqual(reloaded.opticalEyeFallbackArchetype, .prime)
+        XCTAssertTrue(reloaded.opticalEyesGazeEnabled)
+
+        let afterReset = PulseStore(userDefaults: defaults)
+        XCTAssertEqual(afterReset.opticalEyeRenderEngine, .scanline)
+        XCTAssertEqual(afterReset.opticalEyeFallbackArchetype, .prime)
+        XCTAssertTrue(afterReset.opticalEyesGazeEnabled)
+    }
+
+    // MARK: - 6. Metal 运行时着色管线编译与全部 9 款 × 双引擎离屏像素验证
+
+    func testMetalRuntimePipelineCompilesAndRendersAllNineSpecimensOffscreen() {
+        let pipeline = OpticalEyesMetalPipeline.shared
+        XCTAssertTrue(
+            pipeline.isReady,
+            "OpticalEyesMetalPipeline 编译/就绪失败: \(pipeline.compileErrorDescription ?? "unknown")"
+        )
+
+        for specimen in OpticalEyeSpecimen.allCases {
+            for engine in OpticalEyeRenderEngine.allCases {
+                let litPixels = pipeline.countLitPixelsOffscreen(
+                    specimen: specimen,
+                    emotion: .idle,
+                    engine: engine,
+                    width: 64,
+                    height: 40
+                )
+                XCTAssertGreaterThan(
+                    litPixels,
+                    40,
+                    "\(specimen.slug) 在 \(engine.rawValue) 引擎下点亮像素不足: \(litPixels)"
+                )
+            }
+        }
+    }
+
+    // MARK: - 7. 关键 SwiftUI 宿主视图离屏渲染无崩溃
+
+    @MainActor
+    func testOpticalEyesViewsAndSurfacesRenderOffscreenCleanly() throws {
+        let suiteName = "OpticalEyesSurfacesRenderTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = PulseStore(userDefaults: defaults)
+
+        let eyeView = OpticalEyesView(
+            specimen: .antigravity,
+            emotion: .working,
+            engine: .dotMatrix,
+            width: 52,
+            height: 32,
+            isVisible: false
+        )
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let eyeRenderer = ImageRenderer(content: eyeView)
+        eyeRenderer.scale = 2.0
+        XCTAssertNotNil(eyeRenderer.cgImage, "OpticalEyesView 离屏渲染失败")
+
+        let logoView = AgentLogoView(
+            agentType: "claude-code",
+            isProcessing: true,
+            size: 52,
+            isVisible: false
+        )
+        .frame(width: 60, height: 60)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let logoRenderer = ImageRenderer(content: logoView)
+        logoRenderer.scale = 2.0
+        XCTAssertNotNil(logoRenderer.cgImage, "AgentLogoView(size: 52) 离屏渲染失败")
+
+        let barView = SilentBarView(
+            store: store,
+            onExpand: {},
+            onDragEnded: {}
+        )
+        .frame(width: 352, height: 34)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let barRenderer = ImageRenderer(content: barView)
+        barRenderer.scale = 2.0
+        XCTAssertNotNil(barRenderer.cgImage, "SilentBarView 离屏渲染失败")
+
+        let stageCard = IdleYushouStageCard(
+            title: "监听已就绪 · 静待 AI 开始工作",
+            subtitle: "在任意项目运行 AI 编程工具后，进度与改动会实时出现在这里",
+            isVisible: false,
+            onCollapse: {}
+        )
+        .frame(width: 566)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let stageRenderer = ImageRenderer(content: stageCard)
+        stageRenderer.scale = 2.0
+        XCTAssertNotNil(stageRenderer.cgImage, "IdleYushouStageCard 离屏渲染失败")
+    }
+
+    // MARK: - 8. 源码卫生与旧玉守 PNG 彻底清零扫描
+
+    func testOpticalEyesSourceHygieneAndZeroLegacyYushouPngs() throws {
+        let macosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AgentPulseProtocolTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+
+        let opticalEyesDir = macosRoot.appendingPathComponent("Sources/AgentPulseNotch/Views/OpticalEyes")
+        let fm = FileManager.default
+        let enumerator = try XCTUnwrap(fm.enumerator(at: opticalEyesDir, includingPropertiesForKeys: nil))
+
+        let forbiddenPatterns = [
+            "NSEvent.addGlobalMonitorForEvents",
+            ".blur(",
+            ".compositingGroup(",
+            "@available(macOS 26",
+            "if enabled {\n            content",
+        ]
+
+        var scannedFileCount = 0
+        for case let fileURL as URL in enumerator {
+            guard ["swift", "metal"].contains(fileURL.pathExtension) else { continue }
+            scannedFileCount += 1
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            for pattern in forbiddenPatterns {
+                XCTAssertFalse(
+                    content.contains(pattern),
+                    "\(fileURL.lastPathComponent) 不得包含禁用模式: \(pattern)"
+                )
+            }
+        }
+        XCTAssertGreaterThan(scannedFileCount, 0, "未在 OpticalEyes 目录扫描到源码文件")
+
+        let resourcesDir = macosRoot.appendingPathComponent("Resources")
+        let resourceNames = try fm.contentsOfDirectory(atPath: resourcesDir.path)
+
+        let legacyPngs = resourceNames.filter {
+            $0.hasPrefix("agent_mascot_") || $0.hasPrefix("agent_pixel_")
+        }
+        XCTAssertTrue(
+            legacyPngs.isEmpty,
+            "Resources 中仍残留旧玉守 PNG: \(legacyPngs.sorted().joined(separator: ", "))"
+        )
+
+        let requiredCompactAssets = [
+            "AppIcon.icns",
+            "Info.plist",
+            "app_icon_ui.png",
+            "menubar_icon.svg",
+            "claude_logo.png",
+            "codex_logo.png",
+            "copilot_logo.png",
+            "dsh_logo.png",
+            "gemini_aurora.png",
+            "workbuddy_logo.png",
+        ]
+        for asset in requiredCompactAssets {
+            XCTAssertTrue(
+                resourceNames.contains(asset),
+                "必须保留的核心资源或紧凑厂商图标缺失: \(asset)"
+            )
+        }
+    }
+
+    // MARK: - 9. WaveCard 情绪映射防误触回归（运行中不斜睨、黄色清单提醒与历史测试失败不红眼）
+
+    func testWaveCardOpticalEmotionNeverSquintsWhileRunningOrTurnsRedOnChecklistWarning() throws {
+        // 1) 运行中 + health=.watch（写代码尚未跑测试）必须保持专注 .working，绝不能误切 .suspicious
+        let runningWatchJson = """
+        {
+          "id": "wave-running-watch",
+          "mode": "single_turn",
+          "title": "思考中",
+          "summary": "正在编辑文件",
+          "userPrompt": "实现功能",
+          "agentTypes": ["antigravity"],
+          "startedAt": 1759260000000,
+          "isRunning": true,
+          "runningWorkerCount": 1,
+          "totalWorkerCount": 1,
+          "health": "watch",
+          "evidenceLevel": "runtime_probed",
+          "actionCount": 5,
+          "mutationCount": 3,
+          "verifyPassCount": 0,
+          "verifyFailCount": 0,
+          "workers": []
+        }
+        """
+        let runningWave = try JSONDecoder().decode(WorkWave.self, from: Data(runningWatchJson.utf8))
+        XCTAssertEqual(
+            WaveCard.resolveOpticalEmotion(
+                for: runningWave,
+                statusKind: .thinking,
+                isWaitingUser: false,
+                verifiedPass: false,
+                hasIncompletePlanWarning: false
+            ),
+            .working
+        )
+
+        // 2) 结束态含历史 1 次编译失败但最终已验真通过 + 黄色清单删去提醒：应为温和琥珀 .waiting，绝不 .alert 红眼
+        let checklistWarnJson = """
+        {
+          "id": "wave-checklist-warn",
+          "mode": "single_turn",
+          "title": "接入光学眼眸",
+          "summary": "已完成",
+          "userPrompt": "接入吧",
+          "agentTypes": ["antigravity"],
+          "startedAt": 1759260000000,
+          "endedAt": 1759260500000,
+          "isRunning": false,
+          "runningWorkerCount": 0,
+          "totalWorkerCount": 1,
+          "health": "alert",
+          "evidenceLevel": "verified_pass",
+          "actionCount": 12,
+          "mutationCount": 8,
+          "verifyPassCount": 2,
+          "verifyFailCount": 1,
+          "workers": []
+        }
+        """
+        let checklistWave = try JSONDecoder().decode(WorkWave.self, from: Data(checklistWarnJson.utf8))
+        XCTAssertEqual(
+            WaveCard.resolveOpticalEmotion(
+                for: checklistWave,
+                statusKind: .verifiedPass,
+                isWaitingUser: false,
+                verifiedPass: true,
+                hasIncompletePlanWarning: true
+            ),
+            .waiting
+        )
+        // 若用户已忽略清单提醒，则回归翡翠 .verified
+        XCTAssertEqual(
+            WaveCard.resolveOpticalEmotion(
+                for: checklistWave,
+                statusKind: .verifiedPass,
+                isWaitingUser: false,
+                verifiedPass: true,
+                hasIncompletePlanWarning: false
+            ),
+            .verified
+        )
+        // 3) 真正终态测试失败（failingExit）才允许 .alert 红眼
+        XCTAssertEqual(
+            WaveCard.resolveOpticalEmotion(
+                for: checklistWave,
+                statusKind: .failingExit,
+                isWaitingUser: false,
+                verifiedPass: false,
+                hasIncompletePlanWarning: false
+            ),
+            .alert
+        )
+    }
+}

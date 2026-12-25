@@ -797,4 +797,320 @@ final class ContextPolicyTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 7. 无头自动整理审计协议、WorkWave 多仓字段与 UI 验证
+
+    func testAutoCompactAuditTolerantDecodingAndIpcMessages() throws {
+        // Full snapshot decoding
+        let fullJSON = """
+        {
+          "type": "auto_compact_audit_snapshot",
+          "ts": 1765000999000,
+          "snapshot": {
+            "schemaVersion": 1,
+            "generatedAt": 1765000999000,
+            "windowDays": 14,
+            "summary": {
+              "windowDays": 14,
+              "totalTriggered": 6,
+              "succeededCount": 4,
+              "failedCount": 1,
+              "timedOutCount": 1,
+              "skippedCount": 2,
+              "circuitBrokenCount": 1,
+              "totalReclaimedTokens": 1240000,
+              "averageReclaimedRatio": 0.68,
+              "averageDurationMs": 48200,
+              "lastAttemptAt": 1765000900000
+            },
+            "records": [
+              {
+                "id": "rec-1",
+                "ts": 1765000900000,
+                "sessionId": "sess-1",
+                "agentType": "pi",
+                "projectName": "agentBuild",
+                "externalTaskIdentifier": "TRA-2133",
+                "triggerSource": "vigil_auto",
+                "outcome": "succeeded",
+                "turnIndex": 12,
+                "tokensBefore": 460000,
+                "tokensAfter": 130000,
+                "reclaimedTokens": 330000,
+                "reclaimedRatio": 0.717,
+                "thresholdTokens": 460000,
+                "durationMs": 48000,
+                "timedOut": false
+              },
+              {
+                "id": "rec-2",
+                "ts": 1765000800000,
+                "sessionId": "sess-2",
+                "agentType": "pi",
+                "outcome": "future_weird_status"
+              }
+            ]
+          }
+        }
+        """
+        let decoded = try JSONDecoder().decode(
+            IpcServerMessage.self,
+            from: Data(fullJSON.utf8)
+        )
+        guard case let .autoCompactAuditSnapshot(snapshot, ts) = decoded else {
+            return XCTFail("Expected .autoCompactAuditSnapshot")
+        }
+        XCTAssertEqual(ts, 1_765_000_999_000)
+        XCTAssertEqual(snapshot.windowDays, 14)
+        XCTAssertEqual(snapshot.summary.totalTriggered, 6)
+        XCTAssertEqual(snapshot.summary.succeededCount, 4)
+        XCTAssertEqual(snapshot.summary.timedOutCount, 1)
+        XCTAssertEqual(snapshot.summary.circuitBrokenCount, 1)
+        XCTAssertEqual(snapshot.summary.totalReclaimedTokens, 1_240_000)
+        XCTAssertEqual(snapshot.records.count, 2)
+        XCTAssertEqual(snapshot.records[0].outcome, .succeeded)
+        XCTAssertEqual(snapshot.records[0].externalTaskIdentifier, "TRA-2133")
+        XCTAssertEqual(snapshot.records[0].reclaimedTokens, 330_000)
+        XCTAssertEqual(snapshot.records[1].outcome, .unknown)
+        XCTAssertNil(snapshot.records[1].projectName)
+        XCTAssertNil(snapshot.records[1].tokensBefore)
+
+        // Minimal / missing fields decoding
+        let minimalJSON = """
+        {
+          "type": "auto_compact_audit_snapshot",
+          "snapshot": {}
+        }
+        """
+        let minimalDecoded = try JSONDecoder().decode(
+            IpcServerMessage.self,
+            from: Data(minimalJSON.utf8)
+        )
+        guard case let .autoCompactAuditSnapshot(emptySnap, _) = minimalDecoded else {
+            return XCTFail("Expected .autoCompactAuditSnapshot for minimal payload")
+        }
+        XCTAssertEqual(emptySnap, .empty(windowDays: 14))
+
+        // Client IPC encoding
+        let getObj = try encodeClientToObject(.autoCompactAuditGet(windowDays: 30, limit: 50))
+        XCTAssertEqual(getObj["type"] as? String, "auto_compact_audit_get")
+        XCTAssertEqual(getObj["windowDays"] as? Int, 30)
+        XCTAssertEqual(getObj["limit"] as? Int, 50)
+
+        let clearObj = try encodeClientToObject(.autoCompactAuditClear)
+        XCTAssertEqual(clearObj["type"] as? String, "auto_compact_audit_clear")
+    }
+
+    func testWorkWaveDecodesReferencedRepoRoots() throws {
+        let withRootsJSON = """
+        {
+          "id": "w-multi-repo",
+          "mode": "single_turn",
+          "title": "跨仓修复",
+          "summary": "",
+          "userPrompt": "",
+          "agentTypes": ["pi"],
+          "startedAt": 1765000000000,
+          "isRunning": false,
+          "runningWorkerCount": 0,
+          "totalWorkerCount": 1,
+          "health": "healthy",
+          "evidenceLevel": "static_only",
+          "actionCount": 1,
+          "mutationCount": 1,
+          "verifyPassCount": 0,
+          "verifyFailCount": 0,
+          "touchedFiles": [],
+          "inspectedFiles": [],
+          "primarySessionId": "s-1",
+          "dominantPhase": "editing",
+          "microSteps": [],
+          "workers": [],
+          "referencedRepoRoots": ["/Users/dev/repoA", "/Users/dev/repoB"]
+        }
+        """
+        let waveWithRoots = try JSONDecoder().decode(WorkWave.self, from: Data(withRootsJSON.utf8))
+        XCTAssertEqual(waveWithRoots.referencedRepoRoots, ["/Users/dev/repoA", "/Users/dev/repoB"])
+
+        let withoutRootsJSON = withRootsJSON.replacingOccurrences(
+            of: ",\n  \"referencedRepoRoots\": [\"/Users/dev/repoA\", \"/Users/dev/repoB\"]",
+            with: ""
+        )
+        let waveWithoutRoots = try JSONDecoder().decode(WorkWave.self, from: Data(withoutRootsJSON.utf8))
+        XCTAssertNil(waveWithoutRoots.referencedRepoRoots)
+    }
+
+    func testPulseStoreAutoCompactAuditStateAndActions() throws {
+        let recorder = IpcRecorder()
+        let (store, _, _) = makeIsolatedStore(recorder: recorder)
+
+        XCTAssertNil(store.autoCompactAudit)
+        XCTAssertEqual(store.autoCompactAuditWindowDays, 14)
+
+        store.refreshAutoCompactAudit(windowDays: 30, limit: 40)
+        XCTAssertTrue(store.isAutoCompactAuditLoading)
+        XCTAssertEqual(store.autoCompactAuditWindowDays, 30)
+        guard case let .autoCompactAuditGet(wDays, limit)? = recorder.snapshot().last else {
+            return XCTFail("Expected .autoCompactAuditGet")
+        }
+        XCTAssertEqual(wDays, 30)
+        XCTAssertEqual(limit, 40)
+
+        let snap = AutoCompactAuditSnapshot(
+            schemaVersion: 1,
+            generatedAt: 1_765_000_999_000,
+            windowDays: 30,
+            summary: AutoCompactAuditSummary(
+                windowDays: 30,
+                totalTriggered: 3,
+                succeededCount: 2,
+                failedCount: 0,
+                timedOutCount: 1,
+                skippedCount: 1,
+                circuitBrokenCount: 0,
+                totalReclaimedTokens: 640_000,
+                averageReclaimedRatio: 0.64,
+                averageDurationMs: 32_000,
+                lastAttemptAt: 1_765_000_900_000
+            ),
+            records: [
+                AutoCompactAuditRecord(
+                    id: "r1",
+                    ts: 1_765_000_900_000,
+                    sessionId: "s1",
+                    agentType: "pi",
+                    projectName: "agentBuild",
+                    externalTaskIdentifier: "TRA-2133",
+                    outcome: .succeeded,
+                    tokensBefore: 460_000,
+                    tokensAfter: 140_000,
+                    reclaimedTokens: 320_000,
+                    reclaimedRatio: 0.70,
+                    durationMs: 28_000
+                )
+            ]
+        )
+        store.applyAutoCompactAuditSnapshot(snap)
+        XCTAssertFalse(store.isAutoCompactAuditLoading)
+        XCTAssertEqual(store.autoCompactAudit, snap)
+
+        let emptySnap = AutoCompactAuditSnapshot.empty(windowDays: 14)
+        store.handle(.autoCompactAuditSnapshot(snapshot: emptySnap, ts: 1_765_001_000_000))
+        XCTAssertEqual(store.autoCompactAudit, emptySnap)
+        XCTAssertEqual(store.autoCompactAuditWindowDays, 14)
+
+        store.clearAutoCompactAudit()
+        guard case .autoCompactAuditClear? = recorder.snapshot().last else {
+            return XCTFail("Expected .autoCompactAuditClear")
+        }
+    }
+
+    func testAutoCompactAuditSubsectionRendersOffscreenAndFormatsCopy() throws {
+        let (store, _, _) = makeIsolatedStore()
+        store.handle(.contextPolicySnapshot(makeSampleSnapshot()))
+
+        // Empty state render
+        let emptyRenderer = ImageRenderer(
+            content: ContextPolicySectionView(store: store)
+                .padding(20)
+                .frame(width: 720)
+                .background(VigilSettingsTheme.contentBackground)
+                .environment(\.colorScheme, .dark)
+        )
+        emptyRenderer.scale = 1.0
+        XCTAssertNotNil(emptyRenderer.cgImage)
+
+        // Populated state render & formatting helpers
+        let populated = AutoCompactAuditSnapshot(
+            schemaVersion: 1,
+            generatedAt: 1_765_000_999_000,
+            windowDays: 14,
+            summary: AutoCompactAuditSummary(
+                windowDays: 14,
+                totalTriggered: 6,
+                succeededCount: 5,
+                failedCount: 0,
+                timedOutCount: 1,
+                skippedCount: 2,
+                circuitBrokenCount: 1,
+                totalReclaimedTokens: 1_200_000,
+                averageReclaimedRatio: 0.72,
+                averageDurationMs: 48_000,
+                lastAttemptAt: 1_765_000_900_000
+            ),
+            records: [
+                AutoCompactAuditRecord(
+                    id: "a1",
+                    ts: 1_765_000_900_000,
+                    sessionId: "s1",
+                    agentType: "pi",
+                    projectName: "agentBuild",
+                    externalTaskIdentifier: "TRA-2133",
+                    outcome: .succeeded,
+                    tokensBefore: 460_000,
+                    tokensAfter: 130_000,
+                    reclaimedTokens: 330_000,
+                    reclaimedRatio: 0.72,
+                    durationMs: 48_000
+                ),
+                AutoCompactAuditRecord(
+                    id: "a2",
+                    ts: 1_765_000_800_000,
+                    sessionId: "s2",
+                    agentType: "pi",
+                    projectName: "agentBuild",
+                    outcome: .circuitBroken,
+                    circuitReason: "floor_saturated"
+                ),
+                AutoCompactAuditRecord(
+                    id: "a3",
+                    ts: 1_765_000_700_000,
+                    sessionId: "s3",
+                    agentType: "pi",
+                    projectName: "agentBuild",
+                    outcome: .skipped,
+                    skipReason: "insufficient_growth"
+                ),
+            ]
+        )
+        store.applyAutoCompactAuditSnapshot(populated)
+
+        let populatedRenderer = ImageRenderer(
+            content: AutoCompactAuditSubsection(store: store)
+                .frame(width: 720)
+                .background(VigilSettingsTheme.groupBackground)
+                .environment(\.colorScheme, .dark)
+        )
+        populatedRenderer.scale = 1.0
+        XCTAssertNotNil(populatedRenderer.cgImage)
+
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.summaryLine(for: populated),
+            "近 14 天触发 6 次 · 成功 5 · 失败/超时 1 · 省回 1.2M token"
+        )
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.summaryLine(for: .empty(windowDays: 14)),
+            "近 14 天暂无无头自动整理记录"
+        )
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.formatCompactEffect(populated.records[0]),
+            "460K → 130K (-72%)"
+        )
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.friendlyReasonText("floor_saturated"),
+            "压缩收益过低已熔断"
+        )
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.friendlyReasonText("insufficient_growth"),
+            "净增长未达阈值"
+        )
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.friendlyReasonText("cooldown"),
+            "冷却期内暂缓整理"
+        )
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.friendlyReasonText("repeated_failure"),
+            "连续失败已熔断"
+        )
+    }
 }

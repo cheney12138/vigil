@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import {
   FsAgentContextSync,
+  FsAutoCompactAuditStore,
   FsAutoCompactStateStore,
   FsContextPolicyStore,
   FsHarnessWindowProbe,
@@ -1295,5 +1296,217 @@ describe('LiveDaemon & UnixSocketServer context-policy & auto-compact integratio
     const status2 = stateStore.getSessionStatus(session2);
     expect(status2?.circuitBroken).toBe(true);
     expect(status2?.circuitReason).toBe('floor_saturated');
+  });
+
+  it('persists auto-compact audit JSONL with dedupe, skip throttling, rolling trim, corrupt-line recovery, and clear', () => {
+    // 1. VITEST default isolation uses pure memory mode
+    const memStore = new FsAutoCompactAuditStore();
+    expect(memStore.memoryOnly).toBe(true);
+    expect(
+      memStore.record({
+        id: 'm-1',
+        ts: 1_736_200_000_000,
+        sessionId: 'sess-mem',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'succeeded',
+        tokensBefore: 480_000,
+        tokensAfter: 120_000,
+      }),
+    ).toBe(true);
+    expect(memStore.getSnapshot({ nowMs: 1_736_200_001_000 }).records).toHaveLength(1);
+
+    // 2. Disk-backed store with corrupt line recovery, dedupe, throttling, trim, and clear
+    const homeDir = makeTempDir();
+    const auditFile = join(homeDir, '.agentpulse', 'auto-compact-audit.jsonl');
+    mkdirSync(join(homeDir, '.agentpulse'), { recursive: true, mode: 0o700 });
+    writeFileSync(auditFile, '{corrupt json line\n\n', { mode: 0o600 });
+
+    const baseTs = 1_736_200_000_000;
+    const store = new FsAutoCompactAuditStore({ homeDir, maxEntries: 3, now: () => baseTs + 120_000 });
+    expect(store.memoryOnly).toBe(false);
+    expect(store.filePath).toBe(auditFile);
+
+    // Record 1: succeeded
+    expect(
+      store.record({
+        id: 'a-1',
+        ts: baseTs,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'succeeded',
+        tokensBefore: 500_000,
+        tokensAfter: 100_000,
+        durationMs: 3_000,
+      }),
+    ).toBe(true);
+    // Dedupe by id
+    expect(
+      store.record({
+        id: 'a-1',
+        ts: baseTs + 50_000,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'succeeded',
+      }),
+    ).toBe(false);
+    // Dedupe by (sessionId, outcome) within 2s
+    expect(
+      store.record({
+        id: 'a-1-dup',
+        ts: baseTs + 1_500,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'succeeded',
+      }),
+    ).toBe(false);
+
+    // Record 2: throttled skip
+    expect(
+      store.record({
+        id: 's-cd-1',
+        ts: baseTs + 5_000,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'skipped',
+        skipReason: 'turn_or_time_cooldown',
+      }),
+    ).toBe(true);
+    // Within 60s -> throttled
+    expect(
+      store.record({
+        id: 's-cd-2',
+        ts: baseTs + 30_000,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'skipped',
+        skipReason: 'turn_or_time_cooldown',
+      }),
+    ).toBe(false);
+
+    // Record 3: timed_out (outside 2s window of other outcomes)
+    expect(
+      store.record({
+        id: 't-1',
+        ts: baseTs + 70_000,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'timed_out',
+        timedOut: true,
+        errorMessage: 'E'.repeat(300),
+      }),
+    ).toBe(true);
+
+    // Record 4: triggers maxEntries=3 rolling trim & atomic rewrite
+    expect(
+      store.record({
+        id: 's-cd-3',
+        ts: baseTs + 80_000,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'skipped',
+        skipReason: 'turn_or_time_cooldown',
+      }),
+    ).toBe(true);
+
+    const reloaded = new FsAutoCompactAuditStore({ homeDir, maxEntries: 3, now: () => baseTs + 120_000 });
+    const snap = reloaded.getSnapshot();
+    expect(snap.records.map((r) => r.id)).toEqual(['s-cd-3', 't-1', 's-cd-1']);
+    expect(snap.records.find((r) => r.id === 't-1')?.errorMessage?.length).toBe(240);
+    expect(statSync(auditFile).mode & 0o777).toBe(0o600);
+
+    reloaded.clear();
+    expect(reloaded.getSnapshot().records).toHaveLength(0);
+    expect(readFileSync(auditFile, 'utf8')).toBe('');
+  });
+
+  it('serves autoCompactAudit in snapshot and handles auto_compact_audit_get / clear over UnixSocketServer', async () => {
+    const homeDir = makeTempDir();
+    const socketPath = join(homeDir, 'audit.sock');
+    const workdir = join(homeDir, 'work');
+    mkdirSync(workdir, { recursive: true });
+
+    const ipc = new UnixSocketServer({ socketPath });
+    const ingestion = new ControlledIngestion();
+    const daemon = new LiveDaemon({
+      ingestion,
+      ipc,
+      createEngine: () => new SessionEngine(),
+      diagnoser: new NoopDiagnoser(),
+      homeDir,
+    });
+    await daemon.start();
+    try {
+      const now = Date.now();
+      await sendIpcAndCollect(
+        socketPath,
+        [
+          {
+            type: 'beacon',
+            event: {
+              kind: 'compact_end',
+              agentType: 'pi',
+              sessionId: 'audit-e2e-1',
+              cwd: workdir,
+              ts: now,
+              compaction: {
+                triggerSource: 'vigil_auto',
+                outcome: 'failed',
+                timedOut: true,
+                errorMessage: 'auto-compact timed out after 30000ms',
+                tokensBefore: 485_000,
+                thresholdTokens: 460_000,
+                durationMs: 30_000,
+                circuitState: 'backoff',
+              },
+            },
+          },
+        ],
+        (msgs) => msgs.some((m) => m.type === 'ack' && m.requestType === 'beacon'),
+      );
+
+      const getMsgs = await sendIpcAndCollect(
+        socketPath,
+        [{ type: 'get_snapshot' }, { type: 'auto_compact_audit_get', windowDays: 14, limit: 20 }],
+        (msgs) => msgs.some((m) => m.type === 'ack' && m.requestType === 'auto_compact_audit_get'),
+      );
+      const snapMsg = getMsgs.find((m) => m.type === 'snapshot');
+      expect(snapMsg && snapMsg.type === 'snapshot' ? snapMsg.autoCompactAudit?.summary.timedOutCount : undefined).toBe(1);
+      const auditMsg = getMsgs.find((m) => m.type === 'auto_compact_audit_snapshot');
+      expect(auditMsg?.type).toBe('auto_compact_audit_snapshot');
+      if (auditMsg?.type === 'auto_compact_audit_snapshot') {
+        expect(auditMsg.snapshot.summary.timedOutCount).toBe(1);
+        expect(auditMsg.snapshot.records[0]?.outcome).toBe('timed_out');
+        expect(auditMsg.snapshot.records[0]?.timedOut).toBe(true);
+        expect(auditMsg.snapshot.records[0]?.circuitState).toBe('backoff');
+      }
+
+      const clearMsgs = await sendIpcAndCollect(
+        socketPath,
+        [{ type: 'subscribe' }, { type: 'auto_compact_audit_clear' }],
+        (msgs) =>
+          msgs.some((m) => m.type === 'ack' && m.requestType === 'auto_compact_audit_clear') &&
+          msgs.filter((m) => m.type === 'auto_compact_audit_snapshot').length >= 2,
+      );
+      const auditBroadcasts = clearMsgs.filter(
+        (m): m is Extract<typeof m, { type: 'auto_compact_audit_snapshot' }> =>
+          m.type === 'auto_compact_audit_snapshot',
+      );
+      // 首帧 subscribe 推送带 1 条记录，随后 clear 广播清空后的空快照
+      expect(auditBroadcasts.length).toBeGreaterThanOrEqual(2);
+      expect(auditBroadcasts[0]?.snapshot.records).toHaveLength(1);
+      const clearedBroadcast = auditBroadcasts[auditBroadcasts.length - 1];
+      expect(clearedBroadcast?.snapshot.records).toHaveLength(0);
+      expect(clearedBroadcast?.snapshot.summary.totalTriggered).toBe(0);
+    } finally {
+      await daemon.stop();
+    }
   });
 });

@@ -12,26 +12,29 @@ import SwiftUI
 
 struct WindowShadeDragRegionView: NSViewRepresentable {
     var triggerOnSingleClick: Bool = false
-    var dragThreshold: CGFloat = 4
+    var triggerGesture: FloatingBarExpandGesture? = nil
+    var dragThreshold: CGFloat = 2.5
     var onTrigger: () -> Void
     var onDragStarted: (() -> Void)? = nil
+    var onDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil
     var onDragEnded: (() -> Void)? = nil
 
     static func shouldTriggerShade(
         clickCount: Int,
         didDrag: Bool,
         gesture: FloatingBarExpandGesture,
-        isBarSurface: Bool
+        isBarSurface: Bool,
+        suppressedByGesture: Bool = false
     ) -> Bool {
-        guard !didDrag else { return false }
-        if !isBarSurface {
-            return clickCount == 2
-        }
+        _ = isBarSurface
+        guard !didDrag, !suppressedByGesture else { return false }
         switch gesture {
         case .singleClick:
             return clickCount == 1
         case .doubleClick:
             return clickCount == 2
+        case .hover:
+            return false
         }
     }
 
@@ -79,31 +82,38 @@ struct WindowShadeDragRegionView: NSViewRepresentable {
     func makeNSView(context: Context) -> WindowShadeDragRegionNSView {
         let view = WindowShadeDragRegionNSView()
         view.triggerOnSingleClick = triggerOnSingleClick
+        view.triggerGesture = triggerGesture
         view.dragThreshold = dragThreshold
         view.onTrigger = onTrigger
         view.onDragStarted = onDragStarted
+        view.onDragMoved = onDragMoved
         view.onDragEnded = onDragEnded
         return view
     }
 
     func updateNSView(_ nsView: WindowShadeDragRegionNSView, context: Context) {
         nsView.triggerOnSingleClick = triggerOnSingleClick
+        nsView.triggerGesture = triggerGesture
         nsView.dragThreshold = dragThreshold
         nsView.onTrigger = onTrigger
         nsView.onDragStarted = onDragStarted
+        nsView.onDragMoved = onDragMoved
         nsView.onDragEnded = onDragEnded
     }
 }
 
 final class WindowShadeDragRegionNSView: NSView {
     var triggerOnSingleClick: Bool = false
-    var dragThreshold: CGFloat = 4
+    var triggerGesture: FloatingBarExpandGesture? = nil
+    var dragThreshold: CGFloat = 2.5
     var onTrigger: (() -> Void)?
     var onDragStarted: (() -> Void)?
+    var onDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)?
     var onDragEnded: (() -> Void)?
 
     private var dragStartMouseLocation: NSPoint = .zero
     private var dragStartWindowOrigin: NSPoint = .zero
+    private var cachedVisibleFrames: [CGRect] = []
     private var didPerformDrag = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
@@ -118,11 +128,75 @@ final class WindowShadeDragRegionNSView: NSView {
         guard let window else { return }
         dragStartMouseLocation = NSEvent.mouseLocation
         dragStartWindowOrigin = window.frame.origin
+        cachedVisibleFrames = NSScreen.screens.map(FloatingWindowGeometry.dockableBounds(for:))
         didPerformDrag = false
+
+        var releaseClickCount = event.clickCount
+        var suppressedByGesture = TrackpadGestureSuppressionGuard.shared.isClickWakeSuppressed()
+        let trackingMask: NSEvent.EventTypeMask = [
+            .leftMouseDragged,
+            .leftMouseUp,
+            .beginGesture,
+            .endGesture,
+            .magnify,
+            .smartMagnify,
+            .swipe,
+            .rotate,
+        ]
+        window.trackEvents(
+            matching: trackingMask,
+            timeout: NSEvent.foreverDuration,
+            mode: .eventTracking
+        ) { [weak self] nextEvent, stop in
+            guard let self, let currentWindow = self.window, let nextEvent else {
+                stop.pointee = true
+                return
+            }
+            switch nextEvent.type {
+            case .leftMouseDragged:
+                guard !suppressedByGesture else { break }
+                self.handleDragSample(in: currentWindow)
+            case .leftMouseUp:
+                releaseClickCount = nextEvent.clickCount
+                stop.pointee = true
+            case .beginGesture, .endGesture, .magnify, .smartMagnify, .swipe, .rotate:
+                suppressedByGesture = true
+                TrackpadGestureSuppressionGuard.shared.recordGestureEvent(type: nextEvent.type)
+                if !self.didPerformDrag {
+                    stop.pointee = true
+                }
+            default:
+                break
+            }
+        }
+
+        let dragged = didPerformDrag
+        didPerformDrag = false
+        cachedVisibleFrames = []
+
+        if dragged {
+            onDragEnded?()
+            return
+        }
+
+        if !suppressedByGesture {
+            suppressedByGesture = TrackpadGestureSuppressionGuard.shared.isClickWakeSuppressed()
+        }
+
+        let gesture: FloatingBarExpandGesture = triggerGesture ?? (triggerOnSingleClick ? .singleClick : .doubleClick)
+        let shouldTrigger = WindowShadeDragRegionView.shouldTriggerShade(
+            clickCount: releaseClickCount,
+            didDrag: false,
+            gesture: gesture,
+            isBarSurface: gesture == .singleClick,
+            suppressedByGesture: suppressedByGesture
+        )
+        if shouldTrigger {
+            onTrigger?()
+        }
     }
 
-    override func mouseDragged(with event: NSEvent) {
-        guard let window else { return }
+    private func handleDragSample(in window: NSWindow) {
         let currentMouse = NSEvent.mouseLocation
         let dx = currentMouse.x - dragStartMouseLocation.x
         let dy = currentMouse.y - dragStartMouseLocation.y
@@ -130,40 +204,34 @@ final class WindowShadeDragRegionNSView: NSView {
         if !didPerformDrag {
             guard hypot(dx, dy) > dragThreshold else { return }
             didPerformDrag = true
+            let frameBeforeDragStart = window.frame
             onDragStarted?()
+            // 若控制器在拖拽起步瞬间把 12×88pt 侧壁磁条恢复为 352×34pt 长条，重同步起点避免位置跳变。
+            if window.frame != frameBeforeDragStart {
+                dragStartWindowOrigin = window.frame.origin
+                dragStartMouseLocation = currentMouse
+            }
         }
 
+        let effectiveDx = currentMouse.x - dragStartMouseLocation.x
+        let effectiveDy = currentMouse.y - dragStartMouseLocation.y
         let proposed = NSPoint(
-            x: dragStartWindowOrigin.x + dx,
-            y: dragStartWindowOrigin.y + dy
+            x: dragStartWindowOrigin.x + effectiveDx,
+            y: dragStartWindowOrigin.y + effectiveDy
         )
+        let visibleFrames = cachedVisibleFrames.isEmpty
+            ? NSScreen.screens.map(FloatingWindowGeometry.dockableBounds(for:))
+            : cachedVisibleFrames
         let clamped = WindowShadeDragRegionView.clampedDragOrigin(
             proposedOrigin: proposed,
             windowSize: window.frame.size,
             cursorLocation: currentMouse,
-            visibleFrames: NSScreen.screens.map(\.visibleFrame)
+            visibleFrames: visibleFrames
         )
-        window.setFrameOrigin(clamped)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        let dragged = didPerformDrag
-        didPerformDrag = false
-
-        if dragged {
-            onDragEnded?()
-            return
-        }
-
-        let gesture: FloatingBarExpandGesture = triggerOnSingleClick ? .singleClick : .doubleClick
-        let shouldTrigger = WindowShadeDragRegionView.shouldTriggerShade(
-            clickCount: event.clickCount,
-            didDrag: false,
-            gesture: gesture,
-            isBarSurface: triggerOnSingleClick
-        )
-        if shouldTrigger {
-            onTrigger?()
+        let finalOrigin = onDragMoved?(clamped, currentMouse, window.frame.size) ?? clamped
+        let currentOrigin = window.frame.origin
+        if abs(finalOrigin.x - currentOrigin.x) >= 0.25 || abs(finalOrigin.y - currentOrigin.y) >= 0.25 {
+            window.setFrameOrigin(finalOrigin)
         }
     }
 }

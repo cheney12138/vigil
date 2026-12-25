@@ -8841,11 +8841,20 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
           (decision.skipReason !== 'unsafe_lifecycle_phase' ||
             autoCompactInFlightSessions.has(sid));
         if (shouldReportSkip) {
+          const skipCircuitReason =
+            gateState?.circuitReason ??
+            (decision.skipReason === 'circuit_broken_floor_saturated'
+              ? 'floor_saturated'
+              : decision.skipReason === 'circuit_broken_repeated_failure'
+                ? 'repeated_failure'
+                : undefined);
           emitBeacon('compact_skipped', ctx, {
             compaction: {
               triggerSource: 'vigil_auto',
               outcome: decision.circuitState === 'circuit_broken' ? 'circuit_broken' : 'skipped',
               skipReason: decision.skipReason,
+              circuitState: decision.circuitState,
+              ...(skipCircuitReason !== undefined ? { circuitReason: skipCircuitReason } : {}),
               ...(currentTokens !== undefined ? { tokensBefore: currentTokens } : {}),
               thresholdTokens: thresholdInfo.thresholdTokens,
             },
@@ -8900,6 +8909,10 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
             : nextStatus.circuitBroken
               ? 'circuit_broken'
               : 'failed';
+          const clippedError =
+            !compactRes.ok && typeof compactRes.errorMessage === 'string'
+              ? compactRes.errorMessage.trim().slice(0, 240)
+              : undefined;
           emitBeacon('compact_end', ctx, {
             compaction: {
               triggerSource: 'vigil_auto',
@@ -8908,6 +8921,12 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
               ...(tokensAfter !== undefined ? { tokensAfter } : {}),
               thresholdTokens: thresholdInfo.thresholdTokens,
               durationMs,
+              ...(compactRes.timedOut === true ? { timedOut: true } : {}),
+              ...(clippedError && clippedError.length > 0 ? { errorMessage: clippedError } : {}),
+              circuitState: nextStatus.circuitState,
+              ...(nextStatus.circuitReason !== undefined
+                ? { circuitReason: nextStatus.circuitReason }
+                : {}),
             },
           });
         } catch {

@@ -26,6 +26,7 @@ public struct NotchRootView: View {
     private let onToggleExpanded: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var opticalGazeTracker = OpticalEyesGazeTracker()
     @State private var isHovered = false
     /// 缓存最近一次微展内容，确保 1.85s 到期收回的弹簧过程中底栏平滑上滑淡出而非首帧瞬时卸载。
     @State private var displayedPeek: PulseStore.CompletionPeekState?
@@ -196,6 +197,10 @@ public struct NotchRootView: View {
         .animation(dndMotionAnimation, value: isDndRetracted)
         .allowsHitTesting(!isDndRetracted)
         .environment(store)
+        .environment(\.vigilOpticalEyeEngine, store.opticalEyeRenderEngine)
+        .environment(\.vigilOpticalEyeFallbackArchetype, store.opticalEyeFallbackArchetype)
+        .environment(\.vigilOpticalEyesGazeEnabled, store.opticalEyesGazeEnabled)
+        .environment(\.vigilOpticalEyesGazeTracker, opticalGazeTracker)
         .accessibilityElement(children: .contain)
         .onAppear {
             syncDisplayedPeekIfSettled()
@@ -487,6 +492,10 @@ public struct NotchRootView: View {
                     value: expanded
                 )
                 .allowsHitTesting(expanded && store.isExpanded)
+                .opticalEyesGazeScope(
+                    tracker: opticalGazeTracker,
+                    enabled: store.opticalEyesGazeEnabled && expanded && store.isExpanded && !store.isAnimatingExpansion
+                )
             }
 
             // 微展态底栏：只在未视觉展开时可见，随展开/收起平滑淡出并在落稳后移除
@@ -562,6 +571,14 @@ struct CompletionPeekBarView: View {
         case .success: return PulsePalette.emerald
         case .warn: return PulsePalette.warn
         case .failed: return PulsePalette.coral
+        }
+    }
+
+    private var resolvedPeekEmotion: OpticalEyeEmotion {
+        switch peek.tone {
+        case .success: return .verified
+        case .warn: return .waiting
+        case .failed: return .alert
         }
     }
 
@@ -797,10 +814,15 @@ struct CompletionPeekBarView: View {
     private var actionReceiptBody: some View {
         HStack(alignment: .center, spacing: 8) {
             Color.clear
-                .frame(width: 32, height: 32)
+                .frame(width: 46, height: 32)
                 .overlay(alignment: .center) {
-                    AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 40, isVisible: isVisible)
-                        .offset(x: -2, y: -2)
+                    AgentLogoView(
+                        agentType: peek.agentType,
+                        isProcessing: false,
+                        size: 40,
+                        isVisible: isVisible,
+                        emotion: resolvedPeekEmotion
+                    )
                 }
                 .fixedSize()
 
@@ -865,10 +887,15 @@ struct CompletionPeekBarView: View {
     private var standardCompletionBody: some View {
         HStack(alignment: .center, spacing: 8) {
             Color.clear
-                .frame(width: 32, height: 36)
+                .frame(width: 46, height: 32)
                 .overlay(alignment: .center) {
-                    AgentLogoView(agentType: peek.agentType, isProcessing: false, size: 44, isVisible: isVisible)
-                        .offset(x: -2, y: -2)
+                    AgentLogoView(
+                        agentType: peek.agentType,
+                        isProcessing: false,
+                        size: 42,
+                        isVisible: isVisible,
+                        emotion: resolvedPeekEmotion
+                    )
                 }
                 .fixedSize()
 

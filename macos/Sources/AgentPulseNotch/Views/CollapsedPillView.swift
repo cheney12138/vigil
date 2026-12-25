@@ -131,6 +131,16 @@ struct CollapsedStatusSnapshot {
         )
 
         let alivePendingCount = store.pendingInteractions.filter { !$0.isExpired() }.count
+        let focusWave = activeWorkspace?.waves.first
+        let hasIncompletePlanWatchOnly: Bool = {
+            guard isWatching, !isBusy, let focusWave else { return false }
+            guard let audit = focusWave.checklistAudit,
+                  audit.isGateViolated,
+                  audit.failedCount == 0 else {
+                return false
+            }
+            return focusWave.deliveryReceipt?.isUnverifiedMutation != true
+        }()
         let statusSummaryText = Self.resolvedStatusSummaryText(
             isConnected: isConnected,
             hasActiveFileConflict: hasActiveFileConflict,
@@ -139,7 +149,8 @@ struct CollapsedStatusSnapshot {
             alivePendingCount: alivePendingCount,
             isWatching: isWatching,
             isBusy: isBusy,
-            workerCount: workerCount
+            workerCount: workerCount,
+            hasIncompletePlanWatchOnly: hasIncompletePlanWatchOnly
         )
 
         return CollapsedStatusSnapshot(
@@ -164,11 +175,12 @@ struct CollapsedStatusSnapshot {
         alivePendingCount: Int,
         isWatching: Bool,
         isBusy: Bool,
-        workerCount: Int
+        workerCount: Int,
+        hasIncompletePlanWatchOnly: Bool = false
     ) -> String {
         guard isConnected else { return "后台服务未连接" }
         if hasActiveFileConflict || isAlerting {
-            return hasActiveFileConflict ? "存在文件冲突/告警" : "存在高危告警"
+            return hasActiveFileConflict ? "存在文件冲突/告警" : "存在异常告警"
         }
         if isWaitingUser {
             return alivePendingCount > 0 ? "\(alivePendingCount) 项待审批" : "等待你的确认"
@@ -180,7 +192,7 @@ struct CollapsedStatusSnapshot {
             return isWatching ? "运行中 · 待验证" : "运行中 · 执行中"
         }
         if isWatching {
-            return "改动待验证"
+            return hasIncompletePlanWatchOnly ? "有计划未完成" : "改动待验证"
         }
         return "全部空闲"
     }
@@ -245,7 +257,7 @@ struct CollapsedPillView: View {
             return "后台监听服务未启动 · 点击展开"
         }
         if hasActiveFileConflict || isAlerting {
-            return "有文件修改冲突或高危告警 · 点击查看"
+            return "有文件修改冲突或异常告警 · 点击查看"
         }
         if isWaitingUser {
             return "有待你确认的操作 · 点击审批"
@@ -344,7 +356,7 @@ struct CollapsedPillView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.coral)
-                .help("有文件修改冲突或高危告警 · 点击查看")
+                .help("有文件修改冲突或异常告警 · 点击查看")
         } else if workerCount > 1 {
             Text("×\(workerCount)")
                 .font(NotchTypography.rowSecondaryMonoStrong)
@@ -354,14 +366,14 @@ struct CollapsedPillView: View {
                 .fixedSize()
                 .help(
                     isAlerting
-                        ? "有文件修改冲突或高危告警 · 点击查看"
+                        ? "有文件修改冲突或异常告警 · 点击查看"
                         : "\(workerCount) 个 AI 任务并行运行中 · 点击展开"
                 )
         } else if isAlerting {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.coral)
-                .help("有文件修改冲突或高危告警 · 点击查看")
+                .help("有文件修改冲突或异常告警 · 点击查看")
         } else if isWaitingUser {
             Circle()
                 .fill(PulsePalette.amber.opacity(0.92))

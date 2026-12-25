@@ -1001,13 +1001,17 @@ struct WaveCard: View {
                    newField == nil,
                    softSteeringText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    softSteeringAttachments.isEmpty {
-                    isEditingSoftSteering = false
+                    withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+                        isEditingSoftSteering = false
+                    }
                 }
                 if oldField == .followUpComment,
                    newField == nil,
                    followUpCommentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                    followUpCommentAttachments.isEmpty {
-                    isEditingFollowUpComment = false
+                    withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+                        isEditingFollowUpComment = false
+                    }
                 }
             }
     }
@@ -1807,10 +1811,17 @@ struct WaveCard: View {
             },
             riskFixButtonLabel: useExternalRework ? "写评论修隐患…" : "复制修复指令",
             onOpenFileDiff: { path in
+                let waveCommands = Self.extractCommandTexts(from: wave)
+                let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
+                    for: wave,
+                    workspaceCwd: sectionWorkspaceCwd,
+                    commands: waveCommands
+                )
                 openWaveDiffWindow(
                     initialSelectedPath: path,
                     changes: changes,
-                    workspaceCwd: sectionWorkspaceCwd
+                    workspaceCwd: sectionWorkspaceCwd,
+                    extraRepoRoots: waveReferencedRepoRoots
                 )
             },
             isDrawerSettledVisible: store.isExpanded || store.visualExpanded || store.isAnimatingExpansion,
@@ -2154,7 +2165,11 @@ struct WaveCard: View {
                 silentRisk: wave.silentRisk
             )
             let waveCommands = Self.extractCommandTexts(from: wave)
-            let waveReferencedRepoRoots = FileDiffReader.extractReferencedLocalRepoDirs(from: waveCommands)
+            let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
+                for: wave,
+                workspaceCwd: workspaceCwd,
+                commands: waveCommands
+            )
             let canToggleDiff = Self.canToggleWaveDiff(
                 workspaceCwd: workspaceCwd,
                 changes: changes,
@@ -2316,6 +2331,32 @@ struct WaveCard: View {
         }
     }
 
+    /// 合并波次元数据中记录的 `referencedRepoRoots` 与从执行命令解析出的本地 Git 仓库路径（去重保序）。
+    static func resolveExtraRepoRoots(
+        for wave: WorkWave,
+        workspaceCwd: String,
+        commands: [String]? = nil
+    ) -> [String] {
+        let resolvedCommands = commands ?? extractCommandTexts(from: wave)
+        let fromCommands = FileDiffReader.extractReferencedLocalRepoDirs(
+            from: resolvedCommands,
+            baseCwd: workspaceCwd
+        )
+        var merged: [String] = []
+        var seen: Set<String> = []
+
+        for raw in (wave.referencedRepoRoots ?? []) + fromCommands {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let canon = FileDiffReader.canonicalizePath(trimmed)
+            let key = canon.isEmpty ? trimmed : canon
+            if seen.insert(key).inserted {
+                merged.append(canon.isEmpty ? trimmed : canon)
+            }
+        }
+        return merged
+    }
+
     static func extractCommandTexts(from wave: WorkWave) -> [String] {
         var commands: [String] = []
         for step in wave.timeline ?? [] {
@@ -2396,7 +2437,7 @@ struct WaveCard: View {
         guard !trimmedCwd.isEmpty else { return }
 
         let resolvedExtraRepos = extraRepoRoots
-            ?? FileDiffReader.extractReferencedLocalRepoDirs(from: Self.extractCommandTexts(from: wave))
+            ?? Self.resolveExtraRepoRoots(for: wave, workspaceCwd: trimmedCwd)
         let project = (owningWorkspace?.projectName ?? store.selectedWorkspace?.projectName ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let headline = (primaryHeadlineText ?? "")
@@ -3272,20 +3313,19 @@ struct WaveCard: View {
         let opticalOffsetY: CGFloat
     }
 
-    /// 玉守情绪件「布局盒」与「视觉渲染尺寸」严格解耦：
-    /// - 4pt/8pt 网格：卡片左缘 `16pt` + 槽宽 `40pt` + 列距 `8pt` = 右侧正文统一落在 `x = 64pt`；
-    /// - 布局高锁死 `40pt`（双行态 <= 右侧正文高度，0px 撑高卡片）/ `36pt`（单行态）；
-    /// - 渲染尺寸统一保持 `48pt`，并以 `(-4, -2)` 补偿 64×64 像素帧四周不对称透明区，
-    ///   让兔身视觉中心锚在 `x = 32pt`、左缘贴齐 `x = 16pt` 轴线，耳尖/脚底安全借用卡片 `12pt` 纵留白且永不裁切。
+    /// 双目光学眼眸「布局盒」与「视觉渲染尺寸」饱满居中对齐：
+    /// - 槽宽 `58pt` 承载 `65×41` 双目宽画幅（紧致 `faceScale` 去四周冗余黑边，零横向撞字）；
+    /// - 布局高锁死 `42pt`（双行态）/ `38pt`（单行态）；
+    /// - 零不对称透明留白偏移。
     nonisolated static func headerMascotMetrics(
         hasSecondaryHeaderContent: Bool
     ) -> HeaderMascotLayoutMetrics {
         HeaderMascotLayoutMetrics(
-            layoutWidth: 40,
-            layoutHeight: hasSecondaryHeaderContent ? 40 : 36,
-            visualSize: 48,
-            opticalOffsetX: -4,
-            opticalOffsetY: -2
+            layoutWidth: 58,
+            layoutHeight: hasSecondaryHeaderContent ? 42 : 38,
+            visualSize: 60,
+            opticalOffsetX: 0,
+            opticalOffsetY: 0
         )
     }
 
@@ -3315,6 +3355,7 @@ struct WaveCard: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .allowsHitTesting(false)
             }
 
             if embedsReceiptInHeader {
@@ -3414,6 +3455,7 @@ struct WaveCard: View {
             if isLiveHeaderState {
                 // 运行态：左段锚点 + 中段留白 + 右段上下文环与操作组
                 statusChip
+                    .allowsHitTesting(false)
                     .layoutPriority(2)
 
                 if let trigger = wave.externalTask?.triggerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -3427,6 +3469,7 @@ struct WaveCard: View {
                     .font(NotchTypography.rowSecondary)
                     .lineLimit(1)
                     .fixedSize()
+                    .allowsHitTesting(false)
                     .layoutPriority(1)
                 }
 
@@ -3445,6 +3488,7 @@ struct WaveCard: View {
                 Spacer(minLength: 8)
 
                 headerRightTelemetryView
+                    .allowsHitTesting(false)
                     .layoutPriority(1.5)
 
                 trailingHeaderActionControls
@@ -3453,6 +3497,7 @@ struct WaveCard: View {
                 // 已结束且无内嵌交付回执：左段显示本轮结论或异常状态 + 右段上下文环、柔和耗时与跳转
                 if Self.shouldShowStatusTextLabel(for: statusKind) {
                     statusChip
+                        .allowsHitTesting(false)
                         .layoutPriority(2)
                 } else {
                     HStack(alignment: .center, spacing: 6) {
@@ -3466,7 +3511,7 @@ struct WaveCard: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
-                    .help(settledSummaryInHeader ?? statusLabel)
+                    .allowsHitTesting(false)
                     .layoutPriority(1)
                 }
 
@@ -3490,10 +3535,12 @@ struct WaveCard: View {
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.metaText)
                         .fixedSize()
+                        .allowsHitTesting(false)
                         .layoutPriority(2)
                 }
 
                 headerRightTelemetryView
+                    .allowsHitTesting(false)
                     .layoutPriority(1.5)
 
                 trailingHeaderActionControls
@@ -3525,6 +3572,7 @@ struct WaveCard: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
+            .allowsHitTesting(false)
         }
     }
 
@@ -3533,11 +3581,62 @@ struct WaveCard: View {
         false
     }
 
+    static func resolveOpticalEmotion(
+        for wave: WorkWave,
+        statusKind: WaveStatusKind,
+        isWaitingUser: Bool,
+        verifiedPass: Bool,
+        hasIncompletePlanWarning: Bool
+    ) -> OpticalEyeEmotion {
+        // 1. 待用户审批/确认最高优（琥珀期待眼神）
+        if isWaitingUser || statusKind == .waitingUser {
+            return .waiting
+        }
+        // 2. 运行中：仅真正硬卡死给 .alert 红眼；正常思考/执行工具/压缩上下文一律保持专注 .working
+        //    （严禁被运行期间尚未跑测的 wave.health == .watch 抢切 .suspicious 眯眼斜睨）
+        if wave.isRunning {
+            return statusKind == .stalled ? .alert : .working
+        }
+        // 3. 已结束态：仅明确终态硬失败才给 .alert 红眼（严禁被历史累计 verifyFailCount > 0 或黄色计划清单提醒误触红眼）
+        let isRealTerminalError = statusKind == .stalled
+            || statusKind == .failingExit
+            || statusKind == .llmStopError
+            || (statusKind == .failingLoop && !verifiedPass && wave.verifyPassCount == 0)
+        if isRealTerminalError {
+            return .alert
+        }
+        // 4. 仅真实捕获阻塞级未验真静默作弊/实质风险（如删断言、未验证实质风险）才给 .suspicious 审视斜睨
+        if wave.silentRisk?.hasBlockingSubstantiveRisk(verifiedPass: verifiedPass) == true {
+            return .suspicious
+        }
+        // 5. 黄色计划清单未完/删去提醒与卡片 ⚠️ 同色调：温和琥珀 .waiting（绝不红眼）
+        if hasIncompletePlanWarning {
+            return .waiting
+        }
+        if statusKind == .verifiedPass || wave.evidenceLevel == .verifiedPass || verifiedPass {
+            return .verified
+        }
+        return .idle
+    }
+
+    private func resolvedOpticalEmotion() -> OpticalEyeEmotion {
+        let verifiedPass = activeDeliveryReceipt?.isVerifiedPass == true
+        let hasIncompletePlanWarning = incompletePlanSummary != nil
+        return Self.resolveOpticalEmotion(
+            for: wave,
+            statusKind: statusKind,
+            isWaitingUser: isWaitingUserForWave,
+            verifiedPass: verifiedPass,
+            hasIncompletePlanWarning: hasIncompletePlanWarning
+        )
+    }
+
     private func mascotNarrateButton(metrics: HeaderMascotLayoutMetrics) -> some View {
         InteractiveMascotFocusButton(
             agentType: headerAgentType,
             isProcessing: wave.isRunning,
             isVisible: store.isExpanded,
+            emotion: resolvedOpticalEmotion(),
             metrics: metrics,
             isExternalTask: wave.isHeadlessOrchestrated,
             onFocusHost: focusWaveHostFromMascot
@@ -4950,6 +5049,39 @@ struct WaveCard: View {
                 .disabled(workspaceCwd.isEmpty || isBusy)
                 .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
                 .help("取消尚未注入模型的排队指令")
+
+                if isHardBrake {
+                    Button {
+                        store.forceSettleSession(
+                            cwd: workspaceCwd,
+                            sessionId: resolvedSessionId,
+                            reason: "user_marked_finished_from_pending_brake"
+                        )
+                    } label: {
+                        Text("标为已结束")
+                            .font(NotchTypography.microBadge)
+                            .lineLimit(1)
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white.opacity(0.06))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(workspaceCwd.isEmpty || isBusy)
+                    .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+                    .help("若网页或远端任务已停止，直接结束本地运行态并清空排队指令")
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -5104,13 +5236,15 @@ struct WaveCard: View {
         let submittedAttachments = softSteeringAttachments
         let attachmentPaths = submittedAttachments.map(\.filePath)
 
-        // 乐观 0ms 释放输入锁与焦点，避免网络/IPC 往返期间硬控用户与刘海。
-        softSteeringText = ""
-        softSteeringAttachments = []
-        isEditingSoftSteering = false
-        isSteeringMenuExpanded = false
-        if focusedInlineField == .softSteering {
-            focusedInlineField = nil
+        // 乐观 0ms 释放输入锁与焦点，并用统一 contentResize 弹簧收合底栏，避免先硬跳再改窗高的两段式割裂。
+        withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+            softSteeringText = ""
+            softSteeringAttachments = []
+            isEditingSoftSteering = false
+            isSteeringMenuExpanded = false
+            if focusedInlineField == .softSteering {
+                focusedInlineField = nil
+            }
         }
         store.setInlineInputActive(id: "headless-\(wave.id)", active: false)
         removeInlinePasteKeyMonitorIfUnused()
@@ -5224,6 +5358,42 @@ struct WaveCard: View {
                 .buttonStyle(TactileActionButtonStyle())
                 .focusable(false)
                 .focusEffectDisabled()
+
+                Button {
+                    guard !workspaceCwd.isEmpty, !isBusy else { return }
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        isConfirmingHardBrake = false
+                        isSteeringMenuExpanded = false
+                    }
+                    store.forceSettleSession(
+                        cwd: workspaceCwd,
+                        sessionId: resolvedSessionId,
+                        reason: "user_marked_finished_from_pause_confirm"
+                    )
+                } label: {
+                    Text("标为已结束")
+                        .font(NotchTypography.microBadge)
+                        .lineLimit(1)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+                .disabled(workspaceCwd.isEmpty || isBusy)
+                .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+                .help("若远端任务其实已经结束但本地仍在空转，直接收口本地状态")
 
                 Button {
                     guard !workspaceCwd.isEmpty, !isBusy else { return }
@@ -5649,8 +5819,10 @@ struct WaveCard: View {
 
     private func activateLiveSteeringInput() {
         store.setInlineInputActive(id: "headless-\(wave.id)", active: true)
-        isConfirmingHardBrake = false
-        isEditingSoftSteering = true
+        withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+            isConfirmingHardBrake = false
+            isEditingSoftSteering = true
+        }
         installInlinePasteKeyMonitorIfNeeded()
         Task { @MainActor in
             focusedInlineField = .softSteering
@@ -5663,7 +5835,9 @@ struct WaveCard: View {
 
     private func activateFollowUpCommentInput() {
         store.setInlineInputActive(id: "headless-\(wave.id)", active: true)
-        isEditingFollowUpComment = true
+        withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+            isEditingFollowUpComment = true
+        }
         installInlinePasteKeyMonitorIfNeeded()
         Task { @MainActor in
             focusedInlineField = .followUpComment
@@ -5756,6 +5930,42 @@ struct WaveCard: View {
                 .focusable(false)
                 .focusEffectDisabled()
                 .disabled(workspaceCwd.isEmpty || isBusy)
+
+                Button {
+                    guard !workspaceCwd.isEmpty, !isBusy else { return }
+                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                        isConfirmingHardBrake = false
+                        isSteeringMenuExpanded = false
+                    }
+                    store.forceSettleSession(
+                        cwd: workspaceCwd,
+                        sessionId: resolvedSessionId,
+                        reason: "user_marked_finished_from_pause_confirm"
+                    )
+                } label: {
+                    Text("标为已结束")
+                        .font(NotchTypography.microBadgeMedium)
+                        .lineLimit(1)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .fixedSize()
+                }
+                .buttonStyle(TactileActionButtonStyle())
+                .focusable(false)
+                .focusEffectDisabled()
+                .disabled(workspaceCwd.isEmpty || isBusy)
+                .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+                .help("若远端任务其实已经结束但本地仍在空转，直接收口本地状态")
 
                 Button {
                     withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
@@ -5853,6 +6063,39 @@ struct WaveCard: View {
                 .focusable(false)
                 .focusEffectDisabled()
                 .disabled(workspaceCwd.isEmpty || isBusy)
+
+                if isHardBrake {
+                    Button {
+                        store.forceSettleSession(
+                            cwd: workspaceCwd,
+                            sessionId: resolvedSessionId,
+                            reason: "user_marked_finished_from_pending_brake"
+                        )
+                    } label: {
+                        Text("标为已结束")
+                            .font(NotchTypography.microBadgeMedium)
+                            .lineLimit(1)
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white.opacity(0.06))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(workspaceCwd.isEmpty || isBusy)
+                    .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
+                    .help("若网页或远端任务已停止，直接结束本地运行态并清空排队指令")
+                }
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 36)
@@ -5870,6 +6113,7 @@ struct WaveCard: View {
                     inlineAttachmentThumbnailStrip(softSteeringAttachments) { attachment in
                         removeSoftSteeringAttachment(attachment)
                     }
+                    .transition(.opacity)
                 }
 
                 HStack(spacing: 6) {
@@ -5981,6 +6225,7 @@ struct WaveCard: View {
                         .focusEffectDisabled()
                         .disabled(!canSend)
                         .opacity(canSend ? 1.0 : 0.55)
+                        .transition(.opacity)
                     }
 
                     if wave.canHardBrakeSteering {
@@ -6042,12 +6287,14 @@ struct WaveCard: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .padding(.horizontal, 2)
+                    .transition(.opacity)
             }
 
             if !followUpCommentAttachments.isEmpty {
                 inlineAttachmentThumbnailStrip(followUpCommentAttachments) { attachment in
                     removeFollowUpCommentAttachment(attachment)
                 }
+                .transition(.opacity)
             }
 
             HStack(spacing: 6) {
@@ -6161,6 +6408,7 @@ struct WaveCard: View {
                     .focusEffectDisabled()
                     .disabled(!canPost)
                     .opacity(canPost ? 1.0 : 0.55)
+                    .transition(.opacity)
                 }
             }
             .padding(.horizontal, 5)
@@ -6507,12 +6755,14 @@ struct WaveCard: View {
         let submittedAttachments = followUpCommentAttachments
         let attachmentPaths = submittedAttachments.map(\.filePath)
 
-        // 乐观 0ms 释放输入锁与焦点，后台投递失败时仅在用户未输入新草稿时恢复。
-        followUpCommentText = ""
-        followUpCommentAttachments = []
-        isEditingFollowUpComment = false
-        if focusedInlineField == .followUpComment {
-            focusedInlineField = nil
+        // 乐观 0ms 释放输入锁与焦点，并用统一 contentResize 弹簧收合底栏，与外框高度缩放同步完成。
+        withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+            followUpCommentText = ""
+            followUpCommentAttachments = []
+            isEditingFollowUpComment = false
+            if focusedInlineField == .followUpComment {
+                focusedInlineField = nil
+            }
         }
         store.setInlineInputActive(id: "headless-\(wave.id)", active: false)
         removeInlinePasteKeyMonitorIfUnused()
@@ -7928,11 +8178,12 @@ private struct HygieneMicroIconButton: View {
     }
 }
 
-/// 统一无边框裸 3D 手办按钮：左键点击直接切回原窗口（或外部任务页）。
+/// 统一无边框光学眼眸按钮：左键点击直接切回原窗口（或外部任务页）；悬停时以原色开心笑眼温暖呼应，无遮挡胶囊。
 struct InteractiveMascotFocusButton: View {
     let agentType: String
     let isProcessing: Bool
     var isVisible: Bool = true
+    var emotion: OpticalEyeEmotion? = nil
     let metrics: WaveCard.HeaderMascotLayoutMetrics
     let isExternalTask: Bool
     let onFocusHost: () -> Void
@@ -7941,21 +8192,14 @@ struct InteractiveMascotFocusButton: View {
     @Environment(\.vigilDrawerVisible) private var drawerVisible
     @State private var isHovered = false
 
-    private var hintSpec: (icon: String?, text: String)? {
-        if isHovered {
-            return ("arrow.up.forward", isExternalTask ? "打开任务" : "去原窗口")
-        }
-        return nil
-    }
-
-    private var hintColor: Color {
-        Color.white.opacity(0.84)
-    }
-
     private var helpText: String {
         isExternalTask
             ? "点击打开外部任务页"
             : "点击切回原窗口"
+    }
+
+    private var effectiveEmotion: OpticalEyeEmotion? {
+        isHovered ? .happy : emotion
     }
 
     var body: some View {
@@ -7969,33 +8213,18 @@ struct InteractiveMascotFocusButton: View {
                         agentType: agentType,
                         isProcessing: isProcessing,
                         size: metrics.visualSize,
-                        isVisible: isVisible && drawerVisible
+                        isVisible: isVisible && drawerVisible,
+                        emotion: effectiveEmotion
                     )
-                    .offset(x: metrics.opticalOffsetX, y: metrics.opticalOffsetY)
-                }
-                .overlay(alignment: .bottom) {
-                    if let hintSpec {
-                        HStack(spacing: 2) {
-                            if let icon = hintSpec.icon {
-                                Image(systemName: icon)
-                                    .font(.system(size: 9, weight: .semibold))
-                            }
-                            Text(hintSpec.text)
-                                .font(NotchTypography.microBadgeMedium)
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(hintColor)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(PulsePalette.elevatedSurface.opacity(0.92))
-                        )
-                        .offset(x: metrics.opticalOffsetX, y: 4)
-                        .transition(.opacity)
-                        .allowsHitTesting(false)
-                    }
+                    .scaleEffect(isHovered && !reduceMotion ? 1.05 : 1.0)
+                    .offset(
+                        x: metrics.opticalOffsetX,
+                        y: metrics.opticalOffsetY + (isHovered && !reduceMotion ? -1.5 : 0)
+                    )
+                    .animation(
+                        reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.72),
+                        value: isHovered
+                    )
                 }
                 .contentShape(Rectangle())
         }
@@ -8003,9 +8232,7 @@ struct InteractiveMascotFocusButton: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { hovering in
-            withAnimation(reduceMotion ? nil : NotchMotion.hover) {
-                isHovered = hovering
-            }
+            isHovered = hovering
             if hovering {
                 NSCursor.pointingHand.set()
             } else {

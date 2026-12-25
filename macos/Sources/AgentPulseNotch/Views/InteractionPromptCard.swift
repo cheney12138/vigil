@@ -258,12 +258,15 @@ private struct InteractionCardBody: View {
     private var supportsAlwaysAllowHook: Bool {
         InteractionPromptCard.supportsSessionAlwaysAllow(agentType: request.agentType)
     }
-    private var inspectableGitTarget: ApprovalGitDiffTarget? {
-        guard !isQuestionMode, !isPlanReviewMode else { return nil }
-        return ApprovalGitDiffInspector.extractInspectableGitRepo(
+    private var inspectableGitTargets: [ApprovalGitDiffTarget] {
+        guard !isQuestionMode, !isPlanReviewMode else { return [] }
+        return ApprovalGitDiffInspector.extractInspectableGitRepos(
             command: request.command,
             fallbackCwd: request.cwd
         )
+    }
+    private var inspectableGitTarget: ApprovalGitDiffTarget? {
+        inspectableGitTargets.first
     }
     private var hasDenyReasonText: Bool {
         cleanText(denyReasonText) != nil
@@ -272,7 +275,7 @@ private struct InteractionCardBody: View {
         ApprovalProjectNameSanitizer.resolve(
             request: request,
             store: store,
-            repoDisplayName: inspectableGitTarget?.repoDisplayName
+            repoDisplayName: inspectableGitTargets.count == 1 ? inspectableGitTargets[0].repoDisplayName : nil
         )
     }
 
@@ -425,10 +428,14 @@ private struct InteractionCardBody: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 8) {
             Color.clear
-                .frame(width: 32, height: 28)
+                .frame(width: 44, height: 28)
                 .overlay(alignment: .center) {
-                    AgentLogoView(agentType: request.agentType, isProcessing: false, size: 38)
-                        .offset(x: -2, y: -2)
+                    AgentLogoView(
+                        agentType: request.agentType,
+                        isProcessing: false,
+                        size: 38,
+                        emotion: effectiveBrief?.riskLevel == .high ? .alert : .waiting
+                    )
                 }
 
             HStack(alignment: .center, spacing: 5) {
@@ -821,8 +828,9 @@ private struct InteractionCardBody: View {
                     reasonRow(reason)
                 }
 
-                if let target = inspectableGitTarget {
-                    gitChangesSummaryStrip(target: target)
+                let gitTargets = inspectableGitTargets
+                if !gitTargets.isEmpty {
+                    gitChangesSummaryStrip(targets: gitTargets)
                 }
             }
 
@@ -1140,12 +1148,16 @@ private struct InteractionCardBody: View {
         .focusEffectDisabled()
     }
 
-    private func gitChangesSummaryStrip(target: ApprovalGitDiffTarget) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private func gitChangesSummaryStrip(targets: [ApprovalGitDiffTarget]) -> some View {
+        let primaryTarget = targets[0]
+        let isMultiTarget = targets.count > 1
+        let taskKey = request.requestId + "|" + targets.map { "\($0.repoPath)|\($0.actionKind.rawValue)" }.joined(separator: ";")
+
+        return VStack(alignment: .leading, spacing: 6) {
             Button {
                 ApprovalDiffReviewWindowController.shared.show(
                     request: request,
-                    target: target,
+                    targets: targets,
                     store: store,
                     initialSnapshot: gitDiffSnapshot
                 )
@@ -1173,13 +1185,19 @@ private struct InteractionCardBody: View {
                                     .lineLimit(1)
                             }
                         } else {
-                            let prefix = target.actionKind == .push ? "即将推送" : "待提交"
+                            let repoCount = snapshot.repoGroups.count
+                            let prefix: String = {
+                                if repoCount > 1 {
+                                    return "\(repoCount) 个仓库 · "
+                                }
+                                return primaryTarget.actionKind == .push ? "即将推送 " : "待提交 "
+                            }()
                             let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
                             let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
 
                             if snapshot.hasTruncatedFiles {
                                 HStack(spacing: 4) {
-                                    Text("\(prefix) \(snapshot.totalFileCount) 个文件（前 \(snapshot.files.count) 个")
+                                    Text("\(prefix)\(repoCount > 1 ? "前 \(snapshot.files.count)/\(snapshot.totalFileCount) 文件（" : "\(snapshot.totalFileCount) 个文件（前 \(snapshot.files.count) 个")")
                                         .font(NotchTypography.rowSecondaryStrong)
                                         .monospacedDigit()
                                         .foregroundStyle(PulsePalette.primaryText)
@@ -1198,25 +1216,37 @@ private struct InteractionCardBody: View {
                                 .minimumScaleFactor(0.85)
                             } else {
                                 HStack(spacing: 5) {
-                                    Text("\(prefix) \(snapshot.files.count) 个文件")
+                                    Text("\(prefix)\(snapshot.files.count) 个文件")
                                         .font(NotchTypography.rowSecondaryStrong)
                                         .monospacedDigit()
                                         .foregroundStyle(PulsePalette.primaryText)
                                         .lineLimit(1)
 
-                                    Text("·")
-                                        .font(NotchTypography.rowSecondary)
-                                        .foregroundStyle(PulsePalette.tertiaryText)
+                                    if repoCount > 1 {
+                                        Text("+\(added)")
+                                            .font(NotchTypography.rowSecondaryMonoStrong)
+                                            .monospacedDigit()
+                                            .foregroundStyle(PulsePalette.emerald)
 
-                                    Text("+\(added)")
-                                        .font(NotchTypography.rowSecondaryMonoStrong)
-                                        .monospacedDigit()
-                                        .foregroundStyle(PulsePalette.emerald)
+                                        Text("-\(removed)")
+                                            .font(NotchTypography.rowSecondaryMonoStrong)
+                                            .monospacedDigit()
+                                            .foregroundStyle(PulsePalette.coral)
+                                    } else {
+                                        Text("·")
+                                            .font(NotchTypography.rowSecondary)
+                                            .foregroundStyle(PulsePalette.tertiaryText)
 
-                                    Text("-\(removed)")
-                                        .font(NotchTypography.rowSecondaryMonoStrong)
-                                        .monospacedDigit()
-                                        .foregroundStyle(PulsePalette.coral)
+                                        Text("+\(added)")
+                                            .font(NotchTypography.rowSecondaryMonoStrong)
+                                            .monospacedDigit()
+                                            .foregroundStyle(PulsePalette.emerald)
+
+                                        Text("-\(removed)")
+                                            .font(NotchTypography.rowSecondaryMonoStrong)
+                                            .monospacedDigit()
+                                            .foregroundStyle(PulsePalette.coral)
+                                    }
                                 }
                                 .lineLimit(1)
                             }
@@ -1227,7 +1257,7 @@ private struct InteractionCardBody: View {
                                 ProgressView()
                                     .controlSize(.mini)
                             }
-                            Text("正在读取待提交改动…")
+                            Text(isMultiTarget ? "正在读取多仓改动…" : "正在读取待提交改动…")
                                 .font(NotchTypography.rowSecondary)
                                 .foregroundStyle(PulsePalette.secondaryText)
                                 .lineLimit(1)
@@ -1268,8 +1298,8 @@ private struct InteractionCardBody: View {
                 isDiffStripHovered = hovering
             }
             .help("点击打开只读 Diff 审阅窗，逐文件查看改动并可直接退回修改或放行")
-            .task(id: "\(request.requestId)|\(target.repoPath)|\(target.actionKind.rawValue)") {
-                await loadGitDiffSummary(target: target)
+            .task(id: taskKey) {
+                await loadGitDiffSummary(targets: targets)
             }
 
             if let warning = gitDiffSnapshot?.prePushWarning, !warning.isEmpty {
@@ -1334,11 +1364,11 @@ private struct InteractionCardBody: View {
         )
     }
 
-    private func loadGitDiffSummary(target: ApprovalGitDiffTarget) async {
+    private func loadGitDiffSummary(targets: [ApprovalGitDiffTarget]) async {
         if gitDiffSnapshot != nil || isLoadingGitDiff { return }
         let capturedRequestId = request.requestId
         isLoadingGitDiff = true
-        let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(target: target)
+        let snapshot = await ApprovalGitDiffInspector.loadMultiRepoChanges(targets: targets)
         guard !Task.isCancelled, request.requestId == capturedRequestId else { return }
         if reduceMotion {
             gitDiffSnapshot = snapshot
@@ -1388,6 +1418,8 @@ private struct InteractionCardBody: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .help(suggestion.reason)
     }
 
@@ -1877,6 +1909,8 @@ private struct InteractionCardBody: View {
                     .fixedSize()
             }
             .buttonStyle(.plain)
+            .focusable(false)
+            .focusEffectDisabled()
             .help(isSingleOrLast ? "不作选择，直接让 AI 自行决定并关闭卡片" : "跳过此题，继续下一题")
 
             if isSingleOrLast {

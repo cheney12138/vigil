@@ -16,6 +16,9 @@ import {
   type AssetDismissReason,
   type AssetExportKind,
   type AssetWorkbenchSnapshot,
+  type AutoCompactAuditSnapshot,
+  type AutoCompactCircuitReason,
+  type AutoCompactCircuitState,
   type AutoCompactSkipReason,
   type CompactionTriggerSource,
   type ContextAblationActionResult,
@@ -137,6 +140,10 @@ export interface BeaconCompactionPayload {
   readonly tokensAfter?: number;
   readonly thresholdTokens?: number;
   readonly durationMs?: number;
+  readonly timedOut?: boolean;
+  readonly errorMessage?: string;
+  readonly circuitState?: AutoCompactCircuitState;
+  readonly circuitReason?: AutoCompactCircuitReason;
 }
 
 export interface BeaconEvent {
@@ -1118,6 +1125,13 @@ export type IpcClientMessage =
       readonly sessionId?: string;
     }
   | {
+      readonly type: 'session_force_settle';
+      readonly requestId: string;
+      readonly cwd: string;
+      readonly sessionId?: string;
+      readonly reason?: string;
+    }
+  | {
       readonly type: 'orchestrator_post_comment';
       readonly requestId: string;
       readonly provider: string;
@@ -1334,6 +1348,14 @@ export type IpcClientMessage =
       readonly sourceId: ManagedAgentSourceId;
     }
   | {
+      readonly type: 'auto_compact_audit_get';
+      readonly windowDays?: number;
+      readonly limit?: number;
+    }
+  | {
+      readonly type: 'auto_compact_audit_clear';
+    }
+  | {
       readonly type: 'otlp_receiver_get';
     }
   | {
@@ -1372,6 +1394,7 @@ export type IpcServerMessage =
       readonly approvalAudit?: ApprovalAuditSnapshot;
       readonly projectRetrospective?: ProjectRetrospectiveSnapshot;
       readonly contextPolicy?: ContextPolicySnapshot;
+      readonly autoCompactAudit?: AutoCompactAuditSnapshot;
       readonly otlpReceiver?: OtlpReceiverStatus;
       readonly ts: number;
     }
@@ -1492,8 +1515,9 @@ export type IpcServerMessage =
   | {
       readonly type: 'headless_control_result';
       readonly requestId: string;
-      readonly action: 'steer_enqueue' | 'steer_clear' | 'post_comment';
+      readonly action: HeadlessControlAction;
       readonly cwd: string;
+      readonly sessionId?: string;
       readonly ok: boolean;
       readonly summary: string;
       readonly error?: string;
@@ -1664,6 +1688,11 @@ export type IpcServerMessage =
       readonly snapshot: ContextPolicySnapshot;
     }
   | {
+      readonly type: 'auto_compact_audit_snapshot';
+      readonly snapshot: AutoCompactAuditSnapshot;
+      readonly ts: number;
+    }
+  | {
       readonly type: 'otlp_receiver_status';
       readonly status: OtlpReceiverStatus;
       readonly ts: number;
@@ -1759,6 +1788,12 @@ export interface WaveCheckpointActionResult {
   readonly removedCount?: number;
   readonly error?: string;
 }
+
+export type HeadlessControlAction =
+  | 'steer_enqueue'
+  | 'steer_clear'
+  | 'post_comment'
+  | 'force_settle';
 
 export interface HeadlessControlActionResult {
   readonly ok: boolean;
@@ -1997,6 +2032,12 @@ export interface IpcServerHandlers {
     readonly requestId: string;
     readonly cwd: string;
     readonly sessionId?: string;
+  }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
+  readonly onSessionForceSettle?: (req: {
+    readonly requestId: string;
+    readonly cwd: string;
+    readonly sessionId?: string;
+    readonly reason?: string;
   }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
   readonly onOrchestratorPostComment?: (req: {
     readonly requestId: string;
@@ -2257,6 +2298,18 @@ export interface IpcServerHandlers {
   readonly onContextPolicyAdoptExternal?: (req: {
     readonly sourceId: ManagedAgentSourceId;
   }) => Promise<ContextPolicySnapshot> | ContextPolicySnapshot;
+  readonly getAutoCompactAuditSnapshot?: (options?: {
+    readonly windowDays?: number;
+    readonly limit?: number;
+  }) => AutoCompactAuditSnapshot;
+  readonly onAutoCompactAuditGet?: (options?: {
+    readonly windowDays?: number;
+    readonly limit?: number;
+  }) => Promise<AutoCompactAuditSnapshot> | AutoCompactAuditSnapshot;
+  readonly onAutoCompactAuditClear?: () =>
+    | Promise<AutoCompactAuditSnapshot | void>
+    | AutoCompactAuditSnapshot
+    | void;
   readonly getOtlpReceiverStatus?: () => OtlpReceiverStatus | undefined;
   readonly onOtlpReceiverGet?: () => Promise<OtlpReceiverStatus> | OtlpReceiverStatus;
   readonly onOtlpReceiverConfig?: (

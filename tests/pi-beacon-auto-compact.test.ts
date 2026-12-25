@@ -441,6 +441,7 @@ describe('Pi Beacon v3 — agent_settled 自动整理、超时与跨进程防死
       tokensAfter: 145_000,
       thresholdTokens: 460_000,
       durationMs: 320,
+      circuitState: 'cooldown',
     });
 
     // 状态持久化到 auto-compact-state.json
@@ -528,6 +529,9 @@ describe('Pi Beacon v3 — agent_settled 自动整理、超时与跨进程防死
     expect(compactEnd?.compaction?.triggerSource).toBe('vigil_auto');
     expect(compactEnd?.compaction?.outcome).toBe('failed');
     expect(compactEnd?.compaction?.tokensBefore).toBe(490_000);
+    expect(compactEnd?.compaction?.timedOut).toBe(true);
+    expect(compactEnd?.compaction?.errorMessage).toContain('timed out');
+    expect(compactEnd?.compaction?.circuitState).toBe('backoff');
 
     const state = readAutoCompactStateFileSync(statePath).sessions['timeout-sess'];
     expect(state?.consecutiveFailureCount).toBe(1);
@@ -643,8 +647,11 @@ describe('Pi Beacon v3 — agent_settled 自动整理、超时与跨进程防死
     const skipped = beacons.filter((b) => b.kind === 'compact_skipped');
     expect(skipped[0]?.compaction?.skipReason).toBe('backoff_active');
     expect(skipped[0]?.compaction?.outcome).toBe('skipped');
+    expect(skipped[0]?.compaction?.circuitState).toBe('backoff');
     expect(skipped[1]?.compaction?.skipReason).toBe('circuit_broken_floor_saturated');
     expect(skipped[1]?.compaction?.outcome).toBe('circuit_broken');
+    expect(skipped[1]?.compaction?.circuitState).toBe('circuit_broken');
+    expect(skipped[1]?.compaction?.circuitReason).toBe('floor_saturated');
   });
 
   it('连续失败 3 次按 2→4→8 退避并触发 repeated_failure 熔断', async () => {
@@ -694,8 +701,14 @@ describe('Pi Beacon v3 — agent_settled 自动整理、超时与跨进程防死
     );
     const ends = beacons.filter((b) => b.kind === 'compact_end');
     expect(ends[0]?.compaction?.outcome).toBe('failed');
+    expect(ends[0]?.compaction?.errorMessage).toBe('summarizer failed');
+    expect(ends[0]?.compaction?.circuitState).toBe('backoff');
     expect(ends[1]?.compaction?.outcome).toBe('failed');
+    expect(ends[1]?.compaction?.circuitState).toBe('backoff');
     expect(ends[2]?.compaction?.outcome).toBe('circuit_broken');
+    expect(ends[2]?.compaction?.circuitState).toBe('circuit_broken');
+    expect(ends[2]?.compaction?.circuitReason).toBe('repeated_failure');
+    expect(ends[2]?.compaction?.errorMessage).toBe('summarizer failed');
   });
 
   it('无 state 文件时通过分支尾部 compaction 节点兜底防连环触发，并支持 256 LRU 与 14 天 TTL 清理', async () => {

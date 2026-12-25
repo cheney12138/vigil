@@ -32,6 +32,7 @@ struct DrawerHeaderView: View {
     var titleBarDragEnabled: Bool = false
     var onTitleBarDoubleClick: (() -> Void)? = nil
     var onTitleBarDragStarted: (() -> Void)? = nil
+    var onTitleBarDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil
     var onTitleBarDragEnded: (() -> Void)? = nil
 
     private var showsClearableButtonInTrailingGroup: Bool {
@@ -92,9 +93,11 @@ struct DrawerHeaderView: View {
         .background {
             if titleBarDragEnabled {
                 WindowShadeDragRegionView(
-                    triggerOnSingleClick: false,
+                    triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
+                    triggerGesture: store.floatingBarExpandGesture,
                     onTrigger: { onTitleBarDoubleClick?() },
                     onDragStarted: onTitleBarDragStarted,
+                    onDragMoved: onTitleBarDragMoved,
                     onDragEnded: onTitleBarDragEnded
                 )
             }
@@ -135,13 +138,28 @@ struct DrawerHeaderView: View {
                     selectedScrollId: store.selectedWorkspaceId,
                     shrinkToFitContent: titleBarDragEnabled
                 ) {
-                    HeaderStageSpotlightTrack(selectedId: store.selectedWorkspaceId) {
+                    HeaderStageSpotlightTrack(
+                        selectedId: store.selectedWorkspaceId,
+                        trailingPadding: titleBarDragEnabled ? 6 : 24
+                    ) {
                         HStack(spacing: 4) {
                             ForEach(uniqueWorkspaces) { workspace in
                                 workspaceTab(workspace)
                                     .headerStageTabAnchor(id: workspace.id)
                                     .id(workspace.id)
                             }
+                        }
+                    }
+                    .background {
+                        if titleBarDragEnabled {
+                            WindowShadeDragRegionView(
+                                triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
+                                triggerGesture: store.floatingBarExpandGesture,
+                                onTrigger: { onTitleBarDoubleClick?() },
+                                onDragStarted: onTitleBarDragStarted,
+                                onDragMoved: onTitleBarDragMoved,
+                                onDragEnded: onTitleBarDragEnded
+                            )
                         }
                     }
                 }
@@ -308,13 +326,28 @@ struct DrawerHeaderView: View {
                 selectedScrollId: store.selectedSessionId,
                 shrinkToFitContent: titleBarDragEnabled
             ) {
-                HeaderStageSpotlightTrack(selectedId: store.selectedSessionId) {
+                HeaderStageSpotlightTrack(
+                    selectedId: store.selectedSessionId,
+                    trailingPadding: titleBarDragEnabled ? 6 : 24
+                ) {
                     HStack(spacing: 4) {
                         ForEach(visibleSessions) { session in
                             sessionPill(session)
                                 .headerStageTabAnchor(id: session.sessionId)
                                 .id(session.sessionId)
                         }
+                    }
+                }
+                .background {
+                    if titleBarDragEnabled {
+                        WindowShadeDragRegionView(
+                            triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
+                            triggerGesture: store.floatingBarExpandGesture,
+                            onTrigger: { onTitleBarDoubleClick?() },
+                            onDragStarted: onTitleBarDragStarted,
+                            onDragMoved: onTitleBarDragMoved,
+                            onDragEnded: onTitleBarDragEnded
+                        )
                     }
                 }
             }
@@ -688,6 +721,7 @@ internal struct StageSpotlightCanvas: View, Animatable {
 
 private struct HeaderStageSpotlightTrack<Content: View>: View {
     let selectedId: String?
+    var trailingPadding: CGFloat = 24
     @ViewBuilder let content: () -> Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -701,7 +735,7 @@ private struct HeaderStageSpotlightTrack<Content: View>: View {
     var body: some View {
         content()
             .padding(.leading, 0)
-            .padding(.trailing, 24)
+            .padding(.trailing, trailingPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .coordinateSpace(name: HeaderStageTrackSpace.name)
             .background {

@@ -23,6 +23,9 @@ import type {
   AssetOverrideDraft,
   AssetWorkbenchSnapshot,
   AtomDetectorId,
+  AutoCompactAuditSnapshot,
+  AutoCompactCircuitReason,
+  AutoCompactCircuitState,
   AutoCompactSkipReason,
   CompactionTriggerSource,
   ContextCompactPresetId,
@@ -175,6 +178,17 @@ const AUTO_COMPACT_SKIP_REASONS: ReadonlySet<string> = new Set([
   'circuit_broken_repeated_failure',
   'unsafe_lifecycle_phase',
 ]);
+const AUTO_COMPACT_CIRCUIT_STATES: ReadonlySet<string> = new Set([
+  'armed',
+  'cooldown',
+  'backoff',
+  'circuit_broken',
+]);
+const AUTO_COMPACT_CIRCUIT_REASONS: ReadonlySet<string> = new Set([
+  'floor_saturated',
+  'repeated_failure',
+]);
+const AUTO_COMPACT_AUDIT_MAX_ERROR_CHARS = 240;
 const CONTEXT_COMPACT_PRESETS_SET: ReadonlySet<string> = new Set([
   'native_default',
   'compact',
@@ -416,6 +430,21 @@ function normalizeBeaconCompaction(raw: unknown): BeaconCompactionPayload | unde
   const tokensAfter = nonNegIntOrNumber(obj.tokensAfter);
   const thresholdTokens = nonNegIntOrNumber(obj.thresholdTokens);
   const durationMs = nonNegIntOrNumber(obj.durationMs);
+  const timedOut = obj.timedOut === true ? true : undefined;
+  const rawErrorMessage =
+    typeof obj.errorMessage === 'string' ? obj.errorMessage.trim() : undefined;
+  const errorMessage =
+    rawErrorMessage !== undefined && rawErrorMessage.length > 0
+      ? rawErrorMessage.slice(0, AUTO_COMPACT_AUDIT_MAX_ERROR_CHARS)
+      : undefined;
+  const circuitState =
+    typeof obj.circuitState === 'string' && AUTO_COMPACT_CIRCUIT_STATES.has(obj.circuitState)
+      ? (obj.circuitState as AutoCompactCircuitState)
+      : undefined;
+  const circuitReason =
+    typeof obj.circuitReason === 'string' && AUTO_COMPACT_CIRCUIT_REASONS.has(obj.circuitReason)
+      ? (obj.circuitReason as AutoCompactCircuitReason)
+      : undefined;
   return {
     triggerSource: obj.triggerSource as CompactionTriggerSource,
     outcome: obj.outcome as BeaconCompactionPayload['outcome'],
@@ -424,6 +453,10 @@ function normalizeBeaconCompaction(raw: unknown): BeaconCompactionPayload | unde
     ...(tokensAfter === undefined ? {} : { tokensAfter }),
     ...(thresholdTokens === undefined ? {} : { thresholdTokens }),
     ...(durationMs === undefined ? {} : { durationMs }),
+    ...(timedOut === undefined ? {} : { timedOut }),
+    ...(errorMessage === undefined ? {} : { errorMessage }),
+    ...(circuitState === undefined ? {} : { circuitState }),
+    ...(circuitReason === undefined ? {} : { circuitReason }),
   };
 }
 
@@ -926,6 +959,14 @@ export class UnixSocketServer implements IpcServerPort {
     });
   }
 
+  broadcastAutoCompactAudit(snapshot: AutoCompactAuditSnapshot): void {
+    this.broadcast({
+      type: 'auto_compact_audit_snapshot',
+      snapshot,
+      ts: Date.now(),
+    });
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
     // 交互请求的 Promise 链要多跳微任务才落定（daemon resolve -> handler promise -> settle 写回），
@@ -1280,6 +1321,9 @@ export class UnixSocketServer implements IpcServerPort {
       case 'headless_steer_clear':
         this.handleHeadlessSteerClear(state, message);
         return;
+      case 'session_force_settle':
+        this.handleSessionForceSettle(state, message);
+        return;
       case 'orchestrator_post_comment':
         this.handleOrchestratorPostComment(state, message);
         return;
@@ -1400,6 +1444,12 @@ export class UnixSocketServer implements IpcServerPort {
       case 'context_policy_adopt_external':
         this.handleContextPolicyAdoptExternal(state, message);
         return;
+      case 'auto_compact_audit_get':
+        this.handleAutoCompactAuditGet(state, message);
+        return;
+      case 'auto_compact_audit_clear':
+        this.handleAutoCompactAuditClear(state);
+        return;
       case 'otlp_receiver_get':
         this.handleOtlpReceiverGet(state);
         return;
@@ -1444,6 +1494,7 @@ export class UnixSocketServer implements IpcServerPort {
     const approvalAudit = this.handlers?.getApprovalAudit?.();
     const projectRetrospective = this.handlers?.getProjectRetrospective?.();
     const contextPolicy = this.handlers?.getContextPolicySnapshot?.();
+    const autoCompactAudit = this.handlers?.getAutoCompactAuditSnapshot?.();
     const otlpReceiver = this.handlers?.getOtlpReceiverStatus?.();
     this.write(state, {
       type: 'snapshot',
@@ -1466,6 +1517,7 @@ export class UnixSocketServer implements IpcServerPort {
       ...(approvalAudit === undefined ? {} : { approvalAudit }),
       ...(projectRetrospective === undefined ? {} : { projectRetrospective }),
       ...(contextPolicy === undefined ? {} : { contextPolicy }),
+      ...(autoCompactAudit === undefined ? {} : { autoCompactAudit }),
       ...(otlpReceiver === undefined ? {} : { otlpReceiver }),
       ts: Date.now(),
     });
@@ -1476,6 +1528,13 @@ export class UnixSocketServer implements IpcServerPort {
       this.write(state, {
         type: 'cost_audit_snapshot',
         snapshot: costAuditSnapshot,
+      });
+    }
+    if (autoCompactAudit !== undefined) {
+      this.write(state, {
+        type: 'auto_compact_audit_snapshot',
+        snapshot: autoCompactAudit,
+        ts: Date.now(),
       });
     }
     const localHooks = this.handlers?.getLocalHooksSnapshot?.();
@@ -5583,6 +5642,91 @@ export class UnixSocketServer implements IpcServerPort {
       });
   }
 
+  private handleSessionForceSettle(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'session_force_settle' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    if (requestId === undefined) {
+      this.write(state, {
+        type: 'error',
+        message: 'session_force_settle 缺少必要字段（requestId）',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const cwd = nonEmptyString(raw.cwd);
+    const sessionId = nonEmptyString(raw.sessionId);
+    const reason = nonEmptyString(raw.reason);
+    if (cwd === undefined) {
+      this.write(state, {
+        type: 'headless_control_result',
+        requestId,
+        action: 'force_settle',
+        cwd: '',
+        ...(sessionId === undefined ? {} : { sessionId }),
+        ok: false,
+        summary: 'session_force_settle 缺少 cwd',
+        error: 'INVALID_REQUEST',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onSessionForceSettle;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'headless_control_result',
+        requestId,
+        action: 'force_settle',
+        cwd,
+        ...(sessionId === undefined ? {} : { sessionId }),
+        ok: false,
+        summary: '会话强制收口服务未启用',
+        error: 'NOT_ENABLED',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          requestId,
+          cwd,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(reason === undefined ? {} : { reason }),
+        }),
+      )
+      .then((result) => {
+        this.write(state, {
+          type: 'headless_control_result',
+          requestId,
+          action: 'force_settle',
+          cwd,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ok: result.ok,
+          summary: result.summary,
+          ...(result.error === undefined ? {} : { error: result.error }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'headless_control_result',
+          requestId,
+          action: 'force_settle',
+          cwd,
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ok: false,
+          summary: error instanceof Error ? error.message : String(error),
+          error: 'HANDLER_FAILED',
+          ts: Date.now(),
+        });
+      });
+  }
+
   private handleOrchestratorPostComment(
     state: ClientState,
     message: Extract<IpcClientMessage, { type: 'orchestrator_post_comment' }>,
@@ -6186,6 +6330,145 @@ export class UnixSocketServer implements IpcServerPort {
         this.dropClient(client);
       }
     }
+  }
+
+  private handleAutoCompactAuditGet(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'auto_compact_audit_get' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    let windowDays: number | undefined;
+    let limit: number | undefined;
+    if (raw.windowDays !== undefined) {
+      if (
+        typeof raw.windowDays !== 'number' ||
+        !Number.isFinite(raw.windowDays) ||
+        raw.windowDays <= 0
+      ) {
+        const msg = 'auto_compact_audit_get 参数 windowDays 非法（必须为正数）';
+        this.write(state, {
+          type: 'ack',
+          requestType: 'auto_compact_audit_get',
+          ok: false,
+          detail: msg,
+          message: msg,
+          ts: Date.now(),
+        });
+        return;
+      }
+      windowDays = Math.floor(raw.windowDays);
+    }
+    if (raw.limit !== undefined) {
+      if (typeof raw.limit !== 'number' || !Number.isFinite(raw.limit) || raw.limit <= 0) {
+        const msg = 'auto_compact_audit_get 参数 limit 非法（必须为正数）';
+        this.write(state, {
+          type: 'ack',
+          requestType: 'auto_compact_audit_get',
+          ok: false,
+          detail: msg,
+          message: msg,
+          ts: Date.now(),
+        });
+        return;
+      }
+      limit = Math.floor(raw.limit);
+    }
+
+    const req =
+      windowDays === undefined && limit === undefined
+        ? undefined
+        : {
+            ...(windowDays === undefined ? {} : { windowDays }),
+            ...(limit === undefined ? {} : { limit }),
+          };
+    const handler = this.handlers?.onAutoCompactAuditGet;
+    if (handler === undefined) {
+      const cached = this.handlers?.getAutoCompactAuditSnapshot?.(req);
+      if (cached !== undefined) {
+        const ts = Date.now();
+        this.write(state, { type: 'auto_compact_audit_snapshot', snapshot: cached, ts });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'auto_compact_audit_get',
+          ok: true,
+          ts,
+        });
+        return;
+      }
+      this.write(state, {
+        type: 'ack',
+        requestType: 'auto_compact_audit_get',
+        ok: false,
+        detail: '自动压缩审计处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(req))
+      .then((snapshot) => {
+        const ts = Date.now();
+        this.write(state, { type: 'auto_compact_audit_snapshot', snapshot, ts });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'auto_compact_audit_get',
+          ok: true,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'auto_compact_audit_get',
+          ok: false,
+          detail,
+          message: detail,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleAutoCompactAuditClear(state: ClientState): void {
+    const handler = this.handlers?.onAutoCompactAuditClear;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'auto_compact_audit_clear',
+        ok: false,
+        detail: '自动压缩审计处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((maybeSnapshot) => {
+        const snapshot = maybeSnapshot ?? this.handlers?.getAutoCompactAuditSnapshot?.();
+        const ts = Date.now();
+        if (snapshot !== undefined) {
+          this.broadcastAutoCompactAudit(snapshot);
+        }
+        this.write(state, {
+          type: 'ack',
+          requestType: 'auto_compact_audit_clear',
+          ok: true,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'auto_compact_audit_clear',
+          ok: false,
+          detail,
+          message: detail,
+          ts: Date.now(),
+        });
+      });
   }
 
   private handleContextPolicyGet(state: ClientState): void {

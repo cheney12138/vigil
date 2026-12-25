@@ -5357,15 +5357,30 @@ function reconcileWaveExternalRepos(
   gitTruthByCwd: ReadonlyMap<string, WorkspaceGitInput> | undefined,
   reconciledExternalPairs: Set<string>,
 ): WorkWave {
-  if (gitTruthByCwd === undefined || gitTruthByCwd.size === 0) {
-    return wave;
-  }
   const externalRefs = collectWaveExternalRepoRefs(wave, sessionById, waveCwd, workspaceOwnerCwd);
   if (externalRefs.length === 0) {
     return wave;
   }
+  const mergedRepoRoots: string[] = [];
+  const seenRepoRoots = new Set<string>();
+  for (const existingRoot of wave.referencedRepoRoots ?? []) {
+    if (existingRoot.length > 0 && !seenRepoRoots.has(existingRoot)) {
+      seenRepoRoots.add(existingRoot);
+      mergedRepoRoots.push(existingRoot);
+    }
+  }
+  for (const ref of externalRefs) {
+    if (ref.repoDir.length > 0 && !seenRepoRoots.has(ref.repoDir)) {
+      seenRepoRoots.add(ref.repoDir);
+      mergedRepoRoots.push(ref.repoDir);
+    }
+  }
+  let nextWave: WorkWave =
+    mergedRepoRoots.length > 0 ? { ...wave, referencedRepoRoots: mergedRepoRoots } : wave;
+  if (gitTruthByCwd === undefined || gitTruthByCwd.size === 0) {
+    return nextWave;
+  }
   const normWaveCwd = normalizeCwdKey(waveCwd) || waveCwd;
-  let nextWave = wave;
   for (const ref of externalRefs) {
     const pairKey = `${normWaveCwd}::${ref.repoDir}`;
     if (reconciledExternalPairs.has(pairKey)) {

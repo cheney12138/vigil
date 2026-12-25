@@ -50,9 +50,9 @@ public enum NotchGeometry {
     /// 展开态尺寸：580 × 540，顶部严丝合缝贴齐屏幕 `maxY`。
     public static let expandedSize = CGSize(width: 580, height: 540)
     /// 展开态高度下限：兼容外接无刘海屏的紧凑空态（约 100pt），绝不把底边硬撑出多余纯黑空洞，同时保底 NotchShape 曲线完整。
-    public static let minExpandedHeight: CGFloat = 96
+    public nonisolated static let minExpandedHeight: CGFloat = 96
     /// 展开态高度上限：多轮长会话到顶就内部滚动，不再继续侵占屏幕。
-    public static let maxExpandedHeight: CGFloat = 540
+    public nonisolated static let maxExpandedHeight: CGFloat = 540
     /// 无刘海屏退化宽度。
     public static let fallbackNotchWidth: CGFloat = 180
     /// 无刘海屏 / 刘海高度下限。

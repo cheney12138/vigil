@@ -1,5 +1,6 @@
 import type {
   ExternalTaskContext,
+  ExternalTaskNode,
   ExternalTaskOwnership,
   ExternalTaskPromptMeta,
   ExternalTaskProviderParser,
@@ -790,5 +791,188 @@ export function resolveWorkspaceOwnership(
   return {
     ownership: 'unknown',
     ...(ownerName === undefined ? {} : { ownerName }),
+  };
+}
+
+function sameCaseInsensitive(a: string | undefined, b: string | undefined): boolean {
+  const left = nonEmpty(a);
+  const right = nonEmpty(b);
+  return left !== undefined && right !== undefined && left.toLowerCase() === right.toLowerCase();
+}
+
+function isSameExternalIssue(
+  previous: ExternalTaskContext,
+  incoming: ExternalTaskContext,
+): boolean {
+  const prevId = nonEmpty(previous.issueId);
+  const nextId = nonEmpty(incoming.issueId);
+  if (prevId !== undefined && nextId !== undefined) {
+    return prevId.toLowerCase() === nextId.toLowerCase();
+  }
+  const prevIdent = nonEmpty(previous.identifier);
+  const nextIdent = nonEmpty(incoming.identifier);
+  if (prevIdent !== undefined && nextIdent !== undefined) {
+    return prevIdent.toLowerCase() === nextIdent.toLowerCase();
+  }
+  const prevShort = nonEmpty(previous.taskShortId);
+  const nextShort = nonEmpty(incoming.taskShortId);
+  const prevWs = nonEmpty(previous.workspaceId);
+  const nextWs = nonEmpty(incoming.workspaceId);
+  return (
+    prevShort !== undefined &&
+    nextShort !== undefined &&
+    prevShort.toLowerCase() === nextShort.toLowerCase() &&
+    (prevWs === undefined || nextWs === undefined || prevWs.toLowerCase() === nextWs.toLowerCase())
+  );
+}
+
+function hasDistinctParentRequirement(ctx: ExternalTaskContext): boolean {
+  const issueId = nonEmpty(ctx.issueId);
+  const rootIssueId = nonEmpty(ctx.rootIssueId);
+  if (issueId !== undefined && rootIssueId !== undefined) {
+    if (rootIssueId.toLowerCase() !== issueId.toLowerCase()) {
+      return true;
+    }
+  }
+  const identifier = nonEmpty(ctx.identifier);
+  const rootIdentifier = nonEmpty(ctx.rootIdentifier);
+  if (identifier !== undefined && rootIdentifier !== undefined) {
+    if (rootIdentifier.toLowerCase() !== identifier.toLowerCase()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function patchCurrentNodeStatusInTree(
+  tree: readonly ExternalTaskNode[],
+  incoming: ExternalTaskContext,
+): readonly ExternalTaskNode[] {
+  const freshStatus = nonEmpty(incoming.status);
+  const freshCategory = nonEmpty(incoming.statusCategory);
+  if (freshStatus === undefined && freshCategory === undefined) {
+    return tree;
+  }
+  let changed = false;
+  const patched = tree.map((node) => {
+    const matches =
+      sameCaseInsensitive(node.id, incoming.issueId) ||
+      sameCaseInsensitive(node.identifier, incoming.identifier);
+    if (!matches) {
+      return node;
+    }
+    const nextStatus = freshStatus ?? node.status;
+    const nextCategory = freshCategory ?? node.statusCategory;
+    if (nextStatus === node.status && nextCategory === node.statusCategory) {
+      return node;
+    }
+    changed = true;
+    return {
+      ...node,
+      ...(nextStatus === undefined ? {} : { status: nextStatus }),
+      ...(nextCategory === undefined ? {} : { statusCategory: nextCategory }),
+    };
+  });
+  return changed ? patched : tree;
+}
+
+/**
+ * 纯领域单调合并：定期复查外部任务（如每 90s 终态巡检）遇到单次 CLI 超时或部分降级时，
+ * 绝不用缺失父需求/子单树/看板链接/归属的降级快照覆盖已解析成功的完整层级，
+ * 同时始终采纳新快照中更鲜活的 `status` / `statusCategory` / `title` / `assignee`。
+ */
+export function mergeExternalTaskContextPreservingHierarchy(
+  previous: ExternalTaskContext | undefined,
+  incoming: ExternalTaskContext,
+): ExternalTaskContext {
+  if (previous === undefined || !isSameExternalIssue(previous, incoming)) {
+    return incoming;
+  }
+
+  const previousHasParent = hasDistinctParentRequirement(previous);
+  const incomingHasParent = hasDistinctParentRequirement(incoming);
+  const parentDegradedToSelf = previousHasParent && !incomingHasParent;
+
+  const rootIssueId = parentDegradedToSelf
+    ? nonEmpty(previous.rootIssueId)
+    : (nonEmpty(incoming.rootIssueId) ?? nonEmpty(previous.rootIssueId));
+  const rootIdentifier = parentDegradedToSelf
+    ? nonEmpty(previous.rootIdentifier)
+    : (nonEmpty(incoming.rootIdentifier) ?? nonEmpty(previous.rootIdentifier));
+  const rootTitle = parentDegradedToSelf
+    ? nonEmpty(previous.rootTitle)
+    : (nonEmpty(incoming.rootTitle) ?? nonEmpty(previous.rootTitle));
+  const rootIssueUrl = parentDegradedToSelf
+    ? (nonEmpty(previous.rootIssueUrl) ?? nonEmpty(incoming.rootIssueUrl))
+    : (nonEmpty(incoming.rootIssueUrl) ?? nonEmpty(previous.rootIssueUrl));
+
+  const prevTree = previous.issueTree;
+  const nextTree = incoming.issueTree;
+  const shouldKeepPreviousTree =
+    prevTree !== undefined &&
+    prevTree.length > 0 &&
+    (nextTree === undefined ||
+      nextTree.length === 0 ||
+      (parentDegradedToSelf && prevTree.length > 1 && nextTree.length <= 1));
+  const issueTree = shouldKeepPreviousTree
+    ? patchCurrentNodeStatusInTree(prevTree, incoming)
+    : nextTree;
+
+  const incomingOwnershipResolved =
+    incoming.ownership === 'mine' || incoming.ownership === 'others';
+  const previousOwnershipResolved =
+    previous.ownership === 'mine' || previous.ownership === 'others';
+  const ownership = incomingOwnershipResolved
+    ? incoming.ownership
+    : previousOwnershipResolved
+      ? previous.ownership
+      : (incoming.ownership ?? previous.ownership);
+  const ownerUserId = incomingOwnershipResolved
+    ? (nonEmpty(incoming.ownerUserId) ?? nonEmpty(previous.ownerUserId))
+    : (nonEmpty(previous.ownerUserId) ?? nonEmpty(incoming.ownerUserId));
+  const ownerName = incomingOwnershipResolved
+    ? (nonEmpty(incoming.ownerName) ?? nonEmpty(previous.ownerName))
+    : (nonEmpty(previous.ownerName) ?? nonEmpty(incoming.ownerName));
+
+  const provider = nonEmpty(incoming.provider) ?? nonEmpty(previous.provider);
+  const providerLabel = nonEmpty(incoming.providerLabel) ?? nonEmpty(previous.providerLabel);
+  const workspaceId = nonEmpty(incoming.workspaceId) ?? nonEmpty(previous.workspaceId);
+  const workspaceSlug = nonEmpty(incoming.workspaceSlug) ?? nonEmpty(previous.workspaceSlug);
+  const taskShortId = nonEmpty(incoming.taskShortId) ?? nonEmpty(previous.taskShortId);
+  const issueId = nonEmpty(incoming.issueId) ?? nonEmpty(previous.issueId) ?? '';
+  const identifier = nonEmpty(incoming.identifier) ?? nonEmpty(previous.identifier);
+  const title = nonEmpty(incoming.title) ?? nonEmpty(previous.title);
+  const status = nonEmpty(incoming.status) ?? nonEmpty(previous.status);
+  const statusCategory = nonEmpty(incoming.statusCategory) ?? nonEmpty(previous.statusCategory);
+  const assignee = nonEmpty(incoming.assignee) ?? nonEmpty(previous.assignee);
+  const triggerKind = incoming.triggerKind ?? previous.triggerKind;
+  const triggerSummary = nonEmpty(incoming.triggerSummary) ?? nonEmpty(previous.triggerSummary);
+  const targetRepo = nonEmpty(incoming.targetRepo) ?? nonEmpty(previous.targetRepo);
+  const issueUrl = nonEmpty(incoming.issueUrl) ?? nonEmpty(previous.issueUrl);
+
+  return {
+    ...(provider === undefined ? {} : { provider }),
+    ...(providerLabel === undefined ? {} : { providerLabel }),
+    ...(workspaceId === undefined ? {} : { workspaceId }),
+    ...(workspaceSlug === undefined ? {} : { workspaceSlug }),
+    ...(taskShortId === undefined ? {} : { taskShortId }),
+    issueId,
+    ...(identifier === undefined ? {} : { identifier }),
+    ...(title === undefined ? {} : { title }),
+    ...(status === undefined ? {} : { status }),
+    ...(statusCategory === undefined ? {} : { statusCategory }),
+    ...(assignee === undefined ? {} : { assignee }),
+    ...(ownership === undefined ? {} : { ownership }),
+    ...(ownerUserId === undefined ? {} : { ownerUserId }),
+    ...(ownerName === undefined ? {} : { ownerName }),
+    ...(triggerKind === undefined ? {} : { triggerKind }),
+    ...(triggerSummary === undefined ? {} : { triggerSummary }),
+    ...(targetRepo === undefined ? {} : { targetRepo }),
+    ...(issueUrl === undefined ? {} : { issueUrl }),
+    ...(rootIssueId === undefined ? {} : { rootIssueId }),
+    ...(rootIdentifier === undefined ? {} : { rootIdentifier }),
+    ...(rootTitle === undefined ? {} : { rootTitle }),
+    ...(rootIssueUrl === undefined ? {} : { rootIssueUrl }),
+    ...(issueTree === undefined || issueTree.length === 0 ? {} : { issueTree }),
   };
 }

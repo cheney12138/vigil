@@ -45,6 +45,74 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
         return dir.appendingPathComponent(filename)
     }
 
+    private func opticalEyesBrandURL(filename: String) throws -> URL {
+        let dir = repoRootURL().appendingPathComponent("assets/brand/optical-eyes", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(filename)
+    }
+
+    private func collectMetalEyeViews(in root: NSView) -> [OpticalEyesMetalNSView] {
+        var result: [OpticalEyesMetalNSView] = []
+        if let eyeView = root as? OpticalEyesMetalNSView {
+            if !eyeView.isHiddenOrHasHiddenAncestor && eyeView.bounds.width >= 1 && eyeView.bounds.height >= 1 {
+                result.append(eyeView)
+            }
+        }
+        for subview in root.subviews {
+            result.append(contentsOf: collectMetalEyeViews(in: subview))
+        }
+        return result
+    }
+
+    private func compositeMetalEyes(
+        from hostingView: NSView,
+        into rep: NSBitmapImageRep,
+        canvasSize: CGSize,
+        scale: CGFloat = 2.0
+    ) {
+        let eyeViews = collectMetalEyeViews(in: hostingView)
+        guard !eyeViews.isEmpty,
+              let graphicsContext = NSGraphicsContext(bitmapImageRep: rep) else {
+            return
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphicsContext
+        let cg = graphicsContext.cgContext
+        cg.interpolationQuality = .high
+
+        for eyeView in eyeViews {
+            guard let uniforms = eyeView.currentUniformsForSnapshot else { continue }
+            let rectInHost = hostingView.convert(eyeView.bounds, from: eyeView)
+            guard rectInHost.intersects(hostingView.bounds),
+                  rectInHost.width >= 1,
+                  rectInHost.height >= 1 else {
+                continue
+            }
+            let pixelW = max(1, Int((rectInHost.width * scale).rounded()))
+            let pixelH = max(1, Int((rectInHost.height * scale).rounded()))
+            guard let cgImage = OpticalEyesMetalPipeline.shared.renderOffscreenCGImage(
+                uniforms: uniforms,
+                pixelWidth: pixelW,
+                pixelHeight: pixelH
+            ) else {
+                continue
+            }
+
+            let drawRect = hostingView.isFlipped
+                ? NSRect(
+                    x: rectInHost.minX,
+                    y: canvasSize.height - rectInHost.maxY,
+                    width: rectInHost.width,
+                    height: rectInHost.height
+                )
+                : rectInHost
+            cg.draw(cgImage, in: drawRect)
+        }
+
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
     private func renderToPng<V: View>(
         _ view: V,
         size: CGSize,
@@ -53,7 +121,9 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
         tickSeconds: TimeInterval = 0.06
     ) throws {
         _ = NSApplication.shared
-        let hostingView = NSHostingView(rootView: view)
+        let hostingView = NSHostingView(
+            rootView: view.environment(\.vigilDrawerVisible, true)
+        )
         hostingView.frame = NSRect(origin: .zero, size: size)
         hostingView.appearance = NSAppearance(named: .darkAqua)
 
@@ -100,6 +170,7 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
         )
         rep.size = size
         hostingView.cacheDisplay(in: hostingView.bounds, to: rep)
+        compositeMetalEyes(from: hostingView, into: rep, canvasSize: size, scale: 2.0)
 
         let pngData = try XCTUnwrap(
             rep.representation(using: .png, properties: [:]),
@@ -212,9 +283,136 @@ final class ReadmeScreenshotGeneratorTests: XCTestCase {
         try generateNotchApprovalHero()
         try generateNotchQaAndHygiene()
         try generateNotchTopologyTree()
+        try generateOpticalEyesBrandAssets()
         try generateSettingsRulesWorkbench()
         try generateSettingsCostAudit()
         try generateSettingsExperienceAssets()
+    }
+
+    // MARK: - 0B. assets/brand/optical-eyes/*.png
+
+    private func generateOpticalEyesBrandAssets() throws {
+        // 1. 逐款输出 9 枚高锐度 OLED 徽章（7 接入宿主 + 2 通用兜底原型）
+        for specimen in OpticalEyeSpecimen.allCases {
+            let badgeView = ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(agentPulseHex: 0x050608))
+                OpticalEyesView(
+                    specimen: specimen,
+                    emotion: .idle,
+                    engine: .scanline,
+                    width: 84,
+                    height: 50,
+                    isVisible: true,
+                    gazeEnabled: false
+                )
+            }
+            .frame(width: 104, height: 62)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+            )
+            .environment(\.colorScheme, .dark)
+
+            try renderToPng(
+                badgeView,
+                size: CGSize(width: 104, height: 62),
+                to: opticalEyesBrandURL(filename: "\(specimen.slug).png"),
+                settleTicks: 4,
+                tickSeconds: 0.03
+            )
+        }
+
+        // 2. 输出双引擎（扫描线 vs 点阵）与 8 态表情预览横幅
+        let previewEmotions: [(OpticalEyeEmotion, String)] = [
+            (.idle, "值守"),
+            (.working, "执行"),
+            (.waiting, "待批"),
+            (.alert, "急刹"),
+            (.suspicious, "抓作弊"),
+            (.verified, "验真"),
+            (.happy, "开心"),
+            (.sleep, "休眠"),
+        ]
+        let showcaseView = ZStack {
+            Color(agentPulseHex: 0x07090D)
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("微光扫描线光学 · Scanline（默认）")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.76))
+                        HStack(spacing: 10) {
+                            ForEach([OpticalEyeSpecimen.claudeCode, .codex, .antigravity, .copilot], id: \.id) { spec in
+                                OpticalEyesView(specimen: spec, emotion: .idle, engine: .scanline, width: 76, height: 44, isVisible: true, gazeEnabled: false)
+                                    .frame(width: 86, height: 50)
+                                    .background(Color(agentPulseHex: 0x020305), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+                            }
+                        }
+                    }
+
+                    Rectangle()
+                        .fill(Color.white.opacity(0.08))
+                        .frame(width: 1, height: 66)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("高密度精密点阵 · Dot-Matrix")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white.opacity(0.76))
+                        HStack(spacing: 10) {
+                            ForEach([OpticalEyeSpecimen.pi, .workbuddy, .deepseek, .vigilPrime], id: \.id) { spec in
+                                OpticalEyesView(specimen: spec, emotion: .idle, engine: .dotMatrix, width: 76, height: 44, isVisible: true, gazeEnabled: false)
+                                    .frame(width: 86, height: 50)
+                                    .background(Color(agentPulseHex: 0x020305), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+                            }
+                        }
+                    }
+                }
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 1)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("8 态 120Hz 物理阻尼表情与色彩过渡 · 静态 0 Hz 零 GPU 提交")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.76))
+                    HStack(spacing: 10) {
+                        ForEach(previewEmotions, id: \.0.rawValue) { emo, label in
+                            VStack(spacing: 5) {
+                                OpticalEyesView(specimen: .claudeCode, emotion: emo, engine: .scanline, width: 72, height: 42, isVisible: true, gazeEnabled: false)
+                                    .frame(width: 84, height: 48)
+                                    .background(Color(agentPulseHex: 0x020305), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+                                Text(label)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.58))
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 18)
+        }
+        .frame(width: 806, height: 214)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+        )
+        .environment(\.colorScheme, .dark)
+
+        try renderToPng(
+            showcaseView,
+            size: CGSize(width: 806, height: 214),
+            to: opticalEyesBrandURL(filename: "optical-eyes-showcase.png"),
+            settleTicks: 4,
+            tickSeconds: 0.03
+        )
     }
 
     // MARK: - 1. notch-approval-hero.png

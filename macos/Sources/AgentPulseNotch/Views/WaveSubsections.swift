@@ -1037,7 +1037,7 @@ struct WaveCodeChangesSection: View {
     }
 
     /// 判断路径是否属于外部任务编排器的瞬态回复/上下文产物（发完即删且不在 Git 仓库内）。
-    static func isEphemeralHarnessArtifactPath(_ path: String) -> Bool {
+    nonisolated static func isEphemeralHarnessArtifactPath(_ path: String) -> Bool {
         let normalized = path
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\", with: "/")
@@ -1059,7 +1059,7 @@ struct WaveCodeChangesSection: View {
     }
 
     /// 判断路径是否属于临时目录、编排器瞬态产物或空路径（此类文件不展示代码改动也不提供单文件回退）。
-    static func isTemporaryPath(_ path: String) -> Bool {
+    nonisolated static func isTemporaryPath(_ path: String) -> Bool {
         let lowered = path.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lowered.isEmpty else { return true }
         if lowered.hasPrefix("/tmp")

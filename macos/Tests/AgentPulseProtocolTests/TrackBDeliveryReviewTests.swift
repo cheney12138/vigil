@@ -1795,4 +1795,215 @@ final class TrackBDeliveryReviewTests: XCTestCase {
         renderer.scale = 1.0
         XCTAssertNotNil(renderer.cgImage, "多行中英混排 Markdown 软折行视图应正常离屏渲染")
     }
+
+    // MARK: - Multi-Repo Approval Review & Disambiguation
+
+    func testExtractInspectableGitReposAndLoadMultiRepoChangesIsolatePerRepoTargets() async throws {
+        let parentDir = try makeTempDir(prefix: "vigil-multirepo-approval")
+        let repoA = parentDir.appendingPathComponent("repoA", isDirectory: true)
+        let repoB = parentDir.appendingPathComponent("repoB", isDirectory: true)
+        let remoteB = parentDir.appendingPathComponent("remoteB.git", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteB, withIntermediateDirectories: true)
+
+        try runGitSync(in: remoteB, ["init", "--bare"])
+        for repo in [repoA, repoB] {
+            try runGitSync(in: repo, ["init"])
+            try runGitSync(in: repo, ["config", "user.email", "vigil@example.com"])
+            try runGitSync(in: repo, ["config", "user.name", "Vigil Test"])
+        }
+
+        let srcA = repoA.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcA, withIntermediateDirectories: true)
+        try "let a = 1\n".write(to: srcA.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try "let noise = 1\n".write(to: repoA.appendingPathComponent("OtherA.swift"), atomically: true, encoding: .utf8)
+        try runGitSync(in: repoA, ["add", "."])
+        try runGitSync(in: repoA, ["commit", "-m", "init A"])
+
+        try "let b = 1\n".write(to: repoB.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+        try runGitSync(in: repoB, ["add", "."])
+        try runGitSync(in: repoB, ["commit", "-m", "init B"])
+        try runGitSync(in: repoB, ["remote", "add", "origin", remoteB.path])
+        try runGitSync(in: repoB, ["push", "-u", "origin", "HEAD"])
+
+        // 1) 单命令 cd repoA ... && cd ../repoB ...
+        let cdChainCmd = "cd \"\(repoA.path)\" && git add -A && git commit -m \"feat A\" && cd ../repoB && git add -A && git commit -m \"feat B\""
+        let cdTargets = ApprovalGitDiffInspector.extractInspectableGitRepos(
+            command: cdChainCmd,
+            fallbackCwd: parentDir.path
+        )
+        XCTAssertEqual(cdTargets.count, 2)
+        XCTAssertEqual(cdTargets[0].repoDisplayName, "repoA")
+        XCTAssertEqual(cdTargets[1].repoDisplayName, "repoB")
+        XCTAssertTrue(cdTargets[0].stagesAll)
+        XCTAssertTrue(cdTargets[1].stagesAll)
+
+        // 2) git -C repoA add/commit && git -C repoB push（验证 pathspec 不互串且 push 忽略脏工作区）
+        try "let a = 2\n".write(to: srcA.appendingPathComponent("A.swift"), atomically: true, encoding: .utf8)
+        try "let noise = 2\n".write(to: repoA.appendingPathComponent("OtherA.swift"), atomically: true, encoding: .utf8)
+        try "let b = 2\n".write(to: repoB.appendingPathComponent("B.swift"), atomically: true, encoding: .utf8)
+        try runGitSync(in: repoB, ["add", "B.swift"])
+        try runGitSync(in: repoB, ["commit", "-m", "feat: update B"])
+        try "let dirty = true\n".write(to: repoB.appendingPathComponent("DirtyLocal.swift"), atomically: true, encoding: .utf8)
+
+        let gitCCmd = "git -C \"\(repoA.path)\" add src/A.swift && git -C \"\(repoA.path)\" commit -m \"a\" && git -C \"\(repoB.path)\" push origin HEAD"
+        let gitCTargets = ApprovalGitDiffInspector.extractInspectableGitRepos(
+            command: gitCCmd,
+            fallbackCwd: "/tmp"
+        )
+        XCTAssertEqual(gitCTargets.count, 2)
+        XCTAssertEqual(gitCTargets[0].actionKind, .commit)
+        XCTAssertEqual(gitCTargets[0].explicitPaths.count, 1)
+        XCTAssertTrue(gitCTargets[0].explicitPaths[0].hasSuffix("/src/A.swift"))
+        XCTAssertEqual(gitCTargets[1].actionKind, .push)
+        XCTAssertFalse(gitCTargets[1].includesWorkingTreeAction)
+        XCTAssertTrue(gitCTargets[1].explicitPaths.isEmpty)
+
+        let snapshot = await ApprovalGitDiffInspector.loadMultiRepoChanges(
+            targets: gitCTargets,
+            maxFiles: 40,
+            maxLinesPerFile: 200
+        )
+        XCTAssertTrue(snapshot.isMultiRepo)
+        XCTAssertEqual(snapshot.repoGroups.count, 2)
+        let displayPaths = Set(snapshot.files.map(\.relativePath))
+        XCTAssertEqual(displayPaths, ["repoA/src/A.swift", "repoB/B.swift"])
+        XCTAssertTrue(snapshot.commitSummary?.contains("feat: update B") == true)
+    }
+
+    func testDisambiguateRepoDisplayNamesHandlesDuplicateBasenames() {
+        let names = ApprovalGitDiffInspector.disambiguateRepoDisplayNames(for: [
+            "/Users/dev/alpha/app",
+            "/Users/dev/beta/app",
+            "/Users/dev/gamma/lib",
+        ])
+        XCTAssertEqual(names["/Users/dev/alpha/app"], "alpha/app")
+        XCTAssertEqual(names["/Users/dev/beta/app"], "beta/app")
+        XCTAssertEqual(names["/Users/dev/gamma/lib"], "lib")
+    }
+
+    @MainActor
+    func testMultiRepoApprovalDiffReviewViewRendersOffscreenWithoutCrash() throws {
+        let suiteName = "TrackBDeliveryReviewTests.multiRepoRender.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let socketPath = "/tmp/agent-pulse-trackb-multirepo-\(UUID().uuidString).sock"
+        let store = PulseStore(
+            socketPath: socketPath,
+            client: PulseSocketClient(socketPath: socketPath),
+            userDefaults: defaults
+        )
+
+        let fileA = ApprovalChangedFileItem(
+            relativePath: "repoA/README.md",
+            statusCode: "M",
+            addedCount: 2,
+            removedCount: 1,
+            preview: FileDiffPreview(
+                relativePath: "repoA/README.md",
+                lines: [
+                    GitDiffLine(id: 0, kind: .removed, text: "-old A", oldLineNumber: 1, newLineNumber: nil),
+                    GitDiffLine(id: 1, kind: .added, text: "+new A", oldLineNumber: nil, newLineNumber: 1),
+                ],
+                addedCount: 2,
+                removedCount: 1,
+                isTruncated: false,
+                isUntracked: false,
+                emptyReason: nil
+            ),
+            repoRoot: "/tmp/parent/repoA",
+            repoDisplayName: "repoA",
+            repoRelativePath: "README.md",
+            isCommitted: false
+        )
+        let fileB = ApprovalChangedFileItem(
+            relativePath: "repoB/README.md",
+            statusCode: "M",
+            addedCount: 3,
+            removedCount: 0,
+            preview: FileDiffPreview(
+                relativePath: "repoB/README.md",
+                lines: [
+                    GitDiffLine(id: 0, kind: .added, text: "+new B", oldLineNumber: nil, newLineNumber: 1),
+                ],
+                addedCount: 3,
+                removedCount: 0,
+                isTruncated: false,
+                isUntracked: false,
+                emptyReason: nil
+            ),
+            repoRoot: "/tmp/parent/repoB",
+            repoDisplayName: "repoB",
+            repoRelativePath: "README.md",
+            isCommitted: true
+        )
+
+        let session = ApprovalDiffReviewSession(userDefaults: defaults)
+        session.snapshot = ApprovalRepoDiffSnapshot(
+            repoPath: "/tmp/parent/repoA",
+            repoDisplayName: "2 个仓库",
+            scopeLabel: "多仓改动",
+            commitSummary: "[repoB] feat: bump B",
+            files: [fileA, fileB],
+            emptyReason: nil,
+            totalFileCount: 2,
+            maxLinesPerFileLimit: 1000,
+            repoGroups: [
+                ApprovalRepoDiffGroup(
+                    repoRoot: "/tmp/parent/repoA",
+                    repoDisplayName: "repoA",
+                    scopeLabel: "本次待提交改动",
+                    totalFileCount: 1,
+                    addedLines: 2,
+                    deletedLines: 1
+                ),
+                ApprovalRepoDiffGroup(
+                    repoRoot: "/tmp/parent/repoB",
+                    repoDisplayName: "repoB",
+                    scopeLabel: "即将推送的提交改动",
+                    commitSummary: "feat: bump B",
+                    totalFileCount: 1,
+                    addedLines: 3,
+                    deletedLines: 0
+                ),
+            ]
+        )
+        session.selectedFilePath = fileB.relativePath
+
+        let request = InteractionRequest(
+            requestId: "req-multirepo-render",
+            kind: .permission,
+            agentType: "pi",
+            sessionId: "sess-mr",
+            cwd: "/tmp/parent",
+            projectName: "parent",
+            toolName: "bash",
+            createdAt: 1_760_000_000_000,
+            expiresAt: 0,
+            command: "git -C /tmp/parent/repoA commit -m 'a' && git -C /tmp/parent/repoB push origin main",
+            reason: "多仓确认"
+        )
+        let targets = [
+            ApprovalGitDiffTarget(repoPath: "/tmp/parent/repoA", repoDisplayName: "repoA", actionKind: .commit),
+            ApprovalGitDiffTarget(repoPath: "/tmp/parent/repoB", repoDisplayName: "repoB", actionKind: .push, includesWorkingTreeAction: false, includesPush: true),
+        ]
+        session.targets = targets
+
+        let view = ApprovalDiffReviewView(
+            session: session,
+            store: store,
+            mode: .approval(request: request, targets: targets),
+            onReload: {}
+        )
+        .frame(width: 1040, height: 640)
+        .environment(\.colorScheme, .dark)
+
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 1.0
+        XCTAssertNotNil(renderer.cgImage, "多仓审阅窗应正常离屏渲染")
+    }
 }

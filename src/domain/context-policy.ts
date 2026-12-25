@@ -1187,3 +1187,217 @@ export function buildContextPolicyPresetPreviews(input: {
     };
   });
 }
+
+// ============================================================================
+// Headless Auto-Compact Audit Types & Pure Aggregation (Layer 2)
+// ============================================================================
+
+export type AutoCompactAuditOutcome =
+  | 'succeeded'
+  | 'failed'
+  | 'timed_out'
+  | 'skipped'
+  | 'circuit_broken';
+
+export interface AutoCompactAuditRecord {
+  readonly id: string;
+  readonly ts: number;
+  readonly sessionId: string;
+  readonly agentType: string;
+  readonly projectName?: string;
+  readonly externalTaskIdentifier?: string;
+  readonly triggerSource: CompactionTriggerSource;
+  readonly outcome: AutoCompactAuditOutcome;
+  readonly skipReason?: AutoCompactSkipReason;
+  readonly circuitState?: AutoCompactCircuitState;
+  readonly circuitReason?: AutoCompactCircuitReason;
+  readonly turnIndex?: number;
+  readonly tokensBefore?: number;
+  readonly tokensAfter?: number;
+  readonly reclaimedTokens?: number;
+  readonly reclaimedRatio?: number;
+  readonly thresholdTokens?: number;
+  readonly durationMs?: number;
+  readonly timedOut?: boolean;
+  readonly errorMessage?: string;
+}
+
+export interface AutoCompactAuditSummary {
+  readonly windowDays: number;
+  readonly totalTriggered: number;
+  readonly succeededCount: number;
+  readonly failedCount: number;
+  readonly timedOutCount: number;
+  readonly skippedCount: number;
+  readonly circuitBrokenCount: number;
+  readonly totalReclaimedTokens: number;
+  readonly averageReclaimedRatio?: number;
+  readonly averageDurationMs?: number;
+  readonly lastAttemptAt?: number;
+}
+
+export interface AutoCompactAuditSnapshot {
+  readonly schemaVersion: 1;
+  readonly generatedAt: number;
+  readonly windowDays: number;
+  readonly summary: AutoCompactAuditSummary;
+  readonly records: readonly AutoCompactAuditRecord[];
+}
+
+export const AUTO_COMPACT_AUDIT_DEFAULT_WINDOW_DAYS = 14;
+export const AUTO_COMPACT_AUDIT_DEFAULT_LIMIT = 80;
+export const AUTO_COMPACT_AUDIT_MAX_ERROR_CHARS = 240;
+
+export function clipAutoCompactErrorMessage(value: string | undefined): string | undefined {
+  const cleaned = nonEmptyText(value);
+  if (cleaned === undefined) {
+    return undefined;
+  }
+  return cleaned.length > AUTO_COMPACT_AUDIT_MAX_ERROR_CHARS
+    ? cleaned.slice(0, AUTO_COMPACT_AUDIT_MAX_ERROR_CHARS)
+    : cleaned;
+}
+
+export function buildAutoCompactAuditSnapshot(
+  records: readonly AutoCompactAuditRecord[],
+  options?: {
+    readonly nowMs?: number;
+    readonly windowDays?: number;
+    readonly limit?: number;
+  },
+): AutoCompactAuditSnapshot {
+  const windowDays =
+    options?.windowDays !== undefined &&
+    Number.isFinite(options.windowDays) &&
+    options.windowDays > 0
+      ? Math.max(1, Math.floor(options.windowDays))
+      : AUTO_COMPACT_AUDIT_DEFAULT_WINDOW_DAYS;
+  const limit =
+    options?.limit !== undefined && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.max(1, Math.floor(options.limit))
+      : AUTO_COMPACT_AUDIT_DEFAULT_LIMIT;
+  const nowMs =
+    options?.nowMs !== undefined && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : records.reduce((max, entry) => (Number.isFinite(entry.ts) && entry.ts > max ? entry.ts : max), 0);
+  const cutoffMs = nowMs - windowDays * 86_400_000;
+
+  const filtered = records
+    .filter((entry) => Number.isFinite(entry.ts) && entry.ts >= cutoffMs)
+    .map((entry): AutoCompactAuditRecord => {
+      const hasTokenDelta =
+        entry.tokensBefore !== undefined &&
+        Number.isFinite(entry.tokensBefore) &&
+        entry.tokensBefore > 0 &&
+        entry.tokensAfter !== undefined &&
+        Number.isFinite(entry.tokensAfter) &&
+        entry.tokensAfter >= 0;
+      const reclaimedTokens = hasTokenDelta
+        ? Math.max(0, entry.tokensBefore! - entry.tokensAfter!)
+        : entry.reclaimedTokens;
+      const reclaimedRatio =
+        hasTokenDelta && reclaimedTokens !== undefined
+          ? Number((reclaimedTokens / entry.tokensBefore!).toFixed(4))
+          : entry.reclaimedRatio;
+      const clippedError = clipAutoCompactErrorMessage(entry.errorMessage);
+      return {
+        ...entry,
+        ...(reclaimedTokens === undefined ? {} : { reclaimedTokens }),
+        ...(reclaimedRatio === undefined ? {} : { reclaimedRatio }),
+        ...(clippedError === undefined ? {} : { errorMessage: clippedError }),
+      };
+    })
+    .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.id.localeCompare(b.id)));
+
+  let succeededCount = 0;
+  let failedCount = 0;
+  let timedOutCount = 0;
+  let skippedCount = 0;
+  let circuitBrokenCount = 0;
+  let totalReclaimedTokens = 0;
+  let ratioSum = 0;
+  let ratioCount = 0;
+  let durationSum = 0;
+  let durationCount = 0;
+  let lastAttemptAt: number | undefined;
+
+  for (const entry of filtered) {
+    const isAttempt =
+      entry.outcome === 'succeeded' ||
+      entry.outcome === 'failed' ||
+      entry.outcome === 'timed_out';
+    switch (entry.outcome) {
+      case 'succeeded':
+        succeededCount += 1;
+        break;
+      case 'failed':
+        failedCount += 1;
+        break;
+      case 'timed_out':
+        timedOutCount += 1;
+        break;
+      case 'skipped':
+        skippedCount += 1;
+        break;
+      case 'circuit_broken':
+        circuitBrokenCount += 1;
+        break;
+    }
+
+    if (
+      entry.reclaimedTokens !== undefined &&
+      Number.isFinite(entry.reclaimedTokens) &&
+      entry.reclaimedTokens > 0
+    ) {
+      totalReclaimedTokens += Math.round(entry.reclaimedTokens);
+    }
+    if (
+      entry.outcome === 'succeeded' &&
+      entry.reclaimedRatio !== undefined &&
+      Number.isFinite(entry.reclaimedRatio)
+    ) {
+      ratioSum += entry.reclaimedRatio;
+      ratioCount += 1;
+    }
+    if (
+      (isAttempt || (entry.outcome === 'circuit_broken' && entry.durationMs !== undefined)) &&
+      entry.durationMs !== undefined &&
+      Number.isFinite(entry.durationMs) &&
+      entry.durationMs >= 0
+    ) {
+      durationSum += entry.durationMs;
+      durationCount += 1;
+    }
+    if (isAttempt || (entry.outcome === 'circuit_broken' && entry.durationMs !== undefined)) {
+      if (lastAttemptAt === undefined || entry.ts > lastAttemptAt) {
+        lastAttemptAt = entry.ts;
+      }
+    }
+  }
+
+  const totalTriggered = succeededCount + failedCount + timedOutCount;
+  const averageReclaimedRatio =
+    ratioCount > 0 ? Number((ratioSum / ratioCount).toFixed(4)) : undefined;
+  const averageDurationMs =
+    durationCount > 0 ? Math.round(durationSum / durationCount) : undefined;
+
+  return {
+    schemaVersion: 1,
+    generatedAt: nowMs,
+    windowDays,
+    summary: {
+      windowDays,
+      totalTriggered,
+      succeededCount,
+      failedCount,
+      timedOutCount,
+      skippedCount,
+      circuitBrokenCount,
+      totalReclaimedTokens,
+      ...(averageReclaimedRatio === undefined ? {} : { averageReclaimedRatio }),
+      ...(averageDurationMs === undefined ? {} : { averageDurationMs }),
+      ...(lastAttemptAt === undefined ? {} : { lastAttemptAt }),
+    },
+    records: filtered.slice(0, limit),
+  };
+}

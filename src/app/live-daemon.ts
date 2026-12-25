@@ -34,6 +34,7 @@ import {
 } from '../adapters/codex/index.js';
 import {
   FsAgentContextSync,
+  FsAutoCompactAuditStore,
   FsAutoCompactStateStore,
   FsContextPolicyStore,
   FsHarnessWindowProbe,
@@ -51,6 +52,9 @@ import type {
   AssetDecisionResult,
   AssetExportKind,
   AssetWorkbenchSnapshot,
+  AutoCompactAuditOutcome,
+  AutoCompactAuditRecord,
+  AutoCompactAuditSnapshot,
   AutoCompactReceipt,
   ChecklistLedgerState,
   ChecklistSessionOverlay,
@@ -85,6 +89,7 @@ import type {
   WorkspaceSummary,
 } from '../domain/types.js';
 import { buildStalledCommandDiagnosis, evaluateCommandSlo } from '../domain/command-slo.js';
+import { classifyExternalTaskTerminalStatus } from '../domain/lifecycle-fsm.js';
 import { isNoiseFilePath } from '../domain/code-change-analyzer.js';
 import {
   applyChecklistWaive,
@@ -98,6 +103,7 @@ import {
 } from './immune-shadow-hook.js';
 import {
   deriveExternalTaskContextFromFacts,
+  mergeExternalTaskContextPreservingHierarchy,
   extractExternalTaskProviderFromWorkspaceId,
   formatExternalTaskWorkspaceId,
   getExternalTaskProviderById,
@@ -109,6 +115,7 @@ import {
 } from '../domain/external-task.js';
 import {
   buildAutoCompactReceipt,
+  clipAutoCompactErrorMessage,
   normalizeContextAgentSource,
   presetSpecForId,
   recordAutoCompactAttempt,
@@ -193,6 +200,7 @@ import type {
   AgentSourceUsage,
   AssetReviewerPort,
   AssetWorkbenchPort,
+  AutoCompactAuditStorePort,
   AutoCompactStateStorePort,
   BeaconCompactionPayload,
   BeaconEvent,
@@ -368,8 +376,29 @@ const COMMAND_CONFIRM_SECOND_PROBE_DELAY_MS = 1_500;
 const NATIVE_CONFIRM_REPROBE_INTERVAL_MS = 2_500;
 const EXTERNAL_TASK_REFRESH_TTL_MS = 90_000;
 const EXTERNAL_TASK_RETRY_COOLDOWN_MS = 30_000;
+const EXTERNAL_TASK_TERMINAL_SETTLE_GRACE_MS = 45_000;
+const DEAD_HOST_PID_SETTLE_GRACE_MS = 30_000;
 /** 无挂起交互请求且确定性投影非等待态时，waiting_user 超过 3 分钟即视作僵尸态并自动恢复/收口。 */
 const WAITING_USER_ZOMBIE_TIMEOUT_MS = 3 * 60 * 1000;
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
+    return true;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : undefined;
+    if (code === 'ESRCH') {
+      return false;
+    }
+    return true;
+  }
+}
 
 const INTERACTION_SYSTEM_ROOT_SEGMENTS: ReadonlySet<string> = new Set([
   'users',
@@ -860,6 +889,12 @@ export interface LiveDaemonOptions {
   readonly commandBaselines?: ReadonlyMap<string, CommandBaselineStats>;
   /** Optional on-demand OS process probe invoked only when a command crosses its SLO. */
   readonly processProbe?: ProcessProbePort;
+  /** Optional process liveness probe used to settle zombie beacon-driven sessions whose hostPid exited. */
+  readonly isPidAlive?: (pid: number) => boolean;
+  /** Grace window before auto-settling a busy session whose external task reached a terminal status (default 45_000 ms). */
+  readonly externalTaskTerminalSettleGraceMs?: number;
+  /** Grace window before auto-settling a busy beacon-driven session whose hostPid is dead (default 30_000 ms). */
+  readonly deadHostPidSettleGraceMs?: number;
   /** Explicitly toggle dynamic command SLO; defaults to enabled unless custom stallTimeoutMs is set. */
   readonly enableCommandSlo?: boolean;
   /** Hard budget of remote L2 model calls per session for the life of the daemon. */
@@ -908,6 +943,7 @@ export interface LiveDaemonOptions {
   readonly harnessWindowProbe?: HarnessWindowProbePort;
   readonly agentContextSync?: AgentContextSyncPort;
   readonly autoCompactStateStore?: AutoCompactStateStorePort;
+  readonly autoCompactAuditStore?: AutoCompactAuditStorePort;
   /** Optional override for periodic hook verification interval in ms (defaults to 5 minutes). */
   readonly verifyHooksIntervalMs?: number;
   readonly homeDir?: string;
@@ -1364,6 +1400,9 @@ export class LiveDaemon {
   private readonly beaconFirstSeenAt = new Map<string, number>();
   private readonly stallTimeoutMs: number;
   private readonly thinkingStallTimeoutMs: number;
+  private readonly isPidAlive: (pid: number) => boolean;
+  private readonly externalTaskTerminalSettleGraceMs: number;
+  private readonly deadHostPidSettleGraceMs: number;
   private readonly useCommandSlo: boolean;
   private readonly broadcastDebounceMs: number;
   private readonly pendingBroadcastRecords = new Map<string, SessionRecord>();
@@ -1389,6 +1428,7 @@ export class LiveDaemon {
   private readonly hygieneSnoozeStore: HygieneSnoozeStorePort;
   private readonly contextPolicyStore: ContextPolicyStorePort;
   private readonly autoCompactStateStore: AutoCompactStateStorePort;
+  private readonly autoCompactAuditStore: AutoCompactAuditStorePort;
   private readonly harnessWindowProbe: HarnessWindowProbePort;
   private readonly agentContextSync: AgentContextSyncPort;
   private latestContextPolicySnapshot: ContextPolicySnapshot | undefined;
@@ -1496,6 +1536,17 @@ export class LiveDaemon {
       options.coldCacheAlertEnabled ??
       isColdCacheAlertEnabledSync(options.homeDir, options.guardConfigPath);
     this.externalTaskResolvers = options.externalTaskResolvers ?? [];
+    this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+    this.externalTaskTerminalSettleGraceMs =
+      options.externalTaskTerminalSettleGraceMs !== undefined &&
+      Number.isFinite(options.externalTaskTerminalSettleGraceMs)
+        ? Math.max(0, Math.floor(options.externalTaskTerminalSettleGraceMs))
+        : EXTERNAL_TASK_TERMINAL_SETTLE_GRACE_MS;
+    this.deadHostPidSettleGraceMs =
+      options.deadHostPidSettleGraceMs !== undefined &&
+      Number.isFinite(options.deadHostPidSettleGraceMs)
+        ? Math.max(0, Math.floor(options.deadHostPidSettleGraceMs))
+        : DEAD_HOST_PID_SETTLE_GRACE_MS;
     this.orchestratorBridges = options.orchestratorBridges ?? createDefaultOrchestratorBridges();
     this.commandBaselines = options.commandBaselines;
     const stall = options.stallTimeoutMs;
@@ -1962,6 +2013,13 @@ export class LiveDaemon {
         now: () => this.now(),
         onError: (error) => this.log(`autoCompactStateStore error: ${errorMessage(error)}`),
       });
+    this.autoCompactAuditStore =
+      options.autoCompactAuditStore ??
+      new FsAutoCompactAuditStore({
+        ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
+        now: () => this.now(),
+        onError: (error) => this.log(`autoCompactAuditStore error: ${errorMessage(error)}`),
+      });
     this.harnessWindowProbe =
       options.harnessWindowProbe ??
       new FsHarnessWindowProbe({
@@ -2358,25 +2416,14 @@ export class LiveDaemon {
         };
       },
       onHeadlessSteerClear: (req) => {
-        const steeringDir = this.resolveSteeringDir();
-        const normSid = normalizeSessionId(req.sessionId);
-        const removed = clearHeadlessSteeringSync(req.cwd, {
-          steeringDir,
-          ...(normSid === undefined ? {} : { sessionId: normSid }),
-        });
-        if (normSid !== undefined) {
-          this.pendingSteeringBySessionId.delete(normSid);
-          this.pendingSteeringCwdBySessionId.delete(normSid);
-        } else {
-          const cwdKey = normalizeCwdKey(req.cwd) || req.cwd;
-          this.pendingSteeringByCwd.delete(cwdKey);
-        }
+        const removed = this.clearPendingSteeringForSession(req.cwd, req.sessionId);
         this.broadcastSnapshot();
         return {
           ok: true,
           summary: removed ? '已撤销待发送纠偏指令' : '当前无待发送纠偏指令',
         };
       },
+      onSessionForceSettle: (req) => this.forceSettleSession(req),
       onOrchestratorPostComment: (req) => this.handleOrchestratorPostComment(req),
       onImmuneTraceGet: (req) => this.immuneTraceCoordinator.getTrace(req.traceId),
       onImmuneTraceFeedback: (req) => {
@@ -2543,6 +2590,12 @@ export class LiveDaemon {
       onContextPolicyUpdate: (req) => this.handleContextPolicyUpdate(req),
       onContextPolicyResetAgent: (req) => this.handleContextPolicyResetAgent(req),
       onContextPolicyAdoptExternal: (req) => this.handleContextPolicyAdoptExternal(req),
+      getAutoCompactAuditSnapshot: (req) => this.autoCompactAuditStore.getSnapshot(req),
+      onAutoCompactAuditGet: (req) => this.autoCompactAuditStore.getSnapshot(req),
+      onAutoCompactAuditClear: () => {
+        this.autoCompactAuditStore.clear();
+        return this.autoCompactAuditStore.getSnapshot();
+      },
       getOtlpReceiverStatus: () =>
         this.enrichOtlpReceiverStatus(this.options.otlpReceiver?.getStatus()),
       onOtlpReceiverGet: () => {
@@ -5877,6 +5930,99 @@ export class LiveDaemon {
     }
   }
 
+  private clearPendingSteeringForSession(cwd: string, sessionId?: string): boolean {
+    const steeringDir = this.resolveSteeringDir();
+    const normSid = normalizeSessionId(sessionId);
+    const removed = clearHeadlessSteeringSync(cwd, {
+      steeringDir,
+      ...(normSid === undefined ? {} : { sessionId: normSid }),
+    });
+    if (normSid !== undefined) {
+      this.pendingSteeringBySessionId.delete(normSid);
+      this.pendingSteeringCwdBySessionId.delete(normSid);
+    } else {
+      const cwdKey = normalizeCwdKey(cwd) || cwd;
+      this.pendingSteeringByCwd.delete(cwdKey);
+    }
+    return removed;
+  }
+
+  forceSettleSession(req: {
+    readonly requestId: string;
+    readonly cwd: string;
+    readonly sessionId?: string;
+    readonly reason?: string;
+  }): HeadlessControlActionResult {
+    const trimmedSid = nonEmpty(req.sessionId);
+    const normReqCwd = normalizeCwdKey(req.cwd);
+    const matched: SessionRecord[] = [];
+    if (trimmedSid !== undefined) {
+      for (const record of this.records.values()) {
+        if (
+          record.sessionId === trimmedSid ||
+          record.key === trimmedSid ||
+          record.aliases.has(trimmedSid)
+        ) {
+          matched.push(record);
+        }
+      }
+    } else if (normReqCwd.length > 0) {
+      for (const record of this.records.values()) {
+        if (
+          normalizeCwdKey(record.cwd) === normReqCwd &&
+          (record.isActive || isBusyState(record.liveState))
+        ) {
+          matched.push(record);
+        }
+      }
+    }
+
+    let settledCount = 0;
+    const clearedSessionIds = new Set<string>();
+    const cleanReason = nonEmpty(req.reason);
+    for (const record of matched) {
+      if (record.isActive || isBusyState(record.liveState)) {
+        const wasBusy = isBusyState(record.liveState);
+        record.liveState = 'idle';
+        record.isActive = false;
+        this.retireOrphanExecutionState(record);
+        this.trace('session_force_settled', {
+          sessionId: record.sessionId,
+          project: record.projectName,
+          requestId: req.requestId,
+          ...(cleanReason === undefined ? {} : { reason: cleanReason }),
+          wasBusy,
+        });
+        this.broadcastUpdate(record);
+        this.notifySessionSettled(wasBusy, record);
+        settledCount += 1;
+      }
+      if (trimmedSid === undefined && nonEmpty(record.sessionId) !== undefined) {
+        this.clearPendingSteeringForSession(record.cwd, record.sessionId);
+        clearedSessionIds.add(record.sessionId);
+      }
+    }
+
+    // 无条件清空 (cwd, sessionId) 对应的本地 steering 文件与内存排队状态
+    this.clearPendingSteeringForSession(req.cwd, trimmedSid);
+    if (trimmedSid !== undefined) {
+      for (const record of matched) {
+        if (record.sessionId !== trimmedSid && !clearedSessionIds.has(record.sessionId)) {
+          this.clearPendingSteeringForSession(record.cwd, record.sessionId);
+        }
+      }
+    }
+    this.broadcastSnapshot();
+
+    return {
+      ok: true,
+      summary:
+        settledCount > 0
+          ? '已手动结束本地运行态并清空排队指令'
+          : '该任务当前未在运行，已清理排队指令',
+    };
+  }
+
   private resolveSteeringDir(): string {
     if (this.options.steeringDir !== undefined) {
       return this.options.steeringDir;
@@ -6759,10 +6905,22 @@ export class LiveDaemon {
       if (!record.isActive) {
         continue;
       }
-      // 4.0) 外部任务归属降级自愈：等待审批或静默推进期间，若此前因冷启动 CLI 超时导致 ownership=unknown，
-      // 定期触发一次复解析（受 EXTERNAL_TASK_RETRY_COOLDOWN_MS 限频），无需等新工具事件即可自动恢复。
-      if (record.externalTask?.ownership === 'unknown') {
+      // 4.0) 外部任务归属降级自愈 & 活跃外部任务终态定期复查（受 EXTERNAL_TASK_REFRESH_TTL_MS / RETRY_COOLDOWN_MS 限频）。
+      if (
+        record.externalTask?.ownership === 'unknown' ||
+        (isBusyState(record.liveState) &&
+          (nonEmpty(record.externalTask?.issueId) !== undefined ||
+            parseExternalTaskWorkdirPath(record.cwd) !== undefined))
+      ) {
         this.observeExternalTaskForRecord(record);
+      }
+      // 4.0b) 外部任务已明确进入终态（completed/cancelled）且静默超宽限期时，自动收口僵尸运行态。
+      if (this.maybeSettleCompletedExternalTask(record, now, hasPendingInteraction)) {
+        continue;
+      }
+      // 4.0c) beacon 驱动会话的本地 hostPid 已退出且静默超宽限期时，自动收口僵尸运行态。
+      if (this.maybeSettleDeadHostPid(record, now, hasPendingInteraction)) {
+        continue;
       }
       // 4a) 自愈：任意顶层主控若此前被误标 stalled，但直属子任务/同目录 worker 正在干活，立刻恢复 thinking。
       if (
@@ -8657,6 +8815,109 @@ export class LiveDaemon {
     }
   }
 
+  private maybeSettleCompletedExternalTask(
+    record: SessionRecord,
+    now: number,
+    hasPendingInteraction: boolean,
+  ): boolean {
+    if (!isBusyState(record.liveState) || hasPendingInteraction) {
+      return false;
+    }
+    if (now - record.lastActivityAt < this.externalTaskTerminalSettleGraceMs) {
+      return false;
+    }
+    const ext = record.externalTask;
+    if (ext === undefined) {
+      return false;
+    }
+    let matchedStatus = ext.status;
+    let matchedStatusCategory = ext.statusCategory;
+    let terminal = classifyExternalTaskTerminalStatus(matchedStatus, matchedStatusCategory);
+    if (terminal === undefined && ext.issueTree !== undefined && ext.issueTree.length > 0) {
+      const issueId = nonEmpty(ext.issueId);
+      const identifier = nonEmpty(ext.identifier);
+      const matchedNode = ext.issueTree.find(
+        (node) =>
+          (issueId !== undefined && node.id === issueId) ||
+          (identifier !== undefined && node.identifier === identifier),
+      );
+      if (matchedNode !== undefined) {
+        matchedStatus = matchedNode.status;
+        matchedStatusCategory = matchedNode.statusCategory;
+        terminal = classifyExternalTaskTerminalStatus(matchedStatus, matchedStatusCategory);
+      }
+    }
+    if (terminal === undefined) {
+      return false;
+    }
+    const wasBusy = isBusyState(record.liveState);
+    record.liveState = terminal === 'cancelled' ? 'aborted' : 'idle';
+    record.isActive = false;
+    this.retireOrphanExecutionState(record);
+    this.clearPendingSteeringForSession(record.cwd, record.sessionId);
+    this.log(
+      `${record.projectName} 远端任务已终态（${terminal}），自动收口为 ${record.liveState}`,
+    );
+    this.trace('external_task_terminal_settled', {
+      sessionId: record.sessionId,
+      project: record.projectName,
+      ...(nonEmpty(ext.issueId) === undefined ? {} : { issueId: ext.issueId }),
+      ...(matchedStatus === undefined ? {} : { status: matchedStatus }),
+      ...(matchedStatusCategory === undefined ? {} : { statusCategory: matchedStatusCategory }),
+      terminal,
+      nextState: record.liveState,
+      elapsedMs: now - record.lastActivityAt,
+    });
+    this.broadcastUpdate(record);
+    this.notifySessionSettled(wasBusy, record);
+    return true;
+  }
+
+  private maybeSettleDeadHostPid(
+    record: SessionRecord,
+    now: number,
+    hasPendingInteraction: boolean,
+  ): boolean {
+    if (
+      !record.isActive ||
+      record.beaconDriven !== true ||
+      !isBusyState(record.liveState) ||
+      hasPendingInteraction
+    ) {
+      return false;
+    }
+    const pid = record.terminal?.hostPid;
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
+      return false;
+    }
+    if (now - record.lastActivityAt < this.deadHostPidSettleGraceMs) {
+      return false;
+    }
+    if (this.isPidAlive(pid)) {
+      return false;
+    }
+    const wasBusy = isBusyState(record.liveState);
+    const hadActiveTool = record.activeTool !== undefined;
+    record.liveState = hadActiveTool ? 'aborted' : 'idle';
+    record.isActive = false;
+    this.retireOrphanExecutionState(record);
+    this.clearPendingSteeringForSession(record.cwd, record.sessionId);
+    this.log(
+      `${record.projectName} 本地进程 hostPid=${pid} 已退出，自动收口为 ${record.liveState}`,
+    );
+    this.trace('dead_host_pid_settled', {
+      sessionId: record.sessionId,
+      project: record.projectName,
+      hostPid: pid,
+      hadActiveTool,
+      nextState: record.liveState,
+      elapsedMs: now - record.lastActivityAt,
+    });
+    this.broadcastUpdate(record);
+    this.notifySessionSettled(wasBusy, record);
+    return true;
+  }
+
   private observeExternalTaskForRecord(record: SessionRecord): void {
     if (this.externalTaskResolvers.length === 0) {
       return;
@@ -8723,15 +8984,23 @@ export class LiveDaemon {
             : {}),
           ...resolved,
         };
+        const merged = mergeExternalTaskContextPreservingHierarchy(record.externalTask, enriched);
         record.externalTask =
-          deriveExternalTaskContextFromFacts(record.cwd, record.facts, enriched) ?? enriched;
+          deriveExternalTaskContextFromFacts(record.cwd, record.facts, merged) ?? merged;
+        const resolvedProvider = nonEmpty(record.externalTask.provider) ?? providerHint ?? '';
+        const resolvedIssueId = nonEmpty(record.externalTask.issueId) ?? '';
+        record.externalTaskResolvedKey = `${resolvedProvider}::${normalizeCwdKey(record.cwd)}::${resolvedIssueId}`;
         const label =
           nonEmpty(record.externalTask.rootIdentifier) ??
           nonEmpty(record.externalTask.identifier);
         if (label !== undefined) {
           record.projectName = label;
         }
-        this.broadcastUpdate(record);
+        const hasPendingInteraction =
+          record.liveState === 'waiting_user' && this.interactions.hasPendingForSession(record);
+        if (!this.maybeSettleCompletedExternalTask(record, this.now(), hasPendingInteraction)) {
+          this.broadcastUpdate(record);
+        }
       })
       .catch((error: unknown) => {
         record.externalTaskResolveInFlight = false;
@@ -8844,6 +9113,7 @@ export class LiveDaemon {
       ...(this.latestContextPolicySnapshot === undefined
         ? {}
         : { contextPolicy: this.latestContextPolicySnapshot }),
+      autoCompactAudit: this.autoCompactAuditStore.getSnapshot(),
       approvalAudit: this.buildApprovalAuditSnapshot(),
       ts: this.now(),
     });
@@ -9100,6 +9370,13 @@ export class LiveDaemon {
       if (compaction?.outcome === 'failed' || compaction?.outcome === 'circuit_broken') {
         this.recordAutoCompactGuardTrace(record, event, compaction);
       }
+      if (
+        compaction !== undefined &&
+        compaction.triggerSource === 'vigil_auto' &&
+        (event.kind === 'compact_end' || event.kind === 'compact_skipped')
+      ) {
+        this.recordAutoCompactAuditFromBeacon(record, event, compaction, currentTurnIndex);
+      }
       return;
     }
 
@@ -9145,6 +9422,85 @@ export class LiveDaemon {
     const enrichedExisting = this.tryEnrichExistingCompactionFact(record, event.ts, compaction);
     if (!enrichedExisting) {
       this.enqueuePendingCompactionEnrichment(record.sessionId, event.ts, compaction);
+    }
+
+    if (compaction.triggerSource === 'vigil_auto' && event.kind === 'compact_end') {
+      this.recordAutoCompactAuditFromBeacon(record, event, compaction, currentTurnIndex);
+    }
+  }
+
+  private broadcastAutoCompactAudit(snapshot?: AutoCompactAuditSnapshot): void {
+    this.options.ipc.broadcast({
+      type: 'auto_compact_audit_snapshot',
+      snapshot: snapshot ?? this.autoCompactAuditStore.getSnapshot(),
+      ts: this.now(),
+    });
+  }
+
+  private recordAutoCompactAuditFromBeacon(
+    record: SessionRecord,
+    event: BeaconEvent,
+    compaction: BeaconCompactionPayload,
+    currentTurnIndex: number,
+  ): void {
+    try {
+      const auditOutcome: AutoCompactAuditOutcome =
+        compaction.outcome === 'failed' && compaction.timedOut === true
+          ? 'timed_out'
+          : compaction.outcome;
+      const latestStatus = this.autoCompactStateStore.getSessionStatus(record.sessionId);
+      const tokensBefore = compaction.tokensBefore;
+      const tokensAfter = compaction.tokensAfter;
+      const hasTokenDelta =
+        tokensBefore !== undefined &&
+        Number.isFinite(tokensBefore) &&
+        tokensBefore > 0 &&
+        tokensAfter !== undefined &&
+        Number.isFinite(tokensAfter) &&
+        tokensAfter >= 0;
+      const reclaimedTokens = hasTokenDelta
+        ? Math.max(0, tokensBefore - tokensAfter)
+        : undefined;
+      const reclaimedRatio =
+        hasTokenDelta && reclaimedTokens !== undefined
+          ? Number((reclaimedTokens / tokensBefore).toFixed(4))
+          : undefined;
+      const circuitState = compaction.circuitState ?? latestStatus?.circuitState;
+      const circuitReason = compaction.circuitReason ?? latestStatus?.circuitReason;
+      const clippedError = clipAutoCompactErrorMessage(compaction.errorMessage);
+      const projectName = nonEmpty(record.projectName);
+      const externalTaskIdentifier = nonEmpty(record.externalTask?.identifier);
+      const entry: AutoCompactAuditRecord = {
+        id: `compact_audit:${record.sessionId}:${Math.round(event.ts)}:${auditOutcome}:${compaction.skipReason ?? 'none'}`,
+        ts: event.ts,
+        sessionId: record.sessionId,
+        agentType: record.agentType,
+        ...(projectName === undefined ? {} : { projectName }),
+        ...(externalTaskIdentifier === undefined ? {} : { externalTaskIdentifier }),
+        triggerSource: compaction.triggerSource,
+        outcome: auditOutcome,
+        ...(compaction.skipReason === undefined ? {} : { skipReason: compaction.skipReason }),
+        ...(circuitState === undefined ? {} : { circuitState }),
+        ...(circuitReason === undefined ? {} : { circuitReason }),
+        ...(Number.isFinite(currentTurnIndex) && currentTurnIndex >= 0
+          ? { turnIndex: Math.round(currentTurnIndex) }
+          : {}),
+        ...(tokensBefore === undefined ? {} : { tokensBefore }),
+        ...(tokensAfter === undefined ? {} : { tokensAfter }),
+        ...(reclaimedTokens === undefined ? {} : { reclaimedTokens }),
+        ...(reclaimedRatio === undefined ? {} : { reclaimedRatio }),
+        ...(compaction.thresholdTokens === undefined
+          ? {}
+          : { thresholdTokens: compaction.thresholdTokens }),
+        ...(compaction.durationMs === undefined ? {} : { durationMs: compaction.durationMs }),
+        ...(compaction.timedOut === true ? { timedOut: true } : {}),
+        ...(clippedError === undefined ? {} : { errorMessage: clippedError }),
+      };
+      if (this.autoCompactAuditStore.record(entry)) {
+        this.broadcastAutoCompactAudit();
+      }
+    } catch (error) {
+      this.log(`recordAutoCompactAuditFromBeacon failed: ${errorMessage(error)}`);
     }
   }
 
@@ -9883,8 +10239,11 @@ export class LiveDaemon {
         ...(turnIndex === undefined ? {} : { turnIndex }),
         nowMs: this.now(),
       }) ?? merged;
+    const keepTraceId =
+      existingOverlay?.traceId !== undefined &&
+      existingOverlay.ledger?.ledgerId === synced.ledgerId;
     this.checklistOverlayBySessionId.set(record.sessionId, {
-      ...(existingOverlay?.traceId === undefined ? {} : { traceId: existingOverlay.traceId }),
+      ...(keepTraceId ? { traceId: existingOverlay.traceId } : {}),
       ledger: synced,
     });
     return synced;

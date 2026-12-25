@@ -21,7 +21,12 @@ import {
   resolveContextBudget,
   resolveEffectiveContextWindow,
 } from '../../src/domain/index.js';
+import {
+  buildAutoCompactAuditSnapshot,
+  clipAutoCompactErrorMessage,
+} from '../../src/domain/context-policy.js';
 import type {
+  AutoCompactAuditRecord,
   CompactionFact,
   ContextPolicyConfig,
   FactEvent,
@@ -1013,5 +1018,168 @@ describe('SSOT Synergy: CompactionFact.tokensAfter, session-hygiene & WorkWave',
     expect(waves[0]?.autoCompactReceipt).toBeUndefined();
     expect(waves[1]?.primaryTurnId).toBe('turn-1');
     expect(waves[1]?.autoCompactReceipt).toEqual(receipt);
+  });
+
+  it('aggregates AutoCompactAuditSnapshot within windowDays with stable sort, limit, and error clipping', () => {
+    const nowMs = TS + 20 * 86_400_000;
+    const longError = 'E'.repeat(320);
+    const records: AutoCompactAuditRecord[] = [
+      {
+        id: 'old-rec',
+        ts: nowMs - 15 * 86_400_000,
+        sessionId: 's-old',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'succeeded',
+        tokensBefore: 480_000,
+        tokensAfter: 120_000,
+        durationMs: 9_000,
+      },
+      {
+        id: 'ok-1',
+        ts: nowMs - 2_000,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'succeeded',
+        tokensBefore: 500_000,
+        tokensAfter: 100_000,
+        durationMs: 4_000,
+      },
+      {
+        id: 'to-1',
+        ts: nowMs - 1_000,
+        sessionId: 's-1',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'timed_out',
+        tokensBefore: 490_000,
+        durationMs: 30_000,
+        timedOut: true,
+        errorMessage: longError,
+      },
+      {
+        id: 'fail-a',
+        ts: nowMs - 500,
+        sessionId: 's-2',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'failed',
+        durationMs: 2_000,
+        errorMessage: 'boom',
+      },
+      {
+        id: 'skip-a',
+        ts: nowMs - 500,
+        sessionId: 's-2',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'skipped',
+        skipReason: 'turn_or_time_cooldown',
+      },
+      {
+        id: 'cb-1',
+        ts: nowMs - 100,
+        sessionId: 's-3',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'circuit_broken',
+        circuitState: 'circuit_broken',
+        circuitReason: 'repeated_failure',
+      },
+    ];
+
+    const fullSnap = buildAutoCompactAuditSnapshot(records, { nowMs, windowDays: 14, limit: 80 });
+    expect(fullSnap.schemaVersion).toBe(1);
+    expect(fullSnap.generatedAt).toBe(nowMs);
+    expect(fullSnap.windowDays).toBe(14);
+    expect(fullSnap.summary).toEqual({
+      windowDays: 14,
+      totalTriggered: 3,
+      succeededCount: 1,
+      failedCount: 1,
+      timedOutCount: 1,
+      skippedCount: 1,
+      circuitBrokenCount: 1,
+      totalReclaimedTokens: 400_000,
+      averageReclaimedRatio: 0.8,
+      averageDurationMs: 12_000,
+      lastAttemptAt: nowMs - 500,
+    });
+    expect(fullSnap.records.map((r) => r.id)).toEqual([
+      'cb-1',
+      'fail-a',
+      'skip-a',
+      'to-1',
+      'ok-1',
+    ]);
+    const okRec = fullSnap.records.find((r) => r.id === 'ok-1')!;
+    expect(okRec.reclaimedTokens).toBe(400_000);
+    expect(okRec.reclaimedRatio).toBe(0.8);
+    const timedOutRec = fullSnap.records.find((r) => r.id === 'to-1')!;
+    expect(timedOutRec.errorMessage).toBe(clipAutoCompactErrorMessage(longError));
+    expect(timedOutRec.errorMessage?.length).toBe(240);
+
+    const limitedSnap = buildAutoCompactAuditSnapshot(records, { nowMs, windowDays: 14, limit: 2 });
+    expect(limitedSnap.records.map((r) => r.id)).toEqual(['cb-1', 'fail-a']);
+    expect(limitedSnap.summary.totalTriggered).toBe(3);
+  });
+
+  it('populates WorkWave.referencedRepoRoots deduped and order-preserved without gitTruthByCwd', () => {
+    const turn = makeTurn({
+      id: 'turn-ext',
+      turnIndex: 0,
+      startedAt: TS,
+      endedAt: TS + 5_000,
+      referencedRepos: [
+        { repoDir: '/Users/dev/repo-b', hasWriteCommand: false },
+        { repoDir: '/Users/dev/repo-a', hasWriteCommand: true },
+        { repoDir: '/Users/dev/repo-b', hasWriteCommand: true },
+        { repoDir: CWD, hasWriteCommand: true },
+      ],
+    });
+    const summaries = buildWorkspaceSummaries([
+      {
+        sessionId: 'sess-ext-repos',
+        agentType: 'pi',
+        cwd: CWD,
+        projectName: 'agent-pulse',
+        liveState: 'idle',
+        lastActivityAt: TS + 5_000,
+        headline: 'multi-repo',
+        projection: {
+          sessionId: 'sess-ext-repos',
+          agentType: 'pi',
+          cwd: CWD,
+          lifecycleState: 'idle',
+          health: 'healthy',
+          currentTurnPrompt: 'multi-repo',
+          episodes: [],
+          turns: [turn],
+          alerts: [],
+          annotations: [],
+          summary: {
+            totalTurns: 1,
+            totalFacts: 2,
+            totalActions: 2,
+            totalMutations: 1,
+            totalVerifies: 0,
+            verifyPassCount: 0,
+            verifyFailCount: 0,
+            probeCount: 0,
+            errorCount: 0,
+            compactionCount: 0,
+            uniqueTouchedFiles: [],
+            durationMs: 5_000,
+            unverifiedMutationsRemaining: 1,
+          },
+          pendingL2Triggers: [],
+        },
+      },
+    ]);
+    expect(summaries[0]?.waves[0]?.referencedRepoRoots).toEqual([
+      '/Users/dev/repo-b',
+      '/Users/dev/repo-a',
+    ]);
   });
 });

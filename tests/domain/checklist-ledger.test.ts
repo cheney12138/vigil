@@ -515,6 +515,88 @@ describe('Checklist Completion Gate · pure domain High-Water Ledger', () => {
     expect(isChecklistLedgerSettled(merged)).toBe(true);
   });
 
+  it('does not stitch an unsettled earlier plan cycle onto a disjoint fresh plan cycle or expired ledger during merge, and self-heals polluted same-ledgerId snapshots', () => {
+    const HOUR_MS = 60 * 60 * 1000;
+
+    // Turn 86: 2 items where 1 got silently dropped -> unsettled old ledger in guard-state
+    const turn86Initial = applyChecklistUpdate({
+      steps: [
+        { title: '设计 Metal 光学眼眸内核', status: 'done' },
+        { title: '并行实现着色器引擎与设置项', status: 'in_progress' },
+      ],
+      turnIndex: 86,
+      nowMs: T0 + 1000,
+      sourceTool: 'update_steps',
+    });
+    const turn86Unsettled = applyChecklistUpdate({
+      prev: turn86Initial,
+      steps: [{ title: '设计 Metal 光学眼眸内核', status: 'done' }],
+      turnIndex: 86,
+      nowMs: T0 + 5000,
+      sourceTool: 'update_steps',
+    });
+    expect(isChecklistLedgerSettled(turn86Unsettled)).toBe(false);
+
+    // Turn 89: new user prompt introduces a disjoint >=2-step plan -> fresh ledgerId
+    const turn89Fresh = applyChecklistUpdate({
+      prev: turn86Unsettled,
+      steps: [
+        { title: '核查 FSM 与进程探活代码', status: 'done' },
+        { title: '接入 macOS 标为已结束按钮', status: 'done' },
+      ],
+      turnIndex: 89,
+      nowMs: T0 + 25 * 60 * 1000,
+      sourceTool: 'update_steps',
+      isAfterNewUserPrompt: true,
+    });
+    expect(turn89Fresh.ledgerId).not.toBe(turn86Unsettled.ledgerId);
+
+    // Merging unsettled Turn 86 guard-state with fresh Turn 89 projection MUST keep only Turn 89
+    const mergedForward = mergeChecklistLedgers(turn86Unsettled, turn89Fresh);
+    const mergedReverse = mergeChecklistLedgers(turn89Fresh, turn86Unsettled);
+    expect(mergedForward?.ledgerId).toBe(turn89Fresh.ledgerId);
+    expect(mergedForward?.items.map((i) => i.title)).toEqual([
+      '核查 FSM 与进程探活代码',
+      '接入 macOS 标为已结束按钮',
+    ]);
+    expect(mergedReverse?.ledgerId).toBe(turn89Fresh.ledgerId);
+    expect(mergedReverse?.items).toHaveLength(2);
+
+    // Even a 1-step fresh ledger past 4h TTL MUST supersede the expired unsettled ledger
+    const nextMorningSingleStep = applyChecklistUpdate({
+      prev: turn86Unsettled,
+      steps: [{ title: '次日新单步检查', status: 'done' }],
+      turnIndex: 90,
+      nowMs: T0 + 5 * HOUR_MS,
+      sourceTool: 'update_steps',
+      isAfterNewUserPrompt: true,
+    });
+    const mergedAfterTtl = mergeChecklistLedgers(turn86Unsettled, nextMorningSingleStep);
+    expect(mergedAfterTtl?.ledgerId).toBe(nextMorningSingleStep.ledgerId);
+    expect(mergedAfterTtl?.items).toHaveLength(1);
+
+    // Same-ledgerId self-healing: polluted disk snapshot carrying pre-birth Turn 86 items + Turn 90 clean projection
+    const turn90Clean = applyChecklistUpdate({
+      steps: [
+        { title: '核查悬停按钮与配色', status: 'done' },
+        { title: '新增原色开心悬停神态', status: 'done' },
+      ],
+      turnIndex: 90,
+      nowMs: T0 + 16 * HOUR_MS,
+      sourceTool: 'update_steps',
+    });
+    const pollutedSameId = {
+      ...turn90Clean,
+      items: [...turn90Clean.items, ...turn86Unsettled.items],
+    };
+    const healed = mergeChecklistLedgers(pollutedSameId, turn90Clean);
+    expect(healed?.ledgerId).toBe(turn90Clean.ledgerId);
+    expect(healed?.items.map((i) => i.title)).toEqual([
+      '核查悬停按钮与配色',
+      '新增原色开心悬停神态',
+    ]);
+  });
+
   it('evaluates counterfactuals accurately for shadow_checklist_incomplete', () => {
     const ledger = applyChecklistUpdate({
       steps: [

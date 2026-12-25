@@ -8,14 +8,35 @@ import type { FactEvent, LifecycleState } from './types.js';
  *   action_started                       -> executing_tool
  *   action_finished                      -> thinking
  *   compaction                           -> compacting
- *   assistant_note (stopReason='stop')   -> idle
- *   assistant_note (stopReason='error'|'aborted') -> aborted
+ *   assistant_note (stopReason='stop'|'end_turn') -> idle
+ *   assistant_note (stopReason='error'|'aborted'|'cancelled'|'canceled'|'interrupted'|'timeout') -> aborted
  *   lifecycle                            -> event.state (authoritative)
  *
  * Anything else (session_meta, branch_switched, assistant_note without a
  * terminal stopReason) leaves the current state untouched: the FSM only reacts
  * to facts that carry liveness meaning.
  */
+export function classifyExternalTaskTerminalStatus(
+  status?: string,
+  statusCategory?: string,
+): 'completed' | 'cancelled' | undefined {
+  const cat = statusCategory?.trim().toLowerCase();
+  const st = status?.trim().toLowerCase();
+  if (cat === 'canceled' || cat === 'cancelled' || st === 'canceled' || st === 'cancelled') {
+    return 'cancelled';
+  }
+  if (
+    cat === 'completed' ||
+    st === 'done' ||
+    st === 'completed' ||
+    st === 'closed' ||
+    st === 'resolved'
+  ) {
+    return 'completed';
+  }
+  return undefined;
+}
+
 export class LifecycleFSM {
   private state: LifecycleState = 'idle';
 
@@ -46,10 +67,17 @@ export class LifecycleFSM {
         return this.state;
       }
       case 'assistant_note': {
-        const stopReason = event.stopReason;
+        const stopReason = event.stopReason?.trim().toLowerCase();
         if (stopReason === 'stop' || stopReason === 'end_turn') {
           this.state = 'idle';
-        } else if (stopReason === 'error' || stopReason === 'aborted') {
+        } else if (
+          stopReason === 'error' ||
+          stopReason === 'aborted' ||
+          stopReason === 'cancelled' ||
+          stopReason === 'canceled' ||
+          stopReason === 'interrupted' ||
+          stopReason === 'timeout'
+        ) {
           this.state = 'aborted';
         }
         return this.state;

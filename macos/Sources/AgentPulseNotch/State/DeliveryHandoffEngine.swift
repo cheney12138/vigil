@@ -596,34 +596,71 @@ public enum FileDiffReader {
         public let commitSummary: String?
         public let files: [ApprovalChangedFileItem]
         public let fullPathsByDisplayPath: [String: String]
+        public let repoGroups: [ApprovalRepoDiffGroup]
 
         public init(
             repoRoot: String,
             scopeLabel: String,
             commitSummary: String?,
             files: [ApprovalChangedFileItem],
-            fullPathsByDisplayPath: [String: String]
+            fullPathsByDisplayPath: [String: String],
+            repoGroups: [ApprovalRepoDiffGroup] = []
         ) {
             self.repoRoot = repoRoot
             self.scopeLabel = scopeLabel
             self.commitSummary = commitSummary
             self.files = files
             self.fullPathsByDisplayPath = fullPathsByDisplayPath
+            self.repoGroups = repoGroups
         }
     }
 
     private static let maxGitAncestorWalkDepth = 6
-    private static let maxReferencedRepoDirs = 6
-    private static let referencedRepoRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?:^|&&|\|\||;|\||\n|\(|-c\s+["'])\s*(?:cd|git\s+-C)\s+(?:"(/[^"\n]+|~/[^"\n]+)"|'(/[^'\n]+|~/[^'\n]+)'|(/[^\s;&|)\n"']+|~/[^\s;&|)\n"']+))"#
-    )
+    private static let maxReferencedRepoDirs = 12
+    private static let subRepoNoiseDirectoryNames: Set<String> = [
+        ".git",
+        "node_modules",
+        "logs",
+        "build",
+        ".build",
+        "dist",
+        "target",
+        "deriveddata",
+        "__pycache__",
+        ".swiftpm",
+        ".next",
+        ".turbo",
+        ".venv",
+        "venv",
+    ]
 
     /// 快速同步检查路径自身（若为已存在目录）或其最多 6 层父目录内是否存在 `.git` 标记；绝不派生子进程。
     public static func hasGitAncestor(for path: String) -> Bool {
         nearestGitAncestorDir(for: path) != nil
     }
 
-    private static func nearestGitAncestorDir(for path: String) -> String? {
+    /// 规范化物理绝对路径用于跨仓合并与去重（解析软链并统一 macOS `/private/var`、`/private/tmp` 别名）。
+    static func canonicalizePath(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let expanded = expandHomePathIfNeeded(trimmed) else { return "" }
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL
+        let resolved = stripTrailingSlash(resolvePathPreservingMissingTail(standardized).path)
+        if resolved.hasPrefix("/private/var/") {
+            return "/var/" + resolved.dropFirst("/private/var/".count)
+        }
+        if resolved == "/private/var" {
+            return "/var"
+        }
+        if resolved.hasPrefix("/private/tmp/") {
+            return "/tmp/" + resolved.dropFirst("/private/tmp/".count)
+        }
+        if resolved == "/private/tmp" {
+            return "/tmp"
+        }
+        return resolved
+    }
+
+    static func nearestGitAncestorDir(for path: String) -> String? {
         guard let expanded = expandHomePathIfNeeded(path) else { return nil }
         let fm = FileManager.default
         let standardized = URL(fileURLWithPath: expanded).standardizedFileURL
@@ -684,48 +721,121 @@ public enum FileDiffReader {
         return hasGitAncestor(for: resolvedPath)
     }
 
-    /// 从执行命令中提取本机真实存在且属于 Git 仓库的绝对目录（支持 `cd` 与 `git -C`），按首次出现顺序去重。
-    public static func extractReferencedLocalRepoDirs(from commands: [String]) -> [String] {
-        guard !commands.isEmpty, let regex = referencedRepoRegex else { return [] }
+    /// 从执行命令中提取本机真实存在且属于 Git 仓库的目录（支持 `cd`、`git <flags> -C`、续行符与相对路径），按首次出现顺序去重。
+    public static func extractReferencedLocalRepoDirs(
+        from commands: [String],
+        baseCwd: String? = nil
+    ) -> [String] {
+        guard !commands.isEmpty else { return [] }
         let fm = FileManager.default
         var results: [String] = []
         var seenRoots: Set<String> = []
 
-        for command in commands {
-            guard !command.isEmpty else { continue }
-            let nsRange = NSRange(command.startIndex..<command.endIndex, in: command)
-            let matches = regex.matches(in: command, range: nsRange)
-            for match in matches {
-                if results.count >= maxReferencedRepoDirs {
-                    return results
+        let normalizedBaseCwd: String? = {
+            guard let raw = baseCwd?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let expanded = expandHomePathIfNeeded(raw) else {
+                return nil
+            }
+            return stripTrailingSlash(URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL.path)
+        }()
+
+        func recordCandidateDir(_ rawDir: String, baseDir: String?) -> String? {
+            let trimmed = rawDir.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed != "-",
+                  !trimmed.contains("$"),
+                  !trimmed.contains("`") else {
+                return nil
+            }
+
+            let resolvedPath: String
+            if trimmed == "~" {
+                return nil
+            } else if trimmed.hasPrefix("~/") {
+                guard let expanded = expandHomePathIfNeeded(trimmed) else { return nil }
+                resolvedPath = stripTrailingSlash(URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL.path)
+            } else if trimmed.hasPrefix("/") {
+                resolvedPath = stripTrailingSlash(URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.path)
+            } else {
+                guard let baseDir, !baseDir.isEmpty else { return nil }
+                resolvedPath = stripTrailingSlash(
+                    URL(fileURLWithPath: baseDir, isDirectory: true)
+                        .appendingPathComponent(trimmed, isDirectory: true)
+                        .standardizedFileURL
+                        .path
+                )
+            }
+
+            guard !isBlockedExternalPath(resolvedPath) else { return nil }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: resolvedPath, isDirectory: &isDir), isDir.boolValue else {
+                return nil
+            }
+            if let gitRoot = nearestGitAncestorDir(for: resolvedPath),
+               results.count < maxReferencedRepoDirs,
+               seenRoots.insert(gitRoot).inserted {
+                results.append(gitRoot)
+            }
+            return resolvedPath
+        }
+
+        func inspectCommand(_ command: String, initialDir: String?, depth: Int) {
+            guard !command.isEmpty, depth <= 2, results.count < maxReferencedRepoDirs else { return }
+            let segments = ApprovalGitDiffInspector.splitShellSegmentsForInspection(command)
+            var currentDir = initialDir
+
+            for segment in segments {
+                if results.count >= maxReferencedRepoDirs { return }
+                let tokens = ApprovalGitDiffInspector.tokenizeShellWordsForInspection(segment)
+                guard !tokens.isEmpty else { continue }
+
+                var idx = 0
+                while idx < tokens.count {
+                    let tok = tokens[idx]
+                    if tok == "env" || tok == "rtk" || tok == "sudo" {
+                        idx += 1
+                        continue
+                    }
+                    if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
+                        idx += 1
+                        continue
+                    }
+                    break
                 }
-                var captured: String?
-                for groupIdx in 1...3 {
-                    let groupRange = match.range(at: groupIdx)
-                    if groupRange.location != NSNotFound,
-                       let swiftRange = Range(groupRange, in: command) {
-                        captured = String(command[swiftRange])
-                        break
+                guard idx < tokens.count else { continue }
+                let head = tokens[idx]
+                let headBase = URL(fileURLWithPath: head).lastPathComponent.lowercased()
+
+                if head == "cd", idx + 1 < tokens.count {
+                    if let resolved = recordCandidateDir(tokens[idx + 1], baseDir: currentDir) {
+                        currentDir = resolved
+                    }
+                    continue
+                }
+
+                if (headBase == "bash" || headBase == "sh" || headBase == "zsh"),
+                   let cIdx = tokens[(idx + 1)...].firstIndex(where: { $0 == "-c" || $0 == "-lc" }),
+                   cIdx + 1 < tokens.count {
+                    inspectCommand(tokens[cIdx + 1], initialDir: currentDir, depth: depth + 1)
+                    continue
+                }
+
+                if let gitCmd = ApprovalGitDiffInspector.parseGitCommandForInspection(
+                    tokens: Array(tokens[idx...]),
+                    baseDir: currentDir ?? ""
+                ), let explicitDir = gitCmd.explicitDirectory, !explicitDir.isEmpty {
+                    let rawExplicit = gitCmd.rawExplicitDirectory ?? explicitDir
+                    if rawExplicit.hasPrefix("/") || rawExplicit.hasPrefix("~/") || currentDir != nil {
+                        _ = recordCandidateDir(explicitDir, baseDir: currentDir)
                     }
                 }
-                guard let rawPath = captured?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !rawPath.isEmpty,
-                      !rawPath.contains("$"),
-                      !rawPath.contains("`"),
-                      let expanded = expandHomePathIfNeeded(rawPath) else {
-                    continue
-                }
-                let normalized = stripTrailingSlash(URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL.path)
-                guard !isBlockedExternalPath(normalized) else { continue }
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: normalized, isDirectory: &isDir), isDir.boolValue,
-                      let gitRoot = nearestGitAncestorDir(for: normalized) else {
-                    continue
-                }
-                if seenRoots.insert(gitRoot).inserted {
-                    results.append(gitRoot)
-                }
             }
+        }
+
+        for command in commands {
+            if results.count >= maxReferencedRepoDirs { break }
+            inspectCommand(command, initialDir: normalizedBaseCwd, depth: 0)
         }
         return results
     }
@@ -775,32 +885,52 @@ public enum FileDiffReader {
         workspaceCwd: String,
         targetRepo: String? = nil,
         extraRepoRoots: [String] = [],
+        hintFilePaths: [String] = [],
         committedAfterEpochMs: Double?,
         maxFiles: Int = 80,
         maxLinesPerFile: Int = 260
     ) async -> WaveRepoDiffFallbackResult? {
         await Task.detached(priority: .userInitiated) {
             let trimmedCwd = workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedCwd.isEmpty || !extraRepoRoots.isEmpty else { return nil }
+            guard !trimmedCwd.isEmpty || !extraRepoRoots.isEmpty || !hintFilePaths.isEmpty else { return nil }
 
             let fileLimit = max(1, maxFiles)
             let lineLimit = max(1, maxLinesPerFile)
             let candidates = await discoverCandidateRepos(
                 workspaceCwd: trimmedCwd,
                 targetRepo: targetRepo,
-                extraRepoRoots: extraRepoRoots
+                extraRepoRoots: extraRepoRoots,
+                hintFilePaths: hintFilePaths
             )
             guard !candidates.isEmpty else { return nil }
 
-            var aggregatedItems: [ApprovalChangedFileItem] = []
-            var aggregatedFullPaths: [String: String] = [:]
-            var matchedRepoRoots: [String] = []
-            var matchedCommitSummaries: [String] = []
+            struct RawRepoEntry {
+                let repoRoot: String
+                let subRepoName: String?
+                let repoRelativePath: String
+                let statusCode: String
+                let preview: FileDiffPreview
+                let isCommitted: Bool
+            }
+
+            struct MatchedRepoMeta {
+                let repoRoot: String
+                let subRepoName: String?
+                let scopeLabel: String
+                let commitSummary: String?
+                let hiddenNoiseFileCount: Int
+                let totalFileCount: Int
+                let addedLines: Int
+                let deletedLines: Int
+            }
+
+            var rawEntries: [RawRepoEntry] = []
+            var matchedMetas: [MatchedRepoMeta] = []
             var sawCommitted = false
             var sawDirty = false
 
             for candidate in candidates {
-                if aggregatedItems.count >= fileLimit { break }
+                if rawEntries.count >= fileLimit { break }
                 var candidateMatched = false
 
                 if let thresholdMs = committedAfterEpochMs, thresholdMs > 0 {
@@ -843,53 +973,60 @@ public enum FileDiffReader {
                            !diffResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             let sections = ApprovalGitDiffInspector.splitMultiFileUnifiedDiff(diffResult.stdout)
                             var repoAdded = 0
+                            var repoAddedLines = 0
+                            var repoDeletedLines = 0
 
                             for section in sections {
-                                if aggregatedItems.count >= fileLimit { break }
-                                let displayPath = candidate.subRepoName.map { "\($0)/\(section.relativePath)" }
-                                    ?? section.relativePath
+                                if rawEntries.count >= fileLimit { break }
                                 let preview = GitDiffParser.parse(
                                     section.rawSection,
-                                    relativePath: displayPath,
+                                    relativePath: section.relativePath,
                                     maxLines: lineLimit
                                 )
                                 guard !preview.lines.isEmpty else { continue }
-                                aggregatedItems.append(
-                                    ApprovalChangedFileItem(
-                                        relativePath: displayPath,
+                                rawEntries.append(
+                                    RawRepoEntry(
+                                        repoRoot: candidate.repoRoot,
+                                        subRepoName: candidate.subRepoName,
+                                        repoRelativePath: section.relativePath,
                                         statusCode: section.statusCode,
-                                        addedCount: preview.addedCount,
-                                        removedCount: preview.removedCount,
-                                        preview: preview
+                                        preview: preview,
+                                        isCommitted: true
                                     )
                                 )
-                                let fullPath = URL(fileURLWithPath: candidate.repoRoot, isDirectory: true)
-                                    .appendingPathComponent(section.relativePath)
-                                    .standardizedFileURL
-                                    .path
-                                aggregatedFullPaths[displayPath] = fullPath
                                 repoAdded += 1
+                                repoAddedLines += preview.addedCount
+                                repoDeletedLines += preview.removedCount
                             }
 
                             if repoAdded > 0 {
                                 candidateMatched = true
                                 sawCommitted = true
-                                matchedRepoRoots.append(candidate.repoRoot)
-                                matchedCommitSummaries.append(
-                                    candidate.subRepoName.map { "[\($0)] \(commitSummary)" } ?? commitSummary
+                                matchedMetas.append(
+                                    MatchedRepoMeta(
+                                        repoRoot: candidate.repoRoot,
+                                        subRepoName: candidate.subRepoName,
+                                        scopeLabel: "本轮已提交改动",
+                                        commitSummary: commitSummary,
+                                        hiddenNoiseFileCount: 0,
+                                        totalFileCount: sections.count,
+                                        addedLines: repoAddedLines,
+                                        deletedLines: repoDeletedLines
+                                    )
                                 )
                             }
                         }
                     }
                 }
 
-                // 若无本轮提交且属于子仓库/外部关联仓库，回退检查其工作区未提交改动。
-                if !candidateMatched && candidate.subRepoName != nil {
-                    let subRepoName = candidate.subRepoName!
-                    let remainingLimit = fileLimit - aggregatedItems.count
+                // 若本轮无新提交，无论是否为主仓（subRepoName == nil）都回退检查工作区未提交脏改动。
+                if !candidateMatched {
+                    let displayHint = candidate.subRepoName
+                        ?? ApprovalGitDiffInspector.meaningfulRepoDisplayName(from: candidate.repoRoot)
+                    let remainingLimit = fileLimit - rawEntries.count
                     let target = ApprovalGitDiffTarget(
                         repoPath: candidate.repoRoot,
-                        repoDisplayName: subRepoName,
+                        repoDisplayName: displayHint,
                         actionKind: .stageOrWrite
                     )
                     let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(
@@ -898,82 +1035,148 @@ public enum FileDiffReader {
                         maxLinesPerFile: lineLimit
                     )
                     var repoAdded = 0
+                    var repoAddedLines = 0
+                    var repoDeletedLines = 0
                     for rawItem in snapshot.files where !rawItem.preview.lines.isEmpty {
-                        if aggregatedItems.count >= fileLimit { break }
-                        let displayPath = "\(subRepoName)/\(rawItem.relativePath)"
-                        let adjustedPreview = FileDiffPreview(
-                            relativePath: displayPath,
-                            lines: rawItem.preview.lines,
-                            addedCount: rawItem.preview.addedCount,
-                            removedCount: rawItem.preview.removedCount,
-                            isTruncated: rawItem.preview.isTruncated,
-                            isUntracked: rawItem.preview.isUntracked,
-                            emptyReason: rawItem.preview.emptyReason
-                        )
-                        aggregatedItems.append(
-                            ApprovalChangedFileItem(
-                                relativePath: displayPath,
+                        if rawEntries.count >= fileLimit { break }
+                        let repoRel = rawItem.repoRelativePath ?? rawItem.relativePath
+                        rawEntries.append(
+                            RawRepoEntry(
+                                repoRoot: candidate.repoRoot,
+                                subRepoName: candidate.subRepoName,
+                                repoRelativePath: repoRel,
                                 statusCode: rawItem.statusCode,
-                                addedCount: rawItem.addedCount,
-                                removedCount: rawItem.removedCount,
-                                preview: adjustedPreview
+                                preview: rawItem.preview,
+                                isCommitted: false
                             )
                         )
-                        let fullPath = URL(fileURLWithPath: candidate.repoRoot, isDirectory: true)
-                            .appendingPathComponent(rawItem.relativePath)
-                            .standardizedFileURL
-                            .path
-                        aggregatedFullPaths[displayPath] = fullPath
                         repoAdded += 1
+                        repoAddedLines += rawItem.addedCount
+                        repoDeletedLines += rawItem.removedCount
                     }
 
                     if repoAdded > 0 {
                         sawDirty = true
-                        matchedRepoRoots.append(candidate.repoRoot)
+                        matchedMetas.append(
+                            MatchedRepoMeta(
+                                repoRoot: candidate.repoRoot,
+                                subRepoName: candidate.subRepoName,
+                                scopeLabel: "未提交改动",
+                                commitSummary: nil,
+                                hiddenNoiseFileCount: snapshot.hiddenNoiseFileCount,
+                                totalFileCount: max(repoAdded, snapshot.totalFileCount),
+                                addedLines: repoAddedLines,
+                                deletedLines: repoDeletedLines
+                            )
+                        )
                     }
                 }
             }
 
-            guard !aggregatedItems.isEmpty, let primaryRoot = matchedRepoRoots.first else {
+            guard !rawEntries.isEmpty, let primaryRoot = matchedMetas.first?.repoRoot else {
                 return nil
             }
 
+            let isMultiRepo = matchedMetas.count > 1
+            let disambiguatedNames = ApprovalGitDiffInspector.disambiguateRepoDisplayNames(
+                for: matchedMetas.map(\.repoRoot)
+            )
+
+            var aggregatedItems: [ApprovalChangedFileItem] = []
+            aggregatedItems.reserveCapacity(rawEntries.count)
+            var aggregatedFullPaths: [String: String] = [:]
+
+            for entry in rawEntries {
+                let repoDisplayName = disambiguatedNames[entry.repoRoot]
+                    ?? entry.subRepoName
+                    ?? ApprovalGitDiffInspector.meaningfulRepoDisplayName(from: entry.repoRoot)
+                let displayPath: String
+                if isMultiRepo {
+                    displayPath = "\(repoDisplayName)/\(entry.repoRelativePath)"
+                } else {
+                    displayPath = entry.subRepoName.map { "\($0)/\(entry.repoRelativePath)" }
+                        ?? entry.repoRelativePath
+                }
+                let adjustedPreview = FileDiffPreview(
+                    relativePath: displayPath,
+                    lines: entry.preview.lines,
+                    addedCount: entry.preview.addedCount,
+                    removedCount: entry.preview.removedCount,
+                    isTruncated: entry.preview.isTruncated,
+                    isUntracked: entry.preview.isUntracked,
+                    emptyReason: entry.preview.emptyReason
+                )
+                aggregatedItems.append(
+                    ApprovalChangedFileItem(
+                        relativePath: displayPath,
+                        statusCode: entry.statusCode,
+                        addedCount: entry.preview.addedCount,
+                        removedCount: entry.preview.removedCount,
+                        preview: adjustedPreview,
+                        repoRoot: entry.repoRoot,
+                        repoDisplayName: repoDisplayName,
+                        repoRelativePath: entry.repoRelativePath,
+                        isCommitted: entry.isCommitted
+                    )
+                )
+                let fullPath = URL(fileURLWithPath: entry.repoRoot, isDirectory: true)
+                    .appendingPathComponent(entry.repoRelativePath)
+                    .standardizedFileURL
+                    .path
+                aggregatedFullPaths[displayPath] = fullPath
+            }
+
+            let repoGroups: [ApprovalRepoDiffGroup] = matchedMetas.map { meta in
+                let displayName = disambiguatedNames[meta.repoRoot]
+                    ?? meta.subRepoName
+                    ?? ApprovalGitDiffInspector.meaningfulRepoDisplayName(from: meta.repoRoot)
+                return ApprovalRepoDiffGroup(
+                    repoRoot: meta.repoRoot,
+                    repoDisplayName: displayName,
+                    scopeLabel: meta.scopeLabel,
+                    commitSummary: meta.commitSummary,
+                    pushTargetLabel: nil,
+                    emptyReason: nil,
+                    hiddenNoiseFileCount: meta.hiddenNoiseFileCount,
+                    prePushWarning: nil,
+                    totalFileCount: meta.totalFileCount,
+                    addedLines: meta.addedLines,
+                    deletedLines: meta.deletedLines
+                )
+            }
+
             let scopeLabel: String
-            if matchedRepoRoots.count > 1 {
+            if isMultiRepo {
                 if sawCommitted && sawDirty {
-                    scopeLabel = "多仓库改动（\(matchedRepoRoots.count) 个仓库）"
+                    scopeLabel = "多仓库改动（\(matchedMetas.count) 个仓库）"
                 } else if sawCommitted {
                     scopeLabel = "本轮多仓库已提交改动"
                 } else {
                     scopeLabel = "多仓库未提交改动"
                 }
             } else {
-                scopeLabel = sawCommitted ? "本轮已提交改动" : "子仓库未提交改动"
+                scopeLabel = sawCommitted ? "本轮已提交改动" : (matchedMetas[0].subRepoName != nil ? "子仓库未提交改动" : "未提交改动")
             }
 
-            let commitSummary: String?
-            if matchedCommitSummaries.isEmpty {
-                commitSummary = nil
-            } else if matchedCommitSummaries.count == 1 {
-                let single = matchedCommitSummaries[0]
-                if matchedRepoRoots.count == 1,
-                   let firstCandidate = candidates.first(where: { $0.repoRoot == primaryRoot }),
-                   let prefix = firstCandidate.subRepoName.map({ "[\($0)] " }),
-                   single.hasPrefix(prefix) {
-                    commitSummary = String(single.dropFirst(prefix.count))
-                } else {
-                    commitSummary = single
+            let commitLines: [String] = matchedMetas.compactMap { meta in
+                guard let summary = meta.commitSummary, !summary.isEmpty else { return nil }
+                if isMultiRepo {
+                    let displayName = disambiguatedNames[meta.repoRoot]
+                        ?? meta.subRepoName
+                        ?? ApprovalGitDiffInspector.meaningfulRepoDisplayName(from: meta.repoRoot)
+                    return "[\(displayName)] \(summary)"
                 }
-            } else {
-                commitSummary = matchedCommitSummaries.joined(separator: "；")
+                return summary
             }
+            let commitSummary: String? = commitLines.isEmpty ? nil : commitLines.joined(separator: "\n")
 
             return WaveRepoDiffFallbackResult(
                 repoRoot: primaryRoot,
                 scopeLabel: scopeLabel,
                 commitSummary: commitSummary,
                 files: aggregatedItems,
-                fullPathsByDisplayPath: aggregatedFullPaths
+                fullPathsByDisplayPath: aggregatedFullPaths,
+                repoGroups: repoGroups
             )
         }.value
     }
@@ -1027,13 +1230,15 @@ public enum FileDiffReader {
     private static func discoverCandidateRepos(
         workspaceCwd: String,
         targetRepo: String?,
-        extraRepoRoots: [String] = []
+        extraRepoRoots: [String] = [],
+        hintFilePaths: [String] = []
     ) async -> [CandidateRepo] {
         let fm = FileManager.default
         var candidates: [CandidateRepo] = []
         var seenRoots: Set<String> = []
 
         func appendExtraRepoIfValid(_ rawPath: String) async {
+            guard candidates.count < maxReferencedRepoDirs else { return }
             guard let expanded = expandHomePathIfNeeded(rawPath) else { return }
             let dirURL = URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
             var isDir: ObjCBool = false
@@ -1078,18 +1283,19 @@ public enum FileDiffReader {
                 let resolvedCwd = stripTrailingSlash(cwdURL.resolvingSymlinksInPath().path)
                 var subRepoCount = 0
 
-                func appendSubRepoIfValid(_ dirURL: URL, fallbackName: String? = nil) {
+                func appendSubRepoIfValid(_ dirURL: URL, fallbackName: String? = nil) -> Bool {
                     var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue else { return }
+                    guard fm.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue else { return false }
                     let dotGitPath = dirURL.appendingPathComponent(".git").path
-                    guard fm.fileExists(atPath: dotGitPath) else { return }
+                    guard fm.fileExists(atPath: dotGitPath) else { return false }
                     let resolvedRoot = stripTrailingSlash(dirURL.resolvingSymlinksInPath().path)
-                    guard isPath(resolvedRoot, insideOrEqualTo: resolvedCwd), resolvedRoot != resolvedCwd else { return }
-                    guard seenRoots.insert(resolvedRoot).inserted else { return }
+                    guard isPath(resolvedRoot, insideOrEqualTo: resolvedCwd), resolvedRoot != resolvedCwd else { return false }
+                    guard seenRoots.insert(resolvedRoot).inserted else { return true }
                     let relName = makeRelativePath(targetPath: resolvedRoot, basePath: resolvedCwd)
                     let name = !relName.isEmpty ? relName : (fallbackName ?? dirURL.lastPathComponent)
                     candidates.append(CandidateRepo(repoRoot: resolvedRoot, subRepoName: name))
                     subRepoCount += 1
+                    return true
                 }
 
                 if let rawTarget = targetRepo?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1098,36 +1304,79 @@ public enum FileDiffReader {
                    !rawTarget.split(separator: "/").contains("..") {
                     let lowered = rawTarget.lowercased()
                     if lowered != "workdir" && lowered != "workspace" {
-                        appendSubRepoIfValid(cwdURL.appendingPathComponent(rawTarget, isDirectory: true), fallbackName: rawTarget)
+                        _ = appendSubRepoIfValid(cwdURL.appendingPathComponent(rawTarget, isDirectory: true), fallbackName: rawTarget)
                         if subRepoCount == 0, rawTarget.contains("/"),
                            let tail = rawTarget.split(separator: "/").last.map(String.init), !tail.isEmpty {
-                            appendSubRepoIfValid(cwdURL.appendingPathComponent(tail, isDirectory: true), fallbackName: tail)
+                            _ = appendSubRepoIfValid(cwdURL.appendingPathComponent(tail, isDirectory: true), fallbackName: tail)
                         }
                     }
                 }
 
-                if let entries = try? fm.contentsOfDirectory(
-                    at: cwdURL,
-                    includingPropertiesForKeys: [.isDirectoryKey],
-                    options: [.skipsHiddenFiles]
-                ) {
+                func scanSubRepos(in parentURL: URL, depth: Int) {
+                    guard depth <= 2, subRepoCount < maxReferencedRepoDirs else { return }
+                    guard let entries = try? fm.contentsOfDirectory(
+                        at: parentURL,
+                        includingPropertiesForKeys: [.isDirectoryKey],
+                        options: [.skipsHiddenFiles]
+                    ) else { return }
                     let sorted = entries.sorted {
                         $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
                     }
                     for entryURL in sorted {
-                        if subRepoCount >= 6 { break }
+                        if subRepoCount >= maxReferencedRepoDirs { break }
                         let name = entryURL.lastPathComponent
-                        if name.hasPrefix(".") || name == "logs" || name == "node_modules" {
+                        if name.hasPrefix(".") || subRepoNoiseDirectoryNames.contains(name.lowercased()) {
                             continue
                         }
-                        appendSubRepoIfValid(entryURL, fallbackName: name)
+                        var isEntryDir: ObjCBool = false
+                        guard fm.fileExists(atPath: entryURL.path, isDirectory: &isEntryDir), isEntryDir.boolValue else {
+                            continue
+                        }
+                        if appendSubRepoIfValid(entryURL, fallbackName: name) {
+                            continue
+                        }
+                        if depth < 2 {
+                            scanSubRepos(in: entryURL, depth: depth + 1)
+                        }
                     }
                 }
+
+                scanSubRepos(in: cwdURL, depth: 1)
             }
         }
 
         for extraRoot in extraRepoRoots.prefix(maxReferencedRepoDirs) {
             await appendExtraRepoIfValid(extraRoot)
+        }
+
+        for hintPath in hintFilePaths {
+            if candidates.count >= maxReferencedRepoDirs { break }
+            let trimmed = hintPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.contains("\0"),
+                  !WaveCodeChangesSection.isTemporaryPath(trimmed),
+                  let expanded = expandHomePathIfNeeded(trimmed) else {
+                continue
+            }
+            let fullHint: String
+            if expanded.hasPrefix("/") {
+                fullHint = expanded
+            } else if !workspaceCwd.isEmpty, let expandedCwd = expandHomePathIfNeeded(workspaceCwd) {
+                fullHint = URL(fileURLWithPath: expandedCwd, isDirectory: true)
+                    .appendingPathComponent(expanded)
+                    .standardizedFileURL
+                    .path
+            } else {
+                continue
+            }
+            guard !isBlockedExternalPath(fullHint),
+                  let gitRoot = nearestGitAncestorDir(for: fullHint),
+                  !isBlockedExternalPath(gitRoot),
+                  seenRoots.insert(gitRoot).inserted else {
+                continue
+            }
+            let name = URL(fileURLWithPath: gitRoot, isDirectory: true).lastPathComponent
+            candidates.append(CandidateRepo(repoRoot: gitRoot, subRepoName: name.isEmpty ? nil : name))
         }
 
         return candidates
@@ -1573,19 +1822,72 @@ public struct ApprovalChangedFileItem: Identifiable, Equatable, Sendable {
     public let addedCount: Int
     public let removedCount: Int
     public let preview: FileDiffPreview
+    public let repoRoot: String?
+    public let repoDisplayName: String?
+    public let repoRelativePath: String?
+    public let isCommitted: Bool?
 
     public init(
         relativePath: String,
         statusCode: String,
         addedCount: Int,
         removedCount: Int,
-        preview: FileDiffPreview
+        preview: FileDiffPreview,
+        repoRoot: String? = nil,
+        repoDisplayName: String? = nil,
+        repoRelativePath: String? = nil,
+        isCommitted: Bool? = nil
     ) {
         self.relativePath = relativePath
         self.statusCode = statusCode
         self.addedCount = addedCount
         self.removedCount = removedCount
         self.preview = preview
+        self.repoRoot = repoRoot
+        self.repoDisplayName = repoDisplayName
+        self.repoRelativePath = repoRelativePath
+        self.isCommitted = isCommitted
+    }
+}
+
+public struct ApprovalRepoDiffGroup: Identifiable, Equatable, Sendable {
+    public var id: String { repoRoot }
+    public let repoRoot: String
+    public let repoDisplayName: String
+    public let scopeLabel: String
+    public let commitSummary: String?
+    public let pushTargetLabel: String?
+    public let emptyReason: String?
+    public let hiddenNoiseFileCount: Int
+    public let prePushWarning: String?
+    public let totalFileCount: Int
+    public let addedLines: Int
+    public let deletedLines: Int
+
+    public init(
+        repoRoot: String,
+        repoDisplayName: String,
+        scopeLabel: String,
+        commitSummary: String? = nil,
+        pushTargetLabel: String? = nil,
+        emptyReason: String? = nil,
+        hiddenNoiseFileCount: Int = 0,
+        prePushWarning: String? = nil,
+        totalFileCount: Int = 0,
+        addedLines: Int = 0,
+        deletedLines: Int = 0
+    ) {
+        self.repoRoot = repoRoot
+        self.repoDisplayName = repoDisplayName
+        self.scopeLabel = scopeLabel
+        self.commitSummary = commitSummary
+        self.pushTargetLabel = pushTargetLabel
+        self.emptyReason = emptyReason
+        self.hiddenNoiseFileCount = max(0, hiddenNoiseFileCount)
+        self.prePushWarning = prePushWarning
+        self.totalFileCount = max(0, totalFileCount)
+        self.addedLines = max(0, addedLines)
+        self.deletedLines = max(0, deletedLines)
     }
 }
 
@@ -1601,9 +1903,14 @@ public struct ApprovalRepoDiffSnapshot: Equatable, Sendable {
     public let hiddenNoiseFileCount: Int
     public let prePushWarning: String?
     public let pushTargetLabel: String?
+    public let repoGroups: [ApprovalRepoDiffGroup]
 
     public var hasTruncatedFiles: Bool {
         totalFileCount > files.count
+    }
+
+    public var isMultiRepo: Bool {
+        repoGroups.count > 1
     }
 
     public init(
@@ -1617,7 +1924,8 @@ public struct ApprovalRepoDiffSnapshot: Equatable, Sendable {
         maxLinesPerFileLimit: Int = 80,
         hiddenNoiseFileCount: Int = 0,
         prePushWarning: String? = nil,
-        pushTargetLabel: String? = nil
+        pushTargetLabel: String? = nil,
+        repoGroups: [ApprovalRepoDiffGroup] = []
     ) {
         self.repoPath = repoPath
         self.repoDisplayName = repoDisplayName
@@ -1630,6 +1938,7 @@ public struct ApprovalRepoDiffSnapshot: Equatable, Sendable {
         self.hiddenNoiseFileCount = max(0, hiddenNoiseFileCount)
         self.prePushWarning = prePushWarning
         self.pushTargetLabel = pushTargetLabel
+        self.repoGroups = repoGroups
     }
 }
 
@@ -1710,95 +2019,128 @@ public enum ApprovalGitDiffInspector {
         return false
     }
 
-    public static func extractInspectableGitRepo(
+    /// 解析单条 shell 命令中涉及的全部可检视 Git 仓库，按规范化仓库路径独立分桶聚合。
+    public static func extractInspectableGitRepos(
         command: String?,
         fallbackCwd: String
-    ) -> ApprovalGitDiffTarget? {
+    ) -> [ApprovalGitDiffTarget] {
         guard let rawCommand = command?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawCommand.isEmpty else {
-            return nil
+            return []
+        }
+
+        struct RepoBucket {
+            var repoPath: String
+            var matchedActionKind: ApprovalGitActionKind
+            var explicitPaths: [String] = []
+            var stagesAll = false
+            var stagesTrackedOnly = false
+            var includesWorkingTreeAction = false
+            var includesPush = false
+            var pushRemote: String? = nil
+            var pushSourceRef: String? = nil
+            var pushTargetBranch: String? = nil
+            var hasPrecedingWriteOrCommitSteps = false
         }
 
         let trimmedFallback = normalizePath(fallbackCwd)
         let segments = splitShellSegments(rawCommand)
-        var lastCdPath: String? = nil
-        var matchedActionKind: ApprovalGitActionKind? = nil
-        var matchedRepoPath: String? = nil
-        var explicitPaths: [String] = []
-        var stagesAll = false
-        var stagesTrackedOnly = false
-        var includesWorkingTreeAction = false
-        var includesPush = false
-        var pushRemote: String? = nil
-        var pushSourceRef: String? = nil
-        var pushTargetBranch: String? = nil
+        var currentDir: String? = trimmedFallback.isEmpty ? nil : trimmedFallback
+        var bucketOrder: [String] = []
+        var buckets: [String: RepoBucket] = [:]
         var sawPrecedingWriteOrCommit = false
-        var hasPrecedingWriteOrCommitSteps = false
 
         for segment in segments {
             let tokens = tokenizeShellWords(segment)
             guard !tokens.isEmpty else { continue }
 
-            if tokens[0] == "cd", tokens.count >= 2, tokens[1] != "-" {
-                let resolvedCd = resolvePath(tokens[1], base: lastCdPath ?? trimmedFallback)
-                if !resolvedCd.isEmpty {
-                    lastCdPath = resolvedCd
+            var idx = 0
+            while idx < tokens.count {
+                let tok = tokens[idx]
+                if tok == "env" || tok == "rtk" || tok == "sudo" {
+                    idx += 1
+                    continue
+                }
+                if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
+                    idx += 1
+                    continue
+                }
+                break
+            }
+            guard idx < tokens.count else { continue }
+
+            if tokens[idx] == "cd", idx + 1 < tokens.count {
+                let rawDest = tokens[idx + 1]
+                if rawDest != "-", !rawDest.contains("$"), !rawDest.contains("`") {
+                    let resolvedCd = resolvePath(rawDest, base: currentDir ?? trimmedFallback)
+                    if !resolvedCd.isEmpty {
+                        currentDir = resolvedCd
+                    }
                 }
                 continue
             }
 
             let segmentMutates = segmentHasWriteOrCommitMutation(segment: segment, tokens: tokens)
 
-            if let gitCommand = parseGitCommand(tokens: tokens, baseDir: lastCdPath ?? trimmedFallback),
+            if let gitCommand = parseGitCommand(tokens: tokens, baseDir: currentDir ?? trimmedFallback),
                writeSubcommands.contains(gitCommand.subcommand) {
-                let activeDir = gitCommand.explicitDirectory ?? lastCdPath ?? trimmedFallback
+                let activeDir = normalizePath(gitCommand.explicitDirectory ?? currentDir ?? trimmedFallback)
+                guard !activeDir.isEmpty else {
+                    if segmentMutates {
+                        sawPrecedingWriteOrCommit = true
+                    }
+                    continue
+                }
+
+                let bucketKey = canonicalPathForPrefixComparison(activeDir)
                 let kind: ApprovalGitActionKind
                 switch gitCommand.subcommand {
+                case "push": kind = .push
+                case "commit": kind = .commit
+                default: kind = .stageOrWrite
+                }
+
+                var bucket = buckets[bucketKey] ?? {
+                    bucketOrder.append(bucketKey)
+                    return RepoBucket(repoPath: activeDir, matchedActionKind: kind)
+                }()
+
+                if actionPriority(kind) > actionPriority(bucket.matchedActionKind) {
+                    bucket.matchedActionKind = kind
+                }
+
+                switch gitCommand.subcommand {
                 case "push":
-                    kind = .push
-                    includesPush = true
+                    bucket.includesPush = true
                     let parsedPush = parseGitPushArgs(gitCommand.subcommandArgs)
-                    pushRemote = parsedPush.remote
-                    pushSourceRef = parsedPush.sourceRef
-                    pushTargetBranch = parsedPush.targetBranch
+                    bucket.pushRemote = parsedPush.remote
+                    bucket.pushSourceRef = parsedPush.sourceRef
+                    bucket.pushTargetBranch = parsedPush.targetBranch
                     if sawPrecedingWriteOrCommit {
-                        hasPrecedingWriteOrCommitSteps = true
+                        bucket.hasPrecedingWriteOrCommitSteps = true
                     }
                 case "commit":
-                    kind = .commit
-                    includesWorkingTreeAction = true
+                    bucket.includesWorkingTreeAction = true
                     parseGitCommitArgs(
                         gitCommand.subcommandArgs,
                         baseDir: activeDir,
-                        stagesTrackedOnly: &stagesTrackedOnly,
-                        explicitPaths: &explicitPaths
+                        stagesTrackedOnly: &bucket.stagesTrackedOnly,
+                        explicitPaths: &bucket.explicitPaths
                     )
                 case "add":
-                    kind = .stageOrWrite
-                    includesWorkingTreeAction = true
+                    bucket.includesWorkingTreeAction = true
                     parseGitAddArgs(
                         gitCommand.subcommandArgs,
                         baseDir: activeDir,
-                        stagesAll: &stagesAll,
-                        stagesTrackedOnly: &stagesTrackedOnly,
-                        explicitPaths: &explicitPaths
+                        stagesAll: &bucket.stagesAll,
+                        stagesTrackedOnly: &bucket.stagesTrackedOnly,
+                        explicitPaths: &bucket.explicitPaths
                     )
                 default:
-                    kind = .stageOrWrite
-                    includesWorkingTreeAction = true
+                    bucket.includesWorkingTreeAction = true
                 }
-                if let current = matchedActionKind {
-                    if actionPriority(kind) > actionPriority(current) {
-                        matchedActionKind = kind
-                    }
-                } else {
-                    matchedActionKind = kind
-                }
-                if let explicitC = gitCommand.explicitDirectory, !explicitC.isEmpty {
-                    matchedRepoPath = explicitC
-                } else if matchedRepoPath == nil {
-                    matchedRepoPath = lastCdPath ?? trimmedFallback
-                }
+
+                buckets[bucketKey] = bucket
             }
 
             if segmentMutates {
@@ -1806,47 +2148,384 @@ public enum ApprovalGitDiffInspector {
             }
         }
 
-        guard let parsedActionKind = matchedActionKind else {
-            return nil
+        let targets: [ApprovalGitDiffTarget] = bucketOrder.compactMap { key in
+            guard let bucket = buckets[key] else { return nil }
+            let resolvedRepo = normalizePath(bucket.repoPath)
+            guard !resolvedRepo.isEmpty else { return nil }
+
+            var deduplicatedPaths: [String] = []
+            var seenPaths: Set<String> = []
+            for path in bucket.explicitPaths where seenPaths.insert(path).inserted {
+                deduplicatedPaths.append(path)
+            }
+
+            let finalActionKind: ApprovalGitActionKind
+            let finalIncludesWorkingTree: Bool
+            let finalIncludesPush: Bool
+            if bucket.includesPush && !bucket.includesWorkingTreeAction {
+                finalActionKind = .push
+                finalIncludesWorkingTree = false
+                finalIncludesPush = true
+            } else {
+                finalActionKind = bucket.matchedActionKind
+                finalIncludesWorkingTree = bucket.includesWorkingTreeAction
+                finalIncludesPush = bucket.includesPush
+            }
+
+            return ApprovalGitDiffTarget(
+                repoPath: resolvedRepo,
+                repoDisplayName: meaningfulRepoDisplayName(from: resolvedRepo),
+                actionKind: finalActionKind,
+                explicitPaths: deduplicatedPaths,
+                stagesAll: bucket.stagesAll,
+                stagesTrackedOnly: bucket.stagesTrackedOnly,
+                includesWorkingTreeAction: finalIncludesWorkingTree,
+                includesPush: finalIncludesPush,
+                pushRemote: bucket.pushRemote,
+                pushSourceRef: bucket.pushSourceRef,
+                pushTargetBranch: bucket.pushTargetBranch,
+                hasPrecedingWriteOrCommitSteps: bucket.hasPrecedingWriteOrCommitSteps
+            )
+        }
+        return targets
+    }
+
+    public static func extractInspectableGitRepo(
+        command: String?,
+        fallbackCwd: String
+    ) -> ApprovalGitDiffTarget? {
+        let targets = extractInspectableGitRepos(command: command, fallbackCwd: fallbackCwd)
+        guard !targets.isEmpty else { return nil }
+        if targets.count == 1 { return targets[0] }
+        return targets.max { lhs, rhs in
+            actionPriority(lhs.actionKind) < actionPriority(rhs.actionKind)
+        }
+    }
+
+    /// 并发加载单仓或多仓审批改动快照；多仓时按物理 `repoRoot` 归一化去重合并并消歧仓名。
+    public static func loadMultiRepoChanges(
+        targets: [ApprovalGitDiffTarget],
+        maxFiles: Int = 60,
+        maxLinesPerFile: Int = 260
+    ) async -> ApprovalRepoDiffSnapshot {
+        let fileLimit = max(1, maxFiles)
+        let lineLimit = max(1, maxLinesPerFile)
+        guard !targets.isEmpty else {
+            return ApprovalRepoDiffSnapshot(
+                repoPath: "",
+                repoDisplayName: "仓库",
+                scopeLabel: "本次待提交改动",
+                commitSummary: nil,
+                files: [],
+                emptyReason: "未检测到可检视的 Git 仓库",
+                totalFileCount: 0,
+                maxLinesPerFileLimit: lineLimit,
+                repoGroups: []
+            )
         }
 
-        let resolvedRepo = normalizePath(matchedRepoPath ?? lastCdPath ?? trimmedFallback)
-        guard !resolvedRepo.isEmpty else {
-            return nil
+        // 先并发解析每个 target 的物理 repoRoot，合并实际指向同一仓库的多个命令 target（如 cd repo/sub && cd repo）。
+        let resolvedRoots: [(Int, String)] = await withTaskGroup(of: (Int, String).self) { group in
+            for (index, target) in targets.enumerated() {
+                group.addTask {
+                    let res = await FileDiffReader.runGit(
+                        cwd: target.repoPath,
+                        arguments: ["rev-parse", "--show-toplevel"]
+                    )
+                    if res.exitCode == 0 {
+                        let raw = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !raw.isEmpty {
+                            return (index, normalizePath(raw))
+                        }
+                    }
+                    return (index, normalizePath(target.repoPath))
+                }
+            }
+            var collected: [(Int, String)] = []
+            collected.reserveCapacity(targets.count)
+            for await entry in group {
+                collected.append(entry)
+            }
+            return collected.sorted { $0.0 < $1.0 }
         }
 
-        var deduplicatedPaths: [String] = []
-        var seenPaths: Set<String> = []
-        for path in explicitPaths where seenPaths.insert(path).inserted {
-            deduplicatedPaths.append(path)
+        var mergedOrder: [String] = []
+        var mergedTargetsByKey: [String: ApprovalGitDiffTarget] = [:]
+        for (index, resolvedRoot) in resolvedRoots {
+            let incoming = targets[index]
+            let key = canonicalPathForPrefixComparison(resolvedRoot)
+            if let existing = mergedTargetsByKey[key] {
+                var mergedPaths = existing.explicitPaths
+                var seen = Set(mergedPaths)
+                for p in incoming.explicitPaths where seen.insert(p).inserted {
+                    mergedPaths.append(p)
+                }
+                let combinedWorking = existing.includesWorkingTreeAction || incoming.includesWorkingTreeAction
+                let combinedPush = existing.includesPush || incoming.includesPush
+                let combinedKind: ApprovalGitActionKind = {
+                    if combinedPush && !combinedWorking { return .push }
+                    return actionPriority(incoming.actionKind) > actionPriority(existing.actionKind)
+                        ? incoming.actionKind
+                        : existing.actionKind
+                }()
+                mergedTargetsByKey[key] = ApprovalGitDiffTarget(
+                    repoPath: existing.repoPath,
+                    repoDisplayName: existing.repoDisplayName,
+                    actionKind: combinedKind,
+                    explicitPaths: mergedPaths,
+                    stagesAll: existing.stagesAll || incoming.stagesAll,
+                    stagesTrackedOnly: existing.stagesTrackedOnly || incoming.stagesTrackedOnly,
+                    includesWorkingTreeAction: combinedWorking,
+                    includesPush: combinedPush,
+                    pushRemote: incoming.pushRemote ?? existing.pushRemote,
+                    pushSourceRef: incoming.pushSourceRef ?? existing.pushSourceRef,
+                    pushTargetBranch: incoming.pushTargetBranch ?? existing.pushTargetBranch,
+                    hasPrecedingWriteOrCommitSteps: existing.hasPrecedingWriteOrCommitSteps || incoming.hasPrecedingWriteOrCommitSteps
+                )
+            } else {
+                mergedOrder.append(key)
+                let adjustedRepoPath = resolvedRoot.isEmpty ? incoming.repoPath : resolvedRoot
+                mergedTargetsByKey[key] = ApprovalGitDiffTarget(
+                    repoPath: adjustedRepoPath,
+                    repoDisplayName: meaningfulRepoDisplayName(from: adjustedRepoPath),
+                    actionKind: incoming.actionKind,
+                    explicitPaths: incoming.explicitPaths,
+                    stagesAll: incoming.stagesAll,
+                    stagesTrackedOnly: incoming.stagesTrackedOnly,
+                    includesWorkingTreeAction: incoming.includesWorkingTreeAction,
+                    includesPush: incoming.includesPush,
+                    pushRemote: incoming.pushRemote,
+                    pushSourceRef: incoming.pushSourceRef,
+                    pushTargetBranch: incoming.pushTargetBranch,
+                    hasPrecedingWriteOrCommitSteps: incoming.hasPrecedingWriteOrCommitSteps
+                )
+            }
         }
 
-        let finalActionKind: ApprovalGitActionKind
-        let finalIncludesWorkingTree: Bool
-        let finalIncludesPush: Bool
-        if includesPush && !includesWorkingTreeAction {
-            finalActionKind = .push
-            finalIncludesWorkingTree = false
-            finalIncludesPush = true
+        let mergedTargets = mergedOrder.compactMap { mergedTargetsByKey[$0] }
+        guard mergedTargets.count > 1 else {
+            let singleTarget = mergedTargets[0]
+            let single = await loadRepoChanges(
+                target: singleTarget,
+                maxFiles: fileLimit,
+                maxLinesPerFile: lineLimit
+            )
+            let enrichedFiles = single.files.map { item in
+                let repoRel = item.repoRelativePath ?? item.relativePath
+                return ApprovalChangedFileItem(
+                    relativePath: item.relativePath,
+                    statusCode: item.statusCode,
+                    addedCount: item.addedCount,
+                    removedCount: item.removedCount,
+                    preview: item.preview,
+                    repoRoot: item.repoRoot ?? single.repoPath,
+                    repoDisplayName: item.repoDisplayName ?? single.repoDisplayName,
+                    repoRelativePath: repoRel,
+                    isCommitted: item.isCommitted
+                )
+            }
+            let singleGroup = ApprovalRepoDiffGroup(
+                repoRoot: single.repoPath,
+                repoDisplayName: single.repoDisplayName,
+                scopeLabel: single.scopeLabel,
+                commitSummary: single.commitSummary,
+                pushTargetLabel: single.pushTargetLabel,
+                emptyReason: single.emptyReason,
+                hiddenNoiseFileCount: single.hiddenNoiseFileCount,
+                prePushWarning: single.prePushWarning,
+                totalFileCount: single.totalFileCount,
+                addedLines: enrichedFiles.reduce(0) { $0 + $1.addedCount },
+                deletedLines: enrichedFiles.reduce(0) { $0 + $1.removedCount }
+            )
+            return ApprovalRepoDiffSnapshot(
+                repoPath: single.repoPath,
+                repoDisplayName: single.repoDisplayName,
+                scopeLabel: single.scopeLabel,
+                commitSummary: single.commitSummary,
+                files: enrichedFiles,
+                emptyReason: single.emptyReason,
+                totalFileCount: single.totalFileCount,
+                maxLinesPerFileLimit: single.maxLinesPerFileLimit,
+                hiddenNoiseFileCount: single.hiddenNoiseFileCount,
+                prePushWarning: single.prePushWarning,
+                pushTargetLabel: single.pushTargetLabel,
+                repoGroups: [singleGroup]
+            )
+        }
+
+        // 多仓并发拉取（按原命令出现顺序汇总）
+        let indexedSnapshots: [(Int, ApprovalRepoDiffSnapshot)] = await withTaskGroup(
+            of: (Int, ApprovalRepoDiffSnapshot).self
+        ) { group in
+            for (index, target) in mergedTargets.enumerated() {
+                group.addTask {
+                    let snap = await loadRepoChanges(
+                        target: target,
+                        maxFiles: fileLimit,
+                        maxLinesPerFile: lineLimit
+                    )
+                    return (index, snap)
+                }
+            }
+            var collected: [(Int, ApprovalRepoDiffSnapshot)] = []
+            collected.reserveCapacity(mergedTargets.count)
+            for await entry in group {
+                collected.append(entry)
+            }
+            return collected.sorted { $0.0 < $1.0 }
+        }
+
+        let snapshots = indexedSnapshots.map(\.1)
+        let disambiguatedNames = disambiguateRepoDisplayNames(for: snapshots.map(\.repoPath))
+
+        // 若各仓总文件数超过 fileLimit，按轮询保证每仓至少展示前面文件不被大仓挤光。
+        var perRepoSelectedCounts = Array(repeating: 0, count: snapshots.count)
+        let totalLoadedAvailable = snapshots.reduce(0) { $0 + $1.files.count }
+        if totalLoadedAvailable <= fileLimit {
+            for idx in snapshots.indices {
+                perRepoSelectedCounts[idx] = snapshots[idx].files.count
+            }
         } else {
-            finalActionKind = parsedActionKind
-            finalIncludesWorkingTree = includesWorkingTreeAction
-            finalIncludesPush = includesPush
+            var remaining = fileLimit
+            var progressed = true
+            while remaining > 0 && progressed {
+                progressed = false
+                for idx in snapshots.indices {
+                    if remaining == 0 { break }
+                    if perRepoSelectedCounts[idx] < snapshots[idx].files.count {
+                        perRepoSelectedCounts[idx] += 1
+                        remaining -= 1
+                        progressed = true
+                    }
+                }
+            }
         }
 
-        return ApprovalGitDiffTarget(
-            repoPath: resolvedRepo,
-            repoDisplayName: meaningfulRepoDisplayName(from: resolvedRepo),
-            actionKind: finalActionKind,
-            explicitPaths: deduplicatedPaths,
-            stagesAll: stagesAll,
-            stagesTrackedOnly: stagesTrackedOnly,
-            includesWorkingTreeAction: finalIncludesWorkingTree,
-            includesPush: finalIncludesPush,
-            pushRemote: pushRemote,
-            pushSourceRef: pushSourceRef,
-            pushTargetBranch: pushTargetBranch,
-            hasPrecedingWriteOrCommitSteps: hasPrecedingWriteOrCommitSteps
+        var mergedFiles: [ApprovalChangedFileItem] = []
+        var repoGroups: [ApprovalRepoDiffGroup] = []
+        var commitLines: [String] = []
+        var pushLabels: [String] = []
+        var warningLines: [String] = []
+        var emptyReasons: [String] = []
+        var totalFileCount = 0
+        var totalHiddenNoise = 0
+        var allPurePush = true
+        var anyPush = false
+        var anyWorkingTree = false
+
+        for (idx, snap) in snapshots.enumerated() {
+            let target = mergedTargets[idx]
+            let displayName = disambiguatedNames[snap.repoPath] ?? snap.repoDisplayName
+            let takeCount = perRepoSelectedCounts[idx]
+            let keptItems = snap.files.prefix(takeCount)
+
+            var groupAdded = 0
+            var groupDeleted = 0
+            for rawItem in keptItems {
+                let repoRel = rawItem.repoRelativePath ?? rawItem.relativePath
+                let displayPath = "\(displayName)/\(repoRel)"
+                let adjustedPreview = FileDiffPreview(
+                    relativePath: displayPath,
+                    lines: rawItem.preview.lines,
+                    addedCount: rawItem.preview.addedCount,
+                    removedCount: rawItem.preview.removedCount,
+                    isTruncated: rawItem.preview.isTruncated,
+                    isUntracked: rawItem.preview.isUntracked,
+                    emptyReason: rawItem.preview.emptyReason
+                )
+                mergedFiles.append(
+                    ApprovalChangedFileItem(
+                        relativePath: displayPath,
+                        statusCode: rawItem.statusCode,
+                        addedCount: rawItem.addedCount,
+                        removedCount: rawItem.removedCount,
+                        preview: adjustedPreview,
+                        repoRoot: snap.repoPath,
+                        repoDisplayName: displayName,
+                        repoRelativePath: repoRel,
+                        isCommitted: rawItem.isCommitted
+                    )
+                )
+                groupAdded += rawItem.addedCount
+                groupDeleted += rawItem.removedCount
+            }
+
+            repoGroups.append(
+                ApprovalRepoDiffGroup(
+                    repoRoot: snap.repoPath,
+                    repoDisplayName: displayName,
+                    scopeLabel: snap.scopeLabel,
+                    commitSummary: snap.commitSummary,
+                    pushTargetLabel: snap.pushTargetLabel,
+                    emptyReason: snap.emptyReason,
+                    hiddenNoiseFileCount: snap.hiddenNoiseFileCount,
+                    prePushWarning: snap.prePushWarning,
+                    totalFileCount: snap.totalFileCount,
+                    addedLines: groupAdded,
+                    deletedLines: groupDeleted
+                )
+            )
+
+            totalFileCount += snap.totalFileCount
+            totalHiddenNoise += snap.hiddenNoiseFileCount
+
+            if let summary = nonEmptyTrimmed(snap.commitSummary) {
+                commitLines.append("[\(displayName)] \(summary)")
+            }
+            if let pushLabel = nonEmptyTrimmed(snap.pushTargetLabel) {
+                pushLabels.append("[\(displayName)] \(pushLabel)")
+            }
+            if let warning = nonEmptyTrimmed(snap.prePushWarning) {
+                warningLines.append("[\(displayName)] \(warning)")
+            }
+            if let reason = nonEmptyTrimmed(snap.emptyReason) {
+                emptyReasons.append("[\(displayName)] \(reason)")
+            }
+
+            if !(target.includesPush && !target.includesWorkingTreeAction) {
+                allPurePush = false
+            }
+            if target.includesPush {
+                anyPush = true
+            }
+            if target.includesWorkingTreeAction {
+                anyWorkingTree = true
+            }
+        }
+
+        let scopeLabel: String
+        if allPurePush {
+            scopeLabel = "多仓待推送"
+        } else if anyPush && anyWorkingTree {
+            scopeLabel = "多仓提交并推送改动"
+        } else {
+            scopeLabel = "多仓改动"
+        }
+
+        let mergedCommitSummary = commitLines.isEmpty ? nil : commitLines.joined(separator: "\n")
+        let mergedPushTargetLabel = pushLabels.isEmpty ? nil : pushLabels.joined(separator: " · ")
+        let mergedWarning: String? = {
+            if warningLines.isEmpty { return nil }
+            if warningLines.count == 1 { return warningLines[0] }
+            return warningLines.joined(separator: "\n")
+        }()
+        let mergedEmptyReason: String? = mergedFiles.isEmpty
+            ? (emptyReasons.isEmpty ? "所选仓库暂无可展示的改动" : emptyReasons.joined(separator: "；"))
+            : nil
+
+        return ApprovalRepoDiffSnapshot(
+            repoPath: snapshots[0].repoPath,
+            repoDisplayName: "\(repoGroups.count) 个仓库",
+            scopeLabel: scopeLabel,
+            commitSummary: mergedCommitSummary,
+            files: mergedFiles,
+            emptyReason: mergedEmptyReason,
+            totalFileCount: max(mergedFiles.count, totalFileCount),
+            maxLinesPerFileLimit: lineLimit,
+            hiddenNoiseFileCount: totalHiddenNoise,
+            prePushWarning: mergedWarning,
+            pushTargetLabel: mergedPushTargetLabel,
+            repoGroups: repoGroups
         )
     }
 
@@ -1896,7 +2575,9 @@ public enum ApprovalGitDiffInspector {
                 let pushResult = await loadPendingPushSections(repoRoot: repoRoot, target: target)
                 let items = buildPushItems(
                     sections: Array(pushResult.sections.prefix(fileLimit)),
-                    lineLimit: lineLimit
+                    lineLimit: lineLimit,
+                    repoRoot: repoRoot,
+                    repoDisplayName: target.repoDisplayName
                 )
                 let prePushWarning = resolvePrePushWarning(
                     target: target,
@@ -2011,7 +2692,9 @@ public enum ApprovalGitDiffInspector {
                     let remaining = fileLimit - items.count
                     let pushItems = buildPushItems(
                         sections: Array(extraSections.prefix(remaining)),
-                        lineLimit: lineLimit
+                        lineLimit: lineLimit,
+                        repoRoot: repoRoot,
+                        repoDisplayName: target.repoDisplayName
                     )
                     items.append(contentsOf: pushItems)
                 }
@@ -2070,13 +2753,71 @@ public enum ApprovalGitDiffInspector {
         }
     }
 
-    private static func meaningfulRepoDisplayName(from repoPath: String) -> String {
+    fileprivate static func meaningfulRepoDisplayName(from repoPath: String) -> String {
         let components = URL(fileURLWithPath: repoPath)
             .standardizedFileURL
             .pathComponents
             .filter { $0 != "/" && !$0.isEmpty }
         return components.last(where: { $0.lowercased() != "workdir" })
             ?? "仓库"
+    }
+
+    /// 为多个仓库路径生成尽量简短且互不冲突的展示名；重名时自动补上级目录（如 `alpha/app`、`beta/app`）。
+    static func disambiguateRepoDisplayNames(for repoRoots: [String]) -> [String: String] {
+        var uniqueRoots: [String] = []
+        var seen: Set<String> = []
+        for root in repoRoots where seen.insert(root).inserted {
+            uniqueRoots.append(root)
+        }
+        guard !uniqueRoots.isEmpty else { return [:] }
+
+        func filteredComponents(for path: String) -> [String] {
+            URL(fileURLWithPath: path)
+                .standardizedFileURL
+                .pathComponents
+                .filter { $0 != "/" && !$0.isEmpty && $0.lowercased() != "workdir" }
+        }
+
+        var partsByRoot: [String: [String]] = [:]
+        var depthByRoot: [String: Int] = [:]
+        for root in uniqueRoots {
+            partsByRoot[root] = filteredComponents(for: root)
+            depthByRoot[root] = 1
+        }
+
+        func candidateName(for root: String) -> String {
+            let parts = partsByRoot[root] ?? []
+            guard !parts.isEmpty else { return meaningfulRepoDisplayName(from: root) }
+            let depth = min(parts.count, max(1, depthByRoot[root] ?? 1))
+            return parts.suffix(depth).joined(separator: "/")
+        }
+
+        for _ in 0..<6 {
+            var groups: [String: [String]] = [:]
+            for root in uniqueRoots {
+                groups[candidateName(for: root), default: []].append(root)
+            }
+            let collidingGroups = groups.values.filter { $0.count > 1 }
+            guard !collidingGroups.isEmpty else { break }
+            var expandedAny = false
+            for group in collidingGroups {
+                for root in group {
+                    let maxDepth = partsByRoot[root]?.count ?? 1
+                    let current = depthByRoot[root] ?? 1
+                    if current < maxDepth {
+                        depthByRoot[root] = current + 1
+                        expandedAny = true
+                    }
+                }
+            }
+            if !expandedAny { break }
+        }
+
+        var result: [String: String] = [:]
+        for root in uniqueRoots {
+            result[root] = candidateName(for: root)
+        }
+        return result
     }
 
     private static func normalizePath(_ raw: String) -> String {
@@ -2201,6 +2942,7 @@ public enum ApprovalGitDiffInspector {
         lineLimit: Int,
         preferCachedDiff: Bool
     ) async -> [ApprovalChangedFileItem] {
+        let repoName = meaningfulRepoDisplayName(from: repoRoot)
         var items: [ApprovalChangedFileItem] = []
         items.reserveCapacity(entries.count)
 
@@ -2232,7 +2974,11 @@ public enum ApprovalGitDiffInspector {
                     statusCode: entry.statusCode,
                     addedCount: preview.addedCount,
                     removedCount: preview.removedCount,
-                    preview: preview
+                    preview: preview,
+                    repoRoot: repoRoot,
+                    repoDisplayName: repoName,
+                    repoRelativePath: entry.relativePath,
+                    isCommitted: false
                 )
             )
         }
@@ -2241,7 +2987,9 @@ public enum ApprovalGitDiffInspector {
 
     private static func buildPushItems(
         sections: [(relativePath: String, statusCode: String, rawSection: String)],
-        lineLimit: Int
+        lineLimit: Int,
+        repoRoot: String? = nil,
+        repoDisplayName: String? = nil
     ) -> [ApprovalChangedFileItem] {
         sections.map { section in
             let preview = GitDiffParser.parse(
@@ -2254,7 +3002,11 @@ public enum ApprovalGitDiffInspector {
                 statusCode: section.statusCode,
                 addedCount: preview.addedCount,
                 removedCount: preview.removedCount,
-                preview: preview
+                preview: preview,
+                repoRoot: repoRoot,
+                repoDisplayName: repoDisplayName ?? repoRoot.map { meaningfulRepoDisplayName(from: $0) },
+                repoRelativePath: section.relativePath,
+                isCommitted: true
             )
         }
     }
@@ -2607,6 +3359,73 @@ public enum ApprovalGitDiffInspector {
         return false
     }
 
+    fileprivate static func splitShellSegmentsForInspection(_ command: String) -> [String] {
+        splitShellSegments(command)
+    }
+
+    fileprivate static func tokenizeShellWordsForInspection(_ segment: String) -> [String] {
+        tokenizeShellWords(segment)
+    }
+
+    fileprivate static func parseGitCommandForInspection(
+        tokens: [String],
+        baseDir: String
+    ) -> (subcommand: String, explicitDirectory: String?, rawExplicitDirectory: String?, subcommandArgs: [String])? {
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "env" || tok == "rtk" {
+                idx += 1
+                continue
+            }
+            if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
+                idx += 1
+                continue
+            }
+            break
+        }
+        guard idx < tokens.count else { return nil }
+        let cmd = tokens[idx]
+        guard cmd == "git" || cmd.hasSuffix("/git") else { return nil }
+        idx += 1
+
+        var explicitDirectory: String? = nil
+        var rawExplicitDirectory: String? = nil
+        let optionsWithValue: Set<String> = [
+            "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix",
+        ]
+
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if tok == "-C" {
+                if idx + 1 < tokens.count {
+                    rawExplicitDirectory = tokens[idx + 1]
+                    explicitDirectory = resolvePath(tokens[idx + 1], base: baseDir)
+                    idx += 2
+                    continue
+                }
+                break
+            }
+            if tok.hasPrefix("-C"), tok.count > 2 {
+                let raw = String(tok.dropFirst(2))
+                rawExplicitDirectory = raw
+                explicitDirectory = resolvePath(raw, base: baseDir)
+                idx += 1
+                continue
+            }
+            if optionsWithValue.contains(tok) {
+                idx += 2
+                continue
+            }
+            if tok.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            return (tok.lowercased(), explicitDirectory, rawExplicitDirectory, Array(tokens[(idx + 1)...]))
+        }
+        return nil
+    }
+
     private static func splitShellSegments(_ command: String) -> [String] {
         let normalized = command.replacingOccurrences(of: "\r\n", with: "\n")
         var segments: [String] = []
@@ -2667,6 +3486,23 @@ public enum ApprovalGitDiffInspector {
             if ch == "'" || ch == "\"" {
                 quote = ch
                 current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "(" && (i == 0 || chars[i - 1] != "$") {
+                if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    segments.append(current)
+                }
+                current = ""
+                i += 1
+                continue
+            }
+            if ch == ")" {
+                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    segments.append(current)
+                }
+                current = ""
                 i += 1
                 continue
             }

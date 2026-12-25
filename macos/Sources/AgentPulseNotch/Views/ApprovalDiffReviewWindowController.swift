@@ -16,7 +16,7 @@ import SwiftUI
 // ============================================================================
 
 enum ApprovalDiffReviewMode {
-    case approval(request: InteractionRequest, target: ApprovalGitDiffTarget)
+    case approval(request: InteractionRequest, targets: [ApprovalGitDiffTarget])
     case waveReview(
         title: String,
         agentType: String,
@@ -35,6 +35,10 @@ enum ApprovalDiffReviewMode {
         capturedAt: Double,
         onRefresh: (() -> Void)?
     )
+
+    static func approval(request: InteractionRequest, target: ApprovalGitDiffTarget) -> ApprovalDiffReviewMode {
+        .approval(request: request, targets: [target])
+    }
 }
 
 enum ApprovalProjectNameSanitizer {
@@ -104,11 +108,16 @@ final class ApprovalDiffReviewSession {
 
     var mode: ApprovalDiffReviewMode?
     var request: InteractionRequest?
-    var target: ApprovalGitDiffTarget?
+    var targets: [ApprovalGitDiffTarget] = []
+    var target: ApprovalGitDiffTarget? {
+        get { targets.first }
+        set { targets = newValue.map { [$0] } ?? [] }
+    }
     var snapshot: ApprovalRepoDiffSnapshot?
     var originalPathByDisplayPath: [String: String] = [:]
     var waveTargetRepo: String? = nil
     var waveExtraRepoRoots: [String] = []
+    var collapsedRepoRoots: Set<String> = []
     var isLoading: Bool = false
     var selectedFilePath: String?
     var feedbackDraft: String = ""
@@ -216,6 +225,14 @@ final class ApprovalDiffReviewSession {
 
     func selectFile(_ relativePath: String) {
         selectedFilePath = relativePath
+    }
+
+    func toggleRepoCollapsed(_ repoRoot: String) {
+        if collapsedRepoRoots.contains(repoRoot) {
+            collapsedRepoRoots.remove(repoRoot)
+        } else {
+            collapsedRepoRoots.insert(repoRoot)
+        }
     }
 
     static func buildFileFeedbackPrefix(for relativePath: String) -> String {
@@ -334,15 +351,35 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         store: PulseStore,
         initialSnapshot: ApprovalRepoDiffSnapshot? = nil
     ) {
+        show(
+            request: request,
+            targets: [target],
+            store: store,
+            initialSnapshot: initialSnapshot
+        )
+    }
+
+    func show(
+        request: InteractionRequest,
+        targets: [ApprovalGitDiffTarget],
+        store: PulseStore,
+        initialSnapshot: ApprovalRepoDiffSnapshot? = nil
+    ) {
         loadTask?.cancel()
         loadTask = nil
         loadGeneration += 1
 
+        let effectiveTargets: [ApprovalGitDiffTarget] = targets.isEmpty
+            ? ApprovalGitDiffInspector.extractInspectableGitRepos(
+                command: request.command,
+                fallbackCwd: request.cwd
+            )
+            : targets
         let isSameRequest = session.request?.requestId == request.requestId
         boundStore = store
-        session.mode = .approval(request: request, target: target)
+        session.mode = .approval(request: request, targets: effectiveTargets)
         session.request = request
-        session.target = target
+        session.targets = effectiveTargets
         session.originalPathByDisplayPath = [:]
         session.waveTargetRepo = nil
         session.waveExtraRepoRoots = []
@@ -355,6 +392,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             session.isFeedbackComposerVisible = false
             session.isCommandExpanded = false
             session.persistDenyRuleChecked = false
+            session.collapsedRepoRoots = []
             session.selectedFilePath = initialSnapshot?.files.first?.relativePath
             session.snapshot = initialSnapshot
         } else if let initialSnapshot, session.snapshot == nil {
@@ -369,6 +407,9 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
 
         let needsFullLoad: Bool = {
             guard let snap = session.snapshot else { return true }
+            if effectiveTargets.count > 1 && snap.repoGroups.count < effectiveTargets.count {
+                return true
+            }
             if snap.maxLinesPerFileLimit < ApprovalDiffReviewSession.fullLoadMaxLinesPerFile {
                 return true
             }
@@ -421,10 +462,11 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             onCopyHandoff: onCopyHandoff
         )
         session.request = nil
-        session.target = nil
+        session.targets = []
         session.originalPathByDisplayPath = [:]
         session.waveTargetRepo = targetRepo?.trimmingCharacters(in: .whitespacesAndNewlines)
         session.waveExtraRepoRoots = extraRepoRoots
+        session.collapsedRepoRoots = []
         session.feedbackDraft = ""
         session.isFeedbackComposerVisible = false
         session.isCommandExpanded = false
@@ -500,10 +542,11 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             onRefresh: onRefresh
         )
         session.request = nil
-        session.target = nil
+        session.targets = []
         session.originalPathByDisplayPath = [:]
         session.waveTargetRepo = nil
         session.waveExtraRepoRoots = []
+        session.collapsedRepoRoots = []
         session.feedbackDraft = ""
         session.isFeedbackComposerVisible = false
         session.isCommandExpanded = false
@@ -702,8 +745,8 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
 
     func reloadSnapshot() {
         switch session.mode {
-        case .approval(let request, let target):
-            loadApprovalSnapshot(requestId: request.requestId, target: target)
+        case .approval(let request, let targets):
+            loadApprovalSnapshot(requestId: request.requestId, targets: targets)
         case .waveReview(_, _, let workspaceCwd, let changes, _, _, let waveStartedAt, _):
             loadWaveDiffSnapshot(
                 workspaceCwd: workspaceCwd,
@@ -715,21 +758,21 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         case .flightAnchorRollback(_, _, _, _, _, let onRefresh):
             onRefresh?()
         case nil:
-            if let target = session.target, let requestId = session.request?.requestId {
-                loadApprovalSnapshot(requestId: requestId, target: target)
+            if !session.targets.isEmpty, let requestId = session.request?.requestId {
+                loadApprovalSnapshot(requestId: requestId, targets: session.targets)
             }
         }
     }
 
-    private func loadApprovalSnapshot(requestId capturedRequestId: String, target: ApprovalGitDiffTarget) {
+    private func loadApprovalSnapshot(requestId capturedRequestId: String, targets: [ApprovalGitDiffTarget]) {
         loadTask?.cancel()
         loadGeneration += 1
         let capturedGeneration = loadGeneration
         session.isLoading = true
 
         loadTask = Task { @MainActor [weak self] in
-            let snapshot = await ApprovalGitDiffInspector.loadRepoChanges(
-                target: target,
+            let snapshot = await ApprovalGitDiffInspector.loadMultiRepoChanges(
+                targets: targets,
                 maxFiles: ApprovalDiffReviewSession.fullLoadMaxFiles,
                 maxLinesPerFile: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
             )
@@ -745,6 +788,16 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
                   self.session.request?.requestId == capturedRequestId else {
                 return
             }
+            var originalPathMap: [String: String] = [:]
+            for item in snapshot.files {
+                if let root = item.repoRoot, let rel = item.repoRelativePath, !root.isEmpty, !rel.isEmpty {
+                    originalPathMap[item.relativePath] = URL(fileURLWithPath: root, isDirectory: true)
+                        .appendingPathComponent(rel)
+                        .standardizedFileURL
+                        .path
+                }
+            }
+            self.session.originalPathByDisplayPath = originalPathMap
             self.session.snapshot = snapshot
             if let current = self.session.selectedFilePath,
                snapshot.files.contains(where: { $0.relativePath == current }) {
@@ -790,50 +843,102 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
 
         let cappedChanges = Array(filteredChanges.prefix(ApprovalDiffReviewSession.fullLoadMaxFiles))
         let totalCount = filteredChanges.count
+        let maxLinesPerFileLimit = ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+        let maxFilesLimit = ApprovalDiffReviewSession.fullLoadMaxFiles
         session.isLoading = true
 
+        struct LoadedWaveEntry: Sendable {
+            let index: Int
+            let originalPath: String
+            let physicalPath: String
+            let physicalKey: String
+            let repoRoot: String?
+            let repoRelativePath: String
+            let isReadOnlyPreview: Bool
+            let item: ApprovalChangedFileItem
+        }
+
         loadTask = Task { @MainActor [weak self] in
-            let loadedEntries: [(index: Int, originalPath: String, item: ApprovalChangedFileItem)]
+            let loadedEntries: [LoadedWaveEntry]
             if cappedChanges.isEmpty {
                 loadedEntries = []
             } else {
-                loadedEntries = await withTaskGroup(
-                    of: (Int, String, ApprovalChangedFileItem).self
-                ) { group in
+                loadedEntries = await withTaskGroup(of: LoadedWaveEntry.self) { group in
                     for (index, change) in cappedChanges.enumerated() {
                         group.addTask {
                             let preview = await FileDiffReader.loadDiff(
                                 cwd: trimmedCwd,
                                 filePath: change.path,
-                                maxLines: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile,
+                                maxLines: maxLinesPerFileLimit,
                                 committedAfterEpochMs: waveStartedAt
                             )
                             let resolvedPath = preview.relativePath.isEmpty ? change.path : preview.relativePath
+                            let firstMetaText = preview.lines.first?.kind == .meta ? (preview.lines.first?.text ?? "") : ""
                             let isReadOnlyPreview = !preview.isUntracked
                                 && preview.addedCount == 0
                                 && preview.removedCount == 0
-                                && preview.lines.first?.kind == .meta
-                                && (preview.lines.first?.text.contains("只读内容预览") == true)
+                                && firstMetaText.contains("只读内容预览")
+                            let isCommittedPreview = firstMetaText.contains("已提交改动")
+                                || firstMetaText.contains("次提交")
                             let addedCount = isReadOnlyPreview ? max(0, change.addedLines) : preview.addedCount
                             let removedCount = isReadOnlyPreview ? max(0, change.removedLines) : preview.removedCount
                             let statusCode = isReadOnlyPreview ? "P" : (preview.isUntracked ? "??" : "M")
+
+                            let inspectable = FileDiffReader.resolveInspectableFileURL(
+                                cwd: trimmedCwd,
+                                filePath: change.path
+                            )
+                            let physicalPath: String = {
+                                if let url = inspectable?.url {
+                                    let canon = FileDiffReader.canonicalizePath(url.path)
+                                    return canon.isEmpty ? url.path : canon
+                                }
+                                let fallback = FileDiffReader.canonicalizePath(change.path)
+                                return fallback.isEmpty ? change.path : fallback
+                            }()
+                            let physicalKey = FileDiffReader.canonicalizePath(physicalPath)
+                            let rawRepoRoot = inspectable.flatMap { FileDiffReader.nearestGitAncestorDir(for: $0.url.path) }
+                            let repoRoot = rawRepoRoot.map {
+                                let canon = FileDiffReader.canonicalizePath($0)
+                                return canon.isEmpty ? $0 : canon
+                            }
+                            let repoRelativePath: String = {
+                                if let repoRoot, !physicalKey.isEmpty, physicalKey.hasPrefix(repoRoot + "/") {
+                                    return String(physicalKey.dropFirst(repoRoot.count + 1))
+                                }
+                                return resolvedPath
+                            }()
+                            let repoName = repoRoot.map { Self.meaningfulRepoDisplayName(from: $0) }
                             let item = ApprovalChangedFileItem(
                                 relativePath: resolvedPath,
                                 statusCode: statusCode,
                                 addedCount: addedCount,
                                 removedCount: removedCount,
-                                preview: preview
+                                preview: preview,
+                                repoRoot: repoRoot,
+                                repoDisplayName: repoName,
+                                repoRelativePath: repoRelativePath,
+                                isCommitted: isReadOnlyPreview ? nil : isCommittedPreview
                             )
-                            return (index, change.path, item)
+                            return LoadedWaveEntry(
+                                index: index,
+                                originalPath: change.path,
+                                physicalPath: physicalPath,
+                                physicalKey: physicalKey.isEmpty ? resolvedPath : physicalKey,
+                                repoRoot: repoRoot,
+                                repoRelativePath: repoRelativePath,
+                                isReadOnlyPreview: isReadOnlyPreview,
+                                item: item
+                            )
                         }
                     }
 
-                    var collected: [(Int, String, ApprovalChangedFileItem)] = []
+                    var collected: [LoadedWaveEntry] = []
                     collected.reserveCapacity(cappedChanges.count)
                     for await entry in group {
                         collected.append(entry)
                     }
-                    return collected.sorted { $0.0 < $1.0 }
+                    return collected.sorted { $0.index < $1.index }
                 }
             }
 
@@ -844,102 +949,375 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             }
 
             let activeEntries = loadedEntries.filter { !$0.item.preview.lines.isEmpty }
-            let activeItems = activeEntries.map(\.item)
-            if !activeItems.isEmpty {
-                var originalPathMap: [String: String] = [:]
-                originalPathMap.reserveCapacity(activeEntries.count)
-                for entry in activeEntries {
-                    originalPathMap[entry.item.relativePath] = entry.originalPath
-                }
-                self.session.originalPathByDisplayPath = originalPathMap
+            let cwdHasGit = FileDiffReader.hasGitAncestor(for: trimmedCwd)
+            let shouldRunFallback = activeEntries.isEmpty
+                || !extraRepoRoots.isEmpty
+                || waveStartedAt != nil
+                || !cwdHasGit
+                || activeEntries.contains(where: \.isReadOnlyPreview)
 
-                let omittedCount = loadedEntries.count - activeEntries.count
-                let adjustedTotalFileCount = filteredChanges.count > cappedChanges.count
-                    ? max(activeItems.count, totalCount - omittedCount)
-                    : activeItems.count
-
-                let snapshot = ApprovalRepoDiffSnapshot(
-                    repoPath: trimmedCwd,
-                    repoDisplayName: repoDisplayName,
-                    scopeLabel: "本轮代码改动",
-                    commitSummary: nil,
-                    files: activeItems,
-                    emptyReason: nil,
-                    totalFileCount: adjustedTotalFileCount,
-                    maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
-                )
-                await self.waitForNotchExpansionSettledIfNeeded()
-                guard !Task.isCancelled,
-                      self.loadGeneration == capturedGeneration else {
-                    return
+            let fallback: FileDiffReader.WaveRepoDiffFallbackResult?
+            if shouldRunFallback {
+                let hintFilePaths: [String] = loadedEntries.map { entry in
+                    entry.physicalPath.hasPrefix("/") ? entry.physicalPath : entry.originalPath
                 }
-                self.session.snapshot = snapshot
-                self.session.selectedFilePath = Self.resolveSelectedWaveFilePath(
-                    requestedInitialPath: requestedInitialPath,
-                    items: activeItems,
-                    originalPathByDisplayPath: originalPathMap
+                fallback = await FileDiffReader.loadWaveRepoDiffFallback(
+                    workspaceCwd: trimmedCwd,
+                    targetRepo: targetRepo,
+                    extraRepoRoots: extraRepoRoots,
+                    hintFilePaths: hintFilePaths,
+                    committedAfterEpochMs: waveStartedAt,
+                    maxFiles: maxFilesLimit,
+                    maxLinesPerFile: maxLinesPerFileLimit
                 )
-                self.session.isLoading = false
-                return
+            } else {
+                fallback = nil
             }
-
-            let fallback = await FileDiffReader.loadWaveRepoDiffFallback(
-                workspaceCwd: trimmedCwd,
-                targetRepo: targetRepo,
-                extraRepoRoots: extraRepoRoots,
-                committedAfterEpochMs: waveStartedAt,
-                maxFiles: ApprovalDiffReviewSession.fullLoadMaxFiles,
-                maxLinesPerFile: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
-            )
 
             guard !Task.isCancelled,
                   self.loadGeneration == capturedGeneration else {
                 return
             }
+
+            // 合并 Step 1 与 fallback 文件列表：按规范化物理绝对路径去重，优先保留真实 Git diff。
+            struct MergedWaveRecord {
+                let physicalKey: String
+                let physicalPath: String
+                let originalPath: String
+                let repoRoot: String?
+                let repoRelativePath: String
+                let isReadOnlyPreview: Bool
+                let fromFallback: Bool
+                let item: ApprovalChangedFileItem
+
+                var hasRealGitDiff: Bool {
+                    !isReadOnlyPreview && !item.preview.lines.isEmpty
+                }
+            }
+
+            var mergedOrder: [String] = []
+            var mergedByKey: [String: MergedWaveRecord] = [:]
+            var fallbackGroupByRoot: [String: ApprovalRepoDiffGroup] = [:]
+            var fallbackRootOrder: [String] = []
+
+            if let fallback {
+                for group in fallback.repoGroups {
+                    let canonRoot = FileDiffReader.canonicalizePath(group.repoRoot)
+                    let key = canonRoot.isEmpty ? group.repoRoot : canonRoot
+                    fallbackGroupByRoot[key] = group
+                    fallbackRootOrder.append(key)
+                }
+                for item in fallback.files {
+                    let mappedFull = fallback.fullPathsByDisplayPath[item.relativePath]
+                        ?? item.repoRoot.flatMap { root in
+                            item.repoRelativePath.map {
+                                URL(fileURLWithPath: root, isDirectory: true)
+                                    .appendingPathComponent($0)
+                                    .standardizedFileURL
+                                    .path
+                            }
+                        }
+                        ?? item.relativePath
+                    let physKey = FileDiffReader.canonicalizePath(mappedFull)
+                    let finalKey = physKey.isEmpty ? item.relativePath : physKey
+                    let rawRoot = item.repoRoot ?? fallback.repoRoot
+                    let canonRoot = FileDiffReader.canonicalizePath(rawRoot)
+                    let finalRoot = canonRoot.isEmpty ? rawRoot : canonRoot
+                    let repoRel = item.repoRelativePath ?? item.relativePath
+                    if mergedByKey[finalKey] == nil {
+                        mergedOrder.append(finalKey)
+                    }
+                    mergedByKey[finalKey] = MergedWaveRecord(
+                        physicalKey: finalKey,
+                        physicalPath: mappedFull,
+                        originalPath: mappedFull,
+                        repoRoot: finalRoot,
+                        repoRelativePath: repoRel,
+                        isReadOnlyPreview: false,
+                        fromFallback: true,
+                        item: item
+                    )
+                }
+            }
+
+            for entry in activeEntries {
+                let candidate = MergedWaveRecord(
+                    physicalKey: entry.physicalKey,
+                    physicalPath: entry.physicalPath,
+                    originalPath: entry.originalPath,
+                    repoRoot: entry.repoRoot,
+                    repoRelativePath: entry.repoRelativePath,
+                    isReadOnlyPreview: entry.isReadOnlyPreview,
+                    fromFallback: false,
+                    item: entry.item
+                )
+                if let existing = mergedByKey[entry.physicalKey] {
+                    let existingHasCommittedMeta = existing.item.preview.lines.first?.kind == .meta
+                        && existing.item.preview.lines.first?.text.contains("已提交改动") == true
+                    let candidateHasCommittedMeta = candidate.item.preview.lines.first?.kind == .meta
+                        && candidate.item.preview.lines.first?.text.contains("已提交改动") == true
+                    let replaceWithCandidate: Bool
+                    if !existing.hasRealGitDiff && candidate.hasRealGitDiff {
+                        replaceWithCandidate = true
+                    } else if existing.hasRealGitDiff && candidate.hasRealGitDiff {
+                        let existingHasDelta = existing.item.addedCount > 0 || existing.item.removedCount > 0
+                        let candidateHasDelta = candidate.item.addedCount > 0 || candidate.item.removedCount > 0
+                        if !existingHasDelta && candidateHasDelta {
+                            replaceWithCandidate = true
+                        } else if !existingHasCommittedMeta && candidateHasCommittedMeta {
+                            // 优先保留单文件提交回溯生成的「已提交改动 · <hash> <subject>」友好 meta 头，
+                            // 同时继承 fallback 的仓元数据（repoRoot / isCommitted）。
+                            replaceWithCandidate = true
+                        } else if existing.fromFallback {
+                            // 同一文件都有真实 Git diff 时，优先保留 fallback（-U3 完整提交上下文与仓元数据）。
+                            replaceWithCandidate = false
+                        } else {
+                            replaceWithCandidate = candidate.item.preview.lines.count > existing.item.preview.lines.count
+                        }
+                    } else {
+                        replaceWithCandidate = false
+                    }
+                    if replaceWithCandidate {
+                        let mergedItem = ApprovalChangedFileItem(
+                            relativePath: candidate.item.relativePath,
+                            statusCode: candidate.item.statusCode,
+                            addedCount: candidate.item.addedCount,
+                            removedCount: candidate.item.removedCount,
+                            preview: candidate.item.preview,
+                            repoRoot: candidate.item.repoRoot ?? existing.item.repoRoot,
+                            repoDisplayName: candidate.item.repoDisplayName ?? existing.item.repoDisplayName,
+                            repoRelativePath: candidate.item.repoRelativePath ?? existing.item.repoRelativePath,
+                            isCommitted: candidate.item.isCommitted ?? existing.item.isCommitted
+                        )
+                        mergedByKey[entry.physicalKey] = MergedWaveRecord(
+                            physicalKey: candidate.physicalKey,
+                            physicalPath: candidate.physicalPath,
+                            originalPath: candidate.originalPath,
+                            repoRoot: candidate.repoRoot ?? existing.repoRoot,
+                            repoRelativePath: candidate.repoRelativePath.isEmpty ? existing.repoRelativePath : candidate.repoRelativePath,
+                            isReadOnlyPreview: candidate.isReadOnlyPreview,
+                            fromFallback: existing.fromFallback,
+                            item: mergedItem
+                        )
+                    }
+                } else {
+                    mergedOrder.append(entry.physicalKey)
+                    mergedByKey[entry.physicalKey] = candidate
+                }
+            }
+
+            let mergedRecords = mergedOrder.compactMap { mergedByKey[$0] }
             await self.waitForNotchExpansionSettledIfNeeded()
             guard !Task.isCancelled,
                   self.loadGeneration == capturedGeneration else {
                 return
             }
 
-            if let fallback, !fallback.files.isEmpty {
-                self.session.originalPathByDisplayPath = fallback.fullPathsByDisplayPath
-                let snapshot = ApprovalRepoDiffSnapshot(
-                    repoPath: fallback.repoRoot,
-                    repoDisplayName: Self.meaningfulRepoDisplayName(from: fallback.repoRoot),
-                    scopeLabel: fallback.scopeLabel,
-                    commitSummary: fallback.commitSummary,
-                    files: fallback.files,
-                    emptyReason: nil,
-                    totalFileCount: fallback.files.count,
+            guard !mergedRecords.isEmpty else {
+                self.session.originalPathByDisplayPath = [:]
+                let emptyReason = Self.resolveWaveEmptyReason(
+                    filteredChangeCount: filteredChanges.count,
+                    previewEmptyReasons: loadedEntries.compactMap { $0.item.preview.emptyReason }
+                )
+                self.session.snapshot = ApprovalRepoDiffSnapshot(
+                    repoPath: trimmedCwd,
+                    repoDisplayName: repoDisplayName,
+                    scopeLabel: "本轮代码改动",
+                    commitSummary: nil,
+                    files: [],
+                    emptyReason: emptyReason,
+                    totalFileCount: 0,
                     maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
                 )
-                self.session.snapshot = snapshot
-                self.session.selectedFilePath = Self.resolveSelectedWaveFilePath(
-                    requestedInitialPath: requestedInitialPath,
-                    items: fallback.files,
-                    originalPathByDisplayPath: fallback.fullPathsByDisplayPath
-                )
+                self.session.selectedFilePath = nil
                 self.session.isLoading = false
                 return
             }
 
-            self.session.originalPathByDisplayPath = [:]
-            let emptyReason = Self.resolveWaveEmptyReason(
-                filteredChangeCount: filteredChanges.count,
-                previewEmptyReasons: loadedEntries.compactMap { $0.item.preview.emptyReason }
+            let nonGitGroupKey = "__non_git_preview__"
+            var groupOrder: [String] = []
+            var seenGroupKeys: Set<String> = []
+            for key in fallbackRootOrder where mergedRecords.contains(where: { $0.repoRoot == key }) {
+                if seenGroupKeys.insert(key).inserted {
+                    groupOrder.append(key)
+                }
+            }
+            for rec in mergedRecords {
+                let gKey = rec.repoRoot ?? nonGitGroupKey
+                if seenGroupKeys.insert(gKey).inserted {
+                    groupOrder.append(gKey)
+                }
+            }
+
+            let realRepoRoots = groupOrder.filter { $0 != nonGitGroupKey }
+            let disambiguatedNames = ApprovalGitDiffInspector.disambiguateRepoDisplayNames(for: realRepoRoots)
+            let isMultiRepo = groupOrder.count > 1
+
+            var finalFiles: [ApprovalChangedFileItem] = []
+            finalFiles.reserveCapacity(mergedRecords.count)
+            var originalPathMap: [String: String] = [:]
+            var usedDisplayPaths: Set<String> = []
+
+            for rec in mergedRecords {
+                let groupDisplayName: String
+                if let root = rec.repoRoot {
+                    groupDisplayName = disambiguatedNames[root]
+                        ?? fallbackGroupByRoot[root]?.repoDisplayName
+                        ?? Self.meaningfulRepoDisplayName(from: root)
+                } else {
+                    groupDisplayName = repoDisplayName.isEmpty ? "工作区文件" : repoDisplayName
+                }
+
+                var candidateDisplayPath: String
+                if isMultiRepo {
+                    if rec.repoRoot != nil {
+                        candidateDisplayPath = "\(groupDisplayName)/\(rec.repoRelativePath)"
+                    } else {
+                        candidateDisplayPath = rec.repoRelativePath.hasPrefix("\(groupDisplayName)/")
+                            ? rec.repoRelativePath
+                            : "\(groupDisplayName)/\(rec.repoRelativePath)"
+                    }
+                } else {
+                    candidateDisplayPath = rec.item.relativePath
+                }
+
+                if usedDisplayPaths.contains(candidateDisplayPath) {
+                    candidateDisplayPath = "\(groupDisplayName)/\(rec.repoRelativePath)"
+                }
+                usedDisplayPaths.insert(candidateDisplayPath)
+
+                let adjustedPreview = FileDiffPreview(
+                    relativePath: candidateDisplayPath,
+                    lines: rec.item.preview.lines,
+                    addedCount: rec.item.preview.addedCount,
+                    removedCount: rec.item.preview.removedCount,
+                    isTruncated: rec.item.preview.isTruncated,
+                    isUntracked: rec.item.preview.isUntracked,
+                    emptyReason: rec.item.preview.emptyReason
+                )
+                let finalItem = ApprovalChangedFileItem(
+                    relativePath: candidateDisplayPath,
+                    statusCode: rec.item.statusCode,
+                    addedCount: rec.item.addedCount,
+                    removedCount: rec.item.removedCount,
+                    preview: adjustedPreview,
+                    repoRoot: rec.repoRoot,
+                    repoDisplayName: groupDisplayName,
+                    repoRelativePath: rec.repoRelativePath,
+                    isCommitted: rec.item.isCommitted
+                )
+                finalFiles.append(finalItem)
+                originalPathMap[candidateDisplayPath] = rec.physicalPath.hasPrefix("/")
+                    ? rec.physicalPath
+                    : rec.originalPath
+            }
+
+            let finalRepoGroups: [ApprovalRepoDiffGroup] = groupOrder.map { gKey in
+                let groupFiles = finalFiles.filter { ($0.repoRoot ?? nonGitGroupKey) == gKey }
+                let added = groupFiles.reduce(0) { $0 + $1.addedCount }
+                let deleted = groupFiles.reduce(0) { $0 + $1.removedCount }
+                if gKey == nonGitGroupKey {
+                    return ApprovalRepoDiffGroup(
+                        repoRoot: trimmedCwd,
+                        repoDisplayName: repoDisplayName.isEmpty ? "工作区文件" : repoDisplayName,
+                        scopeLabel: "只读预览",
+                        commitSummary: nil,
+                        pushTargetLabel: nil,
+                        emptyReason: nil,
+                        hiddenNoiseFileCount: 0,
+                        prePushWarning: nil,
+                        totalFileCount: groupFiles.count,
+                        addedLines: added,
+                        deletedLines: deleted
+                    )
+                }
+                let fbGroup = fallbackGroupByRoot[gKey]
+                let displayName = disambiguatedNames[gKey]
+                    ?? fbGroup?.repoDisplayName
+                    ?? Self.meaningfulRepoDisplayName(from: gKey)
+                let hasCommitted = groupFiles.contains(where: { $0.isCommitted == true })
+                let hasUncommitted = groupFiles.contains(where: { $0.isCommitted == false })
+                let groupScope: String = {
+                    if let fbScope = fbGroup?.scopeLabel, !fbScope.isEmpty {
+                        return fbScope
+                    }
+                    if hasCommitted && !hasUncommitted { return "本轮已提交改动" }
+                    if hasCommitted && hasUncommitted { return "已提交与未提交改动" }
+                    return "本轮代码改动"
+                }()
+                return ApprovalRepoDiffGroup(
+                    repoRoot: gKey,
+                    repoDisplayName: displayName,
+                    scopeLabel: groupScope,
+                    commitSummary: fbGroup?.commitSummary,
+                    pushTargetLabel: fbGroup?.pushTargetLabel,
+                    emptyReason: fbGroup?.emptyReason,
+                    hiddenNoiseFileCount: fbGroup?.hiddenNoiseFileCount ?? 0,
+                    prePushWarning: fbGroup?.prePushWarning,
+                    totalFileCount: max(groupFiles.count, fbGroup?.totalFileCount ?? groupFiles.count),
+                    addedLines: added,
+                    deletedLines: deleted
+                )
+            }
+
+            let primaryRepoPath = realRepoRoots.first ?? fallback?.repoRoot ?? trimmedCwd
+            let primaryDisplayName = isMultiRepo
+                ? "\(finalRepoGroups.count) 个仓库"
+                : Self.meaningfulRepoDisplayName(from: primaryRepoPath)
+
+            let scopeLabel: String = {
+                if isMultiRepo {
+                    let anyCommitted = finalFiles.contains(where: { $0.isCommitted == true })
+                    let anyDirty = finalFiles.contains(where: { $0.isCommitted == false })
+                    if anyCommitted && anyDirty {
+                        return "多仓库改动（\(finalRepoGroups.count) 个仓库）"
+                    }
+                    if anyCommitted {
+                        return "本轮多仓库已提交改动"
+                    }
+                    return "多仓库改动"
+                }
+                return fallback?.scopeLabel ?? "本轮代码改动"
+            }()
+
+            let commitLines: [String] = finalRepoGroups.compactMap { group in
+                guard let summary = group.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !summary.isEmpty else {
+                    return nil
+                }
+                return isMultiRepo ? "[\(group.repoDisplayName)] \(summary)" : summary
+            }
+            let mergedCommitSummary: String? = commitLines.isEmpty ? fallback?.commitSummary : commitLines.joined(separator: "\n")
+
+            let omittedCount = loadedEntries.count - activeEntries.count
+            let adjustedTotalFileCount: Int
+            if fallback != nil || finalFiles.count > activeEntries.count {
+                adjustedTotalFileCount = max(finalFiles.count, totalCount)
+            } else if filteredChanges.count > cappedChanges.count {
+                adjustedTotalFileCount = max(finalFiles.count, totalCount - omittedCount)
+            } else {
+                adjustedTotalFileCount = finalFiles.count
+            }
+
+            self.session.originalPathByDisplayPath = originalPathMap
+            let snapshot = ApprovalRepoDiffSnapshot(
+                repoPath: primaryRepoPath,
+                repoDisplayName: primaryDisplayName,
+                scopeLabel: scopeLabel,
+                commitSummary: mergedCommitSummary,
+                files: finalFiles,
+                emptyReason: nil,
+                totalFileCount: adjustedTotalFileCount,
+                maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile,
+                hiddenNoiseFileCount: finalRepoGroups.reduce(0) { $0 + $1.hiddenNoiseFileCount },
+                repoGroups: finalRepoGroups
             )
-            self.session.snapshot = ApprovalRepoDiffSnapshot(
-                repoPath: trimmedCwd,
-                repoDisplayName: repoDisplayName,
-                scopeLabel: "本轮代码改动",
-                commitSummary: nil,
-                files: [],
-                emptyReason: emptyReason,
-                totalFileCount: 0,
-                maxLinesPerFileLimit: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+            self.session.snapshot = snapshot
+            self.session.selectedFilePath = Self.resolveSelectedWaveFilePath(
+                requestedInitialPath: requestedInitialPath,
+                items: finalFiles,
+                originalPathByDisplayPath: originalPathMap
             )
-            self.session.selectedFilePath = nil
             self.session.isLoading = false
         }
     }
@@ -986,7 +1364,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         return items.first?.relativePath
     }
 
-    private static func meaningfulRepoDisplayName(from cwd: String) -> String {
+    nonisolated private static func meaningfulRepoDisplayName(from cwd: String) -> String {
         let components = URL(fileURLWithPath: cwd)
             .standardizedFileURL
             .pathComponents
@@ -1255,8 +1633,8 @@ private struct ApprovalDiffReviewHostView: View {
             if let mode = session.mode {
                 return mode
             }
-            if let request = session.request, let target = session.target {
-                return .approval(request: request, target: target)
+            if let request = session.request, !session.targets.isEmpty {
+                return .approval(request: request, targets: session.targets)
             }
             return nil
         }()
@@ -1369,11 +1747,15 @@ struct ApprovalDiffReviewView: View {
         return nil
     }
 
-    private var approvalTarget: ApprovalGitDiffTarget? {
-        if case .approval(_, let target) = mode {
-            return target
+    private var approvalTargets: [ApprovalGitDiffTarget] {
+        if case .approval(_, let targets) = mode {
+            return targets
         }
-        return nil
+        return []
+    }
+
+    private var approvalTarget: ApprovalGitDiffTarget? {
+        approvalTargets.first
     }
 
     private var isApprovalMode: Bool {
@@ -1466,12 +1848,18 @@ struct ApprovalDiffReviewView: View {
     }
 
     private var sanitizedProjectTitle: String {
+        if let snapshot = session.snapshot, snapshot.isMultiRepo {
+            return "\(snapshot.repoGroups.count) 个仓库"
+        }
+        if isApprovalMode && approvalTargets.count > 1 {
+            return "\(approvalTargets.count) 个仓库"
+        }
         switch mode {
-        case .approval(let request, let target):
+        case .approval(let request, let targets):
             return ApprovalProjectNameSanitizer.resolve(
                 request: request,
                 store: store,
-                repoDisplayName: target.repoDisplayName
+                repoDisplayName: targets.first?.repoDisplayName
             )
         case .waveReview(let title, _, let workspaceCwd, _, _, _, _, _):
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1496,13 +1884,39 @@ struct ApprovalDiffReviewView: View {
         }
     }
 
+    private var multiRepoHeaderTooltip: String? {
+        if let snapshot = session.snapshot, snapshot.isMultiRepo {
+            var lines: [String] = []
+            if case .waveReview(let title, _, _, _, _, _, _, _) = mode {
+                let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    lines.append(trimmed)
+                }
+            }
+            for group in snapshot.repoGroups {
+                lines.append("\(group.repoDisplayName) — \(group.repoRoot)")
+            }
+            return lines.joined(separator: "\n")
+        }
+        if isApprovalMode && approvalTargets.count > 1 {
+            return approvalTargets
+                .map { "\($0.repoDisplayName) — \($0.repoPath)" }
+                .joined(separator: "\n")
+        }
+        return nil
+    }
+
     private var scopeTitle: String {
         if let label = session.snapshot?.scopeLabel, !label.isEmpty {
             return label
         }
         switch mode {
-        case .approval(_, let target):
-            return target.actionKind == .push ? "即将推送的提交改动" : "本次待提交改动"
+        case .approval(_, let targets):
+            if targets.count > 1 {
+                let allPush = targets.allSatisfy { $0.includesPush && !$0.includesWorkingTreeAction }
+                return allPush ? "多仓待推送" : "多仓改动"
+            }
+            return targets.first?.actionKind == .push ? "即将推送的提交改动" : "本次待提交改动"
         case .waveReview:
             return "本轮代码改动"
         case .flightAnchorRollback(_, _, _, let anchorTitle, _, _):
@@ -1513,6 +1927,15 @@ struct ApprovalDiffReviewView: View {
     private var compactScopeTag: String {
         if isFlightAnchorRollbackMode {
             return "回退预览"
+        }
+        if session.snapshot?.isMultiRepo == true || approvalTargets.count > 1 {
+            if scopeTitle.contains("推送") {
+                return "待推送"
+            }
+            if scopeTitle.contains("已提交") && !scopeTitle.contains("改动（") {
+                return "已提交"
+            }
+            return isApprovalMode ? "待提交" : "本轮改动"
         }
         if let target = approvalTarget {
             return target.actionKind == .push ? "待推送" : "待提交"
@@ -1534,8 +1957,8 @@ struct ApprovalDiffReviewView: View {
             return snapPath
         }
         switch mode {
-        case .approval(_, let target):
-            return target.repoPath
+        case .approval(_, let targets):
+            return targets.first?.repoPath ?? ""
         case .waveReview(_, _, let workspaceCwd, _, _, _, _, _):
             return workspaceCwd
         case .flightAnchorRollback(_, let cwd, _, _, _, _):
@@ -1565,16 +1988,13 @@ struct ApprovalDiffReviewView: View {
                 Rectangle()
                     .fill(PulsePalette.hairline)
                     .frame(height: 1)
-            } else {
-                let hasCommitSummary = !(session.snapshot?.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                let hasPushTargetLabel = !(session.snapshot?.pushTargetLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                if isApprovalMode || hasCommitSummary || hasPushTargetLabel {
-                    commandAndCommitStrip
+            } else if session.isCommandExpanded, hasInspectableCommandDrawer {
+                commandInspectorDrawer
+                    .transition(.opacity)
 
-                    Rectangle()
-                        .fill(PulsePalette.hairline)
-                        .frame(height: 1)
-                }
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 1)
             }
 
             if let prePushWarning = session.snapshot?.prePushWarning, !prePushWarning.isEmpty {
@@ -1598,6 +2018,7 @@ struct ApprovalDiffReviewView: View {
         }
         .background(Self.windowBackground)
         .frame(minWidth: 760, minHeight: 480)
+        .focusEffectDisabled()
         .onChange(of: session.composerFocusTrigger) { _, _ in
             isFeedbackFocused = true
         }
@@ -1639,6 +2060,7 @@ struct ApprovalDiffReviewView: View {
                 .foregroundStyle(PulsePalette.primaryText)
                 .lineLimit(1)
                 .truncationMode(.middle)
+                .help(multiRepoHeaderTooltip ?? sanitizedProjectTitle)
 
             scopePill
 
@@ -1657,6 +2079,40 @@ struct ApprovalDiffReviewView: View {
             Spacer(minLength: 8)
 
             HStack(alignment: .center, spacing: 6) {
+                if hasInspectableCommandDrawer {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+                            session.isCommandExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 10, weight: .medium))
+                            Text("命令")
+                                .font(NotchTypography.rowSecondaryStrong)
+                            Image(systemName: session.isCommandExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundStyle(session.isCommandExpanded ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(session.isCommandExpanded ? Color.white.opacity(0.10) : Color.white.opacity(0.055))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(session.isCommandExpanded ? Color.white.opacity(0.18) : Color.white.opacity(0.10), lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .fixedSize()
+                    .help(session.isCommandExpanded ? "收起命令与触发详情" : "展开查看完整待执行命令与触发原因")
+                }
+
                 InteractionSecondaryChromeButton(
                     title: "刷新",
                     systemImage: "arrow.clockwise",
@@ -1685,7 +2141,7 @@ struct ApprovalDiffReviewView: View {
                 }
 
                 InteractionSecondaryChromeButton(
-                    title: "在编辑器打开",
+                    title: "编辑器",
                     systemImage: "arrow.up.forward.square",
                     font: NotchTypography.rowSecondaryStrong,
                     horizontalPadding: 9,
@@ -1696,9 +2152,8 @@ struct ApprovalDiffReviewView: View {
                 .help("在外部编辑器中打开当前选中文件或仓库根目录")
             }
         }
-        .padding(.leading, 14)
-        .padding(.trailing, 14)
-        .padding(.top, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
         .padding(.bottom, 10)
         .background(Self.headerBackground, ignoresSafeAreaEdges: .top)
     }
@@ -1870,128 +2325,140 @@ struct ApprovalDiffReviewView: View {
         .background(PulsePalette.amber.opacity(0.11))
     }
 
-    @ViewBuilder
-    private var commandAndCommitStrip: some View {
+    private var hasInspectableCommandDrawer: Bool {
+        guard isApprovalMode else { return false }
         let rawCommand = (approvalRequest?.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let commitSummary = session.snapshot?.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let pushTargetLabel = session.snapshot?.pushTargetLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return !rawCommand.isEmpty || !resolvedApprovalTriggerSummary.isEmpty
+    }
+
+    private static func formattedInspectableCommandLines(_ rawCommand: String) -> [String] {
+        let normalized = rawCommand.replacingOccurrences(of: "\r\n", with: "\n")
+        if normalized.contains("\n") {
+            return normalized
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
+        }
+        // 将多仓串行命令按引号外的 ` && ` 拆成清晰逐行，避免横向长串被截成不可读的半截路径。
+        var lines: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        let chars = Array(normalized)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if escaped {
+                current.append(ch)
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\" && !inSingle {
+                current.append(ch)
+                escaped = true
+                i += 1
+                continue
+            }
+            if ch == "'" && !inDouble {
+                inSingle.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if !inSingle && !inDouble && ch == "&" && i + 1 < chars.count && chars[i + 1] == "&" {
+                let piece = current.trimmingCharacters(in: .whitespaces)
+                if !piece.isEmpty {
+                    lines.append("\(piece) &&")
+                }
+                current = ""
+                i += 2
+                continue
+            }
+            current.append(ch)
+            i += 1
+        }
+        let tail = current.trimmingCharacters(in: .whitespaces)
+        if !tail.isEmpty {
+            lines.append(tail)
+        }
+        return lines.isEmpty ? [normalized] : lines
+    }
+
+    @ViewBuilder
+    private var commandInspectorDrawer: some View {
+        let rawCommand = (approvalRequest?.command ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let triggerSummary = resolvedApprovalTriggerSummary
+        let commandLines = Self.formattedInspectableCommandLines(rawCommand)
 
-        if !rawCommand.isEmpty || !commitSummary.isEmpty || !pushTargetLabel.isEmpty || !triggerSummary.isEmpty {
-            VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 if !triggerSummary.isEmpty {
-                    HStack(alignment: .center, spacing: 8) {
-                        Text("触发原因")
-                            .font(NotchTypography.microBadge)
-                            .foregroundStyle(PulsePalette.amber)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(PulsePalette.amber.opacity(0.14))
-                            )
-                            .fixedSize()
-
-                        Text(triggerSummary)
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.bodyText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                    Text(triggerSummary)
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    Text("待执行命令")
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 if !rawCommand.isEmpty {
-                    let isLongCommand = rawCommand.count > 96 || rawCommand.contains("\n")
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("待执行命令")
-                            .font(NotchTypography.microBadge)
-                            .foregroundStyle(PulsePalette.metaText)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.white.opacity(0.06))
-                            )
-                            .fixedSize()
-
-                        Text(rawCommand)
-                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                            .foregroundStyle(PulsePalette.bodyText)
-                            .textSelection(.enabled)
-                            .lineLimit(session.isCommandExpanded ? 8 : 1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if isLongCommand {
-                            Button {
-                                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) {
-                                    session.isCommandExpanded.toggle()
-                                }
-                            } label: {
-                                Text(session.isCommandExpanded ? "收起" : "展开完整命令")
-                                    .font(NotchTypography.rowSecondary)
-                                    .foregroundStyle(PulsePalette.sky)
-                            }
-                            .buttonStyle(.plain)
-                            .fixedSize()
+                    InteractionSecondaryChromeButton(
+                        title: didCopyCommand ? "已复制" : "复制命令",
+                        systemImage: didCopyCommand ? "checkmark" : "doc.on.doc",
+                        font: NotchTypography.rowSecondaryStrong,
+                        horizontalPadding: 8,
+                        verticalPadding: 4
+                    ) {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(rawCommand, forType: .string)
+                        didCopyCommand = true
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_400_000_000)
+                            didCopyCommand = false
                         }
                     }
                 }
-
-                if !pushTargetLabel.isEmpty {
-                    HStack(alignment: .center, spacing: 8) {
-                        Text("目标分支")
-                            .font(NotchTypography.microBadge)
-                            .foregroundStyle(PulsePalette.amber)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(PulsePalette.amber.opacity(0.14))
-                            )
-                            .fixedSize()
-
-                        Text("目标 \(pushTargetLabel)")
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(PulsePalette.bodyText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-
-                if !commitSummary.isEmpty {
-                    let firstCommitLine = commitSummary
-                        .split(separator: "\n", omittingEmptySubsequences: true)
-                        .first
-                        .map(String.init) ?? commitSummary
-                    HStack(alignment: .center, spacing: 8) {
-                        Text("包含提交")
-                            .font(NotchTypography.microBadge)
-                            .foregroundStyle(PulsePalette.sky)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(PulsePalette.sky.opacity(0.12))
-                            )
-                            .fixedSize()
-
-                        Text(firstCommitLine)
-                            .font(.system(size: 11, weight: .regular, design: .monospaced))
-                            .foregroundStyle(PulsePalette.secondaryText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .help(commitSummary)
-                }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color.black.opacity(0.24))
+
+            if !rawCommand.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(commandLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 11, weight: .regular, design: .monospaced))
+                            .foregroundStyle(PulsePalette.bodyText)
+                            .textSelection(.enabled)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.black.opacity(0.34))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(PulsePalette.hairline, lineWidth: 0.5)
+                )
+            }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.black.opacity(0.24))
     }
 
     // MARK: - Split Content (File List + Colored Diff)
@@ -2049,19 +2516,14 @@ struct ApprovalDiffReviewView: View {
                             : "\(files.count)"
                     )
                     .font(NotchTypography.microBadgeMono)
+                    .monospacedDigit()
                     .foregroundStyle(PulsePalette.metaText)
-                    .padding(.horizontal, 5.5)
-                    .padding(.vertical, 1.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.07))
-                    )
                 }
 
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
-            .frame(height: 34)
+            .frame(height: 36)
 
             Rectangle()
                 .fill(PulsePalette.hairline)
@@ -2101,11 +2563,125 @@ struct ApprovalDiffReviewView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let snapshot = session.snapshot, snapshot.isMultiRepo {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(snapshot.repoGroups) { group in
+                            let groupFiles = files.filter { file in
+                                if let root = file.repoRoot, !root.isEmpty {
+                                    return FileDiffReader.canonicalizePath(root) == FileDiffReader.canonicalizePath(group.repoRoot)
+                                        || root == group.repoRoot
+                                }
+                                return file.repoDisplayName == group.repoDisplayName
+                            }
+                            let isCollapsed = session.collapsedRepoRoots.contains(group.repoRoot)
+                            let pushBranch = group.pushTargetLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            let repoCommit = group.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            let groupHelpParts = [
+                                "\(group.repoDisplayName) — \(group.repoRoot)",
+                                pushBranch.isEmpty ? nil : "推送至 \(pushBranch)",
+                                repoCommit.isEmpty ? nil : repoCommit,
+                            ].compactMap { $0 }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Button {
+                                    session.toggleRepoCollapsed(group.repoRoot)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundStyle(PulsePalette.metaText)
+                                                .frame(width: 10)
+
+                                            Text(group.repoDisplayName)
+                                                .font(NotchTypography.rowSecondaryStrong)
+                                                .foregroundStyle(PulsePalette.primaryText)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+
+                                            Text("\(groupFiles.count)")
+                                                .font(NotchTypography.microBadgeMono)
+                                                .monospacedDigit()
+                                                .foregroundStyle(PulsePalette.metaText)
+
+                                            Spacer(minLength: 4)
+
+                                            if group.addedLines > 0 || group.deletedLines > 0 {
+                                                HStack(spacing: 4) {
+                                                    if group.addedLines > 0 {
+                                                        Text("+\(group.addedLines)")
+                                                            .foregroundStyle(PulsePalette.emerald)
+                                                    }
+                                                    if group.deletedLines > 0 {
+                                                        Text("-\(group.deletedLines)")
+                                                            .foregroundStyle(PulsePalette.coral)
+                                                    }
+                                                }
+                                                .font(NotchTypography.microBadgeMonoStrong)
+                                                .monospacedDigit()
+                                                .fixedSize()
+                                            }
+                                        }
+
+                                        if !pushBranch.isEmpty {
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "arrow.up.right")
+                                                    .font(.system(size: 8, weight: .semibold))
+                                                    .foregroundStyle(PulsePalette.amber.opacity(0.75))
+                                                Text(pushBranch)
+                                                    .font(.system(size: 10, weight: .regular, design: .monospaced))
+                                                    .foregroundStyle(PulsePalette.metaText)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                            }
+                                            .padding(.leading, 16)
+                                        }
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .focusable(false)
+                                .focusEffectDisabled()
+                                .help(groupHelpParts.joined(separator: "\n"))
+
+                                if !isCollapsed {
+                                    if groupFiles.isEmpty {
+                                        Text(group.emptyReason ?? "暂无可展示改动")
+                                            .font(NotchTypography.microBadge)
+                                            .foregroundStyle(PulsePalette.metaText)
+                                            .lineLimit(2)
+                                            .padding(.horizontal, 16)
+                                            .padding(.vertical, 4)
+                                    } else {
+                                        ForEach(groupFiles) { item in
+                                            let fileFindings = findings(for: item)
+                                            DiffReviewSidebarRow(
+                                                item: item,
+                                                displayPathOverride: item.repoRelativePath ?? item.relativePath,
+                                                isSelected: item.relativePath == session.selectedFile?.relativePath,
+                                                fileFindings: fileFindings,
+                                                onSelect: {
+                                                    session.selectFile(item.relativePath)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
+                }
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(files) { item in
-                            let fileFindings = findings(for: item.relativePath)
+                            let fileFindings = findings(for: item)
                             DiffReviewSidebarRow(
                                 item: item,
                                 isSelected: item.relativePath == session.selectedFile?.relativePath,
@@ -2129,7 +2705,7 @@ struct ApprovalDiffReviewView: View {
 
     @ViewBuilder
     private func hiddenNoiseFooterStrip(count: Int) -> some View {
-        let stagesAll = session.target?.stagesAll == true
+        let stagesAll = session.targets.contains(where: \.stagesAll)
         VStack(spacing: 0) {
             Rectangle()
                 .fill(PulsePalette.hairline)
@@ -2159,6 +2735,15 @@ struct ApprovalDiffReviewView: View {
         }
     }
 
+    private func findings(for item: ApprovalChangedFileItem) -> [SilentRiskFinding] {
+        let primary = findings(for: item.relativePath)
+        if !primary.isEmpty { return primary }
+        if let repoRel = item.repoRelativePath, repoRel != item.relativePath {
+            return findings(for: repoRel)
+        }
+        return []
+    }
+
     private func findings(for relativePath: String) -> [SilentRiskFinding] {
         guard let report = waveSilentRisk, !report.findings.isEmpty else { return [] }
         let normTarget = SilentRiskReviewBucketer.normalizePath(relativePath)
@@ -2185,7 +2770,7 @@ struct ApprovalDiffReviewView: View {
     @ViewBuilder
     private var rightDiffDetailPane: some View {
         if let selectedFile = session.selectedFile {
-            let fileFindings = findings(for: selectedFile.relativePath)
+            let fileFindings = findings(for: selectedFile)
             let riskSeverityByLine: [Int: Bool] = {
                 var map: [Int: Bool] = [:]
                 for finding in fileFindings where !finding.isUnverifiedOnlyCode {
@@ -2205,6 +2790,8 @@ struct ApprovalDiffReviewView: View {
                 Rectangle()
                     .fill(PulsePalette.hairline)
                     .frame(height: 1)
+
+                selectedRepoContextStrip(for: selectedFile)
 
                 if !fileFindings.isEmpty {
                     waveRiskSummaryStrip(findings: fileFindings, file: selectedFile)
@@ -2417,17 +3004,130 @@ struct ApprovalDiffReviewView: View {
         }
     }
 
+    private func selectedRepoContext(for file: ApprovalChangedFileItem) -> (pushTarget: String?, commitSummary: String?) {
+        guard let snapshot = session.snapshot else { return (nil, nil) }
+        if snapshot.isMultiRepo {
+            let matchedGroup = snapshot.repoGroups.first { group in
+                if let root = file.repoRoot, !root.isEmpty {
+                    return FileDiffReader.canonicalizePath(root) == FileDiffReader.canonicalizePath(group.repoRoot)
+                        || root == group.repoRoot
+                }
+                return file.repoDisplayName == group.repoDisplayName
+            }
+            let push = matchedGroup?.pushTargetLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let commit = matchedGroup?.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (
+                (push?.isEmpty == false) ? push : nil,
+                (commit?.isEmpty == false) ? commit : nil
+            )
+        }
+        let push = snapshot.pushTargetLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let commit = snapshot.commitSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (
+            (push?.isEmpty == false) ? push : nil,
+            (commit?.isEmpty == false) ? commit : nil
+        )
+    }
+
+    @ViewBuilder
+    private func selectedRepoContextStrip(for file: ApprovalChangedFileItem) -> some View {
+        let ctx = selectedRepoContext(for: file)
+        if ctx.pushTarget != nil || ctx.commitSummary != nil {
+            let firstCommitLine = ctx.commitSummary?
+                .split(separator: "\n", omittingEmptySubsequences: true)
+                .first
+                .map(String.init)
+            let commitParts: (hash: String?, subject: String)? = firstCommitLine.map { line in
+                if let spaceIdx = line.firstIndex(of: " ") {
+                    let prefix = String(line[..<spaceIdx])
+                    let rest = String(line[line.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespaces)
+                    if prefix.count >= 6 && prefix.count <= 12 && prefix.allSatisfy(\.isHexDigit) && !rest.isEmpty {
+                        return (prefix, rest)
+                    }
+                }
+                return (nil, line)
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    if let pushTarget = ctx.pushTarget {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(PulsePalette.amber.opacity(0.85))
+                            Text(pushTarget)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(PulsePalette.bodyText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if ctx.pushTarget != nil && commitParts != nil {
+                        Text("·")
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.tertiaryText)
+                    }
+
+                    if let commitParts {
+                        HStack(spacing: 6) {
+                            if let hash = commitParts.hash {
+                                Text(hash)
+                                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                                    .foregroundStyle(PulsePalette.metaText)
+                                    .fixedSize()
+                            }
+                            Text(commitParts.subject)
+                                .font(NotchTypography.rowSecondary)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 28)
+                .background(Color.black.opacity(0.18))
+                .help([ctx.pushTarget.map { "推送至 \($0)" }, ctx.commitSummary].compactMap { $0 }.joined(separator: "\n"))
+
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 1)
+            }
+        }
+    }
+
     private func fileDetailHeader(file: ApprovalChangedFileItem) -> some View {
         let maxLinesLimit = session.snapshot?.maxLinesPerFileLimit ?? ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
         let contentLineCount = file.preview.lines.filter { $0.kind != .meta }.count
 
+        let isMultiRepo = session.snapshot?.isMultiRepo == true
+
         return HStack(spacing: 8) {
-            Text(file.relativePath)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(PulsePalette.bodyText)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
+            HStack(spacing: 5) {
+                if isMultiRepo, let repoName = file.repoDisplayName, !repoName.isEmpty {
+                    Text(repoName)
+                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                        .foregroundStyle(PulsePalette.secondaryText)
+                        .lineLimit(1)
+                        .fixedSize()
+
+                    Text("/")
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .foregroundStyle(PulsePalette.tertiaryText)
+                }
+
+                Text(isMultiRepo ? (file.repoRelativePath ?? file.relativePath) : file.relativePath)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
 
             if file.addedCount > 0 || file.removedCount > 0 {
                 HStack(spacing: 4) {
@@ -2480,7 +3180,7 @@ struct ApprovalDiffReviewView: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 34)
+        .frame(height: 36)
         .background(Self.subheaderBackground)
     }
 
@@ -2535,6 +3235,8 @@ struct ApprovalDiffReviewView: View {
                                     .fixedSize()
                             }
                             .buttonStyle(.plain)
+                            .focusable(false)
+                            .focusEffectDisabled()
                             .help("在编辑器中打开第 \(line) 行")
                         } else {
                             Text("L\(line)")
@@ -2721,32 +3423,35 @@ struct ApprovalDiffReviewView: View {
                     isPlanReviewMode: pipeline?.mode == .planReview,
                     isAxDrivenTransport: isAxDrivenTransport
                 )
-                let barText = if let incidental = presentation.incidentalHighRiskHeadline {
-                    "\(presentation.headline) · 附带高危：\(incidental)"
-                } else {
-                    presentation.headline
-                }
-                let dotColor = (presentation.isExplicitPolicyRule
-                    && presentation.incidentalHighRiskHeadline != nil)
-                    ? PulsePalette.amber
-                    : riskColor(for: brief.riskLevel)
+                let hasElevatedRisk = brief.riskLevel == .high || presentation.incidentalHighRiskHeadline != nil
+                if hasElevatedRisk {
+                    let barText = if let incidental = presentation.incidentalHighRiskHeadline {
+                        "\(presentation.headline) · 附带高危：\(incidental)"
+                    } else {
+                        presentation.headline
+                    }
+                    let dotColor = (presentation.isExplicitPolicyRule
+                        && presentation.incidentalHighRiskHeadline != nil)
+                        ? PulsePalette.amber
+                        : riskColor(for: brief.riskLevel)
 
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 6, height: 6)
-                    Text(barText)
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 0)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 6, height: 6)
+                        Text(barText)
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 0)
+                    }
                 }
             }
 
             approvalActionButtons
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(Color.white.opacity(0.025))
     }
@@ -2995,6 +3700,8 @@ struct ApprovalDiffReviewView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .help(suggestion.reason)
     }
 
@@ -3071,9 +3778,25 @@ struct ApprovalDiffReviewView: View {
     }
 
     private func resolveInspectableURL(for file: ApprovalChangedFileItem) -> URL? {
+        if let repoRoot = file.repoRoot, !repoRoot.isEmpty,
+           let repoRel = file.repoRelativePath, !repoRel.isEmpty {
+            let candidate = URL(fileURLWithPath: repoRoot, isDirectory: true)
+                .appendingPathComponent(repoRel)
+                .standardizedFileURL
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            if let resolved = FileDiffReader.resolveInspectableFileURL(
+                cwd: repoRoot,
+                filePath: repoRel
+            )?.url,
+               FileManager.default.fileExists(atPath: resolved.path) {
+                return resolved
+            }
+        }
         if let originalPath = session.originalPathByDisplayPath[file.relativePath],
            let resolved = FileDiffReader.resolveInspectableFileURL(
-               cwd: repoRootPath,
+               cwd: file.repoRoot ?? repoRootPath,
                filePath: originalPath
            )?.url,
            FileManager.default.fileExists(atPath: resolved.path) {
@@ -3191,6 +3914,8 @@ private struct DiffReviewQuickChipButton: View {
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .onHover { hovering in
             if reduceMotion {
                 isHovered = hovering
@@ -3205,6 +3930,7 @@ private struct DiffReviewQuickChipButton: View {
 
 private struct DiffReviewSidebarRow: View {
     let item: ApprovalChangedFileItem
+    var displayPathOverride: String? = nil
     let isSelected: Bool
     let fileFindings: [SilentRiskFinding]
     let onSelect: () -> Void
@@ -3226,9 +3952,10 @@ private struct DiffReviewSidebarRow: View {
     }
 
     var body: some View {
-        let nsPath = item.relativePath as NSString
+        let shownPath = displayPathOverride ?? item.relativePath
+        let nsPath = shownPath as NSString
         let rawFileName = nsPath.lastPathComponent
-        let fileName = rawFileName.isEmpty ? item.relativePath : rawFileName
+        let fileName = rawFileName.isEmpty ? shownPath : rawFileName
         let rawDirName = nsPath.deletingLastPathComponent
         let abbreviatedDir = Self.abbreviateHomeDirectory(rawDirName)
         let showDir = !abbreviatedDir.isEmpty && abbreviatedDir != "." && abbreviatedDir != "/"
@@ -3310,6 +4037,8 @@ private struct DiffReviewSidebarRow: View {
             .contentShape(RoundedRectangle(cornerRadius: 6.5, style: .continuous))
         }
         .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .onHover { hovering in
             if reduceMotion {
                 isHovered = hovering

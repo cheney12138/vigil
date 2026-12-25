@@ -1276,4 +1276,79 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
     expect(results).toEqual([undefined, undefined, undefined, undefined]);
     expect(fake.requests).toHaveLength(0);
   });
+
+  it('normalizes beacon compaction audit fields and validates auto_compact_audit_get params', async () => {
+    const socketPath = await tempSocketPath();
+    const received = {
+      beacons: [] as BeaconEvent[],
+      diagnoses: [] as { sessionId: string; episodeId?: string }[],
+    };
+    const server = await startServer(socketPath, handlersWith([], received));
+
+    const longErr = 'X'.repeat(300);
+    await new Promise<void>((resolve, reject) => {
+      const sock = createConnection(socketPath);
+      let buf = '';
+      const acks: Array<{ requestType?: string; ok?: boolean }> = [];
+      sock.on('error', reject);
+      sock.on('connect', () => {
+        sock.write(
+          `${JSON.stringify({
+            type: 'beacon',
+            event: {
+              kind: 'compact_end',
+              agentType: 'pi',
+              sessionId: 'norm-audit-sess',
+              ts: 1_736_200_000_000,
+              compaction: {
+                triggerSource: 'vigil_auto',
+                outcome: 'failed',
+                timedOut: true,
+                errorMessage: `  ${longErr}  `,
+                circuitState: 'backoff',
+                circuitReason: 'invalid_reason',
+                tokensBefore: 480_000,
+                durationMs: 30_000,
+              },
+            },
+          })}\n`,
+        );
+        sock.write(
+          `${JSON.stringify({
+            type: 'auto_compact_audit_get',
+            windowDays: 0,
+          })}\n`,
+        );
+      });
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx = buf.indexOf('\n');
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line.length > 0) {
+            const msg = JSON.parse(line) as { type?: string; requestType?: string; ok?: boolean };
+            if (msg.type === 'ack') {
+              acks.push(msg);
+              if (acks.length >= 2) {
+                sock.end();
+                expect(acks.find((a) => a.requestType === 'beacon')?.ok).toBe(true);
+                expect(acks.find((a) => a.requestType === 'auto_compact_audit_get')?.ok).toBe(false);
+                resolve();
+              }
+            }
+          }
+          idx = buf.indexOf('\n');
+        }
+      });
+    });
+
+    expect(received.beacons).toHaveLength(1);
+    const comp = received.beacons[0]?.compaction;
+    expect(comp?.timedOut).toBe(true);
+    expect(comp?.errorMessage?.length).toBe(240);
+    expect(comp?.circuitState).toBe('backoff');
+    expect(comp?.circuitReason).toBeUndefined();
+    await server.stop();
+  });
 });

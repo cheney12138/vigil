@@ -179,6 +179,8 @@ final class NotchPanelController {
     private var localMouseMoveMonitor: Any?
     private var hoverExpandTask: Task<Void, Never>?
     private var hoverCollapseTask: Task<Void, Never>?
+    private var deferredKeyWindowReleaseWorkItem: DispatchWorkItem?
+    private var gestureActivityObserverId: UUID?
     /// 手动收起或交互结束后若光标仍在刘海内，需等光标离开一次再允许悬停展开。
     private var suppressHoverExpandUntilExit = false
     /// 展开态下鼠标是否位于灵动岛交互区内（常驻钉住时用于避免劫持背后编辑器的 Tab 键）。
@@ -320,6 +322,7 @@ final class NotchPanelController {
         startScreenObservation()
         startExpansionObservation()
         startHoverObservation()
+        startGestureSuppression()
         installWindowKeyObservers()
         syncFullscreenPollerState()
         syncFullscreenVisibility(force: true, allowDndAnimation: false)
@@ -357,7 +360,10 @@ final class NotchPanelController {
         hoverExpandTask = nil
         hoverCollapseTask?.cancel()
         hoverCollapseTask = nil
+        deferredKeyWindowReleaseWorkItem?.cancel()
+        deferredKeyWindowReleaseWorkItem = nil
         suppressHoverExpandUntilExit = false
+        stopGestureSuppression()
         stopHoverObservation()
         stopExpansionObservation()
         stopScreenObservation()
@@ -854,17 +860,40 @@ final class NotchPanelController {
 
     /// 仅在展开态且存在需要键盘输入的交互请求时允许面板获取 key 焦点；
     /// 其余所有场景禁止抢焦点，若此前曾获取则立刻撤销 `allowsKeyWindow` 与 firstResponder；
-    /// 非收起动画期间立即通过 order cycle 把键盘焦点还给终端/IDE，收起期间则延后到动画落稳后执行。
+    /// 展开态刚提交评论/插话时延后 0.26s 待内容缩高弹簧落稳再归还焦点，收起期间则延后到动画落稳后执行，避免动画第 0 帧闪帧。
     private func syncKeyWindowEligibility(deferOrderCycle: Bool = false) {
         let shouldAllowKey = store.isExpanded
             && (!store.pendingInteractions.isEmpty || store.isInlineInputActive)
         panel.allowsKeyWindow = shouldAllowKey
         let isModalPickerOpen = store.isPresentingModalPicker || NSApp.keyWindow is NSOpenPanel
-        if shouldAllowKey && store.isInlineInputActive && !panel.isKeyWindow && !isModalPickerOpen {
-            panel.makeKey()
-        } else if !shouldAllowKey && panel.isKeyWindow {
+        if shouldAllowKey {
+            deferredKeyWindowReleaseWorkItem?.cancel()
+            deferredKeyWindowReleaseWorkItem = nil
+            if store.isInlineInputActive && !panel.isKeyWindow && !isModalPickerOpen {
+                panel.makeKey()
+            }
+        } else if panel.isKeyWindow {
             panel.makeFirstResponder(nil)
-            guard !deferOrderCycle else { return }
+            if deferOrderCycle {
+                deferredKeyWindowReleaseWorkItem?.cancel()
+                deferredKeyWindowReleaseWorkItem = nil
+                return
+            }
+            if store.isExpanded && !TrackpadGestureSuppressionGuard.isRunningUnderXCTest {
+                deferredKeyWindowReleaseWorkItem?.cancel()
+                let workItem = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.deferredKeyWindowReleaseWorkItem = nil
+                        self.releaseKeyWindowViaOrderCycleIfNeeded()
+                    }
+                }
+                deferredKeyWindowReleaseWorkItem = workItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: workItem)
+                return
+            }
+            deferredKeyWindowReleaseWorkItem?.cancel()
+            deferredKeyWindowReleaseWorkItem = nil
             releaseKeyWindowViaOrderCycleIfNeeded()
         }
     }
@@ -1098,6 +1127,23 @@ final class NotchPanelController {
         }
     }
 
+    private func startGestureSuppression() {
+        guard gestureActivityObserverId == nil else { return }
+        TrackpadGestureSuppressionGuard.shared.startObserving()
+        gestureActivityObserverId = TrackpadGestureSuppressionGuard.shared.addGestureActivityObserver { [weak self] in
+            self?.hoverExpandTask?.cancel()
+            self?.hoverExpandTask = nil
+        }
+    }
+
+    private func stopGestureSuppression() {
+        if let id = gestureActivityObserverId {
+            TrackpadGestureSuppressionGuard.shared.removeGestureActivityObserver(id)
+            gestureActivityObserverId = nil
+            TrackpadGestureSuppressionGuard.shared.stopObserving()
+        }
+    }
+
     private func shouldHoldExpanded() -> Bool {
         if store.isPinned { return true }
         if !store.pendingInteractions.isEmpty { return true }
@@ -1171,7 +1217,9 @@ final class NotchPanelController {
                 }
             }
 
-            guard !suppressHoverExpandUntilExit, NSEvent.pressedMouseButtons == 0 else {
+            guard !suppressHoverExpandUntilExit,
+                  NSEvent.pressedMouseButtons == 0,
+                  !TrackpadGestureSuppressionGuard.shared.isHoverWakeSuppressed() else {
                 hoverExpandTask?.cancel()
                 hoverExpandTask = nil
                 return
@@ -1208,6 +1256,7 @@ final class NotchPanelController {
                           self.store.hoverToExpandEnabled,
                           !self.suppressHoverExpandUntilExit,
                           NSEvent.pressedMouseButtons == 0,
+                          !TrackpadGestureSuppressionGuard.shared.isHoverWakeSuppressed(),
                           isInsideExpandTarget else { return }
                     self.store.setExpandedFromHover()
                 }

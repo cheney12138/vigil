@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import AgentPulseNotch
@@ -484,5 +486,243 @@ final class Phase5HeadlessControlTests: XCTestCase {
         XCTAssertEqual(commentObj["issueId"] as? String, "issue-77")
         XCTAssertEqual(commentObj["cwd"] as? String, cwd)
         XCTAssertEqual(commentObj["content"] as? String, "请保留原有导出函数并补测")
+    }
+
+    // MARK: - 5. session_force_settle Protocol, Store & WaveCard Fallback UI
+
+    func testSessionForceSettleEncoding() throws {
+        let fullObj = try encodeToJsonObject(
+            .sessionForceSettle(
+                requestId: "req-settle-1",
+                cwd: "/Users/dev/headless-repo",
+                sessionId: "sess-42",
+                reason: "user_marked_finished_from_pending_brake"
+            )
+        )
+        XCTAssertEqual(fullObj["type"] as? String, "session_force_settle")
+        XCTAssertEqual(fullObj["requestId"] as? String, "req-settle-1")
+        XCTAssertEqual(fullObj["cwd"] as? String, "/Users/dev/headless-repo")
+        XCTAssertEqual(fullObj["sessionId"] as? String, "sess-42")
+        XCTAssertEqual(fullObj["reason"] as? String, "user_marked_finished_from_pending_brake")
+
+        let minimalObj = try encodeToJsonObject(
+            .sessionForceSettle(
+                requestId: "req-settle-2",
+                cwd: "/Users/dev/headless-repo",
+                sessionId: "   ",
+                reason: nil
+            )
+        )
+        XCTAssertEqual(minimalObj["type"] as? String, "session_force_settle")
+        XCTAssertEqual(minimalObj["requestId"] as? String, "req-settle-2")
+        XCTAssertEqual(minimalObj["cwd"] as? String, "/Users/dev/headless-repo")
+        XCTAssertNil(minimalObj["sessionId"])
+        XCTAssertNil(minimalObj["reason"])
+    }
+
+    func testHeadlessControlResultDecodesForceSettleAction() throws {
+        let okJson = """
+        {
+          "type": "headless_control_result",
+          "requestId": "req-force-ok",
+          "action": "force_settle",
+          "cwd": "/Users/dev/headless-repo",
+          "ok": true,
+          "summary": "已标为已结束",
+          "ts": 1759260030000
+        }
+        """
+        let decodedOk = try JSONDecoder().decode(IpcServerMessage.self, from: Data(okJson.utf8))
+        guard case let .headlessControlResult(okResult) = decodedOk else {
+            return XCTFail("Expected .headlessControlResult")
+        }
+        XCTAssertEqual(okResult.requestId, "req-force-ok")
+        XCTAssertEqual(okResult.action, "force_settle")
+        XCTAssertEqual(okResult.cwd, "/Users/dev/headless-repo")
+        XCTAssertTrue(okResult.ok)
+        XCTAssertEqual(okResult.summary, "已标为已结束")
+        XCTAssertNil(okResult.error)
+
+        let errJson = """
+        {
+          "type": "headless_control_result",
+          "requestId": "req-force-err",
+          "action": "force_settle",
+          "cwd": "/Users/dev/headless-repo",
+          "ok": false,
+          "summary": "收口失败",
+          "error": "未找到目标会话",
+          "ts": 1759260032000
+        }
+        """
+        let decodedErr = try JSONDecoder().decode(IpcServerMessage.self, from: Data(errJson.utf8))
+        guard case let .headlessControlResult(errResult) = decodedErr else {
+            return XCTFail("Expected .headlessControlResult")
+        }
+        XCTAssertEqual(errResult.action, "force_settle")
+        XCTAssertFalse(errResult.ok)
+        XCTAssertEqual(errResult.error, "未找到目标会话")
+    }
+
+    @MainActor
+    func testPulseStoreForceSettleSessionAndResultHandling() throws {
+        let defaults = makeIsolatedDefaults()
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-phase5-settle-\(UUID().uuidString).sock")
+        let recorder = SentRawJsonRecorder()
+        client.onSendRawJsonForTesting = { line in
+            recorder.append(line)
+        }
+
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults
+        )
+
+        let cwd = "/Users/dev/headless-repo"
+        let sessionId = "sess-stuck-1"
+
+        var callbackResults: [Bool] = []
+        store.forceSettleSession(
+            cwd: cwd,
+            sessionId: sessionId,
+            reason: "user_marked_finished_from_pause_confirm",
+            onResult: { ok in callbackResults.append(ok) }
+        )
+
+        XCTAssertTrue(store.isSteeringBusy(cwd: cwd, sessionId: sessionId))
+        XCTAssertTrue(store.headlessControlBusyCwds.contains(cwd))
+
+        let sentObj = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(sentObj["type"] as? String, "session_force_settle")
+        XCTAssertEqual(sentObj["cwd"] as? String, cwd)
+        XCTAssertEqual(sentObj["sessionId"] as? String, sessionId)
+        XCTAssertEqual(sentObj["reason"] as? String, "user_marked_finished_from_pause_confirm")
+        let reqId = try XCTUnwrap(sentObj["requestId"] as? String)
+
+        // Duplicate call while busy is debounced and reports false
+        let countBeforeDup = recorder.snapshot().count
+        var dupCallbackResult: Bool?
+        store.forceSettleSession(cwd: cwd, sessionId: sessionId, onResult: { dupCallbackResult = $0 })
+        XCTAssertEqual(recorder.snapshot().count, countBeforeDup)
+        XCTAssertEqual(dupCallbackResult, false)
+
+        // Success result with empty summary falls back to "已标为已结束"
+        store.handle(
+            .headlessControlResult(
+                HeadlessControlActionResult(
+                    requestId: reqId,
+                    action: "force_settle",
+                    cwd: cwd,
+                    ok: true,
+                    summary: "",
+                    error: nil,
+                    ts: 1_759_260_040_000
+                )
+            )
+        )
+        XCTAssertFalse(store.isSteeringBusy(cwd: cwd, sessionId: sessionId))
+        XCTAssertFalse(store.headlessControlBusyCwds.contains(cwd))
+        XCTAssertEqual(store.toastMessage, "已标为已结束")
+        XCTAssertEqual(callbackResults, [true])
+
+        // Error result clears busy state, invokes callback(false), and displays error toast
+        var failCallbackResult: Bool?
+        store.forceSettleSession(
+            cwd: cwd,
+            sessionId: sessionId,
+            reason: "user_marked_finished_from_pending_brake",
+            onResult: { failCallbackResult = $0 }
+        )
+        let failObj = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        let failReqId = try XCTUnwrap(failObj["requestId"] as? String)
+
+        store.handle(
+            .headlessControlResult(
+                HeadlessControlActionResult(
+                    requestId: failReqId,
+                    action: "force_settle",
+                    cwd: cwd,
+                    ok: false,
+                    summary: "收口失败",
+                    error: "守护进程拒绝",
+                    ts: 1_759_260_045_000
+                )
+            )
+        )
+        XCTAssertFalse(store.isSteeringBusy(cwd: cwd, sessionId: sessionId))
+        XCTAssertEqual(store.toastMessage, "操作失败：守护进程拒绝")
+        XCTAssertEqual(failCallbackResult, false)
+    }
+
+    @MainActor
+    func testWaveCardRendersWithHardBrakePendingSteering() throws {
+        let waveJson = """
+        {
+          "id": "wave-hard-brake-1",
+          "mode": "single_turn",
+          "title": "远端任务疑似卡死",
+          "summary": "等待模型下一次工具调用",
+          "userPrompt": "修复同步状态",
+          "agentTypes": ["codex"],
+          "startedAt": 1759260000000,
+          "isRunning": true,
+          "runningWorkerCount": 1,
+          "totalWorkerCount": 1,
+          "health": "healthy",
+          "evidenceLevel": "static_only",
+          "actionCount": 3,
+          "mutationCount": 1,
+          "verifyPassCount": 0,
+          "verifyFailCount": 0,
+          "touchedFiles": ["src/sync.ts"],
+          "inspectedFiles": [],
+          "primarySessionId": "sess-brake-1",
+          "dominantPhase": "mutating",
+          "microSteps": [],
+          "workers": [],
+          "executionSurface": "headless_orchestrated",
+          "pendingHeadlessSteering": {
+            "id": "steer-brake-1",
+            "mode": "hard_brake",
+            "message": "请立即停止当前方向的改动，先汇报现状",
+            "createdAt": 1759260008000,
+            "sessionId": "sess-brake-1"
+          }
+        }
+        """
+        let wave = try JSONDecoder().decode(WorkWave.self, from: Data(waveJson.utf8))
+        let workspace = WorkspaceSummary(
+            id: "ws-brake",
+            projectName: "Vigil",
+            cwd: "/Users/dev/headless-repo",
+            agentTypes: ["codex"],
+            primarySessionId: "sess-brake-1",
+            isBusy: true,
+            activeWorkerCount: 1,
+            totalSessionCount: 1,
+            health: .healthy,
+            lastActivityAt: 1_759_260_008_000,
+            headline: "远端任务疑似卡死",
+            waves: [wave]
+        )
+
+        let defaults = makeIsolatedDefaults()
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-phase5-render-\(UUID().uuidString).sock")
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults
+        )
+        store.applySnapshot(sessions: [], workspaces: [workspace])
+
+        let card = WaveCard(store: store, wave: wave, isFocusCard: true)
+            .frame(width: 580)
+            .environment(\.colorScheme, .dark)
+        let host = NSHostingView(rootView: card)
+        host.frame = NSRect(x: 0, y: 0, width: 580, height: 320)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 580)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
     }
 }

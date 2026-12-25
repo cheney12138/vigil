@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { resolveExternalTaskOwnership } from '../../domain/external-task.js';
+import { classifyExternalTaskTerminalStatus } from '../../domain/lifecycle-fsm.js';
 import type {
   ExternalTaskContext,
   ExternalTaskNode,
@@ -21,6 +22,7 @@ const ISSUE_ACTIVE_TTL_MS = 90 * 1000;
 const ISSUE_DONE_TTL_MS = 15 * 60 * 1000;
 const NEGATIVE_TTL_MS = 15 * 1000;
 const DEGRADED_CONTEXT_TTL_MS = 10 * 1000;
+const ERROR_LOG_COOLDOWN_MS = 60 * 1000;
 const MAX_PARENT_DEPTH = 4;
 const MAX_TREE_OWNERSHIP_NODES = 20;
 
@@ -44,6 +46,13 @@ export interface MulticaIssueResolverOptions {
   readonly maxConcurrency?: number;
   /** 时钟注入（默认 Date.now）。 */
   readonly now?: () => number;
+  /** 可选低频 CLI 错误/超时诊断回调（按命令前缀 60s 节流，不影响降级返回 undefined）。 */
+  readonly onError?: (info: {
+    readonly args: readonly string[];
+    readonly error: unknown;
+    readonly durationMs: number;
+    readonly isTimeout: boolean;
+  }) => void;
 }
 
 interface MulticaConfigSnapshot {
@@ -125,12 +134,18 @@ function extractAssignee(raw: unknown): string | undefined {
 }
 
 function isCompletedIssue(status?: string, statusCategory?: string): boolean {
-  const cat = statusCategory?.trim().toLowerCase();
-  if (cat === 'completed' || cat === 'canceled' || cat === 'cancelled') {
+  return classifyExternalTaskTerminalStatus(status, statusCategory) !== undefined;
+}
+
+function isCliTimeoutError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+  const errObj = error as { killed?: unknown; code?: unknown; message?: unknown };
+  if (errObj.killed === true || errObj.code === 'ETIMEDOUT') {
     return true;
   }
-  const st = status?.trim().toLowerCase();
-  return st === 'done' || st === 'completed' || st === 'canceled' || st === 'cancelled';
+  return typeof errObj.message === 'string' && /timed?\s*out/iu.test(errObj.message);
 }
 
 function parseIssueObject(raw: unknown): ParsedIssueRecord | undefined {
@@ -619,17 +634,25 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
   private readonly timeoutMs: number;
   private readonly maxConcurrency: number;
   private readonly now: () => number;
+  private readonly onError: MulticaIssueResolverOptions['onError'];
+  private readonly lastErrorLoggedAt = new Map<string, number>();
 
   private configCache: MulticaConfigSnapshot | undefined;
   private workspaceListCache: CacheEntry<Map<string, string> | null> | undefined;
+  private workspaceListLastGood: Map<string, string> | undefined;
   private workspaceListInFlight: Promise<Map<string, string> | null> | undefined;
 
   private authIdentityCache: CacheEntry<AuthIdentity | null> | undefined;
+  private authIdentityLastGood: AuthIdentity | undefined;
   private authIdentityInFlight: Promise<AuthIdentity | null> | undefined;
 
   private readonly workspaceMembersCache = new Map<
     string,
     CacheEntry<Map<string, WorkspaceMemberInfo> | null>
+  >();
+  private readonly workspaceMembersLastGood = new Map<
+    string,
+    Map<string, WorkspaceMemberInfo>
   >();
   private readonly workspaceMembersInFlight = new Map<
     string,
@@ -637,9 +660,11 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
   >();
 
   private readonly issueCache = new Map<string, CacheEntry<ParsedIssueRecord | null>>();
+  private readonly issueLastGood = new Map<string, ParsedIssueRecord>();
   private readonly issueInFlight = new Map<string, Promise<ParsedIssueRecord | null>>();
 
   private readonly treeCache = new Map<string, CacheEntry<readonly ExternalTaskNode[] | null>>();
+  private readonly treeLastGood = new Map<string, readonly ExternalTaskNode[]>();
   private readonly treeInFlight = new Map<string, Promise<readonly ExternalTaskNode[] | null>>();
 
   private readonly contextCache = new Map<string, CacheEntry<ExternalTaskContext | null>>();
@@ -661,6 +686,7 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
         ? Math.floor(options.maxConcurrency)
         : DEFAULT_MAX_CONCURRENCY;
     this.now = options?.now ?? (() => Date.now());
+    this.onError = options?.onError;
   }
 
   canResolve(input: ExternalTaskLookupInput): boolean {
@@ -1040,12 +1066,23 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
       try {
         const stdout = await this.runCli(['workspace', 'list', '--output', 'json']);
         const map = parseWorkspaceListPayload(JSON.parse(stdout) as unknown);
+        if (map.size > 0) {
+          this.workspaceListLastGood = map;
+        }
+        const effective = map.size > 0 ? map : (this.workspaceListLastGood ?? map);
         this.workspaceListCache = {
-          value: map,
+          value: effective,
           expiresAt: this.now() + WORKSPACE_LIST_TTL_MS,
         };
-        return map;
+        return effective;
       } catch {
+        if (this.workspaceListLastGood !== undefined) {
+          this.workspaceListCache = {
+            value: this.workspaceListLastGood,
+            expiresAt: this.now() + DEGRADED_CONTEXT_TTL_MS,
+          };
+          return this.workspaceListLastGood;
+        }
         this.workspaceListCache = {
           value: null,
           expiresAt: this.now() + NEGATIVE_TTL_MS,
@@ -1073,12 +1110,29 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
       try {
         const stdout = await this.runCli(['auth', 'status']);
         const parsed = parseAuthStatusOutput(stdout);
+        if (parsed !== null) {
+          this.authIdentityLastGood = parsed;
+        }
+        const effective = parsed ?? this.authIdentityLastGood ?? null;
         this.authIdentityCache = {
-          value: parsed,
-          expiresAt: this.now() + (parsed === null ? NEGATIVE_TTL_MS : IDENTITY_TTL_MS),
+          value: effective,
+          expiresAt:
+            this.now() +
+            (parsed !== null
+              ? IDENTITY_TTL_MS
+              : effective !== null
+                ? DEGRADED_CONTEXT_TTL_MS
+                : NEGATIVE_TTL_MS),
         };
-        return parsed;
+        return effective;
       } catch {
+        if (this.authIdentityLastGood !== undefined) {
+          this.authIdentityCache = {
+            value: this.authIdentityLastGood,
+            expiresAt: this.now() + DEGRADED_CONTEXT_TTL_MS,
+          };
+          return this.authIdentityLastGood;
+        }
         this.authIdentityCache = {
           value: null,
           expiresAt: this.now() + NEGATIVE_TTL_MS,
@@ -1116,9 +1170,19 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
           'json',
         ]);
         const members = parseWorkspaceMembersPayload(JSON.parse(stdout) as unknown);
-        this.setCached(this.workspaceMembersCache, workspaceId, members, IDENTITY_TTL_MS);
-        return members;
+        if (members.size > 0) {
+          this.workspaceMembersLastGood.set(workspaceId, members);
+        }
+        const effective =
+          members.size > 0 ? members : (this.workspaceMembersLastGood.get(workspaceId) ?? members);
+        this.setCached(this.workspaceMembersCache, workspaceId, effective, IDENTITY_TTL_MS);
+        return effective;
       } catch {
+        const stale = this.workspaceMembersLastGood.get(workspaceId);
+        if (stale !== undefined) {
+          this.setCached(this.workspaceMembersCache, workspaceId, stale, DEGRADED_CONTEXT_TTL_MS);
+          return stale;
+        }
         this.setCached(this.workspaceMembersCache, workspaceId, null, NEGATIVE_TTL_MS);
         return null;
       } finally {
@@ -1154,15 +1218,26 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
         const stdout = await this.runCli(args);
         const parsed = parseIssuePayload(JSON.parse(stdout) as unknown);
         if (parsed === undefined) {
+          const stale = this.issueLastGood.get(key);
+          if (stale !== undefined) {
+            this.setCached(this.issueCache, key, stale, DEGRADED_CONTEXT_TTL_MS);
+            return stale;
+          }
           this.setCached(this.issueCache, key, null, NEGATIVE_TTL_MS);
           return null;
         }
+        this.issueLastGood.set(key, parsed);
         const ttl = isCompletedIssue(parsed.status, parsed.statusCategory)
           ? ISSUE_DONE_TTL_MS
           : ISSUE_ACTIVE_TTL_MS;
         this.setCached(this.issueCache, key, parsed, ttl);
         return parsed;
       } catch {
+        const stale = this.issueLastGood.get(key);
+        if (stale !== undefined) {
+          this.setCached(this.issueCache, key, stale, DEGRADED_CONTEXT_TTL_MS);
+          return stale;
+        }
         this.setCached(this.issueCache, key, null, NEGATIVE_TTL_MS);
         return null;
       } finally {
@@ -1197,12 +1272,21 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
         args.push('--output', 'json');
         const stdout = await this.runCli(args);
         const nodes = parseIssueTreePayload(JSON.parse(stdout) as unknown, rootIssue);
+        if (nodes.length > 0) {
+          this.treeLastGood.set(key, nodes);
+        }
+        const effective = nodes.length > 0 ? nodes : (this.treeLastGood.get(key) ?? nodes);
         const ttl = isCompletedIssue(rootIssue.status, rootIssue.statusCategory)
           ? ISSUE_DONE_TTL_MS
           : ISSUE_ACTIVE_TTL_MS;
-        this.setCached(this.treeCache, key, nodes, ttl);
-        return nodes;
+        this.setCached(this.treeCache, key, effective, ttl);
+        return effective;
       } catch {
+        const stale = this.treeLastGood.get(key);
+        if (stale !== undefined) {
+          this.setCached(this.treeCache, key, stale, DEGRADED_CONTEXT_TTL_MS);
+          return stale;
+        }
         this.setCached(this.treeCache, key, null, NEGATIVE_TTL_MS);
         return null;
       } finally {
@@ -1243,10 +1327,37 @@ export class MulticaIssueResolver implements ExternalTaskResolverPort {
 
   private async runCli(args: readonly string[]): Promise<string> {
     await this.acquireSlot();
+    const startedAt = this.now();
     try {
       return await this.execCli(args, this.timeoutMs);
+    } catch (error: unknown) {
+      this.reportCliError(args, error, Math.max(0, this.now() - startedAt));
+      throw error;
     } finally {
       this.releaseSlot();
+    }
+  }
+
+  private reportCliError(args: readonly string[], error: unknown, durationMs: number): void {
+    if (this.onError === undefined) {
+      return;
+    }
+    const key = args.slice(0, 2).join(' ') || 'cli';
+    const now = this.now();
+    const prev = this.lastErrorLoggedAt.get(key);
+    if (prev !== undefined && now - prev < ERROR_LOG_COOLDOWN_MS) {
+      return;
+    }
+    this.lastErrorLoggedAt.set(key, now);
+    try {
+      this.onError({
+        args,
+        error,
+        durationMs,
+        isTimeout: isCliTimeoutError(error),
+      });
+    } catch {
+      // 诊断回调异常绝不阻断优雅降级
     }
   }
 

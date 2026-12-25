@@ -101,6 +101,8 @@ extension EnvironmentValues {
 
 private struct SettingsWindowVisibilityHost<Content: View>: View {
     let visibilityModel: SettingsWindowVisibilityModel
+    let store: PulseStore
+    @State private var opticalGazeTracker = OpticalEyesGazeTracker()
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -108,6 +110,10 @@ private struct SettingsWindowVisibilityHost<Content: View>: View {
             content()
                 .environment(\.vigilSettingsWindowVisible, visibilityModel.isVisible)
                 .environment(\.vigilDrawerVisible, visibilityModel.isVisible)
+                .environment(\.vigilOpticalEyeEngine, store.opticalEyeRenderEngine)
+                .environment(\.vigilOpticalEyeFallbackArchetype, store.opticalEyeFallbackArchetype)
+                .environment(\.vigilOpticalEyesGazeEnabled, store.opticalEyesGazeEnabled)
+                .environment(\.vigilOpticalEyesGazeTracker, opticalGazeTracker)
         } else {
             VigilSettingsTheme.contentBackground
                 .ignoresSafeArea()
@@ -572,7 +578,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 return false
             }
         }
-        let rootView = SettingsWindowVisibilityHost(visibilityModel: visibilityModel) {
+        let rootView = SettingsWindowVisibilityHost(visibilityModel: visibilityModel, store: store) {
             settingsView
         }
         let hostingController = NSHostingController(rootView: rootView)
