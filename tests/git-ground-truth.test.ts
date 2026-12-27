@@ -314,4 +314,145 @@ describe('GitGroundTruthAdapter · headCommit 与 fileDeltas', () => {
       removedLines: 0,
     });
   });
+
+  it('detached HEAD 返回 branch: undefined 与正确的 headCommit（--abbrev-ref 与 --short 未被合并）', async () => {
+    const repo = await initRepoWithCommit();
+    const expectedHead = git(repo, 'rev-parse', '--short', 'HEAD').trim();
+    git(repo, 'checkout', '-q', '--detach', 'HEAD');
+
+    const truth = await adapter.inspect(repo);
+
+    expect(truth.isGitRepo).toBe(true);
+    expect(truth.branch).toBeUndefined();
+    expect(truth.headCommit).toBe(expectedHead);
+    expect(truth.modifiedFiles).toEqual([]);
+  });
+
+  it('干净仓库（含未跟踪文件但无已跟踪改动）跳过 diff --stat / diff --numstat', async () => {
+    const repo = await initRepoWithCommit();
+    await writeFile(path.join(repo, 'notes.md'), 'hello\nworld\n', 'utf8');
+
+    const shimDir = await makeTempDir('agentpulse-git-shim-');
+    const logPath = path.join(shimDir, 'invocations.jsonl');
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const shimPath = path.join(shimDir, 'git');
+    await writeFile(
+      shimPath,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');
+const res = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: 'inherit' });
+process.exit(res.status ?? 1);
+`,
+      { mode: 0o755 },
+    );
+
+    const prevPath = process.env['PATH'];
+    process.env['PATH'] = `${shimDir}${path.delimiter}${prevPath ?? ''}`;
+    try {
+      const truth = await new GitGroundTruthAdapter().inspect(repo);
+      expect(truth.isGitRepo).toBe(true);
+      expect(truth.modifiedFiles).toEqual([]);
+      expect(truth.untrackedFiles).toEqual(['notes.md']);
+      expect(truth.diffStatSummary).toBeUndefined();
+      expect(truth.fileDeltas).toEqual([
+        { path: 'notes.md', status: 'untracked', addedLines: 2, removedLines: 0 },
+      ]);
+    } finally {
+      if (prevPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = prevPath;
+    }
+
+    const { readFile } = await import('node:fs/promises');
+    const calls = (await readFile(logPath, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as string[]);
+
+    expect(calls).toHaveLength(4);
+    expect(calls[0]).toEqual([
+      'rev-parse',
+      '--is-inside-work-tree',
+      '--show-toplevel',
+      '--git-dir',
+      '--git-common-dir',
+    ]);
+    expect(calls.some((args) => args.includes('--abbrev-ref') && args.includes('HEAD'))).toBe(true);
+    expect(calls.some((args) => args.includes('--short') && args.includes('HEAD'))).toBe(true);
+    expect(calls.some((args) => args.includes('diff'))).toBe(false);
+  });
+
+  it('unborn HEAD 且无任何已跟踪/暂存改动时仍识别为 isGitRepo: true 并跳过 diff', async () => {
+    const repo = await makeTempDir();
+    git(repo, 'init', '-q', '.');
+
+    const truth = await adapter.inspect(repo);
+
+    expect(truth.isGitRepo).toBe(true);
+    expect(truth.headCommit).toBeUndefined();
+    expect(truth.modifiedFiles).toEqual([]);
+    expect(truth.untrackedFiles).toEqual([]);
+    expect(truth.diffStatSummary).toBeUndefined();
+  });
+
+  it('maxConcurrentInspects 信号量严格限制并发 git inspect 数量', async () => {
+    const repos = await Promise.all([
+      initRepoWithCommit(),
+      initRepoWithCommit(),
+      initRepoWithCommit(),
+      initRepoWithCommit(),
+      initRepoWithCommit(),
+    ]);
+
+    const shimDir = await makeTempDir('agentpulse-git-sem-');
+    const activeDir = path.join(shimDir, 'active');
+    const peakFile = path.join(shimDir, 'peak.txt');
+    await mkdir(activeDir, { recursive: true });
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const shimPath = path.join(shimDir, 'git');
+    await writeFile(
+      shimPath,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const args = process.argv.slice(2);
+const isPhase1 = args[0] === 'rev-parse' && args.includes('--is-inside-work-tree');
+const marker = path.join(${JSON.stringify(activeDir)}, process.cwd().split(path.sep).pop() + '-' + process.pid);
+if (isPhase1) {
+  fs.writeFileSync(marker, '1');
+  const count = fs.readdirSync(${JSON.stringify(activeDir)}).length;
+  const prev = fs.existsSync(${JSON.stringify(peakFile)}) ? Number(fs.readFileSync(${JSON.stringify(peakFile)}, 'utf8')) : 0;
+  if (count > prev) fs.writeFileSync(${JSON.stringify(peakFile)}, String(count));
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+}
+try {
+  const res = spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' });
+  process.exitCode = res.status ?? 1;
+} finally {
+  if (isPhase1) {
+    try { fs.unlinkSync(marker); } catch {}
+  }
+}
+`,
+      { mode: 0o755 },
+    );
+
+    const prevPath = process.env['PATH'];
+    process.env['PATH'] = `${shimDir}${path.delimiter}${prevPath ?? ''}`;
+    try {
+      const limited = new GitGroundTruthAdapter({ maxConcurrentInspects: 2 });
+      const results = await Promise.all(repos.map((r) => limited.inspect(r)));
+      expect(results.every((r) => r.isGitRepo)).toBe(true);
+    } finally {
+      if (prevPath === undefined) delete process.env['PATH'];
+      else process.env['PATH'] = prevPath;
+    }
+
+    const { readFile } = await import('node:fs/promises');
+    const peak = Number((await readFile(peakFile, 'utf8')).trim());
+    expect(peak).toBeGreaterThanOrEqual(1);
+    expect(peak).toBeLessThanOrEqual(2);
+  });
 });

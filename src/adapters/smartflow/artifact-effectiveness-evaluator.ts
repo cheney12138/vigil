@@ -494,6 +494,11 @@ export function enrichManagedArtifactsWithEffectiveness(
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(resolvedDbPath, { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000;');
+    } catch {
+      // Ignore PRAGMA errors on read-only handle.
+    }
     const hasAssets = tableExists(db, 'assets');
     const assetCols = hasAssets ? getTableColumns(db, 'assets') : new Set<string>();
     const hasSignals = tableExists(db, 'signals');

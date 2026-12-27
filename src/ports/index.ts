@@ -122,6 +122,7 @@ export interface ProcessProbePort {
     readonly cwd?: string;
     readonly hostPid?: number;
     readonly previousSample?: ProcessProbeSample;
+    readonly nowMs?: number;
   }): Promise<ProcessProbeResult>;
 }
 

@@ -916,6 +916,7 @@ struct DistilledObservabilityView: View {
                 switch next {
                 case .zombie: topFilter = .unused
                 case .mechanical: topFilter = .convertible
+                case .deadRef: topFilter = .unused
                 case .archived: topFilter = .archived
                 case .all: topFilter = .unused
                 }

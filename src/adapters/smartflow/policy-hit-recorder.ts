@@ -83,7 +83,7 @@ export function recordPolicyHitBestEffort(
       return;
     }
     db = new DatabaseSync(resolvedDbPath);
-    db.exec('PRAGMA busy_timeout = 500;');
+    db.exec('PRAGMA busy_timeout = 500; PRAGMA cache_size = -2000;');
     db.exec(POLICY_HITS_DDL);
 
     const hitId =

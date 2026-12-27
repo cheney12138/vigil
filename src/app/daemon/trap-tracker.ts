@@ -186,6 +186,14 @@ export class TrapLookupTracker {
     return this.byCwd;
   }
 
+  prune(activeCwdKeys: ReadonlySet<string>): void {
+    for (const cwdKey of this.byCwd.keys()) {
+      if (!activeCwdKeys.has(cwdKey)) {
+        this.byCwd.delete(cwdKey);
+      }
+    }
+  }
+
   close(): void {
     if (this.closed) {
       return;

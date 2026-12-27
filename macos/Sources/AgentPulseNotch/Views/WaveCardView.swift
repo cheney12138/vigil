@@ -678,11 +678,28 @@ struct WaveCard: View {
         return false
     }
 
+    static func resolvePreferredDeliveryAction(
+        for wave: WorkWave,
+        useExternalRework: Bool
+    ) -> String {
+        if wave.isRunning && wave.canSoftInjectSteering {
+            return "soft_inject"
+        }
+        if wave.preferredDeliveryAction == "soft_inject", wave.isRunning, wave.canSoftInjectSteering {
+            return "soft_inject"
+        }
+        if wave.preferredDeliveryAction == "external_comment" || useExternalRework {
+            return "external_comment"
+        }
+        return "copy"
+    }
+
     static func resolveFollowUpActionLabel(
         receipt: DeliveryReceipt?,
         silentRisk: SilentRiskReport?,
         policyViolations: [PolicyViolationItem]?,
-        useExternalRework: Bool
+        useExternalRework: Bool,
+        useSoftInject: Bool = false
     ) -> String {
         let verifiedPass = receipt?.isVerifiedPass == true
         let hasFailingExit = receipt?.isFailingExit == true
@@ -697,8 +714,10 @@ struct WaveCard: View {
             && !hasSyntaxOrDowngrade
             && !hasBlockingRisk
             && !hasPolicyViolations {
+            if useSoftInject { return "静默补跑验证" }
             return useExternalRework ? "写评论补跑…" : "复制补跑验证"
         }
+        if useSoftInject { return "静默修复" }
         return useExternalRework ? "写评论返工…" : "复制追问"
     }
 
@@ -1796,7 +1815,20 @@ struct WaveCard: View {
                     findings: fileFindings,
                     waveTitle: wave.title
                 ) else { return }
-                if useExternalRework {
+                let actionMode = Self.resolvePreferredDeliveryAction(for: wave, useExternalRework: useExternalRework)
+                if actionMode == "soft_inject" && !sectionWorkspaceCwd.isEmpty {
+                    store.enqueueHeadlessSteering(
+                        cwd: sectionWorkspaceCwd,
+                        sessionId: steeringSessionId,
+                        mode: .softInject,
+                        message: prompt,
+                        onResult: { ok in
+                            if ok {
+                                store.showToast("静默修复已排队，下步自动注入 ✓")
+                            }
+                        }
+                    )
+                } else if useExternalRework {
                     openFollowUpComment(prefill: prompt)
                 } else {
                     store.copyToClipboard(prompt, toast: "代码隐患修复指令已复制 ✓")
@@ -1809,7 +1841,16 @@ struct WaveCard: View {
                     )
                 }
             },
-            riskFixButtonLabel: useExternalRework ? "写评论修隐患…" : "复制修复指令",
+            riskFixButtonLabel: Self.resolvePreferredDeliveryAction(for: wave, useExternalRework: useExternalRework) == "soft_inject"
+                ? "静默修复"
+                : (useExternalRework ? "写评论修隐患…" : "复制修复指令"),
+            onPersistRiskAsRule: { finding in
+                let draft = IncidentRuleDraftBuilder.fromSilentRiskFinding(
+                    finding,
+                    cwd: sectionWorkspaceCwd.isEmpty ? nil : sectionWorkspaceCwd
+                )
+                store.openCodeRuleDraftInSettings(draft)
+            },
             onOpenFileDiff: { path in
                 let waveCommands = Self.extractCommandTexts(from: wave)
                 let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
@@ -2110,8 +2151,15 @@ struct WaveCard: View {
                 }
                 return baseFix
             }()
+            let useSoftInjectAction = Self.resolvePreferredDeliveryAction(
+                for: wave,
+                useExternalRework: useExternalRework
+            ) == "soft_inject"
             let mergedRiskFixLabel: String? = {
                 guard riskFixPrompt != nil else { return nil }
+                if useSoftInjectAction {
+                    return "静默修复"
+                }
                 if useExternalRework {
                     return "写评论修隐患…"
                 }
@@ -2122,15 +2170,17 @@ struct WaveCard: View {
                 receipt: activeDeliveryReceipt,
                 silentRisk: wave.silentRisk,
                 policyViolations: wave.policyViolations,
-                useExternalRework: useExternalRework
+                useExternalRework: useExternalRework,
+                useSoftInject: useSoftInjectAction
             )
             let followUpLabel: String = {
                 if !hasActionableFollowUp && incompletePlan != nil {
+                    if useSoftInjectAction { return "静默追问" }
                     return useExternalRework ? "写评论追问…" : "复制追问"
                 }
                 return baseFollowUpLabel
             }()
-            let isPureVerifyFollowUp = followUpLabel == "写评论补跑…" || followUpLabel == "复制补跑验证"
+            let isPureVerifyFollowUp = followUpLabel == "写评论补跑…" || followUpLabel == "复制补跑验证" || followUpLabel == "静默补跑验证"
             let hasMutationsOrNeedsHandoff = !changes.isEmpty
                 || (activeDeliveryReceipt?.mutatedSourceFiles ?? 0) > 0
                 || (activeDeliveryReceipt?.mutatedNonCodeFiles ?? 0) > 0
@@ -2203,7 +2253,19 @@ struct WaveCard: View {
                     )
                 } : nil,
                 onCopyFollowUp: { prompt in
-                    if useExternalRework {
+                    if useSoftInjectAction && !workspaceCwd.isEmpty {
+                        store.enqueueHeadlessSteering(
+                            cwd: workspaceCwd,
+                            sessionId: steeringSessionId,
+                            mode: .softInject,
+                            message: prompt,
+                            onResult: { ok in
+                                if ok {
+                                    store.showToast("已排队待下步自动注入 ✓")
+                                }
+                            }
+                        )
+                    } else if useExternalRework {
                         openFollowUpComment(prefill: prompt)
                     } else {
                         let toast = isPureVerifyFollowUp ? "补跑验证指令已复制 ✓" : "追问指令已复制 ✓"
@@ -5395,6 +5457,41 @@ struct WaveCard: View {
                 .opacity((workspaceCwd.isEmpty || isBusy) ? 0.5 : 1.0)
                 .help("若远端任务其实已经结束但本地仍在空转，直接收口本地状态")
 
+                if statusKind == .stalled {
+                    Button {
+                        guard !workspaceCwd.isEmpty, !isBusy else { return }
+                        store.enqueueHeadlessSteering(
+                            cwd: workspaceCwd,
+                            sessionId: resolvedSessionId,
+                            mode: .hardBrake,
+                            message: "检测到卡死，已发送温和终止信号并请求立即暂停汇报现状",
+                            terminateStalledProcess: true,
+                            onResult: { ok in
+                                guard ok else { return }
+                                isConfirmingHardBrake = false
+                                isSteeringMenuExpanded = false
+                            }
+                        )
+                    } label: {
+                        Text("急停并结束卡死进程")
+                            .font(NotchTypography.microBadge)
+                            .lineLimit(1)
+                            .foregroundStyle(PulsePalette.coral)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(PulsePalette.coral.opacity(0.14))
+                            )
+                            .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(workspaceCwd.isEmpty || isBusy)
+                    .help("向确认卡死的子进程发送 SIGTERM（绝不 SIGKILL），同时排队急停指令")
+                }
+
                 Button {
                     guard !workspaceCwd.isEmpty, !isBusy else { return }
                     store.enqueueHeadlessSteering(
@@ -5892,6 +5989,41 @@ struct WaveCard: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
+
+                if statusKind == .stalled {
+                    Button {
+                        guard !workspaceCwd.isEmpty, !isBusy else { return }
+                        store.enqueueHeadlessSteering(
+                            cwd: workspaceCwd,
+                            sessionId: resolvedSessionId,
+                            mode: .hardBrake,
+                            message: "检测到卡死，已发送温和终止信号并请求立即暂停汇报现状",
+                            terminateStalledProcess: true,
+                            onResult: { ok in
+                                guard ok else { return }
+                                isConfirmingHardBrake = false
+                                isSteeringMenuExpanded = false
+                            }
+                        )
+                    } label: {
+                        Text("急停并结束卡死进程")
+                            .font(NotchTypography.microBadge)
+                            .lineLimit(1)
+                            .foregroundStyle(PulsePalette.coral)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(PulsePalette.coral.opacity(0.14))
+                            )
+                            .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .disabled(workspaceCwd.isEmpty || isBusy)
+                    .help("向确认卡死的子进程发送 SIGTERM（绝不 SIGKILL），同时排队急停指令")
+                }
 
                 Button {
                     guard !workspaceCwd.isEmpty, !isBusy else { return }

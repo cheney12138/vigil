@@ -1111,7 +1111,7 @@ final class ProtocolDecodingTests: XCTestCase {
     func testNotchGeometryShadowMarginIsLightweight() {
         // 展开态阴影呼吸区收到 18pt：干净克制的贴身影，不再留巨大厚黑边。
         XCTAssertEqual(NotchGeometry.shadowMargin, 18)
-        XCTAssertEqual(NotchGeometry.collapsedEarWidth, 72)
+        XCTAssertEqual(NotchGeometry.collapsedEarWidth, 88)
         XCTAssertEqual(NotchGeometry.minimumCollapsedWidth, 68)
         XCTAssertEqual(NotchGeometry.completionPeekShelfHeight, 48)
         XCTAssertEqual(NotchGeometry.completionPeekMinWidth, 388)

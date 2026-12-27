@@ -33,7 +33,14 @@ const BACKOFF_STEP_1_MS = 3_000;
 const BACKOFF_STEP_2_MS = 10_000;
 const DEFAULT_MAX_ACTIVE_FILES = 16;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
+const EVICTION_QUIET_MS = 60_000;
+const DISCOVERY_THROTTLE_MAX_MS = 4_000;
 const MAX_WALK_DEPTH = 3;
+const MAX_SEEN_ENTRY_IDS = 4096;
+const MAX_CALL_INDEX_SIZE = 1024;
+const DEFAULT_MAX_FULL_REPLAY_BYTES = 4 * 1024 * 1024;
+const DEFAULT_TAIL_WINDOW_BYTES = 2 * 1024 * 1024;
+const HEADER_SNIFF_BYTES = 16 * 1024;
 const NEWLINE = 0x0a;
 
 export interface PiLiveTailerOptions {
@@ -54,6 +61,10 @@ export interface PiLiveTailerOptions {
   readonly normalizeErrorFingerprint?: (text: string) => string;
   /** 可选：自定义 Pi `models.json` 路径，默认 `~/.pi/agent/models.json`。 */
   readonly modelsJsonPath?: string;
+  /** 单文件超过该字节上限时改为「首行头 + 尾窗」回放，避免数十 MB 历史日志撑爆堆内存（默认 4 MB）。 */
+  readonly maxFullReplayBytes?: number;
+  /** 触发尾窗回放时只读取文件末尾的字节数（默认 2 MB）。 */
+  readonly tailWindowBytes?: number;
 }
 
 // ============================================================================
@@ -207,9 +218,29 @@ function withKnownTool(fact: FactEvent, tool: string): FactEvent {
   return fact.kind === 'action_finished' ? { ...fact, tool } : fact;
 }
 
+function addSeenEntryId(seen: Set<string>, id: string): void {
+  if (seen.has(id)) return;
+  seen.add(id);
+  if (seen.size > MAX_SEEN_ENTRY_IDS) {
+    const oldest = seen.values().next().value;
+    if (oldest !== undefined) seen.delete(oldest);
+  }
+}
+
+function setCallIndexEntry(index: Map<string, string>, callId: string, tool: string): void {
+  if (index.has(callId)) {
+    index.delete(callId);
+  }
+  index.set(callId, tool);
+  if (index.size > MAX_CALL_INDEX_SIZE) {
+    const oldest = index.keys().next().value;
+    if (oldest !== undefined) index.delete(oldest);
+  }
+}
+
 function updateCallIndex(index: Map<string, string>, facts: readonly FactEvent[]): void {
   for (const fact of facts) {
-    if (fact.kind === 'action_started') index.set(fact.callId, fact.tool);
+    if (fact.kind === 'action_started') setCallIndexEntry(index, fact.callId, fact.tool);
     else if (fact.kind === 'action_finished') index.delete(fact.callId);
   }
 }
@@ -262,9 +293,12 @@ export class PiLiveTailer implements LiveIngestionPort {
   private readonly maxActiveFiles: number;
   private readonly activeWindowMs: number;
   private readonly modelsJsonPath: string;
+  private readonly maxFullReplayBytes: number;
+  private readonly tailWindowBytes: number;
   private readonly parserOptions: PiParserOptions;
 
   private readonly tracked = new Map<string, FileCursor>();
+  private readonly explicitlyWatched = new Set<string>();
   private readonly pendingWatch = new Set<string>();
 
   private modelsJsonMtimeMs: number | null = null;
@@ -274,6 +308,7 @@ export class PiLiveTailer implements LiveIngestionPort {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private currentScheduledDelayMs = 0;
   private lastActivityAtMs = 0;
+  private lastDiscoveryAtMs = 0;
   private pendingWake = false;
   private ticking = false;
   private running = false;
@@ -312,6 +347,19 @@ export class PiLiveTailer implements LiveIngestionPort {
       options?.modelsJsonPath !== undefined && options.modelsJsonPath.trim().length > 0
         ? path.resolve(options.modelsJsonPath)
         : path.join(os.homedir(), '.pi', 'agent', 'models.json');
+    this.maxFullReplayBytes =
+      options?.maxFullReplayBytes !== undefined &&
+      Number.isFinite(options.maxFullReplayBytes) &&
+      options.maxFullReplayBytes > 0
+        ? Math.floor(options.maxFullReplayBytes)
+        : DEFAULT_MAX_FULL_REPLAY_BYTES;
+    const rawTailWindow =
+      options?.tailWindowBytes !== undefined &&
+      Number.isFinite(options.tailWindowBytes) &&
+      options.tailWindowBytes > 0
+        ? Math.floor(options.tailWindowBytes)
+        : DEFAULT_TAIL_WINDOW_BYTES;
+    this.tailWindowBytes = Math.min(rawTailWindow, this.maxFullReplayBytes);
     this.parserOptions = {
       ...(options?.classifyAction !== undefined ? { classifyAction: options.classifyAction } : {}),
       ...(options?.normalizeErrorFingerprint !== undefined
@@ -392,6 +440,7 @@ export class PiLiveTailer implements LiveIngestionPort {
     this.onBatch = onBatch;
     this.running = true;
     this.lastActivityAtMs = this.now();
+    this.lastDiscoveryAtMs = 0;
     this.pendingWake = false;
 
     await this.refreshModelContextWindows();
@@ -414,13 +463,16 @@ export class PiLiveTailer implements LiveIngestionPort {
     this.onBatch = undefined;
     this.ticking = false;
     this.tracked.clear();
+    this.explicitlyWatched.clear();
     this.pendingWatch.clear();
     this.modelsJsonMtimeMs = null;
     this.modelContextWindows = emptyPiModelContextWindowIndex();
+    this.lastDiscoveryAtMs = 0;
   }
 
   wake(): void {
     this.recordActivity();
+    this.lastDiscoveryAtMs = 0;
     if (!this.running) return;
     if (this.ticking) {
       this.pendingWake = true;
@@ -436,6 +488,7 @@ export class PiLiveTailer implements LiveIngestionPort {
   async watchFile(filePath: string): Promise<void> {
     const resolved = path.resolve(filePath);
     this.recordActivity();
+    this.explicitlyWatched.add(resolved);
     if (!this.running) {
       this.pendingWatch.add(resolved);
       return;
@@ -516,7 +569,16 @@ export class PiLiveTailer implements LiveIngestionPort {
         await this.refresh(cursor);
       }
       if (!this.running) return;
-      await this.discoverNewFiles();
+      const now = this.now();
+      const discoveryIntervalMs = Math.min(DISCOVERY_THROTTLE_MAX_MS, this.pollIntervalMs * 5);
+      if (
+        this.tracked.size === 0 ||
+        this.lastDiscoveryAtMs === 0 ||
+        now < this.lastDiscoveryAtMs ||
+        now - this.lastDiscoveryAtMs >= discoveryIntervalMs
+      ) {
+        await this.discoverNewFiles();
+      }
     } finally {
       this.ticking = false;
     }
@@ -529,10 +591,11 @@ export class PiLiveTailer implements LiveIngestionPort {
     } catch {
       // 文件被删除 / 不可读：优雅退出跟踪，不崩溃。
       this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
       return;
     }
 
-    if (cursor.lastMtimeMs < 0) {
+    if (cursor.lastMtimeMs < 0 || cursor.lastSize < 0) {
       cursor.lastMtimeMs = info.mtimeMs;
       cursor.lastSize = info.size;
     } else if (info.mtimeMs !== cursor.lastMtimeMs || info.size !== cursor.lastSize) {
@@ -554,7 +617,9 @@ export class PiLiveTailer implements LiveIngestionPort {
   // 文件发现
   // --------------------------------------------------------------------------
 
-  private async scanActiveFiles(now: number): Promise<readonly string[]> {
+  private async scanActiveFiles(
+    now: number,
+  ): Promise<readonly { readonly filePath: string; readonly modifiedAt: number }[]> {
     const threshold = now - this.activeWindowMs;
     const found: { filePath: string; modifiedAt: number }[] = [];
 
@@ -587,65 +652,164 @@ export class PiLiveTailer implements LiveIngestionPort {
       await walk(root, 0);
     }
     found.sort((left, right) => right.modifiedAt - left.modifiedAt);
-    return found.map((candidate) => candidate.filePath);
+    return found;
   }
 
   private async discoverNewFiles(): Promise<void> {
-    const candidates = await this.scanActiveFiles(this.now());
-    for (const filePath of candidates) {
+    const now = this.now();
+    this.lastDiscoveryAtMs = now;
+    const candidates = await this.scanActiveFiles(now);
+    const topCandidatePaths = new Set(
+      candidates.slice(0, this.maxActiveFiles).map((item) => path.resolve(item.filePath)),
+    );
+
+    for (const [trackedPath, cursor] of [...this.tracked.entries()]) {
+      if (
+        cursor.lastMtimeMs > 0 &&
+        now - cursor.lastMtimeMs > this.activeWindowMs &&
+        !topCandidatePaths.has(trackedPath)
+      ) {
+        this.tracked.delete(trackedPath);
+        this.explicitlyWatched.delete(trackedPath);
+      }
+    }
+
+    for (const candidate of candidates) {
       if (!this.running) return;
-      if (this.tracked.has(filePath)) continue;
-      if (this.tracked.size >= this.maxActiveFiles) return;
+      const resolved = path.resolve(candidate.filePath);
+      if (this.tracked.has(resolved)) continue;
+      if (this.tracked.size >= this.maxActiveFiles) {
+        let victimPath: string | undefined;
+        let victimMtime = Number.POSITIVE_INFINITY;
+        for (const [trackedPath, cursor] of this.tracked) {
+          if (this.explicitlyWatched.has(trackedPath)) continue;
+          if (
+            cursor.lastMtimeMs > 0 &&
+            now - cursor.lastMtimeMs >= EVICTION_QUIET_MS &&
+            cursor.lastMtimeMs < candidate.modifiedAt &&
+            cursor.lastMtimeMs < victimMtime
+          ) {
+            victimMtime = cursor.lastMtimeMs;
+            victimPath = trackedPath;
+          }
+        }
+        if (victimPath === undefined) continue;
+        this.tracked.delete(victimPath);
+      }
       this.recordActivity();
-      const cursor = createCursor(filePath);
-      this.tracked.set(filePath, cursor);
+      const cursor = createCursor(resolved);
+      this.tracked.set(resolved, cursor);
       await this.replayFull(cursor);
+      if (this.tracked.get(resolved) === cursor && cursor.lastMtimeMs < 0) {
+        cursor.lastMtimeMs = candidate.modifiedAt;
+      }
     }
   }
 
   private async loadExplicitFiles(paths: Iterable<string>): Promise<void> {
     for (const filePath of paths) {
       if (!this.running) return;
-      if (this.tracked.has(filePath)) continue;
-      const cursor = createCursor(filePath);
-      this.tracked.set(filePath, cursor);
+      const resolved = path.resolve(filePath);
+      this.explicitlyWatched.add(resolved);
+      if (this.tracked.has(resolved)) continue;
+      const cursor = createCursor(resolved);
+      this.tracked.set(resolved, cursor);
       await this.replayFull(cursor);
+    }
+  }
+
+  /** 读取超大 Pi JSONL 的头部前 16 KB，提取 session 元数据头行（绝不读整文件）。 */
+  private async readHeaderLine(filePath: string): Promise<string | undefined> {
+    let handle;
+    try {
+      handle = await open(filePath, 'r');
+      const buf = Buffer.allocUnsafe(HEADER_SNIFF_BYTES);
+      const { bytesRead } = await handle.read(buf, 0, HEADER_SNIFF_BYTES, 0);
+      if (bytesRead <= 0) return undefined;
+      const text = buf.subarray(0, bytesRead).toString('utf8');
+      for (const rawLine of text.split('\n')) {
+        const trimmed = rawLine.trim();
+        if (trimmed.length === 0) continue;
+        const obj = tryParseObject(trimmed);
+        if (obj && asString(obj['type']) === 'session') {
+          return trimmed;
+        }
+        // 首行就是普通条目说明文件无 session 头，不必再扫。
+        break;
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (handle !== undefined) {
+        await handle.close().catch(() => undefined);
+      }
     }
   }
 
   // --------------------------------------------------------------------------
   // 全量重放（首开 / 截断 / 分支回跳）：reset = true
+  // 超大文件（> maxFullReplayBytes）自动切换「首行头 + 尾窗」回放，避免数十 MB 日志撑爆堆内存。
   // --------------------------------------------------------------------------
 
   private async replayFull(cursor: FileCursor): Promise<void> {
+    let fileSize = 0;
+    try {
+      fileSize = (await stat(cursor.filePath)).size;
+    } catch {
+      this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
+      return;
+    }
+
+    const useTailWindow = fileSize > this.maxFullReplayBytes;
+    const startOffset = useTailWindow ? Math.max(0, fileSize - this.tailWindowBytes) : 0;
+    const headerLine = useTailWindow ? await this.readHeaderLine(cursor.filePath) : undefined;
+
     const lines: string[] = [];
+    if (headerLine !== undefined) {
+      lines.push(headerLine);
+    }
     const seenIds = new Set<string>();
     let lastEntryId: string | null = null;
+    let droppedLeadingPartialLine = false;
 
     let readResult;
     try {
-      readResult = await readFileLinesChunked(cursor.filePath, (line) => {
-        lines.push(line);
-        const trimmed = line.trim();
-        if (trimmed.length === 0) return;
-        const obj = tryParseObject(trimmed);
-        if (!obj) return;
-        const type = asString(obj['type']);
-        if (type === undefined || type === 'session') return;
-        const id = asString(obj['id']);
-        if (id === undefined || id.length === 0) return;
-        seenIds.add(id);
-        lastEntryId = id;
-      });
+      readResult = await readFileLinesChunked(
+        cursor.filePath,
+        (line) => {
+          // 尾窗起点可能落在某行中间：丢弃首条截断半行以对齐完整 JSONL 边界。
+          if (startOffset > 0 && !droppedLeadingPartialLine) {
+            droppedLeadingPartialLine = true;
+            return;
+          }
+          // 用拷贝脱离 256 KB 分块母串，防止 V8 SlicedString 钉死整块缓冲。
+          const detached = line.length > 0 ? Buffer.from(line, 'utf8').toString('utf8') : '';
+          lines.push(detached);
+          const trimmed = detached.trim();
+          if (trimmed.length === 0) return;
+          const obj = tryParseObject(trimmed);
+          if (!obj) return;
+          const type = asString(obj['type']);
+          if (type === undefined || type === 'session') return;
+          const id = asString(obj['id']);
+          if (id === undefined || id.length === 0) return;
+          addSeenEntryId(seenIds, id);
+          lastEntryId = id;
+        },
+        startOffset > 0 ? { startOffset } : undefined,
+      );
     } catch {
       this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
       return;
     }
 
     cursor.byteOffset = readResult.nextOffset;
     cursor.remainder = readResult.remainderBytes;
 
-    if (readResult.nextOffset === 0) {
+    if (readResult.bytesRead === 0 || (startOffset === 0 && readResult.nextOffset === 0)) {
       // 还没有任何完整行（刚创建 / 首行仍在写入）：等下一次追加。
       cursor.ready = false;
       return;
@@ -668,7 +832,10 @@ export class PiLiveTailer implements LiveIngestionPort {
     cursor.previousFactId = parsed.events.at(-1)?.id ?? null;
     cursor.lastTs = parsed.events.at(-1)?.ts ?? cursor.lastTs;
 
-    this.emit(parsed.events, parsed.warnings, true, cursor);
+    const warnings = useTailWindow
+      ? parsed.warnings.filter((warning) => !isTreeNoise(warning))
+      : parsed.warnings;
+    this.emit(parsed.events, warnings, true, cursor);
   }
 
   // --------------------------------------------------------------------------
@@ -681,6 +848,7 @@ export class PiLiveTailer implements LiveIngestionPort {
       size = (await stat(cursor.filePath)).size;
     } catch {
       this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
       return;
     }
     const consumedEnd = cursor.byteOffset + cursor.remainder.length;
@@ -756,7 +924,7 @@ export class PiLiveTailer implements LiveIngestionPort {
           expectedParent = id;
           continue;
         }
-        cursor.seenEntryIds.add(id);
+        addSeenEntryId(cursor.seenEntryIds, id);
         cursor.lastEntryId = id;
         expectedParent = id;
       }

@@ -28,6 +28,56 @@ export interface GuardConfigOptions {
 export const DANGEROUS_COMMAND_GUARD_ENV = 'VIGIL_DANGEROUS_COMMAND_GUARD';
 export const DANGEROUS_COMMAND_RULE_LABEL = '内置高危命令门禁';
 export const DANGEROUS_COMMAND_REASON = '高危命令安全确认';
+export const GIT_PUSH_RELEASE_RULE_LABEL = '内置推送与发版门禁';
+
+export interface GitPushOrReleaseMatch {
+  readonly kind: 'merge_master' | 'git_push' | 'release_deploy';
+  readonly reason: string;
+}
+
+const MERGE_MASTER_PATTERNS: readonly RegExp[] = [
+  /\bgit(?:\s+-C\s+\S+)?\s+push\b[^\n]*\s+(?!\+?(?:refs\/heads\/)?(?:master|main):)\+?[^\s:]+:(?:refs\/heads\/|origin\/)?(?:master|main)(?:\s|[;&|]|$)/,
+  /\bgit(?:\s+-C\s+\S+)?\s+merge\s+(?:-[msSX]\s+(?:"[^"]*"|'[^']*'|[^"'\s]\S*)\s+|-(?:(?![msSX]\s)[a-zA-Z]|-[a-zA-Z0-9-]+)(?:=[^\s]+)?\s+)*(?!--(?:abort|continue|quit)\b)(?!(?:(?:origin|upstream)\/)?(?:master|main)(?:\s|[;&|]|$))(?!-)(?:[^\s;&|]+)/,
+  /\b(?:gh\s+pr|glab\s+mr)\s+merge\b/,
+];
+
+const GIT_PUSH_PATTERN = /\bgit(?:\s+-C\s+\S+)?\s+push\b/;
+
+const RELEASE_DEPLOY_PATTERN =
+  /\b(?:npm\s+publish|pnpm\s+publish|yarn\s+publish|mcak\s+release|vercel\s+--prod|kubectl\s+(?:apply|delete)\b|terraform\s+(?:apply|destroy)\b)/;
+
+/**
+ * 判断一条终端命令是否属于内置推送与发版门禁范围（非主干合入 master / PR 合并、远端 git push、发版或线上变更）。
+ * 纯函数、零 I/O：供 AGY / Claude / WorkBuddy / DSH / Codex 等 Hook 共用。
+ */
+export function matchGitPushOrReleaseCommand(
+  command: string,
+): GitPushOrReleaseMatch | undefined {
+  if (typeof command !== 'string') return undefined;
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return undefined;
+  const scanSurface = buildCommandGuardScanSurface(trimmed);
+  if (scanSurface.length === 0) return undefined;
+  if (MERGE_MASTER_PATTERNS.some((pattern) => pattern.test(scanSurface))) {
+    return {
+      kind: 'merge_master',
+      reason: '非主干合入 master / PR 合并前需人工确认',
+    };
+  }
+  if (GIT_PUSH_PATTERN.test(scanSurface)) {
+    return {
+      kind: 'git_push',
+      reason: '推送代码到远程仓库前需人工确认',
+    };
+  }
+  if (RELEASE_DEPLOY_PATTERN.test(scanSurface)) {
+    return {
+      kind: 'release_deploy',
+      reason: '触发发版、发布或线上变更前需人工确认',
+    };
+  }
+  return undefined;
+}
 
 export function formatCommandGuardReason(
   rule: {
@@ -159,6 +209,36 @@ export function isDangerousCommandGuardEnabledSync(options: GuardConfigOptions =
         'boolean'
     ) {
       return (parsed as { dangerousCommandGuardEnabled: boolean }).dangerousCommandGuardEnabled;
+    }
+  } catch {
+    /* 文件不存在或解析失败：默认关闭 */
+  }
+  return false;
+}
+
+export function isGitPushAndReleaseGuardEnabledSync(options: GuardConfigOptions = {}): boolean {
+  // VITEST 隔离：单测未显式指定 homeDir / configPath 时，不读取宿主真实 ~/.agentpulse/guard-config.json。
+  if (
+    options.homeDir === undefined &&
+    options.configPath === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return false;
+  }
+
+  const configPath = options.configPath ?? defaultGuardConfigPath(options.homeDir);
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { gitPushAndReleaseGuardEnabled?: unknown })
+        .gitPushAndReleaseGuardEnabled === 'boolean'
+    ) {
+      return (parsed as { gitPushAndReleaseGuardEnabled: boolean })
+        .gitPushAndReleaseGuardEnabled;
     }
   } catch {
     /* 文件不存在或解析失败：默认关闭 */

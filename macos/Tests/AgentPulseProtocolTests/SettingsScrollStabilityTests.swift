@@ -402,6 +402,51 @@ final class SettingsScrollStabilityTests: XCTestCase {
         XCTAssertEqual(counts.portals, 0)
     }
 
+    func testTopStabilizerPreservesTitlebarTopContentInsetAcrossShortAndTallTabs() {
+        // Under `.fullSizeContentView` + transparent titlebar, clipView.contentInsets.top ≈ 28pt.
+        // Switching between a short tab (docHeight < clipHeight) and a tall tab MUST preserve origin.y = -28pt.
+        let topInset: CGFloat = 28
+        let clipHeight: CGFloat = 680
+
+        let topAtShort = SettingsScrollViewTopStabilizer.normalizedTopOffset(
+            boundsOriginY: -topInset,
+            clipHeight: clipHeight,
+            docHeight: 420,
+            isFlipped: true,
+            topInset: topInset
+        )
+        XCTAssertEqual(topAtShort, 0, accuracy: 0.001)
+
+        let originAtTall = SettingsScrollViewTopStabilizer.originY(
+            forTopOffset: topAtShort,
+            clipHeight: clipHeight,
+            docHeight: 1400,
+            isFlipped: true,
+            topInset: topInset
+        )
+        XCTAssertEqual(originAtTall, -topInset, accuracy: 0.001)
+
+        let scrolledOrigin = SettingsScrollViewTopStabilizer.originY(
+            forTopOffset: 120,
+            clipHeight: clipHeight,
+            docHeight: 1400,
+            isFlipped: true,
+            topInset: topInset
+        )
+        XCTAssertEqual(scrolledOrigin, 92, accuracy: 0.001)
+        XCTAssertEqual(
+            SettingsScrollViewTopStabilizer.normalizedTopOffset(
+                boundsOriginY: scrolledOrigin,
+                clipHeight: clipHeight,
+                docHeight: 1400,
+                isFlipped: true,
+                topInset: topInset
+            ),
+            120,
+            accuracy: 0.001
+        )
+    }
+
     @MainActor
     func testSelectIslandScreenSubtabRequestsScrollToTopAndRemoteNotifyAvoidsEagerSecureField() {
         let store = makeIsolatedStore()

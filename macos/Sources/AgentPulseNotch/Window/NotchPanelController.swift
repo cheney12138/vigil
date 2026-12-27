@@ -6,8 +6,8 @@ import SwiftUI
 
 // MARK: - NSPanel subclass
 
-/// 无焦点抢占面板：常规悬停、点击按钮、切 Tab、滚轮浏览全程 `canBecomeKey = false`，
-/// 绝不从用户的终端或 IDE 抢走键盘焦点；仅在展开态存在需要打字输入的待处理交互请求时才临时放行。
+/// 无焦点抢占面板：常规悬停、弹窗展开、点击按钮、切 Tab、滚轮浏览全程 `canBecomeKey = false`，
+/// 绝不从用户的终端或 IDE 抢走键盘焦点；仅在展开态且用户显式进入内联文本输入时才临时放行。
 /// `constrainFrameRect` 原样返回，严防 AppKit 在唤醒 / 切屏 / 分辨率变化时把面板顶离刘海。
 final class KeyablePanel: NSPanel {
     var allowsKeyWindow = false
@@ -198,6 +198,7 @@ final class NotchPanelController {
     private var deferredRepositionTask: Task<Void, Never>?
     /// 轻量低频轮询鼠标所在屏幕（300ms + tolerance，比全局 mouseMoved 监听更省电且零抖动）。
     private var mouseScreenTimer: Timer?
+    private var lastPolledMouseLocation: CGPoint?
     /// 全屏应用状态低频兜底轮询（2.5s），捕获视频播放器/无 Space 切换的全屏进出。
     private var fullscreenPoller: Timer?
     private var lastFullscreenProbeTime: CFAbsoluteTime = 0
@@ -237,6 +238,7 @@ final class NotchPanelController {
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.acceptsMouseMovedEvents = true
+        panel.becomesKeyOnlyIfNeeded = true
         self.panel = panel
 
         let hosting = FirstMouseHostingView(rootView: Self.makeRootView(store: store, metrics: metrics))
@@ -858,12 +860,31 @@ final class NotchPanelController {
         isWatchingExpansion = false
     }
 
-    /// 仅在展开态且存在需要键盘输入的交互请求时允许面板获取 key 焦点；
-    /// 其余所有场景禁止抢焦点，若此前曾获取则立刻撤销 `allowsKeyWindow` 与 firstResponder；
+    /// 仅在展开态且用户显式激活内联文本输入时才允许面板获取 key 焦点；
+    /// 审批/问答弹窗出现、点击放行/拒绝/跳过/选项按钮时严禁抢走用户焦点。
+    static func shouldAllowKeyWindow(
+        isExpanded: Bool,
+        isInlineInputActive: Bool
+    ) -> Bool {
+        isExpanded && isInlineInputActive
+    }
+
+    var panelBecomesKeyOnlyIfNeededForTesting: Bool { panel.becomesKeyOnlyIfNeeded }
+    var panelAllowsKeyWindowForTesting: Bool { panel.allowsKeyWindow }
+    var panelCanBecomeKeyForTesting: Bool { panel.canBecomeKey }
+
+    func syncKeyWindowEligibilityForTesting(deferOrderCycle: Bool = false) {
+        syncKeyWindowEligibility(deferOrderCycle: deferOrderCycle)
+    }
+
+    /// 仅在展开态且用户显式激活内联文本输入时允许面板获取 key 焦点；
+    /// 其余所有场景（含审批/问答弹窗展示期间）禁止抢焦点，若此前曾获取则立刻撤销 `allowsKeyWindow` 与 firstResponder；
     /// 展开态刚提交评论/插话时延后 0.26s 待内容缩高弹簧落稳再归还焦点，收起期间则延后到动画落稳后执行，避免动画第 0 帧闪帧。
     private func syncKeyWindowEligibility(deferOrderCycle: Bool = false) {
-        let shouldAllowKey = store.isExpanded
-            && (!store.pendingInteractions.isEmpty || store.isInlineInputActive)
+        let shouldAllowKey = Self.shouldAllowKeyWindow(
+            isExpanded: store.isExpanded,
+            isInlineInputActive: store.isInlineInputActive
+        )
         panel.allowsKeyWindow = shouldAllowKey
         let isModalPickerOpen = store.isPresentingModalPicker || NSApp.keyWindow is NSOpenPanel
         if shouldAllowKey {
@@ -1412,10 +1433,23 @@ final class NotchPanelController {
         if mouseScreenTimer == nil {
             let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in
                 Task { @MainActor in
-                    if self?.store.screenPlacementMode == .followMouse {
-                        self?.followMouseScreenIfNeeded()
+                    guard let self else { return }
+                    let mouseLocation = NSEvent.mouseLocation
+                    let isFollowMouse = self.store.screenPlacementMode == .followMouse
+                    if isFollowMouse {
+                        self.followMouseScreenIfNeeded()
                     }
-                    self?.evaluateHoverAt(NSEvent.mouseLocation)
+                    let isIdleCollapsed = !self.store.isExpanded
+                        && !self.store.visualPeek
+                        && self.store.completionPeek == nil
+                    let mouseMoved = self.lastPolledMouseLocation.map {
+                        abs($0.x - mouseLocation.x) >= 0.5 || abs($0.y - mouseLocation.y) >= 0.5
+                    } ?? true
+                    if !mouseMoved || (!isFollowMouse && isIdleCollapsed) {
+                        return
+                    }
+                    self.lastPolledMouseLocation = mouseLocation
+                    self.evaluateHoverAt(mouseLocation)
                 }
             }
             timer.tolerance = 0.1
@@ -1455,6 +1489,7 @@ final class NotchPanelController {
         }
         mouseScreenTimer?.invalidate()
         mouseScreenTimer = nil
+        lastPolledMouseLocation = nil
         fullscreenPoller?.invalidate()
         fullscreenPoller = nil
     }

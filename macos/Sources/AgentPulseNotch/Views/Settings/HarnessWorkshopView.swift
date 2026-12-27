@@ -199,7 +199,6 @@ struct HarnessWorkshopView: View {
                         openPendingCandidatesSection()
                     }
                 )
-                .settingsTourAnchor(.workshopSummary)
 
             case .localCleanup:
                 DistilledObservabilityView(

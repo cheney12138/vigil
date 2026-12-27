@@ -203,8 +203,11 @@ final class AntigravityAXApprovalBridge {
 
     nonisolated static let fastPollIntervalNs: UInt64 = 1_200_000_000
     nonisolated static let moderatePollIntervalNs: UInt64 = 3_000_000_000
+    nonisolated static let idlePollIntervalNs: UInt64 = 15_000_000_000
+    nonisolated static let minActivationScanIntervalSeconds: TimeInterval = 1.5
     private nonisolated static let antigravityAppNegativeLookupCooldownSeconds: TimeInterval = 4.0
     private nonisolated static let maxSearchDepth = 56
+    private nonisolated static let maxTurboCheckDepth = 18
     private nonisolated static let maxVisitedNodes = 36_000
     private nonisolated static let maxAncestorLookupDepth = 10
     private nonisolated static let maxCardInspectDepth = 12
@@ -221,6 +224,8 @@ final class AntigravityAXApprovalBridge {
     private weak var store: PulseStore?
     private var pollTask: Task<Void, Never>?
     private(set) var pollGeneration: UInt64 = 0
+    private var activeSleepIntervalNs: UInt64 = 0
+    private var lastActivationScanAt: Date = .distantPast
     var isRunning: Bool { pollTask != nil }
     private var liveHandles: [String: LiveApprovalHandle] = [:]
     private var firstSeenAtMs: [String: Double] = [:]
@@ -335,9 +340,18 @@ final class AntigravityAXApprovalBridge {
         guard let store else { return }
         let wasPolling = (pollTask != nil)
         syncPollingState(isStoreRunning: store.isRunning)
-        if wasPolling, store.isRunning, shouldPoll() {
-            triggerImmediateScan()
+        guard wasPolling, store.isRunning, shouldPoll() else { return }
+
+        let now = Date()
+        let isUrgent = hasMountedPhysicalApprovalCard
+            || !verifiedPhysicalCardsBySessionId.isEmpty
+            || !backgroundCandidateFirstSeen.isEmpty
+            || hasUrgentActiveAntigravitySession(store: store)
+        if !isUrgent, now.timeIntervalSince(lastActivationScanAt) < Self.minActivationScanIntervalSeconds {
+            return
         }
+        lastActivationScanAt = now
+        triggerImmediateScan()
     }
 
     private func handleWorkspaceApplicationLaunch(isAntigravity: Bool) {
@@ -378,7 +392,11 @@ final class AntigravityAXApprovalBridge {
             return
         }
         guard pollTask == nil else { return }
+        startPollingLoop()
+    }
 
+    private func startPollingLoop() {
+        pollTask?.cancel()
         pollGeneration &+= 1
         let startedGeneration = pollGeneration
         pollTask = Task { @MainActor [weak self] in
@@ -387,6 +405,7 @@ final class AntigravityAXApprovalBridge {
                 await self.scanAndSync(requireActivePolling: true)
                 guard !Task.isCancelled, self.pollGeneration == startedGeneration else { return }
                 let intervalNs = self.currentPollIntervalNs()
+                self.activeSleepIntervalNs = intervalNs
                 try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
@@ -396,6 +415,8 @@ final class AntigravityAXApprovalBridge {
         pollGeneration &+= 1
         pollTask?.cancel()
         pollTask = nil
+        activeSleepIntervalNs = 0
+        lastActivationScanAt = .distantPast
         needsRescan = false
         hasMountedPhysicalApprovalCard = false
         lastAntigravityAppLookupAt = .distantPast
@@ -413,7 +434,16 @@ final class AntigravityAXApprovalBridge {
 
     func triggerImmediateScan() {
         guard let store, store.isRunning, shouldPoll() else { return }
-        syncPollingState(isStoreRunning: true)
+        if pollTask == nil {
+            syncPollingState(isStoreRunning: true)
+            return
+        }
+        // 若此前处于长间隔空闲退避（如 15s）而当前已切到紧急态（如 waitingUser / 1.2s），立即重启轮询循环避免空等。
+        let desiredIntervalNs = currentPollIntervalNs()
+        if activeSleepIntervalNs > desiredIntervalNs {
+            startPollingLoop()
+            return
+        }
         let capturedGeneration = pollGeneration
         Task { @MainActor [weak self] in
             guard let self, self.isRunning, self.pollGeneration == capturedGeneration else { return }
@@ -435,22 +465,22 @@ final class AntigravityAXApprovalBridge {
         if hasMountedPhysicalApprovalCard
             || hasVerifiedPhysicalCards
             || hasBackgroundCandidates
-            || isAntigravityFrontmost
             || hasUrgentActiveAntigravitySession {
             return fastPollIntervalNs
         }
-        return moderatePollIntervalNs
+        _ = isAntigravityFrontmost
+        return idlePollIntervalNs
     }
 
     private func hasUrgentActiveAntigravitySession(store: PulseStore) -> Bool {
-        let hasUrgentSession = store.rawSessionsForAxBridge.contains { session in
+        let hasWaitingSession = store.rawSessionsForAxBridge.contains { session in
             guard session.isActive,
                   session.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "antigravity" else {
                 return false
             }
-            return session.liveState == .executingTool || session.liveState == .waitingUser
+            return session.liveState == .waitingUser
         }
-        if hasUrgentSession {
+        if hasWaitingSession {
             return true
         }
         return store.autoRetryEnabled && store.hasRecentRetryableAntigravitySession(withinMs: 90_000)
@@ -1085,6 +1115,10 @@ final class AntigravityAXApprovalBridge {
         inFlightCooldowns = inFlightCooldowns.filter { $0.value > now }
         retryClickCooldowns = retryClickCooldowns.filter { $0.value > now }
         backgroundSwitchCooldowns = backgroundSwitchCooldowns.filter { $0.value > now }
+        retryStreaks = retryStreaks.filter { _, state in
+            let ageBase = state.lastAttemptAt ?? state.firstDetectedAt
+            return now.timeIntervalSince(ageBase) <= 3600
+        }
     }
 
     // MARK: - 网络中断静默指数退避自动重试与 3 次熔断
@@ -2177,6 +2211,7 @@ final class AntigravityAXApprovalBridge {
                 window,
                 windowIndex: windowIndex,
                 depth: 0,
+                insideToolbar: false,
                 visitedNodes: &visitedNodes,
                 ancestors: &ancestors,
                 webAreaURLs: &webAreaURLs,
@@ -2203,6 +2238,7 @@ final class AntigravityAXApprovalBridge {
         _ element: AXUIElement,
         windowIndex: Int,
         depth: Int,
+        insideToolbar: Bool,
         visitedNodes: inout Int,
         ancestors: inout [AXUIElement],
         webAreaURLs: inout [String],
@@ -2217,6 +2253,7 @@ final class AntigravityAXApprovalBridge {
         visitedNodes += 1
 
         let role = axStringAttribute(element, kAXRoleAttribute as CFString)
+        let childInsideToolbar = insideToolbar || role == "AXToolbar"
         var pushedWebAreaURL = false
         if role == "AXWebArea",
            let url = axURLString(element)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2240,7 +2277,7 @@ final class AntigravityAXApprovalBridge {
             }
         }
 
-        if !isTurboModeDetected, isTurboModeIndicator(element, role: role) {
+        if !isTurboModeDetected, isTurboModeIndicator(element, role: role, depth: depth, insideToolbar: childInsideToolbar) {
             isTurboModeDetected = true
         }
 
@@ -2288,6 +2325,7 @@ final class AntigravityAXApprovalBridge {
                 child,
                 windowIndex: windowIndex,
                 depth: depth + 1,
+                insideToolbar: childInsideToolbar,
                 visitedNodes: &visitedNodes,
                 ancestors: &ancestors,
                 webAreaURLs: &webAreaURLs,
@@ -2305,23 +2343,46 @@ final class AntigravityAXApprovalBridge {
         }
     }
 
-    private nonisolated static func isTurboModeIndicator(_ element: AXUIElement, role: String?) -> Bool {
+    nonisolated static func shouldCheckTurboModeIndicator(
+        role: String?,
+        depth: Int,
+        insideToolbar: Bool
+    ) -> Bool {
         guard role == "AXButton" || role == "AXStaticText" else { return false }
-        let candidates = [
-            axStringAttribute(element, kAXTitleAttribute as CFString),
-            axStringAttribute(element, kAXValueAttribute as CFString),
-            axStringAttribute(element, kAXDescriptionAttribute as CFString),
-        ]
-        for raw in candidates {
+        return insideToolbar || depth <= maxTurboCheckDepth
+    }
+
+    private nonisolated static func isTurboModeIndicator(
+        _ element: AXUIElement,
+        role: String?,
+        depth: Int,
+        insideToolbar: Bool
+    ) -> Bool {
+        guard shouldCheckTurboModeIndicator(role: role, depth: depth, insideToolbar: insideToolbar) else {
+            return false
+        }
+
+        func matchesTurboKeyword(_ raw: String?) -> Bool {
             guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-                continue
+                return false
             }
             let lower = trimmed.lowercased()
-            if lower == "turbo" || lower == "always proceed" {
-                return true
-            }
+            return lower == "turbo" || lower == "always proceed"
         }
-        return false
+
+        let primaryAttr = (role == "AXStaticText" ? kAXValueAttribute : kAXTitleAttribute) as CFString
+        if let primary = axStringAttribute(element, primaryAttr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !primary.isEmpty {
+            return matchesTurboKeyword(primary)
+        }
+
+        let secondaryAttr = (role == "AXStaticText" ? kAXTitleAttribute : kAXValueAttribute) as CFString
+        if let secondary = axStringAttribute(element, secondaryAttr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !secondary.isEmpty {
+            return matchesTurboKeyword(secondary)
+        }
+
+        return matchesTurboKeyword(axStringAttribute(element, kAXDescriptionAttribute as CFString))
     }
 
     private nonisolated static func extractApprovalCard(

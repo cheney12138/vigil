@@ -526,4 +526,69 @@ describe('SessionEngine bounded sliding window & immutable baseline folding (Pha
     expect(empty.firstPrompt).toBeUndefined();
     expect(empty.summary.totalFacts).toBe(0);
   });
+
+  it('caps retained annotations at 200 (keeping newest) and pinnedFactsById at 256', () => {
+    const engine = new SessionEngine({ maxActiveLedgerFacts: 400, maxClosedEpisodes: 50 });
+    const facts: FactEvent[] = [
+      { id: 'meta-1', parentId: null, ts: BASE_TS, kind: 'session_meta', sessionId: 'sess-cap', cwd: '/work/vigil', agentType: 'claude-code' },
+    ];
+    for (let i = 0; i < 320; i += 1) {
+      facts.push({
+        id: `cap-f-${i}`,
+        parentId: null,
+        ts: BASE_TS + i + 1,
+        kind: 'action_started',
+        callId: `cap-c-${i}`,
+        tool: 'read_file',
+        category: 'inspect',
+        targetPath: `src/f-${i}.ts`,
+      });
+    }
+    engine.appendAll(facts);
+
+    const targetEpisodeId = engine.getProjection().episodes[0]!.id;
+    for (let i = 0; i < 300; i += 1) {
+      engine.attachAnnotation({
+        id: `ann-cap-${i}`,
+        targetEpisodeId,
+        verdict: 'grounded_progress',
+        confidence: 'medium',
+        citedFactIds: [`cap-f-${i}`],
+        verificationStatus: 'pending',
+        oneLineSummary: `summary ${i}`,
+        createdAt: BASE_TS + 1_000 + i,
+      });
+    }
+
+    const projection = engine.getProjection();
+    expect(projection.annotations).toHaveLength(200);
+    expect(projection.annotations[0]?.id).toBe('ann-cap-100');
+    expect(projection.annotations[199]?.id).toBe('ann-cap-299');
+
+    // Push more facts to evict cap-f-0..cap-f-299 from active ledger.
+    const more: FactEvent[] = [];
+    for (let i = 320; i < 820; i += 1) {
+      more.push({
+        id: `cap-f-${i}`,
+        parentId: null,
+        ts: BASE_TS + 2_000 + i,
+        kind: 'action_started',
+        callId: `cap-c-${i}`,
+        tool: 'read_file',
+        category: 'inspect',
+        targetPath: `src/f-${i}.ts`,
+      });
+    }
+    engine.appendAll(more);
+
+    // Oldest uncited pinned facts (e.g. cap-f-0) must have been evicted, newest cited facts stay.
+    expect(engine.getFactById('cap-f-0')).toBeUndefined();
+    expect(engine.getFactById('cap-f-299')?.id).toBe('cap-f-299');
+
+    // Hard check: pinnedFactsById size must be <= 256.
+    const pinnedCount = Array.from({ length: 300 }, (_, i) => engine.getFactById(`cap-f-${i}`)).filter(
+      (f) => f !== undefined,
+    ).length;
+    expect(pinnedCount).toBeLessThanOrEqual(256);
+  });
 });

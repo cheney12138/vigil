@@ -310,4 +310,39 @@ describe('Antigravity truncated tool_calls hydration & fallback', () => {
       }),
     ).toBe('echo "hi"\n./scripts/build');
   });
+
+  it('replayFull 超出 maxFullTranscriptBytes 时仅从尾部窗口干净行边界重放', async () => {
+    const convId = 'conv-tail-window';
+    const env = await makeTempAgy(convId);
+    seedSummariesDb(env.dbPath, convId);
+
+    const rows: Json[] = [];
+    for (let i = 0; i < 40; i += 1) {
+      rows.push(userInput(`历史消息-${i}-${'x'.repeat(200)}`, i));
+    }
+    rows.push(userInput('最新有效消息', 40));
+
+    await writeFile(env.transcriptPath, toJsonl(rows));
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: env.root,
+      dbPath: env.dbPath,
+      pollIntervalMs: 60_000,
+      maxFullTranscriptBytes: 2048,
+      tailWindowBytes: 1024,
+      classifyAction,
+      normalizeErrorFingerprint,
+    });
+
+    await tailer.start((batch) => batches.push(batch));
+    await tailer.stop();
+
+    expect(batches).toHaveLength(1);
+    const prompts = batches[0]!.events
+      .filter((event) => event.kind === 'user_prompt')
+      .map((event) => event.text);
+    expect(prompts).toContain('最新有效消息');
+    expect(prompts).not.toContain(`历史消息-0-${'x'.repeat(200)}`);
+  });
 });

@@ -377,7 +377,11 @@ final class FloatingWindowSettingsUITests: XCTestCase {
             contentsOf: root.appendingPathComponent("Views/SilentBarView.swift"),
             encoding: .utf8
         )
-        XCTAssertFalse(silentBarSource.contains("OpticalEyesView("), "折叠态静默长条与侧壁磁条严禁渲染 OpticalEyesView")
+        let stripMarker = "struct SideDockedMagneticStripView"
+        let splitParts = silentBarSource.components(separatedBy: stripMarker)
+        XCTAssertEqual(splitParts.count, 2, "SilentBarView.swift 应包含唯一的 SideDockedMagneticStripView 定义")
+        XCTAssertTrue(splitParts[0].contains("OpticalEyesView("), "横向静默长条 SilentBarView 应渲染 OpticalEyesView")
+        XCTAssertFalse(splitParts[1].contains("OpticalEyesView("), "侧壁磁条 SideDockedMagneticStripView 严禁渲染 OpticalEyesView")
 
         let guardedRelativePaths = [
             "Window/MagneticCoilOverlayController.swift",

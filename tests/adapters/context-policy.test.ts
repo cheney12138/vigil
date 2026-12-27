@@ -24,6 +24,7 @@ import {
   FsHarnessWindowProbe,
   computeCodexAutoCompactLimit,
 } from '../../src/adapters/context-policy/index.js';
+import { backfillHeadlessAutoCompactAudit } from '../../src/adapters/context-policy/auto-compact-backfill.js';
 import { UnixSocketServer } from '../../src/adapters/ipc/unix-socket-server.js';
 import { FsArtifactRegistry } from '../../src/adapters/managed-artifacts/fs-artifact-registry.js';
 import { FsHandbookStore } from '../../src/adapters/managed-artifacts/fs-handbook-store.js';
@@ -1508,5 +1509,180 @@ describe('LiveDaemon & UnixSocketServer context-policy & auto-compact integratio
     } finally {
       await daemon.stop();
     }
+  });
+
+  it('backfills headless auto-compact audit from state and multica pi-sessions with dedupe and idempotency', async () => {
+    const homeDir = makeTempDir('vigil-backfill-');
+    const multicaDir = join(homeDir, '.multica', 'pi-sessions');
+    const runDir = join(multicaDir, 'run-42');
+    mkdirSync(runDir, { recursive: true });
+    const stateStorePath = join(homeDir, '.agentpulse', 'auto-compact-state.json');
+    mkdirSync(join(homeDir, '.agentpulse'), { recursive: true });
+
+    const nowMs = Date.parse('2026-12-26T12:00:00.000Z');
+    const overlapTs = nowMs - 2 * 3_600_000;
+    const nativeTs = nowMs - 3_600_000;
+    const stateOnlyTs = nowMs - 30 * 60_000;
+    const staleTs = nowMs - 45 * 86_400_000;
+
+    // Top-level JSONL with:
+    // 1) compaction overlapping auto-compact-state.json (within 15s) -> merged as vigil_auto
+    // 2) stale compaction outside 30-day window -> ignored
+    const overlapJsonlPath = join(multicaDir, '2026-12-26_sess-overlap.jsonl');
+    writeFileSync(
+      overlapJsonlPath,
+      [
+        JSON.stringify({ type: 'session', id: 'sess-overlap', cwd: '/Users/dev/work/billing-svc' }),
+        JSON.stringify({
+          type: 'compaction',
+          id: 'c-stale',
+          timestamp: new Date(staleTs).toISOString(),
+          fromHook: false,
+          tokensBefore: 150_000,
+        }),
+        JSON.stringify({
+          type: 'compaction',
+          id: 'c-overlap',
+          timestamp: new Date(overlapTs + 4_000).toISOString(),
+          fromHook: true,
+          tokensBefore: 470_000,
+        }),
+        JSON.stringify({
+          type: 'message',
+          message: {
+            role: 'assistant',
+            usage: { input: 20_000, cacheRead: 95_000, cacheWrite: 5_000 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // 1-level nested run-*/session.jsonl with native compaction (fromHook: false)
+    // and following assistant message usage (input + cacheRead + cacheWrite = 82_000)
+    const nestedJsonlPath = join(runDir, 'session.jsonl');
+    writeFileSync(
+      nestedJsonlPath,
+      [
+        JSON.stringify({ type: 'session', id: 'sess-native', cwd: '/Users/dev/work/search-api' }),
+        JSON.stringify({
+          type: 'compaction',
+          id: 'c-native-1',
+          timestamp: new Date(nativeTs).toISOString(),
+          fromHook: false,
+          tokensBefore: 260_000,
+        }),
+        JSON.stringify({
+          type: 'message',
+          message: {
+            role: 'assistant',
+            usage: { input: 10_000, cacheRead: 70_000, cacheWrite: 2_000 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // State ledger with overlapping sess-overlap + state-only sess-state-only
+    writeFileSync(
+      stateStorePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        sessions: {
+          'sess-overlap': {
+            sessionId: 'sess-overlap',
+            circuitState: 'cooldown',
+            circuitBroken: false,
+            attemptCount: 1,
+            consecutiveLowYieldCount: 0,
+            consecutiveFailureCount: 0,
+            currentTurnIndex: 14,
+            lastAttemptTurnIndex: 14,
+            lastAttemptAt: overlapTs,
+            lastSucceededAt: overlapTs,
+            lastTokensBefore: 480_000,
+            lastTokensAfter: 110_000,
+            lastThresholdTokens: 460_000,
+            updatedAt: overlapTs,
+          },
+          'sess-state-only': {
+            sessionId: 'sess-state-only',
+            circuitState: 'cooldown',
+            circuitBroken: false,
+            attemptCount: 2,
+            consecutiveLowYieldCount: 0,
+            consecutiveFailureCount: 0,
+            currentTurnIndex: 9,
+            lastAttemptTurnIndex: 9,
+            lastAttemptAt: stateOnlyTs,
+            lastSucceededAt: stateOnlyTs,
+            lastTokensBefore: 500_000,
+            lastTokensAfter: 140_000,
+            lastThresholdTokens: 460_000,
+            updatedAt: stateOnlyTs,
+          },
+        },
+      }),
+      'utf8',
+    );
+
+    const auditStore = new FsAutoCompactAuditStore({ homeDir, now: () => nowMs });
+    // Pre-seed a live beacon record within 15s of sess-state-only to verify cross-source dedupe
+    expect(
+      auditStore.record({
+        id: 'compact_audit:sess-state-only:vigil_auto:live',
+        ts: stateOnlyTs + 3_000,
+        sessionId: 'sess-state-only',
+        agentType: 'pi',
+        triggerSource: 'vigil_auto',
+        outcome: 'succeeded',
+        tokensBefore: 500_000,
+        tokensAfter: 140_000,
+      }),
+    ).toBe(true);
+
+    const firstRun = await backfillHeadlessAutoCompactAudit({
+      auditStore,
+      stateStorePath,
+      multicaPiSessionsDir: multicaDir,
+      windowDays: 30,
+      nowMs,
+    });
+    expect(firstRun.scannedFiles).toBe(2);
+    expect(firstRun.addedCount).toBe(2);
+
+    const snapAfterFirst = auditStore.getSnapshot({ windowDays: 30, nowMs });
+    expect(snapAfterFirst.records).toHaveLength(3);
+
+    // Overlap entry merged into single vigil_auto record with exact state metrics + JSONL projectName
+    const overlapRec = snapAfterFirst.records.find((r) => r.sessionId === 'sess-overlap');
+    expect(overlapRec).toBeDefined();
+    expect(overlapRec?.triggerSource).toBe('vigil_auto');
+    expect(overlapRec?.tokensBefore).toBe(480_000);
+    expect(overlapRec?.tokensAfter).toBe(110_000);
+    expect(overlapRec?.thresholdTokens).toBe(460_000);
+    expect(overlapRec?.turnIndex).toBe(14);
+    expect(overlapRec?.projectName).toBe('billing-svc');
+    expect(overlapRec?.reclaimedTokens).toBe(370_000);
+
+    // Native entry backfilled with fromHook: false -> harness_native and post-compaction usage tokensAfter
+    const nativeRec = snapAfterFirst.records.find((r) => r.sessionId === 'sess-native');
+    expect(nativeRec).toBeDefined();
+    expect(nativeRec?.triggerSource).toBe('harness_native');
+    expect(nativeRec?.tokensBefore).toBe(260_000);
+    expect(nativeRec?.tokensAfter).toBe(82_000);
+    expect(nativeRec?.reclaimedTokens).toBe(178_000);
+    expect(nativeRec?.projectName).toBe('search-api');
+
+    // Second run must be strictly idempotent (0 new records)
+    const secondRun = await backfillHeadlessAutoCompactAudit({
+      auditStore,
+      stateStorePath,
+      multicaPiSessionsDir: multicaDir,
+      windowDays: 30,
+      nowMs,
+    });
+    expect(secondRun.addedCount).toBe(0);
+    expect(auditStore.getSnapshot({ windowDays: 30, nowMs }).records).toHaveLength(3);
   });
 });

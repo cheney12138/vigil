@@ -57,9 +57,9 @@ public enum NotchGeometry {
     public static let fallbackNotchWidth: CGFloat = 180
     /// 无刘海屏 / 刘海高度下限。
     public static let fallbackNotchHeight: CGFloat = 32
-    /// 折叠态在刘海两侧各延伸的极简耳翼总宽（左 36 + 右 36）：
-    /// 左耳只放一颗纯净四态状态灯（灰静 / 绿呼吸 / 黄急促呼吸 / 红跳动），右侧仅多并发/异常时露迷你角标。
-    public static let collapsedEarWidth: CGFloat = 72
+    /// 折叠态在刘海两侧各延伸的极简耳翼总宽（左 44 + 右 44）：
+    /// 左耳外露 28×18 光学眼眸（直接承载待机 / 工作 / 琥珀警示 / 红眼告警 / 悬停愉悦情态），右侧仅多并发时露迷你 `×N`。
+    public static let collapsedEarWidth: CGFloat = 88
     /// 无刘海外接屏的极简药丸最小宽度（状态点 + 可选并发角标）。
     public static let minimumCollapsedWidth: CGFloat = 68
     /// 展开态窗口在「左 / 右 / 下」三侧额外预留的阴影呼吸区（顶部严格 0pt 贴屏幕 maxY）。

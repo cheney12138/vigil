@@ -4584,10 +4584,24 @@ final class PulseStoreInteractionTests: XCTestCase {
         }
         XCTAssertFalse(
             InteractionPromptCard.shouldDisplaySupplementaryReason(
+                "【全局门禁 · vigil-preset-confirm-git-push】",
+                headline: "远端推送确认"
+            ),
+            "仅有方括号来源标签而无解释正文的文案不应占行"
+        )
+        XCTAssertFalse(
+            InteractionPromptCard.shouldDisplaySupplementaryReason(
+                "内置高危命令门禁",
+                headline: "高危命令确认"
+            ),
+            "纯内部标签噪音不应占行"
+        )
+        XCTAssertTrue(
+            InteractionPromptCard.shouldDisplaySupplementaryReason(
                 "【全局门禁 · vigil-preset-confirm-git-push】推送代码到远程仓库前需人工确认",
                 headline: "远端推送确认"
             ),
-            "内置预设门禁的内部 ID 文案不应在灵动岛拦截卡上重复占行"
+            "附带实质解释说明的预设门禁原因应保留展示"
         )
         XCTAssertTrue(
             InteractionPromptCard.shouldDisplaySupplementaryReason(

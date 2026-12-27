@@ -343,7 +343,6 @@ struct LlmSettingsView: View {
             }
 
             externalModelAndRoleSection
-                .settingsTourAnchor(.llmAssignment)
 
             aiUsageAuditSection
                 .id(SettingsNavigationModel.aiUsageAuditAnchorId)

@@ -1804,6 +1804,7 @@ export async function handleCodexHook(
           transport: 'protocol_hook',
           presentationMode: 'policy_gate',
           policyRuleLabel: item.ruleId,
+          policyRuleSource: 'skill_gate',
           agentType: CODEX_AGENT_TYPE,
           sessionId,
           cwd,
@@ -1911,6 +1912,10 @@ export async function handleCodexHook(
         transport: 'protocol_hook',
         presentationMode: 'policy_gate',
         policyRuleLabel: item.ruleId,
+        policyRuleSource: item.kind,
+        ...(item.kind === 'command_guard' && item.matchedRule?.originScope !== undefined
+          ? { policyRuleOriginScope: item.matchedRule.originScope }
+          : {}),
         agentType: CODEX_AGENT_TYPE,
         sessionId,
         cwd,
@@ -2121,6 +2126,14 @@ export async function handleCodexHook(
       transport: 'protocol_hook',
       presentationMode: guardRuleId !== undefined ? 'policy_gate' : 'host_permission',
       ...(guardRuleId === undefined ? {} : { policyRuleLabel: guardRuleId }),
+      ...(hasStage3Confirm && permStage3.source !== undefined
+        ? { policyRuleSource: permStage3.source }
+        : {}),
+      ...(hasStage3Confirm &&
+      permStage3.source === 'command_guard' &&
+      permStage3.matchedRule?.originScope !== undefined
+        ? { policyRuleOriginScope: permStage3.matchedRule.originScope }
+        : {}),
       agentType: CODEX_AGENT_TYPE,
       sessionId,
       cwd,

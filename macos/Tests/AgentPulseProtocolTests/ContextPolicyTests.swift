@@ -848,6 +848,18 @@ final class ContextPolicyTests: XCTestCase {
                 "sessionId": "sess-2",
                 "agentType": "pi",
                 "outcome": "future_weird_status"
+              },
+              {
+                "id": "rec-3",
+                "ts": 1765000700000,
+                "sessionId": "sess-3",
+                "agentType": "pi",
+                "triggerSource": "harness_native",
+                "outcome": "succeeded",
+                "tokensBefore": 380000,
+                "tokensAfter": 120000,
+                "reclaimedTokens": 260000,
+                "durationMs": 19500
               }
             ]
           }
@@ -867,13 +879,16 @@ final class ContextPolicyTests: XCTestCase {
         XCTAssertEqual(snapshot.summary.timedOutCount, 1)
         XCTAssertEqual(snapshot.summary.circuitBrokenCount, 1)
         XCTAssertEqual(snapshot.summary.totalReclaimedTokens, 1_240_000)
-        XCTAssertEqual(snapshot.records.count, 2)
+        XCTAssertEqual(snapshot.records.count, 3)
         XCTAssertEqual(snapshot.records[0].outcome, .succeeded)
+        XCTAssertEqual(snapshot.records[0].triggerSource, "vigil_auto")
         XCTAssertEqual(snapshot.records[0].externalTaskIdentifier, "TRA-2133")
         XCTAssertEqual(snapshot.records[0].reclaimedTokens, 330_000)
         XCTAssertEqual(snapshot.records[1].outcome, .unknown)
         XCTAssertNil(snapshot.records[1].projectName)
         XCTAssertNil(snapshot.records[1].tokensBefore)
+        XCTAssertEqual(snapshot.records[2].triggerSource, "harness_native")
+        XCTAssertEqual(snapshot.records[2].outcome, .succeeded)
 
         // Minimal / missing fields decoding
         let minimalJSON = """
@@ -1112,5 +1127,89 @@ final class ContextPolicyTests: XCTestCase {
             AutoCompactAuditSubsection.friendlyReasonText("repeated_failure"),
             "连续失败已熔断"
         )
+    }
+
+    func testAutoCompactAuditTriggerSourceBadges() {
+        let vigilAuto = AutoCompactAuditRecord(
+            id: "s-vigil",
+            ts: 1_765_000_900_000,
+            agentType: "pi",
+            triggerSource: "vigil_auto",
+            outcome: .succeeded
+        )
+        let vigilBadge = AutoCompactAuditSubsection.triggerSourceBadge(for: vigilAuto)
+        XCTAssertEqual(vigilBadge?.title, "Vigil 自动")
+        XCTAssertEqual(vigilBadge?.tint, PulsePalette.emerald)
+        XCTAssertEqual(vigilBadge?.fillOpacity, 0.10)
+
+        let piNative = AutoCompactAuditRecord(
+            id: "s-pi-native",
+            ts: 1_765_000_800_000,
+            agentType: "pi",
+            triggerSource: "harness_native",
+            outcome: .succeeded
+        )
+        let piBadge = AutoCompactAuditSubsection.triggerSourceBadge(for: piNative)
+        XCTAssertEqual(piBadge?.title, "Pi 原生")
+        XCTAssertEqual(piBadge?.tint, PulsePalette.sky)
+        XCTAssertEqual(piBadge?.fillOpacity, 0.12)
+        XCTAssertNil(AutoCompactAuditSubsection.secondaryNote(for: piNative))
+
+        let multicaNative = AutoCompactAuditRecord(
+            id: "s-multica-native",
+            ts: 1_765_000_750_000,
+            agentType: "Multica",
+            triggerSource: "harness_native",
+            outcome: .succeeded
+        )
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.triggerSourceBadge(for: multicaNative)?.title,
+            "Pi 原生"
+        )
+
+        let genericNative = AutoCompactAuditRecord(
+            id: "s-claude-native",
+            ts: 1_765_000_700_000,
+            agentType: "claude-code",
+            triggerSource: "harness_native",
+            outcome: .succeeded
+        )
+        let genericBadge = AutoCompactAuditSubsection.triggerSourceBadge(for: genericNative)
+        XCTAssertEqual(genericBadge?.title, "宿主原生")
+        XCTAssertEqual(genericBadge?.tint, PulsePalette.sky)
+        XCTAssertEqual(genericBadge?.fillOpacity, 0.12)
+
+        let userManual = AutoCompactAuditRecord(
+            id: "s-manual",
+            ts: 1_765_000_650_000,
+            agentType: "pi",
+            triggerSource: "user_manual",
+            outcome: .succeeded
+        )
+        let manualBadge = AutoCompactAuditSubsection.triggerSourceBadge(for: userManual)
+        XCTAssertEqual(manualBadge?.title, "手动整理")
+        XCTAssertEqual(manualBadge?.tint, VigilSettingsTheme.rowDescription)
+        XCTAssertEqual(manualBadge?.fillOpacity, 0.10)
+
+        let domainManual = AutoCompactAuditRecord(
+            id: "s-domain-manual",
+            ts: 1_765_000_640_000,
+            agentType: "pi",
+            triggerSource: "manual",
+            outcome: .succeeded
+        )
+        XCTAssertEqual(
+            AutoCompactAuditSubsection.triggerSourceBadge(for: domainManual)?.title,
+            "手动整理"
+        )
+
+        let unknownSource = AutoCompactAuditRecord(
+            id: "s-unknown",
+            ts: 1_765_000_600_000,
+            agentType: "pi",
+            triggerSource: "future_source",
+            outcome: .succeeded
+        )
+        XCTAssertNil(AutoCompactAuditSubsection.triggerSourceBadge(for: unknownSource))
     }
 }

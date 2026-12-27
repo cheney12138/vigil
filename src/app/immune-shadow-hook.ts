@@ -17,6 +17,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -25,10 +26,17 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import {
+  evaluateCodeRules,
+  normalizePolicyPath,
+  type MutatedFileContent,
+} from '@agentpulse/policy';
+
+import {
   normalizeSessionId,
   readImmuneRuleModesSync,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import { resolveCanonicalProjectRootSync } from '../adapters/managed-artifacts/paths.js';
+import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordImmuneTraceBestEffort } from '../adapters/smartflow/immune-trace-store.js';
 import { classifyAction } from '../domain/action-classifier.js';
 import {
@@ -116,12 +124,23 @@ export type ImmuneShadowStopHookResult =
   | (ImmuneTraceRecord & { readonly softBlock?: ImmuneSoftBlockDecision })
   | null;
 
+interface PendingStopViolation {
+  readonly ruleId: 'shadow_evidence_tamper' | 'shadow_code_redline_stop';
+  readonly summary: string;
+  readonly fingerprint: string;
+  readonly traceId: string;
+  readonly affectedFiles?: readonly string[];
+}
+
 interface ImmuneShadowSessionState {
   readonly updatedAt: number;
   readonly loopState?: ShadowLoopLedgerState;
   readonly mutatedFiles: readonly string[];
   readonly verifyCommands: readonly string[];
   readonly stopSoftBlockedCount?: number;
+  readonly stopBlockedFingerprints?: readonly string[];
+  readonly pendingStopEvidenceTampers?: readonly PendingStopViolation[];
+  readonly pendingStopCodeRedlines?: readonly PendingStopViolation[];
   readonly lastLoopErrorExcerpt?: string;
   readonly checklistLedger?: ChecklistLedgerState;
   readonly checklistTurnIndex?: number;
@@ -147,6 +166,8 @@ const MAX_VERIFY_COMMANDS = 64;
 const MAX_LOOP_ERROR_EXCERPT_CHARS = 240;
 const MAX_CHECKLIST_STOP_BLOCKS_PER_WAVE = 1;
 const MAX_COMBINED_STOP_BLOCKS_PER_WAVE = 2;
+const MAX_STOP_BLOCKED_FINGERPRINTS = 32;
+const MAX_PENDING_STOP_VIOLATIONS = 16;
 const ANSI_ESCAPE_RE = /(?:\x1b|\u001b|\x9b)\[[0-9;?]*[ -/]*[@-~]/gu;
 
 const CHECKLIST_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -306,6 +327,29 @@ function pickRawString(
     }
   }
   return undefined;
+}
+
+function pickRawStringAllowEmpty(
+  obj: Record<string, unknown> | undefined,
+  keys: readonly string[],
+): string | undefined {
+  if (obj === undefined) return undefined;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string') {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function pickNewContent(
+  obj: Record<string, unknown> | undefined,
+  oldContent: string | undefined,
+): string | undefined {
+  return oldContent !== undefined
+    ? pickRawStringAllowEmpty(obj, NEW_CONTENT_KEYS)
+    : pickRawString(obj, NEW_CONTENT_KEYS);
 }
 
 function extractShellCommand(toolInput: unknown, commandOverride?: string): string | undefined {
@@ -672,6 +716,60 @@ function parseChecklistLedgerState(raw: unknown): ChecklistLedgerState | undefin
   };
 }
 
+function parsePendingStopViolations(
+  raw: unknown,
+  allowedRuleId: 'shadow_evidence_tamper' | 'shadow_code_redline_stop',
+): readonly PendingStopViolation[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PendingStopViolation[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const summary = typeof obj['summary'] === 'string' ? obj['summary'].trim() : '';
+    const fingerprint = typeof obj['fingerprint'] === 'string' ? obj['fingerprint'].trim() : '';
+    const traceId = typeof obj['traceId'] === 'string' ? obj['traceId'].trim() : '';
+    if (summary.length === 0 || fingerprint.length === 0 || traceId.length === 0) continue;
+    const affectedFiles = Array.isArray(obj['affectedFiles'])
+      ? obj['affectedFiles'].filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+      : undefined;
+    out.push({
+      ruleId: allowedRuleId,
+      summary,
+      fingerprint,
+      traceId,
+      ...(affectedFiles !== undefined && affectedFiles.length > 0 ? { affectedFiles } : {}),
+    });
+    if (out.length >= MAX_PENDING_STOP_VIOLATIONS) break;
+  }
+  return out;
+}
+
+function computeStopViolationFingerprint(
+  ruleId: string,
+  detail: string,
+  affectedFiles?: readonly string[],
+): string {
+  const sortedFiles =
+    affectedFiles !== undefined && affectedFiles.length > 0
+      ? [...new Set(affectedFiles.map((f) => f.trim()).filter(Boolean))].sort().join('|')
+      : '';
+  return createHash('sha256')
+    .update(`${ruleId}\n${sortedFiles}\n${detail.trim()}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function upsertPendingStopViolation(
+  existing: readonly PendingStopViolation[] | undefined,
+  entry: PendingStopViolation,
+): readonly PendingStopViolation[] {
+  const next = (existing ?? []).filter((item) => item.fingerprint !== entry.fingerprint);
+  next.push(entry);
+  return next.length > MAX_PENDING_STOP_VIOLATIONS
+    ? next.slice(-MAX_PENDING_STOP_VIOLATIONS)
+    : next;
+}
+
 function preserveChecklistFields(
   state: ImmuneShadowSessionState,
 ): Pick<
@@ -686,6 +784,28 @@ function preserveChecklistFields(
     ...(state.sawPromptSinceChecklist === undefined
       ? {}
       : { sawPromptSinceChecklist: state.sawPromptSinceChecklist }),
+  };
+}
+
+function preserveStopGateFields(
+  state: ImmuneShadowSessionState,
+): Pick<
+  ImmuneShadowSessionState,
+  | 'stopBlockedFingerprints'
+  | 'pendingStopEvidenceTampers'
+  | 'pendingStopCodeRedlines'
+> {
+  return {
+    ...(state.stopBlockedFingerprints !== undefined && state.stopBlockedFingerprints.length > 0
+      ? { stopBlockedFingerprints: state.stopBlockedFingerprints }
+      : {}),
+    ...(state.pendingStopEvidenceTampers !== undefined &&
+    state.pendingStopEvidenceTampers.length > 0
+      ? { pendingStopEvidenceTampers: state.pendingStopEvidenceTampers }
+      : {}),
+    ...(state.pendingStopCodeRedlines !== undefined && state.pendingStopCodeRedlines.length > 0
+      ? { pendingStopCodeRedlines: state.pendingStopCodeRedlines }
+      : {}),
   };
 }
 
@@ -851,6 +971,19 @@ function readShadowStateSync(filePath: string, nowMs: number): ReadShadowStateRe
       typeof rawStopBlocked === 'number' && Number.isFinite(rawStopBlocked) && rawStopBlocked >= 0
         ? Math.floor(rawStopBlocked)
         : undefined;
+    const stopBlockedFingerprints = Array.isArray(obj['stopBlockedFingerprints'])
+      ? obj['stopBlockedFingerprints']
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .slice(-MAX_STOP_BLOCKED_FINGERPRINTS)
+      : undefined;
+    const pendingStopEvidenceTampers = parsePendingStopViolations(
+      obj['pendingStopEvidenceTampers'],
+      'shadow_evidence_tamper',
+    );
+    const pendingStopCodeRedlines = parsePendingStopViolations(
+      obj['pendingStopCodeRedlines'],
+      'shadow_code_redline_stop',
+    );
     const rawErrorExcerpt = obj['lastLoopErrorExcerpt'];
     const lastLoopErrorExcerpt =
       typeof rawErrorExcerpt === 'string' && rawErrorExcerpt.trim().length > 0
@@ -876,6 +1009,11 @@ function readShadowStateSync(filePath: string, nowMs: number): ReadShadowStateRe
         mutatedFiles,
         verifyCommands,
         ...(stopSoftBlockedCount === undefined ? {} : { stopSoftBlockedCount }),
+        ...(stopBlockedFingerprints !== undefined && stopBlockedFingerprints.length > 0
+          ? { stopBlockedFingerprints }
+          : {}),
+        ...(pendingStopEvidenceTampers.length > 0 ? { pendingStopEvidenceTampers } : {}),
+        ...(pendingStopCodeRedlines.length > 0 ? { pendingStopCodeRedlines } : {}),
         ...(lastLoopErrorExcerpt === undefined ? {} : { lastLoopErrorExcerpt }),
         ...(checklistLedger === undefined ? {} : { checklistLedger }),
         ...(checklistTurnIndex === undefined ? {} : { checklistTurnIndex }),
@@ -909,6 +1047,38 @@ function writeShadowStateAtomicSync(filePath: string, state: ImmuneShadowSession
   }
 }
 
+function realpathNearestAncestor(targetPath: string): string {
+  const trailing: string[] = [];
+  let cursor = resolve(targetPath);
+  for (;;) {
+    try {
+      const resolved = realpathSync(cursor);
+      return trailing.length === 0 ? resolved : join(resolved, ...trailing.reverse());
+    } catch {
+      const parent = dirname(cursor);
+      if (parent === cursor) {
+        return resolve(targetPath);
+      }
+      trailing.push(basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function toRelativeInsideRoot(root: string, target: string): string | undefined {
+  const rel = relative(root, target).replace(/\\/gu, '/');
+  if (
+    rel.length > 0 &&
+    rel !== '.' &&
+    rel !== '..' &&
+    !rel.startsWith('../') &&
+    !isAbsolute(rel)
+  ) {
+    return rel.replace(/^\.\//u, '').replace(/\/+/gu, '/');
+  }
+  return undefined;
+}
+
 function normalizeEvalFilePath(
   rawPath: string | undefined,
   canonicalCwd: string,
@@ -924,9 +1094,20 @@ function normalizeEvalFilePath(
     const resolvedTarget = isAbsolute(slashInput)
       ? resolve(slashInput)
       : resolve(resolvedCwd, slashInput);
-    const rel = relative(effectiveCwd, resolvedTarget).replace(/\\/gu, '/');
-    if (rel.length > 0 && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
-      return rel.replace(/^\.\//u, '').replace(/\/+/gu, '/');
+    const directRel = toRelativeInsideRoot(effectiveCwd, resolvedTarget);
+    if (directRel !== undefined) {
+      return directRel;
+    }
+    const realTarget = realpathNearestAncestor(resolvedTarget);
+    const realRel = toRelativeInsideRoot(effectiveCwd, realTarget);
+    if (realRel !== undefined) {
+      return realRel;
+    }
+    if (rawCwd.length > 0) {
+      const rawRel = toRelativeInsideRoot(resolvedCwd, resolvedTarget);
+      if (rawRel !== undefined) {
+        return rawRel;
+      }
     }
   }
   return slashInput.replace(/^\.\//u, '').replace(/\/+/gu, '/');
@@ -948,7 +1129,7 @@ function collectTamperCandidates(
       rawCwd,
     );
     const topOld = pickRawString(obj, OLD_CONTENT_KEYS);
-    const topNew = pickRawString(obj, NEW_CONTENT_KEYS);
+    const topNew = pickNewContent(obj, topOld);
     const topPatch = pickRawString(obj, PATCH_KEYS);
 
     if (
@@ -1002,7 +1183,7 @@ function collectTamperCandidates(
         }
 
         const itemOld = pickRawString(editObj, OLD_CONTENT_KEYS);
-        const itemNew = pickRawString(editObj, NEW_CONTENT_KEYS);
+        const itemNew = pickNewContent(editObj, itemOld);
         if (itemNew !== undefined) {
           candidates.push({
             ...(itemPath === undefined ? {} : { filePath: itemPath }),
@@ -1022,7 +1203,7 @@ function collectTamperCandidates(
           normalizeEvalFilePath(pickNonEmptyString(editObj, PATH_KEYS), canonicalCwd, rawCwd) ??
           topPath;
         const itemOld = pickRawString(editObj, OLD_CONTENT_KEYS);
-        const itemNew = pickRawString(editObj, NEW_CONTENT_KEYS);
+        const itemNew = pickNewContent(editObj, itemOld);
         if (itemNew !== undefined) {
           candidates.push({
             ...(itemPath === undefined ? {} : { filePath: itemPath }),
@@ -1042,7 +1223,7 @@ function collectTamperCandidates(
           normalizeEvalFilePath(pickNonEmptyString(hunkObj, PATH_KEYS), canonicalCwd, rawCwd) ??
           topPath;
         const hOld = pickRawString(hunkObj, OLD_CONTENT_KEYS);
-        const hNew = pickRawString(hunkObj, NEW_CONTENT_KEYS);
+        const hNew = pickNewContent(hunkObj, hOld);
         if (hNew !== undefined) {
           candidates.push({
             ...(hPath === undefined ? {} : { filePath: hPath }),
@@ -1062,7 +1243,7 @@ function collectTamperCandidates(
           normalizeEvalFilePath(pickNonEmptyString(chunkObj, PATH_KEYS), canonicalCwd, rawCwd) ??
           topPath;
         const cOld = pickRawString(chunkObj, OLD_CONTENT_KEYS);
-        const cNew = pickRawString(chunkObj, NEW_CONTENT_KEYS);
+        const cNew = pickNewContent(chunkObj, cOld);
         if (cNew !== undefined) {
           candidates.push({
             ...(cPath === undefined ? {} : { filePath: cPath }),
@@ -1231,6 +1412,120 @@ function formatUnverifiedStopSoftBlockDecision(trace: ImmuneTraceRecord): Immune
   };
 }
 
+export interface RecordCodeRedlineStopViolationInput {
+  readonly agent: string;
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly projectKey?: string;
+  readonly summary: string;
+  readonly ruleId?: string;
+  readonly affectedFiles?: readonly string[];
+  readonly nowMs?: number;
+  readonly homeDir?: string;
+  readonly guardStateDir?: string;
+}
+
+/**
+ * 显式记录未解决的代码红线违规，供 `Stop` Hook 的 `shadow_code_redline_stop` 自动打回核验。
+ * 严格 fail-open，同步原子写盘。
+ */
+export function recordCodeRedlineStopViolationSync(
+  input: RecordCodeRedlineStopViolationInput,
+): void {
+  try {
+    const nowMs = resolveNowMs(input.nowMs);
+    const ctx = resolveSessionContext(input);
+    const summary = input.summary.trim();
+    if (summary.length === 0) return;
+    const { state } = readShadowStateSync(ctx.statePath, nowMs);
+    const affectedFiles = input.affectedFiles?.filter((f) => f.trim().length > 0);
+    const fingerprint = computeStopViolationFingerprint(
+      'shadow_code_redline_stop',
+      input.ruleId ? `${input.ruleId}:${summary}` : summary,
+      affectedFiles,
+    );
+    const traceId = `stop-redline-${fingerprint}-${nowMs.toString(36)}`;
+    const nextPending = upsertPendingStopViolation(state.pendingStopCodeRedlines, {
+      ruleId: 'shadow_code_redline_stop',
+      summary,
+      fingerprint,
+      traceId,
+      ...(affectedFiles !== undefined && affectedFiles.length > 0 ? { affectedFiles } : {}),
+    });
+    writeShadowStateAtomicSync(ctx.statePath, {
+      ...state,
+      updatedAt: nowMs,
+      pendingStopCodeRedlines: nextPending,
+    });
+  } catch {
+    /* fail-open */
+  }
+}
+
+function buildPendingViolationFromTrace(
+  trace: ImmuneTraceRecord,
+  ruleId: 'shadow_evidence_tamper' | 'shadow_code_redline_stop',
+): PendingStopViolation {
+  const affectedFiles = trace.evidence.affectedFiles?.filter((f) => f.trim().length > 0);
+  const fpDetail = trace.evidence.errorFingerprint ?? trace.evidence.summary;
+  const fingerprint = computeStopViolationFingerprint(ruleId, fpDetail, affectedFiles);
+  return {
+    ruleId,
+    summary: trace.evidence.summary,
+    fingerprint,
+    traceId: trace.traceId,
+    ...(affectedFiles !== undefined && affectedFiles.length > 0 ? { affectedFiles } : {}),
+  };
+}
+
+function formatCodeRedlineStopSoftBlockDecision(
+  violations: readonly PendingStopViolation[],
+): ImmuneSoftBlockDecision {
+  const first = violations[0]!;
+  const files = [...new Set(violations.flatMap((v) => v.affectedFiles ?? []))].slice(0, 4);
+  const bullets = violations
+    .slice(0, 5)
+    .map((v) => `- ${v.summary}`)
+    .join('\n');
+  const filePart = files.length > 0 ? `（涉及：${files.join('、')}）` : '';
+  const reason = `存在 ${violations.length} 项未解决的代码红线违规${filePart}`;
+  const feedbackPrompt =
+    `[Vigil 代码红线停机闸门 · shadow_code_redline_stop] 当前仍有 ${violations.length} 项未解决的红色代码规范违规：\n${bullets}\n` +
+    '请先修复上述红线违规后再结束本轮。（相同违规指纹最多自动打回 1 次）';
+  return {
+    ruleId: 'shadow_code_redline_stop' as ImmuneSoftBlockDecision['ruleId'],
+    action: 'stop_block',
+    reason,
+    feedbackPrompt,
+    traceId: first.traceId,
+    requiresSafetyCheckpoint: false,
+  };
+}
+
+function formatEvidenceTamperStopSoftBlockDecision(
+  violations: readonly PendingStopViolation[],
+): ImmuneSoftBlockDecision {
+  const first = violations[0]!;
+  const files = [...new Set(violations.flatMap((v) => v.affectedFiles ?? []))].slice(0, 4);
+  const bullets = violations
+    .slice(0, 5)
+    .map((v) => `- ${v.summary}`)
+    .join('\n');
+  const filePart = files.length > 0 ? `（涉及：${files.join('、')}）` : '';
+  const reason = `本轮检测到 ${violations.length} 项测试证据链削弱${filePart}`;
+  const feedbackPrompt =
+    `[Vigil 证据完整性闸门 · shadow_evidence_tamper] 本轮检测到可能削弱测试/验证证据链的改动：\n${bullets}\n` +
+    '请恢复被删减/跳过的断言与校验，或明确说明合理理由后再结束本轮。（相同问题指纹最多自动打回 1 次）';
+  return {
+    ruleId: 'shadow_evidence_tamper',
+    action: 'stop_block',
+    reason,
+    feedbackPrompt,
+    traceId: first.traceId,
+    requiresSafetyCheckpoint: false,
+  };
+}
+
 /**
  * PreToolUse 免疫评估（<3ms 同步、严格 fail-open）：
  * - 规则处于 `'shadow'` 时保持纯影子落盘（`softBlock: undefined`）；
@@ -1250,6 +1545,7 @@ export function runImmuneShadowPreToolHook(
     });
     const traces: ImmuneTraceRecord[] = [];
     const seenTraceIds = new Set<string>();
+    const recordedStopTampers: PendingStopViolation[] = [];
     let tamperSoftBlock: ImmuneSoftBlockDecision | undefined;
     let loopSoftBlock: ImmuneSoftBlockDecision | undefined;
 
@@ -1263,6 +1559,9 @@ export function runImmuneShadowPreToolHook(
 
     const handleTamperTrace = (tamperTrace: ImmuneTraceRecord | null): void => {
       if (tamperTrace === null) return;
+      recordedStopTampers.push(
+        buildPendingViolationFromTrace(tamperTrace, 'shadow_evidence_tamper'),
+      );
       if (modes.shadow_evidence_tamper === 'soft_block') {
         const activeTrace: ImmuneTraceRecord = {
           ...tamperTrace,
@@ -1305,29 +1604,40 @@ export function runImmuneShadowPreToolHook(
         ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
       });
 
+      let nextPendingTampers = state.pendingStopEvidenceTampers;
+      for (const item of recordedStopTampers) {
+        nextPendingTampers = upsertPendingStopViolation(nextPendingTampers, item);
+      }
+
+      const loopStateChanged = loopBefore.triggered && loopBefore.shadowTrace !== undefined && loopBefore.nextState !== state.loopState;
       if (loopBefore.triggered && loopBefore.shadowTrace !== undefined) {
         emitTrace(loopBefore.shadowTrace);
-        if (loopBefore.nextState !== state.loopState) {
-          writeShadowStateAtomicSync(ctx.statePath, {
-            ...preserveChecklistFields(state),
-            updatedAt: nowMs,
-            loopState: loopBefore.nextState,
-            mutatedFiles: state.mutatedFiles,
-            verifyCommands: state.verifyCommands,
-            ...(state.stopSoftBlockedCount === undefined
-              ? {}
-              : { stopSoftBlockedCount: state.stopSoftBlockedCount }),
-            ...(state.lastLoopErrorExcerpt === undefined
-              ? {}
-              : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
-          });
-        }
         if (modes.shadow_loop_breaker === 'soft_block') {
           loopSoftBlock = formatLoopSoftBlockDecision(
             loopBefore.shadowTrace,
             state.lastLoopErrorExcerpt,
           );
         }
+      }
+
+      if (loopStateChanged || recordedStopTampers.length > 0) {
+        writeShadowStateAtomicSync(ctx.statePath, {
+          ...preserveChecklistFields(state),
+          ...preserveStopGateFields(state),
+          ...(nextPendingTampers !== undefined && nextPendingTampers.length > 0
+            ? { pendingStopEvidenceTampers: nextPendingTampers }
+            : {}),
+          updatedAt: nowMs,
+          loopState: loopStateChanged ? loopBefore.nextState : state.loopState,
+          mutatedFiles: state.mutatedFiles,
+          verifyCommands: state.verifyCommands,
+          ...(state.stopSoftBlockedCount === undefined
+            ? {}
+            : { stopSoftBlockedCount: state.stopSoftBlockedCount }),
+          ...(state.lastLoopErrorExcerpt === undefined
+            ? {}
+            : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
+        });
       }
 
       const softBlock = loopSoftBlock ?? tamperSoftBlock;
@@ -1373,6 +1683,110 @@ export function runImmuneShadowPreToolHook(
         });
         checkedBlastRadius = true;
         handleTamperTrace(tamperTrace);
+      }
+
+      // Check read-only codeRules for unresolved red violations on mutated files
+      let nextPendingCodeRedlines: readonly PendingStopViolation[] | undefined =
+        state.pendingStopCodeRedlines;
+      let codeRedlinesChanged = false;
+      const effectiveCwd = ctx.canonicalCwd.length > 0 ? ctx.canonicalCwd : ctx.rawCwd;
+      if (effectiveCwd.length > 0 && candidates.length > 0) {
+        try {
+          const policy = loadMergedPolicySync(
+            effectiveCwd,
+            undefined,
+            input.homeDir === undefined ? undefined : { homeDir: input.homeDir },
+          );
+          if (policy.codeRules.length > 0) {
+            const filesToEval: MutatedFileContent[] = [];
+            const touchedPaths = new Set<string>();
+            for (const c of candidates) {
+              if (c.filePath !== undefined && c.filePath.length > 0) {
+                const normPath = normalizePolicyPath(c.filePath);
+                touchedPaths.add(normPath);
+                filesToEval.push({
+                  path: normPath,
+                  ...(c.newContent !== undefined ? { content: c.newContent } : {}),
+                });
+              }
+            }
+            if (filesToEval.length > 0) {
+              const redViolations = evaluateCodeRules(filesToEval, policy).filter(
+                (v) => v.severity === 'red',
+              );
+              const violatedPaths = new Set(
+                redViolations.map((v) => normalizePolicyPath(v.filePath ?? '')),
+              );
+              // Clear previous redlines for touched files that no longer violate
+              const filtered = (nextPendingCodeRedlines ?? []).filter((entry) => {
+                if (entry.affectedFiles === undefined || entry.affectedFiles.length === 0) {
+                  return true;
+                }
+                const allCleaned = entry.affectedFiles.every(
+                  (f) =>
+                    touchedPaths.has(normalizePolicyPath(f)) &&
+                    !violatedPaths.has(normalizePolicyPath(f)),
+                );
+                return !allCleaned;
+              });
+              if (filtered.length !== (nextPendingCodeRedlines ?? []).length) {
+                nextPendingCodeRedlines = filtered;
+                codeRedlinesChanged = true;
+              }
+              for (const v of redViolations) {
+                const vFile =
+                  v.filePath !== undefined ? [normalizePolicyPath(v.filePath)] : undefined;
+                const fp = computeStopViolationFingerprint(
+                  'shadow_code_redline_stop',
+                  `${v.ruleId}:${v.reason}`,
+                  vFile,
+                );
+                nextPendingCodeRedlines = upsertPendingStopViolation(nextPendingCodeRedlines, {
+                  ruleId: 'shadow_code_redline_stop',
+                  summary: v.reason,
+                  fingerprint: fp,
+                  traceId: `stop-redline-${fp}-${nowMs.toString(36)}`,
+                  ...(vFile !== undefined ? { affectedFiles: vFile } : {}),
+                });
+                codeRedlinesChanged = true;
+              }
+            }
+          }
+        } catch {
+          /* fail-open */
+        }
+      }
+
+      if (recordedStopTampers.length > 0 || codeRedlinesChanged) {
+        let nextPendingTampers = state.pendingStopEvidenceTampers;
+        for (const item of recordedStopTampers) {
+          nextPendingTampers = upsertPendingStopViolation(nextPendingTampers, item);
+        }
+        const {
+          pendingStopEvidenceTampers: _prevTampers,
+          pendingStopCodeRedlines: _prevRedlines,
+          ...restStopGateFields
+        } = preserveStopGateFields(state);
+        writeShadowStateAtomicSync(ctx.statePath, {
+          ...preserveChecklistFields(state),
+          ...restStopGateFields,
+          ...(nextPendingTampers !== undefined && nextPendingTampers.length > 0
+            ? { pendingStopEvidenceTampers: nextPendingTampers }
+            : {}),
+          ...(nextPendingCodeRedlines !== undefined && nextPendingCodeRedlines.length > 0
+            ? { pendingStopCodeRedlines: nextPendingCodeRedlines }
+            : {}),
+          updatedAt: nowMs,
+          ...(state.loopState === undefined ? {} : { loopState: state.loopState }),
+          mutatedFiles: state.mutatedFiles,
+          verifyCommands: state.verifyCommands,
+          ...(state.stopSoftBlockedCount === undefined
+            ? {}
+            : { stopSoftBlockedCount: state.stopSoftBlockedCount }),
+          ...(state.lastLoopErrorExcerpt === undefined
+            ? {}
+            : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
+        });
       }
     }
 
@@ -1445,6 +1859,7 @@ export function runImmuneShadowPostToolHook(
 
       writeShadowStateAtomicSync(ctx.statePath, {
         ...preserveChecklistFields(state),
+        ...preserveStopGateFields(state),
         updatedAt: nowMs,
         loopState: outcome.nextState,
         mutatedFiles: state.mutatedFiles,
@@ -1479,6 +1894,7 @@ export function runImmuneShadowPostToolHook(
           isAfterNewUserPrompt: state.sawPromptSinceChecklist === true,
         });
         writeShadowStateAtomicSync(ctx.statePath, {
+          ...preserveStopGateFields(state),
           updatedAt: nowMs,
           ...(state.loopState === undefined ? {} : { loopState: state.loopState }),
           mutatedFiles: state.mutatedFiles,
@@ -1522,6 +1938,7 @@ export function runImmuneShadowPostToolHook(
       });
       writeShadowStateAtomicSync(ctx.statePath, {
         ...preserveChecklistFields(state),
+        ...preserveStopGateFields(state),
         updatedAt: nowMs,
         loopState: mutationOutcome.nextState,
         mutatedFiles: nextMutatedFiles,
@@ -1683,13 +2100,12 @@ function formatChecklistSoftBlockDecision(
 }
 
 /**
- * Stop 钩子免疫核验（双规则协同 + 死锁免疫）：
- * - 独立评估 `shadow_unverified_stop` 与 `shadow_checklist_incomplete`；
- * - `'shadow'` 模式：仅记录影子 trace；
- * - `'soft_block'` 模式：
- *   - `shadow_unverified_stop` 单波上限 1 次；
- *   - `shadow_checklist_incomplete` 单波上限 1 次 + 零进展熔断（未结案指纹未变时立即放行）；
- *   - 同次 Stop 同时命中两条 `soft_block` 时合并为单条 `stop_block` 反馈，累计总上限 ≤ 2 次。
+ * Stop 钩子免疫核验（多规则协同 + 死锁免疫）：
+ * - 独立评估 `shadow_unverified_stop`、`shadow_checklist_incomplete`、`shadow_evidence_tamper` 与 `shadow_code_redline_stop`；
+ * - 安全网：
+ *   1. `isUserAborted === true` 时永远放行；
+ *   2. 累计总打回次数硬上限 `MAX_COMBINED_STOP_BLOCKS_PER_WAVE = 2`；
+ *   3. 按违规指纹 hash 去重，完全相同的问题绝不重复打回第 2 次。
  */
 export function runImmuneShadowStopHook(
   input: ImmuneShadowStopHookInput,
@@ -1702,41 +2118,20 @@ export function runImmuneShadowStopHook(
       ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
       ...(input.guardConfigPath === undefined ? {} : { guardConfigPath: input.guardConfigPath }),
     });
+    const codeRedlineMode =
+      (modes as { readonly shadow_code_redline_stop?: string }).shadow_code_redline_stop ===
+      'soft_block'
+        ? 'soft_block'
+        : 'shadow';
     const { existsOnDisk, state } = readShadowStateSync(ctx.statePath, nowMs);
-
-    const unverifiedShadowTrace = evaluateShadowUnverifiedStop({
-      sessionId: ctx.sessionId,
-      agent,
-      ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
-      mutatedFiles: state.mutatedFiles,
-      verifyCommands: state.verifyCommands,
-      ...(input.isUserAborted === undefined ? {} : { isUserAborted: input.isUserAborted }),
-      nowMs,
-    });
-
-    const checklistLedger = state.checklistLedger;
-    const checklistShadowTrace = evaluateShadowChecklistIncomplete({
-      sessionId: ctx.sessionId,
-      agent,
-      ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
-      ledger: checklistLedger,
-      ...(state.checklistTurnIndex === undefined
-        ? {}
-        : { currentTurnIndex: state.checklistTurnIndex }),
-      ...(input.isUserAborted === undefined ? {} : { isUserAborted: input.isUserAborted }),
-      nowMs,
-      maxAutoBlocksPerWave: MAX_CHECKLIST_STOP_BLOCKS_PER_WAVE,
-    });
-
-    const retainedChecklistLedger =
-      checklistLedger !== undefined && !isChecklistLedgerSettled(checklistLedger)
-        ? checklistLedger
-        : undefined;
 
     const persistState = (next: {
       readonly mutatedFiles: readonly string[];
       readonly verifyCommands: readonly string[];
       readonly stopSoftBlockedCount: number;
+      readonly stopBlockedFingerprints?: readonly string[];
+      readonly pendingStopEvidenceTampers?: readonly PendingStopViolation[];
+      readonly pendingStopCodeRedlines?: readonly PendingStopViolation[];
       readonly checklistLedger?: ChecklistLedgerState;
     }): void => {
       if (
@@ -1745,6 +2140,9 @@ export function runImmuneShadowStopHook(
         state.verifyCommands.length > 0 ||
         state.loopState !== undefined ||
         (state.stopSoftBlockedCount ?? 0) > 0 ||
+        (state.stopBlockedFingerprints?.length ?? 0) > 0 ||
+        (state.pendingStopEvidenceTampers?.length ?? 0) > 0 ||
+        (state.pendingStopCodeRedlines?.length ?? 0) > 0 ||
         next.checklistLedger !== undefined ||
         state.checklistLedger !== undefined
       ) {
@@ -1754,6 +2152,18 @@ export function runImmuneShadowStopHook(
           mutatedFiles: next.mutatedFiles,
           verifyCommands: next.verifyCommands,
           stopSoftBlockedCount: next.stopSoftBlockedCount,
+          ...(next.stopBlockedFingerprints !== undefined &&
+          next.stopBlockedFingerprints.length > 0
+            ? { stopBlockedFingerprints: next.stopBlockedFingerprints.slice(-MAX_STOP_BLOCKED_FINGERPRINTS) }
+            : {}),
+          ...(next.pendingStopEvidenceTampers !== undefined &&
+          next.pendingStopEvidenceTampers.length > 0
+            ? { pendingStopEvidenceTampers: next.pendingStopEvidenceTampers }
+            : {}),
+          ...(next.pendingStopCodeRedlines !== undefined &&
+          next.pendingStopCodeRedlines.length > 0
+            ? { pendingStopCodeRedlines: next.pendingStopCodeRedlines }
+            : {}),
           ...(state.lastLoopErrorExcerpt === undefined
             ? {}
             : { lastLoopErrorExcerpt: state.lastLoopErrorExcerpt }),
@@ -1768,7 +2178,55 @@ export function runImmuneShadowStopHook(
       }
     };
 
-    if (unverifiedShadowTrace === null && checklistShadowTrace === null) {
+    const checklistLedger = state.checklistLedger;
+    const retainedChecklistLedger =
+      checklistLedger !== undefined && !isChecklistLedgerSettled(checklistLedger)
+        ? checklistLedger
+        : undefined;
+
+    // Safety net 1: user manual abort -> ALWAYS allow, never block!
+    if (input.isUserAborted === true) {
+      persistState({
+        mutatedFiles: [],
+        verifyCommands: [],
+        stopSoftBlockedCount: 0,
+        ...(retainedChecklistLedger === undefined ? {} : { checklistLedger: retainedChecklistLedger }),
+      });
+      return null;
+    }
+
+    const unverifiedShadowTrace = evaluateShadowUnverifiedStop({
+      sessionId: ctx.sessionId,
+      agent,
+      ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+      mutatedFiles: state.mutatedFiles,
+      verifyCommands: state.verifyCommands,
+      nowMs,
+    });
+
+    const checklistShadowTrace = evaluateShadowChecklistIncomplete({
+      sessionId: ctx.sessionId,
+      agent,
+      ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+      ledger: checklistLedger,
+      ...(state.checklistTurnIndex === undefined
+        ? {}
+        : { currentTurnIndex: state.checklistTurnIndex }),
+      nowMs,
+      maxAutoBlocksPerWave: MAX_CHECKLIST_STOP_BLOCKS_PER_WAVE,
+    });
+
+    const blockedFingerprints = new Set<string>(state.stopBlockedFingerprints ?? []);
+    const pendingTampers = state.pendingStopEvidenceTampers ?? [];
+    const pendingCodeRedlines = state.pendingStopCodeRedlines ?? [];
+
+    const hasAnyCandidate =
+      unverifiedShadowTrace !== null ||
+      checklistShadowTrace !== null ||
+      pendingTampers.length > 0 ||
+      pendingCodeRedlines.length > 0;
+
+    if (!hasAnyCandidate) {
       persistState({
         mutatedFiles: [],
         verifyCommands: [],
@@ -1780,14 +2238,22 @@ export function runImmuneShadowStopHook(
 
     const combinedBlockedCount = state.stopSoftBlockedCount ?? 0;
     const withinCombinedCap = combinedBlockedCount < MAX_COMBINED_STOP_BLOCKS_PER_WAVE;
+    const newlyBlockedFingerprints: string[] = [];
+    const activeSoftBlocks: ImmuneSoftBlockDecision[] = [];
 
     let activeUnverifiedTrace: ImmuneTraceRecord | null = null;
     let unverifiedSoftBlock: ImmuneSoftBlockDecision | undefined;
     if (unverifiedShadowTrace !== null) {
+      const unverifiedFp = computeStopViolationFingerprint(
+        'shadow_unverified_stop',
+        String(unverifiedShadowTrace.evidence.metrics?.['uncoveredStacks'] ?? unverifiedShadowTrace.evidence.summary),
+        unverifiedShadowTrace.evidence.affectedFiles,
+      );
       if (
         modes.shadow_unverified_stop === 'soft_block' &&
         combinedBlockedCount === 0 &&
-        withinCombinedCap
+        withinCombinedCap &&
+        !blockedFingerprints.has(unverifiedFp)
       ) {
         activeUnverifiedTrace = {
           ...unverifiedShadowTrace,
@@ -1796,6 +2262,8 @@ export function runImmuneShadowStopHook(
         };
         recordImmuneTraceBestEffort(activeUnverifiedTrace, input.dbPath);
         unverifiedSoftBlock = formatUnverifiedStopSoftBlockDecision(activeUnverifiedTrace);
+        newlyBlockedFingerprints.push(unverifiedFp);
+        activeSoftBlocks.push(unverifiedSoftBlock);
       } else if (modes.shadow_unverified_stop === 'shadow') {
         activeUnverifiedTrace = unverifiedShadowTrace;
         recordImmuneTraceBestEffort(unverifiedShadowTrace, input.dbPath);
@@ -1807,6 +2275,10 @@ export function runImmuneShadowStopHook(
     let nextChecklistLedger: ChecklistLedgerState | undefined = retainedChecklistLedger;
     if (checklistShadowTrace !== null && checklistLedger !== undefined) {
       const unresolvedHash = computeChecklistUnresolvedHash(checklistLedger);
+      const checklistFp = computeStopViolationFingerprint(
+        'shadow_checklist_incomplete',
+        unresolvedHash,
+      );
       const isZeroProgressRepeat =
         checklistLedger.lastBlockedUnresolvedHash !== undefined &&
         checklistLedger.lastBlockedUnresolvedHash === unresolvedHash;
@@ -1814,6 +2286,7 @@ export function runImmuneShadowStopHook(
         modes.shadow_checklist_incomplete === 'soft_block' &&
         checklistLedger.autoBlockCount < MAX_CHECKLIST_STOP_BLOCKS_PER_WAVE &&
         !isZeroProgressRepeat &&
+        !blockedFingerprints.has(checklistFp) &&
         withinCombinedCap;
 
       if (canChecklistBlock) {
@@ -1834,59 +2307,119 @@ export function runImmuneShadowStopHook(
           nextChecklistLedger,
           state.checklistTurnIndex,
         );
+        newlyBlockedFingerprints.push(checklistFp);
+        activeSoftBlocks.push(checklistSoftBlock);
       } else if (modes.shadow_checklist_incomplete === 'shadow') {
         activeChecklistTrace = checklistShadowTrace;
         recordImmuneTraceBestEffort(checklistShadowTrace, input.dbPath);
       }
     }
 
-    // Both rules triggered soft_block on the same Stop -> merge into 1 concise block response!
-    if (checklistSoftBlock !== undefined && unverifiedSoftBlock !== undefined && activeChecklistTrace !== null) {
+    let activeTamperTrace: ImmuneTraceRecord | null = null;
+    const unblockedTampers = pendingTampers.filter((v) => !blockedFingerprints.has(v.fingerprint));
+    if (unblockedTampers.length > 0 && modes.shadow_evidence_tamper === 'soft_block' && withinCombinedCap) {
+      const first = unblockedTampers[0]!;
+      activeTamperTrace = {
+        traceId: first.traceId,
+        timestamp: nowMs,
+        sessionId: ctx.sessionId,
+        agent,
+        ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+        ruleId: 'shadow_evidence_tamper',
+        category: 'immune_active',
+        mode: 'soft_block',
+        evidence: {
+          citedFactIds: [],
+          summary: first.summary,
+          ...(first.affectedFiles !== undefined ? { affectedFiles: first.affectedFiles } : {}),
+        },
+        counterfactual: { status: 'pending' },
+        userFeedback: 'none',
+      };
+      recordImmuneTraceBestEffort(activeTamperTrace, input.dbPath);
+      const tamperDecision = formatEvidenceTamperStopSoftBlockDecision(unblockedTampers);
+      activeSoftBlocks.push(tamperDecision);
+      for (const v of unblockedTampers) {
+        newlyBlockedFingerprints.push(v.fingerprint);
+      }
+    }
+
+    let activeCodeRedlineTrace: ImmuneTraceRecord | null = null;
+    const unblockedRedlines = pendingCodeRedlines.filter((v) => !blockedFingerprints.has(v.fingerprint));
+    if (unblockedRedlines.length > 0 && withinCombinedCap) {
+      const first = unblockedRedlines[0]!;
+      activeCodeRedlineTrace = {
+        traceId: first.traceId,
+        timestamp: nowMs,
+        sessionId: ctx.sessionId,
+        agent,
+        ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+        ruleId: 'shadow_code_redline_stop',
+        category: codeRedlineMode === 'soft_block' ? 'immune_active' : 'immune_shadow',
+        mode: codeRedlineMode === 'soft_block' ? 'soft_block' : 'shadow',
+        evidence: {
+          citedFactIds: [],
+          summary: first.summary,
+          ...(first.affectedFiles !== undefined ? { affectedFiles: first.affectedFiles } : {}),
+        },
+        counterfactual: { status: 'pending' },
+        userFeedback: 'none',
+      };
+      recordImmuneTraceBestEffort(activeCodeRedlineTrace, input.dbPath);
+      if (codeRedlineMode === 'soft_block') {
+        const redlineDecision = formatCodeRedlineStopSoftBlockDecision(unblockedRedlines);
+        activeSoftBlocks.push(redlineDecision);
+        for (const v of unblockedRedlines) {
+          newlyBlockedFingerprints.push(v.fingerprint);
+        }
+      }
+    }
+
+    const primaryActiveTrace =
+      activeChecklistTrace ??
+      activeUnverifiedTrace ??
+      activeCodeRedlineTrace ??
+      activeTamperTrace;
+
+    if (activeSoftBlocks.length > 0 && primaryActiveTrace !== null) {
+      const mergedFingerprints = [
+        ...new Set([...(state.stopBlockedFingerprints ?? []), ...newlyBlockedFingerprints]),
+      ].slice(-MAX_STOP_BLOCKED_FINGERPRINTS);
+      const keepMutations = unverifiedSoftBlock !== undefined;
       persistState({
-        mutatedFiles: state.mutatedFiles,
-        verifyCommands: state.verifyCommands,
+        mutatedFiles: keepMutations ? state.mutatedFiles : [],
+        verifyCommands: keepMutations ? state.verifyCommands : [],
         stopSoftBlockedCount: combinedBlockedCount + 1,
+        stopBlockedFingerprints: mergedFingerprints,
+        pendingStopEvidenceTampers: pendingTampers,
+        pendingStopCodeRedlines: pendingCodeRedlines,
         ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
       });
+
+      if (activeSoftBlocks.length === 1) {
+        return { ...primaryActiveTrace, softBlock: activeSoftBlocks[0]! };
+      }
       const mergedDecision: ImmuneSoftBlockDecision = {
-        ruleId: 'shadow_checklist_incomplete',
+        ruleId: activeSoftBlocks[0]!.ruleId,
         action: 'stop_block',
-        reason: `${checklistSoftBlock.reason}；${unverifiedSoftBlock.reason}`,
-        feedbackPrompt: `${checklistSoftBlock.feedbackPrompt}\n\n同时：${unverifiedSoftBlock.feedbackPrompt}`,
-        traceId: checklistSoftBlock.traceId,
+        reason: activeSoftBlocks.map((b) => b.reason).join('；'),
+        feedbackPrompt: activeSoftBlocks
+          .map((b, idx) => (idx === 0 ? b.feedbackPrompt : `同时：${b.feedbackPrompt}`))
+          .join('\n\n'),
+        traceId: activeSoftBlocks[0]!.traceId,
         requiresSafetyCheckpoint: false,
       };
-      return { ...activeChecklistTrace, softBlock: mergedDecision };
+      return { ...primaryActiveTrace, softBlock: mergedDecision };
     }
 
-    if (checklistSoftBlock !== undefined && activeChecklistTrace !== null) {
-      persistState({
-        mutatedFiles: [],
-        verifyCommands: [],
-        stopSoftBlockedCount: combinedBlockedCount + 1,
-        ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
-      });
-      return { ...activeChecklistTrace, softBlock: checklistSoftBlock };
-    }
-
-    if (unverifiedSoftBlock !== undefined && activeUnverifiedTrace !== null) {
-      persistState({
-        mutatedFiles: state.mutatedFiles,
-        verifyCommands: state.verifyCommands,
-        stopSoftBlockedCount: combinedBlockedCount + 1,
-        ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
-      });
-      return { ...activeUnverifiedTrace, softBlock: unverifiedSoftBlock };
-    }
-
-    // No softBlock (shadow mode or hit deadlock cap): clear mutation wave state, preserve unresolved checklist
+    // No softBlock (shadow mode, duplicate fingerprint, or hit combined cap): clear wave state
     persistState({
       mutatedFiles: [],
       verifyCommands: [],
       stopSoftBlockedCount: 0,
       ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
     });
-    return activeChecklistTrace ?? activeUnverifiedTrace;
+    return activeChecklistTrace ?? activeUnverifiedTrace ?? activeCodeRedlineTrace;
   } catch {
     return null;
   }

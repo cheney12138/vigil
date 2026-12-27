@@ -377,13 +377,15 @@ private enum PolicyScopeOption: String, CaseIterable, Hashable {
 }
 
 private enum CodeRuleModeOption: String, CaseIterable, Hashable {
-    case forbidPattern
-    case protectPath
+    case boundary
+    case commentPolicy
+    case patternOrProtect
 
     var title: String {
         switch self {
-        case .forbidPattern: return "禁用代码正则"
-        case .protectPath: return "保护路径（禁止修改）"
+        case .boundary: return "架构边界"
+        case .commentPolicy: return "注释规范"
+        case .patternOrProtect: return "正则 / 路径保护"
         }
     }
 }
@@ -419,8 +421,12 @@ private struct CodeRuleFormState: Equatable {
     var reason: String = ""
     var filesRaw: String = ""
     var excludeRaw: String = ""
-    var mode: CodeRuleModeOption = .forbidPattern
+    var mode: CodeRuleModeOption = .patternOrProtect
+    var isProtectPath: Bool = false
     var forbidPattern: String = ""
+    var forbidImportsFromRaw: String = ""
+    var commentPolicyPreset: CommentPolicyPresetOption = .off
+    var commentPolicy: CommentPolicyConfig = .off
     var ignoreCommentLines: Bool = true
     var severity: CodeRuleSeverityOption = .red
     var fixHint: String = ""
@@ -432,19 +438,32 @@ private struct CodeRuleFormState: Equatable {
         let normalizedCwd = draft.cwd.map(CodeAndContractPolicyValidator.normalizedProjectPath)
             .flatMap { $0.isEmpty ? nil : $0 }
         let useProject = draft.scope == .privateProject && (normalizedCwd ?? defaultProjectCwd) != nil
+        let resolvedMode: CodeRuleModeOption
+        if !draft.forbidImportsFrom.isEmpty {
+            resolvedMode = .boundary
+        } else if draft.commentPolicy?.isActive == true {
+            resolvedMode = .commentPolicy
+        } else {
+            resolvedMode = .patternOrProtect
+        }
+        let cp = draft.commentPolicy ?? .off
         return CodeRuleFormState(
             scope: useProject ? .privateProject : .global,
             projectCwd: normalizedCwd ?? defaultProjectCwd,
             reason: draft.reason,
             filesRaw: draft.files.joined(separator: ", "),
             excludeRaw: draft.exclude.joined(separator: ", "),
-            mode: draft.protectPath ? .protectPath : .forbidPattern,
+            mode: resolvedMode,
+            isProtectPath: draft.protectPath,
             forbidPattern: draft.forbidPattern,
+            forbidImportsFromRaw: draft.forbidImportsFrom.joined(separator: ", "),
+            commentPolicyPreset: CommentPolicyPresetOption.infer(from: cp),
+            commentPolicy: cp,
             ignoreCommentLines: draft.ignoreCommentLines,
             severity: CodeRuleSeverityOption(rawSeverity: draft.severity),
             fixHint: draft.fixHint,
             sampleLine: "",
-            isSandboxExpanded: !draft.protectPath && !draft.forbidPattern.isEmpty
+            isSandboxExpanded: resolvedMode == .patternOrProtect && !draft.protectPath && !draft.forbidPattern.isEmpty
         )
     }
 
@@ -452,14 +471,27 @@ private struct CodeRuleFormState: Equatable {
         let normalizedCwd = rule.cwd.map(CodeAndContractPolicyValidator.normalizedProjectPath)
             .flatMap { $0.isEmpty ? nil : $0 }
         let useProject = rule.scope == .privateProject
+        let resolvedMode: CodeRuleModeOption
+        if !rule.normalizedForbidImportsFrom.isEmpty {
+            resolvedMode = .boundary
+        } else if rule.commentPolicy?.isActive == true {
+            resolvedMode = .commentPolicy
+        } else {
+            resolvedMode = .patternOrProtect
+        }
+        let cp = rule.commentPolicy ?? .off
         return CodeRuleFormState(
             scope: useProject ? .privateProject : .global,
             projectCwd: useProject ? (normalizedCwd ?? defaultProjectCwd) : defaultProjectCwd,
             reason: rule.reason,
             filesRaw: rule.files.joined(separator: ", "),
             excludeRaw: rule.exclude.joined(separator: ", "),
-            mode: rule.protectPath ? .protectPath : .forbidPattern,
+            mode: resolvedMode,
+            isProtectPath: rule.protectPath,
             forbidPattern: rule.forbidPattern ?? "",
+            forbidImportsFromRaw: rule.normalizedForbidImportsFrom.joined(separator: ", "),
+            commentPolicyPreset: CommentPolicyPresetOption.infer(from: cp),
+            commentPolicy: cp,
             ignoreCommentLines: rule.ignoreCommentLines,
             severity: CodeRuleSeverityOption(rawSeverity: rule.severity),
             fixHint: rule.fixHint ?? "",
@@ -864,12 +896,24 @@ struct VigilDarkRuleScopePicker: View {
     }
 }
 
-// MARK: - 深色排除项目（黑名单）多选 Popover（用于全局规则与模板）
+// MARK: - 深色豁免项目（跳过此规则）多选 Popover（用于全局规则）
 
 struct VigilRuleExcludeProjectsPicker: View {
     let knownProjects: [KnownProjectOption]
     let excludedPaths: [String]
     var compact: Bool = false
+    var emptyLabel: String = "无豁免项目"
+    var compactEmptyLabel: String = "全部项目生效"
+    var selectedPrefix: String = "豁免"
+    var compactSelectedPrefix: String = "已豁免"
+    var popoverTitle: String = "豁免项目（不触发此规则）"
+    var popoverSubtitle: String = "默认对所有项目生效；勾选的项目及其 worktree 跳过此规则"
+    var clearLabel: String = "取消全部豁免"
+    var helpEmptyText: String = "当前对所有项目生效；点击可选择豁免不触发此规则的项目（及其 worktree）"
+    var helpSelectedPrefix: String = "对所有项目生效，已豁免"
+    var accentTint: Color = PulsePalette.amber
+    var emptyIconName: String = "globe"
+    var selectedIconName: String = "checkmark.shield.fill"
     let onChange: ([String]) -> Void
     let onPickCustomFolder: () -> Void
 
@@ -926,19 +970,23 @@ struct VigilRuleExcludeProjectsPicker: View {
     static func summaryLabel(
         for excludedPaths: [String],
         knownProjects: [KnownProjectOption],
-        compact: Bool = false
+        compact: Bool = false,
+        emptyLabel: String = "无豁免项目",
+        compactEmptyLabel: String = "全部项目生效",
+        selectedPrefix: String = "豁免",
+        compactSelectedPrefix: String = "已豁免"
     ) -> String {
         let normalized = normalizedPaths(excludedPaths)
         guard let first = normalized.first else {
-            return compact ? "全局生效" : "不排除项目"
+            return compact ? compactEmptyLabel : emptyLabel
         }
         let firstName = projectDisplayName(for: first, knownProjects: knownProjects)
         if normalized.count == 1 {
-            return compact ? "全局 · 排除 \(firstName)" : "排除 \(firstName)"
+            return compact ? "\(compactSelectedPrefix) \(firstName)" : "\(selectedPrefix) \(firstName)"
         }
         return compact
-            ? "全局 · 排除 \(normalized.count) 个项目"
-            : "排除 \(normalized.count) 个项目（\(firstName) 等）"
+            ? "\(compactSelectedPrefix) \(normalized.count) 个项目"
+            : "\(selectedPrefix) \(normalized.count) 个项目（\(firstName) 等）"
     }
 
     static func mergedOptions(
@@ -995,7 +1043,11 @@ struct VigilRuleExcludeProjectsPicker: View {
         Self.summaryLabel(
             for: normalizedExcluded,
             knownProjects: knownProjects,
-            compact: compact
+            compact: compact,
+            emptyLabel: emptyLabel,
+            compactEmptyLabel: compactEmptyLabel,
+            selectedPrefix: selectedPrefix,
+            compactSelectedPrefix: compactSelectedPrefix
         )
     }
 
@@ -1004,9 +1056,9 @@ struct VigilRuleExcludeProjectsPicker: View {
             let names = normalizedExcluded.map {
                 Self.projectDisplayName(for: $0, knownProjects: knownProjects)
             }.joined(separator: "、")
-            return "全局生效，已排除：\(names)（及其 worktree）；点击调整"
+            return "\(helpSelectedPrefix)：\(names)（及其 worktree）；点击调整"
         }
-        return "全局生效；点击可选择排除不触发此规则的项目（及其 worktree）"
+        return helpEmptyText
     }
 
     var body: some View {
@@ -1038,7 +1090,6 @@ struct VigilRuleExcludeProjectsPicker: View {
     }
 
     private var regularTriggerLabel: some View {
-        let accentTint = PulsePalette.amber
         let strokeColor: Color = {
             if hasExclusions {
                 return accentTint.opacity((isTriggerHovered || isPresented) ? 0.56 : 0.36)
@@ -1049,7 +1100,7 @@ struct VigilRuleExcludeProjectsPicker: View {
         }()
 
         return HStack(spacing: 6) {
-            Image(systemName: hasExclusions ? "minus.circle.fill" : "minus.circle")
+            Image(systemName: hasExclusions ? selectedIconName : emptyIconName)
                 .font(VigilSettingsTypography.captionMedium)
                 .foregroundStyle(hasExclusions ? accentTint : VigilSettingsTheme.metaText)
 
@@ -1087,7 +1138,6 @@ struct VigilRuleExcludeProjectsPicker: View {
     }
 
     private var compactTriggerLabel: some View {
-        let accentTint = PulsePalette.amber
         let foreground = hasExclusions ? accentTint : VigilSettingsTheme.rowDescription
         let fillColor = hasExclusions
             ? accentTint.opacity(isPresented ? 0.22 : (isTriggerHovered ? 0.18 : 0.14))
@@ -1098,7 +1148,7 @@ struct VigilRuleExcludeProjectsPicker: View {
 
         return HStack(spacing: 4) {
             if hasExclusions {
-                Image(systemName: "minus.circle.fill")
+                Image(systemName: selectedIconName)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(accentTint)
             }
@@ -1131,11 +1181,11 @@ struct VigilRuleExcludeProjectsPicker: View {
     private var popoverContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("排除项目（黑名单）")
+                Text(popoverTitle)
                     .font(VigilSettingsTypography.controlStrong)
                     .foregroundStyle(VigilSettingsTheme.cardTitle)
 
-                Text("全局生效，以下项目及 worktree 不触发此规则")
+                Text(popoverSubtitle)
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1222,9 +1272,9 @@ struct VigilRuleExcludeProjectsPicker: View {
                     Button {
                         onChange([])
                     } label: {
-                        Text("清空排除")
+                        Text(clearLabel)
                             .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(PulsePalette.amber)
+                            .foregroundStyle(accentTint)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
                             .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
@@ -1250,7 +1300,7 @@ struct VigilRuleExcludeProjectsPicker: View {
             HStack(spacing: 8) {
                 Image(systemName: isExcluded ? "checkmark.square.fill" : "square")
                     .font(VigilSettingsTypography.control)
-                    .foregroundStyle(isExcluded ? PulsePalette.amber : VigilSettingsTheme.metaText)
+                    .foregroundStyle(isExcluded ? accentTint : VigilSettingsTheme.metaText)
                     .frame(width: 16, alignment: .center)
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -1271,7 +1321,7 @@ struct VigilRuleExcludeProjectsPicker: View {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                    .fill(isExcluded ? PulsePalette.amber.opacity(0.12) : Color.clear)
+                    .fill(isExcluded ? accentTint.opacity(0.12) : Color.clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
         }
@@ -1703,7 +1753,10 @@ struct CodeRulesManagementSection: View {
     private func codeRuleEditorFields(form: Binding<CodeRuleFormState>) -> some View {
         let trimmedPattern = form.wrappedValue.forbidPattern.trimmingCharacters(in: .whitespacesAndNewlines)
         let regexResult = CodeAndContractPolicyValidator.validateRegex(trimmedPattern)
-        let hasInvalidRegex = form.wrappedValue.mode == .forbidPattern && !trimmedPattern.isEmpty && !regexResult.isValid
+        let hasInvalidRegex = form.wrappedValue.mode == .patternOrProtect
+            && !form.wrappedValue.isProtectPath
+            && !trimmedPattern.isEmpty
+            && !regexResult.isValid
 
         return VStack(alignment: .leading, spacing: 10) {
             PolicyScopePickerRow(
@@ -1782,87 +1835,157 @@ struct CodeRulesManagementSection: View {
                 Spacer(minLength: 0)
             }
 
-            if form.wrappedValue.mode == .forbidPattern {
-                HStack(alignment: .top, spacing: 10) {
-                    Text("禁用正则")
-                        .font(VigilSettingsTypography.control)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .frame(width: 78, alignment: .leading)
-                        .padding(.top, 8)
+            if form.wrappedValue.mode == .boundary {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("禁止引用")
+                            .font(VigilSettingsTypography.control)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 78, alignment: .leading)
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        TextField(#"例如：\bimport\s+.*from\s+['"]node:fs['"]"#, text: form.forbidPattern)
+                        TextField("多个包名或目录用逗号分隔，如 src/adapters/**, node:fs, com.company.infra.**", text: form.forbidImportsFromRaw)
                             .textFieldStyle(.plain)
                             .font(VigilSettingsTypography.bodyCode)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                    .fill(Color.black.opacity(0.28))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                    .stroke(
-                                        hasInvalidRegex
-                                            ? PulsePalette.coral.opacity(0.68)
-                                            : Color.white.opacity(0.10),
-                                        lineWidth: 1
-                                    )
-                            )
+                            .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
+                    }
 
-                        if hasInvalidRegex, let err = regexResult.errorMessage {
-                            HStack(spacing: 5) {
-                                Image(systemName: "exclamationmark.triangle")
-                                    .font(VigilSettingsTypography.captionStrong)
-                                Text(err)
-                                    .font(VigilSettingsTypography.captionMedium)
-                            }
-                            .foregroundStyle(PulsePalette.coral.opacity(0.92))
-                        }
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("开箱预设")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .frame(width: 78, alignment: .leading)
 
-                        HStack(spacing: 12) {
-                            HStack(spacing: 8) {
-                                VigilAnimatedToggle(
-                                    isOn: form.wrappedValue.ignoreCommentLines,
-                                    accessibilityTitle: "忽略注释行"
-                                ) { next in
-                                    form.wrappedValue.ignoreCommentLines = next
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(CodeRuleBoundaryPreset.builtIn) { preset in
+                                    Button {
+                                        form.wrappedValue.reason = preset.reason
+                                        form.wrappedValue.filesRaw = preset.files.joined(separator: ", ")
+                                        form.wrappedValue.excludeRaw = preset.exclude.joined(separator: ", ")
+                                        form.wrappedValue.forbidImportsFromRaw = preset.forbidImportsFrom.joined(separator: ", ")
+                                        form.wrappedValue.fixHint = preset.fixHint
+                                    } label: {
+                                        Text(preset.title)
+                                            .font(VigilSettingsTypography.captionMedium)
+                                            .foregroundStyle(PulsePalette.sky.opacity(0.90))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 4)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    .fill(PulsePalette.sky.opacity(0.10))
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .focusable(false)
+                                    .focusEffectDisabled()
                                 }
-
-                                Text("忽略注释行（//、#、/*）")
-                                    .font(VigilSettingsTypography.captionMedium)
-                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
                             }
-
-                            Spacer(minLength: 0)
-
-                            VigilDisclosureLink(
-                                title: "试测代码行",
-                                isExpanded: form.wrappedValue.isSandboxExpanded
-                            ) {
-                                form.wrappedValue.isSandboxExpanded.toggle()
-                            }
-                        }
-
-                        if form.wrappedValue.isSandboxExpanded {
-                            codeSandboxRow(form: form)
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            } else if form.wrappedValue.mode == .commentPolicy {
+                commentPolicyEditorFields(form: form)
             } else {
                 HStack(alignment: .center, spacing: 10) {
                     Color.clear.frame(width: 78, height: 1)
 
-                    HStack(spacing: 6) {
-                        Image(systemName: "lock.shield")
-                            .font(VigilSettingsTypography.captionStrong)
-                            .foregroundStyle(PulsePalette.sky)
-                        Text("命中「作用文件」即触发拦截或告警")
-                            .font(VigilSettingsTypography.caption)
+                    HStack(spacing: 8) {
+                        VigilAnimatedToggle(
+                            isOn: form.wrappedValue.isProtectPath,
+                            accessibilityTitle: "保护路径（禁止修改）"
+                        ) { next in
+                            form.wrappedValue.isProtectPath = next
+                        }
+
+                        Text("直接保护路径（命中「作用文件」即拦停修改，无需填写正则）")
+                            .font(VigilSettingsTypography.captionMedium)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if !form.wrappedValue.isProtectPath {
+                    HStack(alignment: .top, spacing: 10) {
+                        Text("禁用正则")
+                            .font(VigilSettingsTypography.control)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 78, alignment: .leading)
+                            .padding(.top, 8)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            TextField(#"例如：\bimport\s+.*from\s+['"]node:fs['"]"#, text: form.forbidPattern)
+                                .textFieldStyle(.plain)
+                                .font(VigilSettingsTypography.bodyCode)
+                                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .fill(Color.black.opacity(0.28))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(
+                                            hasInvalidRegex
+                                                ? PulsePalette.coral.opacity(0.68)
+                                                : Color.white.opacity(0.10),
+                                            lineWidth: 1
+                                        )
+                                )
+
+                            if hasInvalidRegex, let err = regexResult.errorMessage {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "exclamationmark.triangle")
+                                        .font(VigilSettingsTypography.captionStrong)
+                                    Text(err)
+                                        .font(VigilSettingsTypography.captionMedium)
+                                }
+                                .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                            }
+
+                            HStack(spacing: 12) {
+                                HStack(spacing: 8) {
+                                    VigilAnimatedToggle(
+                                        isOn: form.wrappedValue.ignoreCommentLines,
+                                        accessibilityTitle: "忽略注释行"
+                                    ) { next in
+                                        form.wrappedValue.ignoreCommentLines = next
+                                    }
+
+                                    Text("忽略注释行（//、#、/*）")
+                                        .font(VigilSettingsTypography.captionMedium)
+                                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                }
+
+                                Spacer(minLength: 0)
+
+                                VigilDisclosureLink(
+                                    title: "试测代码行",
+                                    isExpanded: form.wrappedValue.isSandboxExpanded
+                                ) {
+                                    form.wrappedValue.isSandboxExpanded.toggle()
+                                }
+                            }
+
+                            if form.wrappedValue.isSandboxExpanded {
+                                codeSandboxRow(form: form)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    HStack(alignment: .center, spacing: 10) {
+                        Color.clear.frame(width: 78, height: 1)
+
+                        HStack(spacing: 6) {
+                            Image(systemName: "lock.shield")
+                                .font(VigilSettingsTypography.captionStrong)
+                                .foregroundStyle(PulsePalette.sky)
+                            Text("命中「作用文件」即触发拦截或告警")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
@@ -1897,6 +2020,118 @@ struct CodeRulesManagementSection: View {
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                     .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func commentPolicyEditorFields(form: Binding<CodeRuleFormState>) -> some View {
+        let cp = form.wrappedValue.commentPolicy
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 10) {
+                Text("注释预设")
+                    .font(VigilSettingsTypography.control)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .frame(width: 78, alignment: .leading)
+
+                VigilSegmentedPicker(
+                    options: CommentPolicyPresetOption.allCases,
+                    selection: form.wrappedValue.commentPolicyPreset,
+                    titleForOption: \.title,
+                    expands: false
+                ) { next in
+                    form.wrappedValue.commentPolicyPreset = next
+                    form.wrappedValue.commentPolicy = next.buildConfig(existing: cp)
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            if form.wrappedValue.commentPolicy.isActive {
+                HStack(alignment: .top, spacing: 10) {
+                    Color.clear.frame(width: 78, height: 1)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        commentToggleRow(
+                            title: "放行带 HTTP/HTTPS 链接的注释",
+                            isOn: cp.allowUrls ?? true
+                        ) { next in
+                            form.wrappedValue.commentPolicy.allowUrls = next
+                            form.wrappedValue.commentPolicyPreset = CommentPolicyPresetOption.infer(from: form.wrappedValue.commentPolicy)
+                        }
+
+                        commentToggleRow(
+                            title: "放行带 {@link} / @see / DocC 文档链接的注释",
+                            isOn: cp.allowLanguageDocLinks ?? true
+                        ) { next in
+                            form.wrappedValue.commentPolicy.allowLanguageDocLinks = next
+                            form.wrappedValue.commentPolicyPreset = CommentPolicyPresetOption.infer(from: form.wrappedValue.commentPolicy)
+                        }
+
+                        commentToggleRow(
+                            title: "放行 API 文档块（Javadoc / JSDoc / Python docstring）",
+                            isOn: cp.allowDocstrings ?? true
+                        ) { next in
+                            form.wrappedValue.commentPolicy.allowDocstrings = next
+                            form.wrappedValue.commentPolicyPreset = CommentPolicyPresetOption.infer(from: form.wrappedValue.commentPolicy)
+                        }
+
+                        commentToggleRow(
+                            title: "放行工单号（如 TRA-123 或 #456）",
+                            isOn: cp.allowIssueRefs ?? true
+                        ) { next in
+                            form.wrappedValue.commentPolicy.allowIssueRefs = next
+                            form.wrappedValue.commentPolicyPreset = CommentPolicyPresetOption.infer(from: form.wrappedValue.commentPolicy)
+                        }
+
+                        if form.wrappedValue.commentPolicy.allowIssueRefs ?? true {
+                            TextField(
+                                "自定义工单号正则（可选，留空用默认规则）",
+                                text: Binding(
+                                    get: { form.wrappedValue.commentPolicy.issueRefPattern ?? "" },
+                                    set: { next in
+                                        let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        form.wrappedValue.commentPolicy.issueRefPattern = trimmed.isEmpty ? nil : trimmed
+                                    }
+                                )
+                            )
+                            .textFieldStyle(.plain)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
+                        }
+                    }
+                }
+            }
+
+            HStack(alignment: .center, spacing: 10) {
+                Color.clear.frame(width: 78, height: 1)
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(PulsePalette.sky.opacity(0.82))
+                    Text("默认仅检查本轮新增注释行，不拦截存量老代码")
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private func commentToggleRow(
+        title: String,
+        isOn: Bool,
+        onToggle: @escaping (Bool) -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            VigilAnimatedToggle(
+                isOn: isOn,
+                accessibilityTitle: title,
+                onToggle: onToggle
+            )
+            Text(title)
+                .font(VigilSettingsTypography.captionMedium)
+                .foregroundStyle(VigilSettingsTheme.rowDescription)
         }
     }
 
@@ -1990,6 +2225,8 @@ struct CodeRulesManagementSection: View {
                                     files: rule.files,
                                     exclude: rule.exclude,
                                     forbidPattern: rule.protectPath ? nil : rule.forbidPattern,
+                                    forbidImportsFrom: rule.forbidImportsFrom,
+                                    commentPolicy: rule.commentPolicy,
                                     protectPath: rule.protectPath,
                                     ignoreCommentLines: rule.ignoreCommentLines,
                                     severity: rule.severity,
@@ -2012,6 +2249,8 @@ struct CodeRulesManagementSection: View {
                                         files: rule.files,
                                         exclude: rule.exclude,
                                         forbidPattern: rule.protectPath ? nil : rule.forbidPattern,
+                                        forbidImportsFrom: rule.forbidImportsFrom,
+                                        commentPolicy: rule.commentPolicy,
                                         protectPath: rule.protectPath,
                                         ignoreCommentLines: rule.ignoreCommentLines,
                                         severity: rule.severity,
@@ -2028,6 +2267,22 @@ struct CodeRulesManagementSection: View {
                             title: scopeTitle,
                             tint: VigilSettingsTheme.rowDescription,
                             fillOpacity: 0.06
+                        )
+                    }
+
+                    if !rule.normalizedForbidImportsFrom.isEmpty {
+                        VigilSoftTag(
+                            title: "架构边界",
+                            tint: PulsePalette.sky,
+                            fillOpacity: 0.14
+                        )
+                    }
+
+                    if rule.commentPolicy?.isActive == true {
+                        VigilSoftTag(
+                            title: "注释规范",
+                            tint: PulsePalette.amber,
+                            fillOpacity: 0.14
                         )
                     }
 
@@ -2064,7 +2319,18 @@ struct CodeRulesManagementSection: View {
                         .font(VigilSettingsTypography.caption)
                         .foregroundStyle(VigilSettingsTheme.metaText)
 
-                    if rule.protectPath {
+                    if !rule.normalizedForbidImportsFrom.isEmpty {
+                        Text("禁引用：\(rule.normalizedForbidImportsFrom.joined(separator: ", "))")
+                            .font(VigilSettingsTypography.code)
+                            .foregroundStyle(rule.enabled ? PulsePalette.sky.opacity(0.88) : VigilSettingsTheme.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else if rule.commentPolicy?.isActive == true {
+                        Text("注释规范（仅新增行）")
+                            .font(VigilSettingsTypography.captionMedium)
+                            .foregroundStyle(rule.enabled ? PulsePalette.amber.opacity(0.88) : VigilSettingsTheme.metaText)
+                            .lineLimit(1)
+                    } else if rule.protectPath {
                         Text("保护路径（禁止修改）")
                             .font(VigilSettingsTypography.captionMedium)
                             .foregroundStyle(rule.enabled ? PulsePalette.sky.opacity(0.88) : VigilSettingsTheme.metaText)
@@ -2109,6 +2375,8 @@ struct CodeRulesManagementSection: View {
                             files: rule.files,
                             exclude: rule.exclude,
                             forbidPattern: rule.protectPath ? nil : rule.forbidPattern,
+                            forbidImportsFrom: rule.forbidImportsFrom,
+                            commentPolicy: rule.commentPolicy,
                             protectPath: rule.protectPath,
                             ignoreCommentLines: rule.ignoreCommentLines,
                             severity: rule.severity,
@@ -2163,11 +2431,13 @@ struct CodeRulesManagementSection: View {
     ) -> FormValidationResult {
         let files = CodeAndContractPolicyValidator.parsePatterns(form.filesRaw)
         let exclude = CodeAndContractPolicyValidator.parsePatterns(form.excludeRaw)
+        let forbidImportsFrom = CodeAndContractPolicyValidator.parsePatterns(form.forbidImportsFromRaw)
         let reason = form.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let pattern = form.forbidPattern.trimmingCharacters(in: .whitespacesAndNewlines)
         let fixHint = form.fixHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isProtect = form.mode == .patternOrProtect && form.isProtectPath
         let regexResult = CodeAndContractPolicyValidator.validateRegex(pattern)
-        let hasInvalidRegex = form.mode == .forbidPattern && !pattern.isEmpty && !regexResult.isValid
+        let hasInvalidRegex = form.mode == .patternOrProtect && !isProtect && !pattern.isEmpty && !regexResult.isValid
 
         let resolvedScope: PolicyRuleScope = form.scope == .privateProject ? .privateProject : .global
         let originalCwd = originalRule?.cwd.map(CodeAndContractPolicyValidator.normalizedProjectPath)
@@ -2177,7 +2447,15 @@ struct CodeRulesManagementSection: View {
             : nil
         let missingProjectTarget = resolvedScope == .privateProject && resolvedCwd == nil
 
-        let hasPatternOrProtect = form.mode == .protectPath || (!pattern.isEmpty && regexResult.isValid)
+        let hasValidRuleBody: Bool
+        switch form.mode {
+        case .boundary:
+            hasValidRuleBody = !forbidImportsFrom.isEmpty
+        case .commentPolicy:
+            hasValidRuleBody = form.commentPolicy.isActive
+        case .patternOrProtect:
+            hasValidRuleBody = isProtect || (!pattern.isEmpty && regexResult.isValid)
+        }
 
         let hasChanges: Bool
         if let originalRule {
@@ -2190,11 +2468,16 @@ struct CodeRulesManagementSection: View {
             let nextExcluded = resolvedScope == .global
                 ? VigilRuleExcludeProjectsPicker.normalizedPaths(form.excludeProjects)
                 : []
+            let origImports = originalRule.normalizedForbidImportsFrom
+            let nextImports = form.mode == .boundary ? forbidImportsFrom : []
+            let nextCommentPolicy: CommentPolicyConfig? = form.mode == .commentPolicy ? form.commentPolicy : nil
             hasChanges = reason != originalRule.reason.trimmingCharacters(in: .whitespacesAndNewlines)
                 || files != originalRule.files
                 || exclude != originalRule.exclude
-                || (form.mode == .protectPath) != originalRule.protectPath
-                || (form.mode == .forbidPattern && pattern != origPattern)
+                || isProtect != originalRule.protectPath
+                || (form.mode == .patternOrProtect && !isProtect && pattern != origPattern)
+                || nextImports != origImports
+                || nextCommentPolicy != originalRule.commentPolicy
                 || form.ignoreCommentLines != originalRule.ignoreCommentLines
                 || form.severity != CodeRuleSeverityOption(rawSeverity: originalRule.severity)
                 || fixHint != origFixHint
@@ -2210,10 +2493,19 @@ struct CodeRulesManagementSection: View {
             blockingHint = "请先修正上方的正则表达式语法错误"
         } else if missingProjectTarget {
             blockingHint = "请先在「生效范围」中选择一个项目目录"
-        } else if reason.isEmpty || files.isEmpty || !hasPatternOrProtect {
-            blockingHint = form.mode == .protectPath
-                ? "请填写「规则说明」和「作用文件」"
-                : "请填写「规则说明」、「作用文件」与合法的「禁用正则」"
+        } else if reason.isEmpty || files.isEmpty || !hasValidRuleBody {
+            switch form.mode {
+            case .boundary:
+                blockingHint = "请填写「规则说明」、「作用文件」与至少一项「禁止引用」"
+            case .commentPolicy:
+                blockingHint = form.commentPolicy.isActive
+                    ? "请填写「规则说明」和「作用文件」"
+                    : "请选择一个启用的注释规范预设（或保持全量放行无需创建）"
+            case .patternOrProtect:
+                blockingHint = isProtect
+                    ? "请填写「规则说明」和「作用文件」"
+                    : "请填写「规则说明」、「作用文件」与合法的「禁用正则」"
+            }
         } else {
             blockingHint = nil
         }
@@ -2242,10 +2534,14 @@ struct CodeRulesManagementSection: View {
 
         let files = CodeAndContractPolicyValidator.parsePatterns(form.filesRaw)
         let exclude = CodeAndContractPolicyValidator.parsePatterns(form.excludeRaw)
+        let forbidImportsFrom = CodeAndContractPolicyValidator.parsePatterns(form.forbidImportsFromRaw)
         let trimmedPattern = form.forbidPattern.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedReason = form.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedFixHint = form.fixHint.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isProtect = form.mode == .protectPath
+        let isProtect = form.mode == .patternOrProtect && form.isProtectPath
+        let resolvedForbidPattern: String? = (form.mode == .patternOrProtect && !isProtect) ? trimmedPattern : nil
+        let resolvedImports: [String]? = (form.mode == .boundary && !forbidImportsFrom.isEmpty) ? forbidImportsFrom : nil
+        let resolvedCommentPolicy: CommentPolicyConfig? = form.mode == .commentPolicy ? form.commentPolicy : nil
         let resolvedExcludeProjects: [String]? = resolvedScope == .global
             ? VigilRuleExcludeProjectsPicker.normalizedPaths(form.excludeProjects)
             : nil
@@ -2256,7 +2552,9 @@ struct CodeRulesManagementSection: View {
             ruleId: ruleId,
             files: files,
             exclude: exclude,
-            forbidPattern: isProtect ? nil : trimmedPattern,
+            forbidPattern: resolvedForbidPattern,
+            forbidImportsFrom: resolvedImports,
+            commentPolicy: resolvedCommentPolicy,
             protectPath: isProtect,
             ignoreCommentLines: form.ignoreCommentLines,
             severity: form.severity.rawValue,

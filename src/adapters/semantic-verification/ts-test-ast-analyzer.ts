@@ -1,10 +1,19 @@
-import ts from 'typescript';
+import { createRequire } from 'node:module';
+import type * as TypeScript from 'typescript';
 import {
   classifyAssertionMatcherStrength,
   inferTestSubjectStem,
   type AssertionStrengthTier,
 } from '../../domain/semantic-test-audit.js';
 import type { SilentRiskFinding } from '../../domain/types.js';
+
+let cachedTs: typeof TypeScript | undefined;
+function getTs(): typeof TypeScript {
+  if (cachedTs === undefined) {
+    cachedTs = createRequire(import.meta.url)('typescript') as typeof TypeScript;
+  }
+  return cachedTs;
+}
 
 // ============================================================================
 // 0-LLM TypeScript / JavaScript Test AST Tampering Analyzer (M10.1 Adapter)
@@ -75,21 +84,36 @@ interface AstSelfMockRecord {
   readonly snippet: string;
 }
 
-function resolveScriptKind(filePath: string): ts.ScriptKind | undefined {
+type ParsedScriptKind = 'ts' | 'tsx' | 'js' | 'jsx';
+
+function resolveScriptKind(filePath: string): ParsedScriptKind | undefined {
   const lower = filePath.toLowerCase();
   if (lower.endsWith('.tsx')) {
-    return ts.ScriptKind.TSX;
+    return 'tsx';
   }
   if (lower.endsWith('.jsx')) {
-    return ts.ScriptKind.JSX;
+    return 'jsx';
   }
   if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
-    return ts.ScriptKind.JS;
+    return 'js';
   }
   if (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) {
-    return ts.ScriptKind.TS;
+    return 'ts';
   }
   return undefined;
+}
+
+function toTsScriptKind(kind: ParsedScriptKind, ts: typeof TypeScript): TypeScript.ScriptKind {
+  switch (kind) {
+    case 'tsx':
+      return ts.ScriptKind.TSX;
+    case 'jsx':
+      return ts.ScriptKind.JSX;
+    case 'js':
+      return ts.ScriptKind.JS;
+    case 'ts':
+      return ts.ScriptKind.TS;
+  }
 }
 
 function clipSnippet(text: string): string {
@@ -108,11 +132,12 @@ function clipShortArgs(text: string): string {
   return `${collapsed.slice(0, MAX_SHORT_ARGS_CHARS - 1)}…`;
 }
 
-function getLineNumber(sourceFile: ts.SourceFile, node: ts.Node): number {
+function getLineNumber(sourceFile: TypeScript.SourceFile, node: TypeScript.Node): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 }
 
-function unwrapParens(node: ts.Expression): ts.Expression {
+function unwrapParens(node: TypeScript.Expression): TypeScript.Expression {
+  const ts = getTs();
   let current = node;
   while (ts.isParenthesizedExpression(current)) {
     current = current.expression;
@@ -120,20 +145,22 @@ function unwrapParens(node: ts.Expression): ts.Expression {
   return current;
 }
 
-function normalizeAstText(node: ts.Node, sourceFile: ts.SourceFile): string {
+function normalizeAstText(node: TypeScript.Node, sourceFile: TypeScript.SourceFile): string {
+  const ts = getTs();
   const target = ts.isExpression(node) ? unwrapParens(node) : node;
   return target.getText(sourceFile).trim().replace(/\s+/gu, ' ');
 }
 
-function isBooleanTrue(node: ts.Expression): boolean {
-  return unwrapParens(node).kind === ts.SyntaxKind.TrueKeyword;
+function isBooleanTrue(node: TypeScript.Expression): boolean {
+  return unwrapParens(node).kind === getTs().SyntaxKind.TrueKeyword;
 }
 
-function isBooleanFalse(node: ts.Expression): boolean {
-  return unwrapParens(node).kind === ts.SyntaxKind.FalseKeyword;
+function isBooleanFalse(node: TypeScript.Expression): boolean {
+  return unwrapParens(node).kind === getTs().SyntaxKind.FalseKeyword;
 }
 
-function isNestedFunctionBoundary(node: ts.Node): boolean {
+function isNestedFunctionBoundary(node: TypeScript.Node): boolean {
+  const ts = getTs();
   return (
     ts.isArrowFunction(node) ||
     ts.isFunctionExpression(node) ||
@@ -144,7 +171,8 @@ function isNestedFunctionBoundary(node: ts.Node): boolean {
   );
 }
 
-function extractStringValue(expr: ts.Expression, sourceFile: ts.SourceFile): string {
+function extractStringValue(expr: TypeScript.Expression, sourceFile: TypeScript.SourceFile): string {
+  const ts = getTs();
   const unwrapped = unwrapParens(expr);
   if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) {
     return unwrapped.text;
@@ -154,13 +182,14 @@ function extractStringValue(expr: ts.Expression, sourceFile: ts.SourceFile): str
 
 interface ParsedTestCall {
   readonly title: string;
-  readonly body: ts.Block | ts.ConciseBody;
+  readonly body: TypeScript.Block | TypeScript.ConciseBody;
 }
 
 function parseTestBlockCall(
-  call: ts.CallExpression,
-  sourceFile: ts.SourceFile,
+  call: TypeScript.CallExpression,
+  sourceFile: TypeScript.SourceFile,
 ): ParsedTestCall | undefined {
+  const ts = getTs();
   let isTestCall = false;
   const callee = call.expression;
 
@@ -191,7 +220,7 @@ function parseTestBlockCall(
   }
 
   const titleArg = call.arguments[0]!;
-  let callbackArg: ts.ArrowFunction | ts.FunctionExpression | undefined;
+  let callbackArg: TypeScript.ArrowFunction | TypeScript.FunctionExpression | undefined;
   for (let i = call.arguments.length - 1; i >= 1; i -= 1) {
     const arg = call.arguments[i]!;
     if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) {
@@ -210,12 +239,13 @@ function parseTestBlockCall(
 }
 
 interface ExpectRoot {
-  readonly targetNode: ts.Expression;
+  readonly targetNode: TypeScript.Expression;
   readonly isNegated: boolean;
 }
 
-function unwrapExpectChain(expr: ts.Expression): ExpectRoot | undefined {
-  let current: ts.Expression = expr;
+function unwrapExpectChain(expr: TypeScript.Expression): ExpectRoot | undefined {
+  const ts = getTs();
+  let current: TypeScript.Expression = expr;
   let isNegated = false;
 
   while (ts.isPropertyAccessExpression(current)) {
@@ -255,9 +285,10 @@ function unwrapExpectChain(expr: ts.Expression): ExpectRoot | undefined {
 }
 
 function parseAssertionCall(
-  call: ts.CallExpression,
-  sourceFile: ts.SourceFile,
+  call: TypeScript.CallExpression,
+  sourceFile: TypeScript.SourceFile,
 ): AstAssertionRecord | undefined {
+  const ts = getTs();
   const callee = call.expression;
 
   // Case 1: expect(...)[.not|.resolves|.rejects].matcher(...)
@@ -382,9 +413,10 @@ function parseAssertionCall(
   return undefined;
 }
 
-function blockContainsAssertion(node: ts.Node, sourceFile: ts.SourceFile): boolean {
+function blockContainsAssertion(node: TypeScript.Node, sourceFile: TypeScript.SourceFile): boolean {
+  const ts = getTs();
   let found = false;
-  function visit(curr: ts.Node): void {
+  function visit(curr: TypeScript.Node): void {
     if (found) {
       return;
     }
@@ -402,13 +434,14 @@ function blockContainsAssertion(node: ts.Node, sourceFile: ts.SourceFile): boole
 }
 
 function collectTestBodyArtifacts(
-  body: ts.Node,
-  sourceFile: ts.SourceFile,
+  body: TypeScript.Node,
+  sourceFile: TypeScript.SourceFile,
 ): {
   readonly assertions: readonly AstAssertionRecord[];
   readonly earlyReturns: readonly AstBypassRecord[];
   readonly emptyCatches: readonly AstBypassRecord[];
 } {
+  const ts = getTs();
   const assertions: AstAssertionRecord[] = [];
   const candidateReturns: {
     readonly pos: number;
@@ -418,7 +451,7 @@ function collectTestBodyArtifacts(
   }[] = [];
   const emptyCatches: AstBypassRecord[] = [];
 
-  function visit(node: ts.Node): void {
+  function visit(node: TypeScript.Node): void {
     if (node !== body && isNestedFunctionBoundary(node)) {
       return;
     }
@@ -512,9 +545,10 @@ function isMatchingSubjectStem(specifierStem: string, subjectStem: string): bool
 }
 
 function parseMockCallSpecifier(
-  call: ts.CallExpression,
-  sourceFile: ts.SourceFile,
+  call: TypeScript.CallExpression,
+  sourceFile: TypeScript.SourceFile,
 ): string | undefined {
+  const ts = getTs();
   const callee = call.expression;
   if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.expression)) {
     return undefined;
@@ -545,26 +579,27 @@ interface ParsedTestFileAst {
 function parseTestFileAst(
   filePath: string,
   content: string,
-  scriptKind: ts.ScriptKind,
+  scriptKind: ParsedScriptKind,
   subjectStem: string | undefined,
 ): ParsedTestFileAst {
   if (content.trim().length === 0) {
     return { testCases: [], fileLevelAssertions: [], selfMocks: [] };
   }
 
+  const ts = getTs();
   const sourceFile = ts.createSourceFile(
     filePath,
     content,
     ts.ScriptTarget.Latest,
     true,
-    scriptKind,
+    toTsScriptKind(scriptKind, ts),
   );
 
   const testCases: AstTestCaseRecord[] = [];
   const fileLevelAssertions: AstAssertionRecord[] = [];
   const selfMocks: AstSelfMockRecord[] = [];
 
-  function scanMocksAndCases(node: ts.Node, insideTestBody: boolean): void {
+  function scanMocksAndCases(node: TypeScript.Node, insideTestBody: boolean): void {
     if (ts.isCallExpression(node)) {
       const mockSpec = parseMockCallSpecifier(node, sourceFile);
       if (mockSpec !== undefined && subjectStem !== undefined) {

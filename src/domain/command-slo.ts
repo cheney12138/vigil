@@ -2290,7 +2290,26 @@ export function classifyStalledActionability(
   ) {
     return 'action_required';
   }
-  if (probe?.verdict === 'active_build_tree' || probe?.verdict === 'running') {
+  const hardCeilingMs =
+    evaluation.hardCeilingMs ?? Math.max(180_000, evaluation.effectiveTimeoutMs * 3);
+  if (probe?.verdict === 'active_build_tree') {
+    return 'wait_for_timeout';
+  }
+  if (probe?.verdict === 'running') {
+    if (!isBoundedTimeoutTool(toolName)) {
+      const hasExplicitStagnantTelemetry =
+        probe.cpuPercent !== undefined &&
+        probe.cpuPercent < 3 &&
+        (probe.stdoutBytesDelta === undefined || probe.stdoutBytesDelta === 0) &&
+        probe.pidChurn !== true &&
+        probe.socketChurn !== true;
+      if (
+        (elapsedMs >= hardCeilingMs && hasExplicitStagnantTelemetry) ||
+        elapsedMs >= Math.max(hardCeilingMs, 600_000)
+      ) {
+        return 'action_required';
+      }
+    }
     return 'wait_for_timeout';
   }
   if (
@@ -2317,6 +2336,7 @@ export function buildStalledCommandDiagnosis(
     isHeadlessExternalTask,
   } = input;
   const actionability = classifyStalledActionability(input);
+  const boundedTool = isBoundedTimeoutTool(input.toolName);
   const elapsedLabel = formatCompactDuration(elapsedMs);
   const baselinePart =
     evaluation.exactBaselineP95Ms !== undefined
@@ -2327,7 +2347,11 @@ export function buildStalledCommandDiagnosis(
   const cause =
     evaluation.reasonSummary ??
     probeCause ??
-    (actionability === 'wait_for_timeout' ? '工具会在超时后自动回收' : '超出该类命令预期耗时');
+    (actionability === 'wait_for_timeout'
+      ? boundedTool
+        ? '工具会在超时后自动回收'
+        : '进程仍在运行中，可继续观察或手动介入'
+      : '超出该类命令预期耗时');
 
   const cleanSubtaskTitle =
     workerRoleTitle !== undefined ? sanitizeWorkerDisplayTitle(workerRoleTitle, 24) : '';
@@ -2352,7 +2376,9 @@ export function buildStalledCommandDiagnosis(
   let actionHint: string;
   let steeringPrompt: string;
   if (actionability === 'wait_for_timeout') {
-    actionHint = '暂无需介入 · 等待工具超时自动回收，超 2 分钟仍无进展再处理';
+    actionHint = boundedTool
+      ? '暂无需介入 · 等待工具超时自动回收，超 2 分钟仍无进展再处理'
+      : '进程仍在运行中 · 如长时间无新输出请切回窗口检查';
     steeringPrompt = defaultSteeringPrompt;
   } else {
     const lowerAgent = (agentType ?? '').toLowerCase();

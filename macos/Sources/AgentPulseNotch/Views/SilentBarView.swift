@@ -4,9 +4,11 @@ import SwiftUI
 // SilentBarView — 自由浮窗模式折叠态静默长条（352 × 34pt OLED 胶囊）
 //
 // 职责：
-//   - 与 CollapsedPillView 共享 CollapsedStatusSnapshot，保持状态灯/动效/文案零漂移
-//   - 整个空白区承载 WindowShadeDragRegionView（拖动 > 4pt 移窗，双击或单击展开）
-//   - 中槽按优先级展示：① 非自动展开时的可点审批胶囊 ② 内联 completionPeek ③ 多 Agent 滚动播报（仅非侧边横条）④ 一行状态摘要
+//   - 与 CollapsedPillView 共享 CollapsedStatusSnapshot，保持状态灯/动效语义零漂移
+//   - 左侧展示对应 Agent 的光学眼眸（OpticalEyesView）+ 状态灯 + 项目名
+//   - 右侧仅保留极简分数进度（如 1/3）或高优先级状态徽标，不展示冗长动作文案
+//   - 整个空白区承载 WindowShadeDragRegionView（拖动 > 2.5pt 移窗，双击或单击展开）
+//   - 侧壁磁条（SideDockedMagneticStripView）严禁渲染 OpticalEyesView
 //   - 零 height 变更、零外溢横幅、严禁使用被禁用的模糊与合成修饰符
 // ============================================================================
 
@@ -15,6 +17,8 @@ struct SilentBarTickerItem: Identifiable, Equatable {
     let workspaceId: String?
     let badgeLabel: String
     let detailText: String
+    let agentType: String
+    let emotion: OpticalEyeEmotion
     let dotColor: Color
     let dotMotionStyle: BreathingDot.MotionStyle
     let isAlerting: Bool
@@ -23,7 +27,7 @@ struct SilentBarTickerItem: Identifiable, Equatable {
 }
 
 enum SilentBarTickerBuilder {
-    static let rotationInterval: Duration = .seconds(3.2)
+    static let rotationInterval: Duration = .seconds(5.5)
 
     private static let priorityConflict = 500
     private static let priorityRedAlert = 400
@@ -159,6 +163,17 @@ enum SilentBarTickerBuilder {
         return isRunning ? "执行中" : "运行中"
     }
 
+    private static func eyeEmotion(
+        isAlerting: Bool,
+        isWaitingUser: Bool,
+        isBusy: Bool
+    ) -> OpticalEyeEmotion {
+        if isAlerting { return .alert }
+        if isWaitingUser { return .waiting }
+        if isBusy { return .working }
+        return .idle
+    }
+
     private static func waveDetailText(
         for wave: WorkWave,
         hasFileConflict: Bool,
@@ -219,11 +234,18 @@ enum SilentBarTickerBuilder {
             }
         }
 
+        let agentType = nonEmptyTrimmed(primaryWave?.orchestratorAgentType)
+            ?? nonEmptyTrimmed(primaryWave?.agentTypes.first)
+            ?? nonEmptyTrimmed(ws.agentTypes.first)
+            ?? ""
+
         return SilentBarTickerItem(
             id: "ws:\(ws.id)",
             workspaceId: ws.id,
             badgeLabel: workspaceBadge(for: ws),
             detailText: detail,
+            agentType: agentType,
+            emotion: eyeEmotion(isAlerting: isAlerting, isWaitingUser: isWaitingUser, isBusy: isBusy),
             dotColor: appearance.color,
             dotMotionStyle: appearance.motionStyle,
             isAlerting: isAlerting,
@@ -256,6 +278,10 @@ enum SilentBarTickerBuilder {
                     isAlerting: isAlerting,
                     isWaitingUser: isWaitingUser
                 )
+                let agentType = nonEmptyTrimmed(wave.orchestratorAgentType)
+                    ?? nonEmptyTrimmed(wave.agentTypes.first)
+                    ?? nonEmptyTrimmed(ws.agentTypes.first)
+                    ?? ""
                 let agentShort = nonEmptyTrimmed(wave.orchestratorAgentType ?? wave.agentTypes.first)
                     .map { AgentBrand.displayName(for: $0) }
                 let detail = agentShort.map { "\($0) · \(action)" } ?? action
@@ -265,6 +291,8 @@ enum SilentBarTickerBuilder {
                     workspaceId: ws.id,
                     badgeLabel: badge,
                     detailText: detail,
+                    agentType: agentType,
+                    emotion: eyeEmotion(isAlerting: isAlerting, isWaitingUser: isWaitingUser, isBusy: true),
                     dotColor: appearance.color,
                     dotMotionStyle: appearance.motionStyle,
                     isAlerting: isAlerting,
@@ -300,6 +328,8 @@ enum SilentBarTickerBuilder {
                         workspaceId: ws.id,
                         badgeLabel: wsBadge,
                         detailText: "\(roleOrAgent) · \(step)",
+                        agentType: worker.agentType,
+                        emotion: eyeEmotion(isAlerting: isAlerting, isWaitingUser: isWaitingUser, isBusy: isBusy),
                         dotColor: appearance.color,
                         dotMotionStyle: appearance.motionStyle,
                         isAlerting: isAlerting,
@@ -339,6 +369,8 @@ enum SilentBarTickerBuilder {
             workspaceId: nil,
             badgeLabel: badge,
             detailText: detail,
+            agentType: session.agentType,
+            emotion: eyeEmotion(isAlerting: isAlerting, isWaitingUser: isWaitingUser, isBusy: isBusy),
             dotColor: appearance.color,
             dotMotionStyle: appearance.motionStyle,
             isAlerting: isAlerting,
@@ -352,12 +384,66 @@ struct SilentBarView: View {
     let store: PulseStore
     let onExpand: () -> Void
     var dockedEdge: FloatingDockEdge = .none
+    var onPressStarted: (() -> Void)? = nil
     var onDragStarted: (() -> Void)? = nil
     var onDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil
     let onDragEnded: () -> Void
     var drawsChrome: Bool = true
     var isActiveSurface: Bool = true
+    var isDragging: Bool = false
     var onExpandWithWorkspace: ((String?) -> Void)? = nil
+
+    static func resolvedSingleTaskFraction(for workspace: WorkspaceSummary?) -> String? {
+        guard let wave = workspace?.waves.first(where: \.isRunning) ?? workspace?.waves.first else {
+            return nil
+        }
+        if let audit = wave.checklistAudit, !audit.items.isEmpty {
+            let total = audit.highWaterTotal > 0 ? audit.highWaterTotal : audit.items.count
+            let done = max(0, min(total, audit.resolvedCount))
+            return total > 0 ? "\(done)/\(total)" : nil
+        }
+        if let planSteps = wave.planSteps, !planSteps.isEmpty {
+            let done = planSteps.filter(\.isDone).count
+            return "\(done)/\(planSteps.count)"
+        }
+        return nil
+    }
+
+    @MainActor
+    static func resolvedAgentType(for store: PulseStore, status: CollapsedStatusSnapshot) -> String {
+        if let ws = status.activeWorkspace {
+            let wave = ws.waves.first(where: \.isRunning) ?? ws.waves.first
+            if let type = wave?.orchestratorAgentType?.trimmingCharacters(in: .whitespacesAndNewlines), !type.isEmpty {
+                return type
+            }
+            if let type = wave?.agentTypes.first?.trimmingCharacters(in: .whitespacesAndNewlines), !type.isEmpty {
+                return type
+            }
+            if let type = ws.agentTypes.first?.trimmingCharacters(in: .whitespacesAndNewlines), !type.isEmpty {
+                return type
+            }
+        }
+        if let type = store.selectedSession?.agentType.trimmingCharacters(in: .whitespacesAndNewlines), !type.isEmpty {
+            return type
+        }
+        if let type = store.sessions.first?.agentType.trimmingCharacters(in: .whitespacesAndNewlines), !type.isEmpty {
+            return type
+        }
+        return ""
+    }
+
+    static func resolvedEyeEmotion(
+        showsApprovalPill: Bool,
+        status: CollapsedStatusSnapshot,
+        isHovered: Bool
+    ) -> OpticalEyeEmotion {
+        if showsApprovalPill || status.isWaitingUser { return .waiting }
+        if status.isAlerting { return .alert }
+        if status.isBusy { return .working }
+        if status.isWatching { return .waiting }
+        if isHovered { return .happy }
+        return .idle
+    }
 
     private struct TickerTaskKey: Equatable {
         let shouldRotate: Bool
@@ -426,7 +512,7 @@ struct SilentBarView: View {
                 reduceMotion: reduceMotion,
                 isDndRetracted: store.visualDndRetracted,
                 isPanelVisible: isActiveSurface,
-                isTransitioning: false
+                isTransitioning: isDragging
             ),
             itemCount: tickerItems.count
         )
@@ -477,8 +563,32 @@ struct SilentBarView: View {
         }
     }
 
+    private var resolvedProjectName: String {
+        if let wsName = status.activeWorkspace?.projectName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !wsName.isEmpty {
+            return wsName
+        }
+        if let sessionName = store.selectedSession?.projectName.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sessionName.isEmpty {
+            return sessionName
+        }
+        return "Vigil"
+    }
+
+    private var resolvedAgentType: String {
+        Self.resolvedAgentType(for: store, status: status)
+    }
+
+    private var resolvedEyeEmotion: OpticalEyeEmotion {
+        Self.resolvedEyeEmotion(
+            showsApprovalPill: showsApprovalPill,
+            status: status,
+            isHovered: isHovered
+        )
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if showMultiAgentTicker, let item = currentTickerItem {
                 ZStack(alignment: .leading) {
                     tickerRow(for: item)
@@ -492,20 +602,22 @@ struct SilentBarView: View {
                 Text("\(safeTickerIndex + 1)/\(tickerItems.count)")
                     .font(NotchTypography.microBadgeMonoStrong)
                     .monospacedDigit()
-                    .foregroundStyle(PulsePalette.metaText)
+                    .foregroundStyle(PulsePalette.secondaryText)
                     .fixedSize()
                     .allowsHitTesting(false)
             } else {
                 leftStatusCluster
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .allowsHitTesting(false)
 
-                middleSlot
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                rightStatusSlot
+                    .fixedSize()
             }
 
             rightControlCluster
         }
-        .padding(.horizontal, 10)
+        .padding(.leading, 10)
+        .padding(.trailing, 6)
         .frame(
             idealWidth: FloatingWindowGeometry.silentBarWidth,
             maxWidth: .infinity,
@@ -522,6 +634,7 @@ struct SilentBarView: View {
                     triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
                     triggerGesture: store.floatingBarExpandGesture,
                     onTrigger: handlePrimaryExpand,
+                    onPressStarted: onPressStarted,
                     onDragStarted: onDragStarted,
                     onDragMoved: onDragMoved,
                     onDragEnded: onDragEnded
@@ -573,7 +686,7 @@ struct SilentBarView: View {
                 guard !Task.isCancelled else { return }
                 let count = tickerItems.count
                 guard count >= 2 else { return }
-                withAnimation(.easeInOut(duration: 0.28)) {
+                withAnimation(.easeInOut(duration: 0.38)) {
                     tickerIndex = SilentBarTickerBuilder.nextIndex(after: tickerIndex, count: count)
                 }
             }
@@ -584,30 +697,23 @@ struct SilentBarView: View {
     // MARK: - Multi-Agent Ticker
 
     private func tickerRow(for item: SilentBarTickerItem) -> some View {
-        HStack(spacing: 6) {
-            BreathingDot(
-                color: item.dotColor,
-                diameter: 7,
-                animated: !store.visualDndRetracted && item.dotMotionStyle != .still,
-                motionStyle: item.dotMotionStyle
+        HStack(spacing: 7) {
+            OpticalEyesView(
+                specimen: OpticalEyeSpecimen.resolve(
+                    agentType: item.agentType,
+                    fallback: store.opticalEyeFallbackArchetype
+                ),
+                emotion: item.emotion,
+                width: 36,
+                height: 23,
+                isVisible: isActiveSurface && !isDragging,
+                gazeEnabled: false
             )
+            .frame(width: 36, height: 23)
 
             Text(item.badgeLabel)
-                .font(NotchTypography.rowSecondaryStrong)
-                .foregroundStyle(PulsePalette.bodyText)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 88, alignment: .leading)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(PulsePalette.matteTabActive)
-                )
-
-            Text(item.detailText)
-                .font(NotchTypography.rowPrimary)
-                .foregroundStyle(item.isAlerting ? PulsePalette.coral : PulsePalette.secondaryText)
+                .font(NotchTypography.rowPrimaryStrong)
+                .foregroundStyle(PulsePalette.primaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -618,44 +724,41 @@ struct SilentBarView: View {
     // MARK: - Left
 
     private var leftStatusCluster: some View {
-        HStack(spacing: 6) {
-            BreathingDot(
-                color: status.pulseColor,
-                diameter: 7,
-                animated: !store.visualDndRetracted && status.dotMotionStyle != .still,
-                motionStyle: status.dotMotionStyle
+        HStack(spacing: 7) {
+            OpticalEyesView(
+                specimen: OpticalEyeSpecimen.resolve(
+                    agentType: resolvedAgentType,
+                    fallback: store.opticalEyeFallbackArchetype
+                ),
+                emotion: resolvedEyeEmotion,
+                width: 36,
+                height: 23,
+                isVisible: isActiveSurface && !isDragging,
+                gazeEnabled: false
             )
+            .frame(width: 36, height: 23)
 
-            if let workspaceName = status.activeWorkspace?.projectName,
-               !workspaceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(workspaceName)
-                    .font(NotchTypography.rowSecondaryStrong)
-                    .foregroundStyle(PulsePalette.bodyText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 96, alignment: .leading)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(PulsePalette.matteTabActive)
-                    )
-            }
+            Text(resolvedProjectName)
+                .font(NotchTypography.rowPrimaryStrong)
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .fixedSize(horizontal: true, vertical: false)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Middle
+    // MARK: - Right Status Slot
 
     @ViewBuilder
-    private var middleSlot: some View {
+    private var rightStatusSlot: some View {
         if showsApprovalPill {
             Button(action: onExpand) {
                 HStack(spacing: 4) {
                     Circle()
                         .fill(PulsePalette.amber)
                         .frame(width: 5, height: 5)
-                    Text("待审批 · 点击处理")
+                    Text("待审批")
                         .font(NotchTypography.rowSecondaryStrong)
                         .lineLimit(1)
                 }
@@ -675,35 +778,38 @@ struct SilentBarView: View {
             .focusable(false)
             .focusEffectDisabled()
             .help("有待处理的审批请求，点击展开浮窗")
+        } else if !store.isConnected {
+            Text("未连接")
+                .font(NotchTypography.rowSecondary)
+                .foregroundStyle(PulsePalette.tertiaryText)
+                .lineLimit(1)
+                .allowsHitTesting(false)
+        } else if status.hasActiveFileConflict || status.isAlerting {
+            Text("告警")
+                .font(NotchTypography.rowSecondaryStrong)
+                .foregroundStyle(PulsePalette.coral)
+                .lineLimit(1)
+                .allowsHitTesting(false)
+        } else if status.isWaitingUser {
+            Text("待确认")
+                .font(NotchTypography.rowSecondaryStrong)
+                .foregroundStyle(PulsePalette.amber)
+                .lineLimit(1)
+                .allowsHitTesting(false)
+        } else if let fraction = Self.resolvedSingleTaskFraction(for: status.activeWorkspace) {
+            Text(fraction)
+                .font(NotchTypography.microBadgeMonoStrong)
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.secondaryText)
+                .lineLimit(1)
+                .allowsHitTesting(false)
         } else if let peek = activeCompletionPeek {
-            Text(inlinePeekText(for: peek))
-                .font(NotchTypography.rowPrimary)
+            Text(peek.tone == .success ? "已完成" : (peek.tone == .warn ? "有提醒" : "失败"))
+                .font(NotchTypography.rowSecondaryStrong)
                 .foregroundStyle(inlinePeekColor(for: peek.tone))
                 .lineLimit(1)
-                .truncationMode(.tail)
-                .allowsHitTesting(false)
-        } else {
-            Text(status.statusSummaryText)
-                .font(NotchTypography.rowPrimary)
-                .foregroundStyle(status.isAlerting ? PulsePalette.coral : PulsePalette.secondaryText)
-                .lineLimit(1)
-                .truncationMode(.tail)
                 .allowsHitTesting(false)
         }
-    }
-
-    private func inlinePeekText(for peek: PulseStore.CompletionPeekState) -> String {
-        let project = peek.projectName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = peek.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let subtitle = peek.subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let summary = !subtitle.isEmpty ? subtitle : title
-        if !project.isEmpty && !summary.isEmpty {
-            return "\(project) · \(summary)"
-        }
-        if !summary.isEmpty {
-            return summary
-        }
-        return project.isEmpty ? status.statusSummaryText : project
     }
 
     private func inlinePeekColor(for tone: PulseStore.CompletionPeekTone) -> Color {
@@ -720,17 +826,8 @@ struct SilentBarView: View {
     // MARK: - Right
 
     private var rightControlCluster: some View {
-        HStack(spacing: 2) {
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(PulsePalette.metaText)
-                .opacity(isHovered ? 0.72 : 0)
-                .frame(width: 14, height: 14)
-                .allowsHitTesting(false)
-
-            SilentBarExpandButton(helpText: expandHelpText, action: handlePrimaryExpand)
-        }
-        .fixedSize(horizontal: true, vertical: false)
+        SilentBarExpandButton(helpText: expandHelpText, action: handlePrimaryExpand)
+            .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -768,7 +865,8 @@ private struct SilentBarExpandButton: View {
 // ============================================================================
 // SideDockedMagneticStripView — 12 × 88pt 左/右侧壁半收极细磁条
 //
-// 硬性约束：严禁在此视图或任何折叠态展示眼眸组件。
+// 硬性约束：严禁在 SideDockedMagneticStripView 侧壁磁条中展示眼眸组件
+// （OpticalEyesView 仅允许出现在横向静默长条 SilentBarView 与展开态）。
 //   - 纯黑 OLED 背景 + 贴壁侧无边框 / 外弧侧极细语义边框
 //   - 中央 3 × 28pt 垂直光学状态柱（运行/待确认/告警平滑呼吸；空闲静态 0.28）
 //   - 多并发（workerCount > 1）时在状态柱上下极克制地点缀最多 2 颗 2pt 光点
@@ -780,6 +878,7 @@ struct SideDockedMagneticStripView: View {
     let dockedEdge: FloatingDockEdge
     let onExpand: () -> Void
     var onSlideOut: (() -> Void)? = nil
+    var onPressStarted: (() -> Void)? = nil
     var onDragStarted: (() -> Void)? = nil
     var onDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil
     let onDragEnded: () -> Void
@@ -897,6 +996,7 @@ struct SideDockedMagneticStripView: View {
                         onExpand()
                     }
                 },
+                onPressStarted: onPressStarted,
                 onDragStarted: onDragStarted,
                 onDragMoved: onDragMoved,
                 onDragEnded: onDragEnded

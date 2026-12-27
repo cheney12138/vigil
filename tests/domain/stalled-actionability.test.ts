@@ -298,6 +298,44 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
       }),
     ).toBe('action_required');
   });
+
+  it('无硬超时的 run_command 在超过 hardCeilingMs 且遥测停滞或超过 10 分钟后升级为 action_required', () => {
+    const testScriptEval = evaluateCommandSlo('bash test-all.sh', CWD);
+    const hardCeilingMs =
+      testScriptEval.hardCeilingMs ?? Math.max(180_000, testScriptEval.effectiveTimeoutMs * 3);
+
+    expect(
+      classifyStalledActionability({
+        toolName: 'run_command',
+        evaluation: testScriptEval,
+        elapsedMs: Math.max(500_000, hardCeilingMs + 20_000),
+        probe: {
+          verdict: 'running',
+          cpuPercent: 0.0,
+          stdoutBytesDelta: 0,
+          pidChurn: false,
+        },
+      }),
+    ).toBe('action_required');
+
+    expect(
+      classifyStalledActionability({
+        toolName: 'run_command',
+        evaluation: testScriptEval,
+        elapsedMs: Math.max(hardCeilingMs, 600_000) + 300_000,
+        probe: { verdict: 'running' },
+      }),
+    ).toBe('action_required');
+
+    expect(
+      classifyStalledActionability({
+        toolName: 'mcp_agy-fast_fast_run_checks',
+        evaluation: testScriptEval,
+        elapsedMs: 900_000,
+        probe: { verdict: 'active_build_tree' },
+      }),
+    ).toBe('wait_for_timeout');
+  });
 });
 
 describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint', () => {
@@ -316,6 +354,22 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
     expect(diag.diagnosisHeadline).toContain('工具会在超时后自动回收');
     expect(diag.diagnosisHeadline).not.toContain('超出该类命令预期耗时');
     expect(diag.actionHint).toBe('暂无需介入 · 等待工具超时自动回收，超 2 分钟仍无进展再处理');
+  });
+
+  it('无硬超时 run_command 处于 wait_for_timeout 时不谎称工具会自动回收', () => {
+    const testEval = evaluateCommandSlo('npm test', CWD);
+    const diag = buildStalledCommandDiagnosis({
+      command: 'npm test',
+      evaluation: testEval,
+      elapsedMs: 120_000,
+      toolName: 'run_command',
+      agentType: 'antigravity',
+      probe: { verdict: 'running' },
+    });
+    expect(diag.actionability).toBe('wait_for_timeout');
+    expect(diag.diagnosisHeadline).not.toContain('工具会在超时后自动回收');
+    expect(diag.diagnosisHeadline).toContain('进程仍在运行中，可继续观察或手动介入');
+    expect(diag.actionHint).toBe('进程仍在运行中 · 如长时间无新输出请切回窗口检查');
   });
 
   it('action_required + IDE 宿主子任务给出面向主控的止损指引并清洗子任务名', () => {

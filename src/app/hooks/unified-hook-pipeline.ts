@@ -24,8 +24,15 @@ import {
 import {
   isHeadlessRuntimeProcess,
   isHeadlessGitGuardEnabledSync,
+  readDangerousCommandExcludeProjectsSync,
+  readGitPushAndReleaseExcludeProjectsSync,
+  readTrustedProjectsSync,
 } from '../../adapters/headless-steering/fs-steering-store.js';
-import { resolveCanonicalProjectRootSync } from '../../adapters/managed-artifacts/paths.js';
+import {
+  isProjectExcludedSync,
+  resolveCanonicalProjectRootSync,
+  resolveProjectMatchPathsSync,
+} from '../../adapters/managed-artifacts/paths.js';
 import { loadMergedPolicySync } from '../../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../../adapters/smartflow/policy-hit-recorder.js';
 import { matchHeadlessGitWriteGuard } from '../../domain/headless-control.js';
@@ -46,9 +53,12 @@ import {
 import {
   DANGEROUS_COMMAND_REASON,
   DANGEROUS_COMMAND_RULE_LABEL,
+  GIT_PUSH_RELEASE_RULE_LABEL,
   formatCommandGuardReason,
   isDangerousCommandGuardEnabledSync,
   isDestructiveGitWorktreeCommand,
+  isGitPushAndReleaseGuardEnabledSync,
+  matchGitPushOrReleaseCommand,
   shouldPromptDangerousCommand,
 } from '../guard-config.js';
 import {
@@ -93,6 +103,10 @@ export interface UnifiedHookContextInput {
   readonly preventInteractiveHangEnabled?: boolean;
   readonly secretGuardEnabled?: boolean;
   readonly runtimeGuardrailHintsEnabled?: boolean;
+  readonly trustedProjects?: readonly string[];
+  readonly dangerousCommandExcludeProjects?: readonly string[];
+  readonly gitPushAndReleaseGuardEnabled?: boolean;
+  readonly gitPushAndReleaseExcludeProjects?: readonly string[];
   readonly isHeadless?: boolean;
 }
 
@@ -121,6 +135,10 @@ export interface UnifiedHookContext {
   readonly preventInteractiveHangEnabled?: boolean;
   readonly secretGuardEnabled?: boolean;
   readonly runtimeGuardrailHintsEnabled?: boolean;
+  readonly trustedProjects?: readonly string[];
+  readonly dangerousCommandExcludeProjects?: readonly string[];
+  readonly gitPushAndReleaseGuardEnabled?: boolean;
+  readonly gitPushAndReleaseExcludeProjects?: readonly string[];
   readonly isHeadless?: boolean;
 }
 
@@ -129,7 +147,8 @@ export type CommandPreToolGuardDecision = 'allow' | 'warn' | 'confirm' | 'deny';
 export type CommandPreToolGuardSource =
   | 'command_guard'
   | 'headless_git'
-  | 'dangerous_command';
+  | 'dangerous_command'
+  | 'git_push_release';
 
 export interface CommandPreToolGuardOptions {
   readonly checkHeadlessGit?: boolean;
@@ -167,7 +186,12 @@ export interface UnifiedPreToolPipelineOptions {
 
 export type UnifiedPendingConfirmation =
   | {
-      readonly kind: 'command_guard' | 'headless_git' | 'dangerous_command' | 'security_guard';
+      readonly kind:
+        | 'command_guard'
+        | 'headless_git'
+        | 'dangerous_command'
+        | 'git_push_release'
+        | 'security_guard';
       readonly ruleId: string;
       readonly assetId?: string;
       readonly reason: string;
@@ -412,6 +436,16 @@ export function resolveUnifiedHookContext(
     ...(input.runtimeGuardrailHintsEnabled === undefined
       ? {}
       : { runtimeGuardrailHintsEnabled: input.runtimeGuardrailHintsEnabled }),
+    ...(input.trustedProjects === undefined ? {} : { trustedProjects: input.trustedProjects }),
+    ...(input.dangerousCommandExcludeProjects === undefined
+      ? {}
+      : { dangerousCommandExcludeProjects: input.dangerousCommandExcludeProjects }),
+    ...(input.gitPushAndReleaseGuardEnabled === undefined
+      ? {}
+      : { gitPushAndReleaseGuardEnabled: input.gitPushAndReleaseGuardEnabled }),
+    ...(input.gitPushAndReleaseExcludeProjects === undefined
+      ? {}
+      : { gitPushAndReleaseExcludeProjects: input.gitPushAndReleaseExcludeProjects }),
     isHeadless,
   };
 }
@@ -436,7 +470,47 @@ export function evaluateCommandPreToolGuard(
       ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
     });
 
-  const guardHit = evaluateCommandGuards(command, policy);
+  const projectPaths = policyCwd.length > 0 ? resolveProjectMatchPathsSync(policyCwd) : [];
+  const trustedProjects =
+    ctx.trustedProjects ??
+    readTrustedProjectsSync({
+      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+      ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+    });
+  const dangerousExcludeProjects =
+    ctx.dangerousCommandExcludeProjects ??
+    readDangerousCommandExcludeProjectsSync({
+      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+      ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+    });
+  const gitPushReleaseExcludeProjects =
+    ctx.gitPushAndReleaseExcludeProjects ??
+    readGitPushAndReleaseExcludeProjectsSync({
+      ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+      ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
+    });
+  const isTrustedProject =
+    projectPaths.length > 0 && isProjectExcludedSync(trustedProjects, projectPaths, ctx.homeDir);
+  const isDangerousExcluded =
+    isTrustedProject ||
+    (projectPaths.length > 0 &&
+      isProjectExcludedSync(dangerousExcludeProjects, projectPaths, ctx.homeDir));
+  const isGitPushReleaseExcluded =
+    isTrustedProject ||
+    (projectPaths.length > 0 &&
+      isProjectExcludedSync(gitPushReleaseExcludeProjects, projectPaths, ctx.homeDir));
+
+  const effectivePolicy =
+    isTrustedProject && policy.commandGuards.length > 0
+      ? {
+          ...policy,
+          commandGuards: policy.commandGuards.filter(
+            (rule) => !(rule.originScope === 'global' && rule.action === 'confirm'),
+          ),
+        }
+      : policy;
+
+  const guardHit = evaluateCommandGuards(command, effectivePolicy);
   if (guardHit !== undefined) {
     if (guardHit.rule.action === 'deny') {
       const reason = formatCommandGuardReason(guardHit.rule, 'deny');
@@ -497,7 +571,7 @@ export function evaluateCommandPreToolGuard(
     }
   }
 
-  if (options.checkDangerousCommand === true) {
+  if (options.checkDangerousCommand === true && !isDangerousExcluded) {
     const dangerousGuardEnabled =
       ctx.dangerousCommandGuardEnabled ??
       isDangerousCommandGuardEnabledSync({
@@ -514,6 +588,29 @@ export function evaluateCommandPreToolGuard(
         reason: DANGEROUS_COMMAND_REASON,
         rawReason: DANGEROUS_COMMAND_REASON,
       };
+    }
+  }
+
+  if (options.checkDangerousCommand === true && !isGitPushReleaseExcluded) {
+    const gitPushReleaseEnabled =
+      ctx.gitPushAndReleaseGuardEnabled ??
+      isGitPushAndReleaseGuardEnabledSync({
+        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+        ...(ctx.guardConfigPath === undefined ? {} : { configPath: ctx.guardConfigPath }),
+        ...(ctx.env === undefined ? {} : { env: ctx.env }),
+      });
+    if (gitPushReleaseEnabled) {
+      const hit = matchGitPushOrReleaseCommand(command);
+      if (hit !== undefined) {
+        return {
+          decision: 'confirm',
+          command,
+          source: 'git_push_release',
+          ruleId: GIT_PUSH_RELEASE_RULE_LABEL,
+          reason: hit.reason,
+          rawReason: hit.reason,
+        };
+      }
     }
   }
 

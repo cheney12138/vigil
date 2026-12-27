@@ -302,9 +302,9 @@ function loadProjectAssetStatuses(
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 3000;');
+      db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;');
     } catch {
-      // Ignore busy_timeout failure
+      // Ignore pragma failure
     }
     if (!tableExists(db, 'assets')) {
       return { activeById, disabledIds };
@@ -1158,9 +1158,9 @@ export class ProjectRetrospectiveService {
     try {
       db = new DatabaseSync(this.dbPath);
       try {
-        db.exec('PRAGMA busy_timeout = 3000;');
+        db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;');
       } catch {
-        // Ignore busy_timeout failure
+        // Ignore pragma failure
       }
       if (!tableExists(db, 'assets')) {
         return;

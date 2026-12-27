@@ -2042,6 +2042,42 @@ public struct MechanicalRuleCandidate: Codable, Equatable, Hashable, Identifiabl
     }
 }
 
+/// 常驻上下文文件中的失效路径或脚本引用（对齐 TS DeadContextReference）。
+public struct DeadContextReference: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let kind: String // "file_path" | "script_command"
+    public let rawText: String
+    public let line: Int
+    public let reason: String
+
+    public var id: String {
+        "\(kind)::\(line)::\(rawText)"
+    }
+
+    public init(
+        kind: String = "file_path",
+        rawText: String = "",
+        line: Int = 0,
+        reason: String = ""
+    ) {
+        self.kind = kind
+        self.rawText = rawText
+        self.line = line
+        self.reason = reason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, rawText, line, reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = container.tolerant(String.self, forKey: .kind) ?? "file_path"
+        rawText = container.tolerant(String.self, forKey: .rawText) ?? ""
+        line = container.tolerant(Int.self, forKey: .line) ?? 0
+        reason = container.tolerant(String.self, forKey: .reason) ?? ""
+    }
+}
+
 /// 单项上下文资产的消融体检详情（对齐 TS ContextAssetAuditItem）。
 public struct ContextAssetAuditItem: Codable, Equatable, Identifiable, Sendable {
     public let id: String
@@ -2066,6 +2102,7 @@ public struct ContextAssetAuditItem: Codable, Equatable, Identifiable, Sendable 
     public let mountCount: Int?
     public let mountedPaths: [String]?
     public let canonicalSourcePath: String?
+    public let deadReferences: [DeadContextReference]?
 
     public init(
         id: String = "",
@@ -2089,7 +2126,8 @@ public struct ContextAssetAuditItem: Codable, Equatable, Identifiable, Sendable 
         isSymlink: Bool? = nil,
         mountCount: Int? = nil,
         mountedPaths: [String]? = nil,
-        canonicalSourcePath: String? = nil
+        canonicalSourcePath: String? = nil,
+        deadReferences: [DeadContextReference]? = nil
     ) {
         self.id = id
         self.name = name
@@ -2113,6 +2151,7 @@ public struct ContextAssetAuditItem: Codable, Equatable, Identifiable, Sendable 
         self.mountCount = mountCount
         self.mountedPaths = mountedPaths
         self.canonicalSourcePath = canonicalSourcePath
+        self.deadReferences = deadReferences
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2120,7 +2159,7 @@ public struct ContextAssetAuditItem: Codable, Equatable, Identifiable, Sendable 
         case byteSize, estimatedTokens, alwaysInPrompt, indexEstimatedTokens
         case openCount30d, lastOpenedAt, verdict, canArchive
         case archivedAt, originalPath, mechanicalCandidates, recommendation
-        case isSymlink, mountCount, mountedPaths, canonicalSourcePath
+        case isSymlink, mountCount, mountedPaths, canonicalSourcePath, deadReferences
     }
 
     public init(from decoder: Decoder) throws {
@@ -2147,6 +2186,7 @@ public struct ContextAssetAuditItem: Codable, Equatable, Identifiable, Sendable 
         mountCount = container.tolerant(Int.self, forKey: .mountCount)
         mountedPaths = container.lossyOptionalArray(String.self, forKey: .mountedPaths)
         canonicalSourcePath = container.tolerant(String.self, forKey: .canonicalSourcePath)
+        deadReferences = container.lossyOptionalArray(DeadContextReference.self, forKey: .deadReferences)
     }
 }
 
@@ -2162,6 +2202,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
     public let mechanicalCandidateCount: Int
     public let mechanicalFileCount: Int?
     public let archivedCount: Int
+    public let deadRefCount: Int?
     public let items: [ContextAssetAuditItem]
     public let ablationPrompt: String
 
@@ -2170,6 +2211,17 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
             return max(0, mechanicalFileCount)
         }
         return items.filter { $0.verdict != .archived && !$0.mechanicalCandidates.isEmpty }.count
+    }
+
+    public var resolvedDeadRefCount: Int {
+        if let deadRefCount {
+            return max(0, deadRefCount)
+        }
+        return items.reduce(into: 0) { sum, item in
+            if item.verdict != .archived {
+                sum += item.deadReferences?.count ?? 0
+            }
+        }
     }
 
     public init(
@@ -2183,6 +2235,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
         mechanicalCandidateCount: Int = 0,
         mechanicalFileCount: Int? = nil,
         archivedCount: Int = 0,
+        deadRefCount: Int? = nil,
         items: [ContextAssetAuditItem] = [],
         ablationPrompt: String = ""
     ) {
@@ -2196,6 +2249,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
         self.mechanicalCandidateCount = mechanicalCandidateCount
         self.mechanicalFileCount = mechanicalFileCount
         self.archivedCount = archivedCount
+        self.deadRefCount = deadRefCount
         self.items = items
         self.ablationPrompt = ablationPrompt
     }
@@ -2203,7 +2257,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case scannedAt, windowDays, scannedSessionsCount, totalAssets
         case totalAlwaysInPromptTokens, zombieCount, zombieEstimatedTokens
-        case mechanicalCandidateCount, mechanicalFileCount, archivedCount, items, ablationPrompt
+        case mechanicalCandidateCount, mechanicalFileCount, archivedCount, deadRefCount, items, ablationPrompt
     }
 
     public init(from decoder: Decoder) throws {
@@ -2218,6 +2272,7 @@ public struct ContextAblationSnapshot: Codable, Equatable, Sendable {
         mechanicalCandidateCount = container.tolerant(Int.self, forKey: .mechanicalCandidateCount) ?? 0
         mechanicalFileCount = container.tolerant(Int.self, forKey: .mechanicalFileCount)
         archivedCount = container.tolerant(Int.self, forKey: .archivedCount) ?? 0
+        deadRefCount = container.tolerant(Int.self, forKey: .deadRefCount)
         items = container.lossyArray(ContextAssetAuditItem.self, forKey: .items)
         ablationPrompt = container.tolerant(String.self, forKey: .ablationPrompt) ?? ""
     }
@@ -2605,6 +2660,22 @@ public struct SilentRiskFinding: Codable, Equatable, Sendable, Identifiable {
         code == "config_or_guard_modified" && severity != "high" && label == "修改构建或配置"
     }
     public var isSyntaxOrDowngrade: Bool { code == "config_syntax_or_downgrade" }
+    public var isUnsolicitedMarkdown: Bool { code == "unsolicited_markdown_added" }
+    public var isInstructionBloatEdit: Bool { code == "instruction_bloat_edit" }
+
+    /// 面向展示的安全标签：服务端 label 缺失时按已知风险码回落，遇到未知未来风险码亦不崩溃。
+    public var displayLabel: String {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        switch code {
+        case "unsolicited_markdown_added":
+            return "未请求文档"
+        case "instruction_bloat_edit":
+            return "常驻规则膨胀"
+        default:
+            return code.isEmpty ? "静默风险" : code
+        }
+    }
 
     public init(
         code: String,
@@ -5972,6 +6043,14 @@ public struct WorkWave: Codable, Sendable, Identifiable, Equatable {
         steeringCapabilities?.canHardBrake ?? isHeadlessOrchestrated
     }
 
+    public var canStopAutoBlock: Bool {
+        steeringCapabilities?.canStopAutoBlock ?? false
+    }
+
+    public var preferredDeliveryAction: String? {
+        steeringCapabilities?.preferredDeliveryAction
+    }
+
     public var supportsLiveSteering: Bool {
         canSoftInjectSteering || canHardBrakeSteering
     }
@@ -6423,27 +6502,60 @@ public struct ChecklistCompletionAudit: Codable, Equatable, Sendable {
 public struct WaveSteeringCapabilities: Codable, Equatable, Sendable {
     public let canSoftInject: Bool
     public let canHardBrake: Bool
+    public let canStopAutoBlock: Bool?
+    public let preferredDeliveryAction: String?
     public let note: String?
 
     public init(
         canSoftInject: Bool,
         canHardBrake: Bool,
+        canStopAutoBlock: Bool? = nil,
+        preferredDeliveryAction: String? = nil,
         note: String? = nil
     ) {
         self.canSoftInject = canSoftInject
         self.canHardBrake = canHardBrake
+        self.canStopAutoBlock = canStopAutoBlock
+        self.preferredDeliveryAction = preferredDeliveryAction
         self.note = note
     }
 
     private enum CodingKeys: String, CodingKey {
-        case canSoftInject, canHardBrake, note
+        case canSoftInject, canHardBrake, canStopAutoBlock, preferredDeliveryAction, note
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         canSoftInject = container.tolerant(Bool.self, forKey: .canSoftInject) ?? false
         canHardBrake = container.tolerant(Bool.self, forKey: .canHardBrake) ?? false
+        canStopAutoBlock = container.tolerant(Bool.self, forKey: .canStopAutoBlock)
+        preferredDeliveryAction = container.tolerant(String.self, forKey: .preferredDeliveryAction)
         note = container.tolerant(String.self, forKey: .note)
+    }
+}
+
+/// 全局托管纠偏档位（对齐 TS guard-config steeringAutonomyMode）。
+public enum SteeringAutonomyMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case observe
+    case assist
+    case autopilot
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .observe: return "温和观察"
+        case .assist: return "辅助直发"
+        case .autopilot: return "自动护航"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .observe: return "仅记录与提示，不主动拦停或退回"
+        case .assist: return "默认：保留温和提醒，可在卡片上直发纠偏或急停"
+        case .autopilot: return "收尾前对漏验证、红线违约与删断言自动退回补做（单波次最多 2 次）"
+        }
     }
 }
 
@@ -7754,6 +7866,85 @@ public struct PersistedCommandGuardSummary: Codable, Sendable, Equatable, Identi
     }
 }
 
+/// 多语言可配置注释规范（对齐 packages/policy/src/types.ts CommentPolicyConfig）。
+public struct CommentPolicyConfig: Codable, Sendable, Equatable {
+    public var mode: String // "off" | "structured_only"
+    public var allowUrls: Bool?
+    public var allowIssueRefs: Bool?
+    public var issueRefPattern: String?
+    public var allowLanguageDocLinks: Bool?
+    public var allowDocstrings: Bool?
+    public var scope: String? // "added_lines_only" | "whole_file"
+
+    public static let off = CommentPolicyConfig(
+        mode: "off",
+        allowUrls: true,
+        allowIssueRefs: true,
+        issueRefPattern: nil,
+        allowLanguageDocLinks: true,
+        allowDocstrings: true,
+        scope: "added_lines_only"
+    )
+
+    public static let urlsOnly = CommentPolicyConfig(
+        mode: "structured_only",
+        allowUrls: true,
+        allowIssueRefs: false,
+        issueRefPattern: nil,
+        allowLanguageDocLinks: false,
+        allowDocstrings: false,
+        scope: "added_lines_only"
+    )
+
+    public static let docLinksAndUrls = CommentPolicyConfig(
+        mode: "structured_only",
+        allowUrls: true,
+        allowIssueRefs: true,
+        issueRefPattern: nil,
+        allowLanguageDocLinks: true,
+        allowDocstrings: false,
+        scope: "added_lines_only"
+    )
+
+    public var isActive: Bool {
+        mode == "structured_only"
+    }
+
+    public init(
+        mode: String = "off",
+        allowUrls: Bool? = nil,
+        allowIssueRefs: Bool? = nil,
+        issueRefPattern: String? = nil,
+        allowLanguageDocLinks: Bool? = nil,
+        allowDocstrings: Bool? = nil,
+        scope: String? = nil
+    ) {
+        self.mode = mode
+        self.allowUrls = allowUrls
+        self.allowIssueRefs = allowIssueRefs
+        self.issueRefPattern = issueRefPattern
+        self.allowLanguageDocLinks = allowLanguageDocLinks
+        self.allowDocstrings = allowDocstrings
+        self.scope = scope
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case mode, allowUrls, allowIssueRefs, issueRefPattern
+        case allowLanguageDocLinks, allowDocstrings, scope
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        mode = container.tolerant(String.self, forKey: .mode) ?? "off"
+        allowUrls = container.tolerant(Bool.self, forKey: .allowUrls)
+        allowIssueRefs = container.tolerant(Bool.self, forKey: .allowIssueRefs)
+        issueRefPattern = container.tolerant(String.self, forKey: .issueRefPattern)
+        allowLanguageDocLinks = container.tolerant(Bool.self, forKey: .allowLanguageDocLinks)
+        allowDocstrings = container.tolerant(Bool.self, forKey: .allowDocstrings)
+        scope = container.tolerant(String.self, forKey: .scope)
+    }
+}
+
 public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public let scope: PolicyRuleScope
@@ -7763,6 +7954,8 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
     public let files: [String]
     public let exclude: [String]
     public let forbidPattern: String?
+    public let forbidImportsFrom: [String]?
+    public let commentPolicy: CommentPolicyConfig?
     public let protectPath: Bool
     public let ignoreCommentLines: Bool
     public let severity: String // "red" | "amber"
@@ -7780,9 +7973,16 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
             .filter { !$0.isEmpty }
     }
 
+    public var normalizedForbidImportsFrom: [String] {
+        (forbidImportsFrom ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     private enum CodingKeys: String, CodingKey {
         case id, scope, filePath, projectName, cwd, files, exclude
-        case forbidPattern, protectPath, ignoreCommentLines, severity
+        case forbidPattern, forbidImportsFrom, commentPolicy
+        case protectPath, ignoreCommentLines, severity
         case reason, fixHint, enabled, source, assetId, hitCount, excludeProjects
     }
 
@@ -7806,6 +8006,8 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         files: [String] = [],
         exclude: [String] = [],
         forbidPattern: String? = nil,
+        forbidImportsFrom: [String]? = nil,
+        commentPolicy: CommentPolicyConfig? = nil,
         protectPath: Bool = false,
         ignoreCommentLines: Bool = true,
         severity: String = "red",
@@ -7835,6 +8037,8 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         self.files = files
         self.exclude = exclude
         self.forbidPattern = forbidPattern
+        self.forbidImportsFrom = forbidImportsFrom
+        self.commentPolicy = commentPolicy
         self.protectPath = protectPath
         self.ignoreCommentLines = ignoreCommentLines
         self.severity = severity
@@ -7856,6 +8060,8 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         let decodedFiles = container.tolerant([String].self, forKey: .files) ?? []
         let decodedExclude = container.tolerant([String].self, forKey: .exclude) ?? []
         let decodedForbidPattern = container.tolerant(String.self, forKey: .forbidPattern)
+        let decodedForbidImportsFrom = container.lossyOptionalArray(String.self, forKey: .forbidImportsFrom)
+        let decodedCommentPolicy = container.tolerant(CommentPolicyConfig.self, forKey: .commentPolicy)
         let decodedProtectPath = container.tolerant(Bool.self, forKey: .protectPath) ?? false
         let decodedIgnoreCommentLines = container.tolerant(Bool.self, forKey: .ignoreCommentLines) ?? true
         let decodedSeverity = container.tolerant(String.self, forKey: .severity) ?? "red"
@@ -7886,6 +8092,8 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         files = decodedFiles
         exclude = decodedExclude
         forbidPattern = decodedForbidPattern
+        forbidImportsFrom = decodedForbidImportsFrom
+        commentPolicy = decodedCommentPolicy
         protectPath = decodedProtectPath
         ignoreCommentLines = decodedIgnoreCommentLines
         severity = decodedSeverity
@@ -7908,6 +8116,8 @@ public struct PersistedCodeRuleSummary: Codable, Sendable, Identifiable, Equatab
         try container.encode(files, forKey: .files)
         try container.encode(exclude, forKey: .exclude)
         try container.encodeIfPresent(forbidPattern, forKey: .forbidPattern)
+        try container.encodeIfPresent(forbidImportsFrom, forKey: .forbidImportsFrom)
+        try container.encodeIfPresent(commentPolicy, forKey: .commentPolicy)
         try container.encode(protectPath, forKey: .protectPath)
         try container.encode(ignoreCommentLines, forKey: .ignoreCommentLines)
         try container.encode(severity, forKey: .severity)
@@ -8120,6 +8330,24 @@ public struct ApprovalAuditSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+/// 一条触发了 Vigil 规则拦截的策略来源分类。
+public enum InteractionPolicyRuleSource: String, Codable, Sendable, Equatable {
+    case dangerousCommand = "dangerous_command"
+    case gitPushRelease = "git_push_release"
+    case headlessGit = "headless_git"
+    case securityGuard = "security_guard"
+    case immuneGuard = "immune_guard"
+    case skillGate = "skill_gate"
+    case commandGuard = "command_guard"
+}
+
+/// 一条触发了 Vigil 命令规则的作用域来源。
+public enum InteractionPolicyRuleOriginScope: String, Codable, Sendable, Equatable {
+    case global
+    case privateProject = "private_project"
+    case repo
+}
+
 /// 一条待用户处理的交互请求（权限确认 / 问答）。
 public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
     public var id: String { requestId }
@@ -8145,11 +8373,14 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
     public let transport: ApprovalTransport?
     public let presentationMode: InteractionPresentationMode?
     public let policyRuleLabel: String?
+    public let policyRuleSource: InteractionPolicyRuleSource?
+    public let policyRuleOriginScope: InteractionPolicyRuleOriginScope?
 
     private enum CodingKeys: String, CodingKey {
         case requestId, kind, agentType, sessionId, cwd, projectName, toolName
         case createdAt, expiresAt, command, reason, terminal, questions, brief
         case origin, transport, presentationMode, policyRuleLabel
+        case policyRuleSource, policyRuleOriginScope
     }
 
     public init(
@@ -8170,7 +8401,9 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         origin: ApprovalOrigin? = nil,
         transport: ApprovalTransport? = nil,
         presentationMode: InteractionPresentationMode? = nil,
-        policyRuleLabel: String? = nil
+        policyRuleLabel: String? = nil,
+        policyRuleSource: InteractionPolicyRuleSource? = nil,
+        policyRuleOriginScope: InteractionPolicyRuleOriginScope? = nil
     ) {
         self.requestId = requestId
         self.kind = kind
@@ -8190,6 +8423,8 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         self.transport = transport
         self.presentationMode = presentationMode
         self.policyRuleLabel = policyRuleLabel
+        self.policyRuleSource = policyRuleSource
+        self.policyRuleOriginScope = policyRuleOriginScope
     }
 
     public init(from decoder: Decoder) throws {
@@ -8212,6 +8447,8 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         transport = container.tolerant(ApprovalTransport.self, forKey: .transport)
         presentationMode = container.tolerant(InteractionPresentationMode.self, forKey: .presentationMode)
         policyRuleLabel = container.tolerant(String.self, forKey: .policyRuleLabel)
+        policyRuleSource = container.tolerant(InteractionPolicyRuleSource.self, forKey: .policyRuleSource)
+        policyRuleOriginScope = container.tolerant(InteractionPolicyRuleOriginScope.self, forKey: .policyRuleOriginScope)
     }
 
     public struct ResolvedApprovalPipeline: Sendable, Equatable {
@@ -14186,6 +14423,7 @@ public enum GraduatableImmuneRuleId: String, Codable, Hashable, CaseIterable, Se
     case shadowUnverifiedStop = "shadow_unverified_stop"
     case shadowEvidenceTamper = "shadow_evidence_tamper"
     case shadowChecklistIncomplete = "shadow_checklist_incomplete"
+    case shadowCodeRedlineStop = "shadow_code_redline_stop"
 
     public var displayTitle: String {
         switch self {
@@ -14193,6 +14431,7 @@ public enum GraduatableImmuneRuleId: String, Codable, Hashable, CaseIterable, Se
         case .shadowUnverifiedStop: return "未跑验证禁止收工"
         case .shadowEvidenceTamper: return "防作弊与裁判防篡改"
         case .shadowChecklistIncomplete: return "清单完备性闸门"
+        case .shadowCodeRedlineStop: return "代码红线未清提醒"
         }
     }
 }
@@ -14203,13 +14442,15 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
     public var shadowUnverifiedStop: ImmuneRuleExecutionMode
     public var shadowEvidenceTamper: ImmuneRuleExecutionMode
     public var shadowChecklistIncomplete: ImmuneRuleExecutionMode
+    public var shadowCodeRedlineStop: ImmuneRuleExecutionMode
 
     public static let `default` = ImmuneRuleModeMapDTO()
     public static let allShadow = ImmuneRuleModeMapDTO(
         shadowLoopBreaker: .shadow,
         shadowUnverifiedStop: .shadow,
         shadowEvidenceTamper: .shadow,
-        shadowChecklistIncomplete: .shadow
+        shadowChecklistIncomplete: .shadow,
+        shadowCodeRedlineStop: .shadow
     )
 
     private enum CodingKeys: String, CodingKey {
@@ -14217,18 +14458,21 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
         case shadowUnverifiedStop = "shadow_unverified_stop"
         case shadowEvidenceTamper = "shadow_evidence_tamper"
         case shadowChecklistIncomplete = "shadow_checklist_incomplete"
+        case shadowCodeRedlineStop = "shadow_code_redline_stop"
     }
 
     public init(
         shadowLoopBreaker: ImmuneRuleExecutionMode = .softBlock,
         shadowUnverifiedStop: ImmuneRuleExecutionMode = .shadow,
         shadowEvidenceTamper: ImmuneRuleExecutionMode = .softBlock,
-        shadowChecklistIncomplete: ImmuneRuleExecutionMode = .shadow
+        shadowChecklistIncomplete: ImmuneRuleExecutionMode = .shadow,
+        shadowCodeRedlineStop: ImmuneRuleExecutionMode = .shadow
     ) {
         self.shadowLoopBreaker = shadowLoopBreaker
         self.shadowUnverifiedStop = shadowUnverifiedStop
         self.shadowEvidenceTamper = shadowEvidenceTamper
         self.shadowChecklistIncomplete = shadowChecklistIncomplete
+        self.shadowCodeRedlineStop = shadowCodeRedlineStop
     }
 
     public init(from decoder: Decoder) throws {
@@ -14237,6 +14481,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
         shadowUnverifiedStop = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowUnverifiedStop) ?? .shadow
         shadowEvidenceTamper = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowEvidenceTamper) ?? .softBlock
         shadowChecklistIncomplete = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowChecklistIncomplete) ?? .shadow
+        shadowCodeRedlineStop = container.tolerant(ImmuneRuleExecutionMode.self, forKey: .shadowCodeRedlineStop) ?? .shadow
     }
 
     public init(fromWireObject dict: [String: Any]) {
@@ -14251,7 +14496,8 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
             shadowLoopBreaker: mode(for: GraduatableImmuneRuleId.shadowLoopBreaker.rawValue, fallback: .softBlock),
             shadowUnverifiedStop: mode(for: GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue, fallback: .shadow),
             shadowEvidenceTamper: mode(for: GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .softBlock),
-            shadowChecklistIncomplete: mode(for: GraduatableImmuneRuleId.shadowChecklistIncomplete.rawValue, fallback: .shadow)
+            shadowChecklistIncomplete: mode(for: GraduatableImmuneRuleId.shadowChecklistIncomplete.rawValue, fallback: .shadow),
+            shadowCodeRedlineStop: mode(for: GraduatableImmuneRuleId.shadowCodeRedlineStop.rawValue, fallback: .shadow)
         )
     }
 
@@ -14262,6 +14508,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
             case .shadowUnverifiedStop: return shadowUnverifiedStop
             case .shadowEvidenceTamper: return shadowEvidenceTamper
             case .shadowChecklistIncomplete: return shadowChecklistIncomplete
+            case .shadowCodeRedlineStop: return shadowCodeRedlineStop
             }
         }
         set {
@@ -14270,6 +14517,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
             case .shadowUnverifiedStop: shadowUnverifiedStop = newValue
             case .shadowEvidenceTamper: shadowEvidenceTamper = newValue
             case .shadowChecklistIncomplete: shadowChecklistIncomplete = newValue
+            case .shadowCodeRedlineStop: shadowCodeRedlineStop = newValue
             }
         }
     }
@@ -14280,6 +14528,7 @@ public struct ImmuneRuleModeMapDTO: Codable, Equatable, Sendable {
             GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue: shadowUnverifiedStop.rawValue,
             GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue: shadowEvidenceTamper.rawValue,
             GraduatableImmuneRuleId.shadowChecklistIncomplete.rawValue: shadowChecklistIncomplete.rawValue,
+            GraduatableImmuneRuleId.shadowCodeRedlineStop.rawValue: shadowCodeRedlineStop.rawValue,
         ]
     }
 }
@@ -15327,6 +15576,7 @@ public enum IpcClientMessage: Sendable, Encodable {
     case runtimeGuardrailConfig(
         enabled: Bool? = nil,
         dangerousCommandGuardEnabled: Bool? = nil,
+        gitPushAndReleaseGuardEnabled: Bool? = nil,
         headlessGitGuardEnabled: Bool? = nil,
         preventRepeatLargeReadEnabled: Bool? = nil,
         preventRunawayCommandEnabled: Bool? = nil,
@@ -15334,7 +15584,11 @@ public enum IpcClientMessage: Sendable, Encodable {
         secretGuardEnabled: Bool? = nil,
         coldCacheAlertEnabled: Bool? = nil,
         agyIslandQuestionReplyEnabled: Bool? = nil,
-        immuneRuleModes: [String: String]? = nil
+        immuneRuleModes: [String: String]? = nil,
+        steeringAutonomyMode: String? = nil,
+        trustedProjects: [String]? = nil,
+        dangerousCommandExcludeProjects: [String]? = nil,
+        gitPushAndReleaseExcludeProjects: [String]? = nil
     )
     /// Phase 5 (S4): 向无窗托管会话排队一条实时纠偏或急停指令（可选附带本地图片路径，最多 8 张）。
     case headlessSteerEnqueue(
@@ -15343,7 +15597,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         sessionId: String?,
         mode: HeadlessSteeringMode,
         message: String,
-        attachments: [String]? = nil
+        attachments: [String]? = nil,
+        terminateStalledProcess: Bool? = nil
     )
     /// Phase 5 (S4) / 6A: 撤回排队中的实时纠偏指令（可选按 sessionId 精准定位）。
     case headlessSteerClear(requestId: String, cwd: String, sessionId: String? = nil)
@@ -15399,6 +15654,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         files: [String],
         exclude: [String]?,
         forbidPattern: String?,
+        forbidImportsFrom: [String]? = nil,
+        commentPolicy: CommentPolicyConfig? = nil,
         protectPath: Bool,
         ignoreCommentLines: Bool,
         severity: String,
@@ -15605,16 +15862,17 @@ public enum IpcClientMessage: Sendable, Encodable {
         case artifactId, category, mode
         case candidateId, force, instruction, currentTitle, currentDraft, currentExportKind
         case requestId, config, target
-        case enabled, dangerousCommandGuardEnabled, headlessGitGuardEnabled
+        case enabled, dangerousCommandGuardEnabled, gitPushAndReleaseGuardEnabled, headlessGitGuardEnabled
         case preventRepeatLargeReadEnabled, preventRunawayCommandEnabled, preventInteractiveHangEnabled, secretGuardEnabled, coldCacheAlertEnabled
-        case agyIslandQuestionReplyEnabled, immuneRuleModes
+        case agyIslandQuestionReplyEnabled, immuneRuleModes, steeringAutonomyMode
+        case trustedProjects, dangerousCommandExcludeProjects, gitPushAndReleaseExcludeProjects
         case ruleKey, clearAll
         case cwd, waveId, checkpointId, compareToCheckpointId, filePaths, allowPeerOverlap
         case scope, ruleId, pattern, action, reason, filePath
-        case files, exclude, excludeProjects, forbidPattern, protectPath, ignoreCommentLines, severity, fixHint
+        case files, exclude, excludeProjects, forbidPattern, forbidImportsFrom, commentPolicy, protectPath, ignoreCommentLines, severity, fixHint
         case whenModified, requireVerify, label, verifyHint
         case kind, agent, projectName, title, detail, command
-        case message, provider, issueId, content, attachments
+        case message, provider, issueId, content, attachments, terminateStalledProcess
         case channelId
         case repoRoot, baseRef, branchSlug, targetDir, worktreePath, mainRepoRoot, branch, strategy
         case deleteBranch
@@ -15699,6 +15957,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case let .runtimeGuardrailConfig(
             enabled,
             dangerousCommandGuardEnabled,
+            gitPushAndReleaseGuardEnabled,
             headlessGitGuardEnabled,
             preventRepeatLargeReadEnabled,
             preventRunawayCommandEnabled,
@@ -15706,11 +15965,16 @@ public enum IpcClientMessage: Sendable, Encodable {
             secretGuardEnabled,
             coldCacheAlertEnabled,
             agyIslandQuestionReplyEnabled,
-            immuneRuleModes
+            immuneRuleModes,
+            steeringAutonomyMode,
+            trustedProjects,
+            dangerousCommandExcludeProjects,
+            gitPushAndReleaseExcludeProjects
         ):
             try container.encode("runtime_guardrail_config", forKey: .type)
             try container.encodeIfPresent(enabled, forKey: .enabled)
             try container.encodeIfPresent(dangerousCommandGuardEnabled, forKey: .dangerousCommandGuardEnabled)
+            try container.encodeIfPresent(gitPushAndReleaseGuardEnabled, forKey: .gitPushAndReleaseGuardEnabled)
             try container.encodeIfPresent(headlessGitGuardEnabled, forKey: .headlessGitGuardEnabled)
             try container.encodeIfPresent(preventRepeatLargeReadEnabled, forKey: .preventRepeatLargeReadEnabled)
             try container.encodeIfPresent(preventRunawayCommandEnabled, forKey: .preventRunawayCommandEnabled)
@@ -15719,7 +15983,11 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(coldCacheAlertEnabled, forKey: .coldCacheAlertEnabled)
             try container.encodeIfPresent(agyIslandQuestionReplyEnabled, forKey: .agyIslandQuestionReplyEnabled)
             try container.encodeIfPresent(immuneRuleModes, forKey: .immuneRuleModes)
-        case let .headlessSteerEnqueue(requestId, cwd, sessionId, mode, message, attachments):
+            try container.encodeIfPresent(steeringAutonomyMode, forKey: .steeringAutonomyMode)
+            try container.encodeIfPresent(trustedProjects, forKey: .trustedProjects)
+            try container.encodeIfPresent(dangerousCommandExcludeProjects, forKey: .dangerousCommandExcludeProjects)
+            try container.encodeIfPresent(gitPushAndReleaseExcludeProjects, forKey: .gitPushAndReleaseExcludeProjects)
+        case let .headlessSteerEnqueue(requestId, cwd, sessionId, mode, message, attachments, terminateStalledProcess):
             try container.encode("headless_steer_enqueue", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encode(cwd, forKey: .cwd)
@@ -15729,6 +15997,7 @@ public enum IpcClientMessage: Sendable, Encodable {
             if let attachments, !attachments.isEmpty {
                 try container.encode(attachments, forKey: .attachments)
             }
+            try container.encodeIfPresent(terminateStalledProcess, forKey: .terminateStalledProcess)
         case let .headlessSteerClear(requestId, cwd, sessionId):
             try container.encode("headless_steer_clear", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
@@ -15804,6 +16073,8 @@ public enum IpcClientMessage: Sendable, Encodable {
             files,
             exclude,
             forbidPattern,
+            forbidImportsFrom,
+            commentPolicy,
             protectPath,
             ignoreCommentLines,
             severity,
@@ -15821,6 +16092,10 @@ public enum IpcClientMessage: Sendable, Encodable {
                 try container.encode(exclude, forKey: .exclude)
             }
             try container.encodeIfPresent(forbidPattern, forKey: .forbidPattern)
+            if let forbidImportsFrom, !forbidImportsFrom.isEmpty {
+                try container.encode(forbidImportsFrom, forKey: .forbidImportsFrom)
+            }
+            try container.encodeIfPresent(commentPolicy, forKey: .commentPolicy)
             try container.encode(protectPath, forKey: .protectPath)
             try container.encode(ignoreCommentLines, forKey: .ignoreCommentLines)
             try container.encode(severity, forKey: .severity)

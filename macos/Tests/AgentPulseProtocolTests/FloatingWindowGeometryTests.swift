@@ -299,16 +299,81 @@ final class FloatingWindowGeometryTests: XCTestCase {
         XCTAssertEqual(grown.frame.minY, FloatingWindowGeometry.safeEdgeMargin, accuracy: 0.001)
         XCTAssertEqual(grown.pushedUpFromTopY, 90)
 
+        // Switching from a tall tab to a shorter tab while pushed up MUST stay bottom-anchored
+        // instead of floating upward off the bottom edge!
+        let shrunk = FloatingWindowGeometry.computeTransitionFrame(
+            current: grown.frame,
+            targetSize: CGSize(width: 580, height: 250),
+            visibleFrame: visible,
+            isShadingToBar: false,
+            savedPrePushTopY: grown.pushedUpFromTopY
+        )
+        XCTAssertEqual(shrunk.frame.minY, FloatingWindowGeometry.safeEdgeMargin, accuracy: 0.001)
+        XCTAssertEqual(shrunk.frame.maxY, FloatingWindowGeometry.safeEdgeMargin + 250, accuracy: 0.001)
+        XCTAssertEqual(shrunk.pushedUpFromTopY, 90)
+
         // Collapsing back restores exact original topY = 90
         let collapsed = FloatingWindowGeometry.computeTransitionFrame(
-            current: grown.frame,
+            current: shrunk.frame,
             targetSize: CGSize(width: 352, height: 34),
             visibleFrame: visible,
             isShadingToBar: true,
-            savedPrePushTopY: grown.pushedUpFromTopY
+            savedPrePushTopY: shrunk.pushedUpFromTopY
         )
         XCTAssertEqual(collapsed.frame.maxY, 90, accuracy: 0.001)
         XCTAssertEqual(collapsed.frame.minY, 56, accuracy: 0.001)
+        XCTAssertNil(collapsed.pushedUpFromTopY)
+    }
+
+    func testComputeTransitionFrameBottomDockedStaysPinnedAcrossGrowShrinkAndCollapse() {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let bottomY = visible.minY + FloatingWindowGeometry.dockedHorizontalMargin
+        let barSize = CGSize(width: FloatingWindowGeometry.silentBarWidth, height: FloatingWindowGeometry.silentBarHeight)
+        let bottomBar = CGRect(x: 8, y: bottomY, width: barSize.width, height: barSize.height)
+
+        let shortTab = FloatingWindowGeometry.computeTransitionFrame(
+            current: bottomBar,
+            targetSize: CGSize(width: 580, height: 230),
+            visibleFrame: visible,
+            isShadingToBar: false,
+            savedPrePushTopY: nil,
+            dockEdge: .bottom
+        )
+        XCTAssertEqual(shortTab.frame.minY, bottomY, accuracy: 0.001)
+        XCTAssertEqual(shortTab.frame.maxY, bottomY + 230, accuracy: 0.001)
+
+        let tallTab = FloatingWindowGeometry.computeTransitionFrame(
+            current: shortTab.frame,
+            targetSize: CGSize(width: 580, height: 360),
+            visibleFrame: visible,
+            isShadingToBar: false,
+            savedPrePushTopY: shortTab.pushedUpFromTopY,
+            dockEdge: .bottom
+        )
+        XCTAssertEqual(tallTab.frame.minY, bottomY, accuracy: 0.001)
+        XCTAssertEqual(tallTab.frame.maxY, bottomY + 360, accuracy: 0.001)
+
+        let backToShortTab = FloatingWindowGeometry.computeTransitionFrame(
+            current: tallTab.frame,
+            targetSize: CGSize(width: 580, height: 250),
+            visibleFrame: visible,
+            isShadingToBar: false,
+            savedPrePushTopY: tallTab.pushedUpFromTopY,
+            dockEdge: .bottom
+        )
+        XCTAssertEqual(backToShortTab.frame.minY, bottomY, accuracy: 0.001)
+        XCTAssertEqual(backToShortTab.frame.maxY, bottomY + 250, accuracy: 0.001)
+
+        let collapsed = FloatingWindowGeometry.computeTransitionFrame(
+            current: backToShortTab.frame,
+            targetSize: barSize,
+            visibleFrame: visible,
+            isShadingToBar: true,
+            savedPrePushTopY: backToShortTab.pushedUpFromTopY,
+            dockEdge: .bottom
+        )
+        XCTAssertEqual(collapsed.frame.minY, bottomY, accuracy: 0.001)
+        XCTAssertEqual(collapsed.frame.maxY, bottomY + barSize.height, accuracy: 0.001)
         XCTAssertNil(collapsed.pushedUpFromTopY)
     }
 

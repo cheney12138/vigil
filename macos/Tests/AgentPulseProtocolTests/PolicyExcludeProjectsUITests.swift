@@ -87,15 +87,15 @@ final class PolicyExcludeProjectsUITests: XCTestCase {
         // 0 items
         XCTAssertEqual(
             VigilRuleExcludeProjectsPicker.summaryLabel(for: [], knownProjects: projects, compact: false),
-            "不排除项目"
+            "无豁免项目"
         )
         XCTAssertEqual(
             VigilRuleExcludeProjectsPicker.summaryLabel(for: [], knownProjects: projects, compact: true),
-            "全局生效"
+            "全部项目生效"
         )
         XCTAssertEqual(
             VigilRuleExcludeProjectsPicker.summaryLabel(for: ["   ", ""], knownProjects: projects, compact: false),
-            "不排除项目"
+            "无豁免项目"
         )
 
         // 1 item (with duplicate trailing-slash variant deduped)
@@ -105,7 +105,7 @@ final class PolicyExcludeProjectsUITests: XCTestCase {
                 knownProjects: projects,
                 compact: false
             ),
-            "排除 agentBuild"
+            "豁免 agentBuild"
         )
         XCTAssertEqual(
             VigilRuleExcludeProjectsPicker.summaryLabel(
@@ -113,7 +113,7 @@ final class PolicyExcludeProjectsUITests: XCTestCase {
                 knownProjects: projects,
                 compact: true
             ),
-            "全局 · 排除 agentBuild"
+            "已豁免 agentBuild"
         )
 
         // Unknown single path falls back to basename
@@ -123,7 +123,7 @@ final class PolicyExcludeProjectsUITests: XCTestCase {
                 knownProjects: projects,
                 compact: false
             ),
-            "排除 my-app"
+            "豁免 my-app"
         )
 
         // 2+ items
@@ -133,7 +133,7 @@ final class PolicyExcludeProjectsUITests: XCTestCase {
                 knownProjects: projects,
                 compact: false
             ),
-            "排除 2 个项目（agentBuild 等）"
+            "豁免 2 个项目（agentBuild 等）"
         )
         XCTAssertEqual(
             VigilRuleExcludeProjectsPicker.summaryLabel(
@@ -141,7 +141,7 @@ final class PolicyExcludeProjectsUITests: XCTestCase {
                 knownProjects: projects,
                 compact: true
             ),
-            "全局 · 排除 2 个项目"
+            "已豁免 2 个项目"
         )
 
         // 3 items including unknown path
@@ -155,7 +155,7 @@ final class PolicyExcludeProjectsUITests: XCTestCase {
                 knownProjects: projects,
                 compact: false
             ),
-            "排除 3 个项目（glance 等）"
+            "豁免 3 个项目（glance 等）"
         )
         XCTAssertEqual(
             VigilRuleExcludeProjectsPicker.summaryLabel(
@@ -167,7 +167,7 @@ final class PolicyExcludeProjectsUITests: XCTestCase {
                 knownProjects: projects,
                 compact: true
             ),
-            "全局 · 排除 3 个项目"
+            "已豁免 3 个项目"
         )
     }
 

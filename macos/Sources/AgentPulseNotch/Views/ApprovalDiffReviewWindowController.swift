@@ -1373,22 +1373,17 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
     }
 
     func close() {
-        observationGeneration += 1
-        loadGeneration += 1
-        loadTask?.cancel()
-        loadTask = nil
-        deferredCollapseTask?.cancel()
-        deferredCollapseTask = nil
-        session.isLoading = false
-        session.isWindowVisible = false
-        session.isSubmitting = false
-        session.isRequestInvalidated = false
+        releaseTransientPayloadOnClose()
         window?.orderOut(nil)
     }
 
     // MARK: - NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
+        releaseTransientPayloadOnClose()
+    }
+
+    private func releaseTransientPayloadOnClose() {
         observationGeneration += 1
         loadGeneration += 1
         loadTask?.cancel()
@@ -1399,6 +1394,19 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         session.isWindowVisible = false
         session.isSubmitting = false
         session.isRequestInvalidated = false
+        session.snapshot = nil
+        session.request = nil
+        session.targets = []
+        session.originalPathByDisplayPath = [:]
+        session.waveTargetRepo = nil
+        session.waveExtraRepoRoots = []
+        session.collapsedRepoRoots = []
+        session.selectedFilePath = nil
+        session.feedbackDraft = ""
+        session.isFeedbackComposerVisible = false
+        session.isCommandExpanded = false
+        session.persistDenyRuleChecked = false
+        session.mode = nil
     }
 
     // MARK: - Decision Submission

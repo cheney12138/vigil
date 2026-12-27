@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import Observation
+import os
 import SwiftUI
 
 // ============================================================================
@@ -43,7 +44,9 @@ final class FloatingWindowPanelController: DesktopOverlayController {
     private nonisolated static let hoverExpandedCushion: CGFloat = 14
     private static let hoverDecisiveExitDistance: CGFloat = 24
     private static let hoverEdgeCollapseDelay: TimeInterval = 0.12
-    private static let dynamicHeightAnimationDuration: TimeInterval = 0.22
+    private static let postDragHoverSuppressCooldown: CFAbsoluteTime = 0.24
+    private static let dynamicHeightAnimationDuration: TimeInterval = 0.26
+    private static let dynamicHeightSettleDelay: TimeInterval = 0.30
     private static let deferredKeyWindowReleaseDelay: TimeInterval = 0.26
     private static let repositionAnimationDuration: TimeInterval = 0.18
     private static let fullscreenProbeMinInterval: CFAbsoluteTime = 2.0
@@ -69,6 +72,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
     private var isApplyingTransition = false
     private var isHiddenForFullscreen = false
     private var isUserDragging = false
+    private let isUserDraggingAtomic = OSAllocatedUnfairLock(initialState: false)
     private var isShellHovered = false
     private var dockedEdge: FloatingDockEdge = .none
     private var isSideStripCollapsed = false
@@ -77,6 +81,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
     private var hoverExpandTask: Task<Void, Never>?
     private var hoverCollapseTask: Task<Void, Never>?
     private var suppressHoverExpandUntilExit = false
+    private var dragHoverSuppressCooldownUntil: CFAbsoluteTime = 0
     private var gestureActivityObserverId: UUID?
     private var lastMagneticEvaluation: FloatingMagneticFieldEvaluation = .none
     private var lastLockedMagneticEdge: FloatingDockEdge = .none
@@ -85,9 +90,22 @@ final class FloatingWindowPanelController: DesktopOverlayController {
     private var lastMagneticHapticAt: CFAbsoluteTime = 0
     private var sideStripAnchorMidY: CGFloat?
     private var shadeTransitionGeneration: UInt64 = 0
+    private var curtainStartFrame: CGRect?
+    private var curtainTargetFrame: CGRect?
+    private var curtainStartedAt: CFAbsoluteTime = 0
+    private var curtainDuration: TimeInterval = 0
+    private var dragCollapseLogicalRect: CGRect?
+    private var dragCollapsePendingDropFrame: CGRect?
+    private var dragCollapseStartedAt: CFAbsoluteTime = 0
+    private var dragCollapseSettleWorkItem: DispatchWorkItem?
+    private var heightMorphGeneration: UInt64 = 0
+    private var heightMorphStartFrame: CGRect?
+    private var heightMorphFinalFrame: CGRect?
+    private var heightMorphStartedAt: CFAbsoluteTime = 0
     private var observedShaded = false
     private var observedInlineInputActive = false
     private var observedExpandedHeight: CGFloat = FloatingWindowGeometry.minExpandedHeight
+    private var expandedSessionHeightFloor: CGFloat?
     private var dynamicHeightAnimationUntil: CFAbsoluteTime = 0
     private var deferredKeyWindowReleaseWorkItem: DispatchWorkItem?
     private var savedPrePushTopY: CGFloat?
@@ -226,17 +244,23 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         )
     }
 
-    /// 展开态内容骤缩（例如提交评论收起警告条或折叠卡片）时的悬停包络框：
-    /// 锁定顶边 `maxY`，在宽限期内将底边延续至旧高度，避免底缘上缩瞬间把停在底栏上的光标甩出触发二次收起。
+    /// 展开态内容骤缩（例如切到较矮标签、提交评论收起警告条或折叠卡片）时的悬停包络框：
+    /// - 常规顶边锚定：锁定顶边 `maxY`，在宽限期内将底边延续至旧高度；
+    /// - 底边贴附 / 底边向上顶升态（`anchorBottom == true`）：锁定底边 `minY`，在宽限期内将顶边向上延续至旧高度，
+    ///   避免从高标签切到矮标签时顶栏下移把停在标签栏上的光标甩出触发误收起。
     nonisolated static func effectiveHoverPanelFrame(
         actualFrame: CGRect,
-        resolvedExpandedHeight: CGFloat
+        resolvedExpandedHeight: CGFloat,
+        anchorBottom: Bool = false
     ) -> CGRect {
         let effectiveHeight = max(actualFrame.height, resolvedExpandedHeight)
         guard effectiveHeight > actualFrame.height + 0.5 else { return actualFrame }
+        let originY = anchorBottom
+            ? actualFrame.minY
+            : (actualFrame.maxY - effectiveHeight)
         return CGRect(
             x: actualFrame.minX,
-            y: actualFrame.maxY - effectiveHeight,
+            y: originY,
             width: actualFrame.width,
             height: effectiveHeight
         )
@@ -250,6 +274,103 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         wasInlineInputActive: Bool
     ) -> Bool {
         isTransitioningShade || isDynamicHeightAnimating || wasInlineInputActive
+    }
+
+    /// 方案 C — 底置锚定（底边吸附或底缘顶升）时，在同一次展开会话内启用高度棘轮：
+    /// 切到更高 Tab 时平滑增高并抬升棘轮下限，切到更矮 Tab 时维持当前展开高度，
+    /// 保持顶部 Tab 栏在光标下纹丝不动；收起/隐藏/起拖后重置下限。
+    nonisolated static func effectiveExpandedHeightForSession(
+        desiredHeight: CGFloat,
+        sessionHeightFloor: CGFloat?,
+        isBottomAnchored: Bool
+    ) -> (resolvedHeight: CGFloat, nextSessionFloor: CGFloat?) {
+        let clamped = FloatingWindowGeometry.clampedExpandedHeight(desiredHeight)
+        guard isBottomAnchored else {
+            return (clamped, nil)
+        }
+        let nextFloor = max(clamped, sessionHeightFloor ?? clamped)
+        return (nextFloor, nextFloor)
+    }
+
+    struct DragCollapsePlan: Equatable {
+        let barFrame: CGRect
+        let canvasFrame: CGRect
+        let logicalBarRectInWindow: CGRect
+        let curtainBarLocalRect: CGRect
+        let curtainExpandedLocalRect: CGRect
+    }
+
+    nonisolated static func dragCollapsePlan(
+        expandedFrame: CGRect,
+        cursorLocation: CGPoint,
+        dockBounds: CGRect
+    ) -> DragCollapsePlan {
+        let barFrame = FloatingWindowGeometry.dragCollapsedBarFrame(
+            around: cursorLocation,
+            in: dockBounds
+        )
+        let canvasFrame = expandedFrame.union(barFrame)
+        let logicalBarRectInWindow = CGRect(
+            x: barFrame.minX - canvasFrame.minX,
+            y: barFrame.minY - canvasFrame.minY,
+            width: barFrame.width,
+            height: barFrame.height
+        )
+        return DragCollapsePlan(
+            barFrame: barFrame,
+            canvasFrame: canvasFrame,
+            logicalBarRectInWindow: logicalBarRectInWindow,
+            curtainBarLocalRect: FloatingWindowGeometry.localCurtainRect(barFrame, in: canvasFrame),
+            curtainExpandedLocalRect: FloatingWindowGeometry.localCurtainRect(expandedFrame, in: canvasFrame)
+        )
+    }
+
+    nonisolated static func liveBarFrame(
+        panelFrame: CGRect,
+        logicalBarRectInWindow: CGRect?
+    ) -> CGRect {
+        guard let logical = logicalBarRectInWindow else { return panelFrame }
+        return CGRect(
+            x: panelFrame.minX + logical.minX,
+            y: panelFrame.minY + logical.minY,
+            width: logical.width,
+            height: logical.height
+        )
+    }
+
+    nonisolated static func targetCanvasFrame(
+        forBarFrame barFrame: CGRect,
+        canvasSize: CGSize,
+        logicalBarRectInWindow: CGRect
+    ) -> CGRect {
+        CGRect(
+            x: barFrame.minX - logicalBarRectInWindow.minX,
+            y: barFrame.minY - logicalBarRectInWindow.minY,
+            width: canvasSize.width,
+            height: canvasSize.height
+        )
+    }
+
+    private var isBottomAnchoredExpanded: Bool {
+        dockedEdge == .bottom || savedPrePushTopY != nil
+    }
+
+    /// 展开态连续快速切换标签打断上一段 GPU 高度形变时，按缓出曲线估算当前视觉 frame 作为新段起点，避免跳帧。
+    nonisolated static func interpolatedMorphFrame(
+        from start: CGRect,
+        to target: CGRect,
+        elapsed: CFAbsoluteTime,
+        duration: TimeInterval
+    ) -> CGRect {
+        guard duration > 0 else { return target }
+        let u = min(1.0, max(0.0, elapsed / duration))
+        let eased = CGFloat(1.0 - pow(1.0 - u, 3.0))
+        return CGRect(
+            x: start.minX + (target.minX - start.minX) * eased,
+            y: start.minY + (target.minY - start.minY) * eased,
+            width: start.width + (target.width - start.width) * eased,
+            height: start.height + (target.height - start.height) * eased
+        )
     }
 
     static func shouldScheduleHoverExpand(
@@ -274,6 +395,29 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             && pressedMouseButtons == 0
             && !isGestureSuppressed
             && pointerInsideCollapsed
+    }
+
+    static func shouldCollapseOnDragStart(
+        isShaded: Bool,
+        isTransitioning: Bool,
+        hasMandatoryPendingInteraction: Bool,
+        isInlineInputActive: Bool
+    ) -> Bool {
+        !hasMandatoryPendingInteraction && !isInlineInputActive && (!isShaded || isTransitioning)
+    }
+
+    static func shouldSuppressHoverExpandAfterDrag(
+        isShaded: Bool,
+        expandGesture: FloatingBarExpandGesture
+    ) -> Bool {
+        isShaded && expandGesture == .hover
+    }
+
+    static func shouldClearHoverSuppressOnExit(
+        now: CFAbsoluteTime,
+        cooldownUntil: CFAbsoluteTime
+    ) -> Bool {
+        now >= cooldownUntil
     }
 
     static func shouldCollapseOnHoverExit(
@@ -343,6 +487,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.level = Self.resolveWindowLevel(
             alwaysOnTop: store.floatingWindowAlwaysOnTop,
@@ -358,10 +503,12 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                 onToggleShade: {},
                 onExpandFromBar: {},
                 onCollapseToBar: {},
+                onPressStarted: nil,
                 onDragStarted: nil,
                 onDragMoved: nil,
                 onDragEnded: {},
-                onSideStripHoverChanged: { _ in }
+                onSideStripHoverChanged: { _ in },
+                dragLogicalRectProvider: nil
             )
         )
         hosting.interactiveSizeProvider = nil
@@ -403,6 +550,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
 
         cancelHoverTasks()
         suppressHoverExpandUntilExit = false
+        dragHoverSuppressCooldownUntil = 0
         cancelSideStripSlideOut()
         cancelSideStripCollapse()
         magneticCoilOverlay.hideImmediately()
@@ -470,11 +618,18 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         observedInlineInputActive = store.isInlineInputActive
         observedExpandedHeight = FloatingWindowGeometry.clampedExpandedHeight(store.desiredExpandedHeight)
         dynamicHeightAnimationUntil = 0
+        cancelDragCollapseTransition(snapToLiveBarFrame: false)
+        curtainStartFrame = nil
+        curtainTargetFrame = nil
+        curtainStartedAt = 0
+        curtainDuration = 0
+        cancelHeightMorph(snapToVisibleFrame: false)
         cancelDeferredKeyWindowRelease()
         savedPrePushTopY = nil
+        expandedSessionHeightFloor = (!targetShaded && isBottomAnchoredExpanded) ? observedExpandedHeight : nil
         autoExpandedForApprovalFromShade = false
         isHiddenForFullscreen = false
-        isUserDragging = false
+        setUserDragging(false)
         shadeTransitionGeneration &+= 1
         shadeState.isShadedTarget = targetShaded
         shadeState.isTransitioning = false
@@ -518,7 +673,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         isPointerInsidePanel = false
         isShellHovered = false
         isHiddenForFullscreen = false
-        isUserDragging = false
+        setUserDragging(false)
         dockedEdge = .none
         isSideStripCollapsed = false
         sideStripAnchorMidY = nil
@@ -526,11 +681,19 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         lastLockedMagneticEdge = .none
         cancelHoverTasks()
         suppressHoverExpandUntilExit = false
+        dragHoverSuppressCooldownUntil = 0
         cancelSideStripSlideOut()
         cancelSideStripCollapse()
         cancelDeferredKeyWindowRelease()
         observedInlineInputActive = false
         dynamicHeightAnimationUntil = 0
+        cancelDragCollapseTransition(snapToLiveBarFrame: false)
+        curtainStartFrame = nil
+        curtainTargetFrame = nil
+        curtainStartedAt = 0
+        curtainDuration = 0
+        expandedSessionHeightFloor = nil
+        cancelHeightMorph(snapToVisibleFrame: false)
         magneticCoilOverlay.hideImmediately()
         store.isAnimatingExpansion = false
         savedPrePushTopY = nil
@@ -572,10 +735,18 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         FloatingWindowGeometry.clearSavedFrames(in: userDefaults)
         cancelHoverTasks()
         suppressHoverExpandUntilExit = false
+        dragHoverSuppressCooldownUntil = 0
         cancelSideStripSlideOut()
         cancelSideStripCollapse()
         cancelDeferredKeyWindowRelease()
         dynamicHeightAnimationUntil = 0
+        cancelDragCollapseTransition(snapToLiveBarFrame: false)
+        curtainStartFrame = nil
+        curtainTargetFrame = nil
+        curtainStartedAt = 0
+        curtainDuration = 0
+        expandedSessionHeightFloor = nil
+        cancelHeightMorph(snapToVisibleFrame: false)
         magneticCoilOverlay.hideImmediately()
         store.isAnimatingExpansion = false
         dockedEdge = .none
@@ -675,11 +846,18 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             }
         } else if !nextShaded {
             suppressHoverExpandUntilExit = false
+            dragHoverSuppressCooldownUntil = 0
         }
 
         cancelHoverTasks()
         cancelSideStripSlideOut()
         cancelSideStripCollapse()
+        cancelDragCollapseTransition(snapToLiveBarFrame: true)
+        cancelHeightMorph(snapToVisibleFrame: true)
+        expandedSessionHeightFloor = nil
+        if nextShaded {
+            store.clearExpandedHeightShrinkHold()
+        }
 
         let targetSize = Self.targetSize(
             isShaded: nextShaded,
@@ -832,10 +1010,13 @@ final class FloatingWindowPanelController: DesktopOverlayController {
 
             store.isAnimatingExpansion = true
             panel.hasShadow = false
-            if panel.frame != initialCanvasFrame {
-                panel.setFrame(initialCanvasFrame, display: false)
-            }
+            curtainStartFrame = currentFrame
+            curtainTargetFrame = finalTargetFrame
+            curtainStartedAt = CFAbsoluteTimeGetCurrent()
+            curtainDuration = nextShaded ? Self.curtainCollapseSettleDelay : Self.curtainExpandSettleDelay
 
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             var initTx = Transaction()
             initTx.disablesAnimations = true
             withTransaction(initTx) {
@@ -843,12 +1024,15 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                 shadeState.isTransitioning = true
                 shadeState.isShadedTarget = nextShaded
             }
-
+            if panel.frame != initialCanvasFrame {
+                panel.setFrame(initialCanvasFrame, display: false)
+            }
             // 展开首帧在不可见的静默条/侧壁磁条背后强制完成一次布局测高，确保拿到真实内容高度后再启动弹簧，
             // 彻底杜绝「先按旧高度横向拓宽 → 测完高度再二次下拉」的两段式视觉割裂。
             if !nextShaded {
                 hostingView.layoutSubtreeIfNeeded()
             }
+            CATransaction.commit()
 
             let launchDelay: TimeInterval = nextShaded ? 0.004 : 0.024
             DispatchQueue.main.asyncAfter(deadline: .now() + launchDelay) { [weak self] in
@@ -884,6 +1068,8 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                                 finalTargetFrame = freshTransition.frame
                             }
                             let freshCanvasFrame = currentFrame.union(finalTargetFrame)
+                            self.curtainTargetFrame = finalTargetFrame
+                            self.curtainStartedAt = CFAbsoluteTimeGetCurrent()
                             if self.panel.frame != freshCanvasFrame {
                                 self.panel.setFrame(freshCanvasFrame, display: false)
                             }
@@ -962,6 +1148,13 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                             self.panel.hasShadow = true
                             self.panel.invalidateShadow()
                             self.store.isAnimatingExpansion = false
+                            self.curtainStartFrame = nil
+                            self.curtainTargetFrame = nil
+                            self.curtainStartedAt = 0
+                            self.curtainDuration = 0
+                            if !nextShaded && self.isBottomAnchoredExpanded {
+                                self.expandedSessionHeightFloor = self.observedExpandedHeight
+                            }
                             if let targetScreen {
                                 let frameToPersist: CGRect
                                 if directSideStripCollapse {
@@ -996,6 +1189,10 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             }
         } else {
             store.isAnimatingExpansion = false
+            curtainStartFrame = nil
+            curtainTargetFrame = nil
+            curtainStartedAt = 0
+            curtainDuration = 0
             var settleTx = Transaction()
             settleTx.disablesAnimations = true
             withTransaction(settleTx) {
@@ -1007,6 +1204,9 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             panel.setFrame(transition.frame, display: true)
             panel.hasShadow = true
             panel.invalidateShadow()
+            if !nextShaded && isBottomAnchoredExpanded {
+                expandedSessionHeightFloor = observedExpandedHeight
+            }
             if nextShaded && dockedEdge.isSideEdge && !directSideStripCollapse {
                 sideStripAnchorMidY = transition.frame.midY
                 scheduleSideStripAutoCollapseIfEligible(delay: Self.sideStripAutoCollapseDelay)
@@ -1042,30 +1242,72 @@ final class FloatingWindowPanelController: DesktopOverlayController {
 
     // MARK: - Drag Handling
 
-    private func handleDragStarted() {
-        cancelHoverTasks()
-        suppressHoverExpandUntilExit = false
-        cancelSideStripSlideOut()
-        cancelSideStripCollapse()
-        isUserDragging = true
-        store.isAnimatingExpansion = true
-        savedPrePushTopY = nil
-        autoExpandedForApprovalFromShade = false
-        shadeTransitionGeneration &+= 1
-        if !panel.hasShadow {
-            panel.hasShadow = true
+    private func setUserDragging(_ dragging: Bool) {
+        isUserDragging = dragging
+        isUserDraggingAtomic.withLock { $0 = dragging }
+        if shadeState.isUserDragging != dragging {
+            shadeState.isUserDragging = dragging
         }
-        if shadeState.isTransitioning {
-            let settledSize = Self.targetSize(
-                isShaded: store.isFloatingWindowShaded,
-                desiredExpandedHeight: store.desiredExpandedHeight
-            )
-            let settledLocalRect = FloatingWindowGeometry.curtainSnapshot(
-                barRect: shadeState.curtainBarLocalRect,
-                expandedRect: shadeState.curtainExpandedLocalRect,
-                progress: store.isFloatingWindowShaded ? 0 : 1,
-                isCollapsing: shadeState.isCollapsingCurtain
-            ).frame
+    }
+
+    var panelHasShadowForTesting: Bool {
+        panel.hasShadow
+    }
+
+    var suppressHoverExpandUntilExitForTesting: Bool {
+        suppressHoverExpandUntilExit
+    }
+
+    var panelFrameForTesting: CGRect {
+        panel.frame
+    }
+
+    var isShadedForTesting: Bool {
+        store.isFloatingWindowShaded
+    }
+
+    var expandedSessionHeightFloorForTesting: CGFloat? {
+        expandedSessionHeightFloor
+    }
+
+    func setDockedEdgeForTesting(_ edge: FloatingDockEdge) {
+        dockedEdge = edge
+        shadeState.dockedEdge = edge
+    }
+
+    func simulateDragPressForTesting() {
+        handleDragPressStarted()
+    }
+
+    func simulateDragLifecycleForTesting(started: Bool, cursorLocation: CGPoint? = nil) {
+        if started {
+            handleDragStarted(at: cursorLocation)
+        } else {
+            handleDragEnded()
+        }
+    }
+
+    func setPanelFrameForTesting(_ frame: CGRect) {
+        panel.setFrame(frame, display: false)
+    }
+
+    private func handleDragPressStarted() {
+        cancelHoverTasks()
+        cancelSideStripSlideOut()
+    }
+
+    private func cancelDragCollapseTransition(snapToLiveBarFrame: Bool) {
+        dragCollapseSettleWorkItem?.cancel()
+        dragCollapseSettleWorkItem = nil
+        let settledFrame = dragCollapsePendingDropFrame ?? dragCollapseLogicalRect.map {
+            Self.liveBarFrame(panelFrame: panel.frame, logicalBarRectInWindow: $0)
+        }
+        dragCollapseLogicalRect = nil
+        dragCollapsePendingDropFrame = nil
+        dragCollapseStartedAt = 0
+        if snapToLiveBarFrame, let settledFrame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             var resetTx = Transaction()
             resetTx.disablesAnimations = true
             withTransaction(resetTx) {
@@ -1073,31 +1315,262 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                 shadeState.isSideStripCurtain = false
                 shadeState.curtainProgress = store.isFloatingWindowShaded ? 0 : 1
             }
-            if settledLocalRect.width > 0 && settledLocalRect.height > 0 {
-                let targetOrigin = CGPoint(
-                    x: panel.frame.minX + settledLocalRect.minX,
-                    y: panel.frame.maxY - settledLocalRect.maxY
-                )
-                panel.setFrame(CGRect(origin: targetOrigin, size: settledSize), display: true)
-            } else if panel.frame.size != settledSize {
-                panel.setFrame(CGRect(origin: panel.frame.origin, size: settledSize), display: true)
+            if panel.frame != settledFrame {
+                panel.setFrame(settledFrame, display: false)
             }
-            panel.invalidateShadow()
+            CATransaction.commit()
+        }
+    }
+
+    private func scheduleDragCollapseSettle(gen: UInt64, delay: TimeInterval) {
+        dragCollapseSettleWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.shadeTransitionGeneration == gen,
+                      let logicalRect = self.dragCollapseLogicalRect else {
+                    return
+                }
+                let settledFrame = self.dragCollapsePendingDropFrame
+                    ?? Self.liveBarFrame(panelFrame: self.panel.frame, logicalBarRectInWindow: logicalRect)
+                self.dragCollapseSettleWorkItem = nil
+                self.dragCollapseLogicalRect = nil
+                self.dragCollapsePendingDropFrame = nil
+                self.dragCollapseStartedAt = 0
+
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                var settleTx = Transaction()
+                settleTx.disablesAnimations = true
+                withTransaction(settleTx) {
+                    self.shadeState.isTransitioning = false
+                    self.shadeState.isSideStripCurtain = false
+                    self.shadeState.curtainProgress = 0
+                }
+                if self.panel.frame != settledFrame {
+                    self.panel.setFrame(settledFrame, display: true)
+                }
+                CATransaction.commit()
+
+                if !self.isUserDragging {
+                    self.store.isAnimatingExpansion = false
+                    self.panel.hasShadow = true
+                    self.panel.invalidateShadow()
+                    if self.dockedEdge.isSideEdge && self.store.isFloatingWindowShaded {
+                        self.sideStripAnchorMidY = settledFrame.midY
+                        self.scheduleSideStripAutoCollapseIfEligible(delay: Self.sideStripAutoCollapseDelay)
+                    }
+                    self.syncKeyWindowEligibility(deferOrderCycle: false)
+                    if !Self.isRunningUnderXCTest {
+                        self.updatePointerInsideState(at: NSEvent.mouseLocation)
+                    }
+                    if self.hasAlivePendingInteraction && self.store.isFloatingWindowShaded && self.store.autoExpandOnApproval {
+                        self.setShaded(false, animated: true, fromAutoApproval: true)
+                    }
+                } else {
+                    self.syncKeyWindowEligibility(deferOrderCycle: false)
+                }
+            }
+        }
+        dragCollapseSettleWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, delay), execute: workItem)
+    }
+
+    private func handleDragStarted(at explicitCursorLocation: CGPoint? = nil) {
+        cancelHoverTasks()
+        suppressHoverExpandUntilExit = false
+        dragHoverSuppressCooldownUntil = 0
+        cancelSideStripSlideOut()
+        cancelSideStripCollapse()
+        cancelHeightMorph(snapToVisibleFrame: true)
+        if dragCollapseLogicalRect != nil {
+            cancelDragCollapseTransition(snapToLiveBarFrame: true)
+        }
+        let sourceExpandedFrame: CGRect
+        if shadeState.isTransitioning,
+           let start = curtainStartFrame,
+           let target = curtainTargetFrame,
+           curtainDuration > 0 {
+            sourceExpandedFrame = Self.interpolatedMorphFrame(
+                from: start,
+                to: target,
+                elapsed: CFAbsoluteTimeGetCurrent() - curtainStartedAt,
+                duration: curtainDuration
+            )
+        } else {
+            sourceExpandedFrame = panel.frame
+        }
+        curtainStartFrame = nil
+        curtainTargetFrame = nil
+        curtainStartedAt = 0
+        curtainDuration = 0
+        setUserDragging(true)
+        store.isAnimatingExpansion = true
+        savedPrePushTopY = nil
+        autoExpandedForApprovalFromShade = false
+        shadeTransitionGeneration &+= 1
+        let gen = shadeTransitionGeneration
+        // 拖拽透明无边框 NSPanel 时关闭 WindowServer 动态 alpha 阴影，消除 ProMotion 120Hz 暗色拖影。
+        if panel.hasShadow {
+            panel.hasShadow = false
         }
 
-        if isSideStripCollapsed {
-            let targetScreen = Self.screen(containing: panel.frame) ?? Self.preferredScreen()
-            let visibleFrame = targetScreen?.visibleFrame ?? panel.frame
-            let restoredBarFrame = FloatingWindowGeometry.sideEdgeSlideOutBarFrame(
-                fromStripFrame: panel.frame,
-                edge: dockedEdge,
-                in: visibleFrame
+        let cursorLocation = explicitCursorLocation ?? NSEvent.mouseLocation
+        let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(cursorLocation) })
+            ?? Self.screen(containing: sourceExpandedFrame)
+            ?? Self.preferredScreen()
+        let dockBounds = targetScreen.map(FloatingWindowGeometry.dockableBounds(for:)) ?? sourceExpandedFrame
+
+        let shouldCollapse = Self.shouldCollapseOnDragStart(
+            isShaded: store.isFloatingWindowShaded,
+            isTransitioning: shadeState.isTransitioning,
+            hasMandatoryPendingInteraction: hasAlivePendingInteraction,
+            isInlineInputActive: store.isInlineInputActive
+        )
+
+        if shouldCollapse {
+            expandedSessionHeightFloor = nil
+            store.clearExpandedHeightShrinkHold()
+            let plan = Self.dragCollapsePlan(
+                expandedFrame: sourceExpandedFrame,
+                cursorLocation: cursorLocation,
+                dockBounds: dockBounds
             )
+            var effectiveDockedEdge = dockedEdge
+            if effectiveDockedEdge.isDocked {
+                let inferred = FloatingWindowGeometry.inferredDockEdge(
+                    for: plan.barFrame,
+                    in: dockBounds,
+                    tolerance: FloatingWindowGeometry.magneticEscapeThreshold
+                )
+                if inferred != effectiveDockedEdge {
+                    effectiveDockedEdge = .none
+                }
+            }
+            dockedEdge = effectiveDockedEdge
             isSideStripCollapsed = false
             sideStripAnchorMidY = nil
-            shadeState.isSideStripCollapsed = false
-            syncLayerCornerRadius(isShaded: store.isFloatingWindowShaded)
-            applyPanelFrame(restoredBarFrame, animated: false, duration: 0)
+
+            isApplyingTransition = true
+            store.isFloatingWindowShaded = true
+            store.isExpanded = false
+            store.visualExpanded = false
+            observedShaded = true
+            isApplyingTransition = false
+
+            let shouldAnimate = !Self.isRunningUnderXCTest
+                && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                && (sourceExpandedFrame.width > FloatingWindowGeometry.silentBarWidth + 4
+                    || sourceExpandedFrame.height > FloatingWindowGeometry.silentBarHeight + 4)
+
+            if shouldAnimate {
+                dragCollapseLogicalRect = plan.logicalBarRectInWindow
+                dragCollapsePendingDropFrame = nil
+                dragCollapseStartedAt = CFAbsoluteTimeGetCurrent()
+
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                var initTx = Transaction()
+                initTx.disablesAnimations = true
+                withTransaction(initTx) {
+                    shadeState.curtainBarLocalRect = plan.curtainBarLocalRect
+                    shadeState.curtainExpandedLocalRect = plan.curtainExpandedLocalRect
+                    shadeState.isCollapsingCurtain = true
+                    shadeState.isSideStripCurtain = false
+                    shadeState.isSideStripCollapsed = false
+                    shadeState.dockedEdge = effectiveDockedEdge
+                    shadeState.curtainProgress = 1
+                    shadeState.isTransitioning = true
+                    shadeState.isShadedTarget = true
+                }
+                syncLayerCornerRadius(isShaded: true)
+                if panel.frame != plan.canvasFrame {
+                    panel.setFrame(plan.canvasFrame, display: false)
+                }
+                hostingView.layoutSubtreeIfNeeded()
+                CATransaction.commit()
+
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.004) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self,
+                              self.shadeTransitionGeneration == gen,
+                              self.dragCollapseLogicalRect != nil else {
+                            return
+                        }
+                        withAnimation(NotchMotion.panelCollapse) {
+                            self.shadeState.curtainProgress = 0
+                        }
+                    }
+                }
+                scheduleDragCollapseSettle(gen: gen, delay: Self.curtainCollapseSettleDelay)
+                syncWindowLevel()
+                syncKeyWindowEligibility(deferOrderCycle: true)
+                syncTabSwitchHotKey()
+            } else {
+                var collapseTx = Transaction()
+                collapseTx.disablesAnimations = true
+                withTransaction(collapseTx) {
+                    shadeState.isTransitioning = false
+                    shadeState.isSideStripCurtain = false
+                    shadeState.isSideStripCollapsed = false
+                    shadeState.isShadedTarget = true
+                    shadeState.curtainProgress = 0
+                    shadeState.dockedEdge = effectiveDockedEdge
+                }
+                syncLayerCornerRadius(isShaded: true)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                panel.setFrame(plan.barFrame, display: false)
+                if !Self.isRunningUnderXCTest {
+                    hostingView.layoutSubtreeIfNeeded()
+                    panel.displayIfNeeded()
+                }
+                CATransaction.commit()
+                syncWindowLevel()
+                syncKeyWindowEligibility(deferOrderCycle: false)
+                syncTabSwitchHotKey()
+            }
+        } else {
+            if shadeState.isTransitioning {
+                let settledSize = Self.targetSize(
+                    isShaded: store.isFloatingWindowShaded,
+                    desiredExpandedHeight: store.desiredExpandedHeight
+                )
+                let settledLocalRect = FloatingWindowGeometry.curtainSnapshot(
+                    barRect: shadeState.curtainBarLocalRect,
+                    expandedRect: shadeState.curtainExpandedLocalRect,
+                    progress: store.isFloatingWindowShaded ? 0 : 1,
+                    isCollapsing: shadeState.isCollapsingCurtain
+                ).frame
+                var resetTx = Transaction()
+                resetTx.disablesAnimations = true
+                withTransaction(resetTx) {
+                    shadeState.isTransitioning = false
+                    shadeState.isSideStripCurtain = false
+                    shadeState.curtainProgress = store.isFloatingWindowShaded ? 0 : 1
+                }
+                if settledLocalRect.width > 0 && settledLocalRect.height > 0 {
+                    let targetOrigin = CGPoint(
+                        x: panel.frame.minX + settledLocalRect.minX,
+                        y: panel.frame.maxY - settledLocalRect.maxY
+                    )
+                    panel.setFrame(CGRect(origin: targetOrigin, size: settledSize), display: true)
+                } else if panel.frame.size != settledSize {
+                    panel.setFrame(CGRect(origin: panel.frame.origin, size: settledSize), display: true)
+                }
+            }
+
+            if isSideStripCollapsed {
+                let restoredBarFrame = FloatingWindowGeometry.dragCollapsedBarFrame(
+                    around: cursorLocation,
+                    in: dockBounds
+                )
+                isSideStripCollapsed = false
+                sideStripAnchorMidY = nil
+                shadeState.isSideStripCollapsed = false
+                syncLayerCornerRadius(isShaded: store.isFloatingWindowShaded)
+                applyPanelFrame(restoredBarFrame, animated: false, duration: 0)
+            }
         }
 
         dragCachedScreens = NSScreen.screens.map {
@@ -1206,8 +1679,11 @@ final class FloatingWindowPanelController: DesktopOverlayController {
     }
 
     private func handleDragEnded() {
-        isUserDragging = false
-        store.isAnimatingExpansion = false
+        setUserDragging(false)
+        let activeDragCollapseLogicalRect = dragCollapseLogicalRect
+        if activeDragCollapseLogicalRect == nil {
+            store.isAnimatingExpansion = false
+        }
         dragCachedScreens = []
         savedPrePushTopY = nil
         autoExpandedForApprovalFromShade = false
@@ -1226,8 +1702,18 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             shadeState.magneticPreviewLocked = false
         }
 
-        guard let targetScreen = Self.screen(containing: panel.frame) ?? Self.preferredScreen() else {
+        let currentBarFrame = Self.liveBarFrame(
+            panelFrame: panel.frame,
+            logicalBarRectInWindow: activeDragCollapseLogicalRect
+        )
+        guard let targetScreen = Self.screen(containing: currentBarFrame) ?? Self.preferredScreen() else {
+            if activeDragCollapseLogicalRect != nil {
+                cancelDragCollapseTransition(snapToLiveBarFrame: true)
+                store.isAnimatingExpansion = false
+            }
             magneticCoilOverlay.hideImmediately()
+            panel.hasShadow = true
+            panel.invalidateShadow()
             return
         }
         let nextMetrics = NotchGeometry.metrics(for: targetScreen)
@@ -1238,10 +1724,95 @@ final class FloatingWindowPanelController: DesktopOverlayController {
 
         let dockBounds = FloatingWindowGeometry.dockableBounds(for: targetScreen)
         let persistedFrame: CGRect
-        if store.floatingWindowMagneticSnapEnabled && finalEval.isLocked && finalEval.edge.isDocked {
+        if let logicalRect = activeDragCollapseLogicalRect {
+            let remainingCurtain = max(0, (dragCollapseStartedAt + Self.curtainCollapseSettleDelay) - CFAbsoluteTimeGetCurrent())
+            if store.floatingWindowMagneticSnapEnabled && finalEval.isLocked && finalEval.edge.isDocked {
+                dockedEdge = finalEval.edge
+                syncWindowLevel()
+                let candidate = CGRect(origin: finalEval.snappedOrigin, size: currentBarFrame.size)
+                let latchedFrame = FloatingWindowGeometry.dockedFrame(
+                    for: candidate,
+                    edge: dockedEdge,
+                    in: dockBounds
+                )
+                sideStripAnchorMidY = dockedEdge.isSideEdge ? latchedFrame.midY : nil
+                shadeState.dockedEdge = dockedEdge
+                shadeState.magneticLatchPulseGeneration &+= 1
+                if dockedEdge.isSideEdge {
+                    shadeState.horizontalAnchor = (dockedEdge == .right) ? .trailing : .leading
+                }
+                syncLayerCornerRadius(isShaded: store.isFloatingWindowShaded)
+
+                let targetCanvas = Self.targetCanvasFrame(
+                    forBarFrame: latchedFrame,
+                    canvasSize: panel.frame.size,
+                    logicalBarRectInWindow: logicalRect
+                )
+                dragCollapsePendingDropFrame = latchedFrame
+                let latchTiming = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+                applyPanelFrame(
+                    targetCanvas,
+                    animated: true,
+                    duration: Self.magneticLatchAnimationDuration,
+                    timingFunction: latchTiming,
+                    restoreShadowOnComplete: false
+                )
+                performUniformMagneticHaptic(minInterval: Self.magneticLatchHapticMinGap)
+                magneticCoilOverlay.triggerLatchDischarge(
+                    edge: dockedEdge,
+                    railSpanCenter: finalEval.railSpanCenter,
+                    railSpanLength: finalEval.railSpanLength,
+                    visibleFrame: dockBounds,
+                    accentColor: currentMagneticAccentColor,
+                    windowLevel: panel.level
+                )
+                persistedFrame = latchedFrame
+                scheduleDragCollapseSettle(
+                    gen: shadeTransitionGeneration,
+                    delay: max(remainingCurtain, Self.magneticLatchAnimationDuration + 0.015)
+                )
+            } else {
+                dockedEdge = .none
+                sideStripAnchorMidY = nil
+                shadeState.dockedEdge = .none
+                syncWindowLevel()
+                magneticCoilOverlay.hideImmediately()
+                syncLayerCornerRadius(isShaded: store.isFloatingWindowShaded)
+
+                let clamped = FloatingWindowGeometry.clampedFrame(currentBarFrame, in: targetScreen.visibleFrame)
+                let moved = abs(clamped.minX - currentBarFrame.minX) > 0.5
+                    || abs(clamped.minY - currentBarFrame.minY) > 0.5
+                    || abs(clamped.width - currentBarFrame.width) > 0.5
+                    || abs(clamped.height - currentBarFrame.height) > 0.5
+                dragCollapsePendingDropFrame = clamped
+                if moved {
+                    let targetCanvas = Self.targetCanvasFrame(
+                        forBarFrame: clamped,
+                        canvasSize: panel.frame.size,
+                        logicalBarRectInWindow: logicalRect
+                    )
+                    applyPanelFrame(
+                        targetCanvas,
+                        animated: true,
+                        duration: Self.snapAnimationDuration,
+                        restoreShadowOnComplete: false
+                    )
+                    scheduleDragCollapseSettle(
+                        gen: shadeTransitionGeneration,
+                        delay: max(remainingCurtain, Self.snapAnimationDuration + 0.015)
+                    )
+                } else {
+                    scheduleDragCollapseSettle(
+                        gen: shadeTransitionGeneration,
+                        delay: max(0.01, remainingCurtain)
+                    )
+                }
+                persistedFrame = clamped
+            }
+        } else if store.floatingWindowMagneticSnapEnabled && finalEval.isLocked && finalEval.edge.isDocked {
             dockedEdge = finalEval.edge
             syncWindowLevel()
-            let candidate = CGRect(origin: finalEval.snappedOrigin, size: panel.frame.size)
+            let candidate = CGRect(origin: finalEval.snappedOrigin, size: currentBarFrame.size)
             let latchedFrame = FloatingWindowGeometry.dockedFrame(
                 for: candidate,
                 edge: dockedEdge,
@@ -1260,7 +1831,8 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                 latchedFrame,
                 animated: true,
                 duration: Self.magneticLatchAnimationDuration,
-                timingFunction: latchTiming
+                timingFunction: latchTiming,
+                restoreShadowOnComplete: true
             )
             performUniformMagneticHaptic(minInterval: Self.magneticLatchHapticMinGap)
             magneticCoilOverlay.triggerLatchDischarge(
@@ -1284,13 +1856,20 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             magneticCoilOverlay.hideImmediately()
             syncLayerCornerRadius(isShaded: store.isFloatingWindowShaded)
 
-            let clamped = FloatingWindowGeometry.clampedFrame(panel.frame, in: targetScreen.visibleFrame)
-            let moved = abs(clamped.minX - panel.frame.minX) > 0.5
-                || abs(clamped.minY - panel.frame.minY) > 0.5
-                || abs(clamped.width - panel.frame.width) > 0.5
-                || abs(clamped.height - panel.frame.height) > 0.5
+            let clamped = FloatingWindowGeometry.clampedFrame(currentBarFrame, in: targetScreen.visibleFrame)
+            let moved = abs(clamped.minX - currentBarFrame.minX) > 0.5
+                || abs(clamped.minY - currentBarFrame.minY) > 0.5
+                || abs(clamped.width - currentBarFrame.width) > 0.5
+                || abs(clamped.height - currentBarFrame.height) > 0.5
             if moved {
-                applyPanelFrame(clamped, animated: true, duration: Self.snapAnimationDuration)
+                applyPanelFrame(
+                    clamped,
+                    animated: true,
+                    duration: Self.snapAnimationDuration,
+                    restoreShadowOnComplete: true
+                )
+            } else {
+                panel.hasShadow = true
                 panel.invalidateShadow()
             }
             persistedFrame = clamped
@@ -1303,8 +1882,25 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             dockEdge: dockedEdge,
             on: targetScreen
         )
-        updatePointerInsideState(at: NSEvent.mouseLocation)
+        if Self.shouldSuppressHoverExpandAfterDrag(
+            isShaded: store.isFloatingWindowShaded,
+            expandGesture: store.floatingBarExpandGesture
+        ) {
+            suppressHoverExpandUntilExit = true
+            dragHoverSuppressCooldownUntil = CFAbsoluteTimeGetCurrent() + Self.postDragHoverSuppressCooldown
+            cancelHoverTasks()
+        }
+        if !Self.isRunningUnderXCTest {
+            updatePointerInsideState(at: NSEvent.mouseLocation)
+        }
         syncTabSwitchHotKey()
+        if activeDragCollapseLogicalRect == nil
+            && hasAlivePendingInteraction
+            && store.isFloatingWindowShaded
+            && store.autoExpandOnApproval
+        {
+            setShaded(false, animated: true, fromAutoApproval: true)
+        }
     }
 
     private func performUniformMagneticHaptic(minInterval: CFAbsoluteTime) {
@@ -1348,7 +1944,12 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             isShellHovered = insideCollapsed
 
             if !insideCollapsed {
-                suppressHoverExpandUntilExit = false
+                if Self.shouldClearHoverSuppressOnExit(
+                    now: CFAbsoluteTimeGetCurrent(),
+                    cooldownUntil: dragHoverSuppressCooldownUntil
+                ) {
+                    suppressHoverExpandUntilExit = false
+                }
                 hoverExpandTask?.cancel()
                 hoverExpandTask = nil
                 if !isSideStripCollapsed && dockedEdge.isSideEdge && sideStripCollapseWorkItem == nil {
@@ -1366,7 +1967,10 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                 isShaded: store.isFloatingWindowShaded,
                 isTransitioning: shadeState.isTransitioning,
                 expandGesture: store.floatingBarExpandGesture,
-                suppressUntilExit: suppressHoverExpandUntilExit,
+                suppressUntilExit: suppressHoverExpandUntilExit || !Self.shouldClearHoverSuppressOnExit(
+                    now: CFAbsoluteTimeGetCurrent(),
+                    cooldownUntil: dragHoverSuppressCooldownUntil
+                ),
                 pressedMouseButtons: NSEvent.pressedMouseButtons,
                 isGestureSuppressed: TrackpadGestureSuppressionGuard.shared.isHoverWakeSuppressed(),
                 pointerInsideCollapsed: insideCollapsed
@@ -1393,7 +1997,10 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                         isShaded: self.store.isFloatingWindowShaded,
                         isTransitioning: self.shadeState.isTransitioning,
                         expandGesture: self.store.floatingBarExpandGesture,
-                        suppressUntilExit: self.suppressHoverExpandUntilExit,
+                        suppressUntilExit: self.suppressHoverExpandUntilExit || !Self.shouldClearHoverSuppressOnExit(
+                            now: CFAbsoluteTimeGetCurrent(),
+                            cooldownUntil: self.dragHoverSuppressCooldownUntil
+                        ),
                         pressedMouseButtons: NSEvent.pressedMouseButtons,
                         isGestureSuppressed: TrackpadGestureSuppressionGuard.shared.isHoverWakeSuppressed(),
                         pointerInsideCollapsed: currentHitRect.contains(currentMouse)
@@ -1417,9 +2024,11 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             let resolvedExpandedHeight = store.resolveHoverExpandedHeight(
                 mouseInsideActualRect: actualHoverRect.contains(mouseLocation)
             )
+            let anchorBottom = dockedEdge == .bottom || savedPrePushTopY != nil
             let effectiveFrame = Self.effectiveHoverPanelFrame(
                 actualFrame: panel.frame,
-                resolvedExpandedHeight: resolvedExpandedHeight
+                resolvedExpandedHeight: resolvedExpandedHeight,
+                anchorBottom: anchorBottom
             )
             let hoverRect = Self.expandedHoverRect(for: effectiveFrame, dockedEdge: dockedEdge)
             let insideHoverRect = hoverRect.contains(mouseLocation)
@@ -1459,9 +2068,11 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                     let recheckHeight = self.store.resolveHoverExpandedHeight(
                         mouseInsideActualRect: recheckActualRect.contains(currentMouse)
                     )
+                    let recheckAnchorBottom = self.dockedEdge == .bottom || self.savedPrePushTopY != nil
                     let recheckEffectiveFrame = Self.effectiveHoverPanelFrame(
                         actualFrame: self.panel.frame,
-                        resolvedExpandedHeight: recheckHeight
+                        resolvedExpandedHeight: recheckHeight,
+                        anchorBottom: recheckAnchorBottom
                     )
                     let currentHoverRect = Self.expandedHoverRect(
                         for: recheckEffectiveFrame,
@@ -1650,6 +2261,9 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                 edge: dockedEdge,
                 in: visibleFrame
             )
+            if !Self.isRunningUnderXCTest && !targetFrame.insetBy(dx: -1, dy: 0).contains(NSEvent.mouseLocation) {
+                suppressHoverExpandUntilExit = false
+            }
         } else {
             var slidFrame = FloatingWindowGeometry.sideEdgeSlideOutBarFrame(
                 fromStripFrame: panel.frame,
@@ -1707,6 +2321,9 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             onCollapseToBar: { [weak self] in
                 self?.setShaded(true, animated: true, fromAutoApproval: false, fromManualAction: true)
             },
+            onPressStarted: { [weak self] in
+                self?.handleDragPressStarted()
+            },
             onDragStarted: { [weak self] in
                 self?.handleDragStarted()
             },
@@ -1734,6 +2351,9 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                     self.store.selectWorkspace(workspaceId)
                 }
                 self.setShaded(false, animated: true, fromAutoApproval: false, fromManualAction: true)
+            },
+            dragLogicalRectProvider: { [weak self] in
+                self?.dragCollapseLogicalRect
             }
         )
     }
@@ -1750,7 +2370,8 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         _ frame: CGRect,
         animated: Bool,
         duration: TimeInterval,
-        timingFunction: CAMediaTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        timingFunction: CAMediaTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut),
+        restoreShadowOnComplete: Bool = false
     ) {
         let shouldAnimate = animated
             && duration > 0
@@ -1764,11 +2385,21 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                 panel.animator().setFrame(frame, display: true)
             }, completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.panel.invalidateShadow()
+                    guard let self else { return }
+                    if restoreShadowOnComplete {
+                        self.panel.hasShadow = true
+                    }
+                    if restoreShadowOnComplete || self.panel.hasShadow {
+                        self.panel.invalidateShadow()
+                    }
                 }
             })
         } else {
             panel.setFrame(frame, display: true)
+            if restoreShadowOnComplete {
+                panel.hasShadow = true
+                panel.invalidateShadow()
+            }
         }
     }
 
@@ -1895,9 +2526,28 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         }
     }
 
+    /// 仅在悬浮窗未收起为底栏且用户显式激活内联文本输入时才允许面板获取 key 焦点；
+    /// 审批/问答弹窗出现或点击非输入按钮时严禁抢走用户焦点。
+    static func shouldAllowKeyWindow(
+        isFloatingWindowShaded: Bool,
+        isInlineInputActive: Bool
+    ) -> Bool {
+        !isFloatingWindowShaded && isInlineInputActive
+    }
+
+    var panelBecomesKeyOnlyIfNeededForTesting: Bool { panel.becomesKeyOnlyIfNeeded }
+    var panelAllowsKeyWindowForTesting: Bool { panel.allowsKeyWindow }
+    var panelCanBecomeKeyForTesting: Bool { panel.canBecomeKey }
+
+    func syncKeyWindowEligibilityForTesting(deferOrderCycle: Bool = false) {
+        syncKeyWindowEligibility(deferOrderCycle: deferOrderCycle)
+    }
+
     private func syncKeyWindowEligibility(deferOrderCycle: Bool = false) {
-        let shouldAllowKey = !store.isFloatingWindowShaded
-            && (hasAlivePendingInteraction || store.isInlineInputActive)
+        let shouldAllowKey = Self.shouldAllowKeyWindow(
+            isFloatingWindowShaded: store.isFloatingWindowShaded,
+            isInlineInputActive: store.isInlineInputActive
+        )
         panel.allowsKeyWindow = shouldAllowKey
         let isModalPickerOpen = store.isPresentingModalPicker || NSApp.keyWindow is NSOpenPanel
         if shouldAllowKey {
@@ -1986,6 +2636,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         if store.floatingBarExpandGesture != .hover {
             cancelHoverTasks()
             suppressHoverExpandUntilExit = false
+            dragHoverSuppressCooldownUntil = 0
         }
 
         if !store.floatingWindowMagneticSnapEnabled {
@@ -2033,72 +2684,80 @@ final class FloatingWindowPanelController: DesktopOverlayController {
             panel.orderFrontRegardless()
         }
 
-        // External toggle (e.g. menu bar `store.toggleExpanded()` or approval auto-expand in PulseStore)
-        let desiredShadedFromStoreExpanded = !store.isExpanded
-        if store.isFloatingWindowShaded != observedShaded {
-            setShaded(store.isFloatingWindowShaded, animated: true, fromAutoApproval: false)
-        } else if desiredShadedFromStoreExpanded != observedShaded {
-            let isAutoApprovalExpand = !desiredShadedFromStoreExpanded
-                && observedShaded
-                && hasApproval
-                && store.autoExpandOnApproval
-            setShaded(
-                desiredShadedFromStoreExpanded,
-                animated: true,
-                fromAutoApproval: isAutoApprovalExpand
-            )
-        } else if hasApproval && store.isFloatingWindowShaded && store.autoExpandOnApproval {
-            setShaded(false, animated: true, fromAutoApproval: true)
-        } else if !hasApproval && autoExpandedForApprovalFromShade {
-            autoExpandedForApprovalFromShade = false
-            if !store.isFloatingWindowShaded {
-                setShaded(true, animated: true, fromAutoApproval: false)
+        if !isUserDragging {
+            // External toggle (e.g. menu bar `store.toggleExpanded()` or approval auto-expand in PulseStore)
+            let desiredShadedFromStoreExpanded = !store.isExpanded
+            if store.isFloatingWindowShaded != observedShaded {
+                setShaded(store.isFloatingWindowShaded, animated: true, fromAutoApproval: false)
+            } else if desiredShadedFromStoreExpanded != observedShaded {
+                let isAutoApprovalExpand = !desiredShadedFromStoreExpanded
+                    && observedShaded
+                    && hasApproval
+                    && store.autoExpandOnApproval
+                setShaded(
+                    desiredShadedFromStoreExpanded,
+                    animated: true,
+                    fromAutoApproval: isAutoApprovalExpand
+                )
+            } else if hasApproval && store.isFloatingWindowShaded && store.autoExpandOnApproval {
+                setShaded(false, animated: true, fromAutoApproval: true)
+            } else if !hasApproval && autoExpandedForApprovalFromShade {
+                autoExpandedForApprovalFromShade = false
+                if !store.isFloatingWindowShaded {
+                    setShaded(true, animated: true, fromAutoApproval: false)
+                }
+            }
+
+            // Side-strip auto slide-out on alert / completionPeek / non-auto-expand approval
+            if store.isFloatingWindowShaded && dockedEdge.isSideEdge && store.floatingWindowMagneticSnapEnabled {
+                let canCollapse = Self.shouldAutoCollapseToSideStrip(
+                    isVisible: isVisible,
+                    isShaded: store.isFloatingWindowShaded,
+                    dockedEdge: dockedEdge,
+                    magneticSnapEnabled: store.floatingWindowMagneticSnapEnabled,
+                    isUserDragging: isUserDragging,
+                    isHovered: isShellHovered,
+                    hasAlivePendingInteraction: hasApproval,
+                    isAlerting: isAlertingStatus,
+                    hasActiveCompletionPeek: hasActiveCompletionPeek
+                )
+                if isSideStripCollapsed && !canCollapse {
+                    setSideStripCollapsed(false, animated: true)
+                } else if !isSideStripCollapsed && canCollapse && sideStripCollapseWorkItem == nil {
+                    scheduleSideStripAutoCollapseIfEligible(delay: Self.sideStripAutoCollapseDelay)
+                }
             }
         }
 
-        // Side-strip auto slide-out on alert / completionPeek / non-auto-expand approval
-        if store.isFloatingWindowShaded && dockedEdge.isSideEdge && store.floatingWindowMagneticSnapEnabled {
-            let canCollapse = Self.shouldAutoCollapseToSideStrip(
-                isVisible: isVisible,
-                isShaded: store.isFloatingWindowShaded,
-                dockedEdge: dockedEdge,
-                magneticSnapEnabled: store.floatingWindowMagneticSnapEnabled,
-                isUserDragging: isUserDragging,
-                isHovered: isShellHovered,
-                hasAlivePendingInteraction: hasApproval,
-                isAlerting: isAlertingStatus,
-                hasActiveCompletionPeek: hasActiveCompletionPeek
-            )
-            if isSideStripCollapsed && !canCollapse {
-                setSideStripCollapsed(false, animated: true)
-            } else if !isSideStripCollapsed && canCollapse && sideStripCollapseWorkItem == nil {
-                scheduleSideStripAutoCollapseIfEligible(delay: Self.sideStripAutoCollapseDelay)
-            }
-        }
-
-        // Dynamic content height changes while expanded
+        // Dynamic content height changes while expanded (120Hz GPU shell morph, zero per-frame NSWindow resize)
         let wasInlineInputActive = observedInlineInputActive
         observedInlineInputActive = store.isInlineInputActive
         var startedDynamicHeightAnimation = false
         if !store.isFloatingWindowShaded && !isUserDragging && !shadeState.isTransitioning {
-            let nextHeight = FloatingWindowGeometry.clampedExpandedHeight(store.desiredExpandedHeight)
+            let (nextHeight, nextFloor) = Self.effectiveExpandedHeightForSession(
+                desiredHeight: store.desiredExpandedHeight,
+                sessionHeightFloor: expandedSessionHeightFloor,
+                isBottomAnchored: isBottomAnchoredExpanded
+            )
+            expandedSessionHeightFloor = nextFloor
             if abs(nextHeight - observedExpandedHeight) > 0.5 {
                 observedExpandedHeight = nextHeight
                 let targetSize = CGSize(
                     width: FloatingWindowGeometry.expandedWidth,
                     height: nextHeight
                 )
-                let targetScreen = Self.screen(containing: panel.frame) ?? Self.preferredScreen()
+                let baseFrame = activeHeightMorphVisualFrame() ?? panel.frame
+                let targetScreen = Self.screen(containing: baseFrame) ?? Self.preferredScreen()
                 let bounds: CGRect
                 if let targetScreen {
                     bounds = (dockedEdge == .top)
                         ? FloatingWindowGeometry.dockableBounds(for: targetScreen)
                         : targetScreen.visibleFrame
                 } else {
-                    bounds = panel.frame
+                    bounds = baseFrame
                 }
                 let transition = FloatingWindowGeometry.computeTransitionFrame(
-                    current: panel.frame,
+                    current: baseFrame,
                     targetSize: targetSize,
                     visibleFrame: bounds,
                     isShadingToBar: false,
@@ -2106,14 +2765,12 @@ final class FloatingWindowPanelController: DesktopOverlayController {
                     dockEdge: dockedEdge
                 )
                 savedPrePushTopY = transition.pushedUpFromTopY
-                startedDynamicHeightAnimation = true
-                dynamicHeightAnimationUntil = CFAbsoluteTimeGetCurrent() + Self.dynamicHeightAnimationDuration
-                let heightTiming = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                applyPanelFrame(
-                    transition.frame,
-                    animated: true,
-                    duration: Self.dynamicHeightAnimationDuration,
-                    timingFunction: heightTiming
+                if isBottomAnchoredExpanded {
+                    expandedSessionHeightFloor = max(nextHeight, expandedSessionHeightFloor ?? nextHeight)
+                }
+                startedDynamicHeightAnimation = startDynamicHeightMorph(
+                    from: baseFrame,
+                    to: transition.frame
                 )
             }
         }
@@ -2126,6 +2783,122 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         )
         syncKeyWindowEligibility(deferOrderCycle: deferKeyRelease)
         syncTabSwitchHotKey()
+    }
+
+    private func activeHeightMorphVisualFrame() -> CGRect? {
+        guard shadeState.isHeightMorphing,
+              let start = heightMorphStartFrame,
+              let target = heightMorphFinalFrame else {
+            return nil
+        }
+        return Self.interpolatedMorphFrame(
+            from: start,
+            to: target,
+            elapsed: CFAbsoluteTimeGetCurrent() - heightMorphStartedAt,
+            duration: Self.dynamicHeightAnimationDuration
+        )
+    }
+
+    private func cancelHeightMorph(snapToVisibleFrame: Bool) {
+        heightMorphGeneration &+= 1
+        let liveFrame = snapToVisibleFrame ? activeHeightMorphVisualFrame() : nil
+        heightMorphStartFrame = nil
+        heightMorphFinalFrame = nil
+        heightMorphStartedAt = 0
+        if shadeState.isHeightMorphing || shadeState.heightMorphProgress != 1 {
+            var resetTx = Transaction()
+            resetTx.disablesAnimations = true
+            withTransaction(resetTx) {
+                shadeState.isHeightMorphing = false
+                shadeState.heightMorphProgress = 1
+            }
+        }
+        if let liveFrame, panel.frame != liveFrame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            panel.setFrame(liveFrame, display: false)
+            CATransaction.commit()
+        }
+    }
+
+    private func startDynamicHeightMorph(from startFrame: CGRect, to finalFrame: CGRect) -> Bool {
+        let shouldAnimate = !Self.isRunningUnderXCTest
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard shouldAnimate else {
+            cancelHeightMorph(snapToVisibleFrame: false)
+            applyPanelFrame(finalFrame, animated: false, duration: 0)
+            panel.hasShadow = true
+            panel.invalidateShadow()
+            return false
+        }
+
+        heightMorphGeneration &+= 1
+        let morphGen = heightMorphGeneration
+        let canvasFrame = startFrame.union(finalFrame)
+        heightMorphStartFrame = startFrame
+        heightMorphFinalFrame = finalFrame
+        heightMorphStartedAt = CFAbsoluteTimeGetCurrent()
+        dynamicHeightAnimationUntil = heightMorphStartedAt + Self.dynamicHeightSettleDelay
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.hasShadow = false
+        var initTx = Transaction()
+        initTx.disablesAnimations = true
+        withTransaction(initTx) {
+            shadeState.heightMorphStartLocalRect = FloatingWindowGeometry.localCurtainRect(
+                startFrame,
+                in: canvasFrame
+            )
+            shadeState.heightMorphTargetLocalRect = FloatingWindowGeometry.localCurtainRect(
+                finalFrame,
+                in: canvasFrame
+            )
+            shadeState.heightMorphProgress = 0
+            shadeState.isHeightMorphing = true
+        }
+        if panel.frame != canvasFrame {
+            panel.setFrame(canvasFrame, display: false)
+        }
+        hostingView.layoutSubtreeIfNeeded()
+        CATransaction.commit()
+
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.heightMorphGeneration == morphGen else { return }
+                withAnimation(NotchMotion.contentResize) {
+                    self.shadeState.heightMorphProgress = 1
+                }
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.dynamicHeightSettleDelay) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.heightMorphGeneration == morphGen else { return }
+                self.heightMorphStartFrame = nil
+                self.heightMorphFinalFrame = nil
+                self.heightMorphStartedAt = 0
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                var settleTx = Transaction()
+                settleTx.disablesAnimations = true
+                withTransaction(settleTx) {
+                    self.shadeState.isHeightMorphing = false
+                    self.shadeState.heightMorphProgress = 1
+                }
+                if self.panel.frame != finalFrame {
+                    self.panel.setFrame(finalFrame, display: true)
+                }
+                self.panel.hasShadow = true
+                self.panel.invalidateShadow()
+                CATransaction.commit()
+                self.syncKeyWindowEligibility(deferOrderCycle: false)
+                if self.store.floatingBarExpandGesture == .hover {
+                    self.evaluateHoverMode(at: NSEvent.mouseLocation)
+                }
+            }
+        }
+        return true
     }
 
     // MARK: - Screen Parameters & External Click
@@ -2152,6 +2925,8 @@ final class FloatingWindowPanelController: DesktopOverlayController {
 
     private func handleScreenParametersChanged() {
         guard isVisible, !isUserDragging else { return }
+        cancelDragCollapseTransition(snapToLiveBarFrame: true)
+        cancelHeightMorph(snapToVisibleFrame: true)
         let targetScreen = Self.screen(containing: panel.frame) ?? Self.preferredScreen()
         guard let targetScreen else { return }
 
@@ -2234,9 +3009,10 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged]
         ) { [weak self] _ in
+            guard let self, !self.isUserDraggingAtomic.withLock({ $0 }) else { return }
             let now = CFAbsoluteTimeGetCurrent()
             Task { @MainActor [weak self] in
-                guard let self, now - self.lastPointerMoveEvaluationAt >= Self.pointerCheckThrottleInterval else { return }
+                guard let self, !self.isUserDragging, now - self.lastPointerMoveEvaluationAt >= Self.pointerCheckThrottleInterval else { return }
                 self.lastPointerMoveEvaluationAt = now
                 self.updatePointerInsideState(at: NSEvent.mouseLocation)
             }
@@ -2244,9 +3020,10 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged]
         ) { [weak self] event in
+            guard let self, !self.isUserDraggingAtomic.withLock({ $0 }) else { return event }
             let now = CFAbsoluteTimeGetCurrent()
             MainActor.assumeIsolated {
-                guard let self, now - self.lastPointerMoveEvaluationAt >= Self.pointerCheckThrottleInterval else { return }
+                guard !self.isUserDragging, now - self.lastPointerMoveEvaluationAt >= Self.pointerCheckThrottleInterval else { return }
                 self.lastPointerMoveEvaluationAt = now
                 self.updatePointerInsideState(at: NSEvent.mouseLocation)
             }

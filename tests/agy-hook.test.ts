@@ -1946,10 +1946,14 @@ describe('Antigravity soft_inject steering via PreInvocation', () => {
     expect(resolveWaveSteeringCapabilities('antigravity')).toEqual({
       canSoftInject: true,
       canHardBrake: true,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'soft_inject',
     });
     expect(resolveWaveSteeringCapabilities('AGY')).toEqual({
       canSoftInject: true,
       canHardBrake: true,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'soft_inject',
     });
   });
 

@@ -87,7 +87,16 @@ export function renderLaunchAgentPlist(options: RenderLaunchAgentPlistOptions): 
   const homeDir = options.homeDir ?? homedir();
   const pathEnv = options.pathEnv ?? defaultPathEnv(options.nodePath);
 
-  const programArgs = [options.nodePath, options.cliPath, 'daemon', '--llm', 'auto']
+  const programArgs = [
+    options.nodePath,
+    '--max-old-space-size=384',
+    '--max-semi-space-size=8',
+    '--expose-gc',
+    options.cliPath,
+    'daemon',
+    '--llm',
+    'auto',
+  ]
     .map((arg) => `      <string>${escapeXml(arg)}</string>`)
     .join('\n');
 

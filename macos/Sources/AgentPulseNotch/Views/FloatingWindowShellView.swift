@@ -13,6 +13,7 @@ import SwiftUI
 final class FloatingWindowShadeState {
     var isShadedTarget: Bool
     var isTransitioning: Bool = false
+    var isUserDragging: Bool = false
     var isPanelVisible: Bool = true
     var horizontalAnchor: HorizontalAlignment = .leading
     var dockedEdge: FloatingDockEdge = .none
@@ -22,6 +23,10 @@ final class FloatingWindowShadeState {
     var isCollapsingCurtain: Bool = false
     var curtainBarLocalRect: CGRect = .zero
     var curtainExpandedLocalRect: CGRect = .zero
+    var isHeightMorphing: Bool = false
+    var heightMorphProgress: CGFloat = 1
+    var heightMorphStartLocalRect: CGRect = .zero
+    var heightMorphTargetLocalRect: CGRect = .zero
     var magneticPreviewEdge: FloatingDockEdge = .none
     var magneticPreviewIntensity: CGFloat = 0
     var magneticPreviewLocked: Bool = false
@@ -30,6 +35,7 @@ final class FloatingWindowShadeState {
     init(
         isShadedTarget: Bool,
         isTransitioning: Bool = false,
+        isUserDragging: Bool = false,
         isPanelVisible: Bool = true,
         horizontalAnchor: HorizontalAlignment = .leading,
         dockedEdge: FloatingDockEdge = .none,
@@ -41,6 +47,7 @@ final class FloatingWindowShadeState {
     ) {
         self.isShadedTarget = isShadedTarget
         self.isTransitioning = isTransitioning
+        self.isUserDragging = isUserDragging
         self.isPanelVisible = isPanelVisible
         self.horizontalAnchor = horizontalAnchor
         self.dockedEdge = dockedEdge
@@ -141,12 +148,14 @@ struct FloatingWindowShellView: View {
     let onToggleShade: () -> Void
     let onExpandFromBar: () -> Void
     let onCollapseToBar: () -> Void
+    let onPressStarted: (() -> Void)?
     let onDragStarted: (() -> Void)?
     let onDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)?
     let onDragEnded: () -> Void
     let onSideStripHoverChanged: ((Bool) -> Void)?
     let onSideStripClickSlideOut: (() -> Void)?
     let onExpandWithWorkspace: ((String?) -> Void)?
+    let dragLogicalRectProvider: (() -> CGRect?)?
 
     init(
         store: PulseStore,
@@ -155,12 +164,14 @@ struct FloatingWindowShellView: View {
         onToggleShade: @escaping () -> Void,
         onExpandFromBar: @escaping () -> Void,
         onCollapseToBar: @escaping () -> Void,
+        onPressStarted: (() -> Void)? = nil,
         onDragStarted: (() -> Void)? = nil,
         onDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil,
         onDragEnded: @escaping () -> Void,
         onSideStripHoverChanged: ((Bool) -> Void)? = nil,
         onSideStripClickSlideOut: (() -> Void)? = nil,
-        onExpandWithWorkspace: ((String?) -> Void)? = nil
+        onExpandWithWorkspace: ((String?) -> Void)? = nil,
+        dragLogicalRectProvider: (() -> CGRect?)? = nil
     ) {
         self.store = store
         self.metrics = metrics
@@ -168,12 +179,78 @@ struct FloatingWindowShellView: View {
         self.onToggleShade = onToggleShade
         self.onExpandFromBar = onExpandFromBar
         self.onCollapseToBar = onCollapseToBar
+        self.onPressStarted = onPressStarted
         self.onDragStarted = onDragStarted
         self.onDragMoved = onDragMoved
         self.onDragEnded = onDragEnded
         self.onSideStripHoverChanged = onSideStripHoverChanged
         self.onSideStripClickSlideOut = onSideStripClickSlideOut
         self.onExpandWithWorkspace = onExpandWithWorkspace
+        self.dragLogicalRectProvider = dragLogicalRectProvider
+    }
+
+    struct CurtainContainerPlacement: Equatable {
+        let alignment: Alignment
+        let offsetX: CGFloat
+        let offsetY: CGFloat
+    }
+
+    /// 卷帘过渡期间为外层容器推导锚定对齐方式与残余位移：
+    /// - 右/左贴壁展开与收起时分别锚定 `.trailing` / `.leading`，横向 `offsetX` 恒为 0，从物理上杜绝壳体脱离屏边「飞出」；
+    /// - 顶/底/垂直居中展开时同理锚定 `.top` / `.bottom` / `.center`，纵向 `offsetY` 恒为 0。
+    static func curtainContainerPlacement(
+        fullSize: CGSize,
+        barRect: CGRect,
+        expandedRect: CGRect,
+        snapFrame: CGRect
+    ) -> CurtainContainerPlacement {
+        let rightPinned = fullSize.width > 0
+            && abs(barRect.maxX - fullSize.width) <= 1.5
+            && abs(expandedRect.maxX - fullSize.width) <= 1.5
+        let leftPinned = barRect.minX <= 1.5 && expandedRect.minX <= 1.5
+
+        let hAlign: HorizontalAlignment
+        let rawOffsetX: CGFloat
+        if rightPinned {
+            hAlign = .trailing
+            rawOffsetX = snapFrame.maxX - fullSize.width
+        } else if leftPinned {
+            hAlign = .leading
+            rawOffsetX = snapFrame.minX
+        } else {
+            hAlign = .leading
+            rawOffsetX = snapFrame.minX
+        }
+
+        let bottomPinned = fullSize.height > 0
+            && abs(barRect.maxY - fullSize.height) <= 1.5
+            && abs(expandedRect.maxY - fullSize.height) <= 1.5
+        let topPinned = barRect.minY <= 1.5 && expandedRect.minY <= 1.5
+        let centerVPinned = fullSize.height > 0
+            && abs(barRect.midY - fullSize.height * 0.5) <= 1.5
+            && abs(expandedRect.midY - fullSize.height * 0.5) <= 1.5
+
+        let vAlign: VerticalAlignment
+        let rawOffsetY: CGFloat
+        if bottomPinned {
+            vAlign = .bottom
+            rawOffsetY = snapFrame.maxY - fullSize.height
+        } else if topPinned {
+            vAlign = .top
+            rawOffsetY = snapFrame.minY
+        } else if centerVPinned {
+            vAlign = .center
+            rawOffsetY = snapFrame.midY - fullSize.height * 0.5
+        } else {
+            vAlign = .top
+            rawOffsetY = snapFrame.minY
+        }
+
+        return CurtainContainerPlacement(
+            alignment: Alignment(horizontal: hAlign, vertical: vAlign),
+            offsetX: abs(rawOffsetX) < 0.01 ? 0 : rawOffsetX,
+            offsetY: abs(rawOffsetY) < 0.01 ? 0 : rawOffsetY
+        )
     }
 
     static func cornerRadii(
@@ -249,6 +326,14 @@ struct FloatingWindowShellView: View {
             && shadeState.curtainExpandedLocalRect.width > 0
     }
 
+    private var isHeightMorphViewportActive: Bool {
+        !shadeState.isTransitioning
+            && !shadeState.isShadedTarget
+            && shadeState.isHeightMorphing
+            && shadeState.heightMorphStartLocalRect.width > 0
+            && shadeState.heightMorphTargetLocalRect.width > 0
+    }
+
     private var effectiveVisualDockedEdge: FloatingDockEdge {
         if shadeState.magneticPreviewLocked && shadeState.magneticPreviewEdge.isDocked {
             return shadeState.magneticPreviewEdge
@@ -308,11 +393,16 @@ struct FloatingWindowShellView: View {
         GeometryReader { proxy in
             let fullRect = CGRect(origin: .zero, size: proxy.size)
             let activeCurtain = isCurtainViewportActive
+            let activeHeightMorph = isHeightMorphViewportActive
             let resolvedBarRect = activeCurtain ? shadeState.curtainBarLocalRect : fullRect
             let resolvedExpandedRect = activeCurtain ? shadeState.curtainExpandedLocalRect : fullRect
-            let resolvedDrawerSize = activeCurtain
-                ? shadeState.curtainExpandedLocalRect.size
-                : CGSize(width: FloatingWindowGeometry.expandedWidth, height: proxy.size.height)
+            let resolvedDrawerSize: CGSize = if activeCurtain {
+                shadeState.curtainExpandedLocalRect.size
+            } else if activeHeightMorph {
+                shadeState.heightMorphTargetLocalRect.size
+            } else {
+                CGSize(width: FloatingWindowGeometry.expandedWidth, height: proxy.size.height)
+            }
 
             ZStack(alignment: .topLeading) {
                 // 单一不变视图槽位：收起首帧与展开末帧绝不销毁重建 ExpandedDrawerView 与 Metal 眼眸
@@ -320,11 +410,11 @@ struct FloatingWindowShellView: View {
                     expandedDrawerContent
                         .frame(
                             width: resolvedDrawerSize.width,
-                            height: activeCurtain ? resolvedDrawerSize.height : nil,
+                            height: (activeCurtain || activeHeightMorph) ? resolvedDrawerSize.height : nil,
                             alignment: .top
                         )
                         .frame(
-                            maxHeight: activeCurtain ? nil : .infinity,
+                            maxHeight: (activeCurtain || activeHeightMorph) ? nil : .infinity,
                             alignment: .top
                         )
                         .modifier(
@@ -353,6 +443,7 @@ struct FloatingWindowShellView: View {
                                 onSideStripHoverChanged?(true)
                             }
                         },
+                        onPressStarted: onPressStarted,
                         onDragStarted: onDragStarted,
                         onDragMoved: onDragMoved,
                         onDragEnded: onDragEnded,
@@ -387,6 +478,10 @@ struct FloatingWindowShellView: View {
                 WindowShadeCurtainFrameModifier(
                     progress: shadeState.curtainProgress,
                     isTransitioning: activeCurtain,
+                    isHeightMorphing: activeHeightMorph,
+                    heightMorphProgress: shadeState.heightMorphProgress,
+                    heightMorphStartRect: activeHeightMorph ? shadeState.heightMorphStartLocalRect : fullRect,
+                    heightMorphTargetRect: activeHeightMorph ? shadeState.heightMorphTargetLocalRect : fullRect,
                     fullSize: proxy.size,
                     barRect: resolvedBarRect,
                     expandedRect: resolvedExpandedRect,
@@ -415,19 +510,21 @@ struct FloatingWindowShellView: View {
         }
         .opacity(isDndDimmed ? 0.35 : 1.0)
         .onHover { hovering in
+            guard !shadeState.isUserDragging else { return }
             isHovered = hovering
             onSideStripHoverChanged?(hovering)
         }
-        .animation(reduceMotion ? nil : NotchMotion.hover, value: isHovered)
-        .animation(reduceMotion ? nil : NotchMotion.hover, value: isDndDimmed)
+        .animation((reduceMotion || shadeState.isUserDragging) ? nil : NotchMotion.hover, value: isHovered)
+        .animation((reduceMotion || shadeState.isUserDragging) ? nil : NotchMotion.hover, value: isDndDimmed)
         .opticalEyesGazeScope(
             tracker: opticalGazeTracker,
-            enabled: store.opticalEyesGazeEnabled && !shadeState.isShadedTarget && !shadeState.isTransitioning
+            enabled: store.opticalEyesGazeEnabled && !shadeState.isShadedTarget && !shadeState.isTransitioning && !shadeState.isUserDragging
         )
         .environment(\.vigilOpticalEyeEngine, store.opticalEyeRenderEngine)
         .environment(\.vigilOpticalEyeFallbackArchetype, store.opticalEyeFallbackArchetype)
         .environment(\.vigilOpticalEyesGazeEnabled, store.opticalEyesGazeEnabled)
         .environment(\.vigilOpticalEyesGazeTracker, opticalGazeTracker)
+        .environment(\.vigilFloatingDragLogicalRectProvider, dragLogicalRectProvider)
         .environment(\.colorScheme, .dark)
     }
 
@@ -440,6 +537,7 @@ struct FloatingWindowShellView: View {
             horizontalEarInset: 0,
             titleBarDragEnabled: true,
             onTitleBarDoubleClick: onCollapseToBar,
+            onTitleBarPressStarted: onPressStarted,
             onTitleBarDragStarted: onDragStarted,
             onTitleBarDragMoved: onDragMoved,
             onTitleBarDragEnded: onDragEnded
@@ -451,11 +549,13 @@ struct FloatingWindowShellView: View {
             store: store,
             onExpand: onExpandFromBar,
             dockedEdge: effectiveVisualDockedEdge,
+            onPressStarted: onPressStarted,
             onDragStarted: onDragStarted,
             onDragMoved: onDragMoved,
             onDragEnded: onDragEnded,
             drawsChrome: false,
             isActiveSurface: shadeState.isPanelVisible && shadeState.isShadedTarget && !shadeState.isTransitioning,
+            isDragging: shadeState.isUserDragging,
             onExpandWithWorkspace: onExpandWithWorkspace
         )
     }
@@ -504,13 +604,21 @@ private struct WindowShadeDrawerRollModifier: ViewModifier, Animatable {
         set { progress = newValue }
     }
 
+    private var isBottomAnchored: Bool {
+        !isSideStripCurtain
+            && barRect.minY > expandedRect.minY + 1
+            && barRect.maxY >= expandedRect.maxY - 1
+    }
+
     private var scaleAnchor: UnitPoint {
-        guard isSideStripCurtain else { return .top }
-        switch dockedEdge {
-        case .right: return .trailing
-        case .left: return .leading
-        default: return .top
+        if isSideStripCurtain {
+            switch dockedEdge {
+            case .right: return .trailing
+            case .left: return .leading
+            default: return .top
+            }
         }
+        return isBottomAnchored ? .bottom : .top
     }
 
     func body(content: Content) -> some View {
@@ -529,12 +637,13 @@ private struct WindowShadeDrawerRollModifier: ViewModifier, Animatable {
             let offsetX = expandedRect.minX - snap.frame.minX
             let offsetY: CGFloat = isSideStripCurtain
                 ? (expandedRect.minY - snap.frame.minY) * 0.35
-                : -(1.0 - p) * 6.0
+                : (isBottomAnchored ? (1.0 - p) * 6.0 : -(1.0 - p) * 6.0)
             let scale = 0.988 + 0.012 * p
             content
                 .scaleEffect(scale, anchor: scaleAnchor)
                 .offset(x: offsetX, y: offsetY)
                 .opacity(drawerOpacity)
+                .transaction { $0.animation = nil }
         } else {
             content
         }
@@ -570,6 +679,7 @@ private struct WindowShadeSideStripRollModifier: ViewModifier, Animatable {
             content
                 .frame(width: snap.frame.width, height: snap.frame.height, alignment: alignment)
                 .opacity(stripOpacity)
+                .transaction { $0.animation = nil }
         } else {
             content
         }
@@ -600,9 +710,16 @@ private struct WindowShadeBarRollModifier: ViewModifier, Animatable {
             let barOpacity: Double = isCollapsing
                 ? max(0.0, min(1.0, Double((0.45 - p) / 0.45)))
                 : max(0.0, min(1.0, Double(1.0 - p / 0.35)))
+            let isBottomAnchored = barRect.minY > expandedRect.minY + 1
+                && barRect.maxY >= expandedRect.maxY - 1
+            let barOffsetY: CGFloat = isBottomAnchored
+                ? max(0, snap.frame.height - FloatingWindowGeometry.silentBarHeight)
+                : 0
             content
                 .frame(width: snap.frame.width, height: FloatingWindowGeometry.silentBarHeight, alignment: .top)
+                .offset(y: barOffsetY)
                 .opacity(barOpacity)
+                .transaction { $0.animation = nil }
         } else {
             content
                 .frame(maxWidth: .infinity, alignment: .top)
@@ -613,6 +730,10 @@ private struct WindowShadeBarRollModifier: ViewModifier, Animatable {
 private struct WindowShadeCurtainFrameModifier<Toast: View>: ViewModifier, Animatable {
     var progress: CGFloat
     let isTransitioning: Bool
+    let isHeightMorphing: Bool
+    var heightMorphProgress: CGFloat
+    let heightMorphStartRect: CGRect
+    let heightMorphTargetRect: CGRect
     let fullSize: CGSize
     let barRect: CGRect
     let expandedRect: CGRect
@@ -632,9 +753,12 @@ private struct WindowShadeCurtainFrameModifier<Toast: View>: ViewModifier, Anima
     let rotorAccentColor: Color
     @ViewBuilder let fallbackToast: () -> Toast
 
-    var animatableData: CGFloat {
-        get { progress }
-        set { progress = newValue }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(progress, heightMorphProgress) }
+        set {
+            progress = newValue.first
+            heightMorphProgress = newValue.second
+        }
     }
 
     private static func interpolateRadii(
@@ -652,23 +776,43 @@ private struct WindowShadeCurtainFrameModifier<Toast: View>: ViewModifier, Anima
     }
 
     func body(content: Content) -> some View {
-        let snap: FloatingWindowGeometry.FloatingCurtainSnapshot? = isTransitioning
-            ? FloatingWindowGeometry.curtainSnapshot(
+        let activeMorph = isTransitioning || isHeightMorphing
+        let snap: FloatingWindowGeometry.FloatingCurtainSnapshot? = if isTransitioning {
+            FloatingWindowGeometry.curtainSnapshot(
                 barRect: barRect,
                 expandedRect: expandedRect,
                 progress: progress,
                 isCollapsing: isCollapsing
             )
-            : nil
+        } else if isHeightMorphing {
+            FloatingWindowGeometry.curtainSnapshot(
+                barRect: heightMorphStartRect,
+                expandedRect: heightMorphTargetRect,
+                progress: heightMorphProgress,
+                isCollapsing: false
+            )
+        } else {
+            nil
+        }
 
         let frameWidth = snap?.frame.width ?? fullSize.width
         let frameHeight = snap?.frame.height ?? fullSize.height
-        let frameOffsetX = snap?.frame.minX ?? 0
-        let frameOffsetY = snap?.frame.minY ?? 0
+        let placement: FloatingWindowShellView.CurtainContainerPlacement = snap.map {
+            FloatingWindowShellView.curtainContainerPlacement(
+                fullSize: fullSize,
+                barRect: isTransitioning ? barRect : heightMorphStartRect,
+                expandedRect: isTransitioning ? expandedRect : heightMorphTargetRect,
+                snapFrame: $0.frame
+            )
+        } ?? FloatingWindowShellView.CurtainContainerPlacement(
+            alignment: .topLeading,
+            offsetX: 0,
+            offsetY: 0
+        )
 
-        let activeRadii = snap.map {
-            Self.interpolateRadii(from: barRadii, to: expandedRadii, t: $0.heightProgress)
-        } ?? settledRadii
+        let activeRadii = isTransitioning
+            ? snap.map { Self.interpolateRadii(from: barRadii, to: expandedRadii, t: $0.heightProgress) } ?? settledRadii
+            : settledRadii
         let shape = AnimatableUnevenRoundedRect(radii: activeRadii)
 
         ZStack(alignment: .topLeading) {
@@ -679,7 +823,7 @@ private struct WindowShadeCurtainFrameModifier<Toast: View>: ViewModifier, Anima
                 .frame(width: frameWidth, height: frameHeight, alignment: .topLeading)
                 .clipShape(shape)
 
-            if !isTransitioning {
+            if !activeMorph {
                 MagneticRotorEdgeOverlay(
                     edge: magneticPreviewEdge,
                     dockedEdge: dockedEdge,
@@ -701,13 +845,20 @@ private struct WindowShadeCurtainFrameModifier<Toast: View>: ViewModifier, Anima
         }
         .frame(width: frameWidth, height: frameHeight, alignment: .topLeading)
         .animation(
-                (reduceMotion || isTransitioning) ? nil : .spring(response: 0.24, dampingFraction: 0.80),
-                value: settledRadiiKey
-            )
-            .overlay(alignment: .bottom) {
-                fallbackToast()
+            (reduceMotion || activeMorph) ? nil : .spring(response: 0.24, dampingFraction: 0.80),
+            value: settledRadiiKey
+        )
+        .overlay(alignment: .bottom) {
+            fallbackToast()
+        }
+        .offset(x: placement.offsetX, y: placement.offsetY)
+        .frame(width: fullSize.width, height: fullSize.height, alignment: placement.alignment)
+        .transaction { tx in
+            // 过渡态与展开高度形变由外层 Animatable 唯一驱动单根 120Hz GPU 弹簧，阻断子视图二次叠加动画导致相位撕裂或掉帧
+            if activeMorph {
+                tx.animation = nil
             }
-            .offset(x: frameOffsetX, y: frameOffsetY)
+        }
     }
 }
 

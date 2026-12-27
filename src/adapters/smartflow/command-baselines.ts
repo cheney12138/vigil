@@ -8,7 +8,9 @@ import type { CommandBaselineStats } from '../../domain/types.js';
 import type { CommandBaselinesPort } from '../../ports/index.js';
 
 const DEFAULT_LOOKBACK_DAYS = 60;
+const DEFAULT_MAX_ROWS = 8_000;
 const MIN_SAMPLES_PER_KEY = 5;
+const MAX_SAMPLES_PER_KEY = 500;
 const MAX_DURATION_MS = 3_600_000;
 const MS_PER_DAY = 86_400_000;
 const SECONDS_EPOCH_THRESHOLD = 1e11;
@@ -31,6 +33,7 @@ const COMMAND_BASELINE_TOOL_NAMES_SQL = COMMAND_BASELINE_TOOL_NAMES.map((name) =
 export interface SqliteCommandBaselinesOptions {
   readonly dbPath?: string;
   readonly lookbackDays?: number;
+  readonly maxRows?: number;
 }
 
 interface RawInvocationRow {
@@ -49,17 +52,26 @@ export function defaultSmartFlowTraceDbPath(): string {
   return join(homedir(), '.smartflow', 'trace.db');
 }
 
+interface DurationBucket {
+  count: number;
+  readonly samples: number[];
+}
+
 function pushDuration(
-  durationsByKey: Map<string, number[]>,
+  durationsByKey: Map<string, DurationBucket>,
   key: string,
   durationMs: number,
 ): void {
   let bucket = durationsByKey.get(key);
   if (bucket === undefined) {
-    bucket = [];
+    bucket = { count: 0, samples: [] };
     durationsByKey.set(key, bucket);
   }
-  bucket.push(durationMs);
+  bucket.count += 1;
+  // Query returns rows newest-first (ORDER BY timestamp DESC), so cap keeps the latest samples.
+  if (bucket.samples.length < MAX_SAMPLES_PER_KEY) {
+    bucket.samples.push(durationMs);
+  }
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -146,6 +158,7 @@ function resolveTimestampCutoff(db: DatabaseSync, cutoffMs: number): number | st
 export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
   private readonly dbPath: string;
   private readonly lookbackDays: number;
+  private readonly maxRows: number;
 
   constructor(options?: SqliteCommandBaselinesOptions) {
     this.dbPath = options?.dbPath ?? defaultSmartFlowTraceDbPath();
@@ -154,6 +167,11 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
       typeof requestedDays === 'number' && Number.isFinite(requestedDays) && requestedDays >= 0
         ? requestedDays
         : DEFAULT_LOOKBACK_DAYS;
+    const requestedMaxRows = options?.maxRows;
+    this.maxRows =
+      typeof requestedMaxRows === 'number' && Number.isFinite(requestedMaxRows) && requestedMaxRows > 0
+        ? Math.floor(requestedMaxRows)
+        : DEFAULT_MAX_ROWS;
   }
 
   loadBaselines(): ReadonlyMap<string, CommandBaselineStats> {
@@ -165,7 +183,7 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
     try {
       db = new DatabaseSync(this.dbPath, { readOnly: true });
       try {
-        db.exec('PRAGMA busy_timeout = 3000;');
+        db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000;');
       } catch {
         // Ignore PRAGMA errors on read-only handle.
       }
@@ -175,7 +193,7 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
       const rows = db
         .prepare(
           [
-            "SELECT SUBSTR(COALESCE(NULLIF(TRIM(raw_command), ''), cmd_skeleton), 1, 1024) AS cmd, duration_ms",
+            "SELECT SUBSTR(COALESCE(NULLIF(TRIM(raw_command), ''), cmd_skeleton), 1, 512) AS cmd, duration_ms",
             'FROM tool_invocations',
             `WHERE LOWER(tool_name) IN (${COMMAND_BASELINE_TOOL_NAMES_SQL})`,
             '  AND duration_ms IS NOT NULL',
@@ -184,12 +202,13 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
             '  AND (cmd_skeleton IS NOT NULL OR raw_command IS NOT NULL)',
             '  AND (timestamp IS NULL OR timestamp >= ?)',
             'ORDER BY timestamp DESC',
-            'LIMIT 25000',
+            'LIMIT ?',
           ].join(' '),
         )
-        .all(cutoffParam) as readonly RawInvocationRow[];
+        .all(cutoffParam, this.maxRows) as readonly RawInvocationRow[];
 
-      const durationsByKey = new Map<string, number[]>();
+      const durationsByKey = new Map<string, DurationBucket>();
+      const classCache = new Map<string, { readonly primaryKey: string; readonly familyKey?: string } | null>();
       for (const row of rows) {
         const commandText = asNonEmptyString(row.cmd);
         if (commandText === undefined) {
@@ -200,31 +219,42 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
           continue;
         }
 
-        const { primaryKey, familyKey } = extractCommandBaselineKeys(commandText);
-        if (primaryKey === 'shell' || !isValidCommandBaselineKey(primaryKey)) {
+        let classified = classCache.get(commandText);
+        if (classified === undefined) {
+          const { primaryKey, familyKey } = extractCommandBaselineKeys(commandText);
+          if (primaryKey === 'shell' || !isValidCommandBaselineKey(primaryKey)) {
+            classified = null;
+          } else if (
+            familyKey !== undefined &&
+            familyKey !== primaryKey &&
+            familyKey !== 'shell' &&
+            isValidCommandBaselineKey(familyKey)
+          ) {
+            classified = { primaryKey, familyKey };
+          } else {
+            classified = { primaryKey };
+          }
+          classCache.set(commandText, classified);
+        }
+        if (classified === null) {
           continue;
         }
-        pushDuration(durationsByKey, primaryKey, durationMs);
-        if (
-          familyKey !== undefined &&
-          familyKey !== primaryKey &&
-          familyKey !== 'shell' &&
-          isValidCommandBaselineKey(familyKey)
-        ) {
-          pushDuration(durationsByKey, familyKey, durationMs);
+        pushDuration(durationsByKey, classified.primaryKey, durationMs);
+        if (classified.familyKey !== undefined) {
+          pushDuration(durationsByKey, classified.familyKey, durationMs);
         }
       }
 
       const baselines = new Map<string, CommandBaselineStats>();
-      for (const [key, durations] of durationsByKey) {
-        if (durations.length < MIN_SAMPLES_PER_KEY) {
+      for (const [key, bucket] of durationsByKey) {
+        if (bucket.count < MIN_SAMPLES_PER_KEY || bucket.samples.length < MIN_SAMPLES_PER_KEY) {
           continue;
         }
-        durations.sort((a, b) => a - b);
+        bucket.samples.sort((a, b) => a - b);
         baselines.set(key, {
-          sampleCount: durations.length,
-          p50Ms: computePercentile(durations, 0.5),
-          p95Ms: computePercentile(durations, 0.95),
+          sampleCount: bucket.count,
+          p50Ms: computePercentile(bucket.samples, 0.5),
+          p95Ms: computePercentile(bucket.samples, 0.95),
         });
       }
 

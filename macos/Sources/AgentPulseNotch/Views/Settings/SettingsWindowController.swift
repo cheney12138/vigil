@@ -171,9 +171,6 @@ final class LoginItemStatusModel {
 }
 
 final class SettingsPanelWindow: NSWindow {
-    var onTourKeyEvent: ((NSEvent) -> Bool)?
-    var onTourCancel: (() -> Bool)?
-
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
@@ -195,16 +192,10 @@ final class SettingsPanelWindow: NSWindow {
     }
 
     override func keyDown(with event: NSEvent) {
-        if let onTourKeyEvent, onTourKeyEvent(event) {
-            return
-        }
         super.keyDown(with: event)
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if let onTourCancel, onTourCancel() {
-            return
-        }
         performClose(sender)
     }
 
@@ -215,9 +206,6 @@ final class SettingsPanelWindow: NSWindow {
         }
         if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
             performClose(nil)
-            return true
-        }
-        if let onTourKeyEvent, onTourKeyEvent(event) {
             return true
         }
         if flags.isEmpty, event.keyCode == 53 {
@@ -239,12 +227,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     let accessibilityMonitor = AccessibilityTrustMonitor()
     private let loginItemModel = LoginItemStatusModel()
     let navigation = SettingsNavigationModel()
-    let tourController = SettingsTourController()
     let visibilityModel = SettingsWindowVisibilityModel()
+
+    nonisolated static let idleTeardownDelayNanoseconds: UInt64 = 20_000_000_000
 
     private var window: SettingsPanelWindow?
     private var appBecomeActiveObserver: NSObjectProtocol?
     private var pendingSystemRefreshTask: Task<Void, Never>?
+    private var idleTeardownTask: Task<Void, Never>?
+    var onIdleTeardown: (@MainActor () -> Void)?
 
     static func shouldPollAccessibility(for tab: SettingsTab) -> Bool {
         tab == .about || tab == .rulesAndAudit
@@ -260,6 +251,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     var isAccessibilityPollingActive: Bool {
         accessibilityMonitor.isPolling
+    }
+
+    var hasRetainedWindow: Bool {
+        window != nil
+    }
+
+    var isIdleTeardownScheduled: Bool {
+        idleTeardownTask != nil
     }
 
     init(store: PulseStore) {
@@ -288,20 +287,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         controller.showWindow(tab: tab)
     }
 
-    @MainActor
-    static func openTour(store: PulseStore) {
-        if let activeController {
-            activeController.startTour(resetCompletion: true)
-            return
-        }
-        let key = ObjectIdentifier(store)
-        let controller = fallbackControllers[key] ?? SettingsWindowController(store: store)
-        fallbackControllers[key] = controller
-        controller.startTour(resetCompletion: true)
-    }
-
     deinit {
         pendingSystemRefreshTask?.cancel()
+        idleTeardownTask?.cancel()
         if let appBecomeActiveObserver {
             NotificationCenter.default.removeObserver(appBecomeActiveObserver)
         }
@@ -338,15 +326,49 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func closeSilently() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         visibilityModel.isVisible = false
         visibilityModel.isMounted = false
         accessibilityMonitor.stopPolling()
-        window?.orderOut(nil)
+        releaseWindowResources()
     }
 
-    func startTour(resetCompletion: Bool = true) {
-        showWindow(tab: nil, suppressAutoTour: true)
-        tourController.start(navigation: navigation, resetCompletion: resetCompletion)
+    func scheduleIdleTeardown(afterNanoseconds delayNs: UInt64 = idleTeardownDelayNanoseconds) {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delayNs)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.idleTeardownTask = nil
+            self.releaseWindowIfClosed()
+        }
+    }
+
+    @discardableResult
+    func releaseWindowIfClosed() -> Bool {
+        guard !visibilityModel.isMounted, !visibilityModel.isVisible else { return false }
+        releaseWindowResources()
+        onIdleTeardown?()
+        return true
+    }
+
+    private func releaseWindowResources() {
+        pendingSystemRefreshTask?.cancel()
+        pendingSystemRefreshTask = nil
+        if let appBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(appBecomeActiveObserver)
+            self.appBecomeActiveObserver = nil
+        }
+        if let existing = window {
+            existing.delegate = nil
+            existing.orderOut(nil)
+            existing.contentViewController = nil
+            window = nil
+        }
     }
 
     func show(
@@ -370,10 +392,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         workshopSubtab: HarnessWorkshopSubtab? = nil,
         rulesSubtab: ApprovalRulesSubtab? = nil,
         rulesCleanupFilter: RulesCleanupTopFilter? = nil,
-        expandRetrospective: Bool = false,
-        suppressAutoTour: Bool = false
+        expandRetrospective: Bool = false
     ) {
-        _ = suppressAutoTour
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         Self.activeController = self
         var instantTx = Transaction()
         instantTx.disablesAnimations = true
@@ -453,6 +475,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     // MARK: - NSWindowDelegate
 
     func windowDidBecomeKey(_ notification: Notification) {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
         _ = window?.makeFirstResponder(nil)
         if window?.isVisible == true {
             if !visibilityModel.isMounted {
@@ -508,12 +532,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        if tourController.isActive {
-            tourController.skip(navigation: navigation, restorePreviousRoute: true)
-        }
         visibilityModel.isVisible = false
         visibilityModel.isMounted = false
         accessibilityMonitor.stopPolling()
+        if !Self.isRunningTests {
+            scheduleIdleTeardown()
+        }
     }
 
     // MARK: - Private
@@ -552,32 +576,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             store: store,
             accessibilityMonitor: accessibilityMonitor,
             loginItemModel: loginItemModel,
-            navigation: navigation,
-            tourController: tourController
+            navigation: navigation
         )
-        newWindow.onTourCancel = { [weak self] in
-            guard let self, self.tourController.isActive else { return false }
-            self.tourController.skip(navigation: self.navigation)
-            return true
-        }
-        newWindow.onTourKeyEvent = { [weak self] event in
-            guard let self, self.tourController.isActive else { return false }
-            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            guard flags.isEmpty else { return false }
-            switch event.keyCode {
-            case 53:
-                self.tourController.skip(navigation: self.navigation)
-                return true
-            case 124, 36, 76:
-                self.tourController.goToNext(navigation: self.navigation)
-                return true
-            case 123:
-                self.tourController.goToPrevious(navigation: self.navigation)
-                return true
-            default:
-                return false
-            }
-        }
         let rootView = SettingsWindowVisibilityHost(visibilityModel: visibilityModel, store: store) {
             settingsView
         }

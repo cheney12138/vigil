@@ -153,6 +153,49 @@ const RUST_DEBUG_RE = /\bdbg!\s*\(/u;
 const SWIFT_DEBUG_RE = /\b(?:debugPrint|NSLog)\s*\(/u;
 const JAVA_KT_DEBUG_RE = /\bSystem\.out\.println\s*\(/u;
 
+// Rule 10 (M3): Unsolicited markdown files & instruction file bloat
+const MARKDOWN_EXT_RE = /\.mdx?$/iu;
+const WHITELISTED_MD_BASENAME_RE =
+  /^(?:readme|changelog|license|contributing)(?:[._-].*)?\.mdx?$/iu;
+const WHITELISTED_MD_SPECIAL_PATH_RE = /(?:^|\/)(?:docs\/|SKILL\.md$|AGENTS\.md$|CLAUDE\.md$)/iu;
+const INSTRUCTION_FILE_PATH_RE =
+  /(?:^|\/)(?:AGENTS\.md|CLAUDE\.md|\.cursorrules|SKILL\.md)$/iu;
+const INSTRUCTION_BLOAT_MIN_NET_ADDED = 15;
+const NEW_FILE_DIFF_HEADER_RE = /^(?:new file mode |---\s+\/dev\/null|@@\s+-0,0(?:\s|\+))/mu;
+const PROMPT_REQUESTS_DOC_RE =
+  /(?:\b(?:doc|docs|documentation|markdown|mdx?|roadmap|prd|readme|changelog|notes?|summary|report|spec|rfc|adr|wiki|guide)\b|文档|总结|报告|说明|设计文档|笔记|手册|方案书|纪要|周报|日报)/iu;
+const PROMPT_REQUESTS_INSTRUCTION_UPDATE_RE =
+  /(?:\b(?:rules?|skills?|agents?(?:\.md)?|claude\.md|cursorrules|handbook|instructions?|guidelines?|conventions?|prompts?|policy|policies)\b|规则|规范|手册|技能|红线|约定|提示词|指令文档)/iu;
+
+function isWhitelistedMarkdownPath(normPath: string): boolean {
+  if (WHITELISTED_MD_SPECIAL_PATH_RE.test(normPath)) {
+    return true;
+  }
+  return WHITELISTED_MD_BASENAME_RE.test(basenameOf(normPath));
+}
+
+function isNewFileUnifiedDiff(
+  unifiedDiff: string,
+  parsedLines: readonly ParsedDiffLine[],
+): boolean {
+  if (parsedLines.length === 0) {
+    return false;
+  }
+  let hasAdded = false;
+  let hasRemoved = false;
+  for (const entry of parsedLines) {
+    if (entry.kind === 'added') {
+      hasAdded = true;
+    } else {
+      hasRemoved = true;
+    }
+  }
+  if (!hasAdded || hasRemoved) {
+    return false;
+  }
+  return NEW_FILE_DIFF_HEADER_RE.test(unifiedDiff);
+}
+
 function normalizeRelativePath(filePath: string): string {
   return filePath
     .trim()
@@ -1174,6 +1217,7 @@ export function scanWaveSilentRisks(input: {
   readonly wave: WorkWave;
   readonly fileDiffs?: readonly WaveFileDiffInput[];
   readonly workspaceCwd?: string;
+  readonly userPrompt?: string;
 }): SilentRiskReport | undefined {
   const { wave, fileDiffs, workspaceCwd } = input;
   const codeChanges = wave.codeChanges ?? [];
@@ -1181,11 +1225,22 @@ export function scanWaveSilentRisks(input: {
     return undefined;
   }
 
+  const rawPrompt =
+    input.userPrompt ?? (typeof wave.userPrompt === 'string' ? wave.userPrompt : undefined);
+  const effectivePrompt =
+    rawPrompt !== undefined && rawPrompt.trim().length > 0 ? rawPrompt : undefined;
+  const promptRequestsDoc =
+    effectivePrompt !== undefined && PROMPT_REQUESTS_DOC_RE.test(effectivePrompt);
+  const promptRequestsInstructionUpdate =
+    effectivePrompt !== undefined &&
+    PROMPT_REQUESTS_INSTRUCTION_UPDATE_RE.test(effectivePrompt);
+
   const workspacePrefix = normalizeWorkspacePrefix(workspaceCwd);
 
   // Strictly scope to files present in wave.codeChanges (skip noise/temp paths)
   const waveFiles: string[] = [];
   const originalIndexByPath = new Map<string, number>();
+  const changeByPath = new Map<string, (typeof codeChanges)[number]>();
   for (const change of codeChanges) {
     const rawNorm = normalizeRelativePath(change.path);
     if (rawNorm.length === 0 || isNoiseFilePath(rawNorm)) {
@@ -1198,6 +1253,7 @@ export function scanWaveSilentRisks(input: {
     if (!originalIndexByPath.has(normPath)) {
       originalIndexByPath.set(normPath, waveFiles.length);
       waveFiles.push(normPath);
+      changeByPath.set(normPath, change);
     }
   }
 
@@ -1263,8 +1319,9 @@ export function scanWaveSilentRisks(input: {
       }
     }
 
+    let parsedLines: readonly ParsedDiffLine[] = [];
     if (unifiedDiff !== undefined && unifiedDiff.length > 0) {
-      const parsedLines = parseUnifiedDiffChanges(unifiedDiff);
+      parsedLines = parseUnifiedDiffChanges(unifiedDiff);
       if (parsedLines.length > 0) {
         const diffFindings = scanDiffBasedRulesForFile(normPath, cls, parsedLines);
         for (const item of diffFindings) {
@@ -1280,6 +1337,47 @@ export function scanWaveSilentRisks(input: {
           }
           rawFindings.push(item);
         }
+      }
+    }
+
+    // Rule 10a: unsolicited_markdown_added (newly added non-whitelist .md/.mdx without doc request)
+    if (
+      !promptRequestsDoc &&
+      MARKDOWN_EXT_RE.test(normPath) &&
+      !isWhitelistedMarkdownPath(normPath) &&
+      unifiedDiff !== undefined &&
+      isNewFileUnifiedDiff(unifiedDiff, parsedLines)
+    ) {
+      rawFindings.push({
+        code: 'unsolicited_markdown_added',
+        severity: 'medium',
+        filePath: normPath,
+        label: '未请求文档',
+        detail: `新建了未请求的说明文档（${basenameOf(normPath)}），确认是否应清理以避免污染上下文`,
+      });
+    }
+
+    // Rule 10b: instruction_bloat_edit (net added >= 15 lines on常驻规则文件 without instruction request)
+    if (!promptRequestsInstructionUpdate && INSTRUCTION_FILE_PATH_RE.test(normPath)) {
+      let netAdded = 0;
+      if (parsedLines.length > 0) {
+        for (const entry of parsedLines) {
+          netAdded += entry.kind === 'added' ? 1 : -1;
+        }
+      } else {
+        const changeMeta = changeByPath.get(normPath);
+        if (changeMeta !== undefined) {
+          netAdded = changeMeta.addedLines - changeMeta.removedLines;
+        }
+      }
+      if (netAdded >= INSTRUCTION_BLOAT_MIN_NET_ADDED) {
+        rawFindings.push({
+          code: 'instruction_bloat_edit',
+          severity: 'medium',
+          filePath: normPath,
+          label: '常驻规则膨胀',
+          detail: `顺手向常驻规则追加了 +${netAdded} 行，建议审阅是否属于单次过拟合或改转为硬门禁`,
+        });
       }
     }
 

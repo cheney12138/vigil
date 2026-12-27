@@ -94,7 +94,6 @@ struct StatusBarPopoverActions {
     var onToggleAutoRetry: () -> Void
     var onOpenLogsDirectory: () -> Void
     var onReplayOnboarding: () -> Void
-    var onOpenSettingsTour: () -> Void
     var onQuit: () -> Void
 
     init(
@@ -118,7 +117,6 @@ struct StatusBarPopoverActions {
         onToggleAutoRetry: @escaping () -> Void = {},
         onOpenLogsDirectory: @escaping () -> Void = {},
         onReplayOnboarding: @escaping () -> Void = {},
-        onOpenSettingsTour: @escaping () -> Void = {},
         onQuit: @escaping () -> Void = {}
     ) {
         self.onToggleNotch = onToggleNotch
@@ -141,7 +139,6 @@ struct StatusBarPopoverActions {
         self.onToggleAutoRetry = onToggleAutoRetry
         self.onOpenLogsDirectory = onOpenLogsDirectory
         self.onReplayOnboarding = onReplayOnboarding
-        self.onOpenSettingsTour = onOpenSettingsTour
         self.onQuit = onQuit
     }
 }
@@ -1031,16 +1028,6 @@ struct StatusBarPopoverView: View {
                 hoveredRowId: $hoveredRowId,
                 trailing: { EmptyView() },
                 action: actions.onReplayOnboarding
-            )
-
-            StatusBarSubRow(
-                id: "settings_tour",
-                icon: "map",
-                title: "功能导览",
-                isDisabled: false,
-                hoveredRowId: $hoveredRowId,
-                trailing: { EmptyView() },
-                action: actions.onOpenSettingsTour
             )
         }
     }

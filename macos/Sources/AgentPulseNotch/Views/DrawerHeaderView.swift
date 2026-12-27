@@ -31,6 +31,7 @@ struct DrawerHeaderView: View {
     var horizontalEarInset: CGFloat = NotchShape.expandedEarWidth
     var titleBarDragEnabled: Bool = false
     var onTitleBarDoubleClick: (() -> Void)? = nil
+    var onTitleBarPressStarted: (() -> Void)? = nil
     var onTitleBarDragStarted: (() -> Void)? = nil
     var onTitleBarDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil
     var onTitleBarDragEnded: (() -> Void)? = nil
@@ -96,6 +97,7 @@ struct DrawerHeaderView: View {
                     triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
                     triggerGesture: store.floatingBarExpandGesture,
                     onTrigger: { onTitleBarDoubleClick?() },
+                    onPressStarted: onTitleBarPressStarted,
                     onDragStarted: onTitleBarDragStarted,
                     onDragMoved: onTitleBarDragMoved,
                     onDragEnded: onTitleBarDragEnded
@@ -156,6 +158,7 @@ struct DrawerHeaderView: View {
                                 triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
                                 triggerGesture: store.floatingBarExpandGesture,
                                 onTrigger: { onTitleBarDoubleClick?() },
+                                onPressStarted: onTitleBarPressStarted,
                                 onDragStarted: onTitleBarDragStarted,
                                 onDragMoved: onTitleBarDragMoved,
                                 onDragEnded: onTitleBarDragEnded
@@ -344,6 +347,7 @@ struct DrawerHeaderView: View {
                             triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
                             triggerGesture: store.floatingBarExpandGesture,
                             onTrigger: { onTitleBarDoubleClick?() },
+                            onPressStarted: onTitleBarPressStarted,
                             onDragStarted: onTitleBarDragStarted,
                             onDragMoved: onTitleBarDragMoved,
                             onDragEnded: onTitleBarDragEnded

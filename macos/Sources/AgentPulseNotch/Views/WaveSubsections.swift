@@ -944,6 +944,7 @@ struct WaveCodeChangesSection: View {
     var onFileOpened: ((String, String) -> Void)? = nil
     var onRequestRiskFix: (([SilentRiskFinding]) -> Void)? = nil
     var riskFixButtonLabel: String = "复制修复指令"
+    var onPersistRiskAsRule: ((SilentRiskFinding) -> Void)? = nil
     var onOpenFileDiff: ((String) -> Void)? = nil
     var isDrawerSettledVisible: Bool? = nil
     var embeddedInDrawer: Bool = false
@@ -1918,7 +1919,7 @@ struct WaveCodeChangesSection: View {
                             .padding(.top, 2)
 
                         HStack(alignment: .firstTextBaseline, spacing: 4) {
-                            Text("\(finding.label) · \(finding.detail)")
+                            Text("\(finding.displayLabel) · \(finding.detail)")
                                 .font(NotchTypography.rowSecondary)
                                 .lineSpacing(2)
                                 .foregroundStyle(PulsePalette.bodyText)
@@ -1955,6 +1956,27 @@ struct WaveCodeChangesSection: View {
                                         .foregroundStyle(rowTint)
                                         .fixedSize()
                                 }
+                            }
+
+                            if let onPersistRiskAsRule, !finding.isUnverifiedOnlyCode {
+                                Button {
+                                    onPersistRiskAsRule(finding)
+                                } label: {
+                                    Text("设为红线")
+                                        .font(NotchTypography.microBadge)
+                                        .foregroundStyle(PulsePalette.sky.opacity(0.90))
+                                        .padding(.horizontal, 5)
+                                        .frame(height: 20)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                                .fill(PulsePalette.sky.opacity(0.12))
+                                        )
+                                        .fixedSize()
+                                }
+                                .buttonStyle(.plain)
+                                .focusable(false)
+                                .focusEffectDisabled()
+                                .help("将该条风险固化为当前项目的永久拦截规则")
                             }
                         }
 

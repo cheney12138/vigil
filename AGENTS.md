@@ -21,3 +21,10 @@
 4. **发版与 Sparkle 更新日志规范**：
    - 每次发版前必须先在仓库根目录 `CHANGELOG.md` 归档对应版本的 `## [<版本号>] — YYYY-MM-DD（简短主题）` 章节（写明新增与修复内容），再在 `macos/` 目录执行 `mcak release <版本号>`。
    - `mcak release` 默认强制校验并内嵌 `<description>` 到 `appcast.xml`（缺日志直接报错中止）；发版后需同时确认线上 `appcast.xml` 包含 `edSignature` 与 `<description>`。
+
+## 自举棘轮边界治理（Hot / Cold 增量约定）
+
+- 本仓库通过 `.agentpulse/rules.json` 的 6 条零误报红线自举守卫六边形分层与热/冷路径边界（全仓棘轮单测强制 `0` 违规），**禁止大规模存量重命名**。
+- 仅面向新增或拆分模块启用轻量命名约定：
+  - **`*.hot.ts` / `*Hot*.swift`**（`<5ms` Hook、`<1ms` IPC 帧、`<=1s` 尾随热路径）：严禁静态引入 `node:sqlite`、`*.cold.ts`、`live-daemon.ts` 或重型工坊服务。
+  - **`*.cold.ts`**（后台挖掘、离线复盘、SQLite 聚合审计、CLI 报表）：仅允许由 CLI 按需动态 `await import()`、后台子进程或低频冷却调度器调用，严禁被热路径静态引用。

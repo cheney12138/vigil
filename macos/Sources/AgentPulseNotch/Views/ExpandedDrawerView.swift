@@ -106,6 +106,7 @@ struct ExpandedDrawerView: View {
     var horizontalEarInset: CGFloat = NotchShape.expandedEarWidth
     var titleBarDragEnabled: Bool = false
     var onTitleBarDoubleClick: (() -> Void)? = nil
+    var onTitleBarPressStarted: (() -> Void)? = nil
     var onTitleBarDragStarted: (() -> Void)? = nil
     var onTitleBarDragMoved: ((NSPoint, NSPoint, CGSize) -> NSPoint?)? = nil
     var onTitleBarDragEnded: (() -> Void)? = nil
@@ -292,6 +293,7 @@ struct ExpandedDrawerView: View {
                         horizontalEarInset: horizontalEarInset,
                         titleBarDragEnabled: true,
                         onTitleBarDoubleClick: onTitleBarDoubleClick,
+                        onTitleBarPressStarted: onTitleBarPressStarted,
                         onTitleBarDragStarted: onTitleBarDragStarted,
                         onTitleBarDragMoved: onTitleBarDragMoved,
                         onTitleBarDragEnded: onTitleBarDragEnded
@@ -312,6 +314,7 @@ struct ExpandedDrawerView: View {
                                 triggerOnSingleClick: store.floatingBarExpandGesture == .singleClick,
                                 triggerGesture: store.floatingBarExpandGesture,
                                 onTrigger: { onTitleBarDoubleClick?() },
+                                onPressStarted: onTitleBarPressStarted,
                                 onDragStarted: onTitleBarDragStarted,
                                 onDragMoved: onTitleBarDragMoved,
                                 onDragEnded: onTitleBarDragEnded
@@ -324,6 +327,7 @@ struct ExpandedDrawerView: View {
                         horizontalEarInset: horizontalEarInset,
                         titleBarDragEnabled: false,
                         onTitleBarDoubleClick: onTitleBarDoubleClick,
+                        onTitleBarPressStarted: onTitleBarPressStarted,
                         onTitleBarDragStarted: onTitleBarDragStarted,
                         onTitleBarDragMoved: onTitleBarDragMoved,
                         onTitleBarDragEnded: onTitleBarDragEnded
@@ -354,12 +358,6 @@ struct ExpandedDrawerView: View {
                                 withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                                     store.advanceOnboardingStep()
                                 }
-                            },
-                            onOpenSettingsTour: {
-                                withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                                    store.dismissOnboardingGuide()
-                                }
-                                NotificationCenter.default.post(name: .vigilOpenSettingsTour, object: nil)
                             }
                         )
                         .transition(smoothTopInsertTransition)
@@ -413,6 +411,7 @@ struct ExpandedDrawerView: View {
                             triggerOnSingleClick: false,
                             triggerGesture: .hover,
                             onTrigger: {},
+                            onPressStarted: onTitleBarPressStarted,
                             onDragStarted: onTitleBarDragStarted,
                             onDragMoved: onTitleBarDragMoved,
                             onDragEnded: onTitleBarDragEnded
@@ -1539,10 +1538,42 @@ struct ExpandedDrawerView: View {
 
     @ViewBuilder
     private var toastLayer: some View {
-        if store.isExpanded, let message = store.toastMessage, !message.isEmpty {
-            Text(message)
-                .font(NotchTypography.rowPrimaryStrong)
-                .foregroundStyle(PulsePalette.primaryText)
+        VStack(spacing: 6) {
+            if store.isExpanded, let deniedDraft = store.pendingDeniedRuleDraft {
+                HStack(spacing: 8) {
+                    Text("已拒绝")
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.secondaryText)
+
+                    Button {
+                        store.pendingDeniedRuleDraft = nil
+                        store.openPolicyRuleDraftInSettings(deniedDraft)
+                    } label: {
+                        Text("固化为规则")
+                            .font(NotchTypography.microBadgeMedium)
+                            .foregroundStyle(PulsePalette.sky)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(PulsePalette.sky.opacity(0.16))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+
+                    Button {
+                        store.pendingDeniedRuleDraft = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(PulsePalette.metaText)
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(
@@ -1551,13 +1582,32 @@ struct ExpandedDrawerView: View {
                 )
                 .overlay(
                     Capsule(style: .continuous)
-                        .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                        .stroke(PulsePalette.sky.opacity(0.32), lineWidth: 1)
                 )
-                .shadow(color: Color.black.opacity(0.55), radius: 8, x: 0, y: 3)
-                .padding(.bottom, 34)
+                .shadow(color: Color.black.opacity(0.50), radius: 8, x: 0, y: 3)
                 .transition(.opacity)
-                .allowsHitTesting(false)
+            }
+
+            if store.isExpanded, let message = store.toastMessage, !message.isEmpty {
+                Text(message)
+                    .font(NotchTypography.rowPrimaryStrong)
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(PulsePalette.elevatedSurface.opacity(0.96))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(Color.white.opacity(0.22), lineWidth: 1)
+                    )
+                    .shadow(color: Color.black.opacity(0.55), radius: 8, x: 0, y: 3)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
         }
+        .padding(.bottom, 34)
     }
 }
 

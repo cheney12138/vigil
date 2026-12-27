@@ -4,6 +4,7 @@ import type {
   ContextAssetAuditItem,
   ContextAssetKind,
   ContextAssetScope,
+  DeadContextReference,
   MechanicalRuleCandidate,
 } from './types.js';
 
@@ -12,6 +13,16 @@ import type {
 //
 // Zero Node I/O, zero clocks, zero randomness, 100% deterministic.
 // ============================================================================
+
+export type ExtractedContextScriptRunner = 'npm' | 'pnpm' | 'yarn' | 'make' | 'script_file';
+
+export interface ExtractedContextRef {
+  readonly kind: 'file_path' | 'script_command';
+  readonly rawText: string;
+  readonly normalizedTarget: string;
+  readonly line: number;
+  readonly runner?: ExtractedContextScriptRunner;
+}
 
 export interface RawScannedContextAsset {
   readonly id: string;
@@ -32,6 +43,7 @@ export interface RawScannedContextAsset {
   readonly mountCount?: number;
   readonly mountedPaths?: readonly string[];
   readonly canonicalSourcePath?: string;
+  readonly deadReferences?: readonly DeadContextReference[];
 }
 
 export interface RawArchivedContextAsset {
@@ -94,6 +106,254 @@ function truncateExcerpt(text: string): string {
 function normalizeCandidateLine(rawLine: string): string {
   const stripped = rawLine.trim().replace(LEADING_LIST_MARKER_RE, '').trim();
   return stripped.replace(/\s+/gu, ' ');
+}
+
+const INLINE_BACKTICK_RE = /`([^`\r\n]+)`/gu;
+const URL_SCHEME_RE = /^(?:https?|file|mailto|wss?|ssh|ftp|conversation):\/\//iu;
+const GIT_SSH_URL_RE = /^git@/iu;
+const PLACEHOLDER_TOKEN_IN_REF_RE =
+  /<[^>]+>|\.\.\.|…|\b(?:foo|bar|baz|example|sample|dummy|placeholder|your[_-]|my[_-]app|path\/to\/|xxx)\b/iu;
+const GLOB_OR_TEMPLATE_CHAR_RE = /[*?{}[\]$]/u;
+const DISALLOWED_PATH_CHAR_RE = /[\s|&;><=()"'\\]/u;
+const KNOWN_ROOT_PREFIX_RE =
+  /^(?:src|macos|packages|scripts|tests?|docs|extensions|config|apps|lib|cmd|internal)\//u;
+const KNOWN_FILE_EXT_RE =
+  /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|swift|py|go|rs|java|kt|kts|md|mdx|json|ya?ml|toml|xml|sql|sh|bash|zsh|css|scss|html|proto|graphql|prisma|gradle)$/iu;
+const TRAILING_LINE_REF_RE = /(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$/u;
+
+const NPM_RUN_RE = /^npm\s+run\s+([A-Za-z0-9:._-]+)(?:\s|$)/u;
+const PNPM_CMD_RE = /^pnpm\s+(?:(run)\s+)?([A-Za-z0-9:._-]+)(?:\s|$)/u;
+const YARN_CMD_RE = /^yarn\s+(?:(run)\s+)?([A-Za-z0-9:._-]+)(?:\s|$)/u;
+const MAKE_CMD_RE = /^make\s+([A-Za-z0-9._-]+)(?:\s|$)/u;
+const SCRIPT_FILE_CMD_RE = /^\.\/scripts\/([A-Za-z0-9._/-]+)(?:\s|$)/u;
+
+const PACKAGE_MANAGER_BUILTINS: ReadonlySet<string> = new Set([
+  'install',
+  'i',
+  'ci',
+  'add',
+  'remove',
+  'rm',
+  'uninstall',
+  'update',
+  'up',
+  'upgrade',
+  'exec',
+  'dlx',
+  'test',
+  't',
+  'start',
+  'stop',
+  'restart',
+  'publish',
+  'login',
+  'logout',
+  'init',
+  'list',
+  'ls',
+  'outdated',
+  'audit',
+  'link',
+  'unlink',
+  'store',
+  'env',
+  'setup',
+  'config',
+  'version',
+  'help',
+  'patch',
+  'why',
+  'prune',
+  'rebuild',
+  'fetch',
+  'deploy',
+  'create',
+  'workspace',
+  'workspaces',
+  'node',
+  'set',
+  'cache',
+  'run',
+  'info',
+  'pack',
+]);
+
+function isPlaceholderOrUrlRef(raw: string): boolean {
+  if (
+    URL_SCHEME_RE.test(raw) ||
+    GIT_SSH_URL_RE.test(raw) ||
+    PLACEHOLDER_TOKEN_IN_REF_RE.test(raw) ||
+    GLOB_OR_TEMPLATE_CHAR_RE.test(raw)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function classifyBacktickReference(
+  rawText: string,
+  line: number,
+): ExtractedContextRef | undefined {
+  const trimmed = rawText.trim();
+  if (trimmed.length < 3 || isPlaceholderOrUrlRef(trimmed)) {
+    return undefined;
+  }
+
+  // 1. Script command checks first so `./scripts/foo.sh` maps to `script_command`.
+  const npmMatch = NPM_RUN_RE.exec(trimmed);
+  if (npmMatch?.[1] !== undefined && !npmMatch[1].startsWith('-')) {
+    return {
+      kind: 'script_command',
+      rawText: trimmed,
+      normalizedTarget: npmMatch[1],
+      line,
+      runner: 'npm',
+    };
+  }
+
+  const pnpmMatch = PNPM_CMD_RE.exec(trimmed);
+  if (pnpmMatch?.[2] !== undefined && !pnpmMatch[2].startsWith('-')) {
+    const hasRun = pnpmMatch[1] === 'run';
+    if (hasRun || !PACKAGE_MANAGER_BUILTINS.has(pnpmMatch[2].toLowerCase())) {
+      return {
+        kind: 'script_command',
+        rawText: trimmed,
+        normalizedTarget: pnpmMatch[2],
+        line,
+        runner: 'pnpm',
+      };
+    }
+    return undefined;
+  }
+
+  const yarnMatch = YARN_CMD_RE.exec(trimmed);
+  if (yarnMatch?.[2] !== undefined && !yarnMatch[2].startsWith('-')) {
+    const hasRun = yarnMatch[1] === 'run';
+    if (hasRun || !PACKAGE_MANAGER_BUILTINS.has(yarnMatch[2].toLowerCase())) {
+      return {
+        kind: 'script_command',
+        rawText: trimmed,
+        normalizedTarget: yarnMatch[2],
+        line,
+        runner: 'yarn',
+      };
+    }
+    return undefined;
+  }
+
+  const makeMatch = MAKE_CMD_RE.exec(trimmed);
+  if (
+    makeMatch?.[1] !== undefined &&
+    !makeMatch[1].startsWith('-') &&
+    !makeMatch[1].includes('=')
+  ) {
+    return {
+      kind: 'script_command',
+      rawText: trimmed,
+      normalizedTarget: makeMatch[1],
+      line,
+      runner: 'make',
+    };
+  }
+
+  const scriptFileMatch = SCRIPT_FILE_CMD_RE.exec(trimmed);
+  if (scriptFileMatch?.[1] !== undefined) {
+    const relScript = `scripts/${scriptFileMatch[1].replace(/^\/+/u, '')}`;
+    return {
+      kind: 'script_command',
+      rawText: trimmed,
+      normalizedTarget: relScript,
+      line,
+      runner: 'script_file',
+    };
+  }
+
+  // 2. Relative file path check (must include `/` and avoid shell syntax / absolute paths).
+  if (
+    DISALLOWED_PATH_CHAR_RE.test(trimmed) ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('~/')
+  ) {
+    return undefined;
+  }
+
+  const strippedLineRef = trimmed.replace(TRAILING_LINE_REF_RE, '');
+  const normalizedPath = strippedLineRef.replace(/^\.\//u, '');
+  if (
+    normalizedPath.length === 0 ||
+    !normalizedPath.includes('/') ||
+    normalizedPath.startsWith('..')
+  ) {
+    return undefined;
+  }
+
+  const hasKnownRoot = KNOWN_ROOT_PREFIX_RE.test(normalizedPath);
+  const pathNoTrailingSlash = normalizedPath.replace(/\/+$/u, '');
+  const hasKnownExt = KNOWN_FILE_EXT_RE.test(pathNoTrailingSlash);
+
+  if (!hasKnownRoot && !hasKnownExt) {
+    return undefined;
+  }
+
+  // Avoid bare trailing-slash paths that aren't under a known root prefix.
+  if (normalizedPath.endsWith('/') && !hasKnownRoot) {
+    return undefined;
+  }
+
+  return {
+    kind: 'file_path',
+    rawText: trimmed,
+    normalizedTarget: normalizedPath,
+    line,
+  };
+}
+
+/**
+ * Pure deterministic extractor for high-confidence backticked relative file paths
+ * and script commands inside instruction/skill Markdown docs.
+ * Skips fenced code blocks, URLs, globs, and placeholder examples (`<path>`, `foo/bar`, etc.).
+ */
+export function extractContextReferences(content: string): readonly ExtractedContextRef[] {
+  if (content.trim().length === 0) {
+    return [];
+  }
+
+  const lines = content.replace(/\r\n?/gu, '\n').split('\n');
+  const refs: ExtractedContextRef[] = [];
+  const seenKeys = new Set<string>();
+  let inCodeFence = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    if (FENCE_MARKER_RE.test(rawLine)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence) {
+      continue;
+    }
+
+    INLINE_BACKTICK_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = INLINE_BACKTICK_RE.exec(rawLine)) !== null) {
+      const candidate = match[1];
+      if (candidate === undefined) {
+        continue;
+      }
+      const ref = classifyBacktickReference(candidate, i + 1);
+      if (ref === undefined) {
+        continue;
+      }
+      const dedupKey = `${ref.kind}\0${ref.runner ?? ''}\0${ref.normalizedTarget}`;
+      if (seenKeys.has(dedupKey)) {
+        continue;
+      }
+      seenKeys.add(dedupKey);
+      refs.push(ref);
+    }
+  }
+
+  return refs;
 }
 
 /**
@@ -282,6 +542,7 @@ function buildAblationPrompt(params: {
   readonly zombieItems: readonly ContextAssetAuditItem[];
   readonly zombieEstimatedTokens: number;
   readonly mechanicalCandidateCount: number;
+  readonly deadRefCount: number;
   readonly unarchivedItems: readonly ContextAssetAuditItem[];
 }): string {
   const lines: string[] = [
@@ -292,6 +553,9 @@ function buildAblationPrompt(params: {
     `- 活跃上下文资产：${params.totalAssets} 份；每轮对话首轮常驻 Token 税：约 ${params.totalAlwaysInPromptTokens} tokens`,
     `- 检出 0 读取僵尸 Skill：${params.zombieItems.length} 个（每轮可立即释放约 ${params.zombieEstimatedTokens} tokens 索引开销）`,
     `- 检出可转为 0-Token 硬门禁/校验脚本的规则条文：${params.mechanicalCandidateCount} 条`,
+    ...(params.deadRefCount > 0
+      ? [`- 检出失效路径或脚本引用（死链）：${params.deadRefCount} 处`]
+      : []),
     '',
     '## 二、僵尸 Skill 清单（Top 8）',
   ];
@@ -409,6 +673,9 @@ export function buildContextAblationSnapshot(
         ? { canonicalSourcePath: asset.canonicalSourcePath }
         : {}),
       mechanicalCandidates,
+      ...(asset.deadReferences !== undefined && asset.deadReferences.length > 0
+        ? { deadReferences: asset.deadReferences }
+        : {}),
       recommendation,
     };
   });
@@ -451,6 +718,7 @@ export function buildContextAblationSnapshot(
   let zombieEstimatedTokens = 0;
   let mechanicalCandidateCount = 0;
   let mechanicalFileCount = 0;
+  let deadRefCount = 0;
   const zombieItems: ContextAssetAuditItem[] = [];
 
   for (const item of sortedItems) {
@@ -464,6 +732,7 @@ export function buildContextAblationSnapshot(
     if (item.mechanicalCandidates.length > 0) {
       mechanicalFileCount += 1;
     }
+    deadRefCount += item.deadReferences?.length ?? 0;
     if (item.verdict === 'zombie_unused') {
       zombieCount += 1;
       zombieEstimatedTokens += item.indexEstimatedTokens;
@@ -479,6 +748,7 @@ export function buildContextAblationSnapshot(
     zombieItems,
     zombieEstimatedTokens,
     mechanicalCandidateCount,
+    deadRefCount,
     unarchivedItems,
   });
 
@@ -492,6 +762,7 @@ export function buildContextAblationSnapshot(
     zombieEstimatedTokens,
     mechanicalCandidateCount,
     mechanicalFileCount,
+    deadRefCount,
     archivedCount: archivedItems.length,
     items: sortedItems,
     ablationPrompt,

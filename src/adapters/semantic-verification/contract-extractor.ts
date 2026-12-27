@@ -1,8 +1,17 @@
-import ts from 'typescript';
+import { createRequire } from 'node:module';
+import type * as TypeScript from 'typescript';
 import type {
   ExportedContractChange,
   SymbolReferenceRecord,
 } from '../../domain/types.js';
+
+let cachedTs: typeof TypeScript | undefined;
+function getTs(): typeof TypeScript {
+  if (cachedTs === undefined) {
+    cachedTs = createRequire(import.meta.url)('typescript') as typeof TypeScript;
+  }
+  return cachedTs;
+}
 
 // ============================================================================
 // 0-LLM Exported Contract Change & Symbol Reference Extractor (M10.2)
@@ -166,7 +175,7 @@ function getLowerExtension(filePath: string): string {
   return dotIdx >= 0 ? base.slice(dotIdx).toLowerCase() : '';
 }
 
-function getTsScriptKind(ext: string): ts.ScriptKind {
+function getTsScriptKind(ext: string, ts: typeof TypeScript): TypeScript.ScriptKind {
   switch (ext) {
     case '.tsx':
       return ts.ScriptKind.TSX;
@@ -181,11 +190,12 @@ function getTsScriptKind(ext: string): ts.ScriptKind {
   }
 }
 
-function getOneBasedLine(sourceFile: ts.SourceFile, pos: number): number {
+function getOneBasedLine(sourceFile: TypeScript.SourceFile, pos: number): number {
   return sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
 }
 
-function hasModifierKind(node: ts.Node, kind: ts.SyntaxKind): boolean {
+function hasModifierKind(node: TypeScript.Node, kind: TypeScript.SyntaxKind): boolean {
+  const ts = getTs();
   if (!ts.canHaveModifiers(node)) {
     return false;
   }
@@ -193,7 +203,8 @@ function hasModifierKind(node: ts.Node, kind: ts.SyntaxKind): boolean {
   return modifiers !== undefined && modifiers.some((m) => m.kind === kind);
 }
 
-function getPropertyNameText(nameNode: ts.PropertyName): string | undefined {
+function getPropertyNameText(nameNode: TypeScript.PropertyName): string | undefined {
+  const ts = getTs();
   if (
     ts.isIdentifier(nameNode) ||
     ts.isStringLiteral(nameNode) ||
@@ -206,10 +217,11 @@ function getPropertyNameText(nameNode: ts.PropertyName): string | undefined {
 }
 
 function formatTsParameterLabel(
-  param: ts.ParameterDeclaration,
+  param: TypeScript.ParameterDeclaration,
   index: number,
-  sourceFile: ts.SourceFile,
+  sourceFile: TypeScript.SourceFile,
 ): string {
+  const ts = getTs();
   let baseName: string;
   if (ts.isIdentifier(param.name)) {
     baseName = param.name.text;
@@ -227,10 +239,11 @@ function formatTsParameterLabel(
 }
 
 function summarizeTsParameters(
-  params: readonly ts.ParameterDeclaration[],
-  sourceFile: ts.SourceFile,
+  params: readonly TypeScript.ParameterDeclaration[],
+  sourceFile: TypeScript.SourceFile,
   line: number,
 ): FunctionSignatureSummary {
+  const ts = getTs();
   // TypeScript's explicit `this: Context` pseudo-parameter is erased at call sites.
   const effectiveParams = params.filter(
     (p) => !(ts.isIdentifier(p.name) && p.name.text === 'this'),
@@ -263,9 +276,10 @@ function summarizeTsParameters(
 }
 
 function unwrapFunctionExpression(
-  expr: ts.Expression,
-): ts.ArrowFunction | ts.FunctionExpression | undefined {
-  let current: ts.Expression = expr;
+  expr: TypeScript.Expression,
+): TypeScript.ArrowFunction | TypeScript.FunctionExpression | undefined {
+  const ts = getTs();
+  let current: TypeScript.Expression = expr;
   while (
     ts.isParenthesizedExpression(current) ||
     ts.isAsExpression(current) ||
@@ -281,10 +295,11 @@ function unwrapFunctionExpression(
 }
 
 function collectObjectTypeMembers(
-  typeNode: ts.TypeNode,
-  sourceFile: ts.SourceFile,
+  typeNode: TypeScript.TypeNode,
+  sourceFile: TypeScript.SourceFile,
   members: Map<string, MemberSummary>,
 ): boolean {
+  const ts = getTs();
   if (ts.isTypeLiteralNode(typeNode)) {
     for (const member of typeNode.members) {
       if (ts.isPropertySignature(member) || ts.isMethodSignature(member)) {
@@ -315,12 +330,13 @@ function collectObjectTypeMembers(
 }
 
 function collectClassDetails(
-  node: ts.ClassDeclaration,
-  sourceFile: ts.SourceFile,
+  node: TypeScript.ClassDeclaration,
+  sourceFile: TypeScript.SourceFile,
 ): {
   readonly members: Map<string, MemberSummary>;
   readonly constructorSignatures: FunctionSignatureSummary[];
 } {
+  const ts = getTs();
   const members = new Map<string, MemberSummary>();
   const constructorOverloads: FunctionSignatureSummary[] = [];
   const constructorImpls: FunctionSignatureSummary[] = [];
@@ -379,11 +395,12 @@ function collectClassDetails(
 }
 
 function registerTsDeclaration(
-  stmt: ts.Statement,
-  sourceFile: ts.SourceFile,
+  stmt: TypeScript.Statement,
+  sourceFile: TypeScript.SourceFile,
   localDecls: Map<string, ExportedDeclaration>,
   exported: Map<string, ExportedDeclaration>,
 ): void {
+  const ts = getTs();
   const isExported = hasModifierKind(stmt, ts.SyntaxKind.ExportKeyword);
   const isDefault = hasModifierKind(stmt, ts.SyntaxKind.DefaultKeyword);
 
@@ -555,12 +572,13 @@ function extractTsExportMap(
   content: string,
   ext: string,
 ): Map<string, ExportedDeclaration> {
+  const ts = getTs();
   const sourceFile = ts.createSourceFile(
     filePath,
     content,
     ts.ScriptTarget.Latest,
     true,
-    getTsScriptKind(ext),
+    getTsScriptKind(ext, ts),
   );
   const localDecls = new Map<string, ExportedDeclaration>();
   const exported = new Map<string, ExportedDeclaration>();
@@ -910,15 +928,27 @@ function maskPythonCommentsAndStrings(source: string): string {
   return chars.join('');
 }
 
-function lineNumberAt(text: string, offset: number): number {
-  let line = 1;
-  const limit = Math.min(offset, text.length);
-  for (let i = 0; i < limit; i += 1) {
-    if (text[i] === '\n') {
-      line += 1;
-    }
+function createLineNumberLookup(text: string): (offset: number) => number {
+  const starts: number[] = [0];
+  let idx = text.indexOf('\n');
+  while (idx !== -1) {
+    starts.push(idx + 1);
+    idx = text.indexOf('\n', idx + 1);
   }
-  return line;
+  return (offset: number): number => {
+    const clamped = Math.max(0, Math.min(offset, text.length));
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid]! <= clamped) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return lo + 1;
+  };
 }
 
 function findMatchingDelimiter(
@@ -1067,6 +1097,7 @@ function parseSwiftParameterList(
 
 function extractSwiftExportMap(content: string): Map<string, ExportedDeclaration> {
   const masked = maskCStyleCommentsAndStrings(content);
+  const getLine = createLineNumberLookup(masked);
   const exported = new Map<string, ExportedDeclaration>();
 
   // Top-level public/open func declarations (brace depth 0)
@@ -1087,7 +1118,7 @@ function extractSwiftExportMap(content: string): Map<string, ExportedDeclaration
     if (closeParenIdx < 0) {
       continue;
     }
-    const line = lineNumberAt(masked, matchStart);
+    const line = getLine(matchStart);
     const sig = parseSwiftParameterList(
       masked.slice(openParenIdx + 1, closeParenIdx),
       line,
@@ -1119,8 +1150,8 @@ function extractSwiftExportMap(content: string): Map<string, ExportedDeclaration
       continue;
     }
 
-    const body = masked.slice(braceOpen + 1, braceClose);
-    const baseLine = lineNumberAt(masked, braceOpen);
+    const bodyStart = braceOpen + 1;
+    const body = masked.slice(bodyStart, braceClose);
     const members = new Map<string, MemberSummary>();
 
     const isProtocol = /\bprotocol\b/u.test(match[0]);
@@ -1133,7 +1164,7 @@ function extractSwiftExportMap(content: string): Map<string, ExportedDeclaration
       if (mName !== undefined) {
         members.set(mName, {
           required: true,
-          line: baseLine + lineNumberAt(body, pm.index ?? 0) - 1,
+          line: getLine(bodyStart + (pm.index ?? 0)),
         });
       }
     }
@@ -1147,7 +1178,7 @@ function extractSwiftExportMap(content: string): Map<string, ExportedDeclaration
       if (mName !== undefined) {
         members.set(mName, {
           required: true,
-          line: baseLine + lineNumberAt(body, fm.index ?? 0) - 1,
+          line: getLine(bodyStart + (fm.index ?? 0)),
         });
       }
     }
@@ -1159,7 +1190,7 @@ function extractSwiftExportMap(content: string): Map<string, ExportedDeclaration
         if (rawCases === undefined) {
           continue;
         }
-        const caseLine = baseLine + lineNumberAt(body, cm.index ?? 0) - 1;
+        const caseLine = getLine(bodyStart + (cm.index ?? 0));
         for (const item of splitTopLevelParams(rawCases)) {
           const idMatch = /^([A-Za-z_][A-Za-z0-9_]*)/u.exec(item.trim());
           if (idMatch?.[1] !== undefined) {
@@ -1175,7 +1206,7 @@ function extractSwiftExportMap(content: string): Map<string, ExportedDeclaration
       name,
       members,
       constructorSignatures: [],
-      line: lineNumberAt(masked, matchStart),
+      line: getLine(matchStart),
     });
   }
 
@@ -1244,6 +1275,7 @@ function parsePythonParameterList(
 
 function extractPythonExportMap(content: string): Map<string, ExportedDeclaration> {
   const masked = maskPythonCommentsAndStrings(content);
+  const getLine = createLineNumberLookup(masked);
   const exported = new Map<string, ExportedDeclaration>();
 
   // Top-level def (no leading indentation, non-underscore)
@@ -1262,7 +1294,7 @@ function extractPythonExportMap(content: string): Map<string, ExportedDeclaratio
     if (closeParenIdx < 0) {
       continue;
     }
-    const line = lineNumberAt(masked, matchStart);
+    const line = getLine(matchStart);
     const sig = parsePythonParameterList(
       masked.slice(openParenIdx + 1, closeParenIdx),
       line,
@@ -1362,12 +1394,13 @@ class ReferenceCollector {
   }
 }
 
-function getRightmostQualifiedName(name: ts.EntityName): string {
-  return ts.isIdentifier(name) ? name.text : name.right.text;
+function getRightmostQualifiedName(name: TypeScript.EntityName): string {
+  return getTs().isIdentifier(name) ? name.text : name.right.text;
 }
 
-function getLeftmostQualifiedName(name: ts.EntityName): string {
-  let curr: ts.EntityName = name;
+function getLeftmostQualifiedName(name: TypeScript.EntityName): string {
+  const ts = getTs();
+  let curr: TypeScript.EntityName = name;
   while (ts.isQualifiedName(curr)) {
     curr = curr.left;
   }
@@ -1379,12 +1412,13 @@ function extractTsReferences(
   content: string,
   ext: string,
 ): readonly SymbolReferenceRecord[] {
+  const ts = getTs();
   const sourceFile = ts.createSourceFile(
     filePath,
     content,
     ts.ScriptTarget.Latest,
     true,
-    getTsScriptKind(ext),
+    getTsScriptKind(ext, ts),
   );
 
   const collector = new ReferenceCollector(filePath);
@@ -1438,7 +1472,7 @@ function extractTsReferences(
   }
 
   // Pass 2: walk AST for calls, constructors, property accesses, destructuring, object literals, and type references
-  const visit = (node: ts.Node): void => {
+  const visit = (node: TypeScript.Node): void => {
     if (ts.isCallExpression(node)) {
       const line = getOneBasedLine(sourceFile, node.getStart(sourceFile));
       const hasSpread = node.arguments.some((arg) => ts.isSpreadElement(arg));
@@ -1590,6 +1624,7 @@ function collectBalancedCalls(
   keywords: ReadonlySet<string>,
   declPrefixRe: RegExp,
   collector: ReferenceCollector,
+  getLine: (offset: number) => number,
   aliases?: ReadonlyMap<string, ImportBinding>,
 ): void {
   const callHeadRe = /\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(/gu;
@@ -1615,7 +1650,7 @@ function collectBalancedCalls(
     const args = splitTopLevelParams(argBody);
     const hasSpread = args.some((arg) => arg.startsWith('*') || arg.startsWith('...'));
     const callArgCount = hasSpread ? undefined : args.length;
-    const line = lineNumberAt(masked, matchStart);
+    const line = getLine(matchStart);
 
     // Check if preceded by `<obj>.`
     const dotBeforeMatch = /([A-Za-z_][A-Za-z0-9_]*)[ \t]*\.[ \t]*$/u.exec(prefix);
@@ -1653,6 +1688,7 @@ function extractSwiftReferences(
   content: string,
 ): readonly SymbolReferenceRecord[] {
   const masked = maskCStyleCommentsAndStrings(content);
+  const getLine = createLineNumberLookup(masked);
   const collector = new ReferenceCollector(filePath);
 
   collectBalancedCalls(
@@ -1660,6 +1696,7 @@ function extractSwiftReferences(
     SWIFT_KEYWORDS,
     /(?:func|class|struct|enum|protocol|actor|init)[ \t]+(?:<[^>]+>[ \t]*)?$/u,
     collector,
+    getLine,
   );
 
   const memberAccessRe = /\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*\.[ \t]*([A-Za-z_][A-Za-z0-9_]*)\b/gu;
@@ -1670,7 +1707,7 @@ function extractSwiftReferences(
       collector.add({
         symbolName: objName,
         memberName,
-        line: lineNumberAt(masked, match.index ?? 0),
+        line: getLine(match.index ?? 0),
       });
     }
   }
@@ -1681,7 +1718,7 @@ function extractSwiftReferences(
     if (typeName !== undefined && !SWIFT_KEYWORDS.has(typeName)) {
       collector.add({
         symbolName: typeName,
-        line: lineNumberAt(masked, match.index ?? 0),
+        line: getLine(match.index ?? 0),
       });
     }
   }
@@ -1694,6 +1731,7 @@ function extractPythonReferences(
   content: string,
 ): readonly SymbolReferenceRecord[] {
   const masked = maskPythonCommentsAndStrings(content);
+  const getLine = createLineNumberLookup(masked);
   const collector = new ReferenceCollector(filePath);
   const aliases = new Map<string, ImportBinding>();
 
@@ -1705,7 +1743,7 @@ function extractPythonReferences(
     if (importSpecifier === undefined || clause === undefined) {
       continue;
     }
-    const line = lineNumberAt(masked, match.index ?? 0);
+    const line = getLine(match.index ?? 0);
     const cleanClause = clause.replace(/[()]/gu, '');
     for (const part of cleanClause.split(',')) {
       const item = part.trim();
@@ -1736,7 +1774,7 @@ function extractPythonReferences(
     if (clause === undefined) {
       continue;
     }
-    const line = lineNumberAt(masked, match.index ?? 0);
+    const line = getLine(match.index ?? 0);
     for (const part of clause.split(',')) {
       const item = part.trim();
       const asMatch = /^([A-Za-z0-9_.]+)[ \t]+as[ \t]+([A-Za-z_][A-Za-z0-9_]*)$/u.exec(item);
@@ -1758,6 +1796,7 @@ function extractPythonReferences(
     PYTHON_KEYWORDS,
     /(?:def|class)[ \t]+$/u,
     collector,
+    getLine,
     aliases,
   );
 
@@ -1771,7 +1810,7 @@ function extractPythonReferences(
         symbolName: binding?.exportedName ?? objName,
         memberName,
         ...(binding !== undefined ? { importSpecifier: binding.importSpecifier } : {}),
-        line: lineNumberAt(masked, match.index ?? 0),
+        line: getLine(match.index ?? 0),
       });
     }
   }
@@ -1784,7 +1823,7 @@ function extractPythonReferences(
       collector.add({
         symbolName: binding?.exportedName ?? sym,
         ...(binding !== undefined ? { importSpecifier: binding.importSpecifier } : {}),
-        line: lineNumberAt(masked, match.index ?? 0),
+        line: getLine(match.index ?? 0),
       });
     }
   }

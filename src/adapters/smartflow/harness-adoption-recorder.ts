@@ -80,7 +80,7 @@ export class SqliteHarnessAdoptionRecorder implements HarnessAdoptionRecorderPor
 
     const db = new DatabaseSync(this.dbPath);
     try {
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;');
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000;');
       db.exec(HARNESS_ADOPTIONS_SCHEMA_SQL);
       db.prepare(
         `INSERT INTO harness_adoptions (

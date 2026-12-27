@@ -136,6 +136,16 @@ export interface PersistedCodeRuleSummary {
   readonly files: readonly string[];
   readonly exclude?: readonly string[];
   readonly forbidPattern?: string;
+  readonly forbidImportsFrom?: readonly string[];
+  readonly commentPolicy?: {
+    readonly mode: 'off' | 'structured_only';
+    readonly allowUrls?: boolean;
+    readonly allowIssueRefs?: boolean;
+    readonly issueRefPattern?: string;
+    readonly allowLanguageDocLinks?: boolean;
+    readonly allowDocstrings?: boolean;
+    readonly scope?: 'added_lines_only' | 'whole_file';
+  };
   readonly protectPath: boolean;
   readonly ignoreCommentLines: boolean;
   readonly severity: 'red' | 'amber';

@@ -218,7 +218,12 @@ final class MagneticCoilOverlayController {
         renderState.railCenterOffset = 0
         renderState.isDischarging = false
 
-        panel?.orderOut(nil)
+        if let existingPanel = panel {
+            existingPanel.orderOut(nil)
+            existingPanel.contentView = nil
+        }
+        hostingView = nil
+        panel = nil
     }
 
     /// 将 AppKit 坐标下的 `railSpanCenter` 映射为 SwiftUI Canvas 相对中点的偏移量（处理角落钳制与 Y 轴翻转）。

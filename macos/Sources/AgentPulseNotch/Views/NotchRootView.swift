@@ -416,6 +416,7 @@ public struct NotchRootView: View {
                 containerWidth: collapsedOrPeekWidth,
                 topEarInset: pillUsesPeekGeometry ? 8 : NotchShape.collapsedEarWidth
             )
+            .environment(\.vigilDrawerVisible, !expanded && !store.visualDndRetracted && !store.isAnimatingExpansion)
             .frame(width: collapsedOrPeekWidth, height: metrics.collapsedSize.height)
             .opacity(expanded ? 0 : 1)
             .allowsHitTesting(!expanded)

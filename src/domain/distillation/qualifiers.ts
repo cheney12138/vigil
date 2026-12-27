@@ -174,9 +174,10 @@ function computeCharBigramJaccard(a: string, b: string): number {
   const gramsA = buildCharBigrams(a);
   const gramsB = buildCharBigrams(b);
   if (gramsA.size === 0 || gramsB.size === 0) return 0;
+  const [small, large] = gramsA.size <= gramsB.size ? [gramsA, gramsB] : [gramsB, gramsA];
   let intersect = 0;
-  for (const gram of gramsA) {
-    if (gramsB.has(gram)) intersect += 1;
+  for (const gram of small) {
+    if (large.has(gram)) intersect += 1;
   }
   const union = gramsA.size + gramsB.size - intersect;
   return union > 0 ? intersect / union : 0;
@@ -210,25 +211,55 @@ function normalizeRuleClause(text: string): string {
 
 function buildTextShingles(normalized: string): Set<string> {
   const tokens = new Set<string>();
-  const words = normalized.split(' ').filter((w) => w.length >= 2);
-  for (const w of words) {
-    tokens.add(w);
+  const len = normalized.length;
+  let wordStart = -1;
+  let prevCjk = '';
+
+  for (let i = 0; i < len; i += 1) {
+    const code = normalized.charCodeAt(i);
+    if (code === 32) {
+      if (wordStart !== -1 && i - wordStart >= 2) {
+        tokens.add(normalized.slice(wordStart, i));
+      }
+      wordStart = -1;
+      continue;
+    }
+    if (wordStart === -1) {
+      wordStart = i;
+    }
+    if (code >= 0x4e00 && code <= 0x9fff) {
+      const ch = normalized[i]!;
+      if (prevCjk.length > 0) {
+        tokens.add(prevCjk + ch);
+      }
+      prevCjk = ch;
+    }
   }
-  const compactCjk = normalized.replace(/[^\u4e00-\u9fff]/gu, '');
-  for (let i = 0; i + 1 < compactCjk.length; i += 1) {
-    tokens.add(compactCjk.slice(i, i + 2));
+  if (wordStart !== -1 && len - wordStart >= 2) {
+    tokens.add(normalized.slice(wordStart, len));
   }
   return tokens;
 }
 
-function computeOverlapScore(a: Set<string>, b: Set<string>): number {
+function computeOverlapScore(a: Set<string>, b: Set<string>, minThreshold = 0): number {
   if (a.size === 0 || b.size === 0) return 0;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  const minSize = small.size;
+  const required = minThreshold > 0 ? Math.ceil(minSize * minThreshold) : 0;
   let intersect = 0;
-  for (const item of a) {
-    if (b.has(item)) intersect += 1;
+  let remaining = minSize;
+  for (const item of small) {
+    remaining -= 1;
+    if (large.has(item)) {
+      intersect += 1;
+      if (minThreshold > 0 && intersect >= required) {
+        return intersect / minSize;
+      }
+    } else if (minThreshold > 0 && intersect + remaining < required) {
+      return 0;
+    }
   }
-  const minSize = Math.min(a.size, b.size);
-  return minSize > 0 ? intersect / minSize : 0;
+  return intersect / minSize;
 }
 
 function normalizeDocInput(doc: ExistingRuleDocument | string, index: number): ExistingRuleDocument {
@@ -250,12 +281,14 @@ interface PreIndexedRuleClause {
   readonly hasNormativeBoundary: boolean;
 }
 
-const RULE_DOC_CLAUSE_CACHE_MAX = 256;
+const RULE_DOC_CLAUSE_CACHE_MAX = 64;
 const ruleDocClauseCache = new Map<string, readonly PreIndexedRuleClause[]>();
 
 function getPreIndexedRuleClauses(content: string): readonly PreIndexedRuleClause[] {
   const cached = ruleDocClauseCache.get(content);
   if (cached !== undefined) {
+    ruleDocClauseCache.delete(content);
+    ruleDocClauseCache.set(content, cached);
     return cached;
   }
 
@@ -339,16 +372,18 @@ function findDuplicateInRuleCorpus(
           };
         }
 
-        const overlap = computeOverlapScore(cand.shingles, clause.shingles);
-        if (overlap >= 0.72 && Math.min(cand.shingles.size, clause.shingles.size) >= 4) {
-          return {
-            docTitle: doc.title,
-            matchedClause: clause.trimmed,
-          };
+        if (Math.min(cand.shingles.size, clause.shingles.size) >= 4) {
+          const overlap = computeOverlapScore(cand.shingles, clause.shingles, 0.72);
+          if (overlap >= 0.72) {
+            return {
+              docTitle: doc.title,
+              matchedClause: clause.trimmed,
+            };
+          }
         }
       }
 
-      if (cmdKey && clause.norm.includes(cmdKey) && clause.hasNormativeBoundary) {
+      if (cmdKey && clause.hasNormativeBoundary && clause.norm.includes(cmdKey)) {
         return {
           docTitle: doc.title,
           matchedClause: clause.trimmed,
@@ -789,4 +824,300 @@ export function qualifyAtom(
     trace,
     semanticVerdict,
   };
+}
+
+// ============================================================================
+// Inverse Trust Pyramid Priority & Redundant Text-Hint Suppression (M4)
+//
+// Strictly orders deterministic guardrails ahead of narrative text hints:
+//   command_guard (0) > code_rule (1) > delivery_contract (2)
+//   > workflow_skill (3) > text_hint (4)
+// When a deterministic rule covers the same pitfall as a text hint, the
+// redundant text hint is suppressed so it does not bloat Markdown instructions.
+// ============================================================================
+
+export type GuardrailCandidateKind =
+  | 'command_guard'
+  | 'code_rule'
+  | 'delivery_contract'
+  | 'workflow_skill'
+  | 'text_hint';
+
+export const INVERSE_TRUST_PYRAMID_RANK: Readonly<Record<GuardrailCandidateKind, number>> = {
+  command_guard: 0,
+  code_rule: 1,
+  delivery_contract: 2,
+  workflow_skill: 3,
+  text_hint: 4,
+};
+
+const PYRAMID_COMMAND_RE =
+  /(?:\bgit\s+(?:push|commit|reset|checkout|rebase|clean)\b|\brm\s+-rf\b|\bpkill\s+-9\b|\bkill\s+-9\b|--no-verify|\bDROP\s+TABLE\b|\bchmod\s+777\b)/iu;
+const PYRAMID_CODE_RULE_RE =
+  /(?:\bforbidImportsFrom\b|\bnode:(?:fs|child_process|net|http|https|os|crypto)\b|\bimport\s+.+\s+from\b|\.blur\s*\(|\.compositingGroup\b|@ts-ignore\b|@ts-nocheck\b|\beslint-disable\b|\bconsole\.log\b|!important\b)/iu;
+const PYRAMID_DELIVERY_VERIFY_RE =
+  /(?:npm\s+run\s+(?:typecheck|check:purity|build|test)|\bvitest\b|\bpytest\b|swift\s+test|cargo\s+test|go\s+test|\btsc\b|check:purity)/iu;
+const PYRAMID_OBLIGATION_RE =
+  /(?:必须|务必|提交前|改动后|修改后|完成前|\balways\b|\bmust\b|\bbefore\s+commit)/iu;
+
+const PYRAMID_COVER_TOKEN_STOPWORDS: ReadonlySet<string> = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'that',
+  'this',
+  'must',
+  'never',
+  'always',
+  'dont',
+  'not',
+  'use',
+  'run',
+  'file',
+  'files',
+  'code',
+  'rule',
+  'rules',
+  '禁止',
+  '严禁',
+  '不要',
+  '必须',
+  '不能',
+  '不得',
+  '避免',
+  '规则',
+  '规范',
+  '代码',
+  '项目',
+  '使用',
+  '执行',
+]);
+
+function combinedAtomText(atom: SignalAtom, semanticVerdict?: SemanticVerdictInput): string {
+  return [
+    semanticVerdict?.normalizedConstraint,
+    semanticVerdict?.normalizedTitle,
+    atom.userReason,
+    atom.summary,
+    atom.rawCommand,
+  ]
+    .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+    .join(' ');
+}
+
+/**
+ * Classifies an atom into its strongest enforceable tier on the Inverse Trust
+ * Pyramid (`command_guard` > `code_rule` > `delivery_contract` > `workflow_skill` > `text_hint`).
+ */
+export function classifyAtomGuardrailKind(
+  atom: SignalAtom,
+  semanticVerdict?: SemanticVerdictInput,
+): GuardrailCandidateKind {
+  if (atom.detectorId === 'workflow_skill') {
+    return 'workflow_skill';
+  }
+
+  const text = combinedAtomText(atom, semanticVerdict);
+
+  if (atom.detectorId === 'approval_reject_exact') {
+    if (atom.rawCommand !== undefined && atom.rawCommand.trim().length > 0) {
+      return 'command_guard';
+    }
+    if (PYRAMID_COMMAND_RE.test(text)) {
+      return 'command_guard';
+    }
+  }
+
+  if (atom.rawCommand !== undefined && atom.rawCommand.trim().length > 0) {
+    const fp = buildExactCommandFingerprint(atom.rawCommand);
+    if (!fp.isOverlyGeneric) {
+      return 'command_guard';
+    }
+  }
+
+  if (PYRAMID_COMMAND_RE.test(text) && NORMATIVE_BOUNDARY_RE.test(text)) {
+    return 'command_guard';
+  }
+
+  if (PYRAMID_CODE_RULE_RE.test(text)) {
+    return 'code_rule';
+  }
+
+  if (PYRAMID_DELIVERY_VERIFY_RE.test(text) && PYRAMID_OBLIGATION_RE.test(text)) {
+    return 'delivery_contract';
+  }
+
+  return 'text_hint';
+}
+
+function isDeterministicGuardrailKind(kind: GuardrailCandidateKind): boolean {
+  return kind === 'command_guard' || kind === 'code_rule' || kind === 'delivery_contract';
+}
+
+function extractCoverageAnchors(atom: SignalAtom, semanticVerdict?: SemanticVerdictInput): Set<string> {
+  const anchors = new Set<string>();
+  const text = combinedAtomText(atom, semanticVerdict).toLowerCase();
+
+  for (const re of [PYRAMID_COMMAND_RE, PYRAMID_CODE_RULE_RE, PYRAMID_DELIVERY_VERIFY_RE]) {
+    const match = re.exec(text);
+    if (match?.[0] !== undefined) {
+      anchors.add(match[0].replace(/\s+/gu, ' ').trim());
+    }
+  }
+
+  if (atom.rawCommand !== undefined) {
+    const cmdFp = buildExactCommandFingerprint(atom.rawCommand);
+    if (!cmdFp.isOverlyGeneric && cmdFp.fingerprint.length > 0) {
+      anchors.add(cmdFp.fingerprint.toLowerCase());
+    }
+  }
+
+  const normalizedFp = normalizeFingerprintKey(atom.fingerprint);
+  if (normalizedFp.length >= 4 && !normalizedFp.startsWith('semantic:')) {
+    anchors.add(normalizedFp);
+  }
+
+  return anchors;
+}
+
+function extractMeaningfulWords(atom: SignalAtom, semanticVerdict?: SemanticVerdictInput): Set<string> {
+  const text = normalizeRuleClause(combinedAtomText(atom, semanticVerdict));
+  const shingles = buildTextShingles(text);
+  const filtered = new Set<string>();
+  for (const tok of shingles) {
+    if (!PYRAMID_COVER_TOKEN_STOPWORDS.has(tok) && tok.length >= 2) {
+      filtered.add(tok);
+    }
+  }
+  return filtered;
+}
+
+function isScopeCovered(
+  ruleAtom: SignalAtom,
+  hintAtom: SignalAtom,
+): boolean {
+  if (ruleAtom.scope === 'global') {
+    return true;
+  }
+  if (hintAtom.scope === 'global') {
+    return false;
+  }
+  if (ruleAtom.projectKey !== undefined && hintAtom.projectKey !== undefined) {
+    return ruleAtom.projectKey === hintAtom.projectKey;
+  }
+  return true;
+}
+
+function doesDeterministicRuleCoverHint(
+  rule: QualifiedAtom,
+  hint: QualifiedAtom,
+): boolean {
+  if (!isScopeCovered(rule.atom, hint.atom)) {
+    return false;
+  }
+
+  const ruleFp = normalizeFingerprintKey(rule.atom.fingerprint);
+  const hintFp = normalizeFingerprintKey(hint.atom.fingerprint);
+  if (ruleFp.length > 0 && ruleFp === hintFp) {
+    return true;
+  }
+
+  const ruleAnchors = extractCoverageAnchors(rule.atom, rule.semanticVerdict);
+  const hintAnchors = extractCoverageAnchors(hint.atom, hint.semanticVerdict);
+  for (const anchor of ruleAnchors) {
+    if (hintAnchors.has(anchor)) {
+      return true;
+    }
+  }
+
+  const ruleWords = extractMeaningfulWords(rule.atom, rule.semanticVerdict);
+  const hintWords = extractMeaningfulWords(hint.atom, hint.semanticVerdict);
+  if (Math.min(ruleWords.size, hintWords.size) >= 3) {
+    const overlap = computeOverlapScore(ruleWords, hintWords, 0.6);
+    if (overlap >= 0.6) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Reorders accepted qualified atoms by Inverse Trust Pyramid priority
+ * (`command_guard` > `code_rule` > `delivery_contract` > `workflow_skill` > `text_hint`)
+ * and suppresses redundant `text_hint` items when an accepted deterministic rule
+ * covers the same pitfall within compatible scope.
+ */
+export function prioritizeQualifiedAtoms(
+  qualifiedList: readonly QualifiedAtom[],
+): readonly QualifiedAtom[] {
+  const acceptedEntries: Array<{
+    readonly qualified: QualifiedAtom;
+    readonly kind: GuardrailCandidateKind;
+  }> = [];
+  const rejectedEntries: QualifiedAtom[] = [];
+
+  for (const entry of qualifiedList) {
+    if (!entry.accepted) {
+      rejectedEntries.push(entry);
+      continue;
+    }
+    acceptedEntries.push({
+      qualified: entry,
+      kind: classifyAtomGuardrailKind(entry.atom, entry.semanticVerdict),
+    });
+  }
+
+  acceptedEntries.sort((a, b) => {
+    const rankDiff =
+      INVERSE_TRUST_PYRAMID_RANK[a.kind] - INVERSE_TRUST_PYRAMID_RANK[b.kind];
+    if (rankDiff !== 0) {
+      return rankDiff;
+    }
+    const sessDiff = b.qualified.atom.distinctSessions - a.qualified.atom.distinctSessions;
+    if (sessDiff !== 0) {
+      return sessDiff;
+    }
+    const occDiff = b.qualified.atom.totalOccurrences - a.qualified.atom.totalOccurrences;
+    if (occDiff !== 0) {
+      return occDiff;
+    }
+    return b.qualified.atom.latestAt - a.qualified.atom.latestAt;
+  });
+
+  const deterministicAccepted = acceptedEntries.filter((entry) =>
+    isDeterministicGuardrailKind(entry.kind),
+  );
+  const keptAccepted: QualifiedAtom[] = [];
+  const suppressedHints: QualifiedAtom[] = [];
+
+  for (const entry of acceptedEntries) {
+    if (entry.kind === 'text_hint') {
+      const coveringRule = deterministicAccepted.find((rule) =>
+        doesDeterministicRuleCoverHint(rule.qualified, entry.qualified),
+      );
+      if (coveringRule !== undefined) {
+        suppressedHints.push({
+          ...entry.qualified,
+          accepted: false,
+          filteredReasonCode: 'superseded_by_deterministic_rule',
+          trace: [
+            ...entry.qualified.trace,
+            {
+              gateId: 'inverse_trust_pyramid',
+              gateLabel: '信任金字塔优先级倒置',
+              outcome: 'reject',
+              reason: `已由更高确定性规则「${coveringRule.kind}」覆盖（${coveringRule.qualified.atom.fingerprint}），抑制冗余文本提示`,
+            },
+          ],
+        });
+        continue;
+      }
+    }
+    keptAccepted.push(entry.qualified);
+  }
+
+  return [...keptAccepted, ...suppressedHints, ...rejectedEntries];
 }

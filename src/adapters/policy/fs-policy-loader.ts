@@ -350,21 +350,43 @@ export class FsPolicyEvaluator {
       };
     }
 
-    // Read file content ONLY for files matched by at least one `forbidPattern` codeRule.
+    // Read file content ONLY for files matched by at least one content-inspecting codeRule.
     const needsContent = (relPath: string): boolean =>
       policy.codeRules.some(
         (rule) =>
           rule.enabled !== false &&
-          rule.forbidPattern !== undefined &&
+          (rule.forbidPattern !== undefined ||
+            (rule.forbidImportsFrom !== undefined && rule.forbidImportsFrom.length > 0) ||
+            rule.commentPolicy?.mode === 'structured_only') &&
           matchAnyGlob(relPath, rule.files) &&
           !matchAnyGlob(relPath, rule.exclude),
       );
 
+    // Optional per-file addedLineNumbers provided by wave.codeChanges diff metadata (when present).
+    const addedLinesByPath = new Map<string, ReadonlySet<number>>();
+    for (const change of wave.codeChanges ?? []) {
+      const maybeAdded = (
+        change as { readonly addedLineNumbers?: readonly number[] | ReadonlySet<number> }
+      ).addedLineNumbers;
+      if (maybeAdded === undefined) continue;
+      const rel = toRelativeProjectPath(change.path, canonicalRoot);
+      if (rel.length === 0) continue;
+      const lineSet =
+        maybeAdded instanceof Set ? maybeAdded : new Set<number>(maybeAdded);
+      if (lineSet.size > 0) {
+        addedLinesByPath.set(rel, lineSet);
+      }
+    }
+
     const mutatedContents: MutatedFileContent[] = [];
     let scannedCount = 0;
     for (const relPath of relPaths) {
+      const addedLineNumbers = addedLinesByPath.get(relPath);
       if (!needsContent(relPath) || scannedCount >= MAX_SCANNED_FILES) {
-        mutatedContents.push({ path: relPath });
+        mutatedContents.push({
+          path: relPath,
+          ...(addedLineNumbers === undefined ? {} : { addedLineNumbers }),
+        });
         continue;
       }
       scannedCount += 1;
@@ -400,7 +422,13 @@ export class FsPolicyEvaluator {
           }
         }
         mutatedContents.push(
-          isBinary ? { path: relPath } : { path: relPath, content: buf.toString('utf8') },
+          isBinary
+            ? { path: relPath }
+            : {
+                path: relPath,
+                content: buf.toString('utf8'),
+                ...(addedLineNumbers === undefined ? {} : { addedLineNumbers }),
+              },
         );
       } catch {
         mutatedContents.push({ path: relPath });

@@ -26,6 +26,7 @@ export interface TrapMemoryPort {
 
 export interface SqliteTrapMemoryOptions {
   readonly dbPath?: string;
+  readonly idleCloseMs?: number;
 }
 
 interface RawSignalRow {
@@ -67,6 +68,7 @@ const MAX_FIX_COMMAND_CHARS = 240;
 const MAX_ERROR_SNIPPET_CHARS = 180;
 const MAX_EDITED_FILES = 3;
 const MAX_SIGNAL_CANDIDATES = 8;
+const DEFAULT_IDLE_CLOSE_MS = 60_000;
 
 export function defaultSmartflowDbPath(): string {
   return join(homedir(), '.smartflow', 'trace.db');
@@ -239,11 +241,18 @@ function buildSuggestionPrompt(params: {
  */
 export class SqliteTrapMemoryAdapter implements TrapMemoryPort {
   private readonly dbPath: string;
+  private readonly idleCloseMs: number;
   private db: DatabaseSync | undefined;
+  private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
   constructor(options?: SqliteTrapMemoryOptions) {
     this.dbPath = options?.dbPath ?? defaultSmartflowDbPath();
+    const requestedIdle = options?.idleCloseMs;
+    this.idleCloseMs =
+      typeof requestedIdle === 'number' && Number.isFinite(requestedIdle) && requestedIdle > 0
+        ? Math.floor(requestedIdle)
+        : DEFAULT_IDLE_CLOSE_MS;
   }
 
   lookup(query: TrapLookupQuery): HistoricalTrapMatch | undefined {
@@ -273,6 +282,7 @@ export class SqliteTrapMemoryAdapter implements TrapMemoryPort {
     }
 
     try {
+      this.scheduleIdleClose();
       const rows = db
         .prepare(
           [
@@ -309,6 +319,18 @@ export class SqliteTrapMemoryAdapter implements TrapMemoryPort {
 
   close(): void {
     this.closed = true;
+    this.clearIdleTimer();
+    this.closeHandle();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== undefined) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+
+  private closeHandle(): void {
     if (this.db !== undefined) {
       try {
         this.db.close();
@@ -317,6 +339,21 @@ export class SqliteTrapMemoryAdapter implements TrapMemoryPort {
       }
       this.db = undefined;
     }
+  }
+
+  private scheduleIdleClose(): void {
+    if (this.closed) {
+      return;
+    }
+    this.clearIdleTimer();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (!this.closed) {
+        this.closeHandle();
+      }
+    }, this.idleCloseMs);
+    const timer = this.idleTimer as { unref?: () => void };
+    timer.unref?.();
   }
 
   private ensureOpen(): DatabaseSync | undefined {
@@ -332,7 +369,7 @@ export class SqliteTrapMemoryAdapter implements TrapMemoryPort {
       }
       this.db = new DatabaseSync(this.dbPath, { readOnly: true });
       try {
-        this.db.exec('PRAGMA busy_timeout = 3000;');
+        this.db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000;');
       } catch {
         // Ignore PRAGMA errors on read-only handle.
       }
@@ -340,20 +377,12 @@ export class SqliteTrapMemoryAdapter implements TrapMemoryPort {
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signals' LIMIT 1")
         .get();
       if (hasSignals === undefined) {
-        this.db.close();
-        this.db = undefined;
+        this.closeHandle();
         return undefined;
       }
       return this.db;
     } catch {
-      if (this.db !== undefined) {
-        try {
-          this.db.close();
-        } catch {
-          // ignore
-        }
-        this.db = undefined;
-      }
+      this.closeHandle();
       return undefined;
     }
   }

@@ -56,6 +56,13 @@ describe('renderLaunchAgentPlist', () => {
     expect(xml).toContain('<?xml version="1.0" encoding="UTF-8"?>');
     expect(xml).toContain(`<string>${LAUNCH_AGENT_LABEL}</string>`);
     expect(xml).toContain('<string>/opt/homebrew/opt/node/bin/node</string>');
+    expect(xml).toContain('<string>--max-old-space-size=384</string>');
+    expect(xml).toContain('<string>--max-semi-space-size=8</string>');
+    expect(xml).toContain('<string>--expose-gc</string>');
+    expect(xml.indexOf('--max-old-space-size=384')).toBeLessThan(
+      xml.indexOf('--max-semi-space-size=8'),
+    );
+    expect(xml.indexOf('--max-semi-space-size=8')).toBeLessThan(xml.indexOf('--expose-gc'));
     expect(xml).toContain('<string>/work/agentBuild/dist/app/cli.js</string>');
     expect(xml).toContain('<string>daemon</string>');
     expect(xml).toContain('<string>--llm</string>');

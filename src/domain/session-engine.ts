@@ -26,6 +26,8 @@ export const DEFAULT_MAX_ACTIVE_LEDGER_FACTS = 600;
 export const DEFAULT_ANOMALY_WINDOW_SIZE = 200;
 const MAX_ARCHIVED_EXPLORED_DIRS = 200;
 const MAX_ARCHIVED_FACT_IDS = 4096;
+const MAX_ANNOTATIONS = 200;
+const MAX_PINNED_FACTS = 256;
 const BATCH_EVICT_HYSTERESIS = 64;
 
 export interface SessionEngineOptions {
@@ -218,8 +220,11 @@ export class SessionEngine {
 
   attachAnnotation(annotation: SemanticAnnotation): SemanticAnnotation {
     for (const factId of annotation.citedFactIds) {
-      const existingFact = this.factsById.get(factId);
+      const existingFact = this.factsById.get(factId) ?? this.pinnedFactsById.get(factId);
       if (existingFact !== undefined) {
+        if (this.pinnedFactsById.has(factId)) {
+          this.pinnedFactsById.delete(factId);
+        }
         this.pinnedFactsById.set(factId, existingFact);
         this.citedFactIds.add(factId);
       }
@@ -236,7 +241,11 @@ export class SessionEngine {
       this.annotations[existingIndex] = verified;
     } else {
       this.annotations.push(verified);
+      while (this.annotations.length > MAX_ANNOTATIONS) {
+        this.annotations.shift();
+      }
     }
+    this.prunePinnedFacts();
     this.ledgerVersion += 1;
     this.cachedProjection = undefined;
     return verified;
@@ -448,6 +457,9 @@ export class SessionEngine {
         }
       }
       if (this.citedFactIds.has(fact.id)) {
+        if (this.pinnedFactsById.has(fact.id)) {
+          this.pinnedFactsById.delete(fact.id);
+        }
         this.pinnedFactsById.set(fact.id, fact);
       }
       this.factsById.delete(fact.id);
@@ -460,6 +472,54 @@ export class SessionEngine {
             this.archivedFactIds.delete(oldest);
           }
         }
+      }
+    }
+    this.prunePinnedFacts();
+  }
+
+  private prunePinnedFacts(): void {
+    if (
+      this.pinnedFactsById.size <= MAX_PINNED_FACTS &&
+      this.citedFactIds.size <= MAX_PINNED_FACTS * 2
+    ) {
+      return;
+    }
+    const activeCitedIds = new Set<string>();
+    for (const annotation of this.annotations) {
+      for (const factId of annotation.citedFactIds) {
+        activeCitedIds.add(factId);
+      }
+    }
+    if (this.citedFactIds.size > MAX_PINNED_FACTS * 2) {
+      for (const factId of this.citedFactIds) {
+        if (!activeCitedIds.has(factId) && !this.pinnedFactsById.has(factId)) {
+          this.citedFactIds.delete(factId);
+        }
+      }
+    }
+    if (this.pinnedFactsById.size > MAX_PINNED_FACTS) {
+      for (const [factId, fact] of this.pinnedFactsById) {
+        if (this.pinnedFactsById.size <= MAX_PINNED_FACTS) break;
+        if (
+          !activeCitedIds.has(factId) &&
+          fact.kind !== 'session_meta' &&
+          fact.kind !== 'user_prompt'
+        ) {
+          this.pinnedFactsById.delete(factId);
+          this.citedFactIds.delete(factId);
+        }
+      }
+      for (const factId of this.pinnedFactsById.keys()) {
+        if (this.pinnedFactsById.size <= MAX_PINNED_FACTS) break;
+        if (!activeCitedIds.has(factId)) {
+          this.pinnedFactsById.delete(factId);
+          this.citedFactIds.delete(factId);
+        }
+      }
+      for (const factId of this.pinnedFactsById.keys()) {
+        if (this.pinnedFactsById.size <= MAX_PINNED_FACTS) break;
+        this.pinnedFactsById.delete(factId);
+        this.citedFactIds.delete(factId);
       }
     }
   }

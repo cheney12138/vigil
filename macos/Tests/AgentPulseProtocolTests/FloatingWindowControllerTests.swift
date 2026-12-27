@@ -1317,6 +1317,18 @@ final class FloatingWindowControllerTests: XCTestCase {
         XCTAssertEqual(envelope.minY, 376, accuracy: 0.001)
         XCTAssertEqual(envelope.height, 244, accuracy: 0.001)
 
+        // 底边贴附 / 底边向上顶升后缩高：锁定底边 minY 并向上延续旧包络高度，避免切矮标签时顶栏下移甩出光标误收起
+        let bottomShrunkFrame = CGRect(x: 8, y: 2, width: 580, height: 250)
+        let bottomEnvelope = FloatingWindowPanelController.effectiveHoverPanelFrame(
+            actualFrame: bottomShrunkFrame,
+            resolvedExpandedHeight: 360,
+            anchorBottom: true
+        )
+        XCTAssertEqual(bottomEnvelope.minX, 8, accuracy: 0.001)
+        XCTAssertEqual(bottomEnvelope.minY, 2, accuracy: 0.001)
+        XCTAssertEqual(bottomEnvelope.maxY, 362, accuracy: 0.001)
+        XCTAssertEqual(bottomEnvelope.height, 360, accuracy: 0.001)
+
         // 无缩高宽限时直接返回真实窗口框
         XCTAssertEqual(
             FloatingWindowPanelController.effectiveHoverPanelFrame(
@@ -1325,6 +1337,88 @@ final class FloatingWindowControllerTests: XCTestCase {
             ),
             shrunkFrame
         )
+    }
+
+    func testCurtainContainerPlacementPinsSideAndBottomEdgesWithZeroOffset() {
+        // Right-edge side-strip expand (centered vertically): trailing + center, zero X/Y offset
+        let fullSize = CGSize(width: 580, height: 280)
+        let rightStrip = CGRect(x: 568, y: 96, width: 12, height: 88)
+        let expanded = CGRect(x: 0, y: 0, width: 580, height: 280)
+        let midSnap = FloatingWindowGeometry.curtainSnapshot(
+            barRect: rightStrip,
+            expandedRect: expanded,
+            progress: 0.35,
+            isCollapsing: false
+        )
+        let rightPlacement = FloatingWindowShellView.curtainContainerPlacement(
+            fullSize: fullSize,
+            barRect: rightStrip,
+            expandedRect: expanded,
+            snapFrame: midSnap.frame
+        )
+        XCTAssertEqual(rightPlacement.alignment, .trailing)
+        XCTAssertEqual(rightPlacement.offsetX, 0, accuracy: 0.001)
+        XCTAssertEqual(rightPlacement.offsetY, 0, accuracy: 0.001)
+
+        // Left-edge side-strip expand (near top): leading + top residual offset
+        let leftStripTop = CGRect(x: 0, y: 20, width: 12, height: 88)
+        let leftSnap = FloatingWindowGeometry.curtainSnapshot(
+            barRect: leftStripTop,
+            expandedRect: expanded,
+            progress: 0.5,
+            isCollapsing: false
+        )
+        let leftPlacement = FloatingWindowShellView.curtainContainerPlacement(
+            fullSize: fullSize,
+            barRect: leftStripTop,
+            expandedRect: expanded,
+            snapFrame: leftSnap.frame
+        )
+        XCTAssertEqual(leftPlacement.alignment, .topLeading)
+        XCTAssertEqual(leftPlacement.offsetX, 0, accuracy: 0.001)
+        XCTAssertEqual(leftPlacement.offsetY, 10, accuracy: 0.001)
+
+        // Bottom-left bar expand: bottomLeading, zero X/Y offset
+        let bottomBar = CGRect(x: 0, y: 246, width: 184, height: 34)
+        let bottomSnap = FloatingWindowGeometry.curtainSnapshot(
+            barRect: bottomBar,
+            expandedRect: expanded,
+            progress: 0.4,
+            isCollapsing: false
+        )
+        let bottomPlacement = FloatingWindowShellView.curtainContainerPlacement(
+            fullSize: fullSize,
+            barRect: bottomBar,
+            expandedRect: expanded,
+            snapFrame: bottomSnap.frame
+        )
+        XCTAssertEqual(bottomPlacement.alignment, .bottomLeading)
+        XCTAssertEqual(bottomPlacement.offsetX, 0, accuracy: 0.001)
+        XCTAssertEqual(bottomPlacement.offsetY, 0, accuracy: 0.001)
+
+        // Interruptible GPU height morph interpolation stays bottom-anchored across start/mid/end
+        let morphStart = CGRect(x: 8, y: 2, width: 580, height: 230)
+        let morphEnd = CGRect(x: 8, y: 2, width: 580, height: 360)
+        let midMorph = FloatingWindowPanelController.interpolatedMorphFrame(
+            from: morphStart,
+            to: morphEnd,
+            elapsed: 0.13,
+            duration: 0.26
+        )
+        XCTAssertEqual(midMorph.minY, 2, accuracy: 0.001)
+        XCTAssertGreaterThan(midMorph.height, 295)
+        XCTAssertLessThan(midMorph.height, 360)
+        let settledMorph = FloatingWindowPanelController.interpolatedMorphFrame(
+            from: morphStart,
+            to: morphEnd,
+            elapsed: 0.5,
+            duration: 0.26
+        )
+        XCTAssertEqual(settledMorph, morphEnd)
+    }
+
+    @MainActor
+    func testDeferredKeyReleaseRulesStandalone() {
 
         // 退出内联输入、动态高度缩放中或卷帘过渡中均须延后 orderOut/orderFrontRegardless 归还焦点
         XCTAssertTrue(
@@ -1363,13 +1457,16 @@ final class FloatingWindowControllerTests: XCTestCase {
         id: String,
         isRunning: Bool = true,
         agentTypes: [String] = ["claude"],
+        orchestratorAgentType: String? = nil,
         summary: String = "正在修改视图",
         currentStepLabel: String? = nil,
         liveProgressNote: String? = nil,
+        planSteps: [PlanStepItem]? = nil,
         workers: [WaveWorkerSummary] = [],
         fileConflicts: [FileConflictDetail]? = nil,
         activeGuardrail: GuardrailAlert? = nil,
-        externalTask: ExternalTaskContext? = nil
+        externalTask: ExternalTaskContext? = nil,
+        checklistAudit: ChecklistCompletionAudit? = nil
     ) -> WorkWave {
         WorkWave(
             id: id,
@@ -1379,7 +1476,7 @@ final class FloatingWindowControllerTests: XCTestCase {
             decisionNote: nil,
             userPrompt: "执行测试任务",
             agentTypes: agentTypes,
-            orchestratorAgentType: nil,
+            orchestratorAgentType: orchestratorAgentType,
             startedAt: 1_765_000_000_000,
             endedAt: isRunning ? nil : 1_765_000_010_000,
             isRunning: isRunning,
@@ -1408,7 +1505,7 @@ final class FloatingWindowControllerTests: XCTestCase {
             currentStepLabel: currentStepLabel,
             activeAlertBanner: nil,
             liveProgressNote: liveProgressNote,
-            planSteps: nil,
+            planSteps: planSteps,
             deliveryReceipt: nil,
             activeGuardrail: activeGuardrail,
             fileConflicts: fileConflicts,
@@ -1417,7 +1514,8 @@ final class FloatingWindowControllerTests: XCTestCase {
             historicalTrap: nil,
             stopAttribution: nil,
             externalTask: externalTask,
-            hasAiNarrative: false
+            hasAiNarrative: false,
+            checklistAudit: checklistAudit
         )
     }
 
@@ -1857,6 +1955,650 @@ final class FloatingWindowControllerTests: XCTestCase {
             )
             renderer.scale = 2.0
             XCTAssertNotNil(renderer.cgImage, "SilentBarView multi-agent ticker edge=\(edge) should render valid CGImage")
+        }
+    }
+
+    // MARK: - 120Hz Pixel Alignment & Drag Shadow Hygiene
+
+    func testPixelAlignedOriginAcrossDisplayScales() {
+        // 1x non-Retina
+        XCTAssertEqual(
+            WindowShadeDragRegionView.pixelAlignedOrigin(NSPoint(x: 100.3, y: 200.7), backingScaleFactor: 1),
+            NSPoint(x: 100, y: 201)
+        )
+        // 2x Retina
+        XCTAssertEqual(
+            WindowShadeDragRegionView.pixelAlignedOrigin(NSPoint(x: 100.3, y: 200.7), backingScaleFactor: 2),
+            NSPoint(x: 100.5, y: 200.5)
+        )
+        // 3x scale
+        let aligned3x = WindowShadeDragRegionView.pixelAlignedOrigin(NSPoint(x: 10.4, y: 20.8), backingScaleFactor: 3)
+        XCTAssertEqual(aligned3x.x, 10.0 + 1.0 / 3.0, accuracy: 0.0001)
+        XCTAssertEqual(aligned3x.y, 20.0 + 2.0 / 3.0, accuracy: 0.0001)
+        // Invalid scale falls back safely to 1x
+        XCTAssertEqual(
+            WindowShadeDragRegionView.pixelAlignedOrigin(NSPoint(x: 12.6, y: 8.2), backingScaleFactor: 0),
+            NSPoint(x: 13, y: 8)
+        )
+    }
+
+    @MainActor
+    func testDragLifecycleDisablesAndRestoresPanelShadow() {
+        let store = makeStore()
+        let controller = FloatingWindowPanelController(store: store, userDefaults: defaults)
+        XCTAssertTrue(controller.panelHasShadowForTesting)
+
+        controller.simulateDragLifecycleForTesting(started: true)
+        XCTAssertFalse(controller.panelHasShadowForTesting, "拖拽期间必须关闭动态 alpha shadow 防止 120Hz 拖影")
+
+        controller.simulateDragLifecycleForTesting(started: false)
+        XCTAssertTrue(controller.panelHasShadowForTesting, "拖拽结束后必须恢复原生窗口阴影")
+    }
+
+    // MARK: - SilentBarView Fraction & Optical Eye Semantics
+
+    func testSilentBarResolvedSingleTaskFraction() {
+        // nil workspace / no waves -> nil
+        XCTAssertNil(SilentBarView.resolvedSingleTaskFraction(for: nil))
+        XCTAssertNil(
+            SilentBarView.resolvedSingleTaskFraction(
+                for: WorkspaceSummary(id: "ws-empty", projectName: "empty", cwd: "/tmp/empty", isBusy: true)
+            )
+        )
+
+        // checklistAudit takes priority over planSteps
+        let auditItems = [
+            ChecklistLedgerItemDTO(itemId: "1", title: "step 1", rawStatus: "done", confirmation: "confirmed_done"),
+            ChecklistLedgerItemDTO(itemId: "2", title: "step 2", rawStatus: "in_progress"),
+            ChecklistLedgerItemDTO(itemId: "3", title: "step 3", rawStatus: "pending"),
+        ]
+        let audit = ChecklistCompletionAudit(
+            highWaterTotal: 3,
+            resolvedCount: 1,
+            unresolvedCount: 2,
+            isGateViolated: false,
+            items: auditItems,
+            summary: ""
+        )
+        let auditWave = makeTickerWave(
+            id: "w-audit",
+            planSteps: [
+                PlanStepItem(title: "p1", status: "done"),
+                PlanStepItem(title: "p2", status: "done"),
+            ],
+            checklistAudit: audit
+        )
+        let auditWs = WorkspaceSummary(
+            id: "ws-audit",
+            projectName: "audit-proj",
+            cwd: "/tmp/audit",
+            isBusy: true,
+            waves: [auditWave]
+        )
+        XCTAssertEqual(SilentBarView.resolvedSingleTaskFraction(for: auditWs), "1/3")
+
+        // Falls back to planSteps when checklistAudit is absent
+        let planWave = makeTickerWave(
+            id: "w-plan",
+            planSteps: [
+                PlanStepItem(title: "p1", status: "done"),
+                PlanStepItem(title: "p2", status: "in_progress"),
+                PlanStepItem(title: "p3", status: "done"),
+            ]
+        )
+        let planWs = WorkspaceSummary(
+            id: "ws-plan",
+            projectName: "plan-proj",
+            cwd: "/tmp/plan",
+            isBusy: true,
+            waves: [planWave]
+        )
+        XCTAssertEqual(SilentBarView.resolvedSingleTaskFraction(for: planWs), "2/3")
+
+        // No checklist and no planSteps -> nil
+        let bareWave = makeTickerWave(id: "w-bare")
+        let bareWs = WorkspaceSummary(
+            id: "ws-bare",
+            projectName: "bare-proj",
+            cwd: "/tmp/bare",
+            isBusy: true,
+            waves: [bareWave]
+        )
+        XCTAssertNil(SilentBarView.resolvedSingleTaskFraction(for: bareWs))
+    }
+
+    @MainActor
+    func testSilentBarEyeEmotionAndTickerAgentTypeResolution() {
+        func makeStatus(alerting: Bool = false, waiting: Bool = false, busy: Bool = false) -> CollapsedStatusSnapshot {
+            CollapsedStatusSnapshot(
+                pulseColor: .green,
+                dotMotionStyle: .calmBreath,
+                activeWorkspace: nil,
+                workerCount: 1,
+                isAlerting: alerting,
+                isWaitingUser: waiting,
+                isWatching: false,
+                isBusy: busy,
+                hasActiveFileConflict: false,
+                statusSummaryText: ""
+            )
+        }
+
+        XCTAssertEqual(SilentBarView.resolvedEyeEmotion(showsApprovalPill: true, status: makeStatus(alerting: true), isHovered: false), .waiting)
+        XCTAssertEqual(SilentBarView.resolvedEyeEmotion(showsApprovalPill: false, status: makeStatus(waiting: true), isHovered: false), .waiting)
+        XCTAssertEqual(SilentBarView.resolvedEyeEmotion(showsApprovalPill: false, status: makeStatus(alerting: true), isHovered: false), .alert)
+        XCTAssertEqual(SilentBarView.resolvedEyeEmotion(showsApprovalPill: false, status: makeStatus(busy: true), isHovered: false), .working)
+        XCTAssertEqual(SilentBarView.resolvedEyeEmotion(showsApprovalPill: false, status: makeStatus(), isHovered: true), .happy)
+        XCTAssertEqual(SilentBarView.resolvedEyeEmotion(showsApprovalPill: false, status: makeStatus(), isHovered: false), .idle)
+
+        let store = makeStore()
+        store.isConnected = true
+        let ws1 = WorkspaceSummary(
+            id: "ws-claude",
+            projectName: "alpha",
+            cwd: "/tmp/alpha",
+            agentTypes: ["codex"],
+            isBusy: true,
+            waves: [makeTickerWave(id: "w-c", agentTypes: ["gemini"], orchestratorAgentType: "claude")]
+        )
+        let ws2 = WorkspaceSummary(
+            id: "ws-wait",
+            projectName: "beta",
+            cwd: "/tmp/beta",
+            agentTypes: ["codex"],
+            isBusy: true,
+            waves: [
+                makeTickerWave(
+                    id: "w-w",
+                    agentTypes: ["codex"],
+                    workers: [makeTickerWorker(sessionId: "sw", agentType: "codex", roleTitle: "审批", liveState: .waitingUser)]
+                )
+            ]
+        )
+        store.workspaces = [ws1, ws2]
+        let items = SilentBarTickerBuilder.items(for: store)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertEqual(items[0].agentType, "codex")
+        XCTAssertEqual(items[0].emotion, .waiting)
+        XCTAssertEqual(items[1].agentType, "claude")
+        XCTAssertEqual(items[1].emotion, .working)
+    }
+
+    @MainActor
+    func testSilentBarSingleTaskFractionWithEyesOffscreenRendering() {
+        let store = makeStore()
+        store.isConnected = true
+        store.isFloatingWindowShaded = true
+        store.isExpanded = false
+        store.visualExpanded = false
+        store.workspaces = [
+            WorkspaceSummary(
+                id: "ws-fraction",
+                projectName: "agentBuild",
+                cwd: "/tmp/agentBuild",
+                agentTypes: ["claude"],
+                isBusy: true,
+                waves: [
+                    makeTickerWave(
+                        id: "w-frac",
+                        agentTypes: ["claude"],
+                        orchestratorAgentType: "claude",
+                        checklistAudit: ChecklistCompletionAudit(
+                            highWaterTotal: 3,
+                            resolvedCount: 1,
+                            unresolvedCount: 2,
+                            isGateViolated: false,
+                            items: [
+                                ChecklistLedgerItemDTO(itemId: "1", title: "a", rawStatus: "done", confirmation: "confirmed_done"),
+                                ChecklistLedgerItemDTO(itemId: "2", title: "b", rawStatus: "in_progress"),
+                                ChecklistLedgerItemDTO(itemId: "3", title: "c", rawStatus: "pending"),
+                            ],
+                            summary: ""
+                        )
+                    )
+                ]
+            ),
+        ]
+
+        let barView = SilentBarView(
+            store: store,
+            onExpand: {},
+            onDragEnded: {},
+            isActiveSurface: true,
+            isDragging: false
+        )
+        let host = NSHostingView(rootView: barView)
+        host.frame = NSRect(
+            x: 0,
+            y: 0,
+            width: FloatingWindowGeometry.silentBarWidth,
+            height: FloatingWindowGeometry.silentBarHeight
+        )
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.fittingSize.height, FloatingWindowGeometry.silentBarHeight)
+
+        let renderer = ImageRenderer(content: barView.environment(\.colorScheme, .dark))
+        renderer.scale = 2.0
+        XCTAssertNotNil(renderer.cgImage, "SilentBarView 单任务眼眸 + 分数进度态应能离屏渲染出有效 CGImage")
+
+        let draggingRenderer = ImageRenderer(
+            content: SilentBarView(
+                store: store,
+                onExpand: {},
+                onDragEnded: {},
+                isActiveSurface: true,
+                isDragging: true
+            )
+            .environment(\.colorScheme, .dark)
+        )
+        draggingRenderer.scale = 2.0
+        XCTAssertNotNil(draggingRenderer.cgImage, "SilentBarView 拖拽冻结态应能离屏渲染出有效 CGImage")
+    }
+
+    // MARK: - Drag-Collapse & Hover-Expand Separation
+
+    func testDragCollapsedBarFrameCentersAndClampsWithinDockableBounds() {
+        let bounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let expectedSize = CGSize(
+            width: FloatingWindowGeometry.silentBarWidth,
+            height: FloatingWindowGeometry.silentBarHeight
+        )
+
+        // 1. Center of screen: centered cleanly under cursor
+        let centerCursor = CGPoint(x: 720, y: 450)
+        let centerFrame = FloatingWindowGeometry.dragCollapsedBarFrame(around: centerCursor, in: bounds)
+        XCTAssertEqual(centerFrame.size, expectedSize)
+        XCTAssertEqual(centerFrame.midX, centerCursor.x, accuracy: 0.001)
+        XCTAssertEqual(centerFrame.midY, centerCursor.y, accuracy: 0.001)
+        XCTAssertTrue(centerFrame.contains(centerCursor))
+
+        // 2. Near top edge
+        let topCursor = CGPoint(x: 700, y: 896)
+        let topFrame = FloatingWindowGeometry.dragCollapsedBarFrame(around: topCursor, in: bounds)
+        XCTAssertEqual(topFrame.size, expectedSize)
+        XCTAssertEqual(topFrame.maxY, bounds.maxY, accuracy: 0.001)
+        XCTAssertTrue(topFrame.contains(topCursor))
+
+        // 3. Near left edge (e.g. grabbing 12×88 side strip)
+        let leftCursor = CGPoint(x: 4, y: 500)
+        let leftFrame = FloatingWindowGeometry.dragCollapsedBarFrame(around: leftCursor, in: bounds)
+        XCTAssertEqual(leftFrame.size, expectedSize)
+        XCTAssertEqual(leftFrame.minX, bounds.minX, accuracy: 0.001)
+        XCTAssertTrue(leftFrame.contains(leftCursor))
+
+        // 4. Near right edge (e.g. grabbing 12×88 side strip)
+        let rightCursor = CGPoint(x: 1436, y: 300)
+        let rightFrame = FloatingWindowGeometry.dragCollapsedBarFrame(around: rightCursor, in: bounds)
+        XCTAssertEqual(rightFrame.size, expectedSize)
+        XCTAssertEqual(rightFrame.maxX, bounds.maxX, accuracy: 0.001)
+        XCTAssertTrue(rightFrame.contains(rightCursor))
+
+        // 5. Near bottom edge
+        let bottomCursor = CGPoint(x: 400, y: 4)
+        let bottomFrame = FloatingWindowGeometry.dragCollapsedBarFrame(around: bottomCursor, in: bounds)
+        XCTAssertEqual(bottomFrame.size, expectedSize)
+        XCTAssertEqual(bottomFrame.minY, bounds.minY, accuracy: 0.001)
+        XCTAssertTrue(bottomFrame.contains(bottomCursor))
+    }
+
+    @MainActor
+    func testShouldCollapseOnDragStartRules() {
+        // Expanded -> collapse
+        XCTAssertTrue(
+            FloatingWindowPanelController.shouldCollapseOnDragStart(
+                isShaded: false,
+                isTransitioning: false,
+                hasMandatoryPendingInteraction: false,
+                isInlineInputActive: false
+            )
+        )
+        // Mid-transition (even if target is shaded) -> collapse immediately
+        XCTAssertTrue(
+            FloatingWindowPanelController.shouldCollapseOnDragStart(
+                isShaded: true,
+                isTransitioning: true,
+                hasMandatoryPendingInteraction: false,
+                isInlineInputActive: false
+            )
+        )
+        // Already shaded and settled -> do not re-collapse
+        XCTAssertFalse(
+            FloatingWindowPanelController.shouldCollapseOnDragStart(
+                isShaded: true,
+                isTransitioning: false,
+                hasMandatoryPendingInteraction: false,
+                isInlineInputActive: false
+            )
+        )
+        // Mandatory pending interaction -> stay open
+        XCTAssertFalse(
+            FloatingWindowPanelController.shouldCollapseOnDragStart(
+                isShaded: false,
+                isTransitioning: false,
+                hasMandatoryPendingInteraction: true,
+                isInlineInputActive: false
+            )
+        )
+        // Inline input active -> stay open
+        XCTAssertFalse(
+            FloatingWindowPanelController.shouldCollapseOnDragStart(
+                isShaded: false,
+                isTransitioning: true,
+                hasMandatoryPendingInteraction: false,
+                isInlineInputActive: true
+            )
+        )
+    }
+
+    @MainActor
+    func testPostDragHoverSuppressionHelpers() {
+        XCTAssertTrue(
+            FloatingWindowPanelController.shouldSuppressHoverExpandAfterDrag(
+                isShaded: true,
+                expandGesture: .hover
+            )
+        )
+        XCTAssertFalse(
+            FloatingWindowPanelController.shouldSuppressHoverExpandAfterDrag(
+                isShaded: false,
+                expandGesture: .hover
+            )
+        )
+        XCTAssertFalse(
+            FloatingWindowPanelController.shouldSuppressHoverExpandAfterDrag(
+                isShaded: true,
+                expandGesture: .doubleClick
+            )
+        )
+        XCTAssertFalse(
+            FloatingWindowPanelController.shouldSuppressHoverExpandAfterDrag(
+                isShaded: true,
+                expandGesture: .singleClick
+            )
+        )
+
+        XCTAssertFalse(
+            FloatingWindowPanelController.shouldClearHoverSuppressOnExit(now: 100.0, cooldownUntil: 100.24)
+        )
+        XCTAssertTrue(
+            FloatingWindowPanelController.shouldClearHoverSuppressOnExit(now: 100.24, cooldownUntil: 100.24)
+        )
+        XCTAssertTrue(
+            FloatingWindowPanelController.shouldClearHoverSuppressOnExit(now: 101.0, cooldownUntil: 100.24)
+        )
+    }
+
+    @MainActor
+    func testDragCollapseLifecycleAndApprovalPreservation() {
+        let store = makeStore()
+        store.floatingBarExpandGesture = .hover
+        store.isFloatingWindowShaded = false
+        store.isExpanded = true
+        store.visualExpanded = true
+        store.pendingInteractions = []
+
+        let controller = FloatingWindowPanelController(store: store, userDefaults: defaults)
+        let targetScreen = NSScreen.main ?? NSScreen.screens.first
+        let dockBounds = targetScreen.map(FloatingWindowGeometry.dockableBounds(for:))
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let expandedFrame = CGRect(
+            x: dockBounds.midX - FloatingWindowGeometry.expandedWidth * 0.5,
+            y: dockBounds.midY - 180,
+            width: FloatingWindowGeometry.expandedWidth,
+            height: 360
+        )
+        controller.setPanelFrameForTesting(expandedFrame)
+
+        let grabPoint = CGPoint(x: expandedFrame.minX + 60, y: expandedFrame.maxY - 18)
+        controller.simulateDragPressForTesting()
+        controller.simulateDragLifecycleForTesting(started: true, cursorLocation: grabPoint)
+
+        XCTAssertTrue(controller.isShadedForTesting)
+        XCTAssertEqual(
+            controller.panelFrameForTesting.size,
+            CGSize(
+                width: FloatingWindowGeometry.silentBarWidth,
+                height: FloatingWindowGeometry.silentBarHeight
+            )
+        )
+        XCTAssertTrue(
+            controller.panelFrameForTesting.contains(grabPoint),
+            "起拖收起后的静默长条必须包裹当前光标位置，防止脱手"
+        )
+        XCTAssertFalse(controller.panelHasShadowForTesting)
+
+        controller.simulateDragLifecycleForTesting(started: false)
+        XCTAssertTrue(controller.isShadedForTesting)
+        XCTAssertTrue(
+            controller.suppressHoverExpandUntilExitForTesting,
+            "hover 模式下拖拽结束且处于收起态必须抑制立即重展开"
+        )
+        XCTAssertTrue(controller.panelHasShadowForTesting)
+
+        // Active mandatory pending approval must keep expanded card open while dragging aside
+        let approvalStore = makeStore()
+        approvalStore.floatingBarExpandGesture = .hover
+        approvalStore.isFloatingWindowShaded = false
+        approvalStore.isExpanded = true
+        approvalStore.visualExpanded = true
+        approvalStore.pendingInteractions = [makePendingApproval(id: "req-drag-keep")]
+
+        let approvalController = FloatingWindowPanelController(store: approvalStore, userDefaults: defaults)
+        approvalController.setPanelFrameForTesting(expandedFrame)
+        approvalController.simulateDragLifecycleForTesting(started: true, cursorLocation: grabPoint)
+        XCTAssertFalse(
+            approvalController.isShadedForTesting,
+            "存在待处理审批时起拖不得收起抽屉，方便用户将其移开查看后方代码"
+        )
+        approvalController.simulateDragLifecycleForTesting(started: false)
+        XCTAssertFalse(approvalController.isShadedForTesting)
+    }
+
+    // MARK: - Option C: Bottom-Anchored Session Height Ratchet
+
+    @MainActor
+    func testBottomAnchoredSessionHeightRatchetHoldsFloorOnShrinkAndResetsOnCollapse() {
+        // 1. Bottom-anchored: grows 220 -> 420, holds 420 on 420 -> 210, grows 420 -> 480
+        let step1 = FloatingWindowPanelController.effectiveExpandedHeightForSession(
+            desiredHeight: 220,
+            sessionHeightFloor: nil,
+            isBottomAnchored: true
+        )
+        XCTAssertEqual(step1.resolvedHeight, 220, accuracy: 0.001)
+        XCTAssertEqual(step1.nextSessionFloor ?? -1, 220, accuracy: 0.001)
+
+        let step2 = FloatingWindowPanelController.effectiveExpandedHeightForSession(
+            desiredHeight: 420,
+            sessionHeightFloor: step1.nextSessionFloor,
+            isBottomAnchored: true
+        )
+        XCTAssertEqual(step2.resolvedHeight, 420, accuracy: 0.001)
+        XCTAssertEqual(step2.nextSessionFloor ?? -1, 420, accuracy: 0.001)
+
+        let step3 = FloatingWindowPanelController.effectiveExpandedHeightForSession(
+            desiredHeight: 210,
+            sessionHeightFloor: step2.nextSessionFloor,
+            isBottomAnchored: true
+        )
+        XCTAssertEqual(step3.resolvedHeight, 420, accuracy: 0.001)
+        XCTAssertEqual(step3.nextSessionFloor ?? -1, 420, accuracy: 0.001)
+
+        let step4 = FloatingWindowPanelController.effectiveExpandedHeightForSession(
+            desiredHeight: 480,
+            sessionHeightFloor: step3.nextSessionFloor,
+            isBottomAnchored: true
+        )
+        XCTAssertEqual(step4.resolvedHeight, 480, accuracy: 0.001)
+        XCTAssertEqual(step4.nextSessionFloor ?? -1, 480, accuracy: 0.001)
+
+        // 2. Non-bottom-anchored (free-floating or top-anchored): shrinks immediately and clears floor
+        let freeGrow = FloatingWindowPanelController.effectiveExpandedHeightForSession(
+            desiredHeight: 420,
+            sessionHeightFloor: nil,
+            isBottomAnchored: false
+        )
+        XCTAssertEqual(freeGrow.resolvedHeight, 420, accuracy: 0.001)
+        XCTAssertNil(freeGrow.nextSessionFloor)
+
+        let freeShrink = FloatingWindowPanelController.effectiveExpandedHeightForSession(
+            desiredHeight: 210,
+            sessionHeightFloor: 420,
+            isBottomAnchored: false
+        )
+        XCTAssertEqual(freeShrink.resolvedHeight, 210, accuracy: 0.001)
+        XCTAssertNil(freeShrink.nextSessionFloor)
+
+        // 3. Clamp below minExpandedHeight
+        let clampedMin = FloatingWindowPanelController.effectiveExpandedHeightForSession(
+            desiredHeight: 40,
+            sessionHeightFloor: nil,
+            isBottomAnchored: true
+        )
+        XCTAssertEqual(clampedMin.resolvedHeight, FloatingWindowGeometry.minExpandedHeight, accuracy: 0.001)
+        XCTAssertEqual(clampedMin.nextSessionFloor ?? -1, FloatingWindowGeometry.minExpandedHeight, accuracy: 0.001)
+
+        // 4. Controller lifecycle: bottom-docked expand latches floor, collapse and drag clear floor
+        let store = makeStore()
+        store.isFloatingWindowShaded = true
+        store.isExpanded = false
+        store.visualExpanded = false
+        let controller = FloatingWindowPanelController(store: store, userDefaults: defaults)
+        controller.setDockedEdgeForTesting(.bottom)
+        XCTAssertNil(controller.expandedSessionHeightFloorForTesting)
+
+        controller.setShaded(false, animated: false)
+        XCTAssertNotNil(controller.expandedSessionHeightFloorForTesting)
+
+        controller.setShaded(true, animated: false)
+        XCTAssertNil(controller.expandedSessionHeightFloorForTesting)
+
+        controller.setShaded(false, animated: false)
+        XCTAssertNotNil(controller.expandedSessionHeightFloorForTesting)
+        controller.simulateDragLifecycleForTesting(started: true, cursorLocation: CGPoint(x: 400, y: 120))
+        XCTAssertNil(controller.expandedSessionHeightFloorForTesting)
+        controller.simulateDragLifecycleForTesting(started: false)
+
+        // Top-anchored expand leaves floor nil
+        controller.setDockedEdgeForTesting(.top)
+        controller.setShaded(false, animated: false)
+        XCTAssertNil(controller.expandedSessionHeightFloorForTesting)
+    }
+
+    // MARK: - Smooth GPU Drag-Collapse Geometry
+
+    @MainActor
+    func testDragCollapsePlanAndLogicalOriginConversionPreserveZeroJumpGeometry() {
+        let dockBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let expandedFrame = CGRect(x: 120, y: 200, width: FloatingWindowGeometry.expandedWidth, height: 360)
+
+        // Case A: grab near top-left outside edge so barFrame.minX < expandedFrame.minX and barFrame.maxY > expandedFrame.maxY
+        let cases: [(String, CGPoint)] = [
+            ("left-top-overhang", CGPoint(x: 130, y: 562)),
+            ("right-corner", CGPoint(x: expandedFrame.maxX - 10, y: expandedFrame.maxY - 10)),
+            ("center-header", CGPoint(x: expandedFrame.midX, y: expandedFrame.maxY - 16)),
+        ]
+
+        for (label, cursor) in cases {
+            let plan = FloatingWindowPanelController.dragCollapsePlan(
+                expandedFrame: expandedFrame,
+                cursorLocation: cursor,
+                dockBounds: dockBounds
+            )
+            XCTAssertTrue(plan.canvasFrame.contains(expandedFrame), "\(label): canvas must contain expandedFrame")
+            XCTAssertTrue(plan.canvasFrame.contains(plan.barFrame), "\(label): canvas must contain barFrame")
+
+            // Curtain snapshot at p=1 (expanded) and p=0 (bar) must match screen coordinates pixel-for-pixel
+            let snapExpanded = FloatingWindowGeometry.curtainSnapshot(
+                barRect: plan.curtainBarLocalRect,
+                expandedRect: plan.curtainExpandedLocalRect,
+                progress: 1,
+                isCollapsing: true
+            ).frame
+            let screenExpanded = CGRect(
+                x: plan.canvasFrame.minX + snapExpanded.minX,
+                y: plan.canvasFrame.maxY - snapExpanded.maxY,
+                width: snapExpanded.width,
+                height: snapExpanded.height
+            )
+            XCTAssertEqual(screenExpanded.minX, expandedFrame.minX, accuracy: 0.001, label)
+            XCTAssertEqual(screenExpanded.minY, expandedFrame.minY, accuracy: 0.001, label)
+            XCTAssertEqual(screenExpanded.width, expandedFrame.width, accuracy: 0.001, label)
+            XCTAssertEqual(screenExpanded.height, expandedFrame.height, accuracy: 0.001, label)
+
+            let snapBar = FloatingWindowGeometry.curtainSnapshot(
+                barRect: plan.curtainBarLocalRect,
+                expandedRect: plan.curtainExpandedLocalRect,
+                progress: 0,
+                isCollapsing: true
+            ).frame
+            let screenBar = CGRect(
+                x: plan.canvasFrame.minX + snapBar.minX,
+                y: plan.canvasFrame.maxY - snapBar.maxY,
+                width: snapBar.width,
+                height: snapBar.height
+            )
+            XCTAssertEqual(screenBar.minX, plan.barFrame.minX, accuracy: 0.001, label)
+            XCTAssertEqual(screenBar.minY, plan.barFrame.minY, accuracy: 0.001, label)
+            XCTAssertEqual(screenBar.width, plan.barFrame.width, accuracy: 0.001, label)
+            XCTAssertEqual(screenBar.height, plan.barFrame.height, accuracy: 0.001, label)
+
+            // Logical origin round-trip and zero-jump mid-drag settle verification
+            let startLogical = WindowShadeDragRegionView.logicalOrigin(
+                forWindowOrigin: plan.canvasFrame.origin,
+                logicalRectInWindow: plan.logicalBarRectInWindow
+            )
+            XCTAssertEqual(startLogical.x, plan.barFrame.minX, accuracy: 0.001, label)
+            XCTAssertEqual(startLogical.y, plan.barFrame.minY, accuracy: 0.001, label)
+
+            let roundTrippedWindowOrigin = WindowShadeDragRegionView.windowOrigin(
+                forLogicalOrigin: startLogical,
+                logicalRectInWindow: plan.logicalBarRectInWindow
+            )
+            XCTAssertEqual(roundTrippedWindowOrigin.x, plan.canvasFrame.minX, accuracy: 0.001, label)
+            XCTAssertEqual(roundTrippedWindowOrigin.y, plan.canvasFrame.minY, accuracy: 0.001, label)
+
+            // Simulate dragging by (+45, -80) during collapse, settling mid-drag, then dragging by (+46, -81)
+            let movedLogicalMid = NSPoint(x: startLogical.x + 45, y: startLogical.y - 80)
+            let canvasDuringDrag = CGRect(
+                origin: WindowShadeDragRegionView.windowOrigin(
+                    forLogicalOrigin: movedLogicalMid,
+                    logicalRectInWindow: plan.logicalBarRectInWindow
+                ),
+                size: plan.canvasFrame.size
+            )
+            let settledBarFrame = FloatingWindowPanelController.liveBarFrame(
+                panelFrame: canvasDuringDrag,
+                logicalBarRectInWindow: plan.logicalBarRectInWindow
+            )
+            XCTAssertEqual(settledBarFrame.origin.x, movedLogicalMid.x, accuracy: 0.001, label)
+            XCTAssertEqual(settledBarFrame.origin.y, movedLogicalMid.y, accuracy: 0.001, label)
+            XCTAssertEqual(settledBarFrame.size, plan.barFrame.size, label)
+
+            // After settle clears logicalBarRectInWindow to nil, next tick uses zero-offset rect
+            let postSettleRect = CGRect(origin: .zero, size: settledBarFrame.size)
+            let nextLogical = NSPoint(x: startLogical.x + 46, y: startLogical.y - 81)
+            let nextWindowOrigin = WindowShadeDragRegionView.windowOrigin(
+                forLogicalOrigin: nextLogical,
+                logicalRectInWindow: postSettleRect
+            )
+            XCTAssertEqual(nextWindowOrigin.x - settledBarFrame.minX, 1.0, accuracy: 0.001, label)
+            XCTAssertEqual(nextWindowOrigin.y - settledBarFrame.minY, -1.0, accuracy: 0.001, label)
+
+            // Early drop targetCanvasFrame keeps liveBarFrame identical to persistedFrame
+            let persistedFrame = CGRect(x: 900, y: 320, width: plan.barFrame.width, height: plan.barFrame.height)
+            let targetCanvas = FloatingWindowPanelController.targetCanvasFrame(
+                forBarFrame: persistedFrame,
+                canvasSize: plan.canvasFrame.size,
+                logicalBarRectInWindow: plan.logicalBarRectInWindow
+            )
+            let alignedLiveBar = FloatingWindowPanelController.liveBarFrame(
+                panelFrame: targetCanvas,
+                logicalBarRectInWindow: plan.logicalBarRectInWindow
+            )
+            XCTAssertEqual(alignedLiveBar.minX, persistedFrame.minX, accuracy: 0.001, label)
+            XCTAssertEqual(alignedLiveBar.minY, persistedFrame.minY, accuracy: 0.001, label)
+            XCTAssertEqual(alignedLiveBar.width, persistedFrame.width, accuracy: 0.001, label)
+            XCTAssertEqual(alignedLiveBar.height, persistedFrame.height, accuracy: 0.001, label)
         }
     }
 }

@@ -565,4 +565,130 @@ final class OpticalEyesTests: XCTestCase {
             .alert
         )
     }
+
+    // MARK: - 10. Metal 路径零 SwiftUI TimelineView 守卫
+
+    func testOpticalEyesViewMetalBranchHasNoTimelineView() throws {
+        let viewURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AgentPulseProtocolTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/OpticalEyes/OpticalEyesView.swift")
+
+        let source = try String(contentsOf: viewURL, encoding: .utf8)
+        let marker = "if OpticalEyesMetalPipeline.shared.isReady {"
+        let startRange = try XCTUnwrap(source.range(of: marker), "未找到 Metal 管线条件分支")
+        let branchSuffix = String(source[startRange.lowerBound...])
+        let elseRange = try XCTUnwrap(branchSuffix.range(of: "} else {"), "未找到 Metal/Fallback 分支边界")
+        let metalBranch = String(branchSuffix[..<elseRange.lowerBound])
+
+        XCTAssertFalse(
+            metalBranch.contains("TimelineView"),
+            "Metal 路径严禁挂载 SwiftUI TimelineView"
+        )
+        XCTAssertFalse(
+            metalBranch.contains("Task.sleep"),
+            "Metal 路径严禁运行 Task.sleep 轮询"
+        )
+
+        // OpticalEyesView 宿主自身也不得持有 @State 逐帧可变状态
+        let structMarker = "public struct OpticalEyesView: View {"
+        let structRange = try XCTUnwrap(source.range(of: structMarker), "未找到 OpticalEyesView 定义")
+        let structSuffix = String(source[structRange.lowerBound...])
+        let fallbackMarker = "private struct OpticalEyesFallbackView: View {"
+        let fallbackRange = try XCTUnwrap(structSuffix.range(of: fallbackMarker), "未找到 OpticalEyesFallbackView 隔离定义")
+        let hostStructSource = String(structSuffix[..<fallbackRange.lowerBound])
+
+        XCTAssertFalse(
+            hostStructSource.contains("@State"),
+            "OpticalEyesView 主宿主不得持有 @State（避免逐帧触发 SwiftUI body/layout）"
+        )
+        XCTAssertFalse(
+            hostStructSource.contains("TimelineView"),
+            "OpticalEyesView 主宿主不得包含 TimelineView"
+        )
+        XCTAssertFalse(
+            hostStructSource.contains("Task.sleep"),
+            "OpticalEyesView 主宿主不得包含 Task.sleep"
+        )
+    }
+
+    // MARK: - 11. OpticalEyesMetalNSView CADisplayLink 0 Hz 静止停表、限速范围与离窗释放验证
+
+    @MainActor
+    func testMetalNSViewDisplayLinkSettlesToZeroHzAndInvalidatesOnDetach() throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 80),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let view = OpticalEyesMetalNSView(frame: NSRect(x: 0, y: 0, width: 52, height: 32))
+        window.contentView?.addSubview(view)
+        defer { view.removeFromSuperview() }
+
+        func makeConfig(
+            emotion: OpticalEyeEmotion,
+            engine: OpticalEyeRenderEngine = .scanline,
+            isVisible: Bool = true,
+            drawerVisible: Bool = true,
+            reduceMotion: Bool = false,
+            pointerActive: Bool = false
+        ) -> OpticalEyesRenderConfig {
+            OpticalEyesRenderConfig(
+                specimen: .claudeCode,
+                emotion: emotion,
+                engine: engine,
+                width: 52,
+                height: 32,
+                displayScale: 2.0,
+                isVisible: isVisible,
+                drawerVisible: drawerVisible,
+                reduceMotion: reduceMotion,
+                gazeEnabled: true,
+                pointerActive: pointerActive,
+                blinkPhaseOffset: 10.0
+            )
+        }
+
+        // 1) 静态情绪全部保持 0 Hz（displayLink == nil）
+        for quietEmotion in [OpticalEyeEmotion.idle, .verified, .sleep, .suspicious, .happy] {
+            let quietView = OpticalEyesMetalNSView(frame: NSRect(x: 0, y: 0, width: 52, height: 32))
+            window.contentView?.addSubview(quietView)
+            quietView.apply(config: makeConfig(emotion: quietEmotion), gazeTracker: nil)
+            XCTAssertFalse(
+                quietView.isDisplayLinkActive,
+                "\(quietEmotion.code) 静止初始态必须保持 displayLink == nil (0 Hz)"
+            )
+            XCTAssertNotNil(quietView.currentUniformsForSnapshot, "首帧 Uniforms 必须同步就绪")
+            quietView.removeFromSuperview()
+        }
+
+        // 2) 运行态 .working 激活 CADisplayLink 并匹配双引擎目标帧率
+        view.apply(config: makeConfig(emotion: .working, engine: .scanline), gazeTracker: nil)
+        XCTAssertTrue(view.isDisplayLinkActive, ".working 可见态应启动 CADisplayLink")
+        XCTAssertEqual(try XCTUnwrap(view.currentCadenceInterval), 1.0 / 30.0, accuracy: 0.0001)
+
+        view.apply(config: makeConfig(emotion: .working, engine: .dotMatrix), gazeTracker: nil)
+        XCTAssertTrue(view.isDisplayLinkActive)
+        XCTAssertEqual(try XCTUnwrap(view.currentCadenceInterval), 1.0 / 12.0, accuracy: 0.0001)
+
+        // 3) 隐藏 / 抽屉收起 / Reduce Motion 立即停表回 0 Hz
+        view.apply(config: makeConfig(emotion: .working, isVisible: false), gazeTracker: nil)
+        XCTAssertFalse(view.isDisplayLinkActive, "isVisible=false 必须立即停止 CADisplayLink")
+
+        view.apply(config: makeConfig(emotion: .working, isVisible: true, drawerVisible: true), gazeTracker: nil)
+        XCTAssertTrue(view.isDisplayLinkActive)
+        view.apply(config: makeConfig(emotion: .working, isVisible: true, drawerVisible: false), gazeTracker: nil)
+        XCTAssertFalse(view.isDisplayLinkActive, "drawerVisible=false 必须立即停止 CADisplayLink")
+
+        view.apply(config: makeConfig(emotion: .working, isVisible: true, drawerVisible: true, reduceMotion: true), gazeTracker: nil)
+        XCTAssertFalse(view.isDisplayLinkActive, "reduceMotion=true 必须立即停止 CADisplayLink")
+
+        // 4) 脱离窗口时（viewWillMove(toWindow: nil)）强制失效 CADisplayLink 防泄漏
+        view.apply(config: makeConfig(emotion: .working, isVisible: true, drawerVisible: true, reduceMotion: false), gazeTracker: nil)
+        XCTAssertTrue(view.isDisplayLinkActive)
+        view.viewWillMove(toWindow: nil)
+        XCTAssertFalse(view.isDisplayLinkActive, "viewWillMove(toWindow: nil) 必须失效并清理 CADisplayLink")
+    }
 }

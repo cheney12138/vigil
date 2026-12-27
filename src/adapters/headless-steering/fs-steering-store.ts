@@ -25,6 +25,10 @@ import {
 import type { ImmuneRuleExecutionMode, ImmuneRuleModeMap } from '../../domain/types.js';
 import { isMulticaHeadlessEnv, isMulticaHeadlessWorkdir } from '../multica/provider.js';
 
+export type SteeringAutonomyModeValue = 'observe' | 'assist' | 'autopilot';
+
+export const DEFAULT_STEERING_AUTONOMY_MODE: SteeringAutonomyModeValue = 'assist';
+
 export const DEFAULT_IMMUNE_RULE_MODES: ImmuneRuleModeMap = Object.freeze({
   shadow_loop_breaker: 'soft_block',
   shadow_unverified_stop: 'shadow',
@@ -413,45 +417,116 @@ function normalizeLoopBreakerExecutionMode(
   return resolveDefaultLoopBreakerMode(preventRunawayCommandEnabled);
 }
 
+function normalizeSteeringAutonomyMode(value: unknown): SteeringAutonomyModeValue {
+  if (value === 'observe' || value === 'assist' || value === 'autopilot') {
+    return value;
+  }
+  return DEFAULT_STEERING_AUTONOMY_MODE;
+}
+
+function resolveBaselineImmuneRuleModes(
+  autonomyMode: SteeringAutonomyModeValue,
+  preventRunawayCommandEnabled?: unknown,
+): ImmuneRuleModeMap & { readonly shadow_code_redline_stop?: ImmuneRuleExecutionMode } {
+  if (autonomyMode === 'observe') {
+    return {
+      shadow_loop_breaker: 'shadow',
+      shadow_unverified_stop: 'shadow',
+      shadow_evidence_tamper: 'shadow',
+      shadow_checklist_incomplete: 'shadow',
+      shadow_code_redline_stop: 'shadow',
+    };
+  }
+  if (autonomyMode === 'autopilot') {
+    return {
+      shadow_loop_breaker: 'soft_block',
+      shadow_unverified_stop: 'soft_block',
+      shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'soft_block',
+      shadow_code_redline_stop: 'soft_block',
+    };
+  }
+  return {
+    ...DEFAULT_IMMUNE_RULE_MODES,
+    shadow_loop_breaker: resolveDefaultLoopBreakerMode(preventRunawayCommandEnabled),
+  };
+}
+
 function normalizeImmuneRuleModes(
   raw: unknown,
   preventRunawayCommandEnabled?: unknown,
-): ImmuneRuleModeMap {
+  autonomyMode: SteeringAutonomyModeValue = DEFAULT_STEERING_AUTONOMY_MODE,
+): ImmuneRuleModeMap & { readonly shadow_code_redline_stop?: ImmuneRuleExecutionMode } {
+  const baseline = resolveBaselineImmuneRuleModes(autonomyMode, preventRunawayCommandEnabled);
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    return {
-      ...DEFAULT_IMMUNE_RULE_MODES,
-      shadow_loop_breaker: resolveDefaultLoopBreakerMode(preventRunawayCommandEnabled),
-    };
+    return baseline;
   }
   const obj = raw as Record<string, unknown>;
+  const explicitCodeRedline = obj['shadow_code_redline_stop'];
+  const codeRedlineMode =
+    explicitCodeRedline === 'soft_block' || explicitCodeRedline === 'shadow'
+      ? explicitCodeRedline
+      : baseline.shadow_code_redline_stop;
+  const loopExplicit = obj['shadow_loop_breaker'];
+  const loopMode =
+    autonomyMode === 'assist'
+      ? normalizeLoopBreakerExecutionMode(loopExplicit, preventRunawayCommandEnabled)
+      : normalizeImmuneRuleExecutionMode(loopExplicit, baseline.shadow_loop_breaker);
   return {
-    shadow_loop_breaker: normalizeLoopBreakerExecutionMode(
-      obj['shadow_loop_breaker'],
-      preventRunawayCommandEnabled,
-    ),
+    shadow_loop_breaker: loopMode,
     shadow_unverified_stop: normalizeImmuneRuleExecutionMode(
       obj['shadow_unverified_stop'],
-      DEFAULT_IMMUNE_RULE_MODES.shadow_unverified_stop,
+      baseline.shadow_unverified_stop,
     ),
     shadow_evidence_tamper: normalizeImmuneRuleExecutionMode(
       obj['shadow_evidence_tamper'],
-      DEFAULT_IMMUNE_RULE_MODES.shadow_evidence_tamper,
+      baseline.shadow_evidence_tamper,
     ),
     shadow_checklist_incomplete: normalizeImmuneRuleExecutionMode(
       obj['shadow_checklist_incomplete'],
-      DEFAULT_IMMUNE_RULE_MODES.shadow_checklist_incomplete,
+      baseline.shadow_checklist_incomplete,
     ),
+    ...(codeRedlineMode === undefined ? {} : { shadow_code_redline_stop: codeRedlineMode }),
   };
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `steeringAutonomyMode` 全局托管档位（默认 `'assist'`）。
+ */
+export function readSteeringAutonomyModeSync(
+  options: { readonly homeDir?: string; readonly guardConfigPath?: string } = {},
+): SteeringAutonomyModeValue {
+  if (
+    options.homeDir === undefined &&
+    options.guardConfigPath === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return DEFAULT_STEERING_AUTONOMY_MODE;
+  }
+  const resolvedPath = options.guardConfigPath ?? defaultGuardConfigPath(options.homeDir);
+  try {
+    const raw = readFileSync(resolvedPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return normalizeSteeringAutonomyMode(
+        (parsed as Record<string, unknown>)['steeringAutonomyMode'],
+      );
+    }
+  } catch {
+    /* 文件不存在或解析失败：回退为默认 assist */
+  }
+  return DEFAULT_STEERING_AUTONOMY_MODE;
 }
 
 /**
  * 读取 `~/.agentpulse/guard-config.json` 的 `immuneRuleModes` 开关（<1ms 同步读、严格 fail-open）。
  * 缺失、损坏或非法枚举值均安全回退为默认模式（`shadow_loop_breaker` 默认 `'soft_block'`，
  * 若老配置缺省 `immuneRuleModes.shadow_loop_breaker` 且显式关闭过 `preventRunawayCommandEnabled: false` 则保守回落 `'shadow'`）。
+ * 当 `steeringAutonomyMode` 为 `'observe'` 或 `'autopilot'` 时，未显式覆盖的规则按对应档位解析。
  */
 export function readImmuneRuleModesSync(
   options: { readonly homeDir?: string; readonly guardConfigPath?: string } = {},
-): ImmuneRuleModeMap {
+): ImmuneRuleModeMap & { readonly shadow_code_redline_stop?: ImmuneRuleExecutionMode } {
   if (
     options.homeDir === undefined &&
     options.guardConfigPath === undefined &&
@@ -465,9 +540,11 @@ export function readImmuneRuleModesSync(
     const parsed = JSON.parse(raw) as unknown;
     if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
       const obj = parsed as Record<string, unknown>;
+      const autonomyMode = normalizeSteeringAutonomyMode(obj['steeringAutonomyMode']);
       return normalizeImmuneRuleModes(
         obj['immuneRuleModes'],
         obj['preventRunawayCommandEnabled'],
+        autonomyMode,
       );
     }
   } catch {
@@ -476,12 +553,95 @@ export function readImmuneRuleModesSync(
   return DEFAULT_IMMUNE_RULE_MODES;
 }
 
+const MAX_GUARD_PROJECT_PATHS = 128;
+
+/**
+ * 规范化项目路径列表：trim、去除末尾 `/`（保留根 `/`）、按首次出现去重、过滤空串，上限 128 条。
+ */
+export function normalizeGuardProjectPaths(raw: unknown): readonly string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const normalized =
+      trimmed.length > 1 ? trimmed.replace(/\/+$/u, '') || '/' : trimmed;
+    if (normalized.length === 0 || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= MAX_GUARD_PROJECT_PATHS) break;
+  }
+  return out;
+}
+
+function readGuardConfigStringArrayFieldSync(
+  fieldName:
+    | 'trustedProjects'
+    | 'dangerousCommandExcludeProjects'
+    | 'gitPushAndReleaseExcludeProjects',
+  options: { readonly homeDir?: string; readonly guardConfigPath?: string } = {},
+): readonly string[] {
+  if (
+    options.homeDir === undefined &&
+    options.guardConfigPath === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return [];
+  }
+  const resolvedPath = options.guardConfigPath ?? defaultGuardConfigPath(options.homeDir);
+  try {
+    const raw = readFileSync(resolvedPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return normalizeGuardProjectPaths((parsed as Record<string, unknown>)[fieldName]);
+    }
+  } catch {
+    /* 文件不存在或解析失败：回退为空数组 */
+  }
+  return [];
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `trustedProjects` 白名单。
+ * 缺省/缺失/损坏或单测未指定隔离路径时返回空数组。
+ */
+export function readTrustedProjectsSync(
+  options: { readonly homeDir?: string; readonly guardConfigPath?: string } = {},
+): readonly string[] {
+  return readGuardConfigStringArrayFieldSync('trustedProjects', options);
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `dangerousCommandExcludeProjects` 豁免列表。
+ * 缺省/缺失/损坏或单测未指定隔离路径时返回空数组。
+ */
+export function readDangerousCommandExcludeProjectsSync(
+  options: { readonly homeDir?: string; readonly guardConfigPath?: string } = {},
+): readonly string[] {
+  return readGuardConfigStringArrayFieldSync('dangerousCommandExcludeProjects', options);
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的 `gitPushAndReleaseExcludeProjects` 豁免列表。
+ * 缺省/缺失/损坏或单测未指定隔离路径时返回空数组。
+ */
+export function readGitPushAndReleaseExcludeProjectsSync(
+  options: { readonly homeDir?: string; readonly guardConfigPath?: string } = {},
+): readonly string[] {
+  return readGuardConfigStringArrayFieldSync('gitPushAndReleaseExcludeProjects', options);
+}
+
 /**
  * 安全合并写入 `~/.agentpulse/guard-config.json`（保留已有字段，原子 tmp + rename）。
  */
 export function persistGuardConfigFieldsSync(
   patch: {
     readonly dangerousCommandGuardEnabled?: boolean;
+    readonly gitPushAndReleaseGuardEnabled?: boolean;
     readonly headlessGitGuardEnabled?: boolean;
     readonly runtimeGuardrailHintsEnabled?: boolean;
     readonly preventRepeatLargeReadEnabled?: boolean;
@@ -490,7 +650,13 @@ export function persistGuardConfigFieldsSync(
     readonly secretGuardEnabled?: boolean;
     readonly coldCacheAlertEnabled?: boolean;
     readonly agyIslandQuestionReplyEnabled?: boolean;
-    readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
+    readonly steeringAutonomyMode?: SteeringAutonomyModeValue;
+    readonly immuneRuleModes?: Partial<
+      ImmuneRuleModeMap & { readonly shadow_code_redline_stop?: ImmuneRuleExecutionMode }
+    >;
+    readonly trustedProjects?: readonly string[];
+    readonly dangerousCommandExcludeProjects?: readonly string[];
+    readonly gitPushAndReleaseExcludeProjects?: readonly string[];
   },
   homeDir?: string,
   configPath?: string,
@@ -510,12 +676,24 @@ export function persistGuardConfigFieldsSync(
     /* 缺失或损坏时从空对象重建 */
   }
 
-  let mergedImmuneRuleModes: ImmuneRuleModeMap | undefined;
+  let mergedImmuneRuleModes:
+    | (ImmuneRuleModeMap & { readonly shadow_code_redline_stop?: ImmuneRuleExecutionMode })
+    | undefined;
   if (patch.immuneRuleModes !== undefined) {
+    const effectiveAutonomy = normalizeSteeringAutonomyMode(
+      patch.steeringAutonomyMode ?? existing['steeringAutonomyMode'],
+    );
     const existingModes = normalizeImmuneRuleModes(
       existing['immuneRuleModes'],
       patch.preventRunawayCommandEnabled ?? existing['preventRunawayCommandEnabled'],
+      effectiveAutonomy,
     );
+    const rawPatch = patch.immuneRuleModes as Record<string, unknown>;
+    const explicitCodeRedline = rawPatch['shadow_code_redline_stop'];
+    const mergedCodeRedline =
+      explicitCodeRedline === 'soft_block' || explicitCodeRedline === 'shadow'
+        ? explicitCodeRedline
+        : existingModes.shadow_code_redline_stop;
     mergedImmuneRuleModes = {
       shadow_loop_breaker:
         patch.immuneRuleModes.shadow_loop_breaker === undefined
@@ -545,6 +723,9 @@ export function persistGuardConfigFieldsSync(
               patch.immuneRuleModes.shadow_checklist_incomplete,
               DEFAULT_IMMUNE_RULE_MODES.shadow_checklist_incomplete,
             ),
+      ...(mergedCodeRedline === undefined
+        ? {}
+        : { shadow_code_redline_stop: mergedCodeRedline }),
     };
   }
 
@@ -553,6 +734,9 @@ export function persistGuardConfigFieldsSync(
     ...(patch.dangerousCommandGuardEnabled === undefined
       ? {}
       : { dangerousCommandGuardEnabled: Boolean(patch.dangerousCommandGuardEnabled) }),
+    ...(patch.gitPushAndReleaseGuardEnabled === undefined
+      ? {}
+      : { gitPushAndReleaseGuardEnabled: Boolean(patch.gitPushAndReleaseGuardEnabled) }),
     ...(patch.headlessGitGuardEnabled === undefined
       ? {}
       : { headlessGitGuardEnabled: Boolean(patch.headlessGitGuardEnabled) }),
@@ -577,7 +761,27 @@ export function persistGuardConfigFieldsSync(
     ...(patch.agyIslandQuestionReplyEnabled === undefined
       ? {}
       : { agyIslandQuestionReplyEnabled: Boolean(patch.agyIslandQuestionReplyEnabled) }),
+    ...(patch.steeringAutonomyMode === undefined
+      ? {}
+      : { steeringAutonomyMode: normalizeSteeringAutonomyMode(patch.steeringAutonomyMode) }),
     ...(mergedImmuneRuleModes === undefined ? {} : { immuneRuleModes: mergedImmuneRuleModes }),
+    ...(patch.trustedProjects === undefined
+      ? {}
+      : { trustedProjects: [...normalizeGuardProjectPaths(patch.trustedProjects)] }),
+    ...(patch.dangerousCommandExcludeProjects === undefined
+      ? {}
+      : {
+          dangerousCommandExcludeProjects: [
+            ...normalizeGuardProjectPaths(patch.dangerousCommandExcludeProjects),
+          ],
+        }),
+    ...(patch.gitPushAndReleaseExcludeProjects === undefined
+      ? {}
+      : {
+          gitPushAndReleaseExcludeProjects: [
+            ...normalizeGuardProjectPaths(patch.gitPushAndReleaseExcludeProjects),
+          ],
+        }),
     updatedAt: Date.now(),
   };
 

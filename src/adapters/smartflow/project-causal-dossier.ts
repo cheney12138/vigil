@@ -67,6 +67,8 @@ const MAX_RESOLUTION_CHARS = 320;
 const MAX_CORRECTION_FIELD_CHARS = 260;
 const MAX_LOOKAHEAD_INVOCATIONS = 18;
 const MAX_LOOKAHEAD_USER_BUG_TURNS = 15;
+const MAX_DOSSIER_TURNS = 4000;
+const MAX_DOSSIER_INVOCATIONS = 6000;
 const MIN_USER_BUG_TEXT_CHARS = 14;
 const MIN_ASSISTANT_DIAGNOSIS_CHARS = 50;
 const MAX_TOUCHED_FILES_PER_EPISODE = 6;
@@ -242,15 +244,23 @@ function redactAndClip(
 
 function openReadOnlyDb(dbPath: string): DatabaseSync | undefined {
   if (!existsSync(dbPath)) return undefined;
+  let db: DatabaseSync | undefined;
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 3000;');
+      db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;');
     } catch {
-      // Ignore busy_timeout failure in read-only mode.
+      // Ignore pragma failures in read-only mode.
     }
     return db;
   } catch {
+    if (db !== undefined) {
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
     return undefined;
   }
 }
@@ -2508,11 +2518,17 @@ export function buildProjectCausalDossier(
     if (tableExists(db, 'turns')) {
       const rawTurns = db
         .prepare(
-          `SELECT t.turn_id, t.session_id, t.seq, t.role, t.timestamp, t.text_content
-           FROM turns t
-           JOIN sessions s ON s.session_id = t.session_id
-           WHERE s.project_key = ?
-           ORDER BY t.session_id ASC, t.seq ASC`,
+          `SELECT turn_id, session_id, seq, role, timestamp, text_content
+           FROM (
+             SELECT t.turn_id, t.session_id, t.seq, t.role, t.timestamp,
+                    SUBSTR(t.text_content, 1, 2000) AS text_content
+             FROM turns t
+             JOIN sessions s ON s.session_id = t.session_id
+             WHERE s.project_key = ?
+             ORDER BY s.last_active_at DESC, t.session_id DESC, t.seq DESC
+             LIMIT ${MAX_DOSSIER_TURNS}
+           )
+           ORDER BY session_id ASC, seq ASC`,
         )
         .all(options.projectKey) as ReadonlyArray<{
         readonly turn_id?: unknown;
@@ -2542,6 +2558,9 @@ export function buildProjectCausalDossier(
           text_content: typeof row.text_content === 'string' ? row.text_content : '',
         });
       }
+      for (const list of turnsBySession.values()) {
+        list.sort((a, b) => a.seq - b.seq);
+      }
     }
 
     const invocationsBySession = new Map<string, InvocationRow[]>();
@@ -2551,13 +2570,23 @@ export function buildProjectCausalDossier(
     if (tableExists(db, 'tool_invocations')) {
       const rawInvs = db
         .prepare(
-          `SELECT ti.invocation_id, ti.session_id, ti.turn_id, ti.seq, ti.timestamp,
-                  ti.tool_name, ti.action_kind, ti.raw_command, ti.cmd_skeleton,
-                  ti.primary_target, ti.is_error, ti.error_fingerprint, ti.error_snippet
-           FROM tool_invocations ti
-           JOIN sessions s ON s.session_id = ti.session_id
-           WHERE s.project_key = ?
-           ORDER BY ti.session_id ASC, ti.seq ASC`,
+          `SELECT invocation_id, session_id, turn_id, seq, timestamp,
+                  tool_name, action_kind, raw_command, cmd_skeleton,
+                  primary_target, is_error, error_fingerprint, error_snippet
+           FROM (
+             SELECT ti.invocation_id, ti.session_id, ti.turn_id, ti.seq, ti.timestamp,
+                    ti.tool_name, ti.action_kind,
+                    SUBSTR(ti.raw_command, 1, 1024) AS raw_command,
+                    SUBSTR(ti.cmd_skeleton, 1, 512) AS cmd_skeleton,
+                    ti.primary_target, ti.is_error, ti.error_fingerprint,
+                    SUBSTR(ti.error_snippet, 1, 512) AS error_snippet
+             FROM tool_invocations ti
+             JOIN sessions s ON s.session_id = ti.session_id
+             WHERE s.project_key = ?
+             ORDER BY s.last_active_at DESC, ti.session_id DESC, ti.seq DESC
+             LIMIT ${MAX_DOSSIER_INVOCATIONS}
+           )
+           ORDER BY session_id ASC, seq ASC`,
         )
         .all(options.projectKey) as ReadonlyArray<{
         readonly invocation_id?: unknown;
@@ -2610,6 +2639,9 @@ export function buildProjectCausalDossier(
           error_snippet:
             typeof row.error_snippet === 'string' ? row.error_snippet : '',
         });
+      }
+      for (const list of invocationsBySession.values()) {
+        list.sort((a, b) => a.seq - b.seq);
       }
     }
 

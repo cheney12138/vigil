@@ -66,9 +66,9 @@ final class VigilResourceHygieneTests: XCTestCase {
 
     func testAntigravityAXApprovalBridgeRecommendedPollIntervalNs() {
         let fast: UInt64 = 1_200_000_000
-        let moderate: UInt64 = 3_000_000_000
+        let idle: UInt64 = 15_000_000_000
 
-        // Backgrounded with non-urgent thinking session and no mounted/candidate cards -> 3.0s
+        // Backgrounded with non-urgent thinking session and no mounted/candidate cards -> 15.0s idle backoff
         XCTAssertEqual(
             AntigravityAXApprovalBridge.recommendedPollIntervalNs(
                 hasMountedPhysicalApprovalCard: false,
@@ -77,10 +77,10 @@ final class VigilResourceHygieneTests: XCTestCase {
                 isAntigravityFrontmost: false,
                 hasUrgentActiveAntigravitySession: false
             ),
-            moderate
+            idle
         )
 
-        // Frontmost -> 1.2s
+        // Frontmost without urgent session or pending approval cards -> 15.0s idle backoff (avoids continuous AX scan)
         XCTAssertEqual(
             AntigravityAXApprovalBridge.recommendedPollIntervalNs(
                 hasMountedPhysicalApprovalCard: false,
@@ -89,7 +89,7 @@ final class VigilResourceHygieneTests: XCTestCase {
                 isAntigravityFrontmost: true,
                 hasUrgentActiveAntigravitySession: false
             ),
-            fast
+            idle
         )
 
         // Mounted physical card -> 1.2s

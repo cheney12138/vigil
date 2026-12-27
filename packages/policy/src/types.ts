@@ -26,6 +26,25 @@ export interface CommandGuardRule {
   readonly originScope?: PolicyRuleOriginScope;
 }
 
+export type CommentPolicyMode = 'off' | 'structured_only';
+export type CommentPolicyScope = 'added_lines_only' | 'whole_file';
+
+export interface CommentPolicyConfig {
+  readonly mode: CommentPolicyMode;
+  /** Allow comments containing http:// or https:// URLs. Default: true. */
+  readonly allowUrls?: boolean;
+  /** Allow comments containing issue/ticket references (e.g. PROJ-123 or #42). Default: true. */
+  readonly allowIssueRefs?: boolean;
+  /** Optional custom RegExp source overriding default issue reference pattern. */
+  readonly issueRefPattern?: string;
+  /** Allow language-native structured doc links (Java/TS {@link}/@see, Python Sphinx, Swift DocC, GoDoc). Default: true. */
+  readonly allowLanguageDocLinks?: boolean;
+  /** Allow language-native API docstrings (Python triple-quote, Javadoc/JSDoc tags, Swift doc comments, Go exported doc comments). Default: true. */
+  readonly allowDocstrings?: boolean;
+  /** Inspection scope: default 'added_lines_only' so legacy comments in edited files are never flagged. */
+  readonly scope?: CommentPolicyScope;
+}
+
 export interface CodeRedlineRule {
   readonly id: string;
   /** Project-relative glob patterns selecting files governed by this rule. */
@@ -36,6 +55,13 @@ export interface CodeRedlineRule {
   readonly excludeProjects?: readonly string[];
   /** RegExp source forbidden inside matching files (scanned line-by-line). */
   readonly forbidPattern?: string;
+  /**
+   * Structured forbidden import targets: directory globs (`src/adapters/**`),
+   * package prefixes (`com.company.infra.*` / `java.sql.*`), or module names (`node:fs`).
+   */
+  readonly forbidImportsFrom?: readonly string[];
+  /** Multi-language opt-in structured comment policy (pure lexical check, 0-Token). */
+  readonly commentPolicy?: CommentPolicyConfig;
   /** When true, ANY mutation to matching files triggers this rule without needing forbidPattern. */
   readonly protectPath?: boolean;
   /** Skip comment-only lines (`//`, `#`, `/*`, `*`) when scanning `forbidPattern`. Default: true. */
@@ -88,6 +114,8 @@ export interface MutatedFileContent {
   readonly path: string;
   /** Optional UTF-8 text content of the file (omitted for deleted/binary/unreadable files). */
   readonly content?: string;
+  /** Optional 1-indexed line numbers added/modified in this mutation (used by commentPolicy when scope is 'added_lines_only'). */
+  readonly addedLineNumbers?: ReadonlySet<number>;
 }
 
 export interface PolicyViolation {

@@ -19,6 +19,7 @@ import type { GitFileDelta, GitFileStatus, WorkspaceGroundTruth } from '../../do
 import type { GroundTruthPort } from '../../ports/index.js';
 
 const DEFAULT_TIMEOUT_MS = 5000;
+const MAX_CONCURRENT_GIT_INSPECTS = 4;
 /** 单个 git 命令的 stdout 上限；超限按失败处理（宁缺毋滥，不截断成假事实）。 */
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
 const GIT_BINARY = 'git';
@@ -29,7 +30,43 @@ const BINARY_SNIFF_BYTES = 4096;
 export interface GitGroundTruthAdapterOptions {
   /** 单条 git 命令的超时毫秒数，默认 5000。 */
   readonly timeoutMs?: number;
+  /** 最大并发 git inspect 数量，默认 4。 */
+  readonly maxConcurrentInspects?: number;
 }
+
+class AsyncSemaphore {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly maxConcurrent: number) {}
+
+  async acquire(): Promise<() => void> {
+    if (this.active < this.maxConcurrent) {
+      this.active += 1;
+      return this.createRelease();
+    }
+    await new Promise<void>((resolve) => {
+      this.waiters.push(resolve);
+    });
+    return this.createRelease();
+  }
+
+  private createRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.waiters.shift();
+      if (next !== undefined) {
+        next();
+        return;
+      }
+      this.active = Math.max(0, this.active - 1);
+    };
+  }
+}
+
+const defaultInspectSemaphore = new AsyncSemaphore(MAX_CONCURRENT_GIT_INSPECTS);
 
 interface GitResult {
   readonly ok: boolean;
@@ -390,6 +427,7 @@ function extractDiffStatSummary(stdout: string): string | undefined {
  */
 export class GitGroundTruthAdapter implements GroundTruthPort {
   private readonly timeoutMs: number;
+  private readonly inspectSemaphore: AsyncSemaphore;
 
   constructor(options?: GitGroundTruthAdapterOptions) {
     const requested = options?.timeoutMs;
@@ -397,6 +435,13 @@ export class GitGroundTruthAdapter implements GroundTruthPort {
       typeof requested === 'number' && Number.isFinite(requested) && requested > 0
         ? Math.floor(requested)
         : DEFAULT_TIMEOUT_MS;
+    const requestedMaxConcurrent = options?.maxConcurrentInspects;
+    this.inspectSemaphore =
+      typeof requestedMaxConcurrent === 'number' &&
+      Number.isFinite(requestedMaxConcurrent) &&
+      requestedMaxConcurrent > 0
+        ? new AsyncSemaphore(Math.floor(requestedMaxConcurrent))
+        : defaultInspectSemaphore;
   }
 
   async inspect(cwd: string): Promise<WorkspaceGroundTruth> {
@@ -416,142 +461,160 @@ export class GitGroundTruthAdapter implements GroundTruthPort {
       // 目录不存在 / 不是目录：直接判定非仓库，绝不交给 git 去报错。
       if (!(await isExistingDirectory(target))) return empty;
 
-      const insideWorkTree = await runGit(
-        target,
-        ['rev-parse', '--is-inside-work-tree'],
-        this.timeoutMs,
-      );
-      if (!insideWorkTree.ok || insideWorkTree.stdout.trim() !== 'true') return empty;
-
-      // 已确认在 worktree 内：只读探测并发跑，串行等待没必要。
-      const [
-        branchResult,
-        headCommitResult,
-        topLevelResult,
-        gitDirResult,
-        gitCommonDirResult,
-        statusResult,
-        diffResult,
-        numstatHeadResult,
-      ] = await Promise.all([
-        runGit(target, ['rev-parse', '--abbrev-ref', 'HEAD'], this.timeoutMs),
-        runGit(target, ['rev-parse', '--short', 'HEAD'], this.timeoutMs),
-        runGit(target, ['rev-parse', '--show-toplevel'], this.timeoutMs),
-        runGit(target, ['rev-parse', '--path-format=absolute', '--git-dir'], this.timeoutMs),
-        runGit(target, ['rev-parse', '--path-format=absolute', '--git-common-dir'], this.timeoutMs),
-        runGit(target, ['status', '--porcelain=v1', '-uall', '-z'], this.timeoutMs),
-        runGit(target, ['diff', '--stat'], this.timeoutMs),
-        runGit(
+      const release = await this.inspectSemaphore.acquire();
+      try {
+        // Phase 1: 合并仓库元数据探测（严禁把 HEAD 混入此处，否则 unborn HEAD 会退出 128）。
+        const metaResult = await runGit(
           target,
-          ['-c', 'core.quotePath=false', '-c', 'diff.relative=false', 'diff', '--numstat', 'HEAD'],
-          this.timeoutMs,
-        ),
-      ]);
-
-      // 分支探测失败（空仓库 / 无提交 / 超时）不推翻仓库判定，只是拿不到分支名。
-      const rawBranch = branchResult.ok ? branchResult.stdout.trim() : '';
-      // detached HEAD 时 abbrev-ref 返回 "HEAD"，那不是分支名。
-      const branch = rawBranch.length > 0 && rawBranch !== 'HEAD' ? rawBranch : undefined;
-
-      const rawHeadCommit = headCommitResult.ok ? headCommitResult.stdout.trim() : '';
-      const headCommit = rawHeadCommit.length > 0 ? rawHeadCommit : undefined;
-
-      const repoRoot =
-        topLevelResult.ok && topLevelResult.stdout.trim().length > 0
-          ? topLevelResult.stdout.trim()
-          : target;
-
-      const [resolvedGitDir, resolvedGitCommonDir, canonicalRepoRoot] = await Promise.all([
-        resolveGitDirPath(target, '--git-dir', this.timeoutMs, gitDirResult),
-        resolveGitDirPath(target, '--git-common-dir', this.timeoutMs, gitCommonDirResult),
-        realpathSafe(repoRoot),
-      ]);
-      const isWorktree =
-        resolvedGitDir !== undefined && resolvedGitCommonDir !== undefined
-          ? resolvedGitDir !== resolvedGitCommonDir
-          : undefined;
-      const mainRepoRoot =
-        isWorktree === false
-          ? canonicalRepoRoot
-          : isWorktree === true && resolvedGitCommonDir !== undefined
-            ? path.basename(resolvedGitCommonDir) === '.git'
-              ? path.dirname(resolvedGitCommonDir)
-              : resolvedGitCommonDir
-            : undefined;
-
-      let mainBranch: string | undefined;
-      let isVigilManagedWorktree: boolean | undefined;
-      if (isWorktree === true && mainRepoRoot !== undefined) {
-        const mainBranchResult = await runGit(
-          mainRepoRoot,
-          ['rev-parse', '--abbrev-ref', 'HEAD'],
+          ['rev-parse', '--is-inside-work-tree', '--show-toplevel', '--git-dir', '--git-common-dir'],
           this.timeoutMs,
         );
-        const rawMainBranch = mainBranchResult.ok
-          ? stripHeadsPrefix(mainBranchResult.stdout.trim())
-          : '';
-        mainBranch =
-          rawMainBranch.length > 0 && rawMainBranch !== 'HEAD' ? rawMainBranch : undefined;
-        isVigilManagedWorktree = isVigilManagedWorktreePath(canonicalRepoRoot, branch);
-      }
+        if (!metaResult.ok) return empty;
+        const metaLines = metaResult.stdout.split(/\r?\n/u);
+        if (metaLines[0]?.trim() !== 'true') return empty;
 
-      const digest: StatusDigest = statusResult.ok
-        ? parsePorcelainStatus(statusResult.stdout)
-        : { modifiedFiles: [], untrackedFiles: [], statusesByPath: new Map() };
-      const diffStatSummary = diffResult.ok
-        ? extractDiffStatSummary(diffResult.stdout)
-        : undefined;
+        const rawTopLevel = metaLines[1]?.trim() ?? '';
+        const rawGitDir = metaLines[2]?.trim() ?? '';
+        const rawGitCommonDir = metaLines[3]?.trim() ?? '';
+        const repoRoot = rawTopLevel.length > 0 ? rawTopLevel : target;
 
-      let numstatMap: Map<string, NumstatCounts>;
-      if (numstatHeadResult.ok) {
-        numstatMap = parseNumstat(numstatHeadResult.stdout);
-      } else {
-        // unborn HEAD（新 init 尚未有提交）时回退到 cached + unstaged numstat 合并。
-        const [cachedNumstat, unstagedNumstat] = await Promise.all([
-          runGit(
-            target,
-            [
-              '-c',
-              'core.quotePath=false',
-              '-c',
-              'diff.relative=false',
-              'diff',
-              '--cached',
-              '--numstat',
-            ],
-            this.timeoutMs,
-          ),
-          runGit(
-            target,
-            ['-c', 'core.quotePath=false', '-c', 'diff.relative=false', 'diff', '--numstat'],
-            this.timeoutMs,
-          ),
+        const gitDirResult: GitResult = { ok: rawGitDir.length > 0, stdout: rawGitDir };
+        const gitCommonDirResult: GitResult = {
+          ok: rawGitCommonDir.length > 0,
+          stdout: rawGitCommonDir,
+        };
+
+        // Phase 2: --abbrev-ref 与 --short 为粘性参数，必须保持独立调用。
+        const [branchResult, headCommitResult, statusResult] = await Promise.all([
+          runGit(target, ['rev-parse', '--abbrev-ref', 'HEAD'], this.timeoutMs),
+          runGit(target, ['rev-parse', '--short', 'HEAD'], this.timeoutMs),
+          runGit(target, ['status', '--porcelain=v1', '-uall', '-z'], this.timeoutMs),
         ]);
-        numstatMap = mergeNumstats(
-          cachedNumstat.ok ? parseNumstat(cachedNumstat.stdout) : new Map(),
-          unstagedNumstat.ok ? parseNumstat(unstagedNumstat.stdout) : new Map(),
-        );
+
+        // 分支探测失败（空仓库 / 无提交 / 超时）不推翻仓库判定，只是拿不到分支名。
+        const rawBranch = branchResult.ok ? branchResult.stdout.trim() : '';
+        // detached HEAD 时 abbrev-ref 返回 "HEAD"，那不是分支名。
+        const branch = rawBranch.length > 0 && rawBranch !== 'HEAD' ? rawBranch : undefined;
+
+        const rawHeadCommit = headCommitResult.ok ? headCommitResult.stdout.trim() : '';
+        const headCommit = rawHeadCommit.length > 0 ? rawHeadCommit : undefined;
+
+        const [resolvedGitDir, resolvedGitCommonDir, canonicalRepoRoot] = await Promise.all([
+          resolveGitDirPath(target, '--git-dir', this.timeoutMs, gitDirResult),
+          resolveGitDirPath(target, '--git-common-dir', this.timeoutMs, gitCommonDirResult),
+          realpathSafe(repoRoot),
+        ]);
+        const isWorktree =
+          resolvedGitDir !== undefined && resolvedGitCommonDir !== undefined
+            ? resolvedGitDir !== resolvedGitCommonDir
+            : undefined;
+        const mainRepoRoot =
+          isWorktree === false
+            ? canonicalRepoRoot
+            : isWorktree === true && resolvedGitCommonDir !== undefined
+              ? path.basename(resolvedGitCommonDir) === '.git'
+                ? path.dirname(resolvedGitCommonDir)
+                : resolvedGitCommonDir
+              : undefined;
+
+        let mainBranch: string | undefined;
+        let isVigilManagedWorktree: boolean | undefined;
+        if (isWorktree === true && mainRepoRoot !== undefined) {
+          const mainBranchResult = await runGit(
+            mainRepoRoot,
+            ['rev-parse', '--abbrev-ref', 'HEAD'],
+            this.timeoutMs,
+          );
+          const rawMainBranch = mainBranchResult.ok
+            ? stripHeadsPrefix(mainBranchResult.stdout.trim())
+            : '';
+          mainBranch =
+            rawMainBranch.length > 0 && rawMainBranch !== 'HEAD' ? rawMainBranch : undefined;
+          isVigilManagedWorktree = isVigilManagedWorktreePath(canonicalRepoRoot, branch);
+        }
+
+        const digest: StatusDigest = statusResult.ok
+          ? parsePorcelainStatus(statusResult.stdout)
+          : { modifiedFiles: [], untrackedFiles: [], statusesByPath: new Map() };
+
+        let diffStatSummary: string | undefined;
+        let numstatMap: Map<string, NumstatCounts>;
+        if (statusResult.ok && digest.modifiedFiles.length === 0) {
+          // Clean tracked worktree fast path: skip git diff --stat and git diff --numstat HEAD.
+          diffStatSummary = undefined;
+          numstatMap = new Map();
+        } else {
+          const [diffResult, numstatHeadResult] = await Promise.all([
+            runGit(target, ['diff', '--stat'], this.timeoutMs),
+            runGit(
+              target,
+              [
+                '-c',
+                'core.quotePath=false',
+                '-c',
+                'diff.relative=false',
+                'diff',
+                '--numstat',
+                'HEAD',
+              ],
+              this.timeoutMs,
+            ),
+          ]);
+          diffStatSummary = diffResult.ok ? extractDiffStatSummary(diffResult.stdout) : undefined;
+
+          if (numstatHeadResult.ok) {
+            numstatMap = parseNumstat(numstatHeadResult.stdout);
+          } else {
+            // unborn HEAD（新 init 尚未有提交）时回退到 cached + unstaged numstat 合并。
+            const [cachedNumstat, unstagedNumstat] = await Promise.all([
+              runGit(
+                target,
+                [
+                  '-c',
+                  'core.quotePath=false',
+                  '-c',
+                  'diff.relative=false',
+                  'diff',
+                  '--cached',
+                  '--numstat',
+                ],
+                this.timeoutMs,
+              ),
+              runGit(
+                target,
+                ['-c', 'core.quotePath=false', '-c', 'diff.relative=false', 'diff', '--numstat'],
+                this.timeoutMs,
+              ),
+            ]);
+            numstatMap = mergeNumstats(
+              cachedNumstat.ok ? parseNumstat(cachedNumstat.stdout) : new Map(),
+              unstagedNumstat.ok ? parseNumstat(unstagedNumstat.stdout) : new Map(),
+            );
+          }
+        }
+
+        const untrackedLines = await countUntrackedFileLines(repoRoot, digest.untrackedFiles);
+        const fileDeltas = buildFileDeltas(digest.statusesByPath, numstatMap, untrackedLines);
+
+        return {
+          cwd,
+          isGitRepo: true,
+          ...(branch !== undefined ? { branch } : {}),
+          ...(headCommit !== undefined ? { headCommit } : {}),
+          ...(resolvedGitCommonDir !== undefined ? { gitCommonDir: resolvedGitCommonDir } : {}),
+          ...(isWorktree !== undefined ? { isWorktree } : {}),
+          ...(mainRepoRoot !== undefined ? { mainRepoRoot } : {}),
+          ...(mainBranch !== undefined ? { mainBranch } : {}),
+          ...(isVigilManagedWorktree !== undefined ? { isVigilManagedWorktree } : {}),
+          modifiedFiles: digest.modifiedFiles,
+          untrackedFiles: digest.untrackedFiles,
+          fileDeltas,
+          ...(diffStatSummary !== undefined ? { diffStatSummary } : {}),
+          capturedAt,
+        };
+      } finally {
+        release();
       }
-
-      const untrackedLines = await countUntrackedFileLines(repoRoot, digest.untrackedFiles);
-      const fileDeltas = buildFileDeltas(digest.statusesByPath, numstatMap, untrackedLines);
-
-      return {
-        cwd,
-        isGitRepo: true,
-        ...(branch !== undefined ? { branch } : {}),
-        ...(headCommit !== undefined ? { headCommit } : {}),
-        ...(resolvedGitCommonDir !== undefined ? { gitCommonDir: resolvedGitCommonDir } : {}),
-        ...(isWorktree !== undefined ? { isWorktree } : {}),
-        ...(mainRepoRoot !== undefined ? { mainRepoRoot } : {}),
-        ...(mainBranch !== undefined ? { mainBranch } : {}),
-        ...(isVigilManagedWorktree !== undefined ? { isVigilManagedWorktree } : {}),
-        modifiedFiles: digest.modifiedFiles,
-        untrackedFiles: digest.untrackedFiles,
-        fileDeltas,
-        ...(diffStatSummary !== undefined ? { diffStatSummary } : {}),
-        capturedAt,
-      };
     } catch {
       // 兜底：任何意外（权限、ENOTDIR、git 崩溃）都降级为「不是 git 仓库」。
       return empty;

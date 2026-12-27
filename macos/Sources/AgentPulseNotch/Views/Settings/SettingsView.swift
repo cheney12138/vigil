@@ -124,16 +124,52 @@ struct SettingsRoute: Equatable, Sendable {
 final class SettingsNavigationModel {
     static let aiUsageAuditAnchorId = "vigil-ai-usage-audit"
     static let contextPolicyAnchorId = "vigil-context-policy-section"
+    nonisolated static let autoGuardDangerousCommandAnchorId = "auto-guard-dangerous-command"
+    nonisolated static let autoGuardGitPushReleaseAnchorId = "auto-guard-git-push-release"
+    nonisolated static let autoGuardHeadlessGitAnchorId = "auto-guard-headless-git"
+    nonisolated static let autoGuardSecretAnchorId = "auto-guard-secret"
+    nonisolated static let autoGuardImmuneAnchorId = "vigil-immune-graduation-section"
 
+    private static weak var activeInstance: SettingsNavigationModel?
     private static var pendingWorkshopSubtab: HarnessWorkshopSubtab?
     private static var pendingRulesSubtab: ApprovalRulesSubtab?
     private static var pendingRulesCleanupFilter: RulesCleanupTopFilter?
     private static var pendingDataSourcesSubtab: DataSourcesSubtab?
     private static var pendingScrollTargetId: String?
     private static var pendingPolicyRuleDraftRequest: PolicyRulePrefillDraft?
+    private static var pendingCodeRuleDraftRequest: CodeRulePrefillDraft?
+    private static var pendingInspectPolicyRuleIdRequest: String?
     private static var pendingAiUsageAuditHighlight: Bool = false
     private static var pendingContextPolicyHighlight: Bool = false
     private static var pendingExpandRetrospectiveSection: Bool = false
+
+    static func registerActive(_ instance: SettingsNavigationModel) {
+        activeInstance = instance
+    }
+
+    static func unregisterActive(_ instance: SettingsNavigationModel) {
+        if activeInstance === instance {
+            activeInstance = nil
+        }
+    }
+
+    /// 当设置窗口已挂载时，立即消费待处理的规则页跳转/滚动/检查请求（避免已停留在规则 tab 时 onChange 不触发）。
+    static func flushPendingRulesNavigationIfActive() {
+        guard let active = activeInstance else { return }
+        if let subtab = consumePendingRulesSubtab() {
+            active.selectedTab = .rulesAndAudit
+            active.selectRulesSubtab(subtab)
+        }
+        if let ruleDraft = consumePendingPolicyRuleDraftRequest() {
+            active.openPolicyRuleDraft(ruleDraft)
+        } else if let codeDraft = consumePendingCodeRuleDraftRequest() {
+            active.openCodeRuleDraft(codeDraft)
+        } else if let ruleId = consumePendingInspectPolicyRuleIdRequest() {
+            active.openPersistedPolicyRule(ruleId)
+        } else if let targetId = consumePendingScrollTarget() {
+            active.requestScroll(to: targetId)
+        }
+    }
 
     static func requestPendingWorkshopSubtab(_ subtab: HarnessWorkshopSubtab?) {
         pendingWorkshopSubtab = subtab
@@ -187,6 +223,28 @@ final class SettingsNavigationModel {
     static func consumePendingPolicyRuleDraftRequest() -> PolicyRulePrefillDraft? {
         defer { pendingPolicyRuleDraftRequest = nil }
         return pendingPolicyRuleDraftRequest
+    }
+
+    static func requestPendingCodeRuleDraft(_ draft: CodeRulePrefillDraft?) {
+        pendingCodeRuleDraftRequest = draft
+    }
+
+    static func consumePendingCodeRuleDraftRequest() -> CodeRulePrefillDraft? {
+        defer { pendingCodeRuleDraftRequest = nil }
+        return pendingCodeRuleDraftRequest
+    }
+
+    static func requestPendingInspectPolicyRuleId(_ ruleId: String?) {
+        pendingInspectPolicyRuleIdRequest = ruleId
+    }
+
+    static func consumePendingInspectPolicyRuleId() -> String? {
+        consumePendingInspectPolicyRuleIdRequest()
+    }
+
+    private static func consumePendingInspectPolicyRuleIdRequest() -> String? {
+        defer { pendingInspectPolicyRuleIdRequest = nil }
+        return pendingInspectPolicyRuleIdRequest
     }
 
     static func requestPendingAiUsageAuditHighlight() {
@@ -594,13 +652,6 @@ final class SettingsNavigationModel {
         pendingInspectDeliveryContractId = nil
         pendingRulesCleanupFilter = nil
     }
-
-    func applyTourRoute(_ route: SettingsRoute, scrollTo targetId: String? = "settingsTopAnchor") {
-        applyRoute(route)
-        if let targetId, !targetId.isEmpty {
-            requestScroll(to: targetId)
-        }
-    }
 }
 
 enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
@@ -665,7 +716,6 @@ struct SettingsView: View {
     let accessibilityMonitor: AccessibilityTrustMonitor
     let loginItemModel: LoginItemStatusModel
     let navigation: SettingsNavigationModel
-    let tourController: SettingsTourController
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.vigilEmbedInScrollView) private var embedInScrollView
@@ -673,20 +723,17 @@ struct SettingsView: View {
 
     @State private var hoveredTab: SettingsTab?
     @State private var scrollToTopNonce: Int = 0
-    @State private var tourAnchors: [SettingsTourAnchorID: CGRect] = [:]
 
     init(
         store: PulseStore,
         accessibilityMonitor: AccessibilityTrustMonitor,
         loginItemModel: LoginItemStatusModel,
-        navigation: SettingsNavigationModel,
-        tourController: SettingsTourController? = nil
+        navigation: SettingsNavigationModel
     ) {
         self.store = store
         self.accessibilityMonitor = accessibilityMonitor
         self.loginItemModel = loginItemModel
         self.navigation = navigation
-        self.tourController = tourController ?? SettingsTourController()
     }
 
     init(
@@ -694,8 +741,7 @@ struct SettingsView: View {
         accessibilityMonitor: AccessibilityTrustMonitor,
         loginItemModel: LoginItemStatusModel,
         initialTab: SettingsTab = .islandScreen,
-        initialWorkshopSubtab: HarnessWorkshopSubtab = .costAndHygiene,
-        tourController: SettingsTourController? = nil
+        initialWorkshopSubtab: HarnessWorkshopSubtab = .costAndHygiene
     ) {
         self.init(
             store: store,
@@ -704,8 +750,7 @@ struct SettingsView: View {
             navigation: SettingsNavigationModel(
                 initialTab: initialTab,
                 initialWorkshopSubtab: initialWorkshopSubtab
-            ),
-            tourController: tourController
+            )
         )
     }
 
@@ -747,46 +792,20 @@ struct SettingsView: View {
                             value: navigation.promotedRuleBannerMessage
                         )
                     }
-                    .settingsTourAnchor(.contentViewport)
-            }
-
-            if embedInScrollView, let activeStep = tourController.activeStep {
-                SettingsTourOverlay(
-                    step: activeStep,
-                    anchors: tourAnchors,
-                    onSelectStep: { step in
-                        tourController.jump(to: step, navigation: navigation)
-                    },
-                    onPrevious: {
-                        tourController.goToPrevious(navigation: navigation)
-                    },
-                    onNext: {
-                        tourController.goToNext(navigation: navigation)
-                    },
-                    onSkip: {
-                        tourController.skip(navigation: navigation)
-                    },
-                    onReplayNotchGuide: {
-                        tourController.complete(navigation: navigation)
-                        store.replayOnboardingGuide()
-                    }
-                )
             }
         }
-        .coordinateSpace(name: SettingsTourCoordinateSpace.name)
-        .environment(\.vigilSettingsTourActive, tourController.isActive)
         .environment(\.vigilSettingsNavigation, navigation)
-        .onPreferenceChange(SettingsTourAnchorsPreferenceKey.self) { nextAnchors in
-            if SettingsTourPlacementEngine.anchorsDiffer(tourAnchors, nextAnchors) {
-                tourAnchors = nextAnchors
-            }
-        }
         .onAppear {
+            SettingsNavigationModel.registerActive(navigation)
             applyPendingWorkshopSubtabIfNeeded()
             applyPendingDataSourcesSubtabIfNeeded()
             applyPendingRulesSubtabIfNeeded()
             applyPendingRulesDraftIfNeeded()
+            applyPendingInspectPolicyRuleIfNeeded()
             applyPendingScrollTargetIfNeeded()
+        }
+        .onDisappear {
+            SettingsNavigationModel.unregisterActive(navigation)
         }
         .onChange(of: navigation.selectedTab) { _, nextTab in
             if nextTab == .savingsAndCleanup {
@@ -796,16 +815,9 @@ struct SettingsView: View {
             } else if nextTab == .rulesAndAudit {
                 applyPendingRulesSubtabIfNeeded()
                 applyPendingRulesDraftIfNeeded()
+                applyPendingInspectPolicyRuleIfNeeded()
             }
             applyPendingScrollTargetIfNeeded()
-        }
-        .onChange(of: tourController.activeStep) { _, newStep in
-            guard let newStep, newStep.scrollTargetID != "settingsTopAnchor" else { return }
-            let targetId = newStep.scrollTargetID
-            DispatchQueue.main.async {
-                guard tourController.activeStep == newStep else { return }
-                navigation.requestScroll(to: targetId)
-            }
         }
         .frame(minWidth: 840, minHeight: 580)
         .background(VigilSettingsTheme.contentBackground)
@@ -946,11 +958,20 @@ struct SettingsView: View {
     }
 
     private func applyPendingRulesDraftIfNeeded() {
+        guard navigation.selectedTab == .rulesAndAudit else { return }
+        if let draft = SettingsNavigationModel.consumePendingPolicyRuleDraftRequest() {
+            navigation.openPolicyRuleDraft(draft)
+        } else if let codeDraft = SettingsNavigationModel.consumePendingCodeRuleDraftRequest() {
+            navigation.openCodeRuleDraft(codeDraft)
+        }
+    }
+
+    private func applyPendingInspectPolicyRuleIfNeeded() {
         guard navigation.selectedTab == .rulesAndAudit,
-              let draft = SettingsNavigationModel.consumePendingPolicyRuleDraftRequest() else {
+              let ruleId = SettingsNavigationModel.consumePendingInspectPolicyRuleId() else {
             return
         }
-        navigation.openPolicyRuleDraft(draft)
+        navigation.openPersistedPolicyRule(ruleId)
     }
 
     // MARK: - 左侧导航栏
@@ -976,17 +997,13 @@ struct SettingsView: View {
 
                 sidebarButton(for: .about)
             }
-            .settingsTourAnchor(.sidebarNav)
             .padding(.horizontal, 12)
 
             Spacer(minLength: 16)
 
             VigilSidebarFooterView(
                 store: store,
-                reduceMotion: reduceMotion,
-                onStartTour: {
-                    tourController.start(navigation: navigation, resetCompletion: true)
-                }
+                reduceMotion: reduceMotion
             )
             .padding(.horizontal, 16)
             .padding(.bottom, 16)
@@ -1078,10 +1095,7 @@ struct SettingsView: View {
                 AboutSettingsTab(
                     store: store,
                     accessibilityMonitor: accessibilityMonitor,
-                    navigation: navigation,
-                    onStartTour: {
-                        tourController.start(navigation: navigation, resetCompletion: true)
-                    }
+                    navigation: navigation
                 )
             }
         }
@@ -1172,12 +1186,19 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
         boundsOriginY: CGFloat,
         clipHeight: CGFloat,
         docHeight: CGFloat,
-        isFlipped: Bool
+        isFlipped: Bool,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0
     ) -> CGFloat {
-        let maxOffset = max(0, docHeight - clipHeight)
-        let rawOffset = isFlipped
-            ? boundsOriginY
-            : (docHeight - clipHeight - boundsOriginY)
+        let visibleHeight = max(0, clipHeight - topInset - bottomInset)
+        let maxOffset = max(0, docHeight - visibleHeight)
+        let rawOffset: CGFloat
+        if isFlipped {
+            rawOffset = boundsOriginY + topInset
+        } else {
+            let topOriginY = max(-bottomInset, docHeight + topInset - clipHeight)
+            rawOffset = topOriginY - boundsOriginY
+        }
         return min(max(0, rawOffset), maxOffset)
     }
 
@@ -1185,13 +1206,19 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
         forTopOffset topOffset: CGFloat,
         clipHeight: CGFloat,
         docHeight: CGFloat,
-        isFlipped: Bool
+        isFlipped: Bool,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0
     ) -> CGFloat {
-        let maxOffset = max(0, docHeight - clipHeight)
+        let visibleHeight = max(0, clipHeight - topInset - bottomInset)
+        let maxOffset = max(0, docHeight - visibleHeight)
         let clampedTop = min(max(0, topOffset), maxOffset)
-        return isFlipped
-            ? clampedTop
-            : (max(0, docHeight - clipHeight) - clampedTop)
+        if isFlipped {
+            return -topInset + clampedTop
+        } else {
+            let topOriginY = max(-bottomInset, docHeight + topInset - clipHeight)
+            return topOriginY - clampedTop
+        }
     }
 
     /// 关闭 macOS 26（Tahoe）在 `.fullSizeContentView` + 透明标题栏下自动挂入的 `NSScrollPocket`
@@ -1308,12 +1335,15 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
             documentView.postsFrameChangedNotifications = true
 
             let initialHeight = documentView.frame.height
+            let insets = clipView.contentInsets
             lastDocumentHeight = initialHeight
             lastTopOffset = SettingsScrollViewTopStabilizer.normalizedTopOffset(
                 boundsOriginY: clipView.bounds.origin.y,
                 clipHeight: clipView.bounds.height,
                 docHeight: initialHeight,
-                isFlipped: documentView.isFlipped
+                isFlipped: documentView.isFlipped,
+                topInset: insets.top,
+                bottomInset: insets.bottom
             )
             hasInitialized = initialHeight > 0
 
@@ -1379,12 +1409,15 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
                 return
             }
             let docHeight = documentView.frame.height
+            let insets = clipView.contentInsets
             lastDocumentHeight = docHeight
             lastTopOffset = SettingsScrollViewTopStabilizer.normalizedTopOffset(
                 boundsOriginY: clipView.bounds.origin.y,
                 clipHeight: clipView.bounds.height,
                 docHeight: docHeight,
-                isFlipped: documentView.isFlipped
+                isFlipped: documentView.isFlipped,
+                topInset: insets.top,
+                bottomInset: insets.bottom
             )
             hasInitialized = docHeight > 0
         }
@@ -1408,11 +1441,14 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
             guard abs(docHeight - lastDocumentHeight) <= Self.tolerance else {
                 return
             }
+            let insets = clipView.contentInsets
             lastTopOffset = SettingsScrollViewTopStabilizer.normalizedTopOffset(
                 boundsOriginY: clipView.bounds.origin.y,
                 clipHeight: clipView.bounds.height,
                 docHeight: docHeight,
-                isFlipped: documentView.isFlipped
+                isFlipped: documentView.isFlipped,
+                topInset: insets.top,
+                bottomInset: insets.bottom
             )
             lastDocumentHeight = docHeight
         }
@@ -1425,11 +1461,14 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
             }
             let newHeight = documentView.frame.height
             let clipHeight = clipView.bounds.height
+            let insets = clipView.contentInsets
             let currentTop = SettingsScrollViewTopStabilizer.normalizedTopOffset(
                 boundsOriginY: clipView.bounds.origin.y,
                 clipHeight: clipHeight,
                 docHeight: newHeight,
-                isFlipped: documentView.isFlipped
+                isFlipped: documentView.isFlipped,
+                topInset: insets.top,
+                bottomInset: insets.bottom
             )
 
             guard hasInitialized else {
@@ -1450,7 +1489,8 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
                 return
             }
 
-            let maxOffset = max(0, newHeight - clipHeight)
+            let visibleHeight = max(0, clipHeight - insets.top - insets.bottom)
+            let maxOffset = max(0, newHeight - visibleHeight)
             let clampedTop = min(max(0, lastTopOffset), maxOffset)
             lastTopOffset = clampedTop
 
@@ -1458,7 +1498,9 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
                 forTopOffset: clampedTop,
                 clipHeight: clipHeight,
                 docHeight: newHeight,
-                isFlipped: documentView.isFlipped
+                isFlipped: documentView.isFlipped,
+                topInset: insets.top,
+                bottomInset: insets.bottom
             )
 
             if abs(clipView.bounds.origin.y - targetOriginY) > Self.tolerance {
@@ -1482,12 +1524,16 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
                 }
                 let recheckDocHeight = documentView.frame.height
                 let recheckClipHeight = clipView.bounds.height
-                let recheckClampedTop = min(max(0, expectedTop), max(0, recheckDocHeight - recheckClipHeight))
+                let recheckInsets = clipView.contentInsets
+                let recheckVisibleHeight = max(0, recheckClipHeight - recheckInsets.top - recheckInsets.bottom)
+                let recheckClampedTop = min(max(0, expectedTop), max(0, recheckDocHeight - recheckVisibleHeight))
                 let recheckTargetOriginY = SettingsScrollViewTopStabilizer.originY(
                     forTopOffset: recheckClampedTop,
                     clipHeight: recheckClipHeight,
                     docHeight: recheckDocHeight,
-                    isFlipped: documentView.isFlipped
+                    isFlipped: documentView.isFlipped,
+                    topInset: recheckInsets.top,
+                    bottomInset: recheckInsets.bottom
                 )
                 if abs(clipView.bounds.origin.y - recheckTargetOriginY) > Self.tolerance {
                     self.applyOriginY(recheckTargetOriginY, clipView: clipView, scrollView: scrollView)
@@ -1513,8 +1559,6 @@ struct SettingsScrollViewTopStabilizer: NSViewRepresentable {
 private struct VigilSidebarFooterView: View {
     let store: PulseStore
     let reduceMotion: Bool
-    let onStartTour: () -> Void
-    @State private var isHoveringTour = false
     @State private var isHoveringRepo = false
     @State private var isHoveringIssue = false
 
@@ -1525,47 +1569,6 @@ private struct VigilSidebarFooterView: View {
         let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
 
         VStack(alignment: .leading, spacing: 8) {
-            Button(action: onStartTour) {
-                HStack(spacing: 7) {
-                    Image(systemName: "map")
-                        .font(VigilSettingsTypography.captionStrong)
-                        .foregroundStyle(isHoveringTour ? PulsePalette.sky : Color.white.opacity(0.62))
-                    Text("功能导览")
-                        .font(VigilSettingsTypography.control)
-                        .foregroundStyle(isHoveringTour ? Color.white.opacity(0.90) : Color.white.opacity(0.66))
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(Color.white.opacity(isHoveringTour ? 0.06 : 0.028))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .stroke(
-                                    isHoveringTour
-                                        ? PulsePalette.sky.opacity(0.32)
-                                        : Color.white.opacity(0.06),
-                                    lineWidth: 1
-                                )
-                        )
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .focusEffectDisabled()
-            .onHover { hovering in
-                isHoveringTour = hovering
-            }
-            .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isHoveringTour)
-            .help("重新浏览设置项说明")
-
-            Rectangle()
-                .fill(Color.white.opacity(0.07))
-                .frame(height: 1)
-                .padding(.bottom, 2)
-
             HStack(spacing: 8) {
                 BreathingDot(
                     color: store.isConnected ? PulsePalette.emerald : PulsePalette.amber,
@@ -1900,8 +1903,6 @@ struct IslandScreenSettingsTab: View {
                 }
             }
         }
-        .id("tour-island-placement")
-        .settingsTourAnchor(.islandPlacement)
 
         VigilSettingsSection("展开与交互方式") {
             if store.windowFormFactor == .notch {
@@ -3804,7 +3805,6 @@ private struct DataSourcesSettingsTab: View {
             OtlpReceiverSectionView(store: store)
 
             AutoRetrySettingsSection(store: store)
-                .settingsTourAnchor(.automationGuards)
 
             DaemonLifecycleSettingsSection(store: store, loginItemModel: loginItemModel)
 
@@ -4244,7 +4244,6 @@ private struct AgentFleetSectionView: View {
                 usageBySourceId: resolvedUsageBySourceId,
                 groupedUsageByBrand: fallbackUsageByBrand
             )
-            .settingsTourAnchor(.agentFleet)
             .padding(.top, 12)
         }
         .onAppear {
@@ -6652,6 +6651,7 @@ struct AutoCompactAuditSubsection: View {
 
     private func recordRow(_ record: AutoCompactAuditRecord) -> some View {
         let toneColor = Self.outcomeColor(record.outcome)
+        let sourceBadge = Self.triggerSourceBadge(for: record)
         let titleText = Self.recordTitle(record)
         let effectText = Self.formatCompactEffect(record)
         let durationText = Self.formatDuration(record.durationMs)
@@ -6663,11 +6663,21 @@ struct AutoCompactAuditSubsection: View {
                     .fill(toneColor)
                     .frame(width: 6, height: 6)
 
-                VigilSoftTag(
-                    title: record.outcome.label,
-                    tint: toneColor,
-                    fillOpacity: 0.14
-                )
+                HStack(alignment: .center, spacing: 5) {
+                    VigilSoftTag(
+                        title: record.outcome.label,
+                        tint: toneColor,
+                        fillOpacity: 0.14
+                    )
+
+                    if let sourceBadge {
+                        VigilSoftTag(
+                            title: sourceBadge.title,
+                            tint: sourceBadge.tint,
+                            fillOpacity: sourceBadge.fillOpacity
+                        )
+                    }
+                }
 
                 Text(titleText)
                     .font(VigilSettingsTypography.body)
@@ -6890,6 +6900,25 @@ struct AutoCompactAuditSubsection: View {
         }
     }
 
+    static func triggerSourceBadge(
+        for record: AutoCompactAuditRecord
+    ) -> (title: String, tint: Color, fillOpacity: Double)? {
+        switch record.triggerSource.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "harness_native":
+            let normalizedAgent = record.agentType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let title = (normalizedAgent.contains("pi") || normalizedAgent == "multica")
+                ? "Pi 原生"
+                : "宿主原生"
+            return (title: title, tint: PulsePalette.sky, fillOpacity: 0.12)
+        case "vigil_auto":
+            return (title: "Vigil 自动", tint: PulsePalette.emerald, fillOpacity: 0.10)
+        case "user_manual", "manual":
+            return (title: "手动整理", tint: VigilSettingsTheme.rowDescription, fillOpacity: 0.10)
+        default:
+            return nil
+        }
+    }
+
     private static func recordTitle(_ record: AutoCompactAuditRecord) -> String {
         let project = ContextPolicySectionView.trimmedNonEmpty(record.projectName)
             ?? ContextPolicySectionView.displayAgentName(for: record.agentType)
@@ -6934,7 +6963,6 @@ private struct AboutSettingsTab: View {
     let store: PulseStore
     let accessibilityMonitor: AccessibilityTrustMonitor
     let navigation: SettingsNavigationModel
-    let onStartTour: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isRefreshedState = false
@@ -7019,8 +7047,6 @@ private struct AboutSettingsTab: View {
                 }
             }
         }
-        .id("tour-about-permissions")
-        .settingsTourAnchor(.aboutPermissions)
         .onAppear {
             accessibilityMonitor.startPolling()
         }
@@ -7032,21 +7058,8 @@ private struct AboutSettingsTab: View {
 
         VigilCollapsibleSection(
             "使用引导",
-            summary: "功能导览 · 灵动岛操作演示"
+            summary: "灵动岛操作演示"
         ) {
-            VigilSettingsRow(title: "设置功能导览（10 步）") {
-                VigilActionButton(
-                    title: "开始导览",
-                    icon: "map",
-                    tone: .accent
-                ) {
-                    onStartTour()
-                }
-            }
-            .monospacedDigit()
-
-            VigilSettingsDivider()
-
             VigilSettingsRow(title: "灵动岛操作演示") {
                 VigilActionButton(
                     title: "开始演示",

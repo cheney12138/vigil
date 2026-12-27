@@ -47,6 +47,12 @@ enum ImmuneGraduationPresentation {
             subtitle: "中途插话、删步骤或擅自跳过导致清单漏做时，自动提醒补齐",
             tooltip: "跨轮次持续追踪所有已声明任务步骤，识别未完成、未确认跳过及被移除的条目。Claude Code、Codex 与 Pi 会在准备结束前最多自动提醒补齐 1 次；Antigravity 等会在灵动岛柔和提醒，并支持一键复制追问或一键忽略。"
         ),
+        RuleMeta(
+            ruleId: .shadowCodeRedlineStop,
+            title: "代码红线未清提醒",
+            subtitle: "改代码触发禁写项未修复就准备结束时，自动提醒先修正",
+            tooltip: "改写代码触发已启用的红色禁写规则且结束前仍未修正时，在支持收尾检查的工具中最多提醒补修 1 次，同一问题不会重复拦截。"
+        ),
     ]
 
     static func modeLabel(_ mode: ImmuneRuleExecutionMode) -> String {
@@ -245,6 +251,10 @@ struct ImmuneGraduationSection: View {
         summary: ImmuneAuditSummarySnapshotDTO?
     ) -> some View {
         VStack(spacing: 0) {
+            SteeringAutonomyModeRow(store: store)
+
+            VigilSettingsDivider()
+
             HStack(alignment: .center, spacing: 12) {
                 Text("重复报错与防篡改默认开启；未跑验证可先记录观察，稳定后再开启拦截")
                     .font(VigilSettingsTypography.caption)
@@ -291,6 +301,39 @@ struct ImmuneGraduationSection: View {
                 )
             }
         }
+    }
+}
+
+/// 紧凑三档托管档位选择行（温和观察 / 辅助直发 / 自动护航）。
+struct SteeringAutonomyModeRow: View {
+    let store: PulseStore
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("托管纠偏档位")
+                    .font(VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+
+                Text(store.steeringAutonomyMode.subtitle)
+                    .font(VigilSettingsTypography.caption)
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VigilSegmentedPicker(
+                options: SteeringAutonomyMode.allCases,
+                selection: store.steeringAutonomyMode,
+                titleForOption: \.title,
+                expands: false
+            ) { next in
+                store.setSteeringAutonomyMode(next)
+            }
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 }
 

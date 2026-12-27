@@ -235,7 +235,8 @@ final class Wave3StatusBarAndRulesConfirmTests: XCTestCase {
         XCTAssertTrue(source.contains("确认删除？"))
         XCTAssertTrue(source.contains("title: \"确认删除\""))
         XCTAssertTrue(source.contains("store.showToast(\"已删除拦截规则\")"))
-        XCTAssertTrue(source.contains(".id(\"vigil-immune-graduation-section\")"))
+        XCTAssertTrue(source.contains(".id(SettingsNavigationModel.autoGuardImmuneAnchorId)"))
+        XCTAssertEqual(SettingsNavigationModel.autoGuardImmuneAnchorId, "vigil-immune-graduation-section")
         XCTAssertTrue(source.contains("enum HookHealthDisplayHelper"))
 
         // Verify RuleDeleteIconButton in humanFirstRuleRow only requests confirmation

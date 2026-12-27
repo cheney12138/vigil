@@ -793,7 +793,9 @@ export type SilentRiskCode =
   | 'unverified_source_mutation'
   | 'hardcoded_secret_or_bypass'
   | 'placeholder_or_stub_added'
-  | 'debug_leftover';
+  | 'debug_leftover'
+  | 'unsolicited_markdown_added'
+  | 'instruction_bloat_edit';
 
 export type SilentRiskSeverity = 'high' | 'medium';
 
@@ -1816,6 +1818,7 @@ export type ImmuneRuleId =
   | 'shadow_checklist_incomplete'
   | 'shadow_subagent_unverified_claim'
   | 'shadow_subagent_silent_stall'
+  | 'shadow_code_redline_stop'
   | (string & {});
 
 export type ImmuneCounterfactualStatus =
@@ -2035,6 +2038,13 @@ export interface MechanicalRuleCandidate {
   readonly reason: string;
 }
 
+export interface DeadContextReference {
+  readonly kind: 'file_path' | 'script_command';
+  readonly rawText: string;
+  readonly line: number;
+  readonly reason: string;
+}
+
 export interface ContextAssetAuditItem {
   readonly id: string;
   readonly name: string;
@@ -2061,6 +2071,7 @@ export interface ContextAssetAuditItem {
   /** Underlying real source path when mounted via symlinks. */
   readonly canonicalSourcePath?: string;
   readonly mechanicalCandidates: readonly MechanicalRuleCandidate[];
+  readonly deadReferences?: readonly DeadContextReference[];
   readonly recommendation: string;
 }
 
@@ -2075,6 +2086,8 @@ export interface ContextAblationSnapshot {
   readonly mechanicalCandidateCount: number;
   /** Number of unarchived files containing at least one mechanical rule candidate. */
   readonly mechanicalFileCount?: number;
+  /** Total dead file/script references detected across unarchived project assets. */
+  readonly deadRefCount?: number;
   readonly archivedCount: number;
   readonly items: readonly ContextAssetAuditItem[];
   readonly ablationPrompt: string;
@@ -2240,17 +2253,21 @@ export interface FlightAnchorDiffResult {
 
 export type ImmuneRuleExecutionMode = 'shadow' | 'soft_block';
 
+export type SteeringAutonomyMode = 'observe' | 'assist' | 'autopilot';
+
 export type GraduatableImmuneRuleId =
   | 'shadow_loop_breaker'
   | 'shadow_unverified_stop'
   | 'shadow_evidence_tamper'
-  | 'shadow_checklist_incomplete';
+  | 'shadow_checklist_incomplete'
+  | 'shadow_code_redline_stop';
 
 export interface ImmuneRuleModeMap {
   readonly shadow_loop_breaker: ImmuneRuleExecutionMode;
   readonly shadow_unverified_stop: ImmuneRuleExecutionMode;
   readonly shadow_evidence_tamper: ImmuneRuleExecutionMode;
   readonly shadow_checklist_incomplete: ImmuneRuleExecutionMode;
+  readonly shadow_code_redline_stop?: ImmuneRuleExecutionMode;
 }
 
 export type ImmuneSoftBlockAction = 'deny' | 'confirm' | 'stop_block';

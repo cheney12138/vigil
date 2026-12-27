@@ -143,6 +143,14 @@ export class SilentRiskTracker {
     return map;
   }
 
+  prune(activeCwdKeys: ReadonlySet<string>): void {
+    for (const [cwdKey, entry] of this.entries) {
+      if (!activeCwdKeys.has(cwdKey) && !entry.inFlight) {
+        this.entries.delete(cwdKey);
+      }
+    }
+  }
+
   stop(): void {
     this.stopped = true;
   }

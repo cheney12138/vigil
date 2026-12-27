@@ -10,7 +10,7 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         let metas = ImmuneGraduationPresentation.ruleMetas
         XCTAssertEqual(
             metas.map(\.ruleId),
-            [.shadowLoopBreaker, .shadowUnverifiedStop, .shadowEvidenceTamper, .shadowChecklistIncomplete]
+            [.shadowLoopBreaker, .shadowUnverifiedStop, .shadowEvidenceTamper, .shadowChecklistIncomplete, .shadowCodeRedlineStop]
         )
 
         XCTAssertEqual(metas[0].title, "重复报错死循环刹车")
@@ -24,6 +24,9 @@ final class M7ImmuneGraduationUITests: XCTestCase {
 
         XCTAssertEqual(metas[3].title, "漏做清单任务提醒")
         XCTAssertEqual(metas[3].subtitle, "中途插话、删步骤或擅自跳过导致清单漏做时，自动提醒补齐")
+
+        XCTAssertEqual(metas[4].title, "代码红线未清提醒")
+        XCTAssertEqual(metas[4].subtitle, "改代码触发禁写项未修复就准备结束时，自动提醒先修正")
 
         let forbiddenTerms = [
             "shadow_loop_breaker",
@@ -68,26 +71,29 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         XCTAssertEqual(allShadow.shadowUnverifiedStop, .shadow)
         XCTAssertEqual(allShadow.shadowEvidenceTamper, .shadow)
         XCTAssertEqual(allShadow.shadowChecklistIncomplete, .shadow)
+        XCTAssertEqual(allShadow.shadowCodeRedlineStop, .shadow)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowLoopBreaker, .softBlock)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowUnverifiedStop, .shadow)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowEvidenceTamper, .softBlock)
         XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowChecklistIncomplete, .shadow)
+        XCTAssertEqual(ImmuneRuleModeMapDTO.default.shadowCodeRedlineStop, .shadow)
         XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allShadow), "全部仅记录")
         XCTAssertEqual(ImmuneGraduationPresentation.modeLabel(.shadow), "仅记录")
         XCTAssertEqual(ImmuneGraduationPresentation.modeLabel(.softBlock), "开启拦截")
 
         var oneSoft = allShadow
         oneSoft.shadowLoopBreaker = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: oneSoft), "1 项已开启 · 3 项仅记录")
+        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: oneSoft), "1 项已开启 · 4 项仅记录")
 
         var twoSoft = oneSoft
         twoSoft.shadowEvidenceTamper = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: twoSoft), "2 项已开启 · 2 项仅记录")
+        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: twoSoft), "2 项已开启 · 3 项仅记录")
 
         var allSoft = twoSoft
         allSoft.shadowUnverifiedStop = .softBlock
         allSoft.shadowChecklistIncomplete = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allSoft), "4 项已开启")
+        allSoft.shadowCodeRedlineStop = .softBlock
+        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allSoft), "5 项已开启")
     }
 
     func testShouldDefaultExpandAndSectionBadge() {

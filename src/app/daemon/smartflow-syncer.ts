@@ -13,7 +13,8 @@ const DEFAULT_SYNC_TIMEOUT_MS = 30_000;
 const DEFAULT_MINE_TIMEOUT_MS = 45_000;
 const DEFAULT_COMPACT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_COMPACT_RETAIN_DAYS = 45;
-const DEFAULT_COMPACT_TIMEOUT_MS = 30_000;
+const DEFAULT_COMPACT_TIMEOUT_MS = 180_000;
+const DEFAULT_COMPACT_FAILURE_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_STARTUP_COMPACT_DELAY_MS = 60_000;
 const DEFAULT_COMPACT_BUSY_DEFER_MS = 5 * 60 * 1000;
 const MAX_COMPACT_BUSY_DEFERRALS = 12;
@@ -39,6 +40,7 @@ export interface SmartFlowBackgroundSyncerOptions {
   readonly compactIntervalMs?: number;
   readonly compactRetainDays?: number;
   readonly compactTimeoutMs?: number;
+  readonly compactFailureCooldownMs?: number;
   readonly enableAutoCompact?: boolean;
   readonly maintenanceStatePath?: string | null;
   readonly isDaemonBusy?: () => boolean;
@@ -173,6 +175,7 @@ export class SmartFlowBackgroundSyncer {
   private readonly compactIntervalMs: number;
   private readonly compactRetainDays: number;
   private readonly compactTimeoutMs: number;
+  private readonly compactFailureCooldownMs: number;
   private readonly enableAutoCompact: boolean;
   private readonly maintenanceStatePath: string | null;
   private readonly startupCompactDelayMs: number;
@@ -188,6 +191,7 @@ export class SmartFlowBackgroundSyncer {
   private compactInFlight: Promise<boolean> | undefined;
   private lastCompletedAtMs: number | undefined;
   private lastCompactAtMs: number;
+  private lastCompactFailureAtMs: number | undefined;
   private stopped = false;
 
   constructor(options: SmartFlowBackgroundSyncerOptions = {}) {
@@ -221,6 +225,12 @@ export class SmartFlowBackgroundSyncer {
       options.compactTimeoutMs > 0
         ? Math.floor(options.compactTimeoutMs)
         : DEFAULT_COMPACT_TIMEOUT_MS;
+    this.compactFailureCooldownMs =
+      options.compactFailureCooldownMs !== undefined &&
+      Number.isFinite(options.compactFailureCooldownMs) &&
+      options.compactFailureCooldownMs >= 0
+        ? Math.floor(options.compactFailureCooldownMs)
+        : DEFAULT_COMPACT_FAILURE_COOLDOWN_MS;
     this.enableAutoCompact = options.enableAutoCompact ?? true;
     this.maintenanceStatePath = resolveMaintenanceStatePath(options.maintenanceStatePath);
     this.startupCompactDelayMs =
@@ -398,7 +408,10 @@ export class SmartFlowBackgroundSyncer {
       } finally {
         if (succeeded && !this.stopped) {
           this.lastCompactAtMs = Date.now();
+          this.lastCompactFailureAtMs = undefined;
           this.persistMaintenanceState();
+        } else if (!succeeded && !this.stopped) {
+          this.lastCompactFailureAtMs = Date.now();
         }
       }
     })().finally(() => {
@@ -461,6 +474,7 @@ export class SmartFlowBackgroundSyncer {
         !this.stopped &&
         this.enableAutoCompact &&
         Date.now() - this.lastCompactAtMs >= this.compactIntervalMs &&
+        !this.isCompactInFailureCooldown() &&
         !this.isDaemonCurrentlyBusy()
       ) {
         await this.runCompactNow();
@@ -501,6 +515,9 @@ export class SmartFlowBackgroundSyncer {
     if (Date.now() - this.lastCompactAtMs < this.compactIntervalMs) {
       return;
     }
+    if (this.isCompactInFailureCooldown()) {
+      return;
+    }
     if (this.isDaemonCurrentlyBusy()) {
       if (this.startupCompactDeferrals < MAX_COMPACT_BUSY_DEFERRALS && !this.stopped) {
         this.startupCompactDeferrals += 1;
@@ -509,6 +526,13 @@ export class SmartFlowBackgroundSyncer {
       return;
     }
     await this.runCompactNow();
+  }
+
+  private isCompactInFailureCooldown(nowMs: number = Date.now()): boolean {
+    if (this.lastCompactFailureAtMs === undefined || this.compactFailureCooldownMs <= 0) {
+      return false;
+    }
+    return nowMs - this.lastCompactFailureAtMs < this.compactFailureCooldownMs;
   }
 
   private isDaemonCurrentlyBusy(): boolean {

@@ -28,6 +28,12 @@ public final class AppTraceRecorder: Sendable {
     ]
 
     private let queue = DispatchQueue(label: "com.agentpulse.app-trace", qos: .utility)
+    // Owned exclusively by serial `queue`.
+    private let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return encoder
+    }()
     private let logger = Logger(subsystem: "com.agentpulse.notch", category: "trace")
     private let directoryURL: URL
     private let logFileURL: URL
@@ -85,8 +91,6 @@ public final class AppTraceRecorder: Sendable {
 
     private func writeEntry(_ entry: TraceLine) {
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.withoutEscapingSlashes]
             var lineData = try encoder.encode(entry)
             lineData.append(0x0A)
 

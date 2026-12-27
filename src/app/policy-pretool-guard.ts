@@ -6,11 +6,12 @@
 // Codex / AGY compatible tool schemas.
 // ============================================================================
 
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 
 import {
   evaluateCodeRules,
+  matchAnyGlob,
   normalizePolicyPath,
   type AgentPulsePolicy,
   type MutatedFileContent,
@@ -95,6 +96,122 @@ const CONTENT_KEYS: readonly string[] = [
   'file_text',
   'code',
 ];
+
+const OLD_CONTENT_KEYS: readonly string[] = [
+  'old_string',
+  'old_str',
+  'oldText',
+  'Target',
+  'target',
+  'TargetContent',
+  'old_source',
+];
+
+const MAX_DIFF_DISK_BYTES = 256 * 1024;
+const MAX_LCS_CELLS = 40_000;
+
+/**
+ * Computes 1-indexed line numbers in `newText` that were added or changed compared
+ * to `oldText`, using common prefix/suffix trimming + bounded LCS (fast, fail-safe).
+ */
+export function computeAddedLineNumbers(oldText: string, newText: string): Set<number> {
+  const added = new Set<number>();
+  if (newText.length === 0) return added;
+  const newLines = newText.split(/\r?\n/u);
+  if (oldText.length === 0) {
+    for (let i = 1; i <= newLines.length; i += 1) added.add(i);
+    return added;
+  }
+  const oldLines = oldText.split(/\r?\n/u);
+
+  let prefix = 0;
+  const maxPrefix = Math.min(oldLines.length, newLines.length);
+  while (prefix < maxPrefix && oldLines[prefix] === newLines[prefix]) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  const maxSuffix = Math.min(oldLines.length - prefix, newLines.length - prefix);
+  while (
+    suffix < maxSuffix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const oldMidStart = prefix;
+  const oldMidEnd = oldLines.length - suffix;
+  const newMidStart = prefix;
+  const newMidEnd = newLines.length - suffix;
+  const m = oldMidEnd - oldMidStart;
+  const n = newMidEnd - newMidStart;
+
+  if (n <= 0) return added;
+  if (m <= 0) {
+    for (let j = newMidStart; j < newMidEnd; j += 1) {
+      added.add(j + 1);
+    }
+    return added;
+  }
+
+  if (m * n <= MAX_LCS_CELLS) {
+    const dp = new Uint16Array((m + 1) * (n + 1));
+    const cols = n + 1;
+    for (let i = m - 1; i >= 0; i -= 1) {
+      const oi = oldLines[oldMidStart + i];
+      const rowOffset = i * cols;
+      const nextRowOffset = (i + 1) * cols;
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (oi === newLines[newMidStart + j]) {
+          dp[rowOffset + j] = (dp[nextRowOffset + j + 1] ?? 0) + 1;
+        } else {
+          const down = dp[nextRowOffset + j] ?? 0;
+          const right = dp[rowOffset + j + 1] ?? 0;
+          dp[rowOffset + j] = down >= right ? down : right;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (oldLines[oldMidStart + i] === newLines[newMidStart + j]) {
+        i += 1;
+        j += 1;
+      } else {
+        const down = dp[(i + 1) * cols + j] ?? 0;
+        const right = dp[i * cols + j + 1] ?? 0;
+        if (right >= down) {
+          added.add(newMidStart + j + 1);
+          j += 1;
+        } else {
+          i += 1;
+        }
+      }
+    }
+    while (j < n) {
+      added.add(newMidStart + j + 1);
+      j += 1;
+    }
+    return added;
+  }
+
+  // Large middle fallback: multiset subtraction so moved/unchanged lines stay unflagged.
+  const oldCounts = new Map<string, number>();
+  for (let i = oldMidStart; i < oldMidEnd; i += 1) {
+    const line = oldLines[i] ?? '';
+    oldCounts.set(line, (oldCounts.get(line) ?? 0) + 1);
+  }
+  for (let j = newMidStart; j < newMidEnd; j += 1) {
+    const line = newLines[j] ?? '';
+    const count = oldCounts.get(line) ?? 0;
+    if (count > 0) {
+      oldCounts.set(line, count - 1);
+    } else {
+      added.add(j + 1);
+    }
+  }
+  return added;
+}
 
 const PATCH_KEYS: readonly string[] = ['input', 'patch', 'diff'];
 
@@ -199,6 +316,10 @@ function toProjectRelativePolicyPath(rawPath: string, cwd: string | undefined): 
 
 interface MutableFileEntry {
   readonly chunks: string[];
+  readonly addedLineNumbers: Set<number>;
+  hasExplicitDiff: boolean;
+  needsDiskDiff: boolean;
+  lineOffset: number;
 }
 
 function recordMutation(
@@ -206,6 +327,10 @@ function recordMutation(
   rawPath: string | undefined,
   cwd: string | undefined,
   contentChunk?: string,
+  options?: {
+    readonly oldChunk?: string;
+    readonly allLinesAdded?: boolean;
+  },
 ): void {
   if (rawPath === undefined) return;
   const relPath = toProjectRelativePolicyPath(rawPath, cwd);
@@ -213,11 +338,38 @@ function recordMutation(
 
   let entry = byPath.get(relPath);
   if (entry === undefined) {
-    entry = { chunks: [] };
+    entry = {
+      chunks: [],
+      addedLineNumbers: new Set<number>(),
+      hasExplicitDiff: false,
+      needsDiskDiff: false,
+      lineOffset: 0,
+    };
     byPath.set(relPath, entry);
   }
   if (contentChunk !== undefined && contentChunk.length > 0) {
     entry.chunks.push(contentChunk);
+    const chunkLineCount = contentChunk.split(/\r?\n/u).length;
+    if (options?.oldChunk !== undefined) {
+      const localAdded = computeAddedLineNumbers(options.oldChunk, contentChunk);
+      for (const lineNo of localAdded) {
+        entry.addedLineNumbers.add(entry.lineOffset + lineNo);
+      }
+      entry.hasExplicitDiff = true;
+    } else if (options?.allLinesAdded === true) {
+      for (let i = 1; i <= chunkLineCount; i += 1) {
+        entry.addedLineNumbers.add(entry.lineOffset + i);
+      }
+      entry.hasExplicitDiff = true;
+    } else {
+      // Full-file write/overwrite without explicit oldContent: mark all lines added unless
+      // evaluateFileMutationPreToolGuard narrows against existing on-disk content.
+      for (let i = 1; i <= chunkLineCount; i += 1) {
+        entry.addedLineNumbers.add(entry.lineOffset + i);
+      }
+      entry.needsDiskDiff = true;
+    }
+    entry.lineOffset += chunkLineCount;
   }
 }
 
@@ -238,6 +390,7 @@ function parsePatchMutations(
         currentFile,
         cwd,
         currentAddedLines.length > 0 ? currentAddedLines.join('\n') : undefined,
+        { allLinesAdded: true },
       );
     }
     currentAddedLines = [];
@@ -332,10 +485,10 @@ function parseToolInput(raw: unknown): {
 }
 
 /**
- * Extracts proposed file paths and newly introduced contents from a pre-execution
- * file-mutating tool payload without reading or waiting for disk writes.
+ * Internal extractor returning proposed file paths, newly introduced contents,
+ * and `addedLineNumbers` for incremental `commentPolicy` checks.
  */
-export function extractMutatedFilesFromToolInput(
+function extractMutatedEntriesFromToolInput(
   toolName: string,
   toolInput: unknown,
   cwd?: string,
@@ -351,8 +504,15 @@ export function extractMutatedFilesFromToolInput(
   if (obj !== undefined) {
     const topPath = pickNonEmptyString(obj, PATH_KEYS);
     const directContent = pickRawString(obj, CONTENT_KEYS);
+    const directOldContent = pickRawString(obj, OLD_CONTENT_KEYS);
     if (topPath !== undefined) {
-      recordMutation(byPath, topPath, cwd, directContent);
+      recordMutation(
+        byPath,
+        topPath,
+        cwd,
+        directContent,
+        directOldContent !== undefined ? { oldChunk: directOldContent } : undefined,
+      );
     }
 
     const inputCwd = pickNonEmptyString(obj, ['cwd', 'Cwd']);
@@ -380,6 +540,7 @@ export function extractMutatedFilesFromToolInput(
             typeof editObj['create'] === 'string' && editObj['create'].length > 0
               ? editObj['create']
               : undefined,
+            { allLinesAdded: true },
           );
           const hunks = editObj['hunks'];
           if (Array.isArray(hunks)) {
@@ -387,13 +548,27 @@ export function extractMutatedFilesFromToolInput(
               const hunkObj = asPlainObject(hunk);
               if (hunkObj === undefined) continue;
               const hunkContent = pickRawString(hunkObj, CONTENT_KEYS);
-              recordMutation(byPath, targetPath, effectiveCwd, hunkContent);
+              const hunkOld = pickRawString(hunkObj, OLD_CONTENT_KEYS);
+              recordMutation(
+                byPath,
+                targetPath,
+                effectiveCwd,
+                hunkContent,
+                hunkOld !== undefined ? { oldChunk: hunkOld } : { allLinesAdded: true },
+              );
             }
           }
           continue;
         }
         const itemContent = pickRawString(editObj, CONTENT_KEYS);
-        recordMutation(byPath, rawItemPath, cwd, itemContent);
+        const itemOldContent = pickRawString(editObj, OLD_CONTENT_KEYS);
+        recordMutation(
+          byPath,
+          rawItemPath,
+          cwd,
+          itemContent,
+          itemOldContent !== undefined ? { oldChunk: itemOldContent } : undefined,
+        );
       }
     }
 
@@ -404,7 +579,14 @@ export function extractMutatedFilesFromToolInput(
         if (editObj === undefined) continue;
         const itemPath = pickNonEmptyString(editObj, PATH_KEYS) ?? topPath;
         const itemContent = pickRawString(editObj, ['Replacement', 'replacement']);
-        recordMutation(byPath, itemPath, cwd, itemContent);
+        const itemOldContent = pickRawString(editObj, ['Target', 'target']);
+        recordMutation(
+          byPath,
+          itemPath,
+          cwd,
+          itemContent,
+          itemOldContent !== undefined ? { oldChunk: itemOldContent } : undefined,
+        );
       }
     }
 
@@ -415,7 +597,14 @@ export function extractMutatedFilesFromToolInput(
         if (chunkObj === undefined) continue;
         const chunkPath = pickNonEmptyString(chunkObj, PATH_KEYS) ?? topPath;
         const chunkContent = pickRawString(chunkObj, CONTENT_KEYS);
-        recordMutation(byPath, chunkPath, cwd, chunkContent);
+        const chunkOldContent = pickRawString(chunkObj, OLD_CONTENT_KEYS);
+        recordMutation(
+          byPath,
+          chunkPath,
+          cwd,
+          chunkContent,
+          chunkOldContent !== undefined ? { oldChunk: chunkOldContent } : undefined,
+        );
       }
     }
 
@@ -434,12 +623,121 @@ export function extractMutatedFilesFromToolInput(
   const results: MutatedFileContent[] = [];
   for (const [filePath, entry] of byPath.entries()) {
     if (entry.chunks.length > 0) {
-      results.push({ path: filePath, content: entry.chunks.join('\n') });
+      results.push({
+        path: filePath,
+        content: entry.chunks.join('\n'),
+        addedLineNumbers: entry.addedLineNumbers,
+      });
     } else {
       results.push({ path: filePath });
     }
   }
   return results;
+}
+
+/**
+ * Extracts proposed file paths and newly introduced contents from a pre-execution
+ * file-mutating tool payload without reading or waiting for disk writes.
+ * Preserves the exact `{ path, content? }` shape for backward compatibility.
+ */
+export function extractMutatedFilesFromToolInput(
+  toolName: string,
+  toolInput: unknown,
+  cwd?: string,
+): MutatedFileContent[] {
+  return extractMutatedEntriesFromToolInput(toolName, toolInput, cwd).map((entry) =>
+    entry.content !== undefined
+      ? { path: entry.path, content: entry.content }
+      : { path: entry.path },
+  );
+}
+
+function tryReadExistingFileSync(
+  relPath: string,
+  cwd: string | undefined,
+): string | undefined {
+  if (cwd === undefined || cwd.trim().length === 0) return undefined;
+  try {
+    const canonicalRoot = resolveCanonicalProjectRootSync(cwd.trim());
+    const target = resolve(canonicalRoot, relPath);
+    const realRoot = realpathSync(canonicalRoot);
+    const realTarget = realpathSync(target);
+    const realRel = relative(realRoot, realTarget).replace(/\\/gu, '/');
+    if (
+      realRel.length === 0 ||
+      realRel === '.' ||
+      realRel === '..' ||
+      realRel.startsWith('../') ||
+      isAbsolute(realRel)
+    ) {
+      return undefined;
+    }
+    const info = statSync(realTarget);
+    if (!info.isFile() || info.size > MAX_DIFF_DISK_BYTES) return undefined;
+    return readFileSync(realTarget, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
+function narrowAddedLinesAgainstDisk(
+  mutatedContents: readonly MutatedFileContent[],
+  toolName: string,
+  toolInput: unknown,
+  policy: AgentPulsePolicy,
+  cwd: string | undefined,
+): MutatedFileContent[] {
+  const hasIncrementalCommentRule = policy.codeRules.some(
+    (rule) =>
+      rule.enabled !== false &&
+      rule.commentPolicy?.mode === 'structured_only' &&
+      (rule.commentPolicy.scope ?? 'added_lines_only') === 'added_lines_only',
+  );
+  if (!hasIncrementalCommentRule || cwd === undefined || cwd.trim().length === 0) {
+    return [...mutatedContents];
+  }
+
+  const lowerTool = toolName.trim().toLowerCase();
+  if (lowerTool === 'apply_patch' || lowerTool === 'patch_file') {
+    return [...mutatedContents];
+  }
+
+  const { obj, rawPatchText } = parseToolInput(toolInput);
+  if (rawPatchText !== undefined) {
+    return [...mutatedContents];
+  }
+  const hasPatchField = pickRawString(obj, PATCH_KEYS) !== undefined;
+  const hasExplicitTopOld = pickRawString(obj, OLD_CONTENT_KEYS) !== undefined;
+  const hasEditsArray =
+    obj !== undefined &&
+    (Array.isArray(obj['edits']) ||
+      Array.isArray(obj['Edits']) ||
+      Array.isArray(obj['ReplacementChunks']));
+  if (hasPatchField || hasExplicitTopOld || hasEditsArray) {
+    return [...mutatedContents];
+  }
+
+  return mutatedContents.map((file) => {
+    if (file.content === undefined) return file;
+    const matchesCommentRule = policy.codeRules.some(
+      (rule) =>
+        rule.enabled !== false &&
+        rule.commentPolicy?.mode === 'structured_only' &&
+        (rule.commentPolicy.scope ?? 'added_lines_only') === 'added_lines_only' &&
+        matchAnyGlob(file.path, rule.files) &&
+        !matchAnyGlob(file.path, rule.exclude),
+    );
+    if (!matchesCommentRule) return file;
+    const existing = tryReadExistingFileSync(file.path, cwd);
+    if (existing === undefined) {
+      // Brand-new file: all lines in proposed content are added.
+      return file;
+    }
+    return {
+      ...file,
+      addedLineNumbers: computeAddedLineNumbers(existing, file.content),
+    };
+  });
 }
 
 function formatRedViolation(v: PolicyViolation): string {
@@ -475,14 +773,22 @@ export function evaluateFileMutationPreToolGuard(
       return ALLOW_RESULT;
     }
 
-    const mutatedContents = extractMutatedFilesFromToolInput(
+    const rawMutatedContents = extractMutatedEntriesFromToolInput(
       input.toolName,
       input.toolInput,
       input.cwd,
     );
-    if (mutatedContents.length === 0) {
+    if (rawMutatedContents.length === 0) {
       return ALLOW_RESULT;
     }
+
+    const mutatedContents = narrowAddedLinesAgainstDisk(
+      rawMutatedContents,
+      input.toolName,
+      input.toolInput,
+      policy,
+      input.cwd,
+    );
 
     const violations = evaluateCodeRules(mutatedContents, policy);
     if (violations.length === 0) {

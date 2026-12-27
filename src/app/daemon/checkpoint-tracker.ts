@@ -1097,6 +1097,42 @@ export class WaveCheckpointTracker {
     return result;
   }
 
+  prune(activeCwdKeys: ReadonlySet<string>): void {
+    const prunedCwdKeys = new Set<string>();
+    for (const [cwdKey, cwdEntry] of this.entries) {
+      if (activeCwdKeys.has(cwdKey)) {
+        continue;
+      }
+      let hasInFlight = false;
+      for (const wave of cwdEntry.waves.values()) {
+        if (wave.inFlight) {
+          hasInFlight = true;
+          break;
+        }
+      }
+      if (hasInFlight) {
+        continue;
+      }
+      this.entries.delete(cwdKey);
+      this.hydratedCwds.delete(cwdKey);
+      prunedCwdKeys.add(cwdKey);
+    }
+    if (prunedCwdKeys.size > 0) {
+      for (const key of this.lastAnchorCaptureAt.keys()) {
+        const sepIdx = key.indexOf('\0');
+        const keyCwd = sepIdx >= 0 ? key.slice(0, sepIdx) : key;
+        if (prunedCwdKeys.has(keyCwd)) {
+          this.lastAnchorCaptureAt.delete(key);
+        }
+      }
+    }
+    for (const cwdKey of this.hydratedCwds) {
+      if (!activeCwdKeys.has(cwdKey) && !this.entries.has(cwdKey)) {
+        this.hydratedCwds.delete(cwdKey);
+      }
+    }
+  }
+
   stop(): void {
     this.stopped = true;
   }

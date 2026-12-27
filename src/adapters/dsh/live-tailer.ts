@@ -34,6 +34,8 @@ const BACKOFF_STEP_1_MS = 3_000;
 const BACKOFF_STEP_2_MS = 10_000;
 const DEFAULT_MAX_ACTIVE_FILES = 16;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
+const EVICTION_QUIET_MS = 60_000;
+const DISCOVERY_THROTTLE_MAX_MS = 4_000;
 const NEWLINE = 0x0a;
 
 export interface DshLiveTailerOptions extends DshParserOptions {
@@ -69,12 +71,14 @@ export class DshLiveTailer implements LiveIngestionPort {
   private readonly onLog: ((message: string) => void) | undefined;
 
   private readonly tracked = new Map<string, FileCursor>();
+  private readonly explicitlyWatched = new Set<string>();
   private readonly pendingWatch = new Set<string>();
 
   private onBatch: ((batch: LiveFactsBatch) => void) | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private currentScheduledDelayMs = 0;
   private lastActivityAtMs = 0;
+  private lastDiscoveryAtMs = 0;
   private pendingWake = false;
   private ticking = false;
   private running = false;
@@ -118,6 +122,7 @@ export class DshLiveTailer implements LiveIngestionPort {
     this.onBatch = onBatch;
     this.running = true;
     this.lastActivityAtMs = this.now();
+    this.lastDiscoveryAtMs = 0;
     this.pendingWake = false;
 
     await this.loadExplicitFiles(this.pendingWatch);
@@ -139,11 +144,14 @@ export class DshLiveTailer implements LiveIngestionPort {
     this.onBatch = undefined;
     this.ticking = false;
     this.tracked.clear();
+    this.explicitlyWatched.clear();
     this.pendingWatch.clear();
+    this.lastDiscoveryAtMs = 0;
   }
 
   wake(): void {
     this.recordActivity();
+    this.lastDiscoveryAtMs = 0;
     if (!this.running) return;
     if (this.ticking) {
       this.pendingWake = true;
@@ -155,6 +163,7 @@ export class DshLiveTailer implements LiveIngestionPort {
   async watchFile(filePath: string): Promise<void> {
     const resolved = path.resolve(filePath);
     this.recordActivity();
+    this.explicitlyWatched.add(resolved);
     if (!this.running) {
       this.pendingWatch.add(resolved);
       return;
@@ -249,7 +258,16 @@ export class DshLiveTailer implements LiveIngestionPort {
         await this.refresh(cursor);
       }
       if (!this.running) return;
-      await this.discoverNewFiles();
+      const now = this.now();
+      const discoveryIntervalMs = Math.min(DISCOVERY_THROTTLE_MAX_MS, this.pollIntervalMs * 5);
+      if (
+        this.tracked.size === 0 ||
+        this.lastDiscoveryAtMs === 0 ||
+        now < this.lastDiscoveryAtMs ||
+        now - this.lastDiscoveryAtMs >= discoveryIntervalMs
+      ) {
+        await this.discoverNewFiles();
+      }
     } catch (error) {
       this.onLog?.(`DSH tailer tick 异常: ${(error as Error).message}`);
     } finally {
@@ -263,6 +281,7 @@ export class DshLiveTailer implements LiveIngestionPort {
       info = await stat(cursor.filePath);
     } catch {
       this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
       return;
     }
 
@@ -301,6 +320,7 @@ export class DshLiveTailer implements LiveIngestionPort {
       buffer = await readFile(cursor.filePath);
     } catch {
       this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
       return;
     }
 
@@ -344,15 +364,48 @@ export class DshLiveTailer implements LiveIngestionPort {
   }
 
   private async discoverNewFiles(): Promise<void> {
-    const threshold = this.now() - this.activeWindowMs;
+    const now = this.now();
+    this.lastDiscoveryAtMs = now;
+    const threshold = now - this.activeWindowMs;
     const candidates = await collectDshSessionFiles(this.sessionsDir, threshold);
     candidates.sort((a, b) => b.modifiedAt - a.modifiedAt);
+    const topCandidatePaths = new Set(
+      candidates.slice(0, this.maxActiveFiles).map((item) => path.resolve(item.filePath)),
+    );
+
+    for (const [trackedPath, cursor] of [...this.tracked.entries()]) {
+      if (
+        cursor.lastMtimeMs > 0 &&
+        now - cursor.lastMtimeMs > this.activeWindowMs &&
+        !topCandidatePaths.has(trackedPath)
+      ) {
+        this.tracked.delete(trackedPath);
+        this.explicitlyWatched.delete(trackedPath);
+      }
+    }
 
     for (const candidate of candidates) {
       if (!this.running) return;
       const resolved = path.resolve(candidate.filePath);
       if (this.tracked.has(resolved)) continue;
-      if (this.tracked.size >= this.maxActiveFiles) return;
+      if (this.tracked.size >= this.maxActiveFiles) {
+        let victimPath: string | undefined;
+        let victimMtime = Number.POSITIVE_INFINITY;
+        for (const [trackedPath, cursor] of this.tracked) {
+          if (this.explicitlyWatched.has(trackedPath)) continue;
+          if (
+            cursor.lastMtimeMs > 0 &&
+            now - cursor.lastMtimeMs >= EVICTION_QUIET_MS &&
+            cursor.lastMtimeMs < candidate.modifiedAt &&
+            cursor.lastMtimeMs < victimMtime
+          ) {
+            victimMtime = cursor.lastMtimeMs;
+            victimPath = trackedPath;
+          }
+        }
+        if (victimPath === undefined) continue;
+        this.tracked.delete(victimPath);
+      }
       this.recordActivity();
       const cursor = this.createCursor(resolved);
       this.tracked.set(resolved, cursor);
@@ -364,6 +417,7 @@ export class DshLiveTailer implements LiveIngestionPort {
     for (const filePath of paths) {
       if (!this.running) return;
       const resolved = path.resolve(filePath);
+      this.explicitlyWatched.add(resolved);
       if (this.tracked.has(resolved)) continue;
       const cursor = this.createCursor(resolved);
       this.tracked.set(resolved, cursor);
@@ -397,6 +451,7 @@ export class DshLiveTailer implements LiveIngestionPort {
       });
     } catch {
       this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
       return;
     }
 

@@ -377,7 +377,6 @@ struct CostAuditView: View {
 
                 scorecardSection(metrics: metrics)
             }
-            .settingsTourAnchor(.costControls)
 
             if !scorecard.recentHits.isEmpty {
                 VigilCollapsibleSection(

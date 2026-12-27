@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS tool_invocations (
   result_bytes      INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_inv_session_seq ON tool_invocations(session_id, seq);
+CREATE INDEX IF NOT EXISTS idx_inv_turn_id ON tool_invocations(turn_id);
 CREATE INDEX IF NOT EXISTS idx_inv_skeleton ON tool_invocations(cmd_skeleton, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_inv_err_fp ON tool_invocations(error_fingerprint, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_inv_target ON tool_invocations(primary_target);
@@ -537,9 +538,11 @@ export class SqliteTraceStore implements TraceStore {
     if (readOnly) {
       this.db = new DatabaseSync(dbPath, { readOnly: true });
       try {
-        this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
+        this.db.exec(
+          `PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY;`,
+        );
       } catch {
-        // Ignore busy_timeout pragma failures on read-only handles.
+        // Ignore pragma failures on read-only handles.
       }
       return;
     }
@@ -548,11 +551,22 @@ export class SqliteTraceStore implements TraceStore {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
-    this.db.exec(SCHEMA_DDL);
-    this.migrateInteractionVerdictsSchema();
-    this.migrateTraceSchema();
-    this.migratedFtsOnOpen = this.migrateExternalContentFts();
+    try {
+      this.db.exec(
+        `PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY;`,
+      );
+      this.db.exec(SCHEMA_DDL);
+      this.migrateInteractionVerdictsSchema();
+      this.migrateTraceSchema();
+      this.migratedFtsOnOpen = this.migrateExternalContentFts();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore close errors while unwinding failed setup.
+      }
+      throw err;
+    }
   }
 
   private migrateExternalContentFts(): boolean {
@@ -902,10 +916,34 @@ export class SqliteTraceStore implements TraceStore {
       const autoVacRow = this.db.prepare(`PRAGMA auto_vacuum`).get() as
         | { auto_vacuum?: number }
         | undefined;
-      if (Number(autoVacRow?.auto_vacuum ?? 0) !== 2) {
-        this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL;`);
+      const autoVacMode = Number(autoVacRow?.auto_vacuum ?? 0);
+      const pageCountRow = this.db.prepare(`PRAGMA page_count`).get() as
+        | { page_count?: number }
+        | undefined;
+      const freelistCountRow = this.db.prepare(`PRAGMA freelist_count`).get() as
+        | { freelist_count?: number }
+        | undefined;
+      const pageSizeRow = this.db.prepare(`PRAGMA page_size`).get() as
+        | { page_size?: number }
+        | undefined;
+      const pageCount = Math.max(1, Number(pageCountRow?.page_count ?? 0));
+      const freelistCount = Math.max(0, Number(freelistCountRow?.freelist_count ?? 0));
+      const pageSize = Math.max(512, Number(pageSizeRow?.page_size ?? 4096));
+      const freelistRatio = freelistCount / pageCount;
+      const freelistBytes = freelistCount * pageSize;
+
+      const needsFullVacuum =
+        autoVacMode !== 2 ||
+        (freelistRatio >= 0.2 && freelistBytes >= 16 * 1024 * 1024);
+
+      if (needsFullVacuum) {
+        if (autoVacMode !== 2) {
+          this.db.exec(`PRAGMA auto_vacuum = INCREMENTAL;`);
+        }
+        this.db.exec(`VACUUM;`);
+      } else {
+        this.db.exec(`PRAGMA incremental_vacuum;`);
       }
-      this.db.exec(`VACUUM;`);
       if (this.dbPath !== ":memory:") {
         try {
           this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE);`);

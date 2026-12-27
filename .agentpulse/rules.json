@@ -22,10 +22,84 @@
         "packages/policy/src/**/*.ts",
         "packages/smartflow-core/domain/**/*.ts"
       ],
-      "forbidPattern": "from\\s+['\"](?:node:|\\.\\./adapters|\\.\\./app)",
+      "forbidImportsFrom": [
+        "node:*",
+        "src/adapters/**",
+        "src/app/**",
+        "src/ports/**",
+        "packages/smartflow-adapters/**",
+        "@smartflow/adapters"
+      ],
+      "forbidPattern": "from\\s+['\"](?:node:|(?:\\.\\./)+(?:adapters|app|ports)(?:/|['\"]))",
       "ignoreCommentLines": true,
       "severity": "red",
-      "reason": "六边形架构红线：纯领域内核严禁引入 Node I/O 或外层适配器/应用层依赖"
+      "reason": "六边形架构红线：纯领域内核严禁引入 Node I/O 或外层端口/适配器/应用层依赖"
+    },
+    {
+      "id": "ports-pure-contract",
+      "files": ["src/ports/**/*.ts"],
+      "forbidImportsFrom": [
+        "node:*",
+        "src/adapters/**",
+        "src/app/**",
+        "@smartflow/adapters"
+      ],
+      "forbidPattern": "from\\s+['\"](?:\\.\\./)+domain/(?!types\\.js['\"])",
+      "ignoreCommentLines": true,
+      "severity": "red",
+      "reason": "端口契约红线：src/ports 严禁引入 Node I/O 或外层实现，且仅允许引用 src/domain/types.ts"
+    },
+    {
+      "id": "adapters-no-app-import",
+      "files": ["src/adapters/**/*.ts"],
+      "forbidImportsFrom": ["src/app/**"],
+      "ignoreCommentLines": true,
+      "severity": "red",
+      "reason": "六边形依赖方向红线：适配器层 (src/adapters) 严禁反向依赖应用编排层 (src/app)"
+    },
+    {
+      "id": "hot-path-no-cold-or-heavy-io",
+      "files": [
+        "**/*.hot.ts",
+        "src/app/hooks/**/*.ts",
+        "src/app/*-pretool-guard.ts",
+        "src/app/*-runtime-guard.ts",
+        "src/app/*-hook.ts",
+        "macos/Sources/**/*Hot*.swift"
+      ],
+      "forbidImportsFrom": [
+        "node:sqlite",
+        "**/*.cold.ts",
+        "**/*.cold.js",
+        "src/app/live-daemon.ts",
+        "src/app/live-daemon.js",
+        "src/app/live-daemon/**",
+        "src/adapters/smartflow/asset-workbench.ts",
+        "src/adapters/smartflow/asset-workbench.js",
+        "src/adapters/smartflow/workbench/**",
+        "src/adapters/smartflow/harness-workshop.ts",
+        "src/adapters/smartflow/harness-workshop.js",
+        "src/adapters/smartflow/cost-workshop.ts",
+        "src/adapters/smartflow/cost-workshop.js",
+        "src/adapters/smartflow/project-retrospective-service.ts",
+        "src/adapters/smartflow/project-retrospective-service.js"
+      ],
+      "ignoreCommentLines": true,
+      "severity": "red",
+      "reason": "热路径性能红线：Hook 门禁与 *.hot.ts/*Hot*.swift 严禁直接引入 node:sqlite、LiveDaemon 或冷路径工坊 (*.cold.ts)"
+    },
+    {
+      "id": "live-tailer-no-sqlite-or-subprocess",
+      "files": ["src/adapters/*/live-tailer.ts"],
+      "forbidImportsFrom": [
+        "node:sqlite",
+        "node:child_process",
+        "src/app/**",
+        "@smartflow/adapters"
+      ],
+      "ignoreCommentLines": true,
+      "severity": "red",
+      "reason": "高频尾随器红线：live-tailer 处于 800ms 轮询热路径，严禁直接引入 node:sqlite、child_process 或应用层模块"
     },
     {
       "id": "macos26-no-blur",

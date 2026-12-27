@@ -144,7 +144,11 @@ function hasLegacyTraceData(traceDbPath: string): boolean {
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(traceDbPath, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 1500;');
+    try {
+      db.exec('PRAGMA busy_timeout = 1500; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;');
+    } catch {
+      // Ignore pragma errors
+    }
     const tables = ['assets', 'interaction_verdicts', 'signals', 'live_correction_events'];
     for (const tableName of tables) {
       const exists = db

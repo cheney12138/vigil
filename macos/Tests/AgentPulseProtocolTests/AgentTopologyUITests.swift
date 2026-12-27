@@ -1494,7 +1494,7 @@ final class AgentTopologyUITests: XCTestCase {
         store.updateDesiredExpandedHeight(420, now: t0)
         XCTAssertNil(store.expandedHeightShrinkHoldHeight)
 
-        // 点击底部「拓扑 >」后高度从 420 骤缩到 220，包络应暂留 420
+        // 点击底部「拓扑 >」后高度从 420 骤缩到 220，粘性包络应保留 420
         store.updateDesiredExpandedHeight(220, now: t0.addingTimeInterval(0.1))
         XCTAssertEqual(store.desiredExpandedHeight, 220)
         XCTAssertEqual(store.expandedHeightShrinkHoldHeight, 420)
@@ -1506,30 +1506,56 @@ final class AgentTopologyUITests: XCTestCase {
             420
         )
 
+        // Sticky Ghost Footprint：无 2.5s 墙钟超时悬崖，即使经过 4.0s 和 30.0s 仍保持包络 420
+        XCTAssertEqual(
+            store.resolveHoverExpandedHeight(mouseInsideActualRect: false, now: t0.addingTimeInterval(4.0)),
+            420
+        )
+        XCTAssertEqual(
+            store.resolveHoverExpandedHeight(mouseInsideActualRect: false, now: t0.addingTimeInterval(30.0)),
+            420
+        )
+        XCTAssertEqual(store.expandedHeightShrinkHoldHeight, 420)
+
         // 光标向上滑进新切面矩形后立即解除包络，恢复精确高度 205
         XCTAssertEqual(
-            store.resolveHoverExpandedHeight(mouseInsideActualRect: true, now: t0.addingTimeInterval(0.4)),
+            store.resolveHoverExpandedHeight(mouseInsideActualRect: true, now: t0.addingTimeInterval(30.1)),
             205
         )
         XCTAssertNil(store.expandedHeightShrinkHoldHeight)
 
-        // 再次骤缩后超时到期也会自动释放
-        store.updateDesiredExpandedHeight(380, now: t0.addingTimeInterval(1.0))
-        store.updateDesiredExpandedHeight(210, now: t0.addingTimeInterval(1.1))
+        // 内容重新长回并超过包络高度时自动释放（380 → 210 → 390）
+        store.updateDesiredExpandedHeight(380, now: t0.addingTimeInterval(31.0))
+        store.updateDesiredExpandedHeight(210, now: t0.addingTimeInterval(31.1))
+        XCTAssertEqual(store.expandedHeightShrinkHoldHeight, 380)
+        store.updateDesiredExpandedHeight(390, now: t0.addingTimeInterval(31.2))
+        XCTAssertNil(store.expandedHeightShrinkHoldHeight)
         XCTAssertEqual(
-            store.resolveHoverExpandedHeight(mouseInsideActualRect: false, now: t0.addingTimeInterval(1.5)),
-            380
-        )
-        XCTAssertEqual(
-            store.resolveHoverExpandedHeight(mouseInsideActualRect: false, now: t0.addingTimeInterval(4.0)),
-            210
+            store.resolveHoverExpandedHeight(mouseInsideActualRect: false, now: t0.addingTimeInterval(31.3)),
+            390
         )
 
-        // 手动收起抽屉时同步清空包络
-        store.updateDesiredExpandedHeight(360, now: t0.addingTimeInterval(5.0))
-        store.updateDesiredExpandedHeight(220, now: t0.addingTimeInterval(5.1))
+        // 手动通过 setExpanded(false) 收起抽屉时同步清空包络
+        store.updateDesiredExpandedHeight(360, now: t0.addingTimeInterval(32.0))
+        store.updateDesiredExpandedHeight(220, now: t0.addingTimeInterval(32.1))
         XCTAssertNotNil(store.expandedHeightShrinkHoldHeight)
         store.setExpanded(false)
+        XCTAssertNil(store.expandedHeightShrinkHoldHeight)
+
+        // 直接赋值 isExpanded = false 时通过 didSet 同步清空包络
+        store.setExpanded(true)
+        store.updateDesiredExpandedHeight(360, now: t0.addingTimeInterval(33.0))
+        store.updateDesiredExpandedHeight(220, now: t0.addingTimeInterval(33.1))
+        XCTAssertNotNil(store.expandedHeightShrinkHoldHeight)
+        store.isExpanded = false
+        XCTAssertNil(store.expandedHeightShrinkHoldHeight)
+
+        // 显式调用 clearExpandedHeightShrinkHold() 时同步清空包络
+        store.setExpanded(true)
+        store.updateDesiredExpandedHeight(360, now: t0.addingTimeInterval(34.0))
+        store.updateDesiredExpandedHeight(220, now: t0.addingTimeInterval(34.1))
+        XCTAssertNotNil(store.expandedHeightShrinkHoldHeight)
+        store.clearExpandedHeightShrinkHold()
         XCTAssertNil(store.expandedHeightShrinkHoldHeight)
     }
 

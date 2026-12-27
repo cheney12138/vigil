@@ -350,7 +350,13 @@ public final class PulseStore {
     public var selectedWorkspaceId: String?
     public var selectedSessionId: String?
     public var isConnected: Bool = false
-    public var isExpanded: Bool = false
+    public var isExpanded: Bool = false {
+        didSet {
+            if !isExpanded {
+                expandedHeightShrinkHoldHeight = nil
+            }
+        }
+    }
     /// 视觉展开态：由 `NotchPanelController` 在窗口尺寸切换到位后的下一帧驱动，
     /// 用于把「NSPanel 几何」与「SwiftUI 水滴形变」解耦成两阶段编排。
     /// `isExpanded` 是逻辑意图（谁该展开），`visualExpanded` 是绘制指令（此刻长多大）。
@@ -410,8 +416,16 @@ public final class PulseStore {
     public var runtimeGuardrailHintsEnabled: Bool
     /// 高危终端命令二次确认开关（默认关闭）。
     public var dangerousCommandGuardEnabled: Bool
+    /// 远端推送、非主干合入主干与发版部署确认开关（默认关闭）。
+    public var gitPushAndReleaseGuardEnabled: Bool
     /// Phase 5 (P7): 无窗托管会话专属 Git commit/push 防乱推门禁开关（默认开启）。
     public var headlessGitGuardEnabled: Bool
+    /// 信任项目白名单（自动跳过高危命令确认与全局自定义确认规则；仍强制执行直接拦截与仓库规则）。
+    public var trustedProjects: [String]
+    /// 「自动护栏 → 高危系统与破坏性 Git 确认」专属排除项目列表。
+    public var dangerousCommandExcludeProjects: [String]
+    /// 「自动护栏 → 远端推送、合入主干与发版确认」专属排除项目列表。
+    public var gitPushAndReleaseExcludeProjects: [String]
     /// 开启时后台收到 Antigravity 提问可在灵动岛直接作答；关闭后交回 AGY 原生弹窗作答（默认开启）。
     public var agyIslandQuestionReplyEnabled: Bool
     /// 省时防浪费护栏：常驻与交互挂死拦截（默认开启）。
@@ -441,11 +455,11 @@ public final class PulseStore {
     /// 展开态内容自适应高度：由 `ExpandedDrawerView` 实测内容自然高度后回调，
     /// 面板与岛体据此伸缩底边（顶边永远贴死屏幕顶部）。初始取紧凑下限，避免短内容先撑高再回缩。
     public var desiredExpandedHeight: CGFloat = NotchGeometry.minExpandedHeight
-    /// 展开态因点击底部按钮切面（如 `拓扑 >`）或收起长折叠块导致高度骤缩时，
-    /// 短暂保留收缩前的悬停高度包络，防止用户光标留在原按钮位置时瞬间落出新容差框被 0ms 误收起。
+    /// Sticky Ghost Footprint（展开态高度骤缩粘性包络）：
+    /// 当展开态因点击底部按钮切面（如 `拓扑 >`）或收起长折叠块导致高度骤缩时，
+    /// 无限期保留收缩前的悬停高度包络（无墙钟超时悬崖），避免用户停留在原按钮位置时被突然收起；
+    /// 仅在光标进入实际收缩后的卡片范围、内容重新长回/超过包络高度、或抽屉收起时解除。
     @ObservationIgnored public var expandedHeightShrinkHoldHeight: CGFloat? = nil
-    @ObservationIgnored public var expandedHeightShrinkHoldDeadline: Date? = nil
-    public static let expandedHeightShrinkHoldDuration: TimeInterval = 2.5
     public var toastMessage: String?
     public var socketPath: String
     /// 守护进程侧的 LLM 用量与缓存审计（旧版 daemon 不发送时为 nil）。
@@ -757,6 +771,8 @@ public final class PulseStore {
     public var pendingFlightPeerConflict: PendingFlightPeerConflict? = nil
     public var immuneAuditSummary: ImmuneAuditSummarySnapshotDTO?
     public var immuneRuleModes: ImmuneRuleModeMapDTO = .default
+    public var steeringAutonomyMode: SteeringAutonomyMode = .assist
+    var pendingDeniedRuleDraft: PolicyRulePrefillDraft? = nil
     public var pendingExpandRetrospectiveSection: Bool = false
 
     /// Phase 1.4: 情境轻提示 7 天静默状态与后台节流预水合时间戳。
@@ -767,6 +783,9 @@ public final class PulseStore {
 
     internal static let contextAblationPrehydrateIntervalSeconds: TimeInterval = 6 * 3600
     internal static let immuneAuditPrehydrateIntervalSeconds: TimeInterval = 30 * 60
+    internal static let maxCachedImmuneTraceDetails = 64
+    internal static let maxCachedImmuneTraceFeedback = 128
+    internal static let maxCleanedHygieneSessions = 64
 
     public var pendingWorkflowRecommendations: [HarnessPlaybookItem] {
         let targets = HarnessWorkshopRecommendationHelper.pendingRecommendations(from: harnessWorkshop)
@@ -855,6 +874,9 @@ public final class PulseStore {
     @ObservationIgnored private var llmTestTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var llmUsageAuditTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var immuneTraceTimeoutTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var immuneTraceDetailOrder: [String] = []
+    @ObservationIgnored private var immuneTraceFeedbackOrder: [String] = []
+    @ObservationIgnored private var cleanedHygieneSessionOrder: [String] = []
     @ObservationIgnored private var previousImmuneFeedbackById: [String: String] = [:]
     @ObservationIgnored private var immuneFeedbackTimeoutTasksByRequestId: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var immuneFeedbackRequestMetaByRequestId: [String: (traceId: String, previousValue: String)] = [:]
@@ -882,6 +904,7 @@ public final class PulseStore {
     @ObservationIgnored private var batchLastErrorMessage: String?
     @ObservationIgnored private var toastGeneration = 0
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var deniedRuleDraftTask: Task<Void, Never>?
     @ObservationIgnored private var distillObservabilityNoticeTask: Task<Void, Never>?
     @ObservationIgnored private var retrospectiveNoticeTask: Task<Void, Never>?
     /// 已经冒过泡 / 已经展开展示过的告警指纹，避免同一条报错反复弹。
@@ -1220,6 +1243,33 @@ public final class PulseStore {
             : FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".agentpulse/guard-config.json", isDirectory: false))
         self.immuneRuleModes = Self.readImmuneRuleModes(from: initialGuardConfigURL)
+        self.steeringAutonomyMode = Self.readSteeringAutonomyMode(from: initialGuardConfigURL)
+        self.trustedProjects = Self.readGuardProjectPaths(
+            from: initialGuardConfigURL,
+            key: "trustedProjects"
+        ) ?? Self.normalizeGuardProjectPaths(
+            userDefaults.stringArray(forKey: VigilPreferenceKeys.trustedProjects) ?? []
+        )
+        self.dangerousCommandExcludeProjects = Self.readGuardProjectPaths(
+            from: initialGuardConfigURL,
+            key: "dangerousCommandExcludeProjects"
+        ) ?? Self.normalizeGuardProjectPaths(
+            userDefaults.stringArray(forKey: VigilPreferenceKeys.dangerousCommandExcludeProjects) ?? []
+        )
+        self.gitPushAndReleaseGuardEnabled = Self.readGuardBoolField(
+            from: initialGuardConfigURL,
+            key: "gitPushAndReleaseGuardEnabled"
+        ) ?? Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.gitPushAndReleaseGuardEnabled,
+            defaultValue: false
+        )
+        self.gitPushAndReleaseExcludeProjects = Self.readGuardProjectPaths(
+            from: initialGuardConfigURL,
+            key: "gitPushAndReleaseExcludeProjects"
+        ) ?? Self.normalizeGuardProjectPaths(
+            userDefaults.stringArray(forKey: VigilPreferenceKeys.gitPushAndReleaseExcludeProjects) ?? []
+        )
         var initialJitSnooze: [JitTriggerKind: TimeInterval] = [:]
         for kind in JitTriggerKind.allCases {
             let until = userDefaults.double(forKey: kind.userDefaultsKey)
@@ -1302,7 +1352,6 @@ public final class PulseStore {
                 Task { @MainActor [weak self] in
                     self?.pushClientFocusState()
                     self?.evaluateWaitingUserAutoExpand()
-                    self?.axApprovalBridge?.triggerImmediateScan()
                 }
             }
         }
@@ -1340,7 +1389,6 @@ public final class PulseStore {
             refreshLlmConfig()
             refreshLlmUsageAudit()
             refreshRemoteNotifyConfig()
-            scheduleBackgroundPrehydrationIfNeeded()
         } else {
             backgroundPrehydrationTask?.cancel()
             backgroundPrehydrationTask = nil
@@ -1507,7 +1555,6 @@ public final class PulseStore {
             autoExpandedForInteraction = false
             autoExpandedForWaitingUser = false
             expandedHeightShrinkHoldHeight = nil
-            expandedHeightShrinkHoldDeadline = nil
             // 收起回刘海：还有没处理的交互请求，就把那枚常驻冒泡重新滴出来。
             syncInteractionBanner()
         }
@@ -2254,6 +2301,69 @@ public final class PulseStore {
         pushRuntimeGuardrailConfig(force: true)
     }
 
+    public func setTrustedProjects(_ paths: [String]) {
+        let normalized = Self.normalizeGuardProjectPaths(paths)
+        guard trustedProjects != normalized else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_trusted_projects", "count": "\(normalized.count)"]
+        )
+        trustedProjects = normalized
+        userDefaults.set(normalized, forKey: VigilPreferenceKeys.trustedProjects)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func addTrustedProject(_ path: String) {
+        setTrustedProjects(trustedProjects + [path])
+    }
+
+    public func setDangerousCommandExcludeProjects(_ paths: [String]) {
+        let normalized = Self.normalizeGuardProjectPaths(paths)
+        guard dangerousCommandExcludeProjects != normalized else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_dangerous_command_exclude_projects", "count": "\(normalized.count)"]
+        )
+        dangerousCommandExcludeProjects = normalized
+        userDefaults.set(normalized, forKey: VigilPreferenceKeys.dangerousCommandExcludeProjects)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func addDangerousCommandExcludedProject(_ path: String) {
+        setDangerousCommandExcludeProjects(dangerousCommandExcludeProjects + [path])
+    }
+
+    public func setGitPushAndReleaseGuardEnabled(_ enabled: Bool) {
+        guard gitPushAndReleaseGuardEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_git_push_and_release_guard", "enabled": enabled ? "true" : "false"]
+        )
+        gitPushAndReleaseGuardEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.gitPushAndReleaseGuardEnabled)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setGitPushAndReleaseExcludeProjects(_ paths: [String]) {
+        let normalized = Self.normalizeGuardProjectPaths(paths)
+        guard gitPushAndReleaseExcludeProjects != normalized else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_git_push_and_release_exclude_projects", "count": "\(normalized.count)"]
+        )
+        gitPushAndReleaseExcludeProjects = normalized
+        userDefaults.set(normalized, forKey: VigilPreferenceKeys.gitPushAndReleaseExcludeProjects)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func addGitPushAndReleaseExcludedProject(_ path: String) {
+        setGitPushAndReleaseExcludeProjects(gitPushAndReleaseExcludeProjects + [path])
+    }
+
     public func setHeadlessGitGuardEnabled(_ enabled: Bool) {
         guard headlessGitGuardEnabled != enabled else { return }
         AppTraceRecorder.shared.record(
@@ -2494,7 +2604,11 @@ public final class PulseStore {
         maxWorkspaceTabsPreset = .four
         runtimeGuardrailHintsEnabled = false
         dangerousCommandGuardEnabled = false
+        gitPushAndReleaseGuardEnabled = false
         headlessGitGuardEnabled = true
+        trustedProjects = []
+        dangerousCommandExcludeProjects = []
+        gitPushAndReleaseExcludeProjects = []
         agyIslandQuestionReplyEnabled = true
         preventInteractiveHangEnabled = true
         preventRunawayCommandEnabled = true
@@ -2540,7 +2654,11 @@ public final class PulseStore {
         )
         userDefaults.set(false, forKey: VigilPreferenceKeys.runtimeGuardrailHintsEnabled)
         userDefaults.set(false, forKey: VigilPreferenceKeys.dangerousCommandGuardEnabled)
+        userDefaults.set(false, forKey: VigilPreferenceKeys.gitPushAndReleaseGuardEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.headlessGitGuardEnabled)
+        userDefaults.set([String](), forKey: VigilPreferenceKeys.trustedProjects)
+        userDefaults.set([String](), forKey: VigilPreferenceKeys.dangerousCommandExcludeProjects)
+        userDefaults.set([String](), forKey: VigilPreferenceKeys.gitPushAndReleaseExcludeProjects)
         userDefaults.set(true, forKey: VigilPreferenceKeys.agyIslandQuestionReplyEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.preventInteractiveHangEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.preventRunawayCommandEnabled)
@@ -2762,6 +2880,11 @@ public final class PulseStore {
         }
     }
 
+    /// 主动清除展开态高度骤缩的粘性悬停包络。
+    public func clearExpandedHeightShrinkHold() {
+        expandedHeightShrinkHoldHeight = nil
+    }
+
     /// 内容高度回调入口：钳制到合法区间，且只在变化 ≥ 1.5pt 时写入，
     /// 防止亚像素抖动把「测量 → 改窗口高度 → 再测量」变成死循环。
     public func updateDesiredExpandedHeight(_ rawHeight: CGFloat, now: Date = Date()) {
@@ -2773,32 +2896,25 @@ public final class PulseStore {
         let previousHeight = desiredExpandedHeight
         guard abs(previousHeight - clamped) >= 1.5 else { return }
         if isExpanded && clamped + 8 < previousHeight {
-            let activeHold = (expandedHeightShrinkHoldDeadline ?? .distantPast) > now
-                ? (expandedHeightShrinkHoldHeight ?? 0)
-                : 0
-            expandedHeightShrinkHoldHeight = max(previousHeight, activeHold)
-            expandedHeightShrinkHoldDeadline = now.addingTimeInterval(Self.expandedHeightShrinkHoldDuration)
+            expandedHeightShrinkHoldHeight = max(previousHeight, expandedHeightShrinkHoldHeight ?? 0)
         } else if let hold = expandedHeightShrinkHoldHeight, clamped >= hold {
             expandedHeightShrinkHoldHeight = nil
-            expandedHeightShrinkHoldDeadline = nil
         }
         desiredExpandedHeight = clamped
     }
 
-    /// 供悬停离岛判定使用的有效展开高度：
-    /// 若近期刚发生高度骤缩且光标尚未滑回新卡片范围，在宽限期内按旧包络高度判定（移出旧包络仍 0ms 秒收；
-    /// 一旦光标进入新卡片范围或宽限到期，立刻解除包络恢复精确判定）。
+    /// 供悬停离岛判定使用的有效展开高度（Sticky Ghost Footprint）：
+    /// 若展开态发生高度骤缩且光标尚未滑回新卡片范围，持续按旧包络高度判定（移出旧包络仍 0ms 秒收，无墙钟超时悬崖）；
+    /// 一旦光标进入新卡片范围、内容重新长回/超过包络高度、或抽屉收起，立刻解除包络恢复精确判定。
     public func resolveHoverExpandedHeight(
         mouseInsideActualRect: Bool,
         now: Date = Date()
     ) -> CGFloat {
-        guard let holdHeight = expandedHeightShrinkHoldHeight,
-              let deadline = expandedHeightShrinkHoldDeadline else {
+        guard let holdHeight = expandedHeightShrinkHoldHeight else {
             return desiredExpandedHeight
         }
-        if mouseInsideActualRect || now >= deadline {
+        if mouseInsideActualRect {
             expandedHeightShrinkHoldHeight = nil
-            expandedHeightShrinkHoldDeadline = nil
             return desiredExpandedHeight
         }
         return max(desiredExpandedHeight, holdHeight)
@@ -3047,8 +3163,7 @@ public final class PulseStore {
         if result.trashedCount > 0 {
             let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                cleanedHygieneSessionIds.insert(trimmed)
-                cleanedHygienePathsBySessionId[trimmed, default: []].formUnion(paths)
+                recordCleanedHygieneSession(trimmed, paths: paths)
             }
             let sizeLabel = SessionHygieneCleaner.formatBytes(result.freedBytes)
             showToast("已移入废纸篓 \(result.trashedCount) 项（释放 \(sizeLabel)，可在废纸篓还原）")
@@ -5454,6 +5569,7 @@ public final class PulseStore {
         guard isConnected else { return }
         let hintsEnabled = runtimeGuardrailHintsEnabled
         let dangerousGuardEnabled = dangerousCommandGuardEnabled
+        let gitPushReleaseGuardEnabled = gitPushAndReleaseGuardEnabled
         let headlessGuardEnabled = headlessGitGuardEnabled
         let agyQuestionReplyEnabled = agyIslandQuestionReplyEnabled
         let interactiveHangEnabled = preventInteractiveHangEnabled
@@ -5461,8 +5577,12 @@ public final class PulseStore {
         let secretGuard = secretGuardEnabled
         let coldCacheEnabled = coldCacheAlertEnabled
         let ruleModesDict = immuneRuleModes.toWireDictionary()
-        let ruleModesSignature = "\(immuneRuleModes.shadowLoopBreaker.rawValue),\(immuneRuleModes.shadowUnverifiedStop.rawValue),\(immuneRuleModes.shadowEvidenceTamper.rawValue),\(immuneRuleModes.shadowChecklistIncomplete.rawValue)"
-        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(headlessGuardEnabled)|\(interactiveHangEnabled)|\(runawayCommandEnabled)|\(secretGuard)|\(coldCacheEnabled)|\(agyQuestionReplyEnabled)|\(ruleModesSignature)"
+        let autonomyRaw = steeringAutonomyMode.rawValue
+        let ruleModesSignature = "\(immuneRuleModes.shadowLoopBreaker.rawValue),\(immuneRuleModes.shadowUnverifiedStop.rawValue),\(immuneRuleModes.shadowEvidenceTamper.rawValue),\(immuneRuleModes.shadowChecklistIncomplete.rawValue),\(immuneRuleModes.shadowCodeRedlineStop.rawValue),\(autonomyRaw)"
+        let trustedSignature = trustedProjects.joined(separator: "\u{0}")
+        let dangerousExcludeSignature = dangerousCommandExcludeProjects.joined(separator: "\u{0}")
+        let gitPushExcludeSignature = gitPushAndReleaseExcludeProjects.joined(separator: "\u{0}")
+        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(gitPushReleaseGuardEnabled)|\(headlessGuardEnabled)|\(interactiveHangEnabled)|\(runawayCommandEnabled)|\(secretGuard)|\(coldCacheEnabled)|\(agyQuestionReplyEnabled)|\(ruleModesSignature)|\(trustedSignature)|\(dangerousExcludeSignature)|\(gitPushExcludeSignature)"
         if !force, lastSentRuntimeGuardrailConfigSignature == signature {
             return
         }
@@ -5471,15 +5591,69 @@ public final class PulseStore {
             .runtimeGuardrailConfig(
                 enabled: hintsEnabled,
                 dangerousCommandGuardEnabled: dangerousGuardEnabled,
+                gitPushAndReleaseGuardEnabled: gitPushReleaseGuardEnabled,
                 headlessGitGuardEnabled: headlessGuardEnabled,
                 preventRunawayCommandEnabled: runawayCommandEnabled,
                 preventInteractiveHangEnabled: interactiveHangEnabled,
                 secretGuardEnabled: secretGuard,
                 coldCacheAlertEnabled: coldCacheEnabled,
                 agyIslandQuestionReplyEnabled: agyQuestionReplyEnabled,
-                immuneRuleModes: ruleModesDict
+                immuneRuleModes: ruleModesDict,
+                steeringAutonomyMode: autonomyRaw,
+                trustedProjects: trustedProjects,
+                dangerousCommandExcludeProjects: dangerousCommandExcludeProjects,
+                gitPushAndReleaseExcludeProjects: gitPushAndReleaseExcludeProjects
             )
         )
+    }
+
+    /// 归一化项目白名单 / 排除路径（去首尾空白、统一去尾斜杠并保序去重，与 `VigilRuleExcludeProjectsPicker` 对齐）。
+    public static func normalizeGuardProjectPaths(_ paths: [String]) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in paths {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let normalized: String
+            if trimmed.hasPrefix("~/") {
+                var stripped = trimmed
+                while stripped.count > 1 && stripped.hasSuffix("/") {
+                    stripped.removeLast()
+                }
+                normalized = stripped == "~/" ? "~" : stripped
+            } else {
+                normalized = CodeAndContractPolicyValidator.normalizedProjectPath(trimmed)
+            }
+            guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
+            result.append(normalized)
+        }
+        return result
+    }
+
+    /// 纯静态解析 `guard-config.json` 中的布尔字段；文件不存在、缺少该 key 或值非布尔时返回 `nil`。
+    public static func readGuardBoolField(from fileURL: URL?, key: String) -> Bool? {
+        guard let fileURL,
+              let data = try? Data(contentsOf: fileURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = root[key] else {
+            return nil
+        }
+        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue
+        }
+        return nil
+    }
+
+    /// 纯静态解析 `guard-config.json` 中的项目路径数组；文件不存在或缺少该 key 时返回 `nil`。
+    public static func readGuardProjectPaths(from fileURL: URL?, key: String) -> [String]? {
+        guard let fileURL,
+              let data = try? Data(contentsOf: fileURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawArray = root[key] as? [Any] else {
+            return nil
+        }
+        let strings = rawArray.compactMap { $0 as? String }
+        return normalizeGuardProjectPaths(strings)
     }
 
     /// 纯静态解析 `guard-config.json` 中的 `immuneRuleModes`（测试隔离友好，不触发真实宿主磁盘访问）。
@@ -5497,7 +5671,8 @@ public final class PulseStore {
                 shadowLoopBreaker: defaultLoopBreaker,
                 shadowUnverifiedStop: .shadow,
                 shadowEvidenceTamper: .softBlock,
-                shadowChecklistIncomplete: .shadow
+                shadowChecklistIncomplete: .shadow,
+                shadowCodeRedlineStop: .shadow
             )
         }
 
@@ -5513,8 +5688,20 @@ public final class PulseStore {
             shadowLoopBreaker: parseMode(GraduatableImmuneRuleId.shadowLoopBreaker.rawValue, fallback: defaultLoopBreaker),
             shadowUnverifiedStop: parseMode(GraduatableImmuneRuleId.shadowUnverifiedStop.rawValue, fallback: .shadow),
             shadowEvidenceTamper: parseMode(GraduatableImmuneRuleId.shadowEvidenceTamper.rawValue, fallback: .softBlock),
-            shadowChecklistIncomplete: parseMode(GraduatableImmuneRuleId.shadowChecklistIncomplete.rawValue, fallback: .shadow)
+            shadowChecklistIncomplete: parseMode(GraduatableImmuneRuleId.shadowChecklistIncomplete.rawValue, fallback: .shadow),
+            shadowCodeRedlineStop: parseMode(GraduatableImmuneRuleId.shadowCodeRedlineStop.rawValue, fallback: .shadow)
         )
+    }
+
+    public static func readSteeringAutonomyMode(from fileURL: URL?) -> SteeringAutonomyMode {
+        guard let fileURL,
+              let data = try? Data(contentsOf: fileURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let raw = root["steeringAutonomyMode"] as? String,
+              let parsed = SteeringAutonomyMode(rawValue: raw) else {
+            return .assist
+        }
+        return parsed
     }
 
     private func resolvedGuardConfigURL() -> URL? {
@@ -5536,6 +5723,7 @@ public final class PulseStore {
             dict = existingObj
         }
         dict["dangerousCommandGuardEnabled"] = dangerousCommandGuardEnabled
+        dict["gitPushAndReleaseGuardEnabled"] = gitPushAndReleaseGuardEnabled
         dict["headlessGitGuardEnabled"] = headlessGitGuardEnabled
         dict["agyIslandQuestionReplyEnabled"] = agyIslandQuestionReplyEnabled
         dict["runtimeGuardrailHintsEnabled"] = runtimeGuardrailHintsEnabled
@@ -5544,6 +5732,10 @@ public final class PulseStore {
         dict["secretGuardEnabled"] = secretGuardEnabled
         dict["coldCacheAlertEnabled"] = coldCacheAlertEnabled
         dict["immuneRuleModes"] = immuneRuleModes.toWireDictionary()
+        dict["steeringAutonomyMode"] = steeringAutonomyMode.rawValue
+        dict["trustedProjects"] = trustedProjects
+        dict["dangerousCommandExcludeProjects"] = dangerousCommandExcludeProjects
+        dict["gitPushAndReleaseExcludeProjects"] = gitPushAndReleaseExcludeProjects
         dict["updatedAt"] = Date().timeIntervalSince1970 * 1000
         guard let data = try? JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys]) else { return }
         let fm = FileManager.default
@@ -5692,6 +5884,8 @@ public final class PulseStore {
         files: [String],
         exclude: [String] = [],
         forbidPattern: String? = nil,
+        forbidImportsFrom: [String]? = nil,
+        commentPolicy: CommentPolicyConfig? = nil,
         protectPath: Bool = false,
         ignoreCommentLines: Bool = true,
         severity: String = "red",
@@ -5716,6 +5910,8 @@ public final class PulseStore {
                 files: files,
                 exclude: exclude.isEmpty ? nil : exclude,
                 forbidPattern: forbidPattern,
+                forbidImportsFrom: (forbidImportsFrom?.isEmpty == false) ? forbidImportsFrom : nil,
+                commentPolicy: commentPolicy,
                 protectPath: protectPath,
                 ignoreCommentLines: ignoreCommentLines,
                 severity: severity,
@@ -6258,6 +6454,7 @@ public final class PulseStore {
         mode: HeadlessSteeringMode,
         message: String,
         attachments: [String] = [],
+        terminateStalledProcess: Bool = false,
         suppressOptimisticToast: Bool = false,
         onResult: ((Bool) -> Void)? = nil
     ) {
@@ -6330,7 +6527,8 @@ public final class PulseStore {
                 sessionId: resolvedSessionId,
                 mode: mode,
                 message: resolvedMessage,
-                attachments: normalizedAttachments.isEmpty ? nil : normalizedAttachments
+                attachments: normalizedAttachments.isEmpty ? nil : normalizedAttachments,
+                terminateStalledProcess: (mode == .hardBrake && terminateStalledProcess) ? true : nil
             )
         )
     }
@@ -7967,6 +8165,7 @@ public final class PulseStore {
 
         case let .sessionRemoved(sessionId, incomingWorkspaces, incomingNotch, _):
             rawSessions = rawSessions.filter { $0.sessionId != sessionId }
+            removeCleanedHygieneSession(sessionId)
             if let incomingWorkspaces {
                 rawWorkspaces = incomingWorkspaces
             } else {
@@ -8096,9 +8295,9 @@ public final class PulseStore {
                 if !resolvedId.isEmpty {
                     loadingImmuneTraceIds.remove(resolvedId)
                     immuneTraceTimeoutTasks.removeValue(forKey: resolvedId)?.cancel()
-                    immuneTraceDetails[resolvedId] = trace
+                    cacheImmuneTraceDetail(trace, forKey: resolvedId)
                     if trace.userFeedback != "none" || immuneTraceFeedbackById[resolvedId] == nil {
-                        immuneTraceFeedbackById[resolvedId] = trace.userFeedback
+                        setImmuneTraceFeedback(trace.userFeedback, forKey: resolvedId)
                     }
                 }
             }
@@ -8139,23 +8338,26 @@ public final class PulseStore {
             }
             if ok {
                 previousImmuneFeedbackById.removeValue(forKey: trimmedId)
-                immuneTraceFeedbackById[trimmedId] = feedback
+                setImmuneTraceFeedback(feedback, forKey: trimmedId)
                 if let existing = immuneTraceDetails[trimmedId] {
-                    immuneTraceDetails[trimmedId] = ImmuneTraceDetailDTO(
-                        traceId: existing.traceId,
-                        timestamp: existing.timestamp,
-                        sessionId: existing.sessionId,
-                        waveId: existing.waveId,
-                        agent: existing.agent,
-                        projectKey: existing.projectKey,
-                        ruleId: existing.ruleId,
-                        category: existing.category,
-                        mode: existing.mode,
-                        evidence: existing.evidence,
-                        counterfactual: existing.counterfactual,
-                        userFeedback: feedback,
-                        feedbackNote: existing.feedbackNote,
-                        feedbackAt: existing.feedbackAt
+                    cacheImmuneTraceDetail(
+                        ImmuneTraceDetailDTO(
+                            traceId: existing.traceId,
+                            timestamp: existing.timestamp,
+                            sessionId: existing.sessionId,
+                            waveId: existing.waveId,
+                            agent: existing.agent,
+                            projectKey: existing.projectKey,
+                            ruleId: existing.ruleId,
+                            category: existing.category,
+                            mode: existing.mode,
+                            evidence: existing.evidence,
+                            counterfactual: existing.counterfactual,
+                            userFeedback: feedback,
+                            feedbackNote: existing.feedbackNote,
+                            feedbackAt: existing.feedbackAt
+                        ),
+                        forKey: trimmedId
                     )
                 }
                 reconcileHygieneSessionAuditFeedback(
@@ -8165,9 +8367,9 @@ public final class PulseStore {
             } else {
                 let fallbackPrevious = previousImmuneFeedbackById.removeValue(forKey: trimmedId)
                 if let previous = removedMeta?.previousValue ?? fallbackPrevious {
-                    immuneTraceFeedbackById[trimmedId] = previous
+                    setImmuneTraceFeedback(previous, forKey: trimmedId)
                 } else {
-                    immuneTraceFeedbackById.removeValue(forKey: trimmedId)
+                    removeImmuneTraceFeedback(forKey: trimmedId)
                 }
                 let trimmedMsg = message.trimmingCharacters(in: .whitespacesAndNewlines)
                 showToast(trimmedMsg.isEmpty ? "误报反馈提交失败，请稍后重试" : "反馈未保存：\(trimmedMsg)")
@@ -9012,7 +9214,7 @@ public final class PulseStore {
                        !incomingPaths.isEmpty {
                         let previouslyCleaned = cleanedHygienePathsBySessionId[hygiene.sessionId] ?? []
                         if incomingPaths.contains(where: { !previouslyCleaned.contains($0) }) {
-                            cleanedHygieneSessionIds.remove(hygiene.sessionId)
+                            removeCleanedHygieneSession(hygiene.sessionId)
                         }
                     }
                     if let record = hygieneSnoozeRecords[hygiene.sessionId],
@@ -10771,7 +10973,7 @@ public final class PulseStore {
         if previousImmuneFeedbackById[trimmedId] == nil {
             previousImmuneFeedbackById[trimmedId] = previousValue
         }
-        immuneTraceFeedbackById[trimmedId] = trimmedFeedback
+        setImmuneTraceFeedback(trimmedFeedback, forKey: trimmedId)
 
         let trimmedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedNote = (trimmedNote?.isEmpty == false) ? trimmedNote : nil
@@ -11863,7 +12065,7 @@ public final class PulseStore {
         return until > now.timeIntervalSince1970
     }
 
-    private func scheduleBackgroundPrehydrationIfNeeded() {
+    internal func scheduleBackgroundPrehydrationIfNeeded() {
         guard !Self.isRunningUnderXCTest, isConnected else { return }
         backgroundPrehydrationTask?.cancel()
         backgroundPrehydrationTask = Task { @MainActor [weak self] in
@@ -11932,6 +12134,75 @@ public final class PulseStore {
         client.send(.runtimeGuardrailConfig(immuneRuleModes: immuneRuleModes.toWireDictionary()))
     }
 
+    public func setSteeringAutonomyMode(_ mode: SteeringAutonomyMode) {
+        guard steeringAutonomyMode != mode else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "set_steering_autonomy_mode",
+                "mode": mode.rawValue,
+            ]
+        )
+        steeringAutonomyMode = mode
+        switch mode {
+        case .observe:
+            immuneRuleModes.shadowUnverifiedStop = .shadow
+            immuneRuleModes.shadowChecklistIncomplete = .shadow
+            immuneRuleModes.shadowCodeRedlineStop = .shadow
+        case .assist:
+            immuneRuleModes.shadowLoopBreaker = .softBlock
+            immuneRuleModes.shadowEvidenceTamper = .softBlock
+            immuneRuleModes.shadowUnverifiedStop = .shadow
+            immuneRuleModes.shadowChecklistIncomplete = .shadow
+            immuneRuleModes.shadowCodeRedlineStop = .shadow
+        case .autopilot:
+            immuneRuleModes.shadowLoopBreaker = .softBlock
+            immuneRuleModes.shadowEvidenceTamper = .softBlock
+            immuneRuleModes.shadowUnverifiedStop = .softBlock
+            immuneRuleModes.shadowChecklistIncomplete = .softBlock
+            immuneRuleModes.shadowCodeRedlineStop = .softBlock
+        }
+        writeGuardConfigFile()
+        lastSentRuntimeGuardrailConfigSignature = nil
+        client.send(
+            .runtimeGuardrailConfig(
+                immuneRuleModes: immuneRuleModes.toWireDictionary(),
+                steeringAutonomyMode: mode.rawValue
+            )
+        )
+    }
+
+    /// 非抢焦点展示 6 秒「已拒绝 · 固化为规则」轻量条。
+    func offerDeniedRuleDraft(_ draft: PolicyRulePrefillDraft) {
+        deniedRuleDraftTask?.cancel()
+        pendingDeniedRuleDraft = draft
+        deniedRuleDraftTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.pendingDeniedRuleDraft = nil
+        }
+    }
+
+    /// 打开设置页「自定义规则」并预填命令拦截草稿（由用户点击触发，不会在被动拒绝时抢焦点）。
+    func openPolicyRuleDraftInSettings(_ draft: PolicyRulePrefillDraft) {
+        SettingsNavigationModel.requestPendingPolicyRuleDraft(draft)
+        requestOpenSettings(
+            tab: .rulesAndAudit,
+            rulesSubtab: .customRules,
+            scrollTargetId: "vigil-add-rule-form"
+        )
+    }
+
+    /// 打开设置页「自定义规则」并预填代码红线草稿（由用户点击触发，不会在被动提醒时抢焦点）。
+    func openCodeRuleDraftInSettings(_ draft: CodeRulePrefillDraft) {
+        SettingsNavigationModel.requestPendingCodeRuleDraft(draft)
+        requestOpenSettings(
+            tab: .rulesAndAudit,
+            rulesSubtab: .customRules,
+            scrollTargetId: "vigil-add-code-rule-form"
+        )
+    }
+
     private func cacheFlightTimeline(_ snapshot: FlightTimelineSnapshot) {
         let key = Self.flightTimelineCacheKey(cwd: snapshot.cwd, waveId: snapshot.waveId)
         guard !key.isEmpty else { return }
@@ -11956,6 +12227,60 @@ public final class PulseStore {
         }
     }
 
+    private func cacheImmuneTraceDetail(_ trace: ImmuneTraceDetailDTO, forKey key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        immuneTraceDetails[trimmed] = trace
+        immuneTraceDetailOrder.removeAll { $0 == trimmed }
+        immuneTraceDetailOrder.append(trimmed)
+        while immuneTraceDetailOrder.count > Self.maxCachedImmuneTraceDetails {
+            let evictedKey = immuneTraceDetailOrder.removeFirst()
+            immuneTraceDetails.removeValue(forKey: evictedKey)
+        }
+    }
+
+    private func setImmuneTraceFeedback(_ feedback: String, forKey key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        immuneTraceFeedbackById[trimmed] = feedback
+        immuneTraceFeedbackOrder.removeAll { $0 == trimmed }
+        immuneTraceFeedbackOrder.append(trimmed)
+        while immuneTraceFeedbackOrder.count > Self.maxCachedImmuneTraceFeedback {
+            let evictedKey = immuneTraceFeedbackOrder.removeFirst()
+            immuneTraceFeedbackById.removeValue(forKey: evictedKey)
+            previousImmuneFeedbackById.removeValue(forKey: evictedKey)
+        }
+    }
+
+    private func removeImmuneTraceFeedback(forKey key: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        immuneTraceFeedbackById.removeValue(forKey: trimmed)
+        immuneTraceFeedbackOrder.removeAll { $0 == trimmed }
+    }
+
+    internal func recordCleanedHygieneSession(_ sessionId: String, paths: [String]) {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        cleanedHygieneSessionIds.insert(trimmed)
+        cleanedHygienePathsBySessionId[trimmed, default: []].formUnion(paths)
+        cleanedHygieneSessionOrder.removeAll { $0 == trimmed }
+        cleanedHygieneSessionOrder.append(trimmed)
+        while cleanedHygieneSessionOrder.count > Self.maxCleanedHygieneSessions {
+            let evictedKey = cleanedHygieneSessionOrder.removeFirst()
+            cleanedHygieneSessionIds.remove(evictedKey)
+            cleanedHygienePathsBySessionId.removeValue(forKey: evictedKey)
+        }
+    }
+
+    private func removeCleanedHygieneSession(_ sessionId: String) {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        cleanedHygieneSessionIds.remove(trimmed)
+        cleanedHygienePathsBySessionId.removeValue(forKey: trimmed)
+        cleanedHygieneSessionOrder.removeAll { $0 == trimmed }
+    }
+
     private func scheduleImmuneFeedbackTimeout(requestId: String, traceId: String) {
         immuneFeedbackTimeoutTasksByRequestId[requestId]?.cancel()
         immuneFeedbackTimeoutTasksByRequestId[requestId] = Task { @MainActor [weak self] in
@@ -11968,7 +12293,7 @@ public final class PulseStore {
             let hasNewerInFlight = self.immuneFeedbackRequestMetaByRequestId.values.contains { $0.traceId == traceId }
             if !hasNewerInFlight {
                 self.previousImmuneFeedbackById.removeValue(forKey: traceId)
-                self.immuneTraceFeedbackById[traceId] = meta.previousValue
+                self.setImmuneTraceFeedback(meta.previousValue, forKey: traceId)
                 self.showToast("反馈提交超时，已恢复原状态")
             }
         }
@@ -11983,9 +12308,9 @@ public final class PulseStore {
         immuneFeedbackRequestMetaByRequestId.removeAll()
         for meta in pendingMeta {
             if let previous = previousImmuneFeedbackById.removeValue(forKey: meta.traceId) {
-                immuneTraceFeedbackById[meta.traceId] = previous
+                setImmuneTraceFeedback(previous, forKey: meta.traceId)
             } else {
-                immuneTraceFeedbackById[meta.traceId] = meta.previousValue
+                setImmuneTraceFeedback(meta.previousValue, forKey: meta.traceId)
             }
         }
     }

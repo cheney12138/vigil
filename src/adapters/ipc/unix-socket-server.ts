@@ -86,6 +86,7 @@ import type {
 } from '../../ports/index.js';
 
 const DEFAULT_MAX_LINE_BYTES = 1024 * 1024;
+const MAX_SUBSCRIBER_BUFFER_BYTES = 8 * 1024 * 1024;
 const INTERACTION_KINDS: ReadonlySet<string> = new Set(['permission', 'question']);
 const INTERACTION_ACTIONS: ReadonlySet<string> = new Set([
   'allow',
@@ -285,7 +286,14 @@ export interface UnixSocketServerOptions {
       readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
       readonly agyIslandQuestionReplyEnabled?: boolean;
-      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
+      readonly steeringAutonomyMode?: 'observe' | 'assist' | 'autopilot';
+      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap> & {
+        readonly shadow_code_redline_stop?: 'shadow' | 'soft_block';
+      };
+      readonly trustedProjects?: readonly string[];
+      readonly dangerousCommandExcludeProjects?: readonly string[];
+      readonly gitPushAndReleaseGuardEnabled?: boolean;
+      readonly gitPushAndReleaseExcludeProjects?: readonly string[];
     },
   ) => void;
   readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
@@ -855,6 +863,10 @@ export class UnixSocketServer implements IpcServerPort {
           readonly coldCacheAlertEnabled?: boolean;
           readonly agyIslandQuestionReplyEnabled?: boolean;
           readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
+          readonly trustedProjects?: readonly string[];
+          readonly dangerousCommandExcludeProjects?: readonly string[];
+          readonly gitPushAndReleaseGuardEnabled?: boolean;
+          readonly gitPushAndReleaseExcludeProjects?: readonly string[];
         },
       ) => void)
     | undefined;
@@ -945,6 +957,10 @@ export class UnixSocketServer implements IpcServerPort {
     }
     for (const state of [...this.clients]) {
       if (!state.subscribed) continue;
+      if (state.socket.writableLength > MAX_SUBSCRIBER_BUFFER_BYTES) {
+        this.dropClient(state);
+        continue;
+      }
       if (!this.writeRaw(state, payload)) {
         this.dropClient(state);
       }
@@ -1504,9 +1520,7 @@ export class UnixSocketServer implements IpcServerPort {
       ...(llmUsage === undefined ? {} : { llmUsage }),
       // 始终显式下发 pendingInteractions（含空数组 []），保证客户端重连后能权威同步清空幽灵确认卡。
       pendingInteractions,
-      ...(assetCandidates === undefined || assetCandidates.length === 0
-        ? {}
-        : { assetCandidates }),
+      // assetCandidates 由紧随其后的 asset_candidates_update 独占下发，避免 snapshot 重复携带大数组。
       ...(assetWorkbenchSnap?.observability === undefined
         ? {}
         : { distilledObservability: assetWorkbenchSnap.observability }),
@@ -3175,7 +3189,19 @@ export class UnixSocketServer implements IpcServerPort {
       .coldCacheAlertEnabled;
     const rawAgyIslandQuestionReply = (message as { agyIslandQuestionReplyEnabled?: unknown })
       .agyIslandQuestionReplyEnabled;
+    const rawSteeringAutonomyMode = (message as { steeringAutonomyMode?: unknown })
+      .steeringAutonomyMode;
     const rawImmuneRuleModes = (message as { immuneRuleModes?: unknown }).immuneRuleModes;
+    const rawTrustedProjects = (message as { trustedProjects?: unknown }).trustedProjects;
+    const rawDangerousCommandExcludeProjects = (
+      message as { dangerousCommandExcludeProjects?: unknown }
+    ).dangerousCommandExcludeProjects;
+    const rawGitPushAndReleaseGuard = (
+      message as { gitPushAndReleaseGuardEnabled?: unknown }
+    ).gitPushAndReleaseGuardEnabled;
+    const rawGitPushAndReleaseExcludeProjects = (
+      message as { gitPushAndReleaseExcludeProjects?: unknown }
+    ).gitPushAndReleaseExcludeProjects;
 
     if (rawEnabled !== undefined && typeof rawEnabled !== 'boolean') {
       this.write(state, {
@@ -3252,8 +3278,41 @@ export class UnixSocketServer implements IpcServerPort {
       });
       return;
     }
+    if (
+      rawGitPushAndReleaseGuard !== undefined &&
+      typeof rawGitPushAndReleaseGuard !== 'boolean'
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 gitPushAndReleaseGuardEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
 
-    let immuneRuleModes: Partial<ImmuneRuleModeMap> | undefined;
+    let steeringAutonomyMode: 'observe' | 'assist' | 'autopilot' | undefined;
+    if (rawSteeringAutonomyMode !== undefined) {
+      if (
+        rawSteeringAutonomyMode !== 'observe' &&
+        rawSteeringAutonomyMode !== 'assist' &&
+        rawSteeringAutonomyMode !== 'autopilot'
+      ) {
+        this.write(state, {
+          type: 'error',
+          message:
+            'runtime_guardrail_config 的 steeringAutonomyMode 必须为 observe、assist 或 autopilot',
+          ts: Date.now(),
+        });
+        return;
+      }
+      steeringAutonomyMode = rawSteeringAutonomyMode;
+    }
+
+    let immuneRuleModes:
+      | (Partial<ImmuneRuleModeMap> & {
+          readonly shadow_code_redline_stop?: 'shadow' | 'soft_block';
+        })
+      | undefined;
     if (rawImmuneRuleModes !== undefined) {
       if (!isPlainObject(rawImmuneRuleModes)) {
         this.write(state, {
@@ -3263,15 +3322,16 @@ export class UnixSocketServer implements IpcServerPort {
         });
         return;
       }
-      const allowedKeys: ReadonlySet<GraduatableImmuneRuleId> = new Set([
+      const allowedKeys = new Set<string>([
         'shadow_loop_breaker',
         'shadow_unverified_stop',
         'shadow_evidence_tamper',
         'shadow_checklist_incomplete',
+        'shadow_code_redline_stop',
       ]);
-      const parsedModes: Partial<Record<GraduatableImmuneRuleId, 'shadow' | 'soft_block'>> = {};
+      const parsedModes: Partial<Record<string, 'shadow' | 'soft_block'>> = {};
       for (const [key, value] of Object.entries(rawImmuneRuleModes)) {
-        if (!allowedKeys.has(key as GraduatableImmuneRuleId)) {
+        if (!allowedKeys.has(key)) {
           this.write(state, {
             type: 'error',
             message: `runtime_guardrail_config 的 immuneRuleModes 包含未知规则：${key}`,
@@ -3287,11 +3347,61 @@ export class UnixSocketServer implements IpcServerPort {
           });
           return;
         }
-        parsedModes[key as GraduatableImmuneRuleId] = value;
+        parsedModes[key] = value;
       }
       if (Object.keys(parsedModes).length > 0) {
-        immuneRuleModes = parsedModes;
+        immuneRuleModes = parsedModes as Partial<ImmuneRuleModeMap> & {
+          readonly shadow_code_redline_stop?: 'shadow' | 'soft_block';
+        };
       }
+    }
+
+    let trustedProjects: readonly string[] | undefined;
+    if (rawTrustedProjects !== undefined) {
+      if (
+        !Array.isArray(rawTrustedProjects) ||
+        !rawTrustedProjects.every((item) => typeof item === 'string')
+      ) {
+        this.write(state, {
+          type: 'error',
+          message: 'runtime_guardrail_config 的 trustedProjects 必须为字符串数组',
+          ts: Date.now(),
+        });
+        return;
+      }
+      trustedProjects = rawTrustedProjects;
+    }
+
+    let dangerousCommandExcludeProjects: readonly string[] | undefined;
+    if (rawDangerousCommandExcludeProjects !== undefined) {
+      if (
+        !Array.isArray(rawDangerousCommandExcludeProjects) ||
+        !rawDangerousCommandExcludeProjects.every((item) => typeof item === 'string')
+      ) {
+        this.write(state, {
+          type: 'error',
+          message: 'runtime_guardrail_config 的 dangerousCommandExcludeProjects 必须为字符串数组',
+          ts: Date.now(),
+        });
+        return;
+      }
+      dangerousCommandExcludeProjects = rawDangerousCommandExcludeProjects;
+    }
+
+    let gitPushAndReleaseExcludeProjects: readonly string[] | undefined;
+    if (rawGitPushAndReleaseExcludeProjects !== undefined) {
+      if (
+        !Array.isArray(rawGitPushAndReleaseExcludeProjects) ||
+        !rawGitPushAndReleaseExcludeProjects.every((item) => typeof item === 'string')
+      ) {
+        this.write(state, {
+          type: 'error',
+          message: 'runtime_guardrail_config 的 gitPushAndReleaseExcludeProjects 必须为字符串数组',
+          ts: Date.now(),
+        });
+        return;
+      }
+      gitPushAndReleaseExcludeProjects = rawGitPushAndReleaseExcludeProjects;
     }
 
     const hasEfficiencyConfig =
@@ -3301,13 +3411,21 @@ export class UnixSocketServer implements IpcServerPort {
       rawSecretGuard !== undefined ||
       rawColdCacheAlert !== undefined;
     const hasImmuneRuleModes = immuneRuleModes !== undefined;
+    const hasSteeringAutonomyMode = steeringAutonomyMode !== undefined;
+    const hasProjectLists =
+      trustedProjects !== undefined ||
+      dangerousCommandExcludeProjects !== undefined ||
+      gitPushAndReleaseExcludeProjects !== undefined;
     if (
       rawEnabled === undefined &&
       rawDangerous === undefined &&
       rawHeadlessGitGuard === undefined &&
+      rawGitPushAndReleaseGuard === undefined &&
       rawAgyIslandQuestionReply === undefined &&
       !hasEfficiencyConfig &&
-      !hasImmuneRuleModes
+      !hasImmuneRuleModes &&
+      !hasSteeringAutonomyMode &&
+      !hasProjectLists
     ) {
       this.write(state, {
         type: 'error',
@@ -3325,9 +3443,12 @@ export class UnixSocketServer implements IpcServerPort {
     if (
       (rawEnabled !== undefined ||
         rawHeadlessGitGuard !== undefined ||
+        rawGitPushAndReleaseGuard !== undefined ||
         rawAgyIslandQuestionReply !== undefined ||
         hasEfficiencyConfig ||
-        hasImmuneRuleModes) &&
+        hasImmuneRuleModes ||
+        hasSteeringAutonomyMode ||
+        hasProjectLists) &&
       runtimeHandler === undefined
     ) {
       this.write(state, {
@@ -3371,7 +3492,18 @@ export class UnixSocketServer implements IpcServerPort {
         ...(rawAgyIslandQuestionReply === undefined
           ? {}
           : { agyIslandQuestionReplyEnabled: rawAgyIslandQuestionReply }),
+        ...(steeringAutonomyMode === undefined ? {} : { steeringAutonomyMode }),
         ...(immuneRuleModes === undefined ? {} : { immuneRuleModes }),
+        ...(trustedProjects === undefined ? {} : { trustedProjects }),
+        ...(dangerousCommandExcludeProjects === undefined
+          ? {}
+          : { dangerousCommandExcludeProjects }),
+        ...(rawGitPushAndReleaseGuard === undefined
+          ? {}
+          : { gitPushAndReleaseGuardEnabled: rawGitPushAndReleaseGuard }),
+        ...(gitPushAndReleaseExcludeProjects === undefined
+          ? {}
+          : { gitPushAndReleaseExcludeProjects }),
       };
       if (rawEnabled !== undefined) {
         runtimeHandler?.(
@@ -3380,9 +3512,12 @@ export class UnixSocketServer implements IpcServerPort {
         );
       } else if (
         rawHeadlessGitGuard !== undefined ||
+        rawGitPushAndReleaseGuard !== undefined ||
         rawAgyIslandQuestionReply !== undefined ||
         hasEfficiencyConfig ||
-        hasImmuneRuleModes
+        hasImmuneRuleModes ||
+        hasSteeringAutonomyMode ||
+        hasProjectLists
       ) {
         runtimeHandler?.(false, {
           ...extraPayload,
@@ -5240,6 +5375,60 @@ export class UnixSocketServer implements IpcServerPort {
     const protectPathRaw = raw.protectPath;
     const protectPath = protectPathRaw === true;
     const forbidPattern = nonEmptyString(raw.forbidPattern);
+    const forbidImportsFromRaw = raw.forbidImportsFrom;
+    const forbidImportsFrom =
+      forbidImportsFromRaw !== undefined ? normalizeStringArray(forbidImportsFromRaw) : undefined;
+    const commentPolicyRaw = raw.commentPolicy;
+    let commentPolicy:
+      | {
+          readonly mode: 'off' | 'structured_only';
+          readonly allowUrls?: boolean;
+          readonly allowIssueRefs?: boolean;
+          readonly issueRefPattern?: string;
+          readonly allowLanguageDocLinks?: boolean;
+          readonly allowDocstrings?: boolean;
+          readonly scope?: 'added_lines_only' | 'whole_file';
+        }
+      | undefined;
+    let commentPolicyInvalid = false;
+    if (commentPolicyRaw !== undefined) {
+      if (
+        !isPlainObject(commentPolicyRaw) ||
+        (commentPolicyRaw.mode !== 'off' && commentPolicyRaw.mode !== 'structured_only')
+      ) {
+        commentPolicyInvalid = true;
+      } else {
+        const scopeVal = commentPolicyRaw.scope;
+        if (scopeVal !== undefined && scopeVal !== 'added_lines_only' && scopeVal !== 'whole_file') {
+          commentPolicyInvalid = true;
+        } else {
+          const issueRefPattern = nonEmptyString(commentPolicyRaw.issueRefPattern);
+          commentPolicy = {
+            mode: commentPolicyRaw.mode,
+            ...(typeof commentPolicyRaw.allowUrls === 'boolean'
+              ? { allowUrls: commentPolicyRaw.allowUrls }
+              : {}),
+            ...(typeof commentPolicyRaw.allowIssueRefs === 'boolean'
+              ? { allowIssueRefs: commentPolicyRaw.allowIssueRefs }
+              : {}),
+            ...(issueRefPattern !== undefined ? { issueRefPattern } : {}),
+            ...(typeof commentPolicyRaw.allowLanguageDocLinks === 'boolean'
+              ? { allowLanguageDocLinks: commentPolicyRaw.allowLanguageDocLinks }
+              : {}),
+            ...(typeof commentPolicyRaw.allowDocstrings === 'boolean'
+              ? { allowDocstrings: commentPolicyRaw.allowDocstrings }
+              : {}),
+            ...(scopeVal !== undefined ? { scope: scopeVal } : {}),
+          };
+        }
+      }
+    }
+
+    const hasRuleBody =
+      protectPath ||
+      forbidPattern !== undefined ||
+      (forbidImportsFrom !== undefined && forbidImportsFrom.length > 0) ||
+      commentPolicy !== undefined;
 
     if (
       scopeRaw === undefined ||
@@ -5251,7 +5440,9 @@ export class UnixSocketServer implements IpcServerPort {
       !POLICY_RULE_SEVERITIES.has(severityRaw) ||
       reason === undefined ||
       (protectPathRaw !== undefined && typeof protectPathRaw !== 'boolean') ||
-      (!protectPath && forbidPattern === undefined) ||
+      (forbidImportsFromRaw !== undefined && !Array.isArray(forbidImportsFromRaw)) ||
+      commentPolicyInvalid ||
+      !hasRuleBody ||
       (raw.exclude !== undefined && !Array.isArray(raw.exclude)) ||
       (raw.excludeProjects !== undefined && !Array.isArray(raw.excludeProjects))
     ) {
@@ -5260,7 +5451,7 @@ export class UnixSocketServer implements IpcServerPort {
         requestType: 'policy_code_rule_upsert',
         ok: false,
         detail:
-          'policy_code_rule_upsert 参数无效（需提供合法 scope/files/severity/reason 与 forbidPattern 或 protectPath）',
+          'policy_code_rule_upsert 参数无效（需提供合法 scope/files/severity/reason 与 forbidPattern/forbidImportsFrom/commentPolicy/protectPath 之一）',
         ts: Date.now(),
       });
       return;
@@ -5285,6 +5476,10 @@ export class UnixSocketServer implements IpcServerPort {
           files,
           ...(exclude === undefined ? {} : { exclude }),
           ...(forbidPattern === undefined ? {} : { forbidPattern }),
+          ...(forbidImportsFrom === undefined || forbidImportsFrom.length === 0
+            ? {}
+            : { forbidImportsFrom }),
+          ...(commentPolicy === undefined ? {} : { commentPolicy }),
           ...(protectPathRaw === undefined ? {} : { protectPath }),
           ...(ignoreCommentLines === undefined ? {} : { ignoreCommentLines }),
           severity: severityRaw as 'red' | 'amber',
@@ -5526,6 +5721,8 @@ export class UnixSocketServer implements IpcServerPort {
     }
 
     const sessionId = nonEmptyString(raw.sessionId);
+    const terminateStalledProcess =
+      typeof raw.terminateStalledProcess === 'boolean' ? raw.terminateStalledProcess : undefined;
     void Promise.resolve()
       .then(() =>
         handler({
@@ -5535,6 +5732,7 @@ export class UnixSocketServer implements IpcServerPort {
           mode,
           message: steerMessage,
           ...(attachments.length === 0 ? {} : { attachments }),
+          ...(terminateStalledProcess === undefined ? {} : { terminateStalledProcess }),
         }),
       )
       .then((result) => {

@@ -16,6 +16,8 @@ const HIGH_CPU_THRESHOLD = 80;
 const ACTIVE_BUILD_CPU_THRESHOLD = 1;
 const IDLE_CPU_THRESHOLD = 1.5;
 const MIN_CPU_TIME_PROGRESS_MS = 20;
+const LONG_INTERVAL_DUTY_GATE_MS = 10_000;
+const MIN_LONG_INTERVAL_CPU_DUTY_CYCLE = 0.025; // >= 2.5% average CPU over >= 10s sample intervals
 const MAX_LSOF_INSPECT_PIDS = 12;
 
 const WRAPPER_BINS = new Set([
@@ -2160,6 +2162,7 @@ export function probeEntriesForCommand(
     readonly cwd?: string;
     readonly hostPid?: number;
     readonly previousSample?: ProcessProbeSample;
+    readonly nowMs?: number;
     readonly cwdByPid?: ReadonlyMap<number, string>;
     readonly lsofInspect?: LsofInspectSummary;
     readonly lsofByPid?: ReadonlyMap<number, LsofInspectSummary>;
@@ -2279,8 +2282,19 @@ export function probeEntriesForCommand(
   };
 
   if (base.verdict === 'waiting_io_or_input' && prev !== undefined) {
+    const sampleElapsedMs =
+      input.nowMs !== undefined && prev !== undefined && Number.isFinite(prev.sampledAt)
+        ? Math.max(0, input.nowMs - prev.sampledAt)
+        : undefined;
+    const minCpuProgressMs =
+      sampleElapsedMs !== undefined && sampleElapsedMs >= LONG_INTERVAL_DUTY_GATE_MS
+        ? Math.max(
+            MIN_CPU_TIME_PROGRESS_MS,
+            Math.round(sampleElapsedMs * MIN_LONG_INTERVAL_CPU_DUTY_CYCLE),
+          )
+        : MIN_CPU_TIME_PROGRESS_MS;
     const progressReasons: string[] = [];
-    if (cpuTimeDeltaMs !== undefined && cpuTimeDeltaMs >= MIN_CPU_TIME_PROGRESS_MS) {
+    if (cpuTimeDeltaMs !== undefined && cpuTimeDeltaMs >= minCpuProgressMs) {
       progressReasons.push(`累计 CPU +${cpuTimeDeltaMs}ms`);
     }
     if (pidChurn === true) {
@@ -2310,10 +2324,13 @@ export function probeEntriesForCommand(
   };
 }
 
+const DEFAULT_PS_CACHE_TTL_MS = 250;
+
 export interface MacOsProcessProbeDeps {
   readonly runPs?: () => Promise<string | undefined>;
   readonly runLsofInspect?: (pids: readonly number[]) => Promise<string | undefined>;
   readonly resolveProcessCwds?: (pids: readonly number[]) => Promise<ReadonlyMap<number, string>>;
+  readonly psCacheTtlMs?: number;
 }
 
 function collectInspectPids(
@@ -2356,11 +2373,77 @@ export class MacOsProcessProbeAdapter implements ProcessProbePort {
   private readonly runPsFn: () => Promise<string | undefined>;
   private readonly runLsofInspectFn: (pids: readonly number[]) => Promise<string | undefined>;
   private readonly resolveCwdsFn: (pids: readonly number[]) => Promise<ReadonlyMap<number, string>>;
+  private readonly psCacheTtlMs: number;
+  private cachedPsEntries: readonly PsProcessEntry[] | undefined;
+  private cachedPsAtMs: number | undefined;
+  private inFlightPsPromise: Promise<readonly PsProcessEntry[] | undefined> | undefined;
+  private inFlightPsAtMs: number | undefined;
+  private inFlightPsToken = 0;
 
   constructor(deps: MacOsProcessProbeDeps = {}) {
     this.runPsFn = deps.runPs ?? runPsSnapshot;
     this.runLsofInspectFn = deps.runLsofInspect ?? runLsofInspect;
     this.resolveCwdsFn = deps.resolveProcessCwds ?? resolveProcessCwds;
+    if (
+      deps.psCacheTtlMs !== undefined &&
+      Number.isFinite(deps.psCacheTtlMs) &&
+      deps.psCacheTtlMs >= 0
+    ) {
+      this.psCacheTtlMs = Math.floor(deps.psCacheTtlMs);
+    } else {
+      this.psCacheTtlMs = deps.runPs === undefined ? DEFAULT_PS_CACHE_TTL_MS : 0;
+    }
+  }
+
+  private async loadPsEntries(nowMs: number): Promise<readonly PsProcessEntry[] | undefined> {
+    if (
+      this.psCacheTtlMs > 0 &&
+      this.cachedPsEntries !== undefined &&
+      this.cachedPsAtMs !== undefined &&
+      nowMs >= this.cachedPsAtMs &&
+      nowMs - this.cachedPsAtMs < this.psCacheTtlMs
+    ) {
+      return this.cachedPsEntries;
+    }
+
+    if (
+      this.inFlightPsPromise !== undefined &&
+      (this.inFlightPsAtMs === undefined || nowMs >= this.inFlightPsAtMs)
+    ) {
+      return this.inFlightPsPromise;
+    }
+
+    const token = ++this.inFlightPsToken;
+    const fetchPromise = (async (): Promise<readonly PsProcessEntry[] | undefined> => {
+      try {
+        const rawPs = await this.runPsFn();
+        if (rawPs === undefined || rawPs.trim().length === 0) {
+          this.cachedPsEntries = undefined;
+          this.cachedPsAtMs = undefined;
+          return undefined;
+        }
+        const entries = parsePsOutput(rawPs);
+        if (entries.length === 0) {
+          this.cachedPsEntries = undefined;
+          this.cachedPsAtMs = undefined;
+          return undefined;
+        }
+        if (this.psCacheTtlMs > 0) {
+          this.cachedPsEntries = entries;
+          this.cachedPsAtMs = nowMs;
+        }
+        return entries;
+      } finally {
+        if (this.inFlightPsToken === token) {
+          this.inFlightPsPromise = undefined;
+          this.inFlightPsAtMs = undefined;
+        }
+      }
+    })();
+
+    this.inFlightPsPromise = fetchPromise;
+    this.inFlightPsAtMs = nowMs;
+    return fetchPromise;
   }
 
   async probeCommand(input: {
@@ -2369,6 +2452,7 @@ export class MacOsProcessProbeAdapter implements ProcessProbePort {
     readonly cwd?: string;
     readonly hostPid?: number;
     readonly previousSample?: ProcessProbeSample;
+    readonly nowMs?: number;
   }): Promise<ProcessProbeResult> {
     try {
       const command = typeof input.command === 'string' ? input.command : '';
@@ -2377,13 +2461,9 @@ export class MacOsProcessProbeAdapter implements ProcessProbePort {
         return { verdict: 'not_found' };
       }
 
-      const rawPs = await this.runPsFn();
-      if (rawPs === undefined || rawPs.trim().length === 0) {
-        return { verdict: 'not_found' };
-      }
-
-      const entries = parsePsOutput(rawPs);
-      if (entries.length === 0) {
+      const nowMs = input.nowMs ?? Date.now();
+      const entries = await this.loadPsEntries(nowMs);
+      if (entries === undefined || entries.length === 0) {
         return { verdict: 'not_found' };
       }
 

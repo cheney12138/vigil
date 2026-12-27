@@ -58,8 +58,17 @@ export interface PolicyIpcHandlersContext {
     readonly coldCacheAlertEnabled?: boolean;
   }) => void;
   readonly setDangerousCommandGuardEnabled: (enabled: boolean) => void;
+  readonly setGitPushAndReleaseGuardEnabled?: (enabled: boolean) => void;
+  readonly setTrustedProjects?: (projects: readonly string[]) => void;
+  readonly setDangerousCommandExcludeProjects?: (projects: readonly string[]) => void;
+  readonly setGitPushAndReleaseExcludeProjects?: (projects: readonly string[]) => void;
   readonly setAgyIslandQuestionReplyEnabled?: (enabled: boolean) => void;
-  readonly setImmuneRuleModes?: (modes: Partial<ImmuneRuleModeMap>) => void;
+  readonly setSteeringAutonomyMode?: (mode: 'observe' | 'assist' | 'autopilot') => void;
+  readonly setImmuneRuleModes?: (
+    modes: Partial<ImmuneRuleModeMap> & {
+      readonly shadow_code_redline_stop?: 'shadow' | 'soft_block';
+    },
+  ) => void;
   readonly broadcastImmuneAuditSummary?: () => void;
   readonly upsertCommandGuardRule?: typeof upsertCommandGuardRuleSync;
   readonly deleteCommandGuardRule?: typeof deleteCommandGuardRuleSync;
@@ -370,6 +379,97 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
       }
       if (extra?.agyIslandQuestionReplyEnabled !== undefined) {
         ctx.setAgyIslandQuestionReplyEnabled?.(extra.agyIslandQuestionReplyEnabled);
+      }
+      if (extra?.trustedProjects !== undefined) {
+        if (ctx.setTrustedProjects !== undefined) {
+          ctx.setTrustedProjects(extra.trustedProjects);
+        } else {
+          const hasIsolatedGuardTarget =
+            nonEmpty(ctx.homeDir) !== undefined || nonEmpty(ctx.guardConfigPath) !== undefined;
+          if (
+            hasIsolatedGuardTarget ||
+            (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+          ) {
+            persistGuardConfigFieldsSync(
+              { trustedProjects: extra.trustedProjects },
+              ctx.homeDir,
+              ctx.guardConfigPath,
+            );
+          }
+        }
+      }
+      if (extra?.dangerousCommandExcludeProjects !== undefined) {
+        if (ctx.setDangerousCommandExcludeProjects !== undefined) {
+          ctx.setDangerousCommandExcludeProjects(extra.dangerousCommandExcludeProjects);
+        } else {
+          const hasIsolatedGuardTarget =
+            nonEmpty(ctx.homeDir) !== undefined || nonEmpty(ctx.guardConfigPath) !== undefined;
+          if (
+            hasIsolatedGuardTarget ||
+            (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+          ) {
+            persistGuardConfigFieldsSync(
+              { dangerousCommandExcludeProjects: extra.dangerousCommandExcludeProjects },
+              ctx.homeDir,
+              ctx.guardConfigPath,
+            );
+          }
+        }
+      }
+      if (extra?.gitPushAndReleaseGuardEnabled !== undefined) {
+        if (ctx.setGitPushAndReleaseGuardEnabled !== undefined) {
+          ctx.setGitPushAndReleaseGuardEnabled(extra.gitPushAndReleaseGuardEnabled);
+        } else {
+          const hasIsolatedGuardTarget =
+            nonEmpty(ctx.homeDir) !== undefined || nonEmpty(ctx.guardConfigPath) !== undefined;
+          if (
+            hasIsolatedGuardTarget ||
+            (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+          ) {
+            persistGuardConfigFieldsSync(
+              { gitPushAndReleaseGuardEnabled: extra.gitPushAndReleaseGuardEnabled },
+              ctx.homeDir,
+              ctx.guardConfigPath,
+            );
+          }
+        }
+      }
+      if (extra?.gitPushAndReleaseExcludeProjects !== undefined) {
+        if (ctx.setGitPushAndReleaseExcludeProjects !== undefined) {
+          ctx.setGitPushAndReleaseExcludeProjects(extra.gitPushAndReleaseExcludeProjects);
+        } else {
+          const hasIsolatedGuardTarget =
+            nonEmpty(ctx.homeDir) !== undefined || nonEmpty(ctx.guardConfigPath) !== undefined;
+          if (
+            hasIsolatedGuardTarget ||
+            (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+          ) {
+            persistGuardConfigFieldsSync(
+              { gitPushAndReleaseExcludeProjects: extra.gitPushAndReleaseExcludeProjects },
+              ctx.homeDir,
+              ctx.guardConfigPath,
+            );
+          }
+        }
+      }
+      if (extra?.steeringAutonomyMode !== undefined) {
+        if (ctx.setSteeringAutonomyMode !== undefined) {
+          ctx.setSteeringAutonomyMode(extra.steeringAutonomyMode);
+        } else {
+          const hasIsolatedGuardTarget =
+            nonEmpty(ctx.homeDir) !== undefined || nonEmpty(ctx.guardConfigPath) !== undefined;
+          if (
+            hasIsolatedGuardTarget ||
+            (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+          ) {
+            persistGuardConfigFieldsSync(
+              { steeringAutonomyMode: extra.steeringAutonomyMode },
+              ctx.homeDir,
+              ctx.guardConfigPath,
+            );
+          }
+          ctx.broadcastImmuneAuditSummary?.();
+        }
       }
       if (extra?.immuneRuleModes !== undefined) {
         if (ctx.setImmuneRuleModes !== undefined) {

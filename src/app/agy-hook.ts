@@ -52,6 +52,8 @@ import { FileTraceRecorder } from '../adapters/trace-recorder/index.js';
 import type {
   BeaconEvent,
   InteractionAnswer,
+  InteractionPolicyRuleOriginScope,
+  InteractionPolicyRuleSource,
   InteractionQuestionItem,
   InteractionRequest,
   InteractionResponse,
@@ -1324,6 +1326,8 @@ function buildRequest(
     readonly transport?: InteractionRequest['transport'];
     readonly presentationMode?: InteractionRequest['presentationMode'];
     readonly policyRuleLabel?: string;
+    readonly policyRuleSource?: InteractionPolicyRuleSource;
+    readonly policyRuleOriginScope?: InteractionPolicyRuleOriginScope;
     readonly requiresSafetyCheckpoint?: boolean;
   },
 ): InteractionRequest {
@@ -1340,6 +1344,10 @@ function buildRequest(
     ...(extra.transport === undefined ? {} : { transport: extra.transport }),
     ...(extra.presentationMode === undefined ? {} : { presentationMode: extra.presentationMode }),
     ...(extra.policyRuleLabel === undefined ? {} : { policyRuleLabel: extra.policyRuleLabel }),
+    ...(extra.policyRuleSource === undefined ? {} : { policyRuleSource: extra.policyRuleSource }),
+    ...(extra.policyRuleOriginScope === undefined
+      ? {}
+      : { policyRuleOriginScope: extra.policyRuleOriginScope }),
     ...(extra.requiresSafetyCheckpoint === true ? { requiresSafetyCheckpoint: true } : {}),
     agentType: AGY_AGENT_TYPE,
     sessionId,
@@ -1416,6 +1424,8 @@ async function handleDangerousCommand(
   reason = DANGEROUS_COMMAND_REASON,
   policyRuleLabel = DANGEROUS_COMMAND_RULE_LABEL,
   requiresSafetyCheckpoint = false,
+  policyRuleSource?: InteractionPolicyRuleSource,
+  policyRuleOriginScope?: InteractionPolicyRuleOriginScope,
 ): Promise<AgyHookDecision> {
   const request = resolveRequestor(deps);
   const built = buildRequest(payload, deps, parsed, 'permission', PERMISSION_TIMEOUT_MS, {
@@ -1423,6 +1433,8 @@ async function handleDangerousCommand(
     transport: 'protocol_hook',
     presentationMode: 'policy_gate',
     policyRuleLabel,
+    ...(policyRuleSource === undefined ? {} : { policyRuleSource }),
+    ...(policyRuleOriginScope === undefined ? {} : { policyRuleOriginScope }),
     command,
     reason,
     ...(requiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
@@ -1716,6 +1728,7 @@ export async function handleAgyPreToolUse(
           item.reason,
           item.ruleId,
           itemRequiresSafetyCheckpoint,
+          'skill_gate',
         );
         if (result.decision === 'allow') {
           recordPolicyHitBestEffort(
@@ -1815,6 +1828,8 @@ export async function handleAgyPreToolUse(
         item.reason,
         item.ruleId,
         itemRequiresSafetyCheckpoint,
+        item.kind,
+        item.kind === 'command_guard' ? item.matchedRule?.originScope : undefined,
       );
       if (result.decision === 'allow') {
         commandGateAllowed = true;

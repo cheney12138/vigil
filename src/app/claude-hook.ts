@@ -1689,6 +1689,7 @@ export async function handleClaudeCompatibleHook(
           transport: 'protocol_hook',
           presentationMode: 'policy_gate',
           policyRuleLabel: item.ruleId,
+          policyRuleSource: 'skill_gate',
           agentType: profile.agentType,
           sessionId,
           cwd,
@@ -1833,6 +1834,10 @@ export async function handleClaudeCompatibleHook(
         transport: 'protocol_hook',
         presentationMode: 'policy_gate',
         policyRuleLabel: item.ruleId,
+        policyRuleSource: item.kind,
+        ...(item.kind === 'command_guard' && item.matchedRule?.originScope !== undefined
+          ? { policyRuleOriginScope: item.matchedRule.originScope }
+          : {}),
         agentType: profile.agentType,
         sessionId,
         cwd,

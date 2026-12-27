@@ -2116,6 +2116,116 @@ describe('多轮复用子代理 send_message 唤醒消息解析', () => {
     expect(prompts.map((p) => p.text)).toEqual(['第一轮任务', '第二轮唤醒任务']);
   });
 
+  it('AntigravityLiveTailer 在存在未完成后台 run_command 时，超过 45m STALE_RUNNING_TRANSCRIPT_MS 仍保持 executing_tool', async () => {
+    const convId = '11111111-2222-3333-4444-555555555555';
+    const temp = await makeTempAgy(convId);
+    tempRoots.push(temp.root);
+
+    const baseNow = Date.now();
+    const db = createSummariesDb(temp.dbPath);
+    db.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      convId,
+      'Long Running Command',
+      'CASCADE_RUN_STATUS_RUNNING',
+      1,
+      agyTimestamp(new Date(baseNow)),
+      JSON.stringify([`file://${CWD}`]),
+      null,
+      0,
+    );
+    db.close();
+
+    await writeFile(
+      temp.transcriptPath,
+      toJsonl([
+        userInput('运行后台测试', 'USER_EXPLICIT', 0),
+        planner(
+          1,
+          [{ name: 'run_command', args: agyArgs([['CommandLine', './scripts/test-all.sh']]) }],
+          { created_at: new Date(baseNow).toISOString() },
+        ),
+        generic(2, 'Tool is running as a background task with task id: bg-task-hang', {
+          status: 'RUNNING',
+          created_at: new Date(baseNow + 1_000).toISOString(),
+        }),
+      ]),
+      'utf8',
+    );
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: temp.root,
+      dbPath: temp.dbPath,
+      pollIntervalMs: 60_000,
+      now: () => baseNow + 55 * 60 * 1000,
+    });
+    await tailer.start((batch) => {
+      batches.push(batch);
+    });
+    await tailer.stop();
+
+    const lastLifecycle = batches
+      .flatMap((b) => b.events)
+      .filter((event) => event.kind === 'lifecycle')
+      .at(-1);
+    expect(lastLifecycle).toMatchObject({ kind: 'lifecycle', state: 'executing_tool' });
+  });
+
+  it('AntigravityLiveTailer 在 pendingToolCount 为 0 且超过 45m STALE_RUNNING_TRANSCRIPT_MS 时仍回落为 idle', async () => {
+    const convId = '66666666-7777-8888-9999-000000000000';
+    const temp = await makeTempAgy(convId);
+    tempRoots.push(temp.root);
+
+    const baseNow = Date.now();
+    const db = createSummariesDb(temp.dbPath);
+    db.prepare(
+      `INSERT INTO conversation_summaries
+       (conversation_id, title, status, not_fully_idle, last_modified_time, workspace_uris, parent_conversation_id, killed)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      convId,
+      'Stale Running Conversation',
+      'CASCADE_RUN_STATUS_RUNNING',
+      1,
+      agyTimestamp(new Date(baseNow)),
+      JSON.stringify([`file://${CWD}`]),
+      null,
+      0,
+    );
+    db.close();
+
+    await writeFile(
+      temp.transcriptPath,
+      toJsonl([
+        userInput('已结束的对话', 'USER_EXPLICIT', 0),
+        planner(1, [], { created_at: new Date(baseNow).toISOString(), content: '已完成' }),
+      ]),
+      'utf8',
+    );
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new AntigravityLiveTailer({
+      antigravityRoot: temp.root,
+      dbPath: temp.dbPath,
+      pollIntervalMs: 60_000,
+      now: () => baseNow + 55 * 60 * 1000,
+    });
+    await tailer.start((batch) => {
+      batches.push(batch);
+    });
+    await tailer.stop();
+
+    const lastLifecycle = batches
+      .flatMap((b) => b.events)
+      .filter((event) => event.kind === 'lifecycle')
+      .at(-1);
+    expect(lastLifecycle).toMatchObject({ kind: 'lifecycle', state: 'idle' });
+  });
+
   it('run_command 运行 bash Tools/regress.sh 时经 classifyAction 归类为 verify 并提取测试摘要', () => {
     const parser = new AntigravityTranscriptParser({
       sessionId: 'agy-regress',

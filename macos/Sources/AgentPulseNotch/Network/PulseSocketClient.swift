@@ -32,6 +32,9 @@ public final class PulseSocketClient: @unchecked Sendable {
     // MARK: - Socket-owned state (serial queue only)
 
     private let queue = DispatchQueue(label: "com.agentpulse.notch.ipc", qos: .utility)
+    private let decoder = JSONDecoder()
+    private let encoderLock = NSLock()
+    private let encoder = JSONEncoder()
 
     private var fileDescriptor: Int32 = -1
     private var readSource: DispatchSourceRead?
@@ -117,7 +120,7 @@ public final class PulseSocketClient: @unchecked Sendable {
     /// `IpcClientMessage` 的编码器已把它序列化成对应 NDJSON 行，与 `src/ports/live.ts` 一致。
     public func send(_ message: IpcClientMessage) {
         onSendForTesting?(message)
-        guard let payload = Self.wireData(for: message) else { return }
+        guard let payload = wireData(for: message) else { return }
         if let line = String(data: payload.dropLast(), encoding: .utf8) {
             onSendRawJsonForTesting?(line)
         }
@@ -160,7 +163,7 @@ public final class PulseSocketClient: @unchecked Sendable {
     }
 
     private func sendRawEncodable<T: Encodable>(_ message: T) {
-        guard var payload = try? JSONEncoder().encode(message) else { return }
+        guard var payload = encodeJSON(message) else { return }
         if let line = String(data: payload, encoding: .utf8) {
             onSendRawJsonForTesting?(line)
         }
@@ -171,6 +174,12 @@ public final class PulseSocketClient: @unchecked Sendable {
                 self.handleDisconnect(reason: "write_failed")
             }
         }
+    }
+
+    private func encodeJSON<T: Encodable>(_ value: T) -> Data? {
+        encoderLock.lock()
+        defer { encoderLock.unlock() }
+        return try? encoder.encode(value)
     }
 
     /// Cancels reconnects, tears the socket down and drops handlers.
@@ -201,7 +210,7 @@ public final class PulseSocketClient: @unchecked Sendable {
                 self.pendingReconnect = false
                 self.reconnectGeneration &+= 1
                 self.connect()
-            } else if let payload = Self.wireData(for: .getSnapshot),
+            } else if let payload = self.wireData(for: .getSnapshot),
                       !self.writeData(payload) {
                 self.handleDisconnect(reason: "wake_ping_write_failed")
             }
@@ -242,7 +251,7 @@ public final class PulseSocketClient: @unchecked Sendable {
 
         AppTraceRecorder.shared.record("socket_connected", data: ["path": socketPath])
         reportStatus(true)
-        if let payload = Self.wireData(for: .subscribe) {
+        if let payload = wireData(for: .subscribe) {
             if !writeData(payload) {
                 handleDisconnect(reason: "subscribe_write_failed")
             }
@@ -432,7 +441,7 @@ public final class PulseSocketClient: @unchecked Sendable {
         }
         guard !line.isEmpty, line.count <= Self.maxLineBytes else { return }
         do {
-            let message = try JSONDecoder().decode(IpcServerMessage.self, from: line)
+            let message = try decoder.decode(IpcServerMessage.self, from: line)
             messageHandler?(message)
         } catch {
             // Unknown/garbled frame: skip it, keep the connection alive.
@@ -476,8 +485,8 @@ public final class PulseSocketClient: @unchecked Sendable {
         }
     }
 
-    private static func wireData(for message: IpcClientMessage) -> Data? {
-        guard var data = try? JSONEncoder().encode(message) else { return nil }
+    private func wireData(for message: IpcClientMessage) -> Data? {
+        guard var data = encodeJSON(message) else { return nil }
         data.append(0x0A)
         return data
     }

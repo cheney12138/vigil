@@ -38,7 +38,9 @@ import {
   FsAutoCompactStateStore,
   FsContextPolicyStore,
   FsHarnessWindowProbe,
+  defaultAutoCompactStatePath,
 } from '../adapters/context-policy/index.js';
+import { backfillHeadlessAutoCompactAudit } from '../adapters/context-policy/auto-compact-backfill.js';
 import type { ProjectRetrospectiveSnapshot } from '../domain/distillation/retrospective-types.js';
 import { assembleFlightTimeline, buildFlightAnchorLabel } from '../domain/flight-recorder.js';
 import type {
@@ -1285,11 +1287,15 @@ const DINGTALK_EXPLICIT_ISSUE_COMMENT_RE = /^(?:回评|重跑|评论)?\s*([A-Z]{
 const DINGTALK_QUICK_COMMENT_RE = /^(?:回评|重跑|评论)\s+(.+)$/su;
 const PENDING_COUNTERFACTUAL_SWEEP_INTERVAL_MS = 60_000;
 
+const PROBE_LONG_INTERVAL_DUTY_GATE_MS = 10_000;
+const PROBE_MIN_LONG_INTERVAL_CPU_DUTY_CYCLE = 0.025;
+
 type CommandProbePhase = 'normal' | 'verifying' | 'slow_active' | 'stalled';
 
 interface CommandLivenessProbeState {
   callKey: string;
   probePreviousSample?: ProcessProbeSample;
+  lastSampleIntervalMs?: number;
   probeVerifyCount: number;
   probeStagnantSince?: number;
   probePhase: CommandProbePhase;
@@ -1325,7 +1331,10 @@ function hasRichProbeTelemetry(result: ProcessProbeResult): boolean {
   );
 }
 
-function isIncrementalProbeProgress(probe: ProcessProbeResult | undefined): boolean {
+function isIncrementalProbeProgress(
+  probe: ProcessProbeResult | undefined,
+  sampleIntervalMs?: number,
+): boolean {
   if (
     probe === undefined ||
     probe.verdict === 'not_found' ||
@@ -1333,25 +1342,67 @@ function isIncrementalProbeProgress(probe: ProcessProbeResult | undefined): bool
   ) {
     return false;
   }
-  return (
-    (probe.cpuTimeDeltaMs ?? 0) >= 20 ||
+  if (
     probe.pidChurn === true ||
     probe.socketChurn === true ||
     (probe.stdoutBytesDelta ?? 0) > 0
-  );
+  ) {
+    return true;
+  }
+  const cpuDeltaMs = probe.cpuTimeDeltaMs ?? 0;
+  if (
+    probe.cpuPercent !== undefined &&
+    probe.cpuPercent < 3 &&
+    sampleIntervalMs !== undefined &&
+    sampleIntervalMs >= PROBE_LONG_INTERVAL_DUTY_GATE_MS
+  ) {
+    return cpuDeltaMs >= Math.max(20, Math.round(sampleIntervalMs * PROBE_MIN_LONG_INTERVAL_CPU_DUTY_CYCLE));
+  }
+  return cpuDeltaMs >= 20;
 }
 
-function isHealProbeProgress(probe: ProcessProbeResult): boolean {
+function isHealProbeProgress(
+  probe: ProcessProbeResult,
+  sampleIntervalMs?: number,
+  exceededHardCeiling = false,
+): boolean {
   if (probe.verdict === 'not_found' || probe.verdict === 'cpu_spin_runaway') {
     return false;
   }
-  return (
-    (probe.cpuTimeDeltaMs ?? 0) >= 50 ||
+  if (
+    probe.verdict === 'active_build_tree' ||
     probe.pidChurn === true ||
     probe.socketChurn === true ||
-    (probe.stdoutBytesDelta ?? 0) > 0 ||
-    probe.verdict === 'active_build_tree'
-  );
+    (probe.stdoutBytesDelta ?? 0) > 0
+  ) {
+    return true;
+  }
+  const cpuDeltaMs = probe.cpuTimeDeltaMs ?? 0;
+  if (probe.verdict === 'waiting_io_or_input') {
+    return (probe.cpuPercent ?? 0) >= 5 && cpuDeltaMs >= 50;
+  }
+  if (exceededHardCeiling) {
+    if (probe.cpuPercent !== undefined && probe.cpuPercent < 5) {
+      return false;
+    }
+    if (
+      probe.cpuPercent === undefined &&
+      sampleIntervalMs !== undefined &&
+      sampleIntervalMs >= PROBE_LONG_INTERVAL_DUTY_GATE_MS
+    ) {
+      return cpuDeltaMs >= Math.max(50, Math.round(sampleIntervalMs * PROBE_MIN_LONG_INTERVAL_CPU_DUTY_CYCLE));
+    }
+    return cpuDeltaMs >= 50;
+  }
+  if (
+    probe.cpuPercent !== undefined &&
+    probe.cpuPercent < 3 &&
+    sampleIntervalMs !== undefined &&
+    sampleIntervalMs >= PROBE_LONG_INTERVAL_DUTY_GATE_MS
+  ) {
+    return cpuDeltaMs >= Math.max(50, Math.round(sampleIntervalMs * PROBE_MIN_LONG_INTERVAL_CPU_DUTY_CYCLE));
+  }
+  return cpuDeltaMs >= 50;
 }
 
 function resolveActionHintForForcedRequired(agentType: string, isSubagent: boolean): string {
@@ -1405,8 +1456,13 @@ export class LiveDaemon {
   private readonly deadHostPidSettleGraceMs: number;
   private readonly useCommandSlo: boolean;
   private readonly broadcastDebounceMs: number;
+  private static readonly MAX_SESSION_ERROR_STREAKS = 512;
+  private static readonly MAX_DISMISSED_WORKSPACES = 256;
+  private static readonly DISMISSED_WORKSPACE_TTL_MS = 7 * 86_400_000;
   private readonly pendingBroadcastRecords = new Map<string, SessionRecord>();
   private readonly lastBroadcastLiveStateByKey = new Map<string, LifecycleState>();
+  private readonly lastBroadcastAlertSignatureByKey = new Map<string, string>();
+  private lastBroadcastWorkspacesJson: string | undefined;
   private broadcastDebounceTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly interactions: InteractionBroker;
   private readonly notifyCoordinator: NotifyCoordinator;
@@ -1429,6 +1485,7 @@ export class LiveDaemon {
   private readonly contextPolicyStore: ContextPolicyStorePort;
   private readonly autoCompactStateStore: AutoCompactStateStorePort;
   private readonly autoCompactAuditStore: AutoCompactAuditStorePort;
+  private readonly shouldBackfillAutoCompactAudit: boolean;
   private readonly harnessWindowProbe: HarnessWindowProbePort;
   private readonly agentContextSync: AgentContextSyncPort;
   private latestContextPolicySnapshot: ContextPolicySnapshot | undefined;
@@ -1467,6 +1524,8 @@ export class LiveDaemon {
   private readonly paneFocusProber: PaneFocusProber;
   private stallTimer: ReturnType<typeof setInterval> | undefined;
   private hookVerifyTimer: ReturnType<typeof setInterval> | undefined;
+  private idleMemoryTrimTimer: ReturnType<typeof setTimeout> | undefined;
+  private lastIdleMemoryTrimAt = 0;
   private lastPendingCounterfactualSweepAt: number | undefined;
   private costWorkshopUnsubscribe: (() => void) | undefined;
   private readonly bypassProbeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1516,6 +1575,12 @@ export class LiveDaemon {
   private readonly checklistOverlayBySessionId = new Map<string, ChecklistSessionOverlay>();
   private focusFilter: FocusFilterConfig = DEFAULT_FOCUS_FILTER;
   private static readonly MAX_RECORDED_VERDICTS = 256;
+  private static readonly MAX_SEEN_PROJECT_DIRS = 256;
+  private static readonly WIRE_MAX_TEXT_CHARS = 300;
+  private static readonly WIRE_MAX_ALERT_DETAIL_CHARS = 240;
+  private static readonly WIRE_MAX_TIMELINE_LABEL_CHARS = 120;
+  private static readonly WIRE_MAX_TIMELINE_DETAIL_CHARS = 200;
+  private static readonly WIRE_MAX_FILE_LIST = 20;
   private static readonly MIN_IDLE_RETENTION_MINUTES = 5;
   private static readonly MAX_IDLE_RETENTION_MINUTES = 720;
   private static readonly MIN_MAX_WORKSPACES = 2;
@@ -2020,6 +2085,10 @@ export class LiveDaemon {
         now: () => this.now(),
         onError: (error) => this.log(`autoCompactAuditStore error: ${errorMessage(error)}`),
       });
+    this.shouldBackfillAutoCompactAudit =
+      options.autoCompactAuditStore === undefined &&
+      this.autoCompactAuditStore instanceof FsAutoCompactAuditStore &&
+      !this.autoCompactAuditStore.memoryOnly;
     this.harnessWindowProbe =
       options.harnessWindowProbe ??
       new FsHarnessWindowProbe({
@@ -2219,8 +2288,16 @@ export class LiveDaemon {
       setHeadlessGitGuardEnabled: (enabled) => this.setHeadlessGitGuardEnabled(enabled),
       setEfficiencyGuardConfig: (patch) => this.setEfficiencyGuardConfig(patch),
       setDangerousCommandGuardEnabled: (enabled) => this.setDangerousCommandGuardEnabled(enabled),
+      setGitPushAndReleaseGuardEnabled: (enabled) =>
+        this.setGitPushAndReleaseGuardEnabled(enabled),
+      setTrustedProjects: (projects) => this.setTrustedProjects(projects),
+      setDangerousCommandExcludeProjects: (projects) =>
+        this.setDangerousCommandExcludeProjects(projects),
+      setGitPushAndReleaseExcludeProjects: (projects) =>
+        this.setGitPushAndReleaseExcludeProjects(projects),
       setAgyIslandQuestionReplyEnabled: (enabled) =>
         this.setAgyIslandQuestionReplyEnabled(enabled),
+      setSteeringAutonomyMode: (mode) => this.setSteeringAutonomyMode(mode),
       setImmuneRuleModes: (modes) => this.setImmuneRuleModes(modes),
       broadcastImmuneAuditSummary: () => this.broadcastImmuneAuditSummary(),
     });
@@ -2311,9 +2388,15 @@ export class LiveDaemon {
           mountedPrev !== mountedNext;
         this.clientFocusState = nextState;
         if (sigChanged) {
-          this.log(
-            `前台焦点状态更新：frontmost=${nextState.frontmostBundleId ?? nextState.frontmostAppName ?? 'unknown'} mode=${nextState.deferralMode ?? 'default'} presence=${nextState.presenceState ?? 'unknown'} mountedAGY=[${mountedNext}]`,
-          );
+          const presenceOrModeChanged =
+            prev === undefined ||
+            prev.deferralMode !== nextState.deferralMode ||
+            prev.presenceState !== nextState.presenceState;
+          if (presenceOrModeChanged || process.env['VIGIL_DEBUG_FOCUS'] === '1') {
+            this.log(
+              `前台焦点状态更新：frontmost=${nextState.frontmostBundleId ?? nextState.frontmostAppName ?? 'unknown'} mode=${nextState.deferralMode ?? 'default'} presence=${nextState.presenceState ?? 'unknown'} mountedAGY=[${mountedNext}]`,
+            );
+          }
           void this.interactions.recheckPendingForegroundDeferrals();
         }
       },
@@ -2406,7 +2489,17 @@ export class LiveDaemon {
         };
       },
       onHeadlessSteerEnqueue: (req) => {
+        let terminatedPid: number | undefined;
+        if (req.mode === 'hard_brake' && req.terminateStalledProcess === true) {
+          terminatedPid = this.terminateStalledChildProcessSafe(req.cwd, req.sessionId);
+        }
         this.applyHeadlessSteeringDirective(req);
+        if (terminatedPid !== undefined) {
+          return {
+            ok: true,
+            summary: `已向卡死子进程（PID ${terminatedPid}）发送 SIGTERM 并下发急停指令`,
+          };
+        }
         return {
           ok: true,
           summary:
@@ -2698,7 +2791,11 @@ export class LiveDaemon {
     void this.refreshManagedArtifacts().catch((error: unknown) => {
       this.log(`initial managedArtifacts scan failed: ${errorMessage(error)}`);
     });
+    if (this.shouldBackfillAutoCompactAudit) {
+      void this.runAutoCompactAuditBackfill();
+    }
     this.scheduleV2MigrationScanIfNeeded();
+    this.scheduleIdleMemoryTrim(15_000);
   }
 
   getManagedArtifacts(): ManagedArtifactsSnapshot | undefined {
@@ -2819,20 +2916,32 @@ export class LiveDaemon {
     return result;
   }
 
+  private recordSeenProjectDir(dir: string): void {
+    if (this.seenProjectDirs.has(dir)) {
+      this.seenProjectDirs.delete(dir);
+    } else if (this.seenProjectDirs.size >= LiveDaemon.MAX_SEEN_PROJECT_DIRS) {
+      const oldest = this.seenProjectDirs.values().next().value;
+      if (oldest !== undefined) {
+        this.seenProjectDirs.delete(oldest);
+      }
+    }
+    this.seenProjectDirs.add(dir);
+  }
+
   private collectKnownProjectDirs(): readonly string[] {
     const dirs = new Set<string>();
     for (const record of this.records.values()) {
       const cwd = nonEmpty(record.cwd);
       if (cwd !== undefined && isAbsolute(cwd)) {
         dirs.add(cwd);
-        this.seenProjectDirs.add(cwd);
+        this.recordSeenProjectDir(cwd);
       }
     }
     for (const entry of this.restoredRuntimeSessions.values()) {
       const cwd = nonEmpty(entry.cwd);
       if (cwd !== undefined && isAbsolute(cwd)) {
         dirs.add(cwd);
-        this.seenProjectDirs.add(cwd);
+        this.recordSeenProjectDir(cwd);
       }
     }
     return [...dirs];
@@ -2853,6 +2962,11 @@ export class LiveDaemon {
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000;');
+      } catch {
+        /* ignore PRAGMA errors on read-only handle */
+      }
       const tableRow = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions' LIMIT 1")
         .get() as { readonly name?: unknown } | undefined;
@@ -2899,7 +3013,7 @@ export class LiveDaemon {
       const value = nonEmpty(raw);
       if (value !== undefined && isAbsolute(value)) {
         dirs.add(value);
-        this.seenProjectDirs.add(value);
+        this.recordSeenProjectDir(value);
       }
     };
     for (const dir of this.seenProjectDirs) {
@@ -3167,8 +3281,14 @@ export class LiveDaemon {
       clearTimeout(this.broadcastDebounceTimer);
       this.broadcastDebounceTimer = undefined;
     }
+    if (this.idleMemoryTrimTimer !== undefined) {
+      clearTimeout(this.idleMemoryTrimTimer);
+      this.idleMemoryTrimTimer = undefined;
+    }
     this.pendingBroadcastRecords.clear();
     this.lastBroadcastLiveStateByKey.clear();
+    this.lastBroadcastAlertSignatureByKey.clear();
+    this.lastBroadcastWorkspacesJson = undefined;
     this.unresolvedParentPathByRecordKey.clear();
     this.assetWorkbenchSnapshotCache = undefined;
     this.assetWorkbenchSnapshotCachedAt = 0;
@@ -3234,6 +3354,36 @@ export class LiveDaemon {
   refreshAssetCandidates(): void {
     this.refreshAssetWorkbenchSnapshotCache();
     this.broadcastAssetCandidatesUpdate();
+    this.scheduleIdleMemoryTrim();
+  }
+
+  private scheduleIdleMemoryTrim(delayMs = 5_000): void {
+    if (process.env['VITEST'] === 'true' || typeof globalThis.gc !== 'function') {
+      return;
+    }
+    if (this.idleMemoryTrimTimer !== undefined) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastIdleMemoryTrimAt < 60_000) {
+      return;
+    }
+    this.idleMemoryTrimTimer = setTimeout(() => {
+      this.idleMemoryTrimTimer = undefined;
+      if (this.hasAnyBusySession()) {
+        return;
+      }
+      if (typeof globalThis.gc !== 'function') {
+        return;
+      }
+      if (process.memoryUsage().heapUsed > 64 * 1024 * 1024) {
+        this.lastIdleMemoryTrimAt = Date.now();
+        globalThis.gc();
+      }
+    }, delayMs);
+    if (typeof this.idleMemoryTrimTimer.unref === 'function') {
+      this.idleMemoryTrimTimer.unref();
+    }
   }
 
   hasActiveBusySessions(): boolean {
@@ -3793,7 +3943,8 @@ export class LiveDaemon {
         nextPinned.size === this.pinnedWorkspaceIds.size &&
         [...nextPinned].every((id) => this.pinnedWorkspaceIds.has(id));
       if (!isSame) {
-        this.pinnedWorkspaceIds.clear();
+        this.pruneDismissedCompletedWorkspaces();
+    this.pinnedWorkspaceIds.clear();
         for (const id of nextPinned) {
           this.pinnedWorkspaceIds.add(id);
           this.dismissedCompletedWorkspaces.delete(id);
@@ -3831,6 +3982,7 @@ export class LiveDaemon {
       cleared += 1;
     }
     if (cleared > 0) {
+      this.pruneDismissedCompletedWorkspaces();
       this.scheduleRuntimeStateSave();
     }
     this.broadcastSnapshot();
@@ -4380,6 +4532,11 @@ export class LiveDaemon {
     let db: DatabaseSync | undefined;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000;');
+      } catch {
+        /* ignore PRAGMA errors on read-only handle */
+      }
       const tableRow = db
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'policy_hits' LIMIT 1")
         .get() as { readonly name?: unknown } | undefined;
@@ -5291,7 +5448,31 @@ export class LiveDaemon {
     }
   }
 
-  setImmuneRuleModes(modes: Partial<ImmuneRuleModeMap>): void {
+  setSteeringAutonomyMode(mode: 'observe' | 'assist' | 'autopilot'): void {
+    const hasIsolatedGuardTarget =
+      nonEmpty(this.options.homeDir) !== undefined ||
+      nonEmpty(this.options.guardConfigPath) !== undefined;
+    if (
+      hasIsolatedGuardTarget ||
+      (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+    ) {
+      persistGuardConfigFieldsSync(
+        { steeringAutonomyMode: mode },
+        this.options.homeDir,
+        this.options.guardConfigPath,
+      );
+      this.log(`Vigil 全局托管档位已切换为 ${mode}（已落盘 guard-config.json）`);
+    } else {
+      this.log(`Vigil 全局托管档位已切换为 ${mode}`);
+    }
+    this.broadcastImmuneAuditSummary();
+  }
+
+  setImmuneRuleModes(
+    modes: Partial<ImmuneRuleModeMap> & {
+      readonly shadow_code_redline_stop?: 'shadow' | 'soft_block';
+    },
+  ): void {
     const hasIsolatedGuardTarget =
       nonEmpty(this.options.homeDir) !== undefined ||
       nonEmpty(this.options.guardConfigPath) !== undefined;
@@ -5309,6 +5490,82 @@ export class LiveDaemon {
       this.log('Vigil 运行时免疫规则模式已更新');
     }
     this.broadcastImmuneAuditSummary();
+  }
+
+  setTrustedProjects(projects: readonly string[]): void {
+    const hasIsolatedGuardTarget =
+      nonEmpty(this.options.homeDir) !== undefined ||
+      nonEmpty(this.options.guardConfigPath) !== undefined;
+    if (
+      hasIsolatedGuardTarget ||
+      (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+    ) {
+      persistGuardConfigFieldsSync(
+        { trustedProjects: projects },
+        this.options.homeDir,
+        this.options.guardConfigPath,
+      );
+      this.log(`Vigil 信任项目白名单已更新（${projects.length} 项，已落盘 guard-config.json）`);
+    } else {
+      this.log(`Vigil 信任项目白名单已更新（${projects.length} 项）`);
+    }
+  }
+
+  setDangerousCommandExcludeProjects(projects: readonly string[]): void {
+    const hasIsolatedGuardTarget =
+      nonEmpty(this.options.homeDir) !== undefined ||
+      nonEmpty(this.options.guardConfigPath) !== undefined;
+    if (
+      hasIsolatedGuardTarget ||
+      (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+    ) {
+      persistGuardConfigFieldsSync(
+        { dangerousCommandExcludeProjects: projects },
+        this.options.homeDir,
+        this.options.guardConfigPath,
+      );
+      this.log(`Vigil 高危命令豁免项目已更新（${projects.length} 项，已落盘 guard-config.json）`);
+    } else {
+      this.log(`Vigil 高危命令豁免项目已更新（${projects.length} 项）`);
+    }
+  }
+
+  setGitPushAndReleaseGuardEnabled(enabled: boolean): void {
+    const hasIsolatedGuardTarget =
+      nonEmpty(this.options.homeDir) !== undefined ||
+      nonEmpty(this.options.guardConfigPath) !== undefined;
+    if (
+      hasIsolatedGuardTarget ||
+      (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+    ) {
+      persistGuardConfigFieldsSync(
+        { gitPushAndReleaseGuardEnabled: enabled },
+        this.options.homeDir,
+        this.options.guardConfigPath,
+      );
+      this.log(`Vigil 内置推送与发版门禁已${enabled ? '开启' : '关闭'}（已落盘 guard-config.json）`);
+    } else {
+      this.log(`Vigil 内置推送与发版门禁已${enabled ? '开启' : '关闭'}`);
+    }
+  }
+
+  setGitPushAndReleaseExcludeProjects(projects: readonly string[]): void {
+    const hasIsolatedGuardTarget =
+      nonEmpty(this.options.homeDir) !== undefined ||
+      nonEmpty(this.options.guardConfigPath) !== undefined;
+    if (
+      hasIsolatedGuardTarget ||
+      (process.env['VITEST'] !== 'true' && process.env['NODE_ENV'] !== 'test')
+    ) {
+      persistGuardConfigFieldsSync(
+        { gitPushAndReleaseExcludeProjects: projects },
+        this.options.homeDir,
+        this.options.guardConfigPath,
+      );
+      this.log(`Vigil 推送与发版门禁豁免项目已更新（${projects.length} 项，已落盘 guard-config.json）`);
+    } else {
+      this.log(`Vigil 推送与发版门禁豁免项目已更新（${projects.length} 项）`);
+    }
   }
 
   private broadcastImmuneAuditSummary(): void {
@@ -5394,6 +5651,46 @@ export class LiveDaemon {
 
     if (patch.coldCacheAlertEnabled !== undefined && patch.coldCacheAlertEnabled !== prevColdCache) {
       this.broadcastSnapshot();
+    }
+  }
+
+  private terminateStalledChildProcessSafe(
+    cwd: string,
+    sessionId?: string,
+  ): number | undefined {
+    const normSid = normalizeSessionId(sessionId);
+    const cwdKey = normalizeCwdKey(cwd) || cwd;
+    const record =
+      normSid !== undefined
+        ? this.records.get(normSid)
+        : cwdKey.length > 0
+          ? this.findBestRecordForCwd(cwdKey)
+          : undefined;
+    if (
+      record === undefined ||
+      record.liveState !== 'stalled' ||
+      record.probeResult === undefined ||
+      record.probeResult.verdict === 'not_found'
+    ) {
+      return undefined;
+    }
+    const pid = record.probeResult.pid;
+    if (
+      typeof pid !== 'number' ||
+      !Number.isInteger(pid) ||
+      pid <= 1 ||
+      pid === process.pid ||
+      !this.isPidAlive(pid)
+    ) {
+      return undefined;
+    }
+    try {
+      // Strictly send SIGTERM only — never SIGKILL.
+      process.kill(pid, 'SIGTERM');
+      this.log(`${record.projectName} 已向确认卡死的子进程 PID ${pid} 发送 SIGTERM`);
+      return pid;
+    } catch {
+      return undefined;
     }
   }
 
@@ -6306,9 +6603,9 @@ export class LiveDaemon {
         const prev = this.sessionErrorStreaks.get(event.sessionId);
         const nextCount =
           prev !== undefined && now - prev.lastTs <= ERROR_STREAK_WINDOW_MS ? prev.count + 1 : 1;
-        this.sessionErrorStreaks.set(event.sessionId, { count: nextCount, lastTs: now });
+        this.setSessionErrorStreak(event.sessionId, { count: nextCount, lastTs: now });
       } else {
-        this.sessionErrorStreaks.set(event.sessionId, { count: 0, lastTs: now });
+        this.setSessionErrorStreak(event.sessionId, { count: 0, lastTs: now });
       }
     }
 
@@ -6745,6 +7042,7 @@ export class LiveDaemon {
         ? Math.floor(this.options.maxInactiveRecords)
         : MAX_INACTIVE_RECORDS;
     const inactiveEvictable: Array<{ record: SessionRecord; lastActivityAt: number }> = [];
+    const removedRecords: SessionRecord[] = [];
     for (const record of [...this.records.values()]) {
       // 1) Prune ephemeral empty shells (e.g. short-lived `--no-session` beacons with 0 facts).
       if (
@@ -6753,7 +7051,8 @@ export class LiveDaemon {
         record.liveState === 'idle' &&
         now - record.lastActivityAt > EMPTY_SHELL_PRUNE_AFTER_MS
       ) {
-        this.removeRecord(record);
+        this.removeRecord(record, { suppressBroadcast: true, deferPrune: true });
+        removedRecords.push(record);
         continue;
       }
 
@@ -6854,7 +7153,14 @@ export class LiveDaemon {
       }
 
       // 3) Mark long-settled idle/aborted or long-inactive stalled sessions as inactive so the header count stays truthful.
+      const hasConfirmedLiveStalledProcess =
+        record.liveState === 'stalled' &&
+        this.options.processProbe !== undefined &&
+        record.activeTool !== undefined &&
+        record.probeResult !== undefined &&
+        record.probeResult.verdict !== 'not_found';
       if (
+        !hasConfirmedLiveStalledProcess &&
         ((record.isActive &&
           (record.liveState === 'idle' ||
             record.liveState === 'aborted' ||
@@ -6895,7 +7201,8 @@ export class LiveDaemon {
         !isPinned
       ) {
         if (now - record.lastActivityAt > evictIdleAfterMs) {
-          this.removeRecord(record);
+          this.removeRecord(record, { suppressBroadcast: true, deferPrune: true });
+          removedRecords.push(record);
           continue;
         }
         inactiveEvictable.push({ record, lastActivityAt: record.lastActivityAt });
@@ -7010,8 +7317,15 @@ export class LiveDaemon {
       for (let i = 0; i < excess; i += 1) {
         const candidate = inactiveEvictable[i];
         if (candidate !== undefined) {
-          this.removeRecord(candidate.record);
+          this.removeRecord(candidate.record, { suppressBroadcast: true, deferPrune: true });
+          removedRecords.push(candidate.record);
         }
+      }
+    }
+    if (removedRecords.length > 0) {
+      this.emitBatchSessionRemoved(removedRecords);
+      if (!this.hasAnyBusySession()) {
+        this.scheduleIdleMemoryTrim(10_000);
       }
     }
     if (
@@ -7182,7 +7496,10 @@ export class LiveDaemon {
       }
 
       if (allowRunningExt && probe !== undefined && probe.verdict !== 'not_found') {
-        const hasIncrementalProgress = isIncrementalProbeProgress(probe);
+        const hasIncrementalProgress = isIncrementalProbeProgress(
+          probe,
+          liveness.lastSampleIntervalMs,
+        );
         if (hasIncrementalProgress && elapsedMs < hardCeilingMs) {
           liveness.probeStagnantSince = undefined;
           liveness.probeVerifyCount = 0;
@@ -7320,9 +7637,7 @@ export class LiveDaemon {
     }
     const slo = evaluateCommandSlo(command, record.cwd, this.commandBaselines);
     const allowRunningExt = slo.allowCpuRunningExtension ?? (slo.antiPatterns.length === 0);
-    if (!allowRunningExt) {
-      return;
-    }
+    const hardCeilingMs = slo.hardCeilingMs ?? Math.max(180_000, slo.effectiveTimeoutMs * 3);
     if (
       record.lastProbeAt !== undefined &&
       now - record.lastProbeAt < STALLED_HEAL_RECHECK_INTERVAL_MS
@@ -7369,11 +7684,15 @@ export class LiveDaemon {
           return;
         }
 
-        if (!isHealProbeProgress(result)) {
+        if (!allowRunningExt) {
           return;
         }
 
         const liveness = this.syncCommandLivenessForRecord(record, callKey);
+        const elapsedMs = Math.max(0, settledNow - activeTool.startedAt);
+        if (!isHealProbeProgress(result, liveness.lastSampleIntervalMs, elapsedMs >= hardCeilingMs)) {
+          return;
+        }
         liveness.probePhase = 'slow_active';
         liveness.probeVerifyCount = 0;
         liveness.probeStagnantSince = undefined;
@@ -7523,6 +7842,7 @@ export class LiveDaemon {
         command: params.command,
         commandKey: params.commandKey,
         cwd: record.cwd,
+        nowMs: this.now(),
         ...(hostPid === undefined ? {} : { hostPid }),
         ...(previousSample === undefined ? {} : { previousSample }),
       })
@@ -7538,10 +7858,15 @@ export class LiveDaemon {
         if (!matchesCallKey) {
           return;
         }
+        const settledNow = this.now();
         const settledLiveness = this.syncCommandLivenessForRecord(record, params.callKey);
         settledLiveness.probeVersion += 1;
+        settledLiveness.lastSampleIntervalMs =
+          previousSample !== undefined
+            ? Math.max(0, settledNow - previousSample.sampledAt)
+            : undefined;
         if (result.verdict !== 'not_found') {
-          settledLiveness.probePreviousSample = buildProcessProbeSample(result, this.now());
+          settledLiveness.probePreviousSample = buildProcessProbeSample(result, settledNow);
         }
         this.probeMetaByKey.set(record.key, {
           callKey: params.callKey,
@@ -8072,14 +8397,14 @@ export class LiveDaemon {
 
   removeSessionsByAgentType(agentType: string): void {
     const targetSource = normalizeManagedSourceId(agentType);
-    let removedAny = false;
+    const removedRecords: SessionRecord[] = [];
     for (const record of [...this.records.values()]) {
       const matches =
         record.agentType === agentType ||
         (targetSource !== undefined && normalizeManagedSourceId(record.agentType) === targetSource);
       if (!matches) continue;
-      this.removeRecord(record);
-      removedAny = true;
+      this.removeRecord(record, { suppressBroadcast: true, deferPrune: true });
+      removedRecords.push(record);
     }
     for (const [key, entry] of [...this.restoredRuntimeSessions.entries()]) {
       const matches =
@@ -8098,13 +8423,17 @@ export class LiveDaemon {
         this.log(`codexAppServerBridge stop failed: ${errorMessage(error)}`);
       });
     }
-    if (removedAny) {
+    if (removedRecords.length > 0) {
+      this.emitBatchSessionRemoved(removedRecords);
       this.scheduleRuntimeStateSave();
       this.broadcastSnapshot();
     }
   }
 
-  private removeRecord(record: SessionRecord): void {
+  private removeRecord(
+    record: SessionRecord,
+    options?: { readonly suppressBroadcast?: boolean; readonly deferPrune?: boolean },
+  ): void {
     const bypassTimer = this.bypassProbeTimers.get(record.key);
     if (bypassTimer !== undefined) {
       clearTimeout(bypassTimer);
@@ -8112,13 +8441,26 @@ export class LiveDaemon {
     }
     this.pendingBroadcastRecords.delete(record.key);
     this.lastBroadcastLiveStateByKey.delete(record.key);
+    this.lastBroadcastAlertSignatureByKey.delete(record.key);
     this.unresolvedParentPathByRecordKey.delete(record.key);
     this.beaconFirstSeenAt.delete(record.key);
     this.clearCommandLivenessState(record.key);
     this.probeSeqByKey.delete(record.key);
     this.probeMetaByKey.delete(record.key);
+    this.sessionTitles.delete(record.sessionId);
+    this.sessionErrorStreaks.delete(record.sessionId);
+    this.notifiedStalledSessionKeys.delete(record.sessionId);
+    this.autoCompactReceiptsBySessionId.delete(record.sessionId);
+    this.recordedSubagentKills.delete(record.sessionId);
+    this.recordedKillAllByParent.delete(record.sessionId);
     this.interactions.clearSessionAlwaysAllowed(record.sessionId);
     for (const alias of record.aliases) {
+      this.sessionTitles.delete(alias);
+      this.sessionErrorStreaks.delete(alias);
+      this.notifiedStalledSessionKeys.delete(alias);
+      this.autoCompactReceiptsBySessionId.delete(alias);
+      this.recordedSubagentKills.delete(alias);
+      this.recordedKillAllByParent.delete(alias);
       this.interactions.clearSessionAlwaysAllowed(alias);
     }
     this.records.delete(record.key);
@@ -8133,11 +8475,15 @@ export class LiveDaemon {
     if (record.sourcePath !== undefined && this.bySourcePath.get(record.sourcePath) === record.key) {
       this.bySourcePath.delete(record.sourcePath);
     }
-    this.footprintTracker.prune(
-      new Set([...this.records.values()].map((entry) => entry.sessionId)),
-    );
+    if (options?.deferPrune !== true) {
+      this.pruneTrackersForRetainedRecords();
+    }
+    if (options?.suppressBroadcast === true) {
+      return;
+    }
     const workspaces = this.getWorkspaces();
     const notch = this.computeNotchPillState(workspaces);
+    this.lastBroadcastWorkspacesJson = undefined;
     this.options.ipc.broadcast({
       type: 'session_removed',
       sessionId: record.sessionId,
@@ -8145,6 +8491,94 @@ export class LiveDaemon {
       notch,
       ts: this.now(),
     });
+  }
+
+  private emitBatchSessionRemoved(removedRecords: readonly SessionRecord[]): void {
+    if (removedRecords.length === 0) {
+      return;
+    }
+    this.pruneTrackersForRetainedRecords();
+    const workspaces = this.getWorkspaces();
+    const notch = this.computeNotchPillState(workspaces);
+    this.lastBroadcastWorkspacesJson = undefined;
+    const ts = this.now();
+    for (const record of removedRecords) {
+      this.options.ipc.broadcast({
+        type: 'session_removed',
+        sessionId: record.sessionId,
+        workspaces,
+        notch,
+        ts,
+      });
+    }
+  }
+
+  private pruneTrackersForRetainedRecords(): void {
+    const activeSessionIds = new Set<string>();
+    const activeCwdKeys = new Set<string>();
+    for (const id of this.pinnedWorkspaceIds) {
+      if (id.startsWith('session:')) {
+        continue;
+      }
+      const normalized = normalizeCwdKey(id);
+      if (normalized.length > 0) {
+        activeCwdKeys.add(normalized);
+      }
+    }
+    for (const entry of this.records.values()) {
+      activeSessionIds.add(entry.sessionId);
+      const cwdKey = normalizeCwdKey(entry.cwd);
+      if (cwdKey.length > 0) {
+        activeCwdKeys.add(cwdKey);
+      }
+      const turns = entry.engine.getProjection().turns;
+      const lastTurn = turns[turns.length - 1];
+      const referencedRepos = lastTurn?.referencedRepos ?? [];
+      for (const ref of referencedRepos) {
+        const refKey = normalizeCwdKey(ref.repoDir);
+        if (refKey.length > 0) {
+          activeCwdKeys.add(refKey);
+        }
+      }
+    }
+    this.footprintTracker.prune(activeSessionIds);
+    this.gitTracker?.prune(activeCwdKeys);
+    this.policyTracker?.prune(activeCwdKeys);
+    this.silentRiskTracker?.prune(activeCwdKeys);
+    this.trapTracker?.prune(activeCwdKeys);
+    this.checkpointTracker?.prune(activeCwdKeys);
+  }
+
+  private setSessionErrorStreak(
+    sessionId: string,
+    entry: { count: number; lastTs: number },
+  ): void {
+    if (this.sessionErrorStreaks.has(sessionId)) {
+      this.sessionErrorStreaks.delete(sessionId);
+    } else if (this.sessionErrorStreaks.size >= LiveDaemon.MAX_SESSION_ERROR_STREAKS) {
+      const oldestKey = this.sessionErrorStreaks.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.sessionErrorStreaks.delete(oldestKey);
+      }
+    }
+    this.sessionErrorStreaks.set(sessionId, entry);
+  }
+
+  private pruneDismissedCompletedWorkspaces(now = this.now()): void {
+    const cutoff = now - LiveDaemon.DISMISSED_WORKSPACE_TTL_MS;
+    for (const [wsId, dismissedAt] of this.dismissedCompletedWorkspaces) {
+      if (!Number.isFinite(dismissedAt) || dismissedAt < cutoff) {
+        this.dismissedCompletedWorkspaces.delete(wsId);
+      }
+    }
+    if (this.dismissedCompletedWorkspaces.size <= LiveDaemon.MAX_DISMISSED_WORKSPACES) {
+      return;
+    }
+    const sorted = [...this.dismissedCompletedWorkspaces.entries()].sort((a, b) => a[1] - b[1]);
+    const excess = sorted.length - LiveDaemon.MAX_DISMISSED_WORKSPACES;
+    for (let i = 0; i < excess; i += 1) {
+      this.dismissedCompletedWorkspaces.delete(sorted[i]![0]);
+    }
   }
 
   // --- L2 scheduling -------------------------------------------------------
@@ -9088,6 +9522,8 @@ export class LiveDaemon {
     const harnessWorkshop = this.options.getHarnessWorkshop?.();
     const llmConfig = this.llmIpc.handlers.getLlmConfig?.();
     const projectRetrospective = this.options.projectRetrospective?.getSnapshot();
+    this.lastBroadcastAlertSignatureByKey.clear();
+    this.lastBroadcastWorkspacesJson = undefined;
     this.options.ipc.broadcast({
       type: 'snapshot',
       sessions: this.getSnapshots().map((snapshot) => this.compactSnapshotForWire(snapshot)),
@@ -9095,9 +9531,7 @@ export class LiveDaemon {
       notch: this.computeNotchPillState(workspaces),
       ...(llmUsage === undefined ? {} : { llmUsage }),
       pendingInteractions,
-      ...(this.assetCandidatesCache.length === 0
-        ? {}
-        : { assetCandidates: this.assetCandidatesCache }),
+      // assetCandidates 由 asset_candidates_update 独占下发，避免 snapshot 重复携带大数组。
       ...(this.assetWorkbenchSnapshotCache?.observability === undefined
         ? {}
         : { distilledObservability: this.assetWorkbenchSnapshotCache.observability }),
@@ -9424,8 +9858,56 @@ export class LiveDaemon {
       this.enqueuePendingCompactionEnrichment(record.sessionId, event.ts, compaction);
     }
 
-    if (compaction.triggerSource === 'vigil_auto' && event.kind === 'compact_end') {
+    const shouldRecordAudit =
+      event.kind === 'compact_end' &&
+      (compaction.triggerSource === 'vigil_auto' ||
+        (compaction.triggerSource === 'harness_native' &&
+          this.isHeadlessSessionForCompactAudit(record, sessionPath)));
+    if (shouldRecordAudit) {
       this.recordAutoCompactAuditFromBeacon(record, event, compaction, currentTurnIndex);
+    }
+  }
+
+  private isHeadlessSessionForCompactAudit(
+    record: SessionRecord,
+    sessionPath: string | undefined,
+  ): boolean {
+    if (
+      'executionSurface' in record &&
+      (record as { readonly executionSurface?: string }).executionSurface === 'headless_orchestrated'
+    ) {
+      return true;
+    }
+    if (record.externalTask !== undefined) {
+      return true;
+    }
+    if (isHeadlessOrchestratedWorkdir(record.cwd)) {
+      return true;
+    }
+    for (const candidate of [sessionPath, record.sourcePath]) {
+      if (candidate === undefined) continue;
+      if (candidate.replace(/\\/gu, '/').includes('/.multica/pi-sessions/')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async runAutoCompactAuditBackfill(): Promise<void> {
+    try {
+      const homeDir = this.options.homeDir;
+      const result = await backfillHeadlessAutoCompactAudit({
+        auditStore: this.autoCompactAuditStore,
+        stateStorePath: defaultAutoCompactStatePath(homeDir),
+        multicaPiSessionsDir: join(nonEmpty(homeDir) ?? homedir(), '.multica', 'pi-sessions'),
+        nowMs: this.now(),
+        onError: (error) => this.log(`autoCompactAudit backfill error: ${errorMessage(error)}`),
+      });
+      if (result.addedCount > 0 && this.started) {
+        this.broadcastAutoCompactAudit();
+      }
+    } catch (error) {
+      this.log(`autoCompactAudit backfill failed: ${errorMessage(error)}`);
     }
   }
 
@@ -9471,7 +9953,7 @@ export class LiveDaemon {
       const projectName = nonEmpty(record.projectName);
       const externalTaskIdentifier = nonEmpty(record.externalTask?.identifier);
       const entry: AutoCompactAuditRecord = {
-        id: `compact_audit:${record.sessionId}:${Math.round(event.ts)}:${auditOutcome}:${compaction.skipReason ?? 'none'}`,
+        id: `compact_audit:${record.sessionId}:${compaction.triggerSource}:${Math.round(event.ts)}:${auditOutcome}:${compaction.skipReason ?? 'none'}`,
         ts: event.ts,
         sessionId: record.sessionId,
         agentType: record.agentType,
@@ -9859,12 +10341,28 @@ export class LiveDaemon {
     }
   }
 
+  private computeUnresolvedAlertSignatureSet(record: SessionRecord): Set<string> {
+    const items = new Set<string>();
+    for (const alert of record.engine.getProjection().alerts) {
+      if (alert.resolved !== true && (alert.severity === 'alert' || alert.severity === 'watch')) {
+        items.add(`${alert.id}:${alert.severity}`);
+      }
+    }
+    return items;
+  }
+
+  private serializeAlertSignatureSet(items: ReadonlySet<string>): string {
+    if (items.size === 0) {
+      return '';
+    }
+    return [...items].sort().join('\0');
+  }
+
   private shouldFlushUpdateImmediately(record: SessionRecord): boolean {
     if (
       record.liveState === 'waiting_user' ||
       record.liveState === 'stalled' ||
-      record.liveState === 'aborted' ||
-      record.liveState === 'idle'
+      record.liveState === 'aborted'
     ) {
       return true;
     }
@@ -9872,8 +10370,14 @@ export class LiveDaemon {
     if (prevState !== record.liveState) {
       return true;
     }
-    for (const alert of record.engine.getProjection().alerts) {
-      if (alert.resolved !== true && (alert.severity === 'alert' || alert.severity === 'watch')) {
+    const currentAlerts = this.computeUnresolvedAlertSignatureSet(record);
+    if (currentAlerts.size === 0) {
+      return false;
+    }
+    const prevRaw = this.lastBroadcastAlertSignatureByKey.get(record.key) ?? '';
+    const prevAlerts = prevRaw.length === 0 ? undefined : new Set(prevRaw.split('\0'));
+    for (const item of currentAlerts) {
+      if (prevAlerts === undefined || !prevAlerts.has(item)) {
         return true;
       }
     }
@@ -9898,20 +10402,47 @@ export class LiveDaemon {
       return;
     }
     const workspaces = this.getWorkspaces();
+    const workspacesJson = JSON.stringify(workspaces);
+    const shouldAttachWorkspaces = workspacesJson !== this.lastBroadcastWorkspacesJson;
+    if (shouldAttachWorkspaces) {
+      this.lastBroadcastWorkspacesJson = workspacesJson;
+    }
     const notch = this.computeNotchPillState(workspaces);
     const llmUsage = this.getUsageSummary();
     const ts = this.now();
-    for (const record of records) {
+    const lastIndex = records.length - 1;
+    for (let index = 0; index < records.length; index += 1) {
+      const record = records[index]!;
       this.lastBroadcastLiveStateByKey.set(record.key, record.liveState);
+      this.lastBroadcastAlertSignatureByKey.set(
+        record.key,
+        this.serializeAlertSignatureSet(this.computeUnresolvedAlertSignatureSet(record)),
+      );
       this.options.ipc.broadcast({
         type: 'session_update',
         session: this.compactSnapshotForWire(this.toSnapshot(record)),
-        workspaces,
+        ...(shouldAttachWorkspaces && index === lastIndex ? { workspaces } : {}),
         notch,
         ...(llmUsage === undefined ? {} : { llmUsage }),
         ts,
       });
     }
+  }
+
+  private clipWireText(value: string, maxChars: number): string {
+    return value.length <= maxChars ? value : `${value.slice(0, maxChars - 1)}…`;
+  }
+
+  private compactRuleAlertForWire(alert: SessionProjection['alerts'][number]): SessionProjection['alerts'][number] {
+    const clippedDetail = this.clipWireText(alert.detail, LiveDaemon.WIRE_MAX_ALERT_DETAIL_CHARS);
+    if (alert.factIds.length === 0 && clippedDetail === alert.detail) {
+      return alert;
+    }
+    return {
+      ...alert,
+      detail: clippedDetail,
+      factIds: [],
+    };
   }
 
   /**
@@ -9920,12 +10451,133 @@ export class LiveDaemon {
    */
   private compactSnapshotForWire(snapshot: LiveSessionSnapshot): LiveSessionSnapshot {
     const proj = snapshot.projection;
+    const maxText = LiveDaemon.WIRE_MAX_TEXT_CHARS;
+    const maxFiles = LiveDaemon.WIRE_MAX_FILE_LIST;
+    const maxLabel = LiveDaemon.WIRE_MAX_TIMELINE_LABEL_CHARS;
+    const maxTimelineDetail = LiveDaemon.WIRE_MAX_TIMELINE_DETAIL_CHARS;
+    const slicedTurns = proj.turns.length > 6 ? proj.turns.slice(-6) : proj.turns;
+    const slicedEpisodes = proj.episodes.length > 12 ? proj.episodes.slice(-12) : proj.episodes;
+    const slicedAlerts = proj.alerts.length > 12 ? proj.alerts.slice(-12) : proj.alerts;
+    const slicedAnnotations =
+      proj.annotations.length > 8 ? proj.annotations.slice(-8) : proj.annotations;
+
+    let turnsChanged = slicedTurns !== proj.turns;
+    const compactTurns = slicedTurns.map((turn) => {
+      const userPrompt = this.clipWireText(turn.userPrompt, maxText);
+      const assistantSummary =
+        turn.assistantSummary === undefined
+          ? undefined
+          : this.clipWireText(turn.assistantSummary, maxText);
+      const liveProgressNote =
+        turn.liveProgressNote === undefined
+          ? undefined
+          : this.clipWireText(turn.liveProgressNote, maxText);
+      const lastErrorMessage =
+        turn.lastErrorMessage === undefined
+          ? undefined
+          : this.clipWireText(turn.lastErrorMessage, maxText);
+      const touchedFiles =
+        turn.touchedFiles.length > maxFiles ? turn.touchedFiles.slice(-maxFiles) : turn.touchedFiles;
+      const inspectedFiles =
+        turn.inspectedFiles.length > maxFiles
+          ? turn.inspectedFiles.slice(-maxFiles)
+          : turn.inspectedFiles;
+      let timelineChanged = false;
+      const timeline = turn.timeline?.map((step) => {
+        const label = this.clipWireText(step.label, maxLabel);
+        const detail =
+          step.detail === undefined ? undefined : this.clipWireText(step.detail, maxTimelineDetail);
+        if (label === step.label && detail === step.detail) {
+          return step;
+        }
+        timelineChanged = true;
+        return {
+          ...step,
+          label,
+          ...(detail === undefined ? {} : { detail }),
+        };
+      });
+      if (
+        userPrompt === turn.userPrompt &&
+        assistantSummary === turn.assistantSummary &&
+        liveProgressNote === turn.liveProgressNote &&
+        lastErrorMessage === turn.lastErrorMessage &&
+        touchedFiles === turn.touchedFiles &&
+        inspectedFiles === turn.inspectedFiles &&
+        !timelineChanged
+      ) {
+        return turn;
+      }
+      turnsChanged = true;
+      return {
+        ...turn,
+        userPrompt,
+        ...(assistantSummary === undefined ? {} : { assistantSummary }),
+        ...(liveProgressNote === undefined ? {} : { liveProgressNote }),
+        ...(lastErrorMessage === undefined ? {} : { lastErrorMessage }),
+        touchedFiles,
+        inspectedFiles,
+        ...(timeline === undefined ? {} : { timeline }),
+      };
+    });
+
+    let episodesChanged = slicedEpisodes !== proj.episodes;
+    const compactEpisodes = slicedEpisodes.map((episode) => {
+      const touchedFiles =
+        episode.touchedFiles.length > maxFiles
+          ? episode.touchedFiles.slice(-maxFiles)
+          : episode.touchedFiles;
+      const inspectedFiles =
+        episode.inspectedFiles.length > maxFiles
+          ? episode.inspectedFiles.slice(-maxFiles)
+          : episode.inspectedFiles;
+      let ruleAlertsChanged = false;
+      const ruleAlerts = episode.ruleAlerts.map((alert) => {
+        const compacted = this.compactRuleAlertForWire(alert);
+        if (compacted !== alert) {
+          ruleAlertsChanged = true;
+        }
+        return compacted;
+      });
+      if (
+        episode.factIds.length === 0 &&
+        touchedFiles === episode.touchedFiles &&
+        inspectedFiles === episode.inspectedFiles &&
+        !ruleAlertsChanged
+      ) {
+        return episode;
+      }
+      episodesChanged = true;
+      return {
+        ...episode,
+        factIds: [],
+        touchedFiles,
+        inspectedFiles,
+        ruleAlerts,
+      };
+    });
+
+    let alertsChanged = slicedAlerts !== proj.alerts;
+    const compactAlerts = slicedAlerts.map((alert) => {
+      const compacted = this.compactRuleAlertForWire(alert);
+      if (compacted !== alert) {
+        alertsChanged = true;
+      }
+      return compacted;
+    });
+
+    const currentTurnPrompt = this.clipWireText(proj.currentTurnPrompt, maxText);
+    const firstPrompt =
+      proj.firstPrompt === undefined ? undefined : this.clipWireText(proj.firstPrompt, maxText);
+
     const needsTrim =
-      proj.turns.length > 6 ||
-      proj.episodes.length > 12 ||
-      proj.alerts.length > 12 ||
-      proj.annotations.length > 8 ||
-      proj.pendingL2Triggers.length > 0;
+      turnsChanged ||
+      episodesChanged ||
+      alertsChanged ||
+      slicedAnnotations !== proj.annotations ||
+      proj.pendingL2Triggers.length > 0 ||
+      currentTurnPrompt !== proj.currentTurnPrompt ||
+      firstPrompt !== proj.firstPrompt;
     if (!needsTrim) {
       return snapshot;
     }
@@ -9933,10 +10585,12 @@ export class LiveDaemon {
       ...snapshot,
       projection: {
         ...proj,
-        turns: proj.turns.slice(-6),
-        episodes: proj.episodes.slice(-12),
-        alerts: proj.alerts.slice(-12),
-        annotations: proj.annotations.slice(-8),
+        currentTurnPrompt,
+        ...(firstPrompt === undefined ? {} : { firstPrompt }),
+        turns: turnsChanged ? compactTurns : proj.turns,
+        episodes: episodesChanged ? compactEpisodes : proj.episodes,
+        alerts: alertsChanged ? compactAlerts : proj.alerts,
+        annotations: slicedAnnotations,
         pendingL2Triggers: [],
       },
     };
@@ -10120,6 +10774,7 @@ export class LiveDaemon {
         this.dismissedCompletedWorkspaces.set(wsId, dismissedAt);
       }
     }
+    this.pruneDismissedCompletedWorkspaces();
     this.pinnedWorkspaceIds.clear();
     if (persisted.pinnedWorkspaceIds !== undefined) {
       for (const wsId of persisted.pinnedWorkspaceIds) {
@@ -10449,6 +11104,9 @@ export class LiveDaemon {
       this.options.onSessionSettled?.(record.key);
     } catch (error) {
       this.log(`onSessionSettled failed: ${errorMessage(error)}`);
+    }
+    if (!this.hasAnyBusySession()) {
+      this.scheduleIdleMemoryTrim(10_000);
     }
   }
 

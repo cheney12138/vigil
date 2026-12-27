@@ -521,6 +521,51 @@ describe('NDJSON 行拆包', () => {
     expect(server.getSubscriberCount()).toBe(1);
   });
 
+  it('replySnapshot 不在 snapshot 中重复携带 assetCandidates，而是由紧随的 asset_candidates_update 下发', async () => {
+    const socketPath = await tempSocketPath();
+    const fakeCandidate = {
+      id: 'cand-1',
+      kind: 'rule' as const,
+      scope: 'global' as const,
+      title: '禁止 force push',
+      summary: '避免覆写远端历史',
+      rationale: '安全红线',
+      evidenceCount: 2,
+      confidence: 0.9,
+      status: 'pending' as const,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      source: 'smartflow' as const,
+    };
+    await startServer(socketPath, {
+      ...handlersWith([makeSnapshot('s-1')]),
+      getAssetCandidates: () => [fakeCandidate as unknown as never],
+    });
+
+    const client = await openRawClient(socketPath);
+    client.send({ type: 'subscribe' });
+
+    const snap = await waitFor(
+      () =>
+        client.messages.find(
+          (message): message is Extract<IpcServerMessage, { type: 'snapshot' }> =>
+            message.type === 'snapshot',
+        ),
+      'snapshot',
+    );
+    expect((snap as { assetCandidates?: unknown }).assetCandidates).toBeUndefined();
+
+    const update = await waitFor(
+      () =>
+        client.messages.find(
+          (message): message is Extract<IpcServerMessage, { type: 'asset_candidates_update' }> =>
+            message.type === 'asset_candidates_update',
+        ),
+      'asset_candidates_update',
+    );
+    expect(update.assetCandidates).toHaveLength(1);
+  });
+
   it('坏 JSON 返回 error 且服务端继续工作', async () => {
     const socketPath = await tempSocketPath();
     await startServer(socketPath, handlersWith([]));

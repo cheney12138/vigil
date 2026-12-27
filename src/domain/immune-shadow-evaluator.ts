@@ -2917,6 +2917,20 @@ export function buildImmuneSoftBlockFeedback(input: {
         feedbackPrompt,
       };
     }
+
+    case 'shadow_code_redline_stop': {
+      const files = input.evidence.affectedFiles?.slice(0, 4) ?? [];
+      const fileText = files.length > 0 ? `（涉及 ${files.join('、')}）` : '';
+      const reason = input.evidence.summary || `存在未解决的红色代码规范违规${fileText}`;
+      const feedbackPrompt = [
+        `[代码红线停机闸门] ${reason}`,
+        '请先修复上述红色代码规范违规后再结束本轮（相同违规指纹最多自动打回 1 次）。',
+      ].join('\n');
+      return {
+        reason,
+        feedbackPrompt,
+      };
+    }
   }
 }
 

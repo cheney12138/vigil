@@ -2,7 +2,9 @@
 // Pure 0-Token Policy Evaluators (Command Guards / Code Redlines / Contracts)
 // ============================================================================
 
+import { evaluateCommentPolicy } from './comment-policy.js';
 import { matchAnyGlob, normalizePolicyPath } from './glob.js';
+import { extractImports, matchesForbiddenImport } from './import-extractor.js';
 import type {
   AgentPulsePolicy,
   CommandGuardMatch,
@@ -1209,34 +1211,97 @@ export function evaluateCodeRules(
         continue;
       }
 
-      if (forbidRegex === undefined || file.content === undefined || file.content.length === 0) {
+      if (file.content === undefined || file.content.length === 0) {
         continue;
       }
 
-      const lines = file.content.split(/\r?\n/u);
-      for (let idx = 0; idx < lines.length; idx += 1) {
-        const rawLine = lines[idx] ?? '';
-        if (ignoreComments && isCommentOnlyLine(rawLine)) {
-          continue;
+      let reported = false;
+
+      if (forbidRegex !== undefined) {
+        const lines = file.content.split(/\r?\n/u);
+        for (let idx = 0; idx < lines.length; idx += 1) {
+          const rawLine = lines[idx] ?? '';
+          if (ignoreComments && isCommentOnlyLine(rawLine)) {
+            continue;
+          }
+          if (forbidRegex.test(rawLine)) {
+            const lineNo = idx + 1;
+            const snippet = clip(rawLine, 64);
+            violations.push({
+              ruleId: rule.id,
+              kind: 'code',
+              severity: rule.severity,
+              filePath: relPath,
+              line: lineNo,
+              snippet,
+              reason: `${rule.reason}（${fileName}:${lineNo}）`,
+              fixPrompt:
+                rule.fixHint ??
+                `文件 ${relPath}:${lineNo} 触发仓库安全规则${reasonText.length > 0 ? `（${reasonText}）` : ''}，命中代码：\`${snippet}\`。请按规范重构该处并重新校验。`,
+              ...(rule.assetId === undefined ? {} : { assetId: rule.assetId }),
+            });
+            // Report at most 1 hit per (rule, file) to avoid flooding the card
+            reported = true;
+            break;
+          }
         }
-        if (forbidRegex.test(rawLine)) {
-          const lineNo = idx + 1;
-          const snippet = clip(rawLine, 64);
+      }
+
+      if (
+        !reported &&
+        rule.forbidImportsFrom !== undefined &&
+        rule.forbidImportsFrom.length > 0
+      ) {
+        const imports = extractImports(relPath, file.content);
+        for (const imp of imports) {
+          const matchedPattern = matchesForbiddenImport(imp, rule.forbidImportsFrom);
+          if (matchedPattern !== undefined) {
+            const snippet = clip(imp.raw, 64);
+            violations.push({
+              ruleId: rule.id,
+              kind: 'code',
+              severity: rule.severity,
+              filePath: relPath,
+              line: imp.line,
+              snippet,
+              reason: `${rule.reason}（${fileName}:${imp.line}）`,
+              fixPrompt:
+                rule.fixHint ??
+                `文件 ${relPath}:${imp.line} 命中架构边界规则，禁止引用 \`${matchedPattern}\`（实际引用：\`${imp.target}\`）。请移除跨层依赖并改用允许的抽象层。`,
+              ...(rule.assetId === undefined ? {} : { assetId: rule.assetId }),
+            });
+            reported = true;
+            break;
+          }
+        }
+      }
+
+      if (
+        !reported &&
+        rule.commentPolicy !== undefined &&
+        rule.commentPolicy.mode === 'structured_only'
+      ) {
+        const commentViolations = evaluateCommentPolicy(
+          relPath,
+          file.content,
+          rule.commentPolicy,
+          file.addedLineNumbers,
+        );
+        const first = commentViolations[0];
+        if (first !== undefined) {
           violations.push({
             ruleId: rule.id,
             kind: 'code',
             severity: rule.severity,
             filePath: relPath,
-            line: lineNo,
-            snippet,
-            reason: `${rule.reason}（${fileName}:${lineNo}）`,
+            line: first.line,
+            snippet: first.snippet,
+            reason: `${rule.reason}（${fileName}:${first.line}）`,
             fixPrompt:
               rule.fixHint ??
-              `文件 ${relPath}:${lineNo} 触发仓库安全规则${reasonText.length > 0 ? `（${reasonText}）` : ''}，命中代码：\`${snippet}\`。请按规范重构该处并重新校验。`,
+              `文件 ${relPath}:${first.line} 的新增注释不满足结构化注释规范（${first.reason}）。请补充允许的结构化引用（如外部链接、工单号或语言文档链接），或移除冗余注释。`,
             ...(rule.assetId === undefined ? {} : { assetId: rule.assetId }),
           });
-          // Report at most 1 hit per (rule, file) to avoid flooding the card
-          break;
         }
       }
     }

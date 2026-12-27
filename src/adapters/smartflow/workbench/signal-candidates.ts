@@ -1766,6 +1766,7 @@ export function buildAutoDeliveryContractCandidates(
                 ti.timestamp
          FROM tool_invocations ti
          WHERE (ti.timestamp >= ? OR (ti.timestamp < 100000000000 AND ti.timestamp >= ?))
+           AND ti.action_kind IN ('exec', 'command_exec', 'bash')
            AND (ti.raw_command IS NOT NULL OR ti.cmd_skeleton IS NOT NULL)
            AND (
              LOWER(COALESCE(ti.cmd_skeleton, '') || ' ' || COALESCE(ti.raw_command, '')) LIKE '%typecheck%'

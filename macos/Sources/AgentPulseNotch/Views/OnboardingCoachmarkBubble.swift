@@ -108,12 +108,10 @@ struct OnboardingCoachmarkBubble: View {
     var pointerEdge: CoachmarkPointerEdge = .none
     let onSkip: () -> Void
     let onNext: () -> Void
-    var onOpenSettingsTour: (() -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isNextHovered = false
     @State private var isSkipHovered = false
-    @State private var isTourHovered = false
 
     private var bubbleShape: CoachmarkBubbleShape {
         CoachmarkBubbleShape(cornerRadius: 10, pointerEdge: pointerEdge)
@@ -179,7 +177,7 @@ struct OnboardingCoachmarkBubble: View {
                 .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
 
-            // 底部动作栏：左跳过 +（末步可选设置导览）+ 右主色胶囊
+            // 底部动作栏：左跳过 + 右主色胶囊
             HStack(alignment: .center, spacing: 8) {
                 Button(action: onSkip) {
                     Text("跳过")
@@ -201,31 +199,6 @@ struct OnboardingCoachmarkBubble: View {
                 }
 
                 Spacer(minLength: 0)
-
-                if step.isLast, let onOpenSettingsTour {
-                    Button(action: onOpenSettingsTour) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "map")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("查看功能使用指南")
-                                .font(NotchTypography.rowSecondaryStrong)
-                        }
-                        .foregroundStyle(PulsePalette.sky)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(isTourHovered ? PulsePalette.sky.opacity(0.20) : PulsePalette.sky.opacity(0.12))
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .onHover { hovering in
-                        withAnimation(reduceMotion ? nil : NotchMotion.hover) {
-                            isTourHovered = hovering
-                        }
-                    }
-                }
 
                 Button(action: onNext) {
                     Text(nextButtonTitle)
@@ -262,10 +235,9 @@ struct OnboardingCoachmarkBubble: View {
                 .stroke(Color.white.opacity(0.14), lineWidth: 1)
         )
         .onDisappear {
-            if isNextHovered || isSkipHovered || isTourHovered {
+            if isNextHovered || isSkipHovered {
                 isNextHovered = false
                 isSkipHovered = false
-                isTourHovered = false
             }
         }
     }

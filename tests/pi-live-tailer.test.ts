@@ -705,4 +705,100 @@ describe('PiLiveTailer — stop()', () => {
       await tailer.stop();
     }
   });
+
+  it('caps per-file seenEntryIds (4096) and callIndex (1024) with FIFO eviction', async () => {
+    const root = await makeTmpDir();
+    const file = path.join(root, 'long-session.jsonl');
+    const rows: Json[] = [header({ id: 'sess-fifo' })];
+
+    let parent: string | null = null;
+    for (let i = 0; i < 4150; i += 1) {
+      const id = `u-${i}`;
+      rows.push(userEntry(id, parent, `m-${i}`));
+      parent = id;
+    }
+    for (let i = 0; i < 1050; i += 1) {
+      const id = `a-${i}`;
+      rows.push(
+        assistantEntry(id, parent, [
+          { type: 'toolCall', id: `call-${i}`, name: 'read_file', arguments: { path: `f-${i}.ts` } },
+        ]),
+      );
+      parent = id;
+    }
+    await writeFile(file, toJsonl(rows), 'utf8');
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new PiLiveTailer({ sessionsRoot: root, pollIntervalMs: POLL_MS });
+    try {
+      await tailer.start((batch) => batches.push(batch));
+      expect(batches.length).toBeGreaterThanOrEqual(1);
+
+      const trackedMap = (tailer as unknown as {
+        tracked: Map<string, { seenEntryIds: Set<string>; callIndex: Map<string, string> }>;
+      }).tracked;
+      const cursor = trackedMap.get(path.resolve(file));
+      expect(cursor).toBeDefined();
+      expect(cursor!.seenEntryIds.size).toBe(4096);
+      expect(cursor!.seenEntryIds.has('u-0')).toBe(false);
+      expect(cursor!.seenEntryIds.has('a-1049')).toBe(true);
+      expect(cursor!.callIndex.size).toBe(1024);
+      expect(cursor!.callIndex.has('call-0')).toBe(false);
+      expect(cursor!.callIndex.has('call-1049')).toBe(true);
+    } finally {
+      await tailer.stop();
+    }
+  });
+
+  it('超过 maxFullReplayBytes 的大文件仅回放首行头 + 尾窗，保留 sessionId/cwd 且后续增量衔接正常', async () => {
+    const root = await makeTmpDir();
+    const rows: Json[] = [header({ id: 'sess-huge-tail', cwd: '/tmp/huge-proj' })];
+    let parent: string | null = null;
+    for (let i = 0; i < 60; i += 1) {
+      const id = `u-${i}`;
+      rows.push(userEntry(id, parent, `历史长消息 ${i}：${'x'.repeat(240)}`));
+      parent = id;
+    }
+    const file = await makeSessionFile(
+      root,
+      '--tmp-huge-proj--',
+      '2026-01-01T10-00-00-000Z_sess-huge-tail.jsonl',
+      toJsonl(rows),
+    );
+
+    const batches: LiveFactsBatch[] = [];
+    const tailer = new PiLiveTailer({
+      sessionsRoot: root,
+      pollIntervalMs: POLL_MS,
+      maxFullReplayBytes: 4096,
+      tailWindowBytes: 2048,
+    });
+    try {
+      await tailer.start((batch) => batches.push(batch));
+      expect(batches.length).toBeGreaterThanOrEqual(1);
+      const initial = batches[0]!;
+      expect(initial.reset).toBe(true);
+      expect(initial.sessionId).toBe('sess-huge-tail');
+      expect(initial.cwd).toBe('/tmp/huge-proj');
+      expect(initial.warnings).toEqual([]);
+      const prompts = initial.events
+        .filter((ev) => ev.kind === 'user_prompt')
+        .map((ev) => (ev.kind === 'user_prompt' ? ev.text : ''));
+      // 跳过早期历史，保留尾部最新消息
+      expect(prompts.some((t) => t.startsWith('历史长消息 0：'))).toBe(false);
+      expect(prompts.some((t) => t.startsWith('历史长消息 59：'))).toBe(true);
+
+      // 后续增量追加仍可正常衔接
+      await appendFile(file, toJsonl([userEntry('u-60', 'u-59', '增量新消息 60')]), 'utf8');
+      await waitFor(() => batches.length >= 2, '大文件尾窗后增量批次');
+      expect(batches[1]?.reset).toBe(false);
+      expect(
+        batches[1]?.events.some(
+          (ev) => ev.kind === 'user_prompt' && ev.text === '增量新消息 60',
+        ),
+      ).toBe(true);
+    } finally {
+      await tailer.stop();
+    }
+  });
 });

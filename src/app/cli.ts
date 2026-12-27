@@ -21,45 +21,6 @@ import type {
   ImmuneTraceRecord,
   ManagedArtifactCategory,
 } from '../domain/types.js';
-import { defaultAntigravityRoot } from '../adapters/antigravity/index.js';
-import { AntigravityLiveTailer } from '../adapters/antigravity/live-tailer.js';
-import {
-  ClaudeCodeAdapter,
-  ClaudeCodeLiveTailer,
-  defaultClaudeRoot,
-} from '../adapters/claude-code/index.js';
-import {
-  CodexAdapter,
-  CodexLiveTailer,
-  defaultCodexRoot,
-} from '../adapters/codex/index.js';
-import {
-  WorkBuddyAdapter,
-  WorkBuddyLiveTailer,
-  defaultWorkBuddyRoot,
-} from '../adapters/workbuddy/index.js';
-import {
-  DshAdapter,
-  DshLiveTailer,
-  defaultDshRoot,
-} from '../adapters/dsh/index.js';
-import {
-  CopilotAdapter,
-  CopilotLiveTailer,
-  defaultCopilotRoot,
-} from '../adapters/copilot/index.js';
-import { PiJsonlAdapter } from '../adapters/pi-jsonl/index.js';
-import { PiLiveTailer } from '../adapters/pi-jsonl/live-tailer.js';
-import {
-  OtelLiveReceiver,
-  OtlpToolIntegrationManager,
-  loadOtelConfigSync,
-} from '../adapters/otel/index.js';
-import {
-  UnixSocketServer,
-  UnixSocketClient,
-  defaultSocketPath,
-} from '../adapters/ipc/index.js';
 import {
   FileSemanticCache,
   JsonlUsageLedger,
@@ -75,36 +36,10 @@ import {
   type ResolvedLlmEndpoint,
 } from '../adapters/diagnoser/index.js';
 import { OpenAISemanticJudgeAdapter } from '../adapters/diagnoser/openai-semantic-judge.js';
-import { GitGroundTruthAdapter } from '../adapters/git-ground-truth/index.js';
-import { GitWaveCheckpointAdapter } from '../adapters/git-ground-truth/wave-checkpoint.js';
 import { readImmuneRuleModesSync } from '../adapters/headless-steering/fs-steering-store.js';
 import { createImmuneTraceStore } from '../adapters/smartflow/immune-trace-store.js';
-import { FsPolicyEvaluator } from '../adapters/policy/fs-policy-loader.js';
-import { HygieneSnoozeStore } from '../adapters/hygiene/hygiene-snooze-store.js';
-import { SqliteTrapMemoryAdapter } from '../adapters/smartflow/trap-memory.js';
-import {
-  SqliteCommandBaselinesAdapter,
-  defaultSmartFlowTraceDbPath,
-} from '../adapters/smartflow/command-baselines.js';
-import { SqliteAssetWorkbenchAdapter } from '../adapters/smartflow/asset-workbench.js';
-import { DistillPolicyStore } from '../adapters/smartflow/distill-policy-store.js';
-import { cleanupLegacySkillGateDeliveryContractsSync } from '../adapters/policy/fs-policy-writer.js';
-import { SqliteHarnessAdoptionRecorder } from '../adapters/smartflow/harness-adoption-recorder.js';
-import { createArtifactEffectivenessEnricher } from '../adapters/smartflow/artifact-effectiveness-evaluator.js';
-import {
-  createDefaultExternalTaskResolvers,
-  registerDefaultExternalTaskProviders,
-} from './external-task-providers.js';
-import { MacOsProcessProbeAdapter } from '../adapters/process-probe/index.js';
-import {
-  FileTraceRecorder,
-  defaultTraceLogDir,
-  readRecentTraceEntries,
-  type TraceEntry,
-} from '../adapters/trace-recorder/index.js';
-import { HarnessWorkshopService } from '../adapters/smartflow/harness-workshop.js';
-import { CostWorkshopService } from '../adapters/smartflow/cost-workshop.js';
-import { ProjectRetrospectiveService } from '../adapters/smartflow/project-retrospective-service.js';
+import type { DistillPolicyStore } from '../adapters/smartflow/distill-policy-store.js';
+import type { TraceEntry } from '../adapters/trace-recorder/index.js';
 import type {
   AssetReviewerPort,
   EventIngestionPort,
@@ -117,43 +52,8 @@ import type {
   SemanticJudgePort,
   UsageLedgerPort,
 } from '../ports/index.js';
-import {
-  handleAgyPreToolUse,
-  installAgyHook,
-  runAgyPostToolHookFromStdin,
-  runAgyPreInvocationHookFromStdin,
-} from './agy-hook.js';
-import { handleClaudeHook, installClaudeHook } from './claude-hook.js';
-import { handleCodexHook, installCodexHook } from './codex-hook.js';
-import { handleWorkBuddyHook, installWorkBuddyHook } from './workbuddy-hook.js';
-import { handleDshHook, installDshHook } from './dsh-hook.js';
-import { installCopilotHook, runCopilotHookFromStdin } from './copilot-hook.js';
-import { runGoldenEval, formatGoldenEvalReport } from './golden-eval.js';
-import { DEFAULT_LAUNCH_AGENT_LOG_PATH, installLaunchAgent } from './launch-agent.js';
-import { SmartFlowBackgroundSyncer } from './daemon/smartflow-syncer.js';
-import { RuntimeStateStore } from './daemon/runtime-state-store.js';
-import {
-  SourceRegistry,
-  defaultPiBeaconTargetPath,
-  installPiBeaconFile,
-} from './daemon/source-registry.js';
-import { installHarnessPack, type HarnessPackSourceId } from './harness-pack.js';
-import {
-  runContextAblationCommand,
-  runGoldenExportCommand,
-  runHygieneAuditCommand,
-  runImmuneAuditCommand,
-  runImmuneTraceCommand,
-  runTopologySummaryCommand,
-} from './immune-cli.js';
-import {
-  LiveDaemon,
-  archiveWorkbenchAssetsForUninstalledItems,
-  createManagedArtifactServices,
-} from './live-daemon.js';
-import { renderLiveWatchFrame } from './live-watch-renderer.js';
-import { ReplayService } from './replay-service.js';
-import { formatReplayReport, formatSessionList } from './report-formatter.js';
+import type { HarnessPackSourceId } from './harness-pack.js';
+import type { LiveDaemon } from './live-daemon.js';
 
 /**
  * Determines whether daemon cold-start should trigger a one-shot SmartFlow
@@ -1368,6 +1268,7 @@ function sessionSortTimestamp(session: DiscoveredSession): number {
 async function runList(options: CliOptions): Promise<number> {
   const adapters: EventIngestionPort[] = [];
   if (options.agent === 'all' || options.agent === 'pi') {
+    const { PiJsonlAdapter } = await import('../adapters/pi-jsonl/index.js');
     adapters.push(
       new PiJsonlAdapter({
         ...(options.sessionsRoot === undefined ? {} : { sessionsRoot: options.sessionsRoot }),
@@ -1375,6 +1276,7 @@ async function runList(options: CliOptions): Promise<number> {
     );
   }
   if (options.agent === 'all' || options.agent === 'claude') {
+    const { ClaudeCodeAdapter } = await import('../adapters/claude-code/index.js');
     adapters.push(
       new ClaudeCodeAdapter({
         ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
@@ -1382,6 +1284,7 @@ async function runList(options: CliOptions): Promise<number> {
     );
   }
   if (options.agent === 'all' || options.agent === 'codex') {
+    const { CodexAdapter } = await import('../adapters/codex/index.js');
     adapters.push(
       new CodexAdapter({
         ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
@@ -1389,6 +1292,7 @@ async function runList(options: CliOptions): Promise<number> {
     );
   }
   if (options.agent === 'all' || options.agent === 'workbuddy') {
+    const { WorkBuddyAdapter } = await import('../adapters/workbuddy/index.js');
     adapters.push(
       new WorkBuddyAdapter({
         ...(options.workbuddyRoot === undefined ? {} : { workBuddyRoot: options.workbuddyRoot }),
@@ -1396,6 +1300,7 @@ async function runList(options: CliOptions): Promise<number> {
     );
   }
   if (options.agent === 'all' || options.agent === 'dsh') {
+    const { DshAdapter } = await import('../adapters/dsh/index.js');
     adapters.push(
       new DshAdapter({
         ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
@@ -1403,6 +1308,7 @@ async function runList(options: CliOptions): Promise<number> {
     );
   }
   if (options.agent === 'all' || options.agent === 'copilot') {
+    const { CopilotAdapter } = await import('../adapters/copilot/index.js');
     adapters.push(
       new CopilotAdapter({
         ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
@@ -1429,6 +1335,7 @@ async function runList(options: CliOptions): Promise<number> {
       right.modifiedAt - left.modifiedAt,
   );
   const sessions = combined.slice(0, options.limit);
+  const { formatSessionList } = await import('./report-formatter.js');
   process.stdout.write(`${formatSessionList(sessions)}\n`);
   return 0;
 }
@@ -1452,9 +1359,11 @@ async function detectReplayIngestionAdapter(sourcePath: string): Promise<EventIn
   const parserOpts = { classifyAction, normalizeErrorFingerprint };
   const forward = sourcePath.replace(/\\/gu, '/');
   if (sourcePath.toLowerCase().endsWith('.jsonl.zstd') || forward.includes('/.dsh/')) {
+    const { DshAdapter } = await import('../adapters/dsh/index.js');
     return new DshAdapter(parserOpts);
   }
   if (forward.includes('/.copilot/')) {
+    const { CopilotAdapter } = await import('../adapters/copilot/index.js');
     return new CopilotAdapter(parserOpts);
   }
 
@@ -1474,6 +1383,7 @@ async function detectReplayIngestionAdapter(sourcePath: string): Promise<EventIn
         type === 'function_call_result' ||
         '__codebuddyLocal' in parsed
       ) {
+        const { WorkBuddyAdapter } = await import('../adapters/workbuddy/index.js');
         return new WorkBuddyAdapter(parserOpts);
       }
       if (
@@ -1482,6 +1392,7 @@ async function detectReplayIngestionAdapter(sourcePath: string): Promise<EventIn
         type === 'event_msg' ||
         type === 'response_item'
       ) {
+        const { CodexAdapter } = await import('../adapters/codex/index.js');
         return new CodexAdapter(parserOpts);
       }
       if (
@@ -1493,6 +1404,7 @@ async function detectReplayIngestionAdapter(sourcePath: string): Promise<EventIn
         type === 'session.task_complete' ||
         type === 'session.idle'
       ) {
+        const { CopilotAdapter } = await import('../adapters/copilot/index.js');
         return new CopilotAdapter(parserOpts);
       }
       if (
@@ -1508,6 +1420,7 @@ async function detectReplayIngestionAdapter(sourcePath: string): Promise<EventIn
         (typeof parsed.id === 'string' &&
           ('createdAt' in parsed || 'agentPreset' in parsed || 'delegationDepth' in parsed))
       ) {
+        const { DshAdapter } = await import('../adapters/dsh/index.js');
         return new DshAdapter(parserOpts);
       }
       if (
@@ -1519,9 +1432,11 @@ async function detectReplayIngestionAdapter(sourcePath: string): Promise<EventIn
         type === 'file-history-snapshot' ||
         type === 'attachment'
       ) {
+        const { ClaudeCodeAdapter } = await import('../adapters/claude-code/index.js');
         return new ClaudeCodeAdapter(parserOpts);
       }
       if (type === 'session') {
+        const { PiJsonlAdapter } = await import('../adapters/pi-jsonl/index.js');
         return new PiJsonlAdapter(parserOpts);
       }
     } catch {
@@ -1530,14 +1445,18 @@ async function detectReplayIngestionAdapter(sourcePath: string): Promise<EventIn
   }
 
   if (forward.includes('/.workbuddy/')) {
+    const { WorkBuddyAdapter } = await import('../adapters/workbuddy/index.js');
     return new WorkBuddyAdapter(parserOpts);
   }
   if (basename(sourcePath).startsWith('rollout-') || forward.includes('/.codex/')) {
+    const { CodexAdapter } = await import('../adapters/codex/index.js');
     return new CodexAdapter(parserOpts);
   }
   if (forward.includes('/.claude/')) {
+    const { ClaudeCodeAdapter } = await import('../adapters/claude-code/index.js');
     return new ClaudeCodeAdapter(parserOpts);
   }
+  const { PiJsonlAdapter } = await import('../adapters/pi-jsonl/index.js');
   return new PiJsonlAdapter(parserOpts);
 }
 
@@ -1548,12 +1467,19 @@ async function runReplay(options: CliOptions): Promise<number> {
     process.stderr.write(`${choice.note}\n`);
   }
 
-  const ingestion = await detectReplayIngestionAdapter(sourcePath);
+  const [{ ReplayService }, { formatReplayReport }, ingestion] = await Promise.all([
+    import('./replay-service.js'),
+    import('./report-formatter.js'),
+    detectReplayIngestionAdapter(sourcePath),
+  ]);
+  const groundTruth = options.withGit
+    ? new (await import('../adapters/git-ground-truth/index.js')).GitGroundTruthAdapter()
+    : undefined;
   const service = new ReplayService({
     ingestion,
     diagnoser: choice.diagnoser,
     createEngine,
-    ...(options.withGit ? { groundTruth: new GitGroundTruthAdapter() } : {}),
+    ...(groundTruth === undefined ? {} : { groundTruth }),
     ...(options.maxLlm === undefined ? {} : { maxL2Calls: options.maxLlm }),
   });
 
@@ -1573,6 +1499,7 @@ async function runEval(options: CliOptions): Promise<number> {
     process.stderr.write(`${choice.note}\n`);
   }
 
+  const { runGoldenEval, formatGoldenEvalReport } = await import('./golden-eval.js');
   const summary = await runGoldenEval({
     diagnoser: choice.diagnoser,
     createEngine,
@@ -1588,62 +1515,6 @@ async function runEval(options: CliOptions): Promise<number> {
 // ============================================================================
 // M3: live daemon / watch / beacon installation
 // ============================================================================
-
-function createTailer(sessionsRoot: string | undefined): PiLiveTailer {
-  return new PiLiveTailer({
-    ...(sessionsRoot === undefined ? {} : { sessionsRoot }),
-    classifyAction,
-    normalizeErrorFingerprint,
-  });
-}
-
-function createAntigravityTailer(antigravityRoot: string | undefined): AntigravityLiveTailer {
-  return new AntigravityLiveTailer({
-    ...(antigravityRoot === undefined ? {} : { antigravityRoot }),
-    classifyAction,
-    normalizeErrorFingerprint,
-  });
-}
-
-function createClaudeTailer(claudeRoot: string | undefined): ClaudeCodeLiveTailer {
-  return new ClaudeCodeLiveTailer({
-    ...(claudeRoot === undefined ? {} : { claudeRoot }),
-    classifyAction,
-    normalizeErrorFingerprint,
-  });
-}
-
-function createCodexTailer(codexRoot: string | undefined): CodexLiveTailer {
-  return new CodexLiveTailer({
-    ...(codexRoot === undefined ? {} : { codexRoot }),
-    classifyAction,
-    normalizeErrorFingerprint,
-  });
-}
-
-function createWorkBuddyTailer(workBuddyRoot: string | undefined): WorkBuddyLiveTailer {
-  return new WorkBuddyLiveTailer({
-    ...(workBuddyRoot === undefined ? {} : { workBuddyRoot }),
-    classifyAction,
-    normalizeErrorFingerprint,
-  });
-}
-
-function createDshTailer(dshRoot: string | undefined): DshLiveTailer {
-  return new DshLiveTailer({
-    ...(dshRoot === undefined ? {} : { dshRoot }),
-    classifyAction,
-    normalizeErrorFingerprint,
-  });
-}
-
-function createCopilotTailer(copilotRoot: string | undefined): CopilotLiveTailer {
-  return new CopilotLiveTailer({
-    ...(copilotRoot === undefined ? {} : { copilotRoot }),
-    classifyAction,
-    normalizeErrorFingerprint,
-  });
-}
 
 async function removeSocketFile(socketPath: string): Promise<void> {
   try {
@@ -1674,6 +1545,68 @@ export function createDaemonLlmConfigManager(
 }
 
 async function runDaemon(options: CliOptions): Promise<number> {
+  const [
+    { defaultAntigravityRoot },
+    { AntigravityLiveTailer },
+    { ClaudeCodeLiveTailer, defaultClaudeRoot },
+    { CodexLiveTailer, defaultCodexRoot },
+    { WorkBuddyLiveTailer, defaultWorkBuddyRoot },
+    { DshLiveTailer, defaultDshRoot },
+    { CopilotLiveTailer, defaultCopilotRoot },
+    { PiLiveTailer },
+    { OtelLiveReceiver, OtlpToolIntegrationManager, loadOtelConfigSync },
+    { UnixSocketServer, defaultSocketPath },
+    { GitGroundTruthAdapter },
+    { FsPolicyEvaluator },
+    { HygieneSnoozeStore },
+    { SqliteTrapMemoryAdapter },
+    { SqliteCommandBaselinesAdapter, defaultSmartFlowTraceDbPath },
+    { SqliteAssetWorkbenchAdapter },
+    { DistillPolicyStore },
+    { cleanupLegacySkillGateDeliveryContractsSync },
+    { SqliteHarnessAdoptionRecorder },
+    { createDefaultExternalTaskResolvers },
+    { MacOsProcessProbeAdapter },
+    { FileTraceRecorder, defaultTraceLogDir },
+    { HarnessWorkshopService },
+    { CostWorkshopService },
+    { ProjectRetrospectiveService },
+    { SmartFlowBackgroundSyncer },
+    { RuntimeStateStore },
+    { SourceRegistry },
+    { LiveDaemon },
+  ] = await Promise.all([
+    import('../adapters/antigravity/index.js'),
+    import('../adapters/antigravity/live-tailer.js'),
+    import('../adapters/claude-code/index.js'),
+    import('../adapters/codex/index.js'),
+    import('../adapters/workbuddy/index.js'),
+    import('../adapters/dsh/index.js'),
+    import('../adapters/copilot/index.js'),
+    import('../adapters/pi-jsonl/live-tailer.js'),
+    import('../adapters/otel/index.js'),
+    import('../adapters/ipc/index.js'),
+    import('../adapters/git-ground-truth/index.js'),
+    import('../adapters/policy/fs-policy-loader.js'),
+    import('../adapters/hygiene/hygiene-snooze-store.js'),
+    import('../adapters/smartflow/trap-memory.js'),
+    import('../adapters/smartflow/command-baselines.js'),
+    import('../adapters/smartflow/asset-workbench.js'),
+    import('../adapters/smartflow/distill-policy-store.js'),
+    import('../adapters/policy/fs-policy-writer.js'),
+    import('../adapters/smartflow/harness-adoption-recorder.js'),
+    import('./external-task-providers.js'),
+    import('../adapters/process-probe/index.js'),
+    import('../adapters/trace-recorder/index.js'),
+    import('../adapters/smartflow/harness-workshop.js'),
+    import('../adapters/smartflow/cost-workshop.js'),
+    import('../adapters/smartflow/project-retrospective-service.js'),
+    import('./daemon/smartflow-syncer.js'),
+    import('./daemon/runtime-state-store.js'),
+    import('./daemon/source-registry.js'),
+    import('./live-daemon.js'),
+  ]);
+
   const socketPath = options.socketPath ?? defaultSocketPath();
   let usageLedger: JsonlUsageLedger | undefined;
   const usageLedgerDelegate: UsageLedgerPort = {
@@ -1724,19 +1657,47 @@ async function runDaemon(options: CliOptions): Promise<number> {
     );
   }
 
-  const piTailer = createTailer(options.sessionsRoot);
+  const piTailer = new PiLiveTailer({
+    ...(options.sessionsRoot === undefined ? {} : { sessionsRoot: options.sessionsRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
   const antigravityRoot = options.antigravityRoot ?? defaultAntigravityRoot();
-  const agyTailer = createAntigravityTailer(options.antigravityRoot);
+  const agyTailer = new AntigravityLiveTailer({
+    ...(options.antigravityRoot === undefined ? {} : { antigravityRoot: options.antigravityRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
   const claudeRoot = options.claudeRoot ?? defaultClaudeRoot();
-  const claudeTailer = createClaudeTailer(options.claudeRoot);
+  const claudeTailer = new ClaudeCodeLiveTailer({
+    ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
   const codexRoot = options.codexRoot ?? defaultCodexRoot();
-  const codexTailer = createCodexTailer(options.codexRoot);
+  const codexTailer = new CodexLiveTailer({
+    ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
   const workBuddyRoot = options.workbuddyRoot ?? defaultWorkBuddyRoot();
-  const workBuddyTailer = createWorkBuddyTailer(options.workbuddyRoot);
+  const workBuddyTailer = new WorkBuddyLiveTailer({
+    ...(options.workbuddyRoot === undefined ? {} : { workBuddyRoot: options.workbuddyRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
   const dshRoot = options.dshRoot ?? defaultDshRoot();
-  const dshTailer = createDshTailer(options.dshRoot);
+  const dshTailer = new DshLiveTailer({
+    ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
   const copilotRoot = options.copilotRoot ?? defaultCopilotRoot();
-  const copilotTailer = createCopilotTailer(options.copilotRoot);
+  const copilotTailer = new CopilotLiveTailer({
+    ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
+    classifyAction,
+    normalizeErrorFingerprint,
+  });
 
   const disabledByCli = new Set<ManagedAgentSourceId>();
   if (!options.antigravity) disabledByCli.add('antigravity');
@@ -1812,7 +1773,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
         `[vigil] hygieneSnoozeStore error: ${error instanceof Error ? errorToString(error) : String(error)}\n`,
       ),
   });
-  let smartflowSyncer: SmartFlowBackgroundSyncer | undefined;
+  let smartflowSyncer: InstanceType<typeof SmartFlowBackgroundSyncer> | undefined;
   const harnessWorkshop = new HarnessWorkshopService({
     resolvePlaybooksForSource: (sourceId) => sourceRegistry.getInstalledHarnessPlaybooks(sourceId),
     syncBeforeAudit: async () => {
@@ -2124,6 +2085,10 @@ async function runDaemon(options: CliOptions): Promise<number> {
 const CLEAR_SCREEN = '\u001b[2J\u001b[3J\u001b[H';
 
 async function runWatch(options: CliOptions): Promise<number> {
+  const [{ UnixSocketClient, defaultSocketPath }, { renderLiveWatchFrame }] = await Promise.all([
+    import('../adapters/ipc/index.js'),
+    import('./live-watch-renderer.js'),
+  ]);
   const socketPath = options.socketPath ?? defaultSocketPath();
   const sessions = new Map<string, LiveSessionSnapshot>();
   let connected = true;
@@ -2288,7 +2253,10 @@ function formatTraceLine(entry: TraceEntry, noColor: boolean): string {
   return fieldsText.length > 0 ? `${base}  ${fieldsText}` : base;
 }
 
-function runTrace(options: CliOptions): number {
+async function runTrace(options: CliOptions): Promise<number> {
+  const { defaultTraceLogDir, readRecentTraceEntries } = await import(
+    '../adapters/trace-recorder/index.js'
+  );
   const entries = readRecentTraceEntries({
     limit: options.limit,
     ...(options.lastMs === undefined ? {} : { lastMs: options.lastMs }),
@@ -2411,6 +2379,7 @@ async function runHookPreTool(): Promise<number> {
     if (raw.trim().length > 0) {
       payload = JSON.parse(raw);
     }
+    const { handleAgyPreToolUse } = await import('./agy-hook.js');
     decision = await handleAgyPreToolUse(payload);
   } catch {
     decision = { decision: 'ask' };
@@ -2427,6 +2396,7 @@ async function runHookClaude(): Promise<number> {
   try {
     const raw = await readStdinText();
     const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    const { handleClaudeHook } = await import('./claude-hook.js');
     const result = await handleClaudeHook(payload);
     if (result.stdoutJson !== undefined) {
       process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
@@ -2441,6 +2411,7 @@ async function runHookCodex(): Promise<number> {
   try {
     const raw = await readStdinText();
     const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    const { handleCodexHook } = await import('./codex-hook.js');
     const result = await handleCodexHook(payload);
     if (result.stdoutJson !== undefined) {
       process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
@@ -2455,6 +2426,7 @@ async function runHookWorkBuddy(): Promise<number> {
   try {
     const raw = await readStdinText();
     const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    const { handleWorkBuddyHook } = await import('./workbuddy-hook.js');
     const result = await handleWorkBuddyHook(payload);
     if (result.stdoutJson !== undefined) {
       process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
@@ -2469,6 +2441,7 @@ async function runHookDsh(): Promise<number> {
   try {
     const raw = await readStdinText();
     const payload: unknown = raw.trim().length > 0 ? JSON.parse(raw) : {};
+    const { handleDshHook } = await import('./dsh-hook.js');
     const result = await handleDshHook(payload);
     if (result.stdoutJson !== undefined) {
       process.stdout.write(`${JSON.stringify(result.stdoutJson)}\n`);
@@ -2483,6 +2456,7 @@ async function runHookCopilot(eventName?: string): Promise<number> {
   const isPreToolUse = eventName?.trim().toLowerCase() === 'pretooluse';
   try {
     const raw = await readStdinText();
+    const { runCopilotHookFromStdin } = await import('./copilot-hook.js');
     const result = await runCopilotHookFromStdin(raw, {
       ...(eventName === undefined ? {} : { eventName }),
     });
@@ -2505,6 +2479,7 @@ async function runHookCopilot(eventName?: string): Promise<number> {
 
 async function runInstallClaudeHook(options: CliOptions): Promise<number> {
   try {
+    const { installClaudeHook } = await import('./claude-hook.js');
     const result = await installClaudeHook({
       ...(options.uninstall ? { uninstall: true } : {}),
       ...(options.claudeRoot === undefined ? {} : { claudeRoot: options.claudeRoot }),
@@ -2537,6 +2512,7 @@ async function runInstallClaudeHook(options: CliOptions): Promise<number> {
 
 async function runInstallCodexHook(options: CliOptions): Promise<number> {
   try {
+    const { installCodexHook } = await import('./codex-hook.js');
     const result = await installCodexHook({
       ...(options.uninstall ? { uninstall: true } : {}),
       ...(options.codexRoot === undefined ? {} : { codexRoot: options.codexRoot }),
@@ -2569,6 +2545,7 @@ async function runInstallCodexHook(options: CliOptions): Promise<number> {
 
 async function runInstallWorkBuddyHook(options: CliOptions): Promise<number> {
   try {
+    const { installWorkBuddyHook } = await import('./workbuddy-hook.js');
     const result = await installWorkBuddyHook({
       ...(options.uninstall ? { uninstall: true } : {}),
       ...(options.workbuddyRoot === undefined ? {} : { workBuddyRoot: options.workbuddyRoot }),
@@ -2601,6 +2578,7 @@ async function runInstallWorkBuddyHook(options: CliOptions): Promise<number> {
 
 async function runInstallDshHook(options: CliOptions): Promise<number> {
   try {
+    const { installDshHook } = await import('./dsh-hook.js');
     const result = await installDshHook({
       ...(options.uninstall ? { uninstall: true } : {}),
       ...(options.dshRoot === undefined ? {} : { dshRoot: options.dshRoot }),
@@ -2633,6 +2611,7 @@ async function runInstallDshHook(options: CliOptions): Promise<number> {
 
 async function runInstallCopilotHook(options: CliOptions): Promise<number> {
   try {
+    const { installCopilotHook } = await import('./copilot-hook.js');
     const result = await installCopilotHook({
       ...(options.uninstall ? { uninstall: true } : {}),
       ...(options.copilotRoot === undefined ? {} : { copilotRoot: options.copilotRoot }),
@@ -2665,6 +2644,7 @@ async function runInstallCopilotHook(options: CliOptions): Promise<number> {
 
 async function runInstallAgyHook(options: CliOptions): Promise<number> {
   try {
+    const { installAgyHook } = await import('./agy-hook.js');
     const result = await installAgyHook(options.uninstall ? { uninstall: true } : {});
     if (options.uninstall) {
       process.stdout.write(
@@ -2736,6 +2716,15 @@ function resolveHarnessPackTargets(agent: ListAgentFilter): readonly HarnessPack
 }
 
 async function runInstallHarnessPack(options: CliOptions): Promise<number> {
+  const [
+    { SqliteHarnessAdoptionRecorder },
+    { defaultPiBeaconTargetPath, installPiBeaconFile },
+    { installHarnessPack },
+  ] = await Promise.all([
+    import('../adapters/smartflow/harness-adoption-recorder.js'),
+    import('./daemon/source-registry.js'),
+    import('./harness-pack.js'),
+  ]);
   const targets = resolveHarnessPackTargets(options.agent);
   const uninstall = options.uninstall;
   const adoptionRecorder = new SqliteHarnessAdoptionRecorder();
@@ -2779,6 +2768,7 @@ async function runInstallHarnessPack(options: CliOptions): Promise<number> {
 
 async function runInstallLaunchAgent(options: CliOptions): Promise<number> {
   try {
+    const { DEFAULT_LAUNCH_AGENT_LOG_PATH, installLaunchAgent } = await import('./launch-agent.js');
     const result = await installLaunchAgent(options.uninstall ? { uninstall: true } : {});
     if (result.action === 'uninstalled') {
       process.stdout.write(
@@ -2815,6 +2805,15 @@ async function runInstallLaunchAgent(options: CliOptions): Promise<number> {
 }
 
 async function runArtifacts(options: CliOptions): Promise<number> {
+  const [
+    { SqliteAssetWorkbenchAdapter },
+    { createArtifactEffectivenessEnricher },
+    { archiveWorkbenchAssetsForUninstalledItems, createManagedArtifactServices },
+  ] = await Promise.all([
+    import('../adapters/smartflow/asset-workbench.js'),
+    import('../adapters/smartflow/artifact-effectiveness-evaluator.js'),
+    import('./live-daemon.js'),
+  ]);
   const action = options.artifactsAction ?? 'status';
   const assetWorkbench =
     action === 'uninstall'
@@ -2932,7 +2931,6 @@ async function runArtifacts(options: CliOptions): Promise<number> {
 }
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
-  registerDefaultExternalTaskProviders();
   let options: CliOptions;
   try {
     options = parseArgs(argv);
@@ -2948,6 +2946,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
 
   try {
+    const { registerDefaultExternalTaskProviders } = await import('./external-task-providers.js');
+    registerDefaultExternalTaskProviders();
     if (options.command === 'list') {
       return await runList(options);
     }
@@ -2961,7 +2961,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       return await runWatch(options);
     }
     if (options.command === 'trace') {
-      return runTrace(options);
+      return await runTrace(options);
     }
     if (options.command === 'install-pi-beacon') {
       return await runInstallBeacon(options);
@@ -2994,6 +2994,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       return await runArtifacts(options);
     }
     if (options.command === 'immune-audit') {
+      const { runImmuneAuditCommand } = await import('./immune-cli.js');
       return runImmuneAuditCommand({
         ...(options.sinceDays === undefined ? {} : { sinceDays: options.sinceDays }),
         ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
@@ -3024,6 +3025,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       });
     }
     if (options.command === 'topology') {
+      const { runTopologySummaryCommand } = await import('./immune-cli.js');
       return runTopologySummaryCommand({
         ...(options.sinceDays === undefined ? {} : { sinceDays: options.sinceDays }),
         ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
@@ -3031,6 +3033,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       });
     }
     if (options.command === 'ablation') {
+      const { runContextAblationCommand } = await import('./immune-cli.js');
       const windowDays = options.days ?? options.sinceDays;
       const resolvedProjectDirs =
         options.projectDirs !== undefined && options.projectDirs.length > 0
@@ -3047,6 +3050,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       return res.exitCode;
     }
     if (options.command === 'hygiene-audit') {
+      const { runHygieneAuditCommand } = await import('./immune-cli.js');
       const res = runHygieneAuditCommand({
         ...(options.sinceDays === undefined ? {} : { sinceDays: options.sinceDays }),
         ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
@@ -3056,6 +3060,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       return res.exitCode;
     }
     if (options.command === 'immune-trace') {
+      const { runImmuneTraceCommand } = await import('./immune-cli.js');
       return runImmuneTraceCommand({
         traceId: options.traceId ?? '',
         ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
@@ -3063,6 +3068,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       });
     }
     if (options.command === 'golden-export') {
+      const { runGoldenExportCommand } = await import('./immune-cli.js');
       return await runGoldenExportCommand({
         traceId: options.traceId ?? '',
         ...(options.dbPath === undefined ? {} : { dbPath: options.dbPath }),
@@ -3075,9 +3081,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
       return await runHookPreTool();
     }
     if (options.command === 'hook-agy-post-tool') {
+      const { runAgyPostToolHookFromStdin } = await import('./agy-hook.js');
       return await runAgyPostToolHookFromStdin();
     }
     if (options.command === 'hook-agy-pre-invocation') {
+      const { runAgyPreInvocationHookFromStdin } = await import('./agy-hook.js');
       return await runAgyPreInvocationHookFromStdin();
     }
     if (options.command === 'hook-claude') {
@@ -3128,6 +3136,7 @@ export async function runFlightTimelineCommand(options: {
 } = {}): Promise<number> {
   const stdout = options.stdout ?? process.stdout;
   const cwd = options.cwd ?? process.cwd();
+  const { GitWaveCheckpointAdapter } = await import('../adapters/git-ground-truth/wave-checkpoint.js');
   const adapter = new GitWaveCheckpointAdapter();
   let summaries: readonly import('../ports/index.js').WaveCheckpointPersistedSummary[] = [];
   try {
@@ -3240,6 +3249,7 @@ export function runImmuneStatusCommand(options: {
     shadow_unverified_stop: '改码零验真温和打回',
     shadow_evidence_tamper: '毁证据 / 失控爆改熔断',
     shadow_checklist_incomplete: '清单完备性闸门（防漏任务）',
+    shadow_code_redline_stop: '代码红线未清停机闸门',
   };
   const statsByRule = new Map(summary.rules.map((rule) => [rule.ruleId, rule]));
   const lines: string[] = [

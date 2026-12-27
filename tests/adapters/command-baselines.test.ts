@@ -3,12 +3,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
   COMMAND_BASELINE_TOOL_NAMES,
   SqliteCommandBaselinesAdapter,
 } from '../../src/adapters/smartflow/command-baselines.js';
+import * as commandSlo from '../../src/domain/command-slo.js';
 import { extractCommandKey } from '../../src/domain/command-slo.js';
 
 const tempDirs: string[] = [];
@@ -242,5 +243,85 @@ describe('SqliteCommandBaselinesAdapter', () => {
     // 8 (fedo_prepare) + 5 (other_job) + 5 (cmd_skeleton) = 18，且不被 python3:inline 污染
     expect(baselines.get('python3:script')?.sampleCount).toBe(18);
     expect(baselines.has('python3')).toBe(false);
+  });
+
+  it('caps retained duration samples per command key to the latest 500 rows', () => {
+    const dbPath = makeTempDbPath();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE tool_invocations (
+          tool_name TEXT,
+          cmd_skeleton TEXT,
+          raw_command TEXT,
+          duration_ms INTEGER,
+          timestamp INTEGER
+        );
+      `);
+
+      const nowMs = Date.now();
+      const insert = db.prepare(
+        'INSERT INTO tool_invocations (tool_name, cmd_skeleton, raw_command, duration_ms, timestamp) VALUES (?, ?, ?, ?, ?)',
+      );
+      // 100 older rows (5000ms) + 500 newer rows (1000ms) -> latest 500 should all be 1000ms
+      for (let i = 0; i < 100; i += 1) {
+        insert.run('bash', null, 'cargo check', 5000, nowMs - 10_000 + i);
+      }
+      for (let i = 0; i < 500; i += 1) {
+        insert.run('bash', null, 'cargo check', 1000, nowMs - 1_000 + i);
+      }
+    } finally {
+      db.close();
+    }
+
+    const adapter = new SqliteCommandBaselinesAdapter({ dbPath, lookbackDays: 30 });
+    const baselines = adapter.loadBaselines();
+    expect(baselines.get(extractCommandKey('cargo check'))).toEqual({
+      sampleCount: 600,
+      p50Ms: 1000,
+      p95Ms: 1000,
+    });
+  });
+
+  it('defaults row scan limit to 8000 and memoizes command classification per raw command', () => {
+    const dbPath = makeTempDbPath();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE tool_invocations (
+          tool_name TEXT,
+          cmd_skeleton TEXT,
+          raw_command TEXT,
+          duration_ms INTEGER,
+          timestamp INTEGER
+        );
+      `);
+      const nowMs = Date.now();
+      const insert = db.prepare(
+        'INSERT INTO tool_invocations (tool_name, cmd_skeleton, raw_command, duration_ms, timestamp) VALUES (?, ?, ?, ?, ?)',
+      );
+      db.exec('BEGIN');
+      for (let i = 0; i < 8_005; i += 1) {
+        insert.run('bash', null, 'git status', 120, nowMs - 10_000 + i);
+      }
+      for (let i = 0; i < 5; i += 1) {
+        insert.run('bash', null, 'npm run typecheck', 1500, nowMs + 100 + i);
+      }
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+
+    const spy = vi.spyOn(commandSlo, 'extractCommandBaselineKeys');
+    try {
+      const adapter = new SqliteCommandBaselinesAdapter({ dbPath, lookbackDays: 60 });
+      const baselines = adapter.loadBaselines();
+
+      expect(baselines.get('git status')?.sampleCount).toBe(7_995);
+      expect(baselines.get('npm run typecheck')?.sampleCount).toBe(5);
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

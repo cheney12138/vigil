@@ -83,7 +83,7 @@ public enum FloatingWindowGeometry {
     public static let expandedWidth: CGFloat = 580
     public static let minExpandedHeight: CGFloat = 110
     public static let maxExpandedHeight: CGFloat = 540
-    public static let silentBarWidth: CGFloat = 352
+    public static let silentBarWidth: CGFloat = 184
     public static let silentBarHeight: CGFloat = 34
     public static let cornerRadiusExpanded: CGFloat = 16
     public static let cornerRadiusBar: CGFloat = 17
@@ -479,6 +479,22 @@ public enum FloatingWindowGeometry {
         return CGRect(x: x, y: y, width: silentBarWidth, height: silentBarHeight)
     }
 
+    /// 展开态或侧壁磁条起拖瞬间收起为静默长条时，以当前光标为中心定位 184×34pt 胶囊并钳制在目标屏可停靠区域内，
+    /// 保证无论用户抓住 580pt 抽屉哪一侧或 88pt 侧壁磁条上下端，胶囊均精准贴合光标正下方不脱手。
+    public static func dragCollapsedBarFrame(
+        around cursorLocation: CGPoint,
+        in dockableBounds: CGRect
+    ) -> CGRect {
+        let size = CGSize(width: silentBarWidth, height: silentBarHeight)
+        let minX = dockableBounds.minX
+        let maxX = max(minX, dockableBounds.maxX - size.width)
+        let minY = dockableBounds.minY
+        let maxY = max(minY, dockableBounds.maxY - size.height)
+        let x = min(maxX, max(minX, cursorLocation.x - size.width * 0.5))
+        let y = min(maxY, max(minY, cursorLocation.y - size.height * 0.5))
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
     /// 侧壁半收磁条（12×88pt）直接无缝展开为 580pt 抽屉时的目标 frame：
     /// - 水平紧贴原停靠侧壁（dockedSideMargin = 0），壳体从屏幕边缘横向滑出；
     /// - 垂直以磁条中点（anchorMidY）为对称中心展开并钳制在 visibleFrame 内，
@@ -546,9 +562,14 @@ public enum FloatingWindowGeometry {
         let maxAllowedY = visibleFrame.maxY - (dockEdge == .top ? dockedTopMargin : safeMargin) - targetHeight
 
         if isShadingToBar {
-            let targetTopY = (dockEdge == .top)
-                ? (visibleFrame.maxY - dockedTopMargin)
-                : (savedPrePushTopY ?? current.maxY)
+            let targetTopY: CGFloat
+            if dockEdge == .top {
+                targetTopY = visibleFrame.maxY - dockedTopMargin
+            } else if dockEdge == .bottom {
+                targetTopY = minAllowedY + targetHeight
+            } else {
+                targetTopY = savedPrePushTopY ?? current.maxY
+            }
             let rawY = targetTopY - targetHeight
             let clampedY: CGFloat
             if minAllowedY <= maxAllowedY {
@@ -561,9 +582,14 @@ public enum FloatingWindowGeometry {
                 pushedUpFromTopY: nil
             )
         } else {
-            let desiredTopY = (dockEdge == .top)
-                ? (visibleFrame.maxY - dockedTopMargin)
-                : current.maxY
+            let desiredTopY: CGFloat
+            if dockEdge == .top {
+                desiredTopY = visibleFrame.maxY - dockedTopMargin
+            } else if dockEdge == .bottom {
+                desiredTopY = minAllowedY + silentBarHeight
+            } else {
+                desiredTopY = savedPrePushTopY ?? current.maxY
+            }
             let desiredY = desiredTopY - targetHeight
             if minAllowedY <= maxAllowedY {
                 if desiredY < minAllowedY {
@@ -576,7 +602,7 @@ public enum FloatingWindowGeometry {
                     let clampedY = min(maxAllowedY, desiredY)
                     return FloatingWindowTransitionResult(
                         frame: CGRect(x: clampedX, y: clampedY, width: targetWidth, height: targetHeight),
-                        pushedUpFromTopY: savedPrePushTopY
+                        pushedUpFromTopY: nil
                     )
                 }
             } else {

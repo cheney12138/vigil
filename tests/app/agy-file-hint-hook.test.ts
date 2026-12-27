@@ -357,7 +357,7 @@ describe('Antigravity PostToolUse -> PreInvocation 实时递纸条', () => {
           hooks: [
             {
               type: 'command',
-              timeout: 5,
+              timeout: 86400,
               command: buildHookCommand(cliDistPath, nodeExecutable),
             },
           ],

@@ -25,6 +25,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import {
   POLICY_SCHEMA_VERSION,
   type CommandGuardRule,
+  type CommentPolicyConfig,
   type DeliveryContractRule,
 } from '@agentpulse/policy';
 
@@ -415,6 +416,8 @@ export interface UpsertCodeRuleInput {
   readonly files: readonly string[];
   readonly exclude?: readonly string[];
   readonly forbidPattern?: string;
+  readonly forbidImportsFrom?: readonly string[];
+  readonly commentPolicy?: CommentPolicyConfig;
   readonly protectPath?: boolean;
   readonly ignoreCommentLines?: boolean;
   readonly severity: 'red' | 'amber';
@@ -424,6 +427,49 @@ export interface UpsertCodeRuleInput {
   readonly excludeProjects?: readonly string[];
   readonly homeDir?: string;
   readonly vigilRoot?: string;
+}
+
+function normalizeCommentPolicyForPersist(
+  raw: unknown,
+): { readonly ok: true; readonly value?: CommentPolicyConfig } | { readonly ok: false; readonly error: string } {
+  if (raw === undefined) return { ok: true };
+  const obj = asPlainRecord(raw);
+  if (obj === undefined) {
+    return { ok: false, error: 'commentPolicy 必须是对象' };
+  }
+  const mode = obj['mode'];
+  if (mode !== 'off' && mode !== 'structured_only') {
+    return { ok: false, error: 'commentPolicy.mode 仅允许 off 或 structured_only' };
+  }
+  const rawScope = obj['scope'];
+  if (rawScope !== undefined && rawScope !== 'added_lines_only' && rawScope !== 'whole_file') {
+    return { ok: false, error: 'commentPolicy.scope 仅允许 added_lines_only 或 whole_file' };
+  }
+  const issueRefPattern = nonEmptyTrimmed(obj['issueRefPattern']);
+  if (issueRefPattern !== undefined) {
+    const regexError = validateRegexPattern(issueRefPattern);
+    if (regexError !== undefined) {
+      return { ok: false, error: `commentPolicy.issueRefPattern ${regexError}` };
+    }
+  }
+  const value: CommentPolicyConfig = {
+    mode,
+    ...(typeof obj['allowUrls'] === 'boolean' ? { allowUrls: obj['allowUrls'] } : {}),
+    ...(typeof obj['allowIssueRefs'] === 'boolean'
+      ? { allowIssueRefs: obj['allowIssueRefs'] }
+      : {}),
+    ...(issueRefPattern !== undefined ? { issueRefPattern } : {}),
+    ...(typeof obj['allowLanguageDocLinks'] === 'boolean'
+      ? { allowLanguageDocLinks: obj['allowLanguageDocLinks'] }
+      : {}),
+    ...(typeof obj['allowDocstrings'] === 'boolean'
+      ? { allowDocstrings: obj['allowDocstrings'] }
+      : {}),
+    ...(rawScope === 'added_lines_only' || rawScope === 'whole_file'
+      ? { scope: rawScope }
+      : {}),
+  };
+  return { ok: true, value };
 }
 
 export interface UpsertCodeRuleResult {
@@ -654,12 +700,18 @@ export function listPersistedPolicyRulesSync(
       const files = normalizeNonEmptyStrings(obj['files']);
       const protectPath = obj['protectPath'] === true;
       const forbidPattern = nonEmptyTrimmed(obj['forbidPattern']);
+      const forbidImportsFrom = normalizeNonEmptyStrings(obj['forbidImportsFrom']);
+      const commentPolicyRes = normalizeCommentPolicyForPersist(obj['commentPolicy']);
+      const commentPolicy = commentPolicyRes.ok ? commentPolicyRes.value : undefined;
       const reason = nonEmptyTrimmed(obj['reason']);
       if (
         id === undefined ||
         files.length === 0 ||
         reason === undefined ||
-        (!protectPath && forbidPattern === undefined)
+        (!protectPath &&
+          forbidPattern === undefined &&
+          forbidImportsFrom.length === 0 &&
+          commentPolicy === undefined)
       ) {
         continue;
       }
@@ -682,6 +734,8 @@ export function listPersistedPolicyRulesSync(
         files,
         ...(exclude.length > 0 ? { exclude } : {}),
         ...(forbidPattern === undefined ? {} : { forbidPattern }),
+        ...(forbidImportsFrom.length > 0 ? { forbidImportsFrom } : {}),
+        ...(commentPolicy === undefined ? {} : { commentPolicy }),
         protectPath,
         ignoreCommentLines,
         severity,
@@ -1073,8 +1127,25 @@ export function upsertCodeRuleSync(input: UpsertCodeRuleInput): UpsertCodeRuleRe
 
   const protectPath = input.protectPath === true;
   const forbidPattern = nonEmptyTrimmed(input.forbidPattern);
-  if (!protectPath && forbidPattern === undefined) {
-    const error = '未开启路径保护时，forbidPattern 不能为空';
+  const forbidImportsFrom = normalizeNonEmptyStrings(input.forbidImportsFrom);
+  const commentPolicyRes = normalizeCommentPolicyForPersist(input.commentPolicy);
+  if (!commentPolicyRes.ok) {
+    return {
+      ok: false,
+      filePath,
+      ruleId: requestedRuleId ?? '',
+      notice: commentPolicyRes.error,
+      error: commentPolicyRes.error,
+    };
+  }
+  const commentPolicy = commentPolicyRes.value;
+  if (
+    !protectPath &&
+    forbidPattern === undefined &&
+    forbidImportsFrom.length === 0 &&
+    commentPolicy === undefined
+  ) {
+    const error = '未开启路径保护时，forbidPattern、forbidImportsFrom 或 commentPolicy 至少配置一项';
     return { ok: false, filePath, ruleId: requestedRuleId ?? '', notice: error, error };
   }
   if (forbidPattern !== undefined) {
@@ -1148,6 +1219,16 @@ export function upsertCodeRuleSync(input: UpsertCodeRuleInput): UpsertCodeRuleRe
         } else {
           delete updated['forbidPattern'];
         }
+        if (forbidImportsFrom.length > 0) {
+          updated['forbidImportsFrom'] = forbidImportsFrom;
+        } else {
+          delete updated['forbidImportsFrom'];
+        }
+        if (commentPolicy !== undefined) {
+          updated['commentPolicy'] = commentPolicy;
+        } else {
+          delete updated['commentPolicy'];
+        }
         if (protectPath) {
           updated['protectPath'] = true;
         } else {
@@ -1190,6 +1271,8 @@ export function upsertCodeRuleSync(input: UpsertCodeRuleInput): UpsertCodeRuleRe
       files,
       ...(exclude.length > 0 ? { exclude } : {}),
       ...(forbidPattern !== undefined ? { forbidPattern } : {}),
+      ...(forbidImportsFrom.length > 0 ? { forbidImportsFrom } : {}),
+      ...(commentPolicy !== undefined ? { commentPolicy } : {}),
       ...(protectPath ? { protectPath: true } : {}),
       ignoreCommentLines,
       severity: input.severity,

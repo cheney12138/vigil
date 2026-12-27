@@ -231,6 +231,31 @@ struct CollapsedPillView: View {
     private var logoIsProcessing: Bool { status.isBusy }
     private var dotMotionStyle: BreathingDot.MotionStyle { status.dotMotionStyle }
 
+    @MainActor
+    static func resolvedAgentType(for store: PulseStore, status: CollapsedStatusSnapshot) -> String {
+        SilentBarView.resolvedAgentType(for: store, status: status)
+    }
+
+    static func resolvedEyeEmotion(
+        status: CollapsedStatusSnapshot,
+        isHovered: Bool
+    ) -> OpticalEyeEmotion {
+        if status.hasActiveFileConflict || status.isAlerting { return .alert }
+        if status.isWaitingUser { return .waiting }
+        if status.isBusy { return .working }
+        if status.isWatching { return .waiting }
+        if isHovered { return .happy }
+        return .idle
+    }
+
+    private var resolvedAgentType: String {
+        Self.resolvedAgentType(for: store, status: status)
+    }
+
+    private var resolvedEyeEmotion: OpticalEyeEmotion {
+        Self.resolvedEyeEmotion(status: status, isHovered: isHovered)
+    }
+
     nonisolated static func resolvedDotMotionStyle(
         isConnected: Bool,
         isAlerting: Bool,
@@ -308,18 +333,24 @@ struct CollapsedPillView: View {
     }
 
     private var leftEar: some View {
-        let pillVisible = !store.visualExpanded
+        let pillVisible = !store.visualExpanded && !store.visualDndRetracted && !store.isAnimatingExpansion
         return HStack(spacing: 0) {
-            BreathingDot(
-                color: pulseColor,
-                diameter: 7,
-                animated: pillVisible && !store.visualDndRetracted && dotMotionStyle != .still,
-                motionStyle: dotMotionStyle
+            OpticalEyesView(
+                specimen: OpticalEyeSpecimen.resolve(
+                    agentType: resolvedAgentType,
+                    fallback: store.opticalEyeFallbackArchetype
+                ),
+                emotion: resolvedEyeEmotion,
+                width: 32,
+                height: 20,
+                isVisible: pillVisible,
+                gazeEnabled: false
             )
+            .frame(width: 32, height: 20)
             Spacer(minLength: 0)
         }
-        .padding(.leading, topEarInset + 10)
-        .padding(.trailing, 2)
+        .padding(.leading, topEarInset + 3)
+        .padding(.trailing, 3)
     }
 
     private var rightEar: some View {
@@ -327,37 +358,38 @@ struct CollapsedPillView: View {
             Spacer(minLength: 0)
             rightStatusBadge
         }
-        .padding(.trailing, topEarInset + 4)
+        .padding(.trailing, topEarInset + 6)
         .padding(.leading, 3)
     }
 
     // MARK: - 无刘海：极简居中胶囊
 
     private var compactLayout: some View {
-        let pillVisible = !store.visualExpanded
+        let pillVisible = !store.visualExpanded && !store.visualDndRetracted && !store.isAnimatingExpansion
         return HStack(spacing: 6) {
-            BreathingDot(
-                color: pulseColor,
-                diameter: 7,
-                animated: pillVisible && !store.visualDndRetracted && dotMotionStyle != .still,
-                motionStyle: dotMotionStyle
+            OpticalEyesView(
+                specimen: OpticalEyeSpecimen.resolve(
+                    agentType: resolvedAgentType,
+                    fallback: store.opticalEyeFallbackArchetype
+                ),
+                emotion: resolvedEyeEmotion,
+                width: 32,
+                height: 20,
+                isVisible: pillVisible,
+                gazeEnabled: false
             )
+            .frame(width: 32, height: 20)
             rightStatusBadge
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - 右侧极简徽标（仅并发 > 1 或告警时显现，常态完全留空）
+    // MARK: - 右侧极简徽标（告警/警示均由左侧眼眸直接传达，右侧仅多任务并发时展示 ×N）
 
     @ViewBuilder
     private var rightStatusBadge: some View {
-        if hasActiveFileConflict {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PulsePalette.coral)
-                .help("有文件修改冲突或异常告警 · 点击查看")
-        } else if workerCount > 1 {
+        if workerCount > 1 {
             Text("×\(workerCount)")
                 .font(NotchTypography.rowSecondaryMonoStrong)
                 .monospacedDigit()
@@ -369,16 +401,6 @@ struct CollapsedPillView: View {
                         ? "有文件修改冲突或异常告警 · 点击查看"
                         : "\(workerCount) 个 AI 任务并行运行中 · 点击展开"
                 )
-        } else if isAlerting {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(PulsePalette.coral)
-                .help("有文件修改冲突或异常告警 · 点击查看")
-        } else if isWaitingUser {
-            Circle()
-                .fill(PulsePalette.amber.opacity(0.92))
-                .frame(width: 5, height: 5)
-                .help("有待你确认的操作 · 点击审批")
         }
     }
 }

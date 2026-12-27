@@ -7,6 +7,9 @@ import {
   type AgentPulsePolicy,
   type CodeRedlineRule,
   type CommandGuardRule,
+  type CommentPolicyConfig,
+  type CommentPolicyMode,
+  type CommentPolicyScope,
   type DeliveryContractMode,
   type DeliveryContractRule,
   type PolicyRuleSource,
@@ -496,6 +499,39 @@ function parseCommandGuards(raw: unknown): CommandGuardRule[] {
   return rules;
 }
 
+function parseCommentPolicy(value: unknown): CommentPolicyConfig | undefined {
+  const obj = asRecord(value);
+  if (obj === undefined) return undefined;
+  const rawMode = obj['mode'];
+  const mode: CommentPolicyMode | undefined =
+    rawMode === 'off' || rawMode === 'structured_only' ? rawMode : undefined;
+  if (mode === undefined) return undefined;
+  const rawScope = obj['scope'];
+  const scope: CommentPolicyScope | undefined =
+    rawScope === 'added_lines_only' || rawScope === 'whole_file' ? rawScope : undefined;
+  const rawIssueRefPattern = nonEmptyString(obj['issueRefPattern']);
+  const issueRefPattern =
+    rawIssueRefPattern !== undefined && isValidRegex(rawIssueRefPattern)
+      ? rawIssueRefPattern
+      : undefined;
+  const allowUrls = typeof obj['allowUrls'] === 'boolean' ? obj['allowUrls'] : undefined;
+  const allowIssueRefs =
+    typeof obj['allowIssueRefs'] === 'boolean' ? obj['allowIssueRefs'] : undefined;
+  const allowLanguageDocLinks =
+    typeof obj['allowLanguageDocLinks'] === 'boolean' ? obj['allowLanguageDocLinks'] : undefined;
+  const allowDocstrings =
+    typeof obj['allowDocstrings'] === 'boolean' ? obj['allowDocstrings'] : undefined;
+  return {
+    mode,
+    ...(allowUrls === undefined ? {} : { allowUrls }),
+    ...(allowIssueRefs === undefined ? {} : { allowIssueRefs }),
+    ...(issueRefPattern === undefined ? {} : { issueRefPattern }),
+    ...(allowLanguageDocLinks === undefined ? {} : { allowLanguageDocLinks }),
+    ...(allowDocstrings === undefined ? {} : { allowDocstrings }),
+    ...(scope === undefined ? {} : { scope }),
+  };
+}
+
 function parseCodeRules(raw: unknown): CodeRedlineRule[] {
   if (!Array.isArray(raw)) return [];
   const rules: CodeRedlineRule[] = [];
@@ -507,9 +543,18 @@ function parseCodeRules(raw: unknown): CodeRedlineRule[] {
     const reason = nonEmptyString(obj['reason']);
     const protectPath = obj['protectPath'] === true;
     const forbidPattern = nonEmptyString(obj['forbidPattern']);
+    const forbidImportsFrom = stringList(obj['forbidImportsFrom']);
+    const commentPolicy = parseCommentPolicy(obj['commentPolicy']);
     if (id === undefined || files.length === 0 || reason === undefined) continue;
-    if (!protectPath && (forbidPattern === undefined || !isValidRegex(forbidPattern))) continue;
     if (forbidPattern !== undefined && !isValidRegex(forbidPattern)) continue;
+    if (
+      !protectPath &&
+      forbidPattern === undefined &&
+      forbidImportsFrom.length === 0 &&
+      commentPolicy === undefined
+    ) {
+      continue;
+    }
     const exclude = stringList(obj['exclude']);
     const excludeProjects = excludeProjectList(obj['excludeProjects']);
     const ignoreCommentLines =
@@ -524,6 +569,8 @@ function parseCodeRules(raw: unknown): CodeRedlineRule[] {
       ...(exclude.length > 0 ? { exclude } : {}),
       ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
       ...(forbidPattern === undefined ? {} : { forbidPattern }),
+      ...(forbidImportsFrom.length > 0 ? { forbidImportsFrom } : {}),
+      ...(commentPolicy === undefined ? {} : { commentPolicy }),
       ...(protectPath ? { protectPath: true } : {}),
       ...(ignoreCommentLines === undefined ? {} : { ignoreCommentLines }),
       severity: parseSeverity(obj['severity']),

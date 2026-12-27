@@ -854,4 +854,77 @@ describe('project-causal-dossier', () => {
       ),
     ).toBe(false);
   });
+
+  it('bounds turns/invocations queries and truncates oversized text columns', () => {
+    const root = createTempDir('vigil-dossier-bounds-');
+    const dbPath = join(root, 'trace.db');
+    const repoDir = join(root, 'bounded-repo');
+    mkdirSync(join(repoDir, '.git'), { recursive: true });
+
+    const db = new DatabaseSync(dbPath);
+    createTraceSchema(db);
+    const baseMs = 1_765_500_000_000;
+    db.prepare(
+      `INSERT INTO sessions (session_id, agent, file_path, cwd, project_key, started_at, last_active_at, turn_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('s-old', 'pi', '/f/old.jsonl', repoDir, 'bounded-repo', baseMs - 10_000, baseMs - 5_000, 100);
+    db.prepare(
+      `INSERT INTO sessions (session_id, agent, file_path, cwd, project_key, started_at, last_active_at, turn_count)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('s-new', 'pi', '/f/new.jsonl', repoDir, 'bounded-repo', baseMs, baseMs + 10_000, 100);
+
+    const insertTurn = db.prepare(
+      `INSERT INTO turns (turn_id, session_id, seq, role, timestamp, text_content)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    const insertInv = db.prepare(
+      `INSERT INTO tool_invocations (invocation_id, session_id, turn_id, seq, timestamp, tool_name, raw_tool_name, action_kind, raw_command, cmd_skeleton, primary_target, is_error, error_fingerprint, error_snippet)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    db.exec('BEGIN');
+    for (let i = 0; i < 4200; i += 1) {
+      const sid = i < 200 ? 's-old' : 's-new';
+      insertTurn.run(
+        `t-${i}`,
+        sid,
+        i,
+        i % 2 === 0 ? 'user' : 'assistant',
+        baseMs + i,
+        `turn-${i}-` + 'x'.repeat(2500),
+      );
+    }
+    for (let i = 0; i < 6200; i += 1) {
+      const sid = i < 200 ? 's-old' : 's-new';
+      insertInv.run(
+        `inv-${i}`,
+        sid,
+        't-0',
+        i,
+        baseMs + i,
+        'bash',
+        'Bash',
+        'exec',
+        i === 6199 ? `swift build --release ${'z'.repeat(1500)}` : 'npm test',
+        'npm test',
+        null,
+        i === 6199 ? 1 : 0,
+        i === 6199 ? 'err_fp' : null,
+        i === 6199 ? `build failed ${'e'.repeat(900)}` : null,
+      );
+    }
+    db.exec('COMMIT');
+    db.close();
+
+    const dossier = buildProjectCausalDossier({
+      projectKey: 'bounded-repo',
+      dbPath,
+      nowMs: baseMs + 20_000,
+    });
+
+    expect(dossier).toBeDefined();
+    // Only the newest 6000 invocations are scanned (all in s-new -> 1 error).
+    expect(dossier!.stats.totalExecErrors).toBe(1);
+    expect(Buffer.byteLength(JSON.stringify(dossier), 'utf8')).toBeLessThanOrEqual(40_000);
+  });
 });

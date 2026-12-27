@@ -8,13 +8,18 @@
 //   自动刷新快照并返回给调用方（IPC / CLI / 灵动岛）。
 // ============================================================================
 
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+
 import {
   buildContextAblationSnapshot,
+  extractContextReferences,
   type RawScannedContextAsset,
 } from '../../domain/context-ablation.js';
 import type {
   ContextAblationActionResult,
   ContextAblationSnapshot,
+  DeadContextReference,
 } from '../../domain/types.js';
 import type { ContextAblationPort } from '../../ports/index.js';
 import {
@@ -72,6 +77,233 @@ function mergeProjectDirs(
 function buildScanCacheKey(windowDays: number, projectDirs: readonly string[]): string {
   const sortedDirs = [...projectDirs].sort((a, b) => a.localeCompare(b));
   return `${windowDays}\0${sortedDirs.join('\0')}`;
+}
+
+interface ProjectRefManifest {
+  readonly hasPackageJson: boolean;
+  readonly packageScripts: ReadonlySet<string>;
+  readonly hasMakefile: boolean;
+  readonly makefileTargets: ReadonlySet<string>;
+}
+
+const HOST_HIDDEN_MARKER_DIRS: ReadonlySet<string> = new Set([
+  '.claude',
+  '.agents',
+  '.gemini',
+  '.codex',
+  '.cursor',
+  '.pi',
+  '.workbuddy',
+  '.dsh',
+]);
+
+const MAKEFILE_NAMES: readonly string[] = ['Makefile', 'makefile', 'GNUmakefile'];
+const MAKEFILE_TARGET_RE = /^([A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)*)\s*:(?![=])/u;
+
+function resolveAssetProjectRoot(
+  assetPath: string,
+  projectDirs: readonly string[],
+): string | undefined {
+  const resolvedAsset = resolve(assetPath);
+  let bestMatch: string | undefined;
+  for (const rawDir of projectDirs) {
+    const resolvedDir = resolve(rawDir);
+    if (
+      resolvedAsset === resolvedDir ||
+      resolvedAsset.startsWith(`${resolvedDir}/`)
+    ) {
+      if (bestMatch === undefined || resolvedDir.length > bestMatch.length) {
+        bestMatch = resolvedDir;
+      }
+    }
+  }
+  if (bestMatch !== undefined) {
+    return bestMatch;
+  }
+
+  let current = dirname(resolvedAsset);
+  for (let depth = 0; depth < 6; depth += 1) {
+    if (
+      existsSync(resolve(current, '.git')) ||
+      existsSync(resolve(current, 'package.json')) ||
+      MAKEFILE_NAMES.some((name) => existsSync(resolve(current, name)))
+    ) {
+      return current;
+    }
+    const parent = dirname(current);
+    if (parent === current) {
+      break;
+    }
+    const seg = current.slice(parent.length + 1);
+    if (HOST_HIDDEN_MARKER_DIRS.has(seg)) {
+      return parent;
+    }
+    current = parent;
+  }
+  return undefined;
+}
+
+function parseMakefileTargets(content: string): ReadonlySet<string> {
+  const targets = new Set<string>();
+  const lines = content.replace(/\r\n?/gu, '\n').split('\n');
+  for (const line of lines) {
+    if (line.length === 0 || line[0] === ' ' || line[0] === '\t' || line[0] === '#') {
+      continue;
+    }
+    if (line[0] === '.') {
+      continue;
+    }
+    const match = MAKEFILE_TARGET_RE.exec(line);
+    if (match?.[1] === undefined) {
+      continue;
+    }
+    for (const target of match[1].split(/\s+/u)) {
+      if (target.length > 0 && !target.includes('%') && !target.startsWith('$')) {
+        targets.add(target);
+      }
+    }
+  }
+  return targets;
+}
+
+function loadProjectRefManifest(
+  projectRoot: string,
+  cache: Map<string, ProjectRefManifest>,
+): ProjectRefManifest {
+  const cached = cache.get(projectRoot);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  let hasPackageJson = false;
+  const packageScripts = new Set<string>();
+  const pkgPath = resolve(projectRoot, 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      hasPackageJson = true;
+      if (
+        parsed !== null &&
+        typeof parsed === 'object' &&
+        'scripts' in parsed &&
+        parsed.scripts !== null &&
+        typeof parsed.scripts === 'object'
+      ) {
+        for (const key of Object.keys(parsed.scripts)) {
+          packageScripts.add(key);
+        }
+      }
+    } catch {
+      // Unparseable package.json: treat as unavailable so we don't emit false positives.
+      hasPackageJson = false;
+    }
+  }
+
+  let hasMakefile = false;
+  let makefileTargets: ReadonlySet<string> = new Set();
+  for (const name of MAKEFILE_NAMES) {
+    const mfPath = resolve(projectRoot, name);
+    if (!existsSync(mfPath)) {
+      continue;
+    }
+    try {
+      makefileTargets = parseMakefileTargets(readFileSync(mfPath, 'utf8'));
+      hasMakefile = true;
+      break;
+    } catch {
+      // Ignore unreadable Makefile.
+    }
+  }
+
+  const manifest: ProjectRefManifest = {
+    hasPackageJson,
+    packageScripts,
+    hasMakefile,
+    makefileTargets,
+  };
+  cache.set(projectRoot, manifest);
+  return manifest;
+}
+
+/**
+ * Verifies extracted backtick file paths and script references for a
+ * project-scoped context asset against the local filesystem, `package.json`,
+ * and `Makefile`. Global assets are skipped to avoid cross-repo false positives.
+ */
+export function auditAssetDeadReferences(
+  asset: Pick<FsScannedContextAsset, 'path' | 'scope' | 'content'>,
+  projectDirs: readonly string[],
+  manifestCache: Map<string, ProjectRefManifest> = new Map(),
+): readonly DeadContextReference[] {
+  if (asset.scope !== 'project') {
+    return [];
+  }
+  const projectRoot = resolveAssetProjectRoot(asset.path, projectDirs);
+  if (projectRoot === undefined) {
+    return [];
+  }
+
+  const refs = extractContextReferences(asset.content);
+  if (refs.length === 0) {
+    return [];
+  }
+
+  const manifest = loadProjectRefManifest(projectRoot, manifestCache);
+  const assetDir = dirname(resolve(asset.path));
+  const dead: DeadContextReference[] = [];
+
+  for (const ref of refs) {
+    if (ref.kind === 'script_command') {
+      if (ref.runner === 'script_file') {
+        const existsAtRoot = existsSync(resolve(projectRoot, ref.normalizedTarget));
+        const existsAtAssetDir =
+          assetDir !== projectRoot && existsSync(resolve(assetDir, ref.normalizedTarget));
+        if (!existsAtRoot && !existsAtAssetDir) {
+          dead.push({
+            kind: 'script_command',
+            rawText: ref.rawText,
+            line: ref.line,
+            reason: `脚本文件已不存在：${ref.normalizedTarget}`,
+          });
+        }
+      } else if (ref.runner === 'make') {
+        if (manifest.hasMakefile && !manifest.makefileTargets.has(ref.normalizedTarget)) {
+          dead.push({
+            kind: 'script_command',
+            rawText: ref.rawText,
+            line: ref.line,
+            reason: `Makefile 中无此目标：${ref.normalizedTarget}`,
+          });
+        }
+      } else if (
+        (ref.runner === 'npm' || ref.runner === 'pnpm' || ref.runner === 'yarn') &&
+        manifest.hasPackageJson &&
+        !manifest.packageScripts.has(ref.normalizedTarget)
+      ) {
+        dead.push({
+          kind: 'script_command',
+          rawText: ref.rawText,
+          line: ref.line,
+          reason: `package.json 中无此脚本：${ref.normalizedTarget}`,
+        });
+      }
+      continue;
+    }
+
+    const existsAtRoot = existsSync(resolve(projectRoot, ref.normalizedTarget));
+    const existsAtAssetDir =
+      assetDir !== projectRoot && existsSync(resolve(assetDir, ref.normalizedTarget));
+    if (!existsAtRoot && !existsAtAssetDir) {
+      dead.push({
+        kind: 'file_path',
+        rawText: ref.rawText,
+        line: ref.line,
+        reason: `路径已不存在：${ref.normalizedTarget}`,
+      });
+    }
+  }
+
+  return dead;
 }
 
 interface CachedScanEntry {
@@ -171,10 +403,12 @@ export class FsContextAblationAdapter implements ContextAblationPort {
       ...(this.options.maxSessions !== undefined ? { maxSessions: this.options.maxSessions } : {}),
     });
 
+    const manifestCache = new Map<string, ProjectRefManifest>();
     const mergedAssets: RawScannedContextAsset[] = scanned.assets.map((asset) => {
       const hit = opens.counts.get(asset.id);
       const openCount30d = hit?.openCount30d ?? 0;
       const lastOpenedAt = hit?.lastOpenedAt;
+      const deadReferences = auditAssetDeadReferences(asset, projectDirs, manifestCache);
       return {
         id: asset.id,
         name: asset.name,
@@ -196,6 +430,7 @@ export class FsContextAblationAdapter implements ContextAblationPort {
         ...(asset.canonicalSourcePath !== undefined
           ? { canonicalSourcePath: asset.canonicalSourcePath }
           : {}),
+        ...(deadReferences.length > 0 ? { deadReferences } : {}),
       };
     });
 

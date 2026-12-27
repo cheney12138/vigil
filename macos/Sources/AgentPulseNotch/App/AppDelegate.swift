@@ -1,9 +1,9 @@
 import AppKit
 import Darwin
+import ImageIO
 
 extension Notification.Name {
     static let vigilOpenExperienceWorkshop = Notification.Name("vigil.openExperienceWorkshop")
-    static let vigilOpenSettingsTour = Notification.Name("vigil.openSettingsTour")
 }
 
 /// 应用委托：组装 `PulseStore` + `NotchPanelController` + 菜单栏托盘。
@@ -22,6 +22,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return existing
         }
         let created = SettingsWindowController(store: store)
+        created.onIdleTeardown = { [weak self, weak created] in
+            guard let self, let created, self.loadedSettingsWindowController === created else { return }
+            self.loadedSettingsWindowController = nil
+        }
         loadedSettingsWindowController = created
         return created
     }
@@ -29,7 +33,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusBarPopoverController: StatusBarPopoverController?
     private var openExperienceWorkshopObserver: NSObjectProtocol?
-    private var openSettingsTourObserver: NSObjectProtocol?
     private var sigtermSource: DispatchSourceSignal?
     private var isHandlingSigterm = false
 
@@ -128,16 +131,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
-
-        openSettingsTourObserver = NotificationCenter.default.addObserver(
-            forName: .vigilOpenSettingsTour,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.settingsWindowController.startTour(resetCompletion: true)
-            }
-        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -147,10 +140,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let openExperienceWorkshopObserver {
             NotificationCenter.default.removeObserver(openExperienceWorkshopObserver)
             self.openExperienceWorkshopObserver = nil
-        }
-        if let openSettingsTourObserver {
-            NotificationCenter.default.removeObserver(openSettingsTourObserver)
-            self.openSettingsTourObserver = nil
         }
         AppTraceRecorder.shared.record("app_terminate")
         VigilSoundManager.shared.stopMonitoring()
@@ -289,13 +278,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.statusItem?.button?.highlight(isVisible)
         }
         statusBarPopoverController = popoverController
-
-        // 启动空闲后静默预热菜单栏面板（alpha=0 测完首帧布局后立即 orderOut），
-        // 消除重启后第一次点开面板的冷启动掉帧。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self, weak item] in
-            guard let self, let button = item?.button else { return }
-            self.statusBarPopoverController?.prewarm(relativeTo: button)
-        }
     }
 
     private func updateStatusItemAppearance(isDoNotDisturb: Bool, animated: Bool) {
@@ -450,11 +432,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.statusBarPopoverController?.close()
                 self.store.replayOnboardingGuide()
             },
-            onOpenSettingsTour: { [weak self] in
-                guard let self else { return }
-                self.statusBarPopoverController?.close()
-                self.settingsWindowController.startTour(resetCompletion: true)
-            },
             onQuit: { [weak self] in
                 guard let self else { return }
                 self.statusBarPopoverController?.close()
@@ -471,29 +448,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 加载应用原生图标（优先读取 `Resources/AppIcon.icns`，兜底 `app_icon_ui.png`），供 Dock / 系统弹窗 / 关于面板展示。
+    /// 加载应用图标（优先读取较小尺寸的 `Resources/app_icon_ui.png` 并按 256px 缩略解码，
+    /// 避免在常驻内存中钉住 1024×1024 `AppIcon.icns` 的 4.1 MB CG image 后备缓冲）。
     private static func loadAppIcon() -> NSImage? {
-        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-           let image = NSImage(contentsOf: url) {
-            return image
+        if let url = Bundle.main.url(forResource: "app_icon_ui", withExtension: "png") {
+            if let downsampled = loadDownsampledImage(from: url, maxPixelSize: 256) {
+                return downsampled
+            }
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
         }
-        if let url = Bundle.main.url(forResource: "app_icon_ui", withExtension: "png"),
-           let image = NSImage(contentsOf: url) {
-            return image
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
+            if let downsampled = loadDownsampledImage(from: url, maxPixelSize: 256) {
+                return downsampled
+            }
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
         }
         return nil
     }
 
-    /// 优先加载 `Resources/menubar_icon.svg`（定制「切角监护窗 + 脉冲波 + 四芒星」矢量模板标），
-    /// 无 `.app` 资源包时用同坐标 CoreGraphics 矢量兜底，确保 `isTemplate` 完美适配浅/深色菜单栏。
-    private static func makeStatusBarIcon() -> NSImage? {
-        if let url = Bundle.main.url(forResource: "menubar_icon", withExtension: "svg"),
-           let svgImage = NSImage(contentsOf: url) {
-            svgImage.size = NSSize(width: 18, height: 18)
-            svgImage.isTemplate = true
-            return svgImage
+    private static func loadDownsampledImage(from url: URL, maxPixelSize: Int) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
         }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: 128, height: 128))
+    }
 
+    /// 直接使用 CoreGraphics 绘制「切角监护窗 + 脉冲波 + 四芒星」矢量模板标，
+    /// 避免运行时解析 `menubar_icon.svg` 拉起 CoreSVG 常驻内存，同时确保 `isTemplate` 完美适配浅/深色菜单栏。
+    private static func makeStatusBarIcon() -> NSImage? {
         let size = NSSize(width: 18, height: 18)
         let fallback = NSImage(size: size, flipped: true) { rect in
             let scale = min(rect.width, rect.height) / 20.0

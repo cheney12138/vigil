@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { IDLE_INACTIVE_AFTER_MS } from '../../src/app/daemon/session-helpers.js';
 import { LiveDaemon } from '../../src/app/live-daemon.js';
+import { evaluateCommandSlo } from '../../src/domain/command-slo.js';
 import { SessionEngine } from '../../src/domain/index.js';
 import type {
   Episode,
@@ -519,6 +520,224 @@ describe('僵尸停滞与孤儿工具清理（LiveDaemon + WorkWave）', () => {
       trace.entries.find((e) => e.event === 'stalled_retired')?.data,
     ).toMatchObject({
       sessionId: 'pi-jump-stale',
+      reason: 'probe_not_found_inactive_aborted',
+    });
+  });
+
+  it('T3_build_test 死锁伴随 ~1% 定时器滴答 CPU（0 stdout / 0 pidChurn）越过 hardCeilingMs 后绝不每 20s 误自愈抖动', async () => {
+    let now = TS;
+    let probeCalls = 0;
+    const trace = new RecordingTrace();
+    const ipc = new MockIpc();
+    const cmd = './scripts/test-all.sh';
+    const slo = evaluateCommandSlo(cmd, CWD);
+    const hardCeilingMs = slo.hardCeilingMs ?? Math.max(180_000, slo.effectiveTimeoutMs * 3);
+
+    const probePort: ProcessProbePort = {
+      probeCommand: async () => {
+        probeCalls += 1;
+        return {
+          verdict: 'running',
+          pid: 97250,
+          cpuPercent: 0.0,
+          cpuTimeMs: 1_000 + probeCalls * 280,
+          cpuTimeDeltaMs: 280,
+          stdoutBytesDelta: 0,
+          pidChurn: false,
+        };
+      },
+    };
+
+    const daemon = new LiveDaemon({
+      ingestion: new NoopIngestion(),
+      ipc,
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      processProbe: probePort,
+      traceRecorder: trace,
+      now: () => now,
+    });
+    await daemon.start();
+    CLEANUP.push(() => daemon.stop());
+    const notifyStalledSpy = vi.spyOn(
+      daemon as unknown as { notifySessionStalled: (record: unknown, summary: string) => void },
+      'notifySessionStalled',
+    );
+
+    daemon.handleBatch({
+      sessionId: 'pi-deadlock-trickle',
+      agentType: 'pi',
+      cwd: CWD,
+      events: [
+        {
+          kind: 'session_meta',
+          id: 'm1',
+          parentId: null,
+          ts: now,
+          sessionId: 'pi-deadlock-trickle',
+          cwd: CWD,
+          agentType: 'pi',
+        },
+        {
+          kind: 'user_prompt',
+          id: 'u1',
+          parentId: 'm1',
+          ts: now + 100,
+          text: '执行全量测试脚本',
+        },
+        {
+          kind: 'action_started',
+          id: 'a1',
+          parentId: 'u1',
+          ts: now + 200,
+          callId: 'call-test-all',
+          tool: 'bash',
+          category: 'verify',
+          command: cmd,
+        },
+      ],
+    });
+
+    // 跨过 hardCeilingMs，首次探针触发后进入 stalled
+    now = TS + 200 + hardCeilingMs + 5_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const stalledSnap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-deadlock-trickle');
+    expect(stalledSnap?.liveState).toBe('stalled');
+    expect(stalledSnap?.stalledDiagnosis?.actionability).toBe('action_required');
+    expect(
+      trace.entries.filter(
+        (e) => e.event === 'stalled_triggered' && e.data?.sessionId === 'pi-deadlock-trickle',
+      ),
+    ).toHaveLength(1);
+    expect(notifyStalledSpy).toHaveBeenCalledTimes(1);
+
+    // 连续 3 次 20s 复检：即使每次有 280ms 定时器滴答 CPU 增量，也绝不触发 stalled_healed
+    for (let i = 1; i <= 3; i += 1) {
+      now += 20_000;
+      daemon.checkStalled();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      const snap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-deadlock-trickle');
+      expect(snap?.liveState).toBe('stalled');
+      expect(snap?.stalledDiagnosis).toBeDefined();
+    }
+
+    expect(trace.entries.filter((e) => e.event === 'stalled_healed')).toHaveLength(0);
+    expect(probeCalls).toBeGreaterThanOrEqual(4);
+  });
+
+  it('已确认存活的 stalled OS 进程超过 30m IDLE_INACTIVE_AFTER_MS 仍保持 stalled，进程消失返回 not_found 后立即收口为 aborted', async () => {
+    let now = TS;
+    let processAlive = true;
+    const trace = new RecordingTrace();
+    const probePort: ProcessProbePort = {
+      probeCommand: async () =>
+        processAlive
+          ? {
+              verdict: 'waiting_io_or_input',
+              blockingKind: 'disk_or_sleep',
+              pid: 7465,
+              cpuPercent: 0.0,
+              cpuTimeMs: 500,
+              cpuTimeDeltaMs: 0,
+            }
+          : { verdict: 'not_found' },
+    };
+
+    const daemon = new LiveDaemon({
+      ingestion: new NoopIngestion(),
+      ipc: new MockIpc(),
+      diagnoser: new NoopDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      processProbe: probePort,
+      traceRecorder: trace,
+      now: () => now,
+    });
+    await daemon.start();
+    CLEANUP.push(() => daemon.stop());
+
+    daemon.handleBatch({
+      sessionId: 'pi-live-stalled-30m',
+      agentType: 'pi',
+      cwd: CWD,
+      events: [
+        {
+          kind: 'session_meta',
+          id: 'm1',
+          parentId: null,
+          ts: now,
+          sessionId: 'pi-live-stalled-30m',
+          cwd: CWD,
+          agentType: 'pi',
+        },
+        {
+          kind: 'user_prompt',
+          id: 'u1',
+          parentId: 'm1',
+          ts: now + 100,
+          text: '运行阻塞脚本',
+        },
+        {
+          kind: 'action_started',
+          id: 'a1',
+          parentId: 'u1',
+          ts: now + 200,
+          callId: 'call-live-deadlock',
+          tool: 'bash',
+          category: 'other',
+          command: 'python3 scripts/sync.py',
+        },
+      ],
+    });
+
+    // t = +65s -> verifying, t = +70s -> 进入 stalled
+    now = TS + 65_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    now = TS + 70_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-live-stalled-30m')?.liveState).toBe('stalled');
+
+    // 推进超过 IDLE_INACTIVE_AFTER_MS + 10m：进程仍存活，必须保持 stalled 且 isActive === true
+    now = TS + 200 + IDLE_INACTIVE_AFTER_MS + 10 * 60 * 1000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const stillAliveSnap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-live-stalled-30m');
+    expect(stillAliveSnap?.liveState).toBe('stalled');
+    expect(stillAliveSnap?.isActive).toBe(true);
+    expect(trace.entries.filter((e) => e.event === 'stalled_retired')).toHaveLength(0);
+
+    // 进程被杀，探针返回 not_found：下一次 checkStalled() 立即收口为 aborted
+    processAlive = false;
+    now += 20_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const retiredSnap = daemon.getSnapshots().find((s) => s.sessionId === 'pi-live-stalled-30m');
+    expect(retiredSnap?.liveState).toBe('aborted');
+    expect(retiredSnap?.isActive).toBe(false);
+    expect(retiredSnap?.activeTool).toBeUndefined();
+    expect(retiredSnap?.stalledDiagnosis).toBeUndefined();
+    expect(
+      trace.entries.find((e) => e.event === 'stalled_retired')?.data,
+    ).toMatchObject({
+      sessionId: 'pi-live-stalled-30m',
       reason: 'probe_not_found_inactive_aborted',
     });
   });

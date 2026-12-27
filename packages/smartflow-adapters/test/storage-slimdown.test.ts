@@ -783,3 +783,63 @@ test("compactStorage deduplicates legacy payloads, prunes expired trace rows whi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("compactStorage uses fast incremental_vacuum when auto_vacuum=INCREMENTAL and freelist is below full VACUUM threshold", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-inc-vac-"));
+  const dbPath = join(dir, "incremental.db");
+  try {
+    const store = new SqliteTraceStore(dbPath);
+    try {
+      // First verify cache_size is bounded (-4000 = 4 MB)
+      const cacheRow = store.db.prepare(`PRAGMA cache_size`).get() as { cache_size?: number };
+      assert.equal(cacheRow.cache_size, -4000);
+
+      // Fresh DB starts with auto_vacuum != 2 (NONE) -> first compact migrates with full VACUUM
+      const execCalls: string[] = [];
+      const origExec = store.db.exec.bind(store.db);
+      store.db.exec = ((sql: string) => {
+        execCalls.push(sql);
+        return origExec(sql);
+      }) as typeof store.db.exec;
+
+      const firstRes = store.compactStorage({ prune: false, deduplicateLegacy: false, vacuum: true });
+      assert.equal(firstRes.vacuumed, true);
+      assert.ok(execCalls.some((s) => /PRAGMA\s+auto_vacuum\s*=\s*INCREMENTAL/i.test(s)));
+      assert.ok(execCalls.some((s) => /^\s*VACUUM\s*;?\s*$/i.test(s)));
+      const autoVacAfterFirst = store.db.prepare(`PRAGMA auto_vacuum`).get() as { auto_vacuum: number };
+      assert.equal(autoVacAfterFirst.auto_vacuum, 2);
+
+      // Insert & delete a small payload so freelist > 0 but well below 16 MB threshold
+      const t0 = 1_750_000_000_000;
+      store.commitFileBatch(
+        { filePath: "/tmp/inc.jsonl", agent: "pi", fileSize: 100, mtimeMs: t0, byteOffset: 100, lastSyncedAt: t0 },
+        {
+          session: { sessionId: "pi:inc", agent: "pi", filePath: "/tmp/inc.jsonl", startedAt: t0, lastActiveAt: t0 },
+          turns: [{ turnId: "pi:inc:u0", sessionId: "pi:inc", seq: 0, role: "user", timestamp: t0, textContent: "x".repeat(20_000), tokens: emptyTokenAmount() }],
+          invocations: [],
+          pendingResults: [],
+          newByteOffset: 100,
+        },
+      );
+      store.db.prepare(`DELETE FROM sessions WHERE session_id = ?`).run("pi:inc");
+
+      execCalls.length = 0;
+      const secondRes = store.compactStorage({ prune: false, deduplicateLegacy: false, vacuum: true });
+      assert.equal(secondRes.vacuumed, true);
+      assert.ok(execCalls.some((s) => /PRAGMA\s+incremental_vacuum/i.test(s)));
+      assert.ok(!execCalls.some((s) => /^\s*VACUUM\s*;?\s*$/i.test(s)));
+
+      // Verify FK cascade index on tool_invocations(turn_id) prevents full-table scan during session pruning
+      const planRows = store.db
+        .prepare(`EXPLAIN QUERY PLAN DELETE FROM tool_invocations WHERE turn_id = ?`)
+        .all("pi:inc:u0") as Array<{ detail?: string }>;
+      const details = planRows.map((r) => String(r.detail ?? "")).join(" | ");
+      assert.match(details, /USING (?:COVERING )?INDEX idx_inv_turn_id/i);
+      assert.doesNotMatch(details, /\bSCAN\s+tool_invocations\b/i);
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -719,4 +719,157 @@ describe('Phase 4: Syncer Compact Persistence, Tailer Adaptive Backoff & Broadca
       await daemon.stop();
     }
   });
+
+  it('LiveDaemon debounces lingering already-broadcast watch/alert sessions, flushes newly surfaced/escalated alerts immediately, and debounces repeated idle events', async () => {
+    vi.useFakeTimers();
+    let nowMs = 1_740_000_000_000;
+    vi.setSystemTime(nowMs);
+
+    const ipc = new RecordingIpc();
+    const daemon = new LiveDaemon({
+      ingestion: new StubIngestion(),
+      ipc,
+      diagnoser: new StubDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      runtimeStateStore: null,
+      codexAppServerBridge: null,
+      broadcastDebounceMs: 150,
+      now: () => nowMs,
+    });
+    await daemon.start();
+
+    try {
+      const updateMessages = () =>
+        ipc.messages.filter(
+          (m): m is Extract<IpcServerMessage, { type: 'session_update' }> =>
+            m.type === 'session_update',
+        );
+
+      // Helper to inject controlled alerts on the session's engine projection
+      let mockAlerts: Array<{ id: string; severity: 'watch' | 'alert'; resolved?: boolean }> = [];
+
+      daemon.handleBatch({
+        sessionId: 'sess-alert',
+        agentType: 'claude-code',
+        cwd: '/tmp/repo-alert',
+        sourcePath: '/tmp/repo-alert.jsonl',
+        reset: true,
+        warnings: [],
+        events: [
+          { id: 'al-meta', parentId: null, ts: nowMs, kind: 'session_meta', sessionId: 'sess-alert', cwd: '/tmp/repo-alert', agentType: 'claude-code' },
+          { id: 'al-p', parentId: 'al-meta', ts: nowMs + 1, kind: 'user_prompt', text: 'start' },
+          { id: 'al-s0', parentId: 'al-p', ts: nowMs + 2, kind: 'action_started', callId: 'c0', tool: 'read_file', category: 'inspect' },
+        ],
+      });
+      expect(updateMessages()).toHaveLength(1);
+      ipc.messages.length = 0;
+
+      // Wrap engine.getProjection to expose controlled alerts alongside the real projection
+      const record = [...(daemon as unknown as { records: Map<string, { sessionId: string; engine: SessionEngine }> }).records.values()].find(
+        (r) => r.sessionId === 'sess-alert',
+      )!;
+      const origGetProjection = record.engine.getProjection.bind(record.engine);
+      vi.spyOn(record.engine, 'getProjection').mockImplementation(() => {
+        const base = origGetProjection();
+        return {
+          ...base,
+          alerts: mockAlerts.map((a) => ({
+            id: a.id,
+            code: 'context_pressure' as const,
+            severity: a.severity,
+            episodeId: base.episodes[0]?.id ?? 'ep-1',
+            title: a.id,
+            detail: a.id,
+            factIds: [],
+            metricValue: 1,
+            threshold: 1,
+            detectedAt: nowMs,
+            ...(a.resolved === undefined ? {} : { resolved: a.resolved }),
+          })),
+        };
+      });
+
+      const sendToolStep = (idx: number) => {
+        nowMs += 10;
+        vi.setSystemTime(nowMs);
+        daemon.handleBatch({
+          sessionId: 'sess-alert',
+          agentType: 'claude-code',
+          cwd: '/tmp/repo-alert',
+          sourcePath: '/tmp/repo-alert.jsonl',
+          reset: false,
+          warnings: [],
+          events: [
+            { id: `al-s${idx}`, parentId: `al-s${idx - 1}`, ts: nowMs, kind: 'action_started', callId: `c${idx}`, tool: 'read_file', category: 'inspect' },
+          ],
+        });
+      };
+
+      // 1) Newly surfaced watch alert -> MUST flush immediately (0ms)
+      mockAlerts = [{ id: 'ctx-55', severity: 'watch' }];
+      sendToolStep(1);
+      expect(updateMessages()).toHaveLength(1);
+      ipc.messages.length = 0;
+
+      // 2) Lingering SAME watch alert during subsequent tool increments -> MUST debounce (150ms)!
+      sendToolStep(2);
+      sendToolStep(3);
+      expect(updateMessages()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(updateMessages()).toHaveLength(1);
+      ipc.messages.length = 0;
+
+      // 3) Severity escalation (watch -> alert) on same alert id -> MUST flush immediately (0ms)
+      mockAlerts = [{ id: 'ctx-55', severity: 'alert' }];
+      sendToolStep(4);
+      expect(updateMessages()).toHaveLength(1);
+      ipc.messages.length = 0;
+
+      // 4) Lingering escalated alert -> debounced again
+      sendToolStep(5);
+      expect(updateMessages()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(updateMessages()).toHaveLength(1);
+      ipc.messages.length = 0;
+
+      // 5) Transition into idle -> MUST flush immediately (0ms)
+      mockAlerts = [];
+      nowMs += 10;
+      vi.setSystemTime(nowMs);
+      daemon.handleBatch({
+        sessionId: 'sess-alert',
+        agentType: 'claude-code',
+        cwd: '/tmp/repo-alert',
+        sourcePath: '/tmp/repo-alert.jsonl',
+        reset: false,
+        warnings: [],
+        events: [
+          { id: 'al-idle-1', parentId: 'al-s5', ts: nowMs, kind: 'lifecycle', state: 'idle' },
+        ],
+      });
+      expect(updateMessages()).toHaveLength(1);
+      expect(updateMessages()[0]!.session.liveState).toBe('idle');
+      ipc.messages.length = 0;
+
+      // 6) Repeated idle event with no state change and no new alert -> MUST debounce!
+      nowMs += 10;
+      vi.setSystemTime(nowMs);
+      daemon.handleBatch({
+        sessionId: 'sess-alert',
+        agentType: 'claude-code',
+        cwd: '/tmp/repo-alert',
+        sourcePath: '/tmp/repo-alert.jsonl',
+        reset: false,
+        warnings: [],
+        events: [
+          { id: 'al-idle-2', parentId: 'al-idle-1', ts: nowMs, kind: 'lifecycle', state: 'idle' },
+        ],
+      });
+      expect(updateMessages()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(updateMessages()).toHaveLength(1);
+    } finally {
+      await daemon.stop();
+    }
+  });
 });

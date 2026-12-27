@@ -2074,4 +2074,269 @@ describe('LiveDaemon · V2 Evidence-Based Stall Pipeline', () => {
     expect(timedOutRec?.errorMessage).toContain('timed out');
     expect(timedOutRec?.projectName).toBe('api-server');
   });
+
+  it('records headless harness_native compaction beacons while still ignoring interactive ones', () => {
+    const { daemon, ipc } = createHarness();
+
+    // Interactive harness_native stays ignored
+    daemon.handleBeacon(
+      beacon({
+        sessionId: 'sess-interactive',
+        sessionPath: '/Users/dev/.pi/agent/sessions/--Users-dev-repo--/interactive.jsonl',
+        cwd: '/Users/dev/repo',
+        kind: 'compact_end',
+        ts: TS + 1_000,
+        compaction: {
+          triggerSource: 'harness_native',
+          outcome: 'succeeded',
+          tokensBefore: 210_000,
+          tokensAfter: 90_000,
+        },
+      }),
+    );
+    expect(ipc.messages.filter((m) => m.type === 'auto_compact_audit_snapshot')).toHaveLength(0);
+
+    // Headless harness_native (via .multica/pi-sessions/ path) IS recorded and broadcast
+    daemon.handleBeacon(
+      beacon({
+        sessionId: 'sess-headless-native',
+        sessionPath: '/Users/dev/.multica/pi-sessions/run-99/session.jsonl',
+        cwd: '/Users/dev/work/search-api',
+        kind: 'compact_end',
+        ts: TS + 5_000,
+        compaction: {
+          triggerSource: 'harness_native',
+          outcome: 'succeeded',
+          tokensBefore: 250_000,
+          tokensAfter: 80_000,
+          durationMs: 3_200,
+          thresholdTokens: 240_000,
+        },
+      }),
+    );
+
+    const broadcasts = ipc.messages.filter((m) => m.type === 'auto_compact_audit_snapshot');
+    expect(broadcasts).toHaveLength(1);
+    const last = broadcasts[0]!;
+    if (last.type !== 'auto_compact_audit_snapshot') throw new Error('unreachable');
+    expect(last.snapshot.records).toHaveLength(1);
+    const rec = last.snapshot.records[0]!;
+    expect(rec.triggerSource).toBe('harness_native');
+    expect(rec.id).toContain(':harness_native:');
+    expect(rec.outcome).toBe('succeeded');
+    expect(rec.tokensBefore).toBe(250_000);
+    expect(rec.tokensAfter).toBe(80_000);
+    expect(rec.reclaimedTokens).toBe(170_000);
+    expect(rec.durationMs).toBe(3_200);
+    expect(rec.thresholdTokens).toBe(240_000);
+    expect(rec.projectName).toBe('search-api');
+  });
+});
+
+// ============================================================================
+// IPC Slimming, Batch Workspaces Dedup, Cache Cleanup & Focus Log Quietness
+// ============================================================================
+
+describe('LiveDaemon · IPC 瘦身、缓存清理与焦点日志静默', () => {
+  it('批量 emitSessionUpdates 仅在末条附带 workspaces，且 workspaces 未变时省略', () => {
+    const harness = createHarness();
+    const { daemon, ipc } = harness;
+    const internal = daemon as unknown as {
+      records: Map<string, unknown>;
+      emitSessionUpdates: (records: readonly unknown[]) => void;
+      lastBroadcastWorkspacesJson: string | undefined;
+    };
+
+    daemon.handleBeacon(beacon({ kind: 'user_prompt_submit', sessionId: 'batch-a', cwd: '/Users/dev/proj-a', sessionPath: '/tmp/a.jsonl' }));
+    daemon.handleBeacon(beacon({ kind: 'user_prompt_submit', sessionId: 'batch-b', cwd: '/Users/dev/proj-b', sessionPath: '/tmp/b.jsonl' }));
+    const allRecords = [...internal.records.values()];
+    expect(allRecords).toHaveLength(2);
+
+    // 1) 重置去重指纹后批量发送 2 条记录：仅末条携带 workspaces
+    ipc.messages.length = 0;
+    internal.lastBroadcastWorkspacesJson = undefined;
+    internal.emitSessionUpdates(allRecords);
+    const firstBatch = ipc.messages.filter(
+      (m): m is Extract<IpcServerMessage, { type: 'session_update' }> => m.type === 'session_update',
+    );
+    expect(firstBatch).toHaveLength(2);
+    expect(firstBatch[0]!.workspaces).toBeUndefined();
+    expect(firstBatch[1]!.workspaces).toHaveLength(2);
+
+    // 2) workspaces 未变时再次批量广播：全部省略 workspaces
+    ipc.messages.length = 0;
+    internal.emitSessionUpdates(allRecords);
+    const secondBatch = ipc.messages.filter(
+      (m): m is Extract<IpcServerMessage, { type: 'session_update' }> => m.type === 'session_update',
+    );
+    expect(secondBatch).toHaveLength(2);
+    expect(secondBatch[0]!.workspaces).toBeUndefined();
+    expect(secondBatch[1]!.workspaces).toBeUndefined();
+
+    // 3) broadcastSnapshot() 重置指纹后，下一次 session_update 重新附带 workspaces
+    daemon.broadcastSnapshot();
+    ipc.messages.length = 0;
+    internal.emitSessionUpdates([allRecords[0]!]);
+    const afterSnap = ipc.messages.filter(
+      (m): m is Extract<IpcServerMessage, { type: 'session_update' }> => m.type === 'session_update',
+    );
+    expect(afterSnap).toHaveLength(1);
+    expect(afterSnap[0]!.workspaces).toHaveLength(2);
+  });
+
+  it('compactSnapshotForWire 剥离 episodes/alerts 的 factIds 并截断超长文本字段', () => {
+    const harness = createHarness();
+    const { daemon } = harness;
+    const internal = daemon as unknown as {
+      compactSnapshotForWire: (snapshot: LiveSessionSnapshot) => LiveSessionSnapshot;
+    };
+    const longPrompt = 'p'.repeat(600);
+    const longDetail = 'd'.repeat(400);
+    const longFiles = Array.from({ length: 30 }, (_, i) => `/Users/dev/repo/file-${i}.ts`);
+    const raw: LiveSessionSnapshot = {
+      sessionId: 'slim-1',
+      agentType: 'pi',
+      cwd: CWD,
+      sourcePath: SESSION_PATH,
+      projectName: 'api-server',
+      liveState: 'running_tool',
+      headline: 'running',
+      lastActivityAt: TS,
+      isActive: true,
+      projection: {
+        sessionId: 'slim-1',
+        agentType: 'pi',
+        cwd: CWD,
+        lifecycleState: 'running_tool',
+        health: 'watch',
+        currentTurnPrompt: longPrompt,
+        firstPrompt: longPrompt,
+        episodes: [
+          makeEpisode({
+            factIds: ['f1', 'f2', 'f3'],
+            touchedFiles: longFiles,
+            inspectedFiles: longFiles,
+            ruleAlerts: [makeAlert({ factIds: ['f1'], detail: longDetail })],
+          }),
+        ],
+        turns: [],
+        alerts: [makeAlert({ factIds: ['f1', 'f2'], detail: longDetail })],
+        annotations: [],
+        summary: { ...EMPTY_SUMMARY, uniqueTouchedFiles: longFiles },
+        pendingL2Triggers: [],
+      },
+    };
+    const slim = internal.compactSnapshotForWire(raw);
+    expect(slim.projection.currentTurnPrompt.length).toBeLessThanOrEqual(300);
+    expect(slim.projection.firstPrompt!.length).toBeLessThanOrEqual(300);
+    expect(slim.projection.episodes[0]!.factIds).toEqual([]);
+    expect(slim.projection.episodes[0]!.touchedFiles).toHaveLength(20);
+    expect(slim.projection.episodes[0]!.ruleAlerts[0]!.factIds).toEqual([]);
+    expect(slim.projection.episodes[0]!.ruleAlerts[0]!.detail.length).toBeLessThanOrEqual(240);
+    expect(slim.projection.alerts[0]!.factIds).toEqual([]);
+    expect(slim.projection.alerts[0]!.detail.length).toBeLessThanOrEqual(240);
+    // uniqueTouchedFiles count is read by macOS summary chips, so it must stay intact
+    expect(slim.projection.summary.uniqueTouchedFiles).toHaveLength(30);
+  });
+
+  it('removeRecord 清理关联 Map 缓存并重置 workspaces 指纹；seenProjectDirs 上限 256', () => {
+    const harness = createHarness();
+    const { daemon, ipc } = harness;
+    const internal = daemon as unknown as {
+      records: Map<string, { sessionId: string; aliases: Set<string> }>;
+      sessionTitles: Map<string, string>;
+      autoCompactReceiptsBySessionId: Map<string, unknown>;
+      recordedSubagentKills: Map<string, number>;
+      recordedKillAllByParent: Map<string, number>;
+      seenProjectDirs: Set<string>;
+      lastBroadcastWorkspacesJson: string | undefined;
+      recordSeenProjectDir: (dir: string) => void;
+      removeRecord: (record: unknown) => void;
+    };
+
+    daemon.handleBeacon(beacon({ kind: 'session_start', sessionId: 'rm-1', cwd: CWD }));
+    const record = [...internal.records.values()].find((r) => r.sessionId === 'rm-1')!;
+    record.aliases.add('rm-1-alias');
+    internal.sessionTitles.set('rm-1', 'Title');
+    internal.sessionTitles.set('rm-1-alias', 'Alias Title');
+    internal.autoCompactReceiptsBySessionId.set('rm-1', { id: 'rcpt' });
+    internal.recordedSubagentKills.set('rm-1', TS);
+    internal.recordedKillAllByParent.set('rm-1', TS);
+    internal.lastBroadcastWorkspacesJson = '[{"id":"ws"}]';
+
+    ipc.messages.length = 0;
+    internal.removeRecord(record);
+
+    expect(internal.sessionTitles.has('rm-1')).toBe(false);
+    expect(internal.sessionTitles.has('rm-1-alias')).toBe(false);
+    expect(internal.autoCompactReceiptsBySessionId.has('rm-1')).toBe(false);
+    expect(internal.recordedSubagentKills.has('rm-1')).toBe(false);
+    expect(internal.recordedKillAllByParent.has('rm-1')).toBe(false);
+    expect(internal.lastBroadcastWorkspacesJson).toBeUndefined();
+    const removed = ipc.messages.find((m) => m.type === 'session_removed');
+    expect(removed?.type === 'session_removed' ? removed.workspaces : undefined).toBeDefined();
+
+    for (let i = 0; i < 300; i += 1) {
+      internal.recordSeenProjectDir(`/Users/dev/project-${i}`);
+    }
+    expect(internal.seenProjectDirs.size).toBe(256);
+    expect(internal.seenProjectDirs.has('/Users/dev/project-0')).toBe(false);
+    expect(internal.seenProjectDirs.has('/Users/dev/project-299')).toBe(true);
+  });
+
+  it('前台仅切换 frontmostBundleId 时不刷屏日志，presence/mode 变化或开启 VIGIL_DEBUG_FOCUS 才记录', async () => {
+    const harness = createHarness();
+    const { daemon, ipc, logs } = harness;
+    const prevDebug = process.env['VIGIL_DEBUG_FOCUS'];
+    delete process.env['VIGIL_DEBUG_FOCUS'];
+    try {
+      await daemon.start();
+      const handler = ipc.handlers!.onClientFocusState!;
+      logs.length = 0;
+
+      // 首次上报（prev === undefined）记录一次
+      handler({
+        frontmostBundleId: 'com.google.Chrome',
+        deferralMode: 'always_prompt',
+        presenceState: 'active',
+        updatedAt: TS,
+      });
+      expect(logs.filter((l) => l.includes('前台焦点状态更新：'))).toHaveLength(1);
+
+      // 仅切换 App（Cmd-Tab）：不写日志
+      handler({
+        frontmostBundleId: 'com.google.Antigravity',
+        deferralMode: 'always_prompt',
+        presenceState: 'active',
+        updatedAt: TS + 1_000,
+      });
+      expect(logs.filter((l) => l.includes('前台焦点状态更新：'))).toHaveLength(1);
+
+      // presenceState 变化：写日志
+      handler({
+        frontmostBundleId: 'com.google.Antigravity',
+        deferralMode: 'always_prompt',
+        presenceState: 'idle',
+        updatedAt: TS + 2_000,
+      });
+      expect(logs.filter((l) => l.includes('前台焦点状态更新：'))).toHaveLength(2);
+
+      // 开启 VIGIL_DEBUG_FOCUS=1 后仅切换 App 也会记录
+      process.env['VIGIL_DEBUG_FOCUS'] = '1';
+      handler({
+        frontmostBundleId: 'com.google.Chrome',
+        deferralMode: 'always_prompt',
+        presenceState: 'idle',
+        updatedAt: TS + 3_000,
+      });
+      expect(logs.filter((l) => l.includes('前台焦点状态更新：'))).toHaveLength(3);
+    } finally {
+      if (prevDebug === undefined) {
+        delete process.env['VIGIL_DEBUG_FOCUS'];
+      } else {
+        process.env['VIGIL_DEBUG_FOCUS'] = prevDebug;
+      }
+      await daemon.stop();
+    }
+  });
 });

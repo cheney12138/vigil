@@ -49,7 +49,9 @@ const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_MAX_ACTIVE_CONVERSATIONS = 28;
 const MAX_GIT_ROOT_CACHE_SIZE = 512;
 const STALE_RUNNING_TRANSCRIPT_MS = 45 * 60 * 1000;
-const MAX_FULL_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+const DEFAULT_MAX_FULL_TRANSCRIPT_BYTES = 4 * 1024 * 1024;
+const DEFAULT_TAIL_WINDOW_BYTES = 2 * 1024 * 1024;
+const TAIL_BOUNDARY_SCAN_CHUNK_BYTES = 64 * 1024;
 const TRANSCRIPT_SEGMENTS: readonly string[] = ['.system_generated', 'logs', 'transcript.jsonl'];
 const FULL_TRANSCRIPT_FILENAME = 'transcript_full.jsonl';
 const TRUNCATED_FIELDS_MARKER = '"truncated_fields"';
@@ -80,6 +82,10 @@ export interface AntigravityLiveTailerOptions {
   readonly activeWindowMs?: number;
   /** 同时跟踪的活跃会话上限，默认 28。 */
   readonly maxActiveConversations?: number;
+  /** 首次全量重放与 `transcript_full.jsonl` 补读的大小阈值（字节），默认 4 MB。 */
+  readonly maxFullTranscriptBytes?: number;
+  /** 超出阈值时从文件末尾回放的窗口大小（字节），默认 2 MB。 */
+  readonly tailWindowBytes?: number;
   readonly classifyAction?: (tool: string, args?: Record<string, unknown>) => ActionCategory;
   readonly normalizeErrorFingerprint?: (text: string) => string;
   readonly readConversations?: (
@@ -166,9 +172,50 @@ function extractTruncatedToolCallCandidate(
   };
 }
 
+async function resolveTailStartOffset(
+  filePath: string,
+  fileSize: number,
+  maxFullTranscriptBytes: number,
+  tailWindowBytes: number,
+): Promise<number> {
+  if (fileSize <= maxFullTranscriptBytes) {
+    return 0;
+  }
+  const effectiveWindow = Math.min(tailWindowBytes, maxFullTranscriptBytes);
+  const rawStart = Math.max(0, fileSize - effectiveWindow);
+  if (rawStart === 0) {
+    return 0;
+  }
+
+  let handle;
+  try {
+    handle = await open(filePath, 'r');
+    const chunk = Buffer.allocUnsafe(TAIL_BOUNDARY_SCAN_CHUNK_BYTES);
+    let pos = rawStart;
+    while (pos < fileSize) {
+      const toRead = Math.min(chunk.length, fileSize - pos);
+      const { bytesRead } = await handle.read(chunk, 0, toRead, pos);
+      if (bytesRead <= 0) {
+        break;
+      }
+      const nlIdx = chunk.subarray(0, bytesRead).indexOf(NEWLINE);
+      if (nlIdx >= 0) {
+        return pos + nlIdx + 1;
+      }
+      pos += bytesRead;
+    }
+    return rawStart;
+  } catch {
+    return 0;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
 async function fetchHydratedLinesByLineNumber(
   transcriptPath: string,
   candidates: readonly TruncatedLineCandidate[],
+  maxFullTranscriptBytes = DEFAULT_MAX_FULL_TRANSCRIPT_BYTES,
 ): Promise<Map<number, string>> {
   const result = new Map<number, string>();
   if (candidates.length === 0) return result;
@@ -208,7 +255,7 @@ async function fetchHydratedLinesByLineNumber(
       return undefined;
     },
     maxMatches,
-    MAX_FULL_TRANSCRIPT_BYTES,
+    maxFullTranscriptBytes,
   );
 
   for (const candidate of candidates) {
@@ -311,6 +358,8 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
   private readonly idleBackoffStartMs: number;
   private readonly activeWindowMs: number;
   private readonly maxActiveConversations: number;
+  private readonly maxFullTranscriptBytes: number;
+  private readonly tailWindowBytes: number;
   private readonly parserOptions: AntigravityParserOptions;
   private readonly readConversations: (
     options?: AntigravityDbReaderOptions,
@@ -355,6 +404,18 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       options?.maxActiveConversations !== undefined && options.maxActiveConversations > 0
         ? Math.floor(options.maxActiveConversations)
         : DEFAULT_MAX_ACTIVE_CONVERSATIONS;
+    this.maxFullTranscriptBytes =
+      options?.maxFullTranscriptBytes !== undefined &&
+      Number.isFinite(options.maxFullTranscriptBytes) &&
+      options.maxFullTranscriptBytes > 0
+        ? Math.floor(options.maxFullTranscriptBytes)
+        : DEFAULT_MAX_FULL_TRANSCRIPT_BYTES;
+    this.tailWindowBytes =
+      options?.tailWindowBytes !== undefined &&
+      Number.isFinite(options.tailWindowBytes) &&
+      options.tailWindowBytes > 0
+        ? Math.floor(options.tailWindowBytes)
+        : DEFAULT_TAIL_WINDOW_BYTES;
     this.usesDefaultDbReader = options?.readConversations === undefined;
     this.readConversations = options?.readConversations ?? readAntigravityConversations;
     this.now = options?.now ?? (() => Date.now());
@@ -526,7 +587,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
 
     const consumedEnd = cursor.byteOffset + cursor.remainder.length;
     if (!cursor.ready || info.size < consumedEnd) {
-      const replayed = await this.replayFull(cursor, effectiveParentId);
+      const replayed = await this.replayFull(cursor, effectiveParentId, info.size);
       if (replayed === undefined) return;
       events.push(...replayed.events);
       warnings.push(...replayed.warnings);
@@ -558,6 +619,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       cursor.parser.isKeepaliveRecent(now);
     const staleRunningTranscript =
       target.isRunning === true &&
+      cursor.parser.pendingToolCount === 0 &&
       Number.isFinite(info.mtimeMs) &&
       now - info.mtimeMs > STALE_RUNNING_TRANSCRIPT_MS;
     const effectiveRunning =
@@ -955,6 +1017,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
   private async replayFull(
     cursor: ConversationCursor,
     effectiveParentId?: string,
+    knownFileSize?: number,
   ): Promise<{ events: FactEvent[]; warnings: string[] } | undefined> {
     const replayParser = cursor.ready
       ? createParserForCursor(
@@ -972,6 +1035,22 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     let batchChars = 0;
     let lineCount = 0;
 
+    let fileSize = knownFileSize;
+    if (fileSize === undefined) {
+      try {
+        fileSize = (await stat(cursor.transcriptPath)).size;
+      } catch {
+        this.tracked.delete(cursor.conversationId);
+        return undefined;
+      }
+    }
+    const startOffset = await resolveTailStartOffset(
+      cursor.transcriptPath,
+      fileSize,
+      this.maxFullTranscriptBytes,
+      this.tailWindowBytes,
+    );
+
     const flushBatch = (targetParser: AntigravityTranscriptParser): void => {
       if (batchLines.length === 0) return;
       const parsed = targetParser.feed(batchLines.join('\n'));
@@ -983,29 +1062,33 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
 
     let readResult;
     try {
-      readResult = await readFileLinesChunked(cursor.transcriptPath, (line) => {
-        lineCount += 1;
-        const candidate = extractTruncatedToolCallCandidate(line, lineCount - 1, lineCount);
-        if (candidate !== undefined) {
-          if (truncatedCandidates.length === 0) {
-            // 发现截断工具调用：放弃半途直喂结果，扫描全部候选行后从 transcript_full.jsonl 流式补齐。
-            batchLines = [];
-            batchChars = 0;
-            events.length = 0;
-            warnings.length = 0;
+      readResult = await readFileLinesChunked(
+        cursor.transcriptPath,
+        (line) => {
+          lineCount += 1;
+          const candidate = extractTruncatedToolCallCandidate(line, lineCount - 1, lineCount);
+          if (candidate !== undefined && (startOffset === 0 || candidate.stepIndex !== undefined)) {
+            if (truncatedCandidates.length === 0) {
+              // 发现截断工具调用：放弃半途直喂结果，扫描全部候选行后从 transcript_full.jsonl 流式补齐。
+              batchLines = [];
+              batchChars = 0;
+              events.length = 0;
+              warnings.length = 0;
+            }
+            truncatedCandidates.push(candidate);
+            return;
           }
-          truncatedCandidates.push(candidate);
-          return;
-        }
-        if (truncatedCandidates.length > 0) {
-          return;
-        }
-        batchLines.push(line);
-        batchChars += line.length;
-        if (batchChars >= 128 * 1024) {
-          flushBatch(replayParser);
-        }
-      });
+          if (truncatedCandidates.length > 0) {
+            return;
+          }
+          batchLines.push(line);
+          batchChars += line.length;
+          if (batchChars >= 128 * 1024) {
+            flushBatch(replayParser);
+          }
+        },
+        startOffset > 0 ? { startOffset } : undefined,
+      );
     } catch {
       this.tracked.delete(cursor.conversationId);
       return undefined;
@@ -1020,7 +1103,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
       cursor.lastLifecycleState = undefined;
     }
 
-    if (readResult.nextOffset === 0) {
+    if (readResult.bytesRead === 0) {
       if (wasReady) {
         cursor.parser = replayParser;
       }
@@ -1038,6 +1121,7 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     const hydratedByLineNumber = await fetchHydratedLinesByLineNumber(
       cursor.transcriptPath,
       truncatedCandidates,
+      this.maxFullTranscriptBytes,
     );
     const hydratedParser = createParserForCursor(
       cursor.conversationId,
@@ -1051,15 +1135,19 @@ export class AntigravityLiveTailer implements LiveIngestionPort {
     batchChars = 0;
     let pass2LineNo = 0;
     try {
-      await readFileLinesChunked(cursor.transcriptPath, (line) => {
-        pass2LineNo += 1;
-        const effectiveLine = hydratedByLineNumber.get(pass2LineNo) ?? line;
-        batchLines.push(effectiveLine);
-        batchChars += effectiveLine.length;
-        if (batchChars >= 128 * 1024) {
-          flushBatch(hydratedParser);
-        }
-      });
+      await readFileLinesChunked(
+        cursor.transcriptPath,
+        (line) => {
+          pass2LineNo += 1;
+          const effectiveLine = hydratedByLineNumber.get(pass2LineNo) ?? line;
+          batchLines.push(effectiveLine);
+          batchChars += effectiveLine.length;
+          if (batchChars >= 128 * 1024) {
+            flushBatch(hydratedParser);
+          }
+        },
+        startOffset > 0 ? { startOffset } : undefined,
+      );
     } catch {
       this.tracked.delete(cursor.conversationId);
       return undefined;

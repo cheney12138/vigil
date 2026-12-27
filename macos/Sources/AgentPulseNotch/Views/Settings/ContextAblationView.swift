@@ -14,6 +14,7 @@ enum ContextAblationFilter: String, CaseIterable, Identifiable, Hashable {
     case all
     case zombie
     case mechanical
+    case deadRef
     case archived
 
     var id: String { rawValue }
@@ -23,6 +24,7 @@ enum ContextAblationFilter: String, CaseIterable, Identifiable, Hashable {
         case .all: return "全部"
         case .zombie: return "长期未用"
         case .mechanical: return "可转为拦截规则"
+        case .deadRef: return "失效引用"
         case .archived: return "已归档"
         }
     }
@@ -49,6 +51,7 @@ struct ContextAblationView: View {
     @State private var hasCompletedProgressiveMount: Bool = false
     @State private var expandedCandidateItemIds: Set<String> = []
     @State private var expandedCoveredCandidateItemIds: Set<String> = []
+    @State private var expandedDeadRefItemIds: Set<String> = []
     @State private var didCopyAblationPrompt: Bool = false
     @State private var copiedCandidateId: String? = nil
     @State private var copiedDocItemId: String? = nil
@@ -435,6 +438,7 @@ struct ContextAblationView: View {
         item.verdict == .zombieUnused
             || item.verdict == .mechanicalCandidate
             || !item.mechanicalCandidates.isEmpty
+            || !(item.deadReferences ?? []).isEmpty
     }
 
     @ViewBuilder
@@ -589,6 +593,14 @@ struct ContextAblationView: View {
                             .fixedSize(horizontal: true, vertical: false)
                         }
 
+                        if let deadRefs = item.deadReferences, !deadRefs.isEmpty {
+                            neutralTag(
+                                "失效引用 \(deadRefs.count)",
+                                textColor: PulsePalette.amber.opacity(0.92),
+                                fillColor: PulsePalette.amber.opacity(0.14)
+                            )
+                        }
+
                         if let verdictMeta {
                             Text(verdictMeta.title)
                                 .font(.system(size: 11, weight: .medium))
@@ -610,6 +622,9 @@ struct ContextAblationView: View {
                         if hasTrailingActionButton && !item.mechanicalCandidates.isEmpty {
                             Spacer(minLength: 4)
                             candidateToggleButton(for: item, isExpanded: isCandidatesExpanded)
+                        } else if let deadRefs = item.deadReferences, !deadRefs.isEmpty {
+                            Spacer(minLength: 4)
+                            deadRefToggleButton(for: item, count: deadRefs.count)
                         }
                     }
                 }
@@ -646,6 +661,12 @@ struct ContextAblationView: View {
 
             if isCandidatesExpanded && !item.mechanicalCandidates.isEmpty {
                 mechanicalCandidatesDrawer(for: item, globalPrompt: globalPrompt)
+            }
+
+            if expandedDeadRefItemIds.contains(item.id),
+               let deadRefs = item.deadReferences,
+               !deadRefs.isEmpty {
+                deadReferencesDrawer(for: item, deadRefs: deadRefs)
             }
         }
         .padding(.horizontal, 16)
@@ -703,6 +724,96 @@ struct ContextAblationView: View {
         .focusEffectDisabled()
         .disabled(disabled)
         .opacity(dimmed ? 0.50 : 1.0)
+    }
+
+    private func deadRefToggleButton(for item: ContextAssetAuditItem, count: Int) -> some View {
+        let isExpanded = expandedDeadRefItemIds.contains(item.id)
+        return Button {
+            if isExpanded {
+                expandedDeadRefItemIds.remove(item.id)
+            } else {
+                expandedDeadRefItemIds.insert(item.id)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(isExpanded ? "收起失效引用" : "查看 \(count) 处失效引用")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(PulsePalette.amber.opacity(0.92))
+        }
+        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+        .fixedSize(horizontal: true, vertical: false)
+        .focusable(false)
+        .focusEffectDisabled()
+    }
+
+    private func deadReferencesDrawer(
+        for item: ContextAssetAuditItem,
+        deadRefs: [DeadContextReference]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(deadRefs.enumerated()), id: \.element.id) { index, ref in
+                if index > 0 {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.05))
+                        .frame(height: 1)
+                }
+                HStack(alignment: .center, spacing: 8) {
+                    Text("L\(ref.line)")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(PulsePalette.amber.opacity(0.92))
+                        .frame(minWidth: 32, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(ref.rawText)
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.88))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(ref.reason)
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(Color.white.opacity(0.54))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if !item.path.isEmpty {
+                        Button {
+                            let url = URL(fileURLWithPath: item.path)
+                            _ = FileEditorLauncher.openFile(url, line: ref.line)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("定位")
+                                Image(systemName: "arrow.up.forward")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(PulsePalette.sky)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(PulsePalette.sky.opacity(0.10))
+                            )
+                        }
+                        .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
     }
 
     private func candidateToggleButton(for item: ContextAssetAuditItem, isExpanded: Bool) -> some View {
@@ -1151,32 +1262,26 @@ struct ContextAblationView: View {
                     }
                 }
             } else {
-                Button {
-                    copyCandidatePromptToPasteboard(
-                        Self.candidateMigrationPrompt(for: candidate, item: item),
-                        candidateId: candidate.id
-                    )
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: isCandidateCopied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .medium))
-                        Text(isCandidateCopied ? "已复制" : "复制改造指令")
-                            .lineLimit(1)
+                VStack(alignment: .trailing, spacing: 6) {
+                    candidatePrimaryLinkButton(
+                        title: "转为拦截规则",
+                        help: "打开规则表单并预填草稿，保存后成为永久拦截规则"
+                    ) {
+                        let draft = Self.buildCodeRuleDraft(for: candidate, item: item)
+                        navigation?.openCodeRuleDraft(draft)
                     }
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(PulsePalette.sky)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(PulsePalette.sky.opacity(0.10))
-                    )
+
+                    candidateCopySecondaryButton(
+                        title: isCandidateCopied ? "已复制" : "复制改造指令",
+                        isCopied: isCandidateCopied,
+                        help: "复制给项目 AI，将该条要求改写为项目代码检查或测试脚本并精简文档"
+                    ) {
+                        copyCandidatePromptToPasteboard(
+                            Self.candidateMigrationPrompt(for: candidate, item: item),
+                            candidateId: candidate.id
+                        )
+                    }
                 }
-                .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
-                .fixedSize(horizontal: true, vertical: false)
-                .focusable(false)
-                .focusEffectDisabled()
-                .help("复制给项目 AI，将该条要求改写为项目代码检查或测试脚本并精简文档")
             }
         }
     }
@@ -1438,15 +1543,49 @@ struct ContextAblationView: View {
         )
     }
 
-    private var emptyFilteredCard: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "tray")
-                .font(VigilSettingsTypography.rowTitle)
-                .foregroundStyle(Color.white.opacity(0.46))
+    struct EmptyFilteredCopy: Equatable {
+        let icon: String
+        let title: String
+        let subtitle: String?
+    }
 
-            Text("当前筛选「\(activeFilter.title)」下暂无配置文件")
-                .font(VigilSettingsTypography.body)
-                .foregroundStyle(Color.white.opacity(0.62))
+    static var visibleFilterOptions: [ContextAblationFilter] {
+        ContextAblationFilter.allCases
+    }
+
+    static func emptyFilteredCopy(for filter: ContextAblationFilter) -> EmptyFilteredCopy {
+        if filter == .deadRef {
+            return EmptyFilteredCopy(
+                icon: "checkmark.circle",
+                title: "未发现失效的路径或脚本引用",
+                subtitle: "当前规则与 Skill 中的路径和命令引用均有效"
+            )
+        }
+        return EmptyFilteredCopy(
+            icon: "tray",
+            title: "当前筛选「\(filter.title)」下暂无配置文件",
+            subtitle: nil
+        )
+    }
+
+    private var emptyFilteredCard: some View {
+        let copy = Self.emptyFilteredCopy(for: activeFilter)
+        return HStack(spacing: 10) {
+            Image(systemName: copy.icon)
+                .font(VigilSettingsTypography.rowTitle)
+                .foregroundStyle(Color.white.opacity(activeFilter == .deadRef ? 0.56 : 0.46))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(copy.title)
+                    .font(VigilSettingsTypography.body)
+                    .foregroundStyle(Color.white.opacity(activeFilter == .deadRef ? 0.78 : 0.62))
+
+                if let subtitle = copy.subtitle {
+                    Text(subtitle)
+                        .font(VigilSettingsTypography.caption)
+                        .foregroundStyle(Color.white.opacity(0.48))
+                }
+            }
 
             Spacer(minLength: 0)
 
@@ -1644,6 +1783,8 @@ struct ContextAblationView: View {
             return items.filter { $0.verdict == .zombieUnused }
         case .mechanical:
             return items.filter { $0.verdict == .mechanicalCandidate || !$0.mechanicalCandidates.isEmpty }
+        case .deadRef:
+            return items.filter { $0.verdict != .archived && !($0.deadReferences ?? []).isEmpty }
         case .archived:
             return items.filter { $0.verdict == .archived }
         }
@@ -1652,6 +1793,7 @@ struct ContextAblationView: View {
     static func computeFilterCounts(in items: [ContextAssetAuditItem]) -> [ContextAblationFilter: Int] {
         var zombie = 0
         var mechanical = 0
+        var deadRef = 0
         var archived = 0
 
         for item in items {
@@ -1666,12 +1808,16 @@ struct ContextAblationView: View {
             if item.verdict == .mechanicalCandidate || !item.mechanicalCandidates.isEmpty {
                 mechanical += 1
             }
+            if item.verdict != .archived && !(item.deadReferences ?? []).isEmpty {
+                deadRef += 1
+            }
         }
 
         return [
             .all: items.count,
             .zombie: zombie,
             .mechanical: mechanical,
+            .deadRef: deadRef,
             .archived: archived,
         ]
     }
@@ -2857,7 +3003,7 @@ private struct ContextAblationToolbar: View {
         HStack(alignment: .center, spacing: 10) {
             if !hideCategoryPills {
                 HStack(spacing: 2) {
-                    ForEach(ContextAblationFilter.allCases) { option in
+                    ForEach(ContextAblationView.visibleFilterOptions) { option in
                         let count = counts[option] ?? 0
                         let isSelected = selectedFilter == option
                         let isHovered = hoveredFilter == option

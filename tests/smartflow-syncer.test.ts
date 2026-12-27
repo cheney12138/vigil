@@ -299,4 +299,60 @@ describe('SmartFlowBackgroundSyncer', () => {
       await daemon.stop();
     }
   });
+
+  it('defaults compact timeout to 180s and applies failure backoff cooldown to automatic compact only', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-27T05:00:00.000Z'));
+      const compactTimeouts: number[] = [];
+      let failCompact = true;
+      const errors: string[] = [];
+
+      const syncer = new SmartFlowBackgroundSyncer({
+        compactIntervalMs: 1_000,
+        compactFailureCooldownMs: 60_000,
+        startupCompactDelayMs: 100,
+        onError: (detail) => errors.push(detail),
+        runner: async (args, timeoutMs) => {
+          if (args[0] === 'compact') {
+            compactTimeouts.push(timeoutMs);
+            if (failCompact) {
+              throw new Error('simulated compact timeout');
+            }
+            return JSON.stringify({ vacuumed: true });
+          }
+          return JSON.stringify({
+            totals: { syncedFiles: 0, newTurns: 0, newInvocations: 0 },
+            byAgent: [],
+          });
+        },
+      });
+
+      // 1) Manual runCompactNow uses 180_000ms default timeout and records failure timestamp
+      expect(await syncer.runCompactNow()).toBe(false);
+      expect(compactTimeouts).toEqual([180_000]);
+      expect(errors).toEqual(['smartflow compact error: simulated compact timeout']);
+
+      // 2) Advance past compactIntervalMs (still inside 60s failure cooldown):
+      //    post-sync automatic compact AND startup compact check MUST skip
+      await vi.advanceTimersByTimeAsync(5_000);
+      await syncer.runOnce();
+      syncer.scheduleStartupCompactCheck();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(compactTimeouts).toHaveLength(1);
+
+      // 3) Explicit manual runCompactNow STILL runs immediately even during cooldown
+      expect(await syncer.runCompactNow()).toBe(false);
+      expect(compactTimeouts).toHaveLength(2);
+
+      // 4) After failure cooldown elapses, automatic compact runs again and clears cooldown on success
+      failCompact = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      await syncer.runOnce();
+      expect(compactTimeouts).toHaveLength(3);
+      expect(compactTimeouts[2]).toBe(180_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

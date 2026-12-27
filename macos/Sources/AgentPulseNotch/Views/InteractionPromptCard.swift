@@ -156,24 +156,279 @@ struct InteractionPromptCard: View {
             && reversibility != .irreversibleExternal
     }
 
-    /// 过滤与主标题重复的内部预设规则说明（如 `【全局门禁 · vigil-preset-confirm-git-push】...`），避免短时拦截卡噪音过多。
+    /// 规则拦截来源分类（用于审批卡片徽标、精准跳转与一键免审 eligibility）。
+    enum ApprovalRuleProvenance: Equatable, Sendable {
+        case autoGuardDangerousCommand
+        case autoGuardGitPushRelease
+        case autoGuardHeadlessGit
+        case autoGuardSecret
+        case autoGuardImmune
+        case skillGate
+        case customRuleGlobal(ruleId: String?)
+        case customRulePrivateProject(ruleId: String?)
+        case repoRule(ruleId: String?)
+        case unknownVigilRule
+    }
+
+    enum ApprovalRulesNavigationTarget: Equatable, Sendable {
+        case autoGuard(anchorId: String)
+        case customRule(ruleId: String?)
+        case customRulesTab
+    }
+
+    nonisolated static func resolveRuleProvenance(
+        request: InteractionRequest,
+        persistedRules: [PersistedCommandGuardSummary]
+    ) -> ApprovalRuleProvenance {
+        let trimmedLabel = request.policyRuleLabel?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyLabel = (trimmedLabel?.isEmpty == false) ? trimmedLabel : nil
+        let trimmedReason = request.reason?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // 1. 优先信任后端明确下发的 policyRuleSource + policyRuleOriginScope
+        if let source = request.policyRuleSource {
+            switch source {
+            case .dangerousCommand:
+                return .autoGuardDangerousCommand
+            case .gitPushRelease:
+                return .autoGuardGitPushRelease
+            case .headlessGit:
+                return .autoGuardHeadlessGit
+            case .securityGuard:
+                return .autoGuardSecret
+            case .immuneGuard:
+                return .autoGuardImmune
+            case .skillGate:
+                return .skillGate
+            case .commandGuard:
+                if let originScope = request.policyRuleOriginScope {
+                    switch originScope {
+                    case .global:
+                        return .customRuleGlobal(ruleId: nonEmptyLabel)
+                    case .privateProject:
+                        return .customRulePrivateProject(ruleId: nonEmptyLabel)
+                    case .repo:
+                        return .repoRule(ruleId: nonEmptyLabel)
+                    }
+                }
+                if let label = nonEmptyLabel,
+                   let matched = persistedRules.first(where: { $0.id == label }) {
+                    switch matched.scope {
+                    case .global: return .customRuleGlobal(ruleId: label)
+                    case .privateProject: return .customRulePrivateProject(ruleId: label)
+                    case .repo: return .repoRule(ruleId: label)
+                    }
+                }
+                if trimmedReason.hasPrefix("【全局安全确认】") {
+                    return .customRuleGlobal(ruleId: nonEmptyLabel)
+                }
+                if trimmedReason.hasPrefix("【项目安全确认】") {
+                    return .customRulePrivateProject(ruleId: nonEmptyLabel)
+                }
+                if trimmedReason.hasPrefix("【仓库安全确认】") {
+                    return .repoRule(ruleId: nonEmptyLabel)
+                }
+                return .customRuleGlobal(ruleId: nonEmptyLabel)
+            }
+        }
+
+        // 2. 兼容旧版 daemon（未下发 policyRuleSource）
+        if let label = nonEmptyLabel {
+            if label == "内置高危命令门禁" || label == "高危命令安全确认" {
+                return .autoGuardDangerousCommand
+            }
+            if label == "内置推送与发版门禁" {
+                return .autoGuardGitPushRelease
+            }
+            if label == "无窗防乱推护栏" {
+                return .autoGuardHeadlessGit
+            }
+            if label.hasPrefix("secret_") {
+                return .autoGuardSecret
+            }
+            if label.hasPrefix("shadow_") || label == "immune_guard" {
+                return .autoGuardImmune
+            }
+            if let matched = persistedRules.first(where: { $0.id == label }) {
+                switch matched.scope {
+                case .global: return .customRuleGlobal(ruleId: label)
+                case .privateProject: return .customRulePrivateProject(ruleId: label)
+                case .repo: return .repoRule(ruleId: label)
+                }
+            }
+        }
+
+        if trimmedReason.contains("无窗") || trimmedReason.contains("防乱推") {
+            return .autoGuardHeadlessGit
+        }
+        if trimmedReason.hasPrefix("【全局安全确认】") {
+            return .customRuleGlobal(ruleId: nonEmptyLabel)
+        }
+        if trimmedReason.hasPrefix("【项目安全确认】") {
+            return .customRulePrivateProject(ruleId: nonEmptyLabel)
+        }
+        if trimmedReason.hasPrefix("【仓库安全确认】") {
+            return .repoRule(ruleId: nonEmptyLabel)
+        }
+        if trimmedReason.contains("内置高危命令门禁") || trimmedReason.contains("高危命令安全确认") {
+            return .autoGuardDangerousCommand
+        }
+
+        return .unknownVigilRule
+    }
+
+    nonisolated static func provenanceBadgeTitle(for provenance: ApprovalRuleProvenance) -> String {
+        switch provenance {
+        case .autoGuardDangerousCommand: return "自动护栏 · 高危命令"
+        case .autoGuardGitPushRelease: return "自动护栏 · 推送与发版"
+        case .autoGuardHeadlessGit: return "自动护栏 · 后台防乱推"
+        case .autoGuardSecret: return "自动护栏 · 凭据保护"
+        case .autoGuardImmune: return "自动护栏 · 免疫护栏"
+        case .skillGate: return "自动护栏 · 交付门禁"
+        case .customRuleGlobal: return "自定义规则 · 全局"
+        case .customRulePrivateProject: return "自定义规则 · 项目"
+        case .repoRule: return "仓库规则"
+        case .unknownVigilRule: return "安全拦截"
+        }
+    }
+
+    nonisolated static func provenanceHelpText(for provenance: ApprovalRuleProvenance) -> String {
+        switch provenance {
+        case .autoGuardDangerousCommand:
+            return "来源：自动护栏 → 高危系统与破坏性 Git 确认"
+        case .autoGuardGitPushRelease:
+            return "来源：自动护栏 → 远端推送、合入主干与发版确认"
+        case .autoGuardHeadlessGit:
+            return "来源：自动护栏 → 后台任务禁止自动 commit / push"
+        case .autoGuardSecret:
+            return "来源：自动护栏 → 硬编码密钥与凭据外发拦截"
+        case .autoGuardImmune:
+            return "来源：自动护栏 → 免疫防空转 / 交付防作弊护栏"
+        case .skillGate:
+            return "来源：自动护栏 → 交付门禁检查"
+        case let .customRuleGlobal(ruleId):
+            if let ruleId, !ruleId.isEmpty {
+                return "来源：全局自定义命令规则（ID：\(ruleId)）"
+            }
+            return "来源：全局自定义命令规则"
+        case let .customRulePrivateProject(ruleId):
+            if let ruleId, !ruleId.isEmpty {
+                return "来源：项目级自定义命令规则（ID：\(ruleId)）"
+            }
+            return "来源：项目级自定义命令规则"
+        case let .repoRule(ruleId):
+            if let ruleId, !ruleId.isEmpty {
+                return "来源：项目仓库 .agentpulse/rules.json（ID：\(ruleId)）"
+            }
+            return "来源：项目仓库 .agentpulse/rules.json"
+        case .unknownVigilRule:
+            return "来源：Vigil 安全策略拦截"
+        }
+    }
+
+    nonisolated static func rulesNavigationTarget(
+        for provenance: ApprovalRuleProvenance
+    ) -> ApprovalRulesNavigationTarget {
+        switch provenance {
+        case .autoGuardDangerousCommand:
+            return .autoGuard(anchorId: SettingsNavigationModel.autoGuardDangerousCommandAnchorId)
+        case .autoGuardGitPushRelease:
+            return .autoGuard(anchorId: SettingsNavigationModel.autoGuardGitPushReleaseAnchorId)
+        case .autoGuardHeadlessGit:
+            return .autoGuard(anchorId: SettingsNavigationModel.autoGuardHeadlessGitAnchorId)
+        case .autoGuardSecret:
+            return .autoGuard(anchorId: SettingsNavigationModel.autoGuardSecretAnchorId)
+        case .autoGuardImmune:
+            return .autoGuard(anchorId: SettingsNavigationModel.autoGuardImmuneAnchorId)
+        case .skillGate:
+            return .customRulesTab
+        case let .customRuleGlobal(ruleId),
+             let .customRulePrivateProject(ruleId),
+             let .repoRule(ruleId):
+            return .customRule(ruleId: ruleId)
+        case .unknownVigilRule:
+            return .customRulesTab
+        }
+    }
+
+    nonisolated static func canExcludeCurrentProjectForRule(
+        origin: ApprovalOrigin,
+        provenance: ApprovalRuleProvenance,
+        cwd: String,
+        persistedRules: [PersistedCommandGuardSummary],
+        isQuestionMode: Bool,
+        isAxDrivenTransport: Bool,
+        isOpenHostOnlyMode: Bool
+    ) -> Bool {
+        guard !isQuestionMode,
+              !isAxDrivenTransport,
+              !isOpenHostOnlyMode,
+              origin == .vigilPolicyHook,
+              !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        switch provenance {
+        case .autoGuardDangerousCommand,
+             .autoGuardGitPushRelease:
+            return true
+        case let .customRuleGlobal(ruleId):
+            guard let ruleId, !ruleId.isEmpty,
+                  let matched = persistedRules.first(where: { $0.id == ruleId }) else {
+                return false
+            }
+            return matched.scope == .global
+                && matched.action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "confirm"
+        case .autoGuardHeadlessGit,
+             .autoGuardSecret,
+             .autoGuardImmune,
+             .skillGate,
+             .customRulePrivateProject,
+             .repoRule,
+             .unknownVigilRule:
+            return false
+        }
+    }
+
+    /// 过滤纯噪音状态词与与主标题完全重复的说明，保留具有解释价值的规则原因。
     nonisolated static func shouldDisplaySupplementaryReason(_ reason: String, headline: String?) -> Bool {
         let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeHeadline = headline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !trimmed.isEmpty, trimmed != activeHeadline else { return false }
-        let redundantSnippets = [
+        let pureNoiseExact: Set<String> = [
+            "内置高危命令门禁",
+            "高危命令安全确认",
+        ]
+        if pureNoiseExact.contains(trimmed) {
+            return false
+        }
+        let pureNoiseSubstrings = [
             "Vigil 高危拦截",
             "非宿主原生弹窗",
             "非 Pi 原生弹窗",
-            "内置高危命令门禁",
             "策略阻塞",
             "等待确认",
-            "vigil-preset-",
         ]
-        if redundantSnippets.contains(where: { trimmed.contains($0) }) {
+        if pureNoiseSubstrings.contains(where: { trimmed.contains($0) }) {
             return false
         }
+        // 仅包含方括号来源标签而无正文说明（例如 `【全局门禁 · vigil-preset-xxx】`）时隐藏。
+        if trimmed.hasPrefix("【"), let closeIdx = trimmed.firstIndex(of: "】") {
+            let afterBracket = trimmed[trimmed.index(after: closeIdx)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if afterBracket.isEmpty || afterBracket == activeHeadline {
+                return false
+            }
+        }
         return true
+    }
+
+    nonisolated static func denyInlineInputId(for requestId: String) -> String {
+        "interaction-deny-\(requestId)"
+    }
+
+    nonisolated static func questionInlineInputId(for requestId: String) -> String {
+        "interaction-question-\(requestId)"
     }
 }
 
@@ -214,7 +469,9 @@ private struct InteractionCardBody: View {
     @State private var optionsContentHeight: CGFloat = 0
     /// 折叠式退回修改输入（默认折叠，零平时占地）。
     @State private var showDenyReasonField = false
+    @State private var isDenyReasonInputEngaged = false
     @State private var denyReasonText = ""
+    @State private var isEditingQuestionCustomText = false
     @State private var isMoreActionsExpanded = false
     @State private var isMoreButtonHovered = false
     @State private var isDiffStripHovered = false
@@ -226,10 +483,19 @@ private struct InteractionCardBody: View {
     /// 缓存辅助功能授权状态，避免在 60/120Hz 弹簧动画的每一帧 body 里同步发起 AXIsProcessTrusted XPC。
     @State private var axProcessTrusted = AXIsProcessTrusted()
     @FocusState private var isDenyReasonFocused: Bool
+    @FocusState private var isQuestionCustomTextFocused: Bool
     @AppStorage(VigilHotKeyPreferenceKeys.enabled) private var hotKeysEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let optionsMaxHeight: CGFloat = 300
+
+    private static func denyInlineInputId(for requestId: String) -> String {
+        InteractionPromptCard.denyInlineInputId(for: requestId)
+    }
+
+    private static func questionInlineInputId(for requestId: String) -> String {
+        InteractionPromptCard.questionInlineInputId(for: requestId)
+    }
 
     private var pipeline: InteractionRequest.ResolvedApprovalPipeline { request.resolvedPipeline }
     private var questions: [InteractionQuestionItem] { request.questions ?? [] }
@@ -337,41 +603,78 @@ private struct InteractionCardBody: View {
         .onAppear {
             axProcessTrusted = AXIsProcessTrusted()
         }
+        .onDisappear {
+            clearAllInlineInputs(for: request.requestId)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             axProcessTrusted = AXIsProcessTrusted()
         }
-        .onChange(of: request.requestId) { _, _ in
+        .onChange(of: request.requestId) { oldRequestId, _ in
+            clearAllInlineInputs(for: oldRequestId)
             axProcessTrusted = AXIsProcessTrusted()
             isCommandExpanded = false
             persistDenyRuleChecked = false
             showDenyReasonField = false
             denyReasonText = ""
-            isDenyReasonFocused = false
             isLoadingGitDiff = false
             gitDiffSnapshot = nil
+        }
+        .onChange(of: isDenyReasonFocused) { oldFocused, newFocused in
+            if oldFocused && !newFocused {
+                disengageDenyReasonInput(for: request.requestId, collapse: false)
+            }
+        }
+        .onChange(of: isQuestionCustomTextFocused) { oldFocused, newFocused in
+            if oldFocused && !newFocused {
+                disengageQuestionCustomTextInput(for: request.requestId)
+            }
         }
     }
 
     // MARK: - ① 头部（26pt 静态 3D 手办 + 状态点 + 项目名 + 来源徽标 + 状态说明 + 翻页/倒计时/去原窗口）
 
-    private var originBadgeSpec: (title: String, tint: Color) {
+    private var ruleProvenance: InteractionPromptCard.ApprovalRuleProvenance {
+        InteractionPromptCard.resolveRuleProvenance(
+            request: request,
+            persistedRules: store.approvalAudit.persistedRules
+        )
+    }
+
+    private var canExcludeCurrentProjectForRule: Bool {
+        InteractionPromptCard.canExcludeCurrentProjectForRule(
+            origin: pipeline.origin,
+            provenance: ruleProvenance,
+            cwd: request.cwd,
+            persistedRules: store.approvalAudit.persistedRules,
+            isQuestionMode: isQuestionMode,
+            isAxDrivenTransport: isAxDrivenTransport,
+            isOpenHostOnlyMode: isOpenHostOnlyMode
+        )
+    }
+
+    private var originBadgeSpec: (title: String, tint: Color, help: String?) {
         switch pipeline.origin {
         case .vigilPolicyHook:
-            return ("安全拦截", PulsePalette.amber)
+            let provenance = ruleProvenance
+            return (
+                InteractionPromptCard.provenanceBadgeTitle(for: provenance),
+                PulsePalette.amber,
+                InteractionPromptCard.provenanceHelpText(for: provenance)
+            )
         case .hostNativePrompt:
             switch pipeline.transport {
             case .protocolHook:
-                return ("\(hostDisplayName) 原生", PulsePalette.sky)
+                return ("\(hostDisplayName) 原生", PulsePalette.sky, nil)
             case .axMirror:
-                return ("\(hostShortName) 原生", PulsePalette.sky)
+                return ("\(hostShortName) 原生", PulsePalette.sky, nil)
             case .backgroundHint:
                 if pipeline.mode == .openHostOnly {
                     if axProcessTrusted {
-                        return ("\(hostShortName) 后台待确认", PulsePalette.sky)
+                        return ("\(hostShortName) 后台待确认", PulsePalette.sky, nil)
                     }
-                    return ("\(hostShortName) 疑似待确认", PulsePalette.amber)
+                    return ("\(hostShortName) 疑似待确认", PulsePalette.amber, nil)
                 }
-                return ("\(hostShortName) 后台面板", PulsePalette.sky)
+                return ("\(hostShortName) 后台面板", PulsePalette.sky, nil)
             }
         }
     }
@@ -393,9 +696,10 @@ private struct InteractionCardBody: View {
         }
     }
 
+    @ViewBuilder
     private var originBadgePill: some View {
         let spec = originBadgeSpec
-        return Text(spec.title)
+        let pill = Text(spec.title)
             .font(NotchTypography.microBadge)
             .lineLimit(1)
             .foregroundStyle(spec.tint)
@@ -406,6 +710,11 @@ private struct InteractionCardBody: View {
                     .fill(spec.tint.opacity(0.12))
             )
             .fixedSize()
+        if let help = spec.help {
+            pill.help(help)
+        } else {
+            pill
+        }
     }
 
     private func remoteNotifiedBadgePill(_ payload: InteractionRemoteNotifiedPayload) -> some View {
@@ -511,6 +820,7 @@ private struct InteractionCardBody: View {
         return canOfferDenyWithFeedback
             || canOfferProtocolAlwaysAllowInMoreMenu
             || canOfferAxAlwaysAllowInMoreMenu
+            || canExcludeCurrentProjectForRule
             || InteractionPromptCard.shouldShowRulesButton(origin: pipeline.origin)
             || InteractionPromptCard.shouldShowTopFallbackButton(origin: pipeline.origin, mode: pipeline.mode)
     }
@@ -573,11 +883,7 @@ private struct InteractionCardBody: View {
                         warmHoverAccent: true,
                         isQuiet: true
                     ) {
-                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                            isMoreActionsExpanded = false
-                            showDenyReasonField = true
-                        }
-                        isDenyReasonFocused = true
+                        engageDenyReasonInput()
                     }
                     .help("退回本次操作并写下修改意见，AI 会直接按意见接着改")
                 }
@@ -617,6 +923,36 @@ private struct InteractionCardBody: View {
                     .help("代点击原窗口的 Always Allow，以后同类操作不再询问")
                 }
 
+                if canExcludeCurrentProjectForRule {
+                    InteractionSecondaryChromeButton(
+                        title: "对此项目免审",
+                        systemImage: "checkmark.shield",
+                        iconSize: 9.5,
+                        iconWeight: .medium,
+                        iconSpacing: 3,
+                        font: NotchTypography.rowSecondary,
+                        horizontalPadding: 8,
+                        verticalPadding: 0,
+                        fixedHeight: 24,
+                        isQuiet: true
+                    ) {
+                        isMoreActionsExpanded = false
+                        excludeCurrentProjectAndAllow()
+                    }
+                    .help(
+                        {
+                            switch ruleProvenance {
+                            case .autoGuardDangerousCommand:
+                                return "将当前项目加入「高危系统与破坏性 Git 确认」排除列表并放行本次"
+                            case .autoGuardGitPushRelease:
+                                return "将当前项目豁免出「远端推送、合入主干与发版确认」并放行本次"
+                            default:
+                                return "将当前项目排除出该全局自定义规则并放行本次"
+                            }
+                        }()
+                    )
+                }
+
                 if InteractionPromptCard.shouldShowRulesButton(origin: pipeline.origin) {
                     InteractionSecondaryChromeButton(
                         title: "规则设置",
@@ -631,10 +967,9 @@ private struct InteractionCardBody: View {
                         isQuiet: true
                     ) {
                         isMoreActionsExpanded = false
-                        SettingsNavigationModel.requestPendingRulesSubtab(.customRules)
-                        SettingsWindowController.open(tab: .rulesAndAudit, store: store)
+                        openRulesFromProvenance()
                     }
-                    .help("打开 Vigil「安全与防浪费拦截」自定义规则")
+                    .help(InteractionPromptCard.provenanceHelpText(for: ruleProvenance))
                 }
 
                 if InteractionPromptCard.shouldShowTopFallbackButton(origin: pipeline.origin, mode: pipeline.mode) {
@@ -715,6 +1050,7 @@ private struct InteractionCardBody: View {
 
     private func stepQuestion(_ delta: Int) {
         guard !questions.isEmpty else { return }
+        disengageQuestionCustomTextInput(for: request.requestId)
         let count = questions.count
         let next = ((clampedQuestionIndex + delta) % count + count) % count
         withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
@@ -1070,36 +1406,63 @@ private struct InteractionCardBody: View {
             }
 
             HStack(spacing: 6) {
-                TextField("例如：先别改 X 文件，把 Y 逻辑补齐后再提交…（回车直接发给 AI）", text: $denyReasonText)
-                    .textFieldStyle(.plain)
-                    .font(NotchTypography.rowSecondaryRegular)
-                    .foregroundStyle(PulsePalette.primaryText)
-                    .focused($isDenyReasonFocused)
-                    .onSubmit {
-                        if hasDenyReasonText {
-                            submitDeny(withReason: true)
+                if isDenyReasonInputEngaged {
+                    TextField("例如：先别改 X 文件，把 Y 逻辑补齐后再提交…（回车直接发给 AI）", text: $denyReasonText)
+                        .textFieldStyle(.plain)
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .foregroundStyle(PulsePalette.primaryText)
+                        .focused($isDenyReasonFocused)
+                        .onSubmit {
+                            if hasDenyReasonText {
+                                submitDeny(withReason: true)
+                            }
                         }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.black.opacity(0.35))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(
-                                isDenyReasonFocused ? PulsePalette.coral.opacity(0.35) : PulsePalette.hairline,
-                                lineWidth: 0.5
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.black.opacity(0.35))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(
+                                    isDenyReasonFocused ? PulsePalette.coral.opacity(0.35) : PulsePalette.hairline,
+                                    lineWidth: 0.5
+                                )
+                        )
+                } else {
+                    let previewText = cleanText(denyReasonText)
+                    Button {
+                        engageDenyReasonInput()
+                    } label: {
+                        Text(previewText ?? "例如：先别改 X 文件，把 Y 逻辑补齐后再提交…（回车直接发给 AI）")
+                            .font(NotchTypography.rowSecondaryRegular)
+                            .foregroundStyle(previewText != nil ? PulsePalette.primaryText : PulsePalette.tertiaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.black.opacity(0.35))
                             )
-                    )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .stroke(PulsePalette.hairline, lineWidth: 0.5)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                }
 
                 Button {
                     withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                        showDenyReasonField = false
                         denyReasonText = ""
-                        isDenyReasonFocused = false
+                        disengageDenyReasonInput(for: request.requestId, collapse: true)
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -1128,8 +1491,7 @@ private struct InteractionCardBody: View {
 
     private func quickFeedbackChip(_ text: String) -> some View {
         Button {
-            denyReasonText = text
-            isDenyReasonFocused = true
+            engageDenyReasonInput(prefill: text)
         } label: {
             Text(text)
                 .font(NotchTypography.microBadgeMedium)
@@ -1323,11 +1685,7 @@ private struct InteractionCardBody: View {
 
             if !isAxDrivenTransport && !isOpenHostOnlyMode {
                 Button {
-                    withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
-                        denyReasonText = ApprovalDiffReviewSession.splitStepFeedbackTemplate
-                        showDenyReasonField = true
-                    }
-                    isDenyReasonFocused = true
+                    engageDenyReasonInput(prefill: ApprovalDiffReviewSession.splitStepFeedbackTemplate)
                 } label: {
                     Text("退回拆步")
                         .font(NotchTypography.microBadgeMedium)
@@ -1666,6 +2024,14 @@ private struct InteractionCardBody: View {
         }
         let suggestion = effectiveBrief?.denyRuleSuggestion
         let shouldPersist = !isAxDrivenTransport && persistDenyRuleChecked && suggestion != nil
+        if !shouldPersist,
+           let draft = IncidentRuleDraftBuilder.fromDeniedInteraction(
+               request,
+               cwd: store.owningWorkspace(for: request)?.cwd
+           ) {
+            store.offerDeniedRuleDraft(draft)
+        }
+        disengageDenyReasonInput(for: request.requestId, collapse: false)
         respond(
             action: .deny,
             reason: formattedReason,
@@ -1880,21 +2246,53 @@ private struct InteractionCardBody: View {
         let ready = hasAnswer(questionIndex: questionIndex)
 
         return HStack(spacing: 8) {
-            TextField("补充说明（可选）…", text: customTextBinding(questionIndex))
-                .textFieldStyle(.plain)
-                .font(NotchTypography.rowSecondaryRegular)
-                .foregroundStyle(PulsePalette.primaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.black.opacity(0.35))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(PulsePalette.hairline, lineWidth: 0.5)
-                )
+            if isEditingQuestionCustomText {
+                TextField("补充说明（可选）…", text: customTextBinding(questionIndex))
+                    .textFieldStyle(.plain)
+                    .font(NotchTypography.rowSecondaryRegular)
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .focused($isQuestionCustomTextFocused)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.black.opacity(0.35))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(
+                                isQuestionCustomTextFocused ? PulsePalette.sky.opacity(0.35) : PulsePalette.hairline,
+                                lineWidth: 0.5
+                            )
+                    )
+            } else {
+                let previewText = cleanText(customTexts[questionIndex])
+                Button {
+                    engageQuestionCustomTextInput()
+                } label: {
+                    Text(previewText ?? "补充说明（可选）…")
+                        .font(NotchTypography.rowSecondaryRegular)
+                        .foregroundStyle(previewText != nil ? PulsePalette.primaryText : PulsePalette.tertiaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.black.opacity(0.35))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(PulsePalette.hairline, lineWidth: 0.5)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+            }
 
             Button {
                 skipCurrent()
@@ -1958,6 +2356,65 @@ private struct InteractionCardBody: View {
         }
     }
 
+    private func openRulesFromProvenance() {
+        let target = InteractionPromptCard.rulesNavigationTarget(for: ruleProvenance)
+        switch target {
+        case let .autoGuard(anchorId):
+            SettingsNavigationModel.requestPendingRulesSubtab(.autoGuards)
+            SettingsNavigationModel.requestPendingScrollTarget(anchorId)
+        case let .customRule(ruleId):
+            SettingsNavigationModel.requestPendingRulesSubtab(.customRules)
+            if let ruleId, !ruleId.isEmpty {
+                SettingsNavigationModel.requestPendingInspectPolicyRuleId(ruleId)
+            }
+        case .customRulesTab:
+            SettingsNavigationModel.requestPendingRulesSubtab(.customRules)
+        }
+        SettingsWindowController.open(tab: .rulesAndAudit, store: store)
+        SettingsNavigationModel.flushPendingRulesNavigationIfActive()
+    }
+
+    private func excludeCurrentProjectAndAllow() {
+        let displayName = resolvedProjectDisplayName
+        switch ruleProvenance {
+        case .autoGuardDangerousCommand:
+            store.addDangerousCommandExcludedProject(request.cwd)
+            respond(action: .allow)
+            store.showToast("已将「\(displayName)」加入高危确认白名单并放行本次")
+        case .autoGuardGitPushRelease:
+            store.addGitPushAndReleaseExcludedProject(request.cwd)
+            respond(action: .allow)
+            store.showToast("已将「\(displayName)」豁免出推送与发版确认并放行本次")
+        case let .customRuleGlobal(ruleId):
+            guard let ruleId,
+                  let rule = store.approvalAudit.persistedRules.first(where: {
+                      $0.id == ruleId
+                          && $0.scope == .global
+                          && $0.action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "confirm"
+                  }) else {
+                return
+            }
+            let nextExcluded = VigilRuleExcludeProjectsPicker.adding(
+                request.cwd,
+                to: rule.normalizedExcludeProjects
+            )
+            store.upsertPolicyRule(
+                scope: rule.scope,
+                cwd: rule.cwd,
+                ruleId: rule.id,
+                pattern: rule.pattern,
+                action: rule.action,
+                reason: rule.reason,
+                enabled: rule.enabled,
+                excludeProjects: nextExcluded
+            )
+            respond(action: .allow)
+            store.showToast("已将「\(displayName)」排除出该全局规则并放行本次")
+        default:
+            break
+        }
+    }
+
     private func openRulesButton() -> some View {
         InteractionSecondaryChromeButton(
             title: "规则",
@@ -1970,10 +2427,9 @@ private struct InteractionCardBody: View {
             verticalPadding: 0,
             fixedHeight: 22
         ) {
-            SettingsNavigationModel.requestPendingRulesSubtab(.customRules)
-            SettingsWindowController.open(tab: .rulesAndAudit, store: store)
+            openRulesFromProvenance()
         }
-        .help("打开 Vigil「安全与防浪费拦截」自定义规则")
+        .help(InteractionPromptCard.provenanceHelpText(for: ruleProvenance))
     }
 
     /// 一键退让：把这条请求交回原窗口处理，并立即直达对应终端或宿主应用窗口。
@@ -2038,6 +2494,7 @@ private struct InteractionCardBody: View {
         singleChoices[questionIndex] = optionIndex
         skippedQuestions.remove(questionIndex)
         if questions.count > 1, questionIndex < questions.count - 1 {
+            disengageQuestionCustomTextInput(for: request.requestId)
             withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                 self.questionIndex = questionIndex + 1
             }
@@ -2087,9 +2544,65 @@ private struct InteractionCardBody: View {
         }
     }
 
+    // MARK: - 内联输入焦点生命周期（点击后才临时允许面板接焦点）
+
+    private func engageDenyReasonInput(prefill: String? = nil) {
+        let requestIdSnapshot = request.requestId
+        if let prefill {
+            denyReasonText = prefill
+        }
+        isMoreActionsExpanded = false
+        isDenyReasonInputEngaged = true
+        store.setInlineInputActive(id: Self.denyInlineInputId(for: requestIdSnapshot), active: true)
+        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+            showDenyReasonField = true
+        }
+        Task { @MainActor in
+            isDenyReasonFocused = true
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            if showDenyReasonField && isDenyReasonInputEngaged && !isDenyReasonFocused && request.requestId == requestIdSnapshot {
+                isDenyReasonFocused = true
+            }
+        }
+    }
+
+    private func disengageDenyReasonInput(for requestId: String, collapse: Bool) {
+        store.setInlineInputActive(id: Self.denyInlineInputId(for: requestId), active: false)
+        isDenyReasonInputEngaged = false
+        isDenyReasonFocused = false
+        if collapse {
+            showDenyReasonField = false
+        }
+    }
+
+    private func engageQuestionCustomTextInput() {
+        let requestIdSnapshot = request.requestId
+        isEditingQuestionCustomText = true
+        store.setInlineInputActive(id: Self.questionInlineInputId(for: requestIdSnapshot), active: true)
+        Task { @MainActor in
+            isQuestionCustomTextFocused = true
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            if isEditingQuestionCustomText && !isQuestionCustomTextFocused && request.requestId == requestIdSnapshot {
+                isQuestionCustomTextFocused = true
+            }
+        }
+    }
+
+    private func disengageQuestionCustomTextInput(for requestId: String) {
+        store.setInlineInputActive(id: Self.questionInlineInputId(for: requestId), active: false)
+        isEditingQuestionCustomText = false
+        isQuestionCustomTextFocused = false
+    }
+
+    private func clearAllInlineInputs(for requestId: String) {
+        disengageDenyReasonInput(for: requestId, collapse: false)
+        disengageQuestionCustomTextInput(for: requestId)
+    }
+
     // MARK: - 提交 / 跳过
 
     private func skipCurrent() {
+        disengageQuestionCustomTextInput(for: request.requestId)
         let index = clampedQuestionIndex
         skippedQuestions.insert(index)
         singleChoices[index] = nil
@@ -2106,6 +2619,7 @@ private struct InteractionCardBody: View {
     }
 
     private func submit() {
+        disengageQuestionCustomTextInput(for: request.requestId)
         var answers: [InteractionAnswer] = []
         for (index, _) in questions.enumerated() {
             let picks = pickedOptions(questionIndex: index)
@@ -2632,7 +3146,7 @@ struct ApprovalHeadlinePresentation: Equatable, Sendable {
         request: InteractionRequest,
         persistedRules: [PersistedCommandGuardSummary]
     ) -> String? {
-        if let presetTitle = BalancedGuardrailPack.rules
+        if let presetTitle = BalancedGuardrailPack.allKnownRules
             .first(where: { $0.id == ruleId })?
             .shortTitle
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2946,7 +3460,7 @@ enum ApprovalCommandExcerptBuilder {
         let candidateIds = extractRuleIds(from: request)
         for ruleId in candidateIds {
             let resolvedPattern = persistedRules.first(where: { $0.id == ruleId })?.pattern
-                ?? BalancedGuardrailPack.rules.first(where: { $0.id == ruleId })?.pattern
+                ?? BalancedGuardrailPack.allKnownRules.first(where: { $0.id == ruleId })?.pattern
             if let pattern = resolvedPattern,
                let regex = try? NSRegularExpression(pattern: pattern, options: []) {
                 let ranges = regexMatchRanges(regex, in: ns)

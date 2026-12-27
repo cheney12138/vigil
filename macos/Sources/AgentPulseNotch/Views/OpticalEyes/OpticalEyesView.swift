@@ -6,138 +6,16 @@ import SwiftUI
 // OpticalEyesView — Vigil 光学眼眸 SwiftUI 宿主视图
 //
 // 渲染管线：
-//   - Apple Silicon / Metal 环境：OpticalEyesMetalRepresentable（透明 CAMetalLayer + 运行时编译 MSL）
-//   - 极少数无 GPU 虚拟环境兜底：轻量纯 SwiftUI Canvas
+//   - Apple Silicon / Metal 环境：OpticalEyesMetalRepresentable（透明 CAMetalLayer + 原生 CADisplayLink，零 SwiftUI 逐帧重绘）
+//   - 极少数无 GPU 虚拟环境兜底：轻量纯 SwiftUI OpticalEyesFallbackView / Canvas
 //
 // 性能与卫生红线：
-//   - interval == nil 时不挂载 TimelineView（0 Hz 静止零唤醒、零 GPU 提交）
+//   - Metal 路径零 TimelineView、零 @State 逐帧突变、零 8ms Task.sleep 轮询
+//   - interval == nil 时 CADisplayLink 立即停表（0 Hz 静止零唤醒、零 GPU 提交）
 //   - 纯净 macOS 14+ API，零全局鼠标监听、零离屏模糊或合成组开销
 //   - 眼睑与语义色彩一阶指数阻尼 (1 - exp(-7.5 * dt))、视线一阶指数阻尼 (1 - exp(-10 * dt))
-//   - 空闲态通过轻量 .task 周期唤醒 ~180ms 自然眨眼（24% 概率双眨眼 + blinkPhaseOffset 错相）
+//   - 空闲态由 DispatchWorkItem 周期唤醒 ~180ms 自然眨眼（24% 概率双眨眼 + blinkPhaseOffset 错相）
 // ============================================================================
-
-private final class OpticalEyesAnimatorBox {
-    var currentLid: OpticalEyeLidPose
-    var currentTint: OpticalEyeTintPose
-    var currentGaze: CGPoint = .zero
-    var lastFrameTime: TimeInterval?
-
-    var microSaccadeTarget: CGPoint = .zero
-    var nextMicroSaccadeTime: TimeInterval = 0
-
-    init(initialEmotion: OpticalEyeEmotion) {
-        self.currentLid = initialEmotion.lidPose
-        self.currentTint = initialEmotion.tintPose
-    }
-
-    struct FrameState {
-        let pose: OpticalEyeLidPose
-        let tint: OpticalEyeTintPose
-        let gaze: CGPoint
-        let timeSec: TimeInterval
-        let isSettled: Bool
-    }
-
-    func needsTransition(to emotion: OpticalEyeEmotion) -> Bool {
-        !currentLid.isApproximatelyEqual(to: emotion.lidPose, tolerance: 0.002)
-            || !currentTint.isApproximatelyEqual(to: emotion.tintPose, tolerance: 0.004)
-    }
-
-    func step(
-        now: TimeInterval,
-        emotion: OpticalEyeEmotion,
-        targetGazeOverride: CGPoint?,
-        pointerActive: Bool,
-        blinkValue: Float,
-        reduceMotion: Bool
-    ) -> FrameState {
-        let targetLid = emotion.lidPose
-        let targetTint = emotion.tintPose
-
-        if reduceMotion {
-            currentLid = targetLid
-            currentTint = targetTint
-            currentGaze = targetGazeOverride ?? .zero
-            lastFrameTime = now
-            return FrameState(pose: targetLid, tint: targetTint, gaze: currentGaze, timeSec: now, isSettled: true)
-        }
-
-        let rawDt = lastFrameTime.map { now - $0 } ?? (1.0 / 60.0)
-        let dt = max(0.0, min(0.05, rawDt))
-        lastFrameTime = now
-
-        let morphFactor = Float(1.0 - exp(-7.5 * dt))
-        currentLid = currentLid.lerped(toward: targetLid, factor: morphFactor)
-        currentTint = currentTint.lerped(toward: targetTint, factor: morphFactor)
-
-        let desiredGaze: CGPoint
-        if emotion == .happy {
-            desiredGaze = .zero
-        } else if let override = targetGazeOverride, pointerActive {
-            desiredGaze = override
-        } else if emotion == .working {
-            if now >= nextMicroSaccadeTime {
-                let jitterX = Double.random(in: -0.18...0.18)
-                let jitterY = Double.random(in: -0.10...0.10)
-                microSaccadeTarget = CGPoint(x: jitterX, y: jitterY)
-                nextMicroSaccadeTime = now + Double.random(in: 2.8...4.2)
-            }
-            desiredGaze = microSaccadeTarget
-        } else if emotion == .waiting {
-            desiredGaze = CGPoint(x: 0, y: -0.35)
-        } else {
-            desiredGaze = .zero
-        }
-
-        let gazeFactor = CGFloat(1.0 - exp(-10.0 * dt))
-        currentGaze = CGPoint(
-            x: currentGaze.x + (desiredGaze.x - currentGaze.x) * gazeFactor,
-            y: currentGaze.y + (desiredGaze.y - currentGaze.y) * gazeFactor
-        )
-
-        let lidSettled = currentLid.isApproximatelyEqual(to: targetLid, tolerance: 0.002)
-        let tintSettled = currentTint.isApproximatelyEqual(to: targetTint, tolerance: 0.004)
-        let gazeSettled = abs(currentGaze.x - desiredGaze.x) < 0.004
-            && abs(currentGaze.y - desiredGaze.y) < 0.004
-        let isSettled = lidSettled && tintSettled && gazeSettled && blinkValue <= 0.001
-
-        if lidSettled {
-            currentLid = targetLid
-        }
-        if tintSettled {
-            currentTint = targetTint
-        }
-        if gazeSettled {
-            currentGaze = desiredGaze
-        }
-
-        return FrameState(
-            pose: currentLid,
-            tint: currentTint,
-            gaze: currentGaze,
-            timeSec: now,
-            isSettled: isSettled
-        )
-    }
-
-    func snapStatic(emotion: OpticalEyeEmotion) -> FrameState {
-        let targetLid = emotion.lidPose
-        let targetTint = emotion.tintPose
-        currentLid = targetLid
-        currentTint = targetTint
-        if emotion == .waiting {
-            currentGaze = CGPoint(x: 0, y: -0.35)
-        } else {
-            currentGaze = .zero
-        }
-        lastFrameTime = nil
-        return FrameState(pose: targetLid, tint: targetTint, gaze: currentGaze, timeSec: 0, isSettled: true)
-    }
-}
-
-private final class OpticalEyesBlinkBox {
-    var value: Float = 0
-}
 
 public struct OpticalEyesView: View {
     public let specimen: OpticalEyeSpecimen
@@ -155,15 +33,6 @@ public struct OpticalEyesView: View {
     @Environment(\.vigilDrawerVisible) private var drawerVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
-
-    @State private var animator: OpticalEyesAnimatorBox
-    @State private var blinkBox = OpticalEyesBlinkBox()
-    @State private var hostBridge = OpticalEyesMetalHostBridge()
-    @State private var isTransitionActive: Bool = false
-    @State private var isBlinkActive: Bool = false
-    @State private var transitionToken: Int = 0
-    @State private var gazeCooldownActive: Bool = false
-    @State private var gazeCooldownToken: Int = 0
 
     public init(
         specimen: OpticalEyeSpecimen,
@@ -183,7 +52,6 @@ public struct OpticalEyesView: View {
         self.isVisible = isVisible
         self.gazeEnabled = gazeEnabled
         self.blinkPhaseOffset = blinkPhaseOffset
-        self._animator = State(initialValue: OpticalEyesAnimatorBox(initialEmotion: emotion))
     }
 
     private var resolvedEngine: OpticalEyeRenderEngine {
@@ -199,6 +67,106 @@ public struct OpticalEyesView: View {
         return tracker.isPointerActive
     }
 
+    public var body: some View {
+        Group {
+            if OpticalEyesMetalPipeline.shared.isReady {
+                OpticalEyesMetalRepresentable(
+                    config: OpticalEyesRenderConfig(
+                        specimen: specimen,
+                        emotion: emotion,
+                        engine: resolvedEngine,
+                        width: width,
+                        height: height,
+                        displayScale: max(displayScale, 1),
+                        isVisible: isVisible,
+                        drawerVisible: drawerVisible,
+                        reduceMotion: reduceMotion,
+                        gazeEnabled: resolvedGazeEnabled,
+                        pointerActive: isPointerFollowing,
+                        blinkPhaseOffset: blinkPhaseOffset
+                    ),
+                    gazeTracker: resolvedGazeEnabled ? gazeTracker : nil
+                )
+            } else {
+                OpticalEyesFallbackView(
+                    specimen: specimen,
+                    emotion: emotion,
+                    engine: resolvedEngine,
+                    width: width,
+                    height: height,
+                    isVisible: isVisible,
+                    drawerVisible: drawerVisible,
+                    reduceMotion: reduceMotion,
+                    gazeEnabled: resolvedGazeEnabled,
+                    gazeTracker: resolvedGazeEnabled ? gazeTracker : nil,
+                    blinkPhaseOffset: blinkPhaseOffset
+                )
+            }
+        }
+        .frame(width: width, height: height)
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - 无 GPU 虚拟环境轻量兜底宿主（仅在 Metal 不可用时挂载）
+
+private final class OpticalEyesBlinkBox {
+    var value: Float = 0
+}
+
+private struct OpticalEyesFallbackView: View {
+    let specimen: OpticalEyeSpecimen
+    let emotion: OpticalEyeEmotion
+    let engine: OpticalEyeRenderEngine
+    let width: CGFloat
+    let height: CGFloat
+    let isVisible: Bool
+    let drawerVisible: Bool
+    let reduceMotion: Bool
+    let gazeEnabled: Bool
+    let gazeTracker: OpticalEyesGazeTracker?
+    let blinkPhaseOffset: TimeInterval
+
+    @State private var animator: OpticalEyesAnimatorBox
+    @State private var blinkBox = OpticalEyesBlinkBox()
+    @State private var isTransitionActive: Bool = false
+    @State private var isBlinkActive: Bool = false
+    @State private var transitionToken: Int = 0
+    @State private var gazeCooldownActive: Bool = false
+    @State private var gazeCooldownToken: Int = 0
+
+    init(
+        specimen: OpticalEyeSpecimen,
+        emotion: OpticalEyeEmotion,
+        engine: OpticalEyeRenderEngine,
+        width: CGFloat,
+        height: CGFloat,
+        isVisible: Bool,
+        drawerVisible: Bool,
+        reduceMotion: Bool,
+        gazeEnabled: Bool,
+        gazeTracker: OpticalEyesGazeTracker?,
+        blinkPhaseOffset: TimeInterval
+    ) {
+        self.specimen = specimen
+        self.emotion = emotion
+        self.engine = engine
+        self.width = width
+        self.height = height
+        self.isVisible = isVisible
+        self.drawerVisible = drawerVisible
+        self.reduceMotion = reduceMotion
+        self.gazeEnabled = gazeEnabled
+        self.gazeTracker = gazeTracker
+        self.blinkPhaseOffset = blinkPhaseOffset
+        self._animator = State(initialValue: OpticalEyesAnimatorBox(initialEmotion: emotion))
+    }
+
+    private var isPointerFollowing: Bool {
+        guard gazeEnabled, let tracker = gazeTracker else { return false }
+        return tracker.isPointerActive
+    }
+
     private var isTransientActive: Bool {
         let needsCatchUp = !reduceMotion
             && isVisible
@@ -210,7 +178,7 @@ public struct OpticalEyesView: View {
     private var cadenceInterval: TimeInterval? {
         OpticalEyesCadencePolicy.frameInterval(
             emotion: emotion,
-            engine: resolvedEngine,
+            engine: engine,
             isVisible: isVisible,
             drawerVisible: drawerVisible,
             reduceMotion: reduceMotion,
@@ -218,73 +186,16 @@ public struct OpticalEyesView: View {
         )
     }
 
-    public var body: some View {
-        let activeInterval = cadenceInterval
+    var body: some View {
         let isEffectivelyVisible = isVisible && drawerVisible
-
         Group {
-            if OpticalEyesMetalPipeline.shared.isReady {
-                let shouldSyncStatic = activeInterval == nil && isEffectivelyVisible
-                let baseFrame: OpticalEyesAnimatorBox.FrameState = shouldSyncStatic
-                    ? animator.snapStatic(emotion: emotion)
-                    : OpticalEyesAnimatorBox.FrameState(
-                        pose: animator.currentLid,
-                        tint: animator.currentTint,
-                        gaze: animator.currentGaze,
-                        timeSec: 0,
-                        isSettled: true
-                    )
-                let baseUniforms = makeUniforms(
-                    pose: baseFrame.pose,
-                    tint: baseFrame.tint,
-                    gaze: baseFrame.gaze,
-                    blink: shouldSyncStatic ? 0 : blinkBox.value,
-                    timeSec: baseFrame.timeSec
-                )
-
-                OpticalEyesMetalRepresentable(
-                    uniforms: baseUniforms,
-                    syncUniforms: shouldSyncStatic,
-                    bridge: hostBridge
-                )
-                .frame(width: width, height: height)
-                .allowsHitTesting(false)
-                .background {
-                    if let interval = activeInterval {
-                        TimelineView(.animation(minimumInterval: interval)) { timeline in
-                            let now = timeline.date.timeIntervalSinceReferenceDate
-                            let frame = animator.step(
-                                now: now,
-                                emotion: emotion,
-                                targetGazeOverride: resolvedGazeEnabled ? gazeTracker?.targetGaze : nil,
-                                pointerActive: isPointerFollowing,
-                                blinkValue: blinkBox.value,
-                                reduceMotion: reduceMotion
-                            )
-                            let nextUniforms = makeUniforms(
-                                pose: frame.pose,
-                                tint: frame.tint,
-                                gaze: frame.gaze,
-                                blink: blinkBox.value,
-                                timeSec: frame.timeSec
-                            )
-                            Color.clear
-                                .onAppear {
-                                    hostBridge.push(uniforms: nextUniforms)
-                                }
-                                .onChange(of: nextUniforms) { _, updated in
-                                    hostBridge.push(uniforms: updated)
-                                }
-                        }
-                    }
-                }
-            } else if let interval = activeInterval {
+            if let interval = cadenceInterval {
                 TimelineView(.animation(minimumInterval: interval)) { timeline in
                     let now = timeline.date.timeIntervalSinceReferenceDate
                     let frame = animator.step(
                         now: now,
                         emotion: emotion,
-                        targetGazeOverride: resolvedGazeEnabled ? gazeTracker?.targetGaze : nil,
+                        targetGazeOverride: gazeEnabled ? gazeTracker?.targetGaze : nil,
                         pointerActive: isPointerFollowing,
                         blinkValue: blinkBox.value,
                         reduceMotion: reduceMotion
@@ -292,7 +203,7 @@ public struct OpticalEyesView: View {
                     OpticalEyesFallbackCanvas(
                         specimen: specimen,
                         emotion: emotion,
-                        engine: resolvedEngine,
+                        engine: engine,
                         pose: frame.pose,
                         tint: frame.tint,
                         gaze: frame.gaze,
@@ -312,7 +223,7 @@ public struct OpticalEyesView: View {
                 OpticalEyesFallbackCanvas(
                     specimen: specimen,
                     emotion: emotion,
-                    engine: resolvedEngine,
+                    engine: engine,
                     pose: frame.pose,
                     tint: frame.tint,
                     gaze: frame.gaze,
@@ -367,7 +278,6 @@ public struct OpticalEyesView: View {
             isTransitionActive = false
             return
         }
-        // 一阶指数阻尼 (k = 7.5/s) 在 0.85s 后残差 < 0.0018，可安全降频回稳态
         try? await Task.sleep(for: .milliseconds(850))
         guard !Task.isCancelled else { return }
         isTransitionActive = false
@@ -379,7 +289,6 @@ public struct OpticalEyesView: View {
             gazeCooldownActive = false
             return
         }
-        // 视线回正阻尼 (k = 10/s) 在 0.56s 后收敛至静止
         try? await Task.sleep(for: .milliseconds(560))
         guard !Task.isCancelled else { return }
         gazeCooldownActive = false
@@ -432,30 +341,6 @@ public struct OpticalEyesView: View {
             blinkBox.value = sin(phase * .pi)
             try await Task.sleep(for: .milliseconds(8))
         }
-    }
-
-    private func makeUniforms(
-        pose: OpticalEyeLidPose,
-        tint: OpticalEyeTintPose,
-        gaze: CGPoint,
-        blink: Float,
-        timeSec: TimeInterval
-    ) -> OpticalEyesUniforms {
-        let wrappedTime = timeSec.truncatingRemainder(dividingBy: 3600.0)
-        return OpticalEyesUniforms.make(
-            widthPt: Float(width),
-            heightPt: Float(height),
-            specimen: specimen,
-            emotion: emotion,
-            engine: resolvedEngine,
-            dpr: Float(max(displayScale, 1)),
-            timeSec: Float(wrappedTime),
-            blink: blink,
-            pose: pose,
-            gazeX: Float(gaze.x),
-            gazeY: Float(gaze.y),
-            tint: tint
-        )
     }
 }
 

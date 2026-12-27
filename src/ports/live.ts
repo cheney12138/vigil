@@ -292,6 +292,17 @@ export type InteractionPresentationMode =
   | 'plan_review'
   | 'open_host_only';
 
+export type InteractionPolicyRuleSource =
+  | 'dangerous_command'
+  | 'git_push_release'
+  | 'headless_git'
+  | 'security_guard'
+  | 'immune_guard'
+  | 'skill_gate'
+  | 'command_guard';
+
+export type InteractionPolicyRuleOriginScope = 'global' | 'private_project' | 'repo';
+
 export interface InteractionQuestionItem {
   readonly question: string;
   readonly options: readonly string[];
@@ -305,6 +316,8 @@ export interface InteractionRequest {
   readonly transport?: ApprovalTransport;
   readonly presentationMode?: InteractionPresentationMode;
   readonly policyRuleLabel?: string;
+  readonly policyRuleSource?: InteractionPolicyRuleSource;
+  readonly policyRuleOriginScope?: InteractionPolicyRuleOriginScope;
   readonly agentType: string;
   readonly sessionId: string;
   readonly cwd: string;
@@ -998,7 +1011,14 @@ export type IpcClientMessage =
       readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
       readonly agyIslandQuestionReplyEnabled?: boolean;
-      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
+      readonly steeringAutonomyMode?: 'observe' | 'assist' | 'autopilot';
+      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap> & {
+        readonly shadow_code_redline_stop?: 'shadow' | 'soft_block';
+      };
+      readonly trustedProjects?: readonly string[];
+      readonly dangerousCommandExcludeProjects?: readonly string[];
+      readonly gitPushAndReleaseGuardEnabled?: boolean;
+      readonly gitPushAndReleaseExcludeProjects?: readonly string[];
     }
   | { readonly type: 'managed_artifacts_refresh' }
   | {
@@ -1066,6 +1086,16 @@ export type IpcClientMessage =
       readonly files: readonly string[];
       readonly exclude?: readonly string[];
       readonly forbidPattern?: string;
+      readonly forbidImportsFrom?: readonly string[];
+      readonly commentPolicy?: {
+        readonly mode: 'off' | 'structured_only';
+        readonly allowUrls?: boolean;
+        readonly allowIssueRefs?: boolean;
+        readonly issueRefPattern?: string;
+        readonly allowLanguageDocLinks?: boolean;
+        readonly allowDocstrings?: boolean;
+        readonly scope?: 'added_lines_only' | 'whole_file';
+      };
       readonly protectPath?: boolean;
       readonly ignoreCommentLines?: boolean;
       readonly severity: 'red' | 'amber';
@@ -1117,6 +1147,7 @@ export type IpcClientMessage =
       readonly mode: HeadlessSteeringMode;
       readonly message: string;
       readonly attachments?: readonly string[];
+      readonly terminateStalledProcess?: boolean;
     }
   | {
       readonly type: 'headless_steer_clear';
@@ -1921,7 +1952,14 @@ export interface IpcServerHandlers {
       readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
       readonly agyIslandQuestionReplyEnabled?: boolean;
-      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
+      readonly steeringAutonomyMode?: 'observe' | 'assist' | 'autopilot';
+      readonly immuneRuleModes?: Partial<ImmuneRuleModeMap> & {
+        readonly shadow_code_redline_stop?: 'shadow' | 'soft_block';
+      };
+      readonly trustedProjects?: readonly string[];
+      readonly dangerousCommandExcludeProjects?: readonly string[];
+      readonly gitPushAndReleaseGuardEnabled?: boolean;
+      readonly gitPushAndReleaseExcludeProjects?: readonly string[];
     },
   ) => void;
   readonly onDangerousCommandGuardConfig?: (enabled: boolean) => void;
@@ -1989,6 +2027,16 @@ export interface IpcServerHandlers {
     readonly files: readonly string[];
     readonly exclude?: readonly string[];
     readonly forbidPattern?: string;
+    readonly forbidImportsFrom?: readonly string[];
+    readonly commentPolicy?: {
+      readonly mode: 'off' | 'structured_only';
+      readonly allowUrls?: boolean;
+      readonly allowIssueRefs?: boolean;
+      readonly issueRefPattern?: string;
+      readonly allowLanguageDocLinks?: boolean;
+      readonly allowDocstrings?: boolean;
+      readonly scope?: 'added_lines_only' | 'whole_file';
+    };
     readonly protectPath?: boolean;
     readonly ignoreCommentLines?: boolean;
     readonly severity: 'red' | 'amber';
@@ -2027,6 +2075,7 @@ export interface IpcServerHandlers {
     readonly mode: HeadlessSteeringMode;
     readonly message: string;
     readonly attachments?: readonly string[];
+    readonly terminateStalledProcess?: boolean;
   }) => Promise<HeadlessControlActionResult> | HeadlessControlActionResult;
   readonly onHeadlessSteerClear?: (req: {
     readonly requestId: string;

@@ -1101,29 +1101,90 @@ export function tableExists(db: DatabaseSync, tableName: string): boolean {
   return row !== undefined;
 }
 
+const SQLITE_RO_PRAGMAS =
+  'PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;';
+const SQLITE_RW_PRAGMAS =
+  'PRAGMA busy_timeout = 3000; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY;';
+const MAX_ENSURED_ASSETS_SCHEMA_PATHS = 32;
+const ensuredAssetsSchemaSignatures = new Map<string, string>();
+
+function getDbFileSignature(resolvedPath: string): string | undefined {
+  try {
+    const st = statSync(resolvedPath);
+    return `${st.dev}:${st.ino}:${st.birthtimeMs}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function rememberEnsuredAssetsSchema(resolvedPath: string, signature: string): void {
+  if (ensuredAssetsSchemaSignatures.has(resolvedPath)) {
+    ensuredAssetsSchemaSignatures.delete(resolvedPath);
+  }
+  ensuredAssetsSchemaSignatures.set(resolvedPath, signature);
+  if (ensuredAssetsSchemaSignatures.size > MAX_ENSURED_ASSETS_SCHEMA_PATHS) {
+    const oldest = ensuredAssetsSchemaSignatures.keys().next().value;
+    if (oldest !== undefined) {
+      ensuredAssetsSchemaSignatures.delete(oldest);
+    }
+  }
+}
+
 export function openReadOnlyDb(dbPath: string): DatabaseSync | undefined {
   if (!existsSync(dbPath)) {
     return undefined;
   }
+  let db: DatabaseSync | undefined;
   try {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 3000;');
+      db.exec(SQLITE_RO_PRAGMAS);
     } catch {
-      // Some read-only environments may ignore PRAGMA busy_timeout
+      // Some read-only environments may ignore PRAGMA settings
     }
     return db;
   } catch {
+    if (db !== undefined) {
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
     return undefined;
   }
 }
 
 export function openReadWriteDb(dbPath: string): DatabaseSync {
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA busy_timeout = 3000;');
-  db.exec(ASSETS_TABLE_DDL);
-  ensureAssetsReviewColumns(db);
-  return db;
+  try {
+    db.exec(SQLITE_RW_PRAGMAS);
+    const isMemory = dbPath === ':memory:';
+    const resolvedPath = isMemory ? '' : resolve(dbPath);
+    const beforeSig = isMemory ? undefined : getDbFileSignature(resolvedPath);
+    const needsSchema =
+      isMemory ||
+      beforeSig === undefined ||
+      ensuredAssetsSchemaSignatures.get(resolvedPath) !== beforeSig;
+    if (needsSchema) {
+      db.exec(ASSETS_TABLE_DDL);
+      ensureAssetsReviewColumns(db);
+      if (!isMemory) {
+        const afterSig = getDbFileSignature(resolvedPath);
+        if (afterSig !== undefined) {
+          rememberEnsuredAssetsSchema(resolvedPath, afterSig);
+        }
+      }
+    }
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore close errors while unwinding failed setup
+    }
+    throw err;
+  }
 }
 
 export function countActiveAssets(db: DatabaseSync): number {

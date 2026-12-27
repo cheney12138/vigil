@@ -28,13 +28,17 @@ export interface PendingHeadlessSteeringSummary {
   readonly sessionId?: string;
 }
 
+export type SteeringDeliveryAction = 'soft_inject' | 'external_comment' | 'copy';
+
 export interface WaveSteeringCapabilities {
   readonly canSoftInject: boolean;
   readonly canHardBrake: boolean;
+  readonly canStopAutoBlock?: boolean;
+  readonly preferredDeliveryAction?: SteeringDeliveryAction;
   readonly note?: string;
 }
 
-const FULL_STEERING_AGENTS: ReadonlySet<string> = new Set([
+const STOP_AUTO_BLOCK_AGENTS: ReadonlySet<string> = new Set([
   'claude',
   'claude-code',
   'workbuddy',
@@ -42,6 +46,9 @@ const FULL_STEERING_AGENTS: ReadonlySet<string> = new Set([
   'codex',
   'pi',
   'pi-agent',
+]);
+
+const AGY_STEERING_AGENTS: ReadonlySet<string> = new Set([
   'antigravity',
   'agy',
 ]);
@@ -54,29 +61,76 @@ const HARD_BRAKE_ONLY_AGENTS: ReadonlySet<string> = new Set([
 const HARD_BRAKE_ONLY_NOTE = '当前客户端不支持静默软注入，仅支持工具调用急停';
 
 /**
- * 解析指定 Agent 类型在运行波次上的实时纠偏与急停能力矩阵。
+ * 解析指定 Agent 类型在运行波次上的实时纠偏、急停与 Stop 自动拦截能力矩阵。
  */
 export function resolveWaveSteeringCapabilities(
   agentType: string | undefined,
 ): WaveSteeringCapabilities {
   if (typeof agentType !== 'string') {
-    return { canSoftInject: false, canHardBrake: false };
+    return {
+      canSoftInject: false,
+      canHardBrake: false,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'copy',
+    };
   }
   const normalized = agentType.trim().toLowerCase();
   if (normalized.length === 0) {
-    return { canSoftInject: false, canHardBrake: false };
+    return {
+      canSoftInject: false,
+      canHardBrake: false,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'copy',
+    };
   }
-  if (FULL_STEERING_AGENTS.has(normalized)) {
-    return { canSoftInject: true, canHardBrake: true };
+  if (STOP_AUTO_BLOCK_AGENTS.has(normalized)) {
+    return {
+      canSoftInject: true,
+      canHardBrake: true,
+      canStopAutoBlock: true,
+      preferredDeliveryAction: 'soft_inject',
+    };
+  }
+  if (AGY_STEERING_AGENTS.has(normalized)) {
+    return {
+      canSoftInject: true,
+      canHardBrake: true,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'soft_inject',
+    };
   }
   if (HARD_BRAKE_ONLY_AGENTS.has(normalized)) {
     return {
       canSoftInject: false,
       canHardBrake: true,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'copy',
       note: HARD_BRAKE_ONLY_NOTE,
     };
   }
-  return { canSoftInject: false, canHardBrake: false };
+  return {
+    canSoftInject: false,
+    canHardBrake: false,
+    canStopAutoBlock: false,
+    preferredDeliveryAction: 'copy',
+  };
+}
+
+/**
+ * 按波次运行态与宿主能力诚实决定交付异常动作路由（能直发就不复制）。
+ */
+export function resolvePreferredDeliveryAction(input: {
+  readonly capabilities: WaveSteeringCapabilities | undefined;
+  readonly isRunning: boolean;
+  readonly hasExternalTask?: boolean;
+}): SteeringDeliveryAction {
+  if (input.isRunning && input.capabilities?.canSoftInject === true) {
+    return 'soft_inject';
+  }
+  if (input.hasExternalTask === true) {
+    return 'external_comment';
+  }
+  return 'copy';
 }
 
 export interface HeadlessGitGuardMatch {

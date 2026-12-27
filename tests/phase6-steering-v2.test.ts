@@ -386,10 +386,21 @@ describe('Phase 6A Steering V2：双粒度槽位与能力矩阵', () => {
   });
 
   it('5. resolveWaveSteeringCapabilities 覆盖全部 7 家 Agent 与大小写/未知兜底', () => {
-    for (const agent of ['claude', 'Claude-Code', ' workbuddy ', 'DSH', 'codex', 'pi', 'pi-agent', 'antigravity', 'AGY']) {
+    for (const agent of ['claude', 'Claude-Code', ' workbuddy ', 'DSH', 'codex', 'pi', 'pi-agent']) {
       expect(resolveWaveSteeringCapabilities(agent)).toEqual({
         canSoftInject: true,
         canHardBrake: true,
+        canStopAutoBlock: true,
+        preferredDeliveryAction: 'soft_inject',
+      });
+    }
+
+    for (const agent of ['antigravity', 'AGY']) {
+      expect(resolveWaveSteeringCapabilities(agent)).toEqual({
+        canSoftInject: true,
+        canHardBrake: true,
+        canStopAutoBlock: false,
+        preferredDeliveryAction: 'soft_inject',
       });
     }
 
@@ -397,6 +408,8 @@ describe('Phase 6A Steering V2：双粒度槽位与能力矩阵', () => {
       expect(resolveWaveSteeringCapabilities(agent)).toEqual({
         canSoftInject: false,
         canHardBrake: true,
+        canStopAutoBlock: false,
+        preferredDeliveryAction: 'copy',
         note: '当前客户端不支持静默软注入，仅支持工具调用急停',
       });
     }
@@ -404,14 +417,20 @@ describe('Phase 6A Steering V2：双粒度槽位与能力矩阵', () => {
     expect(resolveWaveSteeringCapabilities(undefined)).toEqual({
       canSoftInject: false,
       canHardBrake: false,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'copy',
     });
     expect(resolveWaveSteeringCapabilities('   ')).toEqual({
       canSoftInject: false,
       canHardBrake: false,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'copy',
     });
     expect(resolveWaveSteeringCapabilities('unknown-client')).toEqual({
       canSoftInject: false,
       canHardBrake: false,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'copy',
     });
   });
 
@@ -462,6 +481,8 @@ describe('Phase 6A Steering V2：双粒度槽位与能力矩阵', () => {
     expect(claudeWave?.steeringCapabilities).toEqual({
       canSoftInject: true,
       canHardBrake: true,
+      canStopAutoBlock: true,
+      preferredDeliveryAction: 'soft_inject',
     });
     expect(claudeWave?.pendingHeadlessSteering).toEqual(steerClaude);
 
@@ -469,6 +490,8 @@ describe('Phase 6A Steering V2：双粒度槽位与能力矩阵', () => {
     expect(agyWave?.steeringCapabilities).toEqual({
       canSoftInject: true,
       canHardBrake: true,
+      canStopAutoBlock: false,
+      preferredDeliveryAction: 'soft_inject',
     });
     expect(agyWave?.pendingHeadlessSteering).toEqual(steerAgy);
   });

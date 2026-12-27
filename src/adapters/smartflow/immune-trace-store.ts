@@ -43,6 +43,7 @@ const MAX_EVIDENCE_JSON_BYTES = 8192;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 500;
 const MAX_NOTE_CHARS = 1000;
+const SQLITE_OPEN_PRAGMAS = 'PRAGMA busy_timeout = 500; PRAGMA cache_size = -2000;';
 
 const IMMUNE_TRACES_DDL = `
 CREATE TABLE IF NOT EXISTS immune_traces (
@@ -637,7 +638,7 @@ export function recordImmuneTraceBestEffort(
     }
 
     db = new DatabaseSync(resolvedDbPath);
-    db.exec('PRAGMA busy_timeout = 500;');
+    db.exec(SQLITE_OPEN_PRAGMAS);
     ensureImmuneTracesSchema(db);
     insertTraceRow(db, entry);
   } catch {
@@ -675,7 +676,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
 
     const db = new DatabaseSync(this.dbPath);
     try {
-      db.exec('PRAGMA busy_timeout = 500;');
+      db.exec(SQLITE_OPEN_PRAGMAS);
       ensureImmuneTracesSchema(db);
       insertTraceRow(db, entry);
     } finally {
@@ -690,7 +691,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
 
     const db = new DatabaseSync(this.dbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 500;');
+      db.exec(SQLITE_OPEN_PRAGMAS);
       if (!hasImmuneTracesTable(db)) {
         return undefined;
       }
@@ -740,7 +741,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
 
     const db = new DatabaseSync(this.dbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 500;');
+      db.exec(SQLITE_OPEN_PRAGMAS);
       if (!hasImmuneTracesTable(db)) {
         return [];
       }
@@ -787,7 +788,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
 
     const db = new DatabaseSync(this.dbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 500;');
+      db.exec(SQLITE_OPEN_PRAGMAS);
       if (!hasImmuneTracesTable(db)) {
         return [];
       }
@@ -816,7 +817,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
 
     const db = new DatabaseSync(this.dbPath);
     try {
-      db.exec('PRAGMA busy_timeout = 500;');
+      db.exec(SQLITE_OPEN_PRAGMAS);
       if (!hasImmuneTracesTable(db)) {
         return false;
       }
@@ -861,7 +862,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
 
     const db = new DatabaseSync(this.dbPath);
     try {
-      db.exec('PRAGMA busy_timeout = 500;');
+      db.exec(SQLITE_OPEN_PRAGMAS);
       if (!hasImmuneTracesTable(db)) {
         return false;
       }
@@ -905,7 +906,7 @@ export class SqliteImmuneTraceStore implements ImmuneTraceStorePort {
 
     const db = new DatabaseSync(this.dbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 500;');
+      db.exec(SQLITE_OPEN_PRAGMAS);
       if (!hasImmuneTracesTable(db)) {
         return [];
       }

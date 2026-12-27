@@ -1288,14 +1288,225 @@ fragment half4 opticalEyesFragment(
 """#
 }
 
-// MARK: - 透明 CAMetalLayer 宿主视图
+// MARK: - 动画状态机与不可变渲染配置
+
+final class OpticalEyesAnimatorBox {
+    var currentLid: OpticalEyeLidPose
+    var currentTint: OpticalEyeTintPose
+    var currentGaze: CGPoint = .zero
+    var lastFrameTime: TimeInterval?
+
+    var microSaccadeTarget: CGPoint = .zero
+    var nextMicroSaccadeTime: TimeInterval = 0
+
+    init(initialEmotion: OpticalEyeEmotion) {
+        self.currentLid = initialEmotion.lidPose
+        self.currentTint = initialEmotion.tintPose
+    }
+
+    struct FrameState {
+        let pose: OpticalEyeLidPose
+        let tint: OpticalEyeTintPose
+        let gaze: CGPoint
+        let timeSec: TimeInterval
+        let isSettled: Bool
+    }
+
+    func needsTransition(to emotion: OpticalEyeEmotion) -> Bool {
+        !currentLid.isApproximatelyEqual(to: emotion.lidPose, tolerance: 0.002)
+            || !currentTint.isApproximatelyEqual(to: emotion.tintPose, tolerance: 0.004)
+    }
+
+    func desiredGaze(
+        for emotion: OpticalEyeEmotion,
+        targetGazeOverride: CGPoint?,
+        pointerActive: Bool
+    ) -> CGPoint {
+        if emotion == .happy {
+            return .zero
+        } else if let override = targetGazeOverride, pointerActive {
+            return override
+        } else if emotion == .working {
+            return microSaccadeTarget
+        } else if emotion == .waiting {
+            return CGPoint(x: 0, y: -0.35)
+        } else {
+            return .zero
+        }
+    }
+
+    func needsGazeSettle(
+        for emotion: OpticalEyeEmotion,
+        targetGazeOverride: CGPoint?,
+        pointerActive: Bool
+    ) -> Bool {
+        let desired = desiredGaze(
+            for: emotion,
+            targetGazeOverride: targetGazeOverride,
+            pointerActive: pointerActive
+        )
+        return abs(currentGaze.x - desired.x) >= 0.004
+            || abs(currentGaze.y - desired.y) >= 0.004
+    }
+
+    func step(
+        now: TimeInterval,
+        emotion: OpticalEyeEmotion,
+        targetGazeOverride: CGPoint?,
+        pointerActive: Bool,
+        blinkValue: Float,
+        reduceMotion: Bool
+    ) -> FrameState {
+        let targetLid = emotion.lidPose
+        let targetTint = emotion.tintPose
+
+        if reduceMotion {
+            currentLid = targetLid
+            currentTint = targetTint
+            currentGaze = targetGazeOverride ?? .zero
+            lastFrameTime = now
+            return FrameState(pose: targetLid, tint: targetTint, gaze: currentGaze, timeSec: now, isSettled: true)
+        }
+
+        let rawDt = lastFrameTime.map { now - $0 } ?? (1.0 / 60.0)
+        let dt = max(0.0, min(0.05, rawDt))
+        lastFrameTime = now
+
+        let morphFactor = Float(1.0 - exp(-7.5 * dt))
+        currentLid = currentLid.lerped(toward: targetLid, factor: morphFactor)
+        currentTint = currentTint.lerped(toward: targetTint, factor: morphFactor)
+
+        let desiredGaze: CGPoint
+        if emotion == .happy {
+            desiredGaze = .zero
+        } else if let override = targetGazeOverride, pointerActive {
+            desiredGaze = override
+        } else if emotion == .working {
+            if now >= nextMicroSaccadeTime {
+                let jitterX = Double.random(in: -0.18...0.18)
+                let jitterY = Double.random(in: -0.10...0.10)
+                microSaccadeTarget = CGPoint(x: jitterX, y: jitterY)
+                nextMicroSaccadeTime = now + Double.random(in: 2.8...4.2)
+            }
+            desiredGaze = microSaccadeTarget
+        } else if emotion == .waiting {
+            desiredGaze = CGPoint(x: 0, y: -0.35)
+        } else {
+            desiredGaze = .zero
+        }
+
+        let gazeFactor = CGFloat(1.0 - exp(-10.0 * dt))
+        currentGaze = CGPoint(
+            x: currentGaze.x + (desiredGaze.x - currentGaze.x) * gazeFactor,
+            y: currentGaze.y + (desiredGaze.y - currentGaze.y) * gazeFactor
+        )
+
+        let lidSettled = currentLid.isApproximatelyEqual(to: targetLid, tolerance: 0.002)
+        let tintSettled = currentTint.isApproximatelyEqual(to: targetTint, tolerance: 0.004)
+        let gazeSettled = abs(currentGaze.x - desiredGaze.x) < 0.004
+            && abs(currentGaze.y - desiredGaze.y) < 0.004
+        let isSettled = lidSettled && tintSettled && gazeSettled && blinkValue <= 0.001
+
+        if lidSettled {
+            currentLid = targetLid
+        }
+        if tintSettled {
+            currentTint = targetTint
+        }
+        if gazeSettled {
+            currentGaze = desiredGaze
+        }
+
+        return FrameState(
+            pose: currentLid,
+            tint: currentTint,
+            gaze: currentGaze,
+            timeSec: now,
+            isSettled: isSettled
+        )
+    }
+
+    func snapStatic(emotion: OpticalEyeEmotion) -> FrameState {
+        let targetLid = emotion.lidPose
+        let targetTint = emotion.tintPose
+        currentLid = targetLid
+        currentTint = targetTint
+        microSaccadeTarget = .zero
+        if emotion == .waiting {
+            currentGaze = CGPoint(x: 0, y: -0.35)
+        } else {
+            currentGaze = .zero
+        }
+        lastFrameTime = nil
+        return FrameState(pose: targetLid, tint: targetTint, gaze: currentGaze, timeSec: 0, isSettled: true)
+    }
+}
+
+struct OpticalEyesRenderConfig: Equatable, Sendable {
+    let specimen: OpticalEyeSpecimen
+    let emotion: OpticalEyeEmotion
+    let engine: OpticalEyeRenderEngine
+    let width: CGFloat
+    let height: CGFloat
+    let displayScale: CGFloat
+    let isVisible: Bool
+    let drawerVisible: Bool
+    let reduceMotion: Bool
+    let gazeEnabled: Bool
+    let pointerActive: Bool
+    let blinkPhaseOffset: TimeInterval
+}
+
+// MARK: - 弱引用 CADisplayLink 代理（防止 target 强引用形成循环）
+
+private final class WeakDisplayLinkProxy: NSObject {
+    weak var owner: OpticalEyesMetalNSView?
+
+    init(owner: OpticalEyesMetalNSView) {
+        self.owner = owner
+        super.init()
+    }
+
+    @objc func handleDisplayLink(_ link: CADisplayLink) {
+        MainActor.assumeIsolated {
+            owner?.displayLinkTick(link)
+        }
+    }
+}
+
+// MARK: - 透明 CAMetalLayer 宿主视图（原生 CADisplayLink 驱动，零 SwiftUI body/layout 开销）
 
 final class OpticalEyesMetalNSView: NSView {
+    private static let blinkDuration: TimeInterval = 0.18
+    private static let doubleBlinkGap: TimeInterval = 0.13
+
+    private var config: OpticalEyesRenderConfig?
+    private weak var gazeTracker: OpticalEyesGazeTracker?
+    private var animator: OpticalEyesAnimatorBox?
+
+    private var metalDisplayLink: CADisplayLink?
+    private var displayLinkProxy: WeakDisplayLinkProxy?
+    private var activeCadenceInterval: TimeInterval?
+    private var lastStepTimestamp: TimeInterval?
+    private var forceNextTick: Bool = false
+
+    private var pendingBlinkWorkItem: DispatchWorkItem?
+    private var isBlinkActive: Bool = false
+    private var blinkStartUptime: TimeInterval = 0
+    private var pendingDoubleBlink: Bool = false
+    private var scheduledBlinkKey: String?
+
     private var latestUniforms: OpticalEyesUniforms?
     private var lastRenderedUniforms: OpticalEyesUniforms?
     private var lastDrawableSize: CGSize = .zero
 
     var currentUniformsForSnapshot: OpticalEyesUniforms? { latestUniforms }
+
+    /// 当前是否挂载活跃的 CADisplayLink（0 Hz 静止/隐藏/ReduceMotion 态为 false）。
+    var isDisplayLinkActive: Bool { metalDisplayLink != nil }
+
+    /// 当前 DisplayLink 锁定的软件帧间隔（nil 表示 0 Hz）。
+    var currentCadenceInterval: TimeInterval? { activeCadenceInterval }
 
     override var wantsUpdateLayer: Bool { true }
 
@@ -1308,6 +1519,11 @@ final class OpticalEyesMetalNSView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        metalDisplayLink?.invalidate()
+        pendingBlinkWorkItem?.cancel()
     }
 
     override func makeBackingLayer() -> CALayer {
@@ -1331,10 +1547,23 @@ final class OpticalEyesMetalNSView: NSView {
         renderFrameIfNeeded(force: false)
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopDisplayLink()
+            cancelBlink()
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
             renderFrameIfNeeded(force: true)
+            updateDisplayLinkState()
+            rescheduleBlinkIfNeeded()
+        } else {
+            stopDisplayLink()
+            cancelBlink()
         }
     }
 
@@ -1345,9 +1574,366 @@ final class OpticalEyesMetalNSView: NSView {
         }
     }
 
+    /// 供离屏/兼容路径直接推入预计算 Uniforms。
     func update(uniforms: OpticalEyesUniforms) {
         latestUniforms = uniforms
         renderFrameIfNeeded(force: false)
+    }
+
+    /// 应用不可变渲染配置与弱引用视线追踪器；仅在必要时启动/切换 CADisplayLink。
+    func apply(config newConfig: OpticalEyesRenderConfig, gazeTracker newTracker: OpticalEyesGazeTracker?) {
+        let previousConfig = self.config
+        self.config = newConfig
+        self.gazeTracker = newConfig.gazeEnabled ? newTracker : nil
+
+        if animator == nil {
+            animator = OpticalEyesAnimatorBox(initialEmotion: newConfig.emotion)
+        }
+        guard let animator else { return }
+
+        let isEffectivelyVisible = newConfig.isVisible && newConfig.drawerVisible
+
+        // 首次配置：立即同步静态帧，保证 ImageRenderer / 截图测试首帧即可读取完整 Uniforms
+        if previousConfig == nil {
+            let staticFrame = animator.snapStatic(emotion: newConfig.emotion)
+            latestUniforms = makeUniforms(
+                config: newConfig,
+                pose: staticFrame.pose,
+                tint: staticFrame.tint,
+                gaze: staticFrame.gaze,
+                blink: 0,
+                timeSec: staticFrame.timeSec
+            )
+            if isEffectivelyVisible {
+                renderFrameIfNeeded(force: false)
+            }
+            updateDisplayLinkState()
+            rescheduleBlinkIfNeeded()
+            return
+        }
+
+        let geometryOrStyleChanged = previousConfig?.specimen != newConfig.specimen
+            || previousConfig?.engine != newConfig.engine
+            || previousConfig?.width != newConfig.width
+            || previousConfig?.height != newConfig.height
+            || previousConfig?.displayScale != newConfig.displayScale
+        let emotionChanged = previousConfig?.emotion != newConfig.emotion
+        let visibilityChanged = previousConfig?.isVisible != newConfig.isVisible
+            || previousConfig?.drawerVisible != newConfig.drawerVisible
+        let reduceMotionChanged = previousConfig?.reduceMotion != newConfig.reduceMotion
+        let pointerChanged = previousConfig?.pointerActive != newConfig.pointerActive
+
+        if !isEffectivelyVisible {
+            cancelBlink()
+            stopDisplayLink()
+            if geometryOrStyleChanged || emotionChanged || visibilityChanged {
+                let staticFrame = animator.snapStatic(emotion: newConfig.emotion)
+                latestUniforms = makeUniforms(
+                    config: newConfig,
+                    pose: staticFrame.pose,
+                    tint: staticFrame.tint,
+                    gaze: staticFrame.gaze,
+                    blink: 0,
+                    timeSec: staticFrame.timeSec
+                )
+            }
+            return
+        }
+
+        if newConfig.reduceMotion {
+            cancelBlink()
+            stopDisplayLink()
+            if geometryOrStyleChanged || emotionChanged || visibilityChanged || reduceMotionChanged || pointerChanged {
+                let staticFrame = animator.snapStatic(emotion: newConfig.emotion)
+                latestUniforms = makeUniforms(
+                    config: newConfig,
+                    pose: staticFrame.pose,
+                    tint: staticFrame.tint,
+                    gaze: staticFrame.gaze,
+                    blink: 0,
+                    timeSec: staticFrame.timeSec
+                )
+                renderFrameIfNeeded(force: false)
+            }
+            return
+        }
+
+        if emotionChanged || pointerChanged || visibilityChanged || reduceMotionChanged {
+            forceNextTick = true
+        }
+
+        // 先刷新眨眼调度状态，确保切换至 .verified/.sleep/.happy/.suspicious 时立即取消进行中的眨眼再评估帧率
+        rescheduleBlinkIfNeeded()
+
+        let targetInterval = desiredCadenceInterval(for: newConfig)
+        if targetInterval == nil {
+            let staticFrame = animator.snapStatic(emotion: newConfig.emotion)
+            latestUniforms = makeUniforms(
+                config: newConfig,
+                pose: staticFrame.pose,
+                tint: staticFrame.tint,
+                gaze: staticFrame.gaze,
+                blink: 0,
+                timeSec: staticFrame.timeSec
+            )
+            renderFrameIfNeeded(force: false)
+            stopDisplayLink()
+        } else {
+            if geometryOrStyleChanged || (visibilityChanged && window != nil) {
+                latestUniforms = makeUniforms(
+                    config: newConfig,
+                    pose: animator.currentLid,
+                    tint: animator.currentTint,
+                    gaze: animator.currentGaze,
+                    blink: currentBlinkValue(at: ProcessInfo.processInfo.systemUptime),
+                    timeSec: animator.lastFrameTime ?? 0
+                )
+                renderFrameIfNeeded(force: false)
+            }
+            updateDisplayLinkState()
+        }
+    }
+
+    // MARK: - CADisplayLink 调度与软件帧间隔限速
+
+    static func preferredFrameRateRange(for interval: TimeInterval) -> CAFrameRateRange {
+        if interval <= 1.0 / 60.0 {
+            return CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        } else if interval <= 1.0 / 25.0 {
+            return CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
+        } else {
+            return CAFrameRateRange(minimum: 10, maximum: 15, preferred: 12)
+        }
+    }
+
+    private func desiredCadenceInterval(for config: OpticalEyesRenderConfig) -> TimeInterval? {
+        guard config.isVisible, config.drawerVisible, !config.reduceMotion else {
+            return nil
+        }
+        let targetGaze = config.gazeEnabled ? gazeTracker?.targetGaze : nil
+        let needsTransition = animator?.needsTransition(to: config.emotion) ?? false
+        let gazeSettling = animator?.needsGazeSettle(
+            for: config.emotion,
+            targetGazeOverride: targetGaze,
+            pointerActive: config.pointerActive
+        ) ?? false
+        let isTransient = needsTransition || isBlinkActive || config.pointerActive || gazeSettling
+
+        return OpticalEyesCadencePolicy.frameInterval(
+            emotion: config.emotion,
+            engine: config.engine,
+            isVisible: config.isVisible,
+            drawerVisible: config.drawerVisible,
+            reduceMotion: config.reduceMotion,
+            isTransientActive: isTransient
+        )
+    }
+
+    private func updateDisplayLinkState() {
+        guard window != nil,
+              let config,
+              let interval = desiredCadenceInterval(for: config) else {
+            stopDisplayLink()
+            return
+        }
+
+        if let existing = metalDisplayLink {
+            if let active = activeCadenceInterval, abs(active - interval) > 0.0005 {
+                existing.preferredFrameRateRange = Self.preferredFrameRateRange(for: interval)
+                activeCadenceInterval = interval
+            }
+            return
+        }
+
+        let proxy = WeakDisplayLinkProxy(owner: self)
+        let link = displayLink(target: proxy, selector: #selector(WeakDisplayLinkProxy.handleDisplayLink(_:)))
+        link.preferredFrameRateRange = Self.preferredFrameRateRange(for: interval)
+        link.add(to: .main, forMode: .common)
+        displayLinkProxy = proxy
+        metalDisplayLink = link
+        activeCadenceInterval = interval
+        lastStepTimestamp = nil
+        forceNextTick = true
+    }
+
+    private func stopDisplayLink() {
+        metalDisplayLink?.invalidate()
+        metalDisplayLink = nil
+        displayLinkProxy = nil
+        activeCadenceInterval = nil
+        lastStepTimestamp = nil
+        forceNextTick = false
+    }
+
+    fileprivate func displayLinkTick(_ link: CADisplayLink) {
+        guard window != nil,
+              let config,
+              let animator,
+              config.isVisible,
+              config.drawerVisible,
+              !config.reduceMotion else {
+            stopDisplayLink()
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        var blinkJustFinished = false
+        let blinkValue: Float
+        if isBlinkActive {
+            let elapsed = now - blinkStartUptime
+            if elapsed >= Self.blinkDuration {
+                blinkValue = 0
+                isBlinkActive = false
+                blinkJustFinished = true
+                if pendingDoubleBlink {
+                    pendingDoubleBlink = false
+                    scheduleSingleBlink(after: Self.doubleBlinkGap, isSecondOfDouble: true)
+                } else {
+                    scheduleNextBlink(isInitial: false)
+                }
+            } else {
+                let phase = Float(max(0, elapsed) / Self.blinkDuration)
+                blinkValue = sin(phase * .pi)
+            }
+        } else {
+            blinkValue = 0
+        }
+
+        let targetInterval = activeCadenceInterval ?? desiredCadenceInterval(for: config) ?? (1.0 / 30.0)
+        // ProMotion 120Hz 屏幕上严格执行软件限速，避免 30Hz/12Hz 稳态被过提交至 120Hz
+        if !forceNextTick, !blinkJustFinished, let last = lastStepTimestamp, now - last < targetInterval * 0.85 {
+            return
+        }
+        forceNextTick = false
+        lastStepTimestamp = now
+
+        let frame = animator.step(
+            now: now,
+            emotion: config.emotion,
+            targetGazeOverride: config.gazeEnabled ? gazeTracker?.targetGaze : nil,
+            pointerActive: config.pointerActive,
+            blinkValue: blinkValue,
+            reduceMotion: config.reduceMotion
+        )
+        latestUniforms = makeUniforms(
+            config: config,
+            pose: frame.pose,
+            tint: frame.tint,
+            gaze: frame.gaze,
+            blink: blinkValue,
+            timeSec: frame.timeSec
+        )
+        renderFrameIfNeeded(force: false)
+
+        // 收敛或眨眼落稳当帧立即降频 / 停止 DisplayLink，绝不等固定定时器
+        if frame.isSettled || blinkJustFinished {
+            updateDisplayLinkState()
+        }
+    }
+
+    // MARK: - 纯时间戳自然眨眼调度（零 Task.sleep 8ms 轮询）
+
+    private func currentBlinkValue(at now: TimeInterval) -> Float {
+        guard isBlinkActive else { return 0 }
+        let elapsed = now - blinkStartUptime
+        guard elapsed >= 0, elapsed < Self.blinkDuration else { return 0 }
+        return sin(Float(elapsed / Self.blinkDuration) * .pi)
+    }
+
+    private func shouldBlink(for config: OpticalEyesRenderConfig) -> Bool {
+        guard window != nil,
+              config.isVisible,
+              config.drawerVisible,
+              !config.reduceMotion else {
+            return false
+        }
+        return config.emotion == .idle || config.emotion == .working || config.emotion == .waiting
+    }
+
+    private func rescheduleBlinkIfNeeded() {
+        guard let config, shouldBlink(for: config) else {
+            cancelBlink()
+            return
+        }
+        let key = "\(config.emotion.rawValue)-\(config.isVisible)-\(config.drawerVisible)-\(config.reduceMotion)-\(config.blinkPhaseOffset)"
+        if key == scheduledBlinkKey {
+            return
+        }
+        cancelBlink()
+        scheduledBlinkKey = key
+        scheduleNextBlink(isInitial: true)
+    }
+
+    private func scheduleNextBlink(isInitial: Bool) {
+        guard let config, shouldBlink(for: config) else {
+            cancelBlink()
+            return
+        }
+        let delay: TimeInterval = isInitial
+            ? max(0.35, 2.6 + config.blinkPhaseOffset)
+            : (2.6 + Double.random(in: 0...2.8))
+        scheduleSingleBlink(after: delay, isSecondOfDouble: false)
+    }
+
+    private func scheduleSingleBlink(after delay: TimeInterval, isSecondOfDouble: Bool) {
+        pendingBlinkWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.beginBlink(isSecondOfDouble: isSecondOfDouble)
+        }
+        pendingBlinkWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+    }
+
+    private func beginBlink(isSecondOfDouble: Bool) {
+        pendingBlinkWorkItem = nil
+        guard let config, shouldBlink(for: config) else {
+            cancelBlink()
+            return
+        }
+        pendingDoubleBlink = !isSecondOfDouble && Double.random(in: 0...1) < 0.24
+        blinkStartUptime = ProcessInfo.processInfo.systemUptime
+        isBlinkActive = true
+        lastStepTimestamp = nil
+        forceNextTick = true
+        updateDisplayLinkState()
+    }
+
+    private func cancelBlink() {
+        pendingBlinkWorkItem?.cancel()
+        pendingBlinkWorkItem = nil
+        scheduledBlinkKey = nil
+        pendingDoubleBlink = false
+        if isBlinkActive {
+            isBlinkActive = false
+            blinkStartUptime = 0
+        }
+    }
+
+    // MARK: - Uniform 构建与按需 GPU 提交
+
+    private func makeUniforms(
+        config: OpticalEyesRenderConfig,
+        pose: OpticalEyeLidPose,
+        tint: OpticalEyeTintPose,
+        gaze: CGPoint,
+        blink: Float,
+        timeSec: TimeInterval
+    ) -> OpticalEyesUniforms {
+        let wrappedTime = timeSec.truncatingRemainder(dividingBy: 3600.0)
+        return OpticalEyesUniforms.make(
+            widthPt: Float(config.width),
+            heightPt: Float(config.height),
+            specimen: config.specimen,
+            emotion: config.emotion,
+            engine: config.engine,
+            dpr: Float(max(config.displayScale, 1)),
+            timeSec: Float(wrappedTime),
+            blink: blink,
+            pose: pose,
+            gazeX: Float(gaze.x),
+            gazeY: Float(gaze.y),
+            tint: tint
+        )
     }
 
     private func renderFrameIfNeeded(force: Bool) {
@@ -1418,35 +2004,17 @@ final class OpticalEyesMetalNSView: NSView {
 
 // MARK: - SwiftUI Representable 桥接（持久化单一 CAMetalLayer，切帧率零重建）
 
-@MainActor
-final class OpticalEyesMetalHostBridge {
-    weak var metalView: OpticalEyesMetalNSView?
-
-    func attach(_ view: OpticalEyesMetalNSView) {
-        metalView = view
-    }
-
-    func push(uniforms: OpticalEyesUniforms) {
-        metalView?.update(uniforms: uniforms)
-    }
-}
-
 struct OpticalEyesMetalRepresentable: NSViewRepresentable {
-    let uniforms: OpticalEyesUniforms
-    let syncUniforms: Bool
-    let bridge: OpticalEyesMetalHostBridge
+    let config: OpticalEyesRenderConfig
+    let gazeTracker: OpticalEyesGazeTracker?
 
     func makeNSView(context: Context) -> OpticalEyesMetalNSView {
         let view = OpticalEyesMetalNSView(frame: .zero)
-        bridge.attach(view)
-        view.update(uniforms: uniforms)
+        view.apply(config: config, gazeTracker: gazeTracker)
         return view
     }
 
     func updateNSView(_ nsView: OpticalEyesMetalNSView, context: Context) {
-        bridge.attach(nsView)
-        if syncUniforms || nsView.currentUniformsForSnapshot == nil {
-            nsView.update(uniforms: uniforms)
-        }
+        nsView.apply(config: config, gazeTracker: gazeTracker)
     }
 }

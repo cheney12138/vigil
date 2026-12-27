@@ -9,7 +9,12 @@ import {
   extractMatchingLinesChunked,
   readFileLinesChunked,
 } from '../../src/adapters/shared/chunked-file-reader.js';
+import { WaveCheckpointTracker } from '../../src/app/daemon/checkpoint-tracker.js';
+import { GitWorkspaceTracker } from '../../src/app/daemon/git-tracker.js';
+import { PolicyWorkspaceTracker } from '../../src/app/daemon/policy-tracker.js';
+import { SilentRiskTracker } from '../../src/app/daemon/silent-risk-tracker.js';
 import { SmartFlowBackgroundSyncer } from '../../src/app/daemon/smartflow-syncer.js';
+import { TrapLookupTracker } from '../../src/app/daemon/trap-tracker.js';
 import { LiveDaemon } from '../../src/app/live-daemon.js';
 import { SessionEngine } from '../../src/domain/index.js';
 import type {
@@ -508,6 +513,346 @@ describe('Track 1C: Daemon & Tailer Memory Slim-Down', () => {
       ]);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('all 5 workspace trackers prune inactive cwds while skipping inFlight entries', async () => {
+    let resolveGit!: () => void;
+    const gitTracker = new GitWorkspaceTracker({
+      groundTruth: {
+        inspect: async (cwd) => {
+          if (cwd === '/repo/inflight') {
+            await new Promise<void>((r) => {
+              resolveGit = r;
+            });
+          }
+          return { isGitRepo: true, branch: 'main', headCommit: 'abc', modifiedFiles: [], untrackedFiles: [] };
+        },
+      },
+      onUpdated: () => {},
+      minRefreshMs: 0,
+    });
+    gitTracker.observeWorkspace('/repo/active', { isBusy: false });
+    gitTracker.observeWorkspace('/repo/stale', { isBusy: false });
+    gitTracker.observeWorkspace('/repo/inflight', { isBusy: false });
+    await Promise.resolve();
+    gitTracker.prune(new Set(['/repo/active']));
+    const gitEntries = (gitTracker as unknown as { entries: Map<string, unknown> }).entries;
+    expect(gitEntries.has('/repo/active')).toBe(true);
+    expect(gitEntries.has('/repo/stale')).toBe(false);
+    expect(gitEntries.has('/repo/inflight')).toBe(true);
+    resolveGit();
+    await new Promise((r) => setTimeout(r, 10));
+    gitTracker.prune(new Set(['/repo/active']));
+    expect(gitEntries.has('/repo/inflight')).toBe(false);
+
+    let resolvePolicy!: () => void;
+    const policyTracker = new PolicyWorkspaceTracker({
+      evaluator: {
+        evaluateWave: async (cwd) => {
+          if (cwd === '/repo/inflight') {
+            await new Promise<void>((r) => {
+              resolvePolicy = r;
+            });
+          }
+          return undefined;
+        },
+      } as never,
+      onUpdated: () => {},
+      minRefreshMs: 0,
+    });
+    const dummyWave = {
+      id: 'w1',
+      mode: 'single' as const,
+      title: 't',
+      primarySessionId: 's1',
+      workers: [],
+      touchedFiles: [],
+      codeChanges: [{ path: 'a.ts', addedLines: 1, removedLines: 0, editCount: 1 }],
+      actionCount: 1,
+      mutationCount: 1,
+      startedAt: 1,
+    };
+    policyTracker.observeWorkspaceWave('/repo/active', dummyWave as never);
+    policyTracker.observeWorkspaceWave('/repo/stale', dummyWave as never);
+    policyTracker.observeWorkspaceWave('/repo/inflight', dummyWave as never);
+    await Promise.resolve();
+    policyTracker.prune(new Set(['/repo/active']));
+    const policyEntries = (policyTracker as unknown as { entries: Map<string, unknown> }).entries;
+    expect(policyEntries.has('/repo/active')).toBe(true);
+    expect(policyEntries.has('/repo/stale')).toBe(false);
+    expect(policyEntries.has('/repo/inflight')).toBe(true);
+    resolvePolicy();
+    await new Promise((r) => setTimeout(r, 10));
+    policyTracker.prune(new Set(['/repo/active']));
+    expect(policyEntries.has('/repo/inflight')).toBe(false);
+
+    let resolveSilent!: () => void;
+    const silentTracker = new SilentRiskTracker({
+      fetcher: {
+        fetchWaveDiffs: async ({ cwd }) => {
+          if (cwd === '/repo/inflight') {
+            await new Promise<void>((r) => {
+              resolveSilent = r;
+            });
+          }
+          return [];
+        },
+      },
+      onUpdated: () => {},
+      minRefreshMs: 0,
+    });
+    silentTracker.observeWorkspaceWave('/repo/active', dummyWave as never);
+    silentTracker.observeWorkspaceWave('/repo/stale', dummyWave as never);
+    silentTracker.observeWorkspaceWave('/repo/inflight', dummyWave as never);
+    await Promise.resolve();
+    silentTracker.prune(new Set(['/repo/active']));
+    const silentEntries = (silentTracker as unknown as { entries: Map<string, unknown> }).entries;
+    expect(silentEntries.has('/repo/active')).toBe(true);
+    expect(silentEntries.has('/repo/stale')).toBe(false);
+    expect(silentEntries.has('/repo/inflight')).toBe(true);
+    resolveSilent();
+    await new Promise((r) => setTimeout(r, 10));
+    silentTracker.prune(new Set(['/repo/active']));
+    expect(silentEntries.has('/repo/inflight')).toBe(false);
+
+    const trapTracker = new TrapLookupTracker({
+      memory: {
+        lookup: () => ({
+          fingerprint: 'fp',
+          fixSummary: 'fix',
+          occurrenceCount: 2,
+          lastSeenAt: 1,
+        }),
+        close: () => {},
+      },
+    });
+    const errorFacts: FactEvent[] = [
+      { id: 's1', parentId: null, ts: 1, kind: 'action_started', callId: 'c1', tool: 'bash', command: 'npm test', category: 'verify' },
+      { id: 'e1', parentId: 's1', ts: 2, kind: 'action_finished', callId: 'c1', tool: 'bash', isError: true, errorSummary: 'boom', durationMs: 5 },
+    ];
+    trapTracker.observeFacts('/repo/active', 'w1', 'active', errorFacts, false);
+    trapTracker.observeFacts('/repo/stale', 'w1', 'stale', errorFacts, false);
+    expect(trapTracker.getHistoricalTrapMap().size).toBe(2);
+    trapTracker.prune(new Set(['/repo/active']));
+    expect(trapTracker.getHistoricalTrapMap().has('/repo/active')).toBe(true);
+    expect(trapTracker.getHistoricalTrapMap().has('/repo/stale')).toBe(false);
+
+    let resolveCkpt!: () => void;
+    const checkpointTracker = new WaveCheckpointTracker({
+      checkpointPort: {
+        capture: async (cwd, waveId) => {
+          if (cwd === '/repo/inflight') {
+            await new Promise<void>((r) => {
+              resolveCkpt = r;
+            });
+          }
+          return { checkpointId: `ckpt-${waveId}`, repoRoot: cwd, capturedAt: 100 };
+        },
+        rollback: async () => ({ ok: true, checkpointId: 'c', restoredFiles: [], removedNewFiles: [], summary: 'ok' }),
+        undoRollback: async () => ({ ok: true, checkpointId: 'c', restoredFiles: [], removedNewFiles: [], summary: 'ok' }),
+      },
+      onUpdated: () => {},
+    });
+    checkpointTracker.ensureCheckpoint('/repo/active', 'w-active');
+    checkpointTracker.ensureCheckpoint('/repo/stale', 'w-stale');
+    checkpointTracker.ensureCheckpoint('/repo/inflight', 'w-inflight');
+    const ckptDebounce = (checkpointTracker as unknown as { lastAnchorCaptureAt: Map<string, number> }).lastAnchorCaptureAt;
+    ckptDebounce.set('/repo/stale\0w-stale\0manual', 100);
+    ckptDebounce.set('/repo/active\0w-active\0manual', 100);
+    await new Promise((r) => setTimeout(r, 10));
+    checkpointTracker.prune(new Set(['/repo/active']));
+    const ckptEntries = (checkpointTracker as unknown as { entries: Map<string, unknown> }).entries;
+    expect(ckptEntries.has('/repo/active')).toBe(true);
+    expect(ckptEntries.has('/repo/stale')).toBe(false);
+    expect(ckptEntries.has('/repo/inflight')).toBe(true);
+    expect(ckptDebounce.has('/repo/stale\0w-stale\0manual')).toBe(false);
+    expect(ckptDebounce.has('/repo/active\0w-active\0manual')).toBe(true);
+    resolveCkpt();
+    await new Promise((r) => setTimeout(r, 10));
+    checkpointTracker.prune(new Set(['/repo/active']));
+    expect(ckptEntries.has('/repo/inflight')).toBe(false);
+  });
+
+  it('LiveDaemon batches removeRecord recomputes, cleans error streaks/stalled keys, bounds maps, and guards idle GC', async () => {
+    const home = makeTempDirSync('vigil-batch-remove-');
+    let nowMs = 1_740_000_000_000;
+    const broadcasts: IpcServerMessage[] = [];
+    const ipc: IpcServerPort = {
+      socketPath: '/tmp/vigil-batch-stub.sock',
+      async start() {},
+      broadcast(msg) {
+        broadcasts.push(msg);
+      },
+      async stop() {},
+    };
+
+    const daemon = new LiveDaemon({
+      ingestion: new StubIngestion(),
+      ipc,
+      diagnoser: new StubDiagnoser(),
+      createEngine: () => new SessionEngine(),
+      homeDir: home,
+      vigilRoot: path.join(home, '.vigil'),
+      runtimeStateStore: null,
+      codexAppServerBridge: null,
+      now: () => nowMs,
+    });
+    await daemon.start();
+
+    try {
+      const daemonAny = daemon as unknown as {
+        getWorkspaces: () => unknown;
+        sessionErrorStreaks: Map<string, { count: number; lastTs: number }>;
+        notifiedStalledSessionKeys: Set<string>;
+        dismissedCompletedWorkspaces: Map<string, number>;
+        pinnedWorkspaceIds: Set<string>;
+        lastBroadcastAlertSignatureByKey: Map<string, string>;
+        setSessionErrorStreak: (id: string, entry: { count: number; lastTs: number }) => void;
+        pruneDismissedCompletedWorkspaces: (now?: number) => void;
+        pruneTrackersForRetainedRecords: () => void;
+        gitTracker: GitWorkspaceTracker | undefined;
+        scheduleIdleMemoryTrim: (delayMs?: number) => void;
+      };
+
+      // 1) Bounded sessionErrorStreaks (max 512, evicts oldest)
+      for (let i = 0; i < 520; i += 1) {
+        daemonAny.setSessionErrorStreak(`s-${i}`, { count: 1, lastTs: nowMs + i });
+      }
+      expect(daemonAny.sessionErrorStreaks.size).toBe(512);
+      expect(daemonAny.sessionErrorStreaks.has('s-0')).toBe(false);
+      expect(daemonAny.sessionErrorStreaks.has('s-7')).toBe(false);
+      expect(daemonAny.sessionErrorStreaks.has('s-8')).toBe(true);
+      expect(daemonAny.sessionErrorStreaks.has('s-519')).toBe(true);
+
+      // 2) Bounded dismissedCompletedWorkspaces (7-day TTL + max 256 oldest)
+      daemonAny.dismissedCompletedWorkspaces.set('/ws/expired', nowMs - 8 * 86_400_000);
+      for (let i = 0; i < 270; i += 1) {
+        daemonAny.dismissedCompletedWorkspaces.set(`/ws/d-${i}`, nowMs - 1_000_000 + i * 100);
+      }
+      daemonAny.pruneDismissedCompletedWorkspaces(nowMs);
+      expect(daemonAny.dismissedCompletedWorkspaces.has('/ws/expired')).toBe(false);
+      expect(daemonAny.dismissedCompletedWorkspaces.size).toBe(256);
+      expect(daemonAny.dismissedCompletedWorkspaces.has('/ws/d-0')).toBe(false);
+      expect(daemonAny.dismissedCompletedWorkspaces.has('/ws/d-269')).toBe(true);
+
+      // 3) Batch checkStalled eviction recomputes workspaces only ONCE & cleans session metadata
+      const oldTs = nowMs - 60 * 60 * 1000;
+      for (let i = 0; i < 4; i += 1) {
+        const sid = `evict-${i}`;
+        daemon.handleBatch({
+          sessionId: sid,
+          agentType: 'claude-code',
+          cwd: path.join(home, `evict-repo-${i}`),
+          sourcePath: path.join(home, `evict-${i}.jsonl`),
+          reset: true,
+          warnings: [],
+          events: [
+            { id: `${sid}-m`, parentId: null, ts: oldTs, kind: 'session_meta', sessionId: sid, cwd: path.join(home, `evict-repo-${i}`), agentType: 'claude-code' },
+            { id: `${sid}-i`, parentId: `${sid}-m`, ts: oldTs + 10, kind: 'lifecycle', state: 'idle' },
+          ],
+        });
+        daemonAny.setSessionErrorStreak(sid, { count: 3, lastTs: nowMs });
+        daemonAny.notifiedStalledSessionKeys.add(sid);
+      }
+      broadcasts.length = 0;
+      const getWorkspacesSpy = vi.spyOn(daemon, 'getWorkspaces');
+      daemon.checkStalled();
+      expect(getWorkspacesSpy).toHaveBeenCalledTimes(1);
+      const removedMsgs = broadcasts.filter((m) => m.type === 'session_removed');
+      expect(removedMsgs).toHaveLength(4);
+      const firstWsRef = removedMsgs[0]!.type === 'session_removed' ? removedMsgs[0]!.workspaces : undefined;
+      expect(firstWsRef).toBeDefined();
+      for (const msg of removedMsgs) {
+        if (msg.type === 'session_removed') {
+          expect(msg.workspaces).toBe(firstWsRef);
+        }
+      }
+      for (let i = 0; i < 4; i += 1) {
+        expect(daemonAny.sessionErrorStreaks.has(`evict-${i}`)).toBe(false);
+        expect(daemonAny.notifiedStalledSessionKeys.has(`evict-${i}`)).toBe(false);
+      }
+
+      // 4) Batch removeSessionsByAgentType also computes workspaces ONCE for session_removed frames
+      for (let i = 0; i < 3; i += 1) {
+        const sid = `agent-rm-${i}`;
+        daemon.handleBatch({
+          sessionId: sid,
+          agentType: 'codex',
+          cwd: path.join(home, `codex-repo-${i}`),
+          sourcePath: path.join(home, `codex-${i}.jsonl`),
+          reset: true,
+          warnings: [],
+          events: [
+            { id: `${sid}-m`, parentId: null, ts: nowMs, kind: 'session_meta', sessionId: sid, cwd: path.join(home, `codex-repo-${i}`), agentType: 'codex' },
+            { id: `${sid}-i`, parentId: `${sid}-m`, ts: nowMs + 10, kind: 'lifecycle', state: 'idle' },
+          ],
+        });
+      }
+      broadcasts.length = 0;
+      getWorkspacesSpy.mockClear();
+      daemon.removeSessionsByAgentType('codex');
+      // 1x in emitBatchSessionRemoved + 1x in trailing broadcastSnapshot()
+      expect(getWorkspacesSpy).toHaveBeenCalledTimes(2);
+      const codexRemoved = broadcasts.filter((m) => m.type === 'session_removed');
+      expect(codexRemoved).toHaveLength(3);
+
+      // 5) scheduleIdleMemoryTrim skips gc() if a busy session becomes active before timer fires
+      const prevVitest = process.env['VITEST'];
+      const prevGc = globalThis.gc;
+      const prevMem = process.memoryUsage;
+      const gcMock = vi.fn();
+      vi.useFakeTimers();
+      try {
+        delete process.env['VITEST'];
+        (globalThis as { gc?: () => void }).gc = gcMock;
+        vi.spyOn(process, 'memoryUsage').mockReturnValue({
+          rss: 200 * 1024 * 1024,
+          heapTotal: 150 * 1024 * 1024,
+          heapUsed: 120 * 1024 * 1024,
+          external: 0,
+          arrayBuffers: 0,
+        });
+        daemon.handleBatch({
+          sessionId: 'busy-guard',
+          agentType: 'claude-code',
+          cwd: path.join(home, 'busy-repo'),
+          sourcePath: path.join(home, 'busy.jsonl'),
+          reset: true,
+          warnings: [],
+          events: [
+            { id: 'bg-m', parentId: null, ts: nowMs, kind: 'session_meta', sessionId: 'busy-guard', cwd: path.join(home, 'busy-repo'), agentType: 'claude-code' },
+            { id: 'bg-p', parentId: 'bg-m', ts: nowMs + 1, kind: 'user_prompt', text: 'working' },
+            { id: 'bg-s', parentId: 'bg-p', ts: nowMs + 2, kind: 'action_started', callId: 'c1', tool: 'read_file', category: 'inspect' },
+          ],
+        });
+        daemonAny.scheduleIdleMemoryTrim(10_000);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(gcMock).not.toHaveBeenCalled();
+
+        // Settle session to idle -> notifySessionSettled triggers idle GC trim
+        daemon.handleBatch({
+          sessionId: 'busy-guard',
+          agentType: 'claude-code',
+          cwd: path.join(home, 'busy-repo'),
+          sourcePath: path.join(home, 'busy.jsonl'),
+          reset: false,
+          warnings: [],
+          events: [
+            { id: 'bg-e', parentId: 'bg-s', ts: nowMs + 3, kind: 'action_finished', callId: 'c1', tool: 'read_file', isError: false, durationMs: 1 },
+            { id: 'bg-i', parentId: 'bg-e', ts: nowMs + 4, kind: 'lifecycle', state: 'idle' },
+          ],
+        });
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(gcMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+        if (prevVitest !== undefined) process.env['VITEST'] = prevVitest;
+        (globalThis as { gc?: () => void }).gc = prevGc;
+        process.memoryUsage = prevMem;
+      }
+    } finally {
+      await daemon.stop();
     }
   });
 });

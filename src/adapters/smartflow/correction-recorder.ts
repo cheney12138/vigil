@@ -276,7 +276,7 @@ export function recordLiveCorrectionBestEffort(
     }
 
     db = new DatabaseSync(resolvedDbPath);
-    db.exec('PRAGMA busy_timeout = 500;');
+    db.exec('PRAGMA busy_timeout = 500; PRAGMA cache_size = -2000;');
     db.exec(LIVE_CORRECTION_EVENTS_DDL);
 
     const eventId =
@@ -386,7 +386,11 @@ export function listLiveCorrectionClusters(
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(resolvedDbPath, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 3000;');
+    try {
+      db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000;');
+    } catch {
+      // Ignore PRAGMA errors on read-only handle.
+    }
     const tableRow = db
       .prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'live_correction_events' LIMIT 1",
@@ -535,7 +539,11 @@ export function readPolicyHitCountsBestEffort(dbPath?: string): ReadonlyMap<stri
   let db: DatabaseSync | undefined;
   try {
     db = new DatabaseSync(resolvedDbPath, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 3000;');
+    try {
+      db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000;');
+    } catch {
+      // Ignore PRAGMA errors on read-only handle.
+    }
     const tableRow = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'policy_hits' LIMIT 1")
       .get() as { readonly name?: unknown } | undefined;

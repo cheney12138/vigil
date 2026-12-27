@@ -784,17 +784,34 @@ final class Phase4RulesAndAuditTests: XCTestCase {
 
     func testBalancedGuardrailPackRulesAreValidAndUnique() {
         let rules = BalancedGuardrailPack.rules
-        XCTAssertEqual(rules.count, 5)
-        XCTAssertEqual(rules[1].id, "vigil-preset-confirm-merge-to-master")
+        XCTAssertEqual(rules.count, 3)
+        XCTAssertEqual(rules.map(\.id), [
+            "vigil-preset-confirm-merge-to-master",
+            "vigil-preset-confirm-git-push",
+            "vigil-preset-confirm-release-deploy",
+        ])
         XCTAssertEqual(Set(rules.map(\.id)).count, rules.count)
         for rule in rules {
             let validation = CommandGuardRegexValidator.validate(rule.pattern)
             XCTAssertTrue(validation.isValid, "Invalid preset regex for \(rule.id): \(validation.errorMessage ?? "")")
         }
+        // 验证与高危自动护栏严格正交（零重叠）
+        for rule in rules {
+            XCTAssertEqual(
+                AutoGuardOverlapClassifier.classify(
+                    ruleId: rule.id,
+                    pattern: rule.pattern,
+                    action: rule.action,
+                    dangerousCommandGuardEnabled: true
+                ),
+                .none,
+                "BalancedGuardrailPack preset \(rule.id) should not overlap dangerous command guard"
+            )
+        }
     }
 
     func testBalancedGuardrailPackMissingRulesAndIsFullyInstalled() {
-        XCTAssertEqual(BalancedGuardrailPack.missingRules(from: []).count, 5)
+        XCTAssertEqual(BalancedGuardrailPack.missingRules(from: []).count, 3)
         XCTAssertFalse(BalancedGuardrailPack.isFullyInstalled(in: []))
 
         let byIdRule = PersistedCommandGuardSummary(
@@ -802,7 +819,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
             scope: .global,
             filePath: "/Users/dev/.agentpulse/rules.json",
             pattern: "custom-different-pattern",
-            action: "deny",
+            action: "confirm",
             reason: "custom",
             enabled: true,
             hitCount: 0
@@ -821,8 +838,6 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         let remaining = BalancedGuardrailPack.missingRules(from: [byIdRule, byPatternRule])
         XCTAssertEqual(remaining.map(\.id), [
             BalancedGuardrailPack.rules[2].id,
-            BalancedGuardrailPack.rules[3].id,
-            BalancedGuardrailPack.rules[4].id,
         ])
         XCTAssertFalse(BalancedGuardrailPack.isFullyInstalled(in: [byIdRule, byPatternRule]))
 
@@ -1462,7 +1477,7 @@ final class Phase4RulesAndAuditTests: XCTestCase {
 
     func testCommandGuardPatternHelperParsesAndRecompilesDestructiveGitPreset() throws {
         let preset = try XCTUnwrap(
-            BalancedGuardrailPack.rules.first { $0.id == "vigil-preset-confirm-destructive-git" }
+            BalancedGuardrailPack.legacyRules.first { $0.id == "vigil-preset-confirm-destructive-git" }
         )
         let parsed = try XCTUnwrap(
             CommandGuardPatternHelper.parseToChips(pattern: preset.pattern, ruleId: preset.id)

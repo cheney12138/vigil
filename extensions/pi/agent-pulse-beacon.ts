@@ -224,6 +224,37 @@ function normalizePiImmuneMode(value, fallback) {
   return value === 'soft_block' || value === 'shadow' ? value : fallback;
 }
 
+function normalizePiSteeringAutonomyMode(value) {
+  return value === 'observe' || value === 'assist' || value === 'autopilot' ? value : 'assist';
+}
+
+function resolvePiBaselineImmuneRuleModes(autonomyMode, preventRunaway) {
+  if (autonomyMode === 'observe') {
+    return {
+      shadow_loop_breaker: 'shadow',
+      shadow_unverified_stop: 'shadow',
+      shadow_evidence_tamper: 'shadow',
+      shadow_checklist_incomplete: 'shadow',
+      shadow_code_redline_stop: 'shadow',
+    };
+  }
+  if (autonomyMode === 'autopilot') {
+    return {
+      shadow_loop_breaker: 'soft_block',
+      shadow_unverified_stop: 'soft_block',
+      shadow_evidence_tamper: 'soft_block',
+      shadow_checklist_incomplete: 'soft_block',
+      shadow_code_redline_stop: 'soft_block',
+    };
+  }
+  const defaultLoop =
+    preventRunaway === false ? 'shadow' : DEFAULT_PI_IMMUNE_RULE_MODES.shadow_loop_breaker;
+  return {
+    ...DEFAULT_PI_IMMUNE_RULE_MODES,
+    shadow_loop_breaker: defaultLoop,
+  };
+}
+
 export function readPiImmuneRuleModesSync(options = {}) {
   const opts = normalizePiGuardOptions(options);
   const env = opts?.env ?? process.env;
@@ -255,34 +286,119 @@ export function readPiImmuneRuleModesSync(options = {}) {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const preventRunaway = parsed.preventRunawayCommandEnabled;
-      const defaultLoop = preventRunaway === false ? 'shadow' : DEFAULT_PI_IMMUNE_RULE_MODES.shadow_loop_breaker;
+      const autonomyMode = normalizePiSteeringAutonomyMode(parsed.steeringAutonomyMode);
+      const baseline = resolvePiBaselineImmuneRuleModes(autonomyMode, preventRunaway);
       const modes = parsed.immuneRuleModes;
       if (modes && typeof modes === 'object' && !Array.isArray(modes)) {
+        const explicitCodeRedline =
+          modes.shadow_code_redline_stop === 'soft_block' ||
+          modes.shadow_code_redline_stop === 'shadow'
+            ? modes.shadow_code_redline_stop
+            : baseline.shadow_code_redline_stop;
         return {
-          shadow_loop_breaker: normalizePiImmuneMode(modes.shadow_loop_breaker, defaultLoop),
+          shadow_loop_breaker: normalizePiImmuneMode(
+            modes.shadow_loop_breaker,
+            baseline.shadow_loop_breaker,
+          ),
           shadow_unverified_stop: normalizePiImmuneMode(
             modes.shadow_unverified_stop,
-            DEFAULT_PI_IMMUNE_RULE_MODES.shadow_unverified_stop,
+            baseline.shadow_unverified_stop,
           ),
           shadow_evidence_tamper: normalizePiImmuneMode(
             modes.shadow_evidence_tamper,
-            DEFAULT_PI_IMMUNE_RULE_MODES.shadow_evidence_tamper,
+            baseline.shadow_evidence_tamper,
           ),
           shadow_checklist_incomplete: normalizePiImmuneMode(
             modes.shadow_checklist_incomplete,
-            DEFAULT_PI_IMMUNE_RULE_MODES.shadow_checklist_incomplete,
+            baseline.shadow_checklist_incomplete,
           ),
+          ...(explicitCodeRedline === undefined
+            ? {}
+            : { shadow_code_redline_stop: explicitCodeRedline }),
         };
       }
-      return {
-        ...DEFAULT_PI_IMMUNE_RULE_MODES,
-        shadow_loop_breaker: defaultLoop,
-      };
+      return baseline;
     }
   } catch {
     /* fail-open */
   }
   return { ...DEFAULT_PI_IMMUNE_RULE_MODES };
+}
+
+const MAX_GUARD_PROJECT_PATHS = 128;
+
+export function normalizeGuardProjectPaths(raw) {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const seen = new Set();
+  const out = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const normalized =
+      trimmed.length > 1 ? trimmed.replace(/\/+$/u, '') || '/' : trimmed;
+    if (normalized.length === 0 || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+    if (out.length >= MAX_GUARD_PROJECT_PATHS) break;
+  }
+  return out;
+}
+
+function readPiGuardConfigStringArrayFieldSync(fieldName, options = {}) {
+  const opts = normalizePiGuardOptions(options);
+  const env = opts?.env ?? process.env;
+  const explicitConfigPath =
+    typeof opts?.configPath === 'string' && opts.configPath.trim().length > 0
+      ? opts.configPath.trim()
+      : typeof opts?.guardConfigPath === 'string' && opts.guardConfigPath.trim().length > 0
+        ? opts.guardConfigPath.trim()
+        : typeof env?.VIGIL_GUARD_CONFIG_PATH === 'string' && env.VIGIL_GUARD_CONFIG_PATH.trim().length > 0
+          ? env.VIGIL_GUARD_CONFIG_PATH.trim()
+          : typeof env?.AGENT_PULSE_GUARD_CONFIG_PATH === 'string' &&
+              env.AGENT_PULSE_GUARD_CONFIG_PATH.trim().length > 0
+            ? env.AGENT_PULSE_GUARD_CONFIG_PATH.trim()
+            : undefined;
+  const explicitHomeDir =
+    typeof opts?.homeDir === 'string' && opts.homeDir.trim().length > 0
+      ? opts.homeDir.trim()
+      : undefined;
+  if (
+    explicitHomeDir === undefined &&
+    explicitConfigPath === undefined &&
+    (env?.VITEST === 'true' || env?.NODE_ENV === 'test')
+  ) {
+    return [];
+  }
+  const configPath = explicitConfigPath ?? defaultGuardConfigPath(explicitHomeDir);
+  try {
+    const raw = readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return normalizeGuardProjectPaths(parsed[fieldName]);
+    }
+  } catch {
+    /* fail-open */
+  }
+  return [];
+}
+
+export function isGitPushAndReleaseGuardEnabledSync(options = {}) {
+  return readPiGuardConfigBoolFieldSync('gitPushAndReleaseGuardEnabled', undefined, false, options);
+}
+
+export function readTrustedProjectsSync(options = {}) {
+  return readPiGuardConfigStringArrayFieldSync('trustedProjects', options);
+}
+
+export function readDangerousCommandExcludeProjectsSync(options = {}) {
+  return readPiGuardConfigStringArrayFieldSync('dangerousCommandExcludeProjects', options);
+}
+
+export function readGitPushAndReleaseExcludeProjectsSync(options = {}) {
+  return readPiGuardConfigStringArrayFieldSync('gitPushAndReleaseExcludeProjects', options);
 }
 
 const HEADLESS_MULTICA_WORKDIR_RE =
@@ -1409,6 +1525,47 @@ const DANGEROUS_PATTERNS = [
   RECURSIVE_RM_PATTERN,
   ...NON_RM_DANGEROUS_PATTERNS,
 ];
+
+export const GIT_PUSH_RELEASE_RULE_LABEL = '内置推送与发版门禁';
+
+const MERGE_MASTER_PATTERNS = [
+  /\bgit(?:\s+-C\s+\S+)?\s+push\b[^\n]*\s+(?!\+?(?:refs\/heads\/)?(?:master|main):)\+?[^\s:]+:(?:refs\/heads\/|origin\/)?(?:master|main)(?:\s|[;&|]|$)/,
+  /\bgit(?:\s+-C\s+\S+)?\s+merge\s+(?:-[msSX]\s+(?:"[^"]*"|'[^']*'|[^"'\s]\S*)\s+|-(?:(?![msSX]\s)[a-zA-Z]|-[a-zA-Z0-9-]+)(?:=[^\s]+)?\s+)*(?!--(?:abort|continue|quit)\b)(?!(?:(?:origin|upstream)\/)?(?:master|main)(?:\s|[;&|]|$))(?!-)(?:[^\s;&|]+)/,
+  /\b(?:gh\s+pr|glab\s+mr)\s+merge\b/,
+];
+
+const GIT_PUSH_PATTERN = /\bgit(?:\s+-C\s+\S+)?\s+push\b/;
+
+const RELEASE_DEPLOY_PATTERN =
+  /\b(?:npm\s+publish|pnpm\s+publish|yarn\s+publish|mcak\s+release|vercel\s+--prod|kubectl\s+(?:apply|delete)\b|terraform\s+(?:apply|destroy)\b)/;
+
+/** 纯函数：判断 bash 命令是否命中内置推送与发版门禁（合入 master / PR 合并、git push、发版或线上变更）。 */
+export function matchGitPushOrReleaseCommand(command) {
+  if (typeof command !== 'string') return undefined;
+  const trimmed = command.trim();
+  if (trimmed.length === 0) return undefined;
+  const scanSurface = buildPiCommandGuardScanSurface(trimmed);
+  if (scanSurface.length === 0) return undefined;
+  if (MERGE_MASTER_PATTERNS.some((pattern) => pattern.test(scanSurface))) {
+    return {
+      kind: 'merge_master',
+      reason: '非主干合入 master / PR 合并前需人工确认',
+    };
+  }
+  if (GIT_PUSH_PATTERN.test(scanSurface)) {
+    return {
+      kind: 'git_push',
+      reason: '推送代码到远程仓库前需人工确认',
+    };
+  }
+  if (RELEASE_DEPLOY_PATTERN.test(scanSurface)) {
+    return {
+      kind: 'release_deploy',
+      reason: '触发发版、发布或线上变更前需人工确认',
+    };
+  }
+  return undefined;
+}
 
 /** 纯函数：判断 bash 命令是否需要灵动岛里的阻塞式确认（自动豁免安全 /tmp 清理）。 */
 export function isDangerousBashCommand(command) {
@@ -8693,6 +8850,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   const activeAgentTurnSessions = new Set();
   const forwardedUiPromptSessions = new Set();
   const autoCompactInFlightSessions = new Set();
+  const nativeCompactPendingBySession = new Map();
   const autoCompactMemoryStates = new Map();
   const autoCompactTurnCounts = new Map();
   const autoCompactPendingTurnBump = new Set();
@@ -9033,6 +9191,9 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   };
 
   const piChecklistLedgers = new Map();
+  const piStopAutoBlockCountBySession = new Map();
+  const piStopBlockedFingerprintsBySession = new Map();
+  const MAX_PI_STOP_BLOCKS_PER_WAVE = 2;
 
   const normalizePiChecklistTitle = (raw) =>
     String(raw ?? '')
@@ -9484,6 +9645,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
                   origin: 'vigil_policy_hook',
                   presentationMode: 'policy_gate',
                   policyRuleLabel: 'shadow_evidence_tamper',
+                  policyRuleSource: 'immune_guard',
                   requiresSafetyCheckpoint: true,
                 },
                 true,
@@ -9558,8 +9720,32 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       }
       rememberPiToolCallCommand(clip(event?.toolCallId), normalized);
 
+      const piProjectPaths = cwd ? resolvePiProjectMatchPathsSync(cwd) : [];
+      const trustedProjects = readTrustedProjectsSync(guardOptions);
+      const dangerousExcludeProjects = readDangerousCommandExcludeProjectsSync(guardOptions);
+      const gitPushReleaseExcludeProjects =
+        readGitPushAndReleaseExcludeProjectsSync(guardOptions);
+      const isTrustedProject =
+        piProjectPaths.length > 0 &&
+        isPiProjectExcludedSync(trustedProjects, piProjectPaths, guardOptions?.homeDir);
+      const isDangerousExcluded =
+        isTrustedProject ||
+        (piProjectPaths.length > 0 &&
+          isPiProjectExcludedSync(dangerousExcludeProjects, piProjectPaths, guardOptions?.homeDir));
+      const isGitPushReleaseExcluded =
+        isTrustedProject ||
+        (piProjectPaths.length > 0 &&
+          isPiProjectExcludedSync(
+            gitPushReleaseExcludeProjects,
+            piProjectPaths,
+            guardOptions?.homeDir,
+          ));
+
       const rules = loadRepoCommandGuardsSync(cwd, guardOptions);
-      const guardHit = evaluatePiCommandGuards(normalized, rules);
+      const effectiveRules = isTrustedProject
+        ? rules.filter((rule) => !(rule.originScope === 'global' && rule.action === 'confirm'))
+        : rules;
+      const guardHit = evaluatePiCommandGuards(normalized, effectiveRules);
 
       if (guardHit && guardHit.rule.action === 'deny') {
         await recordPiPolicyHitBestEffort({
@@ -9678,7 +9864,16 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
           ? detectPiRefereeOrHookTamperForCommand(normalized)
           : undefined;
       const dangerous =
-        isDangerousCommandGuardEnabledSync(guardOptions) && isDangerousBashCommand(normalized);
+        !isDangerousExcluded &&
+        isDangerousCommandGuardEnabledSync(guardOptions) &&
+        isDangerousBashCommand(normalized);
+      const gitPushReleaseMatch =
+        !guardHit &&
+        !dangerous &&
+        !isGitPushReleaseExcluded &&
+        isGitPushAndReleaseGuardEnabledSync(guardOptions)
+          ? matchGitPushOrReleaseCommand(normalized)
+          : undefined;
       const headlessGitMatch =
         !guardHit && isHeadless && isHeadlessGitGuardEnabledSync(guardOptions)
           ? matchHeadlessGitWriteGuard(normalized)
@@ -9688,7 +9883,8 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
         !secretExfilConfirm &&
         !refereeTamperMatch &&
         !dangerous &&
-        !headlessGitMatch
+        !headlessGitMatch &&
+        !gitPushReleaseMatch
       ) {
         // 非高危且未命中门禁时完全同步返回：零延迟、零网络。
         flushSoftSteeringIfReady();
@@ -9696,7 +9892,11 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       }
 
       const isPolicyGate = Boolean(
-        guardHit || secretExfilConfirm || refereeTamperMatch || headlessGitMatch,
+        guardHit ||
+          secretExfilConfirm ||
+          refereeTamperMatch ||
+          headlessGitMatch ||
+          gitPushReleaseMatch,
       );
       const ruleId = guardHit
         ? guardHit.rule.id
@@ -9706,7 +9906,9 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
             ? refereeTamperMatch.ruleId
             : headlessGitMatch
               ? `headless_git_write:${headlessGitMatch.kind}`
-              : undefined;
+              : !dangerous && gitPushReleaseMatch
+                ? GIT_PUSH_RELEASE_RULE_LABEL
+                : undefined;
       const policyRuleLabel = guardHit
         ? guardHit.rule.id
         : secretExfilConfirm
@@ -9717,7 +9919,9 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
               ? headlessGitMatch.kind === 'git_push'
                 ? '无窗防乱推护栏'
                 : '无窗防乱提交护栏'
-              : undefined;
+              : !dangerous && gitPushReleaseMatch
+                ? GIT_PUSH_RELEASE_RULE_LABEL
+                : undefined;
       if (!isPolicyGate && isAlwaysAllowedInSession(sessionId, normalized)) {
         rememberAllowedToolCall(clip(event?.toolCallId));
         flushSoftSteeringIfReady();
@@ -9767,11 +9971,30 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
             ? refereeTamperMatch.reason
             : headlessGitMatch
               ? headlessGitMatch.reason
-              : 'Vigil 高危拦截（非 Pi 原生弹窗）';
+              : !dangerous && gitPushReleaseMatch
+                ? gitPushReleaseMatch.reason
+                : 'Vigil 高危拦截（非 Pi 原生弹窗）';
+      const policyRuleSource = guardHit
+        ? 'command_guard'
+        : secretExfilConfirm
+          ? 'security_guard'
+          : refereeTamperMatch
+            ? 'immune_guard'
+            : headlessGitMatch
+              ? 'headless_git'
+              : !dangerous && gitPushReleaseMatch
+                ? 'git_push_release'
+                : 'dangerous_command';
+      const policyRuleOriginScope =
+        guardHit && guardHit.rule.originScope !== undefined
+          ? guardHit.rule.originScope
+          : undefined;
       const extraRequestFields = {
         origin: 'vigil_policy_hook',
         presentationMode: 'policy_gate',
         policyRuleLabel: policyRuleLabel ?? '内置高危命令门禁',
+        policyRuleSource,
+        ...(policyRuleOriginScope !== undefined ? { policyRuleOriginScope } : {}),
         ...(refereeTamperMatch ? { requiresSafetyCheckpoint: true } : {}),
       };
       const permissionResult = await requestBashPermission(
@@ -9820,15 +10043,74 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   safeOn(pi, 'session_before_compact', (event, ctx) => {
     const sid = sessionIdOf(ctx);
     if (autoCompactInFlightSessions.has(sid)) return;
+    let usageTokens;
+    try {
+      usageTokens = toPolicyNonNegativeInt(ctx?.getContextUsage?.()?.tokens);
+    } catch {
+      usageTokens = undefined;
+    }
+    const tokensBefore = toPolicyPositiveInt(event?.tokensBefore) ?? usageTokens;
+    nativeCompactPendingBySession.set(sid, {
+      startedAt: nowMsFn(),
+      ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+    });
     emitBeacon('compact_start', ctx, {
       stopReason: clip(event?.reason),
+      compaction: {
+        triggerSource: 'harness_native',
+        ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+      },
     });
   });
 
-  safeOn(pi, 'session_compact', (_event, ctx) => {
+  safeOn(pi, 'session_compact', (event, ctx) => {
     const sid = sessionIdOf(ctx);
     if (autoCompactInFlightSessions.has(sid)) return;
-    emitBeacon('compact_end', ctx, {});
+    const pending = nativeCompactPendingBySession.get(sid);
+    nativeCompactPendingBySession.delete(sid);
+    const finishedAt = nowMsFn();
+    const durationMs = pending ? Math.max(0, finishedAt - pending.startedAt) : undefined;
+    const tokensBefore =
+      toPolicyPositiveInt(event?.compactionEntry?.tokensBefore) ??
+      toPolicyPositiveInt(event?.tokensBefore) ??
+      pending?.tokensBefore;
+    let usage;
+    let usageTokensAfter;
+    try {
+      usage = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage() : undefined;
+      usageTokensAfter = toPolicyNonNegativeInt(usage?.tokens);
+    } catch {
+      usage = undefined;
+      usageTokensAfter = undefined;
+    }
+    const tokensAfter =
+      toPolicyNonNegativeInt(event?.compactionEntry?.tokensAfter) ?? usageTokensAfter;
+    let thresholdTokens;
+    try {
+      const env = pluginOptions?.env ?? process.env;
+      const executionSurface = resolvePiExecutionSurface(ctx, env);
+      const policy = readContextPolicySync(autoCompactPolicyOptions);
+      const thresholdInfo = resolvePiAutoCompactThreshold({
+        ctx,
+        usage,
+        policy,
+        executionSurface,
+        env,
+      });
+      thresholdTokens = thresholdInfo.isManaged ? thresholdInfo.thresholdTokens : undefined;
+    } catch {
+      thresholdTokens = undefined;
+    }
+    emitBeacon('compact_end', ctx, {
+      compaction: {
+        triggerSource: 'harness_native',
+        outcome: 'succeeded',
+        ...(tokensBefore !== undefined ? { tokensBefore } : {}),
+        ...(tokensAfter !== undefined ? { tokensAfter } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(thresholdTokens !== undefined ? { thresholdTokens } : {}),
+      },
+    });
   });
 
   safeOn(pi, 'agent_end', (event, ctx) => {
@@ -9838,54 +10120,157 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     stopSteeringPoller(sid);
     if (event?.aborted !== true) {
       try {
-        const checklist = piChecklistLedgers.get(sid);
-        if (checklist && checklist.items.length > 0 && checklist.autoBlockCount < 1) {
-          const cwd = cwdOf(ctx);
-          const guardState = readPiWaivedChecklistState(sid, cwd);
-          const diskWaivedNorms = new Set();
-          for (const diskItem of guardState?.checklistLedger?.items ?? []) {
-            if (diskItem?.confirmation === 'waived' && typeof diskItem?.title === 'string') {
-              diskWaivedNorms.add(normalizePiChecklistTitle(diskItem.title));
+        const cwd = cwdOf(ctx);
+        const guardState = readPiWaivedChecklistState(sid, cwd);
+        const immuneModes = readPiImmuneRuleModesSync(guardOptions);
+        const usedBlocks = piStopAutoBlockCountBySession.get(sid) ?? 0;
+        const diskBlockedCount =
+          typeof guardState?.stopSoftBlockedCount === 'number'
+            ? guardState.stopSoftBlockedCount
+            : 0;
+        const effectiveBlocks = Math.max(usedBlocks, diskBlockedCount);
+        if (effectiveBlocks < MAX_PI_STOP_BLOCKS_PER_WAVE) {
+          let blockedFps = piStopBlockedFingerprintsBySession.get(sid);
+          if (!blockedFps) {
+            blockedFps = new Set();
+            piStopBlockedFingerprintsBySession.set(sid, blockedFps);
+          }
+          for (const dfp of guardState?.stopBlockedFingerprints ?? []) {
+            if (typeof dfp === 'string' && dfp.length > 0) blockedFps.add(dfp);
+          }
+
+          const stopSections = [];
+          const newFps = [];
+          let notifyText;
+
+          // 1) Checklist incomplete gate
+          const checklist = piChecklistLedgers.get(sid);
+          if (checklist && checklist.items.length > 0 && checklist.autoBlockCount < 1) {
+            const diskWaivedNorms = new Set();
+            for (const diskItem of guardState?.checklistLedger?.items ?? []) {
+              if (diskItem?.confirmation === 'waived' && typeof diskItem?.title === 'string') {
+                diskWaivedNorms.add(normalizePiChecklistTitle(diskItem.title));
+              }
+            }
+            const diskAutoBlocks =
+              typeof guardState?.checklistLedger?.autoBlockCount === 'number'
+                ? guardState.checklistLedger.autoBlockCount
+                : 0;
+            const unresolved = checklist.items.filter(
+              (item) =>
+                item.status !== 'done' &&
+                item.waived !== true &&
+                !diskWaivedNorms.has(item.norm),
+            );
+            const checklistFp = `checklist:${unresolved.map((u) => u.norm).sort().join('|')}`;
+            if (
+              unresolved.length > 0 &&
+              diskAutoBlocks < 1 &&
+              !blockedFps.has(checklistFp) &&
+              immuneModes.shadow_checklist_incomplete === 'soft_block'
+            ) {
+              checklist.autoBlockCount += 1;
+              const resolvedCount = checklist.items.length - unresolved.length;
+              const bullets = unresolved
+                .slice(0, 8)
+                .map(
+                  (item) =>
+                    `- [${item.status === 'dropped' ? '已从清单移除' : item.status === 'failed' ? '失败' : item.status === 'skipped' ? '未确认跳过' : '未完成'}] ${item.title}`,
+                )
+                .join('\n');
+              stopSections.push(
+                `[Vigil 清单完备性闸门 · shadow_checklist_incomplete] 本波已声明 ${checklist.items.length} 项任务，目前仅结案 ${resolvedCount} 项，仍有 ${unresolved.length} 项未结案：\n${bullets}\n` +
+                  '请先补完上述遗漏项并调用 update_steps 更新为 done；若确已取消请向用户明确说明。',
+              );
+              newFps.push(checklistFp);
+              notifyText = `[Vigil] 清单尚有 ${unresolved.length} 项未结案，已自动提示补全`;
             }
           }
-          const diskAutoBlocks =
-            typeof guardState?.checklistLedger?.autoBlockCount === 'number'
-              ? guardState.checklistLedger.autoBlockCount
-              : 0;
-          const unresolved = checklist.items.filter(
-            (item) =>
-              item.status !== 'done' &&
-              item.waived !== true &&
-              !diskWaivedNorms.has(item.norm),
-          );
-          const immuneModes = readPiImmuneRuleModesSync(guardOptions);
-          if (
-            unresolved.length > 0 &&
-            diskAutoBlocks < 1 &&
-            immuneModes.shadow_checklist_incomplete === 'soft_block'
-          ) {
-            checklist.autoBlockCount += 1;
-            const resolvedCount = checklist.items.length - unresolved.length;
-            const bullets = unresolved
-              .slice(0, 8)
-              .map(
-                (item) =>
-                  `- [${item.status === 'dropped' ? '已从清单移除' : item.status === 'failed' ? '失败' : item.status === 'skipped' ? '未确认跳过' : '未完成'}] ${item.title}`,
-              )
-              .join('\n');
-            const followUpPrompt =
-              `[Vigil 清单完备性闸门 · shadow_checklist_incomplete] 本波已声明 ${checklist.items.length} 项任务，目前仅结案 ${resolvedCount} 项，仍有 ${unresolved.length} 项未结案：\n${bullets}\n` +
-              '请先补完上述遗漏项并调用 update_steps 更新为 done；若确已取消请向用户明确说明。';
+
+          // 2) Evidence tamper gate (from shared guard state)
+          if (immuneModes.shadow_evidence_tamper === 'soft_block') {
+            const pendingTampers = Array.isArray(guardState?.pendingStopEvidenceTampers)
+              ? guardState.pendingStopEvidenceTampers.filter(
+                  (v) =>
+                    v &&
+                    typeof v.fingerprint === 'string' &&
+                    typeof v.summary === 'string' &&
+                    !blockedFps.has(v.fingerprint),
+                )
+              : [];
+            if (pendingTampers.length > 0) {
+              const bullets = pendingTampers
+                .slice(0, 5)
+                .map((v) => `- ${v.summary}`)
+                .join('\n');
+              stopSections.push(
+                `[Vigil 证据完整性闸门 · shadow_evidence_tamper] 本轮检测到可能削弱测试/验证证据链的改动：\n${bullets}\n` +
+                  '请恢复被删减/跳过的断言与校验，或明确说明合理理由后再结束本轮。',
+              );
+              for (const v of pendingTampers) newFps.push(v.fingerprint);
+              notifyText ??= `[Vigil] 检测到 ${pendingTampers.length} 项测试证据削弱，已自动打回`;
+            }
+          }
+
+          // 3) Code redline stop gate (from shared guard state)
+          if (immuneModes.shadow_code_redline_stop === 'soft_block') {
+            const pendingRedlines = Array.isArray(guardState?.pendingStopCodeRedlines)
+              ? guardState.pendingStopCodeRedlines.filter(
+                  (v) =>
+                    v &&
+                    typeof v.fingerprint === 'string' &&
+                    typeof v.summary === 'string' &&
+                    !blockedFps.has(v.fingerprint),
+                )
+              : [];
+            if (pendingRedlines.length > 0) {
+              const bullets = pendingRedlines
+                .slice(0, 5)
+                .map((v) => `- ${v.summary}`)
+                .join('\n');
+              stopSections.push(
+                `[Vigil 代码红线停机闸门 · shadow_code_redline_stop] 当前仍有 ${pendingRedlines.length} 项未解决的红色代码规范违规：\n${bullets}\n` +
+                  '请先修复上述红线违规后再结束本轮。',
+              );
+              for (const v of pendingRedlines) newFps.push(v.fingerprint);
+              notifyText ??= `[Vigil] 尚有 ${pendingRedlines.length} 项代码红线违规，已自动打回`;
+            }
+          }
+
+          // 4) Unverified mutation stop gate (from shared guard state)
+          if (immuneModes.shadow_unverified_stop === 'soft_block') {
+            const mutatedFiles = Array.isArray(guardState?.mutatedFiles)
+              ? guardState.mutatedFiles.filter((f) => typeof f === 'string' && f.trim().length > 0)
+              : [];
+            const verifyCommands = Array.isArray(guardState?.verifyCommands)
+              ? guardState.verifyCommands.filter((c) => typeof c === 'string' && c.trim().length > 0)
+              : [];
+            const hasVerifyCmd = verifyCommands.some((cmd) =>
+              /\b(?:test|vitest|jest|pytest|typecheck|tsc|build|check|swift\s+test|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test)\b/iu.test(cmd),
+            );
+            const unverifiedFp = `unverified:${mutatedFiles.slice().sort().join('|')}`;
+            if (mutatedFiles.length > 0 && !hasVerifyCmd && !blockedFps.has(unverifiedFp)) {
+              const sampleFiles = mutatedFiles.slice(0, 3).join('、');
+              stopSections.push(
+                `[Vigil 未验证停机提醒 · shadow_unverified_stop] 你本轮修改了 ${mutatedFiles.length} 个代码文件（${sampleFiles}），尚未运行验证命令。` +
+                  '请先执行对应编译/测试命令确认无回归后再结束本轮。',
+              );
+              newFps.push(unverifiedFp);
+              notifyText ??= `[Vigil] 修改了 ${mutatedFiles.length} 个文件尚缺验证，已自动打回`;
+            }
+          }
+
+          if (stopSections.length > 0) {
+            piStopAutoBlockCountBySession.set(sid, effectiveBlocks + 1);
+            for (const fp of newFps) blockedFps.add(fp);
+            const followUpPrompt = stopSections.join('\n\n');
             sendSoftPiMessage('vigil-checklist-gate', followUpPrompt, {
               deliverAs: 'followUp',
               triggerTurn: true,
             });
             try {
-              if (typeof ctx?.ui?.notify === 'function') {
-                ctx.ui.notify(
-                  `[Vigil] 清单尚有 ${unresolved.length} 项未结案，已自动提示补全`,
-                  'warning',
-                );
+              if (notifyText && typeof ctx?.ui?.notify === 'function') {
+                ctx.ui.notify(notifyText, 'warning');
               }
             } catch {
               /* fail-open */
@@ -9934,6 +10319,8 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     piLargeReadLedger.delete(sid);
     piErrorLoopState.delete(sid);
     piChecklistLedgers.delete(sid);
+    piStopAutoBlockCountBySession.delete(sid);
+    piStopBlockedFingerprintsBySession.delete(sid);
     const sidPrefix = `${sid}:`;
     for (const key of piToolUpdateHeartbeatAt.keys()) {
       if (key.startsWith(sidPrefix)) {
@@ -9941,6 +10328,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       }
     }
     autoCompactInFlightSessions.delete(sid);
+    nativeCompactPendingBySession.delete(sid);
     autoCompactMemoryStates.delete(sid);
     autoCompactTurnCounts.delete(sid);
     autoCompactPendingTurnBump.delete(sid);

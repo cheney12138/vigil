@@ -940,6 +940,185 @@ describe('probeEntriesForCommand · 增量活性信号防误判 waiting_io_or_in
     expect(result.blockingKind).toBe('network_established');
   });
 
+  it('长采样间隔（20s）下仅 1.5% 占空比（+300ms CPU、0 输出、无子进程变化）维持 waiting_io_or_input', () => {
+    const result = probeEntriesForCommand(
+      [
+        {
+          pid: 501,
+          ppid: 100,
+          cpuPercent: 0.0,
+          cpuTimeMs: 1500,
+          tty: '??',
+          state: 'S',
+          command: 'python3 fedo_prepare.py --batch 1',
+        },
+      ],
+      {
+        command: 'python3 fedo_prepare.py --batch 1',
+        commandKey: 'python3',
+        cwd,
+        nowMs: 21_000,
+        previousSample: {
+          sampledAt: 1_000,
+          pid: 501,
+          cpuTimeMs: 1200,
+          subtreeFingerprint: '501:python3',
+          stdoutFileBytes: 1024,
+        },
+        lsofInspect: parseLsofInspectOutput(
+          ['p501', 'fcwd', 'tDIR', `n${cwd}`, 'f1', 'tREG', 's1024', 'n/tmp/out.log'].join('\n'),
+        ),
+      },
+    );
+
+    expect(result.verdict).toBe('waiting_io_or_input');
+    expect(result.cpuTimeDeltaMs).toBe(300);
+    expect(result.stdoutBytesDelta).toBe(0);
+    expect(result.pidChurn).toBe(false);
+  });
+
+  it('超长采样间隔（270s）下 1.3% 占空比（+3500ms CPU）维持 waiting_io_or_input', () => {
+    const result = probeEntriesForCommand(
+      [
+        {
+          pid: 501,
+          ppid: 100,
+          cpuPercent: 0.0,
+          cpuTimeMs: 4700,
+          tty: '??',
+          state: 'S',
+          command: 'python3 fedo_prepare.py --batch 1',
+        },
+      ],
+      {
+        command: 'python3 fedo_prepare.py --batch 1',
+        commandKey: 'python3',
+        cwd,
+        nowMs: 271_000,
+        previousSample: {
+          sampledAt: 1_000,
+          pid: 501,
+          cpuTimeMs: 1200,
+          subtreeFingerprint: '501:python3',
+          stdoutFileBytes: 1024,
+        },
+        lsofInspect: parseLsofInspectOutput(
+          ['p501', 'fcwd', 'tDIR', `n${cwd}`, 'f1', 'tREG', 's1024', 'n/tmp/out.log'].join('\n'),
+        ),
+      },
+    );
+
+    expect(result.verdict).toBe('waiting_io_or_input');
+    expect(result.cpuTimeDeltaMs).toBe(3500);
+    expect(result.stdoutBytesDelta).toBe(0);
+    expect(result.pidChurn).toBe(false);
+  });
+
+  it('长采样间隔（20s）下达到 3.0% 占空比（+600ms）、有 stdout 增长或有 pidChurn 时仍反转为 running', () => {
+    const cpuActive = probeEntriesForCommand(
+      [
+        {
+          pid: 501,
+          ppid: 100,
+          cpuPercent: 0.0,
+          cpuTimeMs: 1800,
+          tty: '??',
+          state: 'S',
+          command: 'python3 fedo_prepare.py --batch 1',
+        },
+      ],
+      {
+        command: 'python3 fedo_prepare.py --batch 1',
+        commandKey: 'python3',
+        cwd,
+        nowMs: 21_000,
+        previousSample: {
+          sampledAt: 1_000,
+          pid: 501,
+          cpuTimeMs: 1200,
+          subtreeFingerprint: '501:python3',
+          stdoutFileBytes: 1024,
+        },
+        lsofInspect: parseLsofInspectOutput(
+          ['p501', 'fcwd', 'tDIR', `n${cwd}`, 'f1', 'tREG', 's1024', 'n/tmp/out.log'].join('\n'),
+        ),
+      },
+    );
+    expect(cpuActive.verdict).toBe('running');
+    expect(cpuActive.detail).toContain('累计 CPU +600ms');
+
+    const stdoutActive = probeEntriesForCommand(
+      [
+        {
+          pid: 501,
+          ppid: 100,
+          cpuPercent: 0.0,
+          cpuTimeMs: 1500,
+          tty: '??',
+          state: 'S',
+          command: 'python3 fedo_prepare.py --batch 1',
+        },
+      ],
+      {
+        command: 'python3 fedo_prepare.py --batch 1',
+        commandKey: 'python3',
+        cwd,
+        nowMs: 21_000,
+        previousSample: {
+          sampledAt: 1_000,
+          pid: 501,
+          cpuTimeMs: 1200,
+          subtreeFingerprint: '501:python3',
+          stdoutFileBytes: 1024,
+        },
+        lsofInspect: parseLsofInspectOutput(
+          ['p501', 'fcwd', 'tDIR', `n${cwd}`, 'f1', 'tREG', 's1152', 'n/tmp/out.log'].join('\n'),
+        ),
+      },
+    );
+    expect(stdoutActive.verdict).toBe('running');
+    expect(stdoutActive.detail).toContain('输出增长 +128B');
+
+    const pidChurnActive = probeEntriesForCommand(
+      [
+        {
+          pid: 501,
+          ppid: 100,
+          cpuPercent: 0.0,
+          cpuTimeMs: 1500,
+          tty: '??',
+          state: 'S',
+          command: 'python3 fedo_prepare.py --batch 1',
+        },
+        {
+          pid: 509,
+          ppid: 501,
+          cpuPercent: 0.0,
+          cpuTimeMs: 10,
+          tty: '??',
+          state: 'S',
+          command: 'git status',
+        },
+      ],
+      {
+        command: 'python3 fedo_prepare.py --batch 1',
+        commandKey: 'python3',
+        cwd,
+        nowMs: 21_000,
+        previousSample: {
+          sampledAt: 1_000,
+          pid: 501,
+          cpuTimeMs: 1200,
+          subtreeFingerprint: '501:python3',
+          stdoutFileBytes: 1024,
+        },
+      },
+    );
+    expect(pidChurnActive.verdict).toBe('running');
+    expect(pidChurnActive.pidChurn).toBe(true);
+    expect(pidChurnActive.detail).toContain('子进程推进');
+  });
+
   it('pidChurn=true 时从 waiting_io_or_input 反转为 running', () => {
     const entriesWithChild: PsProcessEntry[] = [
       ...idleEntries,
@@ -1121,5 +1300,111 @@ describe('hostPid 优先匹配与 lsof fcwd 跨工作区防串台', () => {
     });
 
     expect(result.verdict).toBe('not_found');
+  });
+});
+
+describe('MacOsProcessProbeAdapter · ps 单飞复用与 TTL 缓存', () => {
+  it('注入 mock runPs 且未传 psCacheTtlMs 时默认不缓存（每次顺序调用都重新抓取）', async () => {
+    let psCalls = 0;
+    const snapshots = [
+      '  801     1  5.0   0:01.00 ??       R    node scripts/job-a.js',
+      '  802     1  5.0   0:02.00 ??       R    node scripts/job-b.js',
+    ];
+    const adapter = new MacOsProcessProbeAdapter({
+      runPs: async () => snapshots[psCalls++],
+    });
+
+    const first = await adapter.probeCommand({
+      command: 'node scripts/job-a.js',
+      commandKey: 'node',
+      nowMs: 1_000,
+    });
+    const second = await adapter.probeCommand({
+      command: 'node scripts/job-b.js',
+      commandKey: 'node',
+      nowMs: 1_000,
+    });
+
+    expect(psCalls).toBe(2);
+    expect(first.pid).toBe(801);
+    expect(second.pid).toBe(802);
+  });
+
+  it('并发 probeCommand 共享同一次 in-flight ps 快照', async () => {
+    let psCalls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const psSnapshot = [
+      '  901     1  5.0   0:01.00 ??       R    node scripts/worker-a.js',
+      '  902     1  6.0   0:02.00 ??       R    node scripts/worker-b.js',
+    ].join('\n');
+
+    const adapter = new MacOsProcessProbeAdapter({
+      runPs: async () => {
+        psCalls += 1;
+        await gate;
+        return psSnapshot;
+      },
+    });
+
+    const p1 = adapter.probeCommand({
+      command: 'node scripts/worker-a.js',
+      commandKey: 'node',
+      nowMs: 5_000,
+    });
+    const p2 = adapter.probeCommand({
+      command: 'node scripts/worker-b.js',
+      commandKey: 'node',
+      nowMs: 5_000,
+    });
+
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+
+    expect(psCalls).toBe(1);
+    expect(r1.pid).toBe(901);
+    expect(r2.pid).toBe(902);
+  });
+
+  it('显式配置 psCacheTtlMs 时在 TTL 内复用缓存，超期或 nowMs 回退时立即刷新', async () => {
+    let psCalls = 0;
+    const snapshots = [
+      '  911     1  5.0   0:01.00 ??       R    node scripts/cached.js',
+      '  912     1  5.0   0:02.00 ??       R    node scripts/cached.js',
+      '  913     1  5.0   0:03.00 ??       R    node scripts/cached.js',
+    ];
+    const adapter = new MacOsProcessProbeAdapter({
+      psCacheTtlMs: 250,
+      runPs: async () => snapshots[psCalls++],
+    });
+
+    const r1 = await adapter.probeCommand({
+      command: 'node scripts/cached.js',
+      commandKey: 'node',
+      nowMs: 10_000,
+    });
+    const r2 = await adapter.probeCommand({
+      command: 'node scripts/cached.js',
+      commandKey: 'node',
+      nowMs: 10_200,
+    });
+    const r3 = await adapter.probeCommand({
+      command: 'node scripts/cached.js',
+      commandKey: 'node',
+      nowMs: 10_250,
+    });
+    const r4 = await adapter.probeCommand({
+      command: 'node scripts/cached.js',
+      commandKey: 'node',
+      nowMs: 9_000,
+    });
+
+    expect(psCalls).toBe(3);
+    expect(r1.pid).toBe(911);
+    expect(r2.pid).toBe(911);
+    expect(r3.pid).toBe(912);
+    expect(r4.pid).toBe(913);
   });
 });

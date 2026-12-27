@@ -369,7 +369,11 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
       db.close();
     }
 
-    const adapter = new SqliteCommandBaselinesAdapter({ dbPath, lookbackDays: 60 });
+    const adapter = new SqliteCommandBaselinesAdapter({
+      dbPath,
+      lookbackDays: 60,
+      maxRows: 25_000,
+    });
     const baselines = adapter.loadBaselines();
 
     // SQL LIMIT 25000 keeps 24,995 `npm run legacy` + 5 `npm run typecheck` rows
@@ -420,6 +424,16 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
         const sid = `s-recent-${i}`;
         insertSess.run(sid, 'claude-code', 'shared-snap-repo', repoDir, now - 2 * dayMs, now - dayMs);
         insertInv.run(`inv-rec-${i}`, sid, now - dayMs - i * 1000, 'npm run typecheck', 'npm run typecheck', 0, 0);
+      }
+
+      // 4 non-exec (`inspect`) rows containing `vitest` text -> MUST be excluded by action_kind pre-filter
+      const insertNonExec = db.prepare(
+        `INSERT INTO tool_invocations
+         (invocation_id, session_id, turn_id, seq, timestamp, tool_name, raw_tool_name, action_kind, raw_command, cmd_skeleton, is_error, exit_code)
+         VALUES (?, ?, 't1', 2, ?, 'read_file', 'Read', 'inspect', ?, ?, 0, 0)`,
+      );
+      for (let i = 1; i <= 4; i += 1) {
+        insertNonExec.run(`inv-nonexec-${i}`, `s-recent-${i}`, now - dayMs - i * 1000, 'npx vitest run fake-inspect', 'npx vitest run fake-inspect');
       }
 
       // Violated L1_RULE asset + 2 failed invocations for `npx prisma migrate reset` -> verifies shared shadow replay matching
@@ -477,6 +491,9 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
     const staleContract = snap.candidates.find(
       (c) => c.draftContent.includes('npm run ancient:test'),
     );
+    const nonExecContract = snap.candidates.find(
+      (c) => c.draftContent.includes('fake-inspect'),
+    );
 
     const guardUpgradeCandidate = snap.candidates.find(
       (c) => c.title.includes('npx prisma migrate reset'),
@@ -488,6 +505,26 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
     expect(guardUpgradeCandidate).toBeDefined();
     expect(guardUpgradeCandidate?.shadowReplay?.matchedFailureCount).toBe(2);
     expect(staleContract).toBeUndefined();
+    expect(nonExecContract).toBeUndefined();
     expect(snap.observability?.summary.totalActive).toBe(1);
+  });
+
+  it('5. DistillPolicyStore and ProjectRetrospectiveService SQLite pragmas bound cache_size to -2000', async () => {
+    const { readFileSync } = await import('node:fs');
+    const distillSrc = readFileSync(
+      join(process.cwd(), 'src/adapters/smartflow/distill-policy-store.ts'),
+      'utf8',
+    );
+    const retroSrc = readFileSync(
+      join(process.cwd(), 'src/adapters/smartflow/project-retrospective-service.ts'),
+      'utf8',
+    );
+    expect(distillSrc).toContain(
+      'PRAGMA busy_timeout = 1500; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;',
+    );
+    const retroMatches = retroSrc.match(
+      /PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;/gu,
+    );
+    expect(retroMatches?.length).toBe(2);
   });
 });
