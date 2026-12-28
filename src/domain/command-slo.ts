@@ -14,7 +14,9 @@ import type {
   CommandBaselineStats,
   CommandBudgetTier,
   CommandHazardClass,
+  CommandLivenessSeverity,
   CommandSloEvaluation,
+  CommandStallSensitivity,
   ProcessProbeResult,
   StalledActionability,
   StalledCommandDiagnosis,
@@ -37,8 +39,98 @@ const TIER_SPECS: Readonly<Record<CommandBudgetTier, TierBudgetSpec>> = {
   T4_daemon_wait: { rank: 4, baseMs: 0, minMs: 0, maxMs: 0, exempt: true },
 };
 
-const MIN_BASELINE_SAMPLES = 10;
-const MIN_SCRIPT_EXACT_BASELINE_SAMPLES = 8;
+const MIN_BASELINE_SAMPLES = 12;
+
+const HEAVY_SCRIPT_SUBCOMMANDS = new Set([
+  'build',
+  'test',
+  'verify',
+  'index',
+  'sync',
+  'release',
+  'package',
+  'lint',
+  'typecheck',
+  'bundle',
+  'compile',
+  'scan',
+  'audit',
+  'deploy',
+  'analyze',
+  'migrate',
+  'check',
+]);
+
+const SCRIPT_FILE_EXTENSION_RE =
+  /\.(?:json|ts|tsx|mts|cts|js|mjs|cjs|py|md|txt|yaml|yml|swift|java|xml|html|css|log|sql|sh|db)$/iu;
+
+const SCRIPT_INSTANT_FLAGS = new Set(['--help', '-h', '--version', '-v']);
+const SCRIPT_DAEMON_FLAGS = new Set([
+  '--watch',
+  '--serve',
+  '--daemon',
+  '--wait',
+  '--until',
+  '--poll',
+  '--follow',
+]);
+const SCRIPT_DAEMON_DISABLED_VALUES = new Set(['0', 'false', 'no', 'off']);
+const SCRIPT_MODE_FLAGS = new Set(['--full', '--all', '--release', '--check', '--verify']);
+
+const SCRIPT_OPTION_VALUE_FLAGS = new Set([
+  '-e',
+  '-f',
+  '-c',
+  '-o',
+  '-p',
+  '-d',
+  '-s',
+  '-t',
+  '-m',
+  '-w',
+  '-C',
+  '-P',
+  '-T',
+  '--env',
+  '--config',
+  '--output',
+  '--out',
+  '--input',
+  '--in',
+  '--format',
+  '--file',
+  '--dir',
+  '--path',
+  '--cwd',
+  '--project',
+  '--projects',
+  '--profile',
+  '--target',
+  '--mode',
+  '--tag',
+  '--name',
+  '--id',
+  '--token',
+  '--url',
+  '--host',
+  '--port',
+  '--timeout',
+  '--limit',
+  '--offset',
+  '--filter',
+  '--lang',
+  '--locale',
+  '--region',
+  '--stage',
+  '--namespace',
+  '--workspace',
+  '--branch',
+  '--repo',
+  '--settings',
+  '--prefix',
+  '--package',
+  '--manifest-path',
+]);
 
 const INTERPRETER_BINS = new Set([
   'python',
@@ -994,6 +1086,136 @@ interface InterpreterParseResult {
   readonly hasVersionOrHelp: boolean;
 }
 
+interface ScriptSubcommandInfo {
+  readonly suffix: string;
+  readonly tierOverride?: CommandBudgetTier;
+}
+
+function isNonPathSubcommandToken(tok: string): boolean {
+  if (tok.startsWith('-')) return false;
+  if (tok.includes('/') || tok.includes('\\')) return false;
+  if (SCRIPT_FILE_EXTENSION_RE.test(tok)) return false;
+  if (!/^[a-z][a-z0-9:_-]{1,23}$/iu.test(tok)) return false;
+  if (/^\d+$/u.test(tok) || /^0x[0-9a-f]+$/iu.test(tok)) return false;
+  if (/^[0-9a-f]+$/iu.test(tok) && /\d/u.test(tok)) return false;
+  if (tok.length >= 6 && /^[0-9a-f]+$/iu.test(tok)) return false;
+  return true;
+}
+
+function findScriptDaemonWaitFlag(
+  tokens: readonly string[],
+  startIndex: number,
+): string | undefined {
+  for (let i = Math.max(0, startIndex); i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === '--') break;
+    const lower = tok.toLowerCase();
+    if (!lower.startsWith('--')) continue;
+
+    const eqIdx = lower.indexOf('=');
+    const flagName = eqIdx >= 0 ? lower.slice(0, eqIdx) : lower;
+    if (!SCRIPT_DAEMON_FLAGS.has(flagName)) continue;
+
+    if (eqIdx >= 0) {
+      const inlineVal = lower.slice(eqIdx + 1).trim();
+      if (SCRIPT_DAEMON_DISABLED_VALUES.has(inlineVal)) {
+        continue;
+      }
+      return flagName;
+    }
+
+    if (
+      (flagName === '--wait' || flagName === '--poll') &&
+      i + 1 < tokens.length &&
+      SCRIPT_DAEMON_DISABLED_VALUES.has(tokens[i + 1]!.trim().toLowerCase())
+    ) {
+      i += 1;
+      continue;
+    }
+    return flagName;
+  }
+  return undefined;
+}
+
+function extractScriptSubcommandOrMode(
+  tokens: readonly string[],
+  startIndex: number,
+): ScriptSubcommandInfo | undefined {
+  const limit = Math.min(tokens.length, startIndex + 3);
+  for (let i = startIndex; i < limit; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === '--') break;
+    const lower = tok.toLowerCase();
+    if (SCRIPT_INSTANT_FLAGS.has(lower)) {
+      return { suffix: lower, tierOverride: 'T0_instant' };
+    }
+    if (lower.startsWith('-')) {
+      if (
+        (SCRIPT_OPTION_VALUE_FLAGS.has(tok) || SCRIPT_OPTION_VALUE_FLAGS.has(lower)) &&
+        !lower.includes('=') &&
+        i + 1 < tokens.length &&
+        !tokens[i + 1]!.startsWith('-')
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+    break;
+  }
+
+  const daemonFlag = findScriptDaemonWaitFlag(tokens, startIndex);
+  if (daemonFlag !== undefined) {
+    return { suffix: daemonFlag, tierOverride: 'T4_daemon_wait' };
+  }
+
+  let leadingModeFlag: string | undefined;
+
+  for (let i = startIndex; i < limit; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === '--') break;
+    const lower = tok.toLowerCase();
+
+    if (SCRIPT_MODE_FLAGS.has(lower)) {
+      leadingModeFlag ??= lower;
+      continue;
+    }
+    if (lower.startsWith('-')) {
+      if (
+        (SCRIPT_OPTION_VALUE_FLAGS.has(tok) || SCRIPT_OPTION_VALUE_FLAGS.has(lower)) &&
+        !lower.includes('=') &&
+        i + 1 < tokens.length &&
+        !tokens[i + 1]!.startsWith('-')
+      ) {
+        i += 1;
+      }
+      continue;
+    }
+    if (isNonPathSubcommandToken(tok)) {
+      const suffix = normalizeSafeKeyPart(tok);
+      if (suffix.length > 0) {
+        return {
+          suffix,
+          ...(HEAVY_SCRIPT_SUBCOMMANDS.has(suffix)
+            ? { tierOverride: 'T3_build_test' as const }
+            : {}),
+        };
+      }
+    }
+    break;
+  }
+
+  if (leadingModeFlag !== undefined) {
+    const bare = leadingModeFlag.replace(/^--/u, '');
+    return {
+      suffix: leadingModeFlag,
+      ...(HEAVY_SCRIPT_SUBCOMMANDS.has(bare)
+        ? { tierOverride: 'T3_build_test' as const }
+        : {}),
+    };
+  }
+  return undefined;
+}
+
 function parseInterpreterInvocation(
   bin: string,
   tokens: readonly string[],
@@ -1007,7 +1229,9 @@ function parseInterpreterInvocation(
   let hasVersionOrHelp = false;
   let inlineMode = false;
   let moduleName: string | undefined;
+  let moduleTokenIndex = -1;
   let scriptToken: string | undefined;
+  let scriptTokenIndex = -1;
   let hasStdinDash = false;
   let tsxWatch = false;
 
@@ -1016,6 +1240,7 @@ function parseInterpreterInvocation(
     if (tok === '--') {
       if (i + 1 < tokens.length) {
         scriptToken = tokens[i + 1];
+        scriptTokenIndex = i + 1;
       }
       break;
     }
@@ -1039,10 +1264,12 @@ function parseInterpreterInvocation(
       }
       if (tok === '-m') {
         moduleName = tokens[i + 1];
+        moduleTokenIndex = i + 1;
         break;
       }
       if (tok.startsWith('-m') && tok.length > 2) {
         moduleName = tok.slice(2);
+        moduleTokenIndex = i;
         break;
       }
       if (tok === '-W' || tok === '-X' || tok === '--check-hash-based-pycs') {
@@ -1096,6 +1323,7 @@ function parseInterpreterInvocation(
       continue;
     }
     scriptToken = tok;
+    scriptTokenIndex = i;
     break;
   }
 
@@ -1145,9 +1373,16 @@ function parseInterpreterInvocation(
   if (moduleName !== undefined && moduleName.trim().length > 0) {
     const modSafe = normalizeSafeKeyPart(moduleName);
     const topMod = modSafe.split('.')[0] ?? modSafe;
-    const tierOverride: CommandBudgetTier = T3_PYTHON_MODULES.has(modSafe) || T3_PYTHON_MODULES.has(topMod)
-      ? 'T3_build_test'
-      : 'T2_script_net';
+    const daemonFlag =
+      moduleTokenIndex >= 0
+        ? findScriptDaemonWaitFlag(tokens, moduleTokenIndex + 1)
+        : undefined;
+    const tierOverride: CommandBudgetTier =
+      daemonFlag !== undefined
+        ? 'T4_daemon_wait'
+        : T3_PYTHON_MODULES.has(modSafe) || T3_PYTHON_MODULES.has(topMod)
+          ? 'T3_build_test'
+          : 'T2_script_net';
     const commandKey = `${bin} -m ${modSafe}`;
     return {
       commandKey,
@@ -1178,10 +1413,17 @@ function parseInterpreterInvocation(
     const safeBase = normalizeSafeKeyPart(baseRaw);
     if (safeBase.length > 0) {
       const familyKey = resolveScriptFamilyFromExtensionOrBin(safeBase, bin);
+      const subInfo =
+        scriptTokenIndex >= 0
+          ? extractScriptSubcommandOrMode(tokens, scriptTokenIndex + 1)
+          : undefined;
+      const commandKey =
+        subInfo !== undefined ? `script:${safeBase}:${subInfo.suffix}` : `script:${safeBase}`;
       return {
-        commandKey: `script:${safeBase}`,
+        commandKey,
         ...(familyKey === undefined ? {} : { familyKey }),
         displayLabel: `${bin} ${baseRaw}`,
+        ...(subInfo?.tierOverride === undefined ? {} : { tierOverride: subInfo.tierOverride }),
         hasInlineOrModuleOrScript: true,
         hasVersionOrHelp,
       };
@@ -1288,10 +1530,12 @@ function classifySegment(
     isInterpreterOrScript = true;
     const baseRaw = getBasenamePreservingCase(first);
     const safeBase = normalizeSafeKeyPart(baseRaw) || bin;
-    commandKey = `script:${safeBase}`;
+    const subInfo = extractScriptSubcommandOrMode(tokens, 1);
+    commandKey =
+      subInfo !== undefined ? `script:${safeBase}:${subInfo.suffix}` : `script:${safeBase}`;
     familyKey = resolveScriptFamilyFromExtensionOrBin(safeBase);
     displayLabel = baseRaw;
-    tier = classifyCommandTier(bin, bin, tokens);
+    tier = subInfo?.tierOverride ?? classifyCommandTier(bin, bin, tokens);
   } else if (bin === 'uv') {
     const uvParsed = extractUvCommand(tokens);
     commandKey = uvParsed.commandKey;
@@ -1301,7 +1545,38 @@ function classifySegment(
     tier = uvParsed.tierOverride ?? classifyCommandTier(bin, commandKey, tokens);
   } else {
     const subcommand = extractSubcommand(bin, tokens);
-    commandKey = subcommand === undefined ? bin : `${bin} ${subcommand}`;
+    let baseKey = subcommand === undefined ? bin : `${bin} ${subcommand}`;
+    if (
+      bin === 'swift' &&
+      baseKey === 'swift test' &&
+      tokens.some((t) => t === '--filter' || t.startsWith('--filter='))
+    ) {
+      baseKey = 'swift test:filtered';
+    } else if (
+      (bin === 'mvn' || bin === 'mvnw') &&
+      (baseKey === `${bin} test` || baseKey === `${bin} package`) &&
+      tokens.some(
+        (t) =>
+          t === '-pl' ||
+          t === '--projects' ||
+          t.startsWith('-pl=') ||
+          t.startsWith('--projects='),
+      )
+    ) {
+      baseKey = `${baseKey}:scoped`;
+    } else if (
+      (bin === 'npm' || bin === 'pnpm' || bin === 'yarn' || bin === 'bun') &&
+      baseKey.startsWith(`${bin} run `)
+    ) {
+      if (tokens.some((t) => t === '--all')) {
+        baseKey = `${baseKey}:--all`;
+      } else if (tokens.some((t) => t === '--full')) {
+        baseKey = `${baseKey}:--full`;
+      } else if (tokens.some((t) => t === '--filter' || t.startsWith('--filter='))) {
+        baseKey = `${baseKey}:--filter`;
+      }
+    }
+    commandKey = baseKey;
     displayLabel = commandKey;
     if (
       subcommand !== undefined &&
@@ -1383,12 +1658,15 @@ function extractUvCommand(tokens: readonly string[]): {
       const baseRaw = getBasenamePreservingCase(target);
       const safeBase = normalizeSafeKeyPart(baseRaw);
       const familyKey = resolveScriptFamilyFromExtensionOrBin(safeBase, 'python3');
+      const targetIdx = tokens.indexOf(target, 1);
+      const daemonFlag =
+        targetIdx >= 0 ? findScriptDaemonWaitFlag(tokens, targetIdx + 1) : undefined;
       return {
-        commandKey: `script:${safeBase}`,
+        commandKey: daemonFlag !== undefined ? `script:${safeBase}:${daemonFlag}` : `script:${safeBase}`,
         ...(familyKey === undefined ? {} : { familyKey }),
         displayLabel: `uv run ${baseRaw}`,
         isScript: true,
-        tierOverride: 'T2_script_net',
+        tierOverride: daemonFlag !== undefined ? 'T4_daemon_wait' : 'T2_script_net',
       };
     }
     if (targetLower === 'python' || targetLower === 'python3') {
@@ -1397,12 +1675,15 @@ function extractUvCommand(tokens: readonly string[]): {
       if (scriptArg !== undefined && (scriptArg.includes('/') || scriptArg.endsWith('.py'))) {
         const baseRaw = getBasenamePreservingCase(scriptArg);
         const safeBase = normalizeSafeKeyPart(baseRaw);
+        const scriptIdx = tokens.indexOf(scriptArg, 1);
+        const daemonFlag =
+          scriptIdx >= 0 ? findScriptDaemonWaitFlag(tokens, scriptIdx + 1) : undefined;
         return {
-          commandKey: `script:${safeBase}`,
+          commandKey: daemonFlag !== undefined ? `script:${safeBase}:${daemonFlag}` : `script:${safeBase}`,
           familyKey: 'python3:script',
           displayLabel: `uv run ${targetLower} ${baseRaw}`,
           isScript: true,
-          tierOverride: 'T2_script_net',
+          tierOverride: daemonFlag !== undefined ? 'T4_daemon_wait' : 'T2_script_net',
         };
       }
       return {
@@ -1526,13 +1807,15 @@ function classifyCommandTier(
     }
     return 'T0_instant';
   }
+  const baseCommandKey = commandKey.replace(/:(?:filtered|scoped|--all|--full|--filter)$/u, '');
   if (
     commandKey.startsWith('npm run ') ||
     commandKey.startsWith('pnpm run ') ||
     commandKey.startsWith('yarn run ') ||
     commandKey.startsWith('bun run ')
   ) {
-    const script = commandKey.split(' ')[2] ?? '';
+    const scriptToken = baseCommandKey.split(' ')[2] ?? '';
+    const script = scriptToken.split(':')[0] ?? scriptToken;
     if (T4_DEV_SCRIPTS.has(script)) return 'T4_daemon_wait';
     if (script.includes('build') || script.includes('test') || script.includes('release') || script === 'sf') {
       return 'T3_build_test';
@@ -1547,8 +1830,8 @@ function classifyCommandTier(
     const args = collectPositionalArgs(tokens, 1);
     const sub = args[0]?.toLowerCase();
     const secondArg = args[1]?.toLowerCase();
-    if (T3_COMMANDS.has(commandKey)) return 'T3_build_test';
-    if (T2_COMMANDS.has(commandKey)) return 'T2_script_net';
+    if (T3_COMMANDS.has(baseCommandKey)) return 'T3_build_test';
+    if (T2_COMMANDS.has(baseCommandKey)) return 'T2_script_net';
     if (secondArg !== undefined && !secondArg.includes('/') && GENERIC_BUILD_VERBS.has(secondArg)) {
       return 'T3_build_test';
     }
@@ -1557,10 +1840,10 @@ function classifyCommandTier(
   }
 
   // Exact key matches
-  if (T3_COMMANDS.has(commandKey) || T3_COMMANDS.has(bin)) return 'T3_build_test';
-  if (T2_COMMANDS.has(commandKey) || T2_COMMANDS.has(bin)) return 'T2_script_net';
-  if (T1_COMMANDS.has(commandKey) || T1_COMMANDS.has(bin)) return 'T1_search';
-  if (T0_COMMANDS.has(commandKey) || T0_COMMANDS.has(bin)) return 'T0_instant';
+  if (T3_COMMANDS.has(baseCommandKey) || T3_COMMANDS.has(bin)) return 'T3_build_test';
+  if (T2_COMMANDS.has(baseCommandKey) || T2_COMMANDS.has(bin)) return 'T2_script_net';
+  if (T1_COMMANDS.has(baseCommandKey) || T1_COMMANDS.has(bin)) return 'T1_search';
+  if (T0_COMMANDS.has(baseCommandKey) || T0_COMMANDS.has(bin)) return 'T0_instant';
 
   // Local script files like `./macos/scripts/build-app.sh`
   if (bin.endsWith('.sh') || bin.endsWith('.py') || bin.endsWith('.mjs') || bin.endsWith('.ts')) {
@@ -2108,6 +2391,55 @@ function clipDisplayPath(pathStr: string): string {
 }
 
 // ============================================================================
+// Pure project-scoping & baseline reliability helpers
+// ============================================================================
+
+export function normalizeCommandCwdKey(cwd?: string): string | undefined {
+  if (cwd === undefined) return undefined;
+  let normalized = cwd.trim().replace(/\\/gu, '/');
+  if (normalized.length === 0) return undefined;
+  if (normalized.length > 1) {
+    normalized = normalized.replace(/\/+$/u, '');
+    if (normalized.length === 0) {
+      normalized = '/';
+    }
+  }
+  return normalized;
+}
+
+export function normalizeCommandProjectKey(cwdOrProjectKey?: string): string | undefined {
+  const normalized = normalizeCommandCwdKey(cwdOrProjectKey);
+  if (normalized === undefined) return undefined;
+  if (!normalized.includes('/')) {
+    return normalized.toLowerCase();
+  }
+  const parts = normalized.split('/').filter((part) => part.length > 0);
+  const last = parts[parts.length - 1];
+  return last === undefined || last.length === 0 ? undefined : last.toLowerCase();
+}
+
+export function makeScopedCommandBaselineKey(
+  projectScope: string,
+  commandKey: string,
+): string {
+  return `${projectScope}::${commandKey}`;
+}
+
+export function computeBaselineReliability(stats: CommandBaselineStats): {
+  readonly dispersionRatio: number;
+  readonly isReliableForDisplay: boolean;
+} {
+  const dispersionRatio =
+    stats.dispersionRatio ?? stats.p95Ms / Math.max(500, stats.p50Ms);
+  const isReliableForDisplay =
+    stats.isReliableForDisplay ??
+    (stats.sampleCount >= MIN_BASELINE_SAMPLES &&
+      dispersionRatio <= 3.5 &&
+      (stats.maxMs === undefined || stats.maxMs <= stats.p95Ms * 2.2));
+  return { dispersionRatio, isReliableForDisplay };
+}
+
+// ============================================================================
 // Public SLO evaluation & stalled diagnosis builder
 // ============================================================================
 
@@ -2138,30 +2470,35 @@ export function evaluateCommandSlo(
     };
   }
 
-  const exactCandidate = baselines?.get(commandKey);
-  const minExactSamples = commandKey.startsWith('script:')
-    ? MIN_SCRIPT_EXACT_BASELINE_SAMPLES
-    : MIN_BASELINE_SAMPLES;
-  const exactBaseline =
-    exactCandidate !== undefined && exactCandidate.sampleCount >= minExactSamples
-      ? exactCandidate
-      : undefined;
+  const normCwd = normalizeCommandCwdKey(cwd);
+  const normProjectKey = normalizeCommandProjectKey(cwd);
+  const scopedCandidate =
+    (normCwd !== undefined
+      ? baselines?.get(makeScopedCommandBaselineKey(normCwd, commandKey))
+      : undefined) ??
+    (normProjectKey !== undefined
+      ? baselines?.get(makeScopedCommandBaselineKey(normProjectKey, commandKey))
+      : undefined);
 
-  const familyCandidate =
-    exactBaseline === undefined && primary?.familyKey !== undefined
-      ? baselines?.get(primary.familyKey)
+  const reliability =
+    scopedCandidate !== undefined ? computeBaselineReliability(scopedCandidate) : undefined;
+  const reliableBaseline =
+    scopedCandidate !== undefined && reliability?.isReliableForDisplay === true
+      ? scopedCandidate
       : undefined;
-  const familyBaseline =
-    familyCandidate !== undefined && familyCandidate.sampleCount >= MIN_BASELINE_SAMPLES
-      ? familyCandidate
-      : undefined;
-
-  const usableBaseline = exactBaseline ?? familyBaseline;
 
   let effectiveTimeoutMs = spec.baseMs;
-  if (usableBaseline !== undefined && usableBaseline.p95Ms > 0) {
-    const adaptive = Math.max(spec.baseMs, Math.round(usableBaseline.p95Ms * 3));
+  if (reliableBaseline !== undefined && reliableBaseline.p95Ms > 0) {
+    const adaptive = Math.max(spec.baseMs, Math.round(reliableBaseline.p95Ms * 3));
     effectiveTimeoutMs = Math.min(spec.maxMs, Math.max(spec.minMs, adaptive));
+  } else if (scopedCandidate !== undefined && scopedCandidate.sampleCount > 0) {
+    const tailMs = scopedCandidate.maxMs ?? scopedCandidate.p95Ms;
+    if (tailMs > 0) {
+      effectiveTimeoutMs = Math.min(
+        spec.maxMs,
+        Math.max(spec.baseMs, Math.round(tailMs * 1.25)),
+      );
+    }
   }
 
   const findings = detectAntiPatterns(segments, cwd, primary);
@@ -2219,8 +2556,8 @@ export function evaluateCommandSlo(
     tier,
     exempt: false,
     baseBudgetMs: spec.baseMs,
-    ...(usableBaseline === undefined ? {} : { historicalP95Ms: usableBaseline.p95Ms }),
-    ...(exactBaseline === undefined ? {} : { exactBaselineP95Ms: exactBaseline.p95Ms }),
+    ...(reliableBaseline === undefined ? {} : { historicalP95Ms: reliableBaseline.p95Ms }),
+    ...(reliableBaseline === undefined ? {} : { exactBaselineP95Ms: reliableBaseline.p95Ms }),
     effectiveTimeoutMs,
     hardCeilingMs,
     displayLabel,
@@ -2251,6 +2588,9 @@ export interface StalledDiagnosisInput {
   readonly agentType?: string;
   readonly isSubagent?: boolean;
   readonly isHeadlessExternalTask?: boolean;
+  readonly sensitivity?: CommandStallSensitivity;
+  readonly consecutiveStagnantProbes?: number;
+  readonly consecutiveHighCpuStagnantProbes?: number;
 }
 
 const BOUNDED_TIMEOUT_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -2272,55 +2612,215 @@ export function isBoundedTimeoutTool(toolName: string | undefined): boolean {
   return BOUNDED_TIMEOUT_TOOL_NAMES.has(normalized) || normalized.endsWith('_run_checks');
 }
 
+export interface CommandLivenessSeverityInput {
+  readonly slo: CommandSloEvaluation;
+  readonly elapsedMs: number;
+  readonly probe?: ProcessProbeResult;
+  readonly sensitivity?: CommandStallSensitivity;
+  readonly consecutiveStagnantProbes?: number;
+  readonly consecutiveHighCpuStagnantProbes?: number;
+  readonly hostAgentType?: string;
+  readonly hasActiveSubagents?: boolean;
+  readonly isSubagent?: boolean;
+}
+
+function hasH1AntiPattern(slo: CommandSloEvaluation): boolean {
+  return slo.antiPatterns.some(
+    (c) =>
+      c === 'broad_dir_unexcluded_scan' ||
+      c === 'unexcluded_recursive_grep' ||
+      c === 'pipe_head_full_scan',
+  );
+}
+
+function hasH2BlockingAntiPattern(slo: CommandSloEvaluation): boolean {
+  return slo.antiPatterns.some(
+    (c) => c === 'missing_input_stdin_wait' || c === 'interactive_remote_cmd',
+  );
+}
+
+/**
+ * Pure 4-state liveness classifier separating latency variance from objective OS stalls.
+ * Historical baseline overrun alone NEVER escalates to amber or red.
+ */
+export function evaluateCommandLivenessSeverity(
+  input: CommandLivenessSeverityInput,
+): CommandLivenessSeverity {
+  const {
+    slo,
+    elapsedMs,
+    probe,
+    sensitivity = 'strict_deadlock_only',
+    consecutiveHighCpuStagnantProbes,
+  } = input;
+
+  if (sensitivity === 'off' || slo.exempt) {
+    return 'healthy';
+  }
+
+  // Objective OS stopped / zombie state is always hard_stuck_red.
+  if (probe?.blockingKind === 'stopped_or_zombie') {
+    return 'hard_stuck_red';
+  }
+
+  const isTimerTickDeadlockPastCeiling =
+    probe?.verdict === 'running' &&
+    probe.cpuPercent !== undefined &&
+    probe.cpuPercent <= 1.0 &&
+    probe.pidChurn === false &&
+    (probe.stdoutBytesDelta ?? 0) === 0 &&
+    elapsedMs >= (slo.hardCeilingMs ?? Math.max(480_000, slo.effectiveTimeoutMs * 2));
+
+  // Multi-core compute & observable progress are always immune to stall escalation.
+  if (
+    probe?.verdict === 'multi_core_active' ||
+    (probe?.totalSubtreeCpuPercent ?? 0) >= 125 ||
+    (probe?.activeWorkersCount ?? 0) >= 2 ||
+    probe?.verdict === 'active_build_tree' ||
+    (probe?.verdict === 'running' && !isTimerTickDeadlockPastCeiling) ||
+    probe?.pidChurn === true ||
+    (probe?.stdoutBytesDelta ?? 0) > 0
+  ) {
+    return 'healthy';
+  }
+
+  if (isTimerTickDeadlockPastCeiling) {
+    return 'hard_stuck_red';
+  }
+
+  const hasH1 = hasH1AntiPattern(slo);
+  const hasH2 = hasH2BlockingAntiPattern(slo);
+  const cpuPct = probe?.cpuPercent ?? 0;
+
+  // Hard Red #2: stdin / TTY prompt wait (or static H2 with 0% CPU wait)
+  if (
+    probe?.blockingKind === 'stdin_or_tty' ||
+    (hasH2 && probe?.verdict === 'waiting_io_or_input' && cpuPct <= 1.5)
+  ) {
+    return 'hard_stuck_red';
+  }
+
+  // Hard Red #3: broken / half-closed TCP socket
+  if (probe?.blockingKind === 'network_syn_or_halfclose' && elapsedMs >= 45_000) {
+    return 'hard_stuck_red';
+  }
+
+  // Hard Red #4: zero-progress disk/sleep coma (NOT passive network_established)
+  const isZeroProgressComa =
+    probe?.verdict === 'waiting_io_or_input' &&
+    (probe.blockingKind === 'disk_or_sleep' || probe.blockingKind === undefined) &&
+    cpuPct <= 1.5 &&
+    (probe.cpuTimeDeltaMs ?? 0) === 0 &&
+    (probe.stdoutBytesDelta ?? 0) === 0;
+  if (isZeroProgressComa) {
+    const tierFloorMs =
+      slo.tier === 'T0_instant' || slo.tier === 'T1_search'
+        ? 120_000
+        : slo.tier === 'T2_script_net'
+          ? 240_000
+          : 360_000;
+    const floorMs =
+      hasH1 || hasH2 || slo.antiPatterns.length > 0
+        ? Math.min(tierFloorMs, slo.effectiveTimeoutMs)
+        : tierFloorMs;
+    if (elapsedMs >= floorMs) {
+      return 'hard_stuck_red';
+    }
+  }
+
+  // Hard Red #5: explicit H1 anti-pattern pinned on a single core
+  const isSingleCoreHighCpu =
+    probe?.verdict === 'single_core_high_cpu' ||
+    (probe?.verdict === 'cpu_spin_runaway' &&
+      (probe.totalSubtreeCpuPercent ?? probe.cpuPercent ?? 0) <= 125);
+  if (
+    hasH1 &&
+    isSingleCoreHighCpu &&
+    (probe?.cpuPercent ?? 100) <= 120 &&
+    elapsedMs >= 45_000
+  ) {
+    return 'hard_stuck_red';
+  }
+
+  // Hard Red #6: explicit static H1/H2 hazard when process cannot be inspected (container/sandbox/no probe)
+  if (
+    (probe === undefined || probe.verdict === 'not_found') &&
+    (hasH1 || hasH2) &&
+    elapsedMs >= slo.effectiveTimeoutMs
+  ) {
+    return 'hard_stuck_red';
+  }
+
+  // Amber #1: sustained single-core high CPU with zero progress (balanced mode only)
+  if (isSingleCoreHighCpu) {
+    const singleCoreFloorMs =
+      slo.tier === 'T0_instant' || slo.tier === 'T1_search' ? 120_000 : 300_000;
+    if (
+      sensitivity === 'balanced' &&
+      (probe?.stdoutBytesDelta ?? 0) === 0 &&
+      (consecutiveHighCpuStagnantProbes ?? 4) >= 4 &&
+      elapsedMs >= singleCoreFloorMs
+    ) {
+      return 'suspect_amber';
+    }
+    return 'healthy';
+  }
+
+  // Amber #2: passive network_established wait at ~0% CPU for a very long time
+  if (
+    probe?.verdict === 'waiting_io_or_input' &&
+    probe.blockingKind === 'network_established' &&
+    cpuPct <= 1.5 &&
+    (probe.stdoutBytesDelta ?? 0) === 0
+  ) {
+    const passiveThresholdMs = Math.max(240_000, slo.baseBudgetMs * 3);
+    const hardCeilingMs = slo.hardCeilingMs ?? passiveThresholdMs;
+    if (sensitivity === 'balanced' && elapsedMs >= passiveThresholdMs) {
+      return 'suspect_amber';
+    }
+    if (sensitivity === 'strict_deadlock_only' && elapsedMs >= hardCeilingMs) {
+      return 'suspect_amber';
+    }
+  }
+
+  // State 1: pure historical baseline overrun (never amber or red)
+  if (
+    slo.exactBaselineP95Ms !== undefined &&
+    elapsedMs >= Math.max(90_000, slo.exactBaselineP95Ms * 3)
+  ) {
+    return 'baseline_slow_info';
+  }
+
+  return 'healthy';
+}
+
 export interface StalledActionabilityInput {
   readonly toolName?: string;
   readonly evaluation: CommandSloEvaluation;
   readonly elapsedMs: number;
   readonly probe?: ProcessProbeResult;
+  readonly sensitivity?: CommandStallSensitivity;
+  readonly consecutiveStagnantProbes?: number;
+  readonly consecutiveHighCpuStagnantProbes?: number;
+  readonly hostAgentType?: string;
+  readonly isSubagent?: boolean;
 }
 
 /** 将卡住命令分流为「暂无需介入」或「必须介入」。 */
 export function classifyStalledActionability(
   input: StalledActionabilityInput,
 ): StalledActionability {
-  const { toolName, evaluation, elapsedMs, probe } = input;
-  if (
-    evaluation.antiPatterns.length > 0 ||
-    evaluation.allowCpuRunningExtension === false
-  ) {
-    return 'action_required';
-  }
-  const hardCeilingMs =
-    evaluation.hardCeilingMs ?? Math.max(180_000, evaluation.effectiveTimeoutMs * 3);
-  if (probe?.verdict === 'active_build_tree') {
-    return 'wait_for_timeout';
-  }
-  if (probe?.verdict === 'running') {
-    if (!isBoundedTimeoutTool(toolName)) {
-      const hasExplicitStagnantTelemetry =
-        probe.cpuPercent !== undefined &&
-        probe.cpuPercent < 3 &&
-        (probe.stdoutBytesDelta === undefined || probe.stdoutBytesDelta === 0) &&
-        probe.pidChurn !== true &&
-        probe.socketChurn !== true;
-      if (
-        (elapsedMs >= hardCeilingMs && hasExplicitStagnantTelemetry) ||
-        elapsedMs >= Math.max(hardCeilingMs, 600_000)
-      ) {
-        return 'action_required';
-      }
-    }
-    return 'wait_for_timeout';
-  }
-  if (
-    isBoundedTimeoutTool(toolName) &&
-    probe?.verdict !== 'waiting_io_or_input' &&
-    probe?.verdict !== 'cpu_spin_runaway' &&
-    elapsedMs < Math.max(180_000, evaluation.effectiveTimeoutMs * 2)
-  ) {
-    return 'wait_for_timeout';
-  }
-  return 'action_required';
+  const severity = evaluateCommandLivenessSeverity({
+    slo: input.evaluation,
+    elapsedMs: input.elapsedMs,
+    probe: input.probe,
+    sensitivity: input.sensitivity,
+    consecutiveStagnantProbes: input.consecutiveStagnantProbes,
+    consecutiveHighCpuStagnantProbes: input.consecutiveHighCpuStagnantProbes,
+    hostAgentType: input.hostAgentType,
+    isSubagent: input.isSubagent,
+  });
+  return severity === 'hard_stuck_red' ? 'action_required' : 'wait_for_timeout';
 }
 
 export function buildStalledCommandDiagnosis(
@@ -2334,77 +2834,160 @@ export function buildStalledCommandDiagnosis(
     agentType,
     isSubagent,
     isHeadlessExternalTask,
+    sensitivity,
+    consecutiveStagnantProbes,
+    consecutiveHighCpuStagnantProbes,
   } = input;
-  const actionability = classifyStalledActionability(input);
+  const severity = evaluateCommandLivenessSeverity({
+    slo: evaluation,
+    elapsedMs,
+    probe,
+    sensitivity,
+    consecutiveStagnantProbes,
+    consecutiveHighCpuStagnantProbes,
+    hostAgentType: agentType,
+    isSubagent,
+  });
+  const actionability: StalledActionability =
+    severity === 'hard_stuck_red' ? 'action_required' : 'wait_for_timeout';
   const boundedTool = isBoundedTimeoutTool(input.toolName);
   const elapsedLabel = formatCompactDuration(elapsedMs);
-  const baselinePart =
-    evaluation.exactBaselineP95Ms !== undefined
-      ? `（平时 <${formatCompactDuration(Math.max(1000, evaluation.exactBaselineP95Ms))}）`
-      : '';
-
-  const probeCause = describeProbeVerdict(probe);
-  const cause =
-    evaluation.reasonSummary ??
-    probeCause ??
-    (actionability === 'wait_for_timeout'
-      ? boundedTool
-        ? '工具会在超时后自动回收'
-        : '进程仍在运行中，可继续观察或手动介入'
-      : '超出该类命令预期耗时');
+  const projectScopedBaseline = evaluation.exactBaselineP95Ms !== undefined;
+  const baselinePart = projectScopedBaseline
+    ? `（平时 <${formatCompactDuration(Math.max(1000, evaluation.exactBaselineP95Ms!))}）`
+    : '';
 
   const cleanSubtaskTitle =
     workerRoleTitle !== undefined ? sanitizeWorkerDisplayTitle(workerRoleTitle, 24) : '';
   const prefix = cleanSubtaskTitle.length > 0 ? `子任务「${cleanSubtaskTitle}」的 ` : '';
-
   const displaySubject = evaluation.displayLabel ?? evaluation.commandKey;
   const commandDisplay = displaySubject === 'shell' ? '命令' : `${displaySubject} `;
-  const diagnosisHeadline = `${prefix}${commandDisplay}已运行 ${elapsedLabel}${baselinePart} · ${cause}`;
+  const cmdPromptSubject = displaySubject === 'shell' ? '当前命令' : `「${displaySubject}」`;
 
-  const fixPart =
-    evaluation.targetedFixHint ??
-    (probe?.verdict === 'cpu_spin_runaway'
-      ? '请检查是否存在死循环、正则回溯或超大文件扫描，缩小输入范围后重试'
-      : probe?.verdict === 'waiting_io_or_input'
+  const isMultiCore =
+    probe?.verdict === 'multi_core_active' ||
+    (probe?.totalSubtreeCpuPercent ?? 0) >= 125 ||
+    (probe?.activeWorkersCount ?? 0) >= 2;
+  const isSingleCoreHighCpu =
+    probe?.verdict === 'single_core_high_cpu' ||
+    (probe?.verdict === 'cpu_spin_runaway' && !isMultiCore);
+
+  let cause: string;
+  let diagnosisHeadline: string;
+  let actionHint: string;
+  let fixPart: string;
+
+  const lowerAgent = (agentType ?? '').toLowerCase();
+  const isHeadlessHost =
+    isHeadlessExternalTask === true || lowerAgent.includes('headless');
+  const isIdeHost =
+    lowerAgent.includes('antigravity') ||
+    lowerAgent.includes('agy') ||
+    lowerAgent.includes('cursor') ||
+    lowerAgent.includes('windsurf') ||
+    lowerAgent.includes('workbuddy') ||
+    lowerAgent.includes('codebuddy');
+
+  if (isMultiCore) {
+    const cpu = Math.round(probe?.totalSubtreeCpuPercent ?? probe?.cpuPercent ?? 0);
+    cause = `正在多核并行计算 (CPU ${cpu}%)`;
+    diagnosisHeadline = `${prefix}${displaySubject === 'shell' ? '命令' : displaySubject} ${cause}`;
+    actionHint = '多核并行计算中 · 正常推进，无需介入';
+    fixPart = '当前多核并行计算仍在推进，可继续等待完成';
+  } else if (probe?.blockingKind === 'stopped_or_zombie') {
+    cause = '进程处于系统暂停/僵尸态 (SIGSTOP/Z)';
+    diagnosisHeadline = `${prefix}${commandDisplay}已运行 ${elapsedLabel}${baselinePart} · ${cause}`;
+    actionHint = isHeadlessHost
+      ? '无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑'
+      : '进程已挂起 · 切回终端恢复 (fg) 或终止';
+    fixPart = evaluation.targetedFixHint ?? '进程已被暂停或进入僵尸态，请切回终端执行 fg 恢复或终止后重试';
+  } else if (
+    probe?.blockingKind === 'stdin_or_tty' ||
+    (severity === 'hard_stuck_red' &&
+      hasH2BlockingAntiPattern(evaluation) &&
+      probe?.verdict === 'waiting_io_or_input')
+  ) {
+    cause = '阻塞在终端输入或交互确认 (CPU 0%)';
+    diagnosisHeadline = `${prefix}${commandDisplay}已运行 ${elapsedLabel}${baselinePart} · ${cause}`;
+    actionHint = isHeadlessHost
+      ? '无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑'
+      : '等待终端输入无法继续 · 切回窗口停止并改用非交互参数';
+    fixPart =
+      evaluation.targetedFixHint ??
+      '请检查是否在等待标准输入或交互确认，改为非交互参数或输入重定向后重试';
+  } else if (probe?.blockingKind === 'network_syn_or_halfclose') {
+    cause = '网络连接建立失败或半关闭挂起';
+    diagnosisHeadline = `${prefix}${commandDisplay}已运行 ${elapsedLabel}${baselinePart} · ${cause}`;
+    actionHint = isHeadlessHost
+      ? '无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑'
+      : '网络连接异常挂起 · 建议切回窗口检查或重跑';
+    fixPart =
+      evaluation.targetedFixHint ??
+      '请检查网络连通性、代理配置或加上请求超时参数后重试';
+  } else if (isSingleCoreHighCpu && severity === 'suspect_amber') {
+    const cpu = probe?.cpuPercent !== undefined ? Math.round(probe.cpuPercent) : 100;
+    cause = `CPU ${cpu}% 单核持续高占用，暂无新输出推进`;
+    diagnosisHeadline = `${prefix}${commandDisplay}已运行 ${elapsedLabel}${baselinePart} · ${cause}`;
+    actionHint = '单线程满载且无新输出 · 若属正常重计算可点「正常，别提醒」';
+    fixPart =
+      evaluation.targetedFixHint ??
+      '请确认是否属正常单线程重计算；若异常可缩小输入范围或检查正则回溯/死循环';
+  } else if (
+    severity === 'hard_stuck_red' &&
+    probe?.verdict === 'waiting_io_or_input' &&
+    (probe.blockingKind === 'disk_or_sleep' || probe.blockingKind === undefined)
+  ) {
+    cause = '进程长时间零 CPU 且无输出推进';
+    diagnosisHeadline = `${prefix}${commandDisplay}已运行 ${elapsedLabel}${baselinePart} · ${cause}`;
+    actionHint = isHeadlessHost
+      ? '无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑'
+      : isIdeHost && isSubagent === true
+        ? '子任务疑似死挂 · 复制止损指令发给主控中止或重派'
+        : '进程长时间无进展 · 可切回窗口检查或点「正常，别提醒」';
+    fixPart =
+      evaluation.targetedFixHint ??
+      '请检查外部依赖是否无响应或存在死锁，缩小范围或带超时重试';
+  } else {
+    const probeCause = describeProbeVerdict(probe);
+    cause =
+      evaluation.reasonSummary ??
+      probeCause ??
+      (actionability === 'wait_for_timeout'
+        ? boundedTool
+          ? '工具会在超时后自动回收'
+          : '进程仍在运行中，可继续观察或手动介入'
+        : '进程长时间无进展');
+    diagnosisHeadline = `${prefix}${commandDisplay}已运行 ${elapsedLabel}${baselinePart} · ${cause}`;
+    fixPart =
+      evaluation.targetedFixHint ??
+      (probe?.verdict === 'waiting_io_or_input'
         ? '请检查是否在阻塞等待标准输入、交互确认或网络响应，加上非交互/超时参数后重试'
         : '请先说明卡住原因，缩小范围或改用更快、带超时的命令重试');
 
-  const cmdPromptSubject =
-    displaySubject === 'shell' ? '当前命令' : `「${displaySubject}」`;
-  const defaultSteeringPrompt = `${cmdPromptSubject}已运行 ${elapsedLabel}${baselinePart}仍无响应（${cause}），请先说明当前进展或中止后重试：${fixPart}。`;
-
-  let actionHint: string;
-  let steeringPrompt: string;
-  if (actionability === 'wait_for_timeout') {
-    actionHint = boundedTool
-      ? '暂无需介入 · 等待工具超时自动回收，超 2 分钟仍无进展再处理'
-      : '进程仍在运行中 · 如长时间无新输出请切回窗口检查';
-    steeringPrompt = defaultSteeringPrompt;
-  } else {
-    const lowerAgent = (agentType ?? '').toLowerCase();
-    const isHeadlessHost =
-      isHeadlessExternalTask === true || lowerAgent.includes('headless');
-    const isIdeHost =
-      lowerAgent.includes('antigravity') ||
-      lowerAgent.includes('agy') ||
-      lowerAgent.includes('cursor') ||
-      lowerAgent.includes('windsurf') ||
-      lowerAgent.includes('workbuddy') ||
-      lowerAgent.includes('codebuddy');
-    if (isHeadlessHost) {
+    if (severity === 'suspect_amber') {
+      actionHint =
+        probe?.blockingKind === 'network_established'
+          ? '耗时偏长 · 若属正常慢请求可点「正常，别提醒」'
+          : '单线程满载且无新输出 · 若属正常重计算可点「正常，别提醒」';
+    } else if (actionability === 'wait_for_timeout') {
+      actionHint = boundedTool
+        ? '暂无需介入 · 等待工具超时自动回收，超 2 分钟仍无进展再处理'
+        : '进程仍在运行中 · 如长时间无新输出请切回窗口检查';
+    } else if (isHeadlessHost) {
       actionHint = '无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑';
-      steeringPrompt = defaultSteeringPrompt;
     } else if (isIdeHost && isSubagent === true) {
       actionHint = '子任务疑似死挂 · 复制止损指令发给主控中止或重派';
-      steeringPrompt = `子任务${cleanSubtaskTitle.length > 0 ? `「${cleanSubtaskTitle}」` : ''}的${cmdPromptSubject}已运行 ${elapsedLabel}${baselinePart}仍无响应（${cause}），请中止该子任务或改用更轻量的分步方案重派：${fixPart}。`;
     } else if (isIdeHost) {
-      actionHint = '疑似阻塞 · 切回宿主窗口停止该步，再粘纠偏';
-      steeringPrompt = defaultSteeringPrompt;
+      actionHint = '进程长时间无进展 · 可切回窗口检查或点「正常，别提醒」';
     } else {
       actionHint = '不会自动恢复 · 切终端按 Esc 中断，再粘纠偏';
-      steeringPrompt = defaultSteeringPrompt;
     }
   }
+
+  const steeringPrompt =
+    actionability === 'action_required' && isIdeHost && isSubagent === true
+      ? `子任务${cleanSubtaskTitle.length > 0 ? `「${cleanSubtaskTitle}」` : ''}的${cmdPromptSubject}已运行 ${elapsedLabel}${baselinePart}仍无响应（${cause}），请中止该子任务或改用更轻量的分步方案重派：${fixPart}。`
+      : `${cmdPromptSubject}已运行 ${elapsedLabel}${baselinePart}仍无响应（${cause}），请先说明当前进展或中止后重试：${fixPart}。`;
 
   return {
     commandKey: evaluation.commandKey,
@@ -2423,27 +3006,40 @@ export function buildStalledCommandDiagnosis(
     steeringPrompt,
     actionability,
     actionHint,
+    severity,
+    ...(probe?.pid === undefined ? {} : { pid: probe.pid }),
+    projectScopedBaseline,
   };
 }
 
 function describeProbeVerdict(probe: ProcessProbeResult | undefined): string | undefined {
   if (probe === undefined || probe.verdict === 'not_found') return undefined;
-  if (probe.verdict === 'cpu_spin_runaway') {
+  if (
+    probe.verdict === 'multi_core_active' ||
+    (probe.totalSubtreeCpuPercent ?? 0) >= 125 ||
+    (probe.activeWorkersCount ?? 0) >= 2
+  ) {
+    const cpu = Math.round(probe.totalSubtreeCpuPercent ?? probe.cpuPercent ?? 0);
+    return `正在多核并行计算 (CPU ${cpu}%)`;
+  }
+  if (probe.verdict === 'single_core_high_cpu' || probe.verdict === 'cpu_spin_runaway') {
     const cpu =
       probe.cpuPercent !== undefined ? `CPU ${Math.round(probe.cpuPercent)}%` : '单核满载';
-    return `${cpu} 持续空转，疑似大范围扫盘或死循环`;
+    return `${cpu} 单核持续高占用，暂无新输出推进`;
   }
   if (probe.verdict === 'waiting_io_or_input') {
     switch (probe.blockingKind) {
+      case 'stopped_or_zombie':
+        return '进程处于系统暂停/僵尸态 (SIGSTOP/Z)';
       case 'stdin_or_tty':
-        return '进程阻塞在终端输入或交互确认（CPU 0%）';
+        return '阻塞在终端输入或交互确认 (CPU 0%)';
       case 'network_syn_or_halfclose':
-        return '网络连接超时或半关闭僵死（CPU 0%）';
+        return '网络连接建立失败或半关闭挂起';
       case 'network_established':
-        return '远端接口长时间无响应（连接已建立但零推进）';
+        return '远端接口长时间无响应 (连接已建立但零推进)';
       case 'disk_or_sleep':
       default:
-        return '进程持续静默无进展（CPU 0%），疑似死锁或外部无响应';
+        return '进程长时间零 CPU 且无输出推进';
     }
   }
   return undefined;

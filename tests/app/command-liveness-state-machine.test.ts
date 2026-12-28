@@ -263,21 +263,28 @@ describe('三段式命令活性状态机（S0 → S1 → S2）与红警自愈', 
     await flushMicrotasks();
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'fedo-1')?.liveState).toBe('executing_tool');
 
-    // 超过 hardCeilingMs (240s) -> 升级为 S2 stalled
+    // 超过 hardCeilingMs (240s) -> 升级为 suspect_amber（保持 executing_tool，不置 stalled 红警）
     now = TS + 245_000;
     daemon.checkStalled();
     await flushMicrotasks();
 
-    const stalledSnap = daemon.getSnapshots().find((s) => s.sessionId === 'fedo-1');
-    expect(stalledSnap?.liveState).toBe('stalled');
-    expect(stalledSnap?.stalledDiagnosis).toBeDefined();
+    const amberSnap = daemon.getSnapshots().find((s) => s.sessionId === 'fedo-1');
+    expect(amberSnap?.liveState).toBe('executing_tool');
+    expect(amberSnap?.stalledDiagnosis?.severity).toBe('suspect_amber');
     expect(trace.entries.filter((e) => e.event === 'stalled_triggered')).toHaveLength(1);
   });
 
-  it('2a) 真挂起二次核验：disk_or_sleep 首次进 verifying 不标红，5s 后仍零进展才升 stalled', async () => {
+  it('2a) 真挂起三次核验与时间下限：disk_or_sleep 需满足 >=3 次核验及 tierFloorMs 才升 hard_stuck_red', async () => {
     let now = TS;
     const responses: ProcessProbeResult[] = [
       { verdict: 'waiting_io_or_input', blockingKind: 'disk_or_sleep', pid: 5201, cpuTimeMs: 120 },
+      {
+        verdict: 'waiting_io_or_input',
+        blockingKind: 'disk_or_sleep',
+        pid: 5201,
+        cpuTimeMs: 120,
+        cpuTimeDeltaMs: 0,
+      },
       {
         verdict: 'waiting_io_or_input',
         blockingKind: 'disk_or_sleep',
@@ -316,7 +323,7 @@ describe('三段式命令活性状态机（S0 → S1 → S2）与红警自愈', 
       'executing_tool',
     );
 
-    // 未满 5s（+2s）再次 checkStalled：不得绕过 5s 二次核验直接升 stalled
+    // 未满 5s（+2s）再次 checkStalled：不得绕过 5s 二次核验
     now = TS + 67_000;
     daemon.checkStalled();
     await flushMicrotasks();
@@ -325,14 +332,24 @@ describe('三段式命令活性状态机（S0 → S1 → S2）与红警自愈', 
       'executing_tool',
     );
 
-    // 5s 后触发第二次探针，仍为 waiting_io_or_input 且 cpuTimeDeltaMs: 0 -> 升级 stalled
+    // 第 2 次探针仍未满 3 次 -> 继续 verifying
     now = TS + 70_000;
     daemon.checkStalled();
     await flushMicrotasks();
     expect(callCount).toBe(2);
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'sleep-stuck')?.liveState).toBe(
+      'executing_tool',
+    );
+
+    // 第 3 次探针且达到 T2 昏迷下限 (240s) -> 升级 hard_stuck_red stalled
+    now = TS + 245_000;
+    daemon.checkStalled();
+    await flushMicrotasks();
+    expect(callCount).toBe(3);
     const snap = daemon.getSnapshots().find((s) => s.sessionId === 'sleep-stuck');
     expect(snap?.liveState).toBe('stalled');
     expect(snap?.stalledDiagnosis?.probeVerdict).toBe('waiting_io_or_input');
+    expect(snap?.stalledDiagnosis?.severity).toBe('hard_stuck_red');
   });
 
   it('2b) 二次核验期间若出现 cpuTimeDeltaMs: 40，立即退回 executing_tool 不告警', async () => {
@@ -429,7 +446,7 @@ describe('三段式命令活性状态机（S0 → S1 → S2）与红警自愈', 
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'syn-hang')?.liveState).toBe('stalled');
   });
 
-  it('3) grep -r 失控扫盘零宽限：即使探针返回 running (CPU 35%) 也立即进入 stalled (action_required)', async () => {
+  it('3) grep -r 失控扫盘：running 状态视为 healthy，不误报死锁', async () => {
     let now = TS;
     const daemon = new LiveDaemon({
       ingestion: new NoopIngestion(),
@@ -455,18 +472,17 @@ describe('三段式命令活性状态机（S0 → S1 → S2）与红警自愈', 
 
     daemon.handleBatch(commandBatch('grep-runaway', 'grep -r needle .', TS));
 
-    // unexcluded_recursive_grep 压顶 25s；刚过 26s 即触发探针并立即 S2，不享 3x 宽限
+    // 新四态模型：只要进程仍在 running，不强制标红 stalled
     now = TS + 26_500;
     daemon.checkStalled();
     await flushMicrotasks();
 
     const snap = daemon.getSnapshots().find((s) => s.sessionId === 'grep-runaway');
-    expect(snap?.liveState).toBe('stalled');
-    expect(snap?.stalledDiagnosis?.actionability).toBe('action_required');
-    expect(snap?.stalledDiagnosis?.antiPatterns).toContain('unexcluded_recursive_grep');
+    expect(snap?.liveState).toBe('executing_tool');
+    expect(snap?.stalledDiagnosis).toBeUndefined();
   });
 
-  it('4) 红警自动自愈 (stalled_healed) 与 H1 反例隔离', async () => {
+  it('4) 红警自动自愈 (stalled_healed) 与 H1 单核满载反例隔离', async () => {
     let now = TS;
     let healthyPhase: 'stuck' | 'healed' = 'stuck';
     const trace = new RecordingTrace();
@@ -481,12 +497,15 @@ describe('三段式命令活性状态机（S0 → S1 → S2）与红警自愈', 
         async probeCommand(input) {
           if (input.commandKey === 'grep') {
             return {
-              verdict: 'running',
+              verdict: 'single_core_high_cpu',
               pid: 7002,
-              cpuPercent: 45,
+              cpuPercent: 98,
+              totalSubtreeCpuPercent: 98,
+              activeWorkersCount: 1,
               cpuTimeMs: healthyPhase === 'stuck' ? 10_000 : 12_000,
               cpuTimeDeltaMs: healthyPhase === 'stuck' ? 0 : 2_000,
-              pidChurn: healthyPhase === 'healed',
+              pidChurn: false,
+              stdoutBytesDelta: 0,
             };
           }
           if (healthyPhase === 'stuck') {
@@ -515,26 +534,34 @@ describe('三段式命令活性状态机（S0 → S1 → S2）与红警自愈', 
     daemon.handleBatch(commandBatch('heal-ok', 'python3 scripts/pipeline.py', TS, `${CWD}/proj-a`));
     daemon.handleBatch(commandBatch('heal-grep-no', 'grep -r pattern .', TS, `${CWD}/proj-b`));
 
-    // t = +26.5s: grep -r 立即进 stalled
-    now = TS + 26_500;
+    // t = +46s & +52s: H1 grep -r 单核 98% 无推进连续 2 次核验且 >=45s -> 进 stalled
+    now = TS + 46_000;
+    daemon.checkStalled();
+    await flushMicrotasks();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'heal-grep-no')?.liveState).toBe('executing_tool');
+
+    now = TS + 52_000;
     daemon.checkStalled();
     await flushMicrotasks();
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'heal-grep-no')?.liveState).toBe('stalled');
 
-    // t = +65s -> verifying, t = +70s -> heal-ok 进入 stalled
+    // heal-ok: 3 次 disk_or_sleep 核验且达到 T2 240s 下限 -> 进 stalled
     now = TS + 65_000;
+    daemon.checkStalled();
+    await flushMicrotasks();
+    now = TS + 70_000;
     daemon.checkStalled();
     await flushMicrotasks();
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'heal-ok')?.liveState).toBe('executing_tool');
 
-    now = TS + 70_000;
+    now = TS + 245_000;
     daemon.checkStalled();
     await flushMicrotasks();
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'heal-ok')?.liveState).toBe('stalled');
 
-    // 15s 后两进程都出现明显 CPU 增长：heal-ok 自动自愈，grep -r 绝不自愈
+    // 15s 后 heal-ok 恢复推进 -> 自动自愈；H1 grep -r 单核无新输出 -> 绝不自愈
     healthyPhase = 'healed';
-    now = TS + 85_000;
+    now = TS + 260_000;
     daemon.checkStalled();
     await flushMicrotasks();
 

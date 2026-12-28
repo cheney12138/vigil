@@ -168,6 +168,7 @@ interface HygieneAccumulatorState {
   trailingPrefixMissStreak: number;
   hadPrefixThrashBeforeCompaction: boolean;
   hadPrefixThrashInWindow: boolean;
+  everSawCacheHit: boolean;
   recentCacheSamples: ArchivedHygieneCacheSample[];
   totalCacheSamplesCount: number;
   trailingCacheMissStreak: number;
@@ -229,6 +230,7 @@ function createHygieneState(baseline?: ArchivedHygieneBaseline): HygieneAccumula
     trailingPrefixMissStreak: baseline?.trailingPrefixMissStreak ?? 0,
     hadPrefixThrashBeforeCompaction: baseline?.hadPrefixThrashBeforeCompaction ?? false,
     hadPrefixThrashInWindow: baseline?.hadPrefixThrashInWindow ?? false,
+    everSawCacheHit: baseline?.recentCacheSamples?.some((sample) => sample.hitRatio > 0) ?? false,
     recentCacheSamples: recentCache,
     totalCacheSamplesCount: baseline?.totalCacheSamplesCount ?? recentCache.length,
     trailingCacheMissStreak: baseline?.trailingCacheMissStreak ?? 0,
@@ -514,6 +516,7 @@ function stepHygieneState(
           state.prefixRetentionRatio = undefined;
           state.trailingPrefixMissStreak = 0;
           state.hadPrefixThrashInWindow = false;
+          state.everSawCacheHit = false;
           state.earlyLatencySamples = [];
           state.recentLatencySamples = [];
           state.latencySampleCount = 0;
@@ -584,6 +587,9 @@ function stepHygieneState(
           );
         }
 
+        if (cacheRead > 0) {
+          state.everSawCacheHit = true;
+        }
         const isPrefixIdleGap =
           state.lastLlmStepTs !== undefined &&
           Number.isFinite(fact.ts) &&
@@ -600,7 +606,7 @@ function stepHygieneState(
         ) {
           const rho = clampRatio(cacheRead / state.lastStepContextTokens);
           state.prefixRetentionRatio = rho;
-          if (rho < PREFIX_MISS_RETENTION_THRESHOLD) {
+          if (state.everSawCacheHit && rho < PREFIX_MISS_RETENTION_THRESHOLD) {
             state.trailingPrefixMissStreak += 1;
             if (state.trailingPrefixMissStreak >= PREFIX_ALERT_STREAK) {
               state.hadPrefixThrashInWindow = true;
@@ -1242,7 +1248,7 @@ function buildCopyForDecision(params: {
     }
     case 'P1_cache': {
       const rhoPct = Math.round((params.prefixRetentionRatio ?? 0) * 100);
-      const floorDisplay = params.floorText ?? '>= 100K';
+      const floorDisplay = params.floorText ?? '未满 100K（压缩前已失效）';
       return {
         badgeTitle: '缓存连续失效 · 建议切新窗',
         cardTitle: '同轮前缀缓存连续失效，建议开新窗',
@@ -1526,8 +1532,11 @@ export function evaluateSessionHygiene(input: {
   const isAutoCompactCircuitBroken =
     input.autoCompactStatus?.circuitBroken === true ||
     input.autoCompactStatus?.circuitState === 'circuit_broken';
+  const isAutoCompactBackoff = input.autoCompactStatus?.circuitState === 'backoff';
   const managedAutoCompactActive =
-    input.contextBudget?.isVigilManagedAutoCompact === true && !isAutoCompactCircuitBroken;
+    input.contextBudget?.isVigilManagedAutoCompact === true &&
+    !isAutoCompactCircuitBroken &&
+    !isAutoCompactBackoff;
   const budgetAutoCompactRatio = input.contextBudget?.effectiveAutoCompactRatio;
   const effectiveWatchFillRatio =
     managedAutoCompactActive && budgetAutoCompactRatio !== undefined
@@ -1678,12 +1687,23 @@ export function evaluateSessionHygiene(input: {
         )
       : undefined;
 
+  const isSeverePhysicalCompactionFailure =
+    (candidateTier === 'P1_floor' &&
+      ((compactionRetentionRatio !== undefined &&
+        compactionRetentionRatio >= FLOOR_RETENTION_MIN_RATIO) ||
+        (postCompactionFloorRatio ?? 0) >= 0.70)) ||
+    (candidateTier === 'P1_cache' &&
+      (postCompactionFloorTokens ?? 0) >= PREFIX_THRASH_MIN_FLOOR_TOKENS &&
+      compactionRetentionRatio !== undefined &&
+      compactionRetentionRatio >= FLOOR_RETENTION_MIN_RATIO);
+
   if (suppression?.mode === 'false_positive') {
     suppressedReason = 'false_positive_muted';
     mutedOut = true;
   } else if (
     candidateTier !== 'P0' &&
     !isAutoCompactFloorCircuitBroken &&
+    !isSeverePhysicalCompactionFailure &&
     compactionCount >= 1 &&
     turnsSinceCompaction !== undefined &&
     turnsSinceCompaction <= POST_COMPACTION_GRACE_TURNS &&

@@ -7,6 +7,27 @@
  *    `.env` / `*.key` / 私钥 / `credentials.json` 时误入暂存区。
  */
 
+import { isEnvFilePath } from './secret-guard.js';
+
+const EXECUTABLE_HEREDOC_BINS: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+  'eval',
+  'source',
+  '.',
+  'ssh',
+  'osascript',
+  'python',
+  'python3',
+  'node',
+  'ruby',
+  'perl',
+]);
+
 const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
   'env',
   'command',
@@ -73,14 +94,93 @@ function clipTarget(text: string, max = 140): string {
   return collapsed.length <= max ? collapsed : collapsed.slice(0, max);
 }
 
+function stripNonExecutableHeredocBodies(command: string): string {
+  if (!command.includes('<<')) {
+    return command;
+  }
+  const lines = command.split('\n');
+  const outLines: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const heredocMatch = /<<(-?)\s*(?:\\([A-Za-z_][A-Za-z0-9_-]*)|(['"]?)([A-Za-z_][A-Za-z0-9_-]*)\3)/u.exec(line);
+    if (heredocMatch === null) {
+      outLines.push(line);
+      i += 1;
+      continue;
+    }
+
+    const allowTabIndent = heredocMatch[1] === '-';
+    const isBackslashQuoted = heredocMatch[2] !== undefined;
+    const quoteChar = isBackslashQuoted ? "'" : (heredocMatch[3] ?? '');
+    const delimiter = heredocMatch[2] ?? heredocMatch[4]!;
+    const headerBeforeHeredoc = line.slice(0, heredocMatch.index);
+    const headerParts = headerBeforeHeredoc.split(/(?:&&|\|\||;|\|)/u);
+    const lastPart = (headerParts[headerParts.length - 1] ?? '').trim();
+    const headerTokens = stripRedirectionTokens(tokenizeWords(lastPart));
+    let hIdx = 0;
+    while (hIdx < headerTokens.length) {
+      const tok = headerTokens[hIdx]!;
+      if (/^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(tok)) {
+        hIdx += 1;
+        continue;
+      }
+      const base = commandBasename(tok);
+      if (WRAPPER_COMMANDS.has(base)) {
+        hIdx += 1;
+        while (hIdx < headerTokens.length && headerTokens[hIdx]!.startsWith('-')) {
+          hIdx += 1;
+        }
+        continue;
+      }
+      break;
+    }
+    const headerBin = hIdx < headerTokens.length ? commandBasename(headerTokens[hIdx]!) : '';
+    const executesAsCode = EXECUTABLE_HEREDOC_BINS.has(headerBin);
+
+    let endIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const candidate = allowTabIndent ? lines[j]!.replace(/^\t+/u, '') : lines[j]!;
+      if (candidate === delimiter) {
+        endIdx = j;
+        break;
+      }
+    }
+
+    if (endIdx < 0 || executesAsCode) {
+      outLines.push(line);
+      i += 1;
+      continue;
+    }
+
+    outLines.push(line);
+    outLines.push(lines[endIdx]!);
+    if (quoteChar !== "'") {
+      const bodyText = lines.slice(i + 1, endIdx).join('\n');
+      const subMatches = bodyText.matchAll(/\$\(([^)\n]+)\)|`([^`\n]+)`/gu);
+      for (const m of subMatches) {
+        const inner = (m[1] ?? m[2] ?? '').trim();
+        if (inner.length > 0) {
+          outLines.push(inner);
+        }
+      }
+    }
+    i = endIdx + 1;
+  }
+
+  return outLines.join('\n');
+}
+
 function splitShellStages(command: string): string[] {
+  const sanitized = stripNonExecutableHeredocBodies(command);
   const stages: string[] = [];
   let segStart = 0;
   let inSingle = false;
   let inDouble = false;
 
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
+  for (let i = 0; i < sanitized.length; i += 1) {
+    const ch = sanitized[i]!;
     if (inSingle) {
       if (ch === "'") inSingle = false;
       continue;
@@ -103,29 +203,29 @@ function splitShellStages(command: string): string[] {
     }
     if (
       ch === '#' &&
-      (i === segStart || /^\s+$/u.test(command.slice(segStart, i)) || (i > 0 && /\s/u.test(command[i - 1]!)))
+      (i === segStart || /^\s+$/u.test(sanitized.slice(segStart, i)) || (i > 0 && /\s/u.test(sanitized[i - 1]!)))
     ) {
-      const seg = command.slice(segStart, i).trim();
+      const seg = sanitized.slice(segStart, i).trim();
       if (seg.length > 0) stages.push(seg);
       let eol = i + 1;
-      while (eol < command.length && command[eol] !== '\n') eol += 1;
-      segStart = eol < command.length ? eol + 1 : command.length;
+      while (eol < sanitized.length && sanitized[eol] !== '\n') eol += 1;
+      segStart = eol < sanitized.length ? eol + 1 : sanitized.length;
       i = eol;
       continue;
     }
-    const next = command[i + 1];
+    const next = sanitized[i + 1];
     if (ch === '\n' || ch === ';' || (ch === '|' && next !== '|')) {
-      const seg = command.slice(segStart, i).trim();
+      const seg = sanitized.slice(segStart, i).trim();
       if (seg.length > 0) stages.push(seg);
       segStart = i + 1;
     } else if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      const seg = command.slice(segStart, i).trim();
+      const seg = sanitized.slice(segStart, i).trim();
       if (seg.length > 0) stages.push(seg);
       i += 1;
       segStart = i + 1;
     }
   }
-  const tail = command.slice(segStart).trim();
+  const tail = sanitized.slice(segStart).trim();
   if (tail.length > 0) stages.push(tail);
   return stages;
 }
@@ -429,7 +529,7 @@ export function isSensitiveUntrackedFilePath(relPath: string): boolean {
   if (EXEMPT_ENV_SUFFIXES.has(base)) {
     return false;
   }
-  if (base === '.env' || base.startsWith('.env.')) {
+  if (isEnvFilePath(norm)) {
     return true;
   }
   if (SENSITIVE_EXACT_BASENAMES.has(base)) {
@@ -456,11 +556,11 @@ function pathsOverlap(
     return false;
   }
 
-  const candidates = [normRestore];
+  let candidates: string[] = [normRestore];
   if (gitCwdArg !== undefined && !gitCwdArg.startsWith('/')) {
     const normCwd = normalizeRelPath(gitCwdArg);
     if (normCwd.length > 0 && normCwd !== '.') {
-      candidates.push(normRestore === '.' ? normCwd : `${normCwd}/${normRestore}`);
+      candidates = [normRestore === '.' ? normCwd : `${normCwd}/${normRestore}`];
     }
   }
 

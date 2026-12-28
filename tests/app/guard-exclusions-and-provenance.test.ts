@@ -316,7 +316,7 @@ describe('unified-hook-pipeline trustedProjects & dangerousCommandExcludeProject
   it('skips built-in dangerous_command in dangerousCommandExcludeProjects & subdirectories, still prompts elsewhere', () => {
     const env = setupReposAndPolicy();
 
-    for (const cmd of ['rm -rf ./dist', 'git reset --hard HEAD']) {
+    for (const cmd of ['rm -rf ./src', 'git reset --hard HEAD']) {
       const inExcl = evaluateCommandPreToolGuard(
         resolveUnifiedHookContext({
           agent: 'claude-code',
@@ -792,7 +792,7 @@ describe('Approval provenance propagation across hooks (agy, claude, codex)', ()
       {
         conversationId: 'agy-1',
         workspacePaths: [env.repoDir],
-        toolCall: { name: 'run_command', args: { CommandLine: 'rm -rf ./dist', Cwd: env.repoDir } },
+        toolCall: { name: 'run_command', args: { CommandLine: 'rm -rf ./src', Cwd: env.repoDir } },
       },
       {
         policy: env.emptyPolicy,
@@ -904,7 +904,7 @@ describe('Approval provenance propagation across hooks (agy, claude, codex)', ()
         session_id: 'claude-1',
         cwd: env.repoDir,
         tool_name: 'Bash',
-        tool_input: { command: 'rm -rf ./dist' },
+        tool_input: { command: 'rm -rf ./src' },
       },
       {
         policy: env.emptyPolicy,
@@ -1040,7 +1040,7 @@ describe('Approval provenance propagation across hooks (agy, claude, codex)', ()
         session_id: 'codex-1',
         cwd: env.repoDir,
         tool_name: 'shell',
-        tool_input: { command: 'rm -rf ./dist' },
+        tool_input: { command: 'rm -rf ./src' },
       },
       {
         policy: env.emptyPolicy,

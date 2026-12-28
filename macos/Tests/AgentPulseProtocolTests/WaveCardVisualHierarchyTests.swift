@@ -831,7 +831,7 @@ final class WaveCardVisualHierarchyTests: XCTestCase {
             reason: amberCmdGuardrail.reason
         )
         XCTAssertEqual(amberCmdResult.badge, "耗时偏长")
-        XCTAssertEqual(amberCmdResult.location, "暂无需介入 · 等待工具超时自动回收")
+        XCTAssertEqual(amberCmdResult.location, "耗时较平时偏长 · 若属正常任务可点忽略")
 
         let amberSlowWithHint = GuardrailAlert(
             code: "stalled",

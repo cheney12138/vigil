@@ -2005,6 +2005,30 @@ struct ApprovalDiffReviewView: View {
                     .frame(height: 1)
             }
 
+            if let prevReason = approvalRequest?.previousFailureReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !prevReason.isEmpty {
+                let prevLabel = approvalRequest?.previousFailureLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedLabel = (prevLabel?.isEmpty == false) ? prevLabel! : "上次执行失败"
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: "arrow.uturn.backward.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(PulsePalette.coral)
+
+                    Text("\(resolvedLabel)：\(prevReason)")
+                        .font(NotchTypography.rowSecondary)
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(PulsePalette.coral.opacity(0.09))
+
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 1)
+            }
+
             if let prePushWarning = session.snapshot?.prePushWarning, !prePushWarning.isEmpty {
                 prePushWarningBanner(prePushWarning)
 
@@ -2971,43 +2995,47 @@ struct ApprovalDiffReviewView: View {
                 .fill(PulsePalette.hairline)
                 .frame(height: 1)
 
-            ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 0) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                        let lower = line.lowercased()
-                        let isPushLine = lower.contains("git push")
-                        let isCommitLine = !isPushLine && (lower.contains("git commit") || lower.contains("git add"))
-                        let rowBg: Color = {
-                            if isPushLine { return PulsePalette.amber.opacity(0.14) }
-                            if isCommitLine { return PulsePalette.sky.opacity(0.09) }
-                            return Color.clear
-                        }()
-                        let textColor: Color = {
-                            if isPushLine { return PulsePalette.amber }
-                            if isCommitLine { return PulsePalette.sky }
-                            return PulsePalette.bodyText
-                        }()
+            GeometryReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                            let lower = line.lowercased()
+                            let isPushLine = lower.contains("git push")
+                            let isCommitLine = !isPushLine && (lower.contains("git commit") || lower.contains("git add"))
+                            let rowBg: Color = {
+                                if isPushLine { return PulsePalette.amber.opacity(0.14) }
+                                if isCommitLine { return PulsePalette.sky.opacity(0.09) }
+                                return Color.clear
+                            }()
+                            let textColor: Color = {
+                                if isPushLine { return PulsePalette.amber }
+                                if isCommitLine { return PulsePalette.sky }
+                                return PulsePalette.bodyText
+                            }()
 
-                        HStack(alignment: .top, spacing: 10) {
-                            Text("\(index + 1)")
-                                .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(PulsePalette.tertiaryText)
-                                .frame(width: 30, alignment: .trailing)
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("\(index + 1)")
+                                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(PulsePalette.tertiaryText)
+                                    .frame(width: 30, alignment: .trailing)
 
-                            Text(line.isEmpty ? " " : line)
-                                .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                                .foregroundStyle(textColor)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Text(line.isEmpty ? " " : line)
+                                    .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                                    .foregroundStyle(textColor)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 3)
+                            .background(rowBg)
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 2)
-                        .background(rowBg)
                     }
+                    .textSelection(.enabled)
+                    .padding(.vertical, 8)
+                    .frame(width: max(1, proxy.size.width), alignment: .topLeading)
+                    .frame(minHeight: max(1, proxy.size.height), alignment: .topLeading)
                 }
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
     }

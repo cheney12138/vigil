@@ -65,6 +65,7 @@ struct ExternalTaskOverviewTreeModel: Equatable {
         case "in_progress", "running":
             return "进行中"
         default:
+            if node.isCancelled { return "已取消" }
             if node.isCompleted { return "已关单" }
             if node.isInProgress { return "进行中" }
             return "待执行"

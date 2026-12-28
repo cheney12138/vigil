@@ -873,6 +873,22 @@ final class StatusBarPopoverTests: XCTestCase {
         XCTAssertTrue(appDelegateSource.contains(".leftMouseUp"))
         XCTAssertFalse(appDelegateSource.contains("preloadWindowIfNeeded()"))
     }
+
+    func testStatusBarPopoverPlacesToolsInQuickGridAndRemovesClearCompletedRow() throws {
+        let testsFile = URL(fileURLWithPath: #filePath)
+        let macosRoot = testsFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let viewSource = try String(
+            contentsOf: macosRoot.appendingPathComponent("Sources/AgentPulseNotch/Views/StatusBarPopoverView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(viewSource.contains("title: \"清空已结束任务\""), "菜单栏快捷列表不再展示「清空已结束任务」")
+        XCTAssertFalse(viewSource.contains("title: \"规则与清理\""), "2×2 卡片右上角不再展示「规则与清理」")
+        XCTAssertTrue(viewSource.contains("title: \"工具与运行\""), "2×2 卡片右上角应展示「工具与运行」")
+        XCTAssertFalse(viewSource.contains("id: \"data_sources\""), "底部列表不应重复保留「工具与运行」")
+    }
 }
 
 private final class MutableSendableBox<Value>: @unchecked Sendable {

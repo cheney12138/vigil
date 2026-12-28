@@ -4,7 +4,12 @@
 
 import { evaluateCommentPolicy } from './comment-policy.js';
 import { matchAnyGlob, normalizePolicyPath } from './glob.js';
-import { extractImports, matchesForbiddenImport } from './import-extractor.js';
+import {
+  detectLanguageFromPath,
+  extractImports,
+  maskCStyleComments,
+  matchesForbiddenImport,
+} from './import-extractor.js';
 import type {
   AgentPulsePolicy,
   CommandGuardMatch,
@@ -35,9 +40,142 @@ function isCommentOnlyLine(line: string): boolean {
     trimmed.startsWith('//') ||
     trimmed.startsWith('#') ||
     trimmed.startsWith('/*') ||
-    trimmed.startsWith('*') ||
+    trimmed.startsWith('*/') ||
+    trimmed === '*' ||
+    trimmed.startsWith('* ') ||
     trimmed.startsWith('<!--')
   );
+}
+
+const IMPORT_STATEMENT_LINE_RE =
+  /^\s*(?:import|export)\b|\bfrom\s+['"]|\brequire\s*\(\s*['"]/u;
+
+function maskPythonForForbidPattern(
+  source: string,
+  ignoreComments: boolean,
+  maskStrings: boolean,
+): string {
+  const out: string[] = [];
+  const len = source.length;
+  let i = 0;
+
+  const pushMasked = (raw: string, masked: boolean): void => {
+    out.push(masked ? raw.replace(/[^\n]/g, ' ') : raw);
+  };
+
+  while (i < len) {
+    const ch = source[i]!;
+    if (ch === '#') {
+      const start = i;
+      while (i < len && source[i] !== '\n') i += 1;
+      pushMasked(source.slice(start, i), ignoreComments);
+      continue;
+    }
+    const isTriple =
+      (ch === '"' || ch === "'") && source[i + 1] === ch && source[i + 2] === ch;
+    if (isTriple) {
+      const start = i;
+      i += 3;
+      while (i < len) {
+        if (source[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (source[i] === ch && source[i + 1] === ch && source[i + 2] === ch) {
+          i += 3;
+          break;
+        }
+        i += 1;
+      }
+      pushMasked(source.slice(start, i), maskStrings);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const start = i;
+      i += 1;
+      while (i < len) {
+        if (source[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (source[i] === ch || source[i] === '\n') {
+          if (source[i] === ch) i += 1;
+          break;
+        }
+        i += 1;
+      }
+      pushMasked(source.slice(start, i), maskStrings);
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
+}
+
+const MARKER_OR_SECRET_PATTERN_RE =
+  /[A-Z][A-Z0-9]*_[A-Z0-9_]+|\b(?:TODO|FIXME|HACK|XXX|SECRET|PASSWORD|APIKEY)\b/u;
+const HASH_SPACE_COMMENT_LINE_RE = /^\s*#(?:\s|$)/u;
+
+function shouldMaskStringLiteralsForPattern(forbidPattern: string): boolean {
+  if (/['"]/u.test(forbidPattern)) {
+    return false;
+  }
+  const hasCallOrSyntaxParen = /\\\(|\(/u.test(forbidPattern);
+  if (!hasCallOrSyntaxParen && MARKER_OR_SECRET_PATTERN_RE.test(forbidPattern)) {
+    return false;
+  }
+  return true;
+}
+
+function buildForbidScanLines(
+  filePath: string,
+  content: string,
+  ignoreComments: boolean,
+  forbidPattern: string,
+): { readonly rawLines: readonly string[]; readonly scanLines: readonly string[] } {
+  const rawLines = content.split(/\r?\n/u);
+  const lang = detectLanguageFromPath(filePath);
+  if (lang === undefined) {
+    return { rawLines, scanLines: rawLines };
+  }
+  const maskStrings = shouldMaskStringLiteralsForPattern(forbidPattern);
+  const maskedContent =
+    lang === 'python'
+      ? maskPythonForForbidPattern(content, ignoreComments, maskStrings)
+      : maskCStyleComments(content, {
+          nestedBlockComments: lang === 'kotlin' || lang === 'swift',
+          backtickStrings: lang === 'ts' || lang === 'go',
+          tripleQuotes: lang === 'java' || lang === 'kotlin' || lang === 'swift',
+          singleQuoteStrings: lang !== 'swift',
+          regexLiterals: lang === 'ts' || lang === 'swift',
+          maskStrings,
+          keepComments: !ignoreComments,
+        });
+  const maskedLines = maskedContent.split(/\r?\n/u);
+  const commentOnlyMasked =
+    maskStrings && lang !== 'python'
+      ? maskCStyleComments(content, {
+          nestedBlockComments: lang === 'kotlin' || lang === 'swift',
+          backtickStrings: lang === 'ts' || lang === 'go',
+          tripleQuotes: lang === 'java' || lang === 'kotlin' || lang === 'swift',
+          singleQuoteStrings: lang !== 'swift',
+          regexLiterals: lang === 'ts' || lang === 'swift',
+          maskStrings: false,
+          keepComments: !ignoreComments,
+        }).split(/\r?\n/u)
+      : undefined;
+
+  const scanLines = rawLines.map((rawLine, idx) => {
+    if (ignoreComments && lang !== 'python' && HASH_SPACE_COMMENT_LINE_RE.test(rawLine)) {
+      return '';
+    }
+    if (commentOnlyMasked !== undefined && IMPORT_STATEMENT_LINE_RE.test(rawLine)) {
+      return commentOnlyMasked[idx] ?? rawLine;
+    }
+    return maskedLines[idx] ?? rawLine;
+  });
+  return { rawLines, scanLines };
 }
 
 function clip(text: string, max: number): string {
@@ -115,7 +253,7 @@ const DYNAMIC_EXEC_BINS: ReadonlySet<string> = new Set([
 
 const ENV_ASSIGNMENT_NAME_RE = /^([A-Za-z_][A-Za-z0-9_]*)=/u;
 const PROSE_FLAG_QUOTED_RE =
-  /(^|\s)(--?(?:m|message|grep|title|notes|body|prompt|description|summary|content|reason|comment|label))(\s+|=)(?:"(?:\\.|[^"\\])*"|'[^']*')/gu;
+  /(^|\s)(--?(?:m|message|grep|title|notes|body|prompt|description|summary|content|reason|comment|label))(\s+|=)(?:\$'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|'[^']*')/gu;
 
 function tokenizeShellWords(segment: string, maxTokens = 8): string[] {
   const tokens: string[] = [];
@@ -1097,6 +1235,31 @@ export function maskSqliteSingleQuotedLiterals(segment: string): string {
  *   (`eval`, `sh`/`bash`, `$VAR` as command head, etc.) to prevent false positives on prompt
  *   strings like `MSG='不要执行 git push'; nocode send id "$MSG"`.
  */
+function isPureTextGitSegment(segment: string): boolean {
+  const cleaned = segment.replace(/^[(!\s]+/u, '');
+  const tokens = tokenizeShellWords(cleaned, 12);
+  let i = 0;
+  while (i < tokens.length && ENV_ASSIGNMENT_NAME_RE.test(tokens[i]!)) {
+    i += 1;
+  }
+  const head = tokens[i];
+  if (head === undefined || normalizeBinName(head) !== 'git') {
+    return false;
+  }
+  let subIdx = i + 1;
+  while (subIdx < tokens.length && tokens[subIdx]!.startsWith('-')) {
+    if (tokens[subIdx] === '-C' || tokens[subIdx] === '-c') {
+      subIdx += 2;
+    } else {
+      subIdx += 1;
+    }
+  }
+  const sub = tokens[subIdx];
+  if (sub === undefined) return false;
+  const subLower = normalizeBinName(sub);
+  return subLower === 'grep' || subLower === 'log';
+}
+
 export function buildCommandGuardScanSurface(command: string, depth = 0): string {
   const { stripped, extractedSubs } = stripNonExecutableHeredocBodies(command);
   const { segments, substitutions } = splitShellSegmentsAndSubstitutions(stripped);
@@ -1112,7 +1275,7 @@ export function buildCommandGuardScanSurface(command: string, depth = 0): string
     }
 
     const bin = extractLeadingExecutable(segment);
-    if (PURE_TEXT_DATA_BINS.has(bin)) {
+    if (PURE_TEXT_DATA_BINS.has(bin) || isPureTextGitSegment(segment)) {
       lines.push(maskQuotedLiterals(segment));
     } else if (bin === 'sqlite3' && isSafeSqlite3QuerySegment(segment)) {
       lines.push(maskSqliteSingleQuotedLiterals(segment));
@@ -1169,6 +1332,54 @@ export function evaluateCommandGuards(
   return confirmMatch;
 }
 
+const MULTILINE_PATTERN_HINT_RE = /(?:^|[^\\])(?:\\\\)*(?:\\[srnWD]|\[\^|\(\?[a-z]*s)/u;
+const MAX_MULTILINE_FORBID_MATCHES = 256;
+
+/**
+ * Returns true when a `forbidPattern` RegExp source can match across newline boundaries
+ * (e.g. `\s`, `\n`, `\r`, `\W`, `\D`, negated classes `[^...]`, or dotAll `(?s)`).
+ */
+export function canForbidPatternSpanLines(forbidPattern: string): boolean {
+  return MULTILINE_PATTERN_HINT_RE.test(forbidPattern);
+}
+
+function computeLineStartOffsets(lines: readonly string[]): number[] {
+  const offsets: number[] = new Array(lines.length);
+  let pos = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    offsets[i] = pos;
+    pos += (lines[i]?.length ?? 0) + 1; // +1 for joined '\n'
+  }
+  return offsets;
+}
+
+function offsetToLineNumber(lineOffsets: readonly number[], offset: number): number {
+  let lo = 0;
+  let hi = lineOffsets.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((lineOffsets[mid] ?? 0) <= offset) {
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return Math.max(1, hi + 1);
+}
+
+function findOverlappingAddedLine(
+  startLine: number,
+  endLine: number,
+  addedLines: ReadonlySet<number>,
+): number | undefined {
+  for (let line = startLine; line <= endLine; line += 1) {
+    if (addedLines.has(line)) {
+      return line;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Evaluates declarative code & protected-path redlines on mutated files.
  * Returns violations sorted with `red` before `amber`.
@@ -1186,6 +1397,10 @@ export function evaluateCodeRules(
     if (rule.enabled === false) continue;
     const forbidRegex =
       rule.forbidPattern !== undefined ? compileSafe(rule.forbidPattern, 'u') : undefined;
+    const multilineForbidRegex =
+      rule.forbidPattern !== undefined && canForbidPatternSpanLines(rule.forbidPattern)
+        ? compileSafe(rule.forbidPattern, 'gmu')
+        : undefined;
     const ignoreComments = rule.ignoreCommentLines !== false;
 
     for (const file of mutatedFiles) {
@@ -1215,17 +1430,38 @@ export function evaluateCodeRules(
         continue;
       }
 
+      const restrictToAdded =
+        file.restrictForbidToAddedLines === true && file.addedLineNumbers !== undefined;
+      const addedLines = file.addedLineNumbers;
+
       let reported = false;
 
-      if (forbidRegex !== undefined) {
-        const lines = file.content.split(/\r?\n/u);
-        for (let idx = 0; idx < lines.length; idx += 1) {
-          const rawLine = lines[idx] ?? '';
-          if (ignoreComments && isCommentOnlyLine(rawLine)) {
+      if (forbidRegex !== undefined && rule.forbidPattern !== undefined) {
+        const { rawLines, scanLines } = buildForbidScanLines(
+          relPath,
+          file.content,
+          ignoreComments,
+          rule.forbidPattern,
+        );
+        const isKnownSourceLang = detectLanguageFromPath(relPath) !== undefined;
+        const effectiveScanLines =
+          !isKnownSourceLang && ignoreComments
+            ? scanLines.map((scanLine, idx) =>
+                isCommentOnlyLine(rawLines[idx] ?? '') ? '' : scanLine,
+              )
+            : scanLines;
+
+        for (let idx = 0; idx < rawLines.length; idx += 1) {
+          const lineNo = idx + 1;
+          if (restrictToAdded && addedLines !== undefined && !addedLines.has(lineNo)) {
             continue;
           }
-          if (forbidRegex.test(rawLine)) {
-            const lineNo = idx + 1;
+          const rawLine = rawLines[idx] ?? '';
+          const scanLine = effectiveScanLines[idx] ?? '';
+          if (scanLine.trim().length === 0) {
+            continue;
+          }
+          if (forbidRegex.test(scanLine)) {
             const snippet = clip(rawLine, 64);
             violations.push({
               ruleId: rule.id,
@@ -1245,6 +1481,57 @@ export function evaluateCodeRules(
             break;
           }
         }
+
+        // Cross-line fallback for patterns containing `\s` / `\n` / `[^...]` etc.
+        if (!reported && multilineForbidRegex !== undefined && effectiveScanLines.length > 1) {
+          const joinedScan = effectiveScanLines.join('\n');
+          const lineOffsets = computeLineStartOffsets(effectiveScanLines);
+          multilineForbidRegex.lastIndex = 0;
+          let iterations = 0;
+          let match: RegExpExecArray | null;
+          while (
+            (match = multilineForbidRegex.exec(joinedScan)) !== null &&
+            iterations < MAX_MULTILINE_FORBID_MATCHES
+          ) {
+            iterations += 1;
+            const matchText = match[0] ?? '';
+            if (matchText.length === 0) {
+              multilineForbidRegex.lastIndex += 1;
+              continue;
+            }
+            const startOffset = match.index;
+            const endOffset = startOffset + matchText.length - 1;
+            const startLine = offsetToLineNumber(lineOffsets, startOffset);
+            const endLine = offsetToLineNumber(lineOffsets, endOffset);
+            let reportLine = startLine;
+            if (restrictToAdded && addedLines !== undefined) {
+              const overlap = findOverlappingAddedLine(startLine, endLine, addedLines);
+              if (overlap === undefined) {
+                continue;
+              }
+              reportLine = overlap;
+            }
+            const snippet = clip(
+              rawLines.slice(startLine - 1, Math.min(endLine, startLine + 2)).join(' '),
+              64,
+            );
+            violations.push({
+              ruleId: rule.id,
+              kind: 'code',
+              severity: rule.severity,
+              filePath: relPath,
+              line: reportLine,
+              snippet,
+              reason: `${rule.reason}（${fileName}:${reportLine}）`,
+              fixPrompt:
+                rule.fixHint ??
+                `文件 ${relPath}:${reportLine} 触发仓库安全规则${reasonText.length > 0 ? `（${reasonText}）` : ''}，命中代码：\`${snippet}\`。请按规范重构该处并重新校验。`,
+              ...(rule.assetId === undefined ? {} : { assetId: rule.assetId }),
+            });
+            reported = true;
+            break;
+          }
+        }
       }
 
       if (
@@ -1254,6 +1541,9 @@ export function evaluateCodeRules(
       ) {
         const imports = extractImports(relPath, file.content);
         for (const imp of imports) {
+          if (restrictToAdded && addedLines !== undefined && !addedLines.has(imp.line)) {
+            continue;
+          }
           const matchedPattern = matchesForbiddenImport(imp, rule.forbidImportsFrom);
           if (matchedPattern !== undefined) {
             const snippet = clip(imp.raw, 64);
@@ -1341,7 +1631,8 @@ export function evaluateDeliveryContracts(
 
   const passingCommands = executedVerifies
     .filter((entry) => entry.passed && entry.command.trim().length > 0)
-    .map((entry) => entry.command);
+    .map((entry) => buildCommandGuardScanSurface(entry.command))
+    .filter((surface) => surface.trim().length > 0);
 
   const gaps: DeliveryContractGap[] = [];
   for (const contract of policy.deliveryContracts) {

@@ -341,16 +341,16 @@ struct CollapsedPillView: View {
                     fallback: store.opticalEyeFallbackArchetype
                 ),
                 emotion: resolvedEyeEmotion,
-                width: 32,
-                height: 20,
+                width: 36,
+                height: 21,
                 isVisible: pillVisible,
                 gazeEnabled: false
             )
-            .frame(width: 32, height: 20)
+            .frame(width: 36, height: 21)
             Spacer(minLength: 0)
         }
-        .padding(.leading, topEarInset + 3)
-        .padding(.trailing, 3)
+        .padding(.leading, topEarInset + 1)
+        .padding(.trailing, 1)
     }
 
     private var rightEar: some View {
@@ -373,12 +373,12 @@ struct CollapsedPillView: View {
                     fallback: store.opticalEyeFallbackArchetype
                 ),
                 emotion: resolvedEyeEmotion,
-                width: 32,
-                height: 20,
+                width: 36,
+                height: 21,
                 isVisible: pillVisible,
                 gazeEnabled: false
             )
-            .frame(width: 32, height: 20)
+            .frame(width: 36, height: 21)
             rightStatusBadge
         }
         .padding(.horizontal, 12)

@@ -1169,4 +1169,23 @@ describe('ProjectRetrospectiveService', () => {
     expect(skillsDoc?.excerpt).toContain('local-release-check');
     expect(skillsDoc?.excerpt).toContain('db_only_skill_1');
   });
+
+  it('normalizes bare Maven/Gradle src/main|test globs with leading **/ for multi-module repos', async () => {
+    const { normalizeRetroCodeRuleFiles } = await import(
+      '../../src/adapters/smartflow/project-retrospective-service.js'
+    );
+    expect(
+      normalizeRetroCodeRuleFiles([
+        'src/main/java/**/*.java',
+        './src/test/java/**/*.java',
+        '**/src/main/java/**/*.java',
+        '**/*.ts',
+      ]),
+    ).toEqual([
+      '**/src/main/java/**/*.java',
+      '**/src/test/java/**/*.java',
+      '**/*.ts',
+    ]);
+    expect(normalizeRetroCodeRuleFiles(undefined)).toEqual(['**/*']);
+  });
 });

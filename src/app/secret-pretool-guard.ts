@@ -11,7 +11,8 @@
 // 约束：全程同步 <3ms、严格 fail-open（任何 I/O 或解析异常绝不阻断宿主 Hook）。
 // ============================================================================
 
-import { basename } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { basename, isAbsolute, resolve } from 'node:path';
 
 import {
   evaluateSecretExfilCommand,
@@ -124,6 +125,49 @@ function extractAddedLinesDiff(newText: string, oldText: string | undefined): re
   return added;
 }
 
+const MAX_DISK_DIFF_BYTES = 2 * 1024 * 1024;
+
+function isFullFileOverwriteInput(toolName: string, toolInput: unknown): boolean {
+  const lower = toolName.trim().toLowerCase();
+  if (lower === 'apply_patch' || lower === 'patch_file') {
+    return false;
+  }
+  const obj = asPlainObject(toolInput);
+  if (obj === undefined) return false;
+  if (
+    typeof obj['input'] === 'string' ||
+    typeof obj['patch'] === 'string' ||
+    typeof obj['diff'] === 'string' ||
+    typeof obj['old_string'] === 'string' ||
+    typeof obj['oldString'] === 'string' ||
+    typeof obj['old_content'] === 'string' ||
+    typeof obj['oldContent'] === 'string' ||
+    typeof obj['Target'] === 'string' ||
+    Array.isArray(obj['edits']) ||
+    Array.isArray(obj['Edits']) ||
+    Array.isArray(obj['ReplacementChunks'])
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function tryReadExistingFileForDiff(filePath: string, cwd: string | undefined): string | undefined {
+  try {
+    const resolved = isAbsolute(filePath)
+      ? filePath
+      : cwd !== undefined && cwd.trim().length > 0
+        ? resolve(cwd, filePath)
+        : undefined;
+    if (resolved === undefined) return undefined;
+    const st = statSync(resolved);
+    if (!st.isFile() || st.size > MAX_DISK_DIFF_BYTES) return undefined;
+    return readFileSync(resolved, 'utf8');
+  } catch {
+    return undefined;
+  }
+}
+
 function extractFallbackNewContentLines(toolInput: unknown): readonly string[] | undefined {
   const obj = asPlainObject(toolInput);
   if (obj === undefined) return undefined;
@@ -185,11 +229,17 @@ export function evaluateSecretPreToolGuard(
     );
     if (isFileMutationToolName(input.toolName) || mutatedFiles.length > 0) {
       const fallbackLines = extractFallbackNewContentLines(input.toolInput);
+      const canDiskDiff = isFullFileOverwriteInput(input.toolName, input.toolInput);
       for (const entry of mutatedFiles) {
-        const addedLines =
-          entry.content !== undefined && entry.content.length > 0
-            ? entry.content.split(/\r?\n/u)
-            : (fallbackLines ?? []);
+        let addedLines: readonly string[];
+        if (entry.content !== undefined && entry.content.length > 0) {
+          const existingContent = canDiskDiff
+            ? tryReadExistingFileForDiff(entry.path, input.cwd)
+            : undefined;
+          addedLines = extractAddedLinesDiff(entry.content, existingContent);
+        } else {
+          addedLines = fallbackLines ?? [];
+        }
         if (addedLines.length === 0) {
           continue;
         }

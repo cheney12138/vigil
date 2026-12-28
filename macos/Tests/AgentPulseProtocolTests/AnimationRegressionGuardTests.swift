@@ -1060,4 +1060,212 @@ final class AnimationRegressionGuardTests: XCTestCase {
             "CompletionPeekBarView 退场期间必须保持 peekSize 尺寸并以 80ms easeOut 淡出，不得瞬缩到折叠宽度"
         )
     }
+
+    func testCollapseDefersVisualExpandedOutsideButtonActionAndSettingsDelaysForSmoothCollapse() throws {
+        // 1. 源码守卫：NotchPanelController 在屏收起（.collapsed 与 .expanded -> .peeking）必须通过 DispatchQueue.main.async 延后 1 tick 翻转 visualExpanded，
+        // 避免 macOS 26 上被点击的 SwiftUI Button 在 mouseUp 事务内抢跑 `.offset(y: -6)` 并丢失圆角底色。
+        let controllerSource = Self.stripSwiftComments(
+            from: try String(
+                contentsOf: Self.sourcesRoot().appendingPathComponent("Window/NotchPanelController.swift"),
+                encoding: .utf8
+            )
+        )
+        XCTAssertTrue(
+            controllerSource.contains("let collapseVisualItem = DispatchWorkItem")
+                && controllerSource.contains("DispatchQueue.main.async(execute: collapseVisualItem)"),
+            "case .collapsed 在屏收起必须通过 collapseVisualItem 延后 1 tick 翻转 visualExpanded = false"
+        )
+        XCTAssertTrue(
+            controllerSource.contains("let collapseToPeekItem = DispatchWorkItem")
+                && controllerSource.contains("DispatchQueue.main.async(execute: collapseToPeekItem)"),
+            "case .peeking 从展开态直缩必须通过 collapseToPeekItem 延后 1 tick 翻转 visualExpanded = false"
+        )
+
+        // 2. AppDelegate 跳转待审沉淀规则时必须直传 `.pendingReview` 并在抽屉收起动画期让出平滑时间窗口。
+        let appDelegateSource = Self.stripSwiftComments(
+            from: try String(
+                contentsOf: Self.sourcesRoot().appendingPathComponent("App/AppDelegate.swift"),
+                encoding: .utf8
+            )
+        )
+        XCTAssertTrue(
+            appDelegateSource.contains("rulesCleanupFilter: .pendingReview"),
+            "vigilOpenExperienceWorkshop 打开设置窗必须直传 rulesCleanupFilter: .pendingReview，避免首帧闪切 .activeRules"
+        )
+        XCTAssertEqual(
+            AppDelegate.experienceWorkshopOpenDelayNanoseconds(isDrawerCollapseInFlight: true, reduceMotion: false),
+            180_000_000,
+            "抽屉收起动画进行中且未开启减少动态效果时应等待 180ms 再同步构建设置窗"
+        )
+        XCTAssertEqual(
+            AppDelegate.experienceWorkshopOpenDelayNanoseconds(isDrawerCollapseInFlight: true, reduceMotion: true),
+            0,
+            "减少动态效果开启时不得额外等待"
+        )
+        XCTAssertEqual(
+            AppDelegate.experienceWorkshopOpenDelayNanoseconds(isDrawerCollapseInFlight: false, reduceMotion: false),
+            0,
+            "抽屉未在收起中时应立即打开设置窗"
+        )
+    }
+
+    @MainActor
+    func testAsyncDeferredCollapseKeepsClickedBadgeAlignedWithSiblingHeaderControls() {
+        struct HeaderBadgeCollapseFixture: View {
+            @Bindable var store: PulseStore
+            let onBadgeClick: () -> Void
+            @State private var isHovered = true
+
+            var body: some View {
+                let expanded = store.visualExpanded
+                ZStack(alignment: .top) {
+                    if expanded || store.isExpanded || store.isAnimatingExpansion {
+                        VStack(spacing: 0) {
+                            HStack(alignment: .center, spacing: 4) {
+                                Text("清已结束")
+                                    .font(NotchTypography.rowSecondary)
+                                    .frame(height: 24)
+                                Button(action: onBadgeClick) {
+                                    HStack(spacing: 5) {
+                                        Circle().fill(PulsePalette.sky).frame(width: 5, height: 5)
+                                        Text("3")
+                                            .font(NotchTypography.microBadge)
+                                            .monospacedDigit()
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 24)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(PulsePalette.sky.opacity(isHovered ? 0.16 : 0.10))
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    .fixedSize()
+                                }
+                                .buttonStyle(.plain)
+                                .focusable(false)
+                                .focusEffectDisabled()
+                                .onHover { isHovered = $0 }
+                                .animation(NotchMotion.hover, value: isHovered)
+
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .frame(width: 26, height: 26)
+                            }
+                            .frame(height: 28)
+                            Spacer()
+                        }
+                        .padding(.top, 12)
+                        .frame(width: 240, height: 120, alignment: .top)
+                        .offset(y: expanded ? 0 : -6)
+                        .scaleEffect(expanded ? 1 : 0.988, anchor: .top)
+                        .animation(expanded ? NotchMotion.panelExpand : NotchMotion.panelCollapse, value: expanded)
+                        .opacity(expanded ? 1 : 0)
+                        .animation(expanded ? NotchMotion.panelExpand : NotchMotion.drawerCollapseFade, value: expanded)
+                        .allowsHitTesting(expanded && store.isExpanded)
+                    }
+                }
+                .frame(width: 240, height: 120, alignment: .top)
+            }
+        }
+
+        let store = PulseStore()
+        store.setExpanded(true)
+        store.visualExpanded = true
+
+        let panel = NSPanel(
+            contentRect: NSRect(x: -5000, y: -5000, width: 240, height: 120),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        let hosting = NSHostingView(
+            rootView: HeaderBadgeCollapseFixture(store: store) {
+                store.setExpanded(false)
+                store.isAnimatingExpansion = true
+                DispatchQueue.main.async {
+                    store.visualExpanded = false
+                }
+            }
+        )
+        hosting.frame = NSRect(x: 0, y: 0, width: 240, height: 120)
+        panel.contentView = hosting
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil) }
+        hosting.layoutSubtreeIfNeeded()
+        panel.displayIfNeeded()
+
+        func findLayerY(in root: CALayer, width: CGFloat, height: CGFloat, requireBg: Bool = false) -> CGFloat? {
+            if abs(root.frame.width - width) < 2.0,
+               abs(root.frame.height - height) < 2.0,
+               (!requireBg || root.backgroundColor != nil) {
+                return root.frame.origin.y
+            }
+            for sub in root.sublayers ?? [] {
+                if let found = findLayerY(in: sub, width: width, height: height, requireBg: requireBg) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        guard let rootLayer = hosting.layer,
+              let dotBefore = findLayerY(in: rootLayer, width: 5, height: 5, requireBg: true),
+              let pillBefore = findLayerY(in: rootLayer, width: 32.5, height: 24, requireBg: true) else {
+            XCTFail("未能定位角标初始 CALayer")
+            return
+        }
+
+        // 查找角标胶囊中心并合成 mouseDown + mouseUp
+        func findPillCenter(in root: CALayer) -> CGPoint? {
+            if abs(root.frame.width - 32.5) < 2.0, abs(root.frame.height - 24.0) < 2.0, root.backgroundColor != nil {
+                return CGPoint(x: root.frame.midX, y: root.frame.midY)
+            }
+            for sub in root.sublayers ?? [] {
+                if let found = findPillCenter(in: sub) { return found }
+            }
+            return nil
+        }
+        guard let pillCenterFlipped = findPillCenter(in: rootLayer) else {
+            XCTFail("未能定位角标胶囊中心")
+            return
+        }
+        let clickPt = NSPoint(x: pillCenterFlipped.x, y: 120 - pillCenterFlipped.y)
+        let down = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: clickPt,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        )!
+        let up = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: clickPt,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.02,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0
+        )!
+        panel.sendEvent(down)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.008))
+        panel.sendEvent(up)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.012))
+
+        XCTAssertFalse(store.isExpanded, "点击角标应触发收起")
+        XCTAssertFalse(store.visualExpanded, "下一 tick 应翻转 visualExpanded = false")
+        if let dotAfter = findLayerY(in: rootLayer, width: 5, height: 5, requireBg: true),
+           let pillAfter = findLayerY(in: rootLayer, width: 32.5, height: 24, requireBg: true) {
+            let dotDelta = dotAfter - dotBefore
+            let pillDelta = pillAfter - pillBefore
+            XCTAssertGreaterThan(dotDelta, -4.5, "角标蓝点不得在首帧抢跑到 -6pt 终态（实测 Δ=\(dotDelta)）")
+            XCTAssertLessThan(abs(dotDelta - pillDelta), 0.5, "角标蓝点与圆角底色胶囊必须同步位移，不得分离（dot Δ=\(dotDelta), pill Δ=\(pillDelta)）")
+        }
+    }
 }

@@ -87,26 +87,41 @@ describe('SqliteCommandBaselinesAdapter', () => {
       sampleCount: 5,
       p50Ms: 1400,
       p95Ms: 1920,
+      maxMs: 2000,
+      dispersionRatio: 1920 / 1400,
+      isReliableForDisplay: false,
     });
     expect(baselines.get(extractCommandKey('pytest -q tests/unit'))).toEqual({
       sampleCount: 5,
       p50Ms: 700,
       p95Ms: 880,
+      maxMs: 900,
+      dispersionRatio: 880 / 700,
+      isReliableForDisplay: false,
     });
     expect(baselines.get(extractCommandKey('npm run typecheck'))).toEqual({
       sampleCount: 5,
       p50Ms: 2400,
       p95Ms: 2920,
+      maxMs: 3000,
+      dispersionRatio: 2920 / 2400,
+      isReliableForDisplay: false,
     });
     expect(baselines.get(extractCommandKey('go test ./...'))).toEqual({
       sampleCount: 5,
       p50Ms: 500,
       p95Ms: 680,
+      maxMs: 700,
+      dispersionRatio: 680 / 500,
+      isReliableForDisplay: false,
     });
     expect(baselines.get(extractCommandKey('swift test'))).toEqual({
       sampleCount: 5,
       p50Ms: 4400,
       p95Ms: 4920,
+      maxMs: 5000,
+      dispersionRatio: 4920 / 4400,
+      isReliableForDisplay: false,
     });
     expect(baselines.has(extractCommandKey('cat package.json'))).toBe(false);
   });
@@ -168,11 +183,17 @@ describe('SqliteCommandBaselinesAdapter', () => {
       sampleCount: 5,
       p50Ms: 1000,
       p95Ms: 1180,
+      maxMs: 1200,
+      dispersionRatio: 1180 / 1000,
+      isReliableForDisplay: false,
     });
     expect(baselines.get('python3:heredoc')).toEqual({
       sampleCount: 5,
       p50Ms: 1700,
       p95Ms: 1880,
+      maxMs: 1900,
+      dispersionRatio: 1880 / 1700,
+      isReliableForDisplay: false,
     });
     expect(baselines.has('python3')).toBe(false);
   });
@@ -240,8 +261,8 @@ describe('SqliteCommandBaselinesAdapter', () => {
     expect(baselines.get('script:fedo_prepare.py')?.sampleCount).toBe(8);
     expect(baselines.get('script:other_job.py')?.sampleCount).toBe(5);
     expect(baselines.get('python3:inline')?.sampleCount).toBe(5);
-    // 8 (fedo_prepare) + 5 (other_job) + 5 (cmd_skeleton) = 18，且不被 python3:inline 污染
-    expect(baselines.get('python3:script')?.sampleCount).toBe(18);
+    // familyKey 聚合桶已废弃：cmd_skeleton 行仅计入其自身 primaryKey (python3:script)，不混入具名脚本
+    expect(baselines.get('python3:script')?.sampleCount).toBe(5);
     expect(baselines.has('python3')).toBe(false);
   });
 
@@ -280,6 +301,9 @@ describe('SqliteCommandBaselinesAdapter', () => {
       sampleCount: 600,
       p50Ms: 1000,
       p95Ms: 1000,
+      maxMs: 1000,
+      dispersionRatio: 1,
+      isReliableForDisplay: true,
     });
   });
 
@@ -323,5 +347,73 @@ describe('SqliteCommandBaselinesAdapter', () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it('scopes baselines by session cwd and project_key when sessions table exists, emits reliability stats, and omits familyKey buckets', () => {
+    const dbPath = makeTempDbPath();
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE sessions (
+          session_id TEXT PRIMARY KEY,
+          cwd TEXT,
+          project_key TEXT
+        );
+        CREATE TABLE tool_invocations (
+          session_id TEXT,
+          tool_name TEXT,
+          cmd_skeleton TEXT,
+          raw_command TEXT,
+          duration_ms INTEGER,
+          timestamp INTEGER
+        );
+      `);
+      const insertSession = db.prepare(
+        'INSERT INTO sessions (session_id, cwd, project_key) VALUES (?, ?, ?)',
+      );
+      insertSession.run('s-alpha', '/Users/dev/AlphaApp/', 'AlphaApp');
+      insertSession.run('s-beta', '/Users/dev/BetaApp', 'BetaApp');
+
+      const nowMs = Date.now();
+      const insertInv = db.prepare(
+        'INSERT INTO tool_invocations (session_id, tool_name, cmd_skeleton, raw_command, duration_ms, timestamp) VALUES (?, ?, ?, ?, ?, ?)',
+      );
+      // 12 tight samples for AlphaApp (reliable)
+      for (let i = 0; i < 12; i += 1) {
+        insertInv.run('s-alpha', 'bash', null, 'python3 scripts/check.py', 2_000 + i * 50, nowMs + i);
+      }
+      // 12 high-dispersion samples for BetaApp (unreliable for display)
+      for (let i = 0; i < 10; i += 1) {
+        insertInv.run('s-beta', 'bash', null, 'python3 scripts/check.py', 1_000, nowMs + i);
+      }
+      insertInv.run('s-beta', 'bash', null, 'python3 scripts/check.py', 25_000, nowMs + 100);
+      insertInv.run('s-beta', 'bash', null, 'python3 scripts/check.py', 60_000, nowMs + 101);
+    } finally {
+      db.close();
+    }
+
+    const adapter = new SqliteCommandBaselinesAdapter({ dbPath, lookbackDays: 30 });
+    const baselines = adapter.loadBaselines();
+
+    // Scoped by normalized cwd & project_key
+    expect(baselines.get('/Users/dev/AlphaApp::script:check.py')).toMatchObject({
+      sampleCount: 12,
+      isReliableForDisplay: true,
+    });
+    expect(baselines.get('alphaapp::script:check.py')).toMatchObject({
+      sampleCount: 12,
+      isReliableForDisplay: true,
+    });
+    expect(baselines.get('/Users/dev/BetaApp::script:check.py')).toMatchObject({
+      sampleCount: 12,
+      maxMs: 60_000,
+      isReliableForDisplay: false,
+    });
+    expect(baselines.get('betaapp::script:check.py')?.dispersionRatio).toBeGreaterThan(3.5);
+
+    // Unprefixed global key still available for inspection, but familyKey bucket is NEVER emitted
+    expect(baselines.get('script:check.py')?.sampleCount).toBe(24);
+    expect(baselines.has('python3:script')).toBe(false);
+    expect(baselines.has('alphaapp::python3:script')).toBe(false);
   });
 });

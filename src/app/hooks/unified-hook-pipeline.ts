@@ -579,7 +579,10 @@ export function evaluateCommandPreToolGuard(
         ...(ctx.guardConfigPath === undefined ? {} : { configPath: ctx.guardConfigPath }),
         ...(ctx.env === undefined ? {} : { env: ctx.env }),
       });
-    if (dangerousGuardEnabled && shouldPromptDangerousCommand(command)) {
+    if (
+      dangerousGuardEnabled &&
+      shouldPromptDangerousCommand(command, ctx.rawCwd || ctx.canonicalProjectRoot)
+    ) {
       return {
         decision: 'confirm',
         command,
@@ -752,6 +755,7 @@ export function runUnifiedPreToolPipeline(
         ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
         ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
         ...(ctx.dbPath === undefined ? {} : { dbPath: ctx.dbPath }),
+        ...(result.decision === 'deny' ? { skipPendingStopRecording: true } : {}),
       });
 
       // 显式用户规则（deny / confirm）永远优先于免疫软拦截，绝不降级

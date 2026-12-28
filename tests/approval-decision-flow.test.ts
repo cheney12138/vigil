@@ -12,6 +12,8 @@ import { UnixSocketServer } from '../src/adapters/ipc/unix-socket-server.js';
 import { loadMergedPolicySync } from '../src/adapters/policy/fs-policy-loader.js';
 import { persistDenyCommandRuleSync } from '../src/adapters/policy/fs-policy-writer.js';
 import { InteractionBroker } from '../src/app/daemon/interaction-broker.js';
+// @ts-expect-error -- JS/untyped Pi extension with @ts-nocheck
+import { extractPiGitOrToolFailureSummary } from '../extensions/pi/agent-pulse-beacon.ts';
 import { LiveDaemon } from '../src/app/live-daemon.js';
 import { SessionEngine, analyzeApprovalRequest } from '../src/domain/index.js';
 import type {
@@ -976,5 +978,230 @@ describe('Approval Decision Flow', () => {
     });
     expect(varUrlBrief.riskLevel).toBe('high');
     expect(varUrlBrief.headline).toBe('向外部网络发送数据');
+  });
+
+  it('8. 中风险策略门禁（headless_git / git_push_release）选择 always_allow 后同类免审生效且严防跨类与高危绕过', async () => {
+    const { broker, broadcasts, tick } = createBrokerHarness();
+
+    // 8a) git commit 选择 always_allow -> 同会话后续 git commit --amend 自动放行，但 git push 仍必须弹窗！
+    const pCommit1 = broker.handleRequest(
+      makePermissionRequest({
+        requestId: 'req-commit-1',
+        sessionId: 'sess-git-1',
+        toolName: 'bash',
+        command: 'cd /repo/honour && git commit -m "first commit"',
+        policyRuleSource: 'headless_git',
+        policyRuleLabel: '无窗防乱提交护栏',
+      }),
+      { hasSubscribers: true },
+    );
+    await waitFor(
+      () => broadcasts.find((m) => m.type === 'interaction_prompt' && m.request.requestId === 'req-commit-1'),
+      '首次 git commit 弹窗',
+    );
+    tick(100);
+    broker.handleResponse({ requestId: 'req-commit-1', action: 'always_allow' });
+    await pCommit1;
+
+    const promptsBeforeAmend = broadcasts.filter((m) => m.type === 'interaction_prompt').length;
+    const resAmend = await broker.handleRequest(
+      makePermissionRequest({
+        requestId: 'req-commit-amend',
+        sessionId: 'sess-git-1',
+        toolName: 'bash',
+        command: 'cd /repo/honour && git commit --amend -m "updated msg"',
+        policyRuleSource: 'headless_git',
+        policyRuleLabel: '无窗防乱提交护栏',
+      }),
+      { hasSubscribers: true },
+    );
+    expect(resAmend.action).toBe('allow');
+    expect(broadcasts.filter((m) => m.type === 'interaction_prompt')).toHaveLength(promptsBeforeAmend);
+
+    // git commit 免审绝不得旁路 git push！
+    const pPush1 = broker.handleRequest(
+      makePermissionRequest({
+        requestId: 'req-push-1',
+        sessionId: 'sess-git-1',
+        toolName: 'bash',
+        command: 'cd /repo/honour && git push origin feature/login 2>&1 | sed -n "1,20p"',
+        policyRuleSource: 'headless_git',
+        policyRuleLabel: '无窗防乱推护栏',
+      }),
+      { hasSubscribers: true },
+    );
+    await waitFor(
+      () => broadcasts.find((m) => m.type === 'interaction_prompt' && m.request.requestId === 'req-push-1'),
+      'git push 不得被 git commit 免审旁路',
+    );
+    tick(100);
+    // 8b) 对非强推 git push 点 always_allow -> 同会话后续不同管道参数的非强推 git push 自动放行
+    broker.handleResponse({ requestId: 'req-push-1', action: 'always_allow' });
+    await pPush1;
+
+    const promptsBeforePush2 = broadcasts.filter((m) => m.type === 'interaction_prompt').length;
+    const resPush2 = await broker.handleRequest(
+      makePermissionRequest({
+        requestId: 'req-push-2',
+        sessionId: 'sess-git-1',
+        toolName: 'bash',
+        command: 'cd /repo/honour && git push origin feature/login 2>&1 | tail -5',
+        policyRuleSource: 'git_push_release',
+        policyRuleLabel: '内置推送与发版门禁',
+      }),
+      { hasSubscribers: true },
+    );
+    expect(resPush2.action).toBe('allow');
+    expect(broadcasts.filter((m) => m.type === 'interaction_prompt')).toHaveLength(promptsBeforePush2);
+
+    // 8c) git push --force（高危）与 git push feat:master（直推主干）与 npm publish 绝不得命中非强推 git push 免审！
+    for (const [reqId, dangerousCmd] of [
+      ['req-force-push', 'cd /repo/honour && git push --force origin feature/login'],
+      ['req-push-master', 'cd /repo/honour && git push origin feature/login:master'],
+      ['req-publish', 'cd /repo/honour && git push origin feature/login && npm publish'],
+    ] as const) {
+      tick(100);
+      const pBlocked = broker.handleRequest(
+        makePermissionRequest({
+          requestId: reqId,
+          sessionId: 'sess-git-1',
+          toolName: 'bash',
+          command: dangerousCmd,
+          policyRuleSource: 'git_push_release',
+          policyRuleLabel: '内置推送与发版门禁',
+        }),
+        { hasSubscribers: true },
+      );
+      await waitFor(
+        () => broadcasts.find((m) => m.type === 'interaction_prompt' && m.request.requestId === reqId),
+        `${reqId} 必须弹窗不可被普通 git push 免审旁路`,
+      );
+      broker.handleResponse({ requestId: reqId, action: 'deny' });
+      const resBlocked = await pBlocked;
+      expect(resBlocked.action).toBe('deny');
+    }
+  });
+
+  it('9. 已放行的推送/提交被 Git Hook 或远端拒推时：实时发失败回执通知，并在重试审批卡透传上次失败原因（成功一次即清）', async () => {
+    // 9a) Pi 端失败摘要提取：即便 `2>&1 | sed` 掩盖了非零退出码（isError=false），也能识别远端拒推与 hook 失败
+    const pipeMasked = extractPiGitOrToolFailureSummary(
+      {
+        content: [
+          {
+            type: 'text',
+            text: 'remote: [REJECTED] commit-msg hook failed: 缺少需求单号 TRA-xxxx\n ! [remote rejected] feature/login -> feature/login (pre-receive hook declined)\n---',
+          },
+        ],
+      },
+      false,
+      'git push origin feature/login 2>&1 | sed -n "1,20p"; echo "---"',
+    );
+    expect(pipeMasked).toContain('commit-msg hook failed');
+
+    const cleanOutput = extractPiGitOrToolFailureSummary(
+      { content: [{ type: 'text', text: 'To ssh://git.sankuai.com/honour.git\n   abc..def feature/login -> feature/login' }] },
+      false,
+      'git push origin feature/login',
+    );
+    expect(cleanOutput).toBeUndefined();
+
+    // 9b) Broker 关联已放行命令的失败结果 -> 推送失败回执 notice 并附带到下次重试审批请求
+    const { broker, broadcasts, auditEvents, tick } = createBrokerHarness();
+    const p1 = broker.handleRequest(
+      makePermissionRequest({
+        requestId: 'req-push-fail-1',
+        sessionId: 'sess-hook-fail',
+        toolUseId: 'call-push-1',
+        toolName: 'bash',
+        command: 'cd /repo/honour && git push origin feature/login',
+        policyRuleSource: 'headless_git',
+        policyRuleLabel: '无窗防乱推护栏',
+      }),
+      { hasSubscribers: true },
+    );
+    await waitFor(
+      () => broadcasts.find((m) => m.type === 'interaction_prompt' && m.request.requestId === 'req-push-fail-1'),
+      '首次推送审批弹窗',
+    );
+    tick(100);
+    broker.handleResponse({ requestId: 'req-push-fail-1', action: 'allow' });
+    await p1;
+
+    // 模拟放行后执行被远端 pre-receive hook 拒绝
+    tick(1500);
+    broker.recordApprovedToolOutcome({
+      sessionId: 'sess-hook-fail',
+      toolUseId: 'call-push-1',
+      toolName: 'bash',
+      isError: true,
+      errorMessage: 'remote: [REJECTED] pre-receive hook declined: commit message 缺少需求号',
+    });
+
+    const failAuditEvent = [...auditEvents]
+      .reverse()
+      .find((ev) => typeof ev.notice === 'string');
+    expect(failAuditEvent?.notice).toContain('刚放行的推送失败');
+    expect(failAuditEvent?.notice).toContain('pre-receive hook declined');
+
+    // Agent 修改 commit message 后再次发起 git push -> 重试审批卡自动带出上次失败原因！
+    tick(5000);
+    const p2 = broker.handleRequest(
+      makePermissionRequest({
+        requestId: 'req-push-retry-2',
+        sessionId: 'sess-hook-fail',
+        toolUseId: 'call-push-2',
+        toolName: 'bash',
+        command: 'cd /repo/honour && git push origin feature/login',
+        policyRuleSource: 'headless_git',
+        policyRuleLabel: '无窗防乱推护栏',
+      }),
+      { hasSubscribers: true },
+    );
+    const retryPrompt = await waitFor(
+      () =>
+        broadcasts.find(
+          (m): m is Extract<IpcServerMessage, { type: 'interaction_prompt' }> =>
+            m.type === 'interaction_prompt' && m.request.requestId === 'req-push-retry-2',
+        ),
+      '重试推送弹窗',
+    );
+    expect(retryPrompt.request.previousFailureLabel).toBe('上次推送失败');
+    expect(retryPrompt.request.previousFailureReason).toContain('pre-receive hook declined');
+
+    broker.handleResponse({ requestId: 'req-push-retry-2', action: 'allow' });
+    await p2;
+
+    // 重试成功 -> 清空旧失败回执，后续新审批不再残留旧报错
+    tick(1500);
+    broker.recordApprovedToolOutcome({
+      sessionId: 'sess-hook-fail',
+      toolUseId: 'call-push-2',
+      toolName: 'bash',
+      isError: false,
+    });
+    tick(2000);
+    const p3 = broker.handleRequest(
+      makePermissionRequest({
+        requestId: 'req-push-after-ok-3',
+        sessionId: 'sess-hook-fail',
+        toolUseId: 'call-push-3',
+        toolName: 'bash',
+        command: 'cd /repo/honour && git push origin feature/other',
+        policyRuleSource: 'headless_git',
+        policyRuleLabel: '无窗防乱推护栏',
+      }),
+      { hasSubscribers: true },
+    );
+    const nextPrompt = await waitFor(
+      () =>
+        broadcasts.find(
+          (m): m is Extract<IpcServerMessage, { type: 'interaction_prompt' }> =>
+            m.type === 'interaction_prompt' && m.request.requestId === 'req-push-after-ok-3',
+        ),
+      '成功后新弹窗',
+    );
+    expect(nextPrompt.request.previousFailureReason).toBeUndefined();
+    broker.handleResponse({ requestId: 'req-push-after-ok-3', action: 'allow' });
+    await p3;
   });
 });

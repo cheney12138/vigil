@@ -4610,6 +4610,54 @@ final class PulseStoreInteractionTests: XCTestCase {
             ),
             "有价值的自定义说明应保留展示"
         )
+
+        // 空改动 Diff 快照（且无 prePushWarning）必须隐藏审阅条，杜绝「工作区暂无文本改动 · 审阅 >」空入口
+        let emptySnapshot = ApprovalRepoDiffSnapshot(
+            repoPath: "/tmp/honour",
+            repoDisplayName: "honour",
+            scopeLabel: "待提交",
+            commitSummary: nil,
+            files: [],
+            emptyReason: "工作区暂无文本改动"
+        )
+        XCTAssertFalse(
+            InteractionPromptCard.shouldRenderGitChangesSummaryStrip(
+                snapshot: emptySnapshot,
+                isLoading: false
+            )
+        )
+        XCTAssertTrue(
+            InteractionPromptCard.shouldRenderGitChangesSummaryStrip(
+                snapshot: nil,
+                isLoading: true
+            )
+        )
+        let warningOnlySnapshot = ApprovalRepoDiffSnapshot(
+            repoPath: "/tmp/honour",
+            repoDisplayName: "honour",
+            scopeLabel: "待推送",
+            commitSummary: nil,
+            files: [],
+            emptyReason: nil,
+            prePushWarning: "命令在推送前内嵌了未执行的改文件脚本"
+        )
+        XCTAssertTrue(
+            InteractionPromptCard.shouldRenderGitChangesSummaryStrip(
+                snapshot: warningOnlySnapshot,
+                isLoading: false
+            )
+        )
+
+        // 动态变量目录 `cd $NEW && git merge ...` 不得回退误读外层 fallbackCwd
+        let dynamicWorktreeCmd = "git -C $B/09762446/workdir/honour worktree add -q $NEW feature/a; cd $NEW && git merge --no-ff --no-edit origin/feature/b"
+        let dynamicTargets = ApprovalGitDiffInspector.extractInspectableGitRepos(
+            command: dynamicWorktreeCmd,
+            fallbackCwd: "/Users/qianyuchen/multica_workspaces/ws/75f6edb9/workdir"
+        )
+        XCTAssertTrue(
+            dynamicTargets.isEmpty,
+            "动态变量 cd $NEW 后的 git merge 无法静态确定工作区目录，不得回退误检外层目录"
+        )
     }
 
     @MainActor

@@ -841,13 +841,19 @@ describe('parseLsofInspectOutput & classifyBlockingKind · 阻塞根因四分类
     ).toBe('network_syn_or_halfclose');
   });
 
-  it('识别 state=T、/dev/tty 字符设备、及 f0 PIPE + tty 终端阻塞为 stdin_or_tty，其余为 disk_or_sleep', () => {
+  it('识别 state=T/Z 为 stopped_or_zombie，/dev/tty 字符设备及 f0 PIPE + tty 为 stdin_or_tty，其余为 disk_or_sleep', () => {
     expect(
       classifyBlockingKind({
         matchedState: 'T+',
         matchedTty: 'ttys002',
       }),
-    ).toBe('stdin_or_tty');
+    ).toBe('stopped_or_zombie');
+    expect(
+      classifyBlockingKind({
+        matchedState: 'Z',
+        matchedTty: '??',
+      }),
+    ).toBe('stopped_or_zombie');
 
     const ttyOpenSummary = parseLsofInspectOutput(
       ['p401', 'f0', 'tCHR', 'n/dev/ttys004', 'f1', 'tCHR', 'n/dev/ttys004'].join('\n'),

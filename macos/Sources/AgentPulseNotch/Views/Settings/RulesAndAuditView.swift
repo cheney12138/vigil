@@ -2312,8 +2312,8 @@ struct RulesAndAuditView: View {
 
                 autoGuardToggleRow(
                     title: "高危系统与破坏性 Git 确认",
-                    description: "确认 push -f、reset --hard、git restore、rm -rf 与 pkill -9，脱沙箱静默先快照",
-                    tooltip: "涵盖 git push -f、git reset --hard、git checkout -- <path>、git restore（放行 --staged）、git clean -f、rm -rf（/tmp 除外）、pkill -9、killall、sudo 等高危命令；脱离沙箱执行时自动先拍零污染安全快照。",
+                    description: "确认 push -f、reset --hard、git restore、rm -rf（整目录/根目录）与 pkill -9，脱沙箱静默先快照",
+                    tooltip: "涵盖 git push -f、git reset --hard、git checkout -- <path>、git restore（放行 --staged）、git clean -f、rm -rf 根目录/整目录/源码目录/工作区外（自动放行临时目录、mktemp、构建缓存与单文件）、pkill -9、killall、sudo 等高危命令；脱离沙箱执行时自动先拍零污染安全快照。",
                     evidence: nil,
                     extraCaption: store.trustedProjects.isEmpty
                         ? nil

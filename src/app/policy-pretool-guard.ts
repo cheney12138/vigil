@@ -10,6 +10,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 
 import {
+  canForbidPatternSpanLines,
   evaluateCodeRules,
   matchAnyGlob,
   normalizePolicyPath,
@@ -314,12 +315,28 @@ function toProjectRelativePolicyPath(rawPath: string, cwd: string | undefined): 
   return normalizePolicyPath(slashInput);
 }
 
+interface PendingReplacementOp {
+  readonly oldText: string;
+  readonly newText: string;
+  readonly replaceAll?: boolean;
+}
+
 interface MutableFileEntry {
   readonly chunks: string[];
   readonly addedLineNumbers: Set<number>;
+  readonly replacements: PendingReplacementOp[];
+  readonly patchContextChunks: string[];
+  readonly patchContextAddedLineNumbers: Set<number>;
+  patchContextLineOffset: number;
   hasExplicitDiff: boolean;
   needsDiskDiff: boolean;
   lineOffset: number;
+}
+
+interface ExtractedMutatedEntry extends MutatedFileContent {
+  readonly replacements: readonly PendingReplacementOp[];
+  readonly patchContextContent?: string;
+  readonly patchContextAddedLineNumbers?: ReadonlySet<number>;
 }
 
 function recordMutation(
@@ -329,7 +346,11 @@ function recordMutation(
   contentChunk?: string,
   options?: {
     readonly oldChunk?: string;
+    readonly replaceAll?: boolean;
     readonly allLinesAdded?: boolean;
+    readonly patchContextChunk?: string;
+    readonly patchContextAddedLines?: readonly number[];
+    readonly patchReplacements?: readonly PendingReplacementOp[];
   },
 ): void {
   if (rawPath === undefined) return;
@@ -341,11 +362,34 @@ function recordMutation(
     entry = {
       chunks: [],
       addedLineNumbers: new Set<number>(),
+      replacements: [],
+      patchContextChunks: [],
+      patchContextAddedLineNumbers: new Set<number>(),
+      patchContextLineOffset: 0,
       hasExplicitDiff: false,
       needsDiskDiff: false,
       lineOffset: 0,
     };
     byPath.set(relPath, entry);
+  }
+  if (options?.oldChunk !== undefined) {
+    entry.replacements.push({
+      oldText: options.oldChunk,
+      newText: contentChunk ?? '',
+      ...(options.replaceAll === true ? { replaceAll: true } : {}),
+    });
+  }
+  if (options?.patchReplacements !== undefined) {
+    for (const op of options.patchReplacements) {
+      entry.replacements.push(op);
+    }
+  }
+  if (options?.patchContextChunk !== undefined && options.patchContextChunk.length > 0) {
+    entry.patchContextChunks.push(options.patchContextChunk);
+    for (const localLine of options.patchContextAddedLines ?? []) {
+      entry.patchContextAddedLineNumbers.add(entry.patchContextLineOffset + localLine);
+    }
+    entry.patchContextLineOffset += options.patchContextChunk.split(/\r?\n/u).length;
   }
   if (contentChunk !== undefined && contentChunk.length > 0) {
     entry.chunks.push(contentChunk);
@@ -382,18 +426,61 @@ function parsePatchMutations(
   let currentFile = fallbackPath;
   let pendingMinusFile: string | undefined;
   let currentAddedLines: string[] = [];
+  let currentHunkOld: string[] = [];
+  let currentHunkNew: string[] = [];
+  let currentHunkAddedLocal: number[] = [];
+  let fileContextChunks: string[] = [];
+  let fileContextAdded: number[] = [];
+  let fileContextOffset = 0;
+  let fileReplacements: PendingReplacementOp[] = [];
+
+  const flushHunk = (): void => {
+    if (currentHunkNew.length > 0 && currentHunkAddedLocal.length > 0) {
+      const hasContext = currentHunkNew.length > currentHunkAddedLocal.length;
+      if (hasContext) {
+        fileContextChunks.push(currentHunkNew.join('\n'));
+        for (const l of currentHunkAddedLocal) {
+          fileContextAdded.push(fileContextOffset + l);
+        }
+        fileContextOffset += currentHunkNew.length;
+      }
+    }
+    if (currentHunkOld.length > 0) {
+      fileReplacements.push({
+        oldText: currentHunkOld.join('\n'),
+        newText: currentHunkNew.join('\n'),
+      });
+    }
+    currentHunkOld = [];
+    currentHunkNew = [];
+    currentHunkAddedLocal = [];
+  };
 
   const flushCurrent = (): void => {
+    flushHunk();
     if (currentFile !== undefined) {
       recordMutation(
         byPath,
         currentFile,
         cwd,
         currentAddedLines.length > 0 ? currentAddedLines.join('\n') : undefined,
-        { allLinesAdded: true },
+        {
+          allLinesAdded: true,
+          ...(fileContextChunks.length > 0
+            ? {
+                patchContextChunk: fileContextChunks.join('\n'),
+                patchContextAddedLines: fileContextAdded,
+              }
+            : {}),
+          ...(fileReplacements.length > 0 ? { patchReplacements: fileReplacements } : {}),
+        },
       );
     }
     currentAddedLines = [];
+    fileContextChunks = [];
+    fileContextAdded = [];
+    fileContextOffset = 0;
+    fileReplacements = [];
   };
 
   for (const line of patchText.split(/\r?\n/u)) {
@@ -446,8 +533,24 @@ function parsePatchMutations(
       continue;
     }
 
-    if (currentFile !== undefined && line.startsWith('+') && !line.startsWith('+++')) {
-      currentAddedLines.push(line.slice(1));
+    if (currentFile === undefined) continue;
+
+    if (line.startsWith('@@')) {
+      flushHunk();
+      continue;
+    }
+
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      const text = line.slice(1);
+      currentAddedLines.push(text);
+      currentHunkNew.push(text);
+      currentHunkAddedLocal.push(currentHunkNew.length);
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      currentHunkOld.push(line.slice(1));
+    } else if (line.startsWith(' ')) {
+      const text = line.slice(1);
+      currentHunkOld.push(text);
+      currentHunkNew.push(text);
     }
   }
 
@@ -492,7 +595,7 @@ function extractMutatedEntriesFromToolInput(
   toolName: string,
   toolInput: unknown,
   cwd?: string,
-): MutatedFileContent[] {
+): ExtractedMutatedEntry[] {
   const { obj, rawPatchText } = parseToolInput(toolInput);
   const byPath = new Map<string, MutableFileEntry>();
   const lowerTool = toolName.trim().toLowerCase();
@@ -505,13 +608,16 @@ function extractMutatedEntriesFromToolInput(
     const topPath = pickNonEmptyString(obj, PATH_KEYS);
     const directContent = pickRawString(obj, CONTENT_KEYS);
     const directOldContent = pickRawString(obj, OLD_CONTENT_KEYS);
+    const topReplaceAll = obj['replace_all'] === true || obj['replaceAll'] === true;
     if (topPath !== undefined) {
       recordMutation(
         byPath,
         topPath,
         cwd,
         directContent,
-        directOldContent !== undefined ? { oldChunk: directOldContent } : undefined,
+        directOldContent !== undefined
+          ? { oldChunk: directOldContent, replaceAll: topReplaceAll }
+          : undefined,
       );
     }
 
@@ -549,12 +655,15 @@ function extractMutatedEntriesFromToolInput(
               if (hunkObj === undefined) continue;
               const hunkContent = pickRawString(hunkObj, CONTENT_KEYS);
               const hunkOld = pickRawString(hunkObj, OLD_CONTENT_KEYS);
+              const hunkReplaceAll = hunkObj['replaceAll'] === true || hunkObj['replace_all'] === true;
               recordMutation(
                 byPath,
                 targetPath,
                 effectiveCwd,
                 hunkContent,
-                hunkOld !== undefined ? { oldChunk: hunkOld } : { allLinesAdded: true },
+                hunkOld !== undefined
+                  ? { oldChunk: hunkOld, replaceAll: hunkReplaceAll }
+                  : { allLinesAdded: true },
               );
             }
           }
@@ -562,12 +671,15 @@ function extractMutatedEntriesFromToolInput(
         }
         const itemContent = pickRawString(editObj, CONTENT_KEYS);
         const itemOldContent = pickRawString(editObj, OLD_CONTENT_KEYS);
+        const itemReplaceAll = editObj['replaceAll'] === true || editObj['replace_all'] === true;
         recordMutation(
           byPath,
           rawItemPath,
           cwd,
           itemContent,
-          itemOldContent !== undefined ? { oldChunk: itemOldContent } : undefined,
+          itemOldContent !== undefined
+            ? { oldChunk: itemOldContent, replaceAll: itemReplaceAll }
+            : undefined,
         );
       }
     }
@@ -580,12 +692,15 @@ function extractMutatedEntriesFromToolInput(
         const itemPath = pickNonEmptyString(editObj, PATH_KEYS) ?? topPath;
         const itemContent = pickRawString(editObj, ['Replacement', 'replacement']);
         const itemOldContent = pickRawString(editObj, ['Target', 'target']);
+        const itemReplaceAll = editObj['replaceAll'] === true || editObj['replace_all'] === true;
         recordMutation(
           byPath,
           itemPath,
           cwd,
           itemContent,
-          itemOldContent !== undefined ? { oldChunk: itemOldContent } : undefined,
+          itemOldContent !== undefined
+            ? { oldChunk: itemOldContent, replaceAll: itemReplaceAll }
+            : undefined,
         );
       }
     }
@@ -620,16 +735,29 @@ function extractMutatedEntriesFromToolInput(
     }
   }
 
-  const results: MutatedFileContent[] = [];
+  const results: ExtractedMutatedEntry[] = [];
   for (const [filePath, entry] of byPath.entries()) {
+    const patchContext =
+      entry.patchContextChunks.length > 0
+        ? {
+            patchContextContent: entry.patchContextChunks.join('\n'),
+            patchContextAddedLineNumbers: entry.patchContextAddedLineNumbers,
+          }
+        : {};
     if (entry.chunks.length > 0) {
       results.push({
         path: filePath,
         content: entry.chunks.join('\n'),
         addedLineNumbers: entry.addedLineNumbers,
+        replacements: entry.replacements,
+        ...patchContext,
       });
     } else {
-      results.push({ path: filePath });
+      results.push({
+        path: filePath,
+        replacements: entry.replacements,
+        ...patchContext,
+      });
     }
   }
   return results;
@@ -658,35 +786,129 @@ function tryReadExistingFileSync(
 ): string | undefined {
   if (cwd === undefined || cwd.trim().length === 0) return undefined;
   try {
-    const canonicalRoot = resolveCanonicalProjectRootSync(cwd.trim());
-    const target = resolve(canonicalRoot, relPath);
-    const realRoot = realpathSync(canonicalRoot);
-    const realTarget = realpathSync(target);
-    const realRel = relative(realRoot, realTarget).replace(/\\/gu, '/');
-    if (
-      realRel.length === 0 ||
-      realRel === '.' ||
-      realRel === '..' ||
-      realRel.startsWith('../') ||
-      isAbsolute(realRel)
-    ) {
-      return undefined;
+    const cleanCwd = cwd.trim();
+    const roots = [cleanCwd];
+    const canonicalRoot = resolveCanonicalProjectRootSync(cleanCwd);
+    if (canonicalRoot !== cleanCwd) {
+      roots.push(canonicalRoot);
     }
-    const info = statSync(realTarget);
-    if (!info.isFile() || info.size > MAX_DIFF_DISK_BYTES) return undefined;
-    return readFileSync(realTarget, 'utf8');
+    for (const root of roots) {
+      try {
+        const realRoot = realpathSync(root);
+        const target = resolve(realRoot, relPath);
+        const realTarget = realpathSync(target);
+        const realRel = relative(realRoot, realTarget).replace(/\\/gu, '/');
+        if (
+          realRel.length === 0 ||
+          realRel === '.' ||
+          realRel === '..' ||
+          realRel.startsWith('../') ||
+          isAbsolute(realRel)
+        ) {
+          continue;
+        }
+        const info = statSync(realTarget);
+        if (!info.isFile() || info.size > MAX_DIFF_DISK_BYTES) continue;
+        return readFileSync(realTarget, 'utf8');
+      } catch {
+        continue;
+      }
+    }
+    return undefined;
   } catch {
     return undefined;
   }
 }
 
+function applyReplacementsInMemory(
+  existing: string,
+  replacements: readonly PendingReplacementOp[],
+): { readonly content: string; readonly appliedCount: number } {
+  let current = existing;
+  let appliedCount = 0;
+  for (const op of replacements) {
+    if (op.oldText.length === 0) continue;
+    if (op.replaceAll === true) {
+      if (current.includes(op.oldText)) {
+        current = current.split(op.oldText).join(op.newText);
+        appliedCount += 1;
+      }
+      continue;
+    }
+    const idx = current.indexOf(op.oldText);
+    if (idx >= 0) {
+      current = `${current.slice(0, idx)}${op.newText}${current.slice(idx + op.oldText.length)}`;
+      appliedCount += 1;
+    }
+  }
+  return { content: current, appliedCount };
+}
+
+function overlayDiskContextForMultilineRules(
+  mutatedContents: readonly ExtractedMutatedEntry[],
+  policy: AgentPulsePolicy,
+  cwd: string | undefined,
+): MutatedFileContent[] {
+  const multilineCodeRules = policy.codeRules.filter(
+    (rule) =>
+      rule.enabled !== false &&
+      rule.forbidPattern !== undefined &&
+      canForbidPatternSpanLines(rule.forbidPattern),
+  );
+  if (multilineCodeRules.length === 0) {
+    return [...mutatedContents];
+  }
+
+  const hasCwd = typeof cwd === 'string' && cwd.trim().length > 0;
+  return mutatedContents.map((file) => {
+    const governedByMultiline = multilineCodeRules.some(
+      (rule) => matchAnyGlob(file.path, rule.files) && !matchAnyGlob(file.path, rule.exclude),
+    );
+    if (!governedByMultiline) {
+      return file;
+    }
+
+    if (hasCwd && file.replacements.length > 0) {
+      const existing = tryReadExistingFileSync(file.path, cwd);
+      if (existing !== undefined) {
+        const simulated = applyReplacementsInMemory(existing, file.replacements);
+        if (simulated.appliedCount > 0) {
+          return {
+            path: file.path,
+            content: simulated.content,
+            addedLineNumbers: computeAddedLineNumbers(existing, simulated.content),
+            restrictForbidToAddedLines: true,
+          };
+        }
+      }
+    }
+
+    // Patch without on-disk file (or hunk context fallback): include ` ` context lines alongside `+` lines,
+    // restricting forbidPattern hits strictly to spans overlapping `+` lines.
+    if (
+      file.patchContextContent !== undefined &&
+      file.patchContextAddedLineNumbers !== undefined &&
+      file.patchContextAddedLineNumbers.size > 0
+    ) {
+      return {
+        path: file.path,
+        content: file.patchContextContent,
+        addedLineNumbers: file.patchContextAddedLineNumbers,
+        restrictForbidToAddedLines: true,
+      };
+    }
+
+    return file;
+  });
+}
+
 function narrowAddedLinesAgainstDisk(
-  mutatedContents: readonly MutatedFileContent[],
+  mutatedContents: readonly ExtractedMutatedEntry[],
   toolName: string,
   toolInput: unknown,
   policy: AgentPulsePolicy,
   cwd: string | undefined,
-): MutatedFileContent[] {
+): ExtractedMutatedEntry[] {
   const hasIncrementalCommentRule = policy.codeRules.some(
     (rule) =>
       rule.enabled !== false &&
@@ -782,10 +1004,16 @@ export function evaluateFileMutationPreToolGuard(
       return ALLOW_RESULT;
     }
 
-    const mutatedContents = narrowAddedLinesAgainstDisk(
+    const narrowedContents = narrowAddedLinesAgainstDisk(
       rawMutatedContents,
       input.toolName,
       input.toolInput,
+      policy,
+      input.cwd,
+    );
+
+    const mutatedContents = overlayDiskContextForMultilineRules(
+      narrowedContents,
       policy,
       input.cwd,
     );

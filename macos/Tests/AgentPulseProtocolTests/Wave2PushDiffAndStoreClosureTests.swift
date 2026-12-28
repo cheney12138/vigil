@@ -330,6 +330,42 @@ final class Wave2PushDiffAndStoreClosureTests: XCTestCase {
             fallbackCwd: "/tmp/repo"
         )
         XCTAssertFalse(readOnlyDevNullTarget?.hasPrecedingWriteOrCommitSteps ?? true)
+
+        // /tmp / $TMPDIR 临时清理或日志重定向不得误报为「推送前修改仓库文件」
+        let tmpOpsPushTarget = ApprovalGitDiffInspector.extractInspectableGitRepo(
+            command: "rm -rf /tmp/wt-check && mkdir -p $TMPDIR/push-log && git status > /tmp/status.log && cd /Users/dev/honour && git push origin feature/login",
+            fallbackCwd: "/Users/dev/honour"
+        )
+        XCTAssertEqual(tmpOpsPushTarget?.actionKind, .push)
+        XCTAssertFalse(tmpOpsPushTarget?.hasPrecedingWriteOrCommitSteps ?? true)
+
+        // 跨目录对另一个仓库做 git -C merge 不得污染当前仓库的 git push
+        let crossRepoTargets = ApprovalGitDiffInspector.extractInspectableGitRepos(
+            command: "git -C /Users/dev/other-repo merge origin/feat && git -C /Users/dev/honour push origin feature/login",
+            fallbackCwd: "/Users/dev"
+        )
+        let honourPush = crossRepoTargets.first(where: { $0.repoPath == "/Users/dev/honour" })
+        XCTAssertEqual(honourPush?.actionKind, .push)
+        XCTAssertFalse(honourPush?.hasPrecedingWriteOrCommitSteps ?? true)
+
+        // InteractionRequest 兼容解码 previousFailureLabel / previousFailureReason
+        let reqData = """
+        {
+          "requestId": "req-retry-1",
+          "kind": "permission",
+          "agentType": "pi",
+          "sessionId": "s1",
+          "cwd": "/tmp/honour",
+          "projectName": "honour",
+          "toolName": "bash",
+          "command": "git push origin feature/login",
+          "previousFailureLabel": "上次推送失败",
+          "previousFailureReason": "pre-receive hook declined: 缺少需求号"
+        }
+        """.data(using: .utf8)!
+        let decodedReq = try? JSONDecoder().decode(InteractionRequest.self, from: reqData)
+        XCTAssertEqual(decodedReq?.previousFailureLabel, "上次推送失败")
+        XCTAssertEqual(decodedReq?.previousFailureReason, "pre-receive hook declined: 缺少需求号")
     }
 
     func testLoadRepoChangesDiffsExplicitRemoteBranchAndNewBranchMergeBaseAndWarnsOnPrecedingSteps() async throws {
@@ -450,5 +486,31 @@ final class Wave2PushDiffAndStoreClosureTests: XCTestCase {
         XCTAssertTrue(controller.session.isWindowVisible)
         XCTAssertTrue(controller.session.isRequestInvalidated)
         XCTAssertEqual(controller.session.feedbackDraft, "请先拆步让我看 Diff")
+    }
+
+    func testApprovalCommandFallbackPaneUsesVerticalSoftWrappedTopLeadingLayout() throws {
+        let rootURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let fileURL = rootURL
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/ApprovalDiffReviewWindowController.swift")
+        let source = try String(contentsOf: fileURL, encoding: .utf8)
+
+        let fnMarker = "private func approvalCommandFallbackPane(rawCommand: String) -> some View {"
+        let nextMarker = "private func selectedRepoContext("
+        let start = try XCTUnwrap(source.range(of: fnMarker)?.lowerBound)
+        let end = try XCTUnwrap(source.range(of: nextMarker, range: start..<source.endIndex)?.lowerBound)
+        let fnBody = String(source[start..<end])
+
+        XCTAssertFalse(
+            fnBody.contains("ScrollView([.vertical, .horizontal]"),
+            "approvalCommandFallbackPane 严禁使用双向 ScrollView，避免超长命令行把前面脚本与行号挤出左边界"
+        )
+        XCTAssertTrue(fnBody.contains("GeometryReader { proxy in"))
+        XCTAssertTrue(fnBody.contains("ScrollView(.vertical, showsIndicators: true)"))
+        XCTAssertTrue(fnBody.contains(".fixedSize(horizontal: false, vertical: true)"))
+        XCTAssertTrue(fnBody.contains(".frame(width: max(1, proxy.size.width), alignment: .topLeading)"))
+        XCTAssertTrue(fnBody.contains(".frame(minHeight: max(1, proxy.size.height), alignment: .topLeading)"))
     }
 }

@@ -396,6 +396,70 @@ function reconcileFinishedWave(
  * contract gaps. Running waves elevate runtime guardrails; finished waves downgrade
  * delivery receipts and rebuild the Markdown handoff summary.
  */
+function clearStalePolicyState(wave: WorkWave, workspaceCwd?: string): WorkWave {
+  const hasStaleViolations = (wave.policyViolations?.length ?? 0) > 0;
+  const hasStaleGuardrail = wave.activeGuardrail?.code === 'policy_violation';
+  const hasStaleReceiptCount = (wave.deliveryReceipt?.policyViolationCount ?? 0) > 0;
+  if (!hasStaleViolations && !hasStaleGuardrail && !hasStaleReceiptCount) {
+    return wave;
+  }
+
+  const {
+    policyViolations: _removedViolations,
+    activeGuardrail: prevGuardrail,
+    activeAlertBanner: prevBanner,
+    deliveryReceipt: prevReceipt,
+    ...rest
+  } = wave;
+
+  const nextGuardrail = hasStaleGuardrail ? undefined : prevGuardrail;
+  const staleBannerMatches =
+    hasStaleGuardrail &&
+    prevBanner !== undefined &&
+    (prevGuardrail?.reason.endsWith(prevBanner) ||
+      wave.policyViolations?.some((v) => v.reason === prevBanner) === true);
+  const nextBanner = staleBannerMatches ? undefined : prevBanner;
+
+  let nextHealth: HealthLevel = wave.health;
+  if (hasStaleGuardrail || hasStaleViolations || hasStaleReceiptCount) {
+    if (nextGuardrail?.severity === 'red') {
+      nextHealth = 'alert';
+    } else if (nextGuardrail?.severity === 'amber') {
+      nextHealth = 'watch';
+    } else if (wave.stopAttribution?.blame === 'llm') {
+      nextHealth = wave.health;
+    } else if (prevReceipt?.verdict === 'failing_exit' && !hasStaleReceiptCount) {
+      nextHealth = 'alert';
+    } else {
+      nextHealth = 'healthy';
+    }
+  }
+
+  let nextReceipt = prevReceipt;
+  if (prevReceipt !== undefined && hasStaleReceiptCount) {
+    const { policyViolationCount: _removedCount, ...receiptRest } = prevReceipt;
+    nextReceipt = receiptRest;
+  }
+
+  const cleaned: WorkWave = {
+    ...rest,
+    health: nextHealth,
+    ...(nextGuardrail === undefined ? {} : { activeGuardrail: nextGuardrail }),
+    ...(nextBanner === undefined ? {} : { activeAlertBanner: nextBanner }),
+    ...(nextReceipt === undefined ? {} : { deliveryReceipt: nextReceipt }),
+  };
+
+  if (wave.isRunning) {
+    return cleaned;
+  }
+  const trimmedCwd = workspaceCwd?.trim();
+  const handoffSummary = buildWaveHandoffSummary(
+    cleaned,
+    trimmedCwd !== undefined && trimmedCwd.length > 0 ? { workspaceCwd: trimmedCwd } : undefined,
+  );
+  return handoffSummary === undefined ? cleaned : { ...cleaned, handoffSummary };
+}
+
 export function reconcileWaveWithPolicy(
   wave: WorkWave,
   evaluation: WorkspacePolicyEvaluation,
@@ -410,7 +474,7 @@ export function reconcileWaveWithPolicy(
     evaluation.contractGaps.length === 0 &&
     (!hasExemptFiles || wave.isRunning)
   ) {
-    return wave;
+    return clearStalePolicyState(wave, workspaceCwd);
   }
 
   const redViolations = evaluation.codeViolations.filter((item) => item.severity === 'red');

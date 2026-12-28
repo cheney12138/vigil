@@ -599,7 +599,7 @@ inline EyeSample sampleWholeFace(
     }
 
     // ------------------------------------------------------------------------
-    // 1: CLAUDE CODE — 暖陶超椭圆 p=2.5 + 眉心 8 芒星印 (缩 40%)
+    // 1: CLAUDE CODE — 暖陶超椭圆 p=2.5 + 眉心疏朗 6 芒星印
     // ------------------------------------------------------------------------
     if (spec == 1) {
         float side = nx < 0.0f ? -1.0f : 1.0f;
@@ -630,25 +630,30 @@ inline EyeSample sampleWholeFace(
         float eyeLum = clamp01(eyeShape * eyeMod * meniscus * dim);
         float3 eyeRgb = mix(rgb1, rgb2, max(0.0f, (1.0f - dEye) * 0.42f));
 
-        // 眉心精致 8 射线星印 (ny = -0.305, rLen = 0.098 / 0.080)
-        float sx = nx;
-        float sy = ny + 0.305f;
+        // 眉心疏朗 6 芒星印（60° 间隔防扫描线糊团，缩略点阵补强星核避免偶数列吃空）
+        float compact = 1.0f - smoothstep01(40.0f, 80.0f, cssW);
+        float sx = nx - gx * 0.014f;
+        float sy = ny + 0.300f - gy * 0.012f;
         float sr = length(float2(sx, sy));
         float crestLum = 0.0f;
-        if (sr < 0.14f) {
-            float m = 1.0f - smoothstep01(0.022f, 0.038f, sr);
-            for (int k = 0; k < 8; k++) {
-                float a = float(k) * (M_PI_F * 0.25f) + ((k & 1) == 0 ? 0.04f : -0.03f);
-                float rLen = (k & 1) == 0 ? 0.098f : 0.080f;
+        if (sr < 0.19f) {
+            float rot = emo == 1 ? sin(timeSec * 1.8f) * 0.065f : 0.0f;
+            float hubR = mix(0.024f, 0.046f, compact);
+            float m = 1.0f - smoothstep01(hubR * 0.72f, hubR * 1.25f, sr);
+            float rayHalfW = mix(0.0125f, 0.025f, compact);
+            for (int k = 0; k < 6; k++) {
+                float a = float(k) * (M_PI_F / 3.0f) + (M_PI_F / 6.0f) + rot;
+                float rLen = (k % 3 == 1) ? mix(0.118f, 0.132f, compact) : mix(0.104f, 0.118f, compact);
                 float dSeg = distSeg(sx, sy, 0.0f, 0.0f, cos(a) * rLen, sin(a) * rLen);
-                float rayM = 1.0f - smoothstep01(0.009f, 0.021f, dSeg);
+                float rayM = 1.0f - smoothstep01(rayHalfW * 0.60f, rayHalfW * 1.40f, dSeg);
                 m = max(m, rayM);
             }
-            crestLum = m * mix(0.90f, 0.28f, sleepMix);
+            crestLum = clamp01(m * mix(0.96f, 0.30f, sleepMix) * dim);
         }
 
         if (crestLum >= eyeLum && crestLum > 0.02f) {
-            return { clamp01(crestLum), mix(rgb2, white, 0.28f), 0.0f, float3(0.0f) };
+            float coreBoost = 0.28f + 0.36f * (1.0f - smoothstep01(0.0f, 0.09f, sr));
+            return { crestLum, mix(rgb2, white, coreBoost), 0.0f, float3(0.0f) };
         }
         if (eyeLum > 0.02f) {
             return { eyeLum, eyeRgb, 0.0f, float3(0.0f) };
@@ -1164,10 +1169,33 @@ inline half4 renderOpticalEyes(
     // ------------------------------------------------------------------------
     // 引擎 B：高密度点阵（自适应 LED 网格圆点）
     // ------------------------------------------------------------------------
-    float cols = cssW >= 120.0f ? 30.0f : (cssW >= 48.0f ? 20.0f : 16.0f);
-    float rows = cssH >= 72.0f ? 17.0f : (cssH >= 30.0f ? 11.0f : 9.0f);
-    float cellX = (cssW * 0.88f) / cols;
-    float cellY = (cssH * 0.80f) / rows;
+    // 全档位统一使用与设置页 30×17 同奇偶、同纵横比的偶数列精密网格，确保小尺寸下造型 1:1 忠实微缩：
+    //   - >=120pt（设置页 168×96）：30×17 原生高密度；
+    //   - >=48pt（卡片/三联舞台）：26×15；
+    //   - <48pt（灵动岛 36×21 / 悬浮条 36×23）：22×13，精准保留 2×2 眉心方点、圆角轮廓、双眼暗隙与 2×2 瞳孔空洞。
+    float cols;
+    float rows;
+    float fillW;
+    float fillH;
+    if (cssW >= 120.0f) {
+        cols = 30.0f;
+        rows = 17.0f;
+        fillW = 0.88f;
+        fillH = 0.80f;
+    } else if (cssW >= 48.0f) {
+        cols = 26.0f;
+        rows = 15.0f;
+        fillW = 0.90f;
+        fillH = 0.84f;
+    } else {
+        cols = 22.0f;
+        rows = 13.0f;
+        fillW = 0.92f;
+        fillH = 0.86f;
+    }
+    float compactMix = 1.0f - smoothstep01(38.0f, 84.0f, cssW);
+    float cellX = (cssW * fillW) / cols;
+    float cellY = (cssH * fillH) / rows;
     float gridLeft = (cssW - cols * cellX) * 0.5f;
     float gridTop = (cssH - rows * cellY) * 0.5f;
     float maxR = min(cellX, cellY) * 0.42f;
@@ -1202,7 +1230,7 @@ inline half4 renderOpticalEyes(
 
     if (spec == 7) {
         float dotHitDist = length(float2(cxCell - cssW * 0.5f, cyCell - (cy - eyeH * 0.62f)));
-        if (dotHitDist < max(cellX * 0.72f, 2.5f)) {
+        if (dotHitDist < max(cellX * 0.72f, cssH * 0.032f)) {
             s.lum = mix(0.96f, 0.25f, sleepMix);
             s.rgb = primeDotColor(tintA);
         }
@@ -1220,7 +1248,8 @@ inline half4 renderOpticalEyes(
     }
 
     float dist = length(position - float2(cxCell, cyCell));
-    float aa = max(0.35f, 0.70f / dpr);
+    // 紧凑点阵下 AA 羽化严禁超过点半径的 34%，既保持 LED 圆点饱满，又防止相邻圆点糊成一片
+    float aa = min(maxR * 0.34f, max(0.18f, 0.45f / dpr));
 
     float lum = s.lum;
     if (emo == 1 && lum > 0.04f) {
@@ -1235,9 +1264,14 @@ inline half4 renderOpticalEyes(
     float3 fgRgb = s.rgb;
     if (lum > 0.04f) {
         float clampedLum = clamp01(lum);
-        float rad = maxR * (0.36f + 0.64f * clampedLum);
+        // 紧凑尺寸温和增强瞳孔暗区与圆角肩部的对比度，同时保留 Codex 瓷环暗侧细节；
+        // 大尺寸（>=84pt）compactMix = 0 保持原生线性响应不变
+        float shapedLum = pow(clampedLum, mix(1.0f, 1.45f, compactMix));
+        float radFloor = mix(0.36f, 0.28f, compactMix);
+        float rad = maxR * (radFloor + (1.0f - radFloor) * shapedLum);
         float dotMask = 1.0f - smoothstep01(rad - aa, rad + aa, dist);
-        fgAlpha = (0.25f + 0.75f * clampedLum) * dotMask;
+        float alphaFloor = mix(0.25f, 0.18f, compactMix);
+        fgAlpha = (alphaFloor + (1.0f - alphaFloor) * shapedLum) * dotMask;
     } else if (cssW >= 80.0f && length(float2(lx * 0.85f, ly * 0.95f)) < 1.05f) {
         float rad = maxR * 0.34f;
         float dotMask = 1.0f - smoothstep01(rad - aa, rad + aa, dist);

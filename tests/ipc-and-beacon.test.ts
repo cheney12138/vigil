@@ -1146,9 +1146,11 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
   });
 
   const DANGEROUS = [
-    'rm -rf ./build',
-    'rm -fr ./node_modules',
-    'rm --recursive dist',
+    'rm -rf ./src',
+    'rm -rf /',
+    'rm -rf .',
+    'rm -rf .git',
+    'rm -rf ..',
     'sudo rm /etc/hosts',
     'chmod 777 ./run.sh',
     'git push --force origin main',
@@ -1157,6 +1159,12 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
   ];
   const SAFE = [
     'rm -rf /tmp/build',
+    'rm -rf ./dist',
+    'rm -rf ./build',
+    'rm -fr ./node_modules',
+    'rm --recursive dist',
+    'rm -rf lane_resp.json',
+    'T=$(mktemp -d)/tok.txt && echo ok > "$T" && rm -rf "$(dirname "$T")"',
     'npm test',
     'npm run typecheck',
     'git status',
@@ -1189,7 +1197,7 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
     if (handler === undefined) throw new Error('扩展未注册 tool_call');
 
     const result = await handler(
-      { toolName: 'bash', toolCallId: 'call-danger-1', input: { command: 'rm -rf ./dist' } },
+      { toolName: 'bash', toolCallId: 'call-danger-1', input: { command: 'rm -rf ./src' } },
       permissionCtx(),
     );
     expect(result).toBeUndefined();
@@ -1200,7 +1208,7 @@ describe('agent-pulse-beacon 高危 bash 拦截', () => {
     expect(request.kind).toBe('permission');
     expect(request.agentType).toBe('pi');
     expect(request.toolName).toBe('bash');
-    expect(request.command).toBe('rm -rf ./dist');
+    expect(request.command).toBe('rm -rf ./src');
     expect(request.sessionId).toBe('sess-danger');
     expect(request.expiresAt).toBe(0);
     expect(typeof request.requestId).toBe('string');

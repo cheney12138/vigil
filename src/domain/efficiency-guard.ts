@@ -103,6 +103,40 @@ const NARROWING_PIPE_COMMANDS: ReadonlySet<string> = new Set([
   'cut',
   'less',
   'more',
+  'sort',
+  'uniq',
+  'tr',
+  'python3',
+  'python',
+  'node',
+  'xargs',
+  'pbcopy',
+  'shasum',
+  'sha256sum',
+  'md5',
+  'md5sum',
+  'base64',
+  'diff',
+  'tee',
+]);
+
+const EXECUTABLE_HEREDOC_BINS: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'fish',
+  'eval',
+  'source',
+  '.',
+  'ssh',
+  'osascript',
+  'python',
+  'python3',
+  'node',
+  'ruby',
+  'perl',
 ]);
 
 const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
@@ -199,17 +233,83 @@ function clipTarget(text: string, max = MAX_TARGET_PREVIEW_CHARS): string {
   return collapsed.slice(0, max);
 }
 
+function stripNonExecutableHeredocBodies(command: string): string {
+  if (!command.includes('<<')) {
+    return command;
+  }
+  const lines = command.split('\n');
+  const outLines: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const heredocMatch = /<<(-?)\s*(?:\\([A-Za-z_][A-Za-z0-9_-]*)|(['"]?)([A-Za-z_][A-Za-z0-9_-]*)\3)/u.exec(line);
+    if (heredocMatch === null) {
+      outLines.push(line);
+      i += 1;
+      continue;
+    }
+
+    const allowTabIndent = heredocMatch[1] === '-';
+    const isBackslashQuoted = heredocMatch[2] !== undefined;
+    const quoteChar = isBackslashQuoted ? "'" : (heredocMatch[3] ?? '');
+    const delimiter = heredocMatch[2] ?? heredocMatch[4]!;
+    const headerBeforeHeredoc = line.slice(0, heredocMatch.index);
+    const headerSegments = headerBeforeHeredoc.split(/(?:&&|\|\||;|\|)/u);
+    const lastHeaderSeg = headerSegments[headerSegments.length - 1] ?? '';
+    const headerTokens = tokenizeStage(lastHeaderSeg.trim());
+    const headerCmdIdx = unwrapCommandIndex(headerTokens);
+    const headerBin = headerCmdIdx < headerTokens.length
+      ? commandBasename(headerTokens[headerCmdIdx]!.value).toLowerCase()
+      : '';
+    const executesAsCode = EXECUTABLE_HEREDOC_BINS.has(headerBin);
+
+    let endIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const candidate = allowTabIndent ? lines[j]!.replace(/^\t+/u, '') : lines[j]!;
+      if (candidate === delimiter) {
+        endIdx = j;
+        break;
+      }
+    }
+
+    if (endIdx < 0 || executesAsCode) {
+      outLines.push(line);
+      i += 1;
+      continue;
+    }
+
+    outLines.push(line);
+    outLines.push(lines[endIdx]!);
+    if (quoteChar !== "'") {
+      // Unquoted / double-quoted heredocs still expand $(...) and backticks
+      const bodyText = lines.slice(i + 1, endIdx).join('\n');
+      const subMatches = bodyText.matchAll(/\$\(([^)\n]+)\)|`([^`\n]+)`/gu);
+      for (const m of subMatches) {
+        const inner = (m[1] ?? m[2] ?? '').trim();
+        if (inner.length > 0) {
+          outLines.push(inner);
+        }
+      }
+    }
+    i = endIdx + 1;
+  }
+
+  return outLines.join('\n');
+}
+
 /**
  * Quote-aware splitter for command sequences (`&&`, `||`, `;`, `\n`).
  */
 function splitShellSegments(command: string): string[] {
+  const sanitized = stripNonExecutableHeredocBodies(command);
   const segments: string[] = [];
   let current = '';
   let quote: "'" | '"' | null = null;
   let escaped = false;
 
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
+  for (let i = 0; i < sanitized.length; i += 1) {
+    const ch = sanitized[i]!;
     if (escaped) {
       current += ch;
       escaped = false;
@@ -232,7 +332,7 @@ function splitShellSegments(command: string): string[] {
       current += ch;
       continue;
     }
-    const next = command[i + 1];
+    const next = sanitized[i + 1];
     if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
       if (current.trim().length > 0) {
         segments.push(current.trim());
@@ -1000,13 +1100,14 @@ interface SegmentWithBg {
 }
 
 function splitShellSegmentsWithBackground(command: string): SegmentWithBg[] {
+  const sanitized = stripNonExecutableHeredocBodies(command);
   const segments: SegmentWithBg[] = [];
   let current = '';
   let quote: "'" | '"' | null = null;
   let escaped = false;
 
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
+  for (let i = 0; i < sanitized.length; i += 1) {
+    const ch = sanitized[i]!;
     if (escaped) {
       current += ch;
       escaped = false;
@@ -1029,8 +1130,8 @@ function splitShellSegmentsWithBackground(command: string): SegmentWithBg[] {
       current += ch;
       continue;
     }
-    const next = command[i + 1];
-    const prev = i > 0 ? command[i - 1] : '';
+    const next = sanitized[i + 1];
+    const prev = i > 0 ? sanitized[i - 1] : '';
     if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
       if (current.trim().length > 0) {
         segments.push({ text: current.trim(), isBackground: false });
@@ -1635,7 +1736,14 @@ function checkBareInteractiveReplHang(
           arg === '--version' ||
           arg === '--eval' ||
           arg === '--scan' ||
-          arg === '--pipe'
+          arg === '--pipe' ||
+          arg === '--bigkeys' ||
+          arg === '--hotkeys' ||
+          arg === '--rdb' ||
+          arg === '--stat' ||
+          arg === '--latency' ||
+          arg === '--latency-history' ||
+          arg === '--csv'
         ) {
           return undefined;
         }
@@ -1733,6 +1841,7 @@ export function analyzeInteractiveHangCommand(
   }
 
   const segments = splitShellSegmentsWithBackground(command);
+  const exportedEnvVars = new Map<string, string>();
   for (const segment of segments) {
     if (segment.isBackground) {
       continue;
@@ -1746,7 +1855,33 @@ export function analyzeInteractiveHangCommand(
         continue;
       }
 
-      const watchHit = checkWatchModeHang(tokens, cmdIdx, envVars, stage);
+      const cmdBase = commandBasename(tokens[cmdIdx]!.value);
+      if (cmdBase === 'export') {
+        for (let j = cmdIdx + 1; j < tokens.length; j += 1) {
+          const arg = tokens[j]!;
+          if (/^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(arg.value)) {
+            const eq = arg.value.indexOf('=');
+            exportedEnvVars.set(arg.value.slice(0, eq), arg.value.slice(eq + 1));
+          }
+        }
+        continue;
+      }
+      if (cmdBase === 'unset') {
+        for (let j = cmdIdx + 1; j < tokens.length; j += 1) {
+          const arg = tokens[j]!;
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(arg.value)) {
+            exportedEnvVars.delete(arg.value);
+          }
+        }
+        continue;
+      }
+
+      const mergedEnvVars =
+        exportedEnvVars.size > 0
+          ? new Map<string, string>([...exportedEnvVars, ...envVars])
+          : envVars;
+
+      const watchHit = checkWatchModeHang(tokens, cmdIdx, mergedEnvVars, stage);
       if (watchHit !== undefined) {
         return watchHit;
       }

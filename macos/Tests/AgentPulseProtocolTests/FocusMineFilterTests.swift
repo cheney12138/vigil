@@ -868,6 +868,144 @@ final class FocusMineFilterTests: XCTestCase {
     }
 
     @MainActor
+    func testPinnedTopLevelParentShowsAllNonCancelledChildrenRegardlessOfStatusOrOwnership() {
+        let defaults = makeIsolatedDefaults()
+        let store = PulseStore(userDefaults: defaults)
+
+        let rootNode = ExternalTaskNode(
+            id: "root-2149",
+            identifier: "TRA-2149",
+            title: "占座优化-登录引导优化C端部分",
+            status: "in_progress",
+            statusCategory: "started",
+            depth: 0,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let childMineDev = ExternalTaskNode(
+            id: "sub-2150",
+            identifier: "TRA-2150",
+            title: "研发：占座优化-登录引导优化C端部分",
+            status: "in_progress",
+            statusCategory: "started",
+            parentIssueId: "root-2149",
+            depth: 1,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let childTeammateFrontend = ExternalTaskNode(
+            id: "sub-2153",
+            identifier: "TRA-2153",
+            title: "占座优化-登录引导优化C端部分｜前端开发",
+            status: "in_progress",
+            statusCategory: "started",
+            parentIssueId: "root-2149",
+            depth: 1,
+            ownership: .others,
+            ownerName: "Bob"
+        )
+        let childTodo = ExternalTaskNode(
+            id: "sub-2160",
+            identifier: "TRA-2160",
+            title: "执行：埋点联调验证",
+            status: "todo",
+            statusCategory: "unstarted",
+            parentIssueId: "sub-2150",
+            depth: 2,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let childDone = ExternalTaskNode(
+            id: "sub-2161",
+            identifier: "TRA-2161",
+            title: "执行：接口契约评审",
+            status: "done",
+            statusCategory: "completed",
+            parentIssueId: "sub-2150",
+            depth: 2,
+            ownership: .unknown
+        )
+        let childCancelled = ExternalTaskNode(
+            id: "sub-2162",
+            identifier: "TRA-2162",
+            title: "执行：废弃方案",
+            status: "cancelled",
+            statusCategory: "cancelled",
+            parentIssueId: "root-2149",
+            depth: 1,
+            ownership: .mine
+        )
+
+        let fullTree = [rootNode, childMineDev, childTeammateFrontend, childTodo, childDone, childCancelled]
+        let req = ExternalTaskContext(
+            issueId: "root-2149",
+            identifier: "TRA-2149",
+            title: "占座优化-登录引导优化C端部分",
+            rootIssueId: "root-2149",
+            rootIdentifier: "TRA-2149",
+            rootTitle: "占座优化-登录引导优化C端部分",
+            rootIssueUrl: "https://multica.example.com/traffic/issues/root-2149",
+            issueTree: fullTree,
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let baseWs = makeMulticaWorkspace(
+            id: "multica:TRA-2149",
+            projectName: "TRA-2149",
+            issueId: "root-2149",
+            rootIssueId: "root-2149",
+            identifier: "TRA-2149",
+            rootIdentifier: "TRA-2149",
+            ownership: .mine,
+            ownerName: "我"
+        )
+        let ws = WorkspaceSummary(
+            id: baseWs.id,
+            projectName: baseWs.projectName,
+            cwd: baseWs.cwd,
+            agentTypes: baseWs.agentTypes,
+            primarySessionId: baseWs.primarySessionId,
+            isBusy: baseWs.isBusy,
+            activeWorkerCount: baseWs.activeWorkerCount,
+            totalSessionCount: baseWs.totalSessionCount,
+            health: baseWs.health,
+            lastActivityAt: baseWs.lastActivityAt,
+            headline: baseWs.headline,
+            waves: baseWs.waves,
+            externalTaskRequirement: req,
+            ownership: .mine,
+            ownerName: "我"
+        )
+
+        // 1. 未 Pin 时：同事子单 / todo / 无活跃波次的 done / cancelled 保持隐藏
+        let unpinnedVisible = fullTree.filter { store.isIssueNodeFocused($0, in: ws.waves, workspace: ws) }
+        XCTAssertEqual(unpinnedVisible.map(\.identifier), ["TRA-2149", "TRA-2150"])
+
+        // 2. Pin 顶级父节点后：除明确已取消外，所有子节点（含协作子单、待执行、已关单、多级孙节点）全部展示
+        store.toggleWorkspacePin("multica:TRA-2149")
+        let pinnedVisible = fullTree.filter { store.isIssueNodeFocused($0, in: ws.waves, workspace: ws) }
+        XCTAssertEqual(
+            pinnedVisible.map(\.identifier),
+            ["TRA-2149", "TRA-2150", "TRA-2153", "TRA-2160", "TRA-2161"]
+        )
+
+        let pinnedSubTabs = ExternalTaskRequirementStrip.subIssueNodes(from: pinnedVisible, req: req)
+        XCTAssertEqual(
+            pinnedSubTabs.map(\.identifier),
+            ["TRA-2150", "TRA-2153", "TRA-2160", "TRA-2161"]
+        )
+        XCTAssertTrue(ExternalTaskRequirementStrip.shouldShowSubIssueStrip(visibleTree: pinnedVisible, req: req))
+
+        let overview = ExternalTaskOverviewTreeModel.build(
+            req: req,
+            visibleTree: pinnedVisible,
+            focusedWaves: ws.waves
+        )
+        XCTAssertEqual(overview.children.map(\.node.identifier), ["TRA-2150", "TRA-2160", "TRA-2161", "TRA-2153"])
+        XCTAssertEqual(ExternalTaskOverviewTreeModel.remoteStatusText(for: childCancelled), "已取消")
+    }
+
+    @MainActor
     func testExternalTaskRemoteNodeCardRendersWithMascotAtDrawerWidth() {
         let defaults = makeIsolatedDefaults()
         let store = PulseStore(userDefaults: defaults)

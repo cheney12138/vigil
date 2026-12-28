@@ -85,7 +85,7 @@ describe('command-slo · 复合长命令识别与分级', () => {
       'source .env && export JAVA_HOME=/jdk && ./mvnw -s settings.xml -pl order-common -am clean test',
       '/workspace/order-service',
     );
-    expect(mvn.commandKey).toBe('mvnw test');
+    expect(mvn.commandKey).toBe('mvnw test:scoped');
     expect(mvn.tier).toBe('T3_build_test');
 
     const gradle = evaluateCommandSlo(
@@ -381,7 +381,7 @@ describe('command-slo · 解释器拆族、通用 CLI 动词、冷启动护栏�
     expect(coldScriptSlo.effectiveTimeoutMs).toBe(60_000);
     expect(coldScriptSlo.hardCeilingMs).toBe(240_000);
 
-    // 仅有 familyKey (python3:script) 命中时，可用于自适应初检窗，但严禁渲染「平时 <Xs」
+    // 仅有 familyKey (python3:script) 命中时，严禁回退用于超时计算或渲染「平时 <Xs」
     const familyBaselines = new Map<string, CommandBaselineStats>([
       ...contaminatedBaselines,
       ['python3:script', { sampleCount: 12, p50Ms: 5_000, p95Ms: 20_000 }],
@@ -392,7 +392,7 @@ describe('command-slo · 解释器拆族、通用 CLI 动词、冷启动护栏�
       familyBaselines,
     );
     expect(familySlo.exactBaselineP95Ms).toBeUndefined();
-    expect(familySlo.historicalP95Ms).toBe(20_000);
+    expect(familySlo.historicalP95Ms).toBeUndefined();
     const familyDiag = buildStalledCommandDiagnosis({
       command: 'python3 scripts/fedo_prepare.py',
       evaluation: familySlo,
@@ -402,9 +402,18 @@ describe('command-slo · 解释器拆族、通用 CLI 动词、冷启动护栏�
     expect(familyDiag.diagnosisHeadline).not.toContain('平时 <');
     expect(familyDiag.expectedP95Ms).toBeUndefined();
 
-    // exact script 样本 >= 8 时才填充 exactBaselineP95Ms 并展示「平时 <Xs」
+    // 未限定项目作用域的 exact script 基线绝不用于展示「平时 <Xs」
+    const unscopedBaselines = new Map<string, CommandBaselineStats>([
+      ['script:fedo_prepare.py', { sampleCount: 12, p50Ms: 18_000, p95Ms: 35_000 }],
+    ]);
+    expect(
+      evaluateCommandSlo('python3 scripts/fedo_prepare.py', '/workspace/app', unscopedBaselines)
+        .exactBaselineP95Ms,
+    ).toBeUndefined();
+
+    // 仅项目作用域 exact script 样本 >= 12 且低方差时才填充 exactBaselineP95Ms 并展示「平时 <Xs」
     const exactBaselines = new Map<string, CommandBaselineStats>([
-      ['script:fedo_prepare.py', { sampleCount: 8, p50Ms: 12_000, p95Ms: 35_000 }],
+      ['app::script:fedo_prepare.py', { sampleCount: 12, p50Ms: 18_000, p95Ms: 35_000 }],
     ]);
     const exactSlo = evaluateCommandSlo(
       'python3 scripts/fedo_prepare.py',

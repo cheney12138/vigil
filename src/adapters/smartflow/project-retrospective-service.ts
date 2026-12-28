@@ -71,6 +71,30 @@ import {
   FsRetrospectiveReportStore,
 } from './retrospective-report-store.js';
 
+export function normalizeRetroCodeRuleFiles(
+  rawFiles: readonly string[] | undefined,
+): string[] {
+  if (rawFiles === undefined || rawFiles.length === 0) {
+    return ['**/*'];
+  }
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of rawFiles) {
+    const trimmed = raw.trim().replace(/\\/gu, '/').replace(/^\.\//u, '');
+    if (trimmed.length === 0) continue;
+    // Multi-module Maven/Gradle/Monorepo safety: `src/main/...` or `src/test/...` without
+    // a leading `**/` misses `active-biz/src/main/...`; `**/` matches both root and submodules.
+    const candidate = /^src\/(?:main|test|androidTest)\//u.test(trimmed)
+      ? `**/${trimmed}`
+      : trimmed;
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      normalized.push(candidate);
+    }
+  }
+  return normalized.length > 0 ? normalized : ['**/*'];
+}
+
 export interface SnapshotChangeMeta {
   readonly lastActionMessage?: string;
   readonly lastActionOk?: boolean;
@@ -972,10 +996,7 @@ export class ProjectRetrospectiveService {
 
         let finalContent: string;
         if (guardKind === 'codeRule') {
-          const files =
-            item.guardFiles !== undefined && item.guardFiles.length > 0
-              ? [...item.guardFiles]
-              : ['**/*'];
+          const files = normalizeRetroCodeRuleFiles(item.guardFiles);
           const severity: PolicySeverity = item.guardAction === 'deny' ? 'red' : 'amber';
           const fixHint = nonEmptyTrimmed(item.solutionBody);
           const rule: CodeRedlineRule = {

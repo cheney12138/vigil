@@ -374,7 +374,14 @@ describe('僵尸停滞与孤儿工具清理（LiveDaemon + WorkWave）', () => {
     const probePort: ProcessProbePort = {
       probeCommand: async () =>
         healNow
-          ? { verdict: 'running', pid: 8801, cpuTimeMs: 420, cpuTimeDeltaMs: 90 }
+          ? {
+              verdict: 'running',
+              pid: 8801,
+              cpuPercent: 18,
+              cpuTimeMs: 1_530,
+              cpuTimeDeltaMs: 1_200,
+              stdoutBytesDelta: 256,
+            }
           : { verdict: 'waiting_io_or_input', blockingKind: 'disk_or_sleep', pid: 8801, cpuTimeMs: 330, cpuTimeDeltaMs: 0 },
     };
 
@@ -424,14 +431,22 @@ describe('僵尸停滞与孤儿工具清理（LiveDaemon + WorkWave）', () => {
       ],
     });
 
-    now = TS + 65_000;
+    // T2_script_net 的 disk_or_sleep 需越过 240s 地板并经 3 次连续停滞探针确认后才进入 stalled
+    now = TS + 245_000;
     daemon.checkStalled();
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-heal-reconcile')?.liveState).toBe('executing_tool');
 
-    now = TS + 70_000;
+    now = TS + 255_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-heal-reconcile')?.liveState).toBe('executing_tool');
+
+    now = TS + 265_000;
     daemon.checkStalled();
     await Promise.resolve();
     await Promise.resolve();
@@ -439,7 +454,7 @@ describe('僵尸停滞与孤儿工具清理（LiveDaemon + WorkWave）', () => {
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-heal-reconcile')?.liveState).toBe('stalled');
 
     healNow = true;
-    now = TS + 85_000;
+    now = TS + 285_000;
     daemon.checkStalled();
     await Promise.resolve();
     await Promise.resolve();
@@ -695,14 +710,20 @@ describe('僵尸停滞与孤儿工具清理（LiveDaemon + WorkWave）', () => {
       ],
     });
 
-    // t = +65s -> verifying, t = +70s -> 进入 stalled
-    now = TS + 65_000;
+    // T2_script_net 的 disk_or_sleep 越过 240s 地板并经 3 次连续探针确认后进入 stalled
+    now = TS + 245_000;
     daemon.checkStalled();
     await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
 
-    now = TS + 70_000;
+    now = TS + 255_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    now = TS + 265_000;
     daemon.checkStalled();
     await Promise.resolve();
     await Promise.resolve();

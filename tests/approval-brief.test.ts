@@ -92,6 +92,52 @@ describe('analyzeApprovalRequest', () => {
     });
     expect(unsetVar.riskLevel).toBe('high');
     expect(unsetVar.factors).toContain('不可逆删除');
+
+    const dirnameMktempEscape = analyzeApprovalRequest({
+      toolName: 'bash',
+      command: 'rm -rf "$(dirname "$(mktemp -d)")"',
+    });
+    expect(dirnameMktempEscape.riskLevel).toBe('high');
+    expect(dirnameMktempEscape.factors).toContain('不可逆删除');
+  });
+
+  it('aligns mktemp/dirname cleanup, build-cache dirs, and single regular workspace files in rm -rf', () => {
+    const mktempCleanup = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'T=$(mktemp -d)/tok.txt && echo ok > "$T" && rm -rf "$(dirname "$T")"',
+      cwd: '/Users/dev/project',
+    });
+    expect(mktempCleanup.riskLevel).toBe('low');
+    expect(mktempCleanup.factors).toContain('仅限 /tmp');
+    expect(mktempCleanup.factors).not.toContain('不可逆删除');
+
+    const singleFile = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'rm -rf lane_resp.json',
+      cwd: '/Users/dev/project',
+    });
+    expect(singleFile.riskLevel).toBe('medium');
+    expect(singleFile.headline).toBe('删除工作区文件');
+    expect(singleFile.factors).not.toContain('不可逆删除');
+    expect(singleFile.reversibility).toBe('reversible_local');
+
+    const buildDir = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'rm -rf active-biz/target',
+      cwd: '/Users/dev/project',
+    });
+    expect(buildDir.riskLevel).toBe('medium');
+    expect(buildDir.headline).toBe('清理本地构建/缓存目录');
+    expect(buildDir.factors).not.toContain('不可逆删除');
+    expect(buildDir.reversibility).toBe('local_state_change');
+
+    const srcDir = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'rm -rf src/domain',
+      cwd: '/Users/dev/project',
+    });
+    expect(srcDir.riskLevel).toBe('high');
+    expect(srcDir.factors).toContain('不可逆删除');
   });
 
   it('classifies medium-risk mutations, git commits, dependency installs, and Edit tool without allowPattern', () => {

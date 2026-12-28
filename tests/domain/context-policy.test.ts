@@ -582,14 +582,27 @@ describe('Cross-Process 5-Gate Auto-Compact State Machine', () => {
     expect(gatedAfterBreak.allowed).toBe(false);
     expect(gatedAfterBreak.skipReason).toBe('circuit_broken_floor_saturated');
 
-    // Single compaction where tokensAfter >= 0.80 * threshold immediately breaks circuit
+    // Healthy high-yield compaction (33% reclaimed) stays in cooldown even if tokensAfter == 0.80 * threshold
+    const healthyHighFloor = recordAutoCompactAttempt({
+      sessionId: 's-healthy-high-floor',
+      outcome: 'succeeded',
+      currentTurnIndex: 6,
+      nowMs: TS,
+      tokensBefore: 550_000,
+      tokensAfter: 368_000, // exactly 0.80 * 460_000, reclaimed 182K (33.1%)
+      thresholdTokens: 460_000,
+    });
+    expect(healthyHighFloor.circuitState).toBe('cooldown');
+    expect(healthyHighFloor.circuitBroken).toBe(false);
+
+    // Single low-reclaim compaction (<30% reclaimed) where tokensAfter >= 0.80 * threshold immediately breaks circuit
     const immediateSaturation = recordAutoCompactAttempt({
       sessionId: 's-immediate-sat',
       outcome: 'succeeded',
       currentTurnIndex: 6,
       nowMs: TS,
-      tokensBefore: 550_000,
-      tokensAfter: 368_000, // exactly 0.80 * 460_000
+      tokensBefore: 500_000,
+      tokensAfter: 368_000, // exactly 0.80 * 460_000, reclaimed 132K (26.4% < 30%)
       thresholdTokens: 460_000,
     });
     expect(immediateSaturation.circuitState).toBe('circuit_broken');

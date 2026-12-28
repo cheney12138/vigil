@@ -1935,7 +1935,7 @@ describe('LiveDaemon · V2 Evidence-Based Stall Pipeline', () => {
     );
   });
 
-  it('shell 命令 processProbe 返回 verdict=running 时在 1x~3x SLO 内保持 executing_tool，超过 3x 才标 stalled', async () => {
+  it('shell 命令 processProbe 返回 verdict=running 时在 1x~3x 及超过 3x SLO 后仍保持 executing_tool（不误报 stalled）', async () => {
     let now = TS;
     const probeCalls: number[] = [];
     const daemon = new LiveDaemon({
@@ -1989,11 +1989,12 @@ describe('LiveDaemon · V2 Evidence-Based Stall Pipeline', () => {
     await Promise.resolve();
     expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
 
-    // 185s (>= 3x 180s SLO)：超出 3x 宽限后标 stalled
+    // 185s (>= 3x 180s SLO)：新四态模型下 verdict='running' 代表进程仍在推进，不误报 stalled
     now = TS + 186_000;
     daemon.checkStalled();
     await Promise.resolve();
-    expect(daemon.getSnapshots()[0]!.liveState).toBe('stalled');
+    expect(daemon.getSnapshots()[0]!.liveState).toBe('executing_tool');
+    expect(daemon.getSnapshots()[0]!.stalledDiagnosis).toBeUndefined();
   });
 
   it('records vigil_auto compaction beacons into autoCompactAuditStore and broadcasts snapshots', () => {

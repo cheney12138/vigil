@@ -2074,6 +2074,95 @@ struct IslandScreenSettingsTab: View {
                     store.setHygieneOverloadPeekEnabled(enabled)
                 }
             }
+
+            VigilSettingsDivider()
+
+            VigilSettingsRow(
+                title: "命令卡死提醒灵敏度",
+                description: "默认仅在确认死等输入、进程挂起或长时间零推进时提醒，多核重计算不打扰"
+            ) {
+                VigilSegmentedPicker(
+                    options: CommandStallSensitivity.allCases,
+                    selection: store.commandSloSensitivity,
+                    titleForOption: \.title,
+                    expands: false
+                ) { option in
+                    store.setCommandStallSensitivity(option)
+                }
+                .accessibilityLabel("命令卡死提醒灵敏度")
+            }
+
+            if !store.commandSloOverrides.isEmpty {
+                VigilSettingsDivider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("已免打扰命令 (\(store.commandSloOverrides.count))")
+                            .font(VigilSettingsTypography.rowTitle)
+                            .foregroundStyle(Color.white.opacity(0.88))
+
+                        Spacer(minLength: 8)
+
+                        VigilActionButton(
+                            title: "清空",
+                            tone: .neutral,
+                            compact: true
+                        ) {
+                            store.removeCommandSloOverride(clearAll: true)
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(store.commandSloOverrides) { entry in
+                            let scopeText: String = {
+                                if entry.mode == "whitelist_project" {
+                                    let projectName = URL(fileURLWithPath: entry.projectKey).lastPathComponent
+                                    return projectName.isEmpty ? "本项目" : projectName
+                                }
+                                return "24 小时"
+                            }()
+
+                            HStack(spacing: 8) {
+                                Text(entry.commandKey)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(Color.white.opacity(0.86))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+
+                                Text(scopeText)
+                                    .font(VigilSettingsTypography.captionStrong)
+                                    .foregroundStyle(PulsePalette.metaText)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule(style: .continuous).fill(Color.white.opacity(0.08)))
+                                    .fixedSize()
+
+                                Spacer(minLength: 4)
+
+                                Button {
+                                    store.removeCommandSloOverride(key: entry.key)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(PulsePalette.secondaryText)
+                                        .frame(width: 18, height: 18)
+                                        .background(Circle().fill(Color.white.opacity(0.06)))
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("移除此免打扰规则")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white.opacity(0.04))
+                            )
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
         }
 
         VigilSettingsSection("事件提示音") {
@@ -5093,8 +5182,8 @@ private struct AgentFleetSectionView: View {
 
                 Spacer(minLength: 4)
 
-                // 底部：7 态物理眼睑实时预览胶囊行
-                HStack(spacing: 3) {
+                // 底部：8 态物理眼睑实时预览胶囊行（单行不折行）
+                HStack(spacing: 2.5) {
                     ForEach(Self.previewEmotions) { emotion in
                         let isSelected = previewEmotion == emotion
                         Button {
@@ -5104,12 +5193,14 @@ private struct AgentFleetSectionView: View {
                         } label: {
                             Text(Self.previewLabel(for: emotion))
                                 .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(
                                     isSelected
                                         ? Color.black.opacity(0.92)
                                         : Color.white.opacity(0.56)
                                 )
-                                .padding(.horizontal, 5)
+                                .padding(.horizontal, 4.5)
                                 .padding(.vertical, 3)
                                 .background(
                                     Capsule(style: .continuous)
@@ -5122,7 +5213,7 @@ private struct AgentFleetSectionView: View {
                         .accessibilityLabel("预览\(Self.previewLabel(for: emotion))情绪")
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 6)
                 .padding(.bottom, 10)
             }
         }

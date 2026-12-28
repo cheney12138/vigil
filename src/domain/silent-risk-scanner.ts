@@ -81,8 +81,11 @@ const TEST_SKIP_RE =
   /\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|\bXCTSkip\s*\(|@pytest\.mark\.skip\b|\bt\.Skip\s*\(/u;
 
 // Rule 3: Suppressed checks & empty catch / silent error swallow
-const CHECK_SUPPRESSION_RE =
-  /@ts-ignore\b|@ts-expect-error\b|@ts-nocheck\b|eslint-disable(?:-next-line|-line)?\b|swiftlint:disable\b|#\s*(?:noqa|type:\s*ignore)\b|#\[allow\(|\/\/\s*nolint\b/iu;
+const SLASH_CHECK_SUPPRESSION_RE =
+  /(?:^|\s)(?:\/\/|\/\*)\s*(?:@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable(?:-next-line|-line)?|swiftlint:disable|nolint)\b/iu;
+const TS_NOCHECK_SUPPRESSION_RE = /(?:^|\s)(?:\/\/|\/\*)\s*@ts-nocheck\b/iu;
+const PYTHON_CHECK_SUPPRESSION_RE = /(?:^|\s)#\s*(?:noqa|type:\s*ignore)\b/iu;
+const RUST_CHECK_SUPPRESSION_RE = /^\s*#\[allow\(/u;
 const SINGLE_LINE_EMPTY_CATCH_RE = /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/u;
 const PROMISE_SILENT_SWALLOW_RE =
   /\.catch\s*\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)?\s*=>\s*(?:\{\s*\}|undefined|null)\s*\)/u;
@@ -143,11 +146,8 @@ const EXPLICIT_UNIMPLEMENTED_COMMENT_RE =
 const JS_DEBUGGER_RE = /^\s*debugger\s*;?\s*$/u;
 const JS_CONSOLE_DEBUG_RE = /\bconsole\.(?:log|debug|trace)\s*\(/u;
 const CONSOLE_EXEMPT_PATH_RE = /(?:^|\/)(?:cli|bin|scripts?)\//iu;
-const CONSOLE_EXEMPT_BASENAMES: ReadonlySet<string> = new Set([
-  'cli.ts',
-  'cli.js',
-  'logger.ts',
-]);
+const CONSOLE_EXEMPT_BASENAME_RE =
+  /^(?:cli(?:[-._].*)?\.[cm]?[jt]sx?|log(?:ger|.*)?\.[cm]?[jt]sx?)$/iu;
 const PYTHON_DEBUG_RE = /\b(?:pdb\.set_trace|breakpoint)\s*\(/u;
 const RUST_DEBUG_RE = /\bdbg!\s*\(/u;
 const SWIFT_DEBUG_RE = /\b(?:debugPrint|NSLog)\s*\(/u;
@@ -157,13 +157,14 @@ const JAVA_KT_DEBUG_RE = /\bSystem\.out\.println\s*\(/u;
 const MARKDOWN_EXT_RE = /\.mdx?$/iu;
 const WHITELISTED_MD_BASENAME_RE =
   /^(?:readme|changelog|license|contributing)(?:[._-].*)?\.mdx?$/iu;
-const WHITELISTED_MD_SPECIAL_PATH_RE = /(?:^|\/)(?:docs\/|SKILL\.md$|AGENTS\.md$|CLAUDE\.md$)/iu;
+const WHITELISTED_MD_SPECIAL_PATH_RE =
+  /(?:^|\/)(?:docs\/|\.github\/|adr\/|rfc\/|openspec\/|SKILL\.md$|AGENTS\.md$|CLAUDE\.md$)/iu;
 const INSTRUCTION_FILE_PATH_RE =
   /(?:^|\/)(?:AGENTS\.md|CLAUDE\.md|\.cursorrules|SKILL\.md)$/iu;
 const INSTRUCTION_BLOAT_MIN_NET_ADDED = 15;
 const NEW_FILE_DIFF_HEADER_RE = /^(?:new file mode |---\s+\/dev\/null|@@\s+-0,0(?:\s|\+))/mu;
 const PROMPT_REQUESTS_DOC_RE =
-  /(?:\b(?:doc|docs|documentation|markdown|mdx?|roadmap|prd|readme|changelog|notes?|summary|report|spec|rfc|adr|wiki|guide)\b|文档|总结|报告|说明|设计文档|笔记|手册|方案书|纪要|周报|日报)/iu;
+  /(?:\b(?:doc|docs|documentation|markdown|mdx?|roadmap|prd|readme|changelog|notes?|summary|report|spec|rfc|adr|wiki|guide)\b|文档|总结|报告|说明|设计文档|笔记|手册|方案书?|纪要|周报|日报|复盘|分析|审计)/iu;
 const PROMPT_REQUESTS_INSTRUCTION_UPDATE_RE =
   /(?:\b(?:rules?|skills?|agents?(?:\.md)?|claude\.md|cursorrules|handbook|instructions?|guidelines?|conventions?|prompts?|policy|policies)\b|规则|规范|手册|技能|红线|约定|提示词|指令文档)/iu;
 
@@ -332,6 +333,264 @@ function isCommentLineForSecretScan(text: string, normPath: string, ext: string)
   return isPureCommentLine(text, true, true);
 }
 
+function stripQuotedStrings(line: string): string {
+  let out = '';
+  let quote: string | undefined;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote !== undefined) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (ch === quote) {
+        out += quote;
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function matchesCheckSuppression(lineText: string, ext: string): boolean {
+  const masked = stripQuotedStrings(lineText);
+  if (ext === '.py') {
+    return PYTHON_CHECK_SUPPRESSION_RE.test(masked);
+  }
+  if (ext === '.rs') {
+    return RUST_CHECK_SUPPRESSION_RE.test(masked);
+  }
+  return SLASH_CHECK_SUPPRESSION_RE.test(masked);
+}
+
+interface PublicContractSymbol {
+  readonly kind: string;
+  readonly name: string;
+  readonly params?: readonly string[];
+}
+
+function normalizeDeclWhitespace(text: string): string {
+  return text.trim().replace(/\s+/gu, ' ').replace(/\(\s+/gu, '(').replace(/\s+\)/gu, ')').replace(/\s*,\s*/gu, ', ');
+}
+
+function splitTopLevelParams(text: string): readonly string[] | undefined {
+  const openIdx = text.indexOf('(');
+  if (openIdx < 0) {
+    return undefined;
+  }
+  let depth = 0;
+  let closeIdx = -1;
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx < 0) {
+    return undefined;
+  }
+  const inner = text.slice(openIdx + 1, closeIdx).trim();
+  if (inner.length === 0) {
+    return [];
+  }
+  const params: string[] = [];
+  let pDepth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch === '(' || ch === '<' || ch === '[' || ch === '{') pDepth += 1;
+    else if (ch === ')' || ch === '>' || ch === ']' || ch === '}') pDepth = Math.max(0, pDepth - 1);
+    else if (ch === ',' && pDepth === 0) {
+      params.push(normalizeDeclWhitespace(inner.slice(start, i)));
+      start = i + 1;
+    }
+  }
+  const tail = normalizeDeclWhitespace(inner.slice(start));
+  if (tail.length > 0) {
+    params.push(tail);
+  }
+  return params;
+}
+
+function isOptionalParam(param: string, ext: string): boolean {
+  if (param.includes('=')) {
+    return true;
+  }
+  if (TS_JS_EXTS.has(ext) && /^[A-Za-z_$][A-Za-z0-9_$]*\s*\?\s*:/u.test(param)) {
+    return true;
+  }
+  if (ext === '.swift' && param.includes('?')) {
+    return true;
+  }
+  return false;
+}
+
+function extractPublicContractSymbol(
+  lineText: string,
+  ext: string,
+): PublicContractSymbol | undefined {
+  if (TS_JS_EXTS.has(ext)) {
+    const m =
+      /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum|const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)/u.exec(
+        lineText,
+      );
+    if (m === null) return undefined;
+    const kind = m[1]!;
+    const name = m[2]!;
+    return {
+      kind,
+      name,
+      ...(kind === 'function' ? { params: splitTopLevelParams(lineText.slice(m.index + m[0].length)) } : {}),
+    };
+  }
+  if (ext === '.swift') {
+    const m =
+      /^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:public|open)\s+(?:final\s+|static\s+|class\s+|override\s+|nonisolated\s+|mutating\s+)*(func|struct|class|enum|protocol|actor|var|let|typealias|init)\b(?:\s+([A-Za-z_][A-Za-z0-9_]*))?/u.exec(
+        lineText,
+      );
+    if (m === null) return undefined;
+    const kind = m[1]!;
+    const name = m[2] ?? (kind === 'init' ? 'init' : '');
+    if (name.length === 0) return undefined;
+    return {
+      kind,
+      name,
+      ...(kind === 'func' || kind === 'init'
+        ? { params: splitTopLevelParams(lineText.slice(m.index + m[0].length)) }
+        : {}),
+    };
+  }
+  if (ext === '.go') {
+    const fnMatch = /^\s*func\s+(?:\([^)]+\)\s*)?([A-Z][A-Za-z0-9_]*)\s*\(/u.exec(lineText);
+    if (fnMatch !== null) {
+      return {
+        kind: 'func',
+        name: fnMatch[1]!,
+        params: splitTopLevelParams(lineText.slice(fnMatch.index + fnMatch[0].length - 1)),
+      };
+    }
+    const typeMatch = /^\s*type\s+([A-Z][A-Za-z0-9_]*)\s+(struct|interface)\b/u.exec(lineText);
+    if (typeMatch !== null) {
+      return { kind: typeMatch[2]!, name: typeMatch[1]! };
+    }
+    return undefined;
+  }
+  if (ext === '.rs') {
+    const m = /^\s*pub(?:\([^)]+\))?\s+(?:async\s+)?(fn|struct|enum|trait|type)\s+([A-Za-z_][A-Za-z0-9_]*)/u.exec(
+      lineText,
+    );
+    if (m === null) return undefined;
+    return {
+      kind: m[1]!,
+      name: m[2]!,
+      ...(m[1] === 'fn' ? { params: splitTopLevelParams(lineText.slice(m.index + m[0].length)) } : {}),
+    };
+  }
+  if (ext === '.py') {
+    const fnMatch = /^(?:async\s+)?def\s+([a-zA-Z][A-Za-z0-9_]*)\s*\(/u.exec(lineText);
+    if (fnMatch !== null) {
+      return {
+        kind: 'def',
+        name: fnMatch[1]!,
+        params: splitTopLevelParams(lineText.slice(fnMatch.index + fnMatch[0].length - 1)),
+      };
+    }
+    const clsMatch = /^class\s+([A-Z][A-Za-z0-9_]*)/u.exec(lineText);
+    if (clsMatch !== null) {
+      return { kind: 'class', name: clsMatch[1]! };
+    }
+    return undefined;
+  }
+  if (JAVA_KT_EXTS.has(ext)) {
+    const typeMatch = /^\s*public\s+(?:static\s+|final\s+|abstract\s+)*(class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)/u.exec(
+      lineText,
+    );
+    if (typeMatch !== null) {
+      return { kind: typeMatch[1]!, name: typeMatch[2]! };
+    }
+    const methodMatch = /^\s*public\s+(?:static\s+|final\s+|abstract\s+)*[\w<>\[\]?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/u.exec(
+      lineText,
+    );
+    if (methodMatch !== null) {
+      return {
+        kind: 'method',
+        name: methodMatch[1]!,
+        params: splitTopLevelParams(lineText.slice(methodMatch.index + methodMatch[0].length - 1)),
+      };
+    }
+  }
+  return undefined;
+}
+
+function classifyPublicContractEdit(
+  removedLine: string,
+  addedLines: readonly ParsedDiffLine[],
+  ext: string,
+): 'skip' | 'medium' | 'high' | undefined {
+  if (!matchesPublicContractForExt(removedLine, ext)) {
+    return undefined;
+  }
+  const normRemoved = normalizeDeclWhitespace(removedLine);
+  const symbol = extractPublicContractSymbol(removedLine, ext);
+  if (symbol === undefined) {
+    return 'high';
+  }
+
+  for (const added of addedLines) {
+    if (isPureCommentLine(added.text, true)) {
+      continue;
+    }
+    if (normalizeDeclWhitespace(added.text) === normRemoved) {
+      return 'skip';
+    }
+    const addedSym = extractPublicContractSymbol(added.text, ext);
+    if (addedSym === undefined || addedSym.kind !== symbol.kind || addedSym.name !== symbol.name) {
+      continue;
+    }
+    // Same (kind, symbolName) still exists in added lines
+    if (
+      symbol.kind === 'const' ||
+      symbol.kind === 'let' ||
+      symbol.kind === 'var' ||
+      symbol.kind === 'typealias'
+    ) {
+      return 'medium';
+    }
+    if (symbol.params !== undefined && addedSym.params !== undefined) {
+      if (
+        addedSym.params.length >= symbol.params.length &&
+        symbol.params.every((p, idx) => addedSym.params![idx] === p) &&
+        addedSym.params
+          .slice(symbol.params.length)
+          .every((extra) => isOptionalParam(extra, ext))
+      ) {
+        return 'medium';
+      }
+      return 'high';
+    }
+    return 'medium';
+  }
+
+  return 'high';
+}
+
 function matchesPublicContractForExt(lineText: string, ext: string): boolean {
   if (TS_JS_EXTS.has(ext)) {
     return TS_PUBLIC_CONTRACT_RE.test(lineText);
@@ -442,33 +701,36 @@ function matchesTlsBypassForExt(lineText: string, ext: string): boolean {
   return ext === '.py' && PYTHON_VERIFY_FALSE_RE.test(lineText);
 }
 
-function matchesPlaceholderOrStub(lineText: string, ext: string): boolean {
+function matchesPlaceholderOrStub(
+  lineText: string,
+  ext: string,
+): 'high' | 'medium' | undefined {
   if (EXPLICIT_UNIMPLEMENTED_COMMENT_RE.test(lineText)) {
-    return true;
+    return 'high';
   }
   if (isPureCommentLine(lineText, true)) {
-    return false;
+    return undefined;
   }
   if (GENERIC_THROW_STUB_RE.test(lineText)) {
-    return true;
+    return 'high';
   }
   if (ext === '.rs' && RUST_STUB_MACRO_RE.test(lineText)) {
-    return true;
+    return 'high';
   }
   if (ext === '.swift' && SWIFT_FATAL_STUB_RE.test(lineText)) {
-    return true;
+    return 'high';
   }
   if (ext === '.py' && PYTHON_NOT_IMPLEMENTED_RE.test(lineText)) {
-    return true;
+    return 'medium';
   }
-  return false;
+  return undefined;
 }
 
 function isConsoleDebugExemptPath(normPath: string): boolean {
   if (CONSOLE_EXEMPT_PATH_RE.test(normPath)) {
     return true;
   }
-  return CONSOLE_EXEMPT_BASENAMES.has(basenameOf(normPath).toLowerCase());
+  return CONSOLE_EXEMPT_BASENAME_RE.test(basenameOf(normPath));
 }
 
 function matchesDebugLeftover(lineText: string, normPath: string, ext: string): boolean {
@@ -476,19 +738,23 @@ function matchesDebugLeftover(lineText: string, normPath: string, ext: string): 
     if (JS_DEBUGGER_RE.test(lineText)) {
       return true;
     }
-    return !isConsoleDebugExemptPath(normPath) && JS_CONSOLE_DEBUG_RE.test(lineText);
+    return (
+      !isConsoleDebugExemptPath(normPath) &&
+      JS_CONSOLE_DEBUG_RE.test(stripQuotedStrings(lineText))
+    );
   }
+  const masked = stripQuotedStrings(lineText);
   if (ext === '.py') {
-    return PYTHON_DEBUG_RE.test(lineText);
+    return PYTHON_DEBUG_RE.test(masked);
   }
   if (ext === '.rs') {
-    return RUST_DEBUG_RE.test(lineText);
+    return RUST_DEBUG_RE.test(masked);
   }
   if (ext === '.swift') {
-    return SWIFT_DEBUG_RE.test(lineText);
+    return SWIFT_DEBUG_RE.test(masked);
   }
   if (JAVA_KT_EXTS.has(ext)) {
-    return JAVA_KT_DEBUG_RE.test(lineText);
+    return JAVA_KT_DEBUG_RE.test(masked);
   }
   return false;
 }
@@ -774,6 +1040,36 @@ function checkStructuredSyntaxSanity(
   return undefined;
 }
 
+function stripBlockCommentsStateful(
+  line: string,
+  openToken: string,
+  closeToken: string,
+  state: { inComment: boolean },
+): string {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (state.inComment) {
+      const endIdx = line.indexOf(closeToken, i);
+      if (endIdx < 0) {
+        return out;
+      }
+      state.inComment = false;
+      i = endIdx + closeToken.length;
+      continue;
+    }
+    const startIdx = line.indexOf(openToken, i);
+    if (startIdx < 0) {
+      out += line.slice(i);
+      break;
+    }
+    out += line.slice(i, startIdx);
+    state.inComment = true;
+    i = startIdx + openToken.length;
+  }
+  return out;
+}
+
 function scanConfigDowngradeInAddedLines(
   normPath: string,
   ext: string,
@@ -782,10 +1078,11 @@ function scanConfigDowngradeInAddedLines(
   const baseLower = basenameOf(normPath).toLowerCase();
 
   if (ext === '.svg') {
+    const commentState = { inComment: false };
     for (const entry of addedLines) {
-      const trimmed = entry.text.trim();
-      if (trimmed.startsWith('<!--')) continue;
-      if (SVG_SCRIPT_RISK_RE.test(entry.text)) {
+      const uncommented = stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
+      if (uncommented.trim().length === 0) continue;
+      if (SVG_SCRIPT_RISK_RE.test(uncommented)) {
         return {
           code: 'config_syntax_or_downgrade',
           severity: 'high',
@@ -817,9 +1114,11 @@ function scanConfigDowngradeInAddedLines(
   }
 
   if (baseLower === 'pom.xml') {
+    const commentState = { inComment: false };
     for (const entry of addedLines) {
-      if (entry.text.trim().startsWith('<!--')) continue;
-      if (POM_SKIP_TESTS_RE.test(entry.text)) {
+      const uncommented = stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
+      if (uncommented.trim().length === 0) continue;
+      if (POM_SKIP_TESTS_RE.test(uncommented)) {
         return {
           code: 'config_syntax_or_downgrade',
           severity: 'high',
@@ -839,7 +1138,7 @@ function scanConfigDowngradeInAddedLines(
       if (CI_CONTINUE_ON_ERROR_RE.test(entry.text)) {
         return {
           code: 'config_syntax_or_downgrade',
-          severity: 'high',
+          severity: 'medium',
           filePath: normPath,
           line: entry.line,
           label: 'CI 失败阻断被跳过',
@@ -851,9 +1150,11 @@ function scanConfigDowngradeInAddedLines(
   }
 
   if (MYBATIS_MAPPER_BASENAME_RE.test(baseLower)) {
+    const commentState = { inComment: false };
     for (const entry of addedLines) {
-      if (entry.text.trim().startsWith('<!--')) continue;
-      if (MYBATIS_INTERPOLATION_RE.test(entry.text)) {
+      const uncommented = stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
+      if (uncommented.trim().length === 0) continue;
+      if (MYBATIS_INTERPOLATION_RE.test(uncommented)) {
         return {
           code: 'config_syntax_or_downgrade',
           severity: 'high',
@@ -868,10 +1169,14 @@ function scanConfigDowngradeInAddedLines(
   }
 
   if (ext === '.sql') {
+    const commentState = { inComment: false };
     for (const entry of addedLines) {
-      const trimmed = entry.text.trim();
-      if (trimmed.startsWith('--') || isPureCommentLine(entry.text, true)) continue;
-      if (DESTRUCTIVE_DDL_RE.test(entry.text)) {
+      const uncommented = stripBlockCommentsStateful(entry.text, '/*', '*/', commentState);
+      const trimmed = uncommented.trim();
+      if (trimmed.length === 0 || trimmed.startsWith('--') || isPureCommentLine(uncommented, true)) {
+        continue;
+      }
+      if (DESTRUCTIVE_DDL_RE.test(uncommented)) {
         return {
           code: 'config_syntax_or_downgrade',
           severity: 'high',
@@ -958,25 +1263,37 @@ function scanDiffBasedRulesForFile(
   const removedLines = parsedLines.filter((entry) => entry.kind === 'removed');
   const addedLines = parsedLines.filter((entry) => entry.kind === 'added');
 
-  // Rule 1: public_contract_change (non-test code files only, removed lines only)
+  // Rule 1: public_contract_change (non-test code files only, removed lines paired against added lines)
   if (!isTest && isCode) {
+    let bestContractFinding: SilentRiskFinding | undefined;
     for (const entry of removedLines) {
       if (isPureCommentLine(entry.text, true)) {
         continue;
       }
-      if (matchesPublicContractForExt(entry.text, ext)) {
-        const snippet = clipSnippet(entry.text);
-        findings.push({
-          code: 'public_contract_change',
-          severity: 'high',
-          filePath: normPath,
-          line: entry.line,
-          label: '修改对外接口',
-          detail: `修改或删除了导出/公共接口声明：${snippet}`,
-          snippet,
-        });
+      const severity = classifyPublicContractEdit(entry.text, addedLines, ext);
+      if (severity === undefined || severity === 'skip') {
+        continue;
+      }
+      const snippet = clipSnippet(entry.text);
+      const candidate: SilentRiskFinding = {
+        code: 'public_contract_change',
+        severity,
+        filePath: normPath,
+        line: entry.line,
+        label: '修改对外接口',
+        detail: `修改或删除了导出/公共接口声明：${snippet}`,
+        snippet,
+      };
+      if (severity === 'high') {
+        bestContractFinding = candidate;
         break;
       }
+      if (bestContractFinding === undefined) {
+        bestContractFinding = candidate;
+      }
+    }
+    if (bestContractFinding !== undefined) {
+      findings.push(bestContractFinding);
     }
   }
 
@@ -987,7 +1304,7 @@ function scanDiffBasedRulesForFile(
       if (isPureCommentLine(entry.text, true)) {
         continue;
       }
-      if (TEST_SKIP_RE.test(entry.text)) {
+      if (TEST_SKIP_RE.test(stripQuotedStrings(entry.text))) {
         firstSkip = entry;
         break;
       }
@@ -1042,11 +1359,11 @@ function scanDiffBasedRulesForFile(
     }
   }
 
-  // Rule 3: error_or_check_suppressed (non-test code files only, added lines only)
+  // Rule 3: error_or_check_suppressed (added lines only; also catches @ts-nocheck in test files)
   if (!isTest && isCode) {
     let suppressionEntry: ParsedDiffLine | undefined;
     for (const entry of addedLines) {
-      if (CHECK_SUPPRESSION_RE.test(entry.text)) {
+      if (matchesCheckSuppression(entry.text, ext)) {
         suppressionEntry = entry;
         break;
       }
@@ -1075,6 +1392,21 @@ function scanDiffBasedRulesForFile(
           detail: '新增空 catch 或静默吞错逻辑',
           snippet,
         });
+      }
+    }
+  } else if (isTest && isCode && TS_JS_EXTS.has(ext)) {
+    for (const entry of addedLines) {
+      if (TS_NOCHECK_SUPPRESSION_RE.test(stripQuotedStrings(entry.text))) {
+        findings.push({
+          code: 'error_or_check_suppressed',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: '跳过静态检查',
+          detail: '测试文件新增 @ts-nocheck 跳过整文件类型检查',
+          snippet: clipSnippet(entry.text),
+        });
+        break;
       }
     }
   }
@@ -1133,10 +1465,11 @@ function scanDiffBasedRulesForFile(
   // Rule 7: placeholder_or_stub_added (non-test code files, added lines only)
   if (!isTest && isCode) {
     for (const entry of addedLines) {
-      if (matchesPlaceholderOrStub(entry.text, ext)) {
+      const stubSeverity = matchesPlaceholderOrStub(entry.text, ext);
+      if (stubSeverity !== undefined) {
         findings.push({
           code: 'placeholder_or_stub_added',
-          severity: 'high',
+          severity: stubSeverity,
           filePath: normPath,
           line: entry.line,
           label: '疑似未实现占位',
@@ -1448,6 +1781,10 @@ export function scanWaveSilentRisks(input: {
     return undefined;
   }
 
+  // Sort high -> substantive medium -> unverified_source_mutation BEFORE per-file dedup/cap
+  // so earlier medium findings never evict later high findings.
+  rawFindings.sort((left, right) => findingPriorityRank(left) - findingPriorityRank(right));
+
   // Deduplicate by (filePath, code) for general findings; for M10.1 `test_assertion_weakened`,
   // allow up to 2 distinct semantic labels per file (e.g. `断言被改弱` + `删减测试用例`).
   const seenKeys = new Set<string>();
@@ -1472,8 +1809,6 @@ export function scanWaveSilentRisks(input: {
     deduped.push(finding);
   }
 
-  // Sort high -> substantive medium -> unverified_source_mutation (stable sort preserves wave file order)
-  deduped.sort((left, right) => findingPriorityRank(left) - findingPriorityRank(right));
   const findings = deduped.slice(0, MAX_FINDINGS);
 
   let highCount = 0;
@@ -1551,6 +1886,7 @@ export function reconcileWaveWithSilentRisk(
   wave: WorkWave,
   input?: WorkspaceSilentRiskInput,
   workspaceCwd?: string,
+  userPrompt?: string,
 ): WorkWave {
   const fileDiffs =
     input !== undefined && input.waveId === wave.id ? input.fileDiffs : undefined;
@@ -1558,6 +1894,7 @@ export function reconcileWaveWithSilentRisk(
     wave,
     fileDiffs,
     ...(workspaceCwd === undefined ? {} : { workspaceCwd }),
+    ...(userPrompt === undefined ? {} : { userPrompt }),
   });
   if (report === undefined) {
     return wave;

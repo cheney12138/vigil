@@ -57,6 +57,9 @@ import type {
   BtwAskResponder,
   BtwEphemeralTurnDto,
   ClientFocusState,
+  CommandSloConfigSnapshot,
+  CommandSloSuppressMode,
+  CommandStallSensitivity,
   ForegroundDeferralMode,
   HarnessPlaybookId,
   HygieneSnoozeMode,
@@ -523,6 +526,24 @@ function isImmuneUserFeedback(value: unknown): value is ImmuneUserFeedback {
     value === 'false_positive' ||
     value === 'snoozed'
   );
+}
+
+const DEFAULT_COMMAND_SLO_CONFIG: CommandSloConfigSnapshot = {
+  sensitivity: 'strict_deadlock_only',
+  overrides: [],
+};
+
+function isCommandSloSuppressMode(value: unknown): value is CommandSloSuppressMode {
+  return (
+    value === 'once' ||
+    value === 'snooze_24h' ||
+    value === 'whitelist_project' ||
+    value === 'clear'
+  );
+}
+
+function isCommandStallSensitivity(value: unknown): value is CommandStallSensitivity {
+  return value === 'strict_deadlock_only' || value === 'balanced' || value === 'off';
 }
 
 function isHygieneSnoozeMode(value: unknown): value is HygieneSnoozeMode {
@@ -1481,6 +1502,18 @@ export class UnixSocketServer implements IpcServerPort {
       case 'local_hooks_mutate':
         this.handleLocalHooksMutate(state, message);
         return;
+      case 'command_slo_suppress':
+        this.handleCommandSloSuppress(state, message);
+        return;
+      case 'command_slo_config_get':
+        this.handleCommandSloConfigGet(state, message);
+        return;
+      case 'command_slo_set_sensitivity':
+        this.handleCommandSloSetSensitivity(state, message);
+        return;
+      case 'command_slo_remove_override':
+        this.handleCommandSloRemoveOverride(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -1512,6 +1545,11 @@ export class UnixSocketServer implements IpcServerPort {
     const contextPolicy = this.handlers?.getContextPolicySnapshot?.();
     const autoCompactAudit = this.handlers?.getAutoCompactAuditSnapshot?.();
     const otlpReceiver = this.handlers?.getOtlpReceiverStatus?.();
+    const rawCommandSloConfig = this.handlers?.onCommandSloConfigGet?.();
+    const commandSloConfig =
+      rawCommandSloConfig !== undefined && !(rawCommandSloConfig instanceof Promise)
+        ? rawCommandSloConfig
+        : undefined;
     this.write(state, {
       type: 'snapshot',
       sessions,
@@ -1533,6 +1571,7 @@ export class UnixSocketServer implements IpcServerPort {
       ...(contextPolicy === undefined ? {} : { contextPolicy }),
       ...(autoCompactAudit === undefined ? {} : { autoCompactAudit }),
       ...(otlpReceiver === undefined ? {} : { otlpReceiver }),
+      ...(commandSloConfig === undefined ? {} : { commandSloConfig }),
       ts: Date.now(),
     });
     if (assetCandidates !== undefined || this.handlers?.getAssetWorkbenchSnapshot !== undefined) {
@@ -7239,6 +7278,242 @@ export class UnixSocketServer implements IpcServerPort {
           ok: false,
           detail: msg,
           message: msg,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleCommandSloSuppress(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'command_slo_suppress' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const commandKey = nonEmptyString(raw.commandKey);
+    const sessionId = nonEmptyString(raw.sessionId);
+    const projectCwd = nonEmptyString(raw.projectCwd);
+    const rawMode = raw.mode;
+
+    const replyError = (error: string): void => {
+      this.write(state, {
+        type: 'command_slo_config_snapshot',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        config: DEFAULT_COMMAND_SLO_CONFIG,
+        error,
+        ts: Date.now(),
+      });
+    };
+
+    if (commandKey === undefined || !isCommandSloSuppressMode(rawMode)) {
+      replyError(
+        'command_slo_suppress 缺少有效的 commandKey 或 mode（once | snooze_24h | whitelist_project | clear）',
+      );
+      return;
+    }
+
+    let durationMs: number | undefined;
+    if (raw.durationMs !== undefined) {
+      if (
+        typeof raw.durationMs !== 'number' ||
+        !Number.isFinite(raw.durationMs) ||
+        raw.durationMs <= 0
+      ) {
+        replyError('command_slo_suppress 的 durationMs 必须为正有限数字');
+        return;
+      }
+      durationMs = Math.trunc(raw.durationMs);
+    }
+
+    const handler = this.handlers?.onCommandSloSuppress;
+    if (handler === undefined) {
+      replyError('command_slo_suppress 处理器未注册');
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          ...(sessionId === undefined ? {} : { sessionId }),
+          commandKey,
+          ...(projectCwd === undefined ? {} : { projectCwd }),
+          mode: rawMode,
+          ...(durationMs === undefined ? {} : { durationMs }),
+        }),
+      )
+      .then((res) => {
+        const ts = Date.now();
+        this.emitToRequesterAndSubscribers(state, {
+          type: 'command_slo_config_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: res.ok,
+          config: res.config,
+          ...(res.error === undefined ? {} : { error: res.error }),
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        replyError(error instanceof Error ? error.message : String(error));
+      });
+  }
+
+  private handleCommandSloConfigGet(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'command_slo_config_get' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const handler = this.handlers?.onCommandSloConfigGet;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'command_slo_config_snapshot',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        config: DEFAULT_COMMAND_SLO_CONFIG,
+        error: 'command_slo_config_get 处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((config) => {
+        this.write(state, {
+          type: 'command_slo_config_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: true,
+          config,
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'command_slo_config_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          config: DEFAULT_COMMAND_SLO_CONFIG,
+          error: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleCommandSloSetSensitivity(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'command_slo_set_sensitivity' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const rawSensitivity = raw.sensitivity;
+    if (!isCommandStallSensitivity(rawSensitivity)) {
+      this.write(state, {
+        type: 'command_slo_config_snapshot',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        config: DEFAULT_COMMAND_SLO_CONFIG,
+        error:
+          'command_slo_set_sensitivity 参数 sensitivity 非法（仅支持 strict_deadlock_only | balanced | off）',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onCommandSloSetSensitivity;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'command_slo_config_snapshot',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        config: DEFAULT_COMMAND_SLO_CONFIG,
+        error: 'command_slo_set_sensitivity 处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(rawSensitivity))
+      .then((res) => {
+        this.emitToRequesterAndSubscribers(state, {
+          type: 'command_slo_config_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: res.ok,
+          config: res.config,
+          ...(res.error === undefined ? {} : { error: res.error }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'command_slo_config_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          config: DEFAULT_COMMAND_SLO_CONFIG,
+          error: error instanceof Error ? error.message : String(error),
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleCommandSloRemoveOverride(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'command_slo_remove_override' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    const requestId = nonEmptyString(raw.requestId);
+    const key = nonEmptyString(raw.key);
+    const clearAll = raw.clearAll === true;
+    const handler = this.handlers?.onCommandSloRemoveOverride;
+
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'command_slo_config_snapshot',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        config: DEFAULT_COMMAND_SLO_CONFIG,
+        error: 'command_slo_remove_override 处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    if (!clearAll && key === undefined) {
+      this.write(state, {
+        type: 'command_slo_config_snapshot',
+        ...(requestId === undefined ? {} : { requestId }),
+        ok: false,
+        config: DEFAULT_COMMAND_SLO_CONFIG,
+        error: 'command_slo_remove_override 缺少 key 或 clearAll: true',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() =>
+        handler({
+          ...(key === undefined ? {} : { key }),
+          ...(clearAll ? { clearAll: true } : {}),
+        }),
+      )
+      .then((res) => {
+        this.emitToRequesterAndSubscribers(state, {
+          type: 'command_slo_config_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: res.ok,
+          config: res.config,
+          ...(res.error === undefined ? {} : { error: res.error }),
+          ts: Date.now(),
+        });
+      })
+      .catch((error: unknown) => {
+        this.write(state, {
+          type: 'command_slo_config_snapshot',
+          ...(requestId === undefined ? {} : { requestId }),
+          ok: false,
+          config: DEFAULT_COMMAND_SLO_CONFIG,
+          error: error instanceof Error ? error.message : String(error),
           ts: Date.now(),
         });
       });

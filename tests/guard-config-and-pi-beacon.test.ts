@@ -15,8 +15,10 @@ import {
   defaultGuardConfigPath,
   isDangerousCommand,
   isDangerousCommandGuardEnabledSync,
+  isSafeRecursiveRmCommand,
   isSafeTempCleanupCommand,
   setDangerousCommandGuardEnabledSync,
+  shouldPromptDangerousCommand,
 } from '../src/app/guard-config.js';
 import { handleAgyPreToolUse } from '../src/app/agy-hook.js';
 import { isPiBeaconInstalled } from '../src/app/daemon/source-registry.js';
@@ -47,6 +49,7 @@ import agentPulseBeacon, {
   isPreventInteractiveHangEnabledSync as isPiPreventInteractiveHangEnabledSync,
   isPreventRepeatLargeReadEnabledSync as isPiPreventRepeatLargeReadEnabledSync,
   isRuntimeGuardrailHintsEnabledSync as isPiRuntimeGuardrailHintsEnabledSync,
+  isSafeRecursiveRmCommand as isPiSafeRecursiveRmCommand,
   isSafeTempCleanupCommand as isPiSafeTempCleanupCommand,
   isSecretGuardEnabledSync as isPiSecretGuardEnabledSync,
   readPiImmuneRuleModesSync,
@@ -1058,7 +1061,7 @@ process.stdout.write('RESOLVED:' + String(hint));`,
       "bash -s arg1 <<'EOF'\nrm -rf /var/tmp/x\nEOF",
       "node <<'EOF'\nrequire('child_process').execSync('rm -rf /var/tmp/x')\nEOF",
       'echo "$(rm -rf /var/tmp/x)"',
-      'rm -rf node_modules/@types/minimatch',
+      'rm -rf ./src',
     ];
 
     for (const cmd of dangerousCommands) {
@@ -1072,6 +1075,19 @@ process.stdout.write('RESOLVED:' + String(hint));`,
         `evaluatePiCommandGuards: ${cmd}`,
       ).toBe('deny-rm-rf');
     }
+
+    // node_modules 子目录已由内置安全构建缓存规则豁免，但自定义 commandGuards 正则仍命中
+    const cacheCmd = 'rm -rf node_modules/@types/minimatch';
+    expect(isDangerousCommand(cacheCmd), `isDangerousCommand: ${cacheCmd}`).toBe(true);
+    expect(shouldPromptDangerousCommand(cacheCmd), `shouldPromptDangerousCommand: ${cacheCmd}`).toBe(false);
+    expect(isDangerousBashCommand(cacheCmd), `isDangerousBashCommand: ${cacheCmd}`).toBe(false);
+    expect(evaluateCommandGuards(cacheCmd, policy)?.rule.id, `evaluateCommandGuards: ${cacheCmd}`).toBe(
+      'deny-rm-rf',
+    );
+    expect(
+      evaluatePiCommandGuards(cacheCmd, policy.commandGuards)?.rule.id,
+      `evaluatePiCommandGuards: ${cacheCmd}`,
+    ).toBe('deny-rm-rf');
   });
 });
 
@@ -1973,5 +1989,141 @@ describe('Pi beacon — Phase 1 + Phase 2 权威护栏同步', () => {
         activePeerMutatedFiles: ['src/a.ts'],
       }).decision,
     ).toBe('deny');
+  });
+});
+
+// ============================================================================
+// 8. 递归 rm 守卫：app (guard-config) 与 Pi beacon 100% 行为一致性
+// ============================================================================
+
+describe('递归 rm 守卫 — guard-config 与 Pi beacon 一致性校验', () => {
+  const repoCwd = '/Users/alice/work/repo';
+
+  const safeCommands: Array<{ readonly cmd: string; readonly tempOnly: boolean }> = [
+    {
+      cmd: "cd /Users/alice/work/repo && T=$(mktemp -d)/tok.txt && python3 script.py --out \"$T\" >/dev/null 2>&1; python3 - \"$T\" <<'EOF'\nprint(1)\nEOF\nrm -rf \"$(dirname \"$T\")\"",
+      tempOnly: true,
+    },
+    {
+      cmd: 'T=$(mktemp -d)/tok.txt; TOK=$(cat "$T"); mtcurl "http://x?token=$TOK" 2>mtcurl.err; rm -rf "$(dirname "$T")"; python3 -c "import json; print(1)"',
+      tempOnly: true,
+    },
+    {
+      cmd: 'D=$(mktemp -d); trap \'rm -rf "$D"\' EXIT; echo ok > "$D/a"',
+      tempOnly: true,
+    },
+    { cmd: 'rm -rf "${TMPDIR:-/tmp}/foo"', tempOnly: true },
+    { cmd: 'rm -rf /var/tmp/foo', tempOnly: true },
+    { cmd: 'rm -rf /var/folders/aa/bb/T/tmp.123', tempOnly: true },
+    { cmd: 'rm -rf ./dist', tempOnly: false },
+    { cmd: 'rm -rf active-biz/target', tempOnly: false },
+    { cmd: 'rm -rf macos/.build', tempOnly: false },
+    { cmd: 'rm -rf lane_resp.json', tempOnly: false },
+    { cmd: 'rm -rf src/Foo.java', tempOnly: false },
+  ];
+
+  const mustBlockCommands = [
+    'rm -rf /',
+    'rm -rf /*',
+    'rm -rf /tmp',
+    'rm -rf /tmp/*',
+    'rm -rf /tmp/../etc',
+    'rm -rf "$(dirname "$(mktemp -d)")"',
+    'rm -rf ~',
+    'rm -rf $HOME',
+    'rm -rf ~/.ssh',
+    'rm -rf .',
+    'rm -rf *',
+    'rm -rf ..',
+    'rm -rf .git',
+    'rm -rf ./src',
+    'rm -rf /Users/alice/work/other',
+    'rm -rf "$UNSET/"',
+    'rm -f -r /',
+    'rm -rf .env',
+    'rm -rf data.sqlite',
+    'rm -rf Vigil.app',
+    'cd / && rm -rf dist',
+  ];
+
+  it('安全临时清理 / 构建缓存 / 工作区单文件在 app 与 Pi beacon 双端一致放行', () => {
+    for (const { cmd, tempOnly } of safeCommands) {
+      expect(isPiSafeTempCleanupCommand(cmd), `tempOnly parity: ${cmd}`).toBe(
+        isSafeTempCleanupCommand(cmd),
+      );
+      expect(isSafeTempCleanupCommand(cmd), `app tempOnly: ${cmd}`).toBe(tempOnly);
+
+      expect(isPiSafeRecursiveRmCommand(cmd, repoCwd), `safeRm parity: ${cmd}`).toBe(
+        isSafeRecursiveRmCommand(cmd, repoCwd),
+      );
+      expect(isSafeRecursiveRmCommand(cmd, repoCwd), `app safeRm: ${cmd}`).toBe(true);
+
+      expect(isDangerousBashCommand(cmd, repoCwd), `prompt parity: ${cmd}`).toBe(
+        shouldPromptDangerousCommand(cmd, repoCwd),
+      );
+      expect(shouldPromptDangerousCommand(cmd, repoCwd), `app prompt: ${cmd}`).toBe(false);
+    }
+  });
+
+  it('全部高危必拦用例在 app 与 Pi beacon 双端一致拦截', () => {
+    for (const cmd of mustBlockCommands) {
+      expect(isPiSafeTempCleanupCommand(cmd), `tempOnly parity: ${cmd}`).toBe(
+        isSafeTempCleanupCommand(cmd),
+      );
+      expect(isSafeTempCleanupCommand(cmd), `app tempOnly: ${cmd}`).toBe(false);
+
+      expect(isPiSafeRecursiveRmCommand(cmd, repoCwd), `safeRm parity: ${cmd}`).toBe(
+        isSafeRecursiveRmCommand(cmd, repoCwd),
+      );
+      expect(isSafeRecursiveRmCommand(cmd, repoCwd), `app safeRm: ${cmd}`).toBe(false);
+
+      expect(isDangerousBashCommand(cmd, repoCwd), `prompt parity: ${cmd}`).toBe(
+        shouldPromptDangerousCommand(cmd, repoCwd),
+      );
+      expect(shouldPromptDangerousCommand(cmd, repoCwd), `app prompt: ${cmd}`).toBe(true);
+    }
+  });
+
+  it('git restore --staged --worktree 在双端一致拦截，纯 --staged 一致放行', () => {
+    const cases = [
+      { cmd: 'git restore --staged --worktree src/foo.ts', expected: true },
+      { cmd: 'git restore -SW src/foo.ts', expected: true },
+      { cmd: 'rm -rf /tmp/foo && git restore --staged --worktree src/foo.ts', expected: true },
+      { cmd: 'git restore --staged src/foo.ts', expected: false },
+      { cmd: 'git restore -S src/foo.ts', expected: false },
+    ];
+    for (const { cmd, expected } of cases) {
+      expect(isDangerousBashCommand(cmd, repoCwd), `pi: ${cmd}`).toBe(expected);
+      expect(shouldPromptDangerousCommand(cmd, repoCwd), `app: ${cmd}`).toBe(expected);
+    }
+  });
+
+  it('当工作区自身位于 macOS $TMPDIR 下时，双端仍严拦工作区根与源码目录的相对/绝对删除', () => {
+    const tmpWorkspace = '/var/folders/db/abc/T/vigil-guard-123';
+    const blocked = [
+      'rm -rf ./src',
+      'rm -rf /var/folders/db/abc/T/vigil-guard-123',
+      'rm -rf /var/folders/db/abc/T/vigil-guard-123/src',
+      'cd src && rm -rf components',
+    ];
+    for (const cmd of blocked) {
+      expect(isSafeRecursiveRmCommand(cmd, tmpWorkspace), `app safeRm: ${cmd}`).toBe(false);
+      expect(isPiSafeRecursiveRmCommand(cmd, tmpWorkspace), `pi safeRm: ${cmd}`).toBe(false);
+      expect(shouldPromptDangerousCommand(cmd, tmpWorkspace), `app prompt: ${cmd}`).toBe(true);
+      expect(isDangerousBashCommand(cmd, tmpWorkspace), `pi prompt: ${cmd}`).toBe(true);
+    }
+
+    const allowed = [
+      'rm -rf ./dist',
+      'rm -rf /var/folders/db/abc/T/vigil-guard-123/dist',
+      'cd /tmp && rm -rf scratch-dir',
+      'rm -rf /var/folders/db/abc/T/other-temp-dir',
+    ];
+    for (const cmd of allowed) {
+      expect(isSafeRecursiveRmCommand(cmd, tmpWorkspace), `app safeRm: ${cmd}`).toBe(true);
+      expect(isPiSafeRecursiveRmCommand(cmd, tmpWorkspace), `pi safeRm: ${cmd}`).toBe(true);
+      expect(shouldPromptDangerousCommand(cmd, tmpWorkspace), `app prompt: ${cmd}`).toBe(false);
+      expect(isDangerousBashCommand(cmd, tmpWorkspace), `pi prompt: ${cmd}`).toBe(false);
+    }
   });
 });

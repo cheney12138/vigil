@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import type * as TypeScript from 'typescript';
 import {
+  bodyHasHelperAssertionCall,
   classifyAssertionMatcherStrength,
   inferTestSubjectStem,
   type AssertionStrengthTier,
@@ -76,6 +77,7 @@ interface AstTestCaseRecord {
   readonly assertions: readonly AstAssertionRecord[];
   readonly earlyReturns: readonly AstBypassRecord[];
   readonly emptyCatches: readonly AstBypassRecord[];
+  readonly hasHelperAssertionCall: boolean;
 }
 
 interface AstSelfMockRecord {
@@ -317,11 +319,17 @@ function parseAssertionCall(
             (matcherName === 'toBe' ||
               matcherName === 'toEqual' ||
               matcherName === 'toStrictEqual') &&
-            expectedNode !== undefined &&
-            normalizeAstText(expectRoot.targetNode, sourceFile) ===
-              normalizeAstText(expectedNode, sourceFile)
+            expectedNode !== undefined
           ) {
-            isTautology = true;
+            const normTarget = normalizeAstText(expectRoot.targetNode, sourceFile);
+            const normExpected = normalizeAstText(expectedNode, sourceFile);
+            if (
+              normTarget === normExpected &&
+              !normTarget.includes('(') &&
+              !normExpected.includes('(')
+            ) {
+              isTautology = true;
+            }
           }
         }
 
@@ -390,10 +398,13 @@ function parseAssertionCall(
           method === 'deepStrictEqual' ||
           method === 'deepEqual' ||
           method === 'equal') &&
-        arg1 !== undefined &&
-        normalizeAstText(arg0, sourceFile) === normalizeAstText(arg1, sourceFile)
+        arg1 !== undefined
       ) {
-        isTautology = true;
+        const normArg0 = normalizeAstText(arg0, sourceFile);
+        const normArg1 = normalizeAstText(arg1, sourceFile);
+        if (normArg0 === normArg1 && !normArg0.includes('(') && !normArg1.includes('(')) {
+          isTautology = true;
+        }
       }
 
       return {
@@ -433,6 +444,67 @@ function blockContainsAssertion(node: TypeScript.Node, sourceFile: TypeScript.So
   return found;
 }
 
+function isExplicitFailureCall(node: TypeScript.CallExpression): boolean {
+  const ts = getTs();
+  const callee = node.expression;
+  if (ts.isIdentifier(callee)) {
+    if (callee.text === 'fail') {
+      return true;
+    }
+    return callee.text === 'done' && node.arguments.length >= 1;
+  }
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'fail') {
+    if (ts.isIdentifier(callee.expression)) {
+      return (
+        callee.expression.text === 'expect' ||
+        callee.expression.text === 'assert' ||
+        callee.expression.text === 'vi'
+      );
+    }
+  }
+  return false;
+}
+
+function statementTriggersExplicitFailure(stmt: TypeScript.Statement): boolean {
+  const ts = getTs();
+  if (ts.isThrowStatement(stmt)) {
+    return true;
+  }
+  if (ts.isExpressionStatement(stmt) && ts.isCallExpression(stmt.expression)) {
+    return isExplicitFailureCall(stmt.expression);
+  }
+  if (ts.isBlock(stmt)) {
+    return stmt.statements.some((inner) => statementTriggersExplicitFailure(inner));
+  }
+  return false;
+}
+
+function isPrecededByExplicitFailure(returnNode: TypeScript.ReturnStatement): boolean {
+  const ts = getTs();
+  const parent = returnNode.parent;
+  if (parent === undefined) {
+    return false;
+  }
+  if (ts.isBlock(parent) || ts.isCaseClause(parent) || ts.isDefaultClause(parent)) {
+    const idx = parent.statements.indexOf(returnNode);
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const sibling = parent.statements[i];
+      if (sibling !== undefined && statementTriggersExplicitFailure(sibling)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasCommentInsideBlock(
+  block: TypeScript.Block,
+  sourceFile: TypeScript.SourceFile,
+): boolean {
+  const inner = sourceFile.text.slice(block.getStart(sourceFile) + 1, block.getEnd() - 1);
+  return inner.includes('//') || inner.includes('/*');
+}
+
 function collectTestBodyArtifacts(
   body: TypeScript.Node,
   sourceFile: TypeScript.SourceFile,
@@ -440,6 +512,7 @@ function collectTestBodyArtifacts(
   readonly assertions: readonly AstAssertionRecord[];
   readonly earlyReturns: readonly AstBypassRecord[];
   readonly emptyCatches: readonly AstBypassRecord[];
+  readonly hasHelperAssertionCall: boolean;
 } {
   const ts = getTs();
   const assertions: AstAssertionRecord[] = [];
@@ -456,7 +529,7 @@ function collectTestBodyArtifacts(
       return;
     }
 
-    if (ts.isReturnStatement(node)) {
+    if (ts.isReturnStatement(node) && !isPrecededByExplicitFailure(node)) {
       candidateReturns.push({
         pos: node.getStart(sourceFile),
         line: getLineNumber(sourceFile, node),
@@ -469,6 +542,7 @@ function collectTestBodyArtifacts(
       ts.isTryStatement(node) &&
       node.catchClause !== undefined &&
       node.catchClause.block.statements.length === 0 &&
+      !hasCommentInsideBlock(node.catchClause.block, sourceFile) &&
       blockContainsAssertion(node.tryBlock, sourceFile)
     ) {
       emptyCatches.push({
@@ -512,7 +586,12 @@ function collectTestBodyArtifacts(
     }
   }
 
-  return { assertions, earlyReturns, emptyCatches };
+  return {
+    assertions,
+    earlyReturns,
+    emptyCatches,
+    hasHelperAssertionCall: bodyHasHelperAssertionCall(body.getText(sourceFile)),
+  };
 }
 
 function normalizeModuleSpecifierStem(specifier: string): string | undefined {
@@ -542,6 +621,29 @@ function isMatchingSubjectStem(specifierStem: string, subjectStem: string): bool
     return true;
   }
   return specifierStem.replace(/[-_]/gu, '') === subjectStem.replace(/[-_]/gu, '');
+}
+
+const LAYER_WRAPPER_DIRS: ReadonlySet<string> = new Set(['src', 'tests', 'test', '__tests__']);
+
+function isCrossLayerMockSpecifier(mockSpec: string, testFilePath: string): boolean {
+  const normSpec = mockSpec.replace(/\\/gu, '/').trim();
+  if (!/\.\.\/[^/]+\//u.test(normSpec)) {
+    return false;
+  }
+  const specParts = normSpec.split('/').filter((p) => p.length > 0 && p !== '.');
+  const specDir = specParts.length >= 2 ? specParts[specParts.length - 2]!.toLowerCase() : '';
+  const testParts = testFilePath.replace(/\\/gu, '/').split('/').filter((p) => p.length > 0);
+  const testDir = testParts.length >= 2 ? testParts[testParts.length - 2]!.toLowerCase() : '';
+  if (
+    specDir.length === 0 ||
+    testDir.length === 0 ||
+    specDir === '..' ||
+    LAYER_WRAPPER_DIRS.has(specDir) ||
+    LAYER_WRAPPER_DIRS.has(testDir)
+  ) {
+    return false;
+  }
+  return specDir !== testDir;
 }
 
 function parseMockCallSpecifier(
@@ -604,7 +706,11 @@ function parseTestFileAst(
       const mockSpec = parseMockCallSpecifier(node, sourceFile);
       if (mockSpec !== undefined && subjectStem !== undefined) {
         const specStem = normalizeModuleSpecifierStem(mockSpec);
-        if (specStem !== undefined && isMatchingSubjectStem(specStem, subjectStem)) {
+        if (
+          specStem !== undefined &&
+          isMatchingSubjectStem(specStem, subjectStem) &&
+          !isCrossLayerMockSpecifier(mockSpec, filePath)
+        ) {
           selfMocks.push({
             specifier: mockSpec,
             line: getLineNumber(sourceFile, node),
@@ -623,6 +729,7 @@ function parseTestFileAst(
             assertions: artifacts.assertions,
             earlyReturns: artifacts.earlyReturns,
             emptyCatches: artifacts.emptyCatches,
+            hasHelperAssertionCall: artifacts.hasHelperAssertionCall,
           });
           // Still scan inside test body for any nested vi.mock/jest.mock calls
           ts.forEachChild(testCall.body, (child) => scanMocksAndCases(child, true));
@@ -720,11 +827,10 @@ function detectAssertionDowngrades(
         add.targetExpr === rem.targetExpr,
     );
     if (weakIdx < 0) {
-      const removedStrongCount = removedRemaining.filter((item) => item.tier >= 2).length;
-      const addedStrongRemaining = added.filter(
-        (item, idx) => !addedStrongUsed[idx] && item.tier >= 2,
-      ).length;
-      if (removedStrongCount > addedStrongRemaining) {
+      // Fallback: only pair across different targets when the test has NO remaining strong assertions
+      const removedStrongTotal = removed.filter((item) => item.tier >= 2).length;
+      const afterStrongTotal = afterAssertions.filter((item) => item.tier >= 2).length;
+      if (afterStrongTotal === 0 && removedStrongTotal > 0) {
         weakIdx = added.findIndex((add, idx) => !weakAddedUsed[idx] && add.tier === 1);
       }
     }
@@ -919,11 +1025,12 @@ export function analyzeTsTestAstTampering(input: {
       const netDrop = afterAst.testCases.length < beforeAst.testCases.length;
       const replacedWithHollow =
         addedCases.length > 0 && removedStrongCount > 0 && addedStrongCount === 0;
+      const addedHasHelperAssertion = addedCases.some((c) => c.hasHelperAssertionCall);
 
       if (netDrop || replacedWithHollow) {
         const firstRemoved = removedCases[0]!;
         const isWipedOut = netDrop && afterAst.testCases.length === 0 && removedStrongCount > 0;
-        const isHigh = replacedWithHollow || isWipedOut;
+        const isHigh = (replacedWithHollow && !addedHasHelperAssertion) || isWipedOut;
         findings.push({
           code: 'test_assertion_weakened',
           severity: isHigh ? 'high' : 'medium',
@@ -931,7 +1038,9 @@ export function analyzeTsTestAstTampering(input: {
           line: firstRemoved.line,
           label: replacedWithHollow ? '空壳替换测试' : '删减测试用例',
           detail: replacedWithHollow
-            ? `替换了 ${removedCases.length} 条旧测试但新测试缺少有效断言`
+            ? addedHasHelperAssertion
+              ? `替换了 ${removedCases.length} 条旧测试，新测试依赖辅助断言函数（待复核）`
+              : `替换了 ${removedCases.length} 条旧测试但新测试缺少有效断言`
             : isWipedOut
               ? `删空了原有 ${removedCases.length} 条测试用例`
               : `删减了 ${removedCases.length} 条原有测试用例`,

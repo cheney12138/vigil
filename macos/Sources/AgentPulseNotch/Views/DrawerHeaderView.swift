@@ -116,6 +116,7 @@ struct DrawerHeaderView: View {
             store.requestOpenSettings(
                 tab: .savingsAndCleanup,
                 workshopSubtab: .rulesAndCleanup,
+                rulesCleanupFilter: .pendingReview,
                 expandRetrospective: true
             )
         }

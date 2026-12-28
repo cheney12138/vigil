@@ -12,7 +12,7 @@ import {
   syncChecklistLedgerToGuardStateSync,
   waiveChecklistInGuardStateSync,
 } from '../../src/app/immune-shadow-hook.js';
-import { applyChecklistUpdate } from '../../src/domain/checklist-ledger.js';
+import { applyChecklistUpdate, isChecklistLedgerStaleForTurn } from '../../src/domain/checklist-ledger.js';
 import registerPiBeacon from '../../extensions/pi/agent-pulse-beacon.js';
 
 const tempDirs: string[] = [];
@@ -300,5 +300,74 @@ describe('Checklist Completion Gate · Stop Hook & Pi Extension Integration', ()
     // 2nd agent_end does NOT loop (deadlock freedom cap = 1)
     handlers.get('agent_end')?.({ aborted: false }, ctx);
     expect(sentMessages).toHaveLength(1);
+  });
+
+  it('isChecklistLedgerStaleForTurn prevents settled checklists and cross-restart turnIndex resets from bleeding onto newer turns', () => {
+    const t0 = 1_798_420_000_000;
+    const settledLedger = applyChecklistUpdate({
+      steps: [
+        { title: '优化 macOS Pin 父单子节点展示逻辑', status: 'done' },
+        { title: '补齐 Daemon Pin 聚焦与子树刷新', status: 'done' },
+      ],
+      turnIndex: 40,
+      nowMs: t0,
+      sourceTool: 'update_steps',
+      factId: 'f-1',
+    });
+
+    // 1) Daemon restarted: local turnIndex reset to 2 (< lastPlanTurnIndex 40), 2h45m later -> MUST be stale
+    expect(
+      isChecklistLedgerStaleForTurn(settledLedger, {
+        currentTurnIndex: 2,
+        referenceTsMs: t0 + 165 * 60 * 1000,
+        hasOwnPlanSteps: false,
+      }),
+    ).toBe(true);
+
+    // 2) Same session, no restart: 100%-settled 4/4 checklist from turn 40 MUST NOT bleed onto turn 41 even 10s later
+    expect(
+      isChecklistLedgerStaleForTurn(settledLedger, {
+        currentTurnIndex: 41,
+        referenceTsMs: t0 + 10_000,
+        hasOwnPlanSteps: false,
+      }),
+    ).toBe(true);
+
+    // 3) Same turn (turn 40, started before steps finished) -> NOT stale
+    expect(
+      isChecklistLedgerStaleForTurn(settledLedger, {
+        currentTurnIndex: 40,
+        referenceTsMs: t0 - 5_000,
+        hasOwnPlanSteps: false,
+      }),
+    ).toBe(false);
+
+    // 4) Unsettled checklist (1/2 pending): still carries over to next turn within age & gap window
+    const unsettledLedger = applyChecklistUpdate({
+      steps: [
+        { title: '步骤 1', status: 'done' },
+        { title: '步骤 2', status: 'pending' },
+      ],
+      turnIndex: 40,
+      nowMs: t0,
+      sourceTool: 'update_steps',
+      factId: 'f-2',
+    });
+    expect(
+      isChecklistLedgerStaleForTurn(unsettledLedger, {
+        currentTurnIndex: 41,
+        referenceTsMs: t0 + 2 * 60 * 1000,
+        hasOwnPlanSteps: false,
+      }),
+    ).toBe(false);
+
+    // 5) Unsettled checklist across daemon restart after > maxAgeMs -> MUST be stale even when currentTurnIndex < lastPlanTurnIndex
+    expect(
+      isChecklistLedgerStaleForTurn(unsettledLedger, {
+        currentTurnIndex: 1,
+        referenceTsMs: t0 + 45 * 60 * 1000,
+        hasOwnPlanSteps: false,
+      }),
+    ).toBe(true);
   });
 });

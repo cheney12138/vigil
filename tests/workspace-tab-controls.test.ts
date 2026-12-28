@@ -27,6 +27,7 @@ import type {
 } from '../src/domain/types.js';
 import type {
   BeaconEvent,
+  ExternalTaskResolverPort,
   IpcServerHandlers,
   IpcServerMessage,
   IpcServerPort,
@@ -191,6 +192,7 @@ function createDaemonHarness(
     readonly runtimeStateFilePath?: string;
     readonly evictIdleAfterMs?: number;
     readonly maxInactiveRecords?: number;
+    readonly externalTaskResolvers?: readonly ExternalTaskResolverPort[];
   },
 ) {
   const ingestion = new MockIngestion();
@@ -212,6 +214,9 @@ function createDaemonHarness(
       : {}),
     ...(options?.maxInactiveRecords !== undefined
       ? { maxInactiveRecords: options.maxInactiveRecords }
+      : {}),
+    ...(options?.externalTaskResolvers !== undefined
+      ? { externalTaskResolvers: options.externalTaskResolvers }
       : {}),
     now: () => currentNow,
   });
@@ -1062,5 +1067,102 @@ describe('workspace tab controls', () => {
     harness2.daemon.checkStalled();
     harness2.daemon.checkStalled();
     expect(harness2.daemon.getSnapshots().some((s) => s.sessionId === 'sess-pin-cwd')).toBe(false);
+  });
+
+  it('pinning a top-level external parent workspace immediately focuses it and refreshes child issueTree even while idle', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'vigil-pin-tree-refresh-'));
+    tempDirs.push(tmpDir);
+    const stateFilePath = path.join(tmpDir, 'runtime-sessions.json');
+    let resolveCalls = 0;
+
+    const fakeResolver: ExternalTaskResolverPort = {
+      provider: 'multica',
+      providerLabel: 'Multica',
+      canResolve: () => true,
+      async resolveTaskContext() {
+        resolveCalls += 1;
+        const issueTree =
+          resolveCalls === 1
+            ? [
+                { id: 'root-2149', identifier: 'TRA-2149', title: '父需求', status: 'in_progress', depth: 0, ownership: 'others' as const },
+                { id: 'sub-2150', identifier: 'TRA-2150', title: '研发子单', status: 'in_progress', parentIssueId: 'root-2149', depth: 1, ownership: 'others' as const },
+              ]
+            : [
+                { id: 'root-2149', identifier: 'TRA-2149', title: '父需求', status: 'in_progress', depth: 0, ownership: 'others' as const },
+                { id: 'sub-2150', identifier: 'TRA-2150', title: '研发子单', status: 'in_progress', parentIssueId: 'root-2149', depth: 1, ownership: 'others' as const },
+                { id: 'sub-2153', identifier: 'TRA-2153', title: '前端子单', status: 'todo', parentIssueId: 'root-2149', depth: 1, ownership: 'others' as const },
+              ];
+        return {
+          provider: 'multica',
+          providerLabel: 'Multica',
+          issueId: 'root-2149',
+          identifier: 'TRA-2149',
+          title: '父需求',
+          rootIssueId: 'root-2149',
+          rootIdentifier: 'TRA-2149',
+          rootTitle: '父需求',
+          ownership: 'others' as const,
+          issueTree,
+        };
+      },
+    };
+
+    const harness = createDaemonHarness(BASE_TS, {
+      runtimeStateFilePath: stateFilePath,
+      externalTaskResolvers: [fakeResolver],
+    });
+    daemons.push(harness.daemon);
+    await harness.daemon.start();
+
+    harness.seedSession({
+      sessionId: 'sess-ext-root',
+      cwd: '/Users/dev/multica_workspaces/ws-1/aaaa1111/workdir',
+      ts: BASE_TS + 1_000,
+    });
+    const recordsMap = (
+      harness.daemon as unknown as {
+        records: Map<string, { sessionId: string; externalTask?: unknown }>;
+      }
+    ).records;
+    const extRecord = [...recordsMap.values()].find((r) => r.sessionId === 'sess-ext-root');
+    expect(extRecord).toBeDefined();
+    extRecord!.externalTask = {
+      provider: 'multica',
+      providerLabel: 'Multica',
+      issueId: 'root-2149',
+      identifier: 'TRA-2149',
+      title: '父需求',
+      rootIssueId: 'root-2149',
+      rootIdentifier: 'TRA-2149',
+      rootTitle: '父需求',
+      ownership: 'others',
+      issueTree: [
+        { id: 'root-2149', identifier: 'TRA-2149', title: '父需求', status: 'in_progress', depth: 0, ownership: 'others' },
+      ],
+    };
+
+    // Unpinned + ownership === 'others' -> notch pill excludes it under focusMineOnly
+    expect(harness.daemon.getNotchPillState().workspaceCount).toBe(0);
+
+    // Pin top-level parent -> immediately included in focused pill state AND triggers immediate issueTree refresh
+    harness.daemon.updateWorkspaceDisplayConfig({
+      pinnedWorkspaceIds: ['multica:TRA-2149'],
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(harness.daemon.getNotchPillState().workspaceCount).toBe(1);
+    expect(resolveCalls).toBe(1);
+    expect(
+      harness.daemon.getWorkspaces()[0]?.externalTaskRequirement?.issueTree?.map((n) => n.identifier),
+    ).toEqual(['TRA-2149', 'TRA-2150']);
+
+    // Even after session goes idle (> 15m) and TTL (90s) elapses, checkStalled refreshes the pinned parent's child tree!
+    harness.setNow(BASE_TS + 20 * 60 * 1000);
+    harness.daemon.checkStalled();
+    harness.daemon.checkStalled();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(resolveCalls).toBeGreaterThanOrEqual(2);
+    expect(
+      harness.daemon.getWorkspaces()[0]?.externalTaskRequirement?.issueTree?.map((n) => n.identifier),
+    ).toEqual(['TRA-2149', 'TRA-2150', 'TRA-2153']);
   });
 });

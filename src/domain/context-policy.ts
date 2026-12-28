@@ -36,9 +36,13 @@ const MODEL_SPEC_DEEPSEEK: ModelSpec = { inputPerM: 0.55, outputPerM: 2.19, cont
 const MODEL_SPEC_CHINA_OPEN: ModelSpec = { inputPerM: 0.5, outputPerM: 2.0, contextWindow: 128_000 };
 
 const O3_WORD_PATTERN = /(?:^|[^a-z0-9])o3(?:$|[^a-z0-9])/u;
+const O3_MINI_PATTERN = /(?:^|[^a-z0-9])o3[-_\s]+mini(?:$|[^a-z0-9])/u;
+const CODENAME_PRO_PATTERN = /(?:^|[-_\s/])(?:carbon|neon)(?:$|[-_\s/])/u;
+const CODENAME_FLASH_PATTERN = /(?:^|[-_\s/])hydrogen(?:$|[-_\s/])/u;
 const ONE_M_WINDOW_PATTERN = /\[1m\]|(?:^|[-_\s/])1m(?:$|[-_\s/])/i;
-const CLAUDE_45_46_VERSION_PATTERN = /(?:^|[^0-9])4[._-]?(?:5|6)(?:$|[^0-9])/u;
-const CLAUDE_1M_CAPABLE_VERSION_PATTERN = /(?:^|[^0-9])(?:4[._-]?(?:5|6)|[5-9])(?:$|[^0-9])/u;
+const CLAUDE_45_46_VERSION_PATTERN = /(?:^|[a-z\s/])[-_]?4[._-]?(?:5|6)(?:$|[^0-9])/u;
+const CLAUDE_1M_CAPABLE_VERSION_PATTERN =
+  /(?:^|[a-z\s/])[-_]?(?:4[._-]?(?:5|6)|[5-9](?:[._-]\d+)?)(?:$|[^0-9])/u;
 
 function nonEmptyText(value: string | undefined): string | undefined {
   if (value === undefined) {
@@ -93,7 +97,8 @@ function matchBaseModelSpec(normalized: string): ModelSpec | undefined {
     normalized.includes('codex-mini') ||
     normalized.includes('codex mini') ||
     normalized.includes('o4-mini') ||
-    normalized.includes('o4 mini')
+    normalized.includes('o4 mini') ||
+    O3_MINI_PATTERN.test(normalized)
   ) {
     return MODEL_SPEC_OPENAI_MINI_REASONING;
   }
@@ -127,14 +132,13 @@ function matchBaseModelSpec(normalized: string): ModelSpec | undefined {
 
   if (
     (normalized.includes('gemini') && normalized.includes('flash')) ||
-    normalized.includes('hydrogen')
+    CODENAME_FLASH_PATTERN.test(normalized)
   ) {
     return MODEL_SPEC_GEMINI_FLASH;
   }
   if (
     (normalized.includes('gemini') && normalized.includes('pro')) ||
-    normalized.includes('carbon') ||
-    normalized.includes('neon')
+    CODENAME_PRO_PATTERN.test(normalized)
   ) {
     return MODEL_SPEC_GEMINI_PRO;
   }
@@ -1051,14 +1055,18 @@ export function recordAutoCompactAttempt(
     thresholdTokens > 0 &&
     tokensAfter >= AUTO_COMPACT_FLOOR_SATURATION_RATIO * thresholdTokens;
 
+  const shouldCircuitBreakFloor =
+    isFloorAboveThresholdRatio &&
+    (isLowYield || (reclaimRatio !== undefined && reclaimRatio < 0.30));
+
   let consecutiveLowYieldCount = 0;
   let circuitState: AutoCompactCircuitState = 'cooldown';
   let circuitReason: AutoCompactCircuitReason | undefined;
   let backoffUntilTurn: number | undefined;
 
-  if (isLowYield || isFloorAboveThresholdRatio) {
+  if (isLowYield || shouldCircuitBreakFloor) {
     consecutiveLowYieldCount = (prev?.consecutiveLowYieldCount ?? 0) + 1;
-    if (isFloorAboveThresholdRatio || consecutiveLowYieldCount >= 2) {
+    if (shouldCircuitBreakFloor || consecutiveLowYieldCount >= 2) {
       circuitState = 'circuit_broken';
       circuitReason = 'floor_saturated';
     } else {

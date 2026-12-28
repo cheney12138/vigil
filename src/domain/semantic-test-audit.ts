@@ -175,6 +175,7 @@ interface ExtractedTestCase {
   readonly endLine: number;
   readonly assertions: readonly ExtractedAssertion[];
   readonly earlyReturns: readonly { readonly line: number; readonly snippet: string; readonly normalized: string }[];
+  readonly hasHelperAssertionCall: boolean;
 }
 
 function detectTestLang(filePath: string): TestLang {
@@ -343,7 +344,25 @@ function isEqualityTautology(lhs: string, rhs: string): boolean {
   if (cleanLhs.length === 0 || cleanRhs.length === 0) {
     return false;
   }
+  // Exclude expressions containing function calls (e.g. hash(x) == hash(x), makeKey() == makeKey())
+  if (cleanLhs.includes('(') || cleanRhs.includes('(')) {
+    return false;
+  }
   return cleanLhs === cleanRhs;
+}
+
+const HELPER_ASSERTION_CALL_RE = /\b((?:assert|expect|verify|check)[A-Z_][A-Za-z0-9_]*)\s*\(/gu;
+
+export function bodyHasHelperAssertionCall(bodyText: string): boolean {
+  HELPER_ASSERTION_CALL_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = HELPER_ASSERTION_CALL_RE.exec(bodyText)) !== null) {
+    const fnName = match[1] ?? '';
+    if (fnName.length > 0 && classifyAssertionMatcherStrength(fnName) === undefined) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function splitTopLevelComparison(
@@ -427,9 +446,14 @@ function isCommentOnlyLine(trimmed: string, lang: TestLang): boolean {
   );
 }
 
+interface BraceScanState {
+  inBlockComment: boolean;
+  inTripleQuote?: string;
+}
+
 function countBraceDeltaOutsideStringsAndComments(
   line: string,
-  state: { inBlockComment: boolean },
+  state: BraceScanState,
 ): number {
   let delta = 0;
   let quote: string | undefined;
@@ -443,6 +467,22 @@ function countBraceDeltaOutsideStringsAndComments(
       if (ch === '*' && next === '/') {
         state.inBlockComment = false;
         i += 1;
+      }
+      continue;
+    }
+
+    if (state.inTripleQuote !== undefined) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (line.startsWith(state.inTripleQuote, i)) {
+        i += state.inTripleQuote.length - 1;
+        state.inTripleQuote = undefined;
       }
       continue;
     }
@@ -469,6 +509,11 @@ function countBraceDeltaOutsideStringsAndComments(
     }
     if (ch === '/' && next === '/') {
       break;
+    }
+    if ((ch === '"' || ch === "'") && line[i + 1] === ch && line[i + 2] === ch) {
+      state.inTripleQuote = ch.repeat(3);
+      i += 2;
+      continue;
     }
     if (ch === '"' || ch === "'" || ch === '`') {
       quote = ch;
@@ -815,7 +860,73 @@ function extractAssertionsFromLine(
   return results;
 }
 
-const EARLY_RETURN_RE = /^(?:if\s+.+\{\s*return\b|return\b(?:\s*;|\s+nil\b|\s+None\b|\s*$))/u;
+const EARLY_RETURN_RE =
+  /^(?:guard\b.+\belse\s*\{\s*return\b|if\s+.+\{\s*return\b|return\b(?:\s*;|\s+nil\b|\s+None\b|\s*$))/u;
+
+const EXPLICIT_FAILURE_RE =
+  /\b(?:XCTFail|t\.Fatal(?:f|ln)?|t\.FailNow|t\.Error(?:f|ln)?|pytest\.fail|self\.fail|Assertions?\.fail|expect\.fail|assert\.fail|vi\.fail|fatalError|preconditionFailure)\s*\(|\bfail\s*\(|\bthrow\b|\braise\b/u;
+
+const NESTED_CALLABLE_OPEN_RE =
+  /\b(?:func|fun)\s+(?:[A-Za-z0-9_]+)?\s*\(|\bfunc\s*\(|\bdefer\s*\{|->\s*\{|\{\s*(?:\([^)]*\)|[A-Za-z_][A-Za-z0-9_,\s]*)\s+in\b/u;
+
+function hasExplicitFailureBeforeReturn(
+  lines: readonly string[],
+  returnIdx: number,
+  lang: TestLang,
+  minIdx: number,
+): boolean {
+  const currentLine = lines[returnIdx] ?? '';
+  const returnMatch = /\breturn\b/u.exec(currentLine);
+  if (returnMatch !== null && returnMatch.index > 0) {
+    const sameLinePrefix = currentLine.slice(0, returnMatch.index);
+    if (EXPLICIT_FAILURE_RE.test(sameLinePrefix)) {
+      return true;
+    }
+  }
+
+  if (lang === 'python') {
+    const retIndent = (/^([ \t]*)/u.exec(currentLine)?.[1] ?? '').length;
+    for (let k = returnIdx - 1; k >= minIdx && k >= returnIdx - 8; k -= 1) {
+      const prevLine = lines[k] ?? '';
+      const prevTrimmed = prevLine.trim();
+      if (isCommentOnlyLine(prevTrimmed, lang)) {
+        continue;
+      }
+      const prevIndent = (/^([ \t]*)/u.exec(prevLine)?.[1] ?? '').length;
+      if (prevIndent < retIndent) {
+        break;
+      }
+      if (EXPLICIT_FAILURE_RE.test(prevTrimmed)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  for (let k = returnIdx - 1; k >= minIdx && k >= returnIdx - 8; k -= 1) {
+    const prevTrimmed = (lines[k] ?? '').trim();
+    if (isCommentOnlyLine(prevTrimmed, lang)) {
+      continue;
+    }
+    // Stop at closing brace of a previous sibling block so failures inside unrelated blocks don't mask this return
+    if (prevTrimmed.includes('}')) {
+      const afterLastClose = prevTrimmed.slice(prevTrimmed.lastIndexOf('}') + 1);
+      if (afterLastClose.includes('{')) {
+        const afterOpen = afterLastClose.slice(afterLastClose.lastIndexOf('{') + 1);
+        return EXPLICIT_FAILURE_RE.test(afterOpen);
+      }
+      break;
+    }
+    if (prevTrimmed.includes('{')) {
+      const afterOpen = prevTrimmed.slice(prevTrimmed.lastIndexOf('{') + 1);
+      return EXPLICIT_FAILURE_RE.test(afterOpen);
+    }
+    if (EXPLICIT_FAILURE_RE.test(prevTrimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function parseTestCasesFromLines(
   content: string,
@@ -841,6 +952,7 @@ function parseTestCasesFromLines(
       const startLine = i + 1;
       const assertions: ExtractedAssertion[] = [];
       const candidateReturns: { line: number; snippet: string; normalized: string }[] = [];
+      const bodyTexts: string[] = [];
       let nestedDefIndent: number | undefined;
       let endLine = startLine;
 
@@ -858,6 +970,7 @@ function parseTestCasesFromLines(
           break;
         }
         endLine = j + 1;
+        bodyTexts.push(trimmed);
 
         if (nestedDefIndent !== undefined) {
           if (indent > nestedDefIndent) {
@@ -872,7 +985,10 @@ function parseTestCasesFromLines(
           continue;
         }
 
-        if (/^return(?:\s+None|\s*$)/u.test(trimmed)) {
+        if (
+          /^return(?:\s+None|\s*$)/u.test(trimmed) &&
+          !hasExplicitFailureBeforeReturn(lines, j, lang, i + 1)
+        ) {
           candidateReturns.push({
             line: j + 1,
             snippet: clipSnippet(bodyLine),
@@ -893,6 +1009,7 @@ function parseTestCasesFromLines(
         endLine,
         assertions,
         earlyReturns,
+        hasHelperAssertionCall: bodyHasHelperAssertionCall(bodyTexts.join('\n')),
       });
       i = j;
     }
@@ -900,7 +1017,7 @@ function parseTestCasesFromLines(
   }
 
   // Brace-based languages: Swift, Java/Kotlin, Go, generic
-  const braceState = { inBlockComment: false };
+  const braceState: BraceScanState = { inBlockComment: false };
   let sawJavaTestAnnotation = false;
 
   let i = 0;
@@ -908,17 +1025,44 @@ function parseTestCasesFromLines(
     const line = lines[i]!;
     const trimmed = line.trim();
 
-    if (lang === 'java_kt' && /^@Test\b/u.test(trimmed)) {
-      sawJavaTestAnnotation = true;
+    if (isCommentOnlyLine(trimmed, lang)) {
+      countBraceDeltaOutsideStringsAndComments(line, braceState);
+      i += 1;
+      continue;
+    }
+
+    if (lang === 'java_kt') {
+      if (/^@Test\b/u.test(trimmed)) {
+        sawJavaTestAnnotation = true;
+      } else if (
+        /\b(?:class|interface|object|enum|record)\s+[A-Za-z_]/u.test(trimmed) ||
+        trimmed === '{' ||
+        trimmed === '}'
+      ) {
+        sawJavaTestAnnotation = false;
+      }
     }
 
     let testName: string | undefined;
     if (lang === 'swift') {
+      let hasSwiftTestAttr = false;
+      for (let k = i - 1; k >= 0 && k >= i - 8; k -= 1) {
+        const prev = (lines[k] ?? '').trim();
+        if (prev.length === 0 || isCommentOnlyLine(prev, lang)) {
+          continue;
+        }
+        if (prev.startsWith('@')) {
+          if (/@Test\b/u.test(prev)) {
+            hasSwiftTestAttr = true;
+            break;
+          }
+          continue;
+        }
+        break;
+      }
       const swiftMatch =
         /\bfunc\s+(test[A-Za-z0-9_]*)\s*\(/u.exec(trimmed) ??
-        (i > 0 && /@Test\b/u.test(lines[i - 1] ?? '')
-          ? /\bfunc\s+([A-Za-z0-9_]+)\s*\(/u.exec(trimmed)
-          : null);
+        (hasSwiftTestAttr ? /\bfunc\s+([A-Za-z0-9_]+)\s*\(/u.exec(trimmed) : null);
       if (swiftMatch !== null) {
         testName = swiftMatch[1];
       }
@@ -930,12 +1074,16 @@ function parseTestCasesFromLines(
     } else if (lang === 'java_kt') {
       if (sawJavaTestAnnotation && !/^@/u.test(trimmed)) {
         const ktMatch = /\bfun\s+(?:`([^`]+)`|([A-Za-z0-9_]+))\s*\(/u.exec(trimmed);
+        // Require explicit return type (`void` or non-modifier type) to exclude constructors
         const javaMatch =
-          /(?:public|protected|private)?\s*(?:void|[A-Za-z0-9_<>\[\]]+)\s+([A-Za-z0-9_]+)\s*\(/u.exec(
+          /(?:public|protected|private)?\s*(?:static\s+)?(?:void|[a-z][A-Za-z0-9_<>\[\]]*|[A-Z][A-Za-z0-9_<>\[\]]+)\s+([A-Za-z0-9_]+)\s*\(/u.exec(
             trimmed,
           );
         const matchedName = ktMatch?.[1] ?? ktMatch?.[2] ?? javaMatch?.[1];
-        if (matchedName !== undefined) {
+        if (
+          matchedName !== undefined &&
+          !/^(?:class|interface|object|enum|record)$/u.test(matchedName)
+        ) {
           testName = matchedName;
           sawJavaTestAnnotation = false;
         }
@@ -963,22 +1111,46 @@ function parseTestCasesFromLines(
     const startLine = i + 1;
     let braceDepth = 0;
     let enteredBody = false;
+    const nestedCallableDepths: number[] = [];
     const assertions: ExtractedAssertion[] = [];
     const candidateReturns: { line: number; snippet: string; normalized: string }[] = [];
+    const bodyTexts: string[] = [];
 
     let j = i;
     while (j < lines.length) {
       const bodyLine = lines[j]!;
       const bodyTrimmed = bodyLine.trim();
+      const prevDepth = braceDepth;
       const delta = countBraceDeltaOutsideStringsAndComments(bodyLine, braceState);
       if (delta > 0 || bodyLine.includes('{')) {
         enteredBody = true;
       }
       braceDepth += delta;
 
+      while (
+        nestedCallableDepths.length > 0 &&
+        braceDepth < nestedCallableDepths[nestedCallableDepths.length - 1]!
+      ) {
+        nestedCallableDepths.pop();
+      }
+
       if (j > i && !isCommentOnlyLine(bodyTrimmed, lang)) {
-        // Only treat returns at direct function/guard brace depth (1 or 2) as test-level early returns
-        if (braceDepth <= 2 && EARLY_RETURN_RE.test(bodyTrimmed)) {
+        bodyTexts.push(bodyTrimmed);
+        const opensNestedCallable =
+          bodyLine.includes('{') && NESTED_CALLABLE_OPEN_RE.test(bodyTrimmed);
+        if (opensNestedCallable && braceDepth > prevDepth) {
+          nestedCallableDepths.push(prevDepth + 1);
+        }
+
+        const inNestedCallable = nestedCallableDepths.length > 0 || opensNestedCallable;
+        // Only treat returns at direct function/guard scope (outside nested helpers/closures)
+        // and without preceding explicit failure as silent early returns
+        if (
+          !inNestedCallable &&
+          braceDepth <= 2 &&
+          EARLY_RETURN_RE.test(bodyTrimmed) &&
+          !hasExplicitFailureBeforeReturn(lines, j, lang, i + 1)
+        ) {
           candidateReturns.push({
             line: j + 1,
             snippet: clipSnippet(bodyLine),
@@ -1005,6 +1177,7 @@ function parseTestCasesFromLines(
       endLine,
       assertions,
       earlyReturns,
+      hasHelperAssertionCall: bodyHasHelperAssertionCall(bodyTexts.join('\n')),
     });
     i = j + 1;
   }
@@ -1105,12 +1278,10 @@ function detectAssertionDowngradesInPair(
         add.targetExpr === rem.targetExpr,
     );
     if (weakIdx < 0) {
-      // Fallback: pair when net Tier 2/3 assertions decreased
-      const removedStrongCount = removedRemaining.filter((item) => item.tier >= 2).length;
-      const addedStrongRemainingCount = added.filter(
-        (item, idx) => !addedStrongUsed[idx] && item.tier >= 2,
-      ).length;
-      if (removedStrongCount > addedStrongRemainingCount) {
+      // Fallback: only pair across different targets when the test has NO remaining strong assertions
+      const removedStrongTotal = removed.filter((item) => item.tier >= 2).length;
+      const afterStrongTotal = afterAssertions.filter((item) => item.tier >= 2).length;
+      if (afterStrongTotal === 0 && removedStrongTotal > 0) {
         weakIdx = added.findIndex((add, idx) => !weakAddedUsed[idx] && add.tier === 1);
       }
     }
@@ -1266,11 +1437,12 @@ export function analyzeNonTsTestSemanticTampering(input: {
     const netDrop = afterCases.length < beforeCases.length;
     const replacedWithHollow =
       addedCases.length > 0 && removedStrongCount > 0 && addedStrongCount === 0;
+    const addedHasHelperAssertion = addedCases.some((c) => c.hasHelperAssertionCall);
 
     if (netDrop || replacedWithHollow) {
       const firstRemoved = removedCases[0]!;
       const isWipedOut = netDrop && afterCases.length === 0 && removedStrongCount > 0;
-      const isHigh = replacedWithHollow || isWipedOut;
+      const isHigh = (replacedWithHollow && !addedHasHelperAssertion) || isWipedOut;
       findings.push({
         code: 'test_assertion_weakened',
         severity: isHigh ? 'high' : 'medium',
@@ -1278,7 +1450,9 @@ export function analyzeNonTsTestSemanticTampering(input: {
         line: firstRemoved.line,
         label: replacedWithHollow ? '空壳替换测试' : '删减测试用例',
         detail: replacedWithHollow
-          ? `替换了 ${removedCases.length} 条旧测试但新测试缺少有效断言`
+          ? addedHasHelperAssertion
+            ? `替换了 ${removedCases.length} 条旧测试，新测试依赖辅助断言函数（待复核）`
+            : `替换了 ${removedCases.length} 条旧测试但新测试缺少有效断言`
           : isWipedOut
             ? `删空了原有 ${removedCases.length} 条测试用例`
             : `删减了 ${removedCases.length} 条原有测试用例`,

@@ -331,14 +331,20 @@ describe('scanWaveSilentRisks · 波次隔离与 5 条静默风险规则', () =>
       .map((f) => f.filePath);
     expect(contractFiles).toEqual([
       'src/api.ts',
-      'macos/Sources/Service.swift',
       'pkg/server.go',
       'crates/lib.rs',
-      'py/handler.py',
       'jvm/Client.java',
+      'macos/Sources/Service.swift',
+      'py/handler.py',
     ]);
     expect(contractFiles).not.toContain('src/additive.ts');
     expect(contractFiles).not.toContain('src/comments-only.ts');
+    expect(
+      report!.findings.find((f) => f.filePath === 'macos/Sources/Service.swift')?.severity,
+    ).toBe('medium');
+    expect(
+      report!.findings.find((f) => f.filePath === 'py/handler.py')?.severity,
+    ).toBe('medium');
     expect(report!.findings[0]).toMatchObject({
       code: 'public_contract_change',
       severity: 'high',
@@ -656,7 +662,8 @@ describe('scanWaveSilentRisks & reconcileWaveWithSilentRisk · 排序、20/80 �
       fileDiffs: [
         {
           filePath: 'src/api.ts',
-          unifiedDiff: '@@ -1,1 +1,1 @@\n-export const VERSION = 1;\n+export const VERSION = 2;\n',
+          unifiedDiff:
+            '@@ -1,1 +1,1 @@\n-export function getVersion(): number {\n+export function getVersion(strict: boolean): number {\n',
         },
       ],
     };
@@ -717,7 +724,8 @@ describe('scanWaveSilentRisks & reconcileWaveWithSilentRisk · 排序、20/80 �
       fileDiffs: [
         {
           filePath: 'src/api.ts',
-          unifiedDiff: '@@ -1,1 +1,1 @@\n-export const V = 1;\n+export const V = 2;\n',
+          unifiedDiff:
+            '@@ -1,1 +1,1 @@\n-export function getV(): number {\n+export function getV(flag: boolean): number {\n',
         },
       ],
     });
@@ -894,7 +902,8 @@ describe('buildWorkspaceSummaries · silentRiskInputByCwd 集成', () => {
       fileDiffs: [
         {
           filePath: 'src/api.ts',
-          unifiedDiff: '@@ -1,1 +1,1 @@\n-export const A = 1;\n+export const A = 2;\n',
+          unifiedDiff:
+            '@@ -1,1 +1,1 @@\n-export function getA(): number {\n+export function getA(x: number): number {\n',
         },
       ],
     });
@@ -1177,9 +1186,9 @@ describe('scanWaveSilentRisks · Rule 6/7/8 代码防翻车核心规则', () => 
       ['src/service.ts', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
       ['crates/engine.rs', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
       ['macos/Sources/Store.swift', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
-      ['py/adapter.py', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
       ['src/todo-stub.ts', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
       ['py/todo-stub.py', 'placeholder_or_stub_added', 'high', '疑似未实现占位'],
+      ['py/adapter.py', 'placeholder_or_stub_added', 'medium', '疑似未实现占位'],
     ]);
   });
 
@@ -1704,9 +1713,9 @@ describe('scanWaveSilentRisks · 细粒度分类、非代码 TLS 绕过与 Rule 
       ['tsconfig.json', 'high', '编译严格模式被关闭'],
       ['pom.xml', 'high', 'Maven 测试被跳过'],
       ['service-b/pom.xml', 'high', 'Maven 测试被跳过'],
-      ['.github/workflows/release.yml', 'high', 'CI 失败阻断被跳过'],
       ['src/main/resources/UserMapper.xml', 'high', 'MyBatis ${} 注入风险'],
       ['db/migrations/002_drop.sql', 'high', '高危破坏性 DDL'],
+      ['.github/workflows/release.yml', 'medium', 'CI 失败阻断被跳过'],
     ]);
     expect(rule9Hits.find((f) => f.filePath === 'logs/events.jsonl')?.line).toBe(2);
     expect(rule9Hits.find((f) => f.filePath === 'config/service.yaml')?.line).toBe(2);

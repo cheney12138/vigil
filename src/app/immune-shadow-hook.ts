@@ -10,7 +10,9 @@
 //
 // 约束：
 // - 全程同步 <3ms、tmp + rename 原子写盘、严格 fail-open（绝不抛错或阻断 Hook）；
-// - 只读影子模式，绝不修改任何原有 `allow / confirm / deny` 裁决结果。
+// - PreToolUse 默认启用软拦截：`shadow_loop_breaker`（`deny`）与 `shadow_evidence_tamper`
+//   （`confirm` + checkpoint）默认 `soft_block`；Stop 阶段规则默认 `shadow` 影子模式；
+// - 用户显式配置的 `deny / confirm` 规则始终优先于免疫软拦截。
 // ============================================================================
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -84,6 +86,7 @@ export interface ImmuneShadowPreToolHookInput {
   readonly guardStateDir?: string;
   readonly guardConfigPath?: string;
   readonly dbPath?: string;
+  readonly skipPendingStopRecording?: boolean;
 }
 
 export interface ImmuneShadowPostToolHookInput {
@@ -101,6 +104,7 @@ export interface ImmuneShadowPostToolHookInput {
   readonly guardStateDir?: string;
   readonly guardConfigPath?: string;
   readonly dbPath?: string;
+  readonly skipPendingStopRecording?: boolean;
 }
 
 export interface ImmuneShadowStopHookInput {
@@ -114,6 +118,7 @@ export interface ImmuneShadowStopHookInput {
   readonly guardStateDir?: string;
   readonly guardConfigPath?: string;
   readonly dbPath?: string;
+  readonly skipPendingStopRecording?: boolean;
 }
 
 export type ImmuneShadowPreToolHookResult = readonly ImmuneTraceRecord[] & {
@@ -1559,9 +1564,11 @@ export function runImmuneShadowPreToolHook(
 
     const handleTamperTrace = (tamperTrace: ImmuneTraceRecord | null): void => {
       if (tamperTrace === null) return;
-      recordedStopTampers.push(
-        buildPendingViolationFromTrace(tamperTrace, 'shadow_evidence_tamper'),
-      );
+      if (input.skipPendingStopRecording !== true) {
+        recordedStopTampers.push(
+          buildPendingViolationFromTrace(tamperTrace, 'shadow_evidence_tamper'),
+        );
+      }
       if (modes.shadow_evidence_tamper === 'soft_block') {
         const activeTrace: ImmuneTraceRecord = {
           ...tamperTrace,
@@ -1690,7 +1697,11 @@ export function runImmuneShadowPreToolHook(
         state.pendingStopCodeRedlines;
       let codeRedlinesChanged = false;
       const effectiveCwd = ctx.canonicalCwd.length > 0 ? ctx.canonicalCwd : ctx.rawCwd;
-      if (effectiveCwd.length > 0 && candidates.length > 0) {
+      if (
+        input.skipPendingStopRecording !== true &&
+        effectiveCwd.length > 0 &&
+        candidates.length > 0
+      ) {
         try {
           const policy = loadMergedPolicySync(
             effectiveCwd,

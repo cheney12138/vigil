@@ -2968,8 +2968,15 @@ function buildStalledDiagnosisGuardrail(
   diagnosis: StalledCommandDiagnosis,
   hasOtherRunningWorkers = false,
 ): GuardrailAlert | undefined {
+  if (diagnosis.severity === 'healthy' || diagnosis.severity === 'baseline_slow_info') {
+    return undefined;
+  }
   const isChildWorker = entry.worker.role === 'worker';
-  if (diagnosis.actionability === 'wait_for_timeout' && isChildWorker && hasOtherRunningWorkers) {
+  if (
+    (diagnosis.severity === 'suspect_amber' || diagnosis.actionability === 'wait_for_timeout') &&
+    isChildWorker &&
+    hasOtherRunningWorkers
+  ) {
     return undefined;
   }
   const workerName = nonEmpty(entry.worker.roleTitle);
@@ -2981,14 +2988,20 @@ function buildStalledDiagnosisGuardrail(
     !diagnosis.diagnosisHeadline.includes('子任务「')
       ? `子任务「${cleanWorkerName}」：${diagnosis.diagnosisHeadline}`
       : diagnosis.diagnosisHeadline;
-  if (diagnosis.actionability === 'wait_for_timeout') {
+  const meta = {
+    commandKey: diagnosis.commandKey,
+    sessionId: entry.worker.sessionId,
+    ...(diagnosis.pid === undefined ? {} : { pid: diagnosis.pid }),
+    ...(diagnosis.actionHint === undefined ? {} : { actionHint: diagnosis.actionHint }),
+  };
+  if (diagnosis.severity === 'suspect_amber' || diagnosis.actionability === 'wait_for_timeout') {
     return {
       code: 'stalled',
       severity: 'amber',
       proactiveBanner: false,
       reason,
       steeringPrompt: diagnosis.steeringPrompt,
-      ...(diagnosis.actionHint === undefined ? {} : { actionHint: diagnosis.actionHint }),
+      ...meta,
     };
   }
   return {
@@ -2997,7 +3010,7 @@ function buildStalledDiagnosisGuardrail(
     proactiveBanner: true,
     reason,
     steeringPrompt: diagnosis.steeringPrompt,
-    ...(diagnosis.actionHint === undefined ? {} : { actionHint: diagnosis.actionHint }),
+    ...meta,
   };
 }
 
@@ -3056,6 +3069,20 @@ function collectGuardrailCandidates(
         diagnosis,
         hasOtherRunningWorkers,
         nowMs,
+      );
+      if (guardrail !== undefined) {
+        candidates.push(guardrail);
+      }
+    } else if (
+      entry.worker.isRunning &&
+      diagnosis !== undefined &&
+      diagnosis.severity === 'suspect_amber' &&
+      entry.turn?.activeGuardrail?.code !== 'stalled'
+    ) {
+      const guardrail = buildStalledDiagnosisGuardrail(
+        entry,
+        diagnosis,
+        hasOtherRunningWorkers,
       );
       if (guardrail !== undefined) {
         candidates.push(guardrail);

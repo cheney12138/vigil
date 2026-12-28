@@ -756,6 +756,11 @@ public final class PulseStore {
     public private(set) var updatingOtlpToolId: String? = nil
     public private(set) var otlpReceiverError: String?
 
+    /// 命令卡死检测灵敏度与免打扰规则（默认仅确定性卡死，支持 0ms 乐观隐藏）。
+    public private(set) var commandSloSensitivity: CommandStallSensitivity = .strictDeadlockOnly
+    public private(set) var commandSloOverrides: [CommandSloOverrideEntry] = []
+    public private(set) var locallyDismissedCommandAlertKeys: Set<String> = []
+
     /// 全本机 Coding Agent Hook 盘点与冲突治理状态。
     public private(set) var localHooksSnapshot: LocalHooksSnapshot? = nil
     public private(set) var isLocalHooksLoading: Bool = false
@@ -2733,16 +2738,25 @@ public final class PulseStore {
     }
 
     /// 判断某个外部子单节点是否应当展示：
-    /// 1. 明确归属他人/未知的节点始终隐藏；
+    /// 0. 若用户主动固定（Pin）了顶级父工作区，则该父需求树下所有未取消的节点（含待执行、进行中、待验收、已关单及协作子单）全部展示；
+    /// 1. 未固定时，明确归属他人/未知的节点始终隐藏；
     /// 2. 存在匹配的本机本人波次时直接展示；
     /// 3. 即使历史本地会话已淡出活跃内存，只要子节点自身明确归属本人（`ownership == .mine`）、
     ///    处于已启动/待验收态（`in_progress` / `in_review` 等 `isInProgress` 且未关单），
-    ///    且父工作区归属本人或已被用户固定，仍保留在父需求子单条中聚合可见。
+    ///    且父工作区归属本人，仍保留在父需求子单条中聚合可见。
     public func isIssueNodeFocused(
         _ node: ExternalTaskNode,
         in waves: [WorkWave],
         workspace: WorkspaceSummary? = nil
     ) -> Bool {
+        if let workspace, pinnedWorkspaceIds.contains(workspace.id) {
+            if !node.isCancelled {
+                return true
+            }
+            return waves.contains { wave in
+                ExternalTaskWaveMatcher.wave(wave, matches: node) && isWaveFocused(wave, in: workspace)
+            }
+        }
         if node.ownership == .others || node.ownership == .unknown {
             return false
         }
@@ -2759,8 +2773,7 @@ public final class PulseStore {
               let workspace else {
             return false
         }
-        return pinnedWorkspaceIds.contains(workspace.id)
-            || workspace.ownership == .mine
+        return workspace.ownership == .mine
             || workspace.externalTaskRequirement?.ownership == .mine
     }
 
@@ -8118,7 +8131,7 @@ public final class PulseStore {
 
     public func handle(_ message: IpcServerMessage) {
         switch message {
-        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, incomingDistilledObservability, incomingProjectRetrospective, incomingContextPolicy, incomingOtlpReceiver, _):
+        case let .snapshot(incoming, incomingWorkspaces, usage, incomingInteractions, incomingNotch, incomingAgentSources, incomingHarnessWorkshop, incomingManagedArtifacts, incomingApprovalAudit, incomingDistilledObservability, incomingProjectRetrospective, incomingContextPolicy, incomingOtlpReceiver, incomingCommandSloConfig, _):
             if !hasSyncedFocusFilterOnSnapshot {
                 syncFocusFilterToDaemon(force: false)
             }
@@ -8135,7 +8148,8 @@ public final class PulseStore {
                 distilledObservability: incomingDistilledObservability,
                 projectRetrospective: incomingProjectRetrospective,
                 contextPolicy: incomingContextPolicy,
-                otlpReceiver: incomingOtlpReceiver
+                otlpReceiver: incomingOtlpReceiver,
+                commandSloConfig: incomingCommandSloConfig
             )
 
         case let .sessionUpdate(session, incomingWorkspaces, usage, incomingNotch, _):
@@ -8378,6 +8392,10 @@ public final class PulseStore {
         case let .approvalAuditUpdate(audit, lastRuleNotice, _):
             self.approvalAudit = audit
             self.lastApprovalRuleNotice = lastRuleNotice
+            if let notice = lastRuleNotice?.trimmingCharacters(in: .whitespacesAndNewlines),
+               notice.hasPrefix("刚放行的") {
+                showToast(notice)
+            }
 
         case let .waveCheckpointResult(result):
             checkpointTimeoutTasks.removeValue(forKey: result.waveId)?.cancel()
@@ -8815,6 +8833,13 @@ public final class PulseStore {
         case let .otlpReceiverStatus(status, _):
             applyOtlpReceiverStatus(status)
 
+        case let .commandSloConfigSnapshot(_, ok, config, error, _):
+            if ok {
+                applyCommandSloConfig(config)
+            } else if let error = error?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
+                showToast("命令提醒配置同步失败：\(error)")
+            }
+
         case let .localHooksUpdate(snapshot, _):
             applyLocalHooksUpdate(snapshot)
 
@@ -9050,7 +9075,8 @@ public final class PulseStore {
         distilledObservability incomingDistilledObservability: DistilledObservabilitySnapshot? = nil,
         projectRetrospective incomingProjectRetrospective: ProjectRetrospectiveSnapshot? = nil,
         contextPolicy incomingContextPolicy: ContextPolicySnapshot? = nil,
-        otlpReceiver incomingOtlpReceiver: OtlpReceiverStatus? = nil
+        otlpReceiver incomingOtlpReceiver: OtlpReceiverStatus? = nil,
+        commandSloConfig incomingCommandSloConfig: CommandSloConfigSnapshot? = nil
     ) {
         rawSessions = Self.sortedByRecency(incoming)
         if let incomingWorkspaces { rawWorkspaces = incomingWorkspaces }
@@ -9090,6 +9116,9 @@ public final class PulseStore {
         if let incomingOtlpReceiver {
             applyOtlpReceiverStatus(incomingOtlpReceiver)
         }
+        if let incomingCommandSloConfig {
+            applyCommandSloConfig(incomingCommandSloConfig)
+        }
         // v0.9：daemon 主动下发待处理队列时以它为准（重连 / 重放后的唯一真源）；
         // 旧版 daemon 不发该字段 → 保留本地队列，只做一次过期清扫。
         // 原生 AX 授权卡（"agy-ax:"）由客户端直连宿主 AX 维护，在快照刷新时予以保留避免闪烁。
@@ -9117,6 +9146,7 @@ public final class PulseStore {
             pruneExpiredInteractionsShallow()
         }
         reconcileDisplayedSnapshots()
+        pruneLocallyDismissedCommandAlerts()
         evaluatePendingSteeringDeliveries()
         reconcileWorkspaceSelection()
         reconcileSelection()
@@ -9547,8 +9577,8 @@ public final class PulseStore {
 
     /// 波次 worker 的生命体征优先；单轮波次没有 worker，就回落到该项目下会话的实时状态。
     private func liveAlertSignal(for wave: WorkWave, in workspace: WorkspaceSummary) -> LiveAlertSignal? {
+        if wave.workers.contains(where: \.isHardStalled) { return .stalled }
         let waveStates = wave.workers.map(\.liveState)
-        if waveStates.contains(.stalled) { return .stalled }
         if waveStates.contains(.waitingUser) { return .waitingUser }
 
         let relatedSessions = sessions.filter { session in
@@ -9557,7 +9587,14 @@ public final class PulseStore {
             }
             return !workspace.cwd.isEmpty && session.cwd == workspace.cwd
         }
-        if relatedSessions.contains(where: { $0.liveState == .stalled }) { return .stalled }
+        if relatedSessions.contains(where: { session in
+            session.liveState == .stalled
+                && session.stalledDiagnosis?.actionability != "wait_for_timeout"
+                && session.stalledDiagnosis?.severity != .baselineSlowInfo
+                && session.stalledDiagnosis?.severity != .suspectAmber
+        }) {
+            return .stalled
+        }
         if relatedSessions.contains(where: { $0.liveState == .waitingUser }) { return .waitingUser }
         return nil
     }
@@ -9835,7 +9872,7 @@ public final class PulseStore {
         if wave.activeGuardrail?.isRed == true { return true }
         if wave.health == .alert { return true }
         if wave.evidenceLevel == .failingLoop { return true }
-        if wave.workers.contains(where: { $0.liveState == .stalled || $0.liveState == .aborted }) { return true }
+        if wave.workers.contains(where: { $0.isHardStalled || $0.liveState == .aborted }) { return true }
         return false
     }
 
@@ -10547,7 +10584,7 @@ public final class PulseStore {
     /// 绝不把卡住（stalled）、异常中断（aborted）、红灯健康态或红色运行时护栏误判为绿灯 `.success`。
     nonisolated public static func resolvedCompletionPeekTone(for wave: WorkWave) -> CompletionPeekTone {
         let hasStalledOrAbortedWorker = wave.workers.contains {
-            $0.liveState == .stalled || $0.liveState == .aborted
+            $0.isHardStalled || $0.liveState == .aborted
         }
         let guardrailSeverity = wave.activeGuardrail?.severity
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -10557,7 +10594,7 @@ public final class PulseStore {
             || wave.evidenceLevel == .failingLoop
             || (wave.stopAttribution?.isLlmFault == true && wave.stopAttribution?.isRed == true)
             || hasStalledOrAbortedWorker
-            || wave.activeGuardrail?.code == "stalled"
+            || (wave.activeGuardrail?.code == "stalled" && guardrailSeverity == "red")
             || wave.health == .alert
             || guardrailSeverity == "red" {
             return .failed
@@ -11502,6 +11539,111 @@ public final class PulseStore {
         otlpReceiverUpdateTimeoutTask?.cancel()
         otlpReceiverUpdateTimeoutTask = nil
         otlpReceiverError = status.errorMessage
+    }
+
+    // MARK: - 命令卡死检测灵敏度与免打扰逃生阀
+
+    public static func commandAlertDismissKey(sessionId: String?, commandKey: String) -> String {
+        let normalizedSession = (sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedCommand = commandKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(normalizedSession)::\(normalizedCommand)"
+    }
+
+    public func isCommandAlertLocallyDismissed(sessionId: String?, commandKey: String) -> Bool {
+        let key = Self.commandAlertDismissKey(sessionId: sessionId, commandKey: commandKey)
+        return locallyDismissedCommandAlertKeys.contains(key)
+    }
+
+    private func applyCommandSloConfig(_ config: CommandSloConfigSnapshot) {
+        commandSloSensitivity = config.sensitivity
+        commandSloOverrides = config.overrides
+    }
+
+    private func pruneLocallyDismissedCommandAlerts() {
+        guard !locallyDismissedCommandAlertKeys.isEmpty else { return }
+        var activeKeys: Set<String> = []
+        for workspace in rawWorkspaces {
+            for wave in workspace.waves {
+                guard let guardrail = wave.activeGuardrail, guardrail.code == "stalled" else { continue }
+                let target = WaveCard.resolveCommandAlertTarget(
+                    guardrail: guardrail,
+                    wave: wave,
+                    sessions: rawSessions
+                )
+                activeKeys.insert(Self.commandAlertDismissKey(sessionId: target.sessionId, commandKey: target.commandKey))
+            }
+        }
+        locallyDismissedCommandAlertKeys.formIntersection(activeKeys)
+    }
+
+    public func suppressCommandSloAlert(
+        sessionId: String?,
+        commandKey: String,
+        projectCwd: String?,
+        mode: CommandSloSuppressMode
+    ) {
+        let trimmedCommandKey = commandKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCommandKey.isEmpty else { return }
+        let trimmedSessionId = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSessionId = (trimmedSessionId?.isEmpty == false) ? trimmedSessionId : nil
+        let trimmedCwd = projectCwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCwd = (trimmedCwd?.isEmpty == false) ? trimmedCwd : nil
+
+        if mode != .clear {
+            locallyDismissedCommandAlertKeys.insert(
+                Self.commandAlertDismissKey(sessionId: resolvedSessionId, commandKey: trimmedCommandKey)
+            )
+            let toast: String
+            switch mode {
+            case .whitelistProject:
+                toast = "已永久免打扰该命令 ✓"
+            case .snooze24h, .once:
+                toast = "已忽略，24 小时内不再提醒 ✓"
+            case .clear:
+                toast = "已恢复提醒 ✓"
+            }
+            showToast(toast)
+        } else {
+            locallyDismissedCommandAlertKeys.remove(
+                Self.commandAlertDismissKey(sessionId: resolvedSessionId, commandKey: trimmedCommandKey)
+            )
+            showToast("已恢复提醒 ✓")
+        }
+
+        let durationMs: Double? = (mode == .snooze24h) ? 86_400_000 : nil
+        client.send(.commandSloSuppress(
+            requestId: UUID().uuidString,
+            sessionId: resolvedSessionId,
+            commandKey: trimmedCommandKey,
+            projectCwd: resolvedCwd,
+            mode: mode,
+            durationMs: durationMs
+        ))
+    }
+
+    public func setCommandStallSensitivity(_ sensitivity: CommandStallSensitivity) {
+        commandSloSensitivity = sensitivity
+        client.send(.commandSloSetSensitivity(
+            requestId: UUID().uuidString,
+            sensitivity: sensitivity
+        ))
+    }
+
+    public func removeCommandSloOverride(key: String? = nil, clearAll: Bool = false) {
+        if clearAll {
+            commandSloOverrides.removeAll()
+        } else if let key {
+            commandSloOverrides.removeAll(where: { $0.key == key })
+        }
+        client.send(.commandSloRemoveOverride(
+            requestId: UUID().uuidString,
+            key: key,
+            clearAll: clearAll ? true : nil
+        ))
+    }
+
+    public func refreshCommandSloConfig() {
+        client.send(.commandSloConfigGet(requestId: UUID().uuidString))
     }
 
     private func scheduleOtlpReceiverUpdateTimeout() {

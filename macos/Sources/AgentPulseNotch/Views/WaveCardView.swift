@@ -2603,6 +2603,9 @@ struct WaveCard: View {
         if !items.isEmpty {
             let canPrefillDockSteering = statusKind == .stalled && wave.supportsLiveSteering
             let useExternalRework = !canPrefillDockSteering && Self.shouldShowSettledExternalTaskReworkTrigger(for: wave)
+            let stalledTarget = activeStalledCommandAlertTarget
+            let isCalmObservationOnly = stalledTarget != nil && !items.contains(where: \.isRed)
+            let projectCwd = owningWorkspace?.cwd
             UnifiedAlertPanel(
                 entries: items,
                 onCopyPrompt: { prompt in
@@ -2626,7 +2629,28 @@ struct WaveCard: View {
                 actionIconOverride: canPrefillDockSteering ? "square.and.pencil" : (useExternalRework ? "arrow.uturn.forward" : nil),
                 actionHelpOverride: canPrefillDockSteering
                     ? "将纠偏指令填入底部输入框，编辑后按回车发送"
-                    : (useExternalRework ? "将返工说明填入底部评论框，确认后发表到 \(externalTaskProviderName) 任务并唤醒 AI 重跑" : nil)
+                    : (useExternalRework ? "将返工说明填入底部评论框，确认后发表到 \(externalTaskProviderName) 任务并唤醒 AI 重跑" : nil),
+                onSuppressNormal: stalledTarget.map { target in
+                    {
+                        store.suppressCommandSloAlert(
+                            sessionId: target.sessionId,
+                            commandKey: target.commandKey,
+                            projectCwd: projectCwd,
+                            mode: .snooze24h
+                        )
+                    }
+                },
+                onWhitelistCommand: stalledTarget.map { target in
+                    {
+                        store.suppressCommandSloAlert(
+                            sessionId: target.sessionId,
+                            commandKey: target.commandKey,
+                            projectCwd: projectCwd,
+                            mode: .whitelistProject
+                        )
+                    }
+                },
+                isCalmObservationOnly: isCalmObservationOnly
             )
         }
     }
@@ -3176,25 +3200,108 @@ struct WaveCard: View {
         }
     }
 
+    static func resolveCommandAlertTarget(
+        guardrail: GuardrailAlert,
+        wave: WorkWave,
+        sessions: [LiveSessionSnapshot]
+    ) -> (sessionId: String?, commandKey: String) {
+        let explicitSession = guardrail.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSessionId: String? = {
+            if let explicitSession, !explicitSession.isEmpty { return explicitSession }
+            if let stalledWorker = wave.workers.first(where: { $0.liveState == .stalled }) {
+                return stalledWorker.sessionId
+            }
+            if let runningWorker = wave.workers.first(where: \.isRunning) {
+                return runningWorker.sessionId
+            }
+            let primary = wave.primarySessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            return primary.isEmpty ? nil : primary
+        }()
+
+        let explicitCommand = guardrail.commandKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let explicitCommand, !explicitCommand.isEmpty {
+            return (resolvedSessionId, explicitCommand)
+        }
+        if let resolvedSessionId,
+           let diagCmd = sessions.first(where: { $0.sessionId == resolvedSessionId })?
+            .stalledDiagnosis?.commandKey.trimmingCharacters(in: .whitespacesAndNewlines),
+           !diagCmd.isEmpty {
+            return (resolvedSessionId, diagCmd)
+        }
+        if let stepLabel = wave.currentStepLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !stepLabel.isEmpty {
+            return (resolvedSessionId, stepLabel)
+        }
+        let reasonFallback = guardrail.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (resolvedSessionId, reasonFallback.isEmpty ? "command" : reasonFallback)
+    }
+
+    private var activeStalledCommandAlertTarget: (sessionId: String?, commandKey: String)? {
+        guard Self.shouldShowUnifiedRunningAlerts(for: wave, kind: statusKind),
+              let guardrail = wave.activeGuardrail,
+              guardrail.code == "stalled",
+              !hasPendingInteractionForCurrentWorkspace else {
+            return nil
+        }
+        let target = Self.resolveCommandAlertTarget(guardrail: guardrail, wave: wave, sessions: store.sessions)
+        guard !store.isCommandAlertLocallyDismissed(sessionId: target.sessionId, commandKey: target.commandKey) else {
+            return nil
+        }
+        return target
+    }
+
     static func resolveStalledAlertPresentation(
         guardrail: GuardrailAlert,
         wave: WorkWave,
         reason: String
     ) -> (badge: String, location: String?) {
-        let isCommandStall = reason.contains("已跑 ") || reason.contains("调用命令") || reason.contains("运行 ")
+        let isSingleCoreHighCpu = reason.contains("单核") || reason.contains("单线程")
+        let isSuspendedOrZombie = reason.contains("暂停") || reason.contains("SIGSTOP") || reason.contains("僵尸")
+        let isZeroCpu = reason.contains("零 CPU")
+            || reason.contains("CPU 0%")
+            || reason.contains("0% CPU")
+        let isCpuSpin = !isZeroCpu && (
+            isSingleCoreHighCpu
+            || reason.contains("死循环")
+            || reason.contains("空转")
+            || reason.contains("满载")
+            || reason.contains("高占用")
+        )
+        let isCommandStall = reason.contains("已跑 ")
+            || reason.contains("调用命令")
+            || reason.contains("运行 ")
+            || isSingleCoreHighCpu
+            || isSuspendedOrZombie
+            || isZeroCpu
         let trimmedHint = guardrail.actionHint?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitHint = (trimmedHint?.isEmpty == false) ? trimmedHint : nil
 
         if !guardrail.isRed {
-            let badge = isCommandStall ? "耗时偏长" : "进展偏慢"
-            return (badge, explicitHint ?? "暂无需介入 · 等待工具超时自动回收")
+            if isSingleCoreHighCpu {
+                return ("单核高占用", explicitHint ?? "单线程满载 · 若属正常重计算可点「正常，别提醒」")
+            }
+            if isCommandStall {
+                return ("耗时偏长", explicitHint ?? "耗时较平时偏长 · 若属正常任务可点忽略")
+            }
+            return ("进展偏慢", explicitHint ?? "暂无需介入")
         }
 
-        let badge = isCommandStall ? "命令卡住" : "响应停滞"
+        let badge = isSuspendedOrZombie ? "命令已挂起" : (isCommandStall ? "命令卡住" : "响应停滞")
         if isCommandStall && wave.isHeadlessOrchestrated {
-            let location = shouldShowUnifiedLiveSteeringTriggers(for: wave)
-                ? "疑似死锁或外部无响应 · 可直接在底部插话纠偏或点「暂停」"
-                : "命令疑似挂起，可在底部写评论返工唤醒重跑"
+            let canLiveSteer = shouldShowUnifiedLiveSteeringTriggers(for: wave)
+            if !canLiveSteer, isCpuSpin, let explicitHint {
+                return (badge, explicitHint)
+            }
+            let location: String
+            if canLiveSteer {
+                location = isCpuSpin
+                    ? "单核持续满载 · 可直接在底部插话纠偏或点「暂停」"
+                    : "疑似死锁或外部无响应 · 可直接在底部插话纠偏或点「暂停」"
+            } else {
+                location = isCpuSpin
+                    ? "单核持续满载，可在底部写评论返工唤醒重跑"
+                    : "命令疑似挂起，可在底部写评论返工唤醒重跑"
+            }
             return (badge, location)
         }
         if let explicitHint {
@@ -3206,10 +3313,19 @@ struct WaveCard: View {
 
         let isIDEHost = isIDEOrchestratedOrHostedWave(wave)
         if isIDEHost {
+            if isCpuSpin {
+                let location = reason.contains("子任务")
+                    ? "子任务单核持续满载 · 如非预期计算可发给主控中止或重派"
+                    : "单核持续满载 · 如非预期计算可切回宿主窗口停止该步"
+                return (badge, location)
+            }
             let location = reason.contains("子任务")
                 ? "子任务疑似死挂 · 复制止损指令发给主控中止或重派"
                 : "疑似阻塞 · 切回宿主窗口停止该步，再粘纠偏"
             return (badge, location)
+        }
+        if isCpuSpin {
+            return (badge, "单核持续满载 · 如非预期计算可切终端按 Esc 中断")
         }
         return (badge, "不会自动恢复 · 切终端按 Esc 中断，再粘纠偏")
     }
@@ -3276,7 +3392,12 @@ struct WaveCard: View {
             let coveredByConflict = guardrail.isFileConflict && (!activeConflicts.isEmpty || suppressFileConflictGuardrail)
             let isStalled = guardrail.code == "stalled"
             let suppressedByPendingInteraction = isStalled && hasPendingInteractionForCurrentWorkspace
-            if !coveredByPolicy && !coveredByConflict && !suppressedByPendingInteraction {
+            let suppressedByUserDismiss: Bool = {
+                guard isStalled else { return false }
+                let target = Self.resolveCommandAlertTarget(guardrail: guardrail, wave: wave, sessions: store.sessions)
+                return store.isCommandAlertLocallyDismissed(sessionId: target.sessionId, commandKey: target.commandKey)
+            }()
+            if !coveredByPolicy && !coveredByConflict && !suppressedByPendingInteraction && !suppressedByUserDismiss {
                 let reason = readableWaveText(guardrail.reason)
                     ?? guardrail.reason.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !reason.isEmpty {

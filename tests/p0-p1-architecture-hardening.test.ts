@@ -358,7 +358,14 @@ describe('P0/P1/P2 backend architecture hardening', () => {
     const policyPath = vigilProjectPolicyPath(repoDir, { homeDir: home });
     expect(existsSync(policyPath)).toBe(true);
     const policyRaw = await readFile(policyPath, 'utf8');
-    expect(policyRaw).toContain('log\\\\.warn');
+    const parsedPolicy = JSON.parse(policyRaw) as {
+      codeRules?: Array<{ forbidPattern?: string }>;
+    };
+    const pattern = parsedPolicy.codeRules?.[0]?.forbidPattern ?? '';
+    expect(pattern).not.toBe('');
+    const regex = new RegExp(pattern);
+    expect(regex.test('log.warn("x")')).toBe(true);
+    expect(regex.test('logger.warn("x")')).toBe(true);
 
     // Original L1 disk carrier must be cleaned up after upgrading to L3
     expect(existsSync(l1HandbookPath)).toBe(false);

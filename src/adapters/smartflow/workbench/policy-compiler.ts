@@ -224,14 +224,15 @@ function compileCodeForbidPatternRule(
     };
   }
 
-  // 3. log.warn
-  if (/\blog\.warn\b/iu.test(text)) {
+  // 3. log.warn / logger.warn
+  if (/\b(?:[a-z0-9_]+(?:Log|Logger|_LOG|_LOGGER)|log|logger|Log|Logger|LOG|LOGGER)\.warn\b/u.test(text)) {
     const files = /\.java\b|\bjava\b/iu.test(text)
       ? ['**/*.java']
       : /\.(?:ts|tsx)\b|\btypescript\b/iu.test(text)
         ? ['**/*.ts', '**/*.tsx']
         : ['**/*.java', '**/*.ts', '**/*.js'];
-    const forbidPattern = '\\blog\\.warn\\s*\\(';
+    const forbidPattern =
+      '\\b(?:[a-z0-9_]+(?:Log|Logger|_LOG|_LOGGER)|log|logger|LOG|LOGGER)\\s*\\.\\s*warn\\s*\\(';
     return {
       kind: 'codeRule',
       rule: {
@@ -243,11 +244,11 @@ function compileCodeForbidPatternRule(
         source: 'smartflow',
         assetId,
       },
-      humanLabel: '禁止使用 log.warn',
+      humanLabel: '禁止使用 log.warn / logger.warn',
       triggerSummary: `${files.join(', ')} (${forbidPattern})`,
       examples: {
-        blocked: 'log.warn("unexpected state: {}", id);',
-        allowed: 'log.error("unexpected state: {}", id);',
+        blocked: 'logger.warn("unexpected state: {}", id);',
+        allowed: 'logger.error("unexpected state: {}", id);',
       },
     };
   }

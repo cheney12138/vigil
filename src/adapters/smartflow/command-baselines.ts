@@ -3,7 +3,14 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { extractCommandBaselineKeys, isValidCommandBaselineKey } from '../../domain/command-slo.js';
+import {
+  computeBaselineReliability,
+  extractCommandBaselineKeys,
+  isValidCommandBaselineKey,
+  makeScopedCommandBaselineKey,
+  normalizeCommandCwdKey,
+  normalizeCommandProjectKey,
+} from '../../domain/command-slo.js';
 import type { CommandBaselineStats } from '../../domain/types.js';
 import type { CommandBaselinesPort } from '../../ports/index.js';
 
@@ -39,6 +46,38 @@ export interface SqliteCommandBaselinesOptions {
 interface RawInvocationRow {
   readonly cmd?: unknown;
   readonly duration_ms?: unknown;
+  readonly session_cwd?: unknown;
+  readonly session_project_key?: unknown;
+}
+
+interface TableColumnInfoRow {
+  readonly name?: unknown;
+}
+
+function getTableColumns(db: DatabaseSync, tableName: string): Set<string> {
+  const columns = new Set<string>();
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as readonly TableColumnInfoRow[];
+    for (const row of rows) {
+      if (typeof row.name === 'string' && row.name.length > 0) {
+        columns.add(row.name.toLowerCase());
+      }
+    }
+  } catch {
+    return columns;
+  }
+  return columns;
+}
+
+function hasTable(db: DatabaseSync, tableName: string): boolean {
+  try {
+    const row = db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1")
+      .get(tableName);
+    return row !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 interface RawTimestampSampleRow {
@@ -190,25 +229,55 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
       const cutoffMs = Date.now() - this.lookbackDays * MS_PER_DAY;
       const cutoffParam = resolveTimestampCutoff(db, cutoffMs);
 
+      const hasSessionsTable = hasTable(db, 'sessions');
+      const invocationColumns = getTableColumns(db, 'tool_invocations');
+      const sessionColumns = hasSessionsTable ? getTableColumns(db, 'sessions') : new Set<string>();
+      const canJoinSessions =
+        hasSessionsTable &&
+        invocationColumns.has('session_id') &&
+        sessionColumns.has('session_id');
+      const selectSessionCwd =
+        canJoinSessions && sessionColumns.has('cwd') ? 's.cwd AS session_cwd' : 'NULL AS session_cwd';
+      const selectSessionProjectKey =
+        canJoinSessions && sessionColumns.has('project_key')
+          ? 's.project_key AS session_project_key'
+          : 'NULL AS session_project_key';
+
       const rows = db
         .prepare(
-          [
-            "SELECT SUBSTR(COALESCE(NULLIF(TRIM(raw_command), ''), cmd_skeleton), 1, 512) AS cmd, duration_ms",
-            'FROM tool_invocations',
-            `WHERE LOWER(tool_name) IN (${COMMAND_BASELINE_TOOL_NAMES_SQL})`,
-            '  AND duration_ms IS NOT NULL',
-            '  AND duration_ms > 0',
-            `  AND duration_ms < ${MAX_DURATION_MS}`,
-            '  AND (cmd_skeleton IS NOT NULL OR raw_command IS NOT NULL)',
-            '  AND (timestamp IS NULL OR timestamp >= ?)',
-            'ORDER BY timestamp DESC',
-            'LIMIT ?',
-          ].join(' '),
+          canJoinSessions
+            ? [
+                "SELECT SUBSTR(COALESCE(NULLIF(TRIM(ti.raw_command), ''), ti.cmd_skeleton), 1, 512) AS cmd, ti.duration_ms,",
+                `${selectSessionCwd}, ${selectSessionProjectKey}`,
+                'FROM tool_invocations ti',
+                'LEFT JOIN sessions s ON ti.session_id = s.session_id',
+                `WHERE LOWER(ti.tool_name) IN (${COMMAND_BASELINE_TOOL_NAMES_SQL})`,
+                '  AND ti.duration_ms IS NOT NULL',
+                '  AND ti.duration_ms > 0',
+                `  AND ti.duration_ms < ${MAX_DURATION_MS}`,
+                '  AND (ti.cmd_skeleton IS NOT NULL OR ti.raw_command IS NOT NULL)',
+                '  AND (ti.timestamp IS NULL OR ti.timestamp >= ?)',
+                'ORDER BY ti.timestamp DESC',
+                'LIMIT ?',
+              ].join(' ')
+            : [
+                "SELECT SUBSTR(COALESCE(NULLIF(TRIM(raw_command), ''), cmd_skeleton), 1, 512) AS cmd, duration_ms,",
+                'NULL AS session_cwd, NULL AS session_project_key',
+                'FROM tool_invocations',
+                `WHERE LOWER(tool_name) IN (${COMMAND_BASELINE_TOOL_NAMES_SQL})`,
+                '  AND duration_ms IS NOT NULL',
+                '  AND duration_ms > 0',
+                `  AND duration_ms < ${MAX_DURATION_MS}`,
+                '  AND (cmd_skeleton IS NOT NULL OR raw_command IS NOT NULL)',
+                '  AND (timestamp IS NULL OR timestamp >= ?)',
+                'ORDER BY timestamp DESC',
+                'LIMIT ?',
+              ].join(' '),
         )
         .all(cutoffParam, this.maxRows) as readonly RawInvocationRow[];
 
       const durationsByKey = new Map<string, DurationBucket>();
-      const classCache = new Map<string, { readonly primaryKey: string; readonly familyKey?: string } | null>();
+      const classCache = new Map<string, string | null>();
       for (const row of rows) {
         const commandText = asNonEmptyString(row.cmd);
         if (commandText === undefined) {
@@ -219,29 +288,37 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
           continue;
         }
 
-        let classified = classCache.get(commandText);
-        if (classified === undefined) {
-          const { primaryKey, familyKey } = extractCommandBaselineKeys(commandText);
-          if (primaryKey === 'shell' || !isValidCommandBaselineKey(primaryKey)) {
-            classified = null;
-          } else if (
-            familyKey !== undefined &&
-            familyKey !== primaryKey &&
-            familyKey !== 'shell' &&
-            isValidCommandBaselineKey(familyKey)
-          ) {
-            classified = { primaryKey, familyKey };
+        let primaryKey = classCache.get(commandText);
+        if (primaryKey === undefined) {
+          const extracted = extractCommandBaselineKeys(commandText).primaryKey;
+          if (extracted === 'shell' || !isValidCommandBaselineKey(extracted)) {
+            primaryKey = null;
           } else {
-            classified = { primaryKey };
+            primaryKey = extracted;
           }
-          classCache.set(commandText, classified);
+          classCache.set(commandText, primaryKey);
         }
-        if (classified === null) {
+        if (primaryKey === null) {
           continue;
         }
-        pushDuration(durationsByKey, classified.primaryKey, durationMs);
-        if (classified.familyKey !== undefined) {
-          pushDuration(durationsByKey, classified.familyKey, durationMs);
+
+        // Preserve unprefixed global bucket for direct inspection while never emitting familyKey buckets.
+        pushDuration(durationsByKey, primaryKey, durationMs);
+
+        const rawCwd = asNonEmptyString(row.session_cwd);
+        const normCwd = normalizeCommandCwdKey(rawCwd);
+        if (normCwd !== undefined) {
+          pushDuration(durationsByKey, makeScopedCommandBaselineKey(normCwd, primaryKey), durationMs);
+        }
+
+        const rawProjectKey = asNonEmptyString(row.session_project_key) ?? rawCwd;
+        const normProjectKey = normalizeCommandProjectKey(rawProjectKey);
+        if (normProjectKey !== undefined && normProjectKey !== normCwd) {
+          pushDuration(
+            durationsByKey,
+            makeScopedCommandBaselineKey(normProjectKey, primaryKey),
+            durationMs,
+          );
         }
       }
 
@@ -251,10 +328,22 @@ export class SqliteCommandBaselinesAdapter implements CommandBaselinesPort {
           continue;
         }
         bucket.samples.sort((a, b) => a - b);
+        const p50Ms = computePercentile(bucket.samples, 0.5);
+        const p95Ms = computePercentile(bucket.samples, 0.95);
+        const maxMs = Math.round(bucket.samples[bucket.samples.length - 1]!);
+        const { dispersionRatio, isReliableForDisplay } = computeBaselineReliability({
+          sampleCount: bucket.count,
+          p50Ms,
+          p95Ms,
+          maxMs,
+        });
         baselines.set(key, {
           sampleCount: bucket.count,
-          p50Ms: computePercentile(bucket.samples, 0.5),
-          p95Ms: computePercentile(bucket.samples, 0.95),
+          p50Ms,
+          p95Ms,
+          maxMs,
+          dispersionRatio,
+          isReliableForDisplay,
         });
       }
 

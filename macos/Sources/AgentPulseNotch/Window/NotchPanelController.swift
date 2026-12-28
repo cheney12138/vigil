@@ -657,10 +657,27 @@ final class NotchPanelController {
 
             if wasExpanded && panel.isVisible {
                 // 从展开态一步直缩为微展回执：同帧保持展开期 NSPanel 画布不裁切，
-                // 280ms 弹簧落稳后再静默收紧面板并恢复原工作区。
+                // 延后 1 个 runloop tick（<1ms）脱离 SwiftUI Button mouseUp 事务再翻转 visualExpanded，
+                // 杜绝被点击按钮抢跑到 `.offset(y: -6)` 并丢失背景胶囊；280ms 弹簧落稳后再收紧面板。
                 store.isAnimatingExpansion = true
-                store.visualExpanded = false
-                store.visualPeek = true
+                let collapseToPeekItem = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.pendingVisualRevealWorkItem = nil
+                        guard self.animationGeneration == gen,
+                              Self.shouldExecuteDeferredPanelUpdate(
+                                  isControllerVisible: self.isVisible,
+                                  isPanelVisible: self.panel.isVisible,
+                                  isStoreRunning: self.store.isRunning
+                              ),
+                              !self.store.isExpanded,
+                              self.store.completionPeek != nil else { return }
+                        self.store.visualExpanded = false
+                        self.store.visualPeek = true
+                    }
+                }
+                pendingVisualRevealWorkItem = collapseToPeekItem
+                DispatchQueue.main.async(execute: collapseToPeekItem)
 
                 if NotchGeometry.collapsedHitRect(
                     for: metrics,
@@ -747,9 +764,9 @@ final class NotchPanelController {
         case .collapsed:
             let wasExpanded = (previous == .expanded) || store.visualExpanded || (collapseWindowTask != nil)
             removeOutsideClickMonitors()
-            store.visualExpanded = false
-            store.visualPeek = false
             guard panel.isVisible else {
+                store.visualExpanded = false
+                store.visualPeek = false
                 collapseWindowTask?.cancel()
                 collapseWindowTask = nil
                 animationSettledWorkItem?.cancel()
@@ -763,11 +780,12 @@ final class NotchPanelController {
                 return
             }
 
+            animationSettledWorkItem?.cancel()
+            animationSettledWorkItem = nil
+            animationGeneration &+= 1
+            let gen = animationGeneration
+
             if wasExpanded {
-                animationSettledWorkItem?.cancel()
-                animationSettledWorkItem = nil
-                animationGeneration &+= 1
-                let gen = animationGeneration
                 store.isAnimatingExpansion = true
 
                 let settledItem = DispatchWorkItem { [weak self] in
@@ -794,6 +812,28 @@ final class NotchPanelController {
                     suppressHoverExpandUntilExit = true
                 }
             }
+
+            // 严禁在 SwiftUI Button 的同步 mouseUp 事务内直接翻转 `visualExpanded = false` / `visualPeek = false`：
+            // macOS 26 上被点击按钮自身处于 press-release 事务，会单独抢跑到 `.offset(y: -6)` 并脱离圆角底色，
+            // 而同栏其余控件停在原位。延后 1 个 runloop tick（<1ms）在干净顶层事务中翻转，保证整层抽屉严丝合缝同步收起。
+            let collapseVisualItem = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingVisualRevealWorkItem = nil
+                    guard self.animationGeneration == gen,
+                          Self.shouldExecuteDeferredPanelUpdate(
+                              isControllerVisible: self.isVisible,
+                              isPanelVisible: self.panel.isVisible,
+                              isStoreRunning: self.store.isRunning
+                          ),
+                          !self.store.isExpanded,
+                          self.store.completionPeek == nil else { return }
+                    self.store.visualExpanded = false
+                    self.store.visualPeek = false
+                }
+            }
+            pendingVisualRevealWorkItem = collapseVisualItem
+            DispatchQueue.main.async(execute: collapseVisualItem)
 
             let shrinkDelayNs: UInt64 = wasExpanded ? 330_000_000 : 280_000_000
             collapseWindowTask?.cancel()

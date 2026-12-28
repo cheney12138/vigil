@@ -281,7 +281,7 @@ function isCompoundVerifyPassedDespiteTrailingExit(
     return false;
   }
   const hasFailureMarker =
-    /\b(?:FAIL|FAILED|AssertionError|error TS\d+|SyntaxError|ReferenceError|TypeError|RangeError|Build failed|compilation failed|Cannot find module|ELIFECYCLE|npm ERR!|npm error)\b/u.test(
+    /^(?:\s*(?:FAIL|FAILED)\b|\s*(?:AssertionError|SyntaxError|ReferenceError|TypeError|RangeError):|\s*error TS\d+:|\s*(?:Build failed|compilation failed|Cannot find module|ELIFECYCLE|npm ERR!|npm error)\b)/mu.test(
       output,
     ) ||
     /\b(?:Tests?|Test Files?)\s*:?\s*[^\n]*\b[1-9]\d*\s+failed\b/iu.test(output) ||
@@ -1074,6 +1074,8 @@ export function evaluateRuntimeGuardrails(
 
   const sinceLastPass = new Map<string, number>();
   let verifyFailCountSinceLastPass = 0;
+  const failingStacks = new Set<string>();
+  let hasUnscopedFailure = false;
   let lastFailSnippet: string | undefined;
   let lastSourceMutationTs = 0;
   let lastSourceMutationOrder = -1;
@@ -1105,7 +1107,14 @@ export function evaluateRuntimeGuardrails(
 
     if (fact.kind === 'action_finished') {
       const startedEntry = callMap.get(fact.callId);
-      if (startedEntry === undefined || startedEntry.fact.category !== 'verify') {
+      if (startedEntry === undefined) {
+        continue;
+      }
+      const isVerifyRun =
+        startedEntry.fact.category === 'verify' ||
+        (startedEntry.fact.category === 'probe' &&
+          isVerificationOutputFeature(fact.outputSummary ?? fact.errorSummary));
+      if (!isVerifyRun) {
         continue;
       }
       const isFreshAfterMutations =
@@ -1118,11 +1127,31 @@ export function evaluateRuntimeGuardrails(
       }
       // Any fresh verify run (pass or fail) resets blind burst editing
       unverifiedBurstFiles = [];
+      const cmdStacks = detectVerifyCommandStacks(startedEntry.fact.command);
       if (!fact.isError) {
-        sinceLastPass.clear();
-        verifyFailCountSinceLastPass = 0;
-        lastFailSnippet = undefined;
+        if (cmdStacks === 'all') {
+          failingStacks.clear();
+          hasUnscopedFailure = false;
+        } else if (cmdStacks.size > 0) {
+          for (const stack of cmdStacks) {
+            failingStacks.delete(stack);
+          }
+        } else {
+          hasUnscopedFailure = false;
+        }
+        if (failingStacks.size === 0 && !hasUnscopedFailure) {
+          sinceLastPass.clear();
+          verifyFailCountSinceLastPass = 0;
+          lastFailSnippet = undefined;
+        }
       } else {
+        if (cmdStacks === 'all' || cmdStacks.size === 0) {
+          hasUnscopedFailure = true;
+        } else {
+          for (const stack of cmdStacks) {
+            failingStacks.add(stack);
+          }
+        }
         verifyFailCountSinceLastPass += 1;
         lastFailSnippet = firstCleanErrorLine(fact.errorSummary ?? fact.outputSummary);
       }

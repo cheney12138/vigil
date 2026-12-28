@@ -219,7 +219,25 @@ const SHELL_SYNTAX_NOOP_BINS = new Set([
   '}',
   ')',
 ]);
-const NODE_CLI_BUILD_SUBCOMMANDS = new Set(['build', 'compile', 'bundle', 'test']);
+const NODE_CLI_BUILD_SUBCOMMANDS = new Set([
+  'build',
+  'test',
+  'check',
+  'verify',
+  'lint',
+  'typecheck',
+  'sync',
+  'index',
+  'analyze',
+  'release',
+  'package',
+  'dev',
+  'bundle',
+  'compile',
+  'audit',
+  'migrate',
+]);
+const DIRECT_SCRIPT_EXEC_RE = /\.(?:mjs|js|cjs|ts|mts|py|sh)$/iu;
 const BUILD_SCRIPT_NAME_RE =
   /^(?:build|test|t|tst|lint|typecheck|type[-_]?check|check|dev|serve|preview|watch|compile|verify|format|e2e|unit|integration|ci)(?:$|[:_-])/iu;
 const BUILD_SHELL_SCRIPT_RE =
@@ -229,7 +247,7 @@ const SHELL_SCRIPT_EXEC_RE =
   /(?:^|\/)(?:bash|sh|zsh|dash)\s+(?:-[A-Za-z]+\s+)*([^\s-][^\s]*\.sh)(?:\s|$)/u;
 const MAX_LSOF_CWD_CANDIDATE_PIDS = 40;
 
-const WAITING_STATE_PREFIX_RE = /^[SITU]/u;
+const WAITING_STATE_PREFIX_RE = /^[SITUZ]/u;
 const PS_LINE_5_RE = /^\s*(\d+)\s+(\d+)\s+(\d+(?:[.,]\d+)?)\s+(\S+)\s+(.+?)\s*$/u;
 const PS_LINE_7_RE = /^\s*(\d+)\s+(\d+)\s+(\d+(?:[.,]\d+)?)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+?)\s*$/u;
 
@@ -1177,6 +1195,20 @@ function detectBuildOrTestBin(command: string): string | undefined {
   if (execBin === 'java') {
     return detectJavaBuildOrTestBin(command.toLowerCase());
   }
+  if (DIRECT_SCRIPT_EXEC_RE.test(tokens[0]!)) {
+    const scriptBin = execBin.replace(/\.(?:sh|m?js|cjs|py|m?ts)$/u, '');
+    if (scriptBin.length > 0) {
+      for (let j = 1; j < Math.min(tokens.length, 6); j += 1) {
+        const arg = tokens[j]!;
+        if (arg.startsWith('-')) {
+          continue;
+        }
+        if (NODE_CLI_BUILD_SUBCOMMANDS.has(arg.toLowerCase())) {
+          return scriptBin;
+        }
+      }
+    }
+  }
   if (
     execBin === 'node' ||
     execBin === 'python' ||
@@ -1237,9 +1269,13 @@ function evaluateSubtree(
   let hottest = matched;
   let maxSubtreeCpu = matched.cpuPercent;
   let totalSubtreeCpu = 0;
+  let activeWorkersCount = 0;
 
   for (const proc of subtree) {
     totalSubtreeCpu += proc.cpuPercent;
+    if (proc.cpuPercent >= 15) {
+      activeWorkersCount += 1;
+    }
     if (proc.cpuPercent > hottest.cpuPercent) {
       hottest = proc;
     }
@@ -1251,6 +1287,8 @@ function evaluateSubtree(
       buildMatches.push({ entry: proc, bin: buildBin });
     }
   }
+
+  const roundedTotalSubtreeCpu = Math.round(totalSubtreeCpu * 10) / 10;
 
   let totalBuildCpu = 0;
   for (const item of buildMatches) {
@@ -1273,19 +1311,53 @@ function evaluateSubtree(
       verdict: 'active_build_tree',
       pid: hottestBuild.entry.pid,
       cpuPercent: hottestBuild.entry.cpuPercent,
+      totalSubtreeCpuPercent: roundedTotalSubtreeCpu,
+      activeWorkersCount,
       state: hottestBuild.entry.state,
       detail: `活跃编译/测试进程 (${uniqueBins}) · CPU ${hottestBuild.entry.cpuPercent.toFixed(1)}% · pid ${hottestBuild.entry.pid}`,
     };
   }
 
-  if (hottest.cpuPercent >= HIGH_CPU_THRESHOLD) {
+  // OS stopped or zombie root process takes precedence over stale CPU readings.
+  if (/^[TZ]/u.test(matched.state)) {
+    return {
+      verdict: 'waiting_io_or_input',
+      pid: matched.pid,
+      cpuPercent: matched.cpuPercent,
+      totalSubtreeCpuPercent: roundedTotalSubtreeCpu,
+      activeWorkersCount,
+      state: matched.state,
+      detail: `CPU ${matched.cpuPercent.toFixed(1)}% · 状态 ${matched.state} · pid ${matched.pid}`,
+    };
+  }
+
+  if (totalSubtreeCpu >= 125 || activeWorkersCount >= 2) {
+    return {
+      verdict: 'multi_core_active',
+      pid: hottest.pid,
+      cpuPercent: Math.max(hottest.cpuPercent, roundedTotalSubtreeCpu),
+      totalSubtreeCpuPercent: roundedTotalSubtreeCpu,
+      activeWorkersCount,
+      state: hottest.state,
+      detail: `多核并行计算中 · CPU ${totalSubtreeCpu.toFixed(1)}% · pid ${hottest.pid} (${formatProcessBin(hottest.command)})`,
+    };
+  }
+
+  if (
+    hottest.cpuPercent >= 85 &&
+    hottest.cpuPercent <= 120 &&
+    totalSubtreeCpu < 125 &&
+    activeWorkersCount <= 1
+  ) {
     const procBin = formatProcessBin(hottest.command);
     return {
-      verdict: 'cpu_spin_runaway',
+      verdict: 'single_core_high_cpu',
       pid: hottest.pid,
       cpuPercent: hottest.cpuPercent,
+      totalSubtreeCpuPercent: roundedTotalSubtreeCpu,
+      activeWorkersCount,
       state: hottest.state,
-      detail: `CPU ${hottest.cpuPercent.toFixed(1)}% · pid ${hottest.pid} (${procBin})`,
+      detail: `单核持续高占用 · CPU ${hottest.cpuPercent.toFixed(1)}% · pid ${hottest.pid} (${procBin})`,
     };
   }
 
@@ -1299,6 +1371,8 @@ function evaluateSubtree(
       verdict: 'waiting_io_or_input',
       pid: matched.pid,
       cpuPercent: matched.cpuPercent,
+      totalSubtreeCpuPercent: roundedTotalSubtreeCpu,
+      activeWorkersCount,
       state: matched.state,
       detail: `CPU ${matched.cpuPercent.toFixed(1)}% · 状态 ${matched.state} · pid ${matched.pid}`,
     };
@@ -1308,6 +1382,8 @@ function evaluateSubtree(
     verdict: 'running',
     pid: hottest.pid,
     cpuPercent: hottest.cpuPercent,
+    totalSubtreeCpuPercent: roundedTotalSubtreeCpu,
+    activeWorkersCount,
     state: hottest.state,
     detail: `运行中 · CPU ${hottest.cpuPercent.toFixed(1)}% · pid ${hottest.pid} (${formatProcessBin(hottest.command)})`,
   };
@@ -1610,6 +1686,9 @@ export function classifyBlockingKind(params: {
   readonly lsof?: LsofInspectSummary;
 }): ProcessBlockingKind {
   const { matchedState, matchedTty, lsof } = params;
+  if (/^[TZ]/u.test(matchedState)) {
+    return 'stopped_or_zombie';
+  }
   if (matchedState.includes('T')) {
     return 'stdin_or_tty';
   }
@@ -2281,6 +2360,35 @@ export function probeEntriesForCommand(
     ...(cwdVerified === undefined ? {} : { cwdVerified }),
   };
 
+  if (base.verdict === 'single_core_high_cpu' && prev !== undefined) {
+    const progressReasons: string[] = [];
+    if (pidChurn === true) {
+      progressReasons.push('子进程推进');
+    }
+    if (socketChurn === true) {
+      progressReasons.push('网络连接切换');
+    }
+    if (stdoutBytesDelta !== undefined && stdoutBytesDelta > 0) {
+      progressReasons.push(`输出增长 +${stdoutBytesDelta}B`);
+    }
+    if (progressReasons.length > 0) {
+      return {
+        verdict: 'running',
+        pid: base.pid ?? matched.pid,
+        cpuPercent: base.cpuPercent ?? matched.cpuPercent,
+        ...(base.totalSubtreeCpuPercent === undefined
+          ? {}
+          : { totalSubtreeCpuPercent: base.totalSubtreeCpuPercent }),
+        ...(base.activeWorkersCount === undefined
+          ? {}
+          : { activeWorkersCount: base.activeWorkersCount }),
+        state: base.state ?? matched.state,
+        detail: `运行中 (${progressReasons.join(' · ')}) · CPU ${(base.cpuPercent ?? matched.cpuPercent).toFixed(1)}% · pid ${base.pid ?? matched.pid} (${formatProcessBin(matched.command)})`,
+        ...incrementalFields,
+      };
+    }
+  }
+
   if (base.verdict === 'waiting_io_or_input' && prev !== undefined) {
     const sampleElapsedMs =
       input.nowMs !== undefined && prev !== undefined && Number.isFinite(prev.sampledAt)
@@ -2311,6 +2419,12 @@ export function probeEntriesForCommand(
         verdict: 'running',
         pid: matched.pid,
         cpuPercent: matched.cpuPercent,
+        ...(base.totalSubtreeCpuPercent === undefined
+          ? {}
+          : { totalSubtreeCpuPercent: base.totalSubtreeCpuPercent }),
+        ...(base.activeWorkersCount === undefined
+          ? {}
+          : { activeWorkersCount: base.activeWorkersCount }),
         state: matched.state,
         detail: `运行中 (${progressReasons.join(' · ')}) · CPU ${matched.cpuPercent.toFixed(1)}% · pid ${matched.pid} (${formatProcessBin(matched.command)})`,
         ...incrementalFields,
@@ -2528,7 +2642,9 @@ export class MacOsProcessProbeAdapter implements ProcessProbePort {
         !initialResolved.matchedViaHostPid &&
         signature.cwd !== undefined &&
         !subtreeMentionsCwd(initialResolved.subtree, signature.cwd);
-      const needBlockingInspect = initialVerdict === 'waiting_io_or_input';
+      const needBlockingInspect =
+        initialVerdict === 'waiting_io_or_input' ||
+        initialVerdict === 'single_core_high_cpu';
 
       if (!needCwdVerify && !needBlockingInspect) {
         return probeEntriesForCommand(entries, input);

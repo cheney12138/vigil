@@ -338,17 +338,21 @@ function evaluateCase(testCase: GoldenCase): GoldenCaseResult {
     );
     if (
       (expected.probeVerdict === 'active_build_tree' ||
+        expected.probeVerdict === 'multi_core_active' ||
         expected.probeVerdict === 'not_found' ||
         expected.probeVerdict === 'running') &&
       (observed.probeVerdict === 'waiting_io_or_input' ||
+        observed.probeVerdict === 'single_core_high_cpu' ||
         observed.probeVerdict === 'cpu_spin_runaway')
     ) {
       falsePositive = true;
     } else if (
       (expected.probeVerdict === 'waiting_io_or_input' ||
+        expected.probeVerdict === 'single_core_high_cpu' ||
         expected.probeVerdict === 'cpu_spin_runaway') &&
       (observed.probeVerdict === 'not_found' ||
         observed.probeVerdict === 'running' ||
+        observed.probeVerdict === 'multi_core_active' ||
         observed.probeVerdict === 'active_build_tree')
     ) {
       falseNegative = true;

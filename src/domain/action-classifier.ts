@@ -522,6 +522,10 @@ const LOG_PREFIX =
   /^(?:(?:<ts>|<addr>|<uuid>|<hash>|<tmp>)|(?:error|err|warn|warning|info|debug|trace|fatal|critical|notice|verbose)|(?:[a-z_][a-z0-9_.-]*=(?:"[^"]*"|'[^']*'|<\w+>|\S*))|[\s:;,\-[\](){}|]+)+/i;
 const ERROR_KEYWORDS =
   /(error|exception|fail|fatal|panic|cannot|can't|unable|refused|denied|not found|no such|undefined|unexpected|invalid|timeout|abort|crash|warn|traceback|errno|enoent)/i;
+const GENERIC_TEST_HEADER_LINE =
+  /^(?:fail|error)\s+\S+\.(?:test|spec)\.[a-z0-9]+$|^test files\s+\d+\s+failed\b|^tests\s+\d+\s+failed\b/i;
+const SPECIFIC_ERROR_LINE =
+  /\berror\s+ts\d{3,5}\b|\b(?:assertionerror|typeerror|syntaxerror|referenceerror|rangeerror)\b|^[×✕●✗❯]\s|\bexpected\b.+\b(?:to\s+(?:equal|be|match|contain|have|throw)|received)\b/i;
 
 const AGY_SANDBOX_BOILERPLATE =
   /there were sandbox errors that may or may not be related to the failure\.[\s\S]*?explicit user permission\.?\s*/gi;
@@ -582,7 +586,12 @@ export function normalizeErrorFingerprint(text: string): string {
       ? meaningfulLines
       : lines.filter((line) => /^command exited with code \d+/i.test(line));
   const fallbackLines = candidateLines.length > 0 ? candidateLines : lines;
-  const head = fallbackLines.find((line) => ERROR_KEYWORDS.test(line)) ?? fallbackLines[0]!;
+  const specificLines = fallbackLines.filter((line) => !GENERIC_TEST_HEADER_LINE.test(line));
+  const head =
+    specificLines.find((line) => SPECIFIC_ERROR_LINE.test(line)) ??
+    specificLines.find((line) => ERROR_KEYWORDS.test(line)) ??
+    fallbackLines.find((line) => ERROR_KEYWORDS.test(line)) ??
+    fallbackLines[0]!;
   let value = head.toLowerCase();
 
   value = value.replace(ISO_TIMESTAMP, '<ts>');

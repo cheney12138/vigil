@@ -43,17 +43,29 @@ const JAVA_DOCSTRING_TAGS_RE = /@(?:param|returns?|throws|exception|deprecated)\
 const TS_DOC_LINK_RE = /\{@link(?:plain)?\b|\{@inheritDoc\b|@see\b|@inheritdoc\b/iu;
 const TS_DOCSTRING_TAGS_RE = /@(?:param|returns?|throws|deprecated)\b/u;
 const TS_REFERENCE_DIRECTIVE_RE = /^\s*\/\/\/\s*<reference\b/iu;
+const TS_DIRECTIVE_RE =
+  /^\s*(?:\/\/\/?\s*(?:@ts-(?:expect-error|ignore|nocheck|check)\b|eslint-(?:disable|enable)(?:-next-line|-line)?\b|biome-ignore\b|prettier-ignore\b|(?:v8|c8|istanbul)\s+ignore\b|@vite-ignore\b)|\/\*\s*(?:eslint-(?:disable|enable)\b|biome-ignore\b|prettier-ignore\b|(?:v8|c8|istanbul)\s+ignore\b|@vite-ignore\b|[#@]__PURE__\b|@__NO_SIDE_EFFECTS__\b))/iu;
+
+const JAVA_DIRECTIVE_RE =
+  /^\s*\/\/\s*(?:NOPMD\b|CHECKSTYLE:(?:OFF|ON)\b|spotless:(?:off|on)\b|noinspection\b)/u;
 
 const PYTHON_DOC_LINK_RE = /:(?:class|func|meth|ref|mod|attr|data|exc|obj):`/u;
 const PYTHON_ENCODING_RE = /coding[:=]\s*[-\w.]+/iu;
+const PYTHON_DIRECTIVE_RE =
+  /^\s*#\s*(?:type:\s*ignore\b|noqa\b|pylint:\s*(?:disable|enable)\b|pragma:\s*no\s+cover\b|fmt:\s*(?:off|on|skip)\b|nosec\b|mypy:\s*[-\w=]+|ruff:\s*noqa\b)/iu;
 
 const SWIFT_DOC_LINK_RE = /``[^`\n]+``|-\s*SeeAlso:/u;
 const SWIFT_DOCSTRING_TAGS_RE =
   /-\s*(?:Parameter\s+[A-Za-z_][A-Za-z0-9_]*|Parameters|Returns?|Throws):/u;
-const SWIFT_DIRECTIVE_RE = /^\s*\/\/\s*(?:MARK:|swift-tools-version:)/iu;
+const SWIFT_DIRECTIVE_RE =
+  /^\s*\/\/\s*(?:MARK:|swift-tools-version:|swiftlint:(?:disable|enable)\b|swift-format-ignore\b)/iu;
 
 const GO_DOC_LINK_RE = /\[[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\]/u;
-const GO_DIRECTIVE_RE = /^\s*\/\/(?:go:(?:build|generate|embed|noinline|nosplit|linkname)\b|\s*\+build\b)/u;
+const GO_DIRECTIVE_RE =
+  /^\s*\/\/(?:go:(?:build|generate|embed|noinline|nosplit|linkname|wasmimport|norace|uintptrescapes)\b|\s*\+build\b|\s*nolint(?::[^\s]+)?\b|\s*lint:ignore\b)/u;
+const GO_PACKAGE_DOC_RE = /^Package\s+([A-Za-z_][A-Za-z0-9_]*)\b/u;
+const GO_PACKAGE_DECL_RE = /^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\b/u;
+const GO_GROUPED_DECL_RE = /^\s*(?:const|var|type)\s*\(/u;
 const GO_EXPORTED_DECL_RE =
   /^\s*(?:func\s+(?:\([^)]*\)\s+)?([A-Z][A-Za-z0-9_]*)\b|type\s+([A-Z][A-Za-z0-9_]*)\b|const\s+([A-Z][A-Za-z0-9_]*)\b|var\s+([A-Z][A-Za-z0-9_]*)\b)/u;
 
@@ -122,7 +134,20 @@ function countLinesIn(text: string): number {
 function isRegexLikelyAfter(prevNonWs: string, prevWord: string): boolean {
   if (prevNonWs.length === 0) return true;
   if ('=(,[!:{;?+-*%&|^~<>'.includes(prevNonWs)) return true;
-  if (prevWord === 'return' || prevWord === 'typeof' || prevWord === 'case' || prevWord === 'in' || prevWord === 'of') {
+  if (
+    prevWord === 'return' ||
+    prevWord === 'typeof' ||
+    prevWord === 'case' ||
+    prevWord === 'in' ||
+    prevWord === 'of' ||
+    prevWord === 'throw' ||
+    prevWord === 'yield' ||
+    prevWord === 'await' ||
+    prevWord === 'else' ||
+    prevWord === 'new' ||
+    prevWord === 'void' ||
+    prevWord === 'delete'
+  ) {
     return true;
   }
   return false;
@@ -137,7 +162,7 @@ function scanCStyleComments(
   const allowNested = language === 'kotlin' || language === 'swift';
   const allowTripleQuotes = language === 'java' || language === 'kotlin' || language === 'swift';
   const allowBackticks = language === 'ts' || language === 'go';
-  const allowRegex = language === 'ts';
+  const allowRegex = language === 'ts' || language === 'swift';
 
   let i = 0;
   let line = 1;
@@ -341,6 +366,31 @@ function scanCStyleComments(
   return tokens;
 }
 
+function stripPythonTrailingComment(lineText: string): string {
+  let inQuote: string | undefined;
+  for (let idx = 0; idx < lineText.length; idx += 1) {
+    const c = lineText[idx]!;
+    if (inQuote !== undefined) {
+      if (c === '\\' && idx + 1 < lineText.length) {
+        idx += 1;
+        continue;
+      }
+      if (c === inQuote) {
+        inQuote = undefined;
+      }
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      inQuote = c;
+      continue;
+    }
+    if (c === '#') {
+      return lineText.slice(0, idx).trim();
+    }
+  }
+  return lineText.trim();
+}
+
 function scanPythonComments(source: string): RawCommentToken[] {
   const tokens: RawCommentToken[] = [];
   const len = source.length;
@@ -354,8 +404,8 @@ function scanPythonComments(source: string): RawCommentToken[] {
     const ch = source[i]!;
 
     if (ch === '\n') {
-      const lineText = source.slice(currentLineStart, i).trim();
-      if (lineText.length > 0 && !lineText.startsWith('#')) {
+      const lineText = stripPythonTrailingComment(source.slice(currentLineStart, i));
+      if (lineText.length > 0) {
         lastNonCommentLineText = lineText;
         sawModuleStatement = true;
       }
@@ -446,6 +496,22 @@ function scanPythonComments(source: string): RawCommentToken[] {
   return tokens;
 }
 
+function isSingleLineDirective(language: SupportedLanguage, text: string): boolean {
+  switch (language) {
+    case 'ts':
+      return TS_REFERENCE_DIRECTIVE_RE.test(text) || TS_DIRECTIVE_RE.test(text);
+    case 'swift':
+      return SWIFT_DIRECTIVE_RE.test(text);
+    case 'go':
+      return GO_DIRECTIVE_RE.test(text);
+    case 'python':
+      return PYTHON_DIRECTIVE_RE.test(text);
+    case 'java':
+    case 'kotlin':
+      return JAVA_DIRECTIVE_RE.test(text);
+  }
+}
+
 function groupIntoCommentBlocks(
   rawTokens: readonly RawCommentToken[],
   language: SupportedLanguage,
@@ -456,16 +522,33 @@ function groupIntoCommentBlocks(
     const tok = rawTokens[idx]!;
     if (tok.kind === 'line' || (language === 'swift' && tok.isTripleSlash)) {
       if (tok.isStandaloneLine) {
-        // Group consecutive standalone line comments of the same style
+        const tokIsDirective = tok.kind === 'line' && isSingleLineDirective(language, tok.text);
+        if (tokIsDirective) {
+          blocks.push({
+            startLine: tok.startLine,
+            endLine: tok.endLine,
+            text: tok.text,
+            bodyText: stripCommentDelimiters(tok.text, language),
+            kind: tok.kind,
+            language,
+            lineNumbers: rangeLines(tok.startLine, tok.endLine),
+            isStandaloneLine: true,
+          });
+          continue;
+        }
+        // Group consecutive standalone line comments of the same style (never merging directives)
         let endLine = tok.endLine;
         const texts: string[] = [tok.text];
         while (idx + 1 < rawTokens.length) {
           const next = rawTokens[idx + 1]!;
+          const nextIsDirective =
+            next.kind === 'line' && isSingleLineDirective(language, next.text);
           const sameStyle =
             next.isStandaloneLine &&
             next.startLine === endLine + 1 &&
             next.kind === tok.kind &&
-            Boolean(next.isTripleSlash) === Boolean(tok.isTripleSlash);
+            Boolean(next.isTripleSlash) === Boolean(tok.isTripleSlash) &&
+            !nextIsDirective;
           if (!sameStyle) break;
           texts.push(next.text);
           endLine = next.endLine;
@@ -530,15 +613,18 @@ function isMandatoryDirectiveOrHeader(block: CommentBlock): boolean {
   switch (language) {
     case 'python':
       if (startLine <= 2 && PYTHON_ENCODING_RE.test(firstLine)) return true;
-      return false;
+      return text.split(/\r?\n/u).every((l) => PYTHON_DIRECTIVE_RE.test(l));
     case 'ts':
-      return text.split(/\r?\n/u).every((l) => TS_REFERENCE_DIRECTIVE_RE.test(l));
+      return text
+        .split(/\r?\n/u)
+        .every((l) => TS_REFERENCE_DIRECTIVE_RE.test(l) || TS_DIRECTIVE_RE.test(l));
     case 'swift':
       return text.split(/\r?\n/u).every((l) => SWIFT_DIRECTIVE_RE.test(l));
     case 'go':
       return text.split(/\r?\n/u).every((l) => GO_DIRECTIVE_RE.test(l));
-    default:
-      return false;
+    case 'java':
+    case 'kotlin':
+      return text.split(/\r?\n/u).every((l) => JAVA_DIRECTIVE_RE.test(l));
   }
 }
 
@@ -564,14 +650,33 @@ function isLanguageDocstring(block: CommentBlock, sourceLines: readonly string[]
       return block.kind === 'docstring';
     case 'java':
     case 'kotlin':
-      return block.kind === 'doc' && JAVA_DOCSTRING_TAGS_RE.test(block.text);
+      return (
+        block.kind === 'doc' &&
+        (JAVA_DOCSTRING_TAGS_RE.test(block.text) || block.bodyText.trim().length > 0)
+      );
     case 'ts':
-      return block.kind === 'doc' && TS_DOCSTRING_TAGS_RE.test(block.text);
+      return (
+        block.kind === 'doc' &&
+        (TS_DOCSTRING_TAGS_RE.test(block.text) || block.bodyText.trim().length > 0)
+      );
     case 'swift':
-      return block.kind === 'doc' && SWIFT_DOCSTRING_TAGS_RE.test(block.text);
+      return (
+        block.kind === 'doc' &&
+        (SWIFT_DOCSTRING_TAGS_RE.test(block.text) || block.bodyText.trim().length > 0)
+      );
     case 'go': {
       if (block.kind !== 'line' || !block.isStandaloneLine) return false;
       const nextLine = sourceLines[block.endLine] ?? '';
+      const pkgDocMatch = GO_PACKAGE_DOC_RE.exec(block.bodyText);
+      if (pkgDocMatch !== null) {
+        const pkgDeclMatch = GO_PACKAGE_DECL_RE.exec(nextLine);
+        if (pkgDeclMatch !== null && pkgDeclMatch[1] === pkgDocMatch[1]) {
+          return true;
+        }
+      }
+      if (GO_GROUPED_DECL_RE.test(nextLine) && block.bodyText.trim().length > 0) {
+        return true;
+      }
       const declMatch = GO_EXPORTED_DECL_RE.exec(nextLine);
       if (declMatch === null) return false;
       const sym = declMatch[1] ?? declMatch[2] ?? declMatch[3] ?? declMatch[4];

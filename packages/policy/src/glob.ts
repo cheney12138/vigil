@@ -46,6 +46,41 @@ function escapeRegexChar(ch: string): string {
   return ch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
+function findMatchingCloseBrace(item: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < item.length; i += 1) {
+    const ch = item[i];
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function splitTopLevelBraceOptions(inner: string): string[] {
+  const options: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) depth -= 1;
+    } else if (ch === ',' && depth === 0) {
+      options.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  options.push(inner.slice(start));
+  return options;
+}
+
 function expandBraces(pattern: string): string[] {
   if (pattern.length > MAX_GLOB_PATTERN_LENGTH) {
     return [];
@@ -67,7 +102,7 @@ function expandBraces(pattern: string): string[] {
         }
         continue;
       }
-      const close = item.indexOf('}', open + 1);
+      const close = findMatchingCloseBrace(item, open);
       if (close < 0) {
         next.push(item);
         if (next.length > MAX_GLOB_BRACE_EXPANSIONS) {
@@ -79,7 +114,7 @@ function expandBraces(pattern: string): string[] {
       anyBrace = true;
       const prefix = item.slice(0, open);
       const suffix = item.slice(close + 1);
-      const options = item.slice(open + 1, close).split(',');
+      const options = splitTopLevelBraceOptions(item.slice(open + 1, close));
       if (next.length + options.length > MAX_GLOB_BRACE_EXPANSIONS) {
         return [];
       }

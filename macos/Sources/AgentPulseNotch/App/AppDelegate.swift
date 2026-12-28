@@ -33,8 +33,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusBarPopoverController: StatusBarPopoverController?
     private var openExperienceWorkshopObserver: NSObjectProtocol?
+    private var deferredOpenExperienceWorkshopTask: Task<Void, Never>?
     private var sigtermSource: DispatchSourceSignal?
     private var isHandlingSigterm = false
+
+    /// 从展开抽屉点击 `[● N]` 角标跳转设置时，先给收起弹簧让出 180ms，
+    /// 避免冷启动 `SettingsWindowController.show(...)` 的同步布局阻塞主线程导致抽屉定格半秒再单帧消失。
+    nonisolated static func experienceWorkshopOpenDelayNanoseconds(
+        isDrawerCollapseInFlight: Bool,
+        reduceMotion: Bool
+    ) -> UInt64 {
+        guard isDrawerCollapseInFlight && !reduceMotion else { return 0 }
+        return 180_000_000
+    }
 
     // MARK: Init
 
@@ -123,12 +134,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.settingsWindowController.show(
-                    tab: .savingsAndCleanup,
-                    workshopSubtab: .rulesAndCleanup,
-                    expandRetrospective: true
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let isCollapseInFlight = self.store.isAnimatingExpansion || self.store.visualExpanded
+                let delayNs = Self.experienceWorkshopOpenDelayNanoseconds(
+                    isDrawerCollapseInFlight: isCollapseInFlight,
+                    reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
                 )
+                self.deferredOpenExperienceWorkshopTask?.cancel()
+                self.deferredOpenExperienceWorkshopTask = Task { @MainActor [weak self] in
+                    if delayNs > 0 {
+                        try? await Task.sleep(nanoseconds: delayNs)
+                    }
+                    guard !Task.isCancelled, let self else { return }
+                    self.deferredOpenExperienceWorkshopTask = nil
+                    self.settingsWindowController.show(
+                        tab: .savingsAndCleanup,
+                        workshopSubtab: .rulesAndCleanup,
+                        rulesCleanupFilter: .pendingReview,
+                        expandRetrospective: true
+                    )
+                }
             }
         }
     }
@@ -136,6 +162,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         sigtermSource?.cancel()
         sigtermSource = nil
+        deferredOpenExperienceWorkshopTask?.cancel()
+        deferredOpenExperienceWorkshopTask = nil
         PermissionDragOverlay.shared.stopMonitoring()
         if let openExperienceWorkshopObserver {
             NotificationCenter.default.removeObserver(openExperienceWorkshopObserver)

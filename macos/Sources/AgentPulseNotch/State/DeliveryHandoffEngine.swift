@@ -2048,7 +2048,8 @@ public enum ApprovalGitDiffInspector {
         var currentDir: String? = trimmedFallback.isEmpty ? nil : trimmedFallback
         var bucketOrder: [String] = []
         var buckets: [String: RepoBucket] = [:]
-        var sawPrecedingWriteOrCommit = false
+        var mutatedBucketKeys: Set<String> = []
+        var sawUnscopedPrecedingMutation = false
 
         for segment in segments {
             let tokens = tokenizeShellWords(segment)
@@ -2076,18 +2077,29 @@ public enum ApprovalGitDiffInspector {
                     if !resolvedCd.isEmpty {
                         currentDir = resolvedCd
                     }
+                } else {
+                    // 动态变量目录（如 `cd $NEW`）无法静态求值，清空当前目录避免后续命令误读外层 fallbackCwd。
+                    currentDir = nil
                 }
                 continue
             }
 
             let segmentMutates = segmentHasWriteOrCommitMutation(segment: segment, tokens: tokens)
+            let parsedGit = parseGitCommand(tokens: tokens, baseDir: currentDir ?? trimmedFallback)
+            let segmentExplicitDir: String? = {
+                if let explicit = parsedGit?.explicitDirectory {
+                    let norm = normalizePath(explicit)
+                    return norm.isEmpty ? nil : norm
+                }
+                return nil
+            }()
 
-            if let gitCommand = parseGitCommand(tokens: tokens, baseDir: currentDir ?? trimmedFallback),
+            if let gitCommand = parsedGit,
                writeSubcommands.contains(gitCommand.subcommand) {
-                let activeDir = normalizePath(gitCommand.explicitDirectory ?? currentDir ?? trimmedFallback)
+                let activeDir = normalizePath(gitCommand.explicitDirectory ?? currentDir ?? "")
                 guard !activeDir.isEmpty else {
                     if segmentMutates {
-                        sawPrecedingWriteOrCommit = true
+                        sawUnscopedPrecedingMutation = true
                     }
                     continue
                 }
@@ -2116,7 +2128,7 @@ public enum ApprovalGitDiffInspector {
                     bucket.pushRemote = parsedPush.remote
                     bucket.pushSourceRef = parsedPush.sourceRef
                     bucket.pushTargetBranch = parsedPush.targetBranch
-                    if sawPrecedingWriteOrCommit {
+                    if sawUnscopedPrecedingMutation || mutatedBucketKeys.contains(bucketKey) {
                         bucket.hasPrecedingWriteOrCommitSteps = true
                     }
                 case "commit":
@@ -2144,7 +2156,13 @@ public enum ApprovalGitDiffInspector {
             }
 
             if segmentMutates {
-                sawPrecedingWriteOrCommit = true
+                if let explicitDir = segmentExplicitDir {
+                    mutatedBucketKeys.insert(canonicalPathForPrefixComparison(explicitDir))
+                } else if let cur = currentDir, !cur.isEmpty {
+                    mutatedBucketKeys.insert(canonicalPathForPrefixComparison(cur))
+                } else {
+                    sawUnscopedPrecedingMutation = true
+                }
             }
         }
 
@@ -3019,9 +3037,9 @@ public enum ApprovalGitDiffInspector {
             return nil
         }
         if hasPreviewItems {
-            return "推送前还内嵌了未执行的改文件脚本，实际推送内容可能多于当前磁盘预览，请一并核对命令或「退回拆步」。"
+            return "这条命令会在推送前先修改或合并文件，实际推上去的内容可能多于上方预览；建议先核对命令，或点「退回拆步」先改完再推。"
         }
-        return "命令在推送前内嵌了未执行的改文件脚本（尚未落盘，暂无磁盘 Diff），请先审阅下方完整命令，或点「退回拆步」先落盘再推送。"
+        return "这条命令会在推送前先改写或合并文件，改动还没落盘所以暂时看不到 Diff；请核对下方命令，或点「退回拆步」先改完再推。"
     }
 
     private static func loadPendingPushSections(
@@ -3275,8 +3293,17 @@ public enum ApprovalGitDiffInspector {
             return true
         }
 
+        let tempSafeTools: Set<String> = ["rm", "mkdir", "touch", "tee"]
+        if tempSafeTools.contains(baseName) {
+            let pathArgs = tokens[(idx + 1)...].filter { !$0.hasPrefix("-") && !$0.isEmpty }
+            if !pathArgs.isEmpty && pathArgs.allSatisfy(isEphemeralTempPath) {
+                return false
+            }
+            return true
+        }
+
         let mutatingTools: Set<String> = [
-            "tee", "cp", "mv", "rm", "touch", "mkdir", "apply_patch", "patch",
+            "cp", "mv", "apply_patch", "patch",
             "python", "python3", "node", "ruby",
         ]
         if mutatingTools.contains(baseName) {
@@ -3300,6 +3327,22 @@ public enum ApprovalGitDiffInspector {
                 return false
             }
         }
+        return false
+    }
+
+    private static func isEphemeralTempPath(_ raw: String) -> Bool {
+        let stripped = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        if stripped.isEmpty { return false }
+        if stripped == "/dev/null" { return true }
+        if stripped == "/tmp" || stripped.hasPrefix("/tmp/") { return true }
+        if stripped == "/private/tmp" || stripped.hasPrefix("/private/tmp/") { return true }
+        if stripped.hasPrefix("/var/folders/") { return true }
+        if stripped == "$TMPDIR" || stripped.hasPrefix("$TMPDIR/") { return true }
+        if stripped == "${TMPDIR}" || stripped.hasPrefix("${TMPDIR}/") { return true }
+        if stripped == "$TMP" || stripped.hasPrefix("$TMP/") { return true }
+        if stripped == "${TMP}" || stripped.hasPrefix("${TMP}/") { return true }
         return false
     }
 
@@ -3348,7 +3391,7 @@ public enum ApprovalGitDiffInspector {
                     target.append(chars[nextIdx])
                     nextIdx += 1
                 }
-                if target != "/dev/null" {
+                if !isEphemeralTempPath(target) {
                     return true
                 }
                 i = nextIdx

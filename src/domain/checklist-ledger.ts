@@ -197,28 +197,42 @@ export function isChecklistLedgerStaleForTurn(
   }
   const maxTurnGap = options.maxTurnGap ?? CHECKLIST_CARRYOVER_MAX_TURN_GAP;
   const maxAgeMs = options.maxAgeMs ?? CHECKLIST_CARRYOVER_MAX_AGE_MS;
-  const hasNewerTurn =
-    options.currentTurnIndex !== undefined &&
-    ledger.lastPlanTurnIndex < options.currentTurnIndex;
-  if (hasNewerTurn) {
-    const turnGap = options.currentTurnIndex! - ledger.lastPlanTurnIndex;
-    if (turnGap > maxTurnGap) {
-      return true;
-    }
-    if (
-      options.referenceTsMs !== undefined &&
-      options.referenceTsMs - ledger.updatedAt > maxAgeMs
-    ) {
-      return true;
-    }
-    return false;
-  }
+
+  // 1) Absolute age check always applies when the wave declares no plan steps of its own,
+  //    including after daemon restarts where local turnIndex resets below persisted lastPlanTurnIndex.
   if (
-    options.currentTurnIndex === undefined &&
     options.referenceTsMs !== undefined &&
     options.referenceTsMs - ledger.updatedAt > maxAgeMs
   ) {
     return true;
+  }
+
+  // 2) An already 100%-completed checklist from an earlier turn must never bleed onto a newer wave
+  //    (including across daemon restarts where currentTurnIndex reset below lastPlanTurnIndex).
+  if (isChecklistLedgerSettled(ledger)) {
+    if (
+      options.currentTurnIndex !== undefined &&
+      ledger.lastPlanTurnIndex !== options.currentTurnIndex
+    ) {
+      return true;
+    }
+    if (
+      options.referenceTsMs !== undefined &&
+      options.referenceTsMs > ledger.updatedAt
+    ) {
+      return true;
+    }
+  }
+
+  // 3) Unsettled carryover within the same turn timeline: enforce maxTurnGap.
+  if (
+    options.currentTurnIndex !== undefined &&
+    ledger.lastPlanTurnIndex < options.currentTurnIndex
+  ) {
+    const turnGap = options.currentTurnIndex - ledger.lastPlanTurnIndex;
+    if (turnGap > maxTurnGap) {
+      return true;
+    }
   }
   return false;
 }

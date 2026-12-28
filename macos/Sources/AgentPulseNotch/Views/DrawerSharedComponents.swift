@@ -2048,6 +2048,9 @@ struct UnifiedAlertPanel: View {
     var actionLabelOverride: String? = nil
     var actionIconOverride: String? = nil
     var actionHelpOverride: String? = nil
+    var onSuppressNormal: (() -> Void)? = nil
+    var onWhitelistCommand: (() -> Void)? = nil
+    var isCalmObservationOnly: Bool = false
 
     private var hasRed: Bool {
         entries.contains(where: \.isRed)
@@ -2114,46 +2117,104 @@ struct UnifiedAlertPanel: View {
             let visible = Array(entries.prefix(3))
             let overflowCount = max(0, entries.count - visible.count)
             let actionPayload: String? = combinedPrompt ?? (resolvedActionLabelOverride != nil ? entries.map(\.reason).joined(separator: "；") : nil)
+            let hasEscapeHatch = onSuppressNormal != nil || onWhitelistCommand != nil
+            let promoteCalmSuppress = isCalmObservationOnly && onSuppressNormal != nil
 
-            HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(visible) { item in
-                        entryRow(item)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(visible) { item in
+                            entryRow(item)
+                        }
+
+                        if overflowCount > 0 {
+                            Text("另有 \(overflowCount) 条异常（点击右侧一次复制全部）")
+                                .font(NotchTypography.rowSecondary)
+                                .monospacedDigit()
+                                .foregroundStyle(PulsePalette.metaText)
+                                .padding(.leading, 15)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if overflowCount > 0 {
-                        Text("另有 \(overflowCount) 条异常（点击右侧一次复制全部）")
-                            .font(NotchTypography.rowSecondary)
-                            .monospacedDigit()
-                            .foregroundStyle(PulsePalette.metaText)
-                            .padding(.leading, 14)
+                    if promoteCalmSuppress, let onSuppressNormal {
+                        Button(action: onSuppressNormal) {
+                            Text("正常，别提醒")
+                                .font(NotchTypography.microBadge)
+                                .lineLimit(1)
+                                .foregroundStyle(PulsePalette.primaryText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.14)))
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5))
+                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                        .help("标记为正常耗时，24 小时内不再提醒该命令")
+                    } else if let prompt = actionPayload {
+                        Button {
+                            onCopyPrompt(prompt)
+                        } label: {
+                            HStack(spacing: 4) {
+                                if let icon = resolvedActionIcon {
+                                    Image(systemName: icon)
+                                        .font(.system(size: 9, weight: .semibold))
+                                }
+                                Text(resolvedActionLabel)
+                                    .font(NotchTypography.microBadge)
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.16)))
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                        .help(resolvedActionHelp)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
 
-                if let prompt = actionPayload {
-                    Button {
-                        onCopyPrompt(prompt)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if let icon = resolvedActionIcon {
-                                Image(systemName: icon)
-                                    .font(.system(size: 9, weight: .semibold))
-                            }
-                            Text(resolvedActionLabel)
-                                .font(NotchTypography.microBadge)
-                                .monospacedDigit()
-                                .lineLimit(1)
+                if hasEscapeHatch {
+                    HStack(spacing: 6) {
+                        if !promoteCalmSuppress, let onSuppressNormal {
+                            escapeHatchPill(
+                                title: "正常，别提醒",
+                                help: "标记为正常耗时，24 小时内不再提醒该命令",
+                                action: onSuppressNormal
+                            )
                         }
-                        .foregroundStyle(tint)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.opacity(0.16)))
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .fixedSize()
+
+                        if let onWhitelistCommand {
+                            escapeHatchPill(
+                                title: "本项目不再提醒",
+                                help: "将该命令加入本项目免打扰列表",
+                                action: onWhitelistCommand
+                            )
+                        }
+
+                        if promoteCalmSuppress, let prompt = actionPayload {
+                            Button {
+                                onCopyPrompt(prompt)
+                            } label: {
+                                Text(resolvedActionLabel)
+                                    .font(NotchTypography.microBadge)
+                                    .lineLimit(1)
+                                    .foregroundStyle(PulsePalette.metaText)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule(style: .continuous).fill(Color.white.opacity(0.05)))
+                                    .contentShape(Capsule(style: .continuous))
+                                    .fixedSize()
+                            }
+                            .buttonStyle(.plain)
+                            .help(resolvedActionHelp)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help(resolvedActionHelp)
+                    .padding(.leading, 15)
                 }
             }
             .padding(.horizontal, 10)
@@ -2169,6 +2230,23 @@ struct UnifiedAlertPanel: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+    }
+
+    private func escapeHatchPill(title: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(NotchTypography.microBadge)
+                .lineLimit(1)
+                .foregroundStyle(PulsePalette.secondaryText)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule(style: .continuous).fill(Color.white.opacity(0.07)))
+                .overlay(Capsule(style: .continuous).strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
+                .contentShape(Capsule(style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 
     private func iconName(for item: UnifiedAlertEntry) -> String {

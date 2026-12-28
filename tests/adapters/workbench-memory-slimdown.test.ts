@@ -377,7 +377,7 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
     const baselines = adapter.loadBaselines();
 
     // SQL LIMIT 25000 keeps 24,995 `npm run legacy` + 5 `npm run typecheck` rows
-    // (each row also feeds its `npm run` family bucket, so primary keys sum to 25,000).
+    // (familyKey bucket emission is dropped, so only exact primary keys are stored).
     const legacyStats = baselines.get('npm run legacy');
     const typecheckStats = baselines.get('npm run typecheck');
     expect(legacyStats?.sampleCount).toBe(24_995);
@@ -385,9 +385,12 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
       sampleCount: 5,
       p50Ms: 1400,
       p95Ms: 1920,
+      maxMs: 2000,
+      dispersionRatio: 1920 / 1400,
+      isReliableForDisplay: false,
     });
     expect((legacyStats?.sampleCount ?? 0) + (typecheckStats?.sampleCount ?? 0)).toBe(25_000);
-    expect(baselines.get('npm')?.sampleCount).toBe(25_000);
+    expect(baselines.has('npm')).toBe(false);
   });
 
   it('4. SqliteAssetWorkbenchAdapter.getWorkbenchSnapshot() shares 30-day replay samples and applies 90-day delivery contract bounds', () => {

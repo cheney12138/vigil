@@ -2,6 +2,7 @@ import {
   analyzeApprovalRequest,
   applyApprovalPeerConflicts,
   matchesAllowPattern,
+  matchHeadlessGitWriteGuard,
   type ActivePeerMutation,
   type ApprovalAuditOutcome,
   type ApprovalAuditRecord,
@@ -17,6 +18,7 @@ import type {
   IpcServerMessage,
   LiveCorrectionEventInput,
 } from '../../ports/index.js';
+import { matchGitPushOrReleaseCommand } from '../guard-config.js';
 import type { ForegroundDeferralDecision } from './foreground-deferral.js';
 import { collapse, nonEmpty, type SessionRecord } from './session-helpers.js';
 
@@ -40,6 +42,51 @@ const MAX_ALWAYS_ALLOW_SESSIONS = 128;
 const MAX_ALWAYS_ALLOW_RULES_PER_SESSION = 64;
 /** 近期决策审计账本环形缓存上限。 */
 const MAX_AUDIT_RECORDS = 50;
+/** 已放行命令追踪窗口（用于关联随后的 tool_end / action_finished 失败回执）。 */
+const APPROVED_EXECUTION_MATCH_TTL_MS = 5 * 60 * 1000;
+/** 上次失败回执在重试审批卡上的保留时长（10 分钟内有效，成功一次即清空）。 */
+const FAILURE_RECEIPT_TTL_MS = 10 * 60 * 1000;
+
+const OUTPUT_GIT_HOOK_FAILURE_RE =
+  /!\s*\[(?:remote\s+)?rejected\]|pre-receive hook declined|hook declined|failed to push some refs|updates were rejected|non-fast-forward|pre-commit hook|commit-msg hook|pre-push hook|husky\s*-|remote:\s*(?:error|\[rejected\]|rejected|fatal|denied)|hook\s+(?:failed|rejected|blocked)|error:\s*failed to push/iu;
+
+interface RecentApprovedExecution {
+  readonly sessionId: string;
+  readonly toolUseId?: string;
+  readonly toolName: string;
+  readonly actionLabel: string;
+  readonly command?: string;
+  readonly approvedAt: number;
+}
+
+interface RecentFailureReceipt {
+  readonly label: string;
+  readonly reason: string;
+  readonly ts: number;
+}
+
+function classifyApprovedActionLabel(command: string | undefined): string {
+  const raw = nonEmpty(command);
+  if (raw === undefined) return '命令';
+  if (/\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+push\b/u.test(raw)) return '推送';
+  if (/\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+commit\b/u.test(raw)) return '提交';
+  if (/\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+merge\b|\b(?:gh\s+pr|glab\s+mr)\s+merge\b/u.test(raw)) {
+    return '合并';
+  }
+  return '命令';
+}
+
+function clipFailureReason(raw: string | undefined, fallbackActionLabel: string): string {
+  const cleaned = (raw ?? '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/gu, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (cleaned.length === 0) {
+    return `被 Git Hook 或远端规则拦截，${fallbackActionLabel}未生效`;
+  }
+  return cleaned.length > 150 ? `${cleaned.slice(0, 149)}…` : cleaned;
+}
 
 const NOISE_FALLBACK_REASONS: ReadonlySet<string> = new Set([
   'superseded',
@@ -152,6 +199,10 @@ export class InteractionBroker {
   private readonly inFlightDeferrals = new Map<string, InFlightDeferralEntry>();
   /** sessionId → (ruleKey → 结构化始终允许规则)。 */
   private readonly sessionAlwaysAllowed = new Map<string, Map<string, SessionAlwaysAllowEntry>>();
+  /** sessionId → 最近一次经用户放行的命令（用于关联随后的失败回执）。 */
+  private readonly recentApprovedExecutions = new Map<string, RecentApprovedExecution>();
+  /** sessionId → 最近一次已放行命令执行失败回执（重试审批时展示给用户）。 */
+  private readonly sessionRecentFailures = new Map<string, RecentFailureReceipt>();
   private readonly auditRecords: ApprovalAuditRecord[] = [];
   private auditSeq = 0;
   private readonly options: InteractionBrokerOptions;
@@ -194,10 +245,99 @@ export class InteractionBroker {
   clearSessionAlwaysAllowed(sessionId: string): void {
     const normalized = nonEmpty(sessionId);
     if (normalized === undefined) return;
+    this.recentApprovedExecutions.delete(normalized);
+    this.sessionRecentFailures.delete(normalized);
     const existed = this.sessionAlwaysAllowed.delete(normalized);
     if (existed) {
       this.emitAuditChanged();
     }
+  }
+
+  /**
+   * 关联已放行命令的实际执行结果（来自 Pi beacon `tool_end` 或 JSONL `action_finished`）：
+   * - 若刚放行的提交/推送/合并被 Git Hook 或远端拦截失败：立刻推送失败回执 Toast，并缓存供下次重试审批卡展示；
+   * - 若执行成功：自动清空旧失败回执。
+   */
+  recordApprovedToolOutcome(input: {
+    readonly sessionId: string;
+    readonly toolUseId?: string;
+    readonly toolName?: string;
+    readonly isError: boolean;
+    readonly errorMessage?: string;
+    readonly outputSummary?: string;
+    readonly nowMs?: number;
+  }): void {
+    const sessionId = nonEmpty(input.sessionId);
+    if (sessionId === undefined) return;
+    const now = input.nowMs ?? this.options.now();
+    const pending = this.recentApprovedExecutions.get(sessionId);
+    if (pending === undefined) return;
+    if (now - pending.approvedAt > APPROVED_EXECUTION_MATCH_TTL_MS) {
+      this.recentApprovedExecutions.delete(sessionId);
+      return;
+    }
+
+    const incomingCallId = nonEmpty(input.toolUseId);
+    const incomingTool = nonEmpty(input.toolName)?.toLowerCase();
+    const pendingTool = pending.toolName.trim().toLowerCase();
+    const callMatches =
+      pending.toolUseId !== undefined && incomingCallId !== undefined
+        ? pending.toolUseId === incomingCallId
+        : incomingTool === undefined ||
+          incomingTool === pendingTool ||
+          ((incomingTool === 'bash' || incomingTool === 'shell' || incomingTool === 'run_command') &&
+            (pendingTool === 'bash' || pendingTool === 'shell' || pendingTool === 'run_command'));
+    if (!callMatches) {
+      return;
+    }
+
+    const combinedText = nonEmpty(input.errorMessage) ?? nonEmpty(input.outputSummary);
+    const hasHookFailureInOutput =
+      combinedText !== undefined && OUTPUT_GIT_HOOK_FAILURE_RE.test(combinedText);
+    const didFail = input.isError === true || hasHookFailureInOutput;
+
+    this.recentApprovedExecutions.delete(sessionId);
+
+    if (!didFail) {
+      this.sessionRecentFailures.delete(sessionId);
+      return;
+    }
+
+    const reason = clipFailureReason(combinedText, pending.actionLabel);
+    const label = `上次${pending.actionLabel}失败`;
+    while (this.sessionRecentFailures.size >= MAX_ALWAYS_ALLOW_SESSIONS) {
+      const oldest = this.sessionRecentFailures.keys().next();
+      if (oldest.done === true) break;
+      this.sessionRecentFailures.delete(oldest.value);
+    }
+    this.sessionRecentFailures.set(sessionId, {
+      label,
+      reason,
+      ts: now,
+    });
+    const shortToastReason = reason.length > 72 ? `${reason.slice(0, 71)}…` : reason;
+    this.emitAuditChanged(`刚放行的${pending.actionLabel}失败：${shortToastReason}`);
+  }
+
+  private rememberApprovedExecution(request: InteractionRequest): void {
+    if (request.kind !== 'permission') return;
+    const sessionId = nonEmpty(request.sessionId);
+    if (sessionId === undefined) return;
+    while (this.recentApprovedExecutions.size >= MAX_ALWAYS_ALLOW_SESSIONS) {
+      const oldest = this.recentApprovedExecutions.keys().next();
+      if (oldest.done === true) break;
+      this.recentApprovedExecutions.delete(oldest.value);
+    }
+    const toolUseId = nonEmpty(request.toolUseId);
+    const command = nonEmpty(request.command);
+    this.recentApprovedExecutions.set(sessionId, {
+      sessionId,
+      ...(toolUseId === undefined ? {} : { toolUseId }),
+      toolName: request.toolName,
+      actionLabel: classifyApprovedActionLabel(command),
+      ...(command === undefined ? {} : { command }),
+      approvedAt: this.options.now(),
+    });
   }
 
   /** 获取审批决策审计账本与当前生效的会话豁免规则快照。 */
@@ -332,7 +472,25 @@ export class InteractionBroker {
     },
   ): Promise<InteractionResponse> {
     const isRequesterAlive = context.isRequesterAlive;
-    const enriched = this.enrichRequestWithBrief(request);
+    const baseEnriched = this.enrichRequestWithBrief(request);
+    const recentFailure =
+      baseEnriched.kind === 'permission' && nonEmpty(baseEnriched.sessionId) !== undefined
+        ? this.sessionRecentFailures.get(baseEnriched.sessionId.trim())
+        : undefined;
+    const hasFreshFailure =
+      recentFailure !== undefined &&
+      this.options.now() - recentFailure.ts <= FAILURE_RECEIPT_TTL_MS;
+    if (recentFailure !== undefined && !hasFreshFailure) {
+      this.sessionRecentFailures.delete(baseEnriched.sessionId.trim());
+    }
+    const enriched: InteractionRequest =
+      hasFreshFailure && recentFailure !== undefined && baseEnriched.previousFailureReason === undefined
+        ? {
+            ...baseEnriched,
+            previousFailureLabel: recentFailure.label,
+            previousFailureReason: recentFailure.reason,
+          }
+        : baseEnriched;
     if (isRequesterAlive !== undefined && !isRequesterAlive()) {
       return {
         requestId: enriched.requestId,
@@ -342,6 +500,7 @@ export class InteractionBroker {
     }
     const matchedRule = this.matchesSessionAlwaysAllowed(enriched);
     if (matchedRule !== undefined) {
+      this.rememberApprovedExecution(enriched);
       this.options.log(
         `交互请求命中会话级 always_allow 规则（${matchedRule.pattern}），自动放行（${enriched.sessionId} / ${enriched.toolName}）`,
       );
@@ -769,6 +928,7 @@ export class InteractionBroker {
       const brief = entry.request.brief ?? this.analyzeBriefForRequest(entry.request);
 
       if (response.action === 'always_allow') {
+        this.rememberApprovedExecution(entry.request);
         if (brief.riskLevel === 'high') {
           // 安全铁律：高危操作严禁记入任何同类放行规则，强制降级为单次 allow。
           effectiveResponse = { ...response, action: 'allow' };
@@ -793,6 +953,7 @@ export class InteractionBroker {
           shouldEmitAudit = true;
         }
       } else if (response.action === 'allow') {
+        this.rememberApprovedExecution(entry.request);
         this.recordDecisionAudit(entry.request, 'allow', {
           reason: nonEmpty(response.reason),
         });
@@ -901,6 +1062,71 @@ export class InteractionBroker {
     return effectiveResponse;
   }
 
+  private resolvePolicyGateAlwaysAllowSpec(
+    request: InteractionRequest,
+    brief: ApprovalDecisionBrief,
+  ): { readonly pattern: string; readonly displayLabel: string } | undefined {
+    // 安全铁律：high 风险、跨 Agent 冲突及凭据/免疫护栏绝不归类为会话级同类免审
+    if (brief.riskLevel === 'high' || (brief.activeConflicts?.length ?? 0) > 0) {
+      return undefined;
+    }
+    const source = request.policyRuleSource;
+    if (source === 'security_guard' || source === 'immune_guard') {
+      return undefined;
+    }
+    const rawCommand = nonEmpty(request.command);
+    if (rawCommand === undefined) {
+      return undefined;
+    }
+
+    if (source === 'headless_git' || source === 'git_push_release') {
+      const pushReleaseMatch = matchGitPushOrReleaseCommand(rawCommand);
+      const headlessMatch = matchHeadlessGitWriteGuard(rawCommand);
+      // 严禁把发版/线上变更或 PR/主干直推纳入普通 git 免审桶
+      if (pushReleaseMatch?.kind === 'release_deploy') {
+        return undefined;
+      }
+      if (pushReleaseMatch?.kind === 'merge_master') {
+        if (/\b(?:gh\s+pr|glab\s+mr)\s+merge\b/u.test(rawCommand)) {
+          return undefined;
+        }
+        if (/\bgit(?:\s+-C\s+\S+)?\s+push\b/u.test(rawCommand)) {
+          return undefined;
+        }
+        return {
+          pattern: 'policy_gate:git_merge',
+          displayLabel: '本会话免审：本地分支 git merge',
+        };
+      }
+      if (headlessMatch?.kind === 'git_push' || pushReleaseMatch?.kind === 'git_push') {
+        return {
+          pattern: 'policy_gate:git_push',
+          displayLabel: '本会话免审：非强推 git push',
+        };
+      }
+      if (headlessMatch?.kind === 'git_commit') {
+        return {
+          pattern: 'policy_gate:git_commit',
+          displayLabel: '本会话免审：后台 git commit',
+        };
+      }
+      return undefined;
+    }
+
+    if (source === 'command_guard') {
+      const label = nonEmpty(request.policyRuleLabel);
+      if (label === undefined) {
+        return undefined;
+      }
+      return {
+        pattern: `policy_gate:command_guard:${label}`,
+        displayLabel: `本会话免审：${label}`,
+      };
+    }
+
+    return undefined;
+  }
+
   private matchesSessionAlwaysAllowed(
     request: InteractionRequest,
   ): SessionAlwaysAllowEntry | undefined {
@@ -918,10 +1144,15 @@ export class InteractionBroker {
     const incomingToolKey = request.toolName.trim().toLowerCase();
     const rawCommand = nonEmpty(request.command);
     const collapsedCommand = rawCommand === undefined ? '' : collapse(rawCommand);
+    const incomingPolicyGate = this.resolvePolicyGateAlwaysAllowSpec(request, brief);
 
     for (const entry of rules.values()) {
       let matched = false;
-      if (entry.pattern.endsWith(' *')) {
+      if (entry.pattern.startsWith('policy_gate:')) {
+        matched =
+          incomingToolKey === entry.toolName.trim().toLowerCase() &&
+          incomingPolicyGate?.pattern === entry.pattern;
+      } else if (entry.pattern.endsWith(' *')) {
         matched = matchesAllowPattern(
           { toolName: request.toolName, command: request.command, cwd: request.cwd },
           entry.toolName,
@@ -953,9 +1184,14 @@ export class InteractionBroker {
     const rawCommand = nonEmpty(request.command);
     const collapsedCommand = rawCommand === undefined ? '' : collapse(rawCommand);
     const allowPattern = brief.riskLevel === 'low' ? brief.allowPattern : undefined;
-    const pattern = allowPattern?.pattern ?? collapsedCommand;
+    const policyGateRule =
+      allowPattern === undefined
+        ? this.resolvePolicyGateAlwaysAllowSpec(request, brief)
+        : undefined;
+    const pattern = allowPattern?.pattern ?? policyGateRule?.pattern ?? collapsedCommand;
     const displayLabel =
       allowPattern?.displayLabel ??
+      policyGateRule?.displayLabel ??
       (collapsedCommand.length > 0 ? collapsedCommand.slice(0, 48) : request.toolName.trim());
     const toolKey = request.toolName.trim().toLowerCase();
     const ruleKey = `${toolKey}::${pattern}`;

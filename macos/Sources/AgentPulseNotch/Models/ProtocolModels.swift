@@ -2909,6 +2909,9 @@ public struct GuardrailAlert: Codable, Equatable, Sendable {
     public let reason: String
     public let steeringPrompt: String
     public let actionHint: String?
+    public let commandKey: String?
+    public let sessionId: String?
+    public let pid: Int?
 
     public init(
         code: String,
@@ -2916,7 +2919,10 @@ public struct GuardrailAlert: Codable, Equatable, Sendable {
         proactiveBanner: Bool,
         reason: String,
         steeringPrompt: String,
-        actionHint: String? = nil
+        actionHint: String? = nil,
+        commandKey: String? = nil,
+        sessionId: String? = nil,
+        pid: Int? = nil
     ) {
         self.code = code
         self.severity = severity
@@ -2924,10 +2930,14 @@ public struct GuardrailAlert: Codable, Equatable, Sendable {
         self.reason = reason
         self.steeringPrompt = steeringPrompt
         self.actionHint = actionHint
+        self.commandKey = commandKey
+        self.sessionId = sessionId
+        self.pid = pid
     }
 
     private enum CodingKeys: String, CodingKey {
         case code, severity, proactiveBanner, reason, steeringPrompt, actionHint
+        case commandKey, sessionId, pid
     }
 
     public init(from decoder: Decoder) throws {
@@ -2938,6 +2948,9 @@ public struct GuardrailAlert: Codable, Equatable, Sendable {
         reason = container.tolerant(String.self, forKey: .reason) ?? ""
         steeringPrompt = container.tolerant(String.self, forKey: .steeringPrompt) ?? ""
         actionHint = container.tolerant(String.self, forKey: .actionHint)
+        commandKey = container.tolerant(String.self, forKey: .commandKey)
+        sessionId = container.tolerant(String.self, forKey: .sessionId)
+        pid = container.tolerant(Int.self, forKey: .pid)
     }
 
     public var isRed: Bool { severity == "red" }
@@ -4000,6 +4013,12 @@ public struct ExternalTaskNode: Codable, Hashable, Sendable, Identifiable {
         return cat == "completed" || st == "done" || st == "completed" || st == "closed"
     }
 
+    public var isCancelled: Bool {
+        let cat = statusCategory?.lowercased() ?? ""
+        let st = status?.lowercased() ?? ""
+        return cat == "cancelled" || cat == "canceled" || st == "cancelled" || st == "canceled"
+    }
+
     public var isInProgress: Bool {
         let cat = statusCategory?.lowercased() ?? ""
         let st = status?.lowercased() ?? ""
@@ -4266,6 +4285,8 @@ public enum CommandAntiPatternCode: String, Codable, Sendable, Equatable {
 public enum ProcessProbeVerdict: String, Codable, Sendable, Equatable {
     case waitingIoOrInput = "waiting_io_or_input"
     case cpuSpinRunaway = "cpu_spin_runaway"
+    case multiCoreActive = "multi_core_active"
+    case singleCoreHighCpu = "single_core_high_cpu"
     case activeBuildTree = "active_build_tree"
     case running
     case notFound = "not_found"
@@ -4274,6 +4295,113 @@ public enum ProcessProbeVerdict: String, Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
         self = ProcessProbeVerdict(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum CommandLivenessSeverity: String, Codable, Sendable, Equatable {
+    case healthy
+    case baselineSlowInfo = "baseline_slow_info"
+    case suspectAmber = "suspect_amber"
+    case hardStuckRed = "hard_stuck_red"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = CommandLivenessSeverity(rawValue: raw) ?? .unknown
+    }
+}
+
+public enum CommandStallSensitivity: String, Codable, Sendable, Equatable, CaseIterable {
+    case strictDeadlockOnly = "strict_deadlock_only"
+    case balanced = "balanced"
+    case off = "off"
+
+    public var title: String {
+        switch self {
+        case .strictDeadlockOnly: return "仅确定性卡死"
+        case .balanced: return "标准"
+        case .off: return "关闭"
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = CommandStallSensitivity(rawValue: raw) ?? .strictDeadlockOnly
+    }
+}
+
+public enum CommandSloSuppressMode: String, Codable, Sendable, Equatable {
+    case once
+    case snooze24h = "snooze_24h"
+    case whitelistProject = "whitelist_project"
+    case clear
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = CommandSloSuppressMode(rawValue: raw) ?? .once
+    }
+}
+
+public struct CommandSloOverrideEntry: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { key }
+    public let key: String
+    public let projectKey: String
+    public let commandKey: String
+    public let mode: String
+    public let createdAt: Double
+    public let untilTs: Double?
+
+    public init(
+        key: String = "",
+        projectKey: String = "",
+        commandKey: String = "",
+        mode: String = "snooze_24h",
+        createdAt: Double = 0,
+        untilTs: Double? = nil
+    ) {
+        self.key = key
+        self.projectKey = projectKey
+        self.commandKey = commandKey
+        self.mode = mode
+        self.createdAt = createdAt
+        self.untilTs = untilTs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case key, projectKey, commandKey, mode, createdAt, untilTs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = container.tolerant(String.self, forKey: .key) ?? ""
+        projectKey = container.tolerant(String.self, forKey: .projectKey) ?? ""
+        commandKey = container.tolerant(String.self, forKey: .commandKey) ?? ""
+        mode = container.tolerant(String.self, forKey: .mode) ?? "snooze_24h"
+        createdAt = container.tolerant(Double.self, forKey: .createdAt) ?? 0
+        untilTs = container.tolerant(Double.self, forKey: .untilTs)
+    }
+}
+
+public struct CommandSloConfigSnapshot: Codable, Sendable, Equatable {
+    public let sensitivity: CommandStallSensitivity
+    public let overrides: [CommandSloOverrideEntry]
+
+    public init(
+        sensitivity: CommandStallSensitivity = .strictDeadlockOnly,
+        overrides: [CommandSloOverrideEntry] = []
+    ) {
+        self.sensitivity = sensitivity
+        self.overrides = overrides
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sensitivity, overrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sensitivity = container.tolerant(CommandStallSensitivity.self, forKey: .sensitivity) ?? .strictDeadlockOnly
+        overrides = container.lossyArray(CommandSloOverrideEntry.self, forKey: .overrides)
     }
 }
 
@@ -4288,6 +4416,11 @@ public struct StalledCommandDiagnosis: Codable, Sendable, Equatable {
     public let probeDetail: String?
     public let diagnosisHeadline: String
     public let steeringPrompt: String
+    public let actionability: String?
+    public let actionHint: String?
+    public let severity: CommandLivenessSeverity?
+    public let pid: Int?
+    public let projectScopedBaseline: Bool?
 
     public init(
         commandKey: String = "",
@@ -4299,7 +4432,12 @@ public struct StalledCommandDiagnosis: Codable, Sendable, Equatable {
         probeVerdict: ProcessProbeVerdict? = nil,
         probeDetail: String? = nil,
         diagnosisHeadline: String = "",
-        steeringPrompt: String = ""
+        steeringPrompt: String = "",
+        actionability: String? = nil,
+        actionHint: String? = nil,
+        severity: CommandLivenessSeverity? = nil,
+        pid: Int? = nil,
+        projectScopedBaseline: Bool? = nil
     ) {
         self.commandKey = commandKey
         self.tier = tier
@@ -4311,11 +4449,17 @@ public struct StalledCommandDiagnosis: Codable, Sendable, Equatable {
         self.probeDetail = probeDetail
         self.diagnosisHeadline = diagnosisHeadline
         self.steeringPrompt = steeringPrompt
+        self.actionability = actionability
+        self.actionHint = actionHint
+        self.severity = severity
+        self.pid = pid
+        self.projectScopedBaseline = projectScopedBaseline
     }
 
     private enum CodingKeys: String, CodingKey {
         case commandKey, tier, elapsedMs, expectedP95Ms, effectiveTimeoutMs
         case antiPatterns, probeVerdict, probeDetail, diagnosisHeadline, steeringPrompt
+        case actionability, actionHint, severity, pid, projectScopedBaseline
     }
 
     public init(from decoder: Decoder) throws {
@@ -4330,6 +4474,11 @@ public struct StalledCommandDiagnosis: Codable, Sendable, Equatable {
         probeDetail = container.tolerant(String.self, forKey: .probeDetail)
         diagnosisHeadline = container.tolerant(String.self, forKey: .diagnosisHeadline) ?? ""
         steeringPrompt = container.tolerant(String.self, forKey: .steeringPrompt) ?? ""
+        actionability = container.tolerant(String.self, forKey: .actionability)
+        actionHint = container.tolerant(String.self, forKey: .actionHint)
+        severity = container.tolerant(CommandLivenessSeverity.self, forKey: .severity)
+        pid = container.tolerant(Int.self, forKey: .pid)
+        projectScopedBaseline = container.tolerant(Bool.self, forKey: .projectScopedBaseline)
     }
 }
 
@@ -8375,12 +8524,15 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
     public let policyRuleLabel: String?
     public let policyRuleSource: InteractionPolicyRuleSource?
     public let policyRuleOriginScope: InteractionPolicyRuleOriginScope?
+    public let previousFailureLabel: String?
+    public let previousFailureReason: String?
 
     private enum CodingKeys: String, CodingKey {
         case requestId, kind, agentType, sessionId, cwd, projectName, toolName
         case createdAt, expiresAt, command, reason, terminal, questions, brief
         case origin, transport, presentationMode, policyRuleLabel
         case policyRuleSource, policyRuleOriginScope
+        case previousFailureLabel, previousFailureReason
     }
 
     public init(
@@ -8403,7 +8555,9 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         presentationMode: InteractionPresentationMode? = nil,
         policyRuleLabel: String? = nil,
         policyRuleSource: InteractionPolicyRuleSource? = nil,
-        policyRuleOriginScope: InteractionPolicyRuleOriginScope? = nil
+        policyRuleOriginScope: InteractionPolicyRuleOriginScope? = nil,
+        previousFailureLabel: String? = nil,
+        previousFailureReason: String? = nil
     ) {
         self.requestId = requestId
         self.kind = kind
@@ -8425,6 +8579,8 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         self.policyRuleLabel = policyRuleLabel
         self.policyRuleSource = policyRuleSource
         self.policyRuleOriginScope = policyRuleOriginScope
+        self.previousFailureLabel = previousFailureLabel
+        self.previousFailureReason = previousFailureReason
     }
 
     public init(from decoder: Decoder) throws {
@@ -8449,6 +8605,8 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         policyRuleLabel = container.tolerant(String.self, forKey: .policyRuleLabel)
         policyRuleSource = container.tolerant(InteractionPolicyRuleSource.self, forKey: .policyRuleSource)
         policyRuleOriginScope = container.tolerant(InteractionPolicyRuleOriginScope.self, forKey: .policyRuleOriginScope)
+        previousFailureLabel = container.tolerant(String.self, forKey: .previousFailureLabel)
+        previousFailureReason = container.tolerant(String.self, forKey: .previousFailureReason)
     }
 
     public struct ResolvedApprovalPipeline: Sendable, Equatable {
@@ -14871,6 +15029,7 @@ public enum IpcServerMessage: Sendable, Equatable {
         projectRetrospective: ProjectRetrospectiveSnapshot? = nil,
         contextPolicy: ContextPolicySnapshot? = nil,
         otlpReceiver: OtlpReceiverStatus? = nil,
+        commandSloConfig: CommandSloConfigSnapshot? = nil,
         ts: Double
     )
     case sessionUpdate(
@@ -15073,6 +15232,14 @@ public enum IpcServerMessage: Sendable, Equatable {
     case btwAskChunk(requestId: String, waveId: String, seq: Int, delta: String)
     /// 灵动岛旁路 `/btw` 终止回执（成功 / 降级 / 取消 / 失败）。
     case btwAskResult(BtwAskResultDTO)
+    /// 命令卡死检测灵敏度与免打扰规则配置快照回执。
+    case commandSloConfigSnapshot(
+        requestId: String?,
+        ok: Bool,
+        config: CommandSloConfigSnapshot,
+        error: String?,
+        ts: Double
+    )
 }
 
 extension IpcServerMessage: Decodable {
@@ -15082,7 +15249,7 @@ extension IpcServerMessage: Decodable {
         case assetCandidates, lastDecision, agentSources, lastResult
         case rejectedCandidates, totalRejectedCount, distillPolicy, migrationNotice
         case legacyAuditFindings, idleBudgetStatus, liveDistillPrompts, unreadCandidateCount, unreadCandidateIds
-        case distilledObservability, projectRetrospective, contextPolicy, otlpReceiver, status
+        case distilledObservability, projectRetrospective, contextPolicy, otlpReceiver, commandSloConfig, status
         case candidateId, review, error
         case harnessWorkshop, workshop
         case managedArtifacts, snapshot, lastActionMessage, lastActionOk, lastAdoptedAssetId
@@ -15116,6 +15283,7 @@ extension IpcServerMessage: Decodable {
             let projectRetrospective = container.tolerant(ProjectRetrospectiveSnapshot.self, forKey: .projectRetrospective)
             let contextPolicy = container.tolerant(ContextPolicySnapshot.self, forKey: .contextPolicy)
             let otlpReceiver = container.tolerant(OtlpReceiverStatus.self, forKey: .otlpReceiver)
+            let commandSloConfig = container.tolerant(CommandSloConfigSnapshot.self, forKey: .commandSloConfig)
             // Note: TS `snapshot` may also carry optional `assetCandidates` and `llmConfig`
             // (already pushed via dedicated `asset_candidates_update` / `llm_config_snapshot` messages).
             self = .snapshot(
@@ -15132,6 +15300,7 @@ extension IpcServerMessage: Decodable {
                 projectRetrospective: projectRetrospective,
                 contextPolicy: contextPolicy,
                 otlpReceiver: otlpReceiver,
+                commandSloConfig: commandSloConfig,
                 ts: ts
             )
         case "session_update":
@@ -15518,6 +15687,19 @@ extension IpcServerMessage: Decodable {
                     userMessage: "旁路问答响应解析失败"
                 )
             self = .btwAskResult(result)
+        case "command_slo_config_snapshot":
+            let requestId = container.tolerant(String.self, forKey: .requestId)
+            let ok = container.tolerant(Bool.self, forKey: .ok) ?? false
+            let config = container.tolerant(CommandSloConfigSnapshot.self, forKey: .config)
+                ?? CommandSloConfigSnapshot()
+            let error = container.tolerant(String.self, forKey: .error)
+            self = .commandSloConfigSnapshot(
+                requestId: requestId,
+                ok: ok,
+                config: config,
+                error: error,
+                ts: ts
+            )
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -15856,6 +16038,21 @@ public enum IpcClientMessage: Sendable, Encodable {
     )
     /// 取消在途的旁路 `/btw` 请求。
     case btwAskCancel(requestId: String, waveId: String? = nil)
+    /// 抑制 / 忽略某条命令卡死或耗时偏长提醒（24h 冷却或项目级白名单）。
+    case commandSloSuppress(
+        requestId: String? = nil,
+        sessionId: String? = nil,
+        commandKey: String,
+        projectCwd: String? = nil,
+        mode: CommandSloSuppressMode,
+        durationMs: Double? = nil
+    )
+    /// 查询命令卡死检测配置与免打扰规则列表。
+    case commandSloConfigGet(requestId: String? = nil)
+    /// 更新命令卡死检测灵敏度。
+    case commandSloSetSensitivity(requestId: String? = nil, sensitivity: CommandStallSensitivity)
+    /// 移除单条或清空命令免打扰规则。
+    case commandSloRemoveOverride(requestId: String? = nil, key: String? = nil, clearAll: Bool? = nil)
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -15888,6 +16085,7 @@ public enum IpcClientMessage: Sendable, Encodable {
         case sourceId, preset, forceTakeover
         case port, toolId, hookId
         case question, history
+        case commandKey, projectCwd, sensitivity, key
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -16365,6 +16563,26 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encode("btw_ask_cancel", forKey: .type)
             try container.encode(requestId, forKey: .requestId)
             try container.encodeIfPresent(waveId, forKey: .waveId)
+        case let .commandSloSuppress(requestId, sessionId, commandKey, projectCwd, mode, durationMs):
+            try container.encode("command_slo_suppress", forKey: .type)
+            try container.encodeIfPresent(requestId, forKey: .requestId)
+            try container.encodeIfPresent(sessionId, forKey: .sessionId)
+            try container.encode(commandKey, forKey: .commandKey)
+            try container.encodeIfPresent(projectCwd, forKey: .projectCwd)
+            try container.encode(mode.rawValue, forKey: .mode)
+            try container.encodeIfPresent(durationMs, forKey: .durationMs)
+        case let .commandSloConfigGet(requestId):
+            try container.encode("command_slo_config_get", forKey: .type)
+            try container.encodeIfPresent(requestId, forKey: .requestId)
+        case let .commandSloSetSensitivity(requestId, sensitivity):
+            try container.encode("command_slo_set_sensitivity", forKey: .type)
+            try container.encodeIfPresent(requestId, forKey: .requestId)
+            try container.encode(sensitivity.rawValue, forKey: .sensitivity)
+        case let .commandSloRemoveOverride(requestId, key, clearAll):
+            try container.encode("command_slo_remove_override", forKey: .type)
+            try container.encodeIfPresent(requestId, forKey: .requestId)
+            try container.encodeIfPresent(key, forKey: .key)
+            try container.encodeIfPresent(clearAll, forKey: .clearAll)
         }
     }
 }

@@ -599,7 +599,7 @@ export class AnomalyEngine {
     }
 
     const drafts: AlertDraft[] = [
-      ...this.ruleUnverifiedMutationStreak(windowFacts, factEpisode),
+      ...this.ruleUnverifiedMutationStreak(windowFacts, factEpisode, callInfo),
       ...this.ruleErrorLoop(windowFacts, factEpisode, callInfo),
       ...this.ruleFileChurn(windowFacts, factEpisode, callInfo),
       ...this.ruleScopeDrift(windowFacts, factEpisode, input.archivedExploredDirs, prefixExploredDirs),
@@ -611,6 +611,7 @@ export class AnomalyEngine {
       'unverified_mutation_streak',
       'file_churn',
       'error_loop',
+      'scope_drift',
     ]);
 
     const escalated: RuleAlert[] = [];
@@ -777,6 +778,7 @@ export class AnomalyEngine {
   private ruleUnverifiedMutationStreak(
     facts: readonly FactEvent[],
     factEpisode: ReadonlyMap<string, string>,
+    callInfo: ReadonlyMap<string, CallMeta>,
   ): AlertDraft[] {
     const watch = this.thresholds.unverifiedMutationWatch;
     const alertAt = this.thresholds.unverifiedMutationAlert;
@@ -786,6 +788,16 @@ export class AnomalyEngine {
     let window: string[] = [];
 
     for (const fact of facts) {
+      if (fact.kind === 'action_finished') {
+        if (!fact.isError) {
+          const category = callInfo.get(fact.callId)?.category;
+          if (category === 'probe' || category === 'verify') {
+            streak = 0;
+            window = [];
+          }
+        }
+        continue;
+      }
       if (fact.kind !== 'action_started') {
         continue;
       }
@@ -805,10 +817,6 @@ export class AnomalyEngine {
           peaks.set(episodeId, { severity, metric: streak, factIds: [...window], detectedAt: fact.ts });
         }
         continue;
-      }
-      if (fact.category === 'probe' || fact.category === 'verify') {
-        streak = 0;
-        window = [];
       }
     }
 
@@ -846,7 +854,10 @@ export class AnomalyEngine {
     let lastFingerprint: string | undefined;
     let lastErrorTool: string | undefined;
     let lastErrorCategory: string | undefined;
+    let lastErrorCommand: string | undefined;
+    let lastRawDetail: string | undefined;
     let lastErrorWasShellOrVerify = false;
+    let mutatedSinceLastError = false;
     let currentStepFirstFinishedOrder = -1;
     let count = 0;
     let group: string[] = [];
@@ -860,11 +871,20 @@ export class AnomalyEngine {
         lastFingerprint = undefined;
         lastErrorTool = undefined;
         lastErrorCategory = undefined;
+        lastErrorCommand = undefined;
+        lastRawDetail = undefined;
         lastErrorWasShellOrVerify = false;
+        mutatedSinceLastError = false;
         currentStepFirstFinishedOrder = -1;
         count = 0;
         group = [];
         activePeakEpisodes.clear();
+        continue;
+      }
+      if (fact.kind === 'action_started') {
+        if (fact.category === 'mutate') {
+          mutatedSinceLastError = true;
+        }
         continue;
       }
       if (fact.kind !== 'action_finished') {
@@ -884,8 +904,14 @@ export class AnomalyEngine {
           info?.category !== undefined &&
           lastErrorCategory !== undefined &&
           info.category === lastErrorCategory;
+        const failedFamily = inferVerifyFamilyFromCommand(lastErrorCommand);
+        const passedFamily = inferVerifyFamilyFromCommand(info?.command);
+        const verifyFamilyMatches =
+          failedFamily === undefined || passedFamily === undefined || failedFamily === passedFamily;
         const resetsLoop =
-          (!isReadOnlyShell && (info?.category === 'verify' || info?.category === 'probe')) ||
+          (!isReadOnlyShell &&
+            verifyFamilyMatches &&
+            (info?.category === 'verify' || info?.category === 'probe')) ||
           (lastErrorTool !== undefined &&
             (!lastErrorWasShellOrVerify
               ? fact.tool === lastErrorTool
@@ -893,6 +919,7 @@ export class AnomalyEngine {
                 (lastErrorCategory === 'inspect'
                   ? sameCategory && fact.tool === lastErrorTool
                   : !isReadOnlyShell &&
+                    verifyFamilyMatches &&
                     (sameCategory ||
                       lastErrorCategory === 'other' ||
                       info?.category === 'other'))));
@@ -900,7 +927,10 @@ export class AnomalyEngine {
           lastFingerprint = undefined;
           lastErrorTool = undefined;
           lastErrorCategory = undefined;
+          lastErrorCommand = undefined;
+          lastRawDetail = undefined;
           lastErrorWasShellOrVerify = false;
+          mutatedSinceLastError = false;
           currentStepFirstFinishedOrder = -1;
           count = 0;
           group = [];
@@ -944,18 +974,30 @@ export class AnomalyEngine {
         info.command.trim().length > 0
           ? `${effectiveBaseFingerprint}::${info.tool}::${info.command.trim().slice(0, 80)}`
           : effectiveBaseFingerprint;
+      const rawDetail = normalizeRawErrorDetail(fact.errorSummary, fact.outputSummary);
       const errorIsShellOrVerify = isShellExecToolName(fact.tool) || info?.category === 'verify';
-      if (fingerprint !== lastFingerprint) {
+      const isTddProgressAfterEdit =
+        fingerprint === lastFingerprint &&
+        mutatedSinceLastError &&
+        errorIsShellOrVerify &&
+        lastRawDetail !== undefined &&
+        rawDetail.length > 0 &&
+        rawDetail !== lastRawDetail;
+      if (fingerprint !== lastFingerprint || isTddProgressAfterEdit) {
         activePeakEpisodes.clear();
         lastFingerprint = fingerprint;
         lastErrorTool = fact.tool;
         lastErrorCategory = info?.category;
+        lastErrorCommand = info?.command;
+        lastRawDetail = rawDetail;
         lastErrorWasShellOrVerify = errorIsShellOrVerify;
+        mutatedSinceLastError = false;
         currentStepFirstFinishedOrder = order;
         count = 1;
         group = [fact.id];
       } else if (
         info !== undefined &&
+        info.startedOrder >= 0 &&
         currentStepFirstFinishedOrder >= 0 &&
         info.startedOrder < currentStepFirstFinishedOrder
       ) {
@@ -965,7 +1007,10 @@ export class AnomalyEngine {
       } else {
         lastErrorTool = fact.tool;
         lastErrorCategory = info?.category;
+        lastErrorCommand = info?.command;
+        lastRawDetail = rawDetail;
         lastErrorWasShellOrVerify = errorIsShellOrVerify;
+        mutatedSinceLastError = false;
         currentStepFirstFinishedOrder = order;
         count += 1;
         group.push(fact.id);
@@ -1032,9 +1077,19 @@ export class AnomalyEngine {
     const peaks = new Map<string, ChurnEntry>();
     for (const fact of facts) {
       if (fact.kind === 'action_finished') {
-        const category = callInfo.get(fact.callId)?.category;
-        if (category === 'verify' && !fact.isError) {
-          counts.clear();
+        const meta = callInfo.get(fact.callId);
+        if (meta?.category === 'verify' && !fact.isError) {
+          const verifyStack = inferVerifyStackFromCommand(meta.command);
+          if (verifyStack === undefined) {
+            counts.clear();
+          } else {
+            for (const [key, entry] of counts) {
+              const fileStack = inferFileStack(entry.path);
+              if (fileStack === undefined || fileStack === verifyStack) {
+                counts.delete(key);
+              }
+            }
+          }
         }
         continue;
       }
@@ -1112,8 +1167,54 @@ export class AnomalyEngine {
     }
     const exploredLookupCache = new Map<string, boolean>();
     const drift = new Map<string, { count: number; factIds: string[]; episodeId?: string; detectedAt: number }>();
+    const resolvedDrafts: AlertDraft[] = [];
+
+    const flushDrift = (resolved: boolean): void => {
+      if (drift.size < watch) {
+        drift.clear();
+        return;
+      }
+      let totalWrites = 0;
+      const factIds: string[] = [];
+      let detectedAt = 0;
+      let firstDriftAt = Number.POSITIVE_INFINITY;
+      let episodeId: string | undefined;
+      for (const entry of drift.values()) {
+        totalWrites += entry.count;
+        factIds.push(...entry.factIds);
+        if (entry.detectedAt > detectedAt) {
+          detectedAt = entry.detectedAt;
+        }
+        if (entry.detectedAt < firstDriftAt) {
+          firstDriftAt = entry.detectedAt;
+          episodeId = entry.episodeId ?? episodeId;
+        }
+      }
+      const metric = drift.size;
+      drift.clear();
+      if (episodeId === undefined) {
+        return;
+      }
+      const severity: RuleAlert['severity'] = metric >= watch * 2 ? 'alert' : 'watch';
+      resolvedDrafts.push({
+        code: 'scope_drift',
+        severity,
+        episodeId,
+        title: '改动溢出探索范围',
+        detail: `首次写入发生在 ${metric} 个从未探索过的目录（共 ${totalWrites} 次写入）。`,
+        factIds,
+        metricValue: metric,
+        threshold: watch,
+        detectedAt,
+        ...(resolved ? { resolved: true } : {}),
+      });
+    };
 
     for (const fact of facts) {
+      if (fact.kind === 'user_prompt') {
+        flushDrift(true);
+        continue;
+      }
       if (fact.kind !== 'action_started') {
         continue;
       }
@@ -1156,46 +1257,8 @@ export class AnomalyEngine {
       drift.set(dir, entry);
     }
 
-    if (drift.size < watch) {
-      return [];
-    }
-
-    let totalWrites = 0;
-    const factIds: string[] = [];
-    let detectedAt = 0;
-    let firstDriftAt = Number.POSITIVE_INFINITY;
-    let episodeId: string | undefined;
-    for (const entry of drift.values()) {
-      totalWrites += entry.count;
-      factIds.push(...entry.factIds);
-      if (entry.detectedAt > detectedAt) {
-        detectedAt = entry.detectedAt;
-      }
-      // Attribute to the episode where the drift *started*: that stays stable as
-      // the ledger grows, which keeps the alert key monotone.
-      if (entry.detectedAt < firstDriftAt) {
-        firstDriftAt = entry.detectedAt;
-        episodeId = entry.episodeId ?? episodeId;
-      }
-    }
-    if (episodeId === undefined) {
-      return [];
-    }
-
-    const severity: RuleAlert['severity'] = drift.size >= watch * 2 ? 'alert' : 'watch';
-    return [
-      {
-        code: 'scope_drift',
-        severity,
-        episodeId,
-        title: '改动溢出探索范围',
-        detail: `首次写入发生在 ${drift.size} 个从未探索过的目录（共 ${totalWrites} 次写入）。`,
-        factIds,
-        metricValue: drift.size,
-        threshold: watch,
-        detectedAt,
-      },
-    ];
+    flushDrift(false);
+    return resolvedDrafts;
   }
 
   // --- rule 5: duplicate_read ---------------------------------------------
@@ -1209,9 +1272,40 @@ export class AnomalyEngine {
       string,
       { count: number; factIds: string[]; episodeId?: string; detectedAt: number; label: string }
     >();
+    const resolvedKeys = new Map<
+      string,
+      { count: number; factIds: string[]; episodeId?: string; detectedAt: number; label: string; resolved: boolean }
+    >();
 
     for (const fact of facts) {
-      if (fact.kind !== 'action_started' || fact.category !== 'inspect') {
+      if (fact.kind === 'user_prompt' || fact.kind === 'compaction') {
+        for (const [k, entry] of counts) {
+          if (entry.count >= watch && entry.episodeId !== undefined) {
+            resolvedKeys.set(k, { ...entry, resolved: true });
+          }
+        }
+        counts.clear();
+        continue;
+      }
+      if (fact.kind !== 'action_started') {
+        continue;
+      }
+      if (fact.category === 'mutate') {
+        const mutatedPath = fact.targetPath;
+        if (mutatedPath !== undefined && mutatedPath.length > 0) {
+          const prefix = `${mutatedPath}::`;
+          for (const [k, entry] of counts) {
+            if (k.startsWith(prefix)) {
+              if (entry.count >= watch && entry.episodeId !== undefined) {
+                resolvedKeys.set(k, { ...entry, resolved: true });
+              }
+              counts.delete(k);
+            }
+          }
+        }
+        continue;
+      }
+      if (fact.category !== 'inspect') {
         continue;
       }
       const path = fact.targetPath;
@@ -1230,6 +1324,9 @@ export class AnomalyEngine {
         entry.episodeId = episodeId;
       }
       counts.set(key, entry);
+      if (entry.count >= watch && entry.episodeId !== undefined) {
+        resolvedKeys.delete(key);
+      }
     }
 
     const drafts: AlertDraft[] = [];
@@ -1250,8 +1347,87 @@ export class AnomalyEngine {
         detectedAt: entry.detectedAt,
       });
     }
+    for (const [key, entry] of resolvedKeys) {
+      if (counts.has(key) || entry.episodeId === undefined) {
+        continue;
+      }
+      const severity: RuleAlert['severity'] = entry.count >= watch * 2 ? 'alert' : 'watch';
+      drafts.push({
+        code: 'duplicate_read',
+        severity,
+        episodeId: entry.episodeId,
+        title: '同区间重复读取',
+        detail: `${entry.label} 被重复读取 ${entry.count} 次，疑似上下文失忆或重复检索。`,
+        factIds: entry.factIds,
+        metricValue: entry.count,
+        threshold: watch,
+        detectedAt: entry.detectedAt,
+        resolved: true,
+      });
+    }
     return drafts;
   }
+}
+
+function normalizeRawErrorDetail(errorSummary?: string, outputSummary?: string): string {
+  const combined = `${errorSummary ?? ''}\n${outputSummary ?? ''}`
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, ' ')
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, ' ')
+    .replace(/\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s)\b/gi, ' ')
+    .replace(/\(\s*\d+\s*,\s*\d+\s*\)/g, '(<n>,<n>)')
+    .replace(/(?::\d+){1,2}\b/g, '')
+    .replace(/\bline\s+\d+\b/gi, 'line <n>')
+    .replace(/\bcol(?:umn)?\s+\d+\b/gi, 'col <n>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return combined.slice(0, 240);
+}
+
+function inferVerifyFamilyFromCommand(
+  command: string | undefined,
+): 'test' | 'typecheck' | 'build' | 'lint' | 'http' | undefined {
+  if (command === undefined || command.trim().length === 0) {
+    return undefined;
+  }
+  const lower = command.toLowerCase();
+  if (/\b(?:curl|wget|httpie)\b/.test(lower)) return 'http';
+  if (/\b(?:eslint|biome|prettier|golangci-lint|ruff|flake8|swiftlint|ktlint|checkstyle)\b|\blint\b/.test(lower)) {
+    return 'lint';
+  }
+  if (/\b(?:tsc|typecheck|mypy|pyright|go\s+vet)\b/.test(lower)) return 'typecheck';
+  if (/\b(?:vitest|jest|mocha|pytest|cargo\s+test|go\s+test|swift\s+test|npm\s+test|pnpm\s+test|yarn\s+test|mvn\s+test|gradle\s+test)\b/.test(lower)) {
+    return 'test';
+  }
+  if (/\b(?:npm\s+run\s+build|pnpm\s+build|yarn\s+build|xcodebuild|swift\s+build|go\s+build|cargo\s+build|mvn\s+(?:compile|package))\b/.test(lower)) {
+    return 'build';
+  }
+  return undefined;
+}
+
+function inferVerifyStackFromCommand(command: string | undefined): string | undefined {
+  if (command === undefined || command.trim().length === 0) {
+    return undefined;
+  }
+  const lower = command.toLowerCase();
+  if (/\b(?:swift|xcodebuild|mcak)\b/.test(lower)) return 'swift';
+  if (/\b(?:pytest|mypy|ruff|pyright|python3?|flake8)\b/.test(lower)) return 'python';
+  if (/\bgo\s+(?:test|build|vet|run)\b|\bgolangci-lint\b/.test(lower)) return 'go';
+  if (/\b(?:mvn|mvnw|gradle|gradlew|javac|ktlint)\b/.test(lower)) return 'java';
+  if (/\bcargo\b/.test(lower)) return 'rust';
+  if (/\b(?:vitest|jest|mocha|tsc|typecheck|npm|pnpm|yarn|bun|eslint|biome|node)\b/.test(lower)) return 'ts';
+  return undefined;
+}
+
+function inferFileStack(filePath: string): string | undefined {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith('.swift')) return 'swift';
+  if (/\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)$/.test(lower)) return 'ts';
+  if (lower.endsWith('.py')) return 'python';
+  if (lower.endsWith('.go')) return 'go';
+  if (/\.(?:java|kt|kts)$/.test(lower)) return 'java';
+  if (lower.endsWith('.rs')) return 'rust';
+  return undefined;
 }
 
 function findLastGreenVerifyTs(

@@ -231,7 +231,7 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
       }),
     ).toBe('wait_for_timeout');
 
-    // 超出硬超时保护期 Math.max(180_000, effectiveTimeoutMs * 2) -> action_required
+    // 无客观阻塞证据时，仅超保护期也不再误报 action_required
     expect(
       classifyStalledActionability({
         toolName: 'mcp_agy-fast_fast_run_checks',
@@ -239,15 +239,15 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
         elapsedMs: Math.max(180_000, cleanEval.effectiveTimeoutMs * 2),
         probe: { verdict: 'not_found' },
       }),
-    ).toBe('action_required');
+    ).toBe('wait_for_timeout');
 
-    // bounded timeout 工具但命中等输入/CPU空转 -> action_required
+    // bounded timeout 工具但命中客观 stdin/TTY 或 SIGSTOP 阻塞 -> action_required
     expect(
       classifyStalledActionability({
         toolName: 'mcp_agy-fast_fast_run_checks',
         evaluation: cleanEval,
         elapsedMs: 65_000,
-        probe: { verdict: 'waiting_io_or_input' },
+        probe: { verdict: 'waiting_io_or_input', blockingKind: 'stdin_or_tty' },
       }),
     ).toBe('action_required');
     expect(
@@ -255,11 +255,29 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
         toolName: 'mcp_agy-fast_fast_run_checks',
         evaluation: cleanEval,
         elapsedMs: 65_000,
-        probe: { verdict: 'cpu_spin_runaway' },
+        probe: { verdict: 'waiting_io_or_input', blockingKind: 'stopped_or_zombie' },
       }),
     ).toBe('action_required');
 
-    // bounded timeout 工具但含反模式 -> action_required
+    // CPU 单核高占用 65s（未达 balanced 5m 窗口）以及多核 468% 绝不升级为 action_required
+    expect(
+      classifyStalledActionability({
+        toolName: 'mcp_agy-fast_fast_run_checks',
+        evaluation: cleanEval,
+        elapsedMs: 65_000,
+        probe: { verdict: 'cpu_spin_runaway', cpuPercent: 100 },
+      }),
+    ).toBe('wait_for_timeout');
+    expect(
+      classifyStalledActionability({
+        toolName: 'bash',
+        evaluation: cleanEval,
+        elapsedMs: 99_000,
+        probe: { verdict: 'multi_core_active', cpuPercent: 468, totalSubtreeCpuPercent: 468 },
+      }),
+    ).toBe('wait_for_timeout');
+
+    // 显式 H1 反模式 + 单核打满 >= 45s -> action_required
     const antiEval = evaluateCommandSlo('grep -rn foo .', CWD);
     expect(antiEval.antiPatterns.length).toBeGreaterThan(0);
     expect(
@@ -267,10 +285,11 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
         toolName: 'mcp_agy-fast_fast_run_checks',
         evaluation: antiEval,
         elapsedMs: 65_000,
+        probe: { verdict: 'single_core_high_cpu', cpuPercent: 99 },
       }),
     ).toBe('action_required');
 
-    // 普通 bash / run_command 无活跃进程 -> action_required
+    // 普通 bash / run_command 无活跃进程且无阻塞证据 -> wait_for_timeout（零狼来了）
     expect(
       classifyStalledActionability({
         toolName: 'bash',
@@ -278,9 +297,9 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
         elapsedMs: 65_000,
         probe: { verdict: 'not_found' },
       }),
-    ).toBe('action_required');
+    ).toBe('wait_for_timeout');
 
-    // grep -r / find . 等反模式即使 OS probe 返回 running / active_build_tree，也绝不能降级为 wait_for_timeout
+    // running 进程始终视为活跃推进（wait_for_timeout）
     expect(
       classifyStalledActionability({
         toolName: 'bash',
@@ -288,7 +307,7 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
         elapsedMs: 30_000,
         probe: { verdict: 'running' },
       }),
-    ).toBe('action_required');
+    ).toBe('wait_for_timeout');
     expect(
       classifyStalledActionability({
         toolName: 'bash',
@@ -296,22 +315,22 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
         elapsedMs: 30_000,
         probe: { verdict: 'active_build_tree' },
       }),
-    ).toBe('action_required');
+    ).toBe('wait_for_timeout');
   });
 
-  it('无硬超时的 run_command 在超过 hardCeilingMs 且遥测停滞或超过 10 分钟后升级为 action_required', () => {
+  it('无硬超时的 run_command 在超过绝对地板且零 CPU/零输出时升级为 action_required，running 始终保持健康', () => {
     const testScriptEval = evaluateCommandSlo('bash test-all.sh', CWD);
-    const hardCeilingMs =
-      testScriptEval.hardCeilingMs ?? Math.max(180_000, testScriptEval.effectiveTimeoutMs * 3);
 
     expect(
       classifyStalledActionability({
         toolName: 'run_command',
         evaluation: testScriptEval,
-        elapsedMs: Math.max(500_000, hardCeilingMs + 20_000),
+        elapsedMs: 250_000,
         probe: {
-          verdict: 'running',
+          verdict: 'waiting_io_or_input',
+          blockingKind: 'disk_or_sleep',
           cpuPercent: 0.0,
+          cpuTimeDeltaMs: 0,
           stdoutBytesDelta: 0,
           pidChurn: false,
         },
@@ -322,10 +341,10 @@ describe('isBoundedTimeoutTool & classifyStalledActionability', () => {
       classifyStalledActionability({
         toolName: 'run_command',
         evaluation: testScriptEval,
-        elapsedMs: Math.max(hardCeilingMs, 600_000) + 300_000,
+        elapsedMs: 900_000,
         probe: { verdict: 'running' },
       }),
-    ).toBe('action_required');
+    ).toBe('wait_for_timeout');
 
     expect(
       classifyStalledActionability({
@@ -376,13 +395,15 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
     const diag = buildStalledCommandDiagnosis({
       command: 'git status',
       evaluation: cleanEval,
-      elapsedMs: 90_000,
+      elapsedMs: 130_000,
       toolName: 'run_command',
       agentType: 'antigravity',
       isSubagent: true,
       workerRoleTitle: '你是 Wave 2-3 (Video Frame Capture & Preview Polish Engineer)...',
+      probe: { verdict: 'waiting_io_or_input', blockingKind: 'disk_or_sleep', cpuPercent: 0, cpuTimeDeltaMs: 0 },
     });
     expect(diag.actionability).toBe('action_required');
+    expect(diag.severity).toBe('hard_stuck_red');
     expect(diag.actionHint).toBe('子任务疑似死挂 · 复制止损指令发给主控中止或重派');
     expect(diag.diagnosisHeadline).toContain('子任务「Wave 2-3」的 ');
     expect(diag.diagnosisHeadline).not.toContain('你是 ');
@@ -391,7 +412,7 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
     expect(diag.steeringPrompt).toContain('请中止该子任务或改用更轻量的分步方案重派');
   });
 
-  it('action_required + IDE 宿主主会话给出切回宿主窗口提示', () => {
+  it('action_required + IDE 宿主主会话给出准确无矛盾的提示', () => {
     for (const agentType of [
       'antigravity',
       'agy',
@@ -403,17 +424,18 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
       const diag = buildStalledCommandDiagnosis({
         command: 'git status',
         evaluation: cleanEval,
-        elapsedMs: 90_000,
+        elapsedMs: 130_000,
         toolName: 'run_command',
         agentType,
         isSubagent: false,
+        probe: { verdict: 'waiting_io_or_input', blockingKind: 'disk_or_sleep', cpuPercent: 0, cpuTimeDeltaMs: 0 },
       });
       expect(diag.actionability).toBe('action_required');
-      expect(diag.actionHint).toBe('疑似阻塞 · 切回宿主窗口停止该步，再粘纠偏');
+      expect(diag.actionHint).toBe('进程长时间无进展 · 可切回窗口检查或点「正常，别提醒」');
     }
   });
 
-  it('action_required + 终端 CLI 宿主给出切终端按 Esc 提示', () => {
+  it('action_required + 终端 CLI 宿主给出准确阻塞提示', () => {
     for (const agentType of ['pi', 'claude', 'codex']) {
       const diag = buildStalledCommandDiagnosis({
         command: 'git status',
@@ -422,9 +444,10 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
         toolName: 'bash',
         agentType,
         isSubagent: false,
+        probe: { verdict: 'waiting_io_or_input', blockingKind: 'stdin_or_tty', cpuPercent: 0 },
       });
       expect(diag.actionability).toBe('action_required');
-      expect(diag.actionHint).toBe('不会自动恢复 · 切终端按 Esc 中断，再粘纠偏');
+      expect(diag.actionHint).toBe('等待终端输入无法继续 · 切回窗口停止并改用非交互参数');
     }
   });
 
@@ -442,7 +465,7 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
     });
     expect(stdinDiag.actionHint).toBe('无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑');
     expect(stdinDiag.diagnosisHeadline).toContain('python3 fedo_prepare.py 已运行 1m 15s');
-    expect(stdinDiag.diagnosisHeadline).toContain('进程阻塞在终端输入或交互确认（CPU 0%）');
+    expect(stdinDiag.diagnosisHeadline).toContain('阻塞在终端输入或交互确认 (CPU 0%)');
 
     const synDiag = buildStalledCommandDiagnosis({
       command: 'python3 scripts/fedo_prepare.py',
@@ -452,7 +475,7 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
       probe: { verdict: 'waiting_io_or_input', blockingKind: 'network_syn_or_halfclose' },
     });
     expect(synDiag.actionHint).toBe('无头任务疑似卡死 · 请在协作平台发评论返工或中止重跑');
-    expect(synDiag.diagnosisHeadline).toContain('网络连接超时或半关闭僵死（CPU 0%）');
+    expect(synDiag.diagnosisHeadline).toContain('网络连接建立失败或半关闭挂起');
 
     const estDiag = buildStalledCommandDiagnosis({
       command: 'python3 scripts/fedo_prepare.py',
@@ -461,16 +484,18 @@ describe('buildStalledCommandDiagnosis · 两档分流与宿主感知 actionHint
       agentType: 'multica',
       probe: { verdict: 'waiting_io_or_input', blockingKind: 'network_established' },
     });
-    expect(estDiag.diagnosisHeadline).toContain('远端接口长时间无响应（连接已建立但零推进）');
+    expect(estDiag.severity).toBe('healthy');
+    expect(estDiag.diagnosisHeadline).toContain('远端接口长时间无响应 (连接已建立但零推进)');
 
     const sleepDiag = buildStalledCommandDiagnosis({
       command: 'python3 scripts/fedo_prepare.py',
       evaluation: scriptEval,
-      elapsedMs: 75_000,
+      elapsedMs: 260_000,
       agentType: 'multica',
-      probe: { verdict: 'waiting_io_or_input', blockingKind: 'disk_or_sleep' },
+      probe: { verdict: 'waiting_io_or_input', blockingKind: 'disk_or_sleep', cpuPercent: 0, cpuTimeDeltaMs: 0 },
     });
-    expect(sleepDiag.diagnosisHeadline).toContain('进程持续静默无进展（CPU 0%），疑似死锁或外部无响应');
+    expect(sleepDiag.severity).toBe('hard_stuck_red');
+    expect(sleepDiag.diagnosisHeadline).toContain('进程长时间零 CPU 且无输出推进');
   });
 });
 
@@ -700,11 +725,17 @@ describe('LiveDaemon · evaluateCommandStall 两档分流与通知抑制', () =>
     ];
   }
 
-  it('bounded timeout 工具进入 wait_for_timeout 时跳过 notifySessionStalled 并记录 trace actionability', async () => {
+  it('活跃构建树保持 executing_tool，且长被动等待进入 wait_for_timeout (suspect_amber) 时不置 stalled 并跳过 notifySessionStalled', async () => {
     let now = TS;
     const trace = new RecordingTrace();
     const probePort: ProcessProbePort = {
-      probeCommand: async () => ({ verdict: 'active_build_tree' }),
+      probeCommand: async () => ({
+        verdict: 'waiting_io_or_input',
+        blockingKind: 'network_established',
+        cpuPercent: 0,
+        cpuTimeDeltaMs: 0,
+        stdoutBytesDelta: 0,
+      }),
     };
 
     const daemon = new LiveDaemon({
@@ -737,14 +768,15 @@ describe('LiveDaemon · evaluateCommandStall 两档分流与通知抑制', () =>
       ),
     });
 
-    // 超过 effectiveTimeoutMs * 3 以绕过早期放行，直接进入诊断构建并落盘 wait_for_timeout
+    // 越过 hardCeilingMs 后，network_established 仅挂出静默 suspect_amber (wait_for_timeout)，保持 executing_tool 且不通知
     now = TS + 1_300_000;
     daemon.checkStalled();
     await Promise.resolve();
     await Promise.resolve();
 
     const snap = daemon.getSnapshots().find((s) => s.sessionId === 'agy-wait-sub');
-    expect(snap?.liveState).toBe('stalled');
+    expect(snap?.liveState).toBe('executing_tool');
+    expect(snap?.stalledDiagnosis?.severity).toBe('suspect_amber');
     expect(snap?.stalledDiagnosis?.actionability).toBe('wait_for_timeout');
     expect(notifySpy).not.toHaveBeenCalled();
 
@@ -759,7 +791,12 @@ describe('LiveDaemon · evaluateCommandStall 两档分流与通知抑制', () =>
     let now = TS;
     const trace = new RecordingTrace();
     const probePort: ProcessProbePort = {
-      probeCommand: async () => ({ verdict: 'waiting_io_or_input' }),
+      probeCommand: async () => ({
+        verdict: 'waiting_io_or_input',
+        blockingKind: 'disk_or_sleep',
+        cpuPercent: 0,
+        cpuTimeDeltaMs: 0,
+      }),
     };
 
     const daemon = new LiveDaemon({
@@ -792,7 +829,15 @@ describe('LiveDaemon · evaluateCommandStall 两档分流与通知抑制', () =>
       ),
     });
 
-    now = TS + 60_000;
+    now = TS + 130_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    now = TS + 145_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    now = TS + 160_000;
     daemon.checkStalled();
     await Promise.resolve();
     await Promise.resolve();
@@ -812,11 +857,16 @@ describe('LiveDaemon · evaluateCommandStall 两档分流与通知抑制', () =>
     });
   });
 
-  it('workbuddy 宿主使用 exec_command 卡住时走 command-slo 与图形宿主提示', async () => {
+  it('workbuddy 宿主使用 exec_command 卡住时走 command-slo 与准确提示', async () => {
     let now = TS;
     const trace = new RecordingTrace();
     const probePort: ProcessProbePort = {
-      probeCommand: async () => ({ verdict: 'waiting_io_or_input' }),
+      probeCommand: async () => ({
+        verdict: 'waiting_io_or_input',
+        blockingKind: 'disk_or_sleep',
+        cpuPercent: 0,
+        cpuTimeDeltaMs: 0,
+      }),
     };
 
     const daemon = new LiveDaemon({
@@ -838,7 +888,15 @@ describe('LiveDaemon · evaluateCommandStall 两档分流与通知抑制', () =>
       events: commandEvents('wb-exec-1', 'workbuddy', 'exec_command', 'git status'),
     });
 
-    now = TS + 60_000;
+    now = TS + 130_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    now = TS + 145_000;
+    daemon.checkStalled();
+    await Promise.resolve();
+    await Promise.resolve();
+    now = TS + 160_000;
     daemon.checkStalled();
     await Promise.resolve();
     await Promise.resolve();
@@ -848,7 +906,7 @@ describe('LiveDaemon · evaluateCommandStall 两档分流与通知抑制', () =>
     expect(snap?.stalledDiagnosis?.commandKey).toBe('git status');
     expect(snap?.stalledDiagnosis?.actionability).toBe('action_required');
     expect(snap?.stalledDiagnosis?.actionHint).toBe(
-      '疑似阻塞 · 切回宿主窗口停止该步，再粘纠偏',
+      '进程长时间无进展 · 可切回窗口检查或点「正常，别提醒」',
     );
   });
 });

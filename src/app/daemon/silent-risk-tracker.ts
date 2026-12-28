@@ -44,14 +44,29 @@ function buildWaveCodeSignature(wave: WorkWave): string {
 }
 
 function fingerprintSilentRiskInput(input: WorkspaceSilentRiskInput): string {
-  const diffs = input.fileDiffs.map((diff) => [
-    diff.filePath,
-    diff.unifiedDiff.length,
-    createHash('sha256').update(diff.unifiedDiff).digest('hex').slice(0, 16),
-    diff.semanticFindings?.length ?? 0,
-    diff.contractChanges?.length ?? 0,
-    diff.symbolReferences?.length ?? 0,
-  ]);
+  const diffs = input.fileDiffs.map((diff) => {
+    const semanticHash =
+      diff.semanticFindings !== undefined && diff.semanticFindings.length > 0
+        ? createHash('sha256')
+            .update(
+              JSON.stringify(
+                diff.semanticFindings.map((f) => [f.code, f.label, f.line ?? 0]),
+              ),
+            )
+            .digest('hex')
+            .slice(0, 16)
+        : '';
+    return [
+      diff.filePath,
+      diff.unifiedDiff.length,
+      createHash('sha256').update(diff.unifiedDiff).digest('hex').slice(0, 16),
+      diff.semanticTestAudited === true,
+      diff.semanticFindings?.length ?? 0,
+      semanticHash,
+      diff.contractChanges?.length ?? 0,
+      diff.symbolReferences?.length ?? 0,
+    ];
+  });
   return JSON.stringify([input.waveId, diffs]);
 }
 

@@ -691,4 +691,175 @@ final class OpticalEyesTests: XCTestCase {
         view.viewWillMove(toWindow: nil)
         XCTAssertFalse(view.isDisplayLinkActive, "viewWillMove(toWindow: nil) 必须失效并清理 CADisplayLink")
     }
+
+    // MARK: - 11. 紧凑点阵（灵动岛 36×21 @2x）保留瞳孔暗区、眼距分离与眉心居中对称
+
+    func testCompactDotMatrixPreservesPupilHollowAndCenterSymmetry() throws {
+        let pipeline = OpticalEyesMetalPipeline.shared
+        XCTAssertTrue(pipeline.isReady, "Metal 管线应就绪")
+
+        let widthPt: Float = 36
+        let heightPt: Float = 21
+        let dpr = 2
+        let pxW = Int(widthPt) * dpr // 72
+        let pxH = Int(heightPt) * dpr // 42
+
+        let uniforms = OpticalEyesUniforms.make(
+            widthPt: widthPt,
+            heightPt: heightPt,
+            specimen: .pi,
+            emotion: .idle,
+            engine: .dotMatrix,
+            dpr: Float(dpr),
+            timeSec: 0,
+            blink: 0,
+            pose: OpticalEyeEmotion.idle.lidPose,
+            gazeX: 0,
+            gazeY: 0
+        )
+        let cgImage = try XCTUnwrap(
+            pipeline.renderOffscreenCGImage(uniforms: uniforms, pixelWidth: pxW, pixelHeight: pxH),
+            "Pi 紧凑点阵离屏渲染失败"
+        )
+        let data = try XCTUnwrap(
+            cgImage.dataProvider?.data,
+            "无法读取离屏 CGImage 像素数据"
+        )
+        let bytes = try XCTUnwrap(
+            CFDataGetBytePtr(data),
+            "无法读取离屏 CGImage 像素指针"
+        )
+        let bpr = cgImage.bytesPerRow
+        func avgAlpha(x0: Int, x1: Int, y0: Int, y1: Int) -> Double {
+            var sum = 0.0
+            var count = 0
+            for y in max(0, y0)..<min(pxH, y1) {
+                for x in max(0, x0)..<min(pxW, x1) {
+                    let off = y * bpr + x * 4
+                    sum += Double(bytes[off + 3]) / 255.0
+                    count += 1
+                }
+            }
+            return count > 0 ? sum / Double(count) : 0
+        }
+
+        // 1) 双眼中央鼻梁带（x=32..40, y=14..38）应保持纯黑分离，不粘连
+        let bridgeAlpha = avgAlpha(x0: 32, x1: 40, y0: 14, y1: 38)
+        XCTAssertLessThan(bridgeAlpha, 0.04, "紧凑点阵双眼之间应保留清晰暗隙，实测 bridgeAlpha=\(bridgeAlpha)")
+
+        // 2) 左眼虹膜外圈应明显亮于左眼瞳孔中心暗区（拒绝退化成均匀实心方块）
+        let leftCenterX = Int(round((Double(widthPt) * 0.5 - 0.36 * min(Double(widthPt) * 0.56, Double(heightPt) * 0.98)) * Double(dpr)))
+        let eyeCenterY = Int(round((Double(heightPt) * 0.52 + 0.07 * min(Double(widthPt) * 0.56, Double(heightPt) * 0.98)) * Double(dpr)))
+        let pupilAlpha = avgAlpha(x0: leftCenterX - 3, x1: leftCenterX + 3, y0: eyeCenterY - 3, y1: eyeCenterY + 3)
+        let topIrisAlpha = avgAlpha(x0: leftCenterX - 6, x1: leftCenterX + 6, y0: eyeCenterY - 10, y1: eyeCenterY - 5)
+        let botIrisAlpha = avgAlpha(x0: leftCenterX - 6, x1: leftCenterX + 6, y0: eyeCenterY + 5, y1: eyeCenterY + 10)
+        let ringAlpha = (topIrisAlpha + botIrisAlpha) * 0.5
+        XCTAssertGreaterThan(ringAlpha, 0.25, "左眼虹膜环应明亮清晰，实测 ringAlpha=\(ringAlpha)")
+        XCTAssertLessThan(
+            pupilAlpha,
+            ringAlpha * 0.72,
+            "紧凑点阵瞳孔中心必须明显暗于虹膜环以保留空洞感（pupilAlpha=\(pupilAlpha), ringAlpha=\(ringAlpha)）"
+        )
+
+        // 3) 眉心 2×2 金方块居中对称（覆盖中心 2 列且左右镜像严格对称）
+        let foreheadCenterAlpha = avgAlpha(x0: 33, x1: 39, y0: 4, y1: 12)
+        let foreheadLeftAlpha = avgAlpha(x0: 27, x1: 33, y0: 4, y1: 12)
+        let foreheadRightAlpha = avgAlpha(x0: 39, x1: 45, y0: 4, y1: 12)
+        XCTAssertGreaterThan(foreheadCenterAlpha, 0.22, "Pi 眉心 2×2 金方块应清晰点亮，实测=\(foreheadCenterAlpha)")
+        XCTAssertLessThan(abs(foreheadLeftAlpha - foreheadRightAlpha), 0.05, "眉心金点应左右严格对称")
+
+        // 4) Claude Code 疏朗 6 芒星眉心在 36×21 紧凑点阵下依然居中清晰点亮且左右对称
+        let claudeUniforms = OpticalEyesUniforms.make(
+            widthPt: widthPt,
+            heightPt: heightPt,
+            specimen: .claudeCode,
+            emotion: .idle,
+            engine: .dotMatrix,
+            dpr: Float(dpr),
+            timeSec: 0,
+            blink: 0,
+            pose: OpticalEyeEmotion.idle.lidPose,
+            gazeX: 0,
+            gazeY: 0
+        )
+        let claudeImg = try XCTUnwrap(
+            pipeline.renderOffscreenCGImage(uniforms: claudeUniforms, pixelWidth: pxW, pixelHeight: pxH),
+            "Claude Code 36×21 紧凑点阵离屏渲染失败"
+        )
+        let claudeData = try XCTUnwrap(
+            claudeImg.dataProvider?.data,
+            "无法读取 Claude Code 离屏 CGImage 像素数据"
+        )
+        let claudeBytes = try XCTUnwrap(
+            CFDataGetBytePtr(claudeData),
+            "无法读取 Claude Code 离屏 CGImage 像素指针"
+        )
+        let claudeBpr = claudeImg.bytesPerRow
+        func claudeAvgAlpha(x0: Int, x1: Int, y0: Int, y1: Int) -> Double {
+            var sum = 0.0
+            var count = 0
+            for y in max(0, y0)..<min(pxH, y1) {
+                for x in max(0, x0)..<min(pxW, x1) {
+                    sum += Double(claudeBytes[y * claudeBpr + x * 4 + 3]) / 255.0
+                    count += 1
+                }
+            }
+            return count > 0 ? sum / Double(count) : 0
+        }
+        let claudeStarCenter = claudeAvgAlpha(x0: 31, x1: 41, y0: 4, y1: 15)
+        let claudeStarLeft = claudeAvgAlpha(x0: 27, x1: 35, y0: 4, y1: 15)
+        let claudeStarRight = claudeAvgAlpha(x0: 37, x1: 45, y0: 4, y1: 15)
+        XCTAssertGreaterThan(claudeStarCenter, 0.10, "Claude Code 眉心 6 芒星在 36×21 紧凑点阵应清晰点亮，实测=\(claudeStarCenter)")
+        XCTAssertLessThan(abs(claudeStarLeft - claudeStarRight), 0.06, "Claude Code 眉心 6 芒星应左右对称")
+
+        // 可选导出对照图（仅当显式传入环境变量时落盘，默认单测零磁盘副作用）
+        if let dumpPath = ProcessInfo.processInfo.environment["VIGIL_DUMP_OPTICAL_PREVIEW_PATH"],
+           !dumpPath.isEmpty {
+            let specs: [OpticalEyeSpecimen] = [.pi, .antigravity, .claudeCode, .codex, .copilot, .workbuddy, .deepseek, .vigilPrime, .vigilLynx]
+            let rowH = 110
+            let sheetW = 520
+            let sheetH = rowH * specs.count
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            if let ctx = CGContext(
+                data: nil,
+                width: sheetW,
+                height: sheetH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+                ctx.fill(CGRect(x: 0, y: 0, width: sheetW, height: sheetH))
+                ctx.interpolationQuality = .none
+                for (idx, spec) in specs.enumerated() {
+                    let yBase = sheetH - (idx + 1) * rowH + 8
+                    let bigU = OpticalEyesUniforms.make(
+                        widthPt: 168, heightPt: 96, specimen: spec, emotion: .idle,
+                        engine: .dotMatrix, dpr: 2, timeSec: 0, blink: 0,
+                        pose: OpticalEyeEmotion.idle.lidPose, gazeX: 0, gazeY: 0
+                    )
+                    if let bigImg = pipeline.renderOffscreenCGImage(uniforms: bigU, pixelWidth: 168, pixelHeight: 96) {
+                        ctx.draw(bigImg, in: CGRect(x: 10, y: yBase, width: 168, height: 96))
+                    }
+                    let smallU = OpticalEyesUniforms.make(
+                        widthPt: 36, heightPt: 21, specimen: spec, emotion: .idle,
+                        engine: .dotMatrix, dpr: 2, timeSec: 0, blink: 0,
+                        pose: OpticalEyeEmotion.idle.lidPose, gazeX: 0, gazeY: 0
+                    )
+                    if let smallImg = pipeline.renderOffscreenCGImage(uniforms: smallU, pixelWidth: 72, pixelHeight: 42) {
+                        // 1:1 真实 2x 像素大小 + 2x 放大检视（近邻采样看清每一颗真实 LED 点）
+                        ctx.draw(smallImg, in: CGRect(x: 200, y: yBase + 27, width: 72, height: 42))
+                        ctx.draw(smallImg, in: CGRect(x: 295, y: yBase + 6, width: 144, height: 84))
+                    }
+                }
+                if let outImg = ctx.makeImage() {
+                    let rep = NSBitmapImageRep(cgImage: outImg)
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: dumpPath))
+                    }
+                }
+            }
+        }
+    }
 }

@@ -156,6 +156,17 @@ struct InteractionPromptCard: View {
             && reversibility != .irreversibleExternal
     }
 
+    /// 审阅条可见性判定：若加载完毕后既无任何文件改动又无推送前内联改写告警，直接隐藏，不渲染无意义的「工作区暂无文本改动 · 审阅 >」。
+    nonisolated static func shouldRenderGitChangesSummaryStrip(
+        snapshot: ApprovalRepoDiffSnapshot?,
+        isLoading: Bool
+    ) -> Bool {
+        guard let snapshot else {
+            return isLoading
+        }
+        return !snapshot.files.isEmpty || snapshot.prePushWarning != nil
+    }
+
     /// 规则拦截来源分类（用于审批卡片徽标、精准跳转与一键免审 eligibility）。
     enum ApprovalRuleProvenance: Equatable, Sendable {
         case autoGuardDangerousCommand
@@ -1141,6 +1152,13 @@ private struct InteractionCardBody: View {
                 conflictWarningStrip(conflicts)
             }
 
+            if let prevReason = cleanText(request.previousFailureReason) {
+                previousFailureReceiptStrip(
+                    label: cleanText(request.previousFailureLabel) ?? "上次执行失败",
+                    reason: prevReason
+                )
+            }
+
             if isPlanReviewMode {
                 let content = exitPlanDisplayContent
                 if let plan = content.plan {
@@ -1514,160 +1532,193 @@ private struct InteractionCardBody: View {
         let primaryTarget = targets[0]
         let isMultiTarget = targets.count > 1
         let taskKey = request.requestId + "|" + targets.map { "\($0.repoPath)|\($0.actionKind.rawValue)" }.joined(separator: ";")
+        let showsStrip = InteractionPromptCard.shouldRenderGitChangesSummaryStrip(
+            snapshot: gitDiffSnapshot,
+            isLoading: isLoadingGitDiff
+        )
 
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                ApprovalDiffReviewWindowController.shared.show(
-                    request: request,
-                    targets: targets,
-                    store: store,
-                    initialSnapshot: gitDiffSnapshot
-                )
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: (gitDiffSnapshot?.prePushWarning != nil && gitDiffSnapshot?.files.isEmpty == true)
-                        ? "exclamationmark.triangle.fill"
-                        : "arrow.triangle.branch")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle((gitDiffSnapshot?.prePushWarning != nil && gitDiffSnapshot?.files.isEmpty == true)
-                            ? PulsePalette.amber
-                            : PulsePalette.sky)
+        return VStack(alignment: .leading, spacing: showsStrip ? 6 : 0) {
+            if showsStrip {
+                Button {
+                    ApprovalDiffReviewWindowController.shared.show(
+                        request: request,
+                        targets: targets,
+                        store: store,
+                        initialSnapshot: gitDiffSnapshot
+                    )
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: (gitDiffSnapshot?.prePushWarning != nil && gitDiffSnapshot?.files.isEmpty == true)
+                            ? "exclamationmark.triangle.fill"
+                            : "arrow.triangle.branch")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle((gitDiffSnapshot?.prePushWarning != nil && gitDiffSnapshot?.files.isEmpty == true)
+                                ? PulsePalette.amber
+                                : PulsePalette.sky)
 
-                    if let snapshot = gitDiffSnapshot {
-                        if snapshot.files.isEmpty {
-                            if snapshot.prePushWarning != nil {
+                        if let snapshot = gitDiffSnapshot {
+                            if snapshot.files.isEmpty {
                                 Text("含未落盘的内联改文件脚本")
                                     .font(NotchTypography.rowSecondaryStrong)
                                     .foregroundStyle(PulsePalette.amber)
                                     .lineLimit(1)
                             } else {
-                                Text("工作区暂无文本改动")
-                                    .font(NotchTypography.rowSecondaryRegular)
-                                    .foregroundStyle(PulsePalette.secondaryText)
-                                    .lineLimit(1)
-                            }
-                        } else {
-                            let repoCount = snapshot.repoGroups.count
-                            let prefix: String = {
-                                if repoCount > 1 {
-                                    return "\(repoCount) 个仓库 · "
-                                }
-                                return primaryTarget.actionKind == .push ? "即将推送 " : "待提交 "
-                            }()
-                            let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
-                            let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
-
-                            if snapshot.hasTruncatedFiles {
-                                HStack(spacing: 4) {
-                                    Text("\(prefix)\(repoCount > 1 ? "前 \(snapshot.files.count)/\(snapshot.totalFileCount) 文件（" : "\(snapshot.totalFileCount) 个文件（前 \(snapshot.files.count) 个")")
-                                        .font(NotchTypography.rowSecondaryStrong)
-                                        .monospacedDigit()
-                                        .foregroundStyle(PulsePalette.primaryText)
-
-                                    Text("+\(added)")
-                                        .font(NotchTypography.rowSecondaryMonoStrong)
-                                        .monospacedDigit()
-                                        .foregroundStyle(PulsePalette.emerald)
-
-                                    Text("-\(removed)）")
-                                        .font(NotchTypography.rowSecondaryMonoStrong)
-                                        .monospacedDigit()
-                                        .foregroundStyle(PulsePalette.coral)
-                                }
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            } else {
-                                HStack(spacing: 5) {
-                                    Text("\(prefix)\(snapshot.files.count) 个文件")
-                                        .font(NotchTypography.rowSecondaryStrong)
-                                        .monospacedDigit()
-                                        .foregroundStyle(PulsePalette.primaryText)
-                                        .lineLimit(1)
-
+                                let repoCount = snapshot.repoGroups.count
+                                let prefix: String = {
                                     if repoCount > 1 {
+                                        return "\(repoCount) 个仓库 · "
+                                    }
+                                    return primaryTarget.actionKind == .push ? "即将推送 " : "待提交 "
+                                }()
+                                let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
+                                let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
+
+                                if snapshot.hasTruncatedFiles {
+                                    HStack(spacing: 4) {
+                                        Text("\(prefix)\(repoCount > 1 ? "前 \(snapshot.files.count)/\(snapshot.totalFileCount) 文件（" : "\(snapshot.totalFileCount) 个文件（前 \(snapshot.files.count) 个")")
+                                            .font(NotchTypography.rowSecondaryStrong)
+                                            .monospacedDigit()
+                                            .foregroundStyle(PulsePalette.primaryText)
+
                                         Text("+\(added)")
                                             .font(NotchTypography.rowSecondaryMonoStrong)
                                             .monospacedDigit()
                                             .foregroundStyle(PulsePalette.emerald)
 
-                                        Text("-\(removed)")
-                                            .font(NotchTypography.rowSecondaryMonoStrong)
-                                            .monospacedDigit()
-                                            .foregroundStyle(PulsePalette.coral)
-                                    } else {
-                                        Text("·")
-                                            .font(NotchTypography.rowSecondary)
-                                            .foregroundStyle(PulsePalette.tertiaryText)
-
-                                        Text("+\(added)")
-                                            .font(NotchTypography.rowSecondaryMonoStrong)
-                                            .monospacedDigit()
-                                            .foregroundStyle(PulsePalette.emerald)
-
-                                        Text("-\(removed)")
+                                        Text("-\(removed)）")
                                             .font(NotchTypography.rowSecondaryMonoStrong)
                                             .monospacedDigit()
                                             .foregroundStyle(PulsePalette.coral)
                                     }
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                } else {
+                                    HStack(spacing: 5) {
+                                        Text("\(prefix)\(snapshot.files.count) 个文件")
+                                            .font(NotchTypography.rowSecondaryStrong)
+                                            .monospacedDigit()
+                                            .foregroundStyle(PulsePalette.primaryText)
+                                            .lineLimit(1)
+
+                                        if repoCount > 1 {
+                                            Text("+\(added)")
+                                                .font(NotchTypography.rowSecondaryMonoStrong)
+                                                .monospacedDigit()
+                                                .foregroundStyle(PulsePalette.emerald)
+
+                                            Text("-\(removed)")
+                                                .font(NotchTypography.rowSecondaryMonoStrong)
+                                                .monospacedDigit()
+                                                .foregroundStyle(PulsePalette.coral)
+                                        } else {
+                                            Text("·")
+                                                .font(NotchTypography.rowSecondary)
+                                                .foregroundStyle(PulsePalette.tertiaryText)
+
+                                            Text("+\(added)")
+                                                .font(NotchTypography.rowSecondaryMonoStrong)
+                                                .monospacedDigit()
+                                                .foregroundStyle(PulsePalette.emerald)
+
+                                            Text("-\(removed)")
+                                                .font(NotchTypography.rowSecondaryMonoStrong)
+                                                .monospacedDigit()
+                                                .foregroundStyle(PulsePalette.coral)
+                                        }
+                                    }
+                                    .lineLimit(1)
                                 }
-                                .lineLimit(1)
+                            }
+                        } else {
+                            HStack(spacing: 5) {
+                                if isLoadingGitDiff {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                                Text(isMultiTarget ? "正在读取多仓改动…" : "正在读取待提交改动…")
+                                    .font(NotchTypography.rowSecondary)
+                                    .foregroundStyle(PulsePalette.secondaryText)
+                                    .lineLimit(1)
                             }
                         }
-                    } else {
-                        HStack(spacing: 5) {
-                            if isLoadingGitDiff {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            }
-                            Text(isMultiTarget ? "正在读取多仓改动…" : "正在读取待提交改动…")
+
+                        Spacer(minLength: 6)
+
+                        HStack(spacing: 3) {
+                            Text("审阅")
                                 .font(NotchTypography.rowSecondary)
-                                .foregroundStyle(PulsePalette.secondaryText)
-                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
                         }
+                        .foregroundStyle(isDiffStripHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                        .fixedSize()
                     }
-
-                    Spacer(minLength: 6)
-
-                    HStack(spacing: 3) {
-                        Text("审阅")
-                            .font(NotchTypography.rowSecondary)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                    }
-                    .foregroundStyle(isDiffStripHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                    .fixedSize()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.black.opacity(isDiffStripHovered ? 0.48 : 0.32))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(
+                                isDiffStripHovered ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
+                                lineWidth: 0.5
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.black.opacity(isDiffStripHovered ? 0.48 : 0.32))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(
-                            isDiffStripHovered ? Color.white.opacity(0.14) : Color.white.opacity(0.05),
-                            lineWidth: 0.5
-                        )
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .focusEffectDisabled()
-            .onHover { hovering in
-                isDiffStripHovered = hovering
-            }
-            .help("点击打开只读 Diff 审阅窗，逐文件查看改动并可直接退回修改或放行")
-            .task(id: taskKey) {
-                await loadGitDiffSummary(targets: targets)
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .onHover { hovering in
+                    isDiffStripHovered = hovering
+                }
+                .help("点击打开只读 Diff 审阅窗，逐文件查看改动并可直接退回修改或放行")
             }
 
             if let warning = gitDiffSnapshot?.prePushWarning, !warning.isEmpty {
                 prePushWarningBanner(warning)
             }
         }
+        .task(id: taskKey) {
+            await loadGitDiffSummary(targets: targets)
+        }
+    }
+
+    private func previousFailureReceiptStrip(label: String, reason: String) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: "arrow.uturn.backward.circle.fill")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(PulsePalette.coral)
+                .padding(.top, 1.5)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(label) · AI 调整后重试")
+                    .font(NotchTypography.microBadgeMedium)
+                    .foregroundStyle(PulsePalette.coral)
+                    .lineLimit(1)
+
+                Text(reason)
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(PulsePalette.coral.opacity(0.09))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(PulsePalette.coral.opacity(0.26), lineWidth: 0.5)
+        )
     }
 
     private func prePushWarningBanner(_ warning: String) -> some View {

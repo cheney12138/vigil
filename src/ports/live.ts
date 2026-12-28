@@ -20,6 +20,11 @@ import {
   type AutoCompactCircuitReason,
   type AutoCompactCircuitState,
   type AutoCompactSkipReason,
+  type CommandLivenessSeverity,
+  type CommandSloConfigSnapshot,
+  type CommandSloOverrideEntry,
+  type CommandSloSuppressMode,
+  type CommandStallSensitivity,
   type CompactionTriggerSource,
   type ContextAblationActionResult,
   type ContextAblationSnapshot,
@@ -84,6 +89,11 @@ import {
 
 export { DEFAULT_DINGTALK_STREAM_CONFIG };
 export type {
+  CommandLivenessSeverity,
+  CommandStallSensitivity,
+  CommandSloSuppressMode,
+  CommandSloOverrideEntry,
+  CommandSloConfigSnapshot,
   DingtalkStreamConfig,
   UserPresenceState,
   OutboundNotifyDispatchKind,
@@ -160,6 +170,7 @@ export interface BeaconEvent {
   readonly commandSnippet?: string;
   readonly targetPath?: string;
   readonly isError?: boolean;
+  readonly errorMessage?: string;
   readonly stopReason?: string;
   readonly promptMessage?: string;
   readonly agentId?: string;
@@ -333,6 +344,9 @@ export interface InteractionRequest {
   readonly reason?: string;
   readonly brief?: ApprovalDecisionBrief;
   readonly requiresSafetyCheckpoint?: boolean;
+  /** 最近一次用户已放行的同类操作执行失败（如 git hook / 远端拒推）时附带的回执标题与原因。 */
+  readonly previousFailureLabel?: string;
+  readonly previousFailureReason?: string;
   /** Populated when kind === 'question'. */
   readonly questions?: readonly InteractionQuestionItem[];
 }
@@ -1406,6 +1420,30 @@ export type IpcClientMessage =
       readonly type: 'local_hooks_mutate';
       readonly hookId: string;
       readonly action: LocalHookMutationAction;
+    }
+  | {
+      readonly type: 'command_slo_suppress';
+      readonly requestId?: string;
+      readonly sessionId?: string;
+      readonly commandKey: string;
+      readonly projectCwd?: string;
+      readonly mode: CommandSloSuppressMode;
+      readonly durationMs?: number;
+    }
+  | {
+      readonly type: 'command_slo_config_get';
+      readonly requestId?: string;
+    }
+  | {
+      readonly type: 'command_slo_set_sensitivity';
+      readonly requestId?: string;
+      readonly sensitivity: CommandStallSensitivity;
+    }
+  | {
+      readonly type: 'command_slo_remove_override';
+      readonly requestId?: string;
+      readonly key?: string;
+      readonly clearAll?: boolean;
     };
 
 export type IpcServerMessage =
@@ -1427,6 +1465,7 @@ export type IpcServerMessage =
       readonly contextPolicy?: ContextPolicySnapshot;
       readonly autoCompactAudit?: AutoCompactAuditSnapshot;
       readonly otlpReceiver?: OtlpReceiverStatus;
+      readonly commandSloConfig?: CommandSloConfigSnapshot;
       readonly ts: number;
     }
   | {
@@ -1736,6 +1775,14 @@ export type IpcServerMessage =
   | {
       readonly type: 'local_hooks_mutate_result';
       readonly result: LocalHookMutationResult;
+      readonly ts: number;
+    }
+  | {
+      readonly type: 'command_slo_config_snapshot';
+      readonly requestId?: string;
+      readonly ok: boolean;
+      readonly config: CommandSloConfigSnapshot;
+      readonly error?: string;
       readonly ts: number;
     };
 
@@ -2373,6 +2420,77 @@ export interface IpcServerHandlers {
     readonly hookId: string;
     readonly action: LocalHookMutationAction;
   }) => Promise<LocalHookMutationResult> | LocalHookMutationResult;
+  readonly onCommandSloSuppress?: (req: {
+    readonly sessionId?: string;
+    readonly commandKey: string;
+    readonly projectCwd?: string;
+    readonly mode: CommandSloSuppressMode;
+    readonly durationMs?: number;
+  }) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly config: CommandSloConfigSnapshot;
+        readonly error?: string;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly config: CommandSloConfigSnapshot;
+        readonly error?: string;
+      };
+  readonly onCommandSloConfigGet?: () =>
+    | Promise<CommandSloConfigSnapshot>
+    | CommandSloConfigSnapshot;
+  readonly onCommandSloSetSensitivity?: (
+    sensitivity: CommandStallSensitivity,
+  ) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly config: CommandSloConfigSnapshot;
+        readonly error?: string;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly config: CommandSloConfigSnapshot;
+        readonly error?: string;
+      };
+  readonly onCommandSloRemoveOverride?: (req: {
+    readonly key?: string;
+    readonly clearAll?: boolean;
+  }) =>
+    | Promise<{
+        readonly ok: boolean;
+        readonly config: CommandSloConfigSnapshot;
+        readonly error?: string;
+      }>
+    | {
+        readonly ok: boolean;
+        readonly config: CommandSloConfigSnapshot;
+        readonly error?: string;
+      };
+}
+
+export interface CommandSloOverridesStorePort {
+  getSensitivity(): CommandStallSensitivity;
+  setSensitivity(sensitivity: CommandStallSensitivity): CommandSloConfigSnapshot;
+  listOverrides(nowMs?: number): readonly CommandSloOverrideEntry[];
+  getSnapshot(nowMs?: number): CommandSloConfigSnapshot;
+  muteCall(callKey: string): void;
+  isCallMuted(callKey: string): boolean;
+  suppressCommand(input: {
+    readonly projectKey: string;
+    readonly commandKey: string;
+    readonly mode: 'snooze_24h' | 'whitelist_project';
+    readonly durationMs?: number;
+    readonly nowMs?: number;
+  }): CommandSloConfigSnapshot;
+  removeOverride(key: string): CommandSloConfigSnapshot;
+  clearAllOverrides(): CommandSloConfigSnapshot;
+  isSuppressed(input: {
+    readonly projectKey?: string;
+    readonly commandKey: string;
+    readonly callKey?: string;
+    readonly nowMs?: number;
+  }): boolean;
 }
 
 export type HygieneSnoozeMode = 'session' | 'false_positive' | 'cooldown' | 'clear';

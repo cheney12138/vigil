@@ -717,7 +717,6 @@ struct StatusBarPopoverView: View {
     // MARK: - Zone 3: 2×2 核心快捷卡片网格
 
     private var quickGridZone: some View {
-        let expBadge = experienceBadge
         let guardBadge = safetyBadge
         let auditBadge = costAuditBadge
 
@@ -732,19 +731,10 @@ struct StatusBarPopoverView: View {
             return store.windowFormFactor == .floatingWindow ? "悬浮窗条正常显示" : "灵动岛正常显示"
         }()
 
-        let expRoute = Self.resolveExperienceRoute(for: store)
-        let expIconTint: Color = {
-            switch expRoute {
-            case .unusedRulesCleanup(.unused):
-                return PulsePalette.amber
-            case .unusedRulesCleanup(.pendingReview),
-                 .unusedRulesCleanup(.convertible),
-                 .workflowRecommendation:
-                return PulsePalette.sky
-            case .unusedRulesCleanup, .experience:
-                return PulsePalette.bodyText
-            }
-        }()
+        let toolsActive = listeningSourceCount > 0
+        let toolsBadgeText = toolsActive ? "\(listeningSourceCount) 个监听中" : "未接入"
+        let toolsBadgeTint: Color = toolsActive ? PulsePalette.sky : PulsePalette.metaText
+        let toolsBadgeFill: Color = toolsActive ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.055)
 
         return VStack(spacing: 8) {
             HStack(spacing: 8) {
@@ -766,25 +756,16 @@ struct StatusBarPopoverView: View {
                 )
 
                 StatusBarQuickCard(
-                    icon: "square.stack.3d.up",
-                    iconTint: expIconTint,
-                    title: "规则与清理",
-                    subtitle: experienceSubtitle,
-                    badgeText: expBadge.text,
-                    badgeTint: expBadge.tint,
-                    badgeFill: expBadge.fill,
+                    icon: "cable.connector",
+                    iconTint: toolsActive ? PulsePalette.sky : PulsePalette.secondaryText,
+                    title: "工具与运行",
+                    subtitle: "AI 工具接入与监听",
+                    badgeText: toolsBadgeText,
+                    badgeTint: toolsBadgeTint,
+                    badgeFill: toolsBadgeFill,
                     isPrimaryAccent: false,
                     isMonospaceBadge: false,
-                    action: {
-                        switch expRoute {
-                        case .unusedRulesCleanup(let filter):
-                            actions.onOpenUnusedRulesCleanup(filter)
-                        case .workflowRecommendation(let playbookId):
-                            actions.onOpenWorkflowRecommendation(playbookId)
-                        case .experience:
-                            actions.onOpenExperience()
-                        }
-                    }
+                    action: actions.onOpenDataSources
                 )
             }
 
@@ -872,54 +853,7 @@ struct StatusBarPopoverView: View {
                 }
             )
 
-            // 1. 清空已结束任务
-            StatusBarMenuRow(
-                id: "clear_completed",
-                icon: "eraser",
-                title: "清空已结束任务",
-                isDisabled: completedWorkspaceCount == 0,
-                hoveredRowId: $hoveredRowId,
-                trailing: {
-                    Text(completedWorkspaceCount > 0 ? "\(completedWorkspaceCount)" : "暂无")
-                        .font(NotchTypography.rowSecondaryMonoStrong)
-                        .monospacedDigit()
-                        .foregroundStyle(
-                            completedWorkspaceCount > 0
-                                ? PulsePalette.bodyText
-                                : PulsePalette.metaText
-                        )
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(completedWorkspaceCount > 0 ? 0.08 : 0.035))
-                        )
-                },
-                action: actions.onClearCompleted
-            )
-
-            // 2. 工具与运行
-            StatusBarMenuRow(
-                id: "data_sources",
-                icon: "cable.connector",
-                title: "工具与运行",
-                isDisabled: false,
-                hoveredRowId: $hoveredRowId,
-                trailing: {
-                    HStack(spacing: 5) {
-                        Text("\(listeningSourceCount) 个监听中")
-                            .font(NotchTypography.rowSecondary)
-                            .monospacedDigit()
-                            .foregroundStyle(PulsePalette.secondaryText)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(PulsePalette.tertiaryText)
-                    }
-                },
-                action: actions.onOpenDataSources
-            )
-
-            // 3. 维护与诊断
+            // 1. 维护与诊断
             StatusBarMenuRow(
                 id: "maintenance_toggle",
                 icon: "wrench.and.screwdriver",

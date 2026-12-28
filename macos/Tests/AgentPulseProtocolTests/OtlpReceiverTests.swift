@@ -60,7 +60,7 @@ final class OtlpReceiverTests: XCTestCase {
         }
         """
         let legacyMessage = try JSONDecoder().decode(IpcServerMessage.self, from: Data(legacyJson.utf8))
-        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, _, _, legacyOtlp, legacyTs) = legacyMessage else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, _, _, legacyOtlp, _, legacyTs) = legacyMessage else {
             return XCTFail("Expected .snapshot")
         }
         XCTAssertNil(legacyOtlp)
@@ -110,7 +110,7 @@ final class OtlpReceiverTests: XCTestCase {
         }
         """
         let fullMessage = try JSONDecoder().decode(IpcServerMessage.self, from: Data(fullJson.utf8))
-        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, _, _, decodedOtlp, fullTs) = fullMessage else {
+        guard case let .snapshot(_, _, _, _, _, _, _, _, _, _, _, _, decodedOtlp, _, fullTs) = fullMessage else {
             return XCTFail("Expected .snapshot")
         }
         let otlp = try XCTUnwrap(decodedOtlp)

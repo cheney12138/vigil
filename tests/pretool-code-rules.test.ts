@@ -4,7 +4,7 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { AgentPulsePolicy } from '@agentpulse/policy';
+import { parsePolicyJson, type AgentPulsePolicy } from '@agentpulse/policy';
 
 // @ts-expect-error -- JS/untyped Pi extension with @ts-nocheck
 import agentPulseBeacon, {
@@ -633,5 +633,267 @@ describe('全 Agent 真实 ~/.vigil/projects/<slug>/rules.json PreToolUse 物理
       block: true,
       reason: expect.stringContaining('protect-env'),
     });
+  });
+
+  it('overlays on-disk context for partial edit & patch to block cross-line catch { log.warn } without flagging untouched lines', async () => {
+    const repoDir = await makeTempDir('vigil-multiline-pretool-');
+    const javaRelPath =
+      'active-biz/src/main/java/com/meituan/train/active/service/DacheSceneThriftDelegateService.java';
+    const javaAbsPath = path.join(repoDir, javaRelPath);
+    await mkdir(path.dirname(javaAbsPath), { recursive: true });
+    const initialJava = [
+      'package com.meituan.train.active.service;',
+      'public class DacheSceneThriftDelegateService {',
+      '    private static final String INTERFACE_NAME = "SceneThriftServiceV3";',
+      '    public void fetch(Object param) {',
+      '        try {',
+      '            invoke(param);',
+      '        } catch (TException e) {',
+      '            log.warn("old msg, cityId:{}", param, e);',
+      '        }',
+      '    }',
+      '}',
+      '',
+    ].join('\n');
+    await writeFile(javaAbsPath, initialJava, 'utf8');
+
+    const catchWarnPolicy: AgentPulsePolicy = {
+      version: 1,
+      commandGuards: [],
+      codeRules: [
+        {
+          id: 'retro-code-696fe07735',
+          files: ['**/src/main/java/**/*.java'],
+          forbidPattern: 'catch\\s*\\([^)]{0,100}\\)\\s*\\{\\s*log\\.warn\\b',
+          severity: 'red',
+          reason: '禁止 catch 首语句写 log.warn',
+        },
+      ],
+      deliveryContracts: [],
+    };
+
+    // 1) Partial single-line edit modifying only log.warn inside existing catch -> MUST deny!
+    const blockedEdit = evaluateFileMutationPreToolGuard({
+      cwd: repoDir,
+      toolName: 'edit_file',
+      toolInput: {
+        file_path: javaAbsPath,
+        old_string: '            log.warn("old msg, cityId:{}", param, e);',
+        new_string: '            log.warn("查询打车入口信息异常, param:{}", param, e);',
+      },
+      policy: catchWarnPolicy,
+    });
+    expect(blockedEdit.decision).toBe('deny');
+    expect(blockedEdit.violations[0]?.ruleId).toBe('retro-code-696fe07735');
+    expect(blockedEdit.violations[0]?.line).toBe(8);
+
+    // 2) Editing an unrelated constant line in the same file -> MUST allow (no legacy false positive)
+    const unrelatedEdit = evaluateFileMutationPreToolGuard({
+      cwd: repoDir,
+      toolName: 'edit_file',
+      toolInput: {
+        file_path: javaAbsPath,
+        old_string: '    private static final String INTERFACE_NAME = "SceneThriftServiceV3";',
+        new_string: '    private static final String INTERFACE_NAME = "SceneThriftServiceV4";',
+      },
+      policy: catchWarnPolicy,
+    });
+    expect(unrelatedEdit.decision).toBe('allow');
+
+    // 3) Fixing catch log.warn -> log.error -> MUST allow
+    const fixEdit = evaluateFileMutationPreToolGuard({
+      cwd: repoDir,
+      toolName: 'edit_file',
+      toolInput: {
+        file_path: javaAbsPath,
+        old_string: '            log.warn("old msg, cityId:{}", param, e);',
+        new_string: '            log.error("查询打车入口信息异常, param:{}", param, e);',
+      },
+      policy: catchWarnPolicy,
+    });
+    expect(fixEdit.decision).toBe('allow');
+
+    // 4) apply_patch with context line `} catch (TException e) {` + added `+ log.warn(...)` even without disk file -> MUST deny!
+    const patchOnly = [
+      '*** Begin Patch',
+      '*** Update File: active-biz/src/main/java/com/meituan/SyntheticService.java',
+      '@@ -10,3 +10,3 @@',
+      '         } catch (TException e) {',
+      '-            log.error("ok", e);',
+      '+            log.warn("bad", e);',
+      '         }',
+      '*** End Patch',
+    ].join('\n');
+    const blockedPatch = evaluateFileMutationPreToolGuard({
+      cwd: repoDir,
+      toolName: 'apply_patch',
+      toolInput: { input: patchOnly },
+      policy: catchWarnPolicy,
+    });
+    expect(blockedPatch.decision).toBe('deny');
+    expect(blockedPatch.violations[0]?.ruleId).toBe('retro-code-696fe07735');
+  });
+
+  it('Pi beacon + worktree overlay blocks catch { // comment; logger.warn } across write, partial edit, and apply_patch without false positives', async () => {
+    const mainRepoDir = await makeTempDir('vigil-main-repo-');
+    const worktreeDir = await makeTempDir('vigil-multica-wt-');
+    const gitCommonDir = path.join(mainRepoDir, '.git');
+    const wtMetaDir = path.join(gitCommonDir, 'worktrees', 'wt-1');
+    await mkdir(wtMetaDir, { recursive: true });
+    await writeFile(path.join(wtMetaDir, 'commondir'), '../..\n', 'utf8');
+    await writeFile(path.join(worktreeDir, '.git'), `gitdir: ${wtMetaDir}\n`, 'utf8');
+
+    const catchLoggerWarnPattern =
+      'catch\\s*\\([^)]{0,120}\\)\\s*\\{[^}]{0,600}\\b(?:[a-z0-9_]+(?:Log|Logger|_LOG|_LOGGER)|log|logger|LOG|LOGGER)\\s*\\.\\s*warn\\b';
+
+    const rawPolicyJson = JSON.stringify({
+      version: 1,
+      commandGuards: [],
+      codeRules: [
+        {
+          id: 'retro-code-696fe07735',
+          files: ['**/src/main/java/**/*.java'],
+          forbidPattern: catchLoggerWarnPattern,
+          severity: 'red',
+          reason: 'Java catch 块内禁止使用 log.warn / logger.warn',
+        },
+      ],
+      deliveryContracts: [],
+    });
+
+    // 1) Strict policy parser & ReDoS validator must accept the regex
+    const parsedPolicy = parsePolicyJson(rawPolicyJson);
+    expect(parsedPolicy.codeRules).toHaveLength(1);
+
+    // Put rules.json in repo so Pi beacon loads it cleanly without touching real ~/.agentpulse
+    await mkdir(path.join(mainRepoDir, '.agentpulse'), { recursive: true });
+    await writeFile(path.join(mainRepoDir, '.agentpulse', 'rules.json'), rawPolicyJson, 'utf8');
+
+    const relJava = 'honour/src/main/java/com/kuxun/train/honour/thrift/client/QcsDelegateService.java';
+    const wtJavaAbs = path.join(worktreeDir, relJava);
+    await mkdir(path.dirname(wtJavaAbs), { recursive: true });
+
+    // File ONLY exists in worktree (not in mainRepoDir!) to verify worktree-first disk overlay
+    const existingWtJava = [
+      'public class QcsDelegateService {',
+      '    private static final String METHOD = "getDacheEntranceInfo";',
+      '    public Object call(Object param) {',
+      '        if (param == null) {',
+      '            logger.warn("参数为空 param:{}", param);',
+      '            return null;',
+      '        }',
+      '        try {',
+      '            return doCall(param);',
+      '        } catch (Exception e) {',
+      '            // 打完整入参，便于找打车侧排查',
+      '            logger.error("{} 调用异常 param:{}", METHOD, param, e);',
+      '            CatReportUtil.reportThriftDelegate(CatMetricEnum.TAXI_CARD, METHOD, "err");',
+      '        }',
+      '        return null;',
+      '    }',
+      '}',
+      '',
+    ].join('\n');
+    await writeFile(wtJavaAbs, existingWtJava, 'utf8');
+
+    const { handlers, ctx } = makePiMock(worktreeDir, 'pi-multica-wt-sess');
+    const onToolCall = handlers.get('tool_call');
+    expect(onToolCall).toBeDefined();
+
+    // 2) Pi `write` with comment + logger.warn inside catch -> MUST block!
+    const piWriteRes = (await onToolCall!(
+      {
+        toolName: 'write',
+        input: {
+          path: wtJavaAbs,
+          content: existingWtJava.replace('logger.error(', 'logger.warn('),
+        },
+      },
+      ctx,
+    )) as { block?: boolean; reason?: string } | undefined;
+    expect(piWriteRes?.block).toBe(true);
+    expect(piWriteRes?.reason).toContain('retro-code-696fe07735');
+
+    // 3) Pi partial `edit` changing ONLY the logger.error line to logger.warn (catch is 2 lines above on disk in worktree!) -> MUST block!
+    const piPartialEditRes = (await onToolCall!(
+      {
+        toolName: 'edit',
+        input: {
+          path: wtJavaAbs,
+          oldText: '            logger.error("{} 调用异常 param:{}", METHOD, param, e);',
+          newText: '            logger.warn("{} 调用异常 param:{}", METHOD, param, e);',
+        },
+      },
+      ctx,
+    )) as { block?: boolean; reason?: string } | undefined;
+    expect(piPartialEditRes?.block).toBe(true);
+    expect(piPartialEditRes?.reason).toContain('retro-code-696fe07735');
+
+    // 4) Claude/Codex/AGY `evaluateFileMutationPreToolGuard` on the same worktree file -> MUST also block!
+    const guardWorktreeRes = evaluateFileMutationPreToolGuard({
+      cwd: worktreeDir,
+      toolName: 'edit_file',
+      toolInput: {
+        file_path: wtJavaAbs,
+        old_string: '            logger.error("{} 调用异常 param:{}", METHOD, param, e);',
+        new_string: '            logger.warn("{} 调用异常 param:{}", METHOD, param, e);',
+      },
+      policy: parsedPolicy,
+    });
+    expect(guardWorktreeRes.decision).toBe('deny');
+    expect(guardWorktreeRes.violations[0]?.ruleId).toBe('retro-code-696fe07735');
+    expect(guardWorktreeRes.violations[0]?.line).toBe(12);
+
+    // 5) Statement BEFORE logger.warn inside catch (CatReportUtil on line 1, LOGGER.warn on line 2) -> MUST block in Pi!
+    const piStatementBeforeWarn = (await onToolCall!(
+      {
+        toolName: 'write',
+        input: {
+          path: wtJavaAbs,
+          content: [
+            'public class QcsDelegateService {',
+            '    public void run() {',
+            '        try { work(); } catch (TException e) {',
+            '            CatReportUtil.reportTExceptionThriftDelegate(CatMetricEnum.TAXI_CARD, "k");',
+            '            LOGGER.warn("net err {}", e);',
+            '        }',
+            '    }',
+            '}',
+          ].join('\n'),
+        },
+      },
+      ctx,
+    )) as { block?: boolean; reason?: string } | undefined;
+    expect(piStatementBeforeWarn?.block).toBe(true);
+    expect(piStatementBeforeWarn?.reason).toContain('retro-code-696fe07735');
+
+    // 6) Non-catch logger.warn (outside catch) -> MUST allow in BOTH Pi & policy guard!
+    const piNonCatchEdit = (await onToolCall!(
+      {
+        toolName: 'edit',
+        input: {
+          path: wtJavaAbs,
+          oldText: '            logger.warn("参数为空 param:{}", param);',
+          newText: '            logger.warn("参数仍为空 param:{}", param);',
+        },
+      },
+      ctx,
+    )) as { block?: boolean } | undefined;
+    expect(piNonCatchEdit?.block).not.toBe(true);
+
+    // 7) Legacy catch { logger.warn } already on disk + editing an unrelated constant -> MUST allow (no legacy false positive)!
+    await writeFile(wtJavaAbs, existingWtJava.replace('logger.error(', 'logger.warn('), 'utf8');
+    const piUnrelatedEdit = (await onToolCall!(
+      {
+        toolName: 'edit',
+        input: {
+          path: wtJavaAbs,
+          oldText: '    private static final String METHOD = "getDacheEntranceInfo";',
+          newText: '    private static final String METHOD = "getDacheEntranceInfoV2";',
+        },
+      },
+      ctx,
+    )) as { block?: boolean } | undefined;
+    expect(piUnrelatedEdit?.block).not.toBe(true);
   });
 });

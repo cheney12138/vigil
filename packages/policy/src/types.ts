@@ -53,7 +53,7 @@ export interface CodeRedlineRule {
   readonly exclude?: readonly string[];
   /** Optional absolute or `~/`-prefixed project directories excluded from this global rule (covers subdirs and git worktrees). */
   readonly excludeProjects?: readonly string[];
-  /** RegExp source forbidden inside matching files (scanned line-by-line). */
+  /** RegExp source forbidden inside matching files (supports single-line and cross-line patterns). */
   readonly forbidPattern?: string;
   /**
    * Structured forbidden import targets: directory globs (`src/adapters/**`),
@@ -116,6 +116,12 @@ export interface MutatedFileContent {
   readonly content?: string;
   /** Optional 1-indexed line numbers added/modified in this mutation (used by commentPolicy when scope is 'added_lines_only'). */
   readonly addedLineNumbers?: ReadonlySet<number>;
+  /**
+   * When true alongside `addedLineNumbers`, restrict `forbidPattern` and `forbidImportsFrom`
+   * hits to matches whose line span overlaps `addedLineNumbers` (used by PreToolUse disk-context
+   * overlays so untouched legacy lines in the same file are never falsely blocked).
+   */
+  readonly restrictForbidToAddedLines?: boolean;
 }
 
 export interface PolicyViolation {

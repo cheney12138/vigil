@@ -487,6 +487,9 @@ export interface GuardrailAlert {
   readonly steeringPrompt: string;
   /** Optional host-aware next-step action hint shown on cards */
   readonly actionHint?: string;
+  readonly commandKey?: string;
+  readonly sessionId?: string;
+  readonly pid?: number;
 }
 
 export type StopAttributionKind =
@@ -1454,6 +1457,9 @@ export interface CommandBaselineStats {
   readonly sampleCount: number;
   readonly p50Ms: number;
   readonly p95Ms: number;
+  readonly maxMs?: number;
+  readonly dispersionRatio?: number;
+  readonly isReliableForDisplay?: boolean;
 }
 
 export interface CommandSloEvaluation {
@@ -1487,6 +1493,8 @@ export interface CommandSloEvaluation {
 
 export type ProcessProbeVerdict =
   | 'waiting_io_or_input'
+  | 'multi_core_active'
+  | 'single_core_high_cpu'
   | 'cpu_spin_runaway'
   | 'active_build_tree'
   | 'running'
@@ -1494,9 +1502,41 @@ export type ProcessProbeVerdict =
 
 export type ProcessBlockingKind =
   | 'stdin_or_tty'
+  | 'stopped_or_zombie'
   | 'network_established'
   | 'network_syn_or_halfclose'
   | 'disk_or_sleep';
+
+export type CommandLivenessSeverity =
+  | 'healthy'
+  | 'baseline_slow_info'
+  | 'suspect_amber'
+  | 'hard_stuck_red';
+
+export type CommandStallSensitivity =
+  | 'strict_deadlock_only'
+  | 'balanced'
+  | 'off';
+
+export type CommandSloSuppressMode =
+  | 'once'
+  | 'snooze_24h'
+  | 'whitelist_project'
+  | 'clear';
+
+export interface CommandSloOverrideEntry {
+  readonly key: string;
+  readonly projectKey: string;
+  readonly commandKey: string;
+  readonly mode: 'snooze_24h' | 'whitelist_project';
+  readonly createdAt: number;
+  readonly untilTs?: number;
+}
+
+export interface CommandSloConfigSnapshot {
+  readonly sensitivity: CommandStallSensitivity;
+  readonly overrides: readonly CommandSloOverrideEntry[];
+}
 
 export interface ProcessProbeSample {
   readonly sampledAt: number;
@@ -1533,6 +1573,10 @@ export interface ProcessProbeResult {
   readonly blockingKind?: ProcessBlockingKind;
   /** Whether OS `cwd` (via lsof) or `hostPid` lineage confirmed the matched process belongs to this session. */
   readonly cwdVerified?: boolean;
+  /** Summed CPU percentage across the matched process subtree (can exceed 100% on multi-core workloads). */
+  readonly totalSubtreeCpuPercent?: number;
+  /** Count of active worker PIDs in the matched process subtree. */
+  readonly activeWorkersCount?: number;
 }
 
 export interface StalledCommandDiagnosis {
@@ -1552,6 +1596,9 @@ export interface StalledCommandDiagnosis {
   readonly actionability?: StalledActionability;
   /** Host-aware human-readable Chinese action hint for the stalled command. */
   readonly actionHint?: string;
+  readonly severity?: CommandLivenessSeverity;
+  readonly pid?: number;
+  readonly projectScopedBaseline?: boolean;
 }
 
 export interface DiscoveredSession {
