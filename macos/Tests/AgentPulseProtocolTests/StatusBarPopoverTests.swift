@@ -459,39 +459,6 @@ final class StatusBarPopoverTests: XCTestCase {
         XCTAssertEqual(StatusBarPopoverView.resolveCostAuditBadge(for: emptySnapshot).text, "诊断")
     }
 
-    // MARK: - macOS 26 Forbidden Modifier Static Audit
-
-    func testMacOS26ForbiddenModifiersAbsentInPopoverFiles() throws {
-        let testsFile = URL(fileURLWithPath: #filePath)
-        let macosRoot = testsFile
-            .deletingLastPathComponent() // AgentPulseProtocolTests
-            .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // macos
-
-        let targetFiles = [
-            macosRoot.appendingPathComponent("Sources/AgentPulseNotch/Views/StatusBarPopoverView.swift"),
-            macosRoot.appendingPathComponent("Sources/AgentPulseNotch/Window/StatusBarPopoverController.swift"),
-            macosRoot.appendingPathComponent("Sources/AgentPulseNotch/State/VigilResourceMonitor.swift"),
-        ]
-
-        let forbiddenTokens = [
-            ".blur(",
-            ".compositingGroup()",
-            ".transition(.move(edge: .top))",
-            "matchedGeometryEffect",
-        ]
-
-        for fileURL in targetFiles {
-            let source = try String(contentsOf: fileURL, encoding: .utf8)
-            for token in forbiddenTokens {
-                XCTAssertFalse(
-                    source.contains(token),
-                    "\(fileURL.lastPathComponent) 不得包含 macOS 26 禁用修饰符 `\(token)`"
-                )
-            }
-        }
-    }
-
     func testResolveExperienceBadgeShowsPendingSemanticHintWhenManualOnlyAndLlmEnabled() {
         let store = makeIsolatedStore(connected: true)
         let activeRole = LlmActiveRoleView(

@@ -646,7 +646,7 @@ describe('Asset AI Review & Extended Asset Decision IPC', () => {
 
     const noReviewerRes = await daemonNoReviewer.handleAssetAiReview({ candidateId: 'cand-1' });
     expect(noReviewerRes.ok).toBe(false);
-    expect(noReviewerRes.error).toBe('当前未配置可用 AI 模型，请前往设置「模型接入」完成配置后重试');
+    expect(noReviewerRes.error).toBe('当前未配置可用 AI 模型，请前往设置「工具与运行 → 外部模型」完成配置后重试');
     expect(
       ipc.broadcasts.some(
         (b) =>
@@ -661,7 +661,7 @@ describe('Asset AI Review & Extended Asset Decision IPC', () => {
       instruction: '优化一下',
     });
     expect(noReviewerRefine.ok).toBe(false);
-    expect(noReviewerRefine.error).toBe('当前未配置可用 AI 模型，请前往设置「模型接入」完成配置后重试');
+    expect(noReviewerRefine.error).toBe('当前未配置可用 AI 模型，请前往设置「工具与运行 → 外部模型」完成配置后重试');
 
     // 2. 未找到候选
     const missingRes = await daemonNoReviewer.handleAssetAiReview({ candidateId: 'missing-id' });

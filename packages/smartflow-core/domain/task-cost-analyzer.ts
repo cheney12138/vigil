@@ -804,7 +804,7 @@ function diagnoseReworkTrapTax(
     ...(highlightTarget ? { highlightTarget } : {}),
     actionKind: "distill_asset",
     habitTip:
-      "开启「拦截慢搜索与重复报错空转」护栏自动刹车，并把常见踩坑命令沉淀到规则里，避免每次重复试错。",
+      "在「安全与防浪费拦截 → 自动护栏」开启防卡死与慢搜拦截，并把常见踩坑命令沉淀到规则里，避免每次重复试错。",
   };
 }
 
@@ -1405,7 +1405,7 @@ function buildBehaviorInsights(tasks: readonly TaskCostUnit[]): BehaviorInsightC
         ? "并行拆分任务时为每个子任务指定独立文件范围，并由主控先提炼共享上下文再下发，避免多个子代理反复重读同一批代码。"
         : rep.recommendedPlaybookId === "small-task-fast-path"
           ? "只改 1-2 个文件的小活或简单提问直接一轮完成，不必拆分多个子任务反复加载上下文。"
-          : "开启「拦截慢搜索与重复报错空转」护栏自动刹车，并把常见踩坑命令沉淀到规则里，避免每次重复试错。");
+          : "在「安全与防浪费拦截 → 自动护栏」开启防卡死与慢搜拦截，并把常见踩坑命令沉淀到规则里，避免每次重复试错。");
 
     cards.push({
       id: `insight:${kind}`,

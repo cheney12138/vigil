@@ -607,7 +607,7 @@ export function disableActiveAsset(
 
     return {
       ok: true,
-      message: `已停用「${title}」，已退回「经验沉淀」待审列表，可随时重新启用`,
+      message: `已停用「${title}」，已退回「规则管理 → 待审建议」列表，可随时重新启用`,
     };
   } catch (error) {
     return {
@@ -3413,7 +3413,7 @@ export function applyPromote(
     targetPath: option.targetPath,
     message:
       option.exportKind === 'l2_skill'
-        ? '已启用技能，可在「已启用与审计」中查看与管理 ✓'
+        ? '已启用 Skill，可在「规则管理 → 生效中规则」中查看与管理 ✓'
         : `已沉淀至 ${option.displayTargetPath} ✓`,
   };
 }

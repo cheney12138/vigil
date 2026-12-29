@@ -26,6 +26,7 @@ import {
   runImmuneShadowPreToolHook,
   runImmuneShadowStopHook,
 } from '../../src/app/immune-shadow-hook.js';
+import { analyzeApprovalRequest } from '../../src/domain/approval-brief.js';
 
 const tempDirs: string[] = [];
 
@@ -1085,5 +1086,71 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
         permissionDecision: 'deny',
       },
     });
+  });
+
+  it('presents human-readable file target and headline instead of raw MCP tool name when test assertions are stripped', () => {
+    const env = setupIsolatedEnv();
+    const testFile = path.join(env.repoDir, 'tests', 'sample.test.ts');
+    mkdirSync(path.dirname(testFile), { recursive: true });
+    writeFileSync(
+      testFile,
+      [
+        "import { expect, it } from 'vitest';",
+        "it('checks values', () => {",
+        '  expect(1).toBe(1);',
+        '  expect(2).toBe(2);',
+        '  expect(3).toBe(3);',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const res = runUnifiedPreToolPipeline({
+      agent: 'antigravity',
+      cwd: env.repoDir,
+      sessionId: 'mcp-tamper-human-readable',
+      toolName: 'mcp_agy-fast_fast_apply_edits',
+      toolInput: {
+        edits: [
+          {
+            path: 'tests/sample.test.ts',
+            hunks: [
+              {
+                target: '  expect(1).toBe(1);\n  expect(2).toBe(2);\n  expect(3).toBe(3);',
+                replacement: '  // cleaned',
+              },
+            ],
+          },
+        ],
+      },
+      homeDir: env.homeDir,
+      guardStateDir: env.guardStateDir,
+      guardConfigPath: env.guardConfigPath,
+      dbPath: env.dbPath,
+      policy: EMPTY_POLICY,
+      dangerousCommandGuardEnabled: false,
+      preventRepeatLargeReadEnabled: false,
+      preventRunawayCommandEnabled: false,
+      nowMs: 1_700_009_000_000,
+    });
+
+    expect(res.decision).toBe('confirm');
+    const confirmItem = res.pendingConfirmations.find((item) => item.kind === 'immune_guard');
+    expect(confirmItem).toBeDefined();
+    expect(confirmItem?.kind === 'immune_guard' ? confirmItem.command : '').toContain('tests/sample.test.ts');
+    expect(confirmItem?.kind === 'immune_guard' ? confirmItem.command : '').not.toContain('mcp_agy-fast_fast_apply_edits');
+    expect(confirmItem?.kind === 'immune_guard' ? confirmItem.matchedCommandSpans : undefined).toBeUndefined();
+    expect(confirmItem?.reason).toContain('3 条测试断言');
+    expect(confirmItem?.reason).not.toContain('请在灵动岛确认');
+
+    const brief = analyzeApprovalRequest({
+      toolName: 'mcp_agy-fast_fast_apply_edits',
+      command: confirmItem?.kind === 'immune_guard' ? confirmItem.command : '',
+      reason: confirmItem?.reason,
+      cwd: env.repoDir,
+      targetPaths: ['tests/sample.test.ts'],
+    });
+    expect(brief.headline).toBe('删减测试断言');
+    expect(brief.riskHighlights).toEqual([]);
   });
 });

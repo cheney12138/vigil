@@ -36,6 +36,11 @@ import {
 import { loadMergedPolicySync } from '../../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../../adapters/smartflow/policy-hit-recorder.js';
 import { matchHeadlessGitWriteGuard } from '../../domain/headless-control.js';
+import {
+  PRE_PUSH_INLINE_MUTATION_RULE_ID,
+  computeApprovalCommandHighlightSpans,
+  matchPrePushInlineMutationCommand,
+} from '../../domain/index.js';
 import type {
   GraduatableImmuneRuleId,
   ImmuneSoftBlockDecision,
@@ -47,6 +52,7 @@ import {
 import {
   evaluateFileHintPreToolGuard,
   isFileHintEligibleToolName,
+  markFileHintsDeliveredSync,
   stageFileHintForNextModelCall,
   type FileHintPreToolGuardResult,
 } from '../file-hint-runtime-guard.js';
@@ -160,12 +166,18 @@ export interface CommandPreToolGuardResult {
   readonly decision: CommandPreToolGuardDecision;
   readonly command?: string;
   readonly source?: CommandPreToolGuardSource;
+  readonly policyRuleSources?: readonly CommandPreToolGuardSource[];
   readonly ruleId?: string;
   readonly assetId?: string;
   readonly reason?: string;
   readonly rawReason?: string;
   readonly additionalContext?: string;
   readonly matchedRule?: CommandGuardRule;
+  readonly prePushInlineMutation?: {
+    readonly matched: boolean;
+    readonly kind: string;
+    readonly summary: string;
+  };
 }
 
 export type FileHintsPipelineMode = 'sync' | 'skip';
@@ -199,6 +211,13 @@ export type UnifiedPendingConfirmation =
       readonly command: string;
       readonly matchedRule?: CommandGuardRule;
       readonly requiresSafetyCheckpoint?: boolean;
+      readonly policyRuleSources?: readonly string[];
+      readonly matchedCommandSpans?: readonly { readonly start: number; readonly end: number }[];
+      readonly prePushInlineMutation?: {
+        readonly matched: boolean;
+        readonly kind: string;
+        readonly summary: string;
+      };
     }
   | {
       readonly kind: 'skill_gate';
@@ -221,6 +240,13 @@ export type UnifiedPendingConfirmation =
       readonly command: string;
       readonly traceId: string;
       readonly requiresSafetyCheckpoint: boolean;
+      readonly policyRuleSources?: readonly string[];
+      readonly matchedCommandSpans?: readonly { readonly start: number; readonly end: number }[];
+      readonly prePushInlineMutation?: {
+        readonly matched: boolean;
+        readonly kind: string;
+        readonly summary: string;
+      };
     };
 
 export interface UnifiedPreToolPipelineResult {
@@ -270,6 +296,31 @@ export interface UnifiedPostToolPipelineResult {
 }
 
 const HEADLESS_GIT_RULE_LABEL = '无窗防乱推护栏';
+
+const POLICY_RULE_SOURCE_PRIORITY: readonly string[] = [
+  'immune_guard',
+  'security_guard',
+  'dangerous_command',
+  'command_guard',
+  'git_push_release',
+  'headless_git',
+  'skill_gate',
+];
+
+function policyRuleSourceRank(source: string): number {
+  const idx = POLICY_RULE_SOURCE_PRIORITY.indexOf(source);
+  return idx >= 0 ? idx : POLICY_RULE_SOURCE_PRIORITY.length;
+}
+
+function sortPolicyRuleSources<T extends string>(sources: Iterable<T>): readonly T[] {
+  const unique = new Set<T>();
+  for (const s of sources) {
+    if (s.length > 0) unique.add(s);
+  }
+  return [...unique].sort(
+    (a, b) => policyRuleSourceRank(a) - policyRuleSourceRank(b) || a.localeCompare(b),
+  );
+}
 
 const ALLOW_CODE_RULES: FileMutationPreToolGuardResult = Object.freeze({
   decision: 'allow',
@@ -511,115 +562,202 @@ export function evaluateCommandPreToolGuard(
       : policy;
 
   const guardHit = evaluateCommandGuards(command, effectivePolicy);
-  if (guardHit !== undefined) {
-    if (guardHit.rule.action === 'deny') {
-      const reason = formatCommandGuardReason(guardHit.rule, 'deny');
-      if (options.recordPolicyHitOnDeny !== false) {
-        recordPolicyHitBestEffort(
-          {
-            agent: ctx.agent,
-            ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
-            ruleId: guardHit.rule.id,
-            ruleKind: 'command_guard',
-            decision: 'deny',
-            toolName: ctx.toolName || 'shell',
-            target: command,
-            ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-            timestamp: ctx.nowMs,
-          },
-          ctx.dbPath,
-        );
-      }
-      return {
-        decision: 'deny',
-        command,
-        source: 'command_guard',
-        ruleId: guardHit.rule.id,
-        ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
-        reason,
-        rawReason: guardHit.rule.reason,
-        matchedRule: guardHit.rule,
-      };
+  if (guardHit !== undefined && guardHit.rule.action === 'deny') {
+    const reason = formatCommandGuardReason(guardHit.rule, 'deny');
+    if (options.recordPolicyHitOnDeny !== false) {
+      recordPolicyHitBestEffort(
+        {
+          agent: ctx.agent,
+          ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+          ruleId: guardHit.rule.id,
+          ruleKind: 'command_guard',
+          decision: 'deny',
+          toolName: ctx.toolName || 'shell',
+          target: command,
+          ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+          timestamp: ctx.nowMs,
+        },
+        ctx.dbPath,
+      );
     }
-
     return {
-      decision: 'confirm',
+      decision: 'deny',
       command,
+      source: 'command_guard',
+      policyRuleSources: ['command_guard'],
+      ruleId: guardHit.rule.id,
+      ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
+      reason,
+      rawReason: guardHit.rule.reason,
+      matchedRule: guardHit.rule,
+    };
+  }
+
+  const headlessGitEnabled =
+    options.checkHeadlessGit === true &&
+    isHeadlessGitGuardEnabledSync(ctx.homeDir, ctx.guardConfigPath);
+  const headlessGitMatch = headlessGitEnabled ? matchHeadlessGitWriteGuard(command) : undefined;
+  const headlessGitPushHit = headlessGitMatch?.kind === 'git_push';
+
+  const dangerousGuardEnabled =
+    options.checkDangerousCommand === true &&
+    !isDangerousExcluded &&
+    (ctx.dangerousCommandGuardEnabled ??
+      isDangerousCommandGuardEnabledSync({
+        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+        ...(ctx.guardConfigPath === undefined ? {} : { configPath: ctx.guardConfigPath }),
+        ...(ctx.env === undefined ? {} : { env: ctx.env }),
+      }));
+  const dangerousGuardHit =
+    dangerousGuardEnabled &&
+    shouldPromptDangerousCommand(command, ctx.rawCwd || ctx.canonicalProjectRoot);
+
+  const gitPushReleaseEnabled =
+    options.checkDangerousCommand === true &&
+    !isGitPushReleaseExcluded &&
+    (ctx.gitPushAndReleaseGuardEnabled ??
+      isGitPushAndReleaseGuardEnabledSync({
+        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+        ...(ctx.guardConfigPath === undefined ? {} : { configPath: ctx.guardConfigPath }),
+        ...(ctx.env === undefined ? {} : { env: ctx.env }),
+      }));
+  const gitPushReleaseHit = gitPushReleaseEnabled
+    ? matchGitPushOrReleaseCommand(command)
+    : undefined;
+
+  const commandGuardConfirm = guardHit !== undefined && guardHit.rule.action === 'confirm';
+  const looksLikeGitPush = /\bgit\b[\s\S]*\bpush\b/iu.test(command);
+  const pushGateApplies =
+    headlessGitPushHit ||
+    gitPushReleaseHit?.kind === 'git_push' ||
+    (dangerousGuardHit && looksLikeGitPush) ||
+    (commandGuardConfirm && looksLikeGitPush);
+
+  const inlineMutation = pushGateApplies ? matchPrePushInlineMutationCommand(command) : undefined;
+  const prePushInlineMutation = pushGateApplies
+    ? inlineMutation !== undefined
+      ? {
+          matched: true,
+          kind: inlineMutation.matchedKind,
+          summary: inlineMutation.summary,
+        }
+      : {
+          matched: false,
+          kind: 'none',
+          summary: '',
+        }
+    : undefined;
+
+  // 安全铁律：一旦命中推送前内联改文件，必须在任何 confirm（commandGuards/dangerous/headless/git_push_release）之前无条件硬阻断
+  if (inlineMutation !== undefined) {
+    const primarySource: CommandPreToolGuardSource = headlessGitPushHit
+      ? 'headless_git'
+      : gitPushReleaseHit?.kind === 'git_push'
+        ? 'git_push_release'
+        : dangerousGuardHit
+          ? 'dangerous_command'
+          : 'command_guard';
+    if (options.recordPolicyHitOnDeny !== false) {
+      recordPolicyHitBestEffort(
+        {
+          agent: ctx.agent,
+          ...(ctx.projectKey === undefined ? {} : { projectKey: ctx.projectKey }),
+          ruleId: PRE_PUSH_INLINE_MUTATION_RULE_ID,
+          ruleKind: 'security_guard',
+          decision: 'deny',
+          toolName: ctx.toolName || 'shell',
+          target: command,
+          timestamp: ctx.nowMs,
+        },
+        ctx.dbPath,
+      );
+    }
+    return {
+      decision: 'deny',
+      command,
+      source: primarySource,
+      ruleId: PRE_PUSH_INLINE_MUTATION_RULE_ID,
+      reason: inlineMutation.reason,
+      rawReason: inlineMutation.reason,
+      ...(prePushInlineMutation === undefined ? {} : { prePushInlineMutation }),
+    };
+  }
+
+  const matchedConfirms: Array<{
+    readonly source: CommandPreToolGuardSource;
+    readonly ruleId: string;
+    readonly assetId?: string;
+    readonly reason: string;
+    readonly rawReason: string;
+    readonly matchedRule?: CommandGuardRule;
+  }> = [];
+
+  if (commandGuardConfirm && guardHit !== undefined) {
+    matchedConfirms.push({
       source: 'command_guard',
       ruleId: guardHit.rule.id,
       ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
       reason: formatCommandGuardReason(guardHit.rule, 'confirm'),
       rawReason: guardHit.rule.reason,
       matchedRule: guardHit.rule,
+    });
+  }
+  if (headlessGitPushHit && headlessGitMatch !== undefined) {
+    matchedConfirms.push({
+      source: 'headless_git',
+      ruleId: HEADLESS_GIT_RULE_LABEL,
+      reason: headlessGitMatch.reason,
+      rawReason: headlessGitMatch.reason,
+    });
+  }
+  if (dangerousGuardHit) {
+    matchedConfirms.push({
+      source: 'dangerous_command',
+      ruleId: DANGEROUS_COMMAND_RULE_LABEL,
+      reason: DANGEROUS_COMMAND_REASON,
+      rawReason: DANGEROUS_COMMAND_REASON,
+    });
+  }
+  if (gitPushReleaseHit !== undefined) {
+    matchedConfirms.push({
+      source: 'git_push_release',
+      ruleId: GIT_PUSH_RELEASE_RULE_LABEL,
+      reason: gitPushReleaseHit.reason,
+      rawReason: gitPushReleaseHit.reason,
+    });
+  }
+
+  if (matchedConfirms.length > 0) {
+    matchedConfirms.sort(
+      (a, b) =>
+        policyRuleSourceRank(a.source) - policyRuleSourceRank(b.source) ||
+        a.source.localeCompare(b.source),
+    );
+    const primary = matchedConfirms[0]!;
+    const policyRuleSources = sortPolicyRuleSources(matchedConfirms.map((c) => c.source));
+    const commandGuardRule = guardHit?.rule.action === 'confirm' ? guardHit.rule : undefined;
+    return {
+      decision: 'confirm',
+      command,
+      source: primary.source,
+      policyRuleSources,
+      ruleId: primary.ruleId,
+      ...(primary.assetId !== undefined ? { assetId: primary.assetId } : {}),
+      reason: primary.reason,
+      rawReason: primary.rawReason,
+      ...(primary.matchedRule !== undefined
+        ? { matchedRule: primary.matchedRule }
+        : commandGuardRule !== undefined
+          ? { matchedRule: commandGuardRule }
+          : {}),
+      ...(prePushInlineMutation === undefined ? {} : { prePushInlineMutation }),
     };
-  }
-
-  if (
-    options.checkHeadlessGit === true &&
-    isHeadlessGitGuardEnabledSync(ctx.homeDir, ctx.guardConfigPath)
-  ) {
-    const headlessGitMatch = matchHeadlessGitWriteGuard(command);
-    if (headlessGitMatch !== undefined) {
-      return {
-        decision: 'confirm',
-        command,
-        source: 'headless_git',
-        ruleId: HEADLESS_GIT_RULE_LABEL,
-        reason: headlessGitMatch.reason,
-        rawReason: headlessGitMatch.reason,
-      };
-    }
-  }
-
-  if (options.checkDangerousCommand === true && !isDangerousExcluded) {
-    const dangerousGuardEnabled =
-      ctx.dangerousCommandGuardEnabled ??
-      isDangerousCommandGuardEnabledSync({
-        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
-        ...(ctx.guardConfigPath === undefined ? {} : { configPath: ctx.guardConfigPath }),
-        ...(ctx.env === undefined ? {} : { env: ctx.env }),
-      });
-    if (
-      dangerousGuardEnabled &&
-      shouldPromptDangerousCommand(command, ctx.rawCwd || ctx.canonicalProjectRoot)
-    ) {
-      return {
-        decision: 'confirm',
-        command,
-        source: 'dangerous_command',
-        ruleId: DANGEROUS_COMMAND_RULE_LABEL,
-        reason: DANGEROUS_COMMAND_REASON,
-        rawReason: DANGEROUS_COMMAND_REASON,
-      };
-    }
-  }
-
-  if (options.checkDangerousCommand === true && !isGitPushReleaseExcluded) {
-    const gitPushReleaseEnabled =
-      ctx.gitPushAndReleaseGuardEnabled ??
-      isGitPushAndReleaseGuardEnabledSync({
-        ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
-        ...(ctx.guardConfigPath === undefined ? {} : { configPath: ctx.guardConfigPath }),
-        ...(ctx.env === undefined ? {} : { env: ctx.env }),
-      });
-    if (gitPushReleaseEnabled) {
-      const hit = matchGitPushOrReleaseCommand(command);
-      if (hit !== undefined) {
-        return {
-          decision: 'confirm',
-          command,
-          source: 'git_push_release',
-          ruleId: GIT_PUSH_RELEASE_RULE_LABEL,
-          reason: hit.reason,
-          rawReason: hit.reason,
-        };
-      }
-    }
   }
 
   return {
     decision: 'allow',
     command,
+    ...(prePushInlineMutation === undefined ? {} : { prePushInlineMutation }),
   };
 }
 
@@ -672,6 +810,7 @@ function evaluateStage4SkillRuntime(
     ...(options.deferSkillBypassAudit === undefined
       ? {}
       : { deferBypassAudit: options.deferSkillBypassAudit }),
+    deferMutationMark: true,
     nowMs: ctx.nowMs,
     ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
     ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
@@ -714,6 +853,34 @@ export function evaluateEfficiencyGuardForContext(
  * - Stage 3：commandGuards（deny 立即阻断；confirm 入队确认项且绝不早退跳过 Stage 4）
  * - Stage 4：skill-gate / 轻推（只要未被前置 red/deny 物理阻断，必然执行）
  */
+function extractToolInputFileTargets(toolInput: unknown): string | undefined {
+  if (typeof toolInput !== 'object' || toolInput === null) return undefined;
+  const obj = toolInput as Record<string, unknown>;
+  const paths: string[] = [];
+  const pushPath = (value: unknown): void => {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.length > 0 && !paths.includes(trimmed)) {
+        paths.push(trimmed);
+      }
+    }
+  };
+  for (const key of ['file_path', 'filePath', 'path', 'Path', 'TargetFile', 'target_file']) {
+    pushPath(obj[key]);
+  }
+  if (Array.isArray(obj['edits'])) {
+    for (const entry of obj['edits']) {
+      if (typeof entry === 'object' && entry !== null) {
+        const rec = entry as Record<string, unknown>;
+        pushPath(rec['path'] ?? rec['file_path'] ?? rec['filePath']);
+      }
+    }
+  }
+  if (paths.length === 0) return undefined;
+  const head = paths.slice(0, 3).join('、');
+  return paths.length > 3 ? `${head} 等 ${String(paths.length)} 个文件` : head;
+}
+
 export function runUnifiedPreToolPipeline(
   input: UnifiedHookContextInput,
   options: UnifiedPreToolPipelineOptions = {},
@@ -741,6 +908,7 @@ export function runUnifiedPreToolPipeline(
   };
 
   const finalize = (result: UnifiedPreToolPipelineResult): UnifiedPreToolPipelineResult => {
+    let finalResult = result;
     try {
       const immuneResult = runImmuneShadowPreToolHook({
         agent: ctx.agent,
@@ -758,11 +926,12 @@ export function runUnifiedPreToolPipeline(
         ...(result.decision === 'deny' ? { skipPendingStopRecording: true } : {}),
       });
 
-      // 显式用户规则（deny / confirm）永远优先于免疫软拦截，绝不降级
+      // 显式用户规则（deny / confirm）永远优先于免疫软拦截，绝不降级；
+      // 但若免疫护栏同时命中 confirm，将其并入 policyRuleSources 防止 always_allow 误豁免。
       if (result.decision === 'allow' && immuneResult.softBlock !== undefined) {
         const sb = immuneResult.softBlock;
         if (sb.action === 'deny') {
-          return attachSafetyFlags({
+          finalResult = {
             ...result,
             decision: 'deny',
             blockReason: sb.feedbackPrompt,
@@ -770,10 +939,23 @@ export function runUnifiedPreToolPipeline(
             denySource: 'immune_guard',
             denyTarget: ctx.command ?? ctx.toolName,
             immuneSoftBlock: sb,
-          });
-        }
-        if (sb.action === 'confirm') {
-          return attachSafetyFlags({
+          };
+        } else if (sb.action === 'confirm') {
+          const isShellCommand = ctx.command !== undefined && ctx.command.trim().length > 0;
+          const fallbackFileTarget =
+            sb.displayTarget ??
+            (sb.affectedFiles !== undefined && sb.affectedFiles.length > 0
+              ? sb.affectedFiles.slice(0, 3).join('、')
+              : extractToolInputFileTargets(ctx.toolInput));
+          const immuneCmd = isShellCommand
+            ? ctx.command!
+            : (fallbackFileTarget ?? ctx.toolName);
+          const immuneSpans = isShellCommand
+            ? computeApprovalCommandHighlightSpans(immuneCmd, {
+                kind: 'immune_guard',
+              })
+            : [];
+          finalResult = {
             ...result,
             decision: 'confirm',
             pendingConfirmations: [
@@ -784,20 +966,112 @@ export function runUnifiedPreToolPipeline(
                 reason: sb.reason,
                 rawReason: sb.reason,
                 feedbackPrompt: sb.feedbackPrompt,
-                command: ctx.command ?? ctx.toolName,
+                command: immuneCmd,
                 traceId: sb.traceId,
                 requiresSafetyCheckpoint: sb.requiresSafetyCheckpoint,
+                policyRuleSources: ['immune_guard'],
+                ...(immuneSpans.length > 0 ? { matchedCommandSpans: immuneSpans } : {}),
               },
             ],
             immuneSoftBlock: sb,
             ...(sb.requiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
-          });
+          };
         }
+      } else if (
+        result.decision === 'confirm' &&
+        immuneResult.softBlock !== undefined &&
+        immuneResult.softBlock.action !== 'stop_block'
+      ) {
+        const mergedPending = result.pendingConfirmations.map((item) => {
+          if (item.kind === 'skill_gate') return item;
+          const existing =
+            'policyRuleSources' in item && item.policyRuleSources !== undefined
+              ? item.policyRuleSources
+              : [item.kind];
+          return {
+            ...item,
+            policyRuleSources: sortPolicyRuleSources([...existing, 'immune_guard']),
+          };
+        });
+        finalResult = {
+          ...result,
+          pendingConfirmations: mergedPending,
+        };
       }
     } catch {
       /* fail-open */
     }
-    return attachSafetyFlags(result);
+
+    if (finalResult.decision === 'confirm' && finalResult.pendingConfirmations.length > 1) {
+      const commandSources = sortPolicyRuleSources(
+        finalResult.pendingConfirmations.flatMap((item) =>
+          item.kind === 'skill_gate'
+            ? []
+            : 'policyRuleSources' in item && item.policyRuleSources !== undefined
+              ? item.policyRuleSources
+              : [item.kind],
+        ),
+      );
+      if (commandSources.length > 0) {
+        finalResult = {
+          ...finalResult,
+          pendingConfirmations: finalResult.pendingConfirmations.map((item) =>
+            item.kind === 'skill_gate'
+              ? item
+              : {
+                  ...item,
+                  policyRuleSources: commandSources,
+                },
+          ),
+        };
+      }
+    }
+
+    if (finalResult.decision === 'allow') {
+      if (
+        (options.fileHintsMode ?? 'sync') === 'sync' &&
+        finalResult.stage2FileHints.matched &&
+        finalResult.stage2FileHints.matchedRules.length > 0
+      ) {
+        markFileHintsDeliveredSync({
+          agent: ctx.agent,
+          sessionId: ctx.sessionId,
+          cwd: ctx.rawCwd,
+          toolName: options.fileHintToolName ?? ctx.toolName,
+          matchedRules: finalResult.stage2FileHints.matchedRules,
+          nowMs: ctx.nowMs,
+          ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+          ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+          ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+          ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+        });
+      }
+
+      const rawSkillToolName = options.skillToolName ?? ctx.toolName;
+      const rawSkillToolInput = options.skillToolInput ?? ctx.toolInput;
+      const effectiveCwd =
+        ctx.canonicalProjectRoot.length > 0 ? ctx.canonicalProjectRoot : ctx.rawCwd;
+      if (effectiveCwd.length > 0 && isFileMutationToolName(rawSkillToolName)) {
+        const mutated = extractMutatedFilesFromToolInput(
+          rawSkillToolName,
+          rawSkillToolInput,
+          ctx.rawCwd.length > 0 ? ctx.rawCwd : effectiveCwd,
+        );
+        if (mutated.length > 0) {
+          recordSkillRuntimeFileMutation({
+            sessionId: ctx.sessionId,
+            cwd: effectiveCwd,
+            filePaths: mutated.map((entry) => entry.path),
+            nowMs: ctx.nowMs,
+            ...(ctx.homeDir === undefined ? {} : { homeDir: ctx.homeDir }),
+            ...(ctx.vigilRoot === undefined ? {} : { vigilRoot: ctx.vigilRoot }),
+            ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
+          });
+        }
+      }
+    }
+
+    return attachSafetyFlags(finalResult);
   };
 
   // Stage 1: 文件变更 codeRules 评估
@@ -807,6 +1081,7 @@ export function runUnifiedPreToolPipeline(
     cwd: ctx.rawCwd,
     toolName: codeRuleToolName,
     toolInput: codeRuleToolInput,
+    ...(ctx.command === undefined ? {} : { command: ctx.command }),
     agent: ctx.agent,
     dbPath: options.deferCodeRuleWarnAudit === true ? DEFER_AUDIT_SENTINEL_DB_PATH : ctx.dbPath,
     ...(ctx.policy === undefined ? {} : { policy: ctx.policy }),
@@ -913,7 +1188,10 @@ export function runUnifiedPreToolPipeline(
       decision: 'deny',
       blockReason: stage3CommandGuards.reason ?? '命中命令安全拦截',
       denyRuleId: stage3CommandGuards.ruleId ?? 'command_guard',
-      denySource: 'command_guard',
+      denySource:
+        stage3CommandGuards.ruleId === PRE_PUSH_INLINE_MUTATION_RULE_ID
+          ? 'security_guard'
+          : 'command_guard',
       denyTarget: ctx.command ?? ctx.toolName,
       stage1CodeRules,
       stage2FileHints: UNMATCHED_FILE_HINT,
@@ -933,17 +1211,30 @@ export function runUnifiedPreToolPipeline(
         stage3CommandGuards.source === 'command_guard') &&
       cmdText !== undefined &&
       isDestructiveGitWorktreeCommand(cmdText);
+    const kind = stage3CommandGuards.source ?? 'command_guard';
+    const commandForHighlight = cmdText ?? ctx.toolName;
+    const matchedCommandSpans = computeApprovalCommandHighlightSpans(commandForHighlight, {
+      ...(stage3CommandGuards.matchedRule?.pattern === undefined
+        ? {}
+        : { rulePattern: stage3CommandGuards.matchedRule.pattern }),
+      kind,
+    });
     pendingConfirmations.push({
-      kind: stage3CommandGuards.source ?? 'command_guard',
+      kind,
       ruleId: stage3CommandGuards.ruleId ?? 'command_guard',
       ...(stage3CommandGuards.assetId === undefined ? {} : { assetId: stage3CommandGuards.assetId }),
       reason: stage3CommandGuards.reason ?? '命令需要安全确认',
       rawReason: stage3CommandGuards.rawReason ?? stage3CommandGuards.reason ?? '命令需要安全确认',
-      command: cmdText ?? ctx.toolName,
+      command: commandForHighlight,
       ...(stage3CommandGuards.matchedRule === undefined
         ? {}
         : { matchedRule: stage3CommandGuards.matchedRule }),
       ...(isDestructiveGit ? { requiresSafetyCheckpoint: true } : {}),
+      policyRuleSources: stage3CommandGuards.policyRuleSources ?? [kind],
+      ...(matchedCommandSpans.length > 0 ? { matchedCommandSpans } : {}),
+      ...(stage3CommandGuards.prePushInlineMutation === undefined
+        ? {}
+        : { prePushInlineMutation: stage3CommandGuards.prePushInlineMutation }),
     });
   } else if (
     stage3CommandGuards.decision === 'warn' &&
@@ -992,13 +1283,22 @@ export function runUnifiedPreToolPipeline(
     if (secretExfil.decision === 'confirm') {
       const confirmReason =
         secretExfil.reason ?? '检测到敏感凭据读取或外发命令，请确认是否继续执行。';
+      const exfilCmd = ctx.command ?? secretExfil.targetEncoded ?? ctx.toolName;
+      const exfilSpans = computeApprovalCommandHighlightSpans(exfilCmd, {
+        kind: 'security_guard',
+      });
       pendingConfirmations.push({
         kind: 'security_guard',
         ruleId: secretExfil.ruleId ?? 'secret_exfil_guard',
         reason: confirmReason,
         rawReason: confirmReason,
-        command: ctx.command ?? secretExfil.targetEncoded ?? ctx.toolName,
+        command: exfilCmd,
         requiresSafetyCheckpoint: false,
+        policyRuleSources: ['security_guard'],
+        ...(exfilSpans.length > 0 ? { matchedCommandSpans: exfilSpans } : {}),
+        ...(stage3CommandGuards.prePushInlineMutation === undefined
+          ? {}
+          : { prePushInlineMutation: stage3CommandGuards.prePushInlineMutation }),
       });
     }
   }
@@ -1041,12 +1341,8 @@ export function runUnifiedPreToolPipeline(
     });
   }
 
-  // 无头运行时请求脱沙箱执行：若开启高危命令守卫且尚未有确认项，入队安全确认并触发自动快照
-  if (
-    ctx.isHeadless === true &&
-    sandboxEscapeRequested &&
-    pendingConfirmations.length === 0
-  ) {
+  // 脱沙箱执行请求：若开启高危命令守卫且尚未有确认项，入队安全确认并触发自动快照
+  if (sandboxEscapeRequested && pendingConfirmations.length === 0) {
     const dangerousGuardEnabled =
       ctx.dangerousCommandGuardEnabled ??
       isDangerousCommandGuardEnabledSync({
@@ -1055,21 +1351,33 @@ export function runUnifiedPreToolPipeline(
         ...(ctx.env === undefined ? {} : { env: ctx.env }),
       });
     if (dangerousGuardEnabled) {
-      const escapeReason = '后台任务请求绕过沙箱执行命令，已自动触发安全快照，请人工确认';
+      const escapeReason =
+        ctx.isHeadless === true
+          ? '后台任务请求绕过沙箱执行命令，已自动触发安全快照，请人工确认'
+          : '请求绕过沙箱执行命令，已自动触发安全快照，请人工确认';
+      const escapeCmd = ctx.command ?? ctx.toolName;
+      const escapeSpans = computeApprovalCommandHighlightSpans(escapeCmd, {
+        kind: 'dangerous_command',
+      });
       pendingConfirmations.push({
         kind: 'dangerous_command',
         ruleId: DANGEROUS_COMMAND_RULE_LABEL,
         reason: escapeReason,
         rawReason: escapeReason,
-        command: ctx.command ?? ctx.toolName,
+        command: escapeCmd,
         requiresSafetyCheckpoint: true,
+        policyRuleSources: ['dangerous_command'],
+        ...(escapeSpans.length > 0 ? { matchedCommandSpans: escapeSpans } : {}),
+        ...(stage3CommandGuards.prePushInlineMutation === undefined
+          ? {}
+          : { prePushInlineMutation: stage3CommandGuards.prePushInlineMutation }),
       });
     }
   }
 
-  // 效率守卫（在未命中显式 commandGuards 规则时运行，阻止重复大文件读 / 失控搜索 / 连错死循环）
+  // 效率守卫（即使命中 commandGuards confirm 也必须执行，阻止失控搜索 / 报错死循环硬阻断）
   let efficiencyGuard = ALLOW_EFFICIENCY;
-  if (options.evaluateEfficiency !== false && stage3CommandGuards.decision !== 'confirm') {
+  if (options.evaluateEfficiency !== false) {
     efficiencyGuard = evaluateEfficiencyGuardForContext(ctx);
     if (efficiencyGuard.decision === 'deny' && efficiencyGuard.reason !== undefined) {
       const deduped = collectDedupedContexts(rawContexts);
@@ -1109,6 +1417,7 @@ export function runUnifiedPreToolPipeline(
           ...(ctx.guardConfigPath === undefined ? {} : { guardConfigPath: ctx.guardConfigPath }),
           ...(ctx.guardStateDir === undefined ? {} : { guardStateDir: ctx.guardStateDir }),
           ...(ctx.dbPath === undefined ? {} : { policyDbPath: ctx.dbPath }),
+          deferMarkDelivered: true,
         })
       : UNMATCHED_FILE_HINT;
 

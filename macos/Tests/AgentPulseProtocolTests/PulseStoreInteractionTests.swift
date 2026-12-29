@@ -2439,7 +2439,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         defer { store.setConnectedRunningForTesting(false) }
 
         XCTAssertEqual(store.completedTabRetentionPreset, .twoHours)
-        XCTAssertEqual(store.maxWorkspaceTabsPreset, .four)
+        XCTAssertEqual(store.maxWorkspaceTabsPreset, .unlimited)
 
         store.setConnectedRunningForTesting(true)
         store.setCompletedTabRetentionPreset(.thirtyMinutes)
@@ -2449,7 +2449,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         let firstPayload = try decodeJsonObject(try XCTUnwrap(recorder.snapshot().last))
         XCTAssertEqual(firstPayload["type"] as? String, "workspace_display_config")
         XCTAssertEqual(firstPayload["idleRetentionMinutes"] as? Int, 30)
-        XCTAssertEqual(firstPayload["maxWorkspaces"] as? Int, 4)
+        XCTAssertEqual(firstPayload["maxWorkspaces"] as? Int, 0)
 
         store.setMaxWorkspaceTabsPreset(.eight)
         XCTAssertEqual(store.maxWorkspaceTabsPreset, .eight)
@@ -2466,9 +2466,9 @@ final class PulseStoreInteractionTests: XCTestCase {
 
         store.resetPreferencesToDefaults()
         XCTAssertEqual(store.completedTabRetentionPreset, .twoHours)
-        XCTAssertEqual(store.maxWorkspaceTabsPreset, .four)
+        XCTAssertEqual(store.maxWorkspaceTabsPreset, .unlimited)
         XCTAssertEqual(defaults.integer(forKey: VigilPreferenceKeys.completedTabRetentionMinutes), 120)
-        XCTAssertEqual(defaults.integer(forKey: VigilPreferenceKeys.maxWorkspaceTabs), 4)
+        XCTAssertEqual(defaults.integer(forKey: VigilPreferenceKeys.maxWorkspaceTabs), 0)
 
         let resetConfigLine = try XCTUnwrap(
             recorder.snapshot().last { line in
@@ -2477,7 +2477,7 @@ final class PulseStoreInteractionTests: XCTestCase {
         )
         let resetPayload = try decodeJsonObject(resetConfigLine)
         XCTAssertEqual(resetPayload["idleRetentionMinutes"] as? Int, 120)
-        XCTAssertEqual(resetPayload["maxWorkspaces"] as? Int, 4)
+        XCTAssertEqual(resetPayload["maxWorkspaces"] as? Int, 0)
     }
 
     func testClearCompletedWorkspacesRemovesOnlyIdleUpdatesSelectionAndSendsIPC() throws {

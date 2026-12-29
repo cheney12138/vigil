@@ -2116,7 +2116,7 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
     );
     expect(disableAck.ok).toBe(true);
     expect(disableAck.detail).toContain('禁止删除 target');
-    expect(disableAck.detail).toContain('已退回「经验沉淀」待审列表');
+    expect(disableAck.detail).toContain('已退回「规则管理 → 待审建议」列表');
 
     // Sibling rule preserved, disabled rule removed from rules.json
     const updatedRules = JSON.parse(await readFile(rulesPath, 'utf8')) as {
@@ -2507,7 +2507,7 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
     // Disable active L2_SKILL -> archived as disabled_by_user, NO negative memory recorded, returns to pending pool seen
     const disableRes = workbench.disableActiveAsset(candA!.id);
     expect(disableRes.ok).toBe(true);
-    expect(disableRes.message).toContain('已退回「经验沉淀」待审列表');
+    expect(disableRes.message).toContain('已退回「规则管理 → 待审建议」列表');
     expect(policyStore.getDismissedMemories().some((m) => m.fingerprint.includes('wf-concrete-fallback'))).toBe(
       false,
     );

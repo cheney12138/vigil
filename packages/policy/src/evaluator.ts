@@ -115,17 +115,124 @@ function maskPythonForForbidPattern(
 
 const MARKER_OR_SECRET_PATTERN_RE =
   /[A-Z][A-Z0-9]*_[A-Z0-9_]+|\b(?:TODO|FIXME|HACK|XXX|SECRET|PASSWORD|APIKEY)\b/u;
+const LITERAL_PAREN_RE = /(?<!\\)(?:\\\\)*\\\(/u;
 const HASH_SPACE_COMMENT_LINE_RE = /^\s*#(?:\s|$)/u;
+const HASH_COMMENT_EXTS = new Set([
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.ksh',
+  '.yml',
+  '.yaml',
+  '.toml',
+  '.rb',
+  '.pl',
+  '.r',
+  '.ini',
+  '.cfg',
+  '.conf',
+  '.env',
+  '.mk',
+  '.cmake',
+  '.tf',
+  '.hcl',
+]);
+const HASH_COMMENT_BASENAMES = new Set([
+  'dockerfile',
+  'makefile',
+  'gemfile',
+  'podfile',
+  'rakefile',
+  'vagrantfile',
+]);
+
+function isHashCommentFile(filePath: string): boolean {
+  const base = basenameOf(filePath).toLowerCase();
+  if (HASH_COMMENT_BASENAMES.has(base)) return true;
+  const dot = base.lastIndexOf('.');
+  if (dot < 0) return false;
+  return HASH_COMMENT_EXTS.has(base.slice(dot));
+}
 
 function shouldMaskStringLiteralsForPattern(forbidPattern: string): boolean {
   if (/['"]/u.test(forbidPattern)) {
     return false;
   }
-  const hasCallOrSyntaxParen = /\\\(|\(/u.test(forbidPattern);
-  if (!hasCallOrSyntaxParen && MARKER_OR_SECRET_PATTERN_RE.test(forbidPattern)) {
+  const hasLiteralCallParen = LITERAL_PAREN_RE.test(forbidPattern);
+  if (!hasLiteralCallParen && MARKER_OR_SECRET_PATTERN_RE.test(forbidPattern)) {
     return false;
   }
   return true;
+}
+
+function computeBacktickTemplateLines(content: string): ReadonlySet<number> {
+  const lines = new Set<number>();
+  let lineIdx = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  const templateBraceDepths: number[] = [];
+
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i]!;
+    const next = content[i + 1];
+    const inTemplate =
+      templateBraceDepths.length > 0 && templateBraceDepths[templateBraceDepths.length - 1] === 0;
+
+    if (ch === '\n') {
+      lineIdx += 1;
+      inLineComment = false;
+      if (inTemplate) {
+        lines.add(lineIdx);
+      }
+      continue;
+    }
+    if (inLineComment) continue;
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inTemplate) {
+      lines.add(lineIdx);
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === '`') {
+        templateBraceDepths.pop();
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        templateBraceDepths[templateBraceDepths.length - 1] = 1;
+        i += 1;
+        continue;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '/') { inLineComment = true; i += 1; continue; }
+    if (ch === '/' && next === '*') { inBlockComment = true; i += 1; continue; }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === '`') { templateBraceDepths.push(0); lines.add(lineIdx); continue; }
+    if (templateBraceDepths.length > 0) {
+      const top = templateBraceDepths[templateBraceDepths.length - 1]!;
+      if (ch === '{') templateBraceDepths[templateBraceDepths.length - 1] = top + 1;
+      else if (ch === '}') templateBraceDepths[templateBraceDepths.length - 1] = Math.max(0, top - 1);
+    }
+  }
+  return lines;
 }
 
 function buildForbidScanLines(
@@ -137,7 +244,11 @@ function buildForbidScanLines(
   const rawLines = content.split(/\r?\n/u);
   const lang = detectLanguageFromPath(filePath);
   if (lang === undefined) {
-    return { rawLines, scanLines: rawLines };
+    const scanLines =
+      ignoreComments && isHashCommentFile(filePath)
+        ? rawLines.map((line) => (HASH_SPACE_COMMENT_LINE_RE.test(line) ? '' : line))
+        : rawLines;
+    return { rawLines, scanLines };
   }
   const maskStrings = shouldMaskStringLiteralsForPattern(forbidPattern);
   const maskedContent =
@@ -146,6 +257,8 @@ function buildForbidScanLines(
       : maskCStyleComments(content, {
           nestedBlockComments: lang === 'kotlin' || lang === 'swift',
           backtickStrings: lang === 'ts' || lang === 'go',
+          nestedTemplateLiterals: lang === 'ts',
+          extendedStringDelimiters: lang === 'swift',
           tripleQuotes: lang === 'java' || lang === 'kotlin' || lang === 'swift',
           singleQuoteStrings: lang !== 'swift',
           regexLiterals: lang === 'ts' || lang === 'swift',
@@ -158,6 +271,8 @@ function buildForbidScanLines(
       ? maskCStyleComments(content, {
           nestedBlockComments: lang === 'kotlin' || lang === 'swift',
           backtickStrings: lang === 'ts' || lang === 'go',
+          nestedTemplateLiterals: lang === 'ts',
+          extendedStringDelimiters: lang === 'swift',
           tripleQuotes: lang === 'java' || lang === 'kotlin' || lang === 'swift',
           singleQuoteStrings: lang !== 'swift',
           regexLiterals: lang === 'ts' || lang === 'swift',
@@ -166,8 +281,20 @@ function buildForbidScanLines(
         }).split(/\r?\n/u)
       : undefined;
 
+  const templateLines =
+    ignoreComments && (lang === 'ts' || lang === 'go')
+      ? computeBacktickTemplateLines(content)
+      : undefined;
+
   const scanLines = rawLines.map((rawLine, idx) => {
-    if (ignoreComments && lang !== 'python' && HASH_SPACE_COMMENT_LINE_RE.test(rawLine)) {
+    // Allow standalone `# ` comment lines to be skipped outside backtick template literals
+    // (preserving `# SECRET_TOKEN` inside JS/TS template strings while honoring generic comment lines).
+    if (
+      ignoreComments &&
+      lang !== 'python' &&
+      HASH_SPACE_COMMENT_LINE_RE.test(rawLine) &&
+      !(templateLines?.has(idx) ?? false)
+    ) {
       return '';
     }
     if (commentOnlyMasked !== undefined && IMPORT_STATEMENT_LINE_RE.test(rawLine)) {
@@ -348,9 +475,94 @@ function segmentReferencesVar(segment: string, varName: string): boolean {
   return pattern.test(segment);
 }
 
+function splitShellPipelines(source: string): string[][] {
+  const pipelines: string[][] = [];
+  let currentPipeline: string[] = [];
+  let segStart = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  const flushStage = (end: number): void => {
+    const stage = source.slice(segStart, end).trim();
+    if (stage.length > 0) currentPipeline.push(stage);
+  };
+  const flushPipeline = (end: number): void => {
+    flushStage(end);
+    if (currentPipeline.length > 0) {
+      pipelines.push(currentPipeline);
+      currentPipeline = [];
+    }
+  };
+
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    const next = source[i + 1];
+    if (ch === '\n' || ch === ';') {
+      flushPipeline(i);
+      segStart = i + 1;
+    } else if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      flushPipeline(i);
+      i += 1;
+      segStart = i + 1;
+    } else if (ch === '|') {
+      flushStage(i);
+      segStart = i + 1;
+    }
+  }
+  flushPipeline(source.length);
+  return pipelines;
+}
+
+function isStageDynamicInterpreter(stage: string): boolean {
+  const cleaned = stage.replace(/^[(!\s]+/u, '');
+  const tokens = tokenizeShellWords(cleaned, 12);
+  let headIdx = 0;
+  while (headIdx < tokens.length && ENV_ASSIGNMENT_NAME_RE.test(tokens[headIdx]!)) {
+    headIdx += 1;
+  }
+  const headToken = tokens[headIdx];
+  if (headToken === undefined) return false;
+  const bin = normalizeBinName(headToken);
+  if (DYNAMIC_EXEC_BINS.has(bin)) {
+    return true;
+  }
+  if (bin === 'xargs') {
+    let targetIdx = headIdx + 1;
+    while (targetIdx < tokens.length && tokens[targetIdx]!.startsWith('-')) {
+      targetIdx += 1;
+    }
+    const targetBin = targetIdx < tokens.length ? normalizeBinName(tokens[targetIdx]!) : '';
+    if (!PURE_TEXT_DATA_BINS.has(targetBin)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isVariableDynamicallyExecuted(
   varName: string,
   segments: readonly string[],
+  rawCommand?: string,
 ): boolean {
   for (const segment of segments) {
     if (!segmentReferencesVar(segment, varName)) continue;
@@ -366,19 +578,22 @@ function isVariableDynamicallyExecuted(
     if (segmentReferencesVar(headToken, varName)) {
       return true;
     }
-    const bin = normalizeBinName(headToken);
-    if (DYNAMIC_EXEC_BINS.has(bin)) {
+    if (isStageDynamicInterpreter(segment)) {
       return true;
     }
-    if (bin === 'xargs') {
-      // 跳过 xargs 选项找到其目标命令；非纯文本工具一律保守视作可能执行
-      let targetIdx = headIdx + 1;
-      while (targetIdx < tokens.length && tokens[targetIdx]!.startsWith('-')) {
-        targetIdx += 1;
-      }
-      const targetBin = targetIdx < tokens.length ? normalizeBinName(tokens[targetIdx]!) : '';
-      if (!PURE_TEXT_DATA_BINS.has(targetBin)) {
-        return true;
+  }
+  // 2) 变量通过管道送入下游解释器：`echo $CMD | sh`, `printf '%s' "$CMD" | bash`, `echo "$CMD" | python3`
+  if (rawCommand !== undefined && rawCommand.includes('|')) {
+    const pipelines = splitShellPipelines(rawCommand);
+    for (const stages of pipelines) {
+      if (stages.length < 2) continue;
+      for (let i = 0; i < stages.length - 1; i += 1) {
+        if (!segmentReferencesVar(stages[i]!, varName)) continue;
+        for (let j = i + 1; j < stages.length; j += 1) {
+          if (isStageDynamicInterpreter(stages[j]!)) {
+            return true;
+          }
+        }
       }
     }
   }
@@ -1268,7 +1483,7 @@ export function buildCommandGuardScanSurface(command: string, depth = 0): string
     const assignedVars = extractPureAssignmentVarNames(segment);
     if (assignedVars !== undefined) {
       const dynamicallyExecuted = assignedVars.some((varName) =>
-        isVariableDynamicallyExecuted(varName, segments),
+        isVariableDynamicallyExecuted(varName, segments, stripped),
       );
       lines.push(dynamicallyExecuted ? segment : maskQuotedLiterals(segment));
       continue;
@@ -1367,17 +1582,31 @@ function offsetToLineNumber(lineOffsets: readonly number[], offset: number): num
   return Math.max(1, hi + 1);
 }
 
-function findOverlappingAddedLine(
-  startLine: number,
-  endLine: number,
-  addedLines: ReadonlySet<number>,
-): number | undefined {
-  for (let line = startLine; line <= endLine; line += 1) {
-    if (addedLines.has(line)) {
-      return line;
+function normalizeMatchTextForCompare(text: string): string {
+  return text.replace(/\s+/gu, ' ').trim();
+}
+
+function collectMultilineMatchCounts(
+  regex: RegExp,
+  joinedScan: string,
+): { readonly counts: Map<string, number>; readonly total: number } {
+  const counts = new Map<string, number>();
+  let total = 0;
+  regex.lastIndex = 0;
+  let iterations = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(joinedScan)) !== null && iterations < MAX_MULTILINE_FORBID_MATCHES) {
+    iterations += 1;
+    const matchText = match[0] ?? '';
+    if (matchText.length === 0) {
+      regex.lastIndex += 1;
+      continue;
     }
+    const key = normalizeMatchTextForCompare(matchText);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    total += 1;
   }
-  return undefined;
+  return { counts, total };
 }
 
 /**
@@ -1486,6 +1715,32 @@ export function evaluateCodeRules(
         if (!reported && multilineForbidRegex !== undefined && effectiveScanLines.length > 1) {
           const joinedScan = effectiveScanLines.join('\n');
           const lineOffsets = computeLineStartOffsets(effectiveScanLines);
+
+          let beforeMatchCounts: Map<string, number> | undefined;
+          let beforeMatchTotal = 0;
+          let afterMatchTotal = 0;
+          if (restrictToAdded && addedLines !== undefined && file.beforeContent !== undefined) {
+            const beforeScan = buildForbidScanLines(
+              relPath,
+              file.beforeContent,
+              ignoreComments,
+              rule.forbidPattern,
+            );
+            const effectiveBeforeLines =
+              !isKnownSourceLang && ignoreComments
+                ? beforeScan.scanLines.map((scanLine, idx) =>
+                    isCommentOnlyLine(beforeScan.rawLines[idx] ?? '') ? '' : scanLine,
+                  )
+                : beforeScan.scanLines;
+            const beforeStats = collectMultilineMatchCounts(
+              multilineForbidRegex,
+              effectiveBeforeLines.join('\n'),
+            );
+            beforeMatchCounts = beforeStats.counts;
+            beforeMatchTotal = beforeStats.total;
+            afterMatchTotal = collectMultilineMatchCounts(multilineForbidRegex, joinedScan).total;
+          }
+
           multilineForbidRegex.lastIndex = 0;
           let iterations = 0;
           let match: RegExpExecArray | null;
@@ -1505,16 +1760,33 @@ export function evaluateCodeRules(
             const endLine = offsetToLineNumber(lineOffsets, endOffset);
             let reportLine = startLine;
             if (restrictToAdded && addedLines !== undefined) {
-              const overlap = findOverlappingAddedLine(startLine, endLine, addedLines);
-              if (overlap === undefined) {
-                continue;
+              if (endLine > startLine) {
+                if (beforeMatchCounts !== undefined) {
+                  const key = normalizeMatchTextForCompare(matchText);
+                  const remaining = beforeMatchCounts.get(key) ?? 0;
+                  if (remaining > 0) {
+                    beforeMatchCounts.set(key, remaining - 1);
+                    continue;
+                  }
+                  if (afterMatchTotal <= beforeMatchTotal && !addedLines.has(endLine)) {
+                    continue;
+                  }
+                }
+                if (!addedLines.has(endLine)) {
+                  continue;
+                }
+                reportLine = endLine;
+              } else {
+                if (!addedLines.has(startLine)) {
+                  continue;
+                }
+                reportLine = startLine;
               }
-              reportLine = overlap;
             }
-            const snippet = clip(
-              rawLines.slice(startLine - 1, Math.min(endLine, startLine + 2)).join(' '),
-              64,
-            );
+            const snippetStart =
+              endLine - startLine <= 2 ? startLine - 1 : Math.max(startLine - 1, reportLine - 2);
+            const snippetEnd = Math.min(endLine, snippetStart + 3);
+            const snippet = clip(rawLines.slice(snippetStart, snippetEnd).join(' '), 64);
             violations.push({
               ruleId: rule.id,
               kind: 'code',

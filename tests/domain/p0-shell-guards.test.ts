@@ -32,14 +32,24 @@ describe('P0-7: Shell wrapper, substitution, redirection, and git flag bypass gu
     });
 
     it('unwraps subshell wrappers for medium/irreversible git push and suppresses allowPattern even for low-risk inner commands', () => {
-      const pushBrief = analyzeApprovalRequest({
+      const featurePushBrief = analyzeApprovalRequest({
+        toolName: 'Bash',
+        command: 'sh -lc "git push origin feat/subshell"',
+        cwd: REPO_CWD,
+      });
+      expect(featurePushBrief.riskLevel).toBe('medium');
+      expect(featurePushBrief.reversibility).toBe('irreversible_external');
+      expect(featurePushBrief.allowPattern).toBeUndefined();
+
+      // Pushing to protected branch main/master is upgraded to high risk (P0-FN-5).
+      const mainPushBrief = analyzeApprovalRequest({
         toolName: 'Bash',
         command: 'sh -lc "git push origin main"',
         cwd: REPO_CWD,
       });
-      expect(pushBrief.riskLevel).toBe('medium');
-      expect(pushBrief.reversibility).toBe('irreversible_external');
-      expect(pushBrief.allowPattern).toBeUndefined();
+      expect(mainPushBrief.riskLevel).toBe('high');
+      expect(mainPushBrief.reversibility).toBe('irreversible_external');
+      expect(mainPushBrief.allowPattern).toBeUndefined();
 
       const lowInnerCases = [
         'bash -c "git status"',

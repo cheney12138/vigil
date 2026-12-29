@@ -449,11 +449,13 @@ function isCommentOnlyLine(trimmed: string, lang: TestLang): boolean {
 interface BraceScanState {
   inBlockComment: boolean;
   inTripleQuote?: string;
+  inRawBacktick?: boolean;
 }
 
 function countBraceDeltaOutsideStringsAndComments(
   line: string,
   state: BraceScanState,
+  lang: TestLang = 'generic',
 ): number {
   let delta = 0;
   let quote: string | undefined;
@@ -467,6 +469,14 @@ function countBraceDeltaOutsideStringsAndComments(
       if (ch === '*' && next === '/') {
         state.inBlockComment = false;
         i += 1;
+      }
+      continue;
+    }
+
+    if (state.inRawBacktick) {
+      // Go raw string literals do NOT treat backslash as an escape character.
+      if (ch === '`') {
+        state.inRawBacktick = false;
       }
       continue;
     }
@@ -515,6 +525,10 @@ function countBraceDeltaOutsideStringsAndComments(
       i += 2;
       continue;
     }
+    if (ch === '`' && lang === 'go') {
+      state.inRawBacktick = true;
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === '`') {
       quote = ch;
       continue;
@@ -528,8 +542,53 @@ function countBraceDeltaOutsideStringsAndComments(
   return delta;
 }
 
+function maskQuotedStringsPreserveLength(line: string, lang: TestLang): string {
+  let out = '';
+  let quote: string | undefined;
+  let escaped = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote !== undefined) {
+      if (quote === '`' && lang === 'go') {
+        if (ch === '`') {
+          out += '`';
+          quote = undefined;
+        } else {
+          out += ' ';
+        }
+        continue;
+      }
+      if (escaped) {
+        out += ' ';
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ' ';
+        escaped = true;
+        continue;
+      }
+      if (ch === quote) {
+        out += ch;
+        quote = undefined;
+      } else {
+        out += ' ';
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 const CALL_ASSERTION_RE =
-  /(?:#expect|\b(?:XCTAssert\w*|assertEqual|assertEquals|assertDictEqual|assertListEqual|assertRaises|assertIn|assertRegex|assertGreater|assertLess|assertAlmostEqual|assertIsNotNone|assertNotNull|assertTrue|assertFalse|assert|require))\s*(?:\.\s*([A-Za-z_][A-Za-z0-9_]*))?\s*\(/gu;
+  /(?:#expect|#require|\b(?:XCTAssert\w*|assertEqual|assertEquals|assertDictEqual|assertListEqual|assertRaises|assertIn|assertRegex|assertGreater|assertLess|assertAlmostEqual|assertIsNotNone|assertNotNull|assertTrue|assertFalse|assertThat|verify|assert|require))\s*(?:\.\s*([A-Za-z_][A-Za-z0-9_]*))?\s*\(/gu;
 
 function classifyGoAssertMethod(method: string): AssertionStrengthTier | undefined {
   if (/^(?:Equal|EqualValues|Exactly|JSONEq|YAMLEq|Error|ErrorIs|ErrorAs|Panics)$/u.test(method)) {
@@ -719,9 +778,10 @@ function extractAssertionsFromLine(
     }
   }
 
+  const maskedLine = maskQuotedStringsPreserveLength(lineText, lang);
   CALL_ASSERTION_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = CALL_ASSERTION_RE.exec(lineText)) !== null) {
+  while ((match = CALL_ASSERTION_RE.exec(maskedLine)) !== null) {
     const fullPrefix = match[0]!;
     const openParenIdx = match.index + fullPrefix.length - 1;
     const rawArgs = extractBalancedParenArgs(lineText, openParenIdx);
@@ -732,16 +792,64 @@ function extractAssertionsFromLine(
     const dotMethod = match[1];
     const headName = fullPrefix.slice(0, fullPrefix.indexOf('(')).replace(/\s+/gu, '');
 
-    if (headName === '#expect') {
+    if (headName === '#expect' || headName === '#require') {
       const firstArg = args[0] ?? '';
       const parsed = classifyAssertStatementExpr(firstArg, lineNum, lineText);
       if (parsed !== undefined) {
         results.push({
           ...parsed,
-          shortForm: `#expect(${normalizeExpr(firstArg)})`,
-          normalizedCall: `#expect(${normalizeExpr(firstArg)})`,
+          shortForm: `${headName}(${normalizeExpr(firstArg)})`,
+          normalizedCall: `${headName}(${normalizeExpr(firstArg)})`,
         });
       }
+      continue;
+    }
+
+    if (headName === 'assertThat') {
+      const target = normalizeExpr(args[0] ?? '');
+      const chainedMatch = /^\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/u.exec(
+        lineText.slice(openParenIdx + rawArgs.length + 2),
+      );
+      const chainedMatcher = chainedMatch?.[1] ?? 'assertThat';
+      const chainedArgs = normalizeExpr(chainedMatch?.[2] ?? '');
+      const tier: AssertionStrengthTier =
+        /^(?:isEqualTo|isNotEqualTo|isEqualByComparingTo|containsExactly|containsOnly|hasSize|isInstanceOf)$/u.test(
+          chainedMatcher,
+        )
+          ? 3
+          : /^(?:contains|startsWith|endsWith|matches|isGreaterThan|isLessThan|hasKey|isNotEmpty|isEmpty)$/u.test(
+                chainedMatcher,
+              )
+            ? 2
+            : 1;
+      results.push({
+        matcherName: chainedMatcher,
+        tier,
+        targetExpr: target,
+        shortForm: `assertThat(${target}).${chainedMatcher}(${chainedArgs})`,
+        normalizedCall: `assertThat(${target}).${chainedMatcher}(${chainedArgs})`,
+        line: lineNum,
+        snippet: clipSnippet(lineText),
+        isTautology:
+          (chainedMatcher === 'isEqualTo' && isEqualityTautology(target, chainedArgs)) ||
+          (chainedMatcher === 'isTrue' && target === 'true') ||
+          (chainedMatcher === 'isFalse' && target === 'false'),
+      });
+      continue;
+    }
+
+    if (headName === 'verify' && lang === 'java_kt') {
+      const target = normalizeExpr(args[0] ?? '');
+      results.push({
+        matcherName: 'verify',
+        tier: 2,
+        targetExpr: target,
+        shortForm: `verify(${target})`,
+        normalizedCall: `verify(${args.map(normalizeExpr).join(', ')})`,
+        line: lineNum,
+        snippet: clipSnippet(lineText),
+        isTautology: false,
+      });
       continue;
     }
 
@@ -1026,13 +1134,13 @@ function parseTestCasesFromLines(
     const trimmed = line.trim();
 
     if (isCommentOnlyLine(trimmed, lang)) {
-      countBraceDeltaOutsideStringsAndComments(line, braceState);
+      countBraceDeltaOutsideStringsAndComments(line, braceState, lang);
       i += 1;
       continue;
     }
 
     if (lang === 'java_kt') {
-      if (/^@Test\b/u.test(trimmed)) {
+      if (/^@(?:Test|ParameterizedTest)\b/u.test(trimmed)) {
         sawJavaTestAnnotation = true;
       } else if (
         /\b(?:class|interface|object|enum|record)\s+[A-Za-z_]/u.test(trimmed) ||
@@ -1103,7 +1211,7 @@ function parseTestCasesFromLines(
     }
 
     if (testName === undefined) {
-      countBraceDeltaOutsideStringsAndComments(line, braceState);
+      countBraceDeltaOutsideStringsAndComments(line, braceState, lang);
       i += 1;
       continue;
     }
@@ -1121,7 +1229,7 @@ function parseTestCasesFromLines(
       const bodyLine = lines[j]!;
       const bodyTrimmed = bodyLine.trim();
       const prevDepth = braceDepth;
-      const delta = countBraceDeltaOutsideStringsAndComments(bodyLine, braceState);
+      const delta = countBraceDeltaOutsideStringsAndComments(bodyLine, braceState, lang);
       if (delta > 0 || bodyLine.includes('{')) {
         enteredBody = true;
       }

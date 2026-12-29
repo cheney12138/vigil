@@ -367,6 +367,7 @@ function reconcileFinishedWave(
       evidenceLevel: nextEvidenceLevel,
       deliveryReceipt: nextReceipt,
     };
+    updatedWave = clearStalePolicyState(updatedWave, workspaceCwd);
   } else if (existingReceipt !== undefined) {
     updatedWave = {
       ...wave,

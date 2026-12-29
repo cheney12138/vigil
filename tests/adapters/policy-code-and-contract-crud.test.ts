@@ -16,6 +16,7 @@ import {
   deleteDeliveryContractRuleSync,
   listPersistedPolicyRulesSync,
   upsertCodeRuleSync,
+  upsertCommandGuardRuleSync,
   upsertDeliveryContractRuleSync,
 } from '../../src/adapters/policy/fs-policy-writer.js';
 import { createPolicyIpcHandlers } from '../../src/app/daemon/policy-ipc-handlers.js';
@@ -573,6 +574,51 @@ describe('codeRules & deliveryContracts CRUD and IPC round-trip', () => {
     expect(dRepo.scope).toBe('repo');
     expect(dRepo.enabled).toBe(false);
     expect(dRepo.hitCount).toBe(2);
+  });
+
+  it('4b. listPersistedPolicyRulesSync 即使 workspaces 为空也能从 ~/.vigil/projects/*/rules.json + meta.json 发现离线项目私有规则', () => {
+    const { homeDir, vigilRoot, repoDir } = createSandboxDirs();
+    const privateRes = upsertCommandGuardRuleSync({
+      scope: 'private_project',
+      cwd: repoDir,
+      ruleId: 'sf-guard-4e96c9e3fd2d',
+      pattern: '\\bgit\\s+(?:checkout\\s+-b|switch\\s+-c)\\b',
+      action: 'confirm',
+      reason: '提交必须用指定的开发分支，禁止 AI 自行创建新分支',
+      homeDir,
+      vigilRoot,
+    });
+    expect(privateRes.ok).toBe(true);
+    writeFileSync(
+      path.join(path.dirname(privateRes.filePath), 'meta.json'),
+      JSON.stringify({ repoRoot: repoDir, projectName: 'honour', slug: path.basename(path.dirname(privateRes.filePath)) }),
+      'utf8',
+    );
+
+    // workspaces 为空（模拟 honour 当前不在顶栏），仍应完整发现并携带 repoRoot cwd 与项目名，支持直接停用/编辑
+    const listed = listPersistedPolicyRulesSync([], { homeDir, vigilRoot });
+    const rule = listed.rules.find((r) => r.id === 'sf-guard-4e96c9e3fd2d');
+    expect(rule).toBeDefined();
+    expect(rule?.scope).toBe('private_project');
+    expect(rule?.projectName).toBe('honour');
+    expect(rule?.cwd).toBe(repoDir);
+    expect(rule?.enabled).toBe(true);
+
+    // 可用发现的 cwd 直接停用规则
+    const toggled = upsertCommandGuardRuleSync({
+      scope: 'private_project',
+      cwd: rule!.cwd!,
+      ruleId: rule!.id,
+      pattern: rule!.pattern,
+      action: rule!.action,
+      reason: rule!.reason,
+      enabled: false,
+      homeDir,
+      vigilRoot,
+    });
+    expect(toggled.ok).toBe(true);
+    const listedAfter = listPersistedPolicyRulesSync([], { homeDir, vigilRoot });
+    expect(listedAfter.rules.find((r) => r.id === 'sf-guard-4e96c9e3fd2d')?.enabled).toBe(false);
   });
 
   it('5. createPolicyIpcHandlers + UnixSocketServer 端到端 round-trip（4 条新消息 ack + approval_audit_update 广播）', async () => {

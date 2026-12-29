@@ -541,14 +541,19 @@ public enum CompletedTabRetentionPreset: Int, CaseIterable, Equatable, Sendable 
     }
 }
 
-/// 顶部任务 Tab 常驻槽位上限预设（仅约束已完成任务，运行中/待确认任务永不裁剪）。
+/// 顶部任务 Tab 数量上限预设（默认不限，按留存时长自然收起；设固定值时运行中/待确认/已钉住任务永不裁剪）。
 public enum MaxWorkspaceTabsPreset: Int, CaseIterable, Equatable, Sendable {
-    case three = 3
     case four = 4
     case six = 6
     case eight = 8
+    case unlimited = 0
 
-    public var title: String { "\(rawValue) 个" }
+    public var title: String {
+        switch self {
+        case .unlimited: return "不限"
+        default: return "\(rawValue) 个"
+        }
+    }
 }
 
 /// 光学眼眸渲染引擎预设（微光扫描线光学 / 高密度精密点阵）。
@@ -641,7 +646,7 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
     public var title: String {
         switch self {
         case .mascotNarrate: return "点击左侧 AI 图标快速切回原窗口"
-        case .jumpToHost: return "右上角 ··· 可随时干预运行中任务"
+        case .jumpToHost: return "底部操作栏可随时干预运行中任务"
         case .keyboardShortcuts: return "切去忙别的，也不漏审批"
         }
     }
@@ -651,7 +656,7 @@ public enum OnboardingGuideStep: Int, CaseIterable, Identifiable, Equatable, Sen
         case .mascotNarrate:
             return "点一下任务卡左侧 AI 图标即可精准切回发起任务的终端或编辑器（无头工单则直接打开任务页）。"
         case .jumpToHost:
-            return "需要插话纠偏或暂停下一步时，点任务卡右上角 ··· 展开操作条；日常监控与拦截全程 0 Token 消耗。"
+            return "需要插话纠偏或暂停下一步时，直接使用任务卡底部操作栏；日常监控与拦截全程 0 Token 消耗。"
         case .keyboardShortcuts:
             return "高危命令和 Hook 审批可以直接在灵动岛点「允许 / 拒绝」；原窗口弹窗长时间未处理时也会自动弹出提醒。"
         }

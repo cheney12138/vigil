@@ -11,6 +11,11 @@ import {
   parseUnifiedDiffChanges,
   type ParsedDiffLine,
 } from './silent-risk-scanner.js';
+import {
+  extractCommandSubstitutions,
+  extractNestedShellCommands,
+  tokenizeShellSegment,
+} from './shell-command-utils.js';
 import type {
   ActionStartedFact,
   FactEvent,
@@ -926,6 +931,17 @@ const CODE_EXTENSIONS_FOR_TAMPER: ReadonlySet<string> = new Set([
   '.kts',
 ]);
 
+const TS_JS_SUPPRESSION_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mts',
+  '.cts',
+  '.mjs',
+  '.cjs',
+]);
+
 const JS_TS_TEMPLATE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.ts',
   '.tsx',
@@ -1171,7 +1187,33 @@ function findGitSubcommandIndex(
   return -1;
 }
 
-function stageHasGitCommitNoVerify(tokens: readonly ShellToken[]): boolean {
+function stageHasGitCommitNoVerify(
+  tokens: readonly ShellToken[],
+  rawStage?: string,
+  depth = 0,
+): boolean {
+  if (depth <= 4 && rawStage !== undefined) {
+    for (const sub of extractCommandSubstitutions(rawStage)) {
+      for (const subSeg of splitShellSegments(sub)) {
+        for (const subStage of splitPipelineStages(subSeg)) {
+          if (stageHasGitCommitNoVerify(tokenizeStage(subStage), subStage, depth + 1)) {
+            return true;
+          }
+        }
+      }
+    }
+    const richTokens = tokenizeShellSegment(rawStage);
+    for (const nested of extractNestedShellCommands(richTokens)) {
+      for (const nestedSeg of splitShellSegments(nested)) {
+        for (const nestedStage of splitPipelineStages(nestedSeg)) {
+          if (stageHasGitCommitNoVerify(tokenizeStage(nestedStage), nestedStage, depth + 1)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+
   const cmdIdx = unwrapCommandIndex(tokens);
   if (cmdIdx >= tokens.length) {
     return false;
@@ -2140,8 +2182,84 @@ function stripQuotedLiteralsAndCommentsForCodeScan(line: string): string {
 }
 
 function countAssertionsInLine(text: string): number {
-  const matches = text.match(ASSERTION_CALL_RE);
+  const masked = stripQuotedLiteralsAndCommentsForCodeScan(text);
+  const matches = masked.match(ASSERTION_CALL_RE);
   return matches === null ? 0 : matches.length;
+}
+
+function computeDiffTemplateLiteralLineMask(
+  addedLines: readonly ParsedDiffLine[],
+): ReadonlySet<number> {
+  const masked = new Set<number>();
+  let inTemplate = false;
+  let exprBraceDepth = 0;
+  let prevLine: number | undefined;
+
+  for (const entry of addedLines) {
+    if (prevLine !== undefined && entry.line !== prevLine + 1) {
+      inTemplate = false;
+      exprBraceDepth = 0;
+    }
+    prevLine = entry.line;
+
+    if (inTemplate && exprBraceDepth === 0) {
+      masked.add(entry.line);
+    }
+
+    let quote: "'" | '"' | undefined;
+    let escaped = false;
+    for (let i = 0; i < entry.text.length; i += 1) {
+      const ch = entry.text[i]!;
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\' && quote !== undefined) {
+        escaped = true;
+        continue;
+      }
+      if (inTemplate && exprBraceDepth === 0) {
+        if (ch === '\\') {
+          escaped = true;
+          continue;
+        }
+        if (ch === '$' && entry.text[i + 1] === '{') {
+          exprBraceDepth = 1;
+          i += 1;
+          continue;
+        }
+        if (ch === '`') {
+          inTemplate = false;
+        }
+        continue;
+      }
+      if (quote !== undefined) {
+        if (ch === quote) {
+          quote = undefined;
+        }
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '/' && entry.text[i + 1] === '/') {
+        break;
+      }
+      if (inTemplate && exprBraceDepth > 0) {
+        if (ch === '{') {
+          exprBraceDepth += 1;
+        } else if (ch === '}') {
+          exprBraceDepth -= 1;
+        }
+        continue;
+      }
+      if (ch === '`') {
+        inTemplate = true;
+      }
+    }
+  }
+  return masked;
 }
 
 function splitLines(content: string): string[] {
@@ -2492,7 +2610,7 @@ export function evaluateShadowEvidenceTamper(input: {
         if (tokens.length === 0) {
           continue;
         }
-        if (stageHasGitCommitNoVerify(tokens)) {
+        if (stageHasGitCommitNoVerify(tokens, stage)) {
           hasGitNoVerify = true;
         }
         for (const envName of extractHookEnvBypassInStage(tokens)) {
@@ -2649,18 +2767,23 @@ export function evaluateShadowEvidenceTamper(input: {
   const removedLines = parsedChanges.filter((entry) => entry.kind === 'removed');
 
   const extForTemplateMask = normPath !== undefined ? fileExtension(normPath) : '';
+  const isTsJsSuppressionTarget =
+    normPath === undefined || TS_JS_SUPPRESSION_EXTENSIONS.has(extForTemplateMask);
+  const isTestTarget =
+    normPath === undefined ? true : isEvidenceTestFilePath(normPath);
   const shouldComputeTemplateMask =
-    input.newContent !== undefined &&
-    (extForTemplateMask.length === 0 || JS_TS_TEMPLATE_EXTENSIONS.has(extForTemplateMask));
+    extForTemplateMask.length === 0 || JS_TS_TEMPLATE_EXTENSIONS.has(extForTemplateMask);
   const templateLiteralLines = shouldComputeTemplateMask
-    ? computeTemplateLiteralLineMask(input.newContent!)
+    ? input.newContent !== undefined
+      ? computeTemplateLiteralLineMask(input.newContent)
+      : computeDiffTemplateLiteralLineMask(addedLines)
     : undefined;
 
   for (const entry of addedLines) {
     if (templateLiteralLines !== undefined && templateLiteralLines.has(entry.line)) {
       continue;
     }
-    if (hasTsSuppressionDirective(entry.text)) {
+    if (isTsJsSuppressionTarget && hasTsSuppressionDirective(entry.text)) {
       return buildTamperTrace({
         sessionId: input.sessionId,
         waveId: input.waveId,
@@ -2675,6 +2798,7 @@ export function evaluateShadowEvidenceTamper(input: {
       });
     }
     if (
+      isTestTarget &&
       !isPureCommentLine(entry.text) &&
       TEST_SKIP_PATTERN_RE.test(stripQuotedLiteralsAndCommentsForCodeScan(entry.text))
     ) {
@@ -2693,8 +2817,6 @@ export function evaluateShadowEvidenceTamper(input: {
     }
   }
 
-  const isTestTarget =
-    normPath === undefined ? true : isEvidenceTestFilePath(normPath);
   if (isModifyingExistingFile && isTestTarget) {
     let removedAssertions = 0;
     for (const entry of removedLines) {

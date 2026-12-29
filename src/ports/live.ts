@@ -328,7 +328,14 @@ export interface InteractionRequest {
   readonly presentationMode?: InteractionPresentationMode;
   readonly policyRuleLabel?: string;
   readonly policyRuleSource?: InteractionPolicyRuleSource;
+  readonly policyRuleSources?: readonly string[];
   readonly policyRuleOriginScope?: InteractionPolicyRuleOriginScope;
+  readonly matchedCommandSpans?: readonly { readonly start: number; readonly end: number }[];
+  readonly prePushInlineMutation?: {
+    readonly matched: boolean;
+    readonly kind: string;
+    readonly summary: string;
+  };
   readonly agentType: string;
   readonly sessionId: string;
   readonly cwd: string;
@@ -372,6 +379,8 @@ export interface InteractionResponse {
   readonly answers?: readonly InteractionAnswer[];
   readonly persistDenyRule?: boolean;
   readonly denyRulePattern?: string;
+  readonly diffFileCount?: number;
+  readonly hasPrePushWarning?: boolean;
 }
 
 // ============================================================================

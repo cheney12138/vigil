@@ -724,7 +724,7 @@ struct ExpandedDrawerView: View {
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
-        .help("切换到待审批所在项目并立即处理")
+        .help("切换到待审批所在项目（\(otherLabel)）并立即处理")
     }
 
     private func crossProjectInteractionLabel(for requests: [InteractionRequest]) -> String {
@@ -1728,22 +1728,66 @@ struct ExternalTaskRequirementStrip: View {
         return Self.nonEmpty(req.rootIssueUrl) ?? Self.nonEmpty(req.issueUrl)
     }
 
-    /// 清理子单短标题：去掉冗余的「执行：/处理：」前缀及括号内的长仓库名，避免切页标签在关键位置被截断。
+    /// 清理子单短标题：去掉冗余的「执行：/处理：/研发：/修复：/需求：/前端：/后端：」前缀及括号内的长仓库名，避免切页标签在关键位置被截断。
     static func compactNodeTitle(_ rawTitle: String) -> String {
-        var text = singleLinePrompt(rawTitle)
-        for prefix in ["执行：", "执行:", "处理：", "处理:"] {
-            if text.hasPrefix(prefix) {
-                text = String(text.dropFirst(prefix.count))
+        compactNodeTitle(rawTitle, parentTitle: nil)
+    }
+
+    /// 清理子单短标题并支持剥离与父任务共享的公共前缀，优先保留有区分度的子单后缀。
+    static func compactNodeTitle(_ rawTitle: String, parentTitle: String?) -> String {
+        func normalizeTitle(_ raw: String) -> String {
+            var value = singleLinePrompt(raw)
+            let prefixes = [
+                "执行：", "执行:", "处理：", "处理:",
+                "研发：", "研发:", "修复：", "修复:",
+                "需求：", "需求:", "前端：", "前端:",
+                "后端：", "后端:",
+            ]
+            for prefix in prefixes where value.hasPrefix(prefix) {
+                value = String(value.dropFirst(prefix.count))
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 break
             }
+            if let parenIdx = value.firstIndex(where: { $0 == "(" || $0 == "（" }) {
+                let head = value[..<parenIdx].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !head.isEmpty {
+                    value = head
+                }
+            }
+            return value
         }
-        if let parenIdx = text.firstIndex(where: { $0 == "(" || $0 == "（" }) {
-            let head = text[..<parenIdx].trimmingCharacters(in: .whitespacesAndNewlines)
-            if !head.isEmpty {
-                text = head
+
+        var text = normalizeTitle(rawTitle)
+
+        if let parentTitle {
+            let parent = normalizeTitle(parentTitle)
+            if !parent.isEmpty && !text.isEmpty && text != parent {
+                let separators = CharacterSet(charactersIn: "｜|-–—：:/· ")
+                if text.hasPrefix(parent) {
+                    let tail = text.dropFirst(parent.count)
+                    if let firstScalar = tail.unicodeScalars.first, separators.contains(firstScalar) {
+                        let remainder = String(tail).trimmingCharacters(in: separators)
+                        if remainder.count >= 2 {
+                            text = remainder
+                        }
+                    }
+                } else {
+                    let commonPrefix = text.commonPrefix(with: parent)
+                    if commonPrefix.count >= 4 {
+                        let tail = text.dropFirst(commonPrefix.count)
+                        let boundaryAtPrefixEnd = commonPrefix.unicodeScalars.last.map { separators.contains($0) } ?? false
+                        let boundaryAtTailStart = tail.unicodeScalars.first.map { separators.contains($0) } ?? false
+                        if boundaryAtPrefixEnd || boundaryAtTailStart {
+                            let remainder = String(tail).trimmingCharacters(in: separators)
+                            if remainder.count >= 2 {
+                                text = remainder
+                            }
+                        }
+                    }
+                }
             }
         }
+
         if text.count > 14 {
             return String(text.prefix(14)) + "…"
         }
@@ -1783,6 +1827,54 @@ struct ExternalTaskRequirementStrip: View {
         return "\(total) 子单"
     }
 
+    struct SubIssueTabVisualStyle: Equatable {
+        let idColor: Color
+        let titleColor: Color
+        let separatorColor: Color
+        let fillColor: Color
+        let borderColor: Color
+        let titleUsesStrongWeight: Bool
+        let usesSelectedContainer: Bool
+    }
+
+    /// 统一计算「全部 / 子单」二级切换条的视觉层级，与顶栏 `HeaderTabChip` / `StageSpotlightCanvas` 保持 1:1 同源材质：
+    /// - 选中态：纯平哑光无边框胶囊（`PulsePalette.matteTabActive` + 纯白文字）；
+    /// - 悬停态：极轻雾面无边框胶囊（`white 0.05` + `#CFD4DE`）；
+    /// - 未选中静息态：透明无框 + 编号与标题统一退后到 `metaText`（`isRunning` 仅驱动左侧圆点颜色，绝不把标题提亮到纯白）。
+    static func tabVisualStyle(isSelected: Bool, isHovered: Bool) -> SubIssueTabVisualStyle {
+        if isSelected {
+            return SubIssueTabVisualStyle(
+                idColor: PulsePalette.primaryText,
+                titleColor: PulsePalette.primaryText,
+                separatorColor: PulsePalette.secondaryText,
+                fillColor: PulsePalette.matteTabActive,
+                borderColor: Color.clear,
+                titleUsesStrongWeight: true,
+                usesSelectedContainer: true
+            )
+        }
+        if isHovered {
+            return SubIssueTabVisualStyle(
+                idColor: Color(agentPulseHex: 0xCFD4DE),
+                titleColor: Color(agentPulseHex: 0xCFD4DE),
+                separatorColor: PulsePalette.tertiaryText,
+                fillColor: Color.white.opacity(0.05),
+                borderColor: Color.clear,
+                titleUsesStrongWeight: false,
+                usesSelectedContainer: false
+            )
+        }
+        return SubIssueTabVisualStyle(
+            idColor: PulsePalette.metaText,
+            titleColor: PulsePalette.metaText,
+            separatorColor: PulsePalette.tertiaryText,
+            fillColor: Color.clear,
+            borderColor: Color.clear,
+            titleUsesStrongWeight: false,
+            usesSelectedContainer: false
+        )
+    }
+
     var body: some View {
         let subIssueTabs = Self.subIssueNodes(from: visibleTree, req: req)
         let activeNode: ExternalTaskNode? = selectedIssueId.flatMap { id in
@@ -1799,7 +1891,7 @@ struct ExternalTaskRequirementStrip: View {
             // 无外框统一分段 Tab 底座：首项常驻「全部」，其后仅列子单（不再重复展示顶栏已有的父任务节点）
             HStack(alignment: .center, spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 2) {
+                    HStack(spacing: 4) {
                         allOverviewTab(runningCount: runningSubIssueCount, isSelected: activeNode == nil)
                         ForEach(subIssueTabs, id: \.id) { node in
                             let isHighlighted = activeNode?.id == node.id
@@ -1845,6 +1937,9 @@ struct ExternalTaskRequirementStrip: View {
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 28, alignment: .leading)
+            .onDisappear {
+                hoveredTabId = nil
+            }
         } else if displayedWave?.externalTask == nil {
             // 无聚焦子任务卡时的兜底一行无框需求抬头（有聚焦卡时标题与链接已整合进主卡头部，不再重复占高）
             HStack(alignment: .center, spacing: 8) {
@@ -1893,6 +1988,7 @@ struct ExternalTaskRequirementStrip: View {
     private func allOverviewTab(runningCount: Int, isSelected: Bool) -> some View {
         let tabId = "__all__"
         let isHovered = hoveredTabId == tabId
+        let style = Self.tabVisualStyle(isSelected: isSelected, isHovered: isHovered)
         let tooltip: String = {
             if runningCount >= 2 {
                 return "切换为全部视图，同时查看 \(runningCount) 个运行中的子任务"
@@ -1907,8 +2003,8 @@ struct ExternalTaskRequirementStrip: View {
         } label: {
             HStack(spacing: 4) {
                 Text("全部")
-                    .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
-                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .font(style.titleUsesStrongWeight ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
+                    .foregroundStyle(style.titleColor)
                     .lineLimit(1)
                 if runningCount >= 2 {
                     Text("\(runningCount)")
@@ -1918,17 +2014,13 @@ struct ExternalTaskRequirementStrip: View {
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .frame(height: 25)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? PulsePalette.silkSliderFill
-                            : (isHovered ? PulsePalette.silkSubFillHover : Color.clear)
-                    )
+                Capsule(style: .continuous)
+                    .fill(style.fillColor)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Capsule(style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
@@ -1984,18 +2076,15 @@ struct ExternalTaskRequirementStrip: View {
 
     private func issueNodeTab(_ node: ExternalTaskNode, isSelected: Bool) -> some View {
         let liveStatus = ExternalTaskWaveMatcher.status(for: node, in: waves)
-        let shortTitle = Self.compactNodeTitle(node.title)
+        let shortTitle = Self.compactNodeTitle(
+            node.title,
+            parentTitle: Self.nonEmpty(req.rootTitle) ?? Self.nonEmpty(req.title)
+        )
         let trimmedId = node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         let fullNodeLabel = Self.formattedNodeLabel(node)
         let nodeLabel = fullNodeLabel.isEmpty ? trimmedId : fullNodeLabel
         let isHovered = hoveredTabId == node.id
-        let isRunning: Bool = {
-            if case .running = liveStatus { return true }
-            return false
-        }()
-        let textColor: Color = (isRunning || isSelected)
-            ? PulsePalette.primaryText
-            : (isHovered ? PulsePalette.bodyText : PulsePalette.secondaryText)
+        let style = Self.tabVisualStyle(isSelected: isSelected, isHovered: isHovered)
         let statusTooltip: String = {
             switch liveStatus {
             case .running(let hasRedAlert, let hasWaitingUser, let hasWatchAlert):
@@ -2023,22 +2112,23 @@ struct ExternalTaskRequirementStrip: View {
             }
         }()
 
+        let hasLeadingIndicator = Self.showsLeadingIndicator(for: liveStatus)
+
         return Button {
             withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
                 selectedIssueId = (selectedIssueId == node.id) ? nil : node.id
             }
         } label: {
             HStack(spacing: 6) {
-                if Self.showsLeadingIndicator(for: liveStatus) {
+                if hasLeadingIndicator {
                     issueNodeStatusIndicator(liveStatus)
-                        .frame(width: 10, alignment: .center)
                 }
 
                 if !trimmedId.isEmpty {
                     Text(trimmedId)
-                        .font(NotchTypography.rowSecondaryMono)
+                        .font(style.titleUsesStrongWeight ? NotchTypography.rowSecondaryMonoStrong : NotchTypography.rowSecondaryMono)
                         .monospacedDigit()
-                        .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                        .foregroundStyle(style.idColor)
                         .lineLimit(1)
                 }
 
@@ -2046,25 +2136,22 @@ struct ExternalTaskRequirementStrip: View {
                     if !trimmedId.isEmpty {
                         Text("·")
                             .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.tertiaryText)
+                            .foregroundStyle(style.separatorColor)
                     }
                     Text(shortTitle)
-                        .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
-                        .foregroundStyle(textColor)
+                        .font(style.titleUsesStrongWeight ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
+                        .foregroundStyle(style.titleColor)
                         .lineLimit(1)
                 }
             }
-            .padding(.horizontal, 8)
+            .padding(.leading, hasLeadingIndicator ? 6 : 9)
+            .padding(.trailing, 9)
             .frame(height: 25)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? PulsePalette.silkSliderFill
-                            : (isHovered ? PulsePalette.silkSubFillHover : Color.clear)
-                    )
+                Capsule(style: .continuous)
+                    .fill(style.fillColor)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Capsule(style: .continuous))
             .fixedSize()
         }
         .buttonStyle(.plain)
@@ -2260,23 +2347,22 @@ struct ExternalTaskRemoteNodeCard: View {
                     )
                     .fixedSize()
 
-                ZStack(alignment: .leading) {
-                    if commentDraft.isEmpty {
-                        Text("写评论追问或唤醒该子单…")
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(PulsePalette.metaText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .allowsHitTesting(false)
-                    }
-                    TextField("", text: $commentDraft)
-                        .textFieldStyle(.plain)
+                TextField(
+                    "",
+                    text: $commentDraft,
+                    prompt: Text("写评论追问或唤醒该子单…")
                         .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(PulsePalette.primaryText)
-                        .focused($isCommentFocused)
-                        .onSubmit {
-                            submitComment()
-                        }
+                        .foregroundColor(PulsePalette.metaText)
+                )
+                .labelsHidden()
+                .accessibilityLabel("写评论追问或唤醒该子单…")
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineLimit(1)
+                .focused($isCommentFocused)
+                .onSubmit {
+                    submitComment()
                 }
                 .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
 

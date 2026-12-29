@@ -5,22 +5,41 @@
 // 1. 默认关闭 Vigil 内置高危命令拦截，由 ~/.agentpulse/guard-config.json 或
 //    环境变量 VIGIL_DANGEROUS_COMMAND_GUARD 显式控制；
 // 2. 原子写入 guard-config.json（tmp + rename），损坏或缺失时 fail-safe 返回 false；
-// 3. 复用纯领域内核 `src/domain/recursive-rm-guard.ts` 收紧内置 `rm -rf / rm -r` 确认边界：
-//    自动放行安全临时子目录（含 `mktemp -d` / `dirname "$T"`）、工作区内可重建构建缓存与单文件，
-//    严防根目录、系统目录、家目录、工作区整目录、路径穿越、`.git`、源码目录与未知动态路径。
+// 3. 复用纯领域内核 `src/domain/recursive-rm-guard.ts` 与 `src/domain/shell-command-utils.ts`
+//    收紧内置高危命令、`git push`、`git merge` 与发版门禁边界：
+//    - 全面 token 化解析，消除 `git merge -q --ff-only FETCH_HEAD` 误报、`-opushoption` 绕过、
+//      带全局标志 `git -C "my repo" reset --hard` / `kubectl -n prod apply` 等漏报。
 // ============================================================================
 
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { buildCommandGuardScanSurface } from '@agentpulse/policy';
-import { extractGitWorktreeRestorePaths } from '../domain/worktree-clobber-guard.js';
+import { isBulkDestructiveGitRestore } from '../domain/worktree-clobber-guard.js';
 import {
+  hasNonRmDangerousCommand,
+  hasRecursiveRmCommand,
+  isDestructiveGitCommandTokens,
   isSafeRecursiveRmCommand,
   isSafeTempCleanupCommand,
   NON_RM_DANGEROUS_PATTERNS,
   RECURSIVE_RM_PATTERN,
 } from '../domain/recursive-rm-guard.js';
+import {
+  type ShellToken,
+  extractCommandSubstitutions,
+  extractNestedShellCommands,
+  extractShellRedirections,
+  parseGitCommandTokens,
+  parseGitMergeDetails,
+  parseGitPushDetails,
+  parseSubcommandSkippingFlags,
+  shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  stripSafeShellHeredocs,
+  tokenizeShellSegment,
+  unwrapCommandPrefix,
+} from '../domain/shell-command-utils.js';
 
 export { isSafeRecursiveRmCommand, isSafeTempCleanupCommand };
 
@@ -45,53 +64,385 @@ export interface GitPushOrReleaseMatch {
   readonly reason: string;
 }
 
-const MERGE_MASTER_PATTERNS: readonly RegExp[] = [
-  /\bgit(?:\s+-C\s+\S+)?\s+push\b[^\n]*\s+(?!\+?(?:refs\/heads\/)?(?:master|main):)\+?[^\s:]+:(?:refs\/heads\/|origin\/)?(?:master|main)(?:\s|[;&|]|$)/,
-  /\bgit(?:\s+-C\s+\S+)?\s+merge\s+(?:-[msSX]\s+(?:"[^"]*"|'[^']*'|[^"'\s]\S*)\s+|-(?:(?![msSX]\s)[a-zA-Z]|-[a-zA-Z0-9-]+)(?:=[^\s]+)?\s+)*(?!--(?:abort|continue|quit)\b)(?!(?:(?:origin|upstream)\/)?(?:master|main)(?:\s|[;&|]|$))(?!-)(?:[^\s;&|]+)/,
-  /\b(?:gh\s+pr|glab\s+mr)\s+merge\b/,
-];
+const MAX_SCAN_DEPTH = 4;
 
-const GIT_PUSH_PATTERN = /\bgit(?:\s+-C\s+\S+)?\s+push\b/;
+const SHELL_CONTROL_PREFIXES: ReadonlySet<string> = new Set([
+  'if',
+  'then',
+  'elif',
+  'else',
+  'fi',
+  'do',
+  'done',
+  '!',
+  '{',
+  '}',
+  'while',
+  'until',
+]);
 
-const RELEASE_DEPLOY_PATTERN =
-  /\b(?:npm\s+publish|pnpm\s+publish|yarn\s+publish|mcak\s+release|vercel\s+--prod|kubectl\s+(?:apply|delete)\b|terraform\s+(?:apply|destroy)\b)/;
+const GH_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-R',
+  '--repo',
+  '--hostname',
+]);
+const GH_ATTACHED_PREFIXES: readonly string[] = ['-R'];
 
-function isDryRunPushOrReleaseSegment(segment: string): boolean {
-  const trimmed = segment.trim();
-  if (trimmed.length === 0) return false;
-  if (/\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+push\b/u.test(trimmed)) {
-    const tokens = trimmed.split(/\s+/u);
-    const pushIdx = tokens.indexOf('push');
-    if (pushIdx >= 0) {
-      let afterDoubleDash = false;
-      for (let i = pushIdx + 1; i < tokens.length; i += 1) {
-        const tok = tokens[i]!;
-        if (!afterDoubleDash && tok === '--') {
-          afterDoubleDash = true;
-          continue;
-        }
-        if (afterDoubleDash) continue;
-        if (tok === '-o' || tok === '--push-option' || tok === '--repo' || tok === '--receive-pack' || tok === '--exec') {
-          i += 1;
-          continue;
-        }
-        if (tok === '--dry-run' || (/^-[a-zA-Z]*n[a-zA-Z]*$/u.test(tok) && !tok.startsWith('--'))) {
-          return true;
+const GLAB_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-R',
+  '--repo',
+]);
+const GLAB_ATTACHED_PREFIXES: readonly string[] = ['-R'];
+
+const NPM_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-w',
+  '--workspace',
+  '-C',
+  '--prefix',
+  '--userconfig',
+  '--registry',
+  '--tag',
+  '--access',
+  '--otp',
+  '--loglevel',
+  '--cache',
+]);
+const NPM_ATTACHED_PREFIXES: readonly string[] = ['-w', '-C'];
+
+const PNPM_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-F',
+  '--filter',
+  '-C',
+  '--dir',
+  '--registry',
+  '--tag',
+  '--access',
+  '--otp',
+  '--loglevel',
+  '--reporter',
+  '--config',
+]);
+const PNPM_ATTACHED_PREFIXES: readonly string[] = ['-F', '-C'];
+
+const YARN_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--cwd',
+  '--registry',
+  '--tag',
+  '--access',
+  '--otp',
+  '--modules-folder',
+  '--cache-folder',
+]);
+
+const MCAK_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-C',
+  '--dir',
+  '--config',
+  '--env',
+]);
+const MCAK_ATTACHED_PREFIXES: readonly string[] = ['-C'];
+
+const KUBECTL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-n',
+  '--namespace',
+  '--context',
+  '--cluster',
+  '--user',
+  '--kubeconfig',
+  '-f',
+  '--filename',
+  '-k',
+  '--kustomize',
+  '-l',
+  '--selector',
+  '--field-selector',
+  '-o',
+  '--output',
+  '-s',
+  '--server',
+  '--as',
+  '--as-group',
+  '--as-uid',
+  '--cache-dir',
+  '--certificate-authority',
+  '--client-certificate',
+  '--client-key',
+  '--request-timeout',
+  '--token',
+  '--dry-run',
+  '--grace-period',
+  '--timeout',
+  '--sort-by',
+  '--template',
+]);
+const KUBECTL_ATTACHED_PREFIXES: readonly string[] = ['-n', '-f', '-k', '-l', '-o', '-s'];
+
+const TERRAFORM_VALUE_FLAGS: ReadonlySet<string> = new Set(['-chdir']);
+
+const VERCEL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--cwd',
+  '-S',
+  '--scope',
+  '-t',
+  '--token',
+  '-A',
+  '--local-config',
+  '-Q',
+  '--global-config',
+  '--target',
+  '-e',
+  '--env',
+  '-b',
+  '--build-env',
+  '-m',
+  '--meta',
+  '--name',
+  '--regions',
+]);
+const VERCEL_ATTACHED_PREFIXES: readonly string[] = ['-S', '-t', '-A', '-Q', '-e', '-b', '-m'];
+
+const VERCEL_NON_DEPLOY_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  'env',
+  'ls',
+  'list',
+  'logs',
+  'rm',
+  'remove',
+  'inspect',
+  'login',
+  'logout',
+  'whoami',
+  'link',
+  'unlink',
+  'pull',
+  'dev',
+  'build',
+  'domains',
+  'dns',
+  'certs',
+  'alias',
+  'projects',
+  'teams',
+  'bisect',
+]);
+
+function stripLeadingControlTokens(tokens: readonly ShellToken[]): readonly ShellToken[] {
+  let idx = 0;
+  while (
+    idx < tokens.length &&
+    !tokens[idx]!.wasQuoted &&
+    SHELL_CONTROL_PREFIXES.has(tokens[idx]!.text)
+  ) {
+    idx += 1;
+  }
+  return idx > 0 ? tokens.slice(idx) : tokens;
+}
+
+function forEachExecutableSegment(
+  command: string,
+  visitor: (innerTokens: readonly ShellToken[]) => void,
+  depth = 0,
+): void {
+  if (typeof command !== 'string' || command.trim().length === 0) return;
+  const stripped = stripSafeShellHeredocs(command);
+  if (stripped.trim().length === 0) return;
+
+  if (depth < MAX_SCAN_DEPTH) {
+    for (const sub of extractCommandSubstitutions(stripped)) {
+      forEachExecutableSegment(sub, visitor, depth + 1);
+    }
+  }
+
+  for (const stmt of splitShellStatements(stripped)) {
+    for (const seg of splitShellPipeSegments(stmt)) {
+      const rawTokens = tokenizeShellSegment(seg);
+      const { cleanTokens } = extractShellRedirections(rawTokens);
+      const tokens = stripLeadingControlTokens(cleanTokens);
+      if (tokens.length === 0) continue;
+
+      if (depth < MAX_SCAN_DEPTH) {
+        for (const nested of extractNestedShellCommands(tokens)) {
+          forEachExecutableSegment(nested, visitor, depth + 1);
         }
       }
+
+      const unwrapped = unwrapCommandPrefix(tokens);
+      if (unwrapped.innerTokens.length === 0) continue;
+      visitor(unwrapped.innerTokens);
     }
   }
-  if (/\b(?:npm|pnpm|yarn)\s+publish\b/u.test(trimmed)) {
-    if (/(?:^|\s)--dry-run(?:\s|$)/u.test(trimmed)) {
+}
+
+function hasKubectlDryRun(args: readonly ShellToken[]): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i]!.text;
+    if (t === '--') break;
+    if (t === '--dry-run') {
+      const next = args[i + 1]?.text;
+      if (next === 'none' || next === 'false') {
+        return false;
+      }
       return true;
     }
-  }
-  if (/\bkubectl\s+(?:[^\n]*\s+)?apply\b/u.test(trimmed)) {
-    if (/(?:^|\s)--dry-run(?:=(?:client|server|true))?(?:\s|$)/u.test(trimmed)) {
-      return true;
+    if (t.startsWith('--dry-run=')) {
+      const val = t.slice('--dry-run='.length);
+      return val === 'client' || val === 'server' || val === 'true';
     }
   }
   return false;
+}
+
+function hasFlagToken(args: readonly ShellToken[], flag: string): boolean {
+  for (const tok of args) {
+    if (tok.text === '--') break;
+    if (tok.text === flag) return true;
+  }
+  return false;
+}
+
+function hasVercelProdFlag(args: readonly ShellToken[]): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i]!.text;
+    if (t === '--') break;
+    if (t === '--prod') return true;
+    if (t === '--target=production') return true;
+    if (t === '--target' && args[i + 1]?.text === 'production') return true;
+  }
+  return false;
+}
+
+function classifyPushOrReleaseSegment(
+  innerTokens: readonly ShellToken[],
+): GitPushOrReleaseMatch | undefined {
+  const bin = shellCommandBasename(innerTokens[0]!.text);
+  const args = innerTokens.slice(1);
+
+  if (bin === 'git') {
+    const git = parseGitCommandTokens(innerTokens);
+    if (git.hadHelpOrVersionBeforeSubcmd) return undefined;
+
+    if (git.subcommand === 'push') {
+      const details = parseGitPushDetails(git.subArgs);
+      if (details.isDryRun) return undefined;
+      if (details.isCrossBranchMergeToProtected) {
+        return {
+          kind: 'merge_master',
+          reason: '非主干合入 master / PR 合并前需人工确认',
+        };
+      }
+      return {
+        kind: 'git_push',
+        reason: '推送代码到远程仓库前需人工确认',
+      };
+    }
+
+    if (git.subcommand === 'merge') {
+      const details = parseGitMergeDetails(git.subArgs);
+      if (details.isSafeSyncOnly || details.targets.length === 0) {
+        return undefined;
+      }
+      return {
+        kind: 'merge_master',
+        reason: '执行分支合并前需人工确认',
+      };
+    }
+
+    return undefined;
+  }
+
+  if (bin === 'gh') {
+    const sub = parseSubcommandSkippingFlags(args, GH_VALUE_FLAGS, GH_ATTACHED_PREFIXES);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && sub.positionals[0] === 'pr' && sub.positionals[1] === 'merge') {
+      return {
+        kind: 'merge_master',
+        reason: '非主干合入 master / PR 合并前需人工确认',
+      };
+    }
+    return undefined;
+  }
+
+  if (bin === 'glab') {
+    const sub = parseSubcommandSkippingFlags(args, GLAB_VALUE_FLAGS, GLAB_ATTACHED_PREFIXES);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && sub.positionals[0] === 'mr' && sub.positionals[1] === 'merge') {
+      return {
+        kind: 'merge_master',
+        reason: '非主干合入 master / PR 合并前需人工确认',
+      };
+    }
+    return undefined;
+  }
+
+  if (bin === 'npm' || bin === 'pnpm' || bin === 'yarn') {
+    const valueFlags =
+      bin === 'npm' ? NPM_VALUE_FLAGS : bin === 'pnpm' ? PNPM_VALUE_FLAGS : YARN_VALUE_FLAGS;
+    const attached =
+      bin === 'npm' ? NPM_ATTACHED_PREFIXES : bin === 'pnpm' ? PNPM_ATTACHED_PREFIXES : [];
+    const sub = parseSubcommandSkippingFlags(args, valueFlags, attached);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && sub.subcommand === 'publish') {
+      if (hasFlagToken(sub.subArgs, '--dry-run')) {
+        return undefined;
+      }
+      return {
+        kind: 'release_deploy',
+        reason: '触发发版、发布或线上变更前需人工确认',
+      };
+    }
+    return undefined;
+  }
+
+  if (bin === 'mcak') {
+    const sub = parseSubcommandSkippingFlags(args, MCAK_VALUE_FLAGS, MCAK_ATTACHED_PREFIXES);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && sub.subcommand === 'release') {
+      return {
+        kind: 'release_deploy',
+        reason: '触发发版、发布或线上变更前需人工确认',
+      };
+    }
+    return undefined;
+  }
+
+  if (bin === 'vercel') {
+    const sub = parseSubcommandSkippingFlags(args, VERCEL_VALUE_FLAGS, VERCEL_ATTACHED_PREFIXES);
+    if (sub.hadHelpOrVersionBeforeSubcmd) return undefined;
+    if (sub.subcommand.length > 0 && VERCEL_NON_DEPLOY_SUBCOMMANDS.has(sub.subcommand)) {
+      return undefined;
+    }
+    if (hasVercelProdFlag(args)) {
+      return {
+        kind: 'release_deploy',
+        reason: '触发发版、发布或线上变更前需人工确认',
+      };
+    }
+    return undefined;
+  }
+
+  if (bin === 'kubectl') {
+    const sub = parseSubcommandSkippingFlags(args, KUBECTL_VALUE_FLAGS, KUBECTL_ATTACHED_PREFIXES);
+    if (sub.hadHelpOrVersionBeforeSubcmd) return undefined;
+    if (sub.subcommand === 'apply' || sub.subcommand === 'delete') {
+      if (hasKubectlDryRun(args)) {
+        return undefined;
+      }
+      return {
+        kind: 'release_deploy',
+        reason: '触发发版、发布或线上变更前需人工确认',
+      };
+    }
+    return undefined;
+  }
+
+  if (bin === 'terraform' || bin === 'tofu') {
+    const sub = parseSubcommandSkippingFlags(args, TERRAFORM_VALUE_FLAGS);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && (sub.subcommand === 'apply' || sub.subcommand === 'destroy')) {
+      return {
+        kind: 'release_deploy',
+        reason: '触发发版、发布或线上变更前需人工确认',
+      };
+    }
+    return undefined;
+  }
+
+  return undefined;
 }
 
 /**
@@ -104,37 +455,23 @@ export function matchGitPushOrReleaseCommand(
   if (typeof command !== 'string') return undefined;
   const trimmed = command.trim();
   if (trimmed.length === 0) return undefined;
-  const scanSurface = buildCommandGuardScanSurface(trimmed);
-  if (scanSurface.length === 0) return undefined;
-  const lines = scanSurface
-    .split('\n')
-    .filter((line) => !isDryRunPushOrReleaseSegment(line));
-  if (lines.length === 0) return undefined;
-  const effectiveSurface = lines.join('\n');
-  if (MERGE_MASTER_PATTERNS.some((pattern) => pattern.test(effectiveSurface))) {
-    const isDirectMasterOrPrMerge =
-      MERGE_MASTER_PATTERNS[0]!.test(effectiveSurface) ||
-      MERGE_MASTER_PATTERNS[2]!.test(effectiveSurface);
-    return {
-      kind: 'merge_master',
-      reason: isDirectMasterOrPrMerge
-        ? '非主干合入 master / PR 合并前需人工确认'
-        : '执行分支合并前需人工确认',
-    };
-  }
-  if (GIT_PUSH_PATTERN.test(effectiveSurface)) {
-    return {
-      kind: 'git_push',
-      reason: '推送代码到远程仓库前需人工确认',
-    };
-  }
-  if (RELEASE_DEPLOY_PATTERN.test(effectiveSurface)) {
-    return {
-      kind: 'release_deploy',
-      reason: '触发发版、发布或线上变更前需人工确认',
-    };
-  }
-  return undefined;
+
+  let best: GitPushOrReleaseMatch | undefined;
+  const priority: Record<GitPushOrReleaseMatch['kind'], number> = {
+    merge_master: 3,
+    git_push: 2,
+    release_deploy: 1,
+  };
+
+  forEachExecutableSegment(trimmed, (innerTokens) => {
+    const hit = classifyPushOrReleaseSegment(innerTokens);
+    if (hit === undefined) return;
+    if (best === undefined || priority[hit.kind] > priority[best.kind]) {
+      best = hit;
+    }
+  });
+
+  return best;
 }
 
 export function formatCommandGuardReason(
@@ -155,19 +492,8 @@ export function formatCommandGuardReason(
   return `【${scopeLabel}${actionLabel}】${rule.reason}`;
 }
 
-function hasDestructiveGitRestore(scanSurface: string): boolean {
-  const hit = extractGitWorktreeRestorePaths(scanSurface);
-  return hit !== undefined && hit.kind === 'restore';
-}
-
-const DESTRUCTIVE_GIT_WORKTREE_PATTERNS: readonly RegExp[] = [
-  /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+reset\b[^\n]*--hard\b/,
-  /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+checkout\b[^\n]*\s--\s+\S/,
-  /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+clean\b[^\n]*(?:-[a-zA-Z]*f|--force\b)/,
-];
-
 /**
- * 高危命令模式（与 Pi 心跳扩展保持同一套语义）。
+ * 高危命令模式（与 Pi 心跳扩展保持同一套语义；主判定路径已升级为纯 token 解析）。
  * 刻意避开 `npm test` / `git status` / `hc run` 这类日常命令。
  */
 export const DANGEROUS_COMMAND_PATTERNS: readonly RegExp[] = [
@@ -183,29 +509,38 @@ export function isDangerousCommand(command: string): boolean {
   if (typeof command !== 'string') return false;
   const trimmed = command.trim();
   if (trimmed.length === 0) return false;
-  const scanSurface = buildCommandGuardScanSurface(trimmed);
-  if (scanSurface.length === 0) return false;
   return (
-    DANGEROUS_COMMAND_PATTERNS.some((pattern) => pattern.test(scanSurface)) ||
-    hasDestructiveGitRestore(scanSurface)
+    hasRecursiveRmCommand(trimmed) ||
+    hasNonRmDangerousCommand(trimmed) ||
+    isBulkDestructiveGitRestore(trimmed)
   );
 }
 
 /**
- * 判断命令是否属于破坏性 Git 工作区还原操作（`git reset --hard` / `git checkout -- <path>` /
- * 非 `--staged` 的 `git restore` 或 `git restore --staged --worktree` / `git clean -f`），
+ * 判断命令是否属于破坏性 Git 工作区还原操作（`git reset --hard` / 批量或目录级
+ * `git checkout --` 与非纯 `--staged` 的 `git restore` / `git checkout -f` /
+ * `git switch --discard-changes` / `git stash drop|clear` / `git clean -f`），
  * 供上层触发 `requiresSafetyCheckpoint` 自动快照。
  */
 export function isDestructiveGitWorktreeCommand(command: string): boolean {
   if (typeof command !== 'string') return false;
   const trimmed = command.trim();
   if (trimmed.length === 0) return false;
-  const scanSurface = buildCommandGuardScanSurface(trimmed);
-  if (scanSurface.length === 0) return false;
-  return (
-    DESTRUCTIVE_GIT_WORKTREE_PATTERNS.some((pattern) => pattern.test(scanSurface)) ||
-    hasDestructiveGitRestore(scanSurface)
-  );
+
+  if (isBulkDestructiveGitRestore(trimmed)) {
+    return true;
+  }
+
+  let matched = false;
+  forEachExecutableSegment(trimmed, (innerTokens) => {
+    if (matched) return;
+    if (shellCommandBasename(innerTokens[0]!.text) !== 'git') return;
+    const git = parseGitCommandTokens(innerTokens);
+    if (isDestructiveGitCommandTokens(git)) {
+      matched = true;
+    }
+  });
+  return matched;
 }
 
 /**

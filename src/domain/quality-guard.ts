@@ -1,6 +1,7 @@
 import { hasHardCompileOrSyntaxError, isSandboxBlockedFailure } from './action-classifier.js';
 import { isNoiseFilePath, isVerificationOutputFeature } from './code-change-analyzer.js';
 import { classifyFilePath } from './file-classifier.js';
+import { splitShellPipeSegments, splitShellStatements } from './shell-command-utils.js';
 import type {
   ActionStartedFact,
   DeliveryReceipt,
@@ -255,6 +256,34 @@ export function formatTopFileNames(paths: readonly string[], limit = 3): string 
   return `${names.slice(0, limit).join('、')} 等 ${names.length} 个文件`;
 }
 
+const COMPOUND_TEST_STAGE_RE =
+  /\b(?:swift\s+test|vitest|jest|mocha|pytest|go\s+test|cargo\s+(?:test|nextest)|mvn(?:w)?\b[^;&|\n]*\btest\b|gradle(?:w)?\b[^;&|\n]*(?::|\s)test\b|npm\s+(?:run\s+)?test\b|pnpm\s+(?:run\s+)?test\b|yarn\s+(?:run\s+)?test\b|python3?\s+-m\s+(?:pytest|unittest|doctest))\b/iu;
+
+const COMPOUND_BUILD_STAGE_RE =
+  /\b(?:swift\s+build|vite\s+build|cargo\s+(?:build|check)|go\s+build|mvn(?:w)?\b[^;&|\n]*\b(?:compile|package|verify)\b|gradle(?:w)?\b[^;&|\n]*(?::|\s)(?:build|compile|assemble)\b|npm\s+run\s+build\b|pnpm\s+(?:run\s+)?build\b|yarn\s+(?:run\s+)?build\b|xcodebuild)\b/iu;
+
+const FILTER_PIPE_BIN_RE = /^(?:grep|egrep|fgrep|rg|head|tail|wc|cat|awk|sed|cut|sort|uniq)\b/iu;
+
+function lastBuildOrTestStageKind(command: string): 'test' | 'build' | undefined {
+  const statements = splitShellStatements(command);
+  let lastKind: 'test' | 'build' | undefined;
+  for (const stmt of statements) {
+    const pipes = splitShellPipeSegments(stmt);
+    // Strip trailing filter pipes (`| grep ...`, `| tail ...`, `| head ...`).
+    let end = pipes.length;
+    while (end > 1 && FILTER_PIPE_BIN_RE.test(pipes[end - 1]!.trim())) {
+      end -= 1;
+    }
+    const core = pipes.slice(0, end).join(' | ').trim();
+    if (COMPOUND_TEST_STAGE_RE.test(core)) {
+      lastKind = 'test';
+    } else if (COMPOUND_BUILD_STAGE_RE.test(core)) {
+      lastKind = 'build';
+    }
+  }
+  return lastKind;
+}
+
 /**
  * 组合命令（如 `npx vite build && git push ... && ... | grep ...`）中，
  * 前半段编译已明确打印成功标志，仅末尾管道/grep 退出码为 1 时，不应把整个波次误判为「带伤停机」。
@@ -273,21 +302,53 @@ function isCompoundVerifyPassedDespiteTrailingExit(
   if (!hasTrailingGrepPipe) {
     return false;
   }
-  const hasPassProof =
-    /✓\s*built in\s+\d/iu.test(output) ||
-    /\bBuild complete!/u.test(output) ||
-    /\b0 failed\b/iu.test(output);
-  if (!hasPassProof) {
-    return false;
-  }
+
   const hasFailureMarker =
     /^(?:\s*(?:FAIL|FAILED)\b|\s*(?:AssertionError|SyntaxError|ReferenceError|TypeError|RangeError):|\s*error TS\d+:|\s*(?:Build failed|compilation failed|Cannot find module|ELIFECYCLE|npm ERR!|npm error)\b)/mu.test(
       output,
     ) ||
     /\b(?:Tests?|Test Files?)\s*:?\s*[^\n]*\b[1-9]\d*\s+failed\b/iu.test(output) ||
     /\b[1-9]\d*\s+failed\b/iu.test(output) ||
+    /\b[1-9]\d*\s+failures?\b/iu.test(output) ||
+    /\bBUILD FAILURE\b/u.test(output) ||
+    /\bErrors:\s*[1-9]\d*\b/u.test(output) ||
+    /\bFailures:\s*[1-9]\d*\b/u.test(output) ||
+    /\bpanic:/u.test(output) ||
+    /\bFAIL:\s+Test/u.test(output) ||
+    /\bTraceback\b/u.test(output) ||
+    /\berror\[E\d+\]/u.test(output) ||
+    /\bfailed\s+\([1-9]/iu.test(output) ||
     /\bexit(?:ed)?(?:\s+with)?\s+code\s+[1-9]\d*\b/iu.test(output);
-  return !hasFailureMarker;
+  if (hasFailureMarker) {
+    return false;
+  }
+
+  const lastStageKind = lastBuildOrTestStageKind(command);
+  if (lastStageKind === 'test') {
+    return (
+      /\b0 failed\b/iu.test(output) ||
+      /\bwith\s+0\s+failures?\b/iu.test(output) ||
+      /Test run with\s+\d+\s+tests?.*passed/iu.test(output) ||
+      /\b(?:Tests?|Test Files?)\s*:?\s*[^\n]*\b[1-9]\d*\s+passed\b/iu.test(output) ||
+      /\bBUILD SUCCESS\b/u.test(output) ||
+      /\btest result:\s*ok\b/iu.test(output) ||
+      /^ok\s+\S+/mu.test(output)
+    );
+  }
+  if (lastStageKind === 'build') {
+    return (
+      /✓\s*built in\s+\d/iu.test(output) ||
+      /\bBuild complete!/u.test(output) ||
+      /\bBUILD SUCCESS\b/u.test(output) ||
+      /\bFinished\s+`?(?:dev|release|test)`?/iu.test(output)
+    );
+  }
+
+  return (
+    /✓\s*built in\s+\d/iu.test(output) ||
+    /\bBuild complete!/u.test(output) ||
+    /\b0 failed\b/iu.test(output)
+  );
 }
 
 function firstCleanErrorLine(raw: string | undefined): string | undefined {
@@ -408,21 +469,28 @@ const TECH_STACK_VERIFY_HINT: Readonly<Record<TechStack, string>> = {
 };
 
 const GENERIC_VERIFY_RUNNER_PATTERN =
-  /\b(?:make|gmake|just|bazel|buck|playwright|cypress|mrn-verify)\b|(?:^|[\s/])(?:cap(?=[._-]|\b)|capture[\w.-]*|screenshot[\w.-]*)|(?:^|[\s/])(?:regress[\w.-]*|verify[\w.-]*|check[\w.-]*|validate[\w.-]*|(?:[\w.-]*[._-])?ci(?:[._-][\w.-]*)?)\.(?:sh|bash)\b|(?:^|\s)(?:(?:bash|sh|zsh|dash)\s+)?(?:\.?\/)?(?:[\w.-]+\/)*(?:ci|regress|verify)\/[\w.-]+\.(?:sh|bash)\b/iu;
+  /\b(?:bazel|buck|playwright|cypress|mrn-verify|plutil\s+-lint|yamllint|xmllint|actionlint|buf\s+lint|helm\s+lint|jq)\b|\bdocker(?:\s+compose|-compose)\b[^;&|\n]*\sconfig\b|\b(?:bash|sh|zsh)\s+-n\b|(?:^|[\s/])(?:cap(?=[._-]|\b)|capture[\w.-]*|screenshot[\w.-]*)|(?:^|[\s/])(?:regress[\w.-]*|verify[\w.-]*|check[\w.-]*|validate[\w.-]*|(?:[\w.-]*[._-])?ci(?:[._-][\w.-]*)?)\.(?:sh|bash)\b|(?:^|\s)(?:(?:bash|sh|zsh|dash)\s+)?(?:\.?\/)?(?:[\w.-]+\/)*(?:ci|regress|verify)\/[\w.-]+\.(?:sh|bash)\b/iu;
+
+const MAKE_JUST_VERIFY_TARGET_RE =
+  /\b(?:make|gmake|just)\b(?:\s+(?:-[A-Za-z]+\s+\S+|-[A-Za-z]+|\w+=\S+))*\s*(?:$|[;&|\n]|(?:test|check|build|verify|lint|ci|all|compile|typecheck|release|package|validate|regress|e2e)\b)/iu;
+
+const MAKE_JUST_NON_VERIFY_TARGET_RE =
+  /\b(?:make|gmake|just)\b(?:\s+(?:-[A-Za-z]+\s+\S+|-[A-Za-z]+|\w+=\S+))*\s+(?:clean|distclean|help|fmt|format|prune|setup|init|info|list|version)\b/iu;
 
 const TS_VERIFY_PATTERN =
   /\b(?:npm|pnpm|yarn|bun|npx|pnpx|bunx|tsc|vitest|jest|eslint|biome|oxlint|tsup|rollup|webpack|tsx|ts-node)\b|\bvite\s+build\b|\bnode\b[^;&|\n]*\s--test\b|[\w./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)\b/iu;
 
 const SWIFT_VERIFY_PATTERN =
-  /\bswift\s+(?:build|test|package|run)\b|\bxcodebuild\b|\bswiftlint\b|\bmcak\b|[\w./-]+\.swift\b|(?:^|[\s/'"])(?:\.\/)?macos\/[\w./-]+/iu;
+  /\bswift\s+(?:build|test|package|run)\b|\bxcodebuild\b|\bswiftlint\b|\bmcak\b|[\w./-]+\.swift\b|(?:^|\s)(?:(?:bash|sh|zsh)\s+)?(?:\.\/)?macos\/scripts\/(?:build|test|verify|check|release)[\w.-]*\.sh\b/iu;
 
 const PYTHON_VERIFY_PATTERN =
-  /\b(?:pytest|mypy|pyright|ruff|flake8|pylint)\b|\bpython3?\s+-m\b|[\w./-]+\.py\b/iu;
+  /\b(?:pytest|mypy|pyright|ruff|flake8|pylint)\b|\bpython3?\s+-m\s+(?:pytest|unittest|mypy|pyright|ruff|flake8|pylint|coverage|doctest)\b|[\w./-]+\.py\b/iu;
 
 const GO_VERIFY_PATTERN =
   /\bgo\s+(?:test|build|vet)\b|\b(?:golangci-lint|staticcheck)\b/iu;
 
-const RUST_VERIFY_PATTERN = /\bcargo\b/iu;
+const RUST_VERIFY_PATTERN =
+  /\bcargo\b(?:\s+(?:\+\S+|--color(?:=\S+)?|--offline|--frozen|--locked|-q|--quiet|-v|--verbose))*\s+(?:test|check|build|clippy|nextest|doc|fmt\b[^;&|\n]*--check)\b/iu;
 
 const JAVA_VERIFY_PATTERN =
   /\b(?:mvn|mvnw|gradle|gradlew|kotlinc|javac)\b/iu;
@@ -449,6 +517,12 @@ export function detectVerifyCommandStacks(
   if (GENERIC_VERIFY_RUNNER_PATTERN.test(cleaned)) {
     return 'all';
   }
+  if (
+    MAKE_JUST_VERIFY_TARGET_RE.test(cleaned) &&
+    !MAKE_JUST_NON_VERIFY_TARGET_RE.test(cleaned)
+  ) {
+    return 'all';
+  }
   const stacks = new Set<TechStack>();
   if (TS_VERIFY_PATTERN.test(cleaned)) {
     stacks.add('ts');
@@ -468,7 +542,9 @@ export function detectVerifyCommandStacks(
   if (JAVA_VERIFY_PATTERN.test(cleaned)) {
     stacks.add('java');
   }
-  return stacks.size === 0 ? 'all' : stacks;
+  // Do NOT fall back to 'all' for non-verify make targets (e.g. `make clean`)
+  // or unrecognized commands (e.g. `python3 -m json.tool`, `cargo --version`).
+  return stacks;
 }
 
 export function formatTechStackName(stack: TechStack): string {
@@ -636,7 +712,16 @@ export function evaluateDeliveryReceipt(input: DeliveryReceiptInput): DeliveryRe
           lastSourceMutationTs,
           lastSourceMutationOrder,
         );
-        const cmdStacks = detectVerifyCommandStacks(started.command);
+        const rawCmdStacks = detectVerifyCommandStacks(started.command);
+        const verifyOutputText = fact.outputSummary ?? fact.errorSummary ?? '';
+        const cmdStacks: 'all' | ReadonlySet<TechStack> =
+          rawCmdStacks === 'all' || rawCmdStacks.size > 0
+            ? rawCmdStacks
+            : started.category === 'probe' && isVerificationOutputFeature(verifyOutputText)
+              ? /\bSwift\b|Executed\s+\d+\s+tests?/iu.test(verifyOutputText)
+                ? new Set<TechStack>(['swift'])
+                : 'all'
+              : rawCmdStacks;
         if (isFreshAfterAllMutations) {
           lastVerifyPassTs = fact.ts;
           lastVerifyPassOrder = order;

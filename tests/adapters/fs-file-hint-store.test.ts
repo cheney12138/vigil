@@ -436,7 +436,7 @@ describe('fs-file-hint-store & file-hint observability integration', () => {
     });
     expect(adoptWithoutFiles.ok).toBe(true);
     expect(adoptWithoutFiles.message).toBe(
-      '已启用并同步至「已启用与审计」：未绑定具体文件的通用规则',
+      '已启用并同步至「规则管理 → 生效中规则」：未绑定具体文件的通用规则',
     );
 
     // Insert policy_hits with rule_kind = 'file_hint'

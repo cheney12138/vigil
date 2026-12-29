@@ -22,11 +22,23 @@ import {
 import { resolveCanonicalProjectRootSync } from '../adapters/managed-artifacts/paths.js';
 import { loadMergedPolicySync } from '../adapters/policy/fs-policy-loader.js';
 import { recordPolicyHitBestEffort } from '../adapters/smartflow/policy-hit-recorder.js';
+import {
+  extractShellRedirections,
+  isEphemeralTempPath,
+  shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  stripSafeShellHeredocs,
+  tokenizeShellSegment,
+  unwrapCommandPrefix,
+  type ShellToken,
+} from '../domain/shell-command-utils.js';
 
 export interface FileMutationPreToolGuardInput {
   readonly cwd: string | undefined;
   readonly toolName: string;
   readonly toolInput: unknown;
+  readonly command?: string;
   readonly agent?: string;
   readonly dbPath?: string;
   readonly globalPolicyPath?: string;
@@ -972,15 +984,310 @@ function formatAmberViolation(v: PolicyViolation): string {
   return `代码规范提醒：${v.reason}${filePart}。${v.fixPrompt}`;
 }
 
+const SHELL_GUARD_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'bash',
+  'sh',
+  'shell',
+  'zsh',
+  'run_command',
+  'runcommand',
+  'run-command',
+  'run_terminal_cmd',
+  'exec_command',
+  'shell_command',
+  'run_shell_command',
+  'execute_command',
+  'terminal',
+  'powershell',
+  'pwsh',
+  'local_shell',
+  'container.exec',
+  'functions.exec_command',
+]);
+
+function isShellGuardToolName(toolName: string): boolean {
+  return SHELL_GUARD_TOOL_NAMES.has(toolName.trim().toLowerCase());
+}
+
+function extractCommandStringFromToolInput(
+  toolInput: unknown,
+  commandOverride?: string,
+): string | undefined {
+  if (typeof commandOverride === 'string' && commandOverride.trim().length > 0) {
+    return commandOverride.trim();
+  }
+  const obj = asPlainObject(toolInput);
+  if (obj === undefined) return undefined;
+  for (const key of ['command', 'CommandLine', 'commandLine', 'command_line', 'cmd', 'script', 'shell_command']) {
+    const raw = obj[key];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return raw.trim();
+    }
+    if (Array.isArray(raw)) {
+      const parts = raw
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+      if (parts.length === 0) continue;
+      const bin = basename(parts[0]!).toLowerCase();
+      if ((bin === 'zsh' || bin === 'bash' || bin === 'sh' || bin === 'dash' || bin === 'ksh') && parts.length >= 3) {
+        for (let i = 1; i < parts.length - 1; i += 1) {
+          if (/^-[a-z]*c[a-z]*$/u.test(parts[i]!.toLowerCase())) {
+            const inner = parts[i + 1]!.trim();
+            if (inner.length > 0) return inner;
+          }
+        }
+      }
+      return parts.join(' ');
+    }
+  }
+  return undefined;
+}
+
+function isUsableShellWriteTarget(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === '-' || trimmed === '/dev/null') return false;
+  if (trimmed.startsWith('/dev/fd/') || trimmed === '/dev/stdout' || trimmed === '/dev/stderr') {
+    return false;
+  }
+  if (isEphemeralTempPath(trimmed)) return false;
+  if (/^\$[{(]?\w/u.test(trimmed)) return false;
+  return true;
+}
+
+function extractInPlaceScriptTargets(
+  bin: string,
+  args: readonly ShellToken[],
+): string[] {
+  let hasInPlace = false;
+  let hasExplicitScript = false;
+  let endOfFlags = false;
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const text = args[i]!.text;
+    if (!endOfFlags && text === '--') {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && text.startsWith('-') && text.length > 1) {
+      if (bin === 'sed') {
+        if (text === '-i' || text === '--in-place') {
+          hasInPlace = true;
+          // BSD sed: `-i ''` or `-i .bak`
+          const next = args[i + 1];
+          if (next !== undefined && (next.text === '' || next.quoteStyle === 'single' || next.quoteStyle === 'double') && !next.text.includes('/')) {
+            i += 1;
+          }
+          continue;
+        }
+        if (text.startsWith('-i') || text.startsWith('--in-place=')) {
+          hasInPlace = true;
+          continue;
+        }
+        if (text === '-e' || text === '--expression' || text === '-f' || text === '--file') {
+          hasExplicitScript = true;
+          i += 1;
+          continue;
+        }
+        if (text.startsWith('-e') || text.startsWith('-f') || text.startsWith('--expression=') || text.startsWith('--file=')) {
+          hasExplicitScript = true;
+          continue;
+        }
+        if (/^-[nErsulz]+i/u.test(text)) {
+          hasInPlace = true;
+          continue;
+        }
+        continue;
+      }
+      if (bin === 'perl') {
+        if (text === '-i' || text.startsWith('-i')) {
+          hasInPlace = true;
+          continue;
+        }
+        if (text === '-e' || text === '-E') {
+          hasExplicitScript = true;
+          i += 1;
+          continue;
+        }
+        if (text.startsWith('-e') || text.startsWith('-E')) {
+          hasExplicitScript = true;
+          continue;
+        }
+        if (/^-[a-zA-Z]*i/u.test(text)) {
+          hasInPlace = true;
+          if (/[eE]/u.test(text)) {
+            hasExplicitScript = true;
+            if (/[eE]$/u.test(text)) i += 1;
+          }
+          continue;
+        }
+        if (/^-[a-zA-Z]*[eE]$/u.test(text)) {
+          hasExplicitScript = true;
+          i += 1;
+          continue;
+        }
+        if (/^-[a-zA-Z]*[eE].+/u.test(text)) {
+          hasExplicitScript = true;
+          continue;
+        }
+        continue;
+      }
+      continue;
+    }
+    positionals.push(text);
+  }
+
+  if (!hasInPlace) return [];
+  const fileArgs = hasExplicitScript ? positionals : positionals.slice(1);
+  return fileArgs.filter(isUsableShellWriteTarget);
+}
+
+/**
+ * Extracts non-temp file write targets touched by shell redirections, `tee`,
+ * `sed -i`, `perl -i`, `cp`, `mv`, `truncate`, and `dd of=` so `protectPath`
+ * rules cannot be bypassed via Bash.
+ */
+export function extractShellWriteTargetsForProtectPath(command: string): string[] {
+  const targets: string[] = [];
+  const seen = new Set<string>();
+  const addTarget = (raw: string): void => {
+    if (!isUsableShellWriteTarget(raw)) return;
+    const cleaned = raw.trim();
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      targets.push(cleaned);
+    }
+  };
+
+  const sanitized = stripSafeShellHeredocs(command);
+  for (const statement of splitShellStatements(sanitized)) {
+    for (const segment of splitShellPipeSegments(statement)) {
+      const tokens = tokenizeShellSegment(segment);
+      if (tokens.length === 0) continue;
+      const redirExtract = extractShellRedirections(tokens);
+      for (const target of redirExtract.writeTargets) {
+        addTarget(target);
+      }
+      if (redirExtract.cleanTokens.length === 0) continue;
+      const { innerTokens } = unwrapCommandPrefix(redirExtract.cleanTokens);
+      if (innerTokens.length === 0) continue;
+      const bin = shellCommandBasename(innerTokens[0]!.text);
+      const args = innerTokens.slice(1);
+
+      if (bin === 'tee') {
+        let endOfFlags = false;
+        for (const arg of args) {
+          if (!endOfFlags && arg.text === '--') {
+            endOfFlags = true;
+            continue;
+          }
+          if (!endOfFlags && arg.text.startsWith('-') && arg.text.length > 1) {
+            continue;
+          }
+          addTarget(arg.text);
+        }
+        continue;
+      }
+
+      if (bin === 'sed' || bin === 'perl') {
+        for (const target of extractInPlaceScriptTargets(bin, args)) {
+          addTarget(target);
+        }
+        continue;
+      }
+
+      if (bin === 'cp' || bin === 'mv') {
+        let endOfFlags = false;
+        let targetDir: string | undefined;
+        const positionals: string[] = [];
+        for (let i = 0; i < args.length; i += 1) {
+          const text = args[i]!.text;
+          if (!endOfFlags && text === '--') {
+            endOfFlags = true;
+            continue;
+          }
+          if (!endOfFlags && text.startsWith('-') && text.length > 1) {
+            if (text === '-t' || text === '--target-directory') {
+              if (i + 1 < args.length) {
+                targetDir = args[i + 1]!.text;
+                i += 1;
+              }
+              continue;
+            }
+            if (text.startsWith('--target-directory=')) {
+              targetDir = text.slice('--target-directory='.length);
+              continue;
+            }
+            if (text === '-S' || text === '--suffix') {
+              i += 1;
+              continue;
+            }
+            continue;
+          }
+          positionals.push(text);
+        }
+        if (targetDir !== undefined) {
+          for (const src of positionals) {
+            addTarget(`${targetDir.replace(/\/+$/u, '')}/${basename(src)}`);
+          }
+          addTarget(targetDir);
+        } else if (positionals.length >= 2) {
+          const dest = positionals[positionals.length - 1]!;
+          addTarget(dest);
+          if (dest.endsWith('/')) {
+            for (let i = 0; i < positionals.length - 1; i += 1) {
+              addTarget(`${dest.replace(/\/+$/u, '')}/${basename(positionals[i]!)}`);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (bin === 'truncate') {
+        let endOfFlags = false;
+        for (let i = 0; i < args.length; i += 1) {
+          const text = args[i]!.text;
+          if (!endOfFlags && text === '--') {
+            endOfFlags = true;
+            continue;
+          }
+          if (!endOfFlags && text.startsWith('-') && text.length > 1) {
+            if (text === '-s' || text === '--size' || text === '-r' || text === '--reference') {
+              i += 1;
+            }
+            continue;
+          }
+          addTarget(text);
+        }
+        continue;
+      }
+
+      if (bin === 'dd') {
+        for (const arg of args) {
+          if (arg.text.startsWith('of=')) {
+            addTarget(arg.text.slice(3));
+          }
+        }
+      }
+    }
+  }
+
+  return targets;
+}
+
 /**
  * Evaluates declarative `codeRules` synchronously before a file-mutating tool runs.
+ * For shell tools, extracts non-temp write targets and checks ONLY `protectPath` rules.
  * Fail-safe: never throws, returns `{ decision: 'allow', violations: [] }` on any internal error.
  */
 export function evaluateFileMutationPreToolGuard(
   input: FileMutationPreToolGuardInput,
 ): FileMutationPreToolGuardResult {
   try {
-    if (!isFileMutationToolName(input.toolName)) {
+    const isFileTool = isFileMutationToolName(input.toolName);
+    const isShellTool = !isFileTool && isShellGuardToolName(input.toolName);
+    if (!isFileTool && !isShellTool) {
       return ALLOW_RESULT;
     }
 
@@ -995,30 +1302,61 @@ export function evaluateFileMutationPreToolGuard(
       return ALLOW_RESULT;
     }
 
-    const rawMutatedContents = extractMutatedEntriesFromToolInput(
-      input.toolName,
-      input.toolInput,
-      input.cwd,
-    );
-    if (rawMutatedContents.length === 0) {
-      return ALLOW_RESULT;
+    let violations: PolicyViolation[];
+    if (isShellTool) {
+      const protectRules = policy.codeRules.filter(
+        (rule) => rule.enabled !== false && rule.protectPath === true,
+      );
+      if (protectRules.length === 0) {
+        return ALLOW_RESULT;
+      }
+      const command = extractCommandStringFromToolInput(input.toolInput, input.command);
+      if (command === undefined || command.length === 0) {
+        return ALLOW_RESULT;
+      }
+      const writeTargets = extractShellWriteTargetsForProtectPath(command);
+      if (writeTargets.length === 0) {
+        return ALLOW_RESULT;
+      }
+      const mutatedContents: MutatedFileContent[] = [];
+      for (const rawTarget of writeTargets) {
+        const relPath = toProjectRelativePolicyPath(rawTarget, input.cwd);
+        if (relPath.length === 0) continue;
+        mutatedContents.push({ path: relPath, content: '' });
+      }
+      if (mutatedContents.length === 0) {
+        return ALLOW_RESULT;
+      }
+      violations = evaluateCodeRules(mutatedContents, {
+        ...policy,
+        codeRules: protectRules,
+      });
+    } else {
+      const rawMutatedContents = extractMutatedEntriesFromToolInput(
+        input.toolName,
+        input.toolInput,
+        input.cwd,
+      );
+      if (rawMutatedContents.length === 0) {
+        return ALLOW_RESULT;
+      }
+
+      const narrowedContents = narrowAddedLinesAgainstDisk(
+        rawMutatedContents,
+        input.toolName,
+        input.toolInput,
+        policy,
+        input.cwd,
+      );
+
+      const mutatedContents = overlayDiskContextForMultilineRules(
+        narrowedContents,
+        policy,
+        input.cwd,
+      );
+
+      violations = evaluateCodeRules(mutatedContents, policy);
     }
-
-    const narrowedContents = narrowAddedLinesAgainstDisk(
-      rawMutatedContents,
-      input.toolName,
-      input.toolInput,
-      policy,
-      input.cwd,
-    );
-
-    const mutatedContents = overlayDiskContextForMultilineRules(
-      narrowedContents,
-      policy,
-      input.cwd,
-    );
-
-    const violations = evaluateCodeRules(mutatedContents, policy);
     if (violations.length === 0) {
       return ALLOW_RESULT;
     }

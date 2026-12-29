@@ -19,6 +19,15 @@ import {
   evaluateSecretWriteContent,
 } from '../domain/secret-guard.js';
 import {
+  extractShellRedirections,
+  isEphemeralTempPath,
+  shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  tokenizeShellSegment,
+  unwrapCommandPrefix,
+} from '../domain/shell-command-utils.js';
+import {
   isHeadlessRuntimeProcess,
   isSecretGuardEnabledSync,
 } from '../adapters/headless-steering/fs-steering-store.js';
@@ -200,6 +209,107 @@ function extractShellCommand(toolInput: unknown, commandOverride?: string): stri
   return pickNonEmptyString(obj, COMMAND_KEYS);
 }
 
+function extractShellWritePayloads(
+  command: string,
+): readonly { readonly filePath: string; readonly addedLines: readonly string[] }[] {
+  const results: Array<{ readonly filePath: string; readonly addedLines: readonly string[] }> = [];
+
+  // 1) Extract heredoc bodies paired with their header write targets (`cat <<EOF > file`, `tee file <<EOF`)
+  if (command.includes('<<')) {
+    const lines = command.split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i]!;
+      const heredocMatch = /<<(-?)\s*(?:\\([A-Za-z0-9_.-]+)|(['"]?)([A-Za-z0-9_.-]+)\3)/u.exec(line);
+      if (heredocMatch === null) {
+        i += 1;
+        continue;
+      }
+      const stripTabs = heredocMatch[1] === '-';
+      const delimiter = heredocMatch[2] ?? heredocMatch[4]!;
+      let endIdx = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const candidate = stripTabs ? lines[j]!.replace(/^\t+/u, '') : lines[j]!;
+        if (candidate === delimiter) {
+          endIdx = j;
+          break;
+        }
+      }
+      if (endIdx < 0) {
+        i += 1;
+        continue;
+      }
+      const bodyLines = lines.slice(i + 1, endIdx);
+      const targets: string[] = [];
+      for (const stmt of splitShellStatements(line)) {
+        for (const pipeSeg of splitShellPipeSegments(stmt)) {
+          const rawTokens = tokenizeShellSegment(pipeSeg);
+          const redir = extractShellRedirections(rawTokens);
+          for (const target of redir.writeTargets) {
+            if (!isEphemeralTempPath(target)) {
+              targets.push(target);
+            }
+          }
+          const unwrapped = unwrapCommandPrefix(redir.cleanTokens);
+          if (unwrapped.innerTokens.length > 0 && shellCommandBasename(unwrapped.innerTokens[0]!.text) === 'tee') {
+            for (const arg of unwrapped.innerTokens.slice(1)) {
+              if (!arg.text.startsWith('-') && arg.text.length > 0 && !isEphemeralTempPath(arg.text)) {
+                targets.push(arg.text);
+              }
+            }
+          }
+        }
+      }
+      for (const target of targets) {
+        results.push({ filePath: target, addedLines: bodyLines });
+      }
+      i = endIdx + 1;
+    }
+  }
+
+  // 2) Scan `echo ... > file`, `printf ... > file`, and `echo/printf ... | tee file`
+  for (const stmt of splitShellStatements(command)) {
+    const pipeSegs = splitShellPipeSegments(stmt);
+    let carriedLiteralLines: string[] = [];
+    for (const pipeSeg of pipeSegs) {
+      const rawTokens = tokenizeShellSegment(pipeSeg);
+      const redir = extractShellRedirections(rawTokens);
+      const unwrapped = unwrapCommandPrefix(redir.cleanTokens);
+      const bin =
+        unwrapped.innerTokens.length > 0
+          ? shellCommandBasename(unwrapped.innerTokens[0]!.text).toLowerCase()
+          : '';
+      const args = unwrapped.innerTokens.slice(1).map((t) => t.text);
+
+      if (bin === 'echo' || bin === 'printf') {
+        const filteredArgs = bin === 'echo'
+          ? args.filter((a, idx) => !(idx === 0 && /^-[neE]+$/u.test(a)))
+          : args;
+        const payloadLines = filteredArgs.join(' ').split(/\r?\n/u);
+        const nonTempTargets = redir.writeTargets.filter((t) => !isEphemeralTempPath(t));
+        for (const target of nonTempTargets) {
+          results.push({ filePath: target, addedLines: payloadLines });
+        }
+        carriedLiteralLines = payloadLines;
+      } else if (bin === 'tee') {
+        const teeTargets = [
+          ...args.filter((a) => !a.startsWith('-') && a.length > 0),
+          ...redir.writeTargets,
+        ].filter((t) => !isEphemeralTempPath(t));
+        if (carriedLiteralLines.length > 0) {
+          for (const target of teeTargets) {
+            results.push({ filePath: target, addedLines: carriedLiteralLines });
+          }
+        }
+      } else {
+        carriedLiteralLines = [];
+      }
+    }
+  }
+
+  return results;
+}
+
 /**
  * 同步评估凭据防写入 & 防外泄安全门禁（<3ms，严格 fail-open）。
  */
@@ -286,6 +396,37 @@ export function evaluateSecretPreToolGuard(
       }
 
       const isHeadless = input.isHeadless ?? isHeadlessRuntimeProcess(input.cwd);
+      // 2A) Shell literal secret writes (`echo "sk-..." > src/key.ts`, `cat <<EOF > file`, `... | tee file`)
+      const shellWrites = extractShellWritePayloads(command);
+      for (const writeEntry of shellWrites) {
+        const writeDecision = evaluateSecretWriteContent(writeEntry);
+        if (writeDecision.decision === 'deny') {
+          recordPolicyHitBestEffort(
+            {
+              agent: input.agent,
+              ...(projectKey === undefined ? {} : { projectKey }),
+              ruleId: 'secret_write_guard',
+              ruleKind: SECURITY_GUARD_HIT_KIND,
+              decision: 'deny',
+              toolName: input.toolName,
+              ...(writeDecision.targetEncoded === undefined
+                ? {}
+                : { target: writeDecision.targetEncoded }),
+              timestamp: nowMs,
+            },
+            input.policyDbPath,
+          );
+          return {
+            decision: 'deny',
+            ruleId: 'secret_write_guard',
+            ...(writeDecision.reason === undefined ? {} : { reason: writeDecision.reason }),
+            ...(writeDecision.targetEncoded === undefined
+              ? {}
+              : { targetEncoded: writeDecision.targetEncoded }),
+          };
+        }
+      }
+
       const exfilDecision = evaluateSecretExfilCommand(command, { isHeadless });
       if (exfilDecision.decision === 'deny') {
         recordPolicyHitBestEffort(

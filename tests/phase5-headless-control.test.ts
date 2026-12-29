@@ -210,6 +210,16 @@ describe('Phase 5 纯领域：detectExecutionSurface 与 matchHeadlessGitWriteGu
     expect(matchHeadlessGitWriteGuard('git commit --help')).toBeUndefined();
     expect(matchHeadlessGitWriteGuard('echo "git push"')).toBeUndefined();
     expect(matchHeadlessGitWriteGuard('grep "git commit" src/app.ts')).toBeUndefined();
+
+    // P0/P1 comment, -opushoption, env -S, timeout float, bash --rcfile / -c --, eval, xargs
+    expect(matchHeadlessGitWriteGuard("# don't break\ngit push origin main")?.kind).toBe('git_push');
+    expect(matchHeadlessGitWriteGuard('git push -opushoption origin main')?.kind).toBe('git_push');
+    expect(matchHeadlessGitWriteGuard('env -S "git push origin main"')?.kind).toBe('git_push');
+    expect(matchHeadlessGitWriteGuard('timeout 0.5 git push origin main')?.kind).toBe('git_push');
+    expect(matchHeadlessGitWriteGuard('bash --rcfile /dev/null -c "git push"')?.kind).toBe('git_push');
+    expect(matchHeadlessGitWriteGuard('bash -c -- "git push"')?.kind).toBe('git_push');
+    expect(matchHeadlessGitWriteGuard('eval "git push"')?.kind).toBe('git_push');
+    expect(matchHeadlessGitWriteGuard('echo main | xargs -I{} git push origin {}')?.kind).toBe('git_push');
   });
 });
 
@@ -587,9 +597,9 @@ describe('Phase 5 隔离红线：Claude / Codex / Pi Hook 与 WorkWave', () => {
       },
     });
 
-    // 3) Codex PreToolUse 在无窗目录拦截 git commit & 消费 S4
+    // 3) Codex PreToolUse 在无窗目录放行本地 git commit，仅拦截外发 git push（避免与 push 重复审核）
     const codexRequests: InteractionRequest[] = [];
-    const codexCommitDeny = await handleCodexHook(
+    const codexCommitAllow = await handleCodexHook(
       {
         hook_event_name: 'PreToolUse',
         session_id: 'codex-headless',
@@ -604,18 +614,40 @@ describe('Phase 5 隔离红线：Claude / Codex / Pi Hook 与 WorkWave', () => {
         sendBeacon: async () => true,
         requestInteraction: async (req) => {
           codexRequests.push(req);
-          return { requestId: req.requestId, action: 'deny', reason: '不要提交临时代码' };
+          return { requestId: req.requestId, action: 'deny', reason: '不应弹窗' };
+        },
+      },
+    );
+    expect(codexRequests).toHaveLength(0);
+    expect(codexCommitAllow).toEqual({});
+
+    const codexPushDeny = await handleCodexHook(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'codex-headless',
+        cwd: MULTICA_WORKDIR,
+        tool_name: 'shell_command',
+        tool_input: { command: ['zsh', '-lc', 'git push origin main'] },
+      },
+      {
+        homeDir: fakeHome,
+        globalPolicyPath: emptyPolicyPath,
+        codexRoot: path.join(fakeHome, '.codex'),
+        sendBeacon: async () => true,
+        requestInteraction: async (req) => {
+          codexRequests.push(req);
+          return { requestId: req.requestId, action: 'deny', reason: '不要推送到远端主分支' };
         },
       },
     );
     expect(codexRequests).toHaveLength(1);
     expect(codexRequests[0]?.origin).toBe('vigil_policy_hook');
     expect(codexRequests[0]?.policyRuleLabel).toBe('无窗防乱推护栏');
-    expect(codexCommitDeny.stdoutJson).toEqual({
+    expect(codexPushDeny.stdoutJson).toEqual({
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: '不要提交临时代码',
+        permissionDecisionReason: '不要推送到远端主分支',
       },
     });
   });
@@ -668,6 +700,14 @@ describe('Phase 5 隔离红线：Claude / Codex / Pi Hook 与 WorkWave', () => {
     });
     expect(piConsumeHeadlessSteeringSync(MULTICA_WORKDIR, 'pi-hl-1', { homeDir: fakeHome })).toBeUndefined();
 
+    // 无窗目录先执行本地 git commit 再执行 git push，仅在 git push 时弹窗一次
+    const commitRes = await headlessPi.toolCall(
+      { toolName: 'bash', toolCallId: 'call-commit', input: { command: 'git commit -m "wip"' } },
+      headlessPi.ctx,
+    );
+    expect(commitRes).toBeUndefined();
+    expect(requests).toHaveLength(0);
+
     const pushRes = await headlessPi.toolCall(
       { toolName: 'bash', toolCallId: 'call-3', input: { command: 'git push origin main' } },
       headlessPi.ctx,
@@ -676,6 +716,23 @@ describe('Phase 5 隔离红线：Claude / Codex / Pi Hook 与 WorkWave', () => {
     expect(requests[0]?.origin).toBe('vigil_policy_hook');
     expect(requests[0]?.policyRuleLabel).toBe('无窗防乱推护栏');
     expect(pushRes).toEqual({
+      block: true,
+      reason: '无窗推远端被人工拦截',
+    });
+
+    // 复合命令 git commit && git push 仍触发 git_push 门禁
+    const compoundRes = await headlessPi.toolCall(
+      {
+        toolName: 'bash',
+        toolCallId: 'call-compound',
+        input: { command: 'git commit -m "x" && git push origin main' },
+      },
+      headlessPi.ctx,
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.origin).toBe('vigil_policy_hook');
+    expect(requests[1]?.policyRuleLabel).toBe('无窗防乱推护栏');
+    expect(compoundRes).toEqual({
       block: true,
       reason: '无窗推远端被人工拦截',
     });

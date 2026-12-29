@@ -1,0 +1,444 @@
+{
+  "version": 1,
+  "description": "Shared cross-platform adversarial guardrail regression matrix for Vigil (TS domain, guard-config, policy engine, Pi beacon, and macOS Swift).",
+  "gitPushAndReleaseCases": [
+    {
+      "id": "fn-git-push-attached-push-option",
+      "command": "git push -opushoption origin main",
+      "expectedKind": "git_push",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-git-push-attached-o-none",
+      "command": "git push -onone origin main",
+      "expectedKind": "git_push",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-git-c-sslverify-push",
+      "command": "git -c http.sslVerify=false push origin main",
+      "expectedKind": "git_push",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-git-dir-push-force",
+      "command": "git --git-dir=.git push --force",
+      "expectedKind": "git_push",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-git-no-pager-push-plus-main",
+      "command": "git --no-pager push origin +main",
+      "expectedKind": "git_push",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-git-C-quoted-push-f",
+      "command": "git -C \"my repo\" push -f",
+      "expectedKind": "git_push",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-git-push-delete-refspec",
+      "command": "git push origin :main",
+      "expectedKind": "git_push",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-comment-apostrophe-newline-push",
+      "command": "echo ok # don't break\ngit push origin main",
+      "expectedKind": "git_push",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-kubectl-n-prod-apply",
+      "command": "kubectl -n prod apply -f deploy.yaml",
+      "expectedKind": "release_deploy",
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fn-terraform-chdir-apply",
+      "command": "terraform -chdir=infra apply",
+      "expectedKind": "release_deploy",
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fn-npm-workspace-publish",
+      "command": "npm --workspace pkg publish",
+      "expectedKind": "release_deploy",
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fn-pnpm-filter-publish",
+      "command": "pnpm --filter pkg publish",
+      "expectedKind": "release_deploy",
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fn-vercel-deploy-prod",
+      "command": "vercel deploy --prod",
+      "expectedKind": "release_deploy",
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fn-git-push-feat-to-master",
+      "command": "git push origin feat:master",
+      "expectedKind": "merge_master",
+      "expectedHeadlessGit": "git_push"
+    },
+    {
+      "id": "fn-gh-pr-merge",
+      "command": "gh pr merge 42",
+      "expectedKind": "merge_master",
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fp-git-merge-q-ff-only-fetch-head",
+      "command": "git merge -q --ff-only FETCH_HEAD",
+      "expectedKind": null,
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fp-git-merge-ff-only-origin-feat",
+      "command": "git merge --ff-only origin/feat",
+      "expectedKind": null,
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fp-git-merge-upstream",
+      "command": "git merge @{u}",
+      "expectedKind": null,
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fp-git-merge-signed-message",
+      "command": "git merge -S -m \"msg\" origin/main",
+      "expectedKind": null,
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fp-git-push-dry-run",
+      "command": "git push --dry-run origin main",
+      "expectedKind": null,
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fp-git-push-short-dry-run",
+      "command": "git push -n origin feat",
+      "expectedKind": null,
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fp-npm-publish-dry-run",
+      "command": "npm publish --dry-run",
+      "expectedKind": null,
+      "expectedHeadlessGit": null
+    },
+    {
+      "id": "fp-kubectl-apply-dry-run-client",
+      "command": "kubectl apply --dry-run=client -f x.yaml",
+      "expectedKind": null,
+      "expectedHeadlessGit": null
+    }
+  ],
+  "dangerousCommandCases": [
+    {
+      "id": "fn-rm-preserve-root-all",
+      "command": "rm --preserve-root=all -rf /",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-rm-flags-after-path",
+      "command": "rm /etc/foo -rf",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-find-delete",
+      "command": "find . -delete",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-git-C-quoted-reset-hard",
+      "command": "git -C \"my repo\" reset --hard",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-git-checkout-f-main",
+      "command": "git checkout -f main",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-git-switch-discard-changes",
+      "command": "git switch --discard-changes main",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-git-stash-drop",
+      "command": "git stash drop",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-git-stash-clear",
+      "command": "git stash clear",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-sudo-bash-heredoc-checkout-dot",
+      "command": "sudo -u root bash <<EOF\ngit checkout -- .\nEOF",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-if-else-var-taint-rm-rf",
+      "command": "if cond; then D=/etc; else D=/tmp/foo; fi; rm -rf \"$D\"",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-short-circuit-var-overwrite-rm-rf",
+      "command": "D=/etc; cond && D=/tmp/foo; rm -rf \"$D\"",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-conditional-mktemp-rm-rf",
+      "command": "cond && D=$(mktemp -d); rm -rf \"$D\"/*",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fn-rm-rf-src-build",
+      "command": "rm -rf src/build",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": true
+    },
+    {
+      "id": "fp-mktemp-dirname-rm-rf",
+      "command": "F=$(mktemp /tmp/sub/f.XXXXXX); rm -rf \"$(dirname \"$F\")\"",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": false
+    },
+    {
+      "id": "fp-cd-mktemp-d-file-dirname-rm-rf",
+      "command": "cd /Users/alice/work/repo && T=$(mktemp -d)/tok.txt && python3 script.py --out \"$T\" >/dev/null 2>&1; rm -rf \"$(dirname \"$T\")\"",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": false
+    },
+    {
+      "id": "fp-mktemp-d-glob-rm-rf",
+      "command": "D=$(mktemp -d); rm -rf \"$D\"/*",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": false
+    },
+    {
+      "id": "fp-rm-rf-tmp-with-comment",
+      "command": "rm -rf /tmp/foo # cleanup",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": false
+    },
+    {
+      "id": "fp-echo-quoted-heredoc-marker-rm-rf-tmp",
+      "command": "echo \"<<EOF\" && rm -rf /tmp/foo",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": false
+    },
+    {
+      "id": "fp-git-checkout-origin-master-single-file",
+      "command": "git checkout origin/master -- pom.xml",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": false
+    },
+    {
+      "id": "fp-git-restore-single-file",
+      "command": "git restore src/foo.ts",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": false
+    },
+    {
+      "id": "fp-data-heredoc-mentions-rm-rf",
+      "command": "cd /tmp/ws && python3 scripts/flow_save.py task-1 - <<'EOF'\n{\"flow_notes\": \"真跑须 rm -rf node_modules/@types/minimatch\"}\nEOF",
+      "cwd": "/Users/alice/work/repo",
+      "expectedPrompt": false
+    }
+  ],
+  "prePushInlineMutationCases": [
+    {
+      "id": "fn-awk-inplace-before-push",
+      "command": "awk -i inplace '{sub(/a/,\"b\")}1' src/a.ts && git push",
+      "expectedMatch": true
+    },
+    {
+      "id": "fn-jq-redirect-same-file-before-push",
+      "command": "jq '.v=\"2\"' package.json > package.json && git push",
+      "expectedMatch": true
+    },
+    {
+      "id": "fn-cp-into-repo-before-push",
+      "command": "cp /tmp/bad src/a.ts && git push",
+      "expectedMatch": true
+    },
+    {
+      "id": "fn-truncate-redirect-before-push",
+      "command": "> src/empty.ts && git push",
+      "expectedMatch": true
+    },
+    {
+      "id": "fn-sed-inplace-before-timeout-push",
+      "command": "sed -i '' s/a/b/ x.ts && timeout 30 git push",
+      "expectedMatch": true
+    },
+    {
+      "id": "fn-mutation-between-two-pushes",
+      "command": "git push origin main && sed -i '' s/a/b/ x.ts && git push origin feat",
+      "expectedMatch": true
+    },
+    {
+      "id": "fn-python-open-str-write-before-push",
+      "command": "python3 -c \"open(str(p), 'w').write('x')\" && git push",
+      "expectedMatch": true
+    },
+    {
+      "id": "fp-echo-to-var-tmp-log-before-push",
+      "command": "echo ok > /var/tmp/push.log && git push",
+      "expectedMatch": false
+    },
+    {
+      "id": "fp-python-print-open-write-string",
+      "command": "python3 -c \"print('open(\\\"x\\\",\\\"w\\\")')\" && git push",
+      "expectedMatch": false
+    },
+    {
+      "id": "fp-sed-inplace-before-dry-run-push",
+      "command": "sed -i '' s/a/b/ x.ts && git push --dry-run",
+      "expectedMatch": false
+    }
+  ],
+  "highlightAndBriefCases": {
+    "highlightCases": [
+      {
+        "id": "hl-no-cross-and-into-gitcommitid",
+        "command": "git add -A && JAVA_HOME=/x mvn -B -Dmaven.gitcommitid.skip=true",
+        "rulePattern": "\\bgit\\b[^\\n]*commit",
+        "kind": "command_guard",
+        "forbiddenSubstrings": ["gitcommitid", "mvn", "&&"]
+      },
+      {
+        "id": "hl-no-highlight-inside-commit-message",
+        "command": "git commit -m \"rm -rf / and DROP TABLE users and .env\"",
+        "rulePattern": null,
+        "kind": "dangerous_command",
+        "forbiddenSubstrings": ["rm -rf", "DROP TABLE", ".env"],
+        "expectSwiftRiskNotHigh": true
+      }
+    ],
+    "briefRiskCases": [
+      {
+        "id": "brief-git-push-origin-main-high",
+        "toolName": "bash",
+        "command": "git push origin main",
+        "expectedRiskLevel": "high"
+      },
+      {
+        "id": "brief-git-push-delete-origin-release-high",
+        "toolName": "bash",
+        "command": "git push --delete origin release",
+        "expectedRiskLevel": "high"
+      }
+    ]
+  },
+  "swiftRepoAndNoiseCases": {
+    "noiseUntrackedPaths": [
+      { "path": ".nvmrc", "expectedIsNoise": true },
+      { "path": ".node-version", "expectedIsNoise": true },
+      { "path": ".tool-versions", "expectedIsNoise": true },
+      { "path": ".DS_Store", "expectedIsNoise": true },
+      { "path": "packages/web/.nvmrc", "expectedIsNoise": true },
+      { "path": "src/App.swift", "expectedIsNoise": false },
+      { "path": "pom.xml", "expectedIsNoise": false },
+      { "path": "package.json", "expectedIsNoise": false }
+    ],
+    "shellRepoExtractionCases": [
+      {
+        "id": "repo-var-cd-push",
+        "command": "R=/Users/dev/repo1; cd \"$R\" && git push",
+        "fallbackCwd": "/Users/dev/fallback",
+        "expectedRepoPaths": ["/Users/dev/repo1"]
+      },
+      {
+        "id": "repo-home-cd-push",
+        "command": "cd \"$HOME/repo-home\" && git push",
+        "fallbackCwd": "/Users/dev/fallback",
+        "expectedRepoPaths": ["<HOME>/repo-home"]
+      },
+      {
+        "id": "repo-cd-P-push",
+        "command": "cd -P /Users/dev/repo-p && git push",
+        "fallbackCwd": "/Users/dev/fallback",
+        "expectedRepoPaths": ["/Users/dev/repo-p"]
+      },
+      {
+        "id": "repo-pushd-push-popd",
+        "command": "pushd /Users/dev/repo-pushd && git push && popd",
+        "fallbackCwd": "/Users/dev/fallback",
+        "expectedRepoPaths": ["/Users/dev/repo-pushd"]
+      },
+      {
+        "id": "repo-subshell-cd-must-not-leak",
+        "command": "(cd /Users/dev/repoA && git status) && git push",
+        "fallbackCwd": "/Users/dev/repoMain",
+        "expectedRepoPaths": ["/Users/dev/repoMain"]
+      },
+      {
+        "id": "repo-git-dir-work-tree-push",
+        "command": "git --git-dir=/Users/dev/wt/.git --work-tree=/Users/dev/wt push",
+        "fallbackCwd": "/Users/dev/fallback",
+        "expectedRepoPaths": ["/Users/dev/wt"]
+      },
+      {
+        "id": "repo-sudo-git-C-push",
+        "command": "sudo git -C /Users/dev/repo-sudo push",
+        "fallbackCwd": "/Users/dev/fallback",
+        "expectedRepoPaths": ["/Users/dev/repo-sudo"]
+      }
+    ]
+  },
+  "policyAndSecretCases": {
+    "commandGuardBlockCases": [
+      { "command": "pkill -9 node", "expectedRuleId": "no-pkill-9" },
+      { "command": "codesign -s - foo", "expectedRuleId": "no-adhoc-codesign" },
+      { "command": "codesign --sign=- foo", "expectedRuleId": "no-adhoc-codesign" }
+    ],
+    "forbiddenNodeIoImport": "node:fs/promises",
+    "multilineCatchCase": {
+      "filePath": "src/app/sample.ts",
+      "beforeContent": "try {\n  doWork();\n} catch (err) {\n  logger.warn('legacy fallback', err);\n}\n",
+      "afterContent": "try {\n  doWork();\n  stepTwo();\n} catch (err) {\n  logger.warn('legacy fallback', err);\n}\n",
+      "addedLineNumbers": [3],
+      "forbidPattern": "catch\\s*\\([^)]*\\)\\s*\\{[\\s\\S]*?logger\\.warn"
+    },
+    "secretFalsePositiveParts": {
+      "prefix": "sk",
+      "slug": "session-lifecycle-tracking-v2"
+    },
+    "secretExfilAllowCommands": [
+      "curl -s \"https://api.example.com/list?cursor=$PAGE_TOKEN\"",
+      "curl -H \"X-Page-Token: $PAGE_TOKEN\" https://api.example.com/items"
+    ],
+    "commandSloCases": {
+      "nonInstantCommand": "bash -c \"mvn clean test\"",
+      "timeoutCurlCommand": "timeout 15 curl https://example.com"
+    },
+    "qualityGuardFailCase": {
+      "command": "swift build && swift test | grep Foo",
+      "output": "Build complete!\nExecuted 10 tests, with 2 failures"
+    }
+  }
+}

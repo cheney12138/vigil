@@ -76,7 +76,7 @@ const JAVA_KT_PUBLIC_CONTRACT_RE =
 
 // Rule 2: Test assertions & skip markers
 const ASSERTION_COUNT_RE =
-  /\b(?:expect|assert|assertEqual|assertTrue|assertFalse|XCTAssert\w*|XCTUnwrap|XCTFail)\s*[.(]|#expect\s*\(/gu;
+  /\b(?:expect|assert|assertEqual|assertEquals|assertNotEquals|assertTrue|assertFalse|assertNull|assertNotNull|assertThrows|assertThat|verify|XCTAssert\w*|XCTUnwrap|XCTFail)\s*\(|\b(?:assert|require)\.[A-Za-z_]\w*\s*\(|\bt\.(?:Errorf?|Fatalf?)\s*\(|#expect\s*\(|assert_(?:eq|ne)!\s*\(|assert!\s*\(/gu;
 const TEST_SKIP_RE =
   /\b(?:it|test|describe)\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\(|\bXCTSkip\s*\(|@pytest\.mark\.skip\b|\bt\.Skip\s*\(/u;
 
@@ -98,7 +98,8 @@ const CLOSING_BRACE_LINE_RE = /^\}\s*;?$/u;
 const EXAMPLE_OR_FIXTURE_PATH_RE =
   /(?:^|\/)(?:fixtures?|__fixtures__|mocks?|__mocks__|testdata|examples?|samples?|src\/test\/resources)\/|(?:\.example|\.sample|\.template)$/iu;
 const PLACEHOLDER_TOKEN_RE =
-  /test|example|dummy|placeholder|fake|sample|redacted|your_|xxxx|000000/iu;
+  /(?:^|[-_.\s/])(?:placeholder|dummy|redacted|replace[-_]?me|your[-_](?:api[-_]?)?(?:key|token|secret)|example(?:[-_](?:key|token|secret))?|test[-_](?:key|token|secret|placeholder)|fake[-_](?:key|token|secret)|sample[-_](?:key|token|secret)|x{4,}|0{6,})(?:$|[-_.\s/])|<[^>]+>/iu;
+const AWS_EXAMPLE_KEY_RE = /^AKIA[0-9A-Z]*EXAMPLE$/u;
 const ALL_SAME_CHAR_RE = /^(.)\1+$/u;
 
 interface SecretPatternSpec {
@@ -164,7 +165,7 @@ const INSTRUCTION_FILE_PATH_RE =
 const INSTRUCTION_BLOAT_MIN_NET_ADDED = 15;
 const NEW_FILE_DIFF_HEADER_RE = /^(?:new file mode |---\s+\/dev\/null|@@\s+-0,0(?:\s|\+))/mu;
 const PROMPT_REQUESTS_DOC_RE =
-  /(?:\b(?:doc|docs|documentation|markdown|mdx?|roadmap|prd|readme|changelog|notes?|summary|report|spec|rfc|adr|wiki|guide)\b|文档|总结|报告|说明|设计文档|笔记|手册|方案书?|纪要|周报|日报|复盘|分析|审计)/iu;
+  /(?:\b(?:README|CHANGELOG|markdown|\.mdx?)\b|(?:write|create|generate|add|update|draft)\s+(?:\w+\s+){0,2}(?:doc|docs|documentation|guide|report|spec|rfc|adr|wiki|prd|roadmap|notes?)\b|(?:写|生成|补充|更新|创建|输出|出|整理).{0,6}(?:文档|报告|说明|手册|笔记|纪要|周报|日报|方案书?|设计文档))/iu;
 const PROMPT_REQUESTS_INSTRUCTION_UPDATE_RE =
   /(?:\b(?:rules?|skills?|agents?(?:\.md)?|claude\.md|cursorrules|handbook|instructions?|guidelines?|conventions?|prompts?|policy|policies)\b|规则|规范|手册|技能|红线|约定|提示词|指令文档)/iu;
 
@@ -300,7 +301,12 @@ function isPureCommentLine(
   ) {
     return true;
   }
-  if (allowHashComment && trimmed.startsWith('#') && !/^#expect\s*\(/u.test(trimmed)) {
+  if (
+    allowHashComment &&
+    trimmed.startsWith('#') &&
+    !/^#expect\s*\(/u.test(trimmed) &&
+    !/^#!?\[/u.test(trimmed)
+  ) {
     return true;
   }
   return false;
@@ -614,7 +620,8 @@ function matchesPublicContractForExt(lineText: string, ext: string): boolean {
 }
 
 function countAssertionMatches(lineText: string): number {
-  const matches = lineText.match(ASSERTION_COUNT_RE);
+  const masked = stripQuotedStrings(lineText);
+  const matches = masked.match(ASSERTION_COUNT_RE);
   return matches === null ? 0 : matches.length;
 }
 
@@ -626,14 +633,15 @@ function isEmptyCatchInAddedLines(
     if (isPureCommentLine(entry.text, true)) {
       continue;
     }
+    const masked = stripQuotedStrings(entry.text);
     if (
-      SINGLE_LINE_EMPTY_CATCH_RE.test(entry.text) ||
-      PROMISE_SILENT_SWALLOW_RE.test(entry.text) ||
-      PYTHON_EXCEPT_PASS_RE.test(entry.text)
+      SINGLE_LINE_EMPTY_CATCH_RE.test(masked) ||
+      PROMISE_SILENT_SWALLOW_RE.test(masked) ||
+      PYTHON_EXCEPT_PASS_RE.test(masked)
     ) {
       return entry;
     }
-    if (MULTILINE_CATCH_OPEN_RE.test(entry.text)) {
+    if (MULTILINE_CATCH_OPEN_RE.test(masked)) {
       let prevLine = entry.line;
       for (let j = i + 1; j < addedLines.length; j += 1) {
         const nextEntry = addedLines[j]!;
@@ -656,6 +664,9 @@ function isEmptyCatchInAddedLines(
 }
 
 function isPlaceholderSecret(fullMatch: string, secretBody: string): boolean {
+  if (AWS_EXAMPLE_KEY_RE.test(fullMatch)) {
+    return true;
+  }
   if (PLACEHOLDER_TOKEN_RE.test(fullMatch)) {
     return true;
   }
@@ -1070,17 +1081,126 @@ function stripBlockCommentsStateful(
   return out;
 }
 
+function computeUncommentedLinesFromContent(
+  afterContent: string,
+  ext: string,
+): ReadonlyMap<number, string> {
+  const lines = afterContent.replace(/\r\n?/gu, '\n').split('\n');
+  const map = new Map<number, string>();
+  const isXmlLike =
+    ext === '.xml' ||
+    ext === '.plist' ||
+    ext === '.svg' ||
+    ext === '.html' ||
+    ext === '.vue' ||
+    ext === '.svelte';
+  const isPython = ext === '.py';
+  let inSlashBlock = false;
+  const xmlState = { inComment: false };
+  let pyTripleQuote: '"""' | "'''" | undefined;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    if (isXmlLike) {
+      map.set(i + 1, stripBlockCommentsStateful(rawLine, '<!--', '-->', xmlState));
+      continue;
+    }
+    if (isPython) {
+      let out = '';
+      let j = 0;
+      while (j < rawLine.length) {
+        if (pyTripleQuote !== undefined) {
+          const endIdx = rawLine.indexOf(pyTripleQuote, j);
+          if (endIdx < 0) {
+            break;
+          }
+          pyTripleQuote = undefined;
+          j = endIdx + 3;
+          continue;
+        }
+        const ch = rawLine[j]!;
+        if (ch === '#') {
+          break;
+        }
+        if (
+          (rawLine.startsWith('"""', j) || rawLine.startsWith("'''", j)) &&
+          out.trim().length === 0
+        ) {
+          pyTripleQuote = rawLine.slice(j, j + 3) as '"""' | "'''";
+          j += 3;
+          continue;
+        }
+        out += ch;
+        j += 1;
+      }
+      map.set(i + 1, out);
+      continue;
+    }
+
+    // Slash block-comment tracking skipping quoted strings outside comments
+    let out = '';
+    let quote: string | undefined;
+    let escaped = false;
+    let j = 0;
+    while (j < rawLine.length) {
+      if (inSlashBlock) {
+        const endIdx = rawLine.indexOf('*/', j);
+        if (endIdx < 0) {
+          break;
+        }
+        inSlashBlock = false;
+        j = endIdx + 2;
+        continue;
+      }
+      const ch = rawLine[j]!;
+      if (quote !== undefined) {
+        out += ch;
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === quote) {
+          quote = undefined;
+        }
+        j += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+        out += ch;
+        j += 1;
+        continue;
+      }
+      if (ch === '/' && rawLine[j + 1] === '/') {
+        break;
+      }
+      if (ch === '/' && rawLine[j + 1] === '*') {
+        inSlashBlock = true;
+        j += 2;
+        continue;
+      }
+      out += ch;
+      j += 1;
+    }
+    map.set(i + 1, out);
+  }
+  return map;
+}
+
 function scanConfigDowngradeInAddedLines(
   normPath: string,
   ext: string,
   addedLines: readonly ParsedDiffLine[],
+  uncommentedByLine?: ReadonlyMap<number, string>,
 ): SilentRiskFinding | undefined {
   const baseLower = basenameOf(normPath).toLowerCase();
 
   if (ext === '.svg') {
     const commentState = { inComment: false };
     for (const entry of addedLines) {
-      const uncommented = stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
+      const uncommented =
+        uncommentedByLine?.get(entry.line) ??
+        stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
       if (uncommented.trim().length === 0) continue;
       if (SVG_SCRIPT_RISK_RE.test(uncommented)) {
         return {
@@ -1098,8 +1218,9 @@ function scanConfigDowngradeInAddedLines(
 
   if (TSCONFIG_BASENAME_RE.test(baseLower)) {
     for (const entry of addedLines) {
-      if (isPureCommentLine(entry.text, false)) continue;
-      if (TSCONFIG_STRICT_FALSE_RE.test(entry.text)) {
+      const effective = uncommentedByLine?.get(entry.line) ?? entry.text;
+      if (isPureCommentLine(effective, false)) continue;
+      if (TSCONFIG_STRICT_FALSE_RE.test(effective)) {
         return {
           code: 'config_syntax_or_downgrade',
           severity: 'high',
@@ -1116,7 +1237,9 @@ function scanConfigDowngradeInAddedLines(
   if (baseLower === 'pom.xml') {
     const commentState = { inComment: false };
     for (const entry of addedLines) {
-      const uncommented = stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
+      const uncommented =
+        uncommentedByLine?.get(entry.line) ??
+        stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
       if (uncommented.trim().length === 0) continue;
       if (POM_SKIP_TESTS_RE.test(uncommented)) {
         return {
@@ -1152,7 +1275,9 @@ function scanConfigDowngradeInAddedLines(
   if (MYBATIS_MAPPER_BASENAME_RE.test(baseLower)) {
     const commentState = { inComment: false };
     for (const entry of addedLines) {
-      const uncommented = stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
+      const uncommented =
+        uncommentedByLine?.get(entry.line) ??
+        stripBlockCommentsStateful(entry.text, '<!--', '-->', commentState);
       if (uncommented.trim().length === 0) continue;
       if (MYBATIS_INTERPOLATION_RE.test(uncommented)) {
         return {
@@ -1171,7 +1296,9 @@ function scanConfigDowngradeInAddedLines(
   if (ext === '.sql') {
     const commentState = { inComment: false };
     for (const entry of addedLines) {
-      const uncommented = stripBlockCommentsStateful(entry.text, '/*', '*/', commentState);
+      const uncommented =
+        uncommentedByLine?.get(entry.line) ??
+        stripBlockCommentsStateful(entry.text, '/*', '*/', commentState);
       const trimmed = uncommented.trim();
       if (trimmed.length === 0 || trimmed.startsWith('--') || isPureCommentLine(uncommented, true)) {
         continue;
@@ -1254,6 +1381,7 @@ function scanDiffBasedRulesForFile(
   normPath: string,
   cls: FileClassification,
   parsedLines: readonly ParsedDiffLine[],
+  uncommentedByLine?: ReadonlyMap<number, string>,
 ): SilentRiskFinding[] {
   const findings: SilentRiskFinding[] = [];
   const isTest = isTestFilePath(normPath);
@@ -1262,6 +1390,13 @@ function scanDiffBasedRulesForFile(
 
   const removedLines = parsedLines.filter((entry) => entry.kind === 'removed');
   const addedLines = parsedLines.filter((entry) => entry.kind === 'added');
+  const effectiveAddedLines =
+    uncommentedByLine === undefined
+      ? addedLines
+      : addedLines.map((entry) => ({
+          ...entry,
+          text: uncommentedByLine.get(entry.line) ?? entry.text,
+        }));
 
   // Rule 1: public_contract_change (non-test code files only, removed lines paired against added lines)
   if (!isTest && isCode) {
@@ -1379,20 +1514,20 @@ function scanDiffBasedRulesForFile(
         detail: '新增类型或 Lint 检查抑制指令',
         snippet,
       });
-    } else {
-      const emptyCatchEntry = isEmptyCatchInAddedLines(addedLines);
-      if (emptyCatchEntry !== undefined) {
-        const snippet = clipSnippet(emptyCatchEntry.text);
-        findings.push({
-          code: 'error_or_check_suppressed',
-          severity: 'high',
-          filePath: normPath,
-          line: emptyCatchEntry.line,
-          label: '静默吞异常',
-          detail: '新增空 catch 或静默吞错逻辑',
-          snippet,
-        });
-      }
+    }
+    const emptyCatchEntry = isEmptyCatchInAddedLines(effectiveAddedLines);
+    if (emptyCatchEntry !== undefined) {
+      const rawLine = addedLines.find((e) => e.line === emptyCatchEntry.line)?.text ?? emptyCatchEntry.text;
+      const snippet = clipSnippet(rawLine);
+      findings.push({
+        code: 'error_or_check_suppressed',
+        severity: 'high',
+        filePath: normPath,
+        line: emptyCatchEntry.line,
+        label: '静默吞异常',
+        detail: '新增空 catch 或静默吞错逻辑',
+        snippet,
+      });
     }
   } else if (isTest && isCode && TS_JS_EXTS.has(ext)) {
     for (const entry of addedLines) {
@@ -1435,29 +1570,33 @@ function scanDiffBasedRulesForFile(
         detail: '新增疑似硬编码 API 密钥或私钥凭证',
         snippet: secretHit.snippet,
       });
-    } else {
-      for (const entry of addedLines) {
-        if (isCommentLineForSecretScan(entry.text, normPath, ext)) {
-          continue;
-        }
-        if (matchesTlsBypassForExt(entry.text, ext)) {
-          findings.push({
-            code: 'hardcoded_secret_or_bypass',
-            severity: 'high',
-            filePath: normPath,
-            line: entry.line,
-            label: '弱化安全校验',
-            detail: '新增关闭 TLS/证书校验的绕过配置',
-            snippet: clipSnippet(entry.text),
-          });
-          break;
-        }
+    }
+    for (const entry of addedLines) {
+      if (isCommentLineForSecretScan(entry.text, normPath, ext)) {
+        continue;
+      }
+      if (matchesTlsBypassForExt(entry.text, ext)) {
+        findings.push({
+          code: 'hardcoded_secret_or_bypass',
+          severity: 'high',
+          filePath: normPath,
+          line: entry.line,
+          label: '弱化安全校验',
+          detail: '新增关闭 TLS/证书校验的绕过配置',
+          snippet: clipSnippet(entry.text),
+        });
+        break;
       }
     }
   }
 
   // Rule 9 (diff-based): destructive config downgrade & SVG script injection
-  const downgradeFinding = scanConfigDowngradeInAddedLines(normPath, ext, addedLines);
+  const downgradeFinding = scanConfigDowngradeInAddedLines(
+    normPath,
+    ext,
+    addedLines,
+    uncommentedByLine,
+  );
   if (downgradeFinding !== undefined) {
     findings.push(downgradeFinding);
   }
@@ -1656,7 +1795,16 @@ export function scanWaveSilentRisks(input: {
     if (unifiedDiff !== undefined && unifiedDiff.length > 0) {
       parsedLines = parseUnifiedDiffChanges(unifiedDiff);
       if (parsedLines.length > 0) {
-        const diffFindings = scanDiffBasedRulesForFile(normPath, cls, parsedLines);
+        const uncommentedByLine =
+          afterContent !== undefined && afterContent.length > 0
+            ? computeUncommentedLinesFromContent(afterContent, ext)
+            : undefined;
+        const diffFindings = scanDiffBasedRulesForFile(
+          normPath,
+          cls,
+          parsedLines,
+          uncommentedByLine,
+        );
         for (const item of diffFindings) {
           // When M10.1 AST analyzer already audited this test file (either emitting precise findings
           // or confirming no tampering), suppress only the coarse regex assertion-count fallback
@@ -1792,7 +1940,11 @@ export function scanWaveSilentRisks(input: {
   const deduped: SilentRiskFinding[] = [];
   for (const finding of rawFindings) {
     const isTestTamper = finding.code === 'test_assertion_weakened';
-    const key = isTestTamper
+    const allowDistinctLabel =
+      isTestTamper ||
+      finding.code === 'error_or_check_suppressed' ||
+      finding.code === 'hardcoded_secret_or_bypass';
+    const key = allowDistinctLabel
       ? `${finding.filePath}\0${finding.code}\0${finding.label}`
       : `${finding.filePath}\0${finding.code}`;
     if (seenKeys.has(key)) {

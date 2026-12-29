@@ -2,12 +2,17 @@ import AppKit
 import Foundation
 import ImageIO
 
-/// 外部任务评论图片附件元数据。
+/// 外部任务评论与纠偏附件元数据（支持图片与任意本地文件引用）。
 public struct CommentImageAttachment: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let filePath: String
     public let fileName: String
     public let isManagedTempFile: Bool
+
+    public var isImage: Bool {
+        CommentImageAttachmentStore.isImagePath(filePath)
+            || CommentImageAttachmentStore.isImagePath(fileName)
+    }
 
     public init(
         id: UUID = UUID(),
@@ -22,13 +27,23 @@ public struct CommentImageAttachment: Identifiable, Equatable, Sendable {
     }
 }
 
-/// 评论区剪贴板贴图 / 本地选图暂存与生命周期管理工具。
+/// 评论区剪贴板贴图 / 本地文件引用暂存与生命周期管理工具。
 public enum CommentImageAttachmentStore {
     public static let maxAttachments = 8
     public static let maxFileSizeBytes = 20 * 1024 * 1024
     public static let supportedExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp",
     ]
+
+    public static func isImageExtension(_ ext: String) -> Bool {
+        let normalized = ext.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        return !normalized.isEmpty && supportedExtensions.contains(normalized)
+    }
+
+    public static func isImagePath(_ filePath: String) -> Bool {
+        let ext = (filePath as NSString).pathExtension
+        return isImageExtension(ext)
+    }
 
     /// 托管临时附件目录：`~/.agentpulse/comment-attachments/`
     public static var defaultStagingDirectory: URL {
@@ -143,6 +158,42 @@ public enum CommentImageAttachmentStore {
         return copyImageFileToStaging(url, stagingDir: resolvedDir, prefix: "paste")
     }
 
+    /// 将用户选择的本地附件统一标准化：
+    /// - 有效图片文件：沿用托管目录拷贝（`isManagedTempFile: true`）；
+    /// - 其他常规本地文件：直接引用真实磁盘路径（`isManagedTempFile: false`），绝不误删用户原文件；
+    /// - 目录、空文件、不可读文件或超过 20 MB 的文件返回 `nil`。
+    public static func stageLocalAttachmentFile(
+        _ url: URL,
+        stagingDir: URL? = nil
+    ) -> CommentImageAttachment? {
+        let resolvedDir = stagingDir ?? defaultStagingDirectory
+        if isValidLocalImageFile(url) {
+            return copyImageFileToStaging(url, stagingDir: resolvedDir, prefix: "paste")
+        }
+
+        guard url.isFileURL else { return nil }
+        let standardizedURL = url.standardizedFileURL
+        let resolvedURL = standardizedURL.resolvingSymlinksInPath()
+        let resolvedPath = resolvedURL.path
+        guard FileManager.default.isReadableFile(atPath: resolvedPath),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: resolvedPath),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let fileSize = (attrs[.size] as? NSNumber)?.intValue,
+              fileSize > 0,
+              fileSize <= maxFileSizeBytes else {
+            return nil
+        }
+
+        let displayName = standardizedURL.lastPathComponent.isEmpty
+            ? resolvedURL.lastPathComponent
+            : standardizedURL.lastPathComponent
+        return CommentImageAttachment(
+            filePath: resolvedPath,
+            fileName: displayName,
+            isManagedTempFile: false
+        )
+    }
+
     /// 仅删除 `isManagedTempFile == true` 且位于托管目录内的临时文件，绝不误删外部原始文件。
     public static func removeManagedTempFile(
         _ attachment: CommentImageAttachment,
@@ -174,6 +225,7 @@ public enum CommentImageAttachmentStore {
 
     /// 生成轻量缩略图，避免在 SwiftUI 视图刷新时重复全量解码大图。
     public static func loadThumbnail(at filePath: String, maxPixelSize: Int = 64) -> NSImage? {
+        guard isImagePath(filePath) else { return nil }
         let url = URL(fileURLWithPath: filePath)
         if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
             let options: [CFString: Any] = [

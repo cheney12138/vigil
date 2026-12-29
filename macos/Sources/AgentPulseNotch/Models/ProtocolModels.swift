@@ -7777,10 +7777,18 @@ public struct ApprovalAuditRecord: Codable, Sendable, Identifiable, Equatable {
     public let matchedPattern: String?
     public let ruleId: String?
     public let reason: String?
+    public let requestId: String?
+    public let sessionId: String?
+    public let policyRuleLabel: String?
+    public let policyRuleSource: String?
+    public let diffFileCount: Int?
+    public let hasPrePushWarning: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id, ts, agentType, projectName, cwd, toolName, command
         case headline, riskLevel, outcome, matchedPattern, ruleId, reason
+        case requestId, sessionId, policyRuleLabel, policyRuleSource
+        case diffFileCount, hasPrePushWarning
     }
 
     public init(
@@ -7796,7 +7804,13 @@ public struct ApprovalAuditRecord: Codable, Sendable, Identifiable, Equatable {
         outcome: ApprovalAuditOutcome,
         matchedPattern: String? = nil,
         ruleId: String? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        requestId: String? = nil,
+        sessionId: String? = nil,
+        policyRuleLabel: String? = nil,
+        policyRuleSource: String? = nil,
+        diffFileCount: Int? = nil,
+        hasPrePushWarning: Bool? = nil
     ) {
         self.id = id
         self.ts = ts
@@ -7811,6 +7825,12 @@ public struct ApprovalAuditRecord: Codable, Sendable, Identifiable, Equatable {
         self.matchedPattern = matchedPattern
         self.ruleId = ruleId
         self.reason = reason
+        self.requestId = requestId
+        self.sessionId = sessionId
+        self.policyRuleLabel = policyRuleLabel
+        self.policyRuleSource = policyRuleSource
+        self.diffFileCount = diffFileCount
+        self.hasPrePushWarning = hasPrePushWarning
     }
 
     public init(from decoder: Decoder) throws {
@@ -7828,6 +7848,12 @@ public struct ApprovalAuditRecord: Codable, Sendable, Identifiable, Equatable {
         matchedPattern = container.tolerant(String.self, forKey: .matchedPattern)
         ruleId = container.tolerant(String.self, forKey: .ruleId)
         reason = container.tolerant(String.self, forKey: .reason)
+        requestId = container.tolerant(String.self, forKey: .requestId)
+        sessionId = container.tolerant(String.self, forKey: .sessionId)
+        policyRuleLabel = container.tolerant(String.self, forKey: .policyRuleLabel)
+        policyRuleSource = container.tolerant(String.self, forKey: .policyRuleSource)
+        diffFileCount = container.tolerant(Int.self, forKey: .diffFileCount)
+        hasPrePushWarning = container.tolerant(Bool.self, forKey: .hasPrePushWarning)
     }
 }
 
@@ -8497,6 +8523,30 @@ public enum InteractionPolicyRuleOriginScope: String, Codable, Sendable, Equatab
     case repo
 }
 
+/// 后端计算的命令高亮区间（相对于 `InteractionRequest.command` 的 UTF-16 偏移）。
+public struct CommandHighlightSpan: Codable, Sendable, Hashable {
+    public let start: Int
+    public let end: Int
+
+    public init(start: Int, end: Int) {
+        self.start = start
+        self.end = end
+    }
+}
+
+/// 后端计算的推送前内联改写检测结果。
+public struct PrePushInlineMutationInfo: Codable, Sendable, Hashable {
+    public let matched: Bool
+    public let kind: String
+    public let summary: String
+
+    public init(matched: Bool, kind: String, summary: String) {
+        self.matched = matched
+        self.kind = kind
+        self.summary = summary
+    }
+}
+
 /// 一条待用户处理的交互请求（权限确认 / 问答）。
 public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
     public var id: String { requestId }
@@ -8526,6 +8576,9 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
     public let policyRuleOriginScope: InteractionPolicyRuleOriginScope?
     public let previousFailureLabel: String?
     public let previousFailureReason: String?
+    public let matchedCommandSpans: [CommandHighlightSpan]?
+    public let prePushInlineMutation: PrePushInlineMutationInfo?
+    public let policyRuleSources: [String]?
 
     private enum CodingKeys: String, CodingKey {
         case requestId, kind, agentType, sessionId, cwd, projectName, toolName
@@ -8533,6 +8586,7 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         case origin, transport, presentationMode, policyRuleLabel
         case policyRuleSource, policyRuleOriginScope
         case previousFailureLabel, previousFailureReason
+        case matchedCommandSpans, prePushInlineMutation, policyRuleSources
     }
 
     public init(
@@ -8557,7 +8611,10 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         policyRuleSource: InteractionPolicyRuleSource? = nil,
         policyRuleOriginScope: InteractionPolicyRuleOriginScope? = nil,
         previousFailureLabel: String? = nil,
-        previousFailureReason: String? = nil
+        previousFailureReason: String? = nil,
+        matchedCommandSpans: [CommandHighlightSpan]? = nil,
+        prePushInlineMutation: PrePushInlineMutationInfo? = nil,
+        policyRuleSources: [String]? = nil
     ) {
         self.requestId = requestId
         self.kind = kind
@@ -8581,6 +8638,9 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         self.policyRuleOriginScope = policyRuleOriginScope
         self.previousFailureLabel = previousFailureLabel
         self.previousFailureReason = previousFailureReason
+        self.matchedCommandSpans = matchedCommandSpans
+        self.prePushInlineMutation = prePushInlineMutation
+        self.policyRuleSources = policyRuleSources
     }
 
     public init(from decoder: Decoder) throws {
@@ -8607,6 +8667,9 @@ public struct InteractionRequest: Codable, Sendable, Identifiable, Equatable {
         policyRuleOriginScope = container.tolerant(InteractionPolicyRuleOriginScope.self, forKey: .policyRuleOriginScope)
         previousFailureLabel = container.tolerant(String.self, forKey: .previousFailureLabel)
         previousFailureReason = container.tolerant(String.self, forKey: .previousFailureReason)
+        matchedCommandSpans = container.tolerant([CommandHighlightSpan].self, forKey: .matchedCommandSpans)
+        prePushInlineMutation = container.tolerant(PrePushInlineMutationInfo.self, forKey: .prePushInlineMutation)
+        policyRuleSources = container.tolerant([String].self, forKey: .policyRuleSources)
     }
 
     public struct ResolvedApprovalPipeline: Sendable, Equatable {
@@ -8760,9 +8823,12 @@ public struct InteractionResponse: Codable, Sendable, Equatable {
     public let answers: [InteractionAnswer]?
     public let persistDenyRule: Bool?
     public let denyRulePattern: String?
+    public let diffFileCount: Int?
+    public let hasPrePushWarning: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case requestId, action, reason, answers, persistDenyRule, denyRulePattern
+        case diffFileCount, hasPrePushWarning
     }
 
     public init(
@@ -8771,7 +8837,9 @@ public struct InteractionResponse: Codable, Sendable, Equatable {
         reason: String? = nil,
         answers: [InteractionAnswer]? = nil,
         persistDenyRule: Bool? = nil,
-        denyRulePattern: String? = nil
+        denyRulePattern: String? = nil,
+        diffFileCount: Int? = nil,
+        hasPrePushWarning: Bool? = nil
     ) {
         self.requestId = requestId
         self.action = action
@@ -8779,6 +8847,8 @@ public struct InteractionResponse: Codable, Sendable, Equatable {
         self.answers = answers
         self.persistDenyRule = persistDenyRule
         self.denyRulePattern = denyRulePattern
+        self.diffFileCount = diffFileCount
+        self.hasPrePushWarning = hasPrePushWarning
     }
 
     public init(from decoder: Decoder) throws {
@@ -8789,6 +8859,8 @@ public struct InteractionResponse: Codable, Sendable, Equatable {
         answers = container.tolerant([InteractionAnswer].self, forKey: .answers)
         persistDenyRule = container.tolerant(Bool.self, forKey: .persistDenyRule)
         denyRulePattern = container.tolerant(String.self, forKey: .denyRulePattern)
+        diffFileCount = container.tolerant(Int.self, forKey: .diffFileCount)
+        hasPrePushWarning = container.tolerant(Bool.self, forKey: .hasPrePushWarning)
     }
 }
 

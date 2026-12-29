@@ -39,8 +39,10 @@ import type { AgentPulsePolicy } from '@agentpulse/policy';
 import {
   consumeHeadlessSteeringSync,
   isAgyIslandQuestionReplyEnabledSync,
+  isHeadlessRuntimeProcess,
   normalizeSessionId,
 } from '../adapters/headless-steering/fs-steering-store.js';
+import { analyzeApprovalRequest } from '../domain/index.js';
 import { defaultSocketPath } from '../adapters/ipc/index.js';
 import { buildPrivateProjectHandbookHintSync } from '../adapters/managed-artifacts/fs-handbook-store.js';
 import { computeVigilProjectSlug } from '../adapters/managed-artifacts/paths.js';
@@ -100,10 +102,37 @@ const WINDOWS_PIPE_PREFIX = '\\\\.\\pipe\\';
 
 /** 走「问答通道」的工具名（兼容不同大小写/风格）。 */
 const QUESTION_TOOL_NAMES = new Set([ASK_QUESTION_TOOL, 'askQuestion', 'ask-question']);
-/** 走「命令确认通道」的工具名。 */
-const COMMAND_TOOL_NAMES = new Set([RUN_COMMAND_TOOL, 'runCommand', 'run-command', 'run_terminal_cmd']);
+/** 走「命令确认通道」的工具名（统一小写比较）。 */
+const COMMAND_TOOL_NAMES = new Set([
+  RUN_COMMAND_TOOL,
+  'runcommand',
+  'run-command',
+  'run_terminal_cmd',
+  'bash',
+  'shell',
+  'sh',
+  'zsh',
+  'exec_command',
+  'shell_command',
+  'run_shell_command',
+  'execute_command',
+  'terminal',
+]);
+function isAgyCommandTool(name: string): boolean {
+  return COMMAND_TOOL_NAMES.has(name.trim().toLowerCase());
+}
 /** 从工具名集合直接派生的 PreToolUse matcher，覆盖全部别名避免漏拦截。 */
-export const HOOK_MATCHER = [...QUESTION_TOOL_NAMES, ...COMMAND_TOOL_NAMES].join('|');
+export const HOOK_MATCHER = [
+  ...QUESTION_TOOL_NAMES,
+  RUN_COMMAND_TOOL,
+  'runCommand',
+  'run-command',
+  'run_terminal_cmd',
+  'Bash',
+  'bash',
+  'Shell',
+  'shell',
+].join('|');
 /** Antigravity PreToolUse 文件修改 codeRules 硬拦截 matcher。 */
 export const AGY_CODE_RULE_PRE_TOOL_MATCHER =
   'edit_file|write_file|replace_file_content|write_to_file|multi_replace_file_content|mcp_agy-fast_fast_apply_edits';
@@ -895,6 +924,8 @@ export interface AgyHookDeps {
   readonly homeDir?: string;
   readonly vigilRoot?: string;
   readonly steeringDir?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly isHeadless?: boolean;
 }
 
 interface ParsedToolCall {
@@ -1327,7 +1358,15 @@ function buildRequest(
     readonly presentationMode?: InteractionRequest['presentationMode'];
     readonly policyRuleLabel?: string;
     readonly policyRuleSource?: InteractionPolicyRuleSource;
+    readonly policyRuleSources?: readonly string[];
     readonly policyRuleOriginScope?: InteractionPolicyRuleOriginScope;
+    readonly matchedCommandSpans?: readonly { readonly start: number; readonly end: number }[];
+    readonly prePushInlineMutation?: {
+      readonly matched: boolean;
+      readonly kind: string;
+      readonly summary: string;
+    };
+    readonly brief?: InteractionRequest['brief'];
     readonly requiresSafetyCheckpoint?: boolean;
   },
 ): InteractionRequest {
@@ -1345,9 +1384,17 @@ function buildRequest(
     ...(extra.presentationMode === undefined ? {} : { presentationMode: extra.presentationMode }),
     ...(extra.policyRuleLabel === undefined ? {} : { policyRuleLabel: extra.policyRuleLabel }),
     ...(extra.policyRuleSource === undefined ? {} : { policyRuleSource: extra.policyRuleSource }),
+    ...(extra.policyRuleSources === undefined ? {} : { policyRuleSources: extra.policyRuleSources }),
     ...(extra.policyRuleOriginScope === undefined
       ? {}
       : { policyRuleOriginScope: extra.policyRuleOriginScope }),
+    ...(extra.matchedCommandSpans === undefined
+      ? {}
+      : { matchedCommandSpans: extra.matchedCommandSpans }),
+    ...(extra.prePushInlineMutation === undefined
+      ? {}
+      : { prePushInlineMutation: extra.prePushInlineMutation }),
+    ...(extra.brief === undefined ? {} : { brief: extra.brief }),
     ...(extra.requiresSafetyCheckpoint === true ? { requiresSafetyCheckpoint: true } : {}),
     agentType: AGY_AGENT_TYPE,
     sessionId,
@@ -1426,15 +1473,46 @@ async function handleDangerousCommand(
   requiresSafetyCheckpoint = false,
   policyRuleSource?: InteractionPolicyRuleSource,
   policyRuleOriginScope?: InteractionPolicyRuleOriginScope,
+  extraMeta?: {
+    readonly policyRuleSources?: readonly string[];
+    readonly matchedCommandSpans?: readonly { readonly start: number; readonly end: number }[];
+    readonly prePushInlineMutation?: {
+      readonly matched: boolean;
+      readonly kind: string;
+      readonly summary: string;
+    };
+    readonly targetPaths?: readonly string[];
+  },
 ): Promise<AgyHookDecision> {
   const request = resolveRequestor(deps);
+  const cwd = resolveCwd(payload, parsed, deps);
+  const brief =
+    extraMeta?.targetPaths !== undefined && extraMeta.targetPaths.length > 0
+      ? analyzeApprovalRequest({
+          toolName: parsed.name,
+          command,
+          reason,
+          cwd,
+          targetPaths: extraMeta.targetPaths,
+        })
+      : undefined;
   const built = buildRequest(payload, deps, parsed, 'permission', PERMISSION_TIMEOUT_MS, {
     origin: 'vigil_policy_hook',
     transport: 'protocol_hook',
     presentationMode: 'policy_gate',
     policyRuleLabel,
     ...(policyRuleSource === undefined ? {} : { policyRuleSource }),
+    ...(extraMeta?.policyRuleSources === undefined
+      ? {}
+      : { policyRuleSources: extraMeta.policyRuleSources }),
     ...(policyRuleOriginScope === undefined ? {} : { policyRuleOriginScope }),
+    ...(extraMeta?.matchedCommandSpans === undefined
+      ? {}
+      : { matchedCommandSpans: extraMeta.matchedCommandSpans }),
+    ...(extraMeta?.prePushInlineMutation === undefined
+      ? {}
+      : { prePushInlineMutation: extraMeta.prePushInlineMutation }),
+    ...(brief === undefined ? {} : { brief }),
     command,
     reason,
     ...(requiresSafetyCheckpoint ? { requiresSafetyCheckpoint: true } : {}),
@@ -1520,7 +1598,7 @@ export async function handleAgyPreToolUse(
   if (name.length === 0) return { decision: 'ask' };
 
   const isQuestion = QUESTION_TOOL_NAMES.has(name);
-  const isCommand = COMMAND_TOOL_NAMES.has(name);
+  const isCommand = isAgyCommandTool(name);
   const isFileMutation = isFileMutationToolName(name);
   const commandCwd = isFileMutation
     ? (resolveFileHintCwd(payload, parsed.args, deps) ?? resolveCwd(payload, parsed, deps))
@@ -1578,9 +1656,14 @@ export async function handleAgyPreToolUse(
   }
 
   const nowMs = (deps.now ?? (() => Date.now()))();
+  const resolvedIsHeadless =
+    deps.isHeadless ?? isHeadlessRuntimeProcess(commandCwd, deps.env ?? process.env);
   const effectiveToolInput = isFileMutation
     ? normalizeAgyMutationArgsForGuard(parsed.args)
     : parsed.args;
+  const extractedTargetPaths = isFileMutation
+    ? extractTargetFilePathsFromArgs(parsed.args)
+    : [];
   const pipelineResult = runUnifiedPreToolPipeline(
     {
       agent: AGY_AGENT_TYPE,
@@ -1613,13 +1696,14 @@ export async function handleAgyPreToolUse(
       ...(deps.runtimeGuardrailHintsEnabled === undefined
         ? {}
         : { runtimeGuardrailHintsEnabled: deps.runtimeGuardrailHintsEnabled }),
-      isHeadless: false,
+      ...(deps.env === undefined ? {} : { env: deps.env }),
+      isHeadless: resolvedIsHeadless,
     },
     {
       fileHintsMode: 'skip',
       deferCodeRuleWarnAudit: true,
       deferSkillBypassAudit: true,
-      checkHeadlessGit: false,
+      checkHeadlessGit: resolvedIsHeadless,
       checkDangerousCommand: true,
       evaluateEfficiency: isCommand,
     },
@@ -1685,6 +1769,7 @@ export async function handleAgyPreToolUse(
   const bypassSandboxRequested = isBypassSandboxRequested(parsed.args);
   const projectKey = pipelineResult.context.projectKey;
   let commandGateAllowed = false;
+  let sawFallbackNative = false;
   let sentSafetyCheckpointBeacon = false;
 
   const emitSafetyCheckpointBeaconIfNeeded = async (ruleLabel?: string): Promise<void> => {
@@ -1830,6 +1915,18 @@ export async function handleAgyPreToolUse(
         itemRequiresSafetyCheckpoint,
         item.kind,
         item.kind === 'command_guard' ? item.matchedRule?.originScope : undefined,
+        {
+          ...('policyRuleSources' in item && item.policyRuleSources !== undefined
+            ? { policyRuleSources: item.policyRuleSources }
+            : {}),
+          ...('matchedCommandSpans' in item && item.matchedCommandSpans !== undefined
+            ? { matchedCommandSpans: item.matchedCommandSpans }
+            : {}),
+          ...('prePushInlineMutation' in item && item.prePushInlineMutation !== undefined
+            ? { prePushInlineMutation: item.prePushInlineMutation }
+            : {}),
+          ...(extractedTargetPaths.length > 0 ? { targetPaths: extractedTargetPaths } : {}),
+        },
       );
       if (result.decision === 'allow') {
         commandGateAllowed = true;
@@ -1897,7 +1994,9 @@ export async function handleAgyPreToolUse(
           deps.policyDbPath,
         );
       }
+      sawFallbackNative = true;
     } catch {
+      sawFallbackNative = true;
       if (shouldAuditRule) {
         recordHookDecision(deps, {
           action: 'confirm',
@@ -1927,7 +2026,7 @@ export async function handleAgyPreToolUse(
     await emitSafetyCheckpointBeaconIfNeeded('sandbox_escape');
   }
 
-  return commandGateAllowed ? { decision: 'allow' } : { decision: 'ask' };
+  return commandGateAllowed && !sawFallbackNative ? { decision: 'allow' } : { decision: 'ask' };
 }
 
 // ============================================================================
@@ -1953,7 +2052,7 @@ export function handleAgyPostToolUse(
     }
 
     const sessionId = resolveSessionId(payload, deps);
-    const isCommand = COMMAND_TOOL_NAMES.has(toolName);
+    const isCommand = isAgyCommandTool(toolName);
     const cwd =
       resolveFileHintCwd(payload, parsed.args, deps) ??
       (isCommand ? resolveCwd(payload, parsed, deps) : '');

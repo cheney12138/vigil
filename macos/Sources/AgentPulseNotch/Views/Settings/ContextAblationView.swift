@@ -1078,7 +1078,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "查看/修改规则",
-                            help: "跳转至「安全拦截 → 执行前拦截」查看或修改该已有规则"
+                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 命令拦截」查看或修改该已有规则"
                         ) {
                             navigation?.openPersistedPolicyRule(firstRule.id)
                         }
@@ -1118,15 +1118,15 @@ struct ContextAblationView: View {
 
                         candidateSubtleLinkButton(
                             title: "查看已有规则",
-                            help: "前往「安全拦截」查看或编辑已覆盖部分的拦截规则"
+                            help: "前往「安全与防浪费拦截 → 自定义规则」查看或编辑已覆盖部分的拦截规则"
                         ) {
                             navigation?.openPersistedPolicyRule(firstRule.id)
                         }
                     }
                 } else {
                     candidatePrimaryLinkButton(
-                        title: "添加至安全拦截",
-                        help: "跳转至「安全拦截 → 执行前拦截」并预填规则，保存后可在面板随时查看、修改或关闭"
+                        title: "添加命令拦截",
+                        help: "跳转至「安全与防浪费拦截 → 自定义规则 → 命令拦截」并预填规则，保存后可在面板随时查看、修改或关闭"
                     ) {
                         let draft = Self.buildPolicyRuleDraft(
                             for: candidate,
@@ -1142,7 +1142,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "查看/修改红线",
-                            help: "跳转至「安全拦截 → 代码红线」查看或修改该已有规则"
+                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 代码禁写规则」查看或修改该已有规则"
                         ) {
                             navigation?.openPersistedCodeRule(firstRule.id)
                         }
@@ -1166,7 +1166,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "添加代码红线",
-                            help: "跳转至「安全拦截 → 代码红线」并预填规则，保存后可在面板随时查看、修改或关闭"
+                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 代码禁写规则」并预填规则，保存后可在面板随时查看、修改或关闭"
                         ) {
                             let draft = Self.buildCodeRuleDraft(for: candidate, item: item)
                             navigation?.openCodeRuleDraft(draft)
@@ -1190,7 +1190,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "查看/修改契约",
-                            help: "跳转至「安全拦截 → 提交前必检」查看或修改该已有契约"
+                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 提交前检查」查看或修改该已有契约"
                         ) {
                             navigation?.openPersistedDeliveryContract(firstContract.id)
                         }
@@ -1230,7 +1230,7 @@ struct ContextAblationView: View {
 
                         candidateSubtleLinkButton(
                             title: "查看已有检查",
-                            help: "前往「安全拦截」查看或编辑已覆盖部分的提交前检查"
+                            help: "前往「安全与防浪费拦截 → 自定义规则」查看或编辑已覆盖部分的提交前检查"
                         ) {
                             navigation?.openPersistedDeliveryContract(firstContract.id)
                         }
@@ -1239,7 +1239,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "添加提交前检查",
-                            help: "跳转至「安全拦截 → 提交前检查」并预填检查项，保存后可在面板随时查看、修改或关闭"
+                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 提交前检查」并预填检查项，保存后可在面板随时查看、修改或关闭"
                         ) {
                             let draft = Self.buildDeliveryContractDraft(
                                 for: candidate,
@@ -2034,7 +2034,7 @@ struct ContextAblationView: View {
                 CommandGuardTarget(
                     label: "git push --force",
                     sampleCommands: ["git push --force origin main", "git push -f"],
-                    pattern: #"\bgit\s+push\b.*(?:--force|-f\b)"#,
+                    pattern: #"\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+push\b[^\n;&|]*(?:--force\b|--force-with-lease\b|-f\b)"#,
                     action: "deny"
                 )
             )

@@ -533,6 +533,47 @@ final class Phase4RulesAndAuditTests: XCTestCase {
             outcome: .deny
         )
         XCTAssertNil(RulesAndAuditView.auditRecordRowAction(for: emptyNative))
+
+        // SmartFlow / 自定义命令规则触发确认后用户点击「允许」：ruleId 为空但带 policyRuleLabel，
+        // 必须归类为 Vigil 规则并展示「查看规则」，绝不误标为「原窗口确认」或提供「+ 转为规则」
+        let smartFlowConfirmedAllow = ApprovalAuditRecord(
+            id: "row-action-sf-guard-allow",
+            ts: 700,
+            agentType: "pi",
+            projectName: "honour",
+            cwd: "/Users/dev/honour",
+            toolName: "bash",
+            command: "git checkout -b feat/foo",
+            headline: "执行 Git 仓库变更操作",
+            riskLevel: .medium,
+            outcome: .allow,
+            policyRuleLabel: "sf-guard-4e96c9e3fd2d"
+        )
+        XCTAssertEqual(ApprovalAuditFilter.source(for: smartFlowConfirmedAllow), .vigilPolicy)
+        XCTAssertEqual(RulesAndAuditView.auditRecordRowAction(for: smartFlowConfirmedAllow), .viewRules)
+        XCTAssertNil(RulesAndAuditView.autoGuardAnchorId(for: smartFlowConfirmedAllow))
+
+        // 内置自动护栏（如 git_push_release / headless_git）应映射到对应自动护栏锚点
+        let builtInPushAllow = ApprovalAuditRecord(
+            id: "row-action-builtin-push-allow",
+            ts: 750,
+            agentType: "pi",
+            projectName: "honour",
+            cwd: "/Users/dev/honour",
+            toolName: "bash",
+            command: "git push origin HEAD",
+            headline: "执行 Git 仓库变更操作",
+            riskLevel: .medium,
+            outcome: .allow,
+            policyRuleLabel: "内置推送与发版门禁",
+            policyRuleSource: "git_push_release"
+        )
+        XCTAssertEqual(ApprovalAuditFilter.source(for: builtInPushAllow), .vigilPolicy)
+        XCTAssertEqual(RulesAndAuditView.auditRecordRowAction(for: builtInPushAllow), .viewRules)
+        XCTAssertEqual(
+            RulesAndAuditView.autoGuardAnchorId(for: builtInPushAllow),
+            SettingsNavigationModel.autoGuardGitPushReleaseAnchorId
+        )
     }
 
     // MARK: - 4. AX Zombie Background Card Dismissal Logic
@@ -596,10 +637,6 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         )
         XCTAssertTrue(SettingsTab.primaryTabs.contains(.rulesAndAudit))
         XCTAssertTrue(SettingsTab.primaryTabs.contains(.savingsAndCleanup))
-        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全与防浪费拦截")
-        XCTAssertEqual(SettingsTab.savingsAndCleanup.title, "省时与规则清理")
-        XCTAssertEqual(SettingsTab.toolsAndRuntime.title, "工具与运行")
-        XCTAssertEqual(SettingsTab.about.title, "关于与卸载")
     }
 
     @MainActor

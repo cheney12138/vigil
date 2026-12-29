@@ -1,4 +1,17 @@
 import type { ActionCategory } from './types.js';
+import {
+  type ShellToken,
+  extractShellRedirections,
+  isEphemeralTempPath,
+  parseGitCommandTokens,
+  parseGitPushDetails,
+  shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  stripSafeShellHeredocs,
+  tokenizeShellSegment,
+  unwrapCommandPrefix,
+} from './shell-command-utils.js';
 
 /**
  * Deterministic action classification (Layer 1 helper).
@@ -243,9 +256,6 @@ const CATEGORY_PRIORITY: Readonly<Record<ActionCategory, number>> = {
   other: 0,
 };
 
-const SHELL_WRAPPERS =
-  /^(?:sudo|env|nohup|command|builtin|exec|nice|xcrun|stdbuf|arch|chrt|unbuffer|mise|direnv\s+exec)\b\s*/i;
-
 const VERIFY_PATTERNS: readonly RegExp[] = [
   /^(?:npm|pnpm|yarn|bun)\s+(?:run\s+|run-script\s+)?(?:test|tests|build|typecheck|type-check|tsc|lint|check|verify|validate|ci|e2e|unit|coverage|audit:code|fmt:check|format:check)\b/,
   /^(?:npx|pnpx|bunx|yarn\s+dlx|pnpm\s+dlx)\b.*\b(?:tsc|vitest|jest|eslint|prettier|mocha|ava|playwright|cypress|biome|oxlint|stylelint|tsup|rollup|webpack|vite\s+build|mrn-verify)\b/,
@@ -325,97 +335,153 @@ const INSPECT_LOOSE_PATTERNS: readonly RegExp[] = [
   /^(?:git)\s+\S+\s+--(?:stat|name-only|name-status|porcelain|oneline)\b/,
 ];
 
-/** Split a shell command on `&&`, `||`, `;`, `|`, `&` and newlines, respecting quotes. */
+/** Split a shell command into individual pipe/statement segments, respecting quotes, comments, and data heredocs. */
 function splitCommandSegments(command: string): string[] {
+  const withoutSafeHeredocs = stripSafeShellHeredocs(command);
+  const statements = splitShellStatements(withoutSafeHeredocs);
   const segments: string[] = [];
-  let buffer = '';
-  let quote: '"' | "'" | '`' | null = null;
-  let escaped = false;
-
-  const flush = (): void => {
-    const trimmed = buffer.trim();
-    if (trimmed.length > 0) {
-      segments.push(trimmed);
-    }
-    buffer = '';
-  };
-
-  for (let index = 0; index < command.length; index += 1) {
-    const char = command[index]!;
-    if (escaped) {
-      buffer += char;
-      escaped = false;
-      continue;
-    }
-    if (char === '\\' && quote !== "'") {
-      buffer += char;
-      escaped = true;
-      continue;
-    }
-    if (quote !== null) {
-      buffer += char;
-      if (char === quote) {
-        quote = null;
+  for (const stmt of statements) {
+    for (const pipeSeg of splitShellPipeSegments(stmt)) {
+      const trimmed = pipeSeg.trim();
+      if (trimmed.length > 0) {
+        segments.push(trimmed);
       }
-      continue;
     }
-    if (char === '"' || char === "'" || char === '`') {
-      quote = char;
-      buffer += char;
-      continue;
-    }
-    if (char === '\n' || char === ';') {
-      flush();
-      continue;
-    }
-    if (char === '&') {
-      const next = command[index + 1];
-      flush();
-      if (next === '&') {
-        index += 1;
-      }
-      continue;
-    }
-    if (char === '|') {
-      const next = command[index + 1];
-      flush();
-      if (next === '|') {
-        index += 1;
-      }
-      continue;
-    }
-    buffer += char;
   }
-  flush();
   return segments;
 }
 
-/** Strip single/double quoted strings so arrows or `>` inside expressions don't trigger redirect detection. */
-function stripQuotedLiterals(segment: string): string {
-  return segment
-    .replace(/'[^']*'/g, "''")
-    .replace(/"(?:\\.|[^"\\])*"/g, '""');
+const EXTRA_ACTION_WRAPPERS: ReadonlySet<string> = new Set([
+  'xcrun',
+  'arch',
+  'unbuffer',
+  'mise',
+  'direnv',
+]);
+
+function stripExtraWrappers(tokens: readonly ShellToken[]): readonly ShellToken[] {
+  let stream = tokens;
+  for (let guard = 0; guard < 8 && stream.length > 0; guard += 1) {
+    const base = shellCommandBasename(stream[0]!.text).toLowerCase();
+    if (!EXTRA_ACTION_WRAPPERS.has(base)) {
+      break;
+    }
+    if (base === 'direnv' && stream[1]?.text === 'exec') {
+      stream = stream.slice(2);
+      continue;
+    }
+    if (base === 'arch') {
+      let idx = 1;
+      while (idx < stream.length && stream[idx]!.text.startsWith('-')) {
+        idx += 1;
+      }
+      stream = stream.slice(idx);
+      continue;
+    }
+    stream = stream.slice(1);
+  }
+  return stream;
 }
 
-/** Detect `> file` / `>> file` writes that target real files (ignoring `/dev/null`, `/tmp/`, fd dup, `->`, `=>`, `>=`). */
-function hasFileRedirect(segment: string): boolean {
-  const unquoted = stripQuotedLiterals(segment);
-  const redirect = /(?:^|[^\d&\-=])>>?\s*([^\s;&|)`=]+)/g;
-  let match = redirect.exec(unquoted);
-  while (match !== null) {
-    const target = (match[1] ?? '').toLowerCase();
-    if (
-      target.length > 0 &&
-      target !== '/dev/null' &&
-      !target.startsWith('&') &&
-      !target.startsWith('/tmp/') &&
-      !target.startsWith('/private/tmp/')
-    ) {
-      return true;
+const PYTHON_MUTATE_RE =
+  /\bopen\s*\([^)]*(?:,\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]|mode\s*=\s*['"][^'"]*[wax+])|\.(?:write|writelines|write_text|write_bytes|unlink|mkdir|rmdir)\s*\(|\b(?:shutil|os\.(?:remove|unlink|rename|replace|makedirs|mkdir|rmdir))\b/i;
+
+function classifyGitTokens(tokens: readonly ShellToken[]): ActionCategory | undefined {
+  const git = parseGitCommandTokens(tokens);
+  if (git.hadHelpOrVersionBeforeSubcmd) {
+    return 'inspect';
+  }
+  const sub = git.subcommand.toLowerCase();
+  if (!sub) {
+    return 'inspect';
+  }
+  const argTexts = git.subArgs.map((t) => t.text);
+  const hasDoubleDash = argTexts.indexOf('--');
+  const flagSlice = hasDoubleDash >= 0 ? argTexts.slice(0, hasDoubleDash) : argTexts;
+
+  if (sub === 'push') {
+    const pushDetails = parseGitPushDetails(git.subArgs);
+    return pushDetails.isDryRun ? 'inspect' : 'mutate';
+  }
+  if (sub === 'add') {
+    const isDryRun = flagSlice.some(
+      (a) => a === '--dry-run' || (a.startsWith('-') && !a.startsWith('--') && a.includes('n')),
+    );
+    return isDryRun ? 'inspect' : 'mutate';
+  }
+  if (sub === 'clean') {
+    const isDryRun = flagSlice.some(
+      (a) => a === '--dry-run' || (a.startsWith('-') && !a.startsWith('--') && a.includes('n')),
+    );
+    return isDryRun ? 'inspect' : 'mutate';
+  }
+  if (sub === 'apply') {
+    if (flagSlice.some((a) => a === '--check' || a === '--stat' || a === '--numstat' || a === '--summary')) {
+      return 'inspect';
     }
-    match = redirect.exec(unquoted);
+    return 'mutate';
+  }
+  if (sub === 'stash' || sub === 'notes') {
+    const firstPositional = argTexts.find((a) => !a.startsWith('-'))?.toLowerCase();
+    if (firstPositional === 'list' || firstPositional === 'show') {
+      return 'inspect';
+    }
+    return 'mutate';
+  }
+
+  const normalized = ['git', sub, ...argTexts].join(' ').toLowerCase();
+  if (matchesAny(normalized, MUTATE_PATTERNS)) {
+    return 'mutate';
+  }
+  if (matchesAny(normalized, INSPECT_PATTERNS) || matchesAny(normalized, INSPECT_LOOSE_PATTERNS)) {
+    return 'inspect';
+  }
+  return undefined;
+}
+
+function isReadOnlyArchiveOrRsync(bin: string, argTexts: readonly string[]): boolean {
+  const dashDash = argTexts.indexOf('--');
+  const flags = dashDash >= 0 ? argTexts.slice(0, dashDash) : argTexts;
+  if (bin === 'tar') {
+    const hasList = flags.some(
+      (a) => a === '--list' || (a.startsWith('-') && !a.startsWith('--') && a.includes('t')),
+    );
+    const hasWrite = flags.some(
+      (a) =>
+        a === '--extract' ||
+        a === '--get' ||
+        a === '--create' ||
+        a === '--append' ||
+        a === '--update' ||
+        (a.startsWith('-') && !a.startsWith('--') && /[xcru]/.test(a)),
+    );
+    return hasList && !hasWrite;
+  }
+  if (bin === 'unzip') {
+    return flags.some(
+      (a) =>
+        a === '-l' ||
+        a === '-t' ||
+        a === '-Z' ||
+        a === '--list' ||
+        (a.startsWith('-') && !a.startsWith('--') && /[ltZ]/.test(a)),
+    );
+  }
+  if (bin === 'rsync') {
+    return flags.some(
+      (a) => a === '--dry-run' || (a.startsWith('-') && !a.startsWith('--') && a.includes('n')),
+    );
   }
   return false;
+}
+
+function isReadOnlyPythonInline(argTexts: readonly string[]): boolean {
+  const cIdx = argTexts.findIndex((a) => a === '-c');
+  if (cIdx < 0 || cIdx + 1 >= argTexts.length) {
+    return false;
+  }
+  const code = argTexts.slice(cIdx + 1).join(' ');
+  return !PYTHON_MUTATE_RE.test(code);
 }
 
 function matchesAny(value: string, patterns: readonly RegExp[]): boolean {
@@ -427,38 +493,70 @@ function matchesAny(value: string, patterns: readonly RegExp[]): boolean {
   return false;
 }
 
-/** Strip wrappers / env assignments / prompt noise from one command segment. */
-function stripSegmentPrefix(raw: string): { text: string; timed: boolean } {
-  let text = raw.trim();
-  let timed = false;
-  for (let guard = 0; guard < 16; guard += 1) {
-    const before = text;
-    text = text.replace(/^[({!\s]+/, '').trim();
-    text = text.replace(/^[$#>]\s+/, '').trim();
-    if (/^(?:\/usr\/bin\/)?time(?:\s+-[a-zA-Z]+)*\s+/i.test(text)) {
-      timed = true;
-      text = text.replace(/^(?:\/usr\/bin\/)?time(?:\s+-[a-zA-Z]+)*\s+/i, '').trim();
-    }
-    text = text.replace(SHELL_WRAPPERS, '').trim();
-    text = text.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)+/, '').trim();
-    if (text === before) {
-      break;
-    }
-  }
-  return { text, timed };
-}
-
 function classifySegment(rawSegment: string): ActionCategory {
-  const { text, timed } = stripSegmentPrefix(rawSegment);
-  if (text.length === 0) {
+  let segment = rawSegment.trim();
+  segment = segment.replace(/^[({!\s]+/, '').trim();
+  segment = segment.replace(/^[$#>]\s+/, '').trim();
+  if (segment.length === 0) {
     return 'other';
   }
-  const lowered = text.toLowerCase();
 
-  if (matchesAny(lowered, VERIFY_PATTERNS)) {
+  const rawTokens = tokenizeShellSegment(segment);
+  if (rawTokens.length === 0) {
+    return 'other';
+  }
+  const redir = extractShellRedirections(rawTokens);
+  const hasFileRedirect = redir.writeTargets.some((target) => !isEphemeralTempPath(target));
+
+  let unwrapped = unwrapCommandPrefix(redir.cleanTokens);
+  let timed = unwrapped.wrapperBins.includes('time');
+  let innerTokens = stripExtraWrappers(unwrapped.innerTokens);
+  if (innerTokens !== unwrapped.innerTokens) {
+    unwrapped = unwrapCommandPrefix(innerTokens);
+    timed = timed || unwrapped.wrapperBins.includes('time');
+    innerTokens = unwrapped.innerTokens;
+  }
+
+  if (innerTokens.length === 0) {
+    if (hasFileRedirect) {
+      return 'mutate';
+    }
+    return timed ? 'probe' : 'other';
+  }
+
+  const bin = shellCommandBasename(innerTokens[0]!.text).toLowerCase();
+  const argTexts = innerTokens.slice(1).map((t) => t.text);
+  const normalized = [bin, ...argTexts].join(' ');
+  const lowered = normalized.toLowerCase();
+  const rawLowered = [innerTokens[0]!.text, ...argTexts].join(' ').toLowerCase();
+
+  // Preserve verify priority (including `bash Tools/regress.sh`, `./scripts/regress`, `npm test`, etc.)
+  if (matchesAny(lowered, VERIFY_PATTERNS) || matchesAny(rawLowered, VERIFY_PATTERNS)) {
     return 'verify';
   }
-  if (matchesAny(lowered, MUTATE_PATTERNS) || hasFileRedirect(text)) {
+
+  // Handle git with global flags (`-C`, `-c`, `--git-dir`, etc.) and dry-run/read subcommands
+  if (bin === 'git') {
+    const gitCat = classifyGitTokens(innerTokens);
+    if (hasFileRedirect) {
+      return 'mutate';
+    }
+    if (gitCat !== undefined) {
+      return gitCat;
+    }
+  }
+
+  // Read-only archive listing & rsync dry-run must not be classified as mutate
+  if (isReadOnlyArchiveOrRsync(bin, argTexts)) {
+    return hasFileRedirect ? 'mutate' : 'inspect';
+  }
+
+  // Read-only inline python (`python3 -c "print(open('a').read())"`) must not be classified as mutate
+  if ((bin === 'python' || bin === 'python3') && isReadOnlyPythonInline(argTexts)) {
+    return hasFileRedirect ? 'mutate' : 'probe';
+  }
+
+  if (matchesAny(lowered, MUTATE_PATTERNS) || hasFileRedirect) {
     return 'mutate';
   }
   if (timed || matchesAny(lowered, PROBE_PATTERNS)) {

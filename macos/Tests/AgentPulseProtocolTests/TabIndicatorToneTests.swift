@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import XCTest
 
@@ -441,5 +442,128 @@ final class TabIndicatorToneTests: XCTestCase {
             ),
             PulsePalette.amber
         )
+    }
+
+    @MainActor
+    func testSubIssueTabVisualStyleDistinguishesSelectedHoverAndIdleAndRendersOffscreen() throws {
+        let selected = ExternalTaskRequirementStrip.tabVisualStyle(isSelected: true, isHovered: false)
+        let selectedHovered = ExternalTaskRequirementStrip.tabVisualStyle(isSelected: true, isHovered: true)
+        let hovered = ExternalTaskRequirementStrip.tabVisualStyle(isSelected: false, isHovered: true)
+        let idle = ExternalTaskRequirementStrip.tabVisualStyle(isSelected: false, isHovered: false)
+
+        // 选中态：与顶栏 HeaderTabChip / StageSpotlightCanvas 1:1 对齐——纯平哑光无边框胶囊 + 纯白加粗文字
+        XCTAssertEqual(selected, selectedHovered)
+        XCTAssertEqual(selected.idColor, PulsePalette.primaryText)
+        XCTAssertEqual(selected.titleColor, PulsePalette.primaryText)
+        XCTAssertEqual(selected.separatorColor, PulsePalette.secondaryText)
+        XCTAssertEqual(selected.fillColor, PulsePalette.matteTabActive)
+        XCTAssertEqual(selected.borderColor, Color.clear)
+        XCTAssertTrue(selected.titleUsesStrongWeight)
+        XCTAssertTrue(selected.usesSelectedContainer)
+
+        // 未选中悬停态：与顶栏 HeaderTabChip 悬停态 1:1 一致（white 0.05 无描边 + #CFD4DE）
+        XCTAssertEqual(hovered.idColor, Color(agentPulseHex: 0xCFD4DE))
+        XCTAssertEqual(hovered.titleColor, Color(agentPulseHex: 0xCFD4DE))
+        XCTAssertEqual(hovered.separatorColor, PulsePalette.tertiaryText)
+        XCTAssertEqual(hovered.fillColor, Color.white.opacity(0.05))
+        XCTAssertEqual(hovered.borderColor, Color.clear)
+        XCTAssertFalse(hovered.titleUsesStrongWeight)
+        XCTAssertFalse(hovered.usesSelectedContainer)
+
+        // 未选中静息态：编号与标题统一退后到 metaText，透明底无描边
+        XCTAssertEqual(idle.idColor, PulsePalette.metaText)
+        XCTAssertEqual(idle.titleColor, PulsePalette.metaText)
+        XCTAssertEqual(idle.separatorColor, PulsePalette.tertiaryText)
+        XCTAssertEqual(idle.fillColor, Color.clear)
+        XCTAssertEqual(idle.borderColor, Color.clear)
+        XCTAssertFalse(idle.titleUsesStrongWeight)
+        XCTAssertFalse(idle.usesSelectedContainer)
+
+        // 三态对比度硬断言：选中 vs 未选中必须全部可区分（且三态均无亮边描边）
+        XCTAssertNotEqual(selected.titleColor, idle.titleColor)
+        XCTAssertNotEqual(selected.idColor, idle.idColor)
+        XCTAssertNotEqual(selected.fillColor, idle.fillColor)
+        XCTAssertNotEqual(selected.titleUsesStrongWeight, idle.titleUsesStrongWeight)
+        XCTAssertNotEqual(hovered.titleColor, idle.titleColor)
+        XCTAssertNotEqual(hovered.titleColor, selected.titleColor)
+        XCTAssertNotEqual(hovered.fillColor, selected.fillColor)
+
+        // 离屏渲染：同时包含运行中未选中子单与选中子单
+        let nodeA = ExternalTaskNode(
+            id: "issue-2150",
+            identifier: "TRA-2150",
+            title: "后端接口开发",
+            status: "in_progress",
+            depth: 1
+        )
+        let nodeB = ExternalTaskNode(
+            id: "issue-2151",
+            identifier: "TRA-2151",
+            title: "前端页面联调",
+            status: "in_progress",
+            depth: 1
+        )
+        let wavesJson = """
+        [
+          {
+            "id": "w-2150",
+            "agentType": "codex",
+            "projectName": "agentBuild",
+            "label": "后端",
+            "status": "running",
+            "health": "healthy",
+            "isPrimary": true,
+            "stepsCount": 3,
+            "startedAt": 1710000000000,
+            "lastEventAt": 1710000005000,
+            "activeToolCount": 1,
+            "multicaIssue": { "issueId": "issue-2150", "identifier": "TRA-2150" }
+          },
+          {
+            "id": "w-2151",
+            "agentType": "codex",
+            "projectName": "agentBuild",
+            "label": "前端",
+            "status": "running",
+            "health": "healthy",
+            "isPrimary": false,
+            "stepsCount": 2,
+            "startedAt": 1710000001000,
+            "lastEventAt": 1710000006000,
+            "activeToolCount": 1,
+            "multicaIssue": { "issueId": "issue-2151", "identifier": "TRA-2151" }
+          }
+        ]
+        """
+        let waves = try JSONDecoder().decode([WorkWave].self, from: Data(wavesJson.utf8))
+        let req = ExternalTaskContext(
+            issueId: "issue-2150",
+            identifier: "TRA-2150",
+            title: "后端接口开发",
+            rootIssueId: "issue-2100",
+            rootIdentifier: "TRA-2100",
+            rootTitle: "聚合需求",
+            rootIssueUrl: "https://multica.example/issues/issue-2100",
+            issueTree: [nodeA, nodeB]
+        )
+        let view = ExternalTaskRequirementStrip(
+            req: req,
+            waves: waves,
+            visibleTree: [nodeA, nodeB],
+            displayedWave: waves.first,
+            selectedIssueId: .constant("issue-2150"),
+            onOpenURL: { _ in }
+        )
+        .frame(width: 580, height: 32)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 580, height: 32)
+        host.layoutSubtreeIfNeeded()
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        XCTAssertGreaterThanOrEqual(rep.pixelsWide, 580)
+        XCTAssertGreaterThanOrEqual(rep.pixelsHigh, 32)
     }
 }

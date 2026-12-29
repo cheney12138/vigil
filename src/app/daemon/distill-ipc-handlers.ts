@@ -166,7 +166,7 @@ export function createDistillIpcHandlers(ctx: DistillIpcHandlersContext): Distil
   ): Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }> => {
     const reviewer = ctx.getActiveAssetReviewer();
     if (reviewer === undefined) {
-      const error = '当前未配置可用 AI 模型，请前往设置「模型接入」完成配置后重试';
+      const error = '当前未配置可用 AI 模型，请前往设置「工具与运行 → 外部模型」完成配置后重试';
       ctx.broadcastIpc({
         type: 'asset_ai_review_result',
         candidateId,

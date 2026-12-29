@@ -105,6 +105,7 @@ export {
 } from './silent-risk-scanner.js';
 export type { ParsedDiffLine } from './silent-risk-scanner.js';
 export * from './headless-control.js';
+export * from './pre-push-guard.js';
 export * from './efficiency-guard.js';
 export * from './immune-trace.js';
 export * from './immune-shadow-evaluator.js';

@@ -1994,7 +1994,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
       `  缓存与留痕  ${stateDir}`,
       `  黑匣子日志  ${defaultTraceLogDir()}`,
       `  命令 SLO    已加载 ${commandBaselines.size} 类历史 P95 基线 + 4 层卡死归因与活体探针`,
-      `  知识回流    SmartFlow 按需增量同步（打开耗能透视/工坊点刷新时触发）`,
+      `  知识回流    SmartFlow 按需增量同步（打开「省时与规则清理 → 消耗分析」点刷新时触发）`,
       `  终端看板    npm run replay -- watch${options.socketPath === undefined ? '' : ` --socket ${socketPath}`}`,
       '  （Ctrl+C 优雅退出并清理 socket）',
       '',

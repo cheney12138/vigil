@@ -2,6 +2,7 @@
 // Pure 0-Token Policy Rule Drafter (Failure-to-Guardrail Flywheel)
 //
 // Zero Node I/O, zero clocks, zero randomness, zero LLM calls.
+// Zero external/workspace package imports (strict domain purity).
 // ALWAYS defaults rule scope to `private_project` (current project, never global).
 // ============================================================================
 
@@ -88,8 +89,6 @@ const OVERLY_BROAD_PATTERNS: ReadonlySet<string> = new Set([
   '[^\\s]+',
 ]);
 
-const NESTED_QUANTIFIER_RE =
-  /\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\d*\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,\d*\})/u;
 const LEADING_CD_CHAIN_RE = /^\s*cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*(?:&&|;)\s*/u;
 const LEADING_ENV_ASSIGN_RE = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)+/u;
 const LEADING_WRAPPER_RE = /^(?:sudo|env)\s+/u;
@@ -228,6 +227,356 @@ export function escapeRegexLiteral(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
+const MAX_DRAFT_GROUP_DEPTH = 8;
+const MAX_DRAFT_QUANTIFIER_BOUND = 1000;
+const MAX_DRAFT_BOUNDED_DISJOINT_REPEAT = 16;
+const DRAFT_UNSUPPORTED_INLINE_FLAG_RE = /^\?[imsx-]+(?::|\))/u;
+
+interface DraftQuantifierResult {
+  readonly matched: boolean;
+  readonly repeating: boolean;
+  readonly minZero: boolean;
+  readonly nextPos: number;
+  readonly max?: number;
+  readonly invalid?: boolean;
+}
+
+interface DraftRegexGroupFrame {
+  hasQuantifier: boolean;
+  hasAlternation: boolean;
+  hasBackref: boolean;
+  altStart: number;
+  alternatives: string[];
+  canMatchEmpty: boolean;
+  currentAltEmpty: boolean;
+  prevAltEmpty: boolean;
+}
+
+function parseDraftQuantifierAt(pattern: string, pos: number): DraftQuantifierResult {
+  if (pos >= pattern.length) {
+    return { matched: false, repeating: false, minZero: false, nextPos: pos };
+  }
+  const ch = pattern[pos]!;
+  if (ch === '+' || ch === '*') {
+    const nextPos = pattern[pos + 1] === '?' ? pos + 2 : pos + 1;
+    return { matched: true, repeating: true, minZero: ch === '*', nextPos };
+  }
+  if (ch === '?') {
+    const nextPos = pattern[pos + 1] === '?' ? pos + 2 : pos + 1;
+    return { matched: true, repeating: false, minZero: true, nextPos };
+  }
+  if (ch === '{') {
+    const braceMatch = /^\{(\d+)(?:,(\d*))?\}/u.exec(pattern.slice(pos));
+    if (braceMatch === null) {
+      return { matched: false, repeating: false, minZero: false, nextPos: pos };
+    }
+    const min = Number(braceMatch[1]);
+    const hasComma = braceMatch[2] !== undefined;
+    const maxRaw = braceMatch[2];
+    const max =
+      !hasComma ? min : maxRaw === undefined || maxRaw.length === 0 ? undefined : Number(maxRaw);
+    if (
+      !Number.isFinite(min) ||
+      min > MAX_DRAFT_QUANTIFIER_BOUND ||
+      (max !== undefined && (!Number.isFinite(max) || max < min || max > MAX_DRAFT_QUANTIFIER_BOUND))
+    ) {
+      return {
+        matched: true,
+        repeating: true,
+        minZero: false,
+        nextPos: pos + braceMatch[0].length,
+        invalid: true,
+      };
+    }
+    let nextPos = pos + braceMatch[0].length;
+    if (pattern[nextPos] === '?') nextPos += 1;
+    const repeating = max === undefined ? true : max >= 2;
+    return {
+      matched: true,
+      repeating,
+      minZero: min === 0,
+      nextPos,
+      ...(max === undefined ? {} : { max }),
+    };
+  }
+  return { matched: false, repeating: false, minZero: false, nextPos: pos };
+}
+
+function extractDraftLiteralAtom(alt: string): string | undefined {
+  let out = '';
+  let i = 0;
+  while (i < alt.length) {
+    const ch = alt[i]!;
+    if (ch === '\\') {
+      const next = alt[i + 1];
+      if (next === undefined || 'dDsSwWpPbB'.includes(next)) return undefined;
+      out += next;
+      i += 2;
+      continue;
+    }
+    if ('.[(^$+*?{'.includes(ch)) return undefined;
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function hasDraftAmbiguousAlternation(alternatives: readonly string[]): boolean {
+  const literals: string[] = [];
+  for (const alt of alternatives) {
+    const lit = extractDraftLiteralAtom(alt);
+    if (lit === undefined || lit.length === 0) return true;
+    literals.push(lit);
+  }
+  for (let i = 0; i < literals.length; i += 1) {
+    for (let j = i + 1; j < literals.length; j += 1) {
+      const a = literals[i]!;
+      const b = literals[j]!;
+      if (a.startsWith(b) || b.startsWith(a)) return true;
+    }
+  }
+  return false;
+}
+
+type DraftDisjointBucket = 'ws' | 'alpha' | 'digit' | `lit:${string}`;
+
+function classifyDraftDisjointClassBody(body: string): DraftDisjointBucket | undefined {
+  if (body.length === 0 || body[0] === '^') return undefined;
+  const buckets = new Set<DraftDisjointBucket>();
+  let i = 0;
+  while (i < body.length) {
+    if (body[i] === '\\') {
+      const next = body[i + 1];
+      if (next === undefined) return undefined;
+      if (next === 's') buckets.add('ws');
+      else if (next === 'd') buckets.add('digit');
+      else if ('wDSWpP'.includes(next)) return undefined;
+      else if (/\s/u.test(next)) buckets.add('ws');
+      else if (/[A-Za-z]/u.test(next)) buckets.add('alpha');
+      else if (/[0-9]/u.test(next)) buckets.add('digit');
+      else buckets.add(`lit:${next}`);
+      i += 2;
+      continue;
+    }
+    if (i + 2 < body.length && body[i + 1] === '-') {
+      const start = body.charCodeAt(i);
+      const end = body.charCodeAt(i + 2);
+      if (start > end) return undefined;
+      if ((start >= 65 && end <= 90) || (start >= 97 && end <= 122)) buckets.add('alpha');
+      else if (start >= 48 && end <= 57) buckets.add('digit');
+      else return undefined;
+      i += 3;
+      continue;
+    }
+    const ch = body[i]!;
+    if (/\s/u.test(ch)) buckets.add('ws');
+    else if (/[A-Za-z]/u.test(ch)) buckets.add('alpha');
+    else if (/[0-9]/u.test(ch)) buckets.add('digit');
+    else buckets.add(`lit:${ch}`);
+    i += 1;
+  }
+  return buckets.size === 1 ? [...buckets][0] : undefined;
+}
+
+function isDraftDisjointFlatGroupBody(body: string): boolean {
+  const seenBuckets = new Set<DraftDisjointBucket>();
+  let atomCount = 0;
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i]!;
+    let bucket: DraftDisjointBucket | undefined;
+    let atomEnd = i + 1;
+    if (ch === '(' || ch === ')' || ch === '|' || ch === '.') return false;
+    if (ch === '\\') {
+      const next = body[i + 1];
+      if (next === undefined) return false;
+      if (next === 's') bucket = 'ws';
+      else if (next === 'd') bucket = 'digit';
+      else if ('wDSWpPbB'.includes(next) || (next >= '1' && next <= '9')) return false;
+      else if (/\s/u.test(next)) bucket = 'ws';
+      else if (/[A-Za-z]/u.test(next)) bucket = 'alpha';
+      else if (/[0-9]/u.test(next)) bucket = 'digit';
+      else bucket = `lit:${next}`;
+      atomEnd = i + 2;
+    } else if (ch === '[') {
+      let j = i + 1;
+      if (j < body.length && body[j] === '^') return false;
+      if (j < body.length && body[j] === ']') j += 1;
+      let closed = false;
+      while (j < body.length) {
+        if (body[j] === '\\') { j += 2; continue; }
+        if (body[j] === ']') { closed = true; break; }
+        j += 1;
+      }
+      if (!closed) return false;
+      bucket = classifyDraftDisjointClassBody(body.slice(i + 1, j));
+      atomEnd = j + 1;
+    } else if (/\s/u.test(ch)) bucket = 'ws';
+    else if (/[A-Za-z]/u.test(ch)) bucket = 'alpha';
+    else if (/[0-9]/u.test(ch)) bucket = 'digit';
+    else bucket = `lit:${ch}`;
+    if (bucket === undefined || seenBuckets.has(bucket)) return false;
+    const q = parseDraftQuantifierAt(body, atomEnd);
+    if (q.invalid) return false;
+    seenBuckets.add(bucket);
+    atomCount += 1;
+    i = q.matched ? q.nextPos : atomEnd;
+  }
+  return atomCount >= 2;
+}
+
+/**
+ * Pure zero-dependency structural ReDoS checker matching `packages/policy/src/parser.ts:isSafeRegexPattern`
+ * so drafted rules are guaranteed not to be rejected on policy load.
+ */
+function isSafeDraftPolicyPattern(pattern: string): boolean {
+  const stack: DraftRegexGroupFrame[] = [
+    {
+      hasQuantifier: false,
+      hasAlternation: false,
+      hasBackref: false,
+      altStart: 0,
+      alternatives: [],
+      canMatchEmpty: false,
+      currentAltEmpty: true,
+      prevAltEmpty: true,
+    },
+  ];
+  let lastAtom: 'none' | 'assertion' | 'atom' | 'quantified' = 'none';
+  let i = 0;
+
+  while (i < pattern.length) {
+    const top = stack[stack.length - 1]!;
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (next === undefined) return false;
+      if (next >= '1' && next <= '9') {
+        top.hasBackref = true;
+        top.prevAltEmpty = top.currentAltEmpty;
+        top.currentAltEmpty = false;
+        lastAtom = 'atom';
+      } else if (next === 'b' || next === 'B') {
+        lastAtom = 'assertion';
+      } else {
+        top.prevAltEmpty = top.currentAltEmpty;
+        top.currentAltEmpty = false;
+        lastAtom = 'atom';
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (j < pattern.length && pattern[j] === '^') j += 1;
+      if (j < pattern.length && pattern[j] === ']') j += 1;
+      let closed = false;
+      while (j < pattern.length) {
+        if (pattern[j] === '\\') { j += 2; continue; }
+        if (pattern[j] === ']') { closed = true; j += 1; break; }
+        j += 1;
+      }
+      if (!closed) return false;
+      top.prevAltEmpty = top.currentAltEmpty;
+      top.currentAltEmpty = false;
+      lastAtom = 'atom';
+      i = j;
+      continue;
+    }
+    if (ch === '(') {
+      if (stack.length >= MAX_DRAFT_GROUP_DEPTH) return false;
+      let bodyStart = i + 1;
+      if (pattern[bodyStart] === '?') {
+        if (DRAFT_UNSUPPORTED_INLINE_FLAG_RE.test(pattern.slice(bodyStart))) return false;
+        const marker = pattern.slice(bodyStart, bodyStart + 3);
+        if (marker === '?<=' || marker === '?<!') bodyStart += 3;
+        else if (pattern[bodyStart + 1] === ':' || pattern[bodyStart + 1] === '=' || pattern[bodyStart + 1] === '!') bodyStart += 2;
+        else if (pattern[bodyStart + 1] === '<') {
+          const closeAngle = pattern.indexOf('>', bodyStart + 2);
+          if (closeAngle < 0) return false;
+          bodyStart = closeAngle + 1;
+        }
+      }
+      stack.push({
+        hasQuantifier: false,
+        hasAlternation: false,
+        hasBackref: false,
+        altStart: bodyStart,
+        alternatives: [],
+        canMatchEmpty: false,
+        currentAltEmpty: true,
+        prevAltEmpty: true,
+      });
+      lastAtom = 'none';
+      i = bodyStart;
+      continue;
+    }
+    if (ch === '|') {
+      top.alternatives.push(pattern.slice(top.altStart, i));
+      if (top.currentAltEmpty) top.canMatchEmpty = true;
+      top.hasAlternation = true;
+      top.altStart = i + 1;
+      top.currentAltEmpty = true;
+      top.prevAltEmpty = true;
+      lastAtom = 'none';
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (stack.length <= 1) return false;
+      const frame = stack.pop()!;
+      frame.alternatives.push(pattern.slice(frame.altStart, i));
+      if (frame.currentAltEmpty) frame.canMatchEmpty = true;
+      const q = parseDraftQuantifierAt(pattern, i + 1);
+      if (q.invalid) return false;
+      if (q.matched && parseDraftQuantifierAt(pattern, q.nextPos).matched) return false;
+      if (q.matched && q.repeating) {
+        if (frame.hasBackref || frame.canMatchEmpty) return false;
+        if (frame.hasQuantifier) {
+          const isSafeBoundedDisjoint =
+            !frame.hasAlternation &&
+            q.max !== undefined &&
+            q.max <= MAX_DRAFT_BOUNDED_DISJOINT_REPEAT &&
+            isDraftDisjointFlatGroupBody(pattern.slice(frame.altStart, i));
+          if (!isSafeBoundedDisjoint) return false;
+        }
+        if (frame.hasAlternation && hasDraftAmbiguousAlternation(frame.alternatives)) return false;
+      }
+      const parent = stack[stack.length - 1]!;
+      if (q.repeating || frame.hasQuantifier) parent.hasQuantifier = true;
+      if (frame.hasBackref) parent.hasBackref = true;
+      parent.prevAltEmpty = parent.currentAltEmpty;
+      if (!frame.canMatchEmpty && !(q.matched && q.minZero)) parent.currentAltEmpty = false;
+      lastAtom = q.matched ? 'quantified' : 'atom';
+      i = q.nextPos;
+      continue;
+    }
+    if (ch === '+' || ch === '*' || ch === '?' || ch === '{') {
+      const q = parseDraftQuantifierAt(pattern, i);
+      if (q.invalid) return false;
+      if (q.matched) {
+        if (lastAtom === 'quantified' || lastAtom === 'none' || lastAtom === 'assertion') return false;
+        if (parseDraftQuantifierAt(pattern, q.nextPos).matched) return false;
+        if (q.repeating) top.hasQuantifier = true;
+        if (q.minZero) top.currentAltEmpty = top.prevAltEmpty;
+        lastAtom = 'quantified';
+        i = q.nextPos;
+        continue;
+      }
+    }
+    if (ch === '^' || ch === '$') {
+      lastAtom = 'assertion';
+      i += 1;
+      continue;
+    }
+    top.prevAltEmpty = top.currentAltEmpty;
+    top.currentAltEmpty = false;
+    lastAtom = 'atom';
+    i += 1;
+  }
+  return stack.length === 1;
+}
+
 /**
  * Pure safety check for drafted regular expressions: rejects empty strings,
  * overly broad match-all patterns, oversized patterns, nested quantifiers,
@@ -241,7 +590,7 @@ export function isDraftRegexSafe(pattern: string): boolean {
   if (OVERLY_BROAD_PATTERNS.has(trimmed)) {
     return false;
   }
-  if (NESTED_QUANTIFIER_RE.test(trimmed)) {
+  if (!isSafeDraftPolicyPattern(trimmed)) {
     return false;
   }
   try {

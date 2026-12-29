@@ -7,7 +7,6 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
-  buildDowngradeL1RuleFromSkill,
   listExecutableSkillsSync,
   listProjectExecutableSkillsSync,
   removeAllExecutableSkillSymlinks,
@@ -639,46 +638,5 @@ describe('FsExecutableSkillStore (project-scoped zero-repo-pollution + legacy cl
     expect(setExecutableSkillDeliveryGateSync('../bad-slug', true, { homeDir: home }).ok).toBe(
       false,
     );
-  });
-
-  it('buildDowngradeL1RuleFromSkill condenses L2 skill metadata into structured L1 rule', async () => {
-    const home = await makeTempDir('vigil-home-');
-    const repoDir = await makeTempDir('vigil-l1-repo-');
-
-    writeExecutableSkillSync(
-      {
-        slug: 'downgrade-demo',
-        assetId: 'asset-downgrade-demo',
-        title: 'agentBuild · 编译验证工作流 (2 步)',
-        description: 'Run build and tests',
-        projectName: 'agentBuild',
-        projectCwd: repoDir,
-        fileScopes: ['src/**', 'packages/policy/**'],
-        triggerHint: '修改核心代码或策略规则后执行。',
-        failureHint: '确保相对导入带有 .js 扩展名。',
-        steps: ['npm run typecheck', 'npx vitest run'],
-      },
-      { homeDir: home },
-    );
-
-    const skill = listExecutableSkillsSync({ homeDir: home })[0]!;
-    const l1 = buildDowngradeL1RuleFromSkill(skill);
-
-    expect(l1.title).toBe('agentBuild · 编译验证（由技能退化保留）');
-    expect(l1.title.length).toBeLessThanOrEqual(60);
-    expect(l1.body).toContain('- 适用改动范围：`src/**`、`packages/policy/**`');
-    expect(l1.body).toContain('- 适用场景：修改核心代码或策略规则后执行。');
-    expect(l1.body).toContain('- 关键检查步骤：');
-    expect(l1.body).toContain('1. `npm run typecheck`');
-    expect(l1.body).toContain('2. `npx vitest run`');
-    expect(l1.body).toContain('- 排障要点：确保相对导入带有 .js 扩展名。');
-
-    // Long title gets clipped within 60 chars
-    const longL1 = buildDowngradeL1RuleFromSkill({
-      ...skill,
-      title: '这是一个非常非常非常非常非常非常非常非常非常非常非常非常长的项目验证与构建发布工作流 (5 步)',
-    });
-    expect(longL1.title.length).toBeLessThanOrEqual(60);
-    expect(longL1.title).toContain('（由技能退化保留）');
   });
 });

@@ -1,4 +1,19 @@
 import { stripLeadingCdPrefix } from './turn-projector.js';
+import {
+  EXECUTABLE_HEREDOC_BINS as DEFAULT_EXECUTABLE_HEREDOC_BINS,
+  type ShellToken,
+  extractCommandSubstitutions,
+  extractNestedShellCommands,
+  extractShellRedirections,
+  isStandardExtensionlessFile,
+  parseSubcommandSkippingFlags,
+  shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  stripSafeShellHeredocs,
+  tokenizeShellSegment,
+  unwrapCommandPrefix,
+} from './shell-command-utils.js';
 
 /**
  * 纯领域防浪费引擎（Layer 2/3 共享纯函数内核，零 Node I/O）。
@@ -121,30 +136,12 @@ const NARROWING_PIPE_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 const EXECUTABLE_HEREDOC_BINS: ReadonlySet<string> = new Set([
-  'sh',
-  'bash',
-  'zsh',
-  'dash',
-  'ksh',
+  ...DEFAULT_EXECUTABLE_HEREDOC_BINS,
   'fish',
   'eval',
   'source',
   '.',
   'ssh',
-  'osascript',
-  'python',
-  'python3',
-  'node',
-  'ruby',
-  'perl',
-]);
-
-const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
-  'env',
-  'command',
-  'time',
-  'nohup',
-  'nice',
 ]);
 
 const HANG_EXEMPT_WRAPPERS: ReadonlySet<string> = new Set([
@@ -155,12 +152,12 @@ const HANG_EXEMPT_WRAPPERS: ReadonlySet<string> = new Set([
   'gtimeout',
 ]);
 
-const HANG_PASSTHROUGH_WRAPPERS: ReadonlySet<string> = new Set([
-  'env',
-  'command',
-  'time',
-  'nice',
-  'sudo',
+const MAX_FIND_BOUNDED_DEPTH = 6;
+const MAX_NESTED_ANALYZE_DEPTH = 4;
+
+const GREP_EFFECTIVE_EXCLUDE_DIRS: ReadonlySet<string> = new Set([
+  '.git',
+  'node_modules',
 ]);
 
 const GREP_VALUE_FLAGS: ReadonlySet<string> = new Set([
@@ -190,35 +187,8 @@ const GREP_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--colour',
 ]);
 
-const KNOWN_EXTENSIONLESS_FILES: ReadonlySet<string> = new Set([
-  'Makefile',
-  'makefile',
-  'GNUmakefile',
-  'Dockerfile',
-  'Containerfile',
-  'Jenkinsfile',
-  'Procfile',
-  'Vagrantfile',
-  'Rakefile',
-  'Gemfile',
-  'Podfile',
-  'Cartfile',
-  'Brewfile',
-  'README',
-  'LICENSE',
-  'CHANGELOG',
-  'NOTICE',
-  'AUTHORS',
-]);
-
-interface ShellToken {
-  readonly value: string;
-  readonly quoted: boolean;
-}
-
 function commandBasename(token: string): string {
-  const idx = Math.max(token.lastIndexOf('/'), token.lastIndexOf('\\'));
-  return idx >= 0 ? token.slice(idx + 1) : token;
+  return shellCommandBasename(token);
 }
 
 function collapseSpaces(text: string): string {
@@ -234,330 +204,36 @@ function clipTarget(text: string, max = MAX_TARGET_PREVIEW_CHARS): string {
 }
 
 function stripNonExecutableHeredocBodies(command: string): string {
-  if (!command.includes('<<')) {
-    return command;
-  }
-  const lines = command.split('\n');
-  const outLines: string[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i]!;
-    const heredocMatch = /<<(-?)\s*(?:\\([A-Za-z_][A-Za-z0-9_-]*)|(['"]?)([A-Za-z_][A-Za-z0-9_-]*)\3)/u.exec(line);
-    if (heredocMatch === null) {
-      outLines.push(line);
-      i += 1;
-      continue;
-    }
-
-    const allowTabIndent = heredocMatch[1] === '-';
-    const isBackslashQuoted = heredocMatch[2] !== undefined;
-    const quoteChar = isBackslashQuoted ? "'" : (heredocMatch[3] ?? '');
-    const delimiter = heredocMatch[2] ?? heredocMatch[4]!;
-    const headerBeforeHeredoc = line.slice(0, heredocMatch.index);
-    const headerSegments = headerBeforeHeredoc.split(/(?:&&|\|\||;|\|)/u);
-    const lastHeaderSeg = headerSegments[headerSegments.length - 1] ?? '';
-    const headerTokens = tokenizeStage(lastHeaderSeg.trim());
-    const headerCmdIdx = unwrapCommandIndex(headerTokens);
-    const headerBin = headerCmdIdx < headerTokens.length
-      ? commandBasename(headerTokens[headerCmdIdx]!.value).toLowerCase()
-      : '';
-    const executesAsCode = EXECUTABLE_HEREDOC_BINS.has(headerBin);
-
-    let endIdx = -1;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      const candidate = allowTabIndent ? lines[j]!.replace(/^\t+/u, '') : lines[j]!;
-      if (candidate === delimiter) {
-        endIdx = j;
-        break;
-      }
-    }
-
-    if (endIdx < 0 || executesAsCode) {
-      outLines.push(line);
-      i += 1;
-      continue;
-    }
-
-    outLines.push(line);
-    outLines.push(lines[endIdx]!);
-    if (quoteChar !== "'") {
-      // Unquoted / double-quoted heredocs still expand $(...) and backticks
-      const bodyText = lines.slice(i + 1, endIdx).join('\n');
-      const subMatches = bodyText.matchAll(/\$\(([^)\n]+)\)|`([^`\n]+)`/gu);
-      for (const m of subMatches) {
-        const inner = (m[1] ?? m[2] ?? '').trim();
-        if (inner.length > 0) {
-          outLines.push(inner);
-        }
-      }
-    }
-    i = endIdx + 1;
-  }
-
-  return outLines.join('\n');
+  return stripSafeShellHeredocs(command, EXECUTABLE_HEREDOC_BINS);
 }
 
 /**
- * Quote-aware splitter for command sequences (`&&`, `||`, `;`, `\n`).
+ * Quote/comment/heredoc-aware splitter for command sequences (`&&`, `||`, `;`, `\n`, `&`).
  */
 function splitShellSegments(command: string): string[] {
-  const sanitized = stripNonExecutableHeredocBodies(command);
-  const segments: string[] = [];
-  let current = '';
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-
-  for (let i = 0; i < sanitized.length; i += 1) {
-    const ch = sanitized[i]!;
-    if (escaped) {
-      current += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      current += ch;
-      escaped = true;
-      continue;
-    }
-    if (quote !== null) {
-      current += ch;
-      if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      current += ch;
-      continue;
-    }
-    const next = sanitized[i + 1];
-    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      if (current.trim().length > 0) {
-        segments.push(current.trim());
-      }
-      current = '';
-      i += 1;
-      continue;
-    }
-    if (ch === ';' || ch === '\n') {
-      if (current.trim().length > 0) {
-        segments.push(current.trim());
-      }
-      current = '';
-      continue;
-    }
-    current += ch;
-  }
-
-  if (current.trim().length > 0) {
-    segments.push(current.trim());
-  }
-  return segments;
+  return splitShellStatements(stripNonExecutableHeredocBodies(command));
 }
 
 /**
- * Quote-aware splitter for pipeline stages (`|`, excluding `||`).
+ * Quote/comment-aware splitter for pipeline stages (`|`, excluding `||`).
  */
 function splitPipelineStages(segment: string): string[] {
-  const stages: string[] = [];
-  let current = '';
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!;
-    if (escaped) {
-      current += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      current += ch;
-      escaped = true;
-      continue;
-    }
-    if (quote !== null) {
-      current += ch;
-      if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      current += ch;
-      continue;
-    }
-    if (ch === '|' && segment[i + 1] !== '|') {
-      if (current.trim().length > 0) {
-        stages.push(current.trim());
-      }
-      current = '';
-      continue;
-    }
-    current += ch;
-  }
-
-  if (current.trim().length > 0) {
-    stages.push(current.trim());
-  }
-  return stages;
+  return splitShellPipeSegments(segment);
 }
 
 function tokenizeStage(stage: string): ShellToken[] {
-  const tokens: ShellToken[] = [];
-  let current = '';
-  let hasToken = false;
-  let wasQuoted = false;
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-
-  for (let i = 0; i < stage.length; i += 1) {
-    const ch = stage[i]!;
-    if (escaped) {
-      current += ch;
-      hasToken = true;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaped = true;
-      hasToken = true;
-      continue;
-    }
-    if (quote !== null) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      hasToken = true;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      wasQuoted = true;
-      hasToken = true;
-      continue;
-    }
-    if (/\s/u.test(ch)) {
-      if (hasToken) {
-        tokens.push({ value: current, quoted: wasQuoted });
-        current = '';
-        hasToken = false;
-        wasQuoted = false;
-      }
-      continue;
-    }
-    current += ch;
-    hasToken = true;
-  }
-
-  if (hasToken) {
-    tokens.push({ value: current, quoted: wasQuoted });
-  }
-  return tokens;
+  return tokenizeShellSegment(stage);
 }
 
-function unwrapCommandIndex(tokens: readonly ShellToken[]): number {
-  let idx = 0;
-  while (idx < tokens.length) {
-    const token = tokens[idx]!;
-    if (!token.quoted && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(token.value)) {
-      idx += 1;
-      continue;
-    }
-    const base = commandBasename(token.value);
-    if (WRAPPER_COMMANDS.has(base)) {
-      idx += 1;
-      while (idx < tokens.length && tokens[idx]!.value.startsWith('-')) {
-        idx += 1;
-      }
-      continue;
-    }
-    break;
-  }
-  return idx;
-}
-
-function hasUnquotedRedirectOrHeredoc(segment: string): boolean {
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote !== null) {
-      if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch === '>' || (ch === '<' && segment[i + 1] === '<')) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function hasUnquotedStdinRedirect(segment: string): boolean {
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i]!;
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote !== null) {
-      if (ch === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch === '<') {
-      return true;
-    }
-  }
-  return false;
+function hasUnquotedStdinRedirect(tokens: readonly ShellToken[]): boolean {
+  const redir = extractShellRedirections(tokens);
+  return redir.redirections.some(
+    (r) => r.op === '<' || r.op === '<<' || r.op === '<<-' || r.op === '<<<' || r.op === '<>',
+  );
 }
 
 function stripRedirectionShellTokens(tokens: readonly ShellToken[]): ShellToken[] {
-  const out: ShellToken[] = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tok = tokens[i]!;
-    if (!tok.quoted) {
-      if (/^(?:\d*(?:>>?|<<<?|<>)|&>>?)$/u.test(tok.value)) {
-        i += 1;
-        continue;
-      }
-      if (/^(?:\d*(?:>>?|<<<?|<>)|&>>?).+$/u.test(tok.value)) {
-        continue;
-      }
-    }
-    out.push(tok);
-  }
-  return out;
+  return [...extractShellRedirections(tokens).cleanTokens];
 }
 
 function normalizeTargetPath(target: string): string {
@@ -584,7 +260,7 @@ function isExplicitSingleFilePath(target: string): boolean {
     return false;
   }
   const base = commandBasename(trimmed);
-  if (KNOWN_EXTENSIONLESS_FILES.has(base)) {
+  if (isStandardExtensionlessFile(base)) {
     return true;
   }
   return /^.+?\.[A-Za-z0-9_-]{1,12}$/u.test(base);
@@ -660,11 +336,36 @@ function isPathInsideHeavyDir(target: string): boolean {
   return parts.some((seg) => HEAVY_DIR_NAME_SET.has(seg));
 }
 
-function patternMatchesHeavyDir(pattern: string): boolean {
-  return HEAVY_DIR_NAMES.some((dir) => {
+function expandExcludeDirEntries(rawVal: string): string[] {
+  const cleaned = rawVal.trim();
+  if (cleaned.length === 0) return [];
+  const braceMatch = /^\{([^}]+)\}$/u.exec(cleaned);
+  const candidates = braceMatch ? braceMatch[1]!.split(',') : [cleaned];
+  const out: string[] = [];
+  for (const item of candidates) {
+    let dir = item.trim();
+    dir = dir.replace(/^\*\*?\//u, '').replace(/\/\*\*?$/u, '').replace(/^\.\//u, '').replace(/\/+$/u, '');
+    if (dir.length > 0) {
+      out.push(dir);
+    }
+  }
+  return out;
+}
+
+function isEffectiveGrepExcludeDir(rawVal: string): boolean {
+  const dirs = expandExcludeDirEntries(rawVal);
+  return dirs.some((dir) => GREP_EFFECTIVE_EXCLUDE_DIRS.has(dir));
+}
+
+function extractMatchingHeavyDirs(pattern: string): string[] {
+  const hits: string[] = [];
+  for (const dir of HEAVY_DIR_NAMES) {
     const escaped = dir.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    return new RegExp(`(?:^|[/*])${escaped}(?:$|[/*])`, 'u').test(pattern);
-  });
+    if (new RegExp(`(?:^|[/*])${escaped}(?:$|[/*])`, 'u').test(pattern)) {
+      hits.push(dir);
+    }
+  }
+  return hits;
 }
 
 interface RunawayStageAnalysis {
@@ -677,7 +378,7 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
   if (cmdIdx >= tokens.length) {
     return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
-  const cmdName = commandBasename(tokens[cmdIdx]!.value);
+  const cmdName = commandBasename(tokens[cmdIdx]!.text);
   if (cmdName !== 'grep' && cmdName !== 'egrep' && cmdName !== 'fgrep') {
     return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
@@ -689,7 +390,7 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
   const positionalArgs: string[] = [];
 
   for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
-    const tok = tokens[i]!.value;
+    const tok = tokens[i]!.text;
     if (!afterDoubleDash && tok === '--') {
       afterDoubleDash = true;
       continue;
@@ -699,21 +400,21 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
         isRecursive = true;
         continue;
       }
-      if ((tok === '-d' || tok === '--directories') && tokens[i + 1]?.value === 'recurse') {
+      if ((tok === '-d' || tok === '--directories') && tokens[i + 1]?.text === 'recurse') {
         isRecursive = true;
         i += 1;
         continue;
       }
       if (tok.startsWith('--exclude-dir=')) {
         const val = tok.slice('--exclude-dir='.length);
-        if (HEAVY_DIR_NAMES.some((dir) => val.includes(dir))) {
+        if (isEffectiveGrepExcludeDir(val)) {
           hasExcludeLargeDir = true;
         }
         continue;
       }
       if (tok === '--exclude-dir') {
-        const val = tokens[i + 1]?.value ?? '';
-        if (HEAVY_DIR_NAMES.some((dir) => val.includes(dir))) {
+        const val = tokens[i + 1]?.text ?? '';
+        if (isEffectiveGrepExcludeDir(val)) {
           hasExcludeLargeDir = true;
         }
         i += 1;
@@ -768,7 +469,7 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
   if (cmdIdx >= tokens.length) {
     return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
-  const cmdName = commandBasename(tokens[cmdIdx]!.value);
+  const cmdName = commandBasename(tokens[cmdIdx]!.text);
   if (cmdName !== 'find') {
     return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
@@ -776,7 +477,7 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
   // 解析第一个 predicate（以 `-` / `!` / `(` / `,` 开头）之前的起始路径参数
   let scanIdx = cmdIdx + 1;
   while (scanIdx < tokens.length) {
-    const tok = tokens[scanIdx]!.value;
+    const tok = tokens[scanIdx]!.text;
     if (tok === '-H' || tok === '-L' || tok === '-P' || tok.startsWith('-O')) {
       scanIdx += 1;
       continue;
@@ -790,7 +491,7 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
 
   const parsedRoots: string[] = [];
   while (scanIdx < tokens.length) {
-    const tok = tokens[scanIdx]!.value;
+    const tok = tokens[scanIdx]!.text;
     if (
       tok.startsWith('-') ||
       tok === '!' ||
@@ -810,38 +511,79 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
   }
   const targetingIgnoredDir = nonSafeRoots.some((arg) => isPathInsideHeavyDir(arg));
 
-  let hasMaxDepth = false;
-  let hasPrune = false;
-  let hasExplicitLargeDirExclusion = false;
+  let hasBoundedMaxDepth = false;
+  const excludedHeavyDirs = new Set<string>();
+  const pendingPruneDirs = new Set<string>();
 
   for (let i = scanIdx; i < tokens.length; i += 1) {
-    const tok = tokens[i]!.value;
-    if (tok === '-maxdepth' || tok.startsWith('-maxdepth=')) {
-      hasMaxDepth = true;
-      break;
+    const tok = tokens[i]!.text;
+    if (tok === '-maxdepth') {
+      const depthStr = tokens[i + 1]?.text ?? '';
+      if (/^\d+$/u.test(depthStr) && Number(depthStr) <= MAX_FIND_BOUNDED_DEPTH) {
+        hasBoundedMaxDepth = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-maxdepth=')) {
+      const depthStr = tok.slice('-maxdepth='.length);
+      if (/^\d+$/u.test(depthStr) && Number(depthStr) <= MAX_FIND_BOUNDED_DEPTH) {
+        hasBoundedMaxDepth = true;
+      }
+      continue;
+    }
+    if (tok === '-o' || tok === '-or' || tok === ',') {
+      pendingPruneDirs.clear();
+      continue;
+    }
+    if (tok === '-path' || tok === '-wholename' || tok === '-ipath' || tok === '-name') {
+      const pattern = tokens[i + 1]?.text ?? '';
+      if (tok === '-name') {
+        for (const dir of HEAVY_DIR_NAMES) {
+          if (pattern === dir) pendingPruneDirs.add(dir);
+        }
+      } else {
+        for (const dir of extractMatchingHeavyDirs(pattern)) {
+          pendingPruneDirs.add(dir);
+        }
+      }
+      i += 1;
+      continue;
     }
     if (tok === '-prune') {
-      hasPrune = true;
-      break;
+      for (const dir of pendingPruneDirs) {
+        excludedHeavyDirs.add(dir);
+      }
+      pendingPruneDirs.clear();
+      continue;
     }
     if (tok === '-not' || tok === '!') {
       let offset = i + 1;
-      if (tokens[offset]?.value === '(') {
+      if (tokens[offset]?.text === '(') {
         offset += 1;
       }
-      const next = tokens[offset]?.value;
-      const pattern = tokens[offset + 1]?.value ?? '';
-      if (
-        (next === '-path' || next === '-wholename' || next === '-ipath') &&
-        patternMatchesHeavyDir(pattern)
-      ) {
-        hasExplicitLargeDirExclusion = true;
-        break;
+      const next = tokens[offset]?.text;
+      const pattern = tokens[offset + 1]?.text ?? '';
+      if (next === '-path' || next === '-wholename' || next === '-ipath') {
+        for (const dir of extractMatchingHeavyDirs(pattern)) {
+          excludedHeavyDirs.add(dir);
+        }
+      } else if (next === '-name') {
+        for (const dir of HEAVY_DIR_NAMES) {
+          if (pattern === dir) excludedHeavyDirs.add(dir);
+        }
       }
     }
   }
 
-  if (hasMaxDepth || hasPrune || hasExplicitLargeDirExclusion) {
+  // Require bounded maxdepth (<=6) or meaningful heavy-dir exclusion (not just `.git` alone or `dist` alone).
+  const hasRealHeavyDirExclusion =
+    excludedHeavyDirs.has('node_modules') ||
+    excludedHeavyDirs.has('target') ||
+    excludedHeavyDirs.has('.build') ||
+    excludedHeavyDirs.has('DerivedData');
+
+  if (hasBoundedMaxDepth || hasRealHeavyDirExclusion) {
     return { runaway: false, targetRoots: nonSafeRoots, targetingIgnoredDir };
   }
 
@@ -853,27 +595,35 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
 }
 
 function extractUnboundedCatTargetFromSegment(segment: string): string | undefined {
-  if (hasUnquotedRedirectOrHeredoc(segment)) {
-    return undefined;
-  }
   const stages = splitPipelineStages(segment);
   if (stages.length === 0) {
     return undefined;
   }
-  const firstTokens = tokenizeStage(stages[0]!);
-  const cmdIdx = unwrapCommandIndex(firstTokens);
-  if (cmdIdx >= firstTokens.length) {
+  const rawFirstTokens = tokenizeStage(stages[0]!);
+  const firstRedir = extractShellRedirections(rawFirstTokens);
+  if (
+    firstRedir.hasNonNullStdoutWriteRedir ||
+    firstRedir.redirections.some((r) => r.op === '<<' || r.op === '<<-' || r.op === '<<<')
+  ) {
     return undefined;
   }
-  if (commandBasename(firstTokens[cmdIdx]!.value) !== 'cat') {
+  const unwrapped = unwrapCommandPrefix(firstRedir.cleanTokens);
+  const firstTokens = unwrapped.innerTokens;
+  if (firstTokens.length === 0) {
+    return undefined;
+  }
+  if (commandBasename(firstTokens[0]!.text) !== 'cat') {
     return undefined;
   }
 
   for (let s = 1; s < stages.length; s += 1) {
-    const stageTokens = tokenizeStage(stages[s]!);
-    const stageCmdIdx = unwrapCommandIndex(stageTokens);
+    const rawStageTokens = tokenizeStage(stages[s]!);
+    const stageRedir = extractShellRedirections(rawStageTokens);
+    const stageUnwrapped = unwrapCommandPrefix(stageRedir.cleanTokens);
     const stageCmd =
-      stageCmdIdx < stageTokens.length ? commandBasename(stageTokens[stageCmdIdx]!.value) : '';
+      stageUnwrapped.innerTokens.length > 0
+        ? commandBasename(stageUnwrapped.innerTokens[0]!.text)
+        : '';
     if (NARROWING_PIPE_COMMANDS.has(stageCmd)) {
       return undefined;
     }
@@ -881,8 +631,8 @@ function extractUnboundedCatTargetFromSegment(segment: string): string | undefin
 
   const fileArgs: string[] = [];
   let afterDoubleDash = false;
-  for (let i = cmdIdx + 1; i < firstTokens.length; i += 1) {
-    const tok = firstTokens[i]!.value;
+  for (let i = 1; i < firstTokens.length; i += 1) {
+    const tok = firstTokens[i]!.text;
     if (!afterDoubleDash && tok === '--') {
       afterDoubleDash = true;
       continue;
@@ -907,7 +657,7 @@ function extractUnboundedCatTargetFromSegment(segment: string): string | undefin
 /**
  * 识别简单或以 `cd <dir> &&` 开头的无限制 `cat <filepath>`。
  * 存在缩窄管道（`head`/`tail`/`sed`/`awk`/`grep`/`rg`/`wc`/`jq`/`cut`/`less`/`more`）、
- * 重定向写入（`>`/`>>`）或 heredoc（`<<`）时返回 `undefined`。
+ * stdout 重定向写入（`>`/`>>`）或 heredoc（`<<`）时返回 `undefined`；仅 stderr 重定向（如 `2>/dev/null`）仍会识别。
  */
 export function extractUnboundedCatTarget(command: string): string | undefined {
   if (command.trim().length === 0) {
@@ -916,9 +666,12 @@ export function extractUnboundedCatTarget(command: string): string | undefined {
   const segments = splitShellSegments(command);
   let idx = 0;
   while (idx < segments.length) {
-    const tokens = tokenizeStage(segments[idx]!);
-    const cmdIdx = unwrapCommandIndex(tokens);
-    if (cmdIdx < tokens.length && commandBasename(tokens[cmdIdx]!.value) === 'cd') {
+    const tokens = stripRedirectionShellTokens(tokenizeStage(segments[idx]!));
+    const unwrapped = unwrapCommandPrefix(tokens);
+    if (
+      unwrapped.innerTokens.length > 0 &&
+      commandBasename(unwrapped.innerTokens[0]!.text) === 'cd'
+    ) {
       idx += 1;
       continue;
     }
@@ -1003,6 +756,89 @@ function shouldFlagRunawaySearch(
   return context?.hasLargeDirs ?? true;
 }
 
+function analyzeRunawayShellCommandRecursive(
+  command: string,
+  context: {
+    readonly hasLargeDirs?: boolean;
+    readonly targetFileSizeBytes?: number;
+    readonly hasHeavyDirInTarget?: (targetRoot: string, effectiveRelativeCwd?: string) => boolean;
+  } | undefined,
+  depth: number,
+): RunawayCommandFinding | undefined {
+  const sanitized = stripNonExecutableHeredocBodies(command);
+  const segments = splitShellStatements(sanitized);
+  let effectiveRelativeCwd: string | undefined;
+
+  for (const segment of segments) {
+    const stages = splitPipelineStages(segment);
+    for (const stage of stages) {
+      const rawTokens = tokenizeStage(stage);
+      const redir = extractShellRedirections(rawTokens);
+      const cleanTokens = redir.cleanTokens;
+      const unwrapped = unwrapCommandPrefix(cleanTokens);
+      const innerTokens = unwrapped.innerTokens;
+
+      if (
+        stages.length === 1 &&
+        innerTokens.length > 0 &&
+        commandBasename(innerTokens[0]!.text) === 'cd'
+      ) {
+        const cdArg = innerTokens.slice(1).find((t) => !t.text.startsWith('-') || t.text === '-')?.text;
+        effectiveRelativeCwd = resolveEffectiveCwd(effectiveRelativeCwd, cdArg);
+        continue;
+      }
+
+      const grepAnalysis = isRunawayGrepStage(innerTokens, 0);
+      if (shouldFlagRunawaySearch(grepAnalysis, context, effectiveRelativeCwd)) {
+        const reason = grepAnalysis.targetingIgnoredDir
+          ? '【防浪费护栏】检测到对忽略/重目录的递归 grep（容易扫描数万文件卡住数分钟）。请改用 rg -u（含忽略目录）或补充 -maxdepth 3 / 指定具体子目录（如 node_modules/<pkg>）后再执行。'
+          : '【防浪费护栏】检测到未排除大目录的递归 grep（容易扫描 .git / node_modules 卡住数分钟）。请改用 rg（自动跳过忽略目录），或补充 --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.build --exclude-dir=dist 后再执行。';
+        return {
+          kind: 'runaway_grep',
+          ruleId: 'efficiency_runaway_search',
+          reason,
+          targetEncoded: `grep|${clipTarget(stage)}`,
+        };
+      }
+
+      const findAnalysis = isRunawayFindStage(innerTokens, 0);
+      if (shouldFlagRunawaySearch(findAnalysis, context, effectiveRelativeCwd)) {
+        const reason = findAnalysis.targetingIgnoredDir
+          ? '【防浪费护栏】检测到对忽略/重目录的未限深 find（容易扫描数万文件导致卡顿）。请改用 rg -u（含忽略目录）或补充 -maxdepth 3 / 指定子目录后再执行。'
+          : "【防浪费护栏】检测到未限制深度的全目录 find（容易扫进 .git / node_modules 导致卡顿）。请改用 rg --files，或加上 -maxdepth 3 及 -not -path '*/.git/*' -not -path '*/node_modules/*' 后再执行。";
+        return {
+          kind: 'runaway_find',
+          ruleId: 'efficiency_runaway_search',
+          reason,
+          targetEncoded: `find|${clipTarget(stage)}`,
+        };
+      }
+
+      if (depth < MAX_NESTED_ANALYZE_DEPTH) {
+        const nestedCmds = extractNestedShellCommands(cleanTokens);
+        for (const nested of nestedCmds) {
+          const hit = analyzeRunawayShellCommandRecursive(nested, context, depth + 1);
+          if (hit !== undefined) {
+            return hit;
+          }
+        }
+      }
+    }
+  }
+
+  if (depth < MAX_NESTED_ANALYZE_DEPTH) {
+    const cmdSubs = extractCommandSubstitutions(sanitized);
+    for (const sub of cmdSubs) {
+      const hit = analyzeRunawayShellCommandRecursive(sub, context, depth + 1);
+      if (hit !== undefined) {
+        return hit;
+      }
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * 分析终端命令是否属于失控全量搜索或整份读取大文件。
  */
@@ -1018,59 +854,9 @@ export function analyzeRunawayShellCommand(
     return undefined;
   }
 
-  const segments = splitShellSegments(command);
-  let effectiveRelativeCwd: string | undefined;
-  const cwdStack: Array<string | undefined> = [];
-
-  for (const segment of segments) {
-    const trimmedSeg = segment.trim();
-    const opensSubshell = trimmedSeg.startsWith('(');
-    const closesSubshell = trimmedSeg.endsWith(')');
-    if (opensSubshell) {
-      cwdStack.push(effectiveRelativeCwd);
-    }
-
-    const stages = splitPipelineStages(trimmedSeg.replace(/^\(+/u, '').replace(/\)+$/u, '').trim());
-    for (const stage of stages) {
-      const tokens = stripRedirectionShellTokens(tokenizeStage(stage));
-      const cmdIdx = unwrapCommandIndex(tokens);
-
-      if (stages.length === 1 && cmdIdx < tokens.length && commandBasename(tokens[cmdIdx]!.value) === 'cd') {
-        const cdArg = tokens.slice(cmdIdx + 1).find((t) => !t.value.startsWith('-') || t.value === '-')?.value;
-        effectiveRelativeCwd = resolveEffectiveCwd(effectiveRelativeCwd, cdArg);
-        continue;
-      }
-
-      const grepAnalysis = isRunawayGrepStage(tokens, cmdIdx);
-      if (shouldFlagRunawaySearch(grepAnalysis, context, effectiveRelativeCwd)) {
-        const reason = grepAnalysis.targetingIgnoredDir
-          ? '【防浪费护栏】检测到对忽略/重目录的递归 grep（容易扫描数万文件卡住数分钟）。请改用 rg -u（含忽略目录）或补充 -maxdepth 3 / 指定具体子目录（如 node_modules/<pkg>）后再执行。'
-          : '【防浪费护栏】检测到未排除大目录的递归 grep（容易扫描 .git / node_modules 卡住数分钟）。请改用 rg（自动跳过忽略目录），或补充 --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.build --exclude-dir=dist 后再执行。';
-        return {
-          kind: 'runaway_grep',
-          ruleId: 'efficiency_runaway_search',
-          reason,
-          targetEncoded: `grep|${clipTarget(stage)}`,
-        };
-      }
-
-      const findAnalysis = isRunawayFindStage(tokens, cmdIdx);
-      if (shouldFlagRunawaySearch(findAnalysis, context, effectiveRelativeCwd)) {
-        const reason = findAnalysis.targetingIgnoredDir
-          ? '【防浪费护栏】检测到对忽略/重目录的未限深 find（容易扫描数万文件导致卡顿）。请改用 rg -u（含忽略目录）或补充 -maxdepth 3 / 指定子目录后再执行。'
-          : "【防浪费护栏】检测到未限制深度的全目录 find（容易扫进 .git / node_modules 导致卡顿）。请改用 rg --files，或加上 -maxdepth 3 及 -not -path '*/.git/*' -not -path '*/node_modules/*' 后再执行。";
-        return {
-          kind: 'runaway_find',
-          ruleId: 'efficiency_runaway_search',
-          reason,
-          targetEncoded: `find|${clipTarget(stage)}`,
-        };
-      }
-    }
-
-    if (closesSubshell && cwdStack.length > 0) {
-      effectiveRelativeCwd = cwdStack.pop();
-    }
+  const runawayHit = analyzeRunawayShellCommandRecursive(command, context, 0);
+  if (runawayHit !== undefined) {
+    return runawayHit;
   }
 
   const catTarget = extractUnboundedCatTarget(command);
@@ -1099,35 +885,80 @@ interface SegmentWithBg {
   readonly isBackground: boolean;
 }
 
+function isCommentStartAt(input: string, index: number): boolean {
+  if (input[index] !== '#') return false;
+  if (index === 0) return true;
+  const prev = input[index - 1]!;
+  return (
+    prev === ' ' ||
+    prev === '\t' ||
+    prev === '\n' ||
+    prev === '\r' ||
+    prev === ';' ||
+    prev === '&' ||
+    prev === '|' ||
+    prev === '(' ||
+    prev === ')'
+  );
+}
+
 function splitShellSegmentsWithBackground(command: string): SegmentWithBg[] {
   const sanitized = stripNonExecutableHeredocBodies(command);
   const segments: SegmentWithBg[] = [];
   let current = '';
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
 
   for (let i = 0; i < sanitized.length; i += 1) {
     const ch = sanitized[i]!;
-    if (escaped) {
+    if (inSingle) {
       current += ch;
-      escaped = false;
+      if (ch === "'") inSingle = false;
       continue;
     }
-    if (ch === '\\' && quote !== "'") {
+    if (ch === '\\') {
       current += ch;
-      escaped = true;
-      continue;
-    }
-    if (quote !== null) {
-      current += ch;
-      if (ch === quote) {
-        quote = null;
+      if (i + 1 < sanitized.length) {
+        current += sanitized[i + 1]!;
+        i += 1;
       }
       continue;
     }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
+    if (inBacktick) {
       current += ch;
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+    if (inDouble) {
+      current += ch;
+      if (ch === '"') inDouble = false;
+      else if (ch === '`') inBacktick = true;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      current += ch;
+      continue;
+    }
+    if (isCommentStartAt(sanitized, i)) {
+      while (i < sanitized.length && sanitized[i] !== '\n' && sanitized[i] !== '\r') {
+        i += 1;
+      }
+      if (current.trim().length > 0) {
+        segments.push({ text: current.trim(), isBackground: false });
+      }
+      current = '';
       continue;
     }
     const next = sanitized[i + 1];
@@ -1140,14 +971,14 @@ function splitShellSegmentsWithBackground(command: string): SegmentWithBg[] {
       i += 1;
       continue;
     }
-    if (ch === '&' && next !== '>' && prev !== '>' && prev !== '<') {
+    if (ch === '&' && next !== '>' && prev !== '>' && prev !== '<' && prev !== '|') {
       if (current.trim().length > 0) {
         segments.push({ text: current.trim(), isBackground: true });
       }
       current = '';
       continue;
     }
-    if (ch === ';' || ch === '\n') {
+    if (ch === ';' || ch === '\n' || ch === '\r') {
       if (current.trim().length > 0) {
         segments.push({ text: current.trim(), isBackground: false });
       }
@@ -1165,44 +996,27 @@ function splitShellSegmentsWithBackground(command: string): SegmentWithBg[] {
 
 function unwrapCommandForHang(tokens: readonly ShellToken[]): {
   readonly exemptWrapper: boolean;
-  readonly cmdIdx: number;
+  readonly innerTokens: readonly ShellToken[];
   readonly envVars: ReadonlyMap<string, string>;
 } {
+  const unwrapped = unwrapCommandPrefix(tokens);
   const envVars = new Map<string, string>();
-  let idx = 0;
-  while (idx < tokens.length) {
-    const token = tokens[idx]!;
-    if (!token.quoted && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(token.value)) {
-      const eq = token.value.indexOf('=');
-      envVars.set(token.value.slice(0, eq), token.value.slice(eq + 1));
-      idx += 1;
-      continue;
-    }
-    const base = commandBasename(token.value);
-    if (HANG_EXEMPT_WRAPPERS.has(base)) {
-      return { exemptWrapper: true, cmdIdx: idx, envVars };
-    }
-    if (HANG_PASSTHROUGH_WRAPPERS.has(base)) {
-      idx += 1;
-      while (idx < tokens.length) {
-        const arg = tokens[idx]!;
-        if (base === 'env' && !arg.quoted && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(arg.value)) {
-          const eq = arg.value.indexOf('=');
-          envVars.set(arg.value.slice(0, eq), arg.value.slice(eq + 1));
-          idx += 1;
-          continue;
-        }
-        if (arg.value.startsWith('-')) {
-          idx += 1;
-          continue;
-        }
-        break;
-      }
-      continue;
-    }
-    break;
+  for (const entry of unwrapped.envAssignments) {
+    envVars.set(entry.name, entry.value);
   }
-  return { exemptWrapper: false, cmdIdx: idx, envVars };
+  if (
+    unwrapped.hadTimeoutWrapper ||
+    unwrapped.wrapperBins.some((b) => HANG_EXEMPT_WRAPPERS.has(b))
+  ) {
+    return { exemptWrapper: true, innerTokens: unwrapped.innerTokens, envVars };
+  }
+  if (
+    unwrapped.innerTokens.length > 0 &&
+    HANG_EXEMPT_WRAPPERS.has(commandBasename(unwrapped.innerTokens[0]!.text))
+  ) {
+    return { exemptWrapper: true, innerTokens: unwrapped.innerTokens, envVars };
+  }
+  return { exemptWrapper: false, innerTokens: unwrapped.innerTokens, envVars };
 }
 
 const WATCH_CAPABLE_TOOLS: ReadonlySet<string> = new Set([
@@ -1244,18 +1058,18 @@ const RUNNER_VALUE_FLAGS: ReadonlySet<string> = new Set([
 function extractWatchToolInvocation(
   tokens: readonly ShellToken[],
   cmdIdx: number,
-): { readonly tool: string; readonly args: readonly string[] } | undefined {
+): { readonly tool: string; readonly args: readonly string[]; readonly allowAfterDoubleDash?: boolean } | undefined {
   if (cmdIdx >= tokens.length) {
     return undefined;
   }
-  const headBase = commandBasename(tokens[cmdIdx]!.value);
+  const headBase = commandBasename(tokens[cmdIdx]!.text);
   const normalizedHead = headBase.includes('@') && !headBase.startsWith('@')
     ? headBase.slice(0, headBase.indexOf('@'))
     : headBase;
   if (WATCH_CAPABLE_TOOLS.has(normalizedHead)) {
     return {
       tool: normalizedHead,
-      args: tokens.slice(cmdIdx + 1).map((t) => t.value),
+      args: tokens.slice(cmdIdx + 1).map((t) => t.text),
     };
   }
 
@@ -1265,8 +1079,9 @@ function extractWatchToolInvocation(
 
   let idx = cmdIdx + 1;
   let sawNpmExec = headBase !== 'npm';
+  let sawRun = false;
   while (idx < tokens.length) {
-    const val = tokens[idx]!.value;
+    const val = tokens[idx]!.text;
     if (val === '--') {
       idx += 1;
       continue;
@@ -1280,12 +1095,31 @@ function extractWatchToolInvocation(
       continue;
     }
     if (
-      (headBase === 'npm' && (val === 'exec' || val === 'x')) ||
-      ((headBase === 'pnpm' || headBase === 'yarn' || headBase === 'bun') && (val === 'exec' || val === 'x'))
+      (headBase === 'npm' || headBase === 'pnpm' || headBase === 'yarn' || headBase === 'bun') &&
+      (val === 'exec' || val === 'x')
     ) {
       if (headBase === 'npm') sawNpmExec = true;
       idx += 1;
       continue;
+    }
+    if (
+      (headBase === 'npm' || headBase === 'pnpm' || headBase === 'yarn' || headBase === 'bun') &&
+      (val === 'run' || val === 'run-script')
+    ) {
+      sawRun = true;
+      idx += 1;
+      continue;
+    }
+    if (
+      (headBase === 'npm' || headBase === 'pnpm' || headBase === 'yarn' || headBase === 'bun') &&
+      val === 'test' &&
+      (!sawNpmExec || sawRun || headBase !== 'npm')
+    ) {
+      return {
+        tool: `${headBase} test`,
+        args: tokens.slice(idx + 1).map((t) => t.text),
+        allowAfterDoubleDash: true,
+      };
     }
     if (!sawNpmExec) {
       return undefined;
@@ -1297,7 +1131,7 @@ function extractWatchToolInvocation(
     if (WATCH_CAPABLE_TOOLS.has(normSub)) {
       return {
         tool: normSub,
-        args: tokens.slice(idx + 1).map((t) => t.value),
+        args: tokens.slice(idx + 1).map((t) => t.text),
       };
     }
     return undefined;
@@ -1326,12 +1160,19 @@ function hasHelpOrVersionFlag(args: readonly string[]): boolean {
   return args.some((arg) => arg === '-h' || arg === '--help' || arg === '-v' || arg === '-V' || arg === '--version');
 }
 
-function hasExplicitWatchEnableFlag(tool: string, args: readonly string[]): boolean {
+function hasExplicitWatchEnableFlag(
+  tool: string,
+  args: readonly string[],
+  allowAfterDoubleDash = false,
+): boolean {
   if (hasExplicitWatchDisableFlag(args)) {
     return false;
   }
   for (const arg of args) {
-    if (arg === '--') break;
+    if (arg === '--') {
+      if (allowAfterDoubleDash) continue;
+      break;
+    }
     if (
       arg === '--watch' ||
       arg === '--watchAll' ||
@@ -1358,9 +1199,9 @@ function checkWatchModeHang(
   if (invoked === undefined) {
     return undefined;
   }
-  const { tool, args } = invoked;
+  const { tool, args, allowAfterDoubleDash } = invoked;
 
-  if (hasExplicitWatchEnableFlag(tool, args)) {
+  if (hasExplicitWatchEnableFlag(tool, args, allowAfterDoubleDash)) {
     const hint = tool === 'vitest'
       ? '请改用 npx vitest run 或 CI=true 单次运行，避免进入交互 Watch 模式挂死。'
       : `请移除 ${tool} 的 --watch/--watchAll 参数以单次运行，或放到后台执行避免挂死。`;
@@ -1428,8 +1269,57 @@ const KUBECTL_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--kubeconfig',
   '--cluster',
   '--user',
+  '--as',
+  '--as-group',
+  '--as-uid',
+  '--cache-dir',
+  '--certificate-authority',
+  '--client-certificate',
+  '--client-key',
+  '--request-timeout',
+  '--token',
+  '--tls-server-name',
+  '--profile',
   '-s',
   '--server',
+  '-v',
+  '--v',
+  '--vmodule',
+]);
+
+const DOCKER_GLOBAL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-c',
+  '--context',
+  '--config',
+  '-H',
+  '--host',
+  '-l',
+  '--log-level',
+  '--tlscacert',
+  '--tlscert',
+  '--tlskey',
+  '-f',
+  '--file',
+  '-p',
+  '--project-name',
+  '--env-file',
+  '--project-directory',
+  '--profile',
+]);
+
+const LOGS_SUBCMD_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-n',
+  '--tail',
+  '--since',
+  '--until',
+  '--since-time',
+  '--limit-bytes',
+  '--max-log-requests',
+  '-c',
+  '--container',
+  '--pod-running-timeout',
+  '-l',
+  '--selector',
 ]);
 
 function checkLogStreamHang(
@@ -1440,11 +1330,11 @@ function checkLogStreamHang(
   if (cmdIdx >= tokens.length) {
     return undefined;
   }
-  const cmdName = commandBasename(tokens[cmdIdx]!.value);
+  const cmdName = commandBasename(tokens[cmdIdx]!.text);
 
   if (cmdName === 'tail') {
     for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
-      const arg = tokens[i]!.value;
+      const arg = tokens[i]!.text;
       if (arg === '--') break;
       if (
         arg === '-f' ||
@@ -1466,7 +1356,7 @@ function checkLogStreamHang(
 
   if (cmdName === 'journalctl') {
     for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
-      const arg = tokens[i]!.value;
+      const arg = tokens[i]!.text;
       if (arg === '--') break;
       if (
         arg === '-f' ||
@@ -1490,37 +1380,26 @@ function checkLogStreamHang(
     cmdName === 'podman' ||
     cmdName === 'docker-compose'
   ) {
-    let subIdx = cmdIdx + 1;
-    let foundLogsSubcommand = false;
-    while (subIdx < tokens.length) {
-      const arg = tokens[subIdx]!.value;
-      if (arg === '--') break;
-      if (arg.startsWith('-')) {
-        if (KUBECTL_GLOBAL_VALUE_FLAGS.has(arg) || arg === '-H' || arg === '--host') {
-          subIdx += 2;
-        } else {
-          subIdx += 1;
-        }
-        continue;
-      }
-      if (cmdName === 'docker' && arg === 'compose') {
-        subIdx += 1;
-        continue;
-      }
-      if (arg === 'logs') {
-        foundLogsSubcommand = true;
-        subIdx += 1;
-      }
-      break;
+    const valueFlags =
+      cmdName === 'kubectl' ? KUBECTL_GLOBAL_VALUE_FLAGS : DOCKER_GLOBAL_VALUE_FLAGS;
+    const attached = cmdName === 'kubectl' ? ['-n', '-s', '-v'] : ['-c', '-H', '-l', '-f', '-p'];
+    let parsed = parseSubcommandSkippingFlags(tokens.slice(cmdIdx + 1), valueFlags, attached);
+    if (cmdName === 'docker' && parsed.subcommand === 'compose') {
+      parsed = parseSubcommandSkippingFlags(parsed.subArgs, DOCKER_GLOBAL_VALUE_FLAGS, ['-f', '-p']);
     }
 
-    if (foundLogsSubcommand) {
-      for (let i = subIdx; i < tokens.length; i += 1) {
-        const arg = tokens[i]!.value;
+    if (parsed.subcommand === 'logs') {
+      for (let i = 0; i < parsed.subArgs.length; i += 1) {
+        const arg = parsed.subArgs[i]!.text;
         if (arg === '--') break;
+        if (LOGS_SUBCMD_VALUE_FLAGS.has(arg)) {
+          i += 1;
+          continue;
+        }
         if (
           arg === '-f' ||
           arg === '--follow' ||
+          arg === '--follow=true' ||
           (!arg.startsWith('--') && /^-[A-Za-z]*f[A-Za-z]*$/u.test(arg))
         ) {
           return {
@@ -1618,12 +1497,13 @@ function checkBareInteractiveReplHang(
   cmdIdx: number,
   stageIdx: number,
   rawStage: string,
+  hasStdinRedir: boolean,
 ): RunawayCommandFinding | undefined {
   if (cmdIdx >= tokens.length) {
     return undefined;
   }
-  const cmdName = commandBasename(tokens[cmdIdx]!.value);
-  const args = tokens.slice(cmdIdx + 1).map((t) => t.value);
+  const cmdName = commandBasename(tokens[cmdIdx]!.text);
+  const args = tokens.slice(cmdIdx + 1).map((t) => t.text);
 
   const isReplCandidate =
     cmdName === 'python' ||
@@ -1641,7 +1521,7 @@ function checkBareInteractiveReplHang(
   }
 
   // 有上游管道或 stdin 重定向（< / << / <<<）时非交互挂死
-  if (stageIdx > 0 || hasUnquotedStdinRedirect(rawStage)) {
+  if (stageIdx > 0 || hasStdinRedir) {
     return undefined;
   }
 
@@ -1829,18 +1709,12 @@ function checkBareInteractiveReplHang(
   return makeReplFinding();
 }
 
-/**
- * 识别常驻 Watch / 流式 tail -f / 裸交互式 REPL 挂死命令。
- */
-export function analyzeInteractiveHangCommand(
+function analyzeInteractiveHangCommandRecursive(
   command: string,
-  options?: { readonly isBackground?: boolean },
+  depth: number,
 ): RunawayCommandFinding | undefined {
-  if (options?.isBackground === true || command.trim().length === 0) {
-    return undefined;
-  }
-
-  const segments = splitShellSegmentsWithBackground(command);
+  const sanitized = stripNonExecutableHeredocBodies(command);
+  const segments = splitShellSegmentsWithBackground(sanitized);
   const exportedEnvVars = new Map<string, string>();
   for (const segment of segments) {
     if (segment.isBackground) {
@@ -1849,28 +1723,30 @@ export function analyzeInteractiveHangCommand(
     const stages = splitPipelineStages(segment.text);
     for (let stageIdx = 0; stageIdx < stages.length; stageIdx += 1) {
       const stage = stages[stageIdx]!;
-      const tokens = stripRedirectionShellTokens(tokenizeStage(stage));
-      const { exemptWrapper, cmdIdx, envVars } = unwrapCommandForHang(tokens);
-      if (exemptWrapper || cmdIdx >= tokens.length) {
+      const rawTokens = tokenizeStage(stage);
+      const hasStdinRedir = hasUnquotedStdinRedirect(rawTokens);
+      const cleanTokens = stripRedirectionShellTokens(rawTokens);
+      const { exemptWrapper, innerTokens, envVars } = unwrapCommandForHang(cleanTokens);
+      if (exemptWrapper || innerTokens.length === 0) {
         continue;
       }
 
-      const cmdBase = commandBasename(tokens[cmdIdx]!.value);
+      const cmdBase = commandBasename(innerTokens[0]!.text);
       if (cmdBase === 'export') {
-        for (let j = cmdIdx + 1; j < tokens.length; j += 1) {
-          const arg = tokens[j]!;
-          if (/^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(arg.value)) {
-            const eq = arg.value.indexOf('=');
-            exportedEnvVars.set(arg.value.slice(0, eq), arg.value.slice(eq + 1));
+        for (let j = 1; j < innerTokens.length; j += 1) {
+          const arg = innerTokens[j]!;
+          if (/^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(arg.text)) {
+            const eq = arg.text.indexOf('=');
+            exportedEnvVars.set(arg.text.slice(0, eq), arg.text.slice(eq + 1));
           }
         }
         continue;
       }
       if (cmdBase === 'unset') {
-        for (let j = cmdIdx + 1; j < tokens.length; j += 1) {
-          const arg = tokens[j]!;
-          if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(arg.value)) {
-            exportedEnvVars.delete(arg.value);
+        for (let j = 1; j < innerTokens.length; j += 1) {
+          const arg = innerTokens[j]!;
+          if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(arg.text)) {
+            exportedEnvVars.delete(arg.text);
           }
         }
         continue;
@@ -1881,24 +1757,63 @@ export function analyzeInteractiveHangCommand(
           ? new Map<string, string>([...exportedEnvVars, ...envVars])
           : envVars;
 
-      const watchHit = checkWatchModeHang(tokens, cmdIdx, mergedEnvVars, stage);
+      const watchHit = checkWatchModeHang(innerTokens, 0, mergedEnvVars, stage);
       if (watchHit !== undefined) {
         return watchHit;
       }
 
-      const logHit = checkLogStreamHang(tokens, cmdIdx, stage);
+      const logHit = checkLogStreamHang(innerTokens, 0, stage);
       if (logHit !== undefined) {
         return logHit;
       }
 
-      const replHit = checkBareInteractiveReplHang(tokens, cmdIdx, stageIdx, stage);
+      const replHit = checkBareInteractiveReplHang(
+        innerTokens,
+        0,
+        stageIdx,
+        stage,
+        hasStdinRedir,
+      );
       if (replHit !== undefined) {
         return replHit;
+      }
+
+      if (depth < MAX_NESTED_ANALYZE_DEPTH) {
+        const nestedCmds = extractNestedShellCommands(cleanTokens);
+        for (const nested of nestedCmds) {
+          const hit = analyzeInteractiveHangCommandRecursive(nested, depth + 1);
+          if (hit !== undefined) {
+            return hit;
+          }
+        }
+      }
+    }
+  }
+
+  if (depth < MAX_NESTED_ANALYZE_DEPTH) {
+    const cmdSubs = extractCommandSubstitutions(sanitized);
+    for (const sub of cmdSubs) {
+      const hit = analyzeInteractiveHangCommandRecursive(sub, depth + 1);
+      if (hit !== undefined) {
+        return hit;
       }
     }
   }
 
   return undefined;
+}
+
+/**
+ * 识别常驻 Watch / 流式 tail -f / 裸交互式 REPL 挂死命令。
+ */
+export function analyzeInteractiveHangCommand(
+  command: string,
+  options?: { readonly isBackground?: boolean },
+): RunawayCommandFinding | undefined {
+  if (options?.isBackground === true || command.trim().length === 0) {
+    return undefined;
+  }
+  return analyzeInteractiveHangCommandRecursive(command, 0);
 }
 
 /**

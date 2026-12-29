@@ -26,6 +26,7 @@ struct BtwSideAskStrip: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var contentHeight: CGFloat = 0
+    @State private var expandedTurnIds: Set<String> = []
 
     private static let maxBodyScrollHeight: CGFloat = 168
 
@@ -481,17 +482,55 @@ struct BtwSideAskStrip: View {
     private func compactPriorTurnsView(_ turns: [BtwEphemeralTurnDTO]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(turns) { turn in
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("问：\(turn.question)")
-                        .font(NotchTypography.microBadgeMedium)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                let isExpanded = expandedTurnIds.contains(turn.id)
+                let canExpand = turn.question.count > 28
+                    || turn.answer.count > 64
+                    || turn.answer.contains("\n")
+
+                VStack(alignment: .leading, spacing: 2) {
+                    if canExpand {
+                        Button {
+                            if isExpanded {
+                                expandedTurnIds.remove(turn.id)
+                            } else {
+                                expandedTurnIds.insert(turn.id)
+                            }
+                        } label: {
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text("问：\(turn.question)")
+                                    .font(NotchTypography.microBadgeMedium)
+                                    .foregroundStyle(PulsePalette.metaText)
+                                    .lineLimit(isExpanded ? nil : 1)
+                                    .truncationMode(.tail)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Text(isExpanded ? "收起 ⌃" : "展开 ⌄")
+                                    .font(NotchTypography.microBadge)
+                                    .foregroundStyle(PulsePalette.violet.opacity(0.85))
+                                    .fixedSize()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help(isExpanded ? "收起这条历史问答" : "点击展开完整问题与回答")
+                    } else {
+                        Text("问：\(turn.question)")
+                            .font(NotchTypography.microBadgeMedium)
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(turn.question)
+                    }
+
                     Text(turn.answer)
                         .font(NotchTypography.rowSecondaryRegular)
                         .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(2)
+                        .lineLimit(isExpanded ? nil : 2)
                         .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
                 .padding(.leading, 6)

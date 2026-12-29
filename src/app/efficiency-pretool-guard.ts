@@ -11,7 +11,7 @@
 // - VITEST 未传隔离配置时通过 `fs-steering-store` 默认关闭，保证既有单测零回归。
 // ============================================================================
 
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 
 import {
@@ -212,8 +212,14 @@ function detectHasLargeDirs(cwd: string | undefined): boolean {
   }
 }
 
+const HEAVY_DIR_NAME_SET: ReadonlySet<string> = new Set(HEAVY_DIR_NAMES);
+const MAX_HEAVY_SCAN_DEPTH = 3;
+const MAX_HEAVY_SCAN_DIRS = 60;
+
 /**
  * 基于目标搜索根目录与工作目录（含前置 `cd subdir` 相对路径）做物理重目录存在性检测。
+ * 使用有界 BFS（最深 3 层、最多 60 个目录，跳过非重目录的隐藏目录）以识别 monorepo 子包重目录
+ * （如 `find packages` 下的 `packages/app/node_modules`）。
  * 目标路径不存在或非目录时返回 `false`，避免对干净子目录误报。
  */
 export function detectHasHeavyDirInTarget(
@@ -250,7 +256,46 @@ export function detectHasHeavyDirInTarget(
     if (!stat.isDirectory()) {
       return false;
     }
-    return HEAVY_DIR_NAMES.some((dir) => existsSync(join(resolvedTarget, dir)));
+
+    const queue: Array<{ readonly dir: string; readonly depth: number }> = [
+      { dir: resolvedTarget, depth: 0 },
+    ];
+    let visited = 0;
+
+    while (queue.length > 0 && visited < MAX_HEAVY_SCAN_DIRS) {
+      const current = queue.shift()!;
+      visited += 1;
+
+      if (HEAVY_DIR_NAMES.some((dir) => existsSync(join(current.dir, dir)))) {
+        return true;
+      }
+      if (current.depth >= MAX_HEAVY_SCAN_DEPTH) {
+        continue;
+      }
+
+      let entries;
+      try {
+        entries = readdirSync(current.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) {
+          continue;
+        }
+        const name = entry.name;
+        if (HEAVY_DIR_NAME_SET.has(name)) {
+          return true;
+        }
+        if (name.startsWith('.')) {
+          continue;
+        }
+        if (visited + queue.length < MAX_HEAVY_SCAN_DIRS) {
+          queue.push({ dir: join(current.dir, name), depth: current.depth + 1 });
+        }
+      }
+    }
+    return false;
   } catch {
     return false;
   }

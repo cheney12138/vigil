@@ -478,4 +478,155 @@ final class CommentImageAttachmentTests: XCTestCase {
         )
         XCTAssertEqual(store.toastMessage, "已排队实时纠偏（含 8 张图片）")
     }
+
+    // MARK: - 4. Arbitrary Local File Reference & UI Contract
+
+    func testStageLocalAttachmentFileSupportsRegularFilesAndPreservesOriginal() throws {
+        let root = try makeTempDir()
+        let stagingDir = root.appendingPathComponent("comment-attachments", isDirectory: true)
+
+        // 1. 图片文件仍拷贝到托管目录且 isManagedTempFile == true
+        let (pngData, _) = try makeSamplePngAndTiffData()
+        let imageURL = root.appendingPathComponent("shot.png")
+        try pngData.write(to: imageURL)
+        let stagedImage = try XCTUnwrap(
+            CommentImageAttachmentStore.stageLocalAttachmentFile(imageURL, stagingDir: stagingDir)
+        )
+        XCTAssertTrue(stagedImage.isManagedTempFile)
+        XCTAssertTrue(stagedImage.isImage)
+        XCTAssertEqual(stagedImage.fileName, "shot.png")
+        XCTAssertNotEqual(
+            URL(fileURLWithPath: stagedImage.filePath).resolvingSymlinksInPath().path,
+            imageURL.resolvingSymlinksInPath().path
+        )
+
+        // 2. 非图片常规文件（.swift / .md / .pdf）保留原路径且 isManagedTempFile == false
+        let sampleFiles: [(String, Data)] = [
+            ("AppDelegate.swift", Data("import AppKit\n".utf8)),
+            ("README.md", Data("# Notes\n".utf8)),
+            ("spec.pdf", Data("%PDF-1.4\n".utf8)),
+        ]
+        for (name, data) in sampleFiles {
+            let fileURL = root.appendingPathComponent(name)
+            try data.write(to: fileURL)
+            let attached = try XCTUnwrap(
+                CommentImageAttachmentStore.stageLocalAttachmentFile(fileURL, stagingDir: stagingDir)
+            )
+            XCTAssertFalse(attached.isManagedTempFile)
+            XCTAssertFalse(attached.isImage)
+            XCTAssertEqual(attached.fileName, name)
+            XCTAssertEqual(
+                attached.filePath,
+                fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+            )
+            XCTAssertNil(CommentImageAttachmentStore.loadThumbnail(at: attached.filePath))
+
+            // 清理托管临时文件时绝不误删用户原文件
+            CommentImageAttachmentStore.removeManagedTempFile(attached, stagingDir: stagingDir)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+        }
+
+        // 3. 空文件、目录、超 20 MB 文件均返回 nil
+        let emptyURL = root.appendingPathComponent("empty.md")
+        FileManager.default.createFile(atPath: emptyURL.path, contents: Data())
+        XCTAssertNil(CommentImageAttachmentStore.stageLocalAttachmentFile(emptyURL, stagingDir: stagingDir))
+
+        let dirURL = root.appendingPathComponent("subdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        XCTAssertNil(CommentImageAttachmentStore.stageLocalAttachmentFile(dirURL, stagingDir: stagingDir))
+
+        let symlinkDirURL = root.appendingPathComponent("subdir-link")
+        try FileManager.default.createSymbolicLink(at: symlinkDirURL, withDestinationURL: dirURL)
+        XCTAssertNil(CommentImageAttachmentStore.stageLocalAttachmentFile(symlinkDirURL, stagingDir: stagingDir))
+
+        let oversizedURL = root.appendingPathComponent("huge.log")
+        let overLimitSize = UInt64(CommentImageAttachmentStore.maxFileSizeBytes + 1)
+        FileManager.default.createFile(atPath: oversizedURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: oversizedURL)
+        try handle.truncate(atOffset: overLimitSize)
+        try handle.close()
+        XCTAssertNil(CommentImageAttachmentStore.stageLocalAttachmentFile(oversizedURL, stagingDir: stagingDir))
+    }
+
+    @MainActor
+    func testPulseStoreEnqueueHeadlessSteeringFormatsNonImageAttachmentToast() throws {
+        let defaults = makeIsolatedDefaults()
+        let client = PulseSocketClient(socketPath: "/tmp/agent-pulse-steer-file-\(UUID().uuidString).sock")
+        let recorder = SentRawJsonRecorder()
+        client.onSendRawJsonForTesting = { line in
+            recorder.append(line)
+        }
+        let store = PulseStore(
+            socketPath: client.socketPath,
+            client: client,
+            userDefaults: defaults
+        )
+        let cwd = "/tmp/repo-steer-file"
+
+        // 1. 仅非图片附件 -> 自动补「（见附件）」并使用「个附件」文案
+        store.enqueueHeadlessSteering(
+            cwd: cwd,
+            sessionId: "sess-file-only",
+            mode: .softInject,
+            message: "  ",
+            attachments: ["/tmp/report.pdf"]
+        )
+        XCTAssertEqual(store.toastMessage, "已排队 1 个附件")
+        let fileObj = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(fileObj["message"] as? String, "（见附件）")
+        XCTAssertEqual(fileObj["attachments"] as? [String], ["/tmp/report.pdf"])
+
+        store.handle(
+            .headlessControlResult(
+                HeadlessControlActionResult(
+                    requestId: try XCTUnwrap(fileObj["requestId"] as? String),
+                    action: "steer_enqueue",
+                    cwd: cwd,
+                    ok: true,
+                    summary: "已排队实时纠偏",
+                    ts: 1_759_260_200_000
+                )
+            )
+        )
+        XCTAssertEqual(store.toastMessage, "已排队 1 个附件")
+
+        // 2. 带文字 + 混合附件 -> 使用「个附件」文案
+        store.enqueueHeadlessSteering(
+            cwd: cwd,
+            sessionId: "sess-mixed",
+            mode: .softInject,
+            message: "对比日志与截图",
+            attachments: ["/tmp/shot.png", "/tmp/error.log"]
+        )
+        XCTAssertEqual(store.toastMessage, "已排队（含 2 个附件）")
+        let mixedObj = try decodeJsonObject(try XCTUnwrap(recorder.last()))
+        XCTAssertEqual(mixedObj["message"] as? String, "对比日志与截图")
+        store.handle(
+            .headlessControlResult(
+                HeadlessControlActionResult(
+                    requestId: try XCTUnwrap(mixedObj["requestId"] as? String),
+                    action: "steer_enqueue",
+                    cwd: cwd,
+                    ok: true,
+                    summary: "已排队实时纠偏",
+                    ts: 1_759_260_201_000
+                )
+            )
+        )
+        XCTAssertEqual(store.toastMessage, "已排队实时纠偏（含 2 个附件）")
+    }
+
+    func testWaveCardViewUsesPaperclipAndAllowsAnyLocalFile() throws {
+        let waveCardURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AgentPulseProtocolTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/WaveCardView.swift")
+        let source = try String(contentsOf: waveCardURL, encoding: .utf8)
+
+        XCTAssertTrue(source.contains("Image(systemName: \"paperclip\")"))
+        XCTAssertFalse(source.contains("photo.badge.plus"))
+        XCTAssertFalse(source.contains("panel.allowedContentTypes = [.image]"))
+        XCTAssertTrue(source.contains("CommentImageAttachmentStore.stageLocalAttachmentFile(url)"))
+    }
 }

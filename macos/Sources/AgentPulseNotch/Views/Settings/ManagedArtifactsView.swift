@@ -592,11 +592,29 @@ struct ManagedArtifactsView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     if let narrowPattern {
-                        Text("建议收窄参考：\(narrowPattern)")
-                            .font(VigilSettingsTypography.code)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .lineLimit(2)
-                            .truncationMode(.middle)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("建议收窄目标正则：")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+
+                            Text(narrowPattern)
+                                .font(VigilSettingsTypography.code)
+                                .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .fill(VigilSettingsTheme.codeSurface)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(VigilSettingsTheme.groupBorder, lineWidth: 0.5)
+                                )
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -842,8 +860,9 @@ struct ManagedArtifactsView: View {
                 Text(eff.detail)
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .help(eff.detail)
             } else {
@@ -1306,10 +1325,10 @@ enum ArtifactEffectivenessAction: String, Equatable, Sendable {
     func tooltip(for item: ManagedArtifactItem) -> String {
         switch self {
         case .upgradeL3:
-            return "前往「安全拦截」并预填命令拦截规则草稿"
+            return "前往「安全与防浪费拦截 → 自定义规则」并预填命令拦截规则草稿"
         case .narrowOrRemove:
             if item.category == .policyGuard {
-                return "前往「安全拦截」定位并收窄对应拦截规则"
+                return "前往「安全与防浪费拦截 → 自定义规则」定位并收窄对应拦截规则"
             }
             return "打开对应托管文件以收窄或精简规则范围"
         case .uninstallDormant:

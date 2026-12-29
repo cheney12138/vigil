@@ -218,12 +218,16 @@ rm -rf "$(dirname "$T")"`;
         "bash <<'EOF'\nrm -rf /var/tmp/x\nEOF",
         "trap 'rm -rf /' EXIT",
         'rm -rf /tmp/foo && git reset --hard',
-        'rm -rf /tmp/foo && git restore file.ts',
+        'rm -rf /tmp/foo && git restore .',
+        'rm -rf /tmp/foo && git checkout -- src/',
       ];
 
       for (const cmd of mustPrompt) {
         expect(shouldPromptDangerousCommand(cmd, cwd), cmd).toBe(true);
       }
+
+      expect(shouldPromptDangerousCommand('rm -rf /tmp/foo && git checkout origin/master -- pom.xml', cwd)).toBe(false);
+      expect(shouldPromptDangerousCommand('rm -rf /tmp/foo && git restore file.ts', cwd)).toBe(false);
     });
   });
 
@@ -232,6 +236,79 @@ rm -rf "$(dirname "$T")"`;
       expect(shouldPromptDangerousCommand('(cd /tmp && rm -rf foo)', cwd)).toBe(false);
       expect(shouldPromptDangerousCommand('(cd /tmp && echo ok) && rm -rf src', cwd)).toBe(true);
       expect(shouldPromptDangerousCommand('(cd / && rm -rf dist)', cwd)).toBe(true);
+    });
+  });
+
+  describe('P0/P1 token, mktemp dirname, branch taint, and build-dir hardening', () => {
+    it('preserves concrete temp dir for mktemp /tmp/sub/f.XXXXXX and allows rm -rf "$D"/*', () => {
+      expect(isSafeTempCleanupCommand('T=$(mktemp /tmp/sub/f.XXXXXX) && rm -rf "$(dirname "$T")"')).toBe(true);
+      expect(isSafeTempCleanupCommand('T=$(mktemp /tmp/a/b/file.XXXXXX) && rm -rf "$(dirname "$T")"')).toBe(true);
+      expect(isSafeTempCleanupCommand('D=$(mktemp -d) && rm -rf "$D"/*')).toBe(true);
+      // Top-level /tmp/file.XXXXXX dirname resolves to /tmp -> MUST block
+      expect(isSafeTempCleanupCommand('T=$(mktemp /tmp/file.XXXXXX) && rm -rf "$(dirname "$T")"')).toBe(false);
+      expect(shouldPromptDangerousCommand('T=$(mktemp /tmp/file.XXXXXX) && rm -rf "$(dirname "$T")"', cwd)).toBe(true);
+    });
+
+    it('strips trailing comments and handles quoted fake heredoc markers', () => {
+      expect(shouldPromptDangerousCommand('rm -rf /tmp/foo # cleanup', cwd)).toBe(false);
+      expect(shouldPromptDangerousCommand('rm -rf /tmp/foo # sudo reboot', cwd)).toBe(false);
+      expect(shouldPromptDangerousCommand('echo "<<EOF" && rm -rf /tmp/foo', cwd)).toBe(false);
+      expect(shouldPromptDangerousCommand('rm -rf /tmp/foo && echo "sudo reboot"', cwd)).toBe(false);
+    });
+
+    it('catches rm flags after path, preserve-root=all, find -delete, and global-flagged git ops', () => {
+      const mustPrompt = [
+        'rm --preserve-root=all -rf /',
+        'rm /etc/foo -rf',
+        'find . -delete',
+        'rm -rf /tmp/foo && find . -delete',
+        'rm -rf /tmp/foo && git -C "my repo" reset --hard',
+        'rm -rf /tmp/foo && git --no-pager push origin +main',
+        'rm -rf /tmp/foo && git push origin :main',
+      ];
+      for (const cmd of mustPrompt) {
+        expect(shouldPromptDangerousCommand(cmd, cwd), cmd).toBe(true);
+      }
+    });
+
+    it('taints conditionally assigned variables and cd so branches cannot mask unsafe targets', () => {
+      const branchAttacks = [
+        'D=/etc; false && D=/tmp/foo; rm -rf "$D"',
+        'D=/etc; true || D=/tmp/foo; rm -rf "$D"',
+        'D=/etc; if false; then D=/tmp/foo; fi; rm -rf "$D"',
+        'D=/etc; if true; then D=/tmp/foo; else D=/etc; fi; rm -rf "$D"',
+      ];
+      for (const cmd of branchAttacks) {
+        expect(shouldPromptDangerousCommand(cmd, cwd), cmd).toBe(true);
+      }
+      // Unconditional assignment before if-check remains safe
+      expect(shouldPromptDangerousCommand('D=$(mktemp -d); if [ -d "$D" ]; then rm -rf "$D"; fi', cwd)).toBe(false);
+    });
+
+    it('does not exempt build/cache dir names nested under source dirs or monorepo root directly', () => {
+      const unsafeBuildPaths = [
+        'rm -rf src/build',
+        'rm -rf src/out/data',
+        'rm -rf lib/dist',
+        'rm -rf app/out',
+        'rm -rf apps/out/data',
+        'rm -rf packages/foo/src/build',
+      ];
+      for (const cmd of unsafeBuildPaths) {
+        expect(isSafeRecursiveRmCommand(cmd, cwd), cmd).toBe(false);
+        expect(shouldPromptDangerousCommand(cmd, cwd), cmd).toBe(true);
+      }
+
+      const safeBuildPaths = [
+        'rm -rf packages/core/dist',
+        'rm -rf apps/web/.next',
+        'rm -rf macos/.build',
+        'rm -rf active-biz/target',
+      ];
+      for (const cmd of safeBuildPaths) {
+        expect(isSafeRecursiveRmCommand(cmd, cwd), cmd).toBe(true);
+        expect(shouldPromptDangerousCommand(cmd, cwd), cmd).toBe(false);
+      }
     });
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   analyzeApprovalRequest,
+  computeApprovalCommandHighlightSpans,
   matchesAllowPattern,
 } from '../src/domain/index.js';
 
@@ -509,5 +510,78 @@ describe('cross-agent peer file conflict detection (0-Token)', () => {
 
     expect(brief.activeConflicts).toBeUndefined();
     expect(brief.factors).toEqual(['修改工作区']);
+  });
+
+  it('flags protected branch pushes, remote deletes, and mirror pushes as high risk', () => {
+    for (const cmd of [
+      'git push origin main',
+      'git push origin master',
+      'git push origin refs/heads/main',
+      'git push origin refs/heads/master',
+      'git push origin HEAD:main',
+      'git push origin feature:master',
+      'git push origin --delete feat-old',
+      'git push origin -d feat-old',
+      'git push origin :feat-old',
+      'git push origin --mirror',
+      'git push origin +feat-rebased',
+    ]) {
+      const brief = analyzeApprovalRequest({ toolName: 'Bash', command: cmd });
+      expect(brief.riskLevel, cmd).toBe('high');
+      expect(brief.allowPattern, cmd).toBeUndefined();
+    }
+
+    // Dry-run stays low risk; non-protected branch push stays medium
+    expect(
+      analyzeApprovalRequest({ toolName: 'Bash', command: 'git push --dry-run origin main' }).riskLevel,
+    ).toBe('low');
+    expect(
+      analyzeApprovalRequest({ toolName: 'Bash', command: 'git push origin feat/my-branch' }).riskLevel,
+    ).toBe('medium');
+  });
+
+  it('computes segment-scoped UTF-16 command highlight spans without bleeding across && or prose flags', () => {
+    // Must NOT match across && into -Dmaven.gitcommitid
+    const mvnCmd = 'git add -A && JAVA_HOME=/x mvn -B -Dmaven.gitcommitid.skip=true';
+    expect(
+      computeApprovalCommandHighlightSpans(mvnCmd, { rulePattern: '\\bgit\\b[^\\n]*commit' }),
+    ).toEqual([]);
+
+    // Must NOT highlight `rm -rf` inside `-m "..."` prose flag
+    const commitMsgCmd = 'git commit -m "rm -rf /"';
+    expect(
+      computeApprovalCommandHighlightSpans(commitMsgCmd, { rulePattern: 'rm\\s+-rf' }),
+    ).toEqual([]);
+    expect(computeApprovalCommandHighlightSpans(commitMsgCmd)).toEqual([]);
+
+    // Exact UTF-16 span on dangerous segment after `&&`
+    const mixedCmd = 'git add -A && rm -rf src/domain';
+    const spans = computeApprovalCommandHighlightSpans(mixedCmd);
+    expect(spans.length).toBeGreaterThanOrEqual(1);
+    const highlighted = spans.map((s) => mixedCmd.slice(s.start, s.end));
+    expect(highlighted).toContain('rm -rf src/domain');
+  });
+
+  it('polishes MCP file-edit tool headlines for workspace vs protected rule files', () => {
+    const protectedBrief = analyzeApprovalRequest({
+      toolName: 'mcp_agy-fast_fast_apply_edits',
+      targetPaths: ['.agentpulse/rules.json'],
+    });
+    expect(protectedBrief.riskLevel).toBe('high');
+    expect(protectedBrief.headline).toBe('修改受保护的规则文件');
+
+    const normalBrief = analyzeApprovalRequest({
+      toolName: 'apply_edits',
+      reason: 'edit src/app/foo.ts',
+    });
+    expect(normalBrief.riskLevel).toBe('medium');
+    expect(normalBrief.headline).toBe('修改工作区文件');
+
+    const agentsMdBrief = analyzeApprovalRequest({
+      toolName: 'edit_file',
+      command: 'AGENTS.md',
+    });
+    expect(agentsMdBrief.riskLevel).toBe('high');
+    expect(agentsMdBrief.headline).toBe('修改受保护的规则文件');
   });
 });

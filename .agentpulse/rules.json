@@ -3,13 +3,13 @@
   "commandGuards": [
     {
       "id": "no-pkill-9",
-      "pattern": "\\bpkill\\s+(?:-[A-Za-z]+\\s+)*-9\\b",
+      "pattern": "\\bpkill\\s+(?:-[A-Za-z]+\\s+){0,8}-9\\b",
       "action": "deny",
       "reason": "禁止 pkill -9 强杀进程，请使用 SIGTERM（pkill -TERM）优雅退出"
     },
     {
       "id": "no-adhoc-codesign",
-      "pattern": "\\bcodesign\\b[^\\n]*--sign\\s+-(?:\\s|$)",
+      "pattern": "\\bcodesign\\b[^\\n;&|]*(?:--sign(?:\\s+|=)|-s\\s*)-(?:\\s|[;&|]|$)",
       "action": "deny",
       "reason": "macOS 签名红线：严禁 ad-hoc 签名（--sign -），请锚定固定签名证书或使用 mcak"
     }

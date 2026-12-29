@@ -616,7 +616,114 @@ public enum LocalApprovalBriefAnalyzer {
     }
 
     private static func exactHighlight(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return text }
+
+        // 剥离前置 ENV=VAL 与无害包装命令（env/rtk/command/builtin/nohup/time），聚焦真正触发风险的命令动词与关键参数。
+        let wrapperKeywords: Set<String> = ["env", "rtk", "command", "builtin", "nohup", "time"]
+        let envValueFlags: Set<String> = ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]
+
+        while true {
+            guard let (firstWord, restIndex) = scanLeadingShellWord(in: text) else { break }
+            let base = cmdBasename(firstWord)
+            if firstWord.range(of: #"^[A-Za-z_][A-Za-z0-9_]*="#, options: .regularExpression) != nil {
+                let remainder = text[restIndex...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if remainder.isEmpty { break }
+                text = remainder
+                continue
+            }
+            if wrapperKeywords.contains(base) {
+                var cursor = text[restIndex...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if base == "env" {
+                    while let (opt, optEnd) = scanLeadingShellWord(in: cursor) {
+                        if opt == "--" {
+                            cursor = cursor[optEnd...].trimmingCharacters(in: .whitespacesAndNewlines)
+                            break
+                        }
+                        if envValueFlags.contains(opt) {
+                            let afterOpt = cursor[optEnd...].trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let (_, valEnd) = scanLeadingShellWord(in: afterOpt) {
+                                cursor = afterOpt[valEnd...].trimmingCharacters(in: .whitespacesAndNewlines)
+                                continue
+                            }
+                            break
+                        }
+                        if opt == "-i" || opt == "--ignore-environment"
+                            || opt.range(of: #"^[A-Za-z_][A-Za-z0-9_]*="#, options: .regularExpression) != nil {
+                            cursor = cursor[optEnd...].trimmingCharacters(in: .whitespacesAndNewlines)
+                            continue
+                        }
+                        break
+                    }
+                } else if base == "command" || base == "time" {
+                    while let (opt, optEnd) = scanLeadingShellWord(in: cursor), opt == "-p" {
+                        cursor = cursor[optEnd...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+                if cursor.isEmpty { break }
+                text = cursor
+                continue
+            }
+            break
+        }
+
+        // 剥离末尾无害的 /dev/null 或 fd 合并重定向（如 `2>/dev/null`、`2>&1`）。
+        while let range = text.range(
+            of: #"\s+(?:(?:2>|1>|&>|>>|>)\s*/dev/null|2>&1|1>&2|>&2)\s*$"#,
+            options: .regularExpression
+        ) {
+            let trimmed = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { break }
+            text = trimmed
+        }
+
+        return text
+    }
+
+    private static func scanLeadingShellWord(in text: String) -> (word: String, endIndex: String.Index)? {
+        let chars = Array(text)
+        var i = 0
+        while i < chars.count && chars[i].isWhitespace {
+            i += 1
+        }
+        guard i < chars.count else { return nil }
+        var word = ""
+        var quote: Character? = nil
+        var escaped = false
+        while i < chars.count {
+            let ch = chars[i]
+            if escaped {
+                word.append(ch)
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\", quote != "'" {
+                word.append(ch)
+                escaped = true
+                i += 1
+                continue
+            }
+            if let q = quote {
+                word.append(ch)
+                if ch == q { quote = nil }
+                i += 1
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                quote = ch
+                word.append(ch)
+                i += 1
+                continue
+            }
+            if ch.isWhitespace {
+                break
+            }
+            word.append(ch)
+            i += 1
+        }
+        let endIdx = text.index(text.startIndex, offsetBy: i)
+        return (word, endIdx)
     }
 
     // MARK: - Compound Shell Analysis
@@ -870,8 +977,9 @@ public enum LocalApprovalBriefAnalyzer {
         var highlight: String?
         var rev: (ApprovalReversibility, String) = (.readOnly, "纯只读，无副作用")
 
-        // 横切检查：破坏性 SQL & 敏感路径 & 写重定向
-        if isDestructiveSQL(rawSegment) {
+        // 横切检查：破坏性 SQL & 敏感路径 & 写重定向（先屏蔽 -m/--message/--title/--body 与 echo/printf 等叙述性文本，避免误报）
+        let scannableText = maskProseForRiskScan(rawSegment, tokens: tokens)
+        if isDestructiveSQL(scannableText) {
             risk = maxRisk(risk, .high)
             priority = max(priority, 92)
             factors.append("破坏性SQL")
@@ -880,7 +988,7 @@ public enum LocalApprovalBriefAnalyzer {
             rev = maxReversibility(rev, (.irreversibleExternal, "执行破坏性数据库操作，不可本地撤回"))
         }
 
-        if isSensitivePathText(rawSegment) {
+        if isSensitivePathText(scannableText) {
             risk = maxRisk(risk, .high)
             priority = max(priority, 85)
             factors.append("敏感路径")
@@ -1774,6 +1882,74 @@ public enum LocalApprovalBriefAnalyzer {
             }
         }
 
+        if bin == "mvn" || bin == "mvnw" || bin == "gradle" || bin == "gradlew" {
+            let goals = extractNonFlagArgsSkippingValues(
+                args,
+                valueFlags: ["-f", "-pl", "-P", "-s", "-gs", "-T", "-t", "-l", "-p", "-b", "-c", "-I", "--settings", "--global-settings", "--projects", "--file", "--project-dir", "--build-file", "--init-script"]
+            ).map { $0.lowercased() }
+            let isDeployGoal = goals.contains { g in
+                g == "deploy" || g == "publish" || g.hasSuffix(":deploy") || g.hasSuffix(":publish") || g.contains("release:perform")
+            }
+            if isDeployGoal {
+                let pubRev = maxReversibility(rev, (.irreversibleExternal, "发布构建制品到远端仓库，无法本地撤回"))
+                return SegmentEval(
+                    risk: .high,
+                    priority: 91,
+                    factors: ["发布制品"] + factors,
+                    targets: targets,
+                    highlight: exactHighlight(rawSegment),
+                    headlineHint: "发布 Java 构建制品",
+                    isTestSuite: false,
+                    isBuildCheck: false,
+                    isGitRead: false,
+                    isGitAdd: false,
+                    isGitAddAll: false,
+                    isGitCommit: false,
+                    reversibility: pubRev.0,
+                    reversibilityReason: pubRev.1
+                )
+            }
+            let isTestGoal = goals.contains { g in
+                g == "test" || g == "verify" || g == "check" || g == "integration-test"
+                    || g.hasSuffix(":test") || g.hasSuffix(":check") || g.hasSuffix(":verify")
+            }
+            if isTestGoal {
+                return SegmentEval(
+                    risk: risk,
+                    priority: max(priority, 20),
+                    factors: factors + ["测试与校验"],
+                    targets: targets,
+                    highlight: highlight,
+                    headlineHint: headlineHint,
+                    isTestSuite: risk == .low,
+                    isBuildCheck: false,
+                    isGitRead: false,
+                    isGitAdd: false,
+                    isGitAddAll: false,
+                    isGitCommit: false,
+                    reversibility: rev.0,
+                    reversibilityReason: rev.1
+                )
+            }
+            let buildRev = maxReversibility(rev, (.reversibleLocal, "仅本地编译或清理构建产物"))
+            return SegmentEval(
+                risk: risk,
+                priority: max(priority, 18),
+                factors: factors + ["编译与校验"],
+                targets: targets,
+                highlight: highlight,
+                headlineHint: headlineHint,
+                isTestSuite: false,
+                isBuildCheck: risk == .low,
+                isGitRead: false,
+                isGitAdd: false,
+                isGitAddAll: false,
+                isGitCommit: false,
+                reversibility: buildRev.0,
+                reversibilityReason: buildRev.1
+            )
+        }
+
         if bin == "pip" || bin == "pip3" || bin == "brew" || bin == "uv" || bin == "poetry" {
             let sub = argTexts.first ?? ""
             if ["install", "add", "uninstall", "remove", "upgrade", "reinstall", "update"].contains(sub) {
@@ -2497,20 +2673,99 @@ public enum LocalApprovalBriefAnalyzer {
 
         switch subcmd {
         case "push":
-            let isForce = subArgTexts.contains { arg in
-                arg == "--force"
-                    || arg == "-f"
-                    || arg == "--force-with-lease"
-                    || arg == "--force-if-includes"
-                    || (arg.hasPrefix("+") && arg.count > 1)
+            let pushValueFlags: Set<String> = ["-o", "--push-option", "--repo", "--receive-pack", "--exec"]
+            var isForce = false
+            var isDelete = false
+            var isMirror = false
+            var positionals: [String] = []
+            var afterDoubleDash = false
+            var skipNextVal = false
+            for arg in subArgTexts {
+                if skipNextVal {
+                    skipNextVal = false
+                    continue
+                }
+                if !afterDoubleDash && arg == "--" {
+                    afterDoubleDash = true
+                    continue
+                }
+                if !afterDoubleDash && arg.hasPrefix("-") {
+                    if arg == "--force" || arg == "--force-with-lease" || arg == "--force-if-includes"
+                        || arg.hasPrefix("--force-with-lease=")
+                    {
+                        isForce = true
+                        continue
+                    }
+                    if arg == "--delete" {
+                        isDelete = true
+                        continue
+                    }
+                    if arg == "--mirror" {
+                        isMirror = true
+                        continue
+                    }
+                    if arg.hasPrefix("-o") && arg.count > 2 && !arg.hasPrefix("--") {
+                        // Attached `-o<push-option>` is a push option value, never short flags.
+                        continue
+                    }
+                    if pushValueFlags.contains(arg) {
+                        skipNextVal = true
+                        continue
+                    }
+                    if !arg.hasPrefix("--") {
+                        let cluster = arg.dropFirst()
+                        if cluster.contains("f") { isForce = true }
+                        if cluster.contains("d") { isDelete = true }
+                    }
+                    continue
+                }
+                positionals.append(arg)
             }
-            targets.append(contentsOf: extractNonFlagArgs(subArgs).map(formatDisplayTarget))
+            let refspecs = positionals.count >= 2 ? Array(positionals.dropFirst()) : []
+            var targetsProtectedBranch = false
+            for ref in refspecs {
+                if ref.hasPrefix("+") && ref.count > 1 {
+                    isForce = true
+                }
+                let cleaned = ref.hasPrefix("+") ? String(ref.dropFirst()) : ref
+                if let colonIdx = cleaned.firstIndex(of: ":") {
+                    let src = String(cleaned[..<colonIdx])
+                    let dst = String(cleaned[cleaned.index(after: colonIdx)...])
+                    if src.isEmpty && !dst.isEmpty {
+                        isDelete = true
+                    }
+                    let normDst = dst
+                        .replacingOccurrences(of: "refs/heads/", with: "")
+                        .replacingOccurrences(of: "origin/", with: "")
+                    if normDst == "main" || normDst == "master" {
+                        targetsProtectedBranch = true
+                    }
+                } else {
+                    let normRef = cleaned.replacingOccurrences(of: "refs/heads/", with: "")
+                    if normRef == "main" || normRef == "master" {
+                        targetsProtectedBranch = true
+                    }
+                }
+            }
+            targets.append(contentsOf: positionals.map(formatDisplayTarget))
             rev = maxReversibility(rev, (.irreversibleExternal, "推送到远端仓库，无法本地一键回退"))
             if isForce {
                 risk = .high
                 priority = max(priority, 97)
                 factors.append("强制推送")
                 headlineHint = "强制推送代码到远程仓库"
+                highlight = exactHighlight(rawSegment)
+            } else if isDelete {
+                risk = .high
+                priority = max(priority, 96)
+                factors.append("删除远端分支")
+                headlineHint = "删除远程仓库分支"
+                highlight = exactHighlight(rawSegment)
+            } else if isMirror || targetsProtectedBranch {
+                risk = .high
+                priority = max(priority, 95)
+                factors.append(isMirror ? "镜像推送" : "推送受保护主分支")
+                headlineHint = isMirror ? "镜像推送到远程仓库" : "推送代码到受保护主分支"
                 highlight = exactHighlight(rawSegment)
             } else {
                 risk = maxRisk(risk, .medium)
@@ -2951,6 +3206,127 @@ public enum LocalApprovalBriefAnalyzer {
         }
     }
 
+    /// 屏蔽叙述性参数（`-m`/`--message`/`--title`/`--body` 等及 `echo`/`printf` 的参数文本），
+    /// 保留路径操作与重定向目标（如 `echo x > .env`、`mysql -e "DROP TABLE t"`、`cat ~/.ssh/id_rsa`）。
+    private static func maskProseForRiskScan(_ raw: String, tokens: [RawToken]) -> String {
+        guard !tokens.isEmpty else { return raw }
+        let bin = cmdBasename(tokens[0].text).lowercased()
+
+        // 对于 echo/printf：保留命令名（重定向目标会在 raw 中另行保留），屏蔽参数内的引号/纯文本内容。
+        if bin == "echo" || bin == "printf" {
+            return stripQuotedDataPreservingRedirections(raw)
+        }
+
+        let proseValueFlags: Set<String> = [
+            "-m", "--message", "--title", "--body",
+            "--notes", "--description", "--comment", "--subject", "--reason",
+        ]
+        var keptTokens: [String] = []
+        var i = 0
+        while i < tokens.count {
+            let t = tokens[i].text
+            if proseValueFlags.contains(t) {
+                keptTokens.append(t)
+                i += 2
+                continue
+            }
+            if proseValueFlags.contains(where: { $0.hasPrefix("--") && t.hasPrefix($0 + "=") }) {
+                if let eq = t.firstIndex(of: "=") {
+                    keptTokens.append(String(t[...eq]))
+                }
+                i += 1
+                continue
+            }
+            if t.hasPrefix("-m"), t.count > 2, !t.hasPrefix("--") {
+                keptTokens.append("-m")
+                i += 1
+                continue
+            }
+            if t.hasPrefix("-"), !t.hasPrefix("--"), t.count > 2, t.last == "m" {
+                // 例如 `git commit -am "fix: prevent DROP TABLE and .env leaks"`
+                keptTokens.append(t)
+                i += 2
+                continue
+            }
+            // 对于纯文本检索/展示工具，避免把搜索词当成 SQL 或敏感路径。
+            if (bin == "grep" || bin == "egrep" || bin == "fgrep" || bin == "rg"),
+               tokens[i].wasQuoted {
+                i += 1
+                continue
+            }
+            keptTokens.append(t)
+            i += 1
+        }
+        return keptTokens.joined(separator: " ")
+    }
+
+    private static func stripQuotedDataPreservingRedirections(_ raw: String) -> String {
+        let chars = Array(raw)
+        var out = ""
+        var i = 0
+        var quote: Character? = nil
+        var escaped = false
+        var afterRedir = false
+
+        while i < chars.count {
+            let ch = chars[i]
+            if escaped {
+                if quote == nil || afterRedir {
+                    out.append(ch)
+                }
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == "\\", quote != "'" {
+                escaped = true
+                if quote == nil || afterRedir {
+                    out.append(ch)
+                }
+                i += 1
+                continue
+            }
+            if let q = quote {
+                if ch == q {
+                    quote = nil
+                    if afterRedir {
+                        out.append(ch)
+                        afterRedir = false
+                    }
+                } else if afterRedir {
+                    out.append(ch)
+                }
+                i += 1
+                continue
+            }
+            if ch == ">" || ch == "<" {
+                afterRedir = true
+                out.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                quote = ch
+                if afterRedir {
+                    out.append(ch)
+                }
+                i += 1
+                continue
+            }
+            if afterRedir && ch.isWhitespace && out.last != ">" && out.last != "<" {
+                afterRedir = false
+            }
+            if afterRedir || ch.isWhitespace {
+                out.append(ch)
+            } else {
+                // 仅保留非重定向位置的命令首词与占位空白，屏蔽普通叙述文本（如 echo DROP TABLE）。
+                out.append(" ")
+            }
+            i += 1
+        }
+        return out
+    }
+
     private static func isDestructiveSQL(_ raw: String) -> Bool {
         let pattern = #"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE(?:\s+TABLE)?|DELETE\s+FROM)\b"#
         return raw.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
@@ -3037,7 +3413,8 @@ public enum LocalApprovalBriefAnalyzer {
         workspaceCwd: String?,
         rawSegment: String
     ) -> (ApprovalReversibility, String) {
-        if isSensitivePathText(rawSegment)
+        let scannable = maskProseForRiskScan(rawSegment, tokens: tokenizeSegment(rawSegment))
+        if isSensitivePathText(scannable)
             || targets.contains(where: { isOutsideWorkspace($0, currentCwd: currentCwd, workspaceCwd: workspaceCwd) }) {
             return (.localStateChange, "修改项目外或敏感文件")
         }

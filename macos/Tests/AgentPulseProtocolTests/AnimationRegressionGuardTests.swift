@@ -394,7 +394,7 @@ final class AnimationRegressionGuardTests: XCTestCase {
         var popoverControllerViolations: [String] = []
         var appDelegateViolations: [String] = []
 
-        let bannedModifiers = [".compositingGroup(", "matchedGeometryEffect(", ".blur("]
+        let bannedModifiers = [".compositingGroup(", "matchedGeometryEffect(", ".blur(", ".transition(.move(edge: .top))"]
         var sawPopoverController = false
         var sawAppDelegate = false
 

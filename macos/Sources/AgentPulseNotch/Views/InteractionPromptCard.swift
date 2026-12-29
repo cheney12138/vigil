@@ -146,6 +146,48 @@ struct InteractionPromptCard: View {
         supportsSessionAlwaysAllow(agentType: agentType) && riskLevel != .high
     }
 
+    nonisolated static func isZeroDiffPrePushMutation(_ snapshot: ApprovalRepoDiffSnapshot?) -> Bool {
+        guard let snapshot else { return false }
+        return snapshot.prePushWarning != nil && snapshot.files.isEmpty
+    }
+
+    nonisolated static func blocksSessionAlwaysAllowForPolicy(
+        policyRuleSources: [String]?,
+        prePushInlineMutation: PrePushInlineMutationInfo?
+    ) -> Bool {
+        if prePushInlineMutation?.matched == true {
+            return true
+        }
+        if let sources = policyRuleSources,
+           sources.contains("security_guard") || sources.contains("immune_guard") {
+            return true
+        }
+        return false
+    }
+
+    nonisolated static func allowsSessionAlwaysAllowButton(
+        agentType: String,
+        riskLevel: ApprovalRiskLevel?,
+        snapshot: ApprovalRepoDiffSnapshot?,
+        policyRuleSources: [String]? = nil,
+        prePushInlineMutation: PrePushInlineMutationInfo? = nil
+    ) -> Bool {
+        if snapshot?.prePushWarning != nil {
+            return false
+        }
+        if blocksSessionAlwaysAllowForPolicy(
+            policyRuleSources: policyRuleSources,
+            prePushInlineMutation: prePushInlineMutation
+        ) {
+            return false
+        }
+        return showsSessionAlwaysAllowButton(agentType: agentType, riskLevel: riskLevel)
+    }
+
+    nonisolated static func formattedFeedbackDenyReason(_ rawFeedback: String) -> String {
+        "用户在灵动岛退回了本次操作并给出修改意见：「\(rawFeedback)」。请不要中止任务，直接按此意见修改并重新验证后再继续。"
+    }
+
     /// 溢出「···」菜单中是否允许展示「本会话同类免审」：除高危命令外，对外不可撤回动作（如 git push）也禁止免审。
     nonisolated static func showsSessionAlwaysAllowInMoreMenu(
         agentType: String,
@@ -807,6 +849,11 @@ private struct InteractionCardBody: View {
         !isQuestionMode
             && !isAxDrivenTransport
             && !isOpenHostOnlyMode
+            && gitDiffSnapshot?.prePushWarning == nil
+            && !InteractionPromptCard.blocksSessionAlwaysAllowForPolicy(
+                policyRuleSources: request.policyRuleSources,
+                prePushInlineMutation: request.prePushInlineMutation
+            )
             && InteractionPromptCard.showsSessionAlwaysAllowInMoreMenu(
                 agentType: request.agentType,
                 riskLevel: effectiveBrief?.riskLevel,
@@ -1114,7 +1161,18 @@ private struct InteractionCardBody: View {
     }
 
     private var permissionSection: some View {
-        let commandForBlock = cleanText(request.command) ?? "（这条请求没有附带命令文本）"
+        let rawCommandForBlock = cleanText(request.command)
+        let isOpaqueInternalMcpName: Bool = {
+            guard let rawCommandForBlock else { return false }
+            let trimmed = rawCommandForBlock.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.hasPrefix("mcp_") && !trimmed.contains(" ") && !trimmed.contains("/")
+        }()
+        let commandForBlock: String = {
+            if isOpaqueInternalMcpName, let targets = effectiveBrief?.targets, !targets.isEmpty {
+                return targets.joined(separator: "\n")
+            }
+            return rawCommandForBlock ?? "（这条请求没有附带命令文本）"
+        }()
         let excerpt = ApprovalCommandExcerptBuilder.build(
             command: commandForBlock,
             request: request,
@@ -1290,17 +1348,24 @@ private struct InteractionCardBody: View {
     }
 
     private func incidentalHighRiskStrip(_ headline: String) -> some View {
-        HStack(alignment: .center, spacing: 6) {
+        HStack(alignment: .top, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.coral)
+                .padding(.top, 1.5)
 
-            Text("同命令还包含高危动作：\(headline)（非本次拦截规则）")
+            Text("另含高危：\(headline)")
                 .font(NotchTypography.rowSecondaryStrong)
                 .foregroundStyle(PulsePalette.coral)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text("非本次规则")
+                .font(NotchTypography.microBadge)
+                .foregroundStyle(PulsePalette.metaText)
+                .fixedSize()
+                .padding(.top, 1)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -1309,6 +1374,7 @@ private struct InteractionCardBody: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(PulsePalette.coral.opacity(0.10))
         )
+        .help("同命令还包含高危动作：\(headline)（非本次拦截规则）")
     }
 
     private func conflictWarningStrip(_ conflicts: [ApprovalFileConflictHint]) -> some View {
@@ -1345,16 +1411,17 @@ private struct InteractionCardBody: View {
         }()
         let message = "写冲突 · 与 \(agentText) 同时触及 \(fileText)"
 
-        return HStack(alignment: .center, spacing: 5) {
+        return HStack(alignment: .top, spacing: 5) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.coral)
+                .padding(.top, 1.5)
 
             Text(message)
                 .font(NotchTypography.rowSecondary)
                 .foregroundStyle(PulsePalette.coral)
-                .lineLimit(1)
-                .truncationMode(.middle)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 8)
@@ -1574,18 +1641,25 @@ private struct InteractionCardBody: View {
                                 let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
 
                                 if snapshot.hasTruncatedFiles {
-                                    HStack(spacing: 4) {
-                                        Text("\(prefix)\(repoCount > 1 ? "前 \(snapshot.files.count)/\(snapshot.totalFileCount) 文件（" : "\(snapshot.totalFileCount) 个文件（前 \(snapshot.files.count) 个")")
+                                    let countLabel = repoCount > 1
+                                        ? "\(repoCount) 仓 · \(snapshot.files.count)/\(snapshot.totalFileCount) 文件"
+                                        : "\(prefix)\(snapshot.files.count)/\(snapshot.totalFileCount) 文件"
+                                    HStack(spacing: 5) {
+                                        Text(countLabel)
                                             .font(NotchTypography.rowSecondaryStrong)
                                             .monospacedDigit()
                                             .foregroundStyle(PulsePalette.primaryText)
+
+                                        Text("·")
+                                            .font(NotchTypography.rowSecondary)
+                                            .foregroundStyle(PulsePalette.tertiaryText)
 
                                         Text("+\(added)")
                                             .font(NotchTypography.rowSecondaryMonoStrong)
                                             .monospacedDigit()
                                             .foregroundStyle(PulsePalette.emerald)
 
-                                        Text("-\(removed)）")
+                                        Text("-\(removed)")
                                             .font(NotchTypography.rowSecondaryMonoStrong)
                                             .monospacedDigit()
                                             .foregroundStyle(PulsePalette.coral)
@@ -1703,7 +1777,7 @@ private struct InteractionCardBody: View {
                 Text(reason)
                     .font(NotchTypography.rowSecondary)
                     .foregroundStyle(PulsePalette.bodyText)
-                    .lineLimit(2)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1719,10 +1793,12 @@ private struct InteractionCardBody: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(PulsePalette.coral.opacity(0.26), lineWidth: 0.5)
         )
+        .help("\(label)：\(reason)")
     }
 
     private func prePushWarningBanner(_ warning: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
+        let isZeroDiffPrePush = InteractionPromptCard.isZeroDiffPrePushMutation(gitDiffSnapshot)
+        return HStack(alignment: .center, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(PulsePalette.amber)
@@ -1730,11 +1806,12 @@ private struct InteractionCardBody: View {
             Text(warning)
                 .font(NotchTypography.rowSecondary)
                 .foregroundStyle(PulsePalette.amber.opacity(0.95))
-                .lineLimit(2)
+                .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .help(warning)
 
-            if !isAxDrivenTransport && !isOpenHostOnlyMode {
+            if !isAxDrivenTransport && !isOpenHostOnlyMode && !(isZeroDiffPrePush && !showDenyReasonField) {
                 Button {
                     engageDenyReasonInput(prefill: ApprovalDiffReviewSession.splitStepFeedbackTemplate)
                 } label: {
@@ -1777,7 +1854,10 @@ private struct InteractionCardBody: View {
         if gitDiffSnapshot != nil || isLoadingGitDiff { return }
         let capturedRequestId = request.requestId
         isLoadingGitDiff = true
-        let snapshot = await ApprovalGitDiffInspector.loadMultiRepoChanges(targets: targets)
+        let snapshot = await ApprovalGitDiffInspector.loadMultiRepoChanges(
+            targets: targets,
+            backendPrePushMutation: request.prePushInlineMutation
+        )
         guard !Task.isCancelled, request.requestId == capturedRequestId else { return }
         if reduceMotion {
             gitDiffSnapshot = snapshot
@@ -1793,8 +1873,15 @@ private struct InteractionCardBody: View {
     private func persistDenyRuleRow(_ suggestion: ApprovalDenyRuleSuggestion) -> some View {
         let displayLabel = suggestion.displayLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let checkboxText = displayLabel.isEmpty
-            ? "以后自动拦截此类命令（可在设置「安全拦截」取消）"
-            : "以后自动拦截「\(displayLabel)」（可在设置「安全拦截」取消）"
+            ? "以后自动拦截此类命令"
+            : "以后自动拦截「\(displayLabel)」"
+        let trimmedReason = suggestion.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let helpText = [
+            trimmedReason,
+            "可在设置「安全与防浪费拦截 → 自定义规则」取消",
+        ]
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
 
         return Button {
             persistDenyRuleChecked.toggle()
@@ -1820,8 +1907,8 @@ private struct InteractionCardBody: View {
                 Text(checkboxText)
                     .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(persistDenyRuleChecked ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .contentShape(Rectangle())
@@ -1829,7 +1916,7 @@ private struct InteractionCardBody: View {
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
-        .help(suggestion.reason)
+        .help(helpText)
     }
 
     /// 深色等宽命令块：长命令默认仅展示命中拦截片段及前后少量上下文并高亮，支持一键展开完整命令审计。
@@ -1888,19 +1975,32 @@ private struct InteractionCardBody: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
+                let totalLines = max(
+                    excerpt.totalLineCount,
+                    command.split(separator: "\n", omittingEmptySubsequences: false).count
+                )
                 let highlighted = Self.attributedCommand(
                     command,
                     highlightSpans: excerpt.fullHighlightSpans,
                     isHighRisk: isHighRisk,
                     hasMixedKinds: hasMixedKinds
                 )
-                Text(highlighted)
-                    .lineSpacing(2)
-                    .textSelection(.enabled)
-                    .lineLimit(28)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(highlighted)
+                        .lineSpacing(2)
+                        .textSelection(.enabled)
+                        .lineLimit(28)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    if totalLines > 28 {
+                        Text("仅显示前 28 行（共 \(totalLines) 行），可点「复制」或去审阅窗查看完整命令")
+                            .font(NotchTypography.microBadge)
+                            .foregroundStyle(PulsePalette.metaText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
 
             if showFooter {
@@ -2070,9 +2170,7 @@ private struct InteractionCardBody: View {
         if withReason && trimmed == nil {
             return
         }
-        let formattedReason = trimmed.map {
-            "用户在灵动岛退回了本次操作并给出修改意见：「\($0)」。请不要中止任务，直接按此意见修改并重新验证后再继续。"
-        }
+        let formattedReason = trimmed.map { InteractionPromptCard.formattedFeedbackDenyReason($0) }
         let suggestion = effectiveBrief?.denyRuleSuggestion
         let shouldPersist = !isAxDrivenTransport && persistDenyRuleChecked && suggestion != nil
         if !shouldPersist,
@@ -2173,13 +2271,40 @@ private struct InteractionCardBody: View {
 
                 Spacer(minLength: 12)
 
-                InteractionActionButton(
-                    title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
-                    tint: PulsePalette.emerald,
-                    style: (showDenyReasonField && hasDenyReasonText) ? .neutral : .filled,
-                    shortcutBadge: shortcutBadge(for: .approve)
-                ) {
-                    respond(action: .allow)
+                let isZeroDiffPrePush = InteractionPromptCard.isZeroDiffPrePushMutation(gitDiffSnapshot)
+                if isZeroDiffPrePush && !showDenyReasonField {
+                    HStack(spacing: 7) {
+                        InteractionActionButton(
+                            title: "无 Diff 仍放行",
+                            style: .neutral,
+                            shortcutBadge: shortcutBadge(for: .approve)
+                        ) {
+                            respond(action: .allow)
+                        }
+
+                        InteractionActionButton(
+                            title: "退回拆步",
+                            tint: PulsePalette.amber,
+                            style: .filled
+                        ) {
+                            respond(
+                                action: .deny,
+                                reason: InteractionPromptCard.formattedFeedbackDenyReason(
+                                    ApprovalDiffReviewSession.splitStepFeedbackTemplate
+                                )
+                            )
+                        }
+                        .help("一键退回并要求 AI 先落盘修改供审阅 Diff，再执行推送")
+                    }
+                } else {
+                    InteractionActionButton(
+                        title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
+                        tint: PulsePalette.emerald,
+                        style: (showDenyReasonField && hasDenyReasonText) ? .neutral : .filled,
+                        shortcutBadge: shortcutBadge(for: .approve)
+                    ) {
+                        respond(action: .allow)
+                    }
                 }
             }
         }
@@ -2509,7 +2634,9 @@ private struct InteractionCardBody: View {
                 action: action,
                 reason: reason,
                 persistDenyRule: persistDenyRule,
-                denyRulePattern: denyRulePattern
+                denyRulePattern: denyRulePattern,
+                diffFileCount: gitDiffSnapshot?.totalFileCount,
+                hasPrePushWarning: gitDiffSnapshot.map { $0.prePushWarning != nil }
             )
         )
     }
@@ -3172,10 +3299,19 @@ struct ApprovalHeadlinePresentation: Equatable, Sendable {
             }
         }
 
+        let trimmedBriefHeadline = brief?.headline.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawTool = request.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mcpEditHeadline = Self.mcpFileEditHeadline(for: request)
+        let briefIsGenericOrRawTool = trimmedBriefHeadline.isEmpty
+            || trimmedBriefHeadline == "执行工作区命令"
+            || (!rawTool.isEmpty && trimmedBriefHeadline.contains(rawTool))
+            || trimmedBriefHeadline == request.permissionHeadline
+
         let fallbackHeadline: String
-        if let briefHeadline = brief?.headline.trimmingCharacters(in: .whitespacesAndNewlines),
-           !briefHeadline.isEmpty {
-            fallbackHeadline = briefHeadline
+        if let mcpEditHeadline, briefIsGenericOrRawTool {
+            fallbackHeadline = mcpEditHeadline
+        } else if !trimmedBriefHeadline.isEmpty {
+            fallbackHeadline = trimmedBriefHeadline
         } else if isPlanReviewMode {
             fallbackHeadline = "Agent 已完成规划，请确认是否执行"
         } else if isAxDrivenTransport {
@@ -3190,6 +3326,25 @@ struct ApprovalHeadlinePresentation: Equatable, Sendable {
             matchedRuleId: nil,
             incidentalHighRiskHeadline: nil
         )
+    }
+
+    private static let mcpFileEditToolNames: Set<String> = [
+        "mcp_agy-fast_fast_apply_edits",
+        "apply_edits",
+        "edit_file",
+        "write_file",
+    ]
+
+    private static func mcpFileEditHeadline(for request: InteractionRequest) -> String? {
+        let tool = request.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard mcpFileEditToolNames.contains(tool) else { return nil }
+        let reason = request.reason ?? ""
+        if request.policyRuleSource == .immuneGuard
+            || request.policyRuleSources?.contains("immune_guard") == true
+            || reason.contains("受保护") {
+            return "修改受保护文件"
+        }
+        return "修改工作区文件"
     }
 
     private static func resolveExplicitRuleTitle(
@@ -3243,20 +3398,32 @@ enum ApprovalCommandExcerptBuilder {
         options: []
     )
 
+    private static let gitGlobalFlagsPattern =
+        #"(?:\s+-C\s+(?:"[^"]*"|'[^']*'|\S+)|\s+-c\s+(?:"[^"]*"|'[^']*'|\S+)|\s+--git-dir(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)|\s+--work-tree(?:=|\s+)(?:"[^"]*"|'[^']*'|\S+)|\s+--no-pager)*"#
+
     private static let headlessGitPatterns: [NSRegularExpression] = [
-        #"\bgit(?:\s+-[^\n;&|]*)?\s+(?:push|commit)\b[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+(?:push|commit)\b[^\n;&|]*"#,
     ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
 
     private static let builtInDangerousPatterns: [NSRegularExpression] = [
-        #"\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b[^\n;&|]*"#,
+        #"\brm\b[^\n;&|]*\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b[^\n;&|]*"#,
         #"\bsudo\s+[^\n;&|]*"#,
         #"\bchmod\s+(?:-[A-Za-z-]+\s+)*(?:0?777)\b[^\n;&|]*"#,
         #"\bchown\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*R\b[^\n;&|]*"#,
-        #"\bgit\s+push\b[^\n;&|]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)[^\n;&|]*"#,
-        #"\bgit\s+reset\b[^\n;&|]*--hard\b[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+push\b[^\n;&|]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+reset\b[^\n;&|]*--hard\b[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+clean\b[^\n;&|]*(?:-[a-zA-Z]*f|--force\b)[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+checkout\b[^\n;&|]*\s(?:-f\b|--force\b)[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+checkout\b[^\n;&|]*\s--\s+(?:[^\s;&|]+\s+)*(?:\.(?:\/|\s|$|[;&|])|\.\.(?:\/|\s|$|[;&|])|\/(?:\s|$|[;&|])|:\/|:\(|[^\s;&|]*[*?\[$`][^\s;&|]*|[^\s;&|]*\/(?:\s|$|[;&|])|(?:[^\s;&|]*\/)?[^.\s\/;&|]+(?:\s|$|[;&|]))[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+switch\b[^\n;&|]*\s--discard-changes\b[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+stash\s+(?:drop|clear)\b[^\n;&|]*"#,
+        #"\bgit"# + gitGlobalFlagsPattern + #"\s+restore\b(?![^\n;&|]*(?:--staged\b|-[a-zA-Z]*S[a-zA-Z]*\b)(?![^\n;&|]*(?:--worktree\b|-[a-zA-Z]*W[a-zA-Z]*\b)))[^\n;&|]*\s(?:\.(?:\/|\s|$|[;&|])|\.\.(?:\/|\s|$|[;&|])|\/(?:\s|$|[;&|])|:\/|:\(|[^\s;&|]*[*?\[$`][^\s;&|]*|[^\s;&|]*\/(?:\s|$|[;&|])|(?:[^\s;&|]*\/)?[^.\s\/;&|]+(?:\s|$|[;&|]))[^\n;&|]*"#,
         #"\bmkfs(?:\.[A-Za-z0-9]+)?\b[^\n;&|]*"#,
         #"\bdd\s+[^\n;&|]*\bif=[^\n;&|]*"#,
-        #"\bkill\s+(?:-\S+\s+)*-9\b[^\n;&|]*"#,
+        #"\bfind\b[^\n;&|]*\s-delete\b[^\n;&|]*"#,
+        #"\bkill\s+(?:-\S+\s+)*(?:-9\b|-KILL\b|-SIGKILL\b|(?:-s|--signal)(?:=|\s+)(?:9|KILL|SIGKILL)\b)[^\n;&|]*"#,
+        #"\bpkill\s+(?:-\S+\s+)*(?:-9\b|-KILL\b|-SIGKILL\b|(?:-s|--signal)(?:=|\s+)(?:9|KILL|SIGKILL)\b)[^\n;&|]*"#,
+        #"\bkillall\b[^\n;&|]*"#,
     ].compactMap { try? NSRegularExpression(pattern: $0, options: []) }
 
     static func build(
@@ -3456,11 +3623,12 @@ enum ApprovalCommandExcerptBuilder {
     static func literalSnippetRanges(in command: String, snippets: [String]) -> [NSRange] {
         let ns = command as NSString
         guard ns.length > 0, !snippets.isEmpty else { return [] }
+        let proseRanges = allProseAndCommentRanges(in: ns)
         var found: [NSRange] = []
         for raw in snippets {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let exactMatches = literalOccurrences(of: trimmed, in: ns)
+            let exactMatches = literalOccurrences(of: trimmed, in: ns, excludingProse: proseRanges)
             if !exactMatches.isEmpty {
                 found.append(contentsOf: exactMatches)
                 continue
@@ -3474,13 +3642,17 @@ enum ApprovalCommandExcerptBuilder {
                 unclipped = nil
             }
             if let needle = unclipped, !needle.isEmpty {
-                found.append(contentsOf: literalOccurrences(of: needle, in: ns))
+                found.append(contentsOf: literalOccurrences(of: needle, in: ns, excludingProse: proseRanges))
             }
         }
         return mergeSortedRanges(found)
     }
 
-    private static func literalOccurrences(of snippet: String, in ns: NSString) -> [NSRange] {
+    private static func literalOccurrences(
+        of snippet: String,
+        in ns: NSString,
+        excludingProse proseRanges: [NSRange]
+    ) -> [NSRange] {
         guard !snippet.isEmpty else { return [] }
         var found: [NSRange] = []
         var location = 0
@@ -3490,34 +3662,68 @@ enum ApprovalCommandExcerptBuilder {
             if match.location == NSNotFound || match.length == 0 {
                 break
             }
-            found.append(match)
+            let startsInProse = proseRanges.contains { prose in
+                match.location >= prose.location && match.location < prose.location + prose.length
+            }
+            let whollyInProse = proseRanges.contains { prose in
+                match.location >= prose.location
+                    && match.location + match.length <= prose.location + prose.length
+            }
+            if !startsInProse && !whollyInProse {
+                found.append(match)
+            }
             location = match.location + match.length
         }
         return found
     }
 
-    private static func resolveTriggerSpans(
+    static func resolveTriggerSpans(
         in command: String,
         request: InteractionRequest,
         persistedRules: [PersistedCommandGuardSummary],
-        brief: ApprovalDecisionBrief?
+        brief: ApprovalDecisionBrief?,
+        backendSpans: [CommandHighlightSpan]? = nil
     ) -> [ApprovalCommandHighlightSpan] {
         let ns = command as NSString
         guard ns.length > 0 else { return [] }
 
         var primaryRanges: [NSRange] = []
 
+        // 0) 优先直接消费后端下发的 UTF-16 matchedCommandSpans
+        let resolvedBackendSpans = backendSpans ?? request.matchedCommandSpans
+        if let resolvedBackendSpans, !resolvedBackendSpans.isEmpty {
+            let validRanges = resolvedBackendSpans.compactMap { span -> NSRange? in
+                guard span.start >= 0, span.end > span.start, span.end <= ns.length else {
+                    return nil
+                }
+                return NSRange(location: span.start, length: span.end - span.start)
+            }
+            if !validRanges.isEmpty {
+                primaryRanges = mergeSortedRanges(validRanges)
+            }
+        }
+
+        // 兜底分段 + prose 脱敏视图（严禁任何正则跨 && / || / ; / | / \n 或命中注释与消息文本）
+        let segmentedViews: [(range: NSRange, masked: NSString)] = primaryRanges.isEmpty
+            ? shellSegmentRanges(in: ns).map { segRange in
+                let rawSegment = ns.substring(with: segRange) as NSString
+                return (range: segRange, masked: proseMaskedView(of: rawSegment))
+            }
+            : []
+
         // 1) 优先按命中的显式策略规则正则精准定位（冷启动未同步 persistedRules 时兜底查内置预设正则）
-        let candidateIds = extractRuleIds(from: request)
-        for ruleId in candidateIds {
-            let resolvedPattern = persistedRules.first(where: { $0.id == ruleId })?.pattern
-                ?? BalancedGuardrailPack.allKnownRules.first(where: { $0.id == ruleId })?.pattern
-            if let pattern = resolvedPattern,
-               let regex = try? NSRegularExpression(pattern: pattern, options: []) {
-                let ranges = regexMatchRanges(regex, in: ns)
-                if !ranges.isEmpty {
-                    primaryRanges = ranges
-                    break
+        if primaryRanges.isEmpty {
+            let candidateIds = extractRuleIds(from: request)
+            for ruleId in candidateIds {
+                let resolvedPattern = persistedRules.first(where: { $0.id == ruleId })?.pattern
+                    ?? BalancedGuardrailPack.allKnownRules.first(where: { $0.id == ruleId })?.pattern
+                if let pattern = resolvedPattern,
+                   let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+                    let ranges = regexMatchRangesInSegments(regex, segments: segmentedViews)
+                    if !ranges.isEmpty {
+                        primaryRanges = ranges
+                        break
+                    }
                 }
             }
         }
@@ -3531,7 +3737,9 @@ enum ApprovalCommandExcerptBuilder {
                 || reason.contains("防乱推")
                 || reason.contains("防乱提交")
             if isHeadlessGit {
-                let ranges = headlessGitPatterns.flatMap { regexMatchRanges($0, in: ns, trimTrailingWhitespace: true) }
+                let ranges = headlessGitPatterns.flatMap {
+                    regexMatchRangesInSegments($0, segments: segmentedViews, trimTrailingWhitespace: true)
+                }
                 if !ranges.isEmpty {
                     primaryRanges = mergeSortedRanges(ranges)
                 }
@@ -3545,7 +3753,7 @@ enum ApprovalCommandExcerptBuilder {
                     || request.presentationMode == .policyGate
                 if isBuiltInDangerous {
                     let ranges = builtInDangerousPatterns.flatMap {
-                        regexMatchRanges($0, in: ns, trimTrailingWhitespace: true)
+                        regexMatchRangesInSegments($0, segments: segmentedViews, trimTrailingWhitespace: true)
                     }
                     if !ranges.isEmpty {
                         primaryRanges = mergeSortedRanges(ranges)
@@ -3583,6 +3791,375 @@ enum ApprovalCommandExcerptBuilder {
         return briefRanges.map {
             ApprovalCommandHighlightSpan(range: $0, kind: .ruleTrigger)
         }
+    }
+
+    private static func regexMatchRangesInSegments(
+        _ regex: NSRegularExpression,
+        segments: [(range: NSRange, masked: NSString)],
+        trimTrailingWhitespace: Bool = false
+    ) -> [NSRange] {
+        var found: [NSRange] = []
+        for seg in segments {
+            let localMatches = regexMatchRanges(regex, in: seg.masked, trimTrailingWhitespace: trimTrailingWhitespace)
+            for m in localMatches {
+                found.append(NSRange(location: seg.range.location + m.location, length: m.length))
+            }
+        }
+        return mergeSortedRanges(found)
+    }
+
+    private static func isShellWhitespace(_ unit: unichar) -> Bool {
+        unit == 0x20 || unit == 0x09 || unit == 0x0A || unit == 0x0D
+    }
+
+    /// 按 shell 段分隔符（&&、||、;、|、\n）切分命令，尊重单/双引号、反斜杠转义与 # 注释。
+    private static func shellSegmentRanges(in ns: NSString) -> [NSRange] {
+        let len = ns.length
+        var segments: [NSRange] = []
+        var segStart = 0
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var i = 0
+
+        func emitSegment(end: Int) {
+            if end > segStart {
+                let r = NSRange(location: segStart, length: end - segStart)
+                let hasContent = (r.location..<(r.location + r.length)).contains { idx in
+                    !isShellWhitespace(ns.character(at: idx))
+                }
+                if hasContent {
+                    segments.append(r)
+                }
+            }
+        }
+
+        while i < len {
+            let ch = ns.character(at: i)
+            if inSingle {
+                if ch == 0x27 { inSingle = false }
+                i += 1
+                continue
+            }
+            if escaped {
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == 0x5C {
+                escaped = true
+                i += 1
+                continue
+            }
+            if ch == 0x27 && !inDouble {
+                inSingle = true
+                i += 1
+                continue
+            }
+            if ch == 0x22 {
+                inDouble.toggle()
+                i += 1
+                continue
+            }
+            if !inDouble {
+                if ch == 0x23 {
+                    let atWordStart = i == segStart
+                        || (i > 0 && isShellWhitespace(ns.character(at: i - 1)))
+                    if atWordStart {
+                        emitSegment(end: i)
+                        while i < len && ns.character(at: i) != 0x0A {
+                            i += 1
+                        }
+                        if i < len { i += 1 }
+                        segStart = i
+                        continue
+                    }
+                }
+                if ch == 0x0A || ch == 0x3B {
+                    emitSegment(end: i)
+                    i += 1
+                    segStart = i
+                    continue
+                }
+                if ch == 0x26 && i + 1 < len && ns.character(at: i + 1) == 0x26 {
+                    emitSegment(end: i)
+                    i += 2
+                    segStart = i
+                    continue
+                }
+                if ch == 0x7C {
+                    emitSegment(end: i)
+                    i += (i + 1 < len && ns.character(at: i + 1) == 0x7C) ? 2 : 1
+                    segStart = i
+                    continue
+                }
+            }
+            i += 1
+        }
+        emitSegment(end: len)
+        return segments
+    }
+
+    private static func shellCommentRanges(in ns: NSString) -> [NSRange] {
+        let len = ns.length
+        var comments: [NSRange] = []
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var i = 0
+
+        while i < len {
+            let ch = ns.character(at: i)
+            if inSingle {
+                if ch == 0x27 { inSingle = false }
+                i += 1
+                continue
+            }
+            if escaped {
+                escaped = false
+                i += 1
+                continue
+            }
+            if ch == 0x5C {
+                escaped = true
+                i += 1
+                continue
+            }
+            if ch == 0x27 && !inDouble {
+                inSingle = true
+                i += 1
+                continue
+            }
+            if ch == 0x22 {
+                inDouble.toggle()
+                i += 1
+                continue
+            }
+            if !inDouble && ch == 0x23 {
+                let atWordStart = i == 0
+                    || isShellWhitespace(ns.character(at: i - 1))
+                    || ns.character(at: i - 1) == 0x3B
+                    || ns.character(at: i - 1) == 0x7C
+                if atWordStart {
+                    let start = i
+                    while i < len && ns.character(at: i) != 0x0A {
+                        i += 1
+                    }
+                    if i > start {
+                        comments.append(NSRange(location: start, length: i - start))
+                    }
+                    continue
+                }
+            }
+            i += 1
+        }
+        return comments
+    }
+
+    private static func allProseAndCommentRanges(in ns: NSString) -> [NSRange] {
+        var ranges = shellCommentRanges(in: ns)
+        for segRange in shellSegmentRanges(in: ns) {
+            let rawSeg = ns.substring(with: segRange) as NSString
+            for local in proseMaskRanges(of: rawSeg) {
+                ranges.append(NSRange(location: segRange.location + local.location, length: local.length))
+            }
+        }
+        return mergeSortedRanges(ranges)
+    }
+
+    /// 返回单个 shell 段中属于“文本内容 / 参数值”的 UTF-16 区间：
+    /// 1) echo / printf 后的所有参数；2) --message/--body/--title/--notes 与 git/hg/svn 的 -m 值；
+    /// 3) 单/双引号字符串内部字符（保留引号本身以维持 `-C "..."` 等结构与 1:1 偏移）。
+    private static func proseMaskRanges(of segment: NSString) -> [NSRange] {
+        let len = segment.length
+        guard len > 0 else { return [] }
+        var masked: [NSRange] = []
+
+        // A) 识别命令头（跳过前导空白与 ENV=val 赋值）
+        var idx = 0
+        var commandHead = ""
+        var commandHeadEnd = 0
+        while idx < len {
+            while idx < len && isShellWhitespace(segment.character(at: idx)) { idx += 1 }
+            guard idx < len else { break }
+            let tokStart = idx
+            var inS = false
+            var inD = false
+            var esc = false
+            while idx < len {
+                let c = segment.character(at: idx)
+                if inS {
+                    if c == 0x27 { inS = false }
+                } else if esc {
+                    esc = false
+                } else if c == 0x5C {
+                    esc = true
+                } else if c == 0x27 && !inD {
+                    inS = true
+                } else if c == 0x22 {
+                    inD.toggle()
+                } else if !inD && isShellWhitespace(c) {
+                    break
+                }
+                idx += 1
+            }
+            let tok = segment.substring(with: NSRange(location: tokStart, length: idx - tokStart))
+            if tok.contains("="),
+               let eqIdx = tok.firstIndex(of: "="),
+               !tok[..<eqIdx].isEmpty,
+               tok[..<eqIdx].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }) {
+                continue
+            }
+            commandHead = (tok as NSString).lastPathComponent.lowercased()
+            commandHeadEnd = idx
+            break
+        }
+
+        if commandHead == "echo" || commandHead == "printf" {
+            var argStart = commandHeadEnd
+            while argStart < len && isShellWhitespace(segment.character(at: argStart)) { argStart += 1 }
+            if argStart < len {
+                masked.append(NSRange(location: argStart, length: len - argStart))
+            }
+            return mergeSortedRanges(masked)
+        }
+
+        // B) 扫描引号内部区间与 -m / --message / --body / --title / --notes 参数值
+        let isVcsCommitTool = commandHead == "git" || commandHead == "hg" || commandHead == "svn"
+        var i = 0
+        while i < len {
+            let ch = segment.character(at: i)
+            if isShellWhitespace(ch) {
+                i += 1
+                continue
+            }
+            let tokStart = i
+            var inS = false
+            var inD = false
+            var esc = false
+            while i < len {
+                let c = segment.character(at: i)
+                if inS {
+                    if c == 0x27 {
+                        inS = false
+                    }
+                    i += 1
+                    continue
+                }
+                if esc {
+                    esc = false
+                    i += 1
+                    continue
+                }
+                if c == 0x5C {
+                    esc = true
+                    i += 1
+                    continue
+                }
+                if c == 0x27 && !inD {
+                    inS = true
+                    let qStart = i + 1
+                    i += 1
+                    while i < len && segment.character(at: i) != 0x27 {
+                        i += 1
+                    }
+                    if i > qStart {
+                        masked.append(NSRange(location: qStart, length: i - qStart))
+                    }
+                    if i < len {
+                        inS = false
+                        i += 1
+                    }
+                    continue
+                }
+                if c == 0x22 {
+                    inD = true
+                    let qStart = i + 1
+                    i += 1
+                    var qEsc = false
+                    while i < len {
+                        let qc = segment.character(at: i)
+                        if qEsc {
+                            qEsc = false
+                        } else if qc == 0x5C {
+                            qEsc = true
+                        } else if qc == 0x22 {
+                            break
+                        }
+                        i += 1
+                    }
+                    if i > qStart {
+                        masked.append(NSRange(location: qStart, length: i - qStart))
+                    }
+                    if i < len {
+                        inD = false
+                        i += 1
+                    }
+                    continue
+                }
+                if isShellWhitespace(c) {
+                    break
+                }
+                i += 1
+            }
+
+            let tok = segment.substring(with: NSRange(location: tokStart, length: i - tokStart))
+            if tok.hasPrefix("--message=") || tok.hasPrefix("--body=") || tok.hasPrefix("--title=") || tok.hasPrefix("--notes=") {
+                if let eq = tok.firstIndex(of: "=") {
+                    let prefixLen = (String(tok[...eq]) as NSString).length
+                    let valStart = tokStart + prefixLen
+                    if i > valStart {
+                        masked.append(NSRange(location: valStart, length: i - valStart))
+                    }
+                }
+            } else if tok == "--message" || tok == "--body" || tok == "--title" || tok == "--notes" || (isVcsCommitTool && tok == "-m") {
+                var valStart = i
+                while valStart < len && isShellWhitespace(segment.character(at: valStart)) { valStart += 1 }
+                if valStart < len {
+                    var j = valStart
+                    var vS = false
+                    var vD = false
+                    var vEsc = false
+                    while j < len {
+                        let vc = segment.character(at: j)
+                        if vS {
+                            if vc == 0x27 { vS = false }
+                        } else if vEsc {
+                            vEsc = false
+                        } else if vc == 0x5C {
+                            vEsc = true
+                        } else if vc == 0x27 && !vD {
+                            vS = true
+                        } else if vc == 0x22 {
+                            vD.toggle()
+                        } else if !vD && isShellWhitespace(vc) {
+                            break
+                        }
+                        j += 1
+                    }
+                    if j > valStart {
+                        masked.append(NSRange(location: valStart, length: j - valStart))
+                    }
+                    i = j
+                }
+            }
+        }
+
+        return mergeSortedRanges(masked)
+    }
+
+    private static func proseMaskedView(of segment: NSString) -> NSString {
+        let ranges = proseMaskRanges(of: segment)
+        guard !ranges.isEmpty else { return segment }
+        var units = [unichar](repeating: 0, count: segment.length)
+        segment.getCharacters(&units, range: NSRange(location: 0, length: segment.length))
+        for r in ranges {
+            let end = min(units.count, r.location + r.length)
+            for pos in max(0, r.location)..<end {
+                units[pos] = 0x20
+            }
+        }
+        return String(utf16CodeUnits: units, count: units.count) as NSString
     }
 
     static func extractRuleIds(from request: InteractionRequest) -> [String] {

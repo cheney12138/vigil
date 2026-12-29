@@ -723,12 +723,23 @@ struct StatusBarPopoverView: View {
         let isDnd = store.isDoNotDisturbEnabled
         let dndSubtitle: String = {
             if isDnd {
-                return "已暂隐 · 仍保留审批"
+                return "暂隐 · 留审批"
             }
             if busyWorkspaceCount > 0 {
-                return "运行中 · \(busyWorkspaceCount) 个项目"
+                return "运行 \(busyWorkspaceCount) 项目"
             }
-            return store.windowFormFactor == .floatingWindow ? "悬浮窗条正常显示" : "灵动岛正常显示"
+            return store.windowFormFactor == .floatingWindow ? "浮窗正常显示" : "灵动岛正常"
+        }()
+        let dndHelpText: String = {
+            if isDnd {
+                return "免打扰已开启：日常波次已暂隐，仍保留高优先级审批提醒"
+            }
+            if busyWorkspaceCount > 0 {
+                return "运行中：当前有 \(busyWorkspaceCount) 个活跃项目，点击可切换免打扰"
+            }
+            return store.windowFormFactor == .floatingWindow
+                ? "悬浮窗条正常显示，点击切换免打扰"
+                : "灵动岛正常显示，点击切换免打扰"
         }()
 
         let toolsActive = listeningSourceCount > 0
@@ -752,6 +763,7 @@ struct StatusBarPopoverView: View {
                     iconRotationDegrees: isDnd ? 0 : -16,
                     iconScale: isDnd ? 1.04 : 0.96,
                     animateStateTransition: true,
+                    helpText: dndHelpText,
                     action: actions.onToggleDoNotDisturb
                 )
 
@@ -759,12 +771,13 @@ struct StatusBarPopoverView: View {
                     icon: "cable.connector",
                     iconTint: toolsActive ? PulsePalette.sky : PulsePalette.secondaryText,
                     title: "工具与运行",
-                    subtitle: "AI 工具接入与监听",
+                    subtitle: "接入与监听状态",
                     badgeText: toolsBadgeText,
                     badgeTint: toolsBadgeTint,
                     badgeFill: toolsBadgeFill,
                     isPrimaryAccent: false,
                     isMonospaceBadge: false,
+                    helpText: "管理 AI 编码工具接入状态、Hook 安装与实时监听",
                     action: actions.onOpenDataSources
                 )
             }
@@ -774,12 +787,13 @@ struct StatusBarPopoverView: View {
                     icon: "checkmark.shield",
                     iconTint: activePendingCount > 0 ? PulsePalette.amber : (isSafetyGuardActive ? PulsePalette.emerald : PulsePalette.secondaryText),
                     title: "安全拦截",
-                    subtitle: "防浪费与命令拦截",
+                    subtitle: "防浪费与拦截",
                     badgeText: guardBadge.text,
                     badgeTint: guardBadge.tint,
                     badgeFill: guardBadge.fill,
                     isPrimaryAccent: false,
                     isMonospaceBadge: false,
+                    helpText: "查看防浪费策略、命令拦截规则与近期审计记录",
                     action: actions.onOpenRulesAndAudit
                 )
 
@@ -787,12 +801,13 @@ struct StatusBarPopoverView: View {
                     icon: "flame",
                     iconTint: PulsePalette.warn,
                     title: "消耗分析",
-                    subtitle: "Token 消耗与耗时",
+                    subtitle: "Token 与耗时",
                     badgeText: auditBadge.text,
                     badgeTint: auditBadge.tint,
                     badgeFill: auditBadge.fill,
                     isPrimaryAccent: false,
                     isMonospaceBadge: false,
+                    helpText: "查看各项目与工具的 Token 消耗、缓存命中率与耗时分布",
                     action: actions.onOpenCostAudit
                 )
             }
@@ -1233,6 +1248,7 @@ private struct StatusBarQuickCard: View {
     var iconRotationDegrees: Double = 0
     var iconScale: CGFloat = 1.0
     var animateStateTransition: Bool = false
+    var helpText: String? = nil
     let action: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1309,6 +1325,7 @@ private struct StatusBarQuickCard: View {
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
+        .help(helpText ?? "\(title) — \(subtitle)")
         .onHover { hovering in
             isHovered = hovering
         }

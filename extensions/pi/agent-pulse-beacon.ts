@@ -65,6 +65,11 @@ const ASK_TOOL_NAMES = new Set(['ask', 'ask_question', 'askquestion', 'ask-quest
 const PI_MUTATING_FILE_TOOLS = new Set([
   'edit',
   'write',
+  'create',
+  'replace',
+  'replace_string_in_file',
+  'apply_edits',
+  'delete_file',
   'edit_file',
   'write_file',
   'write_to_file',
@@ -686,7 +691,7 @@ export function matchHeadlessGitWriteGuard(command) {
       return {
         kind: 'git_push',
         label: '无窗运行时推送远端',
-        reason: '后台任务准备推送代码到远程，可先点「查看改动」确认；如有问题点「退回修改」，AI 会按意见继续改',
+        reason: '后台任务准备推送代码到远程，可先点「审阅」查看改动；在审阅窗点「退回修改」（或卡片更多菜单点「退回并写意见」），AI 会按意见继续改',
       };
     }
     if (hit === 'git_commit') {
@@ -697,7 +702,7 @@ export function matchHeadlessGitWriteGuard(command) {
     ? {
         kind: 'git_commit',
         label: '无窗运行时本地提交',
-        reason: '后台任务准备提交代码，可先点「查看改动」确认；如有问题点「退回修改」，AI 会按意见继续改',
+        reason: '后台任务准备提交代码，可先点「审阅」查看改动；在审阅窗点「退回修改」（或卡片更多菜单点「退回并写意见」），AI 会按意见继续改',
       }
     : undefined;
 }
@@ -803,6 +808,34 @@ function normalizePiSteeringAttachments(raw) {
   return items.length > 0 ? items : undefined;
 }
 
+const PI_IMAGE_ATTACHMENT_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.heic',
+  '.tiff',
+  '.bmp',
+]);
+const PI_INLINEABLE_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+
+function isPiImageAttachmentPath(filePath) {
+  return PI_IMAGE_ATTACHMENT_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
+function areAllPiImageAttachments(attachments) {
+  return (
+    Array.isArray(attachments) &&
+    attachments.length > 0 &&
+    attachments.every(isPiImageAttachmentPath)
+  );
+}
+
+function isInlineablePiImagePath(filePath) {
+  return PI_INLINEABLE_IMAGE_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
 function parseValidSteeringPayload(raw) {
   const parsed = JSON.parse(raw);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -811,7 +844,13 @@ function parseValidSteeringPayload(raw) {
   const attachments = normalizePiSteeringAttachments(parsed.attachments);
   const rawMessage = typeof parsed.message === 'string' ? parsed.message.trim() : '';
   const effectiveMessage =
-    rawMessage.length > 0 ? rawMessage : attachments !== undefined ? '（见附图）' : '';
+    rawMessage.length > 0
+      ? rawMessage
+      : attachments !== undefined
+        ? areAllPiImageAttachments(attachments)
+          ? '（见附图）'
+          : '（见附件）'
+        : '';
   if (
     typeof parsed.id !== 'string' ||
     parsed.id.length === 0 ||
@@ -857,9 +896,13 @@ function formatPiSteeringDirective(parsed) {
       ? `【Vigil 人类紧急叫停】请立即停止当前方向的改动，严禁继续执行 git commit / git push！人类指令：${msg}。请先汇报当前进度并等待下一步指示。`
       : `【Vigil 人类实时纠偏】请立刻采纳以下约束并调整当前执行方案：${msg}`;
   const attachments = normalizePiSteeringAttachments(parsed.attachments);
+  const attachmentHeader =
+    attachments !== undefined && areAllPiImageAttachments(attachments)
+      ? '用户附图路径（可用读图工具查看）：'
+      : '用户附件路径（请直接读取/查看）：';
   const formattedHookMessage =
     attachments !== undefined
-      ? `${baseMessage}\n[用户附图路径（可用读图工具查看）：\n${attachments.map((p) => `- ${p}`).join('\n')}]`
+      ? `${baseMessage}\n[${attachmentHeader}\n${attachments.map((p) => `- ${p}`).join('\n')}]`
       : baseMessage;
   return {
     id: parsed.id,
@@ -889,6 +932,7 @@ function buildSteeringPiMessageParts(formattedText, attachments) {
   for (const rawPath of normalizedPaths) {
     try {
       const resolvedPath = resolve(rawPath);
+      if (!isInlineablePiImagePath(resolvedPath)) continue;
       if (!existsSync(resolvedPath)) continue;
       const st = statSync(resolvedPath);
       if (!st.isFile() || st.size <= 0 || st.size > MAX_STEERING_IMAGE_BYTES) continue;
@@ -1096,9 +1140,9 @@ const SAFE_TMPDIR_SENTINEL = '__VIGIL_SAFE_TMPDIR__';
 const SAFE_MKTEMP_SENTINEL = '__VIGIL_SAFE_MKTEMP__';
 const UNSAFE_VAR_SENTINEL = '__VIGIL_UNSAFE_VAR__';
 
-/** 匹配带递归标志的 `rm`（支持 `rm -rf`、`rm -fr`、`rm -f -r`、`rm --force --recursive` 等）。 */
+/** 匹配带递归标志的 `rm`（支持 `rm -rf`、`rm -fr`、`rm --preserve-root=all -rf /`、`rm /etc/foo -rf` 等）。 */
 const RECURSIVE_RM_PATTERN =
-  /\brm\s+(?:(?:-[a-zA-Z]+|--[a-zA-Z-]+)\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/;
+  /\brm\s+(?:[^\n;&|]*\s+)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$)/;
 
 /** 非 rm 类高危命令模式：只要命中其中任何一条，绝不作为安全 rm 清理豁免。 */
 const NON_RM_DANGEROUS_PATTERNS = [
@@ -1107,15 +1151,40 @@ const NON_RM_DANGEROUS_PATTERNS = [
   /\bchown\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*R\b/,
   /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+push\b[^\n]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)/,
   /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+reset\b[^\n]*--hard\b/,
-  /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+checkout\b[^\n]*\s--\s+\S/,
-  /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+restore\b(?![^\n]*(?:--staged\b|-S\b))/,
   /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+clean\b[^\n]*(?:-[a-zA-Z]*f|--force\b)/,
+  /\bfind\b[^\n]*\s-delete(?:\s|$)/,
   /\bmkfs(?:\.[A-Za-z0-9]+)?\b/,
   /\bdd\s+[^\n]*\bif=/,
   /\bkill\s+(?:-\S+\s+)*(?:-9|-s\s*(?:9|KILL|SIGKILL)|-(?:SIG)?KILL)\b/,
   /\bpkill\b[^\n]*(?:-9\b|-(?:SIG)?KILL\b|--signal(?:=|\s+)(?:9|(?:SIG)?KILL)\b)/,
   /\bkillall\b/,
 ];
+
+const PI_SOURCE_CONTAINER_DIRS = new Set([
+  'src',
+  'lib',
+  'app',
+  'source',
+  'sources',
+  'main',
+  'java',
+  'kotlin',
+  'swift',
+  'internal',
+  'pkg',
+  'cmd',
+]);
+
+const PI_MONOREPO_CONTAINER_DIRS = new Set([
+  'packages',
+  'apps',
+  'services',
+  'modules',
+  'crates',
+  'libs',
+  'plugins',
+  'extensions',
+]);
 
 /** 工作区内可随时重建的构建产物、缓存、依赖与临时子目录白名单。 */
 const SAFE_BUILD_CACHE_DIRS = new Set([
@@ -1356,6 +1425,7 @@ function splitShellSegments(command) {
   let inToken = false;
   let segStart = 0;
   let subshellDepth = 0;
+  let pendingJoinOp = 'none';
 
   let quote = 'none';
   let escaped = false;
@@ -1388,13 +1458,14 @@ function splitShellSegments(command) {
     inToken = false;
   };
 
-  const flushSegment = (endIdx) => {
+  const flushSegment = (endIdx, nextJoinOp = 'seq') => {
     flushToken();
     const raw = command.slice(segStart, endIdx).trim();
     if (tokens.length > 0 || raw.length > 0) {
-      segments.push({ kind: 'command', raw, tokens });
+      segments.push({ kind: 'command', raw, tokens, prevJoinOp: pendingJoinOp });
     }
     tokens = [];
+    pendingJoinOp = nextJoinOp;
   };
 
   for (let i = 0; i < command.length; i += 1) {
@@ -1449,12 +1520,14 @@ function splitShellSegments(command) {
     }
 
     // quote === 'none'
-    if (ch === '#' && !inToken && tokens.length === 0) {
+    if (ch === '#' && !inToken) {
       const nlIdx = command.indexOf('\n', i);
       if (nlIdx < 0) {
+        flushSegment(i, 'seq');
         segStart = command.length;
         break;
       }
+      flushSegment(i, 'seq');
       i = nlIdx;
       segStart = nlIdx + 1;
       continue;
@@ -1498,9 +1571,10 @@ function splitShellSegments(command) {
     }
 
     if (ch === '(') {
-      flushSegment(i);
+      flushSegment(i, pendingJoinOp);
       subshellDepth += 1;
-      segments.push({ kind: 'subshell_push', raw: '(', tokens: [] });
+      segments.push({ kind: 'subshell_push', raw: '(', tokens: [], prevJoinOp: pendingJoinOp });
+      pendingJoinOp = 'none';
       segStart = i + 1;
       continue;
     }
@@ -1508,26 +1582,37 @@ function splitShellSegments(command) {
       if (subshellDepth <= 0) {
         return undefined;
       }
-      flushSegment(i);
+      flushSegment(i, 'seq');
       subshellDepth -= 1;
-      segments.push({ kind: 'subshell_pop', raw: ')', tokens: [] });
+      segments.push({ kind: 'subshell_pop', raw: ')', tokens: [], prevJoinOp: 'none' });
       segStart = i + 1;
       continue;
     }
 
-    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      flushSegment(i);
+    if (ch === '&' && next === '&') {
+      flushSegment(i, 'and');
       i += 1;
       segStart = i + 1;
       continue;
     }
-    if (ch === ';' || ch === '|' || ch === '\n') {
-      flushSegment(i);
+    if (ch === '|' && next === '|') {
+      flushSegment(i, 'or');
+      i += 1;
+      segStart = i + 1;
+      continue;
+    }
+    if (ch === '|' && next !== '|') {
+      flushSegment(i, 'pipe');
+      segStart = i + 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      flushSegment(i, 'seq');
       segStart = i + 1;
       continue;
     }
     if (ch === '&' && next !== '>' && (i === 0 || command[i - 1] !== '>')) {
-      flushSegment(i);
+      flushSegment(i, 'seq');
       segStart = i + 1;
       continue;
     }
@@ -1741,6 +1826,11 @@ function evaluateSafeCommandSub(inner, envVars, depth = 0) {
         if (!isSafeExpandedTempPath(tpl)) {
           return undefined;
         }
+        const tplDir = posixDirname(tpl);
+        if (tplDir === undefined) {
+          return undefined;
+        }
+        return `${tplDir}/${SAFE_MKTEMP_SENTINEL}`;
       } else {
         if (!hasTFlag && explicitDir === undefined) {
           return undefined;
@@ -1750,7 +1840,10 @@ function evaluateSafeCommandSub(inner, envVars, depth = 0) {
         }
       }
     }
-    return SAFE_MKTEMP_SENTINEL;
+    if (explicitDir !== undefined) {
+      return `${explicitDir.replace(/\/+$/u, '')}/${SAFE_MKTEMP_SENTINEL}`;
+    }
+    return `${SAFE_TMPDIR_SENTINEL}/${SAFE_MKTEMP_SENTINEL}`;
   }
 
   if (cmdBase === 'dirname') {
@@ -1858,7 +1951,7 @@ function isSafeExpandedTempPath(resolved) {
     if (sub.length === 0) return true;
     const segs = sub.split('/').filter((s) => s.length > 0);
     if (segs.some((s) => s === '.' || s === '..')) return false;
-    return !/[*?\[]/.test(segs[0]);
+    return true;
   }
 
   let subPath;
@@ -1982,7 +2075,20 @@ function isSafeBuildOrCacheRelPath(relPath) {
   const segs = relPath.split('/').filter((s) => s.length > 0);
   if (segs.length === 0) return false;
   if (segs.some((s) => s === '.git' || s === '.' || s === '..')) return false;
-  return segs.some((seg) => SAFE_BUILD_CACHE_DIRS.has(seg));
+  if (SAFE_BUILD_CACHE_DIRS.has(segs[0])) {
+    return true;
+  }
+  if (PI_SOURCE_CONTAINER_DIRS.has(segs[0])) {
+    return false;
+  }
+  if (PI_MONOREPO_CONTAINER_DIRS.has(segs[0])) {
+    return (
+      segs.length >= 3 &&
+      !PI_SOURCE_CONTAINER_DIRS.has(segs[1]) &&
+      SAFE_BUILD_CACHE_DIRS.has(segs[2])
+    );
+  }
+  return segs.length >= 2 && SAFE_BUILD_CACHE_DIRS.has(segs[1]);
 }
 
 function isSafeRecursiveRmTarget(
@@ -2143,76 +2249,1938 @@ function parseAssignmentToken(token, envVars) {
 const HEREDOC_OP_PATTERN =
   /<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*)|([A-Za-z_][A-Za-z0-9_-]*))/gu;
 
-function stripSafeHeredocBodies(command) {
-  if (!command.includes('<<')) {
-    return command;
-  }
-  const lines = command.split('\n');
-  const kept = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    const pending = [];
-    HEREDOC_OP_PATTERN.lastIndex = 0;
-    let match;
-    while ((match = HEREDOC_OP_PATTERN.exec(line)) !== null) {
-      if (line[match.index + 2] === '<') continue;
-      const quotedDelim = match[2] ?? match[3] ?? match[4];
-      const unquotedDelim = match[5];
-      const delim = quotedDelim ?? unquotedDelim;
-      if (delim) {
-        pending.push({
-          stripTabs: match[1] === '-',
-          delim,
-          unquoted: unquotedDelim !== undefined,
-        });
+// ============================================================================
+// Self-contained Shell Command Utils (1:1 parity with src/domain/shell-command-utils.ts)
+// ============================================================================
+
+const SCU_EPHEMERAL_TEMP_PREFIXES = [
+  '/dev/null',
+  '/tmp',
+  '/private/tmp',
+  '/var/tmp',
+  '/private/var/tmp',
+  '/var/folders',
+  '/private/var/folders',
+  '$TMPDIR',
+  '${TMPDIR}',
+  '${TMPDIR:-/tmp}',
+];
+
+const SCU_EPHEMERAL_SUBPATH_REQUIRED_PREFIXES = new Set([
+  '/var/folders',
+  '/private/var/folders',
+]);
+
+function scuIsEphemeralTempPath(rawPath) {
+  const trimmed = String(rawPath ?? '').trim();
+  if (trimmed.length === 0 || trimmed.includes('\0')) return false;
+  if (trimmed === '/dev/null') return true;
+  for (const prefix of SCU_EPHEMERAL_TEMP_PREFIXES) {
+    if (prefix === '/dev/null') continue;
+    const requireSubpath = SCU_EPHEMERAL_SUBPATH_REQUIRED_PREFIXES.has(prefix);
+    if (trimmed === prefix) return !requireSubpath;
+    if (trimmed.startsWith(`${prefix}/`)) {
+      const rest = trimmed.slice(prefix.length + 1);
+      let depth = 0;
+      for (const seg of rest.split('/')) {
+        if (seg.length === 0 || seg === '.') continue;
+        if (seg === '..') {
+          if (depth === 0) return false;
+          depth -= 1;
+        } else {
+          depth += 1;
+        }
       }
+      return requireSubpath ? depth > 0 : true;
     }
-    if (pending.length === 0) {
-      kept.push(line);
+  }
+  return false;
+}
+
+const SCU_SUDO_VALUE_FLAGS = new Set([
+  '-u', '-g', '-h', '-p', '-C', '-D', '-U', '-r', '-t', '-T',
+  '--user', '--group', '--host', '--prompt', '--close-from', '--chdir',
+  '--other-user', '--role', '--type', '--command-timeout',
+]);
+const SCU_DOAS_VALUE_FLAGS = new Set(['-u', '-C']);
+const SCU_SU_VALUE_FLAGS = new Set(['-s', '-g', '-G', '-u']);
+const SCU_ENV_VALUE_FLAGS = new Set(['-u', '-C', '--unset', '--chdir']);
+const SCU_TIMEOUT_BINS = new Set(['timeout', 'gtimeout']);
+const SCU_TIMEOUT_VALUE_FLAGS = new Set(['-k', '-s', '--kill-after', '--signal']);
+const SCU_TIMEOUT_DURATION_RE = /^\d+(?:\.\d+)?[smhd]?$/u;
+const SCU_NICE_VALUE_FLAGS = new Set(['-n', '--adjustment']);
+const SCU_IONICE_VALUE_FLAGS = new Set([
+  '-c', '-n', '-p', '-P', '-u', '--class', '--classdata', '--pid', '--pgid', '--uid',
+]);
+const SCU_STDBUF_VALUE_FLAGS = new Set(['-i', '-o', '-e', '--input', '--output', '--error']);
+const SCU_EXEC_VALUE_FLAGS = new Set(['-a']);
+const SCU_TIME_VALUE_FLAGS = new Set(['-f', '-o', '--format', '--output']);
+const SCU_ENV_ASSIGNMENT_PARSE_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/u;
+const SCU_ENV_ASSIGNMENT_RAW_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*=/u;
+
+const SCU_SHELL_WRAPPER_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh']);
+const SCU_EXECUTABLE_HEREDOC_BINS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh',
+  'python', 'python3', 'node', 'ruby', 'perl', 'php', 'osascript',
+  'sqlite3', 'psql', 'mysql',
+]);
+const SCU_SHELL_VALUE_FLAGS = new Set(['--rcfile', '--init-file', '-o', '+o', '-O', '+O']);
+const SCU_XARGS_VALUE_FLAGS = new Set([
+  '-n', '-P', '-L', '-s', '-d', '-I', '-J', '-E', '-a', '-l', '-i',
+  '--max-args', '--max-procs', '--max-lines', '--max-chars', '--delimiter',
+  '--replace', '--eof', '--arg-file', '--process-slot-var',
+]);
+const SCU_XARGS_ATTACHED_SHORT_PREFIXES = ['-n', '-P', '-L', '-s', '-d', '-I', '-J', '-E', '-a'];
+const SCU_GIT_GLOBAL_VALUE_FLAGS = new Set([
+  '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix',
+  '--config-env', '--exec-path', '--list-cmds',
+]);
+const SCU_GIT_GLOBAL_BOOL_FLAGS = new Set([
+  '--bare', '--no-pager', '-p', '--paginate', '--no-replace-objects',
+  '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs',
+  '--no-optional-locks', '--no-advice', '--html-path', '--man-path', '--info-path', '-P',
+]);
+const SCU_GIT_PUSH_VALUE_FLAGS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
+const SCU_GIT_MERGE_VALUE_FLAGS = new Set([
+  '-m', '--message', '-s', '--strategy', '-X', '--strategy-option', '-F', '--file', '--into-name',
+]);
+const SCU_SAFE_MERGE_SYNC_TARGET_RE =
+  /^(?:FETCH_HEAD|@\{u\}|@\{upstream\}|(?:(?:origin|upstream)\/)?(?:master|main))$/u;
+const SCU_PROTECTED_BRANCH_EXACT_RE = /^(?:refs\/heads\/)?(?:main|master)$/u;
+const SCU_MAX_SUBSHELL_UNWRAP_DEPTH = 16;
+const SCU_MAX_PREFIX_UNWRAP_STEPS = 32;
+
+function scuShellCommandBasename(cmd) {
+  const normalized = String(cmd ?? '').replace(/\\/gu, '/');
+  const slash = normalized.lastIndexOf('/');
+  return slash >= 0 ? normalized.slice(slash + 1) : normalized;
+}
+
+function scuIsCommentStart(input, index) {
+  if (input[index] !== '#') return false;
+  if (index === 0) return true;
+  const prev = input[index - 1];
+  return (
+    prev === ' ' || prev === '\t' || prev === '\n' || prev === '\r' ||
+    prev === ';' || prev === '&' || prev === '|' || prev === '(' || prev === ')'
+  );
+}
+
+function scuScanCommentEnd(input, hashIndex) {
+  for (let i = hashIndex + 1; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === '\n' || ch === '\r') return i;
+  }
+  return input.length;
+}
+
+function scuParseEnvAssignmentToken(tok) {
+  if (!SCU_ENV_ASSIGNMENT_RAW_PREFIX_RE.test(tok.raw)) return undefined;
+  const m = SCU_ENV_ASSIGNMENT_PARSE_RE.exec(tok.text);
+  if (!m) return undefined;
+  return { name: m[1], value: m[2], raw: tok.raw };
+}
+
+function scuScanCommandSubstitutionEnd(input, dollarIndex) {
+  let depth = 1;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  for (let i = dollarIndex + 2; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
       i += 1;
       continue;
     }
-    kept.push(
-      line.replace(HEREDOC_OP_PATTERN, (full, _s, _q1, _q2, _q3, _u, offset) =>
-        line[offset + 2] === '<' ? full : ' ',
-      ),
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === '$' && input[i + 1] === '(') i = scuScanCommandSubstitutionEnd(input, i);
+      else if (ch === '`') inBacktick = true;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inBacktick = true;
+    else if (ch === '$' && input[i + 1] === '(') i = scuScanCommandSubstitutionEnd(input, i);
+    else if (scuIsCommentStart(input, i)) i = scuScanCommentEnd(input, i) - 1;
+    else if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return input.length;
+}
+
+function scuScanBacktickEnd(input, startTickIndex) {
+  let content = '';
+  for (let i = startTickIndex + 1; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === '\\' && i + 1 < input.length) {
+      const next = input[i + 1];
+      if (next === '`' || next === '\\' || next === '$') content += next;
+      else content += ch + next;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') return { end: i, content };
+    content += ch;
+  }
+  return { end: input.length, content };
+}
+
+function scuExtractCommandSubstitutions(command) {
+  const out = [];
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inDouble && scuIsCommentStart(command, i)) {
+      i = scuScanCommentEnd(command, i) - 1;
+      continue;
+    }
+    if (ch === '$' && command[i + 1] === '(') {
+      const end = scuScanCommandSubstitutionEnd(command, i);
+      const inner = command.slice(i + 2, end);
+      if (command[i + 2] === '(' && inner.startsWith('(') && inner.endsWith(')')) {
+        out.push(...scuExtractCommandSubstitutions(inner.slice(1, -1)));
+      } else if (inner.trim().length > 0) {
+        out.push(inner);
+      }
+      i = end;
+      continue;
+    }
+    if (ch === '`') {
+      const { end, content } = scuScanBacktickEnd(command, i);
+      if (content.trim().length > 0) out.push(content);
+      i = end;
+    }
+  }
+  return out;
+}
+
+function scuScanMatchingParenEnd(input, openIndex) {
+  let depth = 1;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  for (let i = openIndex + 1; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === '$' && input[i + 1] === '(') i = scuScanCommandSubstitutionEnd(input, i);
+      else if (ch === '`') inBacktick = true;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inBacktick = true;
+    else if (ch === '$' && input[i + 1] === '(') i = scuScanCommandSubstitutionEnd(input, i);
+    else if (scuIsCommentStart(input, i)) i = scuScanCommentEnd(input, i) - 1;
+    else if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function scuHasTopLevelCompoundSeparator(input) {
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let parenDepth = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === '$' && input[i + 1] === '(') i = scuScanCommandSubstitutionEnd(input, i);
+      else if (ch === '`') inBacktick = true;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inBacktick = true;
+    else if (ch === '$' && input[i + 1] === '(') i = scuScanCommandSubstitutionEnd(input, i);
+    else if (scuIsCommentStart(input, i)) i = scuScanCommentEnd(input, i) - 1;
+    else if (ch === '(') parenDepth += 1;
+    else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+    else if (parenDepth === 0 && (ch === ';' || ch === '\n' || ch === '\r' || ch === '|' || ch === '&')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function scuStripOuterSubshellParensOnce(statement) {
+  const trimmed = statement.trim();
+  if (trimmed.length < 2 || !trimmed.startsWith('(') || !trimmed.endsWith(')')) return undefined;
+  const matchEnd = scuScanMatchingParenEnd(trimmed, 0);
+  if (matchEnd !== trimmed.length - 1) return undefined;
+  const inner = trimmed.slice(1, -1).trim();
+  if (
+    trimmed.startsWith('((') &&
+    trimmed.endsWith('))') &&
+    inner.startsWith('(') &&
+    inner.endsWith(')') &&
+    scuScanMatchingParenEnd(inner, 0) === inner.length - 1 &&
+    !scuHasTopLevelCompoundSeparator(inner.slice(1, -1))
+  ) {
+    return undefined;
+  }
+  return inner;
+}
+
+function scuSplitOutsideQuotes(input, matchDelimiter) {
+  const parts = [];
+  let buffer = '';
+  let chunkStart = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let parenDepth = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === '$' && input[i + 1] === '(') i = scuScanCommandSubstitutionEnd(input, i);
+      else if (ch === '`') inBacktick = true;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '`') inBacktick = true;
+    else if (ch === '$' && input[i + 1] === '(') i = scuScanCommandSubstitutionEnd(input, i);
+    else if (scuIsCommentStart(input, i)) {
+      buffer += input.slice(chunkStart, i);
+      const commentEnd = scuScanCommentEnd(input, i);
+      chunkStart = commentEnd;
+      i = commentEnd - 1;
+    } else if (ch === '(') parenDepth += 1;
+    else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+    else if (parenDepth === 0) {
+      const len = matchDelimiter(input, i);
+      if (len > 0) {
+        const piece = (buffer + input.slice(chunkStart, i)).trim();
+        if (piece.length > 0) parts.push(piece);
+        buffer = '';
+        i += len - 1;
+        chunkStart = i + 1;
+      }
+    }
+  }
+  const tail = (buffer + input.slice(chunkStart)).trim();
+  if (tail.length > 0) parts.push(tail);
+  return parts;
+}
+
+function scuSplitShellStatementsInternal(command, depth) {
+  const rawParts = scuSplitOutsideQuotes(command, (str, i) => {
+    const two = str.slice(i, i + 2);
+    if (two === '&&' || two === '||') return 2;
+    const ch = str[i];
+    if (ch === ';' || ch === '\n' || ch === '\r') return 1;
+    if (ch === '&') {
+      const prev = str[i - 1];
+      const next = str[i + 1];
+      if (prev !== '&' && next !== '&' && next !== '>' && prev !== '>' && prev !== '<' && prev !== '|') {
+        return 1;
+      }
+    }
+    return 0;
+  });
+  if (depth >= SCU_MAX_SUBSHELL_UNWRAP_DEPTH) return rawParts;
+  const out = [];
+  for (const part of rawParts) {
+    const unwrapped = scuStripOuterSubshellParensOnce(part);
+    if (unwrapped !== undefined) {
+      if (unwrapped.length > 0) out.push(...scuSplitShellStatementsInternal(unwrapped, depth + 1));
+    } else {
+      out.push(part);
+    }
+  }
+  return out;
+}
+
+function scuSplitShellStatements(command) {
+  return scuSplitShellStatementsInternal(command, 0);
+}
+
+function scuSplitShellPipeSegments(statement) {
+  return scuSplitOutsideQuotes(statement, (str, i) => {
+    if (str[i] === '|' && str[i + 1] === '&') return 2;
+    if (str[i] === '|' && str[i + 1] !== '|' && str[i - 1] !== '|' && str[i - 1] !== '>') return 1;
+    return 0;
+  });
+}
+
+const SCU_TOKEN_START_REDIR_RE = /^(?:\d*(?:&>>|&>|>>|>\||>&|<>|<<<|<<-|<<|<&|>|<))/u;
+
+function scuTokenizeShellSegment(segment) {
+  const tokens = [];
+  let i = 0;
+  const n = segment.length;
+  while (i < n) {
+    while (i < n && /\s/.test(segment[i])) i += 1;
+    if (i >= n) break;
+    if (segment[i] === '#') {
+      i = scuScanCommentEnd(segment, i);
+      continue;
+    }
+    const startRedir = SCU_TOKEN_START_REDIR_RE.exec(segment.slice(i));
+    if (startRedir) {
+      const op = startRedir[0];
+      tokens.push({ text: op, raw: op, wasQuoted: false, quoteStyle: 'none' });
+      i += op.length;
+      continue;
+    }
+    const tokenStart = i;
+    let text = '';
+    let wasQuoted = false;
+    let sawSingle = false;
+    let sawDouble = false;
+    let sawUnquoted = false;
+    let inSingle = false;
+    let inDouble = false;
+    while (i < n) {
+      const ch = segment[i];
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        else text += ch;
+        i += 1;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '\\' && i + 1 < n) {
+          const next = segment[i + 1];
+          if (next === '"' || next === '\\' || next === '$' || next === '`') {
+            text += next;
+            i += 2;
+            continue;
+          }
+        }
+        if (ch === '"') {
+          inDouble = false;
+          i += 1;
+          continue;
+        }
+        if (ch === '$' && segment[i + 1] === '(') {
+          const end = scuScanCommandSubstitutionEnd(segment, i);
+          const sliceEnd = end < n ? end + 1 : n;
+          text += segment.slice(i, sliceEnd);
+          i = sliceEnd;
+          continue;
+        }
+        if (ch === '`') {
+          const { end } = scuScanBacktickEnd(segment, i);
+          const sliceEnd = end < n ? end + 1 : n;
+          text += segment.slice(i, sliceEnd);
+          i = sliceEnd;
+          continue;
+        }
+        text += ch;
+        i += 1;
+        continue;
+      }
+      if (/\s/.test(ch)) break;
+      if (ch === '>' || ch === '<' || (ch === '&' && segment[i + 1] === '>')) break;
+      if (ch === "'") {
+        inSingle = true;
+        wasQuoted = true;
+        sawSingle = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inDouble = true;
+        wasQuoted = true;
+        sawDouble = true;
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && segment[i + 1] === '(') {
+        const end = scuScanCommandSubstitutionEnd(segment, i);
+        const sliceEnd = end < n ? end + 1 : n;
+        text += segment.slice(i, sliceEnd);
+        sawUnquoted = true;
+        i = sliceEnd;
+        continue;
+      }
+      if (ch === '`') {
+        const { end } = scuScanBacktickEnd(segment, i);
+        const sliceEnd = end < n ? end + 1 : n;
+        text += segment.slice(i, sliceEnd);
+        sawUnquoted = true;
+        i = sliceEnd;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < n) {
+        text += segment[i + 1];
+        sawUnquoted = true;
+        i += 2;
+        continue;
+      }
+      text += ch;
+      sawUnquoted = true;
+      i += 1;
+    }
+    const quoteStyle = !wasQuoted
+      ? 'none'
+      : sawSingle && !sawDouble && !sawUnquoted
+        ? 'single'
+        : sawDouble && !sawSingle && !sawUnquoted
+          ? 'double'
+          : 'mixed';
+    tokens.push({ text, raw: segment.slice(tokenStart, i), wasQuoted, quoteStyle });
+  }
+  return tokens;
+}
+
+const SCU_REDIR_TOKEN_PARSE_RE = /^(\d*)(&>>|&>|>>|>\||>&|<>|<<<|<<-|<<|<&|>|<)(.*)$/u;
+const SCU_FD_TARGET_RE = /^(?:\d+|-)$/u;
+
+function scuExtractShellRedirections(tokens) {
+  const cleanTokens = [];
+  const writeTargets = [];
+  const stderrOnlyWriteTargets = [];
+  const redirections = [];
+  let hasNonNullWriteRedir = false;
+  let hasNonNullStdoutWriteRedir = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok.wasQuoted) {
+      cleanTokens.push(tok);
+      continue;
+    }
+    const m = SCU_REDIR_TOKEN_PARSE_RE.exec(tok.text);
+    if (!m) {
+      cleanTokens.push(tok);
+      continue;
+    }
+    const fdStr = m[1];
+    const op = m[2];
+    const inlineTarget = m[3];
+    const fd = fdStr.length > 0 ? Number(fdStr) : undefined;
+    let target = inlineTarget;
+    let targetWasQuoted = false;
+    if (target.length === 0 && i + 1 < tokens.length) {
+      const next = tokens[i + 1];
+      target = next.text;
+      targetWasQuoted = next.wasQuoted;
+      i += 1;
+    }
+    const isFdDup =
+      op === '<&' ||
+      (op === '>&' && SCU_FD_TARGET_RE.test(target)) ||
+      (op !== '>&' && op !== '<' && op !== '<<' && op !== '<<-' && op !== '<<<' && !targetWasQuoted && target.startsWith('&'));
+    const isWriteOp =
+      op === '>' || op === '>>' || op === '>|' || op === '&>' || op === '&>>' || op === '<>' ||
+      (op === '>&' && !isFdDup);
+    const isWrite = isWriteOp && !isFdDup && target.length > 0;
+    redirections.push({ ...(fd !== undefined ? { fd } : {}), op, target, isWrite, isFdDup });
+    if (isWrite && target !== '/dev/null') {
+      hasNonNullWriteRedir = true;
+      writeTargets.push(target);
+      const isStderrOnly = fd === 2 && op !== '&>' && op !== '&>>';
+      const affectsStdout =
+        op === '&>' || op === '&>>' || (op === '>&' && fd === undefined) || fd === undefined || fd === 1;
+      if (isStderrOnly) stderrOnlyWriteTargets.push(target);
+      if (affectsStdout) hasNonNullStdoutWriteRedir = true;
+    }
+  }
+  return {
+    cleanTokens,
+    writeTargets,
+    stderrOnlyWriteTargets,
+    hasNonNullWriteRedir,
+    hasNonNullStdoutWriteRedir,
+    redirections,
+  };
+}
+
+function scuReadHeredocDelimiter(line, startIndex) {
+  let i = startIndex;
+  const n = line.length;
+  while (i < n && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  let delimiter = '';
+  let inSingle = false;
+  let inDouble = false;
+  while (i < n) {
+    const ch = line[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else delimiter += ch;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\' && i + 1 < n) {
+        const next = line[i + 1];
+        if (next === '"' || next === '\\' || next === '$' || next === '`') {
+          delimiter += next;
+          i += 2;
+          continue;
+        }
+      }
+      if (ch === '"') inDouble = false;
+      else delimiter += ch;
+      i += 1;
+      continue;
+    }
+    if (
+      ch === ' ' || ch === '\t' || ch === '\r' || ch === ';' || ch === '&' ||
+      ch === '|' || ch === '<' || ch === '>' || ch === '(' || ch === ')'
+    ) {
+      break;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < n) {
+      delimiter += line[i + 1];
+      i += 2;
+      continue;
+    }
+    delimiter += ch;
+    i += 1;
+  }
+  return { delimiter, nextIndex: i };
+}
+
+function scuFindStatementForOffset(line, operatorIndex, statements) {
+  if (statements.length <= 1) return statements[0] ?? line;
+  let searchFrom = 0;
+  for (const stmt of statements) {
+    const pos = line.indexOf(stmt, searchFrom);
+    if (pos === -1) continue;
+    const end = pos + stmt.length;
+    if (operatorIndex >= pos && operatorIndex < end) return stmt;
+    searchFrom = end;
+  }
+  return statements[statements.length - 1] ?? line;
+}
+
+const SCU_SCRIPT_FILE_INTERPRETER_BINS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh',
+  'python', 'python3', 'node', 'ruby', 'perl', 'php',
+]);
+
+const SCU_SCRIPT_INTERPRETER_VALUE_FLAGS = {
+  sh: new Set(['-o', '+o']),
+  bash: new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file']),
+  zsh: new Set(['-o', '+o']),
+  dash: new Set(['-o', '+o']),
+  ksh: new Set(['-o', '+o']),
+  ash: new Set(['-o', '+o']),
+  mksh: new Set(['-o', '+o']),
+  python: new Set(['-W', '-X', '-Q']),
+  python3: new Set(['-W', '-X', '-Q']),
+  node: new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C']),
+  ruby: new Set(['-I', '-r', '-C', '-E', '-F', '-K']),
+  perl: new Set(['-I', '-M', '-m', '-x']),
+  php: new Set(['-d', '-c', '-z']),
+};
+
+function scuIsInterpreterStdinExecutable(bin, args) {
+  if (!SCU_SCRIPT_FILE_INTERPRETER_BINS.has(bin)) return true;
+  const isShell = SCU_SHELL_WRAPPER_BINS.has(bin);
+  const valueFlags = SCU_SCRIPT_INTERPRETER_VALUE_FLAGS[bin];
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i].text;
+    if (tok === '--' || tok === '-') return true;
+    if (isShell && /^-[A-Za-z]*s[A-Za-z]*$/u.test(tok)) return true;
+    if (tok.startsWith('-') || (isShell && tok.startsWith('+'))) {
+      if (valueFlags?.has(tok)) i += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function scuIsHeredocHeaderExecutable(line, operatorIndex, executableBins) {
+  const statements = scuSplitShellStatements(line);
+  const matchingStmt = scuFindStatementForOffset(line, operatorIndex, statements);
+  const pipeSegs = scuSplitShellPipeSegments(matchingStmt);
+  const checkSeg = (seg) => {
+    const rawTokens = scuTokenizeShellSegment(seg);
+    const { cleanTokens } = scuExtractShellRedirections(rawTokens);
+    const unwrapped = scuUnwrapCommandPrefix(cleanTokens);
+    const head = unwrapped.innerTokens[0];
+    if (!head) return false;
+    const bin = scuShellCommandBasename(head.text);
+    if (!executableBins.has(bin)) return false;
+    return scuIsInterpreterStdinExecutable(bin, unwrapped.innerTokens.slice(1));
+  };
+  if (pipeSegs.some(checkSeg)) return true;
+  const beforeOp = line.slice(0, operatorIndex);
+  if (beforeOp.trim().length > 0 && pipeSegs.length === 0) return checkSeg(beforeOp);
+  return false;
+}
+
+function scuStripSafeShellHeredocs(command, executableBins = SCU_EXECUTABLE_HEREDOC_BINS) {
+  if (!command.includes('<<')) return command;
+  const lines = command.split('\n');
+  const out = [];
+  const pending = [];
+  let inSingle = false;
+  let inDouble = false;
+  for (const rawLine of lines) {
+    const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const cr = rawLine.endsWith('\r') ? '\r' : '';
+    if (pending.length > 0) {
+      const current = pending[0];
+      const candidate = current.stripTabs ? lineNoCr.replace(/^\t+/u, '') : lineNoCr;
+      if (candidate === current.delimiter) {
+        pending.shift();
+        out.push(rawLine);
+      } else {
+        out.push(current.keepBody ? rawLine : cr);
+      }
+      continue;
+    }
+    out.push(rawLine);
+    let inBacktick = false;
+    for (let i = 0; i < lineNoCr.length; i += 1) {
+      const ch = lineNoCr[i];
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (inBacktick) {
+        if (ch === '`') inBacktick = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '"') inDouble = false;
+        else if (ch === '`') inBacktick = true;
+        continue;
+      }
+      if (ch === "'") inSingle = true;
+      else if (ch === '"') inDouble = true;
+      else if (ch === '`') inBacktick = true;
+      else if (scuIsCommentStart(lineNoCr, i)) break;
+      else if (
+        ch === '<' && lineNoCr[i + 1] === '<' && lineNoCr[i - 1] !== '<' && lineNoCr[i + 2] !== '<'
+      ) {
+        const stripTabs = lineNoCr[i + 2] === '-';
+        const delimStart = stripTabs ? i + 3 : i + 2;
+        const { delimiter, nextIndex } = scuReadHeredocDelimiter(lineNoCr, delimStart);
+        if (delimiter.length > 0) {
+          const keepBody = scuIsHeredocHeaderExecutable(lineNoCr, i, executableBins);
+          pending.push({ delimiter, stripTabs, keepBody });
+        }
+        i = nextIndex - 1;
+      }
+    }
+  }
+  return out.join('\n');
+}
+
+function scuIsAttachedShortFlag(token, flags) {
+  if (!token.startsWith('-') || token.startsWith('--') || token.length <= 2) return false;
+  return flags.has(token.slice(0, 2));
+}
+
+function scuExtractSplitStringFlagValue(args, idx) {
+  const t = args[idx].text;
+  if (t === '-S' || t === '--split-string') {
+    if (idx + 1 < args.length) return { value: args[idx + 1].text, consumed: 2 };
+    return undefined;
+  }
+  if (t.startsWith('--split-string=')) {
+    return { value: t.slice('--split-string='.length), consumed: 1 };
+  }
+  if (t.startsWith('-S') && t.length > 2) {
+    return { value: t.slice(2), consumed: 1 };
+  }
+  return undefined;
+}
+
+function scuUnwrapCommandPrefix(tokens) {
+  let stream = [...tokens];
+  const envAssignments = [];
+  const wrapperBins = [];
+  let privileged = false;
+  let hadTimeoutWrapper = false;
+  for (let steps = 0; steps < SCU_MAX_PREFIX_UNWRAP_STEPS && stream.length > 0; steps += 1) {
+    const envAssign = scuParseEnvAssignmentToken(stream[0]);
+    if (envAssign) {
+      envAssignments.push(envAssign);
+      stream = stream.slice(1);
+      continue;
+    }
+    const base = scuShellCommandBasename(stream[0].text);
+    if (base === 'sudo' || base === 'doas') {
+      const valueFlags = base === 'sudo' ? SCU_SUDO_VALUE_FLAGS : SCU_DOAS_VALUE_FLAGS;
+      privileged = true;
+      wrapperBins.push(base);
+      let idx = 1;
+      let endOfFlags = false;
+      while (idx < stream.length) {
+        const tok = stream[idx];
+        const t = tok.text;
+        if (!endOfFlags && t === '--') {
+          endOfFlags = true;
+          idx += 1;
+          continue;
+        }
+        if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+          if (t.startsWith('--') && t.includes('=')) idx += 1;
+          else if (scuIsAttachedShortFlag(t, valueFlags)) idx += 1;
+          else if (valueFlags.has(t) && idx + 1 < stream.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        const inlineEnv = scuParseEnvAssignmentToken(tok);
+        if (inlineEnv) {
+          envAssignments.push(inlineEnv);
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      stream = stream.slice(idx);
+      continue;
+    }
+    if (base === 'su') {
+      privileged = true;
+      let idx = 1;
+      let hasCommandFlag = false;
+      while (idx < stream.length) {
+        const t = stream[idx].text;
+        if (t === '-c' || /^-[A-Za-z]*c[A-Za-z]*$/u.test(t) || t === '--command' || t.startsWith('--command=')) {
+          hasCommandFlag = true;
+          break;
+        }
+        if (t === '--') {
+          idx += 1;
+          break;
+        }
+        if (t === '-') {
+          idx += 1;
+          continue;
+        }
+        if (t.startsWith('-') && t.length > 1) {
+          idx += SCU_SU_VALUE_FLAGS.has(t) && idx + 1 < stream.length ? 2 : 1;
+          continue;
+        }
+        break;
+      }
+      if (hasCommandFlag) break;
+      wrapperBins.push(base);
+      stream = stream.slice(idx);
+      continue;
+    }
+    if (base === 'env') {
+      wrapperBins.push(base);
+      let idx = 1;
+      let endOfFlags = false;
+      let spliced;
+      while (idx < stream.length) {
+        const tok = stream[idx];
+        const t = tok.text;
+        if (!endOfFlags && t === '--') {
+          idx += 1;
+          break;
+        }
+        if (!endOfFlags) {
+          const splitRes = scuExtractSplitStringFlagValue(stream, idx);
+          if (splitRes) {
+            spliced = scuTokenizeShellSegment(splitRes.value);
+            idx += splitRes.consumed;
+            break;
+          }
+        }
+        if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+          if (t.startsWith('--') && t.includes('=')) idx += 1;
+          else if (scuIsAttachedShortFlag(t, SCU_ENV_VALUE_FLAGS)) idx += 1;
+          else if (SCU_ENV_VALUE_FLAGS.has(t) && idx + 1 < stream.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        const inlineEnv = scuParseEnvAssignmentToken(tok);
+        if (inlineEnv) {
+          envAssignments.push(inlineEnv);
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      stream = spliced ? [...spliced, ...stream.slice(idx)] : stream.slice(idx);
+      continue;
+    }
+    if (SCU_TIMEOUT_BINS.has(base)) {
+      hadTimeoutWrapper = true;
+      wrapperBins.push(base);
+      let idx = 1;
+      let sawDuration = false;
+      let endOfFlags = false;
+      while (idx < stream.length) {
+        const t = stream[idx].text;
+        if (!endOfFlags && t === '--') {
+          endOfFlags = true;
+          idx += 1;
+          continue;
+        }
+        if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+          if (t.startsWith('--') && t.includes('=')) idx += 1;
+          else if (scuIsAttachedShortFlag(t, SCU_TIMEOUT_VALUE_FLAGS)) idx += 1;
+          else if (SCU_TIMEOUT_VALUE_FLAGS.has(t) && idx + 1 < stream.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        if (!sawDuration && SCU_TIMEOUT_DURATION_RE.test(t)) {
+          sawDuration = true;
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      stream = stream.slice(idx);
+      continue;
+    }
+    if (base === 'nice' || base === 'ionice' || base === 'stdbuf') {
+      const vf = base === 'nice' ? SCU_NICE_VALUE_FLAGS : base === 'ionice' ? SCU_IONICE_VALUE_FLAGS : SCU_STDBUF_VALUE_FLAGS;
+      wrapperBins.push(base);
+      let idx = 1;
+      while (idx < stream.length) {
+        const t = stream[idx].text;
+        if (t === '--') {
+          idx += 1;
+          break;
+        }
+        if (t.startsWith('-') && t.length > 1) {
+          if (t.startsWith('--') && t.includes('=')) idx += 1;
+          else if (scuIsAttachedShortFlag(t, vf)) idx += 1;
+          else if (vf.has(t) && idx + 1 < stream.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        break;
+      }
+      stream = stream.slice(idx);
+      continue;
+    }
+    if (base === 'chrt') {
+      wrapperBins.push(base);
+      let idx = 1;
+      while (idx < stream.length) {
+        const t = stream[idx].text;
+        if (t === '--') {
+          idx += 1;
+          break;
+        }
+        if (t.startsWith('-') && t.length > 1) {
+          idx += 1;
+          continue;
+        }
+        if (/^\d+$/u.test(t)) {
+          idx += 1;
+          break;
+        }
+        break;
+      }
+      stream = stream.slice(idx);
+      continue;
+    }
+    if (base === 'command') {
+      let idx = 1;
+      let isLookup = false;
+      while (idx < stream.length) {
+        const t = stream[idx].text;
+        if (t === '--') {
+          idx += 1;
+          break;
+        }
+        if (t === '-v' || t === '-V' || /^-[p]*[vV][pvV]*$/u.test(t)) {
+          isLookup = true;
+          break;
+        }
+        if (t === '-p') {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      if (isLookup) break;
+      wrapperBins.push(base);
+      stream = stream.slice(idx);
+      continue;
+    }
+    if (base === 'exec' || base === 'time') {
+      const vf = base === 'exec' ? SCU_EXEC_VALUE_FLAGS : SCU_TIME_VALUE_FLAGS;
+      wrapperBins.push(base);
+      let idx = 1;
+      while (idx < stream.length) {
+        const t = stream[idx].text;
+        if (t === '--') {
+          idx += 1;
+          break;
+        }
+        if (t.startsWith('-') && t.length > 1) {
+          if (t.startsWith('--') && t.includes('=')) idx += 1;
+          else if (vf.has(t) && idx + 1 < stream.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        break;
+      }
+      stream = stream.slice(idx);
+      continue;
+    }
+    if (base === 'nohup' || base === 'builtin' || base === 'rtk') {
+      wrapperBins.push(base);
+      let idx = 1;
+      if (idx < stream.length && stream[idx].text === '--') idx += 1;
+      stream = stream.slice(idx);
+      continue;
+    }
+    break;
+  }
+  return { privileged, hadTimeoutWrapper, envAssignments, innerTokens: stream, wrapperBins };
+}
+
+function scuExtractShellWrapperCommand(tokens) {
+  if (tokens.length === 0) return undefined;
+  const bin = scuShellCommandBasename(tokens[0].text);
+  if (!SCU_SHELL_WRAPPER_BINS.has(bin)) return undefined;
+  const args = tokens.slice(1);
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (t === '--') break;
+    if (t.startsWith('--rcfile=') || t.startsWith('--init-file=')) continue;
+    if (SCU_SHELL_VALUE_FLAGS.has(t) || /^[-+][A-Za-z]*[oO]$/u.test(t)) {
+      i += 1;
+      continue;
+    }
+    if (t === '-c' || /^-[A-Za-z]*c[A-Za-z]*$/u.test(t)) {
+      let scriptIdx = i + 1;
+      if (scriptIdx < args.length && args[scriptIdx].text === '--') scriptIdx += 1;
+      return scriptIdx < args.length ? args[scriptIdx].text : undefined;
+    }
+    if (t.startsWith('-') || t.startsWith('+')) continue;
+    break;
+  }
+  return undefined;
+}
+
+function scuParseSubcommandSkippingFlags(args, valueFlags, attachedValuePrefixes = []) {
+  const positionals = [];
+  let subcommand = '';
+  let subIdx = -1;
+  let endOfFlags = false;
+  let hadFlagsBeforeSubcmd = false;
+  let hadHelpOrVersionBeforeSubcmd = false;
+  const matchesAttachedPrefix = (flag) => {
+    for (const prefix of attachedValuePrefixes) {
+      if (flag.startsWith(prefix) && flag.length > prefix.length) return true;
+    }
+    return false;
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (!endOfFlags && t === '--') {
+      endOfFlags = true;
+      if (subIdx === -1) hadFlagsBeforeSubcmd = true;
+      continue;
+    }
+    if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+      if (subIdx === -1) {
+        hadFlagsBeforeSubcmd = true;
+        if (t === '-h' || t === '--help' || t === '--version') hadHelpOrVersionBeforeSubcmd = true;
+      }
+      if (t.startsWith('--') && t.includes('=')) continue;
+      if (!t.startsWith('--') && matchesAttachedPrefix(t)) continue;
+      if (valueFlags.has(t) && i + 1 < args.length) i += 1;
+      continue;
+    }
+    if (subIdx === -1) {
+      subIdx = i;
+      subcommand = t;
+    }
+    positionals.push(t);
+  }
+  return {
+    subcommand,
+    subIdx,
+    subArgs: subIdx >= 0 ? args.slice(subIdx + 1) : [],
+    positionals,
+    hadFlagsBeforeSubcmd,
+    hadHelpOrVersionBeforeSubcmd,
+  };
+}
+
+function scuExtractNestedShellCommands(tokens) {
+  const out = [];
+  if (tokens.length === 0) return out;
+  let scanIdx = 0;
+  while (scanIdx < tokens.length) {
+    const tok = tokens[scanIdx];
+    if (scuParseEnvAssignmentToken(tok)) {
+      scanIdx += 1;
+      continue;
+    }
+    const base = scuShellCommandBasename(tok.text);
+    if (base === 'env') {
+      let idx = scanIdx + 1;
+      let endOfFlags = false;
+      while (idx < tokens.length) {
+        const cur = tokens[idx];
+        const t = cur.text;
+        if (!endOfFlags && t === '--') {
+          idx += 1;
+          break;
+        }
+        if (!endOfFlags) {
+          const splitRes = scuExtractSplitStringFlagValue(tokens, idx);
+          if (splitRes) {
+            if (splitRes.value.trim().length > 0) out.push(splitRes.value);
+            return out;
+          }
+        }
+        if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+          if (t.startsWith('--') && t.includes('=')) idx += 1;
+          else if (scuIsAttachedShortFlag(t, SCU_ENV_VALUE_FLAGS)) idx += 1;
+          else if (SCU_ENV_VALUE_FLAGS.has(t) && idx + 1 < tokens.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        if (scuParseEnvAssignmentToken(cur)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      scanIdx = idx;
+      continue;
+    }
+    if (base === 'sudo' || base === 'doas') {
+      const vf = base === 'sudo' ? SCU_SUDO_VALUE_FLAGS : SCU_DOAS_VALUE_FLAGS;
+      let idx = scanIdx + 1;
+      while (idx < tokens.length) {
+        const t = tokens[idx].text;
+        if (t === '--') {
+          idx += 1;
+          break;
+        }
+        if (t.startsWith('-') && t.length > 1) {
+          if (t.startsWith('--') && t.includes('=')) idx += 1;
+          else if (scuIsAttachedShortFlag(t, vf)) idx += 1;
+          else if (vf.has(t) && idx + 1 < tokens.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        if (scuParseEnvAssignmentToken(tokens[idx])) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      scanIdx = idx;
+      continue;
+    }
+    if (SCU_TIMEOUT_BINS.has(base)) {
+      let idx = scanIdx + 1;
+      let sawDur = false;
+      while (idx < tokens.length) {
+        const t = tokens[idx].text;
+        if (t === '--') {
+          idx += 1;
+          continue;
+        }
+        if (t.startsWith('-') && t.length > 1) {
+          if (t.startsWith('--') && t.includes('=')) idx += 1;
+          else if (scuIsAttachedShortFlag(t, SCU_TIMEOUT_VALUE_FLAGS)) idx += 1;
+          else if (SCU_TIMEOUT_VALUE_FLAGS.has(t) && idx + 1 < tokens.length) idx += 2;
+          else idx += 1;
+          continue;
+        }
+        if (!sawDur && SCU_TIMEOUT_DURATION_RE.test(t)) {
+          sawDur = true;
+          idx += 1;
+          continue;
+        }
+        break;
+      }
+      scanIdx = idx;
+      continue;
+    }
+    if (base === 'nohup' || base === 'builtin' || base === 'rtk') {
+      scanIdx += 1;
+      if (scanIdx < tokens.length && tokens[scanIdx].text === '--') scanIdx += 1;
+      continue;
+    }
+    break;
+  }
+  const { innerTokens } = scuUnwrapCommandPrefix(tokens);
+  if (innerTokens.length === 0) return out;
+  const bin = scuShellCommandBasename(innerTokens[0].text);
+  if (SCU_SHELL_WRAPPER_BINS.has(bin)) {
+    const script = scuExtractShellWrapperCommand(innerTokens);
+    if (script !== undefined && script.trim().length > 0) out.push(script);
+    return out;
+  }
+  if (bin === 'su') {
+    for (let i = 1; i < innerTokens.length; i += 1) {
+      const t = innerTokens[i].text;
+      if (t === '--') break;
+      if (t === '-c' || /^-[A-Za-z]*c[A-Za-z]*$/u.test(t) || t === '--command') {
+        if (i + 1 < innerTokens.length && innerTokens[i + 1].text.trim().length > 0) {
+          out.push(innerTokens[i + 1].text);
+        }
+        break;
+      }
+      if (t.startsWith('--command=')) {
+        const val = t.slice('--command='.length);
+        if (val.trim().length > 0) out.push(val);
+        break;
+      }
+      if (SCU_SU_VALUE_FLAGS.has(t) && i + 1 < innerTokens.length) i += 1;
+    }
+    return out;
+  }
+  if (bin === 'eval') {
+    const args = innerTokens.slice(1);
+    const startIdx = args[0]?.text === '--' ? 1 : 0;
+    const joined = args.slice(startIdx).map((tok) => tok.text).join(' ').trim();
+    if (joined.length > 0) out.push(joined);
+    return out;
+  }
+  if (bin === 'xargs') {
+    const { subIdx } = scuParseSubcommandSkippingFlags(
+      innerTokens.slice(1),
+      SCU_XARGS_VALUE_FLAGS,
+      SCU_XARGS_ATTACHED_SHORT_PREFIXES,
     );
+    if (subIdx >= 0) {
+      const cmdStr = innerTokens.slice(1 + subIdx).map((tok) => tok.raw).join(' ').trim();
+      if (cmdStr.length > 0) out.push(cmdStr);
+    }
+    return out;
+  }
+  return out;
+}
+
+function scuParseGitCommandTokens(tokens) {
+  const globalFlags = [];
+  let gitCwdArg;
+  let gitDirArg;
+  let workTreeArg;
+  let idx = 1;
+  while (idx < tokens.length) {
+    const t = tokens[idx].text;
+    if (t === '-h' || t === '--help' || t === '-v' || t === '--version') {
+      return {
+        subcommand: '',
+        subIdx: idx,
+        subArgs: [],
+        hadHelpOrVersionBeforeSubcmd: true,
+        ...(gitCwdArg !== undefined ? { gitCwdArg } : {}),
+        ...(gitDirArg !== undefined ? { gitDirArg } : {}),
+        ...(workTreeArg !== undefined ? { workTreeArg } : {}),
+        globalFlags,
+      };
+    }
+    if (SCU_GIT_GLOBAL_VALUE_FLAGS.has(t)) {
+      globalFlags.push(t);
+      if (idx + 1 < tokens.length) {
+        const val = tokens[idx + 1].text;
+        globalFlags.push(val);
+        if (t === '-C') gitCwdArg = val;
+        else if (t === '--git-dir') gitDirArg = val;
+        else if (t === '--work-tree') workTreeArg = val;
+        idx += 2;
+      } else {
+        idx += 1;
+      }
+      continue;
+    }
+    if (t.startsWith('-C') && t.length > 2) {
+      globalFlags.push(t);
+      gitCwdArg = t.slice(2);
+      idx += 1;
+      continue;
+    }
+    if (t.startsWith('--git-dir=')) {
+      globalFlags.push(t);
+      gitDirArg = t.slice('--git-dir='.length);
+      idx += 1;
+      continue;
+    }
+    if (t.startsWith('--work-tree=')) {
+      globalFlags.push(t);
+      workTreeArg = t.slice('--work-tree='.length);
+      idx += 1;
+      continue;
+    }
+    if (
+      (t.startsWith('-c') && t.length > 2) ||
+      t.startsWith('--namespace=') || t.startsWith('--super-prefix=') ||
+      t.startsWith('--config-env=') || t.startsWith('--exec-path=') || t.startsWith('--list-cmds=')
+    ) {
+      globalFlags.push(t);
+      idx += 1;
+      continue;
+    }
+    if (SCU_GIT_GLOBAL_BOOL_FLAGS.has(t)) {
+      globalFlags.push(t);
+      idx += 1;
+      continue;
+    }
+    if (t === '--') {
+      idx += 1;
+      break;
+    }
+    if (t.startsWith('-')) {
+      globalFlags.push(t);
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  return {
+    subcommand: tokens[idx]?.text ?? '',
+    subIdx: idx,
+    subArgs: idx < tokens.length ? tokens.slice(idx + 1) : [],
+    hadHelpOrVersionBeforeSubcmd: false,
+    ...(gitCwdArg !== undefined ? { gitCwdArg } : {}),
+    ...(gitDirArg !== undefined ? { gitDirArg } : {}),
+    ...(workTreeArg !== undefined ? { workTreeArg } : {}),
+    globalFlags,
+  };
+}
+
+function scuParseGitPushDetails(subArgs) {
+  let isDryRun = false;
+  let isForce = false;
+  let isDelete = false;
+  let isMirror = false;
+  let repoFlag;
+  const positionals = [];
+  let endOfFlags = false;
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const t = subArgs[i].text;
+    if (!endOfFlags && t === '--') {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+      if (t === '--dry-run') {
+        isDryRun = true;
+        continue;
+      }
+      if (
+        t === '--force' || t === '--force-with-lease' ||
+        t.startsWith('--force-with-lease=') || t === '--force-if-includes'
+      ) {
+        isForce = true;
+        continue;
+      }
+      if (t === '--delete') {
+        isDelete = true;
+        continue;
+      }
+      if (t === '--mirror') {
+        isMirror = true;
+        continue;
+      }
+      if (t === '--repo') {
+        if (i + 1 < subArgs.length) {
+          repoFlag = subArgs[i + 1].text;
+          i += 1;
+        }
+        continue;
+      }
+      if (t.startsWith('--repo=')) {
+        repoFlag = t.slice('--repo='.length);
+        continue;
+      }
+      if (t.startsWith('--') && t.includes('=')) continue;
+      if (SCU_GIT_PUSH_VALUE_FLAGS.has(t)) {
+        if (i + 1 < subArgs.length) i += 1;
+        continue;
+      }
+      if (!t.startsWith('--')) {
+        for (let k = 1; k < t.length; k += 1) {
+          const ch = t[k];
+          if (ch === 'o') break;
+          if (ch === 'n') isDryRun = true;
+          else if (ch === 'f') isForce = true;
+          else if (ch === 'd') isDelete = true;
+        }
+      }
+      continue;
+    }
+    positionals.push(t);
+  }
+  const remote = repoFlag !== undefined ? repoFlag : positionals[0];
+  const refspecs = repoFlag !== undefined ? positionals : positionals.slice(1);
+  let targetsProtectedBranch = false;
+  let isCrossBranchMergeToProtected = false;
+  for (const rawSpec of refspecs) {
+    let spec = rawSpec;
+    if (spec.startsWith('+')) {
+      isForce = true;
+      spec = spec.slice(1);
+    }
+    const colon = spec.indexOf(':');
+    if (colon >= 0) {
+      const src = spec.slice(0, colon);
+      const dst = spec.slice(colon + 1);
+      if (src.length === 0) isDelete = true;
+      if (SCU_PROTECTED_BRANCH_EXACT_RE.test(dst)) {
+        targetsProtectedBranch = true;
+        if (src.length > 0 && !SCU_PROTECTED_BRANCH_EXACT_RE.test(src)) {
+          isCrossBranchMergeToProtected = true;
+        }
+      }
+    } else if (SCU_PROTECTED_BRANCH_EXACT_RE.test(spec)) {
+      targetsProtectedBranch = true;
+    }
+  }
+  return {
+    isDryRun,
+    isForce,
+    isDelete,
+    isMirror,
+    ...(remote !== undefined ? { remote } : {}),
+    refspecs,
+    targetsProtectedBranch,
+    isCrossBranchMergeToProtected,
+  };
+}
+
+function scuParseGitMergeDetails(subArgs) {
+  let isAbortOrContinue = false;
+  let isFfOnly = false;
+  const targets = [];
+  let endOfFlags = false;
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const t = subArgs[i].text;
+    if (!endOfFlags && t === '--') {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && t.startsWith('-') && t.length > 1) {
+      if (t === '--abort' || t === '--continue' || t === '--quit') {
+        isAbortOrContinue = true;
+        continue;
+      }
+      if (t === '--ff-only') {
+        isFfOnly = true;
+        continue;
+      }
+      if (t === '--no-ff' || t === '--ff') {
+        isFfOnly = false;
+        continue;
+      }
+      if (t === '-S' || t === '--gpg-sign' || t.startsWith('--gpg-sign=')) continue;
+      if (t.startsWith('--') && t.includes('=')) continue;
+      if (SCU_GIT_MERGE_VALUE_FLAGS.has(t)) {
+        if (i + 1 < subArgs.length) i += 1;
+        continue;
+      }
+      if (!t.startsWith('--')) {
+        for (let k = 1; k < t.length; k += 1) {
+          const ch = t[k];
+          if (ch === 'm' || ch === 's' || ch === 'X' || ch === 'F') {
+            if (k === t.length - 1 && i + 1 < subArgs.length) i += 1;
+            break;
+          }
+        }
+      }
+      continue;
+    }
+    targets.push(t);
+  }
+  const isSafeSyncOnly =
+    isAbortOrContinue ||
+    isFfOnly ||
+    (targets.length > 0 && targets.every((target) => SCU_SAFE_MERGE_SYNC_TARGET_RE.test(target)));
+  return { isAbortOrContinue, isFfOnly, targets, isSafeSyncOnly };
+}
+
+// ============================================================================
+// Hardened recursive-rm / dangerous / push-release / pre-push / highlight spans
+// ============================================================================
+
+const PI_RM_FIND_VALUE_FLAGS = new Set([
+  '-name', '-iname', '-path', '-ipath', '-regex', '-iregex', '-wholename', '-iwholename',
+  '-lname', '-ilname', '-type', '-xtype', '-perm', '-size', '-mtime', '-mmin', '-ctime', '-cmin',
+  '-atime', '-amin', '-user', '-group', '-uid', '-gid', '-maxdepth', '-mindepth',
+  '-printf', '-fprintf', '-fls', '-fprint', '-fprint0', '-newer', '-anewer', '-cnewer',
+  '-samefile', '-inum', '-links', '-fstype', '-regextype',
+]);
+const PI_RM_FIND_EXEC_FLAGS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+const PI_GIT_RESET_VALUE_FLAGS = new Set(['--pathspec-from-file']);
+const PI_GIT_CLEAN_VALUE_FLAGS = new Set(['-e', '--exclude']);
+const PI_GIT_CHECKOUT_VALUE_FLAGS = new Set([
+  '-b', '-B', '--orphan', '--conflict', '--unified', '-U', '--inter-hunk-context', '--pathspec-from-file',
+]);
+const PI_GIT_SWITCH_VALUE_FLAGS = new Set(['-c', '-C', '--create', '--force-create', '--orphan', '--conflict']);
+const PI_CONTROL_WORD_PREFIXES = new Set([
+  'if', 'then', 'elif', 'else', 'fi', 'do', 'done', '!', '{', '}', 'while', 'until',
+]);
+const PI_MAX_DANGEROUS_UNWRAP_DEPTH = 4;
+
+function piRmTokensAreRecursive(args) {
+  for (const tok of args) {
+    const t = tok.text;
+    if (t === '--') break;
+    if (t === '--recursive') return true;
+    if (t.startsWith('-') && !t.startsWith('--') && t.length > 1 && /[rR]/u.test(t.slice(1))) return true;
+  }
+  return false;
+}
+
+function piHasShortOrLongFlag(args, valueFlags, matchLong, shortChars) {
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (t === '--') break;
+    if (t.startsWith('-') && t.length > 1) {
+      if (matchLong(t)) return true;
+      if (t.startsWith('--')) {
+        if (!t.includes('=') && valueFlags.has(t) && i + 1 < args.length) i += 1;
+        continue;
+      }
+      if (shortChars.length > 0) {
+        for (let k = 1; k < t.length; k += 1) {
+          const ch = t[k];
+          if (shortChars.includes(ch)) return true;
+          if (valueFlags.has(`-${ch}`) && k === t.length - 1 && i + 1 < args.length) {
+            i += 1;
+            break;
+          }
+          if (valueFlags.has(`-${ch}`)) break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isDestructivePiGitCommandTokens(git) {
+  if (git.hadHelpOrVersionBeforeSubcmd) return false;
+  if (git.subcommand === 'reset') {
+    return piHasShortOrLongFlag(git.subArgs, PI_GIT_RESET_VALUE_FLAGS, (f) => f === '--hard', '');
+  }
+  if (git.subcommand === 'clean') {
+    if (piHasShortOrLongFlag(git.subArgs, PI_GIT_CLEAN_VALUE_FLAGS, (f) => f === '--dry-run', 'n')) return false;
+    return piHasShortOrLongFlag(git.subArgs, PI_GIT_CLEAN_VALUE_FLAGS, (f) => f === '--force', 'f');
+  }
+  if (git.subcommand === 'checkout') {
+    return piHasShortOrLongFlag(git.subArgs, PI_GIT_CHECKOUT_VALUE_FLAGS, (f) => f === '--force', 'f');
+  }
+  if (git.subcommand === 'switch') {
+    return piHasShortOrLongFlag(
+      git.subArgs,
+      PI_GIT_SWITCH_VALUE_FLAGS,
+      (f) => f === '--force' || f === '--discard-changes',
+      'f',
+    );
+  }
+  if (git.subcommand === 'stash') {
+    const action = git.subArgs.find((tok) => !tok.text.startsWith('-'))?.text;
+    return action === 'drop' || action === 'clear';
+  }
+  return false;
+}
+
+function piIsKillForceSignal(sig) {
+  const upper = String(sig ?? '').toUpperCase();
+  return upper === '9' || upper === 'KILL' || upper === 'SIGKILL';
+}
+
+function piFindTokensAreDangerous(args, depth) {
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i];
+    const t = tok.text;
+    if (!tok.wasQuoted && t === '-delete') return true;
+    if (PI_RM_FIND_VALUE_FLAGS.has(t)) {
+      i += 1;
+      continue;
+    }
+    if (PI_RM_FIND_EXEC_FLAGS.has(t)) {
+      const execTokens = [];
+      let j = i + 1;
+      while (j < args.length) {
+        const et = args[j].text;
+        if (et === ';' || et === '+') break;
+        execTokens.push(args[j]);
+        j += 1;
+      }
+      if (execTokens.length > 0 && depth < PI_MAX_DANGEROUS_UNWRAP_DEPTH) {
+        const joined = execTokens.map((et) => et.raw).join(' ');
+        if (hasPiRecursiveRmCommand(joined, depth + 1) || hasPiNonRmDangerousCommand(joined, depth + 1)) {
+          return true;
+        }
+      }
+      i = j;
+    }
+  }
+  return false;
+}
+
+function piStripLeadingControlTokens(tokens) {
+  let idx = 0;
+  while (idx < tokens.length && !tokens[idx].wasQuoted && PI_CONTROL_WORD_PREFIXES.has(tokens[idx].text)) {
+    idx += 1;
+  }
+  return idx > 0 ? tokens.slice(idx) : tokens;
+}
+
+function piIsDangerousNonRmInnerCommand(innerTokens, privileged, depth) {
+  if (privileged) return true;
+  if (innerTokens.length === 0) return false;
+  const bin = scuShellCommandBasename(innerTokens[0].text);
+  const args = innerTokens.slice(1);
+  if (bin === 'find') return piFindTokensAreDangerous(args, depth);
+  if (bin === 'chmod') {
+    for (let i = 0; i < args.length; i += 1) {
+      const t = args[i].text;
+      if (t === '--') {
+        const next = args[i + 1]?.text;
+        return next !== undefined && /^0?777$/u.test(next);
+      }
+      if (t.startsWith('-') && t.length > 1) {
+        if (t === '--reference') i += 1;
+        continue;
+      }
+      return /^0?777$/u.test(t);
+    }
+    return false;
+  }
+  if (bin === 'chown') {
+    return piHasShortOrLongFlag(args, new Set(['--from']), (f) => f === '--recursive', 'R');
+  }
+  if (bin === 'mkfs' || bin.startsWith('mkfs.')) return true;
+  if (bin === 'dd') return args.some((tok) => tok.text.startsWith('if='));
+  if (bin === 'killall') return true;
+  if (bin === 'kill') {
+    for (let i = 0; i < args.length; i += 1) {
+      const t = args[i].text;
+      if (t === '--') break;
+      if (t === '-s' && i + 1 < args.length) {
+        if (piIsKillForceSignal(args[i + 1].text)) return true;
+        i += 1;
+        continue;
+      }
+      if (t.startsWith('-s') && t.length > 2) {
+        if (piIsKillForceSignal(t.slice(2))) return true;
+        continue;
+      }
+      if (t.startsWith('-') && t.length > 1 && piIsKillForceSignal(t.slice(1))) return true;
+    }
+    return false;
+  }
+  if (bin === 'pkill') {
+    for (let i = 0; i < args.length; i += 1) {
+      const t = args[i].text;
+      if (t === '--') break;
+      if (t === '--signal' && i + 1 < args.length) {
+        if (piIsKillForceSignal(args[i + 1].text)) return true;
+        i += 1;
+        continue;
+      }
+      if (t.startsWith('--signal=')) {
+        if (piIsKillForceSignal(t.slice('--signal='.length))) return true;
+        continue;
+      }
+      if (t.startsWith('-') && t.length > 1 && piIsKillForceSignal(t.slice(1))) return true;
+    }
+    return false;
+  }
+  if (bin === 'git') {
+    const git = scuParseGitCommandTokens(innerTokens);
+    if (isDestructivePiGitCommandTokens(git)) return true;
+    if (git.subcommand === 'push' && !git.hadHelpOrVersionBeforeSubcmd) {
+      const push = scuParseGitPushDetails(git.subArgs);
+      if (!push.isDryRun && (push.isForce || push.isDelete || push.isMirror)) return true;
+    }
+  }
+  if (bin === 'trap' && depth < PI_MAX_DANGEROUS_UNWRAP_DEPTH) {
+    let actionIdx = 1;
+    if (innerTokens[actionIdx]?.text === '--') actionIdx += 1;
+    const action = innerTokens[actionIdx]?.text;
+    if (action !== undefined && action.trim().length > 0 && action !== '-') {
+      if (hasPiNonRmDangerousCommand(action, depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function hasPiRecursiveRmCommand(command, depth = 0) {
+  if (typeof command !== 'string' || command.trim().length === 0) return false;
+  const execStripped = scuStripSafeShellHeredocs(command, SCU_EXECUTABLE_HEREDOC_BINS);
+  if (execStripped.trim().length === 0) return false;
+  if (depth < PI_MAX_DANGEROUS_UNWRAP_DEPTH) {
+    for (const sub of scuExtractCommandSubstitutions(execStripped)) {
+      if (hasPiRecursiveRmCommand(sub, depth + 1)) return true;
+    }
+  }
+  for (const stmt of scuSplitShellStatements(execStripped)) {
+    for (const seg of scuSplitShellPipeSegments(stmt)) {
+      const rawTokens = scuTokenizeShellSegment(seg);
+      const { cleanTokens } = scuExtractShellRedirections(rawTokens);
+      const tokens = piStripLeadingControlTokens(cleanTokens);
+      if (tokens.length === 0) continue;
+      if (depth < PI_MAX_DANGEROUS_UNWRAP_DEPTH) {
+        for (const nested of scuExtractNestedShellCommands(tokens)) {
+          if (hasPiRecursiveRmCommand(nested, depth + 1)) return true;
+        }
+      }
+      const unwrapped = scuUnwrapCommandPrefix(tokens);
+      const inner = unwrapped.innerTokens;
+      if (inner.length === 0) continue;
+      const bin = scuShellCommandBasename(inner[0].text);
+      if (bin === 'rm' && piRmTokensAreRecursive(inner.slice(1))) return true;
+      if (bin === 'trap' && depth < PI_MAX_DANGEROUS_UNWRAP_DEPTH) {
+        let actionIdx = 1;
+        if (inner[actionIdx]?.text === '--') actionIdx += 1;
+        const action = inner[actionIdx]?.text;
+        if (action !== undefined && action.trim().length > 0 && action !== '-') {
+          if (hasPiRecursiveRmCommand(action, depth + 1)) return true;
+        }
+      }
+    }
+  }
+  const shellStripped = scuStripSafeShellHeredocs(command, SCU_SHELL_WRAPPER_BINS);
+  if (execStripped !== shellStripped) {
+    const execLines = execStripped.split('\n');
+    const shellLines = shellStripped.split('\n');
+    const extraLines = [];
+    for (let i = 0; i < execLines.length; i += 1) {
+      if (execLines[i] !== shellLines[i]) extraLines.push(execLines[i]);
+    }
+    if (extraLines.length > 0 && RECURSIVE_RM_PATTERN.test(extraLines.join('\n'))) return true;
+  }
+  return false;
+}
+
+function hasPiNonRmDangerousCommand(command, depth = 0) {
+  if (typeof command !== 'string' || command.trim().length === 0) return false;
+  const execStripped = scuStripSafeShellHeredocs(command, SCU_EXECUTABLE_HEREDOC_BINS);
+  if (execStripped.trim().length === 0) return false;
+  if (depth < PI_MAX_DANGEROUS_UNWRAP_DEPTH) {
+    for (const sub of scuExtractCommandSubstitutions(execStripped)) {
+      if (hasPiNonRmDangerousCommand(sub, depth + 1)) return true;
+    }
+  }
+  for (const stmt of scuSplitShellStatements(execStripped)) {
+    for (const seg of scuSplitShellPipeSegments(stmt)) {
+      const rawTokens = scuTokenizeShellSegment(seg);
+      const { cleanTokens } = scuExtractShellRedirections(rawTokens);
+      const tokens = piStripLeadingControlTokens(cleanTokens);
+      if (tokens.length === 0) continue;
+      if (depth < PI_MAX_DANGEROUS_UNWRAP_DEPTH) {
+        for (const nested of scuExtractNestedShellCommands(tokens)) {
+          if (hasPiNonRmDangerousCommand(nested, depth + 1)) return true;
+        }
+      }
+      const unwrapped = scuUnwrapCommandPrefix(tokens);
+      if (piIsDangerousNonRmInnerCommand(unwrapped.innerTokens, unwrapped.privileged, depth)) return true;
+    }
+  }
+  const shellStripped = scuStripSafeShellHeredocs(command, SCU_SHELL_WRAPPER_BINS);
+  if (execStripped !== shellStripped) {
+    const execLines = execStripped.split('\n');
+    const shellLines = shellStripped.split('\n');
+    const extraLines = [];
+    for (let i = 0; i < execLines.length; i += 1) {
+      if (execLines[i] !== shellLines[i]) extraLines.push(execLines[i]);
+    }
+    if (extraLines.length > 0) {
+      const extraBody = extraLines.join('\n');
+      if (NON_RM_DANGEROUS_PATTERNS.some((p) => p.test(extraBody))) return true;
+    }
+  }
+  return isPiBulkDestructiveGitRestore(command);
+}
+
+function stripSafeHeredocBodies(command) {
+  if (!command.includes('<<')) return command;
+  // Detect unclosed heredocs fail-closed
+  const lines = command.split('\n');
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < lines.length) {
+    const lineNoCr = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
+    const pending = [];
+    let inBacktick = false;
+    for (let k = 0; k < lineNoCr.length; k += 1) {
+      const ch = lineNoCr[k];
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (ch === '\\') {
+        k += 1;
+        continue;
+      }
+      if (inBacktick) {
+        if (ch === '`') inBacktick = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '"') inDouble = false;
+        else if (ch === '`') inBacktick = true;
+        continue;
+      }
+      if (ch === "'") inSingle = true;
+      else if (ch === '"') inDouble = true;
+      else if (ch === '`') inBacktick = true;
+      else if (scuIsCommentStart(lineNoCr, k)) break;
+      else if (ch === '<' && lineNoCr[k + 1] === '<' && lineNoCr[k - 1] !== '<' && lineNoCr[k + 2] !== '<') {
+        const stripTabs = lineNoCr[k + 2] === '-';
+        const { delimiter, nextIndex } = scuReadHeredocDelimiter(lineNoCr, stripTabs ? k + 3 : k + 2);
+        if (delimiter.length > 0) pending.push({ delimiter, stripTabs });
+        k = nextIndex - 1;
+      }
+    }
     i += 1;
     for (const spec of pending) {
       let closed = false;
-      const bodyLines = [];
       while (i < lines.length) {
-        const candidate = lines[i];
-        const normalized = spec.stripTabs ? candidate.replace(/^\t+/u, '') : candidate;
+        const raw = lines[i].endsWith('\r') ? lines[i].slice(0, -1) : lines[i];
+        const candidate = spec.stripTabs ? raw.replace(/^\t+/u, '') : raw;
         i += 1;
-        if (normalized === spec.delim) {
+        if (candidate === spec.delimiter) {
           closed = true;
           break;
         }
-        bodyLines.push(candidate);
       }
-      if (!closed) {
-        return undefined;
-      }
-      const body = bodyLines.join('\n');
+      if (!closed) return undefined;
+    }
+  }
+  const execStripped = scuStripSafeShellHeredocs(command, SCU_EXECUTABLE_HEREDOC_BINS);
+  const shellStripped = scuStripSafeShellHeredocs(command, SCU_SHELL_WRAPPER_BINS);
+  const dataStripped = scuStripSafeShellHeredocs(command, new Set());
+  if (execStripped !== dataStripped) {
+    const execLines = execStripped.split('\n');
+    const dataLines = dataStripped.split('\n');
+    const extraLines = [];
+    for (let idx = 0; idx < execLines.length; idx += 1) {
+      if (execLines[idx] !== dataLines[idx]) extraLines.push(execLines[idx]);
+    }
+    if (extraLines.length > 0) {
+      const extraBody = extraLines.join('\n');
       if (
-        RECURSIVE_RM_PATTERN.test(body) ||
-        NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(body))
+        RECURSIVE_RM_PATTERN.test(extraBody) ||
+        NON_RM_DANGEROUS_PATTERNS.some((p) => p.test(extraBody)) ||
+        isPiBulkDestructiveGitRestore(extraBody)
       ) {
-        return undefined;
-      }
-      if (spec.unquoted && (body.includes('$(') || body.includes('`'))) {
         return undefined;
       }
     }
   }
-  return kept.join('\n');
+  return shellStripped;
 }
 
 function hasPiDestructiveGitRestore(scanSurface) {
-  const hit = extractPiGitWorktreeRestorePaths(scanSurface);
-  return hit !== undefined && hit.kind === 'restore';
+  return isPiBulkDestructiveGitRestore(scanSurface);
+}
+
+const PI_BARE_VAR_OR_DIRNAME_TARGET_RE =
+  /^(?:"?(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})"?|"?\$\(\s*dirname\s+(?:--\s+)?"?(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})"?\s*\)"?)$/u;
+
+function piTargetReferencesMaybeUnsetUnsafeForm(target, maybeUnsetVars) {
+  if (maybeUnsetVars.size === 0) return false;
+  const surface = String(target?.plainText ?? '').trim();
+  let referenced = false;
+  for (const name of maybeUnsetVars) {
+    const varRe = new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`, 'u');
+    if (varRe.test(surface)) {
+      referenced = true;
+      break;
+    }
+  }
+  if (!referenced) return false;
+  return !PI_BARE_VAR_OR_DIRNAME_TARGET_RE.test(surface);
+}
+
+function piTaintConditionalState(scope) {
+  for (const varName of scope.conditionalVars) {
+    scope.envVars.set(varName, UNSAFE_VAR_SENTINEL);
+  }
+  scope.conditionalVars.clear();
+  if (scope.conditionalCd) {
+    scope.currentCwd = '/';
+    scope.conditionalCd = false;
+  }
 }
 
 function evaluateRecursiveRmSegments(
@@ -2227,28 +4195,21 @@ function evaluateRecursiveRmSegments(
   if (depth > 2) return { ok: false, foundRecursiveRm: false };
   const trimmed = command.trim();
   if (trimmed.length === 0) return { ok: false, foundRecursiveRm: false };
-  if (
-    NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(trimmed)) ||
-    hasPiDestructiveGitRestore(trimmed)
-  ) {
-    return { ok: false, foundRecursiveRm: false };
-  }
-  if (!RECURSIVE_RM_PATTERN.test(trimmed)) {
-    return { ok: false, foundRecursiveRm: false };
-  }
+  if (hasPiNonRmDangerousCommand(trimmed)) return { ok: false, foundRecursiveRm: false };
+  if (!hasPiRecursiveRmCommand(trimmed)) return { ok: false, foundRecursiveRm: false };
 
   const sanitized = stripSafeHeredocBodies(trimmed);
-  if (sanitized === undefined) {
-    return { ok: false, foundRecursiveRm: false };
-  }
+  if (sanitized === undefined) return { ok: false, foundRecursiveRm: false };
   const segments = splitShellSegments(sanitized);
-  if (segments === undefined || segments.length === 0) {
-    return { ok: false, foundRecursiveRm: false };
-  }
+  if (segments === undefined || segments.length === 0) return { ok: false, foundRecursiveRm: false };
 
   const scopeStack = [
     {
       envVars: new Map(inheritedEnv),
+      conditionalVars: new Set(),
+      maybeUnsetVars: new Set(),
+      conditionalCd: false,
+      branchDepth: 0,
       currentCwd: inheritedCwd ?? initialCwd,
       cwdExplicitlyChanged: inheritedCwdChanged,
     },
@@ -2257,42 +4218,87 @@ function evaluateRecursiveRmSegments(
 
   for (const segment of segments) {
     const scope = scopeStack[scopeStack.length - 1];
-
     if (segment.kind === 'subshell_push') {
+      if (segment.prevJoinOp === 'seq' || segment.prevJoinOp === 'none' || segment.prevJoinOp === 'or') {
+        piTaintConditionalState(scope);
+      }
       scopeStack.push({
         envVars: new Map(scope.envVars),
+        conditionalVars: new Set(),
+        maybeUnsetVars: new Set(scope.maybeUnsetVars),
+        conditionalCd: false,
+        branchDepth: scope.branchDepth,
         currentCwd: scope.currentCwd,
         cwdExplicitlyChanged: scope.cwdExplicitlyChanged,
       });
       continue;
     }
     if (segment.kind === 'subshell_pop') {
-      if (scopeStack.length <= 1) {
-        return { ok: false, foundRecursiveRm };
-      }
+      if (scopeStack.length <= 1) return { ok: false, foundRecursiveRm };
       scopeStack.pop();
       continue;
+    }
+    if (segment.prevJoinOp === 'seq' || segment.prevJoinOp === 'or') {
+      piTaintConditionalState(scope);
     }
 
     const tokens = stripRedirectionTokens(segment.tokens);
     if (tokens.length === 0) continue;
 
+    let isConditionalAssignOrCd =
+      scope.branchDepth > 0 || segment.prevJoinOp === 'and' || segment.prevJoinOp === 'or';
+
     let idx = 0;
     while (idx < tokens.length) {
       const tok = tokens[idx];
-      if (!tok.quoted && SHELL_CONTROL_PREFIXES.has(tok.plainText)) {
-        idx += 1;
-        continue;
+      if (!tok.quoted) {
+        if (
+          tok.plainText === 'if' || tok.plainText === 'case' ||
+          tok.plainText === 'for' || tok.plainText === 'while' || tok.plainText === 'until'
+        ) {
+          scope.branchDepth += 1;
+          isConditionalAssignOrCd = true;
+          idx += 1;
+          continue;
+        }
+        if (tok.plainText === 'fi' || tok.plainText === 'esac' || tok.plainText === 'done') {
+          if (scope.branchDepth > 0) scope.branchDepth -= 1;
+          idx += 1;
+          continue;
+        }
+        if (tok.plainText === 'then' || tok.plainText === 'elif' || tok.plainText === 'else') {
+          isConditionalAssignOrCd = true;
+          idx += 1;
+          continue;
+        }
+        if (SHELL_CONTROL_PREFIXES.has(tok.plainText)) {
+          idx += 1;
+          continue;
+        }
       }
       const assignment = parseAssignmentToken(tok, scope.envVars);
       if (assignment === undefined) break;
-      scope.envVars.set(assignment.name, assignment.value);
+      if (scope.branchDepth > 0 || segment.prevJoinOp === 'or') {
+        scope.envVars.set(assignment.name, UNSAFE_VAR_SENTINEL);
+        scope.maybeUnsetVars.delete(assignment.name);
+      } else if (segment.prevJoinOp === 'and') {
+        const hadPriorValue = scope.envVars.has(assignment.name);
+        scope.envVars.set(assignment.name, assignment.value);
+        if (hadPriorValue) {
+          scope.conditionalVars.add(assignment.name);
+          scope.maybeUnsetVars.delete(assignment.name);
+        } else {
+          scope.maybeUnsetVars.add(assignment.name);
+        }
+      } else {
+        scope.envVars.set(assignment.name, assignment.value);
+        scope.conditionalVars.delete(assignment.name);
+        scope.maybeUnsetVars.delete(assignment.name);
+      }
       idx += 1;
     }
 
-    if (idx >= tokens.length) {
-      continue;
-    }
+    if (idx >= tokens.length) continue;
 
     if (
       !tokens[idx].quoted &&
@@ -2314,7 +4320,23 @@ function evaluateRecursiveRmSegments(
       for (let j = idx + 1; j < tokens.length; j += 1) {
         const assignment = parseAssignmentToken(tokens[j], scope.envVars);
         if (assignment !== undefined) {
-          scope.envVars.set(assignment.name, assignment.value);
+          if (scope.branchDepth > 0 || segment.prevJoinOp === 'or') {
+            scope.envVars.set(assignment.name, UNSAFE_VAR_SENTINEL);
+            scope.maybeUnsetVars.delete(assignment.name);
+          } else if (segment.prevJoinOp === 'and') {
+            const hadPriorValue = scope.envVars.has(assignment.name);
+            scope.envVars.set(assignment.name, assignment.value);
+            if (hadPriorValue) {
+              scope.conditionalVars.add(assignment.name);
+              scope.maybeUnsetVars.delete(assignment.name);
+            } else {
+              scope.maybeUnsetVars.add(assignment.name);
+            }
+          } else {
+            scope.envVars.set(assignment.name, assignment.value);
+            scope.conditionalVars.delete(assignment.name);
+            scope.maybeUnsetVars.delete(assignment.name);
+          }
         } else if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(tokens[j].plainText)) {
           continue;
         } else if (!tokens[j].quoted && tokens[j].plainText.startsWith('-')) {
@@ -2328,13 +4350,15 @@ function evaluateRecursiveRmSegments(
 
     if (cmdBase === 'cd') {
       scope.cwdExplicitlyChanged = true;
+      if (scope.branchDepth > 0 || segment.prevJoinOp === 'or') {
+        scope.currentCwd = '/';
+        continue;
+      }
       let argIdx = idx + 1;
       while (
         argIdx < tokens.length &&
         !tokens[argIdx].quoted &&
-        (tokens[argIdx].plainText === '-P' ||
-          tokens[argIdx].plainText === '-L' ||
-          tokens[argIdx].plainText === '--')
+        (tokens[argIdx].plainText === '-P' || tokens[argIdx].plainText === '-L' || tokens[argIdx].plainText === '--')
       ) {
         argIdx += 1;
       }
@@ -2345,9 +4369,7 @@ function evaluateRecursiveRmSegments(
         if (cdVal === undefined || cdVal === '-' || cdVal.startsWith('~')) {
           scope.currentCwd = '/';
         } else if (
-          cdVal.startsWith('/') ||
-          cdVal.startsWith(SAFE_TMPDIR_SENTINEL) ||
-          cdVal.startsWith(SAFE_MKTEMP_SENTINEL)
+          cdVal.startsWith('/') || cdVal.startsWith(SAFE_TMPDIR_SENTINEL) || cdVal.startsWith(SAFE_MKTEMP_SENTINEL)
         ) {
           scope.currentCwd = cdVal;
         } else if (scope.currentCwd !== undefined && scope.currentCwd.startsWith('/')) {
@@ -2356,19 +4378,17 @@ function evaluateRecursiveRmSegments(
           scope.currentCwd = undefined;
         }
       }
+      scope.conditionalCd = isConditionalAssignOrCd && segment.prevJoinOp === 'and';
       continue;
     }
 
     if (cmdBase === 'trap' && idx + 1 < tokens.length) {
       let actionIdx = idx + 1;
-      if (!tokens[actionIdx].quoted && tokens[actionIdx].plainText === '--') {
-        actionIdx += 1;
-      }
+      if (!tokens[actionIdx].quoted && tokens[actionIdx].plainText === '--') actionIdx += 1;
       const actionTok = tokens[actionIdx];
-      if (actionTok !== undefined && RECURSIVE_RM_PATTERN.test(actionTok.plainText)) {
-        const trapBody = actionTok.plainText;
+      if (actionTok !== undefined && hasPiRecursiveRmCommand(actionTok.plainText, depth + 1)) {
         const trapResult = evaluateRecursiveRmSegments(
-          trapBody,
+          actionTok.plainText,
           initialCwd,
           tempOnly,
           scope.envVars,
@@ -2376,25 +4396,20 @@ function evaluateRecursiveRmSegments(
           depth + 1,
           scope.cwdExplicitlyChanged,
         );
-        if (!trapResult.ok || !trapResult.foundRecursiveRm) {
-          return { ok: false, foundRecursiveRm };
-        }
+        if (!trapResult.ok || !trapResult.foundRecursiveRm) return { ok: false, foundRecursiveRm };
         foundRecursiveRm = true;
         continue;
       }
     }
 
     if (cmdBase !== 'rm') {
-      if (RECURSIVE_RM_PATTERN.test(segment.raw)) {
-        return { ok: false, foundRecursiveRm };
-      }
+      if (hasPiRecursiveRmCommand(segment.raw, depth + 1)) return { ok: false, foundRecursiveRm };
       continue;
     }
 
     let isRecursive = false;
     let afterDoubleDash = false;
     const targets = [];
-
     for (let j = idx + 1; j < tokens.length; j += 1) {
       const arg = tokens[j];
       if (!afterDoubleDash && !arg.quoted && arg.plainText === '--') {
@@ -2402,25 +4417,19 @@ function evaluateRecursiveRmSegments(
         continue;
       }
       if (!afterDoubleDash && !arg.quoted && arg.plainText.startsWith('-') && arg.plainText.length > 1) {
-        if (arg.plainText === '--recursive') {
-          isRecursive = true;
-        } else if (!arg.plainText.startsWith('--') && /[rR]/.test(arg.plainText.slice(1))) {
-          isRecursive = true;
-        }
+        if (arg.plainText === '--recursive') isRecursive = true;
+        else if (!arg.plainText.startsWith('--') && /[rR]/.test(arg.plainText.slice(1))) isRecursive = true;
         continue;
       }
       targets.push(arg);
     }
-
-    if (!isRecursive) {
-      continue;
-    }
-    if (targets.length === 0) {
-      return { ok: false, foundRecursiveRm };
-    }
-
+    if (!isRecursive) continue;
+    if (targets.length === 0) return { ok: false, foundRecursiveRm };
     foundRecursiveRm = true;
     for (const target of targets) {
+      if (piTargetReferencesMaybeUnsetUnsafeForm(target, scope.maybeUnsetVars)) {
+        return { ok: false, foundRecursiveRm };
+      }
       const resolved = resolveTokenValue(target, scope.envVars);
       if (
         resolved === undefined ||
@@ -2450,57 +4459,1015 @@ export function isSafeRecursiveRmCommand(command, cwd) {
   return evaluateRecursiveRmSegments(command, cwd, false).ok;
 }
 
-/**
- * 高危命令模式（与 AGY hook 侧同一套语义）。
- * 刻意避开 `npm test` / `git status` / `hc run` 这类日常命令。
- */
-const DANGEROUS_PATTERNS = [
-  RECURSIVE_RM_PATTERN,
-  ...NON_RM_DANGEROUS_PATTERNS,
-];
+const DANGEROUS_PATTERNS = [RECURSIVE_RM_PATTERN, ...NON_RM_DANGEROUS_PATTERNS];
 
 export const GIT_PUSH_RELEASE_RULE_LABEL = '内置推送与发版门禁';
 
-const MERGE_MASTER_PATTERNS = [
-  /\bgit(?:\s+-C\s+\S+)?\s+push\b[^\n]*\s+(?!\+?(?:refs\/heads\/)?(?:master|main):)\+?[^\s:]+:(?:refs\/heads\/|origin\/)?(?:master|main)(?:\s|[;&|]|$)/,
-  /\bgit(?:\s+-C\s+\S+)?\s+merge\s+(?:-[msSX]\s+(?:"[^"]*"|'[^']*'|[^"'\s]\S*)\s+|-(?:(?![msSX]\s)[a-zA-Z]|-[a-zA-Z0-9-]+)(?:=[^\s]+)?\s+)*(?!--(?:abort|continue|quit)\b)(?!(?:(?:origin|upstream)\/)?(?:master|main)(?:\s|[;&|]|$))(?!-)(?:[^\s;&|]+)/,
-  /\b(?:gh\s+pr|glab\s+mr)\s+merge\b/,
-];
+const PI_GH_VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
+const PI_GLAB_VALUE_FLAGS = new Set(['-R', '--repo']);
+const PI_NPM_VALUE_FLAGS = new Set([
+  '-w', '--workspace', '-C', '--prefix', '--userconfig', '--registry', '--tag', '--access', '--otp', '--loglevel', '--cache',
+]);
+const PI_PNPM_VALUE_FLAGS = new Set([
+  '-F', '--filter', '-C', '--dir', '--registry', '--tag', '--access', '--otp', '--loglevel', '--reporter', '--config',
+]);
+const PI_YARN_VALUE_FLAGS = new Set(['--cwd', '--registry', '--tag', '--access', '--otp', '--modules-folder', '--cache-folder']);
+const PI_MCAK_VALUE_FLAGS = new Set(['-C', '--dir', '--config', '--env']);
+const PI_KUBECTL_VALUE_FLAGS = new Set([
+  '-n', '--namespace', '--context', '--cluster', '--user', '--kubeconfig', '-f', '--filename', '-k', '--kustomize',
+  '-l', '--selector', '--field-selector', '-o', '--output', '-s', '--server', '--as', '--as-group', '--as-uid',
+  '--cache-dir', '--certificate-authority', '--client-certificate', '--client-key', '--request-timeout', '--token',
+  '--dry-run', '--grace-period', '--timeout', '--sort-by', '--template',
+]);
+const PI_TERRAFORM_VALUE_FLAGS = new Set(['-chdir']);
+const PI_VERCEL_VALUE_FLAGS = new Set([
+  '--cwd', '-S', '--scope', '-t', '--token', '-A', '--local-config', '-Q', '--global-config',
+  '--target', '-e', '--env', '-b', '--build-env', '-m', '--meta', '--name', '--regions',
+]);
+const PI_VERCEL_NON_DEPLOY_SUBCOMMANDS = new Set([
+  'env', 'ls', 'list', 'logs', 'rm', 'remove', 'inspect', 'login', 'logout', 'whoami', 'link', 'unlink',
+  'pull', 'dev', 'build', 'domains', 'dns', 'certs', 'alias', 'projects', 'teams', 'bisect',
+]);
 
-const GIT_PUSH_PATTERN = /\bgit(?:\s+-C\s+\S+)?\s+push\b/;
+function piForEachExecutableSegment(command, visitor, depth = 0) {
+  if (typeof command !== 'string' || command.trim().length === 0) return;
+  const stripped = scuStripSafeShellHeredocs(command);
+  if (stripped.trim().length === 0) return;
+  if (depth < 4) {
+    for (const sub of scuExtractCommandSubstitutions(stripped)) {
+      piForEachExecutableSegment(sub, visitor, depth + 1);
+    }
+  }
+  for (const stmt of scuSplitShellStatements(stripped)) {
+    for (const seg of scuSplitShellPipeSegments(stmt)) {
+      const rawTokens = scuTokenizeShellSegment(seg);
+      const { cleanTokens } = scuExtractShellRedirections(rawTokens);
+      const tokens = piStripLeadingControlTokens(cleanTokens);
+      if (tokens.length === 0) continue;
+      if (depth < 4) {
+        for (const nested of scuExtractNestedShellCommands(tokens)) {
+          piForEachExecutableSegment(nested, visitor, depth + 1);
+        }
+      }
+      const unwrapped = scuUnwrapCommandPrefix(tokens);
+      if (unwrapped.innerTokens.length === 0) continue;
+      visitor(unwrapped.innerTokens);
+    }
+  }
+}
 
-const RELEASE_DEPLOY_PATTERN =
-  /\b(?:npm\s+publish|pnpm\s+publish|yarn\s+publish|mcak\s+release|vercel\s+--prod|kubectl\s+(?:apply|delete)\b|terraform\s+(?:apply|destroy)\b)/;
+function piHasKubectlDryRun(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (t === '--') break;
+    if (t === '--dry-run') {
+      const next = args[i + 1]?.text;
+      if (next === 'none' || next === 'false') return false;
+      return true;
+    }
+    if (t.startsWith('--dry-run=')) {
+      const val = t.slice('--dry-run='.length);
+      return val === 'client' || val === 'server' || val === 'true';
+    }
+  }
+  return false;
+}
+
+function piHasFlagToken(args, flag) {
+  for (const tok of args) {
+    if (tok.text === '--') break;
+    if (tok.text === flag) return true;
+  }
+  return false;
+}
+
+function piHasVercelProdFlag(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (t === '--') break;
+    if (t === '--prod' || t === '--target=production') return true;
+    if (t === '--target' && args[i + 1]?.text === 'production') return true;
+  }
+  return false;
+}
+
+function piClassifyPushOrReleaseSegment(innerTokens) {
+  const bin = scuShellCommandBasename(innerTokens[0].text);
+  const args = innerTokens.slice(1);
+  if (bin === 'git') {
+    const git = scuParseGitCommandTokens(innerTokens);
+    if (git.hadHelpOrVersionBeforeSubcmd) return undefined;
+    if (git.subcommand === 'push') {
+      const details = scuParseGitPushDetails(git.subArgs);
+      if (details.isDryRun) return undefined;
+      if (details.isCrossBranchMergeToProtected) {
+        return { kind: 'merge_master', reason: '非主干合入 master / PR 合并前需人工确认' };
+      }
+      return { kind: 'git_push', reason: '推送代码到远程仓库前需人工确认' };
+    }
+    if (git.subcommand === 'merge') {
+      const details = scuParseGitMergeDetails(git.subArgs);
+      if (details.isSafeSyncOnly || details.targets.length === 0) return undefined;
+      return { kind: 'merge_master', reason: '执行分支合并前需人工确认' };
+    }
+    return undefined;
+  }
+  if (bin === 'gh') {
+    const sub = scuParseSubcommandSkippingFlags(args, PI_GH_VALUE_FLAGS, ['-R']);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && sub.positionals[0] === 'pr' && sub.positionals[1] === 'merge') {
+      return { kind: 'merge_master', reason: '非主干合入 master / PR 合并前需人工确认' };
+    }
+    return undefined;
+  }
+  if (bin === 'glab') {
+    const sub = scuParseSubcommandSkippingFlags(args, PI_GLAB_VALUE_FLAGS, ['-R']);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && sub.positionals[0] === 'mr' && sub.positionals[1] === 'merge') {
+      return { kind: 'merge_master', reason: '非主干合入 master / PR 合并前需人工确认' };
+    }
+    return undefined;
+  }
+  if (bin === 'npm' || bin === 'pnpm' || bin === 'yarn') {
+    const vf = bin === 'npm' ? PI_NPM_VALUE_FLAGS : bin === 'pnpm' ? PI_PNPM_VALUE_FLAGS : PI_YARN_VALUE_FLAGS;
+    const attached = bin === 'npm' ? ['-w', '-C'] : bin === 'pnpm' ? ['-F', '-C'] : [];
+    const sub = scuParseSubcommandSkippingFlags(args, vf, attached);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && sub.subcommand === 'publish') {
+      if (piHasFlagToken(sub.subArgs, '--dry-run')) return undefined;
+      return { kind: 'release_deploy', reason: '触发发版、发布或线上变更前需人工确认' };
+    }
+    return undefined;
+  }
+  if (bin === 'mcak') {
+    const sub = scuParseSubcommandSkippingFlags(args, PI_MCAK_VALUE_FLAGS, ['-C']);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && sub.subcommand === 'release') {
+      return { kind: 'release_deploy', reason: '触发发版、发布或线上变更前需人工确认' };
+    }
+    return undefined;
+  }
+  if (bin === 'vercel') {
+    const sub = scuParseSubcommandSkippingFlags(args, PI_VERCEL_VALUE_FLAGS, ['-S', '-t', '-A', '-Q', '-e', '-b', '-m']);
+    if (sub.hadHelpOrVersionBeforeSubcmd) return undefined;
+    if (sub.subcommand.length > 0 && PI_VERCEL_NON_DEPLOY_SUBCOMMANDS.has(sub.subcommand)) return undefined;
+    if (piHasVercelProdFlag(args)) {
+      return { kind: 'release_deploy', reason: '触发发版、发布或线上变更前需人工确认' };
+    }
+    return undefined;
+  }
+  if (bin === 'kubectl') {
+    const sub = scuParseSubcommandSkippingFlags(args, PI_KUBECTL_VALUE_FLAGS, ['-n', '-f', '-k', '-l', '-o', '-s']);
+    if (sub.hadHelpOrVersionBeforeSubcmd) return undefined;
+    if (sub.subcommand === 'apply' || sub.subcommand === 'delete') {
+      if (piHasKubectlDryRun(args)) return undefined;
+      return { kind: 'release_deploy', reason: '触发发版、发布或线上变更前需人工确认' };
+    }
+    return undefined;
+  }
+  if (bin === 'terraform' || bin === 'tofu') {
+    const sub = scuParseSubcommandSkippingFlags(args, PI_TERRAFORM_VALUE_FLAGS);
+    if (!sub.hadHelpOrVersionBeforeSubcmd && (sub.subcommand === 'apply' || sub.subcommand === 'destroy')) {
+      return { kind: 'release_deploy', reason: '触发发版、发布或线上变更前需人工确认' };
+    }
+    return undefined;
+  }
+  return undefined;
+}
 
 /** 纯函数：判断 bash 命令是否命中内置推送与发版门禁（合入 master / PR 合并、git push、发版或线上变更）。 */
 export function matchGitPushOrReleaseCommand(command) {
   if (typeof command !== 'string') return undefined;
   const trimmed = command.trim();
   if (trimmed.length === 0) return undefined;
-  const scanSurface = buildPiCommandGuardScanSurface(trimmed);
-  if (scanSurface.length === 0) return undefined;
-  if (MERGE_MASTER_PATTERNS.some((pattern) => pattern.test(scanSurface))) {
-    const isDirectMasterOrPrMerge =
-      MERGE_MASTER_PATTERNS[0].test(scanSurface) ||
-      MERGE_MASTER_PATTERNS[2].test(scanSurface);
-    return {
-      kind: 'merge_master',
-      reason: isDirectMasterOrPrMerge
-        ? '非主干合入 master / PR 合并前需人工确认'
-        : '执行分支合并前需人工确认',
-    };
+  let best;
+  const priority = { merge_master: 3, git_push: 2, release_deploy: 1 };
+  piForEachExecutableSegment(trimmed, (innerTokens) => {
+    const hit = piClassifyPushOrReleaseSegment(innerTokens);
+    if (!hit) return;
+    if (!best || priority[hit.kind] > priority[best.kind]) best = hit;
+  });
+  return best;
+}
+
+// --- pre_push_inline_mutation_split (1:1 parity with src/domain/pre-push-guard.ts) ---
+
+export const PRE_PUSH_INLINE_MUTATION_RULE_ID = 'pre_push_inline_mutation_split';
+
+const PRE_PUSH_INLINE_MUTATION_REASON =
+  '【Vigil 防盲批拆步】禁止在 git push 同一条命令前内嵌未落盘的改文件脚本（审阅时看不到真实 Diff）。请拆成两步：先完成文件修改与验证落盘，再单独发起 git add / git commit / git push 等待人工审阅。';
+
+const PP_PYTHON_BIN_RE = /^(?:python|python2(?:\.\d+)?|python3(?:\.\d+)?)$/u;
+const PP_PYTHON_DIRECT_WRITE_CALLS = [
+  '.write_text', '.write_bytes', 'shutil.copy', 'shutil.copy2', 'shutil.copyfile',
+  'shutil.move', 'os.replace', 'os.rename', 'os.remove', 'os.unlink',
+];
+const PP_NODE_WRITE_CALLS = [
+  'writeFileSync', 'writeFile', 'appendFileSync', 'appendFile',
+  'createWriteStream', 'rmSync', 'renameSync', 'copyFileSync',
+];
+const PP_RUBY_DIRECT_WRITE_CALLS = ['File.write', 'File.binwrite', 'IO.write', 'IO.binwrite'];
+const PP_MKTEMP_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/u;
+const PP_CP_VALUE_FLAGS = new Set(['-S', '--suffix', '-t', '--target-directory']);
+const PP_MV_VALUE_FLAGS = new Set(['-S', '--suffix', '-t', '--target-directory']);
+const PP_INSTALL_VALUE_FLAGS = new Set(['-g', '--group', '-m', '--mode', '-o', '--owner', '-S', '--suffix', '-t', '--target-directory']);
+const PP_RSYNC_VALUE_FLAGS = new Set([
+  '-e', '--rsh', '--exclude', '--include', '--exclude-from', '--include-from', '--filter',
+  '--chmod', '--compare-dest', '--copy-dest', '--link-dest', '--backup-dir', '--temp-dir',
+  '--partial-dir', '--log-file', '--out-format', '--bwlimit', '--timeout', '--contimeout',
+  '--max-size', '--min-size', '--suffix', '--iconv', '--rsync-path', '--port', '-f', '-T', '-B',
+]);
+const PP_TRUNCATE_VALUE_FLAGS = new Set(['-s', '--size', '-r', '--reference']);
+const PP_SCRIPT_HEREDOC_BINS = new Set(['python', 'python2', 'python3', 'node', 'ruby']);
+
+function ppIsScriptInterpreterBin(bin) {
+  return PP_PYTHON_BIN_RE.test(bin) || PP_SCRIPT_HEREDOC_BINS.has(bin);
+}
+
+function ppUnquoteSimple(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length >= 2) {
+    const first = trimmed[0];
+    const last = trimmed[trimmed.length - 1];
+    if ((first === "'" && last === "'") || (first === '"' && last === '"')) return trimmed.slice(1, -1);
   }
-  if (GIT_PUSH_PATTERN.test(scanSurface)) {
-    return {
-      kind: 'git_push',
-      reason: '推送代码到远程仓库前需人工确认',
-    };
+  return trimmed;
+}
+
+function ppHasPathTraversal(p) {
+  return p.split('/').some((seg) => seg === '..');
+}
+
+function ppIsEphemeralTarget(rawPath, mktempVars) {
+  const p = ppUnquoteSimple(rawPath).trim();
+  if (p.length === 0) return false;
+  if (scuIsEphemeralTempPath(p)) return true;
+  for (const prefix of ['$TMP', '${TMP}', '${TMP:-/tmp}', '${TMPDIR:-/tmp}']) {
+    if (p === prefix) return true;
+    if (p.startsWith(`${prefix}/`) && !ppHasPathTraversal(p.slice(prefix.length + 1))) return true;
   }
-  if (RELEASE_DEPLOY_PATTERN.test(scanSurface)) {
-    return {
-      kind: 'release_deploy',
-      reason: '触发发版、发布或线上变更前需人工确认',
-    };
+  if (mktempVars && mktempVars.size > 0) {
+    for (const varName of mktempVars) {
+      const bare = `$${varName}`;
+      const braced = `\${${varName}}`;
+      if (p === bare || p === braced) return true;
+      if (p.startsWith(`${bare}/`) && !ppHasPathTraversal(p.slice(bare.length + 1))) return true;
+      if (p.startsWith(`${braced}/`) && !ppHasPathTraversal(p.slice(braced.length + 1))) return true;
+    }
+  }
+  return false;
+}
+
+function ppIsQuotedLiteralArg(argText) {
+  const trimmed = String(argText ?? '').trim();
+  if (trimmed.length < 2) return false;
+  const first = trimmed[0];
+  const last = trimmed[trimmed.length - 1];
+  if (first === "'" && last === "'") return !trimmed.slice(1, -1).includes("'");
+  if (first === '"' && last === '"') {
+    const inner = trimmed.slice(1, -1);
+    return !inner.includes('"') && !inner.includes('$(') && !inner.includes('`');
+  }
+  return false;
+}
+
+function ppIsEphemeralLiteralArg(argText) {
+  const withoutKw = String(argText ?? '').trim().replace(/^(?:file|path)\s*=\s*/u, '');
+  return ppIsQuotedLiteralArg(withoutKw) && scuIsEphemeralTempPath(ppUnquoteSimple(withoutKw));
+}
+
+function ppMakeMatch(matchedKind, summary) {
+  return {
+    ruleId: PRE_PUSH_INLINE_MUTATION_RULE_ID,
+    matchedKind,
+    summary,
+    reason: PRE_PUSH_INLINE_MUTATION_REASON,
+  };
+}
+
+function ppSplitLinesWithHeredocs(command) {
+  const lines = command.replace(/\r\n?/gu, '\n').split('\n');
+  const result = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const entry = { headerLine: line, bodies: [] };
+    result.push(entry);
+    const pending = [];
+    let inSingle = false;
+    let inDouble = false;
+    let inBacktick = false;
+    for (let k = 0; k < line.length; k += 1) {
+      const ch = line[k];
+      if (inSingle) {
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (ch === '\\') {
+        k += 1;
+        continue;
+      }
+      if (inBacktick) {
+        if (ch === '`') inBacktick = false;
+        continue;
+      }
+      if (inDouble) {
+        if (ch === '"') inDouble = false;
+        else if (ch === '`') inBacktick = true;
+        continue;
+      }
+      if (ch === "'") inSingle = true;
+      else if (ch === '"') inDouble = true;
+      else if (ch === '`') inBacktick = true;
+      else if (scuIsCommentStart(line, k)) break;
+      else if (ch === '<' && line[k + 1] === '<' && line[k - 1] !== '<' && line[k + 2] !== '<') {
+        const allowTabIndent = line[k + 2] === '-';
+        const { delimiter, nextIndex } = scuReadHeredocDelimiter(line, allowTabIndent ? k + 3 : k + 2);
+        if (delimiter.length > 0) {
+          const stmts = scuSplitShellStatements(line.slice(0, k));
+          const lastStmt = stmts[stmts.length - 1] ?? '';
+          const pipes = scuSplitShellPipeSegments(lastStmt);
+          const lastSeg = pipes[pipes.length - 1] ?? '';
+          const rawToks = scuTokenizeShellSegment(lastSeg);
+          const { cleanTokens } = scuExtractShellRedirections(rawToks);
+          const { innerTokens } = scuUnwrapCommandPrefix(cleanTokens);
+          const bin = innerTokens[0] ? scuShellCommandBasename(innerTokens[0].text) : '';
+          pending.push({ delimiter, allowTabIndent, bin });
+        }
+        k = nextIndex - 1;
+      }
+    }
+    i += 1;
+    for (const spec of pending) {
+      const bodyLines = [];
+      while (i < lines.length) {
+        const bodyLine = lines[i];
+        i += 1;
+        const candidate = spec.allowTabIndent ? bodyLine.replace(/^\t+/u, '') : bodyLine;
+        if (candidate === spec.delimiter) break;
+        bodyLines.push(bodyLine);
+      }
+      entry.bodies.push({ bin: spec.bin, text: bodyLines.join('\n') });
+    }
+  }
+  return result;
+}
+
+function ppIsMktempOnlyCommand(cmd) {
+  const rawTokens = scuTokenizeShellSegment(String(cmd ?? '').trim());
+  const { cleanTokens } = scuExtractShellRedirections(rawTokens);
+  const { innerTokens } = scuUnwrapCommandPrefix(cleanTokens);
+  return innerTokens.length > 0 && scuShellCommandBasename(innerTokens[0].text) === 'mktemp';
+}
+
+function ppIsMktempSubstitution(value) {
+  const trimmed = String(value ?? '').trim();
+  const subs = scuExtractCommandSubstitutions(trimmed);
+  if (subs.length !== 1 || !ppIsMktempOnlyCommand(subs[0])) return false;
+  const after = trimmed.replace(/\$\([^)]*\)/u, '').replace(/`[^`]*`/u, '');
+  return !ppHasPathTraversal(after);
+}
+
+function ppRecordMktempAssignments(seg, mktempVars) {
+  const { envAssignments } = scuUnwrapCommandPrefix(seg.cleanTokens);
+  for (const entry of envAssignments) {
+    if (ppIsMktempSubstitution(entry.value)) mktempVars.add(entry.name);
+  }
+  let start = 0;
+  const firstText = seg.cleanTokens[0]?.text;
+  if (firstText === 'export' || firstText === 'local' || firstText === 'readonly') start = 1;
+  for (let i = start; i < seg.cleanTokens.length; i += 1) {
+    const tok = seg.cleanTokens[i];
+    if (tok.wasQuoted) continue;
+    const m = PP_MKTEMP_ASSIGN_RE.exec(tok.text);
+    if (m && ppIsMktempSubstitution(m[2])) mktempVars.add(m[1]);
+  }
+}
+
+function ppCollectOrderedSegments(command, depth = 0) {
+  if (typeof command !== 'string' || command.trim().length === 0) return [];
+  const linesWithBodies = ppSplitLinesWithHeredocs(command);
+  const out = [];
+  for (const { headerLine, bodies } of linesWithBodies) {
+    const trimmedHeader = headerLine.trim();
+    if (trimmedHeader.length === 0) continue;
+    const scriptBodies = bodies.filter((b) => ppIsScriptInterpreterBin(b.bin)).map((b) => b.text);
+    const shellBodies = bodies.filter((b) => SCU_SHELL_WRAPPER_BINS.has(b.bin)).map((b) => b.text);
+    for (const stmt of scuSplitShellStatements(trimmedHeader)) {
+      const pipeSegs = scuSplitShellPipeSegments(stmt);
+      for (let pi = 0; pi < pipeSegs.length; pi += 1) {
+        const segRaw = pipeSegs[pi].trim();
+        if (segRaw.length === 0) continue;
+        if (depth < 4) {
+          for (const sub of scuExtractCommandSubstitutions(segRaw)) {
+            if (!ppIsMktempOnlyCommand(sub)) out.push(...ppCollectOrderedSegments(sub, depth + 1));
+          }
+        }
+        const rawTokens = scuTokenizeShellSegment(segRaw);
+        const { cleanTokens, redirections } = scuExtractShellRedirections(rawTokens);
+        if (depth < 4) {
+          for (const nested of scuExtractNestedShellCommands(cleanTokens)) {
+            out.push(...ppCollectOrderedSegments(nested, depth + 1));
+          }
+        }
+        out.push({
+          rawTokens,
+          cleanTokens,
+          redirections,
+          heredocBodies: pi === pipeSegs.length - 1 ? scriptBodies : [],
+          headerRaw: segRaw,
+        });
+      }
+    }
+    if (depth < 4) {
+      for (const body of shellBodies) {
+        const strippedBody = scuStripSafeShellHeredocs(body);
+        if (strippedBody.trim().length > 0) out.push(...ppCollectOrderedSegments(strippedBody, depth + 1));
+      }
+    }
+  }
+  return out;
+}
+
+function ppIsNonDryRunGitPushSegment(seg) {
+  const { innerTokens } = scuUnwrapCommandPrefix(seg.cleanTokens);
+  if (innerTokens.length === 0 || scuShellCommandBasename(innerTokens[0].text) !== 'git') return false;
+  const git = scuParseGitCommandTokens(innerTokens);
+  if (git.hadHelpOrVersionBeforeSubcmd || git.subcommand !== 'push') return false;
+  for (let i = 0; i < git.subArgs.length; i += 1) {
+    const arg = git.subArgs[i].text;
+    if (arg === '--') break;
+    if (arg === '--help' || arg === '-h') return false;
+    if (arg === '-o' || arg === '--push-option' || arg === '--repo' || arg === '--receive-pack' || arg === '--exec') {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        if (arg[k] === 'o') break;
+        if (arg[k] === 'h') return false;
+      }
+    }
+  }
+  return !scuParseGitPushDetails(git.subArgs).isDryRun;
+}
+
+function ppIsGitSegment(seg) {
+  const { innerTokens } = scuUnwrapCommandPrefix(seg.cleanTokens);
+  return innerTokens.length > 0 && scuShellCommandBasename(innerTokens[0].text) === 'git';
+}
+
+function ppDetectSedInPlaceEdit(args, mktempVars) {
+  let hasInPlace = false;
+  let hasExplicitScript = false;
+  const positionals = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i];
+    const t = tok.text;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t.length > 1) {
+      if (t === '--in-place' || t.startsWith('--in-place=')) hasInPlace = true;
+      else if (t === '-i') {
+        hasInPlace = true;
+        const next = args[i + 1];
+        if (next && (next.text === '' || /^\.[A-Za-z0-9_-]+$/u.test(next.text))) i += 1;
+      } else if (t.startsWith('-i')) hasInPlace = true;
+      else if (t === '-e' || t === '--expression' || t === '-f' || t === '--file') {
+        hasExplicitScript = true;
+        i += 1;
+      } else if (t.startsWith('-e') || t.startsWith('-f') || t.startsWith('--expression=') || t.startsWith('--file=')) {
+        hasExplicitScript = true;
+      } else if (/^-[A-Za-z]*i[A-Za-z]*$/u.test(t)) hasInPlace = true;
+      else if (t === '-l' || t === '--line-length') i += 1;
+      continue;
+    }
+    positionals.push(tok);
+  }
+  if (!hasInPlace) return false;
+  const fileArgs = hasExplicitScript ? positionals : positionals.slice(1);
+  if (fileArgs.length > 0 && fileArgs.every((f) => ppIsEphemeralTarget(f.text, mktempVars))) return false;
+  return true;
+}
+
+function ppDetectPerlInPlaceEdit(args, mktempVars) {
+  let hasInPlace = false;
+  let hasExplicitCode = false;
+  const positionals = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i];
+    const t = tok.text;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t.length > 1) {
+      if (t === '-i' || t.startsWith('-i')) hasInPlace = true;
+      else if (t === '-e' || t === '-E') {
+        hasExplicitCode = true;
+        i += 1;
+      } else if (t.startsWith('-e') || t.startsWith('-E')) hasExplicitCode = true;
+      else if (t === '-I' || t === '-M' || t === '-m' || t === '-C' || t === '-x') i += 1;
+      else {
+        const shortMatch = /^-([A-Za-z]+)$/u.exec(t);
+        if (shortMatch) {
+          const flags = shortMatch[1];
+          const eIdx = Math.min(
+            flags.indexOf('e') >= 0 ? flags.indexOf('e') : Infinity,
+            flags.indexOf('E') >= 0 ? flags.indexOf('E') : Infinity,
+          );
+          const beforeCode = eIdx === Infinity ? flags : flags.slice(0, eIdx);
+          if (beforeCode.includes('i')) hasInPlace = true;
+          if (eIdx !== Infinity) {
+            hasExplicitCode = true;
+            if (eIdx === flags.length - 1) i += 1;
+          }
+        }
+      }
+      continue;
+    }
+    positionals.push(tok);
+  }
+  if (!hasInPlace) return false;
+  const fileArgs = hasExplicitCode ? positionals : positionals.slice(1);
+  if (fileArgs.length > 0 && fileArgs.every((f) => ppIsEphemeralTarget(f.text, mktempVars))) return false;
+  return true;
+}
+
+function ppDetectAwkInPlaceEdit(args, mktempVars) {
+  let hasInPlace = false;
+  let hasExplicitScript = false;
+  const positionals = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t.length > 1) {
+      if (t === '-i' || t === '--include') {
+        if (args[i + 1]?.text === 'inplace') hasInPlace = true;
+        i += 1;
+      } else if (t === '-iinplace' || t === '-i=inplace' || t === '--include=inplace') {
+        hasInPlace = true;
+      } else if (t === '-f' || t === '--file') {
+        hasExplicitScript = true;
+        i += 1;
+      } else if (t.startsWith('-f') || t.startsWith('--file=')) {
+        hasExplicitScript = true;
+      } else if (t === '-F' || t === '--field-separator' || t === '-v' || t === '--assign' || t === '-l' || t === '--load') {
+        i += 1;
+      }
+      continue;
+    }
+    positionals.push(args[i]);
+  }
+  if (!hasInPlace) return false;
+  const fileArgs = hasExplicitScript ? positionals : positionals.slice(1);
+  if (fileArgs.length > 0 && fileArgs.every((f) => ppIsEphemeralTarget(f.text, mktempVars))) return false;
+  return true;
+}
+
+function ppDetectCopyMoveInstallWrite(args, valueFlags, mktempVars, allowDirCreate = false) {
+  let targetDir;
+  let hasDirFlag = false;
+  const positionals = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t.length > 1) {
+      if (t === '-t' || t === '--target-directory') {
+        targetDir = args[i + 1]?.text;
+        i += 1;
+      } else if (t.startsWith('--target-directory=')) {
+        targetDir = t.slice('--target-directory='.length);
+      } else if (t.startsWith('-t') && t.length > 2) {
+        targetDir = t.slice(2);
+      } else if (allowDirCreate && (t === '-d' || t === '--directory')) {
+        hasDirFlag = true;
+      } else if (t.startsWith('--') && t.includes('=')) {
+        /* ignore */
+      } else if (valueFlags.has(t) && i + 1 < args.length) {
+        i += 1;
+      }
+      continue;
+    }
+    positionals.push(t);
+  }
+  if (targetDir !== undefined) return !ppIsEphemeralTarget(targetDir, mktempVars);
+  if (hasDirFlag) return positionals.some((p) => !ppIsEphemeralTarget(p, mktempVars));
+  if (positionals.length < 2) return false;
+  return !ppIsEphemeralTarget(positionals[positionals.length - 1], mktempVars);
+}
+
+function ppDetectRsyncWrite(args, mktempVars) {
+  let isDryRun = false;
+  const positionals = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t.length > 1) {
+      if (t === '--dry-run') isDryRun = true;
+      else if (t.startsWith('--') && t.includes('=')) continue;
+      else if (PP_RSYNC_VALUE_FLAGS.has(t) && i + 1 < args.length) i += 1;
+      else if (!t.startsWith('--') && t.includes('n')) isDryRun = true;
+      continue;
+    }
+    positionals.push(t);
+  }
+  if (isDryRun || positionals.length < 2) return false;
+  const dest = positionals[positionals.length - 1];
+  if (/^[^/\s]+::?[^\s]*$/u.test(dest)) return false;
+  return !ppIsEphemeralTarget(dest, mktempVars);
+}
+
+function ppDetectTarExtractWrite(args, mktempVars) {
+  let isExtract = false;
+  let targetDir;
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (t === '--') break;
+    if (i === 0 && !t.startsWith('-') && /^[A-Za-z]+$/u.test(t)) {
+      if (t.includes('x')) isExtract = true;
+      continue;
+    }
+    if (t === '--extract' || t === '--get') isExtract = true;
+    else if (t === '-C' || t === '--directory') {
+      targetDir = args[i + 1]?.text;
+      i += 1;
+    } else if (t.startsWith('--directory=')) targetDir = t.slice('--directory='.length);
+    else if (t === '-f' || t === '--file') i += 1;
+    else if (t.startsWith('-') && !t.startsWith('--')) {
+      if (t.includes('x')) isExtract = true;
+      if (t.endsWith('f') || t.endsWith('C')) {
+        if (t.endsWith('C')) targetDir = args[i + 1]?.text;
+        i += 1;
+      }
+    }
+  }
+  if (!isExtract) return false;
+  if (targetDir !== undefined && ppIsEphemeralTarget(targetDir, mktempVars)) return false;
+  return true;
+}
+
+function ppDetectUnzipWrite(args, mktempVars) {
+  let targetDir;
+  let hasArchive = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (t === '--') break;
+    if (t.startsWith('-') && t.length > 1) {
+      if (t === '-d' && i + 1 < args.length) {
+        targetDir = args[i + 1].text;
+        i += 1;
+      } else if (t.startsWith('-d') && t.length > 2) {
+        targetDir = t.slice(2);
+      } else if (/^-[ltpvZh]/u.test(t) || t === '--help') {
+        return false;
+      }
+      continue;
+    }
+    hasArchive = true;
+  }
+  if (!hasArchive) return false;
+  if (targetDir !== undefined && ppIsEphemeralTarget(targetDir, mktempVars)) return false;
+  return true;
+}
+
+function ppDetectTruncateWrite(args, mktempVars) {
+  const positionals = [];
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t.length > 1) {
+      if (t.startsWith('--') && t.includes('=')) continue;
+      if (PP_TRUNCATE_VALUE_FLAGS.has(t) && i + 1 < args.length) i += 1;
+      continue;
+    }
+    positionals.push(t);
+  }
+  return positionals.some((p) => !ppIsEphemeralTarget(p, mktempVars));
+}
+
+function ppDetectTeeWrite(args, mktempVars) {
+  let afterDoubleDash = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t.length > 1) {
+      if (t === '--output-error') i += 1;
+      continue;
+    }
+    if (t === '-' || ppIsEphemeralTarget(t, mktempVars)) continue;
+    return true;
+  }
+  return false;
+}
+
+function ppIsIdentChar(ch) {
+  return ch !== undefined && /[A-Za-z0-9_$]/u.test(ch);
+}
+
+function ppSkipStringOrComment(code, idx, lang) {
+  const ch = code[idx];
+  if ((lang === 'python' || lang === 'ruby') && ch === '#') {
+    const nl = code.indexOf('\n', idx);
+    return nl >= 0 ? nl + 1 : code.length;
+  }
+  if (lang === 'js' && ch === '/' && code[idx + 1] === '/') {
+    const nl = code.indexOf('\n', idx);
+    return nl >= 0 ? nl + 1 : code.length;
+  }
+  if (lang === 'js' && ch === '/' && code[idx + 1] === '*') {
+    const end = code.indexOf('*/', idx + 2);
+    return end >= 0 ? end + 2 : code.length;
+  }
+  if (lang === 'python' && (ch === '"' || ch === "'") && code[idx + 1] === ch && code[idx + 2] === ch) {
+    const q = ch.repeat(3);
+    let i = idx + 3;
+    while (i < code.length) {
+      if (code[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (code.startsWith(q, i)) return i + 3;
+      i += 1;
+    }
+    return code.length;
+  }
+  if (ch === "'" || ch === '"' || (lang === 'js' && ch === '`')) {
+    const q = ch;
+    let i = idx + 1;
+    while (i < code.length) {
+      if (code[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (code[i] === q) return i + 1;
+      i += 1;
+    }
+    return code.length;
+  }
+  return idx;
+}
+
+function ppScanBalancedCallEnd(code, openParenIdx, lang) {
+  let depth = 1;
+  for (let i = openParenIdx + 1; i < code.length; i += 1) {
+    const nextIdx = ppSkipStringOrComment(code, i, lang);
+    if (nextIdx > i) {
+      i = nextIdx - 1;
+      continue;
+    }
+    if (code[i] === '(') depth += 1;
+    else if (code[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function ppSplitTopLevelCallArgs(argsText, lang) {
+  const out = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < argsText.length; i += 1) {
+    const nextIdx = ppSkipStringOrComment(argsText, i, lang);
+    if (nextIdx > i) {
+      i = nextIdx - 1;
+      continue;
+    }
+    const ch = argsText[i];
+    if (ch === '(') parenDepth += 1;
+    else if (ch === ')' && parenDepth > 0) parenDepth -= 1;
+    else if (ch === '[') bracketDepth += 1;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1;
+    else if (ch === '{') braceDepth += 1;
+    else if (ch === '}' && braceDepth > 0) braceDepth -= 1;
+    else if (ch === ',' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      out.push(argsText.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = argsText.slice(start).trim();
+  if (tail.length > 0) out.push(tail);
+  return out;
+}
+
+function ppFindCodeCallArgs(code, lang, callees) {
+  const matches = [];
+  for (let i = 0; i < code.length; i += 1) {
+    const nextIdx = ppSkipStringOrComment(code, i, lang);
+    if (nextIdx > i) {
+      i = nextIdx - 1;
+      continue;
+    }
+    for (const callee of callees) {
+      if (!code.startsWith(callee, i)) continue;
+      if (!callee.startsWith('.') && i > 0 && ppIsIdentChar(code[i - 1])) continue;
+      let j = i + callee.length;
+      while (j < code.length && (code[j] === ' ' || code[j] === '\t')) j += 1;
+      if (code[j] !== '(') continue;
+      const closeIdx = ppScanBalancedCallEnd(code, j, lang);
+      const argsText = closeIdx >= 0 ? code.slice(j + 1, closeIdx) : code.slice(j + 1);
+      matches.push({ callee, argsText });
+      i = j;
+      break;
+    }
+  }
+  return matches;
+}
+
+function ppIsWriteModeLiteral(modeArg, charsRe) {
+  const trimmed = String(modeArg ?? '').trim();
+  return ppIsQuotedLiteralArg(trimmed) && charsRe.test(ppUnquoteSimple(trimmed));
+}
+
+function ppHasInlinePythonWrite(code) {
+  for (const { callee, argsText } of ppFindCodeCallArgs(code, 'python', ['open', ...PP_PYTHON_DIRECT_WRITE_CALLS])) {
+    if (callee !== 'open') return true;
+    const args = ppSplitTopLevelCallArgs(argsText, 'python');
+    if (args.length === 0) continue;
+    let isWrite = false;
+    const secondArg = args[1];
+    if (secondArg !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*\s*=/u.test(secondArg)) {
+      if (ppIsWriteModeLiteral(secondArg, /[wax+]/u)) isWrite = true;
+    }
+    for (const arg of args) {
+      const m = /^mode\s*=\s*(.+)$/u.exec(arg);
+      if (m && ppIsWriteModeLiteral(m[1], /[wax+]/u)) isWrite = true;
+    }
+    if (isWrite && !ppIsEphemeralLiteralArg(args[0])) return true;
+  }
+  return false;
+}
+
+function ppHasInlineNodeWrite(code) {
+  for (const { argsText } of ppFindCodeCallArgs(code, 'js', PP_NODE_WRITE_CALLS)) {
+    const firstArg = ppSplitTopLevelCallArgs(argsText, 'js')[0] ?? '';
+    if (firstArg.trim().length === 0 || !ppIsEphemeralLiteralArg(firstArg)) return true;
+  }
+  return false;
+}
+
+function ppHasInlineRubyWrite(code) {
+  for (const { callee, argsText } of ppFindCodeCallArgs(code, 'ruby', ['File.open', ...PP_RUBY_DIRECT_WRITE_CALLS])) {
+    const args = ppSplitTopLevelCallArgs(argsText, 'ruby');
+    const firstArg = args[0] ?? '';
+    if (callee === 'File.open') {
+      let isWrite = false;
+      const secondArg = args[1];
+      if (secondArg !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*\s*[:=]/u.test(secondArg)) {
+        if (ppIsWriteModeLiteral(secondArg, /[wa+]/u)) isWrite = true;
+      }
+      for (const arg of args) {
+        const m = /^mode\s*(?:=>|:|=)\s*(.+)$/u.exec(arg);
+        if (m && ppIsWriteModeLiteral(m[1], /[wa+]/u)) isWrite = true;
+      }
+      if (isWrite && !ppIsEphemeralLiteralArg(firstArg)) return true;
+      continue;
+    }
+    if (firstArg.trim().length === 0 || !ppIsEphemeralLiteralArg(firstArg)) return true;
+  }
+  return false;
+}
+
+function ppCollectInlineScriptSources(bin, args, heredocBodies) {
+  const sources = [...heredocBodies];
+  const isPython = PP_PYTHON_BIN_RE.test(bin);
+  const isNode = bin === 'node';
+  const isRuby = bin === 'ruby';
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i].text;
+    if (t === '--') break;
+    if (isPython) {
+      if (t === '-c') {
+        if (args[i + 1] !== undefined) {
+          sources.push(args[i + 1].text);
+          i += 1;
+        }
+      } else if (t.startsWith('-c') && t.length > 2) {
+        sources.push(t.slice(2));
+      }
+    }
+    if (isNode || isRuby) {
+      if (t === '-e' || t === '--eval') {
+        if (args[i + 1] !== undefined) {
+          sources.push(args[i + 1].text);
+          i += 1;
+        }
+      } else if (t.startsWith('--eval=')) {
+        sources.push(t.slice('--eval='.length));
+      } else if (t.startsWith('-e') && t.length > 2) {
+        sources.push(t.slice(2));
+      }
+    }
+  }
+  return sources;
+}
+
+function ppDetectNonEphemeralRedirection(redirections, mktempVars) {
+  for (const r of redirections) {
+    if (!r.isWrite || r.isFdDup) continue;
+    const isStderrOnly = r.fd === 2 && r.op !== '&>' && r.op !== '&>>';
+    if (isStderrOnly) continue;
+    if (!ppIsEphemeralTarget(r.target, mktempVars)) return true;
+  }
+  return false;
+}
+
+function ppDetectSegmentInlineMutation(seg, mktempVars) {
+  if (ppIsGitSegment(seg)) return undefined;
+  if (ppDetectNonEphemeralRedirection(seg.redirections, mktempVars)) {
+    const { innerTokens } = scuUnwrapCommandPrefix(seg.cleanTokens);
+    const label = innerTokens[0] ? scuShellCommandBasename(innerTokens[0].text) : 'shell';
+    return ppMakeMatch('shell_redirect_write', `${label} 重定向写入文件`);
+  }
+  const { innerTokens } = scuUnwrapCommandPrefix(seg.cleanTokens);
+  if (innerTokens.length === 0) return undefined;
+  const bin = scuShellCommandBasename(innerTokens[0].text);
+  const args = innerTokens.slice(1);
+  if (bin === 'sed' && ppDetectSedInPlaceEdit(args, mktempVars)) return ppMakeMatch('in_place_edit', 'sed 原地改写文件');
+  if (bin === 'perl' && ppDetectPerlInPlaceEdit(args, mktempVars)) return ppMakeMatch('in_place_edit', 'perl 原地改写文件');
+  if ((bin === 'awk' || bin === 'gawk') && ppDetectAwkInPlaceEdit(args, mktempVars)) {
+    return ppMakeMatch('in_place_edit', `${bin} 原地改写文件`);
+  }
+  if (bin === 'patch' || bin === 'apply_patch') {
+    if (!args.some((tok) => tok.text === '--dry-run')) {
+      return ppMakeMatch('patch_apply', `${bin} 应用补丁改写文件`);
+    }
+  }
+  if (bin === 'tee' && ppDetectTeeWrite(args, mktempVars)) return ppMakeMatch('shell_redirect_write', 'tee 写入目标文件');
+  if (bin === 'dd') {
+    for (const tok of args) {
+      if (tok.text.startsWith('of=')) {
+        const dest = tok.text.slice(3);
+        if (dest.length > 0 && !ppIsEphemeralTarget(dest, mktempVars)) return ppMakeMatch('in_place_edit', 'dd 写入目标文件');
+      }
+    }
+  }
+  if (bin === 'cp' && ppDetectCopyMoveInstallWrite(args, PP_CP_VALUE_FLAGS, mktempVars)) {
+    return ppMakeMatch('in_place_edit', 'cp 覆盖写入目标文件');
+  }
+  if (bin === 'mv' && ppDetectCopyMoveInstallWrite(args, PP_MV_VALUE_FLAGS, mktempVars)) {
+    return ppMakeMatch('in_place_edit', 'mv 移动写入目标文件');
+  }
+  if (bin === 'install' && ppDetectCopyMoveInstallWrite(args, PP_INSTALL_VALUE_FLAGS, mktempVars, true)) {
+    return ppMakeMatch('in_place_edit', 'install 写入目标文件');
+  }
+  if (bin === 'rsync' && ppDetectRsyncWrite(args, mktempVars)) return ppMakeMatch('in_place_edit', 'rsync 同步写入目标文件');
+  if (bin === 'tar' && ppDetectTarExtractWrite(args, mktempVars)) return ppMakeMatch('patch_apply', 'tar 解压写入文件');
+  if (bin === 'unzip' && ppDetectUnzipWrite(args, mktempVars)) return ppMakeMatch('patch_apply', 'unzip 解压写入文件');
+  if (bin === 'truncate' && ppDetectTruncateWrite(args, mktempVars)) return ppMakeMatch('in_place_edit', 'truncate 截断修改文件');
+  if (PP_SCRIPT_HEREDOC_BINS.has(bin) || PP_PYTHON_BIN_RE.test(bin)) {
+    for (const code of ppCollectInlineScriptSources(bin, args, seg.heredocBodies)) {
+      const writesFile = PP_PYTHON_BIN_RE.test(bin)
+        ? ppHasInlinePythonWrite(code)
+        : bin === 'node'
+          ? ppHasInlineNodeWrite(code)
+          : ppHasInlineRubyWrite(code);
+      if (writesFile) return ppMakeMatch('inline_script_write', `${bin} 内联脚本写文件`);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 纯函数：拦截在非 dry-run `git push` 同一条命令前内嵌未落盘改文件脚本的组合命令（检查至最后一条非 dry-run push）。
+ */
+export function matchPrePushInlineMutationCommand(command) {
+  if (typeof command !== 'string' || command.trim().length === 0) return undefined;
+  const segments = ppCollectOrderedSegments(command);
+  if (segments.length < 2) return undefined;
+  let lastPushIdx = -1;
+  for (let i = 0; i < segments.length; i += 1) {
+    if (ppIsNonDryRunGitPushSegment(segments[i])) lastPushIdx = i;
+  }
+  if (lastPushIdx <= 0) return undefined;
+  const mktempVars = new Set();
+  for (let i = 0; i < lastPushIdx; i += 1) {
+    ppRecordMktempAssignments(segments[i], mktempVars);
+    const hit = ppDetectSegmentInlineMutation(segments[i], mktempVars);
+    if (hit !== undefined) return hit;
   }
   return undefined;
 }
@@ -2510,19 +5477,271 @@ export function isDangerousBashCommand(command, cwd) {
   if (typeof command !== 'string') return false;
   const trimmed = command.trim();
   if (trimmed.length === 0) return false;
-  const scanSurface = buildPiCommandGuardScanSurface(trimmed);
-  if (scanSurface.length === 0) return false;
-  if (
-    !DANGEROUS_PATTERNS.some((pattern) => pattern.test(scanSurface)) &&
-    !hasPiDestructiveGitRestore(scanSurface)
-  ) {
-    return false;
-  }
-  if (isSafeRecursiveRmCommand(trimmed, cwd)) {
-    return false;
-  }
+  const hasDanger =
+    hasPiRecursiveRmCommand(trimmed) ||
+    hasPiNonRmDangerousCommand(trimmed) ||
+    isPiBulkDestructiveGitRestore(trimmed);
+  if (!hasDanger) return false;
+  if (isSafeRecursiveRmCommand(trimmed, cwd)) return false;
   return true;
 }
+
+// ============================================================================
+// Deterministic Command Highlight Spans (UTF-16 [start, end))
+// ============================================================================
+
+const PI_HIGHLIGHT_EXEC_HEREDOC_BINS = new Set([
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'ash', 'mksh', 'python', 'python3', 'node', 'ruby', 'perl',
+]);
+const PI_HIGHLIGHT_PROSE_FLAG_RE =
+  /(^|[\s])(-m|--message|--body|--title|--notes|--comment|--description|--prompt|--summary)(\s+|=)("((?:\\.|[^"\\])*)"|'([^']*)')/gu;
+const PI_HIGHLIGHT_DEFAULT_PATTERNS = {
+  command_guard: [
+    /\brm\s+(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\b[^;&|\n]*/giu,
+    /\bgit\s+reset\s+--hard\b[^;&|\n]*/giu,
+    /\bgit\s+clean\s+(?:-[A-Za-z]*f|--force)\b[^;&|\n]*/giu,
+    /\bgit\s+push\b[^;&|\n]*(?:--force(?:-with-lease)?|-f\b|--delete\b|-d\b|--mirror\b|\+[^\s]+|:[^\s]+)/giu,
+    /\b(?:sudo|doas)\b[^;&|\n]*/giu,
+    /\bchmod\s+(?:-[A-Za-z]+\s+)*[0-7]*777\b[^;&|\n]*/giu,
+    /\bkill(?:all)?\s+(?:-[A-Za-z]*9|-SIGKILL|-KILL)\b[^;&|\n]*/giu,
+  ],
+  dangerous_command: [
+    /\brm\s+(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\b[^;&|\n]*/giu,
+    /\bgit\s+reset\s+--hard\b[^;&|\n]*/giu,
+    /\bgit\s+clean\s+(?:-[A-Za-z]*f|--force)\b[^;&|\n]*/giu,
+    /\bgit\s+push\b[^;&|\n]*(?:--force(?:-with-lease)?|-f\b|--delete\b|-d\b|--mirror\b|\+[^\s]+|:[^\s]+)/giu,
+    /\b(?:sudo|doas)\b[^;&|\n]*/giu,
+    /\bchmod\s+(?:-[A-Za-z]+\s+)*[0-7]*777\b[^;&|\n]*/giu,
+    /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\s+TABLE|DELETE\s+FROM)\b[^;&|\n]*/giu,
+  ],
+  headless_git: [
+    /\bgit\s+(?:push|reset\s+--hard|clean\s+-[A-Za-z]*f|rebase|merge|cherry-pick|branch\s+-D)\b[^;&|\n]*/giu,
+  ],
+  git_push_release: [
+    /\bgit\s+push\b[^;&|\n]*/giu,
+    /\bmcak\s+release\b[^;&|\n]*/giu,
+    /\bnpm\s+publish\b[^;&|\n]*/giu,
+  ],
+  security_guard: [
+    /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+|\/root)\/\.(?:ssh|aws|netrc|kube)\S*/giu,
+    /(?:^|[\s'"=@<])\.ssh\/\S*/giu,
+    /(?:^|[/\s'"@<])\.env(?:\.[A-Za-z0-9_.-]+)?/giu,
+    /\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b[^;&|\n]*/giu,
+    /\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY)\b/giu,
+  ],
+  immune_guard: [
+    /\brm\s+(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\b[^;&|\n]*/giu,
+    /\bgit\s+(?:reset\s+--hard|push\b[^;&|\n]*(?:--force|-f\b))\b[^;&|\n]*/giu,
+  ],
+};
+
+function piLocateHighlightableSegmentSpans(command) {
+  const spans = [];
+  const n = command.length;
+  let segStart = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  const pendingHeredocs = [];
+  let lineStart = 0;
+  const pushSeg = (end) => {
+    if (end > segStart && command.slice(segStart, end).trim().length > 0) {
+      spans.push({ start: segStart, end });
+    }
+    segStart = end;
+  };
+  let i = 0;
+  while (i < n) {
+    if (pendingHeredocs.length > 0 && i === lineStart) {
+      const lineEndIdx = command.indexOf('\n', i);
+      const eol = lineEndIdx >= 0 ? lineEndIdx : n;
+      const rawLine = command.slice(i, eol);
+      const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      const cur = pendingHeredocs[0];
+      const candidate = cur.stripTabs ? lineNoCr.replace(/^\t+/u, '') : lineNoCr;
+      if (candidate === cur.delimiter) {
+        pendingHeredocs.shift();
+        segStart = lineEndIdx >= 0 ? lineEndIdx + 1 : n;
+      } else if (!cur.keepBody) {
+        segStart = lineEndIdx >= 0 ? lineEndIdx + 1 : n;
+      }
+      if (!cur.keepBody || candidate === cur.delimiter) {
+        i = lineEndIdx >= 0 ? lineEndIdx + 1 : n;
+        lineStart = i;
+        continue;
+      }
+    }
+    const ch = command[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      if (ch === '\n') lineStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\') {
+      if (command[i + 1] === '\n') lineStart = i + 2;
+      i += 2;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      if (ch === '\n') lineStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === '`') inBacktick = true;
+      if (ch === '\n') lineStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      i += 1;
+      continue;
+    }
+    if (scuIsCommentStart(command, i)) {
+      pushSeg(i);
+      const lineEndIdx = command.indexOf('\n', i);
+      const eol = lineEndIdx >= 0 ? lineEndIdx + 1 : n;
+      segStart = eol;
+      lineStart = eol;
+      i = eol;
+      continue;
+    }
+    if (ch === '<' && command[i + 1] === '<' && command[i - 1] !== '<' && command[i + 2] !== '<') {
+      const stripTabs = command[i + 2] === '-';
+      const { delimiter, nextIndex } = scuReadHeredocDelimiter(command, stripTabs ? i + 3 : i + 2);
+      if (delimiter.length > 0) {
+        const headerToks = scuTokenizeShellSegment(command.slice(segStart, i).trim());
+        const headBin = headerToks.length > 0 ? scuShellCommandBasename(headerToks[0].text) : '';
+        pendingHeredocs.push({
+          delimiter,
+          stripTabs,
+          keepBody: PI_HIGHLIGHT_EXEC_HEREDOC_BINS.has(headBin),
+        });
+      }
+      i = nextIndex;
+      continue;
+    }
+    const next = command[i + 1];
+    const prev = i > 0 ? command[i - 1] : '';
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|') || (ch === '|' && next === '&')) {
+      pushSeg(i);
+      segStart = i + 2;
+      i += 2;
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      pushSeg(i);
+      segStart = i + 1;
+      if (ch === '\n') lineStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '|' && next !== '|' && prev !== '|' && prev !== '>') {
+      pushSeg(i);
+      segStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '&' && next !== '>' && prev !== '>' && prev !== '<' && prev !== '|') {
+      pushSeg(i);
+      segStart = i + 1;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  pushSeg(n);
+  return spans;
+}
+
+export function computePiCommandHighlightSpans(command, options = {}) {
+  if (typeof command !== 'string' || command.length === 0) return [];
+  const segmentSpans = piLocateHighlightableSegmentSpans(command);
+  if (segmentSpans.length === 0) return [];
+  const rawRulePattern = typeof options?.rulePattern === 'string' ? options.rulePattern.trim() : '';
+  const patterns = [];
+  if (rawRulePattern.length > 0) {
+    try {
+      patterns.push(new RegExp(rawRulePattern, 'giu'));
+    } catch {
+      try {
+        patterns.push(new RegExp(rawRulePattern, 'gi'));
+      } catch {
+        patterns.push(rawRulePattern);
+      }
+    }
+  } else {
+    const kind = options?.kind ?? 'command_guard';
+    patterns.push(...(PI_HIGHLIGHT_DEFAULT_PATTERNS[kind] ?? PI_HIGHLIGHT_DEFAULT_PATTERNS.command_guard));
+  }
+  const rawMatches = [];
+  for (const seg of segmentSpans) {
+    const origSeg = command.slice(seg.start, seg.end);
+    PI_HIGHLIGHT_PROSE_FLAG_RE.lastIndex = 0;
+    const maskedSeg = origSeg.replace(
+      PI_HIGHLIGHT_PROSE_FLAG_RE,
+      (_full, prefix, flag, sep, quoted) => `${prefix}${flag}${sep}${quoted[0]}${' '.repeat(Math.max(0, quoted.length - 2))}${quoted[0]}`,
+    );
+    for (const pattern of patterns) {
+      if (typeof pattern === 'string') {
+        const lowerMask = maskedSeg.toLowerCase();
+        const lowerPat = pattern.toLowerCase();
+        let searchFrom = 0;
+        while (searchFrom < lowerMask.length) {
+          const idx = lowerMask.indexOf(lowerPat, searchFrom);
+          if (idx < 0) break;
+          const endIdx = idx + pattern.length;
+          if (maskedSeg.slice(idx, endIdx).trim().length > 0) {
+            rawMatches.push({ start: seg.start + idx, end: seg.start + endIdx });
+          }
+          searchFrom = Math.max(endIdx, idx + 1);
+        }
+      } else {
+        pattern.lastIndex = 0;
+        let m;
+        while ((m = pattern.exec(maskedSeg)) !== null) {
+          if (m[0].length === 0) {
+            pattern.lastIndex += 1;
+            continue;
+          }
+          const matchedText = maskedSeg.slice(m.index, m.index + m[0].length);
+          if (matchedText.trim().length > 0) {
+            const leadTrim = matchedText.length - matchedText.trimStart().length;
+            const trailTrim = matchedText.length - matchedText.trimEnd().length;
+            const start = seg.start + m.index + leadTrim;
+            const end = seg.start + m.index + m[0].length - trailTrim;
+            if (end > start) rawMatches.push({ start, end });
+          }
+        }
+      }
+    }
+  }
+  if (rawMatches.length <= 1) return rawMatches;
+  rawMatches.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged = [rawMatches[0]];
+  for (let i = 1; i < rawMatches.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const cur = rawMatches[i];
+    if (cur.start <= prev.end) merged[merged.length - 1] = { start: prev.start, end: Math.max(prev.end, cur.end) };
+    else merged.push(cur);
+  }
+  return merged;
+}
+
 
 function asPlainObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
@@ -3029,8 +6248,15 @@ function readCodeRuleFileSync(rulesPath) {
       const reason = nonEmptyTrimmed(obj.reason);
       const protectPath = obj.protectPath === true;
       const forbidPattern = nonEmptyTrimmed(obj.forbidPattern);
+      const forbidImportsFrom = nonEmptyStringList(obj.forbidImportsFrom);
+      const rawCommentPolicy = asPlainObject(obj.commentPolicy);
+      const commentPolicy =
+        rawCommentPolicy &&
+        (rawCommentPolicy.mode === 'structured_only' || rawCommentPolicy.mode === 'disallow_all')
+          ? rawCommentPolicy
+          : undefined;
       if (id === undefined || files.length === 0 || reason === undefined) continue;
-      if (!protectPath && (forbidPattern === undefined || !isValidPiRegex(forbidPattern))) continue;
+      if (!protectPath && forbidPattern === undefined && forbidImportsFrom.length === 0 && commentPolicy === undefined) continue;
       if (forbidPattern !== undefined && !isValidPiRegex(forbidPattern)) continue;
 
       const exclude = nonEmptyStringList(obj.exclude);
@@ -3044,6 +6270,8 @@ function readCodeRuleFileSync(rulesPath) {
         ...(excludeProjects.length > 0 ? { excludeProjects } : {}),
         ...(forbidPattern === undefined ? {} : { forbidPattern }),
         ...(protectPath ? { protectPath: true } : {}),
+        ...(forbidImportsFrom.length > 0 ? { forbidImportsFrom } : {}),
+        ...(commentPolicy === undefined ? {} : { commentPolicy }),
         ...(typeof obj.ignoreCommentLines === 'boolean'
           ? { ignoreCommentLines: obj.ignoreCommentLines }
           : {}),
@@ -4876,7 +8104,12 @@ export function overlayPiDiskContextForMultilineRules(mutatedEntries, rulesOrPol
       ? rulesOrPolicy.codeRules
       : [];
   const multilineRules = rules.filter(
-    (rule) => rule && rule.enabled !== false && canPiForbidPatternSpanLines(rule.forbidPattern),
+    (rule) =>
+      rule &&
+      rule.enabled !== false &&
+      (canPiForbidPatternSpanLines(rule.forbidPattern) ||
+        (rule.commentPolicy &&
+          (rule.commentPolicy.mode === 'structured_only' || rule.commentPolicy.mode === 'disallow_all'))),
   );
   if (multilineRules.length === 0) {
     return mutatedEntries;
@@ -4924,8 +8157,1324 @@ export function overlayPiDiskContextForMultilineRules(mutatedEntries, rulesOrPol
   });
 }
 
+// ============================================================================
+// Self-contained forbidImportsFrom + commentPolicy + shell protectPath
+// (1:1 parity with packages/policy/src/import-extractor.ts & comment-policy.ts)
+// ============================================================================
+
+const PI_IMP_TS_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']);
+const PI_IMP_REGEX_PREFIX_KW = new Set([
+  'return', 'typeof', 'case', 'in', 'of', 'throw', 'yield', 'await', 'else', 'new', 'void', 'delete',
+]);
+const PI_IMP_NON_SYMBOL_TAGS = new Set(['TODO', 'FIXME', 'NOTE', 'WARN', 'HACK', 'XXX', 'BUG']);
+
+function piDetectLanguageFromPath(filePath) {
+  const norm = normalizePiPolicyPath(filePath).toLowerCase();
+  const dotIdx = norm.lastIndexOf('.');
+  if (dotIdx < 0) return undefined;
+  const slashIdx = norm.lastIndexOf('/');
+  if (dotIdx < slashIdx) return undefined;
+  const ext = norm.slice(dotIdx);
+  if (ext === '.java') return 'java';
+  if (ext === '.kt' || ext === '.kts') return 'kotlin';
+  if (PI_IMP_TS_EXTS.has(ext)) return 'ts';
+  if (ext === '.py') return 'python';
+  if (ext === '.swift') return 'swift';
+  if (ext === '.go') return 'go';
+  return undefined;
+}
+
+function piDirnamePosix(filePath) {
+  const norm = normalizePiPolicyPath(filePath);
+  const idx = norm.lastIndexOf('/');
+  return idx < 0 ? '' : norm.slice(0, idx);
+}
+
+function piMaskCStyleComments(source, options = {}) {
+  const out = [];
+  const len = source.length;
+  let i = 0;
+  let prevNonWs = '';
+  let prevWord = '';
+  const pushSlice = (raw, masked) => out.push(masked ? raw.replace(/[^\n]/g, ' ') : raw);
+  const isIdent = (ch) => ch !== undefined && /[A-Za-z0-9_$]/u.test(ch);
+  const isRegexAfter = (pws, pw) =>
+    pws.length === 0 || '=(,[!:{;?+-*%&|^~<>'.includes(pws) || PI_IMP_REGEX_PREFIX_KW.has(pw);
+  const scanTpl = (depth) => {
+    const maskPart = options.maskStrings === true || options.maskBacktickStrings === true;
+    const start0 = i;
+    i += 1;
+    let segStart = start0;
+    while (i < len) {
+      const tc = source[i];
+      if (tc === '\\' && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (tc === '$' && source[i + 1] === '{' && depth < 16) {
+        pushSlice(source.slice(segStart, i + 2), maskPart);
+        i += 2;
+        let braceDepth = 1;
+        while (i < len && braceDepth > 0) {
+          const ec = source[i];
+          if (ec === '/' && source[i + 1] === '/') {
+            const st = i;
+            i += 2;
+            while (i < len && source[i] !== '\n') i += 1;
+            pushSlice(source.slice(st, i), options.keepComments !== true);
+            continue;
+          }
+          if (ec === '/' && source[i + 1] === '*') {
+            const st = i;
+            i += 2;
+            while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+            if (i < len) i += 2;
+            pushSlice(source.slice(st, i), options.keepComments !== true);
+            continue;
+          }
+          if (ec === '"' || (ec === "'" && options.singleQuoteStrings !== false)) {
+            const q = ec;
+            const st = i;
+            i += 1;
+            while (i < len) {
+              if (source[i] === '\\' && i + 1 < len) {
+                i += 2;
+                continue;
+              }
+              if (source[i] === q || source[i] === '\n') {
+                if (source[i] === q) i += 1;
+                break;
+              }
+              i += 1;
+            }
+            pushSlice(source.slice(st, i), options.maskStrings === true);
+            continue;
+          }
+          if (ec === '`') {
+            scanTpl(depth + 1);
+            continue;
+          }
+          if (ec === '{') braceDepth += 1;
+          else if (ec === '}') {
+            braceDepth -= 1;
+            if (braceDepth === 0) {
+              pushSlice('}', maskPart);
+              i += 1;
+              break;
+            }
+          }
+          out.push(ec);
+          i += 1;
+        }
+        segStart = i;
+        continue;
+      }
+      if (tc === '`') {
+        i += 1;
+        pushSlice(source.slice(segStart, i), maskPart);
+        prevNonWs = '`';
+        prevWord = '';
+        return;
+      }
+      i += 1;
+    }
+    pushSlice(source.slice(segStart, i), maskPart);
+  };
+  while (i < len) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '/') {
+      const start = i;
+      i += 2;
+      while (i < len && source[i] !== '\n') i += 1;
+      pushSlice(source.slice(start, i), options.keepComments !== true);
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const start = i;
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (options.nestedBlockComments && source[i] === '/' && source[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+          continue;
+        }
+        if (source[i] === '*' && source[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      pushSlice(source.slice(start, i), options.keepComments !== true);
+      continue;
+    }
+    if (options.regexLiterals && ch === '/' && next !== '/' && next !== '*' && isRegexAfter(prevNonWs, prevWord)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < len && source[j] !== '\n') {
+        const rc = source[j];
+        if (rc === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (rc === '[') inClass = true;
+        else if (rc === ']') inClass = false;
+        else if (rc === '/' && !inClass) {
+          closed = true;
+          j += 1;
+          while (j < len && /[a-z]/iu.test(source[j])) j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        pushSlice(source.slice(i, j), options.maskStrings === true);
+        i = j;
+        prevNonWs = '/';
+        prevWord = '';
+        continue;
+      }
+    }
+    if (options.tripleQuotes && ch === '"' && next === '"' && source[i + 2] === '"') {
+      const start = i;
+      i += 3;
+      while (i < len) {
+        if (source[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (source[i] === '"' && source[i + 1] === '"' && source[i + 2] === '"') {
+          i += 3;
+          break;
+        }
+        i += 1;
+      }
+      pushSlice(source.slice(start, i), options.maskStrings === true);
+      prevNonWs = '"';
+      prevWord = '';
+      continue;
+    }
+    if (ch === '"' || (ch === "'" && options.singleQuoteStrings !== false)) {
+      const q = ch;
+      const start = i;
+      i += 1;
+      while (i < len) {
+        if (source[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (source[i] === q || source[i] === '\n') {
+          if (source[i] === q) i += 1;
+          break;
+        }
+        i += 1;
+      }
+      pushSlice(source.slice(start, i), options.maskStrings === true);
+      prevNonWs = q;
+      prevWord = '';
+      continue;
+    }
+    if (options.extendedStringDelimiters && ch === '#') {
+      let hashCount = 0;
+      let j = i;
+      while (j < len && source[j] === '#') {
+        hashCount += 1;
+        j += 1;
+      }
+      if (source[j] === '"') {
+        const isMulti = source[j + 1] === '"' && source[j + 2] === '"';
+        const qLen = isMulti ? 3 : 1;
+        const start = i;
+        i = j + qLen;
+        while (i < len) {
+          if (!isMulti && source[i] === '\n') break;
+          const matchesQ = isMulti ? source[i] === '"' && source[i + 1] === '"' && source[i + 2] === '"' : source[i] === '"';
+          if (matchesQ) {
+            let closeHashes = 0;
+            while (closeHashes < hashCount && source[i + qLen + closeHashes] === '#') closeHashes += 1;
+            if (closeHashes === hashCount) {
+              i += qLen + hashCount;
+              break;
+            }
+          }
+          i += 1;
+        }
+        pushSlice(source.slice(start, i), options.maskStrings === true);
+        prevNonWs = '"';
+        prevWord = '';
+        continue;
+      }
+    }
+    if (options.backtickStrings && ch === '`') {
+      if (options.nestedTemplateLiterals) {
+        scanTpl(0);
+        continue;
+      }
+      const start = i;
+      i += 1;
+      while (i < len) {
+        if (source[i] === '`') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      pushSlice(source.slice(start, i), options.maskStrings === true || options.maskBacktickStrings === true);
+      prevNonWs = '`';
+      prevWord = '';
+      continue;
+    }
+    if (/[A-Za-z_$]/u.test(ch)) {
+      const start = i;
+      while (i < len && isIdent(source[i])) i += 1;
+      const word = source.slice(start, i);
+      out.push(word);
+      prevWord = word;
+      prevNonWs = word[word.length - 1] ?? prevNonWs;
+      continue;
+    }
+    if (!/\s/u.test(ch)) {
+      prevNonWs = ch;
+      prevWord = '';
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
+}
+
+function piBuildLineStarts(source) {
+  const starts = [0];
+  for (let i = 0; i < source.length; i += 1) {
+    if (source[i] === '\n') starts.push(i + 1);
+  }
+  return starts;
+}
+
+function piFindLineNumber(lineStarts, index) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineStarts[mid] <= index) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.max(1, lo);
+}
+
+function piMaskPythonStringsAndComments(source) {
+  const out = [];
+  const len = source.length;
+  let i = 0;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === '#') {
+      const start = i;
+      while (i < len && source[i] !== '\n') i += 1;
+      out.push(source.slice(start, i).replace(/[^\n]/g, ' '));
+      continue;
+    }
+    const isPrefixedQuote =
+      /[rRuUbBfF]/u.test(ch) &&
+      (source[i + 1] === '"' || source[i + 1] === "'" || (/[rRuUbBfF]/u.test(source[i + 1] ?? '') && (source[i + 2] === '"' || source[i + 2] === "'")));
+    if (ch === '"' || ch === "'" || isPrefixedQuote) {
+      let qPos = i;
+      while (qPos < len && /[rRuUbBfF]/u.test(source[qPos])) qPos += 1;
+      const q = source[qPos];
+      const isTriple = source[qPos + 1] === q && source[qPos + 2] === q;
+      const start = i;
+      i = qPos + (isTriple ? 3 : 1);
+      while (i < len) {
+        if (source[i] === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (isTriple) {
+          if (source[i] === q && source[i + 1] === q && source[i + 2] === q) {
+            i += 3;
+            break;
+          }
+        } else if (source[i] === q || source[i] === '\n') {
+          if (source[i] === q) i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out.push(source.slice(start, i).replace(/[^\n]/g, ' '));
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
+}
+
+function piExtractImports(filePath, content) {
+  if (!content) return [];
+  const language = piDetectLanguageFromPath(filePath);
+  if (!language) return [];
+  const results = [];
+  if (language === 'ts') {
+    const baseDir = piDirnamePosix(filePath);
+    const lineStarts = piBuildLineStarts(content);
+    const pushSpec = (spec, raw, offset) => {
+      const trimmed = String(spec ?? '').trim();
+      if (!trimmed) return;
+      const isRelative = trimmed.startsWith('./') || trimmed.startsWith('../') || trimmed === '.' || trimmed === '..';
+      const normalizedPath = isRelative
+        ? normalizePiPolicyPath(baseDir ? `${baseDir}/${trimmed}` : trimmed)
+        : undefined;
+      results.push({
+        target: trimmed,
+        raw: raw.replace(/\s+/gu, ' ').trim(),
+        line: piFindLineNumber(lineStarts, offset),
+        language: 'ts',
+        ...(normalizedPath !== undefined ? { normalizedPath } : {}),
+        isRelative,
+      });
+    };
+    const clean = piMaskCStyleComments(content, {
+      backtickStrings: true,
+      nestedTemplateLiterals: true,
+      maskStrings: false,
+      singleQuoteStrings: true,
+      regexLiterals: true,
+    });
+    const len = clean.length;
+    const skipWs = (pos) => {
+      let j = pos;
+      while (j < len && /\s/u.test(clean[j])) j += 1;
+      return j;
+    };
+    const readStr = (pos) => {
+      const q = clean[pos];
+      if (q !== "'" && q !== '"') return undefined;
+      let j = pos + 1;
+      while (j < len) {
+        if (clean[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (clean[j] === q) return { value: clean.slice(pos + 1, j), end: j + 1 };
+        if (clean[j] === '\n') return undefined;
+        j += 1;
+      }
+      return undefined;
+    };
+    const readStaticTpl = (pos) => {
+      if (clean[pos] !== '`') return undefined;
+      let j = pos + 1;
+      while (j < len) {
+        if (clean[j] === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (clean[j] === '$' && clean[j + 1] === '{') return undefined;
+        if (clean[j] === '`') return { value: clean.slice(pos + 1, j), end: j + 1 };
+        j += 1;
+      }
+      return undefined;
+    };
+    let i = 0;
+    let prevChar = '';
+    let inFromClauseKind;
+    let clauseStart = 0;
+    let braceDepth = 0;
+    let parenDepth = 0;
+    while (i < len) {
+      const ch = clean[i];
+      if (ch === "'" || ch === '"') {
+        const lit = readStr(i);
+        i = lit ? lit.end : i + 1;
+        prevChar = '"';
+        continue;
+      }
+      if (ch === '`') {
+        const stack = [0];
+        i += 1;
+        while (i < len && stack.length > 0) {
+          const mode = stack[stack.length - 1];
+          const tc = clean[i];
+          if (mode === 0) {
+            if (tc === '\\' && i + 1 < len) i += 2;
+            else if (tc === '$' && clean[i + 1] === '{') {
+              stack.push(1);
+              i += 2;
+            } else if (tc === '`') {
+              stack.pop();
+              i += 1;
+            } else i += 1;
+          } else {
+            if (tc === "'" || tc === '"') {
+              const lit = readStr(i);
+              i = lit ? lit.end : i + 1;
+            } else if (tc === '`') {
+              stack.push(0);
+              i += 1;
+            } else if (tc === '{') {
+              stack[stack.length - 1] = mode + 1;
+              i += 1;
+            } else if (tc === '}') {
+              if (mode === 1) stack.pop();
+              else stack[stack.length - 1] = mode - 1;
+              i += 1;
+            } else i += 1;
+          }
+        }
+        prevChar = '`';
+        continue;
+      }
+      if (ch === '{') { braceDepth += 1; prevChar = ch; i += 1; continue; }
+      if (ch === '}') { if (braceDepth > 0) braceDepth -= 1; prevChar = ch; i += 1; continue; }
+      if (ch === '(') { parenDepth += 1; prevChar = ch; i += 1; continue; }
+      if (ch === ')') { if (parenDepth > 0) parenDepth -= 1; prevChar = ch; i += 1; continue; }
+      if (ch === ';') { inFromClauseKind = undefined; prevChar = ch; i += 1; continue; }
+      if (/[A-Za-z_$]/u.test(ch)) {
+        const isMember = prevChar === '.';
+        let j = i;
+        while (j < len && /[A-Za-z0-9_$]/u.test(clean[j])) j += 1;
+        const word = clean.slice(i, j);
+        if (!isMember) {
+          if (word === 'import') {
+            const afterWs = skipWs(j);
+            const nextCh = clean[afterWs];
+            if (nextCh === '(') {
+              const argStart = skipWs(afterWs + 1);
+              const lit = readStr(argStart) ?? readStaticTpl(argStart);
+              if (lit) {
+                const afterLit = skipWs(lit.end);
+                if (clean[afterLit] === ')' || clean[afterLit] === ',') {
+                  const cp = clean.indexOf(')', afterLit);
+                  pushSpec(lit.value, clean.slice(i, cp >= 0 ? cp + 1 : afterLit), i);
+                  i = lit.end;
+                  prevChar = '"';
+                  continue;
+                }
+              }
+            } else if (nextCh === "'" || nextCh === '"') {
+              const lit = readStr(afterWs);
+              if (lit) {
+                pushSpec(lit.value, clean.slice(i, lit.end), i);
+                i = lit.end;
+                prevChar = '"';
+                continue;
+              }
+            } else if (braceDepth === 0 && parenDepth === 0 && nextCh !== '.') {
+              inFromClauseKind = 'import';
+              clauseStart = i;
+            }
+          } else if (word === 'export' && braceDepth === 0 && parenDepth === 0) {
+            inFromClauseKind = 'export';
+            clauseStart = i;
+          } else if (word === 'from' && inFromClauseKind !== undefined && braceDepth === 0 && parenDepth === 0) {
+            const lit = readStr(skipWs(j));
+            if (lit) {
+              pushSpec(lit.value, clean.slice(clauseStart, lit.end), clauseStart);
+              inFromClauseKind = undefined;
+              i = lit.end;
+              prevChar = '"';
+              continue;
+            }
+          } else if (word === 'require') {
+            const afterWs = skipWs(j);
+            if (clean[afterWs] === '(') {
+              const lit = readStr(skipWs(afterWs + 1)) ?? readStaticTpl(skipWs(afterWs + 1));
+              if (lit) {
+                const afterLit = skipWs(lit.end);
+                if (clean[afterLit] === ')') {
+                  pushSpec(lit.value, clean.slice(i, afterLit + 1), i);
+                  i = afterLit + 1;
+                  prevChar = ')';
+                  continue;
+                }
+              }
+            }
+          } else if (
+            inFromClauseKind === 'export' &&
+            braceDepth === 0 && parenDepth === 0 &&
+            /^(?:const|let|var|function|class|interface|enum|default|abstract|async|declare|namespace)$/u.test(word)
+          ) {
+            inFromClauseKind = undefined;
+          }
+        }
+        prevChar = word[word.length - 1] ?? prevChar;
+        i = j;
+        continue;
+      }
+      if (!/\s/u.test(ch)) prevChar = ch;
+      i += 1;
+    }
+  } else if (language === 'java' || language === 'kotlin') {
+    const clean = piMaskCStyleComments(content, {
+      nestedBlockComments: language === 'kotlin',
+      maskStrings: true,
+      tripleQuotes: true,
+      singleQuoteStrings: true,
+    });
+    const lineStarts = piBuildLineStarts(clean);
+    const re =
+      language === 'kotlin'
+        ? /^\s*import\s+(static\s+)?((?:`[^`\r\n.]+`|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:`[^`\r\n.]+`|[A-Za-z_][A-Za-z0-9_]*))*(?:\.\*)?)(?:\s+as\s+(?:`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*))?\s*;?/gmu
+        : /^\s*import\s+(static\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\.\*)?)(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;?/gmu;
+    for (const m of clean.matchAll(re)) {
+      if (!m[2] || m.index === undefined) continue;
+      results.push({
+        target: language === 'kotlin' ? m[2].replace(/`/gu, '') : m[2],
+        raw: m[0].trim(),
+        line: piFindLineNumber(lineStarts, m.index),
+        language,
+      });
+    }
+  } else if (language === 'swift') {
+    const clean = piMaskCStyleComments(content, {
+      nestedBlockComments: true,
+      extendedStringDelimiters: true,
+      maskStrings: true,
+      tripleQuotes: true,
+      singleQuoteStrings: false,
+      regexLiterals: true,
+    });
+    const lineStarts = piBuildLineStarts(clean);
+    const re =
+      /^\s*(?:@(?:testable|_exported|_implementationOnly|preconcurrency|retroactive|_spi\([^)]*\))\s+)*(?:(?:public|internal|private|fileprivate|package)\s+)?import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)/gmu;
+    for (const m of clean.matchAll(re)) {
+      if (!m[1] || m.index === undefined) continue;
+      results.push({ target: m[1], raw: m[0].trim(), line: piFindLineNumber(lineStarts, m.index), language: 'swift' });
+    }
+  } else if (language === 'go') {
+    const clean = piMaskCStyleComments(content, {
+      backtickStrings: true,
+      maskStrings: false,
+      maskBacktickStrings: true,
+      singleQuoteStrings: true,
+    });
+    const lineStarts = piBuildLineStarts(clean);
+    const blockRe = /(?:^|\n)[ \t]*import[ \t]*\(([\s\S]*?)\)/gu;
+    const specRe = /(?:^|\n)[ \t]*(?:(?:[A-Za-z_][A-Za-z0-9_]*|\.|_)[ \t]+)?(?:"([^"\n]+)"|`([^`\n]+)`)/gu;
+    for (const bm of clean.matchAll(blockRe)) {
+      const bodyStart = bm.index + bm[0].indexOf('(') + 1;
+      for (const sm of bm[1].matchAll(specRe)) {
+        const target = sm[1] ?? sm[2];
+        if (!target) continue;
+        results.push({
+          target,
+          raw: sm[0].trim(),
+          line: piFindLineNumber(lineStarts, bodyStart + sm.index + (sm[0].startsWith('\n') ? 1 : 0)),
+          language: 'go',
+        });
+      }
+    }
+    const singleRe = /(?:^|\n)[ \t]*import[ \t]+(?:(?:[A-Za-z_][A-Za-z0-9_]*|\.|_)[ \t]+)?(?:"([^"\n]+)"|`([^`\n]+)`)/gu;
+    for (const m of clean.matchAll(singleRe)) {
+      const target = m[1] ?? m[2];
+      if (!target) continue;
+      results.push({
+        target,
+        raw: m[0].trim(),
+        line: piFindLineNumber(lineStarts, m.index + (m[0].startsWith('\n') ? 1 : 0)),
+        language: 'go',
+      });
+    }
+  } else if (language === 'python') {
+    const clean = piMaskPythonStringsAndComments(content);
+    const lineStarts = piBuildLineStarts(clean);
+    const baseDir = piDirnamePosix(filePath);
+    const resolvePyRel = (dotCount, modSuffix) => {
+      const parts = baseDir ? baseDir.split('/').filter(Boolean) : [];
+      const kept = parts.slice(0, Math.max(0, parts.length - Math.max(0, dotCount - 1)));
+      const full = [...kept, ...(modSuffix ? modSuffix.split('.').filter(Boolean) : [])];
+      return { target: full.join('.'), normalizedPath: full.join('/') };
+    };
+    const fromRe = /^\s*from\s+(\.*[A-Za-z_][A-Za-z0-9_.]*|\.+)\s+import\s+(\([\s\S]*?\)|[^\n]+)/gmu;
+    for (const m of clean.matchAll(fromRe)) {
+      const rawMod = m[1];
+      const importedBlock = m[2];
+      const line = piFindLineNumber(lineStarts, m.index);
+      const raw = m[0].replace(/\s+/gu, ' ').trim();
+      if (rawMod.startsWith('.')) {
+        let dots = 0;
+        while (dots < rawMod.length && rawMod[dots] === '.') dots += 1;
+        const suffix = rawMod.slice(dots);
+        if (suffix) {
+          const r = resolvePyRel(dots, suffix);
+          results.push({ target: r.target || rawMod, raw, line, language: 'python', normalizedPath: r.normalizedPath, isRelative: true });
+        } else {
+          for (const item of importedBlock.replace(/^\(|\)$/gu, '').split(',')) {
+            const name = item.trim().split(/\s+as\s+/u)[0]?.trim() ?? '';
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) continue;
+            const r = resolvePyRel(dots, name);
+            results.push({ target: r.target || `${rawMod}${name}`, raw, line, language: 'python', normalizedPath: r.normalizedPath, isRelative: true });
+          }
+        }
+      } else {
+        results.push({ target: rawMod, raw, line, language: 'python', normalizedPath: rawMod.replace(/\./gu, '/'), isRelative: false });
+      }
+    }
+    const importRe = /^\s*import\s+([^\n]+)/gmu;
+    for (const m of clean.matchAll(importRe)) {
+      const line = piFindLineNumber(lineStarts, m.index);
+      const raw = m[0].trim();
+      for (const part of m[1].split(',')) {
+        const mod = part.trim().split(/\s+as\s+/u)[0]?.trim() ?? '';
+        if (!/^[A-Za-z_][A-Za-z0-9_.]*$/u.test(mod)) continue;
+        results.push({ target: mod, raw, line, language: 'python', normalizedPath: mod.replace(/\./gu, '/'), isRelative: false });
+      }
+    }
+    // Dynamic importlib.import_module('...') / __import__('...')
+    const rawDynRe = /(?<!\.)\b(?:__import__|importlib\.import_module)\s*\(\s*(?:[rRuUbBfF]{0,2})(['"])([A-Za-z_][A-Za-z0-9_.]*)\1/gu;
+    for (const m of content.matchAll(rawDynRe)) {
+      const mod = m[2];
+      results.push({ target: mod, raw: m[0].trim(), line: piFindLineNumber(lineStarts, m.index), language: 'python', normalizedPath: mod.replace(/\./gu, '/'), isRelative: false });
+    }
+  }
+  return results.sort((a, b) => a.line - b.line);
+}
+
+function piCompilePackageWildcard(pattern) {
+  let out = '^';
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === '*') {
+      out += '.*';
+      i += pattern[i + 1] === '*' ? 2 : 1;
+    } else if (ch === '?') {
+      out += '[^.]';
+      i += 1;
+    } else {
+      out += ch.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+      i += 1;
+    }
+  }
+  out += '$';
+  try {
+    return new RegExp(out, 'u');
+  } catch {
+    return undefined;
+  }
+}
+
+function piMatchSingleForbiddenImport(imp, rawPattern) {
+  const pat = String(rawPattern ?? '').trim().replace(/\\/gu, '/');
+  if (!pat) return false;
+  const candidates = [imp.target];
+  if (imp.normalizedPath && imp.normalizedPath !== imp.target) candidates.push(imp.normalizedPath);
+  if (imp.language === 'ts') {
+    for (const c of [...candidates]) {
+      if (c.endsWith('.js')) candidates.push(`${c.slice(0, -3)}.ts`, `${c.slice(0, -3)}.tsx`);
+      else if (c.endsWith('.mjs')) candidates.push(`${c.slice(0, -4)}.mts`);
+      else if (c.endsWith('.cjs')) candidates.push(`${c.slice(0, -4)}.cts`);
+      else if (c.endsWith('.jsx')) candidates.push(`${c.slice(0, -4)}.tsx`);
+    }
+  }
+  if (candidates.includes(pat)) return true;
+  const hasSlash = pat.includes('/');
+  const hasWildcard = pat.includes('*') || pat.includes('?') || pat.includes('{');
+  if (hasSlash) {
+    for (const candidate of candidates) {
+      if (matchAnyPiGlob(candidate, [pat])) return true;
+      if (pat.endsWith('/**')) {
+        const dirPrefix = pat.slice(0, -3);
+        if (candidate === dirPrefix || candidate.startsWith(`${dirPrefix}/`)) return true;
+      }
+      if (!hasWildcard && (candidate === pat || candidate.startsWith(`${pat}/`))) return true;
+    }
+    if (imp.language === 'python' && imp.normalizedPath) {
+      const asPath = imp.target.replace(/\./gu, '/');
+      if (matchAnyPiGlob(asPath, [pat])) return true;
+      if (pat.endsWith('/**')) {
+        const dirPrefix = pat.slice(0, -3);
+        if (asPath === dirPrefix || asPath.startsWith(`${dirPrefix}/`)) return true;
+      }
+    }
+    return false;
+  }
+  if (imp.language === 'java' || imp.language === 'kotlin' || imp.language === 'python') {
+    if (pat.endsWith('.**') && !pat.slice(0, -3).includes('*') && !pat.slice(0, -3).includes('?')) {
+      const prefix = pat.slice(0, -3);
+      return imp.target === prefix || imp.target.startsWith(`${prefix}.`);
+    }
+    if (pat.endsWith('.*') && !pat.slice(0, -2).includes('*') && !pat.slice(0, -2).includes('?')) {
+      const prefix = pat.slice(0, -2);
+      return imp.target === prefix || imp.target.startsWith(`${prefix}.`);
+    }
+    if (hasWildcard) {
+      const re = piCompilePackageWildcard(pat);
+      return re !== undefined && re.test(imp.target);
+    }
+    return imp.target === pat || imp.target.startsWith(`${pat}.`);
+  }
+  if (imp.language === 'swift') {
+    if (hasWildcard) {
+      const re = piCompilePackageWildcard(pat);
+      return re !== undefined && re.test(imp.target);
+    }
+    return imp.target === pat || imp.target.startsWith(`${pat}.`);
+  }
+  for (const candidate of candidates) {
+    if (hasWildcard) {
+      if (pat.includes(':')) {
+        const re = piCompilePackageWildcard(pat);
+        if (re !== undefined && re.test(candidate)) return true;
+      } else if (matchAnyPiGlob(candidate, [pat])) {
+        return true;
+      }
+    } else if (candidate === pat || candidate.startsWith(`${pat}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function piMatchesForbiddenImport(imp, forbidImportsFrom) {
+  for (const pattern of forbidImportsFrom ?? []) {
+    if (piMatchSingleForbiddenImport(imp, pattern)) return pattern;
+  }
+  return undefined;
+}
+
+// --- commentPolicy scanner ---
+
+const PI_CP_URL_RE = /https?:\/\/\S+/iu;
+const PI_CP_DEFAULT_ISSUE_REF_RE = /(?:\b[A-Z]{2,10}-\d+\b|(?:^|[\s([,])#\d+\b)/u;
+const PI_CP_COPYRIGHT_RE = /\b(?:copyright|license|spdx-license-identifier)\b/iu;
+const PI_CP_JAVA_DOC_LINK_RE = /\{@link(?:plain)?\b|\{@inheritDoc\b|@see\b/u;
+const PI_CP_JAVA_DOCSTRING_TAGS_RE = /@(?:param|returns?|throws|exception|deprecated)\b/u;
+const PI_CP_TS_DOC_LINK_RE = /\{@link(?:plain)?\b|\{@inheritDoc\b|@see\b|@inheritdoc\b/iu;
+const PI_CP_TS_DOCSTRING_TAGS_RE = /@(?:param|returns?|throws|deprecated)\b/u;
+const PI_CP_TS_DIRECTIVE_RE =
+  /^\s*(?:\/\/\/?\s*(?:<reference\b|@ts-(?:expect-error|ignore|nocheck|check)\b|eslint-(?:disable|enable)(?:-next-line|-line)?\b|biome-ignore\b|prettier-ignore\b|(?:v8|c8|istanbul)\s+ignore\b|@vite-ignore\b)|\/\*\s*(?:eslint-(?:disable|enable)\b|biome-ignore\b|prettier-ignore\b|(?:v8|c8|istanbul)\s+ignore\b|@vite-ignore\b|[#@]__PURE__\b|@__NO_SIDE_EFFECTS__\b))/iu;
+const PI_CP_JAVA_DIRECTIVE_RE = /^\s*\/\/\s*(?:NOPMD\b|CHECKSTYLE:(?:OFF|ON)\b|spotless:(?:off|on)\b|noinspection\b)/u;
+const PI_CP_PYTHON_DOC_LINK_RE = /:(?:class|func|meth|ref|mod|attr|data|exc|obj):`/u;
+const PI_CP_PYTHON_ENCODING_RE = /coding[:=]\s*[-\w.]+/iu;
+const PI_CP_PYTHON_DIRECTIVE_RE =
+  /^\s*#\s*(?:type:\s*ignore\b|noqa\b|pylint:\s*(?:disable|enable)\b|pragma:\s*no\s+cover\b|fmt:\s*(?:off|on|skip)\b|nosec\b|mypy:\s*[-\w=]+|ruff:\s*noqa\b)/iu;
+const PI_CP_SWIFT_DOC_LINK_RE = /``[^`\n]+``|-\s*SeeAlso:/u;
+const PI_CP_SWIFT_DOCSTRING_TAGS_RE = /-\s*(?:Parameter\s+[A-Za-z_][A-Za-z0-9_]*|Parameters|Returns?|Throws):/u;
+const PI_CP_SWIFT_DIRECTIVE_RE = /^\s*\/\/\s*(?:MARK:|swift-tools-version:|swiftlint:(?:disable|enable)\b|swift-format-ignore\b)/iu;
+const PI_CP_GO_DOC_LINK_GLOBAL_RE = /\[([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\]/gu;
+const PI_CP_GO_DIRECTIVE_RE = /^\s*\/\/(?:go:(?:build|generate|embed|noinline|nosplit|linkname|wasmimport|norace|uintptrescapes)\b|\s*\+build\b|\s*nolint(?::[^\s]+)?\b|\s*lint:ignore\b)/u;
+const PI_CP_GO_PACKAGE_DOC_RE = /^Package\s+([A-Za-z_][A-Za-z0-9_]*)\b/u;
+const PI_CP_GO_PACKAGE_DECL_RE = /^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\b/u;
+const PI_CP_GO_GROUPED_DECL_RE = /^\s*(?:const|var|type)\s*\(/u;
+const PI_CP_GO_EXPORTED_DECL_RE =
+  /^\s*(?:func\s+(?:\([^)]*\)\s+)?([A-Z][A-Za-z0-9_]*)\b|type\s+([A-Z][A-Za-z0-9_]*)\b|const\s+([A-Z][A-Za-z0-9_]*)\b|var\s+([A-Z][A-Za-z0-9_]*)\b)/u;
+const PI_CP_JAVA_DECL_RE =
+  /^(?:(?:public|private|protected|static|final|abstract|sealed|non-sealed|default|synchronized|native|open|internal|override|data|inline|suspend|value|companion|const|lateinit)\s+)*(?:class|interface|enum|record|object|fun|val|var|typealias)\b|^(?:(?:public|private|protected|static|final|abstract|default|synchronized|native|open|internal|override|inline|suspend)\s+)+[A-Za-z_$][\w<>,?[\]\s]*\([^;]*$/u;
+const PI_CP_TS_DECL_RE =
+  /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|namespace|get|set)\b|^(?:public|private|protected|static|readonly|override|abstract|async)\s+/u;
+const PI_CP_SWIFT_DECL_RE =
+  /^(?:(?:public|internal|private|fileprivate|open|final|indirect|nonisolated|static|class|override|mutating|nonmutating|convenience|required|dynamic)\s+)*(?:class|struct|enum|protocol|actor|func|var|let|typealias|init|subscript|extension|associatedtype)\b/u;
+
+function piStripCommentDelimiters(raw, language) {
+  return raw.split(/\r?\n/u).map((line) => {
+    const t = line.trim();
+    if (language === 'python') {
+      if (t.startsWith('"""') || t.startsWith("'''")) return t.replace(/^("""|''')|("""|''')$/gu, '');
+      return t.replace(/^#+\s?/u, '');
+    }
+    if (t.startsWith('///')) return t.slice(3);
+    if (t.startsWith('//')) return t.slice(2);
+    if (t.startsWith('/**')) return t.slice(3).replace(/\*\/$/u, '');
+    if (t.startsWith('/*')) return t.slice(2).replace(/\*\/$/u, '');
+    if (t.endsWith('*/')) return t.replace(/^\*\s?/u, '').replace(/\*\/$/u, '');
+    if (t.startsWith('*')) return t.slice(1);
+    return t;
+  }).join('\n').trim();
+}
+
+function piIsStandaloneBefore(source, index) {
+  let j = index - 1;
+  while (j >= 0 && source[j] !== '\n') {
+    if (source[j] !== ' ' && source[j] !== '\t' && source[j] !== '\r') return false;
+    j -= 1;
+  }
+  return true;
+}
+
+function piIsSingleLineDirective(language, text) {
+  if (language === 'ts') return PI_CP_TS_DIRECTIVE_RE.test(text);
+  if (language === 'swift') return PI_CP_SWIFT_DIRECTIVE_RE.test(text);
+  if (language === 'go') return PI_CP_GO_DIRECTIVE_RE.test(text);
+  if (language === 'python') return PI_CP_PYTHON_DIRECTIVE_RE.test(text);
+  return PI_CP_JAVA_DIRECTIVE_RE.test(text);
+}
+
+function piExtractCommentBlocks(filePath, content) {
+  if (!content) return [];
+  const language = piDetectLanguageFromPath(filePath);
+  if (!language) return [];
+  const tokens = [];
+  const len = content.length;
+  let i = 0;
+  let line = 1;
+  if (language === 'python') {
+    let sawModuleStmt = false;
+    let lastNonComment = '';
+    let lineStart = 0;
+    while (i < len) {
+      const ch = content[i];
+      if (ch === '\n') {
+        const lt = content.slice(lineStart, i).replace(/#.*$/u, '').trim();
+        if (lt) {
+          lastNonComment = lt;
+          sawModuleStmt = true;
+        }
+        line += 1;
+        i += 1;
+        lineStart = i;
+        continue;
+      }
+      if (ch === '#') {
+        const standalone = piIsStandaloneBefore(content, i);
+        const start = i;
+        const startLine = line;
+        while (i < len && content[i] !== '\n') i += 1;
+        tokens.push({ startLine, endLine: startLine, text: content.slice(start, i), kind: 'line', isStandaloneLine: standalone });
+        continue;
+      }
+      const isPref =
+        /[rRuUbBfF]/u.test(ch) &&
+        (content[i + 1] === '"' || content[i + 1] === "'" || (/[rRuUbBfF]/u.test(content[i + 1] ?? '') && (content[i + 2] === '"' || content[i + 2] === "'")));
+      if (ch === '"' || ch === "'" || isPref) {
+        const standalone = piIsStandaloneBefore(content, i);
+        const start = i;
+        const startLine = line;
+        let qPos = i;
+        while (qPos < len && /[rRuUbBfF]/u.test(content[qPos])) qPos += 1;
+        const q = content[qPos];
+        const isTriple = content[qPos + 1] === q && content[qPos + 2] === q;
+        i = qPos + (isTriple ? 3 : 1);
+        while (i < len) {
+          if (content[i] === '\n') line += 1;
+          if (content[i] === '\\' && i + 1 < len) {
+            if (content[i + 1] === '\n') line += 1;
+            i += 2;
+            continue;
+          }
+          if (isTriple) {
+            if (content[i] === q && content[i + 1] === q && content[i + 2] === q) {
+              i += 3;
+              break;
+            }
+          } else if (content[i] === q || content[i] === '\n') {
+            if (content[i] === q) i += 1;
+            break;
+          }
+          i += 1;
+        }
+        if (isTriple && standalone) {
+          const rest = content.slice(i);
+          const nlIdx = rest.indexOf('\n');
+          const restOfLine = (nlIdx >= 0 ? rest.slice(0, nlIdx) : rest).trim();
+          if ((!restOfLine || restOfLine.startsWith('#')) && (!sawModuleStmt || lastNonComment.endsWith(':'))) {
+            const text = content.slice(start, i);
+            const nlCount = (text.match(/\n/gu) ?? []).length;
+            tokens.push({ startLine, endLine: startLine + nlCount, text, kind: 'docstring', isStandaloneLine: true });
+            sawModuleStmt = true;
+            lastNonComment = '';
+          }
+        }
+        continue;
+      }
+      i += 1;
+    }
+  } else {
+    const allowNested = language === 'kotlin' || language === 'swift';
+    const allowTriple = language === 'java' || language === 'kotlin' || language === 'swift';
+    const allowBacktick = language === 'ts' || language === 'go';
+    const allowRegex = language === 'ts' || language === 'swift';
+    let prevNonWs = '';
+    let prevWord = '';
+    const skipQuoted = (q) => {
+      i += 1;
+      while (i < len) {
+        const c = content[i];
+        if (c === '\\' && i + 1 < len) {
+          if (content[i + 1] === '\n') line += 1;
+          i += 2;
+          continue;
+        }
+        if (c === '\n') {
+          line += 1;
+          i += 1;
+          break;
+        }
+        if (c === q) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      prevNonWs = q;
+      prevWord = '';
+    };
+    while (i < len) {
+      const ch = content[i];
+      const next = content[i + 1];
+      if (ch === '\n') { line += 1; i += 1; continue; }
+      if (ch === '/' && next === '/') {
+        const standalone = piIsStandaloneBefore(content, i);
+        const start = i;
+        const startLine = line;
+        const isTripleSlash = content[i + 2] === '/' && content[i + 3] !== '/';
+        i += 2;
+        while (i < len && content[i] !== '\n') i += 1;
+        tokens.push({
+          startLine,
+          endLine: startLine,
+          text: content.slice(start, i),
+          kind: isTripleSlash && language === 'swift' ? 'doc' : 'line',
+          isStandaloneLine: standalone,
+          isTripleSlash,
+        });
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        const standalone = piIsStandaloneBefore(content, i);
+        const start = i;
+        const startLine = line;
+        const isDoc = content[i + 2] === '*' && content[i + 3] !== '/' && content[i + 3] !== '*';
+        i += 2;
+        let depth = 1;
+        while (i < len && depth > 0) {
+          if (content[i] === '\n') line += 1;
+          if (allowNested && content[i] === '/' && content[i + 1] === '*') { depth += 1; i += 2; continue; }
+          if (content[i] === '*' && content[i + 1] === '/') { depth -= 1; i += 2; continue; }
+          i += 1;
+        }
+        tokens.push({ startLine, endLine: line, text: content.slice(start, i), kind: isDoc ? 'doc' : 'block', isStandaloneLine: standalone });
+        continue;
+      }
+      if (
+        allowRegex && ch === '/' && next !== '/' && next !== '*' &&
+        (prevNonWs.length === 0 || '=(,[!:{;?+-*%&|^~<>'.includes(prevNonWs) || PI_IMP_REGEX_PREFIX_KW.has(prevWord))
+      ) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < len && content[j] !== '\n') {
+          const rc = content[j];
+          if (rc === '\\' && j + 1 < len) { j += 2; continue; }
+          if (rc === '[') inClass = true;
+          else if (rc === ']') inClass = false;
+          else if (rc === '/' && !inClass) {
+            closed = true;
+            j += 1;
+            while (j < len && /[a-z]/iu.test(content[j])) j += 1;
+            break;
+          }
+          j += 1;
+        }
+        if (closed) { i = j; prevNonWs = '/'; prevWord = ''; continue; }
+      }
+      if (allowTriple && ch === '"' && next === '"' && content[i + 2] === '"') {
+        i += 3;
+        while (i < len) {
+          if (content[i] === '\n') line += 1;
+          if (content[i] === '\\' && i + 1 < len) {
+            if (content[i + 1] === '\n') line += 1;
+            i += 2;
+            continue;
+          }
+          if (content[i] === '"' && content[i + 1] === '"' && content[i + 2] === '"') { i += 3; break; }
+          i += 1;
+        }
+        prevNonWs = '"';
+        prevWord = '';
+        continue;
+      }
+      if (ch === '"') { skipQuoted('"'); continue; }
+      if (ch === "'" && language !== 'swift') { skipQuoted("'"); continue; }
+      if (allowBacktick && ch === '`') {
+        i += 1;
+        while (i < len) {
+          if (content[i] === '\n') line += 1;
+          if (language === 'ts' && content[i] === '\\' && i + 1 < len) {
+            if (content[i + 1] === '\n') line += 1;
+            i += 2;
+            continue;
+          }
+          if (content[i] === '`') { i += 1; break; }
+          i += 1;
+        }
+        prevNonWs = '`';
+        prevWord = '';
+        continue;
+      }
+      if (/[A-Za-z_$]/u.test(ch)) {
+        const start = i;
+        while (i < len && /[A-Za-z0-9_$]/u.test(content[i])) i += 1;
+        prevWord = content.slice(start, i);
+        prevNonWs = prevWord[prevWord.length - 1] ?? prevNonWs;
+        continue;
+      }
+      if (!/\s/u.test(ch)) { prevNonWs = ch; prevWord = ''; }
+      i += 1;
+    }
+  }
+  const blocks = [];
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    const tok = tokens[idx];
+    if ((tok.kind === 'line' || (language === 'swift' && tok.isTripleSlash)) && tok.isStandaloneLine) {
+      const isDir = tok.kind === 'line' && piIsSingleLineDirective(language, tok.text);
+      if (!isDir) {
+        let endLine = tok.endLine;
+        const texts = [tok.text];
+        while (idx + 1 < tokens.length) {
+          const next = tokens[idx + 1];
+          const nextIsDir = next.kind === 'line' && piIsSingleLineDirective(language, next.text);
+          if (
+            next.isStandaloneLine &&
+            next.startLine === endLine + 1 &&
+            next.kind === tok.kind &&
+            Boolean(next.isTripleSlash) === Boolean(tok.isTripleSlash) &&
+            !nextIsDir
+          ) {
+            texts.push(next.text);
+            endLine = next.endLine;
+            idx += 1;
+          } else break;
+        }
+        const combined = texts.join('\n');
+        const lineNumbers = [];
+        for (let l = tok.startLine; l <= endLine; l += 1) lineNumbers.push(l);
+        blocks.push({ startLine: tok.startLine, endLine, text: combined, bodyText: piStripCommentDelimiters(combined, language), kind: tok.kind, language, lineNumbers, isStandaloneLine: true });
+        continue;
+      }
+    }
+    const lineNumbers = [];
+    for (let l = tok.startLine; l <= tok.endLine; l += 1) lineNumbers.push(l);
+    blocks.push({ startLine: tok.startLine, endLine: tok.endLine, text: tok.text, bodyText: piStripCommentDelimiters(tok.text, language), kind: tok.kind, language, lineNumbers, isStandaloneLine: tok.isStandaloneLine });
+  }
+  return blocks;
+}
+
+function piEvaluateCommentPolicy(filePath, content, policy, addedLineNumbers) {
+  if (!policy || !content) return [];
+  const mode = policy.mode;
+  if (mode !== 'structured_only' && mode !== 'disallow_all') return [];
+  const scope = policy.scope ?? 'added_lines_only';
+  if (scope === 'added_lines_only' && (!(addedLineNumbers instanceof Set) || addedLineNumbers.size === 0)) {
+    return [];
+  }
+  const blocks = piExtractCommentBlocks(filePath, content);
+  if (blocks.length === 0) return [];
+  const allowUrls = mode === 'disallow_all' ? false : policy.allowUrls !== false;
+  const allowIssueRefs = mode === 'disallow_all' ? false : policy.allowIssueRefs !== false;
+  const allowDocLinks = mode === 'disallow_all' ? false : policy.allowLanguageDocLinks !== false;
+  const allowDocstrings = mode === 'disallow_all' ? false : policy.allowDocstrings !== false;
+  let issueRefRegex = PI_CP_DEFAULT_ISSUE_REF_RE;
+  if (typeof policy.issueRefPattern === 'string' && policy.issueRefPattern.trim().length > 0) {
+    try {
+      issueRefRegex = new RegExp(policy.issueRefPattern, 'u');
+    } catch {
+      /* fallback */
+    }
+  }
+  const sourceLines = content.split(/\r?\n/u);
+  const violations = [];
+  for (const block of blocks) {
+    if (scope === 'added_lines_only' && addedLineNumbers instanceof Set) {
+      if (!block.lineNumbers.some((l) => addedLineNumbers.has(l))) continue;
+    }
+    const firstLine = block.text.split(/\r?\n/u)[0] ?? '';
+    if (block.startLine === 1 && firstLine.startsWith('#!')) continue;
+    if (block.startLine <= 5 && PI_CP_COPYRIGHT_RE.test(block.text)) continue;
+    if (block.language === 'python' && block.startLine <= 2 && PI_CP_PYTHON_ENCODING_RE.test(firstLine)) continue;
+    if (block.text.split(/\r?\n/u).every((l) => piIsSingleLineDirective(block.language, l))) continue;
+    if (allowUrls && PI_CP_URL_RE.test(block.text)) continue;
+    if (allowIssueRefs && issueRefRegex.test(block.bodyText)) continue;
+    if (allowDocLinks) {
+      let hasDocLink = false;
+      if (block.language === 'java' || block.language === 'kotlin') hasDocLink = PI_CP_JAVA_DOC_LINK_RE.test(block.text);
+      else if (block.language === 'ts') hasDocLink = PI_CP_TS_DOC_LINK_RE.test(block.text);
+      else if (block.language === 'python') hasDocLink = PI_CP_PYTHON_DOC_LINK_RE.test(block.text);
+      else if (block.language === 'swift') hasDocLink = PI_CP_SWIFT_DOC_LINK_RE.test(block.text);
+      else if (block.language === 'go') {
+        for (const match of block.text.matchAll(PI_CP_GO_DOC_LINK_GLOBAL_RE)) {
+          const sym = match[1];
+          if (!sym) continue;
+          if (!sym.includes('.') && PI_IMP_NON_SYMBOL_TAGS.has(sym.toUpperCase())) continue;
+          hasDocLink = true;
+          break;
+        }
+      }
+      if (hasDocLink) continue;
+    }
+    if (allowDocstrings) {
+      const nextDecl = (() => {
+        for (let idx = block.endLine; idx < Math.min(sourceLines.length, block.endLine + 8); idx += 1) {
+          const t = (sourceLines[idx] ?? '').trim();
+          if (!t || t.startsWith('@')) continue;
+          return t;
+        }
+        return undefined;
+      })();
+      let isDocstring = false;
+      if (block.language === 'python') isDocstring = block.kind === 'docstring';
+      else if (block.language === 'java' || block.language === 'kotlin') {
+        isDocstring = block.kind === 'doc' && (PI_CP_JAVA_DOCSTRING_TAGS_RE.test(block.text) || (nextDecl !== undefined && PI_CP_JAVA_DECL_RE.test(nextDecl)));
+      } else if (block.language === 'ts') {
+        isDocstring = block.kind === 'doc' && (PI_CP_TS_DOCSTRING_TAGS_RE.test(block.text) || (nextDecl !== undefined && PI_CP_TS_DECL_RE.test(nextDecl)));
+      } else if (block.language === 'swift') {
+        isDocstring = block.kind === 'doc' && (PI_CP_SWIFT_DOCSTRING_TAGS_RE.test(block.text) || (nextDecl !== undefined && PI_CP_SWIFT_DECL_RE.test(nextDecl)));
+      } else if (block.language === 'go' && block.kind === 'line' && block.isStandaloneLine) {
+        const nextLine = sourceLines[block.endLine] ?? '';
+        const pkgDoc = PI_CP_GO_PACKAGE_DOC_RE.exec(block.bodyText);
+        const pkgDecl = PI_CP_GO_PACKAGE_DECL_RE.exec(nextLine);
+        if (pkgDoc && pkgDecl && pkgDecl[1] === pkgDoc[1]) isDocstring = true;
+        else if (PI_CP_GO_GROUPED_DECL_RE.test(nextLine) && block.bodyText.trim().length > 0) isDocstring = true;
+        else {
+          const dm = PI_CP_GO_EXPORTED_DECL_RE.exec(nextLine);
+          const sym = dm?.[1] ?? dm?.[2] ?? dm?.[3] ?? dm?.[4];
+          if (sym && (block.bodyText.split(/\s+/u)[0] ?? '') === sym) isDocstring = true;
+        }
+      }
+      if (isDocstring) continue;
+    }
+    const reportedLine =
+      scope === 'added_lines_only' && addedLineNumbers instanceof Set
+        ? (block.lineNumbers.find((l) => addedLineNumbers.has(l)) ?? block.startLine)
+        : block.startLine;
+    violations.push({
+      block,
+      line: reportedLine,
+      snippet: clipCodeSnippet(block.text, 64),
+      reason: mode === 'disallow_all' ? '当前规则禁止非指令注释' : '未包含允许的结构化引用（URL / 工单号 / 语言文档链接 / API 文档块）',
+    });
+  }
+  return violations;
+}
+
+// --- Shell write target extraction for protectPath checking ---
+
+export function extractPiShellWriteTargets(command) {
+  if (typeof command !== 'string' || command.trim().length === 0) return [];
+  const targets = [];
+  const seen = new Set();
+  const addTarget = (raw) => {
+    const clean = String(raw ?? '').trim();
+    if (!clean || clean === '-' || scuIsEphemeralTempPath(clean)) return;
+    if (seen.has(clean)) return;
+    seen.add(clean);
+    targets.push(clean);
+  };
+  const stripped = scuStripSafeShellHeredocs(command);
+  for (const stmt of scuSplitShellStatements(stripped)) {
+    for (const seg of scuSplitShellPipeSegments(stmt)) {
+      const rawTokens = scuTokenizeShellSegment(seg);
+      const redir = scuExtractShellRedirections(rawTokens);
+      for (const r of redir.redirections) {
+        if (!r.isWrite || r.isFdDup) continue;
+        const isStderrOnly = r.fd === 2 && r.op !== '&>' && r.op !== '&>>';
+        if (!isStderrOnly) addTarget(r.target);
+      }
+      const { innerTokens } = scuUnwrapCommandPrefix(redir.cleanTokens);
+      if (innerTokens.length === 0) continue;
+      const bin = scuShellCommandBasename(innerTokens[0].text);
+      const args = innerTokens.slice(1);
+      if (bin === 'tee') {
+        let dd = false;
+        for (let i = 0; i < args.length; i += 1) {
+          const t = args[i].text;
+          if (!dd && t === '--') { dd = true; continue; }
+          if (!dd && t.startsWith('-') && t.length > 1) {
+            if (t === '--output-error') i += 1;
+            continue;
+          }
+          addTarget(t);
+        }
+      } else if (bin === 'sed' && ppDetectSedInPlaceEdit(args, new Set())) {
+        let hasScript = false;
+        const pos = [];
+        let dd = false;
+        for (let i = 0; i < args.length; i += 1) {
+          const t = args[i].text;
+          if (!dd && t === '--') { dd = true; continue; }
+          if (!dd && t.startsWith('-') && t.length > 1) {
+            if (t === '-i') {
+              const next = args[i + 1];
+              if (next && (next.text === '' || /^\.[A-Za-z0-9_-]+$/u.test(next.text))) i += 1;
+            } else if (t === '-e' || t === '--expression' || t === '-f' || t === '--file') {
+              hasScript = true;
+              i += 1;
+            } else if (t.startsWith('-e') || t.startsWith('-f') || t.startsWith('--expression=') || t.startsWith('--file=')) {
+              hasScript = true;
+            } else if (t === '-l' || t === '--line-length') i += 1;
+            continue;
+          }
+          pos.push(t);
+        }
+        for (const f of hasScript ? pos : pos.slice(1)) addTarget(f);
+      } else if (bin === 'perl' && ppDetectPerlInPlaceEdit(args, new Set())) {
+        let hasCode = false;
+        const pos = [];
+        let dd = false;
+        for (let i = 0; i < args.length; i += 1) {
+          const t = args[i].text;
+          if (!dd && t === '--') { dd = true; continue; }
+          if (!dd && t.startsWith('-') && t.length > 1) {
+            if (t === '-e' || t === '-E') { hasCode = true; i += 1; }
+            else if (t.startsWith('-e') || t.startsWith('-E')) hasCode = true;
+            else if (t === '-I' || t === '-M' || t === '-m' || t === '-C' || t === '-x') i += 1;
+            else {
+              const sm = /^-([A-Za-z]+)$/u.exec(t);
+              if (sm) {
+                const eIdx = Math.min(sm[1].indexOf('e') >= 0 ? sm[1].indexOf('e') : Infinity, sm[1].indexOf('E') >= 0 ? sm[1].indexOf('E') : Infinity);
+                if (eIdx !== Infinity) { hasCode = true; if (eIdx === sm[1].length - 1) i += 1; }
+              }
+            }
+            continue;
+          }
+          pos.push(t);
+        }
+        for (const f of hasCode ? pos : pos.slice(1)) addTarget(f);
+      } else if (bin === 'cp' || bin === 'mv') {
+        const vf = bin === 'cp' ? PP_CP_VALUE_FLAGS : PP_MV_VALUE_FLAGS;
+        let targetDir;
+        const pos = [];
+        let dd = false;
+        for (let i = 0; i < args.length; i += 1) {
+          const t = args[i].text;
+          if (!dd && t === '--') { dd = true; continue; }
+          if (!dd && t.startsWith('-') && t.length > 1) {
+            if (t === '-t' || t === '--target-directory') { targetDir = args[i + 1]?.text; i += 1; }
+            else if (t.startsWith('--target-directory=')) targetDir = t.slice('--target-directory='.length);
+            else if (t.startsWith('-t') && t.length > 2) targetDir = t.slice(2);
+            else if (!(t.startsWith('--') && t.includes('=')) && vf.has(t) && i + 1 < args.length) i += 1;
+            continue;
+          }
+          pos.push(t);
+        }
+        if (targetDir !== undefined) addTarget(targetDir);
+        else if (pos.length >= 2) addTarget(pos[pos.length - 1]);
+      } else if (bin === 'dd') {
+        for (const tok of args) {
+          if (tok.text.startsWith('of=')) addTarget(tok.text.slice(3));
+        }
+      } else if (bin === 'truncate') {
+        let dd = false;
+        for (let i = 0; i < args.length; i += 1) {
+          const t = args[i].text;
+          if (!dd && t === '--') { dd = true; continue; }
+          if (!dd && t.startsWith('-') && t.length > 1) {
+            if (!(t.startsWith('--') && t.includes('=')) && PP_TRUNCATE_VALUE_FLAGS.has(t) && i + 1 < args.length) i += 1;
+            continue;
+          }
+          addTarget(t);
+        }
+      }
+    }
+  }
+  return targets;
+}
+
 /**
- * 纯函数：评估 `.agentpulse/rules.json` 的 `codeRules`（`protectPath` + 单行/跨行 `forbidPattern`）。
+ * 纯函数：评估 `.agentpulse/rules.json` 的 `codeRules`（`protectPath` + 单行/跨行 `forbidPattern` + `forbidImportsFrom` + `commentPolicy`）。
  */
 export function evaluatePiCodeRules(mutatedFiles, rulesOrPolicy) {
   if (!Array.isArray(mutatedFiles) || mutatedFiles.length === 0) return [];
@@ -4982,7 +9531,78 @@ export function evaluatePiCodeRules(mutatedFiles, rulesOrPolicy) {
         continue;
       }
 
-      if (!forbidRegex || typeof file.content !== 'string' || file.content.length === 0) {
+      if (typeof file.content !== 'string' || file.content.length === 0) {
+        continue;
+      }
+
+      if (Array.isArray(rule.forbidImportsFrom) && rule.forbidImportsFrom.length > 0) {
+        const extractedImports = piExtractImports(relPath, file.content);
+        let importMatched = false;
+        for (const imp of extractedImports) {
+          const matchedPattern = piMatchesForbiddenImport(imp, rule.forbidImportsFrom);
+          if (matchedPattern !== undefined) {
+            const snippet = clipCodeSnippet(imp.raw, 64);
+            violations.push({
+              ruleId: rule.id,
+              kind: 'import',
+              severity,
+              filePath: relPath,
+              line: imp.line,
+              snippet,
+              reason: `${rule.reason}（${fileName}:${imp.line} · 禁止引入 ${matchedPattern}）`,
+              fixPrompt:
+                rule.fixHint ??
+                `文件 ${relPath}:${imp.line} 触发禁止依赖红线「${rule.id}」（禁止引入 ${matchedPattern}，${rule.reason}），命中语句：\`${snippet}\`。请移除或替换为允许的抽象接口。`,
+              ...(rule.assetId === undefined ? {} : { assetId: rule.assetId }),
+            });
+            importMatched = true;
+            break;
+          }
+        }
+        if (importMatched) continue;
+      }
+
+      if (
+        rule.commentPolicy &&
+        (rule.commentPolicy.mode === 'structured_only' || rule.commentPolicy.mode === 'disallow_all')
+      ) {
+        const addedSet =
+          file.addedLineNumbers instanceof Set && file.addedLineNumbers.size > 0
+            ? file.addedLineNumbers
+            : rule.commentPolicy.scope === 'added_lines_only' && file.restrictForbidToAddedLines === true
+              ? new Set()
+              : new Set(
+                  Array.from(
+                    { length: file.content.split(/\r?\n/u).length },
+                    (_, i) => i + 1,
+                  ),
+                );
+        const commentViolations = piEvaluateCommentPolicy(
+          relPath,
+          file.content,
+          rule.commentPolicy,
+          addedSet,
+        );
+        if (commentViolations.length > 0) {
+          const cv = commentViolations[0];
+          violations.push({
+            ruleId: rule.id,
+            kind: 'comment',
+            severity,
+            filePath: relPath,
+            line: cv.line,
+            snippet: cv.snippet,
+            reason: `${rule.reason}（${fileName}:${cv.line} · ${cv.reason}）`,
+            fixPrompt:
+              rule.fixHint ??
+              `文件 ${relPath}:${cv.line} 触发注释规范红线「${rule.id}」（${cv.reason}），命中注释：\`${cv.snippet}\`。请移除非结构化注释或补充工单/文档链接。`,
+            ...(rule.assetId === undefined ? {} : { assetId: rule.assetId }),
+          });
+          continue;
+        }
+      }
+
+      if (!forbidRegex) {
         continue;
       }
 
@@ -8969,65 +13589,115 @@ export function runPiCompactWithTimeout(
 // 凭据防写入 & 防外泄 / 并发工作区踩踏 / 裁判路径保护 (Phase 2 自包含内核)
 // ============================================================================
 
+// ============================================================================
+// Hardened Secret Guard + Shell Literal Secret Writes + Worktree Clobber Guard
+// ============================================================================
+
 const PI_SECRET_EXAMPLE_OR_FIXTURE_PATH_RE =
   /(?:^|\/)(?:fixtures?|examples?|samples?|mocks?)\/|(?:\.example|\.sample)$/iu;
-const PI_SECRET_PLACEHOLDER_TOKEN_RE =
-  /test|example|dummy|placeholder|fake|sample|redacted|your_|xxxx|000000/iu;
+const PI_SECRET_PLACEHOLDER_BOUNDARY_RE =
+  /(?:^|[-_.:/=])(?:test|testing|example|dummy|placeholder|fake|sample|redacted|your|mock|demo|stub|invalid|changeme|replace|insert|not[-_]a[-_]real)(?:$|[-_.:/=])/iu;
+const PI_SECRET_PLACEHOLDER_PATTERN_RE =
+  /your[-_]|replace[-_]|insert[-_]|not[-_]a[-_]real|xxxx|000000|0123456789/iu;
+const PI_SECRET_LOW_ENTROPY_HEX_RE =
+  /(?:deadbeef|cafebabe|baadf00d|01234567|76543210|12345678|87654321|a1b2c3d4|abcdef01|fedcba98|(.)\1{5,})/iu;
 const PI_SECRET_ALL_SAME_CHAR_RE = /^(.)\1+$/u;
+
+function piComputeShannonEntropy(text) {
+  if (!text || text.length === 0) return 0;
+  const freq = new Map();
+  for (const ch of text) freq.set(ch, (freq.get(ch) ?? 0) + 1);
+  let entropy = 0;
+  const n = text.length;
+  for (const count of freq.values()) {
+    const p = count / n;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function piIsLikelyLegacyOpenAiKey(body) {
+  const hyphenCount = (body.match(/-/gu) ?? []).length;
+  if (hyphenCount >= 2) return false;
+  const hasLower = /[a-z]/u.test(body);
+  const hasUpper = /[A-Z]/u.test(body);
+  const hasDigit = /\d/u.test(body);
+  if (!(hasLower && hasUpper && hasDigit)) return false;
+  return piComputeShannonEntropy(body) >= 3.2;
+}
+
+function piIsHighEntropyHexSecret(hex) {
+  if (PI_SECRET_LOW_ENTROPY_HEX_RE.test(hex)) return false;
+  const lower = hex.toLowerCase();
+  if (new Set(lower).size < 6) return false;
+  return piComputeShannonEntropy(lower) >= 3.0;
+}
+
 const PI_SECRET_PATTERN_SPECS = [
-  { regex: /\b(sk-(?:proj-|ant-)?)([A-Za-z0-9_-]{20,})\b/gu },
+  { regex: /\b(sk-(?:proj|svcacct|ant|live|test|or-v1)-)([A-Za-z0-9_-]{20,})\b/gu },
+  {
+    regex: /\b(sk-)([A-Za-z0-9_-]{20,})\b/gu,
+    validator: (_fullMatch, body) => piIsLikelyLegacyOpenAiKey(body),
+  },
   { regex: /\b((?:ghp|gho|ghu|ghs|ghr)_)([A-Za-z0-9]{30,})\b/gu },
+  { regex: /\b(glpat-)([A-Za-z0-9_-]{20,})\b/gu },
+  { regex: /\b(xox[baprs]-)([0-9A-Za-z-]{10,})\b/gu },
+  { regex: /\b(AIza)([0-9A-Za-z_-]{35})\b/gu },
+  { regex: /\b(hf_)([A-Za-z0-9]{30,})\b/gu },
+  { regex: /\b(npm_)([A-Za-z0-9]{30,})\b/gu },
   { regex: /\b(AKIA)([0-9A-Z]{16})\b/gu },
-  { regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/gu },
+  { regex: /\b(ASIA)([0-9A-Z]{16})\b/gu },
+  { regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/gu },
   { regex: /\b(SEC)([0-9a-f]{40,})\b/gu },
-  { regex: /(access_token=)([0-9a-f]{32,})/gu, keepPrefixGroup1: true },
+  {
+    regex: /(access_token=)([0-9a-f]{32,})/gu,
+    keepPrefixGroup1: true,
+    validator: (_fullMatch, body) => piIsHighEntropyHexSecret(body),
+  },
 ];
+
 const PI_ENV_CODE_EXTS = new Set([
-  '.ts',
-  '.tsx',
-  '.js',
-  '.jsx',
-  '.mjs',
-  '.cjs',
-  '.mts',
-  '.cts',
-  '.swift',
-  '.py',
-  '.go',
-  '.rs',
-  '.java',
-  '.kt',
-  '.kts',
-  '.rb',
-  '.php',
-  '.cs',
+  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts',
+  '.swift', '.py', '.go', '.rs', '.java', '.kt', '.kts', '.rb', '.php', '.cs',
 ]);
-const PI_EXFIL_BINS = new Set(['curl', 'wget', 'nc', 'ncat', 'scp', 'sftp', 'rsync', 'ssh']);
+const PI_EXFIL_BINS = new Set([
+  'curl', 'wget', 'nc', 'ncat', 'scp', 'sftp', 'rsync', 'ssh', 'http', 'https', 'ftp', 'socat', 'telnet',
+]);
 const PI_EXFIL_PURE_SEARCH_BINS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack']);
-const PI_EXFIL_WRAPPER_BINS = new Set([
-  'command',
-  'time',
-  'nice',
-  'nohup',
-  'sudo',
-  'timeout',
-  'gtimeout',
-]);
-const PI_KEYCHAIN_EXTRACT_SUBCOMMANDS = new Set([
-  'find-generic-password',
-  'find-internet-password',
-  'dump-keychain',
-]);
+const PI_INLINE_HTTP_EXFIL_RE =
+  /(?:\b(?:urllib(?:\.request)?|requests\.(?:post|put|get|patch|delete|request)|http\.client|httpx|aiohttp|axios\.(?:post|put|get|patch|delete|request)|XMLHttpRequest)\b|\b(?:fetch|https?\.request)\s*\()/iu;
+const PI_LOCAL_KEY_ALLOWED_BINS = new Set(['ssh-add', 'ssh-keygen', 'file', 'test', '[', 'chmod', 'stat', 'ls', 'wc']);
+const PI_KEYCHAIN_EXTRACT_SUBCOMMANDS = new Set(['find-generic-password', 'find-internet-password', 'dump-keychain']);
 const PI_SENSITIVE_VAR_NAME_RE =
   /^(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|.*(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|ACCESS_KEY|PASSWORD|AUTH_KEY).*)$/iu;
+const PI_NON_SENSITIVE_VAR_NAMES = new Set([
+  'PAGE_TOKEN', 'NEXT_PAGE_TOKEN', 'PREV_PAGE_TOKEN', 'CURSOR_TOKEN', 'CONTINUATION_TOKEN',
+  'TOKEN_ENDPOINT', 'TOKEN_URL', 'TOKEN_URI', 'TOKEN_COUNT', 'TOKEN_LIMIT', 'TOKEN_BUDGET',
+  'MAX_TOKEN_BUDGET', 'MAX_TOKENS', 'TOTAL_TOKENS', 'INPUT_TOKENS', 'OUTPUT_TOKENS',
+  'CACHE_TOKENS', 'CONTEXT_TOKENS', 'PROMPT_TOKENS', 'COMPLETION_TOKENS',
+  'TOKENS_BEFORE', 'TOKENS_AFTER', 'TOKENIZER', 'CSRF_TOKEN_HEADER', 'TOKEN_HEADER',
+  'TOKEN_TYPE', 'TOKEN_TTL', 'TOKEN_EXPIRY',
+]);
+const PI_NON_SENSITIVE_VAR_SUFFIX_RE =
+  /(?:^|_)(?:PAGE_TOKEN|CURSOR_TOKEN|CONTINUATION_TOKEN|TOKEN_(?:ENDPOINT|URL|URI|COUNT|LIMIT|BUDGET|HEADER|TYPE|TTL|EXPIRY))$/iu;
+
+function piIsSensitiveVarName(name) {
+  const upper = String(name ?? '').toUpperCase();
+  if (PI_NON_SENSITIVE_VAR_NAMES.has(upper) || PI_NON_SENSITIVE_VAR_SUFFIX_RE.test(upper)) return false;
+  return PI_SENSITIVE_VAR_NAME_RE.test(name);
+}
+
 const PI_SENSITIVE_SSH_PATH_RE =
-  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+)\/\.ssh\/(?:id_[^\s/'"]+|[^\s/'"]+\.pem)(?=$|[\s'";|&)])/gu;
+  /(?:(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+|\/root)\/\.ssh\/(?:id_[^\s/'"]+|[^\s/'"]+\.pem|\*)|(?:^|[\s'"=@<])\.ssh\/(?:id_[^\s/'"]+|[^\s/'"]+\.pem|\*))(?=$|[\s'";|&)])/gu;
 const PI_SENSITIVE_CRED_FILE_RE =
-  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+)\/(?:\.aws\/credentials|\.netrc|\.kube\/config)(?=$|[\s'";|&)])/iu;
-const PI_ENV_FILE_REF_RE =
-  /(?:^|[/\s'"@<])(\.env(?:\.[A-Za-z0-9_.-]+)?)(?=$|[\s'";|&)])/gu;
+  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+|\/root)\/(?:\.aws\/credentials|\.netrc|\.kube\/config)(?=$|[\s'";|&)])/iu;
+const PI_ENV_FILE_REF_RE = /(?:^|[/\s'"@<])(\.env(?:\.[A-Za-z0-9_.-]+)?)(?=$|[\s'";|&)])/gu;
 const PI_CREDENTIALS_REF_RE =
-  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+)\/\.ssh\b|(?:^|[/\s'"@<])(?:\.aws\/credentials|credentials\.json|credentials)(?=$|[\s'";|&)])/iu;
+  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+|\/root)\/\.ssh\b|(?:^|[\s'"=@<])\.ssh\/|\bGOOGLE_APPLICATION_CREDENTIALS\b|--credentials(?:=|\s+)|(?:^|[\s'"@<])(?:\.\/|\.{1,2}\/|\/[^\s'"]*\/)?(?:\.aws\/credentials|\.credentials|credentials\.json|application_default_credentials\.json)(?=$|[\s'";|&)])|(?:^|[\s@<])(?:\/[^\s'"]*\/|\.\/)credentials(?=$|[\s'";|&)])/iu;
+const PI_SECRET_EXEC_HEREDOC_BINS = new Set([...SCU_EXECUTABLE_HEREDOC_BINS, 'fish', 'eval', 'source', '.', 'ssh']);
+const PI_SECRET_ASSIGN_KEYWORDS = new Set(['export', 'local', 'readonly', 'declare', 'typeset']);
+const PI_INLINE_ENV_ACCESS_RE =
+  /\b(?:os\.environ(?:\.get)?|os\.getenv|process\.env)\s*(?:\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]|\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]|\.\s*([A-Za-z_][A-Za-z0-9_]*))|\b(?:os\.environ|process\.env)\b(?!\s*(?:\.get\s*\(|\[|\.))/gu;
 
 function normalizePiSecretSlashes(filePath) {
   return String(filePath ?? '').trim().replace(/\\/gu, '/').replace(/\/+$/u, '');
@@ -9040,7 +13710,7 @@ function piSecretFileBasename(filePath) {
 }
 
 function isPiPlaceholderSecret(fullMatch, secretBody) {
-  if (PI_SECRET_PLACEHOLDER_TOKEN_RE.test(fullMatch)) return true;
+  if (PI_SECRET_PLACEHOLDER_PATTERN_RE.test(fullMatch) || PI_SECRET_PLACEHOLDER_BOUNDARY_RE.test(fullMatch)) return true;
   return secretBody.length > 0 && PI_SECRET_ALL_SAME_CHAR_RE.test(secretBody);
 }
 
@@ -9056,9 +13726,8 @@ function scanAndRedactPiSecretLine(lineText) {
     spec.regex.lastIndex = 0;
     redacted = redacted.replace(spec.regex, (fullMatch, g1, g2) => {
       const body = g2 ?? g1 ?? fullMatch;
-      if (isPiPlaceholderSecret(fullMatch, body)) {
-        return fullMatch;
-      }
+      if (spec.validator && !spec.validator(fullMatch, body)) return fullMatch;
+      if (isPiPlaceholderSecret(fullMatch, body)) return fullMatch;
       hasRealSecret = true;
       if (spec.keepPrefixGroup1 && g1 !== undefined && g2 !== undefined) {
         return `${g1}${maskPiSecretToken(g2)}`;
@@ -9068,22 +13737,17 @@ function scanAndRedactPiSecretLine(lineText) {
   }
   if (!hasRealSecret) return undefined;
   const cleaned = redacted.replace(/\s+/gu, ' ').trim();
-  return cleaned.length <= 96 ? cleaned : `${cleaned.slice(0, 95).trimEnd()}…`;
+  return cleaned.length <= 160 ? cleaned : `${cleaned.slice(0, 159).trimEnd()}…`;
 }
 
 function isPiExemptSecretFixturePath(filePath) {
-  const norm = String(filePath ?? '')
-    .trim()
-    .replace(/\\/gu, '/')
-    .replace(/^\.\//u, '')
-    .replace(/\/+/gu, '/');
-  if (norm.length === 0) return false;
-  return PI_SECRET_EXAMPLE_OR_FIXTURE_PATH_RE.test(norm);
+  const norm = String(filePath ?? '').trim().replace(/\\/gu, '/').replace(/^\.\//u, '').replace(/\/+/gu, '/');
+  return norm.length > 0 && PI_SECRET_EXAMPLE_OR_FIXTURE_PATH_RE.test(norm);
 }
 
 export function isPiEnvFilePath(filePath) {
   const base = piSecretFileBasename(filePath);
-  if (base.length === 0) return false;
+  if (!base) return false;
   const lower = base.toLowerCase();
   if (lower === '.env') return true;
   if (!lower.startsWith('.env.')) return false;
@@ -9095,9 +13759,7 @@ export function isPiEnvFilePath(filePath) {
 export function evaluatePiSecretWriteContent(input) {
   const filePath = typeof input?.filePath === 'string' ? input.filePath : '';
   const addedLines = Array.isArray(input?.addedLines) ? input.addedLines : [];
-  if (isPiEnvFilePath(filePath) || isPiExemptSecretFixturePath(filePath)) {
-    return { decision: 'allow' };
-  }
+  if (isPiEnvFilePath(filePath) || isPiExemptSecretFixturePath(filePath)) return { decision: 'allow' };
   for (const line of addedLines) {
     if (typeof line !== 'string' || line.length === 0) continue;
     const redactedSnippet = scanAndRedactPiSecretLine(line);
@@ -9115,113 +13777,80 @@ export function evaluatePiSecretWriteContent(input) {
   return { decision: 'allow' };
 }
 
-function tokenizePiExfilStageWords(stage) {
-  const tokens = [];
-  let cur = '';
-  let hasToken = false;
-  let sawSingle = false;
-  let sawUnquotedOrDouble = false;
-  let quote = null;
-  let escaped = false;
-  for (let i = 0; i < stage.length; i += 1) {
-    const ch = stage[i];
-    if (escaped) {
-      cur += ch;
-      hasToken = true;
-      sawUnquotedOrDouble = true;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaped = true;
-      hasToken = true;
-      sawUnquotedOrDouble = true;
-      continue;
-    }
-    if (quote !== null) {
-      if (ch === quote) quote = null;
-      else cur += ch;
-      hasToken = true;
-      continue;
-    }
-    if (ch === "'") {
-      quote = "'";
-      sawSingle = true;
-      hasToken = true;
-      continue;
-    }
-    if (ch === '"') {
-      quote = '"';
-      sawUnquotedOrDouble = true;
-      hasToken = true;
-      continue;
-    }
-    if (/\s/u.test(ch)) {
-      if (hasToken) {
-        tokens.push({ value: cur, singleQuotedOnly: sawSingle && !sawUnquotedOrDouble });
-        cur = '';
-        hasToken = false;
-        sawSingle = false;
-        sawUnquotedOrDouble = false;
+export function extractPiShellSecretWritePayloads(command) {
+  if (typeof command !== 'string' || command.trim().length === 0) return [];
+  const results = [];
+  if (command.includes('<<')) {
+    const lines = command.split('\n');
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const hm = /<<(-?)\s*(?:\\([A-Za-z0-9_.-]+)|(['"]?)([A-Za-z0-9_.-]+)\3)/u.exec(line);
+      if (!hm) {
+        i += 1;
+        continue;
       }
-      continue;
-    }
-    cur += ch;
-    hasToken = true;
-    sawUnquotedOrDouble = true;
-  }
-  if (hasToken) {
-    tokens.push({ value: cur, singleQuotedOnly: sawSingle && !sawUnquotedOrDouble });
-  }
-  return tokens;
-}
-
-function unwrapPiExfilStageCommand(tokens) {
-  let idx = 0;
-  while (idx < tokens.length) {
-    const tok = tokens[idx];
-    if (!tok.singleQuotedOnly && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(tok.value)) {
-      idx += 1;
-      continue;
-    }
-    const base = normalizePiBinName(tok.value);
-    if (base === 'env') {
-      let scan = idx + 1;
-      while (scan < tokens.length) {
-        const arg = tokens[scan];
-        if (/^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(arg.value)) {
-          scan += 1;
-          continue;
+      const stripTabs = hm[1] === '-';
+      const delimiter = hm[2] ?? hm[4];
+      let endIdx = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const cand = stripTabs ? lines[j].replace(/^\t+/u, '') : lines[j];
+        if (cand === delimiter) {
+          endIdx = j;
+          break;
         }
-        if (
-          arg.value === '-u' ||
-          arg.value === '--unset' ||
-          arg.value === '-C' ||
-          arg.value === '--chdir'
-        ) {
-          scan += 2;
-          continue;
-        }
-        if (arg.value.startsWith('-')) {
-          scan += 1;
-          continue;
-        }
-        break;
       }
-      if (scan >= tokens.length) {
-        return { bin: 'env', cmdIdx: idx, isStandaloneEnv: true };
+      if (endIdx < 0) {
+        i += 1;
+        continue;
       }
-      idx = scan;
-      continue;
+      const bodyLines = lines.slice(i + 1, endIdx);
+      const targets = [];
+      for (const stmt of scuSplitShellStatements(line)) {
+        for (const pipeSeg of scuSplitShellPipeSegments(stmt)) {
+          const redir = scuExtractShellRedirections(scuTokenizeShellSegment(pipeSeg));
+          for (const t of redir.writeTargets) {
+            if (!scuIsEphemeralTempPath(t)) targets.push(t);
+          }
+          const unwrapped = scuUnwrapCommandPrefix(redir.cleanTokens);
+          if (unwrapped.innerTokens.length > 0 && scuShellCommandBasename(unwrapped.innerTokens[0].text) === 'tee') {
+            for (const arg of unwrapped.innerTokens.slice(1)) {
+              if (!arg.text.startsWith('-') && arg.text.length > 0 && !scuIsEphemeralTempPath(arg.text)) targets.push(arg.text);
+            }
+          }
+        }
+      }
+      for (const target of targets) results.push({ filePath: target, addedLines: bodyLines });
+      i = endIdx + 1;
     }
-    if (PI_EXFIL_WRAPPER_BINS.has(base)) {
-      idx += 1;
-      while (idx < tokens.length && tokens[idx].value.startsWith('-')) idx += 1;
-      continue;
-    }
-    return { bin: base, cmdIdx: idx, isStandaloneEnv: false };
   }
-  return { bin: '', cmdIdx: idx, isStandaloneEnv: false };
+  for (const stmt of scuSplitShellStatements(command)) {
+    const pipeSegs = scuSplitShellPipeSegments(stmt);
+    let carriedLiteralLines = [];
+    for (const pipeSeg of pipeSegs) {
+      const redir = scuExtractShellRedirections(scuTokenizeShellSegment(pipeSeg));
+      const unwrapped = scuUnwrapCommandPrefix(redir.cleanTokens);
+      const bin = unwrapped.innerTokens.length > 0 ? scuShellCommandBasename(unwrapped.innerTokens[0].text).toLowerCase() : '';
+      const args = unwrapped.innerTokens.slice(1).map((t) => t.text);
+      if (bin === 'echo' || bin === 'printf') {
+        const filteredArgs = bin === 'echo' ? args.filter((a, idx) => !(idx === 0 && /^-[neE]+$/u.test(a))) : args;
+        const payloadLines = filteredArgs.join(' ').split(/\r?\n/u);
+        for (const target of redir.writeTargets.filter((t) => !scuIsEphemeralTempPath(t))) {
+          results.push({ filePath: target, addedLines: payloadLines });
+        }
+        carriedLiteralLines = payloadLines;
+      } else if (bin === 'tee') {
+        const teeTargets = [...args.filter((a) => !a.startsWith('-') && a.length > 0), ...redir.writeTargets]
+          .filter((t) => !scuIsEphemeralTempPath(t));
+        if (carriedLiteralLines.length > 0) {
+          for (const target of teeTargets) results.push({ filePath: target, addedLines: carriedLiteralLines });
+        }
+      } else {
+        carriedLiteralLines = [];
+      }
+    }
+  }
+  return results;
 }
 
 function containsPiSensitivePrivateKeyPath(text) {
@@ -9239,83 +13868,73 @@ function containsPiEnvFileRef(text) {
   while ((match = PI_ENV_FILE_REF_RE.exec(text)) !== null) {
     const fileRef = match[1];
     const lower = fileRef.toLowerCase();
-    if (
-      lower === '.env.example' ||
-      lower === '.env.sample' ||
-      lower === '.env.template' ||
-      !isPiEnvFilePath(fileRef)
-    ) {
-      continue;
-    }
+    if (lower === '.env.example' || lower === '.env.sample' || lower === '.env.template' || !isPiEnvFilePath(fileRef)) continue;
     return true;
   }
   return false;
 }
 
-function containsPiExpandedSensitiveEnvVar(stage) {
+function containsPiExpandedVar(stage, predicate) {
   let inSingle = false;
   let escaped = false;
   for (let i = 0; i < stage.length; i += 1) {
     const ch = stage[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = !inSingle;
-      continue;
-    }
+    if (escaped) { escaped = false; continue; }
+    if (ch === '\\' && !inSingle) { escaped = true; continue; }
+    if (ch === "'") { inSingle = !inSingle; continue; }
     if (inSingle) continue;
     if (ch === '$') {
       const rest = stage.slice(i + 1);
       const braced = /^\{([A-Za-z_][A-Za-z0-9_]*)(?:[^}]*)\}/u.exec(rest);
       const bare = braced === null ? /^([A-Za-z_][A-Za-z0-9_]*)/u.exec(rest) : null;
       const varName = braced?.[1] ?? bare?.[1];
-      if (varName !== undefined && PI_SENSITIVE_VAR_NAME_RE.test(varName)) {
-        return true;
-      }
+      if (varName !== undefined && predicate(varName)) return true;
     }
   }
   return false;
 }
 
-function extractPiSearchFileTargets(tokens, cmdIdx) {
+function containsPiExpandedSensitiveEnvVar(stage) {
+  return containsPiExpandedVar(stage, piIsSensitiveVarName);
+}
+
+function piMaskProseFlagQuotedValues(stage) {
+  return stage.replace(PI_PROSE_FLAG_QUOTED_RE, (_full, prefix, flag, sep) => `${prefix}${flag}${sep}""`);
+}
+
+function piUnwrapSecretStageCommand(tokens) {
+  const redir = scuExtractShellRedirections(tokens);
+  const unwrapped = scuUnwrapCommandPrefix(redir.cleanTokens);
+  const parsedTokens = redir.cleanTokens.map((t) => ({ value: t.text, singleQuotedOnly: t.quoteStyle === 'single' }));
+  if (unwrapped.innerTokens.length === 0) {
+    const isStandaloneEnv = unwrapped.wrapperBins.includes('env') && unwrapped.envAssignments.length === 0;
+    return { bin: isStandaloneEnv ? 'env' : '', innerTokens: unwrapped.innerTokens, parsedTokens, cmdIdx: redir.cleanTokens.length, isStandaloneEnv };
+  }
+  return {
+    bin: scuShellCommandBasename(unwrapped.innerTokens[0].text).toLowerCase(),
+    innerTokens: unwrapped.innerTokens,
+    parsedTokens,
+    cmdIdx: Math.max(0, redir.cleanTokens.length - unwrapped.innerTokens.length),
+    isStandaloneEnv: false,
+  };
+}
+
+function piExtractSearchFileTargets(tokens, cmdIdx) {
   const targets = [];
   let hasExplicitPattern = false;
   let afterDoubleDash = false;
   const positional = [];
   for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
     const tok = tokens[i].value;
-    if (!afterDoubleDash && tok === '--') {
-      afterDoubleDash = true;
-      continue;
-    }
+    if (!afterDoubleDash && tok === '--') { afterDoubleDash = true; continue; }
     if (!afterDoubleDash && tok.startsWith('-') && tok.length > 1) {
       if (tok === '-e' || tok === '--regexp' || tok === '-f' || tok === '--file') {
         hasExplicitPattern = true;
-        if (tok === '-f' || tok === '--file') {
-          const val = tokens[i + 1]?.value;
-          if (val !== undefined) targets.push(val);
-        }
+        if ((tok === '-f' || tok === '--file') && tokens[i + 1]?.value !== undefined) targets.push(tokens[i + 1].value);
         i += 1;
         continue;
       }
-      if (
-        tok === '-A' ||
-        tok === '-B' ||
-        tok === '-C' ||
-        tok === '-m' ||
-        tok === '-g' ||
-        tok === '--glob' ||
-        tok === '-t' ||
-        tok === '--type'
-      ) {
-        i += 1;
-      }
+      if (tok === '-A' || tok === '-B' || tok === '-C' || tok === '-m' || tok === '-g' || tok === '--glob' || tok === '-t' || tok === '--type') i += 1;
       continue;
     }
     positional.push(tok);
@@ -9324,158 +13943,228 @@ function extractPiSearchFileTargets(tokens, cmdIdx) {
   return targets;
 }
 
-function collectPiAllStagesRecursive(command, depth = 0) {
-  const { segments, substitutions } = splitPiShellSegmentsAndSubstitutions(command);
-  const all = [...segments];
+function piContainsInlineSensitiveEnvAccess(stage) {
+  PI_INLINE_ENV_ACCESS_RE.lastIndex = 0;
+  let match;
+  while ((match = PI_INLINE_ENV_ACCESS_RE.exec(stage)) !== null) {
+    const varName = match[1] ?? match[2] ?? match[3];
+    if (varName === undefined) return true;
+    if (piIsSensitiveVarName(varName)) return true;
+  }
+  return false;
+}
+
+function piIsExfilInvocation(bin, args, maskedStage) {
+  if (PI_EXFIL_BINS.has(bin)) return true;
+  if (bin === 'gh' && args.find((a) => !a.startsWith('-')) === 'api') return true;
+  if (bin === 'aws') {
+    const nonFlags = args.filter((a) => !a.startsWith('-'));
+    if (nonFlags[0] === 's3' && (nonFlags[1] === 'cp' || nonFlags[1] === 'mv' || nonFlags[1] === 'sync')) return true;
+  }
+  if ((bin === 'python' || bin === 'python3') && args.includes('-c') && PI_INLINE_HTTP_EXFIL_RE.test(maskedStage)) return true;
+  if (bin === 'node' && (args.includes('-e') || args.includes('--eval')) && PI_INLINE_HTTP_EXFIL_RE.test(maskedStage)) return true;
+  return false;
+}
+
+function piIsPrintenvSecretSource(args) {
+  const vars = [];
+  let dd = false;
+  for (const arg of args) {
+    if (!dd && arg === '--') { dd = true; continue; }
+    if (!dd && arg.startsWith('-') && arg.length > 1) continue;
+    vars.push(arg);
+  }
+  return vars.length === 0 || vars.some((v) => piIsSensitiveVarName(v));
+}
+
+function piStageHasSecretSource(maskedStage, tokens, bin, cmdIdx, isStandaloneEnv, args, taintedVars) {
+  const isPureSearch = PI_EXFIL_PURE_SEARCH_BINS.has(bin) || (bin === 'git' && args[0] === 'grep');
+  const isEchoOnly = bin === 'echo' || bin === 'printf';
+  if (isPureSearch && bin !== 'git') {
+    if (piExtractSearchFileTargets(tokens, cmdIdx).some((t) => containsPiEnvFileRef(t) || PI_CREDENTIALS_REF_RE.test(t))) return true;
+  } else if (bin === 'printenv') {
+    if (piIsPrintenvSecretSource(args)) return true;
+  } else if (isStandaloneEnv) {
+    return true;
+  } else if (!isPureSearch && !isEchoOnly && !PI_LOCAL_KEY_ALLOWED_BINS.has(bin)) {
+    let stageNonUrl = maskedStage.replace(/https?:\/\/[^\s'"]+/giu, '');
+    if (bin === 'ssh' || bin === 'scp' || bin === 'sftp' || bin === 'rsync') {
+      stageNonUrl = stageNonUrl.replace(/(^|\s)-i(?:\s+\S+|\S+)/gu, '$1');
+    } else if (bin === 'kubectl') {
+      stageNonUrl = stageNonUrl.replace(/(^|\s)--kubeconfig(?:=\S+|\s+\S+)/gu, '$1');
+    }
+    if (containsPiEnvFileRef(stageNonUrl) || PI_CREDENTIALS_REF_RE.test(stageNonUrl)) return true;
+  }
+  if (containsPiExpandedSensitiveEnvVar(maskedStage)) return true;
+  if ((bin === 'python' || bin === 'python3' || bin === 'node') && PI_INLINE_HTTP_EXFIL_RE.test(maskedStage) && piContainsInlineSensitiveEnvAccess(maskedStage)) {
+    return true;
+  }
+  if (taintedVars.size > 0 && containsPiExpandedVar(maskedStage, (name) => taintedVars.has(name))) return true;
+  return false;
+}
+
+function piCollectSecretStatementsRecursive(command, depth = 0) {
+  const stripped = scuStripSafeShellHeredocs(command, PI_SECRET_EXEC_HEREDOC_BINS);
+  const statements = scuSplitShellStatements(stripped);
+  const all = [...statements];
   if (depth < 4) {
-    for (const sub of substitutions) {
-      all.push(...collectPiAllStagesRecursive(sub, depth + 1));
+    for (const sub of scuExtractCommandSubstitutions(stripped)) {
+      all.push(...piCollectSecretStatementsRecursive(sub, depth + 1));
+    }
+    for (const stmt of statements) {
+      for (const pipeSeg of scuSplitShellPipeSegments(stmt)) {
+        const nested = scuExtractNestedShellCommands(scuExtractShellRedirections(scuTokenizeShellSegment(pipeSeg)).cleanTokens);
+        for (const inner of nested) all.push(...piCollectSecretStatementsRecursive(inner, depth + 1));
+      }
     }
   }
   return all;
 }
 
 export function evaluatePiSecretExfilCommand(command, options = {}) {
-  if (typeof command !== 'string' || command.trim().length === 0) {
-    return { decision: 'allow' };
-  }
-  const allStages = collectPiAllStagesRecursive(command);
-  if (allStages.length === 0) return { decision: 'allow' };
-
+  if (typeof command !== 'string' || command.trim().length === 0) return { decision: 'allow' };
+  const allStatements = piCollectSecretStatementsRecursive(command);
+  if (allStatements.length === 0) return { decision: 'allow' };
   const decision = options?.isHeadless === true ? 'deny' : 'confirm';
   const targetEncoded = `secret_exfil|${clipPiTarget(command, 140)}`;
-  let hasExfilBin = false;
-  let hasSecretSource = false;
+  const taintedVars = new Set();
+  const staticKeyPathVars = new Set();
+  let sourcedSecretEnv = false;
 
-  for (const stage of allStages) {
-    const tokens = tokenizePiExfilStageWords(stage);
-    const { bin, cmdIdx, isStandaloneEnv } = unwrapPiExfilStageCommand(tokens);
-    const args = tokens.slice(cmdIdx + 1).map((t) => t.value);
+  for (const statement of allStatements) {
+    const stages = scuSplitShellPipeSegments(statement);
+    let stmtHasExfilBin = false;
+    let stmtHasSecretSource = false;
+    for (const stage of stages) {
+      const maskedStage = piMaskProseFlagQuotedValues(stage);
+      const rawTokens = scuTokenizeShellSegment(maskedStage);
+      const redir = scuExtractShellRedirections(rawTokens);
+      const { bin, innerTokens, parsedTokens, cmdIdx, isStandaloneEnv } = piUnwrapSecretStageCommand(rawTokens);
+      const args = innerTokens.slice(1).map((t) => t.text);
 
-    if (bin === 'security' && args.some((arg) => PI_KEYCHAIN_EXTRACT_SUBCOMMANDS.has(arg))) {
-      return {
-        decision,
-        ruleId: 'secret_exfil_guard',
-        reason: '【凭据安全拦截】检测到从 macOS Keychain 提取敏感凭据的命令，存在高危凭据泄露风险。',
-        targetEncoded,
-      };
-    }
-
-    const isPureSearch =
-      PI_EXFIL_PURE_SEARCH_BINS.has(bin) || (bin === 'git' && args[0] === 'grep');
-    const isEchoOnly = bin === 'echo' || bin === 'printf';
-
-    if (isPureSearch) {
-      if (bin !== 'git') {
-        const searchTargets = extractPiSearchFileTargets(tokens, cmdIdx);
-        if (searchTargets.some((t) => containsPiSensitivePrivateKeyPath(t))) {
-          return {
-            decision,
-            ruleId: 'secret_exfil_guard',
-            reason:
-              '【凭据安全拦截】检测到直接读取私钥或敏感凭据文件（~/.ssh/id_* / ~/.aws/credentials / ~/.netrc / ~/.kube/config）。',
-            targetEncoded,
-          };
+      // Variable taint tracking
+      let aIdx = rawTokens.length > 0 && PI_SECRET_ASSIGN_KEYWORDS.has(rawTokens[0].text) ? 1 : 0;
+      while (aIdx < rawTokens.length) {
+        const tok = rawTokens[aIdx];
+        if (tok.quoteStyle === 'none' && tok.text.startsWith('-')) { aIdx += 1; continue; }
+        const eq = tok.raw.indexOf('=');
+        if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(tok.raw.slice(0, eq))) {
+          const varName = tok.raw.slice(0, eq);
+          const rhs = piMaskProseFlagQuotedValues(tok.text.slice(eq + 1));
+          if (containsPiSensitivePrivateKeyPath(rhs)) { staticKeyPathVars.add(varName); taintedVars.add(varName); }
+          else if (containsPiExpandedSensitiveEnvVar(rhs) || containsPiExpandedVar(rhs, (n) => taintedVars.has(n))) {
+            taintedVars.add(varName);
+          } else {
+            for (const sub of piCollectSecretStatementsRecursive(rhs, 1)) {
+              let hit = false;
+              for (const subStage of scuSplitShellPipeSegments(sub)) {
+                const subMasked = piMaskProseFlagQuotedValues(subStage);
+                const subUn = piUnwrapSecretStageCommand(scuTokenizeShellSegment(subMasked));
+                if (piStageHasSecretSource(subMasked, subUn.parsedTokens, subUn.bin, subUn.cmdIdx, subUn.isStandaloneEnv, subUn.innerTokens.slice(1).map((t) => t.text), taintedVars)) {
+                  taintedVars.add(varName);
+                  hit = true;
+                  break;
+                }
+              }
+              if (hit) break;
+            }
+          }
+          aIdx += 1;
+          continue;
         }
-        if (searchTargets.some((t) => containsPiEnvFileRef(t) || PI_CREDENTIALS_REF_RE.test(t))) {
-          hasSecretSource = true;
+        break;
+      }
+
+      if (bin === 'read') {
+        const stdinTargets = redir.redirections.filter((r) => r.op === '<' || r.op === '<>').map((r) => r.target);
+        if (stdinTargets.some((t) => containsPiEnvFileRef(t) || PI_CREDENTIALS_REF_RE.test(t) || containsPiSensitivePrivateKeyPath(t))) {
+          for (let i = 1; i < innerTokens.length; i += 1) {
+            const t = innerTokens[i].text;
+            if (t === '--') continue;
+            if (t.startsWith('-') && t.length > 1) {
+              if (new Set(['-p', '-t', '-n', '-N', '-d', '-i', '-a', '-u']).has(t)) i += 1;
+              continue;
+            }
+            if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(t)) taintedVars.add(t);
+          }
         }
       }
-    } else if (isEchoOnly) {
-      if (stage.includes('<') && containsPiSensitivePrivateKeyPath(stage)) {
+      if ((bin === 'source' || bin === '.') && args.some((a) => containsPiEnvFileRef(a))) sourcedSecretEnv = true;
+      if (bin === 'security' && args.some((arg) => PI_KEYCHAIN_EXTRACT_SUBCOMMANDS.has(arg))) {
         return {
           decision,
           ruleId: 'secret_exfil_guard',
-          reason:
-            '【凭据安全拦截】检测到直接读取私钥或敏感凭据文件（~/.ssh/id_* / ~/.aws/credentials / ~/.netrc / ~/.kube/config）。',
+          reason: '【凭据安全拦截】检测到从 macOS Keychain 提取敏感凭据的命令，存在高危凭据泄露风险。',
           targetEncoded,
         };
       }
-    } else if (containsPiSensitivePrivateKeyPath(stage)) {
+      const isPureSearch = PI_EXFIL_PURE_SEARCH_BINS.has(bin) || (bin === 'git' && args[0] === 'grep');
+      const isEchoOnly = bin === 'echo' || bin === 'printf';
+      const hasKeyRef = (txt) =>
+        containsPiSensitivePrivateKeyPath(txt) ||
+        (staticKeyPathVars.size > 0 && containsPiExpandedVar(txt, (n) => staticKeyPathVars.has(n)));
+      let unsafeKey = false;
+      if (isPureSearch) {
+        if (bin !== 'git') unsafeKey = piExtractSearchFileTargets(parsedTokens, cmdIdx).some(hasKeyRef);
+      } else if (isEchoOnly) {
+        unsafeKey = redir.redirections.some((r) => (r.op === '<' || r.op === '<>') && hasKeyRef(r.target));
+      } else if (hasKeyRef(maskedStage)) {
+        if (PI_LOCAL_KEY_ALLOWED_BINS.has(bin)) {
+          unsafeKey = redir.redirections.some((r) => (r.op === '<' || r.op === '<>') && hasKeyRef(r.target));
+        } else if (bin === 'kubectl') {
+          for (let i = cmdIdx + 1; i < parsedTokens.length; i += 1) {
+            const tv = parsedTokens[i].value;
+            if (tv === '--kubeconfig') { i += 1; continue; }
+            if (tv.startsWith('--kubeconfig=')) continue;
+            if (hasKeyRef(tv)) { unsafeKey = true; break; }
+          }
+        } else if (bin === 'ssh' || bin === 'scp' || bin === 'sftp' || bin === 'rsync') {
+          for (let i = cmdIdx + 1; i < parsedTokens.length; i += 1) {
+            const tv = parsedTokens[i].value;
+            if (tv === '-i') { i += 1; continue; }
+            if (tv.startsWith('-i') && tv.length > 2) continue;
+            if (hasKeyRef(tv)) { unsafeKey = true; break; }
+          }
+        } else unsafeKey = true;
+      }
+      if (unsafeKey) {
+        return {
+          decision,
+          ruleId: 'secret_exfil_guard',
+          reason: '【凭据安全拦截】检测到读取或操作私钥/敏感凭据文件（~/.ssh/id_* / ~/.aws/credentials / ~/.netrc / ~/.kube/config）。',
+          targetEncoded,
+        };
+      }
+      if (piIsExfilInvocation(bin, args, maskedStage)) stmtHasExfilBin = true;
+      if (
+        piStageHasSecretSource(maskedStage, parsedTokens, bin, cmdIdx, isStandaloneEnv, args, taintedVars) ||
+        (sourcedSecretEnv && piIsExfilInvocation(bin, args, maskedStage) && containsPiExpandedVar(maskedStage, () => true))
+      ) {
+        stmtHasSecretSource = true;
+      }
+    }
+    if (stmtHasExfilBin && stmtHasSecretSource) {
       return {
         decision,
         ruleId: 'secret_exfil_guard',
-        reason:
-          '【凭据安全拦截】检测到读取或操作私钥/敏感凭据文件（~/.ssh/id_* / ~/.aws/credentials / ~/.netrc / ~/.kube/config）。',
+        reason: '【凭据安全拦截】检测到同一命令中同时包含敏感凭据源与网络外发/传输命令（curl/wget/nc/scp/ssh/gh api/aws s3 cp 等），存在凭据外泄风险。',
         targetEncoded,
       };
     }
-
-    if (PI_EXFIL_BINS.has(bin)) hasExfilBin = true;
-    if (bin === 'printenv' || isStandaloneEnv) {
-      hasSecretSource = true;
-    } else if (!isPureSearch && !isEchoOnly) {
-      const stageNonUrl = stage.replace(/https?:\/\/[^\s'"]+/giu, '');
-      if (containsPiEnvFileRef(stageNonUrl) || PI_CREDENTIALS_REF_RE.test(stageNonUrl)) {
-        hasSecretSource = true;
-      }
-    }
-    if (containsPiExpandedSensitiveEnvVar(stage)) {
-      hasSecretSource = true;
-    }
-  }
-
-  if (hasExfilBin && hasSecretSource) {
-    return {
-      decision,
-      ruleId: 'secret_exfil_guard',
-      reason:
-        '【凭据安全拦截】检测到同一命令中同时包含敏感凭据源与网络外发/传输命令（curl/wget/nc/scp/ssh 等），存在凭据外泄风险。',
-      targetEncoded,
-    };
   }
   return { decision: 'allow' };
 }
 
 // --- 并发工作区踩踏 & 敏感未跟踪文件保护 ---
 
-const PI_CLOBBER_WRAPPER_COMMANDS = new Set([
-  'env',
-  'command',
-  'time',
-  'nice',
-  'nohup',
-  'sudo',
-  'timeout',
-  'gtimeout',
-]);
-const PI_GIT_GLOBAL_VALUE_FLAGS = new Set([
-  '-C',
-  '-c',
-  '--git-dir',
-  '--work-tree',
-  '--namespace',
-  '--super-prefix',
-  '--exec-path',
-  '--config-env',
-]);
-const PI_GIT_RESTORE_VALUE_FLAGS = new Set([
-  '-s',
-  '--source',
-  '--conflict',
-  '--recurse-submodules',
-  '--pathspec-from-file',
-]);
+const PI_GIT_RESTORE_VALUE_FLAGS = new Set(['-s', '--source', '--conflict', '--recurse-submodules', '--pathspec-from-file']);
 const PI_SENSITIVE_UNTRACKED_EXTS = new Set(['.pem', '.key', '.p12', '.pfx']);
-const PI_SENSITIVE_UNTRACKED_EXACT_BASENAMES = new Set([
-  'id_rsa',
-  'id_ed25519',
-  'credentials.json',
-]);
-const PI_EXEMPT_UNTRACKED_ENV_SUFFIXES = new Set([
-  '.env.example',
-  '.env.sample',
-  '.env.template',
-]);
+const PI_SENSITIVE_UNTRACKED_EXACT_BASENAMES = new Set(['id_rsa', 'id_ed25519', 'credentials.json']);
+const PI_EXEMPT_UNTRACKED_ENV_SUFFIXES = new Set(['.env.example', '.env.sample', '.env.template', '.env.local.example', '.env.dist']);
 const PI_ACTIVE_PEERS_TTL_MS = 5 * 60 * 1000;
 
 function normalizePiClobberRelPath(filePath) {
-  return String(filePath ?? '')
-    .trim()
-    .replace(/\\/gu, '/')
-    .replace(/^\.\//u, '')
-    .replace(/\/+/gu, '/')
-    .replace(/\/+$/u, '');
+  return String(filePath ?? '').trim().replace(/\\/gu, '/').replace(/^\.\//u, '').replace(/\/+/gu, '/').replace(/\/+$/u, '');
 }
 
 function clobberBasenameOf(normPath) {
@@ -9483,146 +14172,110 @@ function clobberBasenameOf(normPath) {
   return idx >= 0 ? normPath.slice(idx + 1) : normPath;
 }
 
-function splitPiClobberShellStages(command) {
-  return splitPiShellSegmentsAndSubstitutions(command).segments;
-}
-
-function parsePiGitSubcommandForClobber(stage) {
-  const rawTokens = tokenizePiStage(stage);
-  const tokens = stripPiRedirectionShellTokens(rawTokens).map((t) => t.value);
-  let idx = 0;
-  while (idx < tokens.length) {
-    const tok = tokens[idx];
-    if (/^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(tok)) {
-      idx += 1;
-      continue;
+function piCollectExecutableGitStages(command, depth = 0) {
+  if (typeof command !== 'string' || command.trim().length === 0) return [];
+  const stripped = scuStripSafeShellHeredocs(command);
+  if (stripped.trim().length === 0) return [];
+  const out = [];
+  if (depth < 4) {
+    for (const subCmd of scuExtractCommandSubstitutions(stripped)) {
+      out.push(...piCollectExecutableGitStages(subCmd, depth + 1));
     }
-    const base = normalizePiBinName(tok);
-    if (PI_CLOBBER_WRAPPER_COMMANDS.has(base)) {
-      idx += 1;
-      while (
-        idx < tokens.length &&
-        (tokens[idx].startsWith('-') ||
-          (base === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(tokens[idx])))
-      ) {
-        idx += 1;
+  }
+  for (const statement of scuSplitShellStatements(stripped)) {
+    for (const pipeSeg of scuSplitShellPipeSegments(statement)) {
+      const rawTokens = scuTokenizeShellSegment(pipeSeg);
+      const { cleanTokens } = scuExtractShellRedirections(rawTokens);
+      const tokens = piStripLeadingControlTokens(cleanTokens);
+      if (tokens.length === 0) continue;
+      if (depth < 4) {
+        for (const nested of scuExtractNestedShellCommands(tokens)) {
+          out.push(...piCollectExecutableGitStages(nested, depth + 1));
+        }
       }
-      continue;
+      const { innerTokens } = scuUnwrapCommandPrefix(tokens);
+      if (innerTokens.length === 0 || scuShellCommandBasename(innerTokens[0].text).toLowerCase() !== 'git') continue;
+      const parsed = scuParseGitCommandTokens(innerTokens);
+      if (parsed.hadHelpOrVersionBeforeSubcmd || !parsed.subcommand) continue;
+      out.push({ stage: pipeSeg.trim(), parsed });
     }
-    if (base !== 'git') return undefined;
-    idx += 1;
-    break;
   }
-  if (idx >= tokens.length) return undefined;
-
-  let gitCwdArg;
-  while (idx < tokens.length) {
-    const tok = tokens[idx];
-    if (tok === '-C' && idx + 1 < tokens.length) {
-      gitCwdArg = tokens[idx + 1];
-      idx += 2;
-      continue;
-    }
-    if (tok.startsWith('-C') && tok.length > 2) {
-      gitCwdArg = tok.startsWith('-C=') ? tok.slice(3) : tok.slice(2);
-      idx += 1;
-      continue;
-    }
-    if (PI_GIT_GLOBAL_VALUE_FLAGS.has(tok) && idx + 1 < tokens.length) {
-      idx += 2;
-      continue;
-    }
-    if (tok.startsWith('-')) {
-      idx += 1;
-      continue;
-    }
-    return {
-      subcommand: tok,
-      subArgs: tokens.slice(idx + 1),
-      ...(gitCwdArg !== undefined ? { gitCwdArg } : {}),
-    };
-  }
-  return undefined;
+  return out;
 }
 
 export function extractPiBlindGitAddCommand(command) {
-  if (typeof command !== 'string' || command.trim().length === 0) return undefined;
-  for (const stage of splitPiClobberShellStages(command)) {
-    const parsed = parsePiGitSubcommandForClobber(stage);
-    if (!parsed || parsed.subcommand !== 'add') continue;
+  for (const { stage, parsed } of piCollectExecutableGitStages(command)) {
+    if (parsed.subcommand !== 'add') continue;
     let isDryRun = false;
     let hasAllFlag = false;
     let afterDoubleDash = false;
     const pathspecs = [];
-    for (const arg of parsed.subArgs) {
-      if (!afterDoubleDash && arg === '--') {
-        afterDoubleDash = true;
-        continue;
-      }
+    for (const tok of parsed.subArgs) {
+      const arg = tok.text;
+      if (!afterDoubleDash && arg === '--') { afterDoubleDash = true; continue; }
       if (!afterDoubleDash && arg.startsWith('-') && arg.length > 1) {
-        if (arg === '-n' || arg === '--dry-run' || (!arg.startsWith('--') && arg.includes('n'))) {
-          isDryRun = true;
-        }
-        if (arg === '-A' || arg === '--all' || (!arg.startsWith('--') && arg.includes('A'))) {
-          hasAllFlag = true;
-        }
+        if (arg === '-n' || arg === '--dry-run' || (!arg.startsWith('--') && arg.includes('n'))) isDryRun = true;
+        if (arg === '-A' || arg === '--all' || arg === '-u' || arg === '--update' || (!arg.startsWith('--') && (arg.includes('A') || arg.includes('u')))) hasAllFlag = true;
         continue;
       }
       pathspecs.push(arg);
     }
     if (isDryRun) continue;
-    const hasWildcardPath = pathspecs.some(
-      (p) => p === '.' || p === './' || p === '*' || p === './*',
-    );
-    if (hasWildcardPath || (hasAllFlag && pathspecs.length === 0)) {
-      return {
-        matched: true,
-        stage,
-        ...(parsed.gitCwdArg !== undefined ? { gitCwdArg: parsed.gitCwdArg } : {}),
-      };
+    if (pathspecs.some((p) => p === '.' || p === './' || p === '*' || p === './*') || (hasAllFlag && pathspecs.length === 0)) {
+      return { matched: true, stage, ...(parsed.gitCwdArg !== undefined ? { gitCwdArg: parsed.gitCwdArg } : {}) };
     }
   }
   return undefined;
 }
 
-export function extractPiGitWorktreeRestorePaths(command) {
-  if (typeof command !== 'string' || command.trim().length === 0) return undefined;
-  for (const stage of splitPiClobberShellStages(command)) {
-    const parsed = parsePiGitSubcommandForClobber(stage);
-    if (!parsed) continue;
+const PI_STANDARD_EXTENSIONLESS_FILES = new Set([
+  'Makefile', 'GNUmakefile', 'Dockerfile', 'Containerfile', 'Jenkinsfile', 'Procfile', 'Vagrantfile',
+  'Rakefile', 'Gemfile', 'Podfile', 'Brewfile', 'Fastfile', 'Justfile', 'Taskfile', 'LICENSE', 'LICENCE',
+  'README', 'CHANGELOG', 'NOTICE', 'AUTHORS', 'CODEOWNERS', 'VERSION', 'CNAME', 'BUILD', 'WORKSPACE',
+  'Pipfile', 'Tiltfile',
+]);
+
+function isPiBulkRestorePathTarget(rawPath) {
+  const pathStr = String(rawPath ?? '').trim().replace(/\\/gu, '/');
+  if (!pathStr) return false;
+  if (
+    pathStr === '.' || pathStr === './' || pathStr === '..' || pathStr === '/' ||
+    pathStr === ':/' || pathStr === ':(top)' || pathStr.startsWith('../') ||
+    pathStr.startsWith(':(') || pathStr.endsWith('/.') || pathStr.endsWith('/..')
+  ) return true;
+  if (/[*?[$`]/u.test(pathStr) || pathStr.endsWith('/')) return true;
+  const slashIdx = pathStr.lastIndexOf('/');
+  const base = slashIdx >= 0 ? pathStr.slice(slashIdx + 1) : pathStr;
+  if (!base || base === '.' || base === '..') return true;
+  if (!base.includes('.') && !PI_STANDARD_EXTENSIONLESS_FILES.has(base)) return true;
+  return false;
+}
+
+export function extractAllPiGitWorktreeRestores(command) {
+  const results = [];
+  for (const { parsed } of piCollectExecutableGitStages(command)) {
     if (parsed.subcommand === 'checkout') {
-      const ddIdx = parsed.subArgs.indexOf('--');
+      const ddIdx = parsed.subArgs.findIndex((tok) => tok.text === '--');
       if (ddIdx < 0) continue;
-      const paths = parsed.subArgs.slice(ddIdx + 1).filter((p) => p.length > 0);
+      const paths = parsed.subArgs.slice(ddIdx + 1).map((t) => t.text).filter((p) => p.length > 0);
       if (paths.length === 0) continue;
-      const isWildcard = paths.some((p) => p === '.' || p === './' || p === '*' || p.includes('*'));
-      return {
+      results.push({
         kind: 'checkout',
         paths,
-        isWildcard,
+        isWildcard: paths.some((p) => p === '.' || p === './' || p === '*' || p.includes('*')),
         ...(parsed.gitCwdArg !== undefined ? { gitCwdArg: parsed.gitCwdArg } : {}),
-      };
-    }
-    if (parsed.subcommand === 'restore') {
+      });
+    } else if (parsed.subcommand === 'restore') {
       let hasStaged = false;
       let hasWorktree = false;
       let afterDoubleDash = false;
       const paths = [];
       for (let i = 0; i < parsed.subArgs.length; i += 1) {
-        const arg = parsed.subArgs[i];
-        if (!afterDoubleDash && arg === '--') {
-          afterDoubleDash = true;
-          continue;
-        }
+        const arg = parsed.subArgs[i].text;
+        if (!afterDoubleDash && arg === '--') { afterDoubleDash = true; continue; }
         if (!afterDoubleDash && arg.startsWith('-') && arg.length > 1) {
-          if (arg === '--staged') {
-            hasStaged = true;
-            continue;
-          }
-          if (arg === '--worktree') {
-            hasWorktree = true;
-            continue;
-          }
+          if (arg === '--staged') { hasStaged = true; continue; }
+          if (arg === '--worktree') { hasWorktree = true; continue; }
           if (!arg.startsWith('--')) {
             if (arg.includes('S')) hasStaged = true;
             if (arg.includes('W')) hasWorktree = true;
@@ -9632,19 +14285,39 @@ export function extractPiGitWorktreeRestorePaths(command) {
         }
         paths.push(arg);
       }
-      if (hasStaged && !hasWorktree) continue;
-      if (paths.length === 0) continue;
-      const isWildcard = paths.some((p) => p === '.' || p === './' || p === '*' || p.includes('*'));
-      return {
+      if ((hasStaged && !hasWorktree) || paths.length === 0) continue;
+      results.push({
         kind: 'restore',
         paths,
-        isWildcard,
+        isWildcard: paths.some((p) => p === '.' || p === './' || p === '*' || p.includes('*')),
         ...(parsed.gitCwdArg !== undefined ? { gitCwdArg: parsed.gitCwdArg } : {}),
-      };
+      });
     }
   }
-  return undefined;
+  return results;
 }
+
+export function extractPiGitWorktreeRestorePaths(command) {
+  return extractAllPiGitWorktreeRestores(command)[0];
+}
+
+export function isPiBulkDestructiveGitRestore(command) {
+  for (const stage of extractAllPiGitWorktreeRestores(command)) {
+    if (stage.paths.some((p) => isPiBulkRestorePathTarget(p))) return true;
+  }
+  for (const { parsed } of piCollectExecutableGitStages(command)) {
+    if (parsed.subcommand === 'checkout') {
+      if (piHasShortOrLongFlag(parsed.subArgs, PI_GIT_CHECKOUT_VALUE_FLAGS, (f) => f === '--force', 'f')) return true;
+    } else if (parsed.subcommand === 'switch') {
+      if (piHasShortOrLongFlag(parsed.subArgs, PI_GIT_SWITCH_VALUE_FLAGS, (f) => f === '--force' || f === '--discard-changes', 'f')) return true;
+    } else if (parsed.subcommand === 'stash') {
+      const action = parsed.subArgs.find((tok) => !tok.text.startsWith('-'))?.text;
+      if (action === 'drop' || action === 'clear') return true;
+    }
+  }
+  return false;
+}
+
 
 export function isPiSensitiveUntrackedFilePath(relPath) {
   const norm = normalizePiClobberRelPath(relPath);
@@ -10713,6 +15386,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   const piChecklistLedgers = new Map();
   const piStopAutoBlockCountBySession = new Map();
   const piStopBlockedFingerprintsBySession = new Map();
+  const piStopGateFollowUpSessions = new Set();
   const MAX_PI_STOP_BLOCKS_PER_WAVE = 2;
 
   const normalizePiChecklistTitle = (raw) =>
@@ -10724,8 +15398,13 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
 
   const piChecklistGuardStatePath = (sid, cwd) => {
     try {
-      const baseDir = join(guardOptions?.homeDir ?? homedir(), '.agentpulse', 'guard-state');
-      const digest = createHash('sha1').update(`${sid || 'unknown'}|${cwd || ''}`).digest('hex');
+      const normSid = normalizeSteeringSessionId(sid) ?? 'unknown';
+      const rawCwd = typeof cwd === 'string' ? cwd.trim() : '';
+      const canonicalCwd = rawCwd.length > 0 ? resolveCanonicalProjectRootSync(rawCwd) : '';
+      const baseDir =
+        nonEmptyTrimmed(guardOptions?.guardStateDir) ??
+        join(guardOptions?.homeDir ?? homedir(), '.agentpulse', 'guard-state');
+      const digest = createHash('sha1').update(`${normSid}|${canonicalCwd}`).digest('hex');
       return join(baseDir, `immune-shadow-${digest}.json`);
     } catch {
       return undefined;
@@ -10740,6 +15419,45 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
       return parsed && typeof parsed === 'object' ? parsed : undefined;
     } catch {
       return undefined;
+    }
+  };
+
+  const writePiImmuneShadowStateAtomicSync = (sid, cwd, state) => {
+    const filePath = piChecklistGuardStatePath(sid, cwd);
+    if (!filePath || !state || typeof state !== 'object') return;
+    const dir = dirname(filePath);
+    let tmpPath;
+    try {
+      mkdirSync(dir, { recursive: true });
+      tmpPath = join(dir, `.tmp-${process.pid}-${randomUUID()}.json`);
+      writeFileSync(tmpPath, JSON.stringify(state), 'utf8');
+      renameSync(tmpPath, filePath);
+    } catch {
+      if (tmpPath !== undefined) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  };
+
+  const resetPiStopWaveStateSync = (sid, cwd) => {
+    piStopAutoBlockCountBySession.delete(sid);
+    piStopBlockedFingerprintsBySession.delete(sid);
+    const disk = readPiWaivedChecklistState(sid, cwd);
+    if (
+      disk &&
+      ((typeof disk.stopSoftBlockedCount === 'number' && disk.stopSoftBlockedCount > 0) ||
+        (Array.isArray(disk.stopBlockedFingerprints) && disk.stopBlockedFingerprints.length > 0))
+    ) {
+      const { stopBlockedFingerprints: _clearedFps, ...rest } = disk;
+      writePiImmuneShadowStateAtomicSync(sid, cwd, {
+        ...rest,
+        updatedAt: nowMsFn(),
+        stopSoftBlockedCount: 0,
+      });
     }
   };
 
@@ -10857,6 +15575,9 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
 
   safeOn(pi, 'before_agent_start', (event, ctx) => {
     const sid = sessionIdOf(ctx);
+    if (!piStopGateFollowUpSessions.delete(sid)) {
+      resetPiStopWaveStateSync(sid, cwdOf(ctx));
+    }
     const existingChecklist = piChecklistLedgers.get(sid);
     if (existingChecklist) {
       existingChecklist.turnIndex = (existingChecklist.turnIndex ?? 0) + 1;
@@ -11187,6 +15908,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
                   presentationMode: 'policy_gate',
                   policyRuleLabel: 'shadow_evidence_tamper',
                   policyRuleSource: 'immune_guard',
+                  policyRuleSources: ['immune_guard'],
                   requiresSafetyCheckpoint: true,
                 },
                 true,
@@ -11305,7 +16027,55 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
         };
       }
 
-      const secretExfilDecision = isSecretGuardEnabledSync(guardOptions)
+      // Shell protectPath check against codeRules
+      const shellCodeRules = loadRepoCodeRulesSync(cwd, guardOptions);
+      if (shellCodeRules.some((r) => r && r.enabled !== false && r.protectPath === true)) {
+        const shellTargets = extractPiShellWriteTargets(normalized);
+        if (shellTargets.length > 0) {
+          const shellFiles = shellTargets.map((p) => ({ path: toPiRelativePolicyPath(p, cwd) }));
+          const shellViolations = evaluatePiCodeRules(shellFiles, shellCodeRules);
+          const redShellViolations = shellViolations.filter((v) => v.severity === 'red');
+          if (redShellViolations.length > 0) {
+            const primaryShell = redShellViolations[0];
+            await recordPiPolicyHitBestEffort({
+              agent: AGENT_TYPE,
+              ...(projectKey !== undefined ? { projectKey } : {}),
+              ruleId: primaryShell.ruleId,
+              ruleKind: 'code_rule',
+              decision: 'deny',
+              toolName: toolName ?? 'bash',
+              target: primaryShell.filePath,
+              ...(primaryShell.assetId !== undefined ? { assetId: primaryShell.assetId } : {}),
+            });
+            const reason = redShellViolations
+              .map((v) => `[Vigil 物理红线拦截] ${v.reason}（规则 ${v.ruleId} · 文件 ${v.filePath}）。${v.fixPrompt}`)
+              .join('\n');
+            return { block: true, reason };
+          }
+        }
+      }
+
+      const secretGuardEnabled = isSecretGuardEnabledSync(guardOptions);
+      if (secretGuardEnabled) {
+        const shellSecretWrites = extractPiShellSecretWritePayloads(normalized);
+        for (const writeEntry of shellSecretWrites) {
+          const writeDecision = evaluatePiSecretWriteContent(writeEntry);
+          if (writeDecision.decision === 'deny') {
+            await recordPiPolicyHitBestEffort({
+              agent: AGENT_TYPE,
+              ...(projectKey !== undefined ? { projectKey } : {}),
+              ruleId: writeDecision.ruleId,
+              ruleKind: 'security_guard',
+              decision: 'deny',
+              toolName: toolName ?? 'bash',
+              target: writeDecision.targetEncoded,
+            });
+            return { block: true, reason: writeDecision.reason };
+          }
+        }
+      }
+
+      const secretExfilDecision = secretGuardEnabled
         ? evaluatePiSecretExfilCommand(normalized, { isHeadless })
         : { decision: 'allow' };
       if (secretExfilDecision.decision === 'deny') {
@@ -11369,7 +16139,8 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
         }
       }
 
-      if (!guardHit && isPreventRunawayCommandEnabledSync(guardOptions)) {
+      // [P2] Runaway / loop-brake hard-deny MUST NOT be skipped when guardHit is present.
+      if (isPreventRunawayCommandEnabledSync(guardOptions)) {
         const runaway = analyzePiRunawayBashCommand(normalized, cwd);
         if (runaway !== undefined) {
           await recordPiPolicyHitBestEffort({
@@ -11409,60 +16180,102 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
         isDangerousCommandGuardEnabledSync(guardOptions) &&
         isDangerousBashCommand(normalized, cwd);
       const gitPushReleaseMatch =
-        !guardHit &&
-        !dangerous &&
         !isGitPushReleaseExcluded &&
         isGitPushAndReleaseGuardEnabledSync(guardOptions)
           ? matchGitPushOrReleaseCommand(normalized)
           : undefined;
-      const headlessGitMatch =
-        !guardHit && isHeadless && isHeadlessGitGuardEnabledSync(guardOptions)
+      // 仅拦截外发 git push；本地可逆 git commit 留待 push 时按 origin/<branch>..HEAD 统一审核。
+      const rawHeadlessGit =
+        isHeadless && isHeadlessGitGuardEnabledSync(guardOptions)
           ? matchHeadlessGitWriteGuard(normalized)
           : undefined;
-      if (
-        !guardHit &&
-        !secretExfilConfirm &&
-        !refereeTamperMatch &&
-        !dangerous &&
-        !headlessGitMatch &&
-        !gitPushReleaseMatch
-      ) {
+      const headlessGitMatch = rawHeadlessGit?.kind === 'git_push' ? rawHeadlessGit : undefined;
+
+      // [P0-FN-7] Evaluate pre_push_inline_mutation_split UNCONDITIONALLY before any guardHit / dangerous / confirm return
+      // whenever any push gate applies (headless_git, git_push_release, or dangerous push).
+      const prePushInlineMutation =
+        headlessGitMatch?.kind === 'git_push' ||
+        gitPushReleaseMatch?.kind === 'git_push' ||
+        gitPushReleaseMatch?.kind === 'merge_master' ||
+        dangerous
+          ? matchPrePushInlineMutationCommand(normalized)
+          : undefined;
+      if (prePushInlineMutation !== undefined) {
+        await recordPiPolicyHitBestEffort({
+          agent: AGENT_TYPE,
+          ...(projectKey !== undefined ? { projectKey } : {}),
+          ruleId: PRE_PUSH_INLINE_MUTATION_RULE_ID,
+          ruleKind: 'security_guard',
+          decision: 'deny',
+          toolName: toolName ?? 'bash',
+          target: normalized,
+        });
+        return { block: true, reason: prePushInlineMutation.reason };
+      }
+
+      // [P0-FN-6] Collect ALL matched confirm gate sources in strict security priority order:
+      // immune_guard > security_guard > dangerous_command > command_guard > git_push_release > headless_git
+      const gateEntries = [];
+      if (refereeTamperMatch) {
+        gateEntries.push({
+          source: 'immune_guard',
+          ruleId: refereeTamperMatch.ruleId,
+          label: 'shadow_evidence_tamper',
+          reason: refereeTamperMatch.reason,
+        });
+      }
+      if (secretExfilConfirm) {
+        gateEntries.push({
+          source: 'security_guard',
+          ruleId: secretExfilConfirm.ruleId,
+          label: '凭据安全护栏',
+          reason: secretExfilConfirm.reason,
+        });
+      }
+      if (dangerous) {
+        gateEntries.push({
+          source: 'dangerous_command',
+          ruleId: undefined,
+          label: '内置高危命令门禁',
+          reason: 'Vigil 高危拦截（非 Pi 原生弹窗）',
+        });
+      }
+      if (guardHit) {
+        gateEntries.push({
+          source: 'command_guard',
+          ruleId: guardHit.rule.id,
+          label: guardHit.rule.id,
+          reason: formatCommandGuardReason(guardHit.rule, 'confirm'),
+        });
+      }
+      if (gitPushReleaseMatch) {
+        gateEntries.push({
+          source: 'git_push_release',
+          ruleId: GIT_PUSH_RELEASE_RULE_LABEL,
+          label: GIT_PUSH_RELEASE_RULE_LABEL,
+          reason: gitPushReleaseMatch.reason,
+        });
+      }
+      if (headlessGitMatch) {
+        gateEntries.push({
+          source: 'headless_git',
+          ruleId: `headless_git_write:${headlessGitMatch.kind}`,
+          label: '无窗防乱推护栏',
+          reason: headlessGitMatch.reason,
+        });
+      }
+
+      if (gateEntries.length === 0) {
         // 非高危且未命中门禁时完全同步返回：零延迟、零网络。
         flushSoftSteeringIfReady();
         return undefined;
       }
 
-      const isPolicyGate = Boolean(
-        guardHit ||
-          secretExfilConfirm ||
-          refereeTamperMatch ||
-          headlessGitMatch ||
-          gitPushReleaseMatch,
-      );
-      const ruleId = guardHit
-        ? guardHit.rule.id
-        : secretExfilConfirm
-          ? secretExfilConfirm.ruleId
-          : refereeTamperMatch
-            ? refereeTamperMatch.ruleId
-            : headlessGitMatch
-              ? `headless_git_write:${headlessGitMatch.kind}`
-              : !dangerous && gitPushReleaseMatch
-                ? GIT_PUSH_RELEASE_RULE_LABEL
-                : undefined;
-      const policyRuleLabel = guardHit
-        ? guardHit.rule.id
-        : secretExfilConfirm
-          ? '凭据安全护栏'
-          : refereeTamperMatch
-            ? 'shadow_evidence_tamper'
-            : headlessGitMatch
-              ? headlessGitMatch.kind === 'git_push'
-                ? '无窗防乱推护栏'
-                : '无窗防乱提交护栏'
-              : !dangerous && gitPushReleaseMatch
-                ? GIT_PUSH_RELEASE_RULE_LABEL
-                : undefined;
+      const primaryGate = gateEntries[0];
+      const policyRuleSources = gateEntries.map((g) => g.source);
+      const isPolicyGate = gateEntries.some((g) => g.source !== 'dangerous_command');
+      const ruleId = primaryGate.ruleId;
+      const policyRuleLabel = primaryGate.label;
       if (!isPolicyGate && isAlwaysAllowedInSession(sessionId, normalized)) {
         rememberAllowedToolCall(clip(event?.toolCallId));
         flushSoftSteeringIfReady();
@@ -11481,7 +16294,8 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
             target: normalized,
             ...(guardHit.rule.assetId !== undefined ? { assetId: guardHit.rule.assetId } : {}),
           });
-        } else if (secretExfilConfirm) {
+        }
+        if (secretExfilConfirm) {
           await recordPiPolicyHitBestEffort({
             agent: AGENT_TYPE,
             ...(projectKey !== undefined ? { projectKey } : {}),
@@ -11504,38 +16318,35 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
         return undefined;
       }
 
-      const reasonText = guardHit
-        ? formatCommandGuardReason(guardHit.rule, 'confirm')
-        : secretExfilConfirm
-          ? secretExfilConfirm.reason
-          : refereeTamperMatch
-            ? refereeTamperMatch.reason
-            : headlessGitMatch
-              ? headlessGitMatch.reason
-              : !dangerous && gitPushReleaseMatch
-                ? gitPushReleaseMatch.reason
-                : 'Vigil 高危拦截（非 Pi 原生弹窗）';
-      const policyRuleSource = guardHit
-        ? 'command_guard'
-        : secretExfilConfirm
-          ? 'security_guard'
-          : refereeTamperMatch
-            ? 'immune_guard'
-            : headlessGitMatch
-              ? 'headless_git'
-              : !dangerous && gitPushReleaseMatch
-                ? 'git_push_release'
-                : 'dangerous_command';
+      const reasonText = primaryGate.reason;
+      const policyRuleSource = primaryGate.source;
       const policyRuleOriginScope =
-        guardHit && guardHit.rule.originScope !== undefined
+        primaryGate.source === 'command_guard' && guardHit && guardHit.rule.originScope !== undefined
           ? guardHit.rule.originScope
           : undefined;
+      const matchedCommandSpans = computePiCommandHighlightSpans(normalized, {
+        ...(primaryGate.source === 'command_guard' && guardHit?.rule?.pattern
+          ? { rulePattern: guardHit.rule.pattern }
+          : {}),
+        kind: policyRuleSource,
+      });
       const extraRequestFields = {
         origin: 'vigil_policy_hook',
         presentationMode: 'policy_gate',
         policyRuleLabel: policyRuleLabel ?? '内置高危命令门禁',
         policyRuleSource,
+        policyRuleSources,
         ...(policyRuleOriginScope !== undefined ? { policyRuleOriginScope } : {}),
+        ...(matchedCommandSpans.length > 0 ? { matchedCommandSpans } : {}),
+        ...(prePushInlineMutation !== undefined
+          ? {
+              prePushInlineMutation: {
+                matched: true,
+                kind: prePushInlineMutation.matchedKind,
+                summary: prePushInlineMutation.summary,
+              },
+            }
+          : {}),
         ...(refereeTamperMatch ? { requiresSafetyCheckpoint: true } : {}),
       };
       const permissionResult = await requestBashPermission(
@@ -11802,8 +16613,18 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
           }
 
           if (stopSections.length > 0) {
-            piStopAutoBlockCountBySession.set(sid, effectiveBlocks + 1);
+            const nextBlockCount = effectiveBlocks + 1;
+            piStopAutoBlockCountBySession.set(sid, nextBlockCount);
             for (const fp of newFps) blockedFps.add(fp);
+            writePiImmuneShadowStateAtomicSync(sid, cwd, {
+              ...(guardState && typeof guardState === 'object' ? guardState : {}),
+              updatedAt: nowMsFn(),
+              mutatedFiles: Array.isArray(guardState?.mutatedFiles) ? guardState.mutatedFiles : [],
+              verifyCommands: Array.isArray(guardState?.verifyCommands) ? guardState.verifyCommands : [],
+              stopSoftBlockedCount: nextBlockCount,
+              stopBlockedFingerprints: [...blockedFps].slice(-32),
+            });
+            piStopGateFollowUpSessions.add(sid);
             const followUpPrompt = stopSections.join('\n\n');
             sendSoftPiMessage('vigil-checklist-gate', followUpPrompt, {
               deliverAs: 'followUp',
@@ -11862,6 +16683,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     piChecklistLedgers.delete(sid);
     piStopAutoBlockCountBySession.delete(sid);
     piStopBlockedFingerprintsBySession.delete(sid);
+    piStopGateFollowUpSessions.delete(sid);
     const sidPrefix = `${sid}:`;
     for (const key of piToolUpdateHeartbeatAt.keys()) {
       if (key.startsWith(sidPrefix)) {

@@ -981,18 +981,20 @@ final class FocusMineFilterTests: XCTestCase {
         let unpinnedVisible = fullTree.filter { store.isIssueNodeFocused($0, in: ws.waves, workspace: ws) }
         XCTAssertEqual(unpinnedVisible.map(\.identifier), ["TRA-2149", "TRA-2150"])
 
-        // 2. Pin 顶级父节点后：除明确已取消外，所有子节点（含协作子单、待执行、已关单、多级孙节点）全部展示
+        // 2. Pin 顶级父节点后：只放宽状态限制（展示待执行、已关单、多级孙节点），
+        //    但 Owner 明确是同事（ownership == .others）的协作子单与已取消子单仍严格过滤。
         store.toggleWorkspacePin("multica:TRA-2149")
         let pinnedVisible = fullTree.filter { store.isIssueNodeFocused($0, in: ws.waves, workspace: ws) }
         XCTAssertEqual(
             pinnedVisible.map(\.identifier),
-            ["TRA-2149", "TRA-2150", "TRA-2153", "TRA-2160", "TRA-2161"]
+            ["TRA-2149", "TRA-2150", "TRA-2160", "TRA-2161"]
         )
+        XCTAssertFalse(store.isIssueNodeFocused(childTeammateFrontend, in: ws.waves, workspace: ws))
 
         let pinnedSubTabs = ExternalTaskRequirementStrip.subIssueNodes(from: pinnedVisible, req: req)
         XCTAssertEqual(
             pinnedSubTabs.map(\.identifier),
-            ["TRA-2150", "TRA-2153", "TRA-2160", "TRA-2161"]
+            ["TRA-2150", "TRA-2160", "TRA-2161"]
         )
         XCTAssertTrue(ExternalTaskRequirementStrip.shouldShowSubIssueStrip(visibleTree: pinnedVisible, req: req))
 
@@ -1001,7 +1003,7 @@ final class FocusMineFilterTests: XCTestCase {
             visibleTree: pinnedVisible,
             focusedWaves: ws.waves
         )
-        XCTAssertEqual(overview.children.map(\.node.identifier), ["TRA-2150", "TRA-2160", "TRA-2161", "TRA-2153"])
+        XCTAssertEqual(overview.children.map(\.node.identifier), ["TRA-2150", "TRA-2160", "TRA-2161"])
         XCTAssertEqual(ExternalTaskOverviewTreeModel.remoteStatusText(for: childCancelled), "已取消")
     }
 

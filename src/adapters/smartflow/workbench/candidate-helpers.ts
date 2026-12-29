@@ -551,7 +551,7 @@ export function buildViolatedUpgradeCandidates(
         null,
         2,
       );
-      const fallbackPreview = `+ 升维原因：${upgradeSummary}\n+ 请点击「AI 复核」或手动补全 L3 拦截规则 JSON 后晋升`;
+      const fallbackPreview = `+ 升维原因：${upgradeSummary}\n+ 请点击「AI 解读」或手动补全 L3 拦截规则 JSON 后晋升`;
       if (scope === 'project' && resolved.projectCwd !== undefined) {
         const vigilPolicyPath = vigilProjectPolicyPath(resolved.projectCwd, ctx.pathOpts);
         targetOptions.push({

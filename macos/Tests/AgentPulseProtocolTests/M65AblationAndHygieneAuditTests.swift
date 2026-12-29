@@ -967,7 +967,10 @@ final class M65AblationAndHygieneAuditTests: XCTestCase {
             ),
             item: projectDoc
         )
-        XCTAssertEqual(forcePushDraft.pattern, #"\bgit\s+push\b.*(?:--force|-f\b)"#)
+        XCTAssertEqual(
+            forcePushDraft.pattern,
+            #"\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+push\b[^\n;&|]*(?:--force\b|--force-with-lease\b|-f\b)"#
+        )
         XCTAssertEqual(forcePushDraft.action, "deny")
 
         // pkill -9 / kill -9 -> deny + .cursor/rules 父目录推导

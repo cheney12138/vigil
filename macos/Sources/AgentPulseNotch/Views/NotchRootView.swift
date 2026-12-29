@@ -720,6 +720,18 @@ struct CompletionPeekBarView: View {
             ? PulsePalette.coral
             : (isCompact ? PulsePalette.sky : PulsePalette.warn)
         let actionIcon = isCompact ? "text.badge.minus" : "doc.on.doc"
+        let hasDistinctMetrics = !resolvedRolloverMetrics.isEmpty && resolvedRolloverMetrics != resolvedRolloverTitle
+        let fullRolloverHelp = hasDistinctMetrics
+            ? "\(resolvedRolloverTitle) · \(resolvedRolloverMetrics)"
+            : resolvedRolloverTitle
+        let compactMetricSnippet: String? = {
+            guard hasDistinctMetrics else { return nil }
+            let parts = resolvedRolloverMetrics
+                .components(separatedBy: " · ")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return parts.first
+        }()
 
         return HStack(alignment: .center, spacing: 8) {
             Circle()
@@ -735,8 +747,8 @@ struct CompletionPeekBarView: View {
                     .truncationMode(.tail)
                     .layoutPriority(1)
 
-                if !resolvedRolloverMetrics.isEmpty && resolvedRolloverMetrics != resolvedRolloverTitle {
-                    Text("· \(resolvedRolloverMetrics)")
+                if let compactMetricSnippet {
+                    Text("· \(compactMetricSnippet)")
                         .font(NotchTypography.rowSecondary)
                         .monospacedDigit()
                         .foregroundStyle(PulsePalette.secondaryText)
@@ -745,7 +757,7 @@ struct CompletionPeekBarView: View {
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            .help(resolvedRolloverMetrics)
+            .help(fullRolloverHelp)
 
             HStack(alignment: .center, spacing: 5) {
                 Button {
@@ -771,7 +783,7 @@ struct CompletionPeekBarView: View {
                 .buttonStyle(.plain)
                 .focusable(false)
                 .focusEffectDisabled()
-                .help(resolvedRolloverMetrics)
+                .help(fullRolloverHelp)
 
                 Button {
                     onDismissRollover?()
@@ -845,13 +857,16 @@ struct CompletionPeekBarView: View {
                         .foregroundStyle(PulsePalette.primaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .help(peek.title)
                 }
 
                 Text(peek.subtitle)
                     .font(NotchTypography.rowSecondary)
                     .foregroundStyle(PulsePalette.bodyText)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(peek.subtitle)
             }
 
             Spacer(minLength: 6)
@@ -886,7 +901,14 @@ struct CompletionPeekBarView: View {
     }
 
     private var standardCompletionBody: some View {
-        HStack(alignment: .center, spacing: 8) {
+        let hasDualButtons = trimmedFollowUpPrompt != nil && canJumpToHost
+        let fullTitle = peek.remainingBusyCount > 0
+            ? "\(peek.title) · 余 \(peek.remainingBusyCount) 运行中"
+            : peek.title
+        let fullSubtitle = Self.formattedSubtitle(for: peek)
+        let displaySubtitle = hasDualButtons ? peek.subtitle : fullSubtitle
+
+        return HStack(alignment: .center, spacing: 8) {
             Color.clear
                 .frame(width: 46, height: 32)
                 .overlay(alignment: .center) {
@@ -911,6 +933,7 @@ struct CompletionPeekBarView: View {
                         .foregroundStyle(PulsePalette.primaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .layoutPriority(1)
 
                     if peek.remainingBusyCount > 0 {
                         Text("· 余 \(peek.remainingBusyCount) 运行中")
@@ -918,17 +941,20 @@ struct CompletionPeekBarView: View {
                             .monospacedDigit()
                             .foregroundStyle(PulsePalette.secondaryText)
                             .lineLimit(1)
-                            .fixedSize()
+                            .truncationMode(.tail)
                     }
                 }
+                .help(fullTitle)
 
-                Text(Self.formattedSubtitle(for: peek))
+                Text(displaySubtitle)
                     .font(NotchTypography.rowSecondary)
                     .monospacedDigit()
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .help(fullSubtitle)
             }
+            .help("\(fullTitle)\n\(fullSubtitle)")
 
             if trimmedFollowUpPrompt != nil || canJumpToHost {
                 Spacer(minLength: 6)

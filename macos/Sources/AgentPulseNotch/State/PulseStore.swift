@@ -859,7 +859,7 @@ public final class PulseStore {
     @ObservationIgnored private var headlessControlBusyKeyByRequestId: [String: String] = [:]
     @ObservationIgnored private var headlessControlCwdByRequestId: [String: String] = [:]
     @ObservationIgnored private var headlessControlCallbacksByRequestId: [String: (Bool) -> Void] = [:]
-    @ObservationIgnored private var headlessSteerAttachmentMetaByRequestId: [String: (attachmentCount: Int, isImageOnly: Bool)] = [:]
+    @ObservationIgnored private var headlessSteerAttachmentMetaByRequestId: [String: (attachmentCount: Int, isAttachmentOnly: Bool, allImages: Bool)] = [:]
     @ObservationIgnored private var previousPendingSteeringByWaveKey: [String: PendingSteeringSnapshot] = [:]
     @ObservationIgnored private var userClearedSteeringUntilByKey: [String: Date] = [:]
     @ObservationIgnored private var managedArtifactsActionTimeoutTask: Task<Void, Never>?
@@ -1164,7 +1164,7 @@ public final class PulseStore {
         self.maxWorkspaceTabsPreset = Self.readIntEnum(
             from: userDefaults,
             forKey: VigilPreferenceKeys.maxWorkspaceTabs,
-            defaultValue: .four
+            defaultValue: .unlimited
         )
         let savedPinnedWorkspaceIds = userDefaults.stringArray(forKey: VigilPreferenceKeys.pinnedWorkspaceIds) ?? []
         self.pinnedWorkspaceIds = Set(
@@ -2606,7 +2606,7 @@ public final class PulseStore {
         autoRetryLimitPreset = .three
         foregroundDeferralMode = .all
         completedTabRetentionPreset = .twoHours
-        maxWorkspaceTabsPreset = .four
+        maxWorkspaceTabsPreset = .unlimited
         runtimeGuardrailHintsEnabled = false
         dangerousCommandGuardEnabled = false
         gitPushAndReleaseGuardEnabled = false
@@ -2654,7 +2654,7 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.completedTabRetentionMinutes
         )
         userDefaults.set(
-            MaxWorkspaceTabsPreset.four.rawValue,
+            MaxWorkspaceTabsPreset.unlimited.rawValue,
             forKey: VigilPreferenceKeys.maxWorkspaceTabs
         )
         userDefaults.set(false, forKey: VigilPreferenceKeys.runtimeGuardrailHintsEnabled)
@@ -2722,25 +2722,31 @@ public final class PulseStore {
         }
     }
 
-    /// 判断单个执行波次是否应当展示：本机交互波次始终可见；外部无头托管波次仅在归属自己、已固定或挂起本机待审批时展示。
+    /// 判断单个执行波次是否应当展示：本机交互波次始终可见；外部无头托管波次若挂起本机待审批必显，
+    /// 否则明确归属他人（`ownership == .others`）的波次即使父工作区已 Pin 也始终隐藏。
     public func isWaveFocused(_ wave: WorkWave, in workspace: WorkspaceSummary? = nil) -> Bool {
         guard wave.isHeadlessOrchestrated, let task = wave.externalTask else {
-            return true
-        }
-        if let workspace, pinnedWorkspaceIds.contains(workspace.id) {
             return true
         }
         if waveHasPendingInteraction(wave) {
             return true
         }
         let owner = task.ownership ?? workspace?.ownership ?? workspace?.externalTaskRequirement?.ownership
+        if owner == .others {
+            return false
+        }
+        if let workspace, pinnedWorkspaceIds.contains(workspace.id) {
+            return true
+        }
         return owner == .mine
     }
 
     /// 判断某个外部子单节点是否应当展示：
-    /// 0. 若用户主动固定（Pin）了顶级父工作区，则该父需求树下所有未取消的节点（含待执行、进行中、待验收、已关单及协作子单）全部展示；
-    /// 1. 未固定时，明确归属他人/未知的节点始终隐藏；
-    /// 2. 存在匹配的本机本人波次时直接展示；
+    /// 0. 明确归属他人（`ownership == .others`）的子单（例如父需求下由同事担任 Owner 的协作子单），
+    ///    即使顶级父工作区已 Pin 也默认隐藏（仅在本机存在待审批等聚焦波次时放行）；
+    /// 1. 若用户主动固定（Pin）了顶级父工作区，则放宽状态限制：该父需求下除他人子单和已取消子单外，
+    ///    本人/未降级标定的所有子节点（含待执行、进行中、待验收、已关单）全部展示；
+    /// 2. 未固定时，未知归属的节点隐藏；存在匹配的本机本人波次时直接展示；
     /// 3. 即使历史本地会话已淡出活跃内存，只要子节点自身明确归属本人（`ownership == .mine`）、
     ///    处于已启动/待验收态（`in_progress` / `in_review` 等 `isInProgress` 且未关单），
     ///    且父工作区归属本人，仍保留在父需求子单条中聚合可见。
@@ -2749,6 +2755,11 @@ public final class PulseStore {
         in waves: [WorkWave],
         workspace: WorkspaceSummary? = nil
     ) -> Bool {
+        if node.ownership == .others {
+            return waves.contains { wave in
+                ExternalTaskWaveMatcher.wave(wave, matches: node) && isWaveFocused(wave, in: workspace)
+            }
+        }
         if let workspace, pinnedWorkspaceIds.contains(workspace.id) {
             if !node.isCancelled {
                 return true
@@ -2757,7 +2768,7 @@ public final class PulseStore {
                 ExternalTaskWaveMatcher.wave(wave, matches: node) && isWaveFocused(wave, in: workspace)
             }
         }
-        if node.ownership == .others || node.ownership == .unknown {
+        if node.ownership == .unknown {
             return false
         }
         let hasMatchingMineWave = waves.contains { wave in
@@ -6488,7 +6499,10 @@ public final class PulseStore {
         }
 
         let requestId = UUID().uuidString
-        let resolvedMessage = trimmedMessage.isEmpty ? "（见附图）" : trimmedMessage
+        let allImages = normalizedAttachments.allSatisfy { CommentImageAttachmentStore.isImagePath($0) }
+        let resolvedMessage = trimmedMessage.isEmpty
+            ? (allImages ? "（见附图）" : "（见附件）")
+            : trimmedMessage
 
         var traceData: [String: String] = [
             "action": "headless_steer_enqueue",
@@ -6515,15 +6529,17 @@ public final class PulseStore {
             headlessControlCallbacksByRequestId[requestId] = onResult
         }
         if !normalizedAttachments.isEmpty {
+            let unitLabel = allImages ? "张图片" : "个附件"
             headlessSteerAttachmentMetaByRequestId[requestId] = (
                 attachmentCount: normalizedAttachments.count,
-                isImageOnly: trimmedMessage.isEmpty
+                isAttachmentOnly: trimmedMessage.isEmpty,
+                allImages: allImages
             )
             if !suppressOptimisticToast {
                 if trimmedMessage.isEmpty {
-                    showToast("已排队 \(normalizedAttachments.count) 张图片")
+                    showToast("已排队 \(normalizedAttachments.count) \(unitLabel)")
                 } else {
-                    showToast("已排队（含 \(normalizedAttachments.count) 张图片）")
+                    showToast("已排队（含 \(normalizedAttachments.count) \(unitLabel)）")
                 }
             }
         }
@@ -7082,11 +7098,11 @@ public final class PulseStore {
             title = "已放行 · \(ctx.targetName)"
             subtitle = cmdHint.map { "允许本次 · \($0)" } ?? "已允许本次操作"
         case .allowAlways:
-            badge = "始终允许"
+            badge = "原窗口永久允许"
             symbol = "checkmark.circle.fill"
             tone = .success
             title = "已放行 · \(ctx.targetName)"
-            subtitle = "已设为原窗口始终允许"
+            subtitle = "已设为原窗口永久允许"
         case .deny:
             badge = "已拦截"
             symbol = "xmark.circle.fill"
@@ -7149,18 +7165,69 @@ public final class PulseStore {
             ?? "Agent"
     }
 
+    nonisolated static func makeInteractionTraceData(
+        request: InteractionRequest?,
+        response: InteractionResponse
+    ) -> [String: String] {
+        let nonEmpty: (String?) -> String? = { raw in
+            guard let raw else { return nil }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        var data: [String: String] = [
+            "action": "respond_to_interaction",
+            "interactionAction": response.action.rawValue,
+            "requestId": response.requestId,
+        ]
+        if let agentType = nonEmpty(request?.agentType) {
+            data["agentType"] = agentType
+        }
+        if let projectName = nonEmpty(request?.projectName) {
+            data["projectName"] = projectName
+        }
+        if let cwd = nonEmpty(request?.cwd) {
+            data["cwd"] = cwd
+        }
+        if let toolName = nonEmpty(request?.toolName) {
+            data["toolName"] = toolName
+        }
+        if let headline = nonEmpty(request?.brief?.headline) {
+            data["headline"] = headline
+        }
+        if let policyRuleLabel = nonEmpty(request?.policyRuleLabel) {
+            data["policyRuleLabel"] = policyRuleLabel
+        }
+        if let rawCommand = nonEmpty(request?.command) {
+            let singleLine = rawCommand
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !singleLine.isEmpty {
+                data["commandPreview"] = singleLine.count > 240
+                    ? String(singleLine.prefix(240))
+                    : singleLine
+            }
+        }
+        if let diffFileCount = response.diffFileCount {
+            data["diffFileCount"] = String(diffFileCount)
+        }
+        if let hasPrePushWarning = response.hasPrePushWarning {
+            data["hasPrePushWarning"] = hasPrePushWarning ? "true" : "false"
+        }
+        if let reason = nonEmpty(response.reason) {
+            data["reason"] = reason.count > 200 ? String(reason.prefix(200)) : reason
+        }
+        return data
+    }
+
     /// 把用户在灵动岛上的裁决回给 daemon，并乐观地把卡片从队列里摘掉。
     /// - `fallbackNative`：交回原窗口处理，只给一枚轻量 Toast，不假装「已处理」。
     public func respondToInteraction(_ response: InteractionResponse) {
+        let existingRequest = pendingInteractions.first(where: { $0.requestId == response.requestId })
         AppTraceRecorder.shared.record(
             "user_action",
-            data: [
-                "action": "respond_to_interaction",
-                "interactionAction": response.action.rawValue,
-                "requestId": response.requestId,
-            ]
+            data: Self.makeInteractionTraceData(request: existingRequest, response: response)
         )
-        let existingRequest = pendingInteractions.first(where: { $0.requestId == response.requestId })
         let matchedWorkspace = existingRequest.flatMap { owningWorkspace(for: $0) }
         let wasExpanded = isExpanded
         let shouldAutoCollapse = autoExpandedForInteraction && !isPinned
@@ -7514,7 +7581,7 @@ public final class PulseStore {
                 case .allowOnce:
                     toastText = "已静默放行 ✓"
                 case .allowAlways:
-                    toastText = "已设为始终允许 ✓"
+                    toastText = "已设为原窗口永久允许 ✓"
                 case .deny:
                     toastText = "已静默拒绝 ✓"
                 case .openPanel:
@@ -8482,20 +8549,22 @@ public final class PulseStore {
             if result.ok {
                 let summary = result.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let attachmentMeta, attachmentMeta.attachmentCount > 0 {
-                    if attachmentMeta.isImageOnly {
+                    let unitLabel = attachmentMeta.allImages ? "张图片" : "个附件"
+                    let alreadyMentionsAttachment = summary.contains("图") || summary.contains("附件")
+                    if attachmentMeta.isAttachmentOnly {
                         if summary.isEmpty || summary == "已排队实时纠偏" || summary == "操作已生效" {
-                            showToast("已排队 \(attachmentMeta.attachmentCount) 张图片")
-                        } else if summary.contains("图") {
+                            showToast("已排队 \(attachmentMeta.attachmentCount) \(unitLabel)")
+                        } else if alreadyMentionsAttachment {
                             showToast(summary)
                         } else {
-                            showToast("\(summary)（\(attachmentMeta.attachmentCount) 张图片）")
+                            showToast("\(summary)（\(attachmentMeta.attachmentCount) \(unitLabel)）")
                         }
                     } else if summary.isEmpty {
-                        showToast("已排队（含 \(attachmentMeta.attachmentCount) 张图片）")
-                    } else if summary.contains("图") {
+                        showToast("已排队（含 \(attachmentMeta.attachmentCount) \(unitLabel)）")
+                    } else if alreadyMentionsAttachment {
                         showToast(summary)
                     } else {
-                        showToast("\(summary)（含 \(attachmentMeta.attachmentCount) 张图片）")
+                        showToast("\(summary)（含 \(attachmentMeta.attachmentCount) \(unitLabel)）")
                     }
                 } else {
                     let fallbackToast = result.action == "force_settle" ? "已标为已结束" : "操作已生效"

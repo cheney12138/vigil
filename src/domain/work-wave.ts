@@ -216,7 +216,7 @@ export interface WorkWaveOptions {
 const DEFAULT_WAVE_GAP_MS = 5 * 60 * 1000;
 const DEFAULT_MAX_WAVES_PER_WORKSPACE = 6;
 const DEFAULT_IDLE_WINDOW_MS = 2 * 60 * 60 * 1000;
-const DEFAULT_MAX_WORKSPACES = 4;
+const DEFAULT_MAX_WORKSPACES = 0;
 const UNKNOWN_PROJECT_NAME = 'unknown';
 const MAX_WAVE_TITLE_CHARS = 28;
 const MAX_WAVE_SUMMARY_CHARS = 110;
@@ -6044,9 +6044,10 @@ function resolveIdleWindowMs(options: WorkWaveOptions | undefined): number {
 
 function resolveMaxWorkspaces(options: WorkWaveOptions | undefined): number {
   const value = options?.maxWorkspaces;
-  return value === undefined || !Number.isFinite(value) || value < 1
-    ? DEFAULT_MAX_WORKSPACES
-    : Math.floor(value);
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
+    return DEFAULT_MAX_WORKSPACES;
+  }
+  return Math.floor(value);
 }
 
 /** 空目录纯聊天会话：没有 cwd 或项目名识别不出来。 */
@@ -6135,8 +6136,10 @@ function trimWorkspaces(
       idle.push(summary);
     }
   }
-  const budget = Math.max(0, maxWorkspaces - protectedList.length);
-  const kept = [...protectedList, ...idle.slice(0, budget)];
+  const kept =
+    maxWorkspaces <= 0
+      ? [...protectedList, ...idle]
+      : [...protectedList, ...idle.slice(0, Math.max(0, maxWorkspaces - protectedList.length))];
   if (kept.length > 0) {
     return kept;
   }

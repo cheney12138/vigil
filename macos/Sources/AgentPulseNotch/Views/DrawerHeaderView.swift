@@ -878,7 +878,8 @@ private struct HeaderTabChip: View {
                 .accessibilityLabel(isPinned ? "取消固定标签" : "固定标签")
             }
         }
-        .padding(.horizontal, 9)
+        .padding(.leading, 6)
+        .padding(.trailing, 9)
         .frame(height: 26, alignment: .center)
         .background {
             if !isSelected {
@@ -907,12 +908,11 @@ private struct HeaderTabChip: View {
         isPinHovered ? Color.white.opacity(0.76) : Color.white.opacity(0.30)
     }
 
-    /// 光学等径 5pt 纯平圆点（Scheme A：移除光晕环，保持利落 OLED 质感）。
+    /// 光学等径 5pt 纯平圆点（Scheme A：移除光晕环，保持利落 OLED 质感；去掉多余 6pt 外框以与胶囊左缘形成 6pt-●-6pt 光学对称）。
     private var tabStatusDot: some View {
         Circle()
             .fill(dotColor)
             .frame(width: 5, height: 5)
-            .frame(width: 6, height: 6)
             .opacity(isSelected || dotGlowing || isHovered ? 1.0 : 0.85)
     }
 

@@ -2327,4 +2327,6 @@ export interface ImmuneSoftBlockDecision {
   readonly traceId: string;
   readonly requiresSafetyCheckpoint: boolean;
   readonly safetyCheckpointId?: string;
+  readonly affectedFiles?: readonly string[];
+  readonly displayTarget?: string;
 }

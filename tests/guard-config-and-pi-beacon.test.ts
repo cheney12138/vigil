@@ -1258,6 +1258,8 @@ describe('Pi beacon — 跨 CWD 消费与活跃运行期实时 steering 注入',
     const webpPath = path.join(dir, 'anim.webp');
     const gifPath = path.join(dir, 'clip.gif');
     const fallbackPath = path.join(dir, 'unknown.bmp');
+    const mdPath = path.join(dir, 'notes.md');
+    const logPath = path.join(dir, 'error.log');
     const oversizedPath = path.join(dir, 'huge.png');
     const missingPath = path.join(dir, 'does-not-exist.png');
 
@@ -1266,13 +1268,18 @@ describe('Pi beacon — 跨 CWD 消费与活跃运行期实时 steering 注入',
     await writeFile(webpPath, 'webp-bytes', 'utf8');
     await writeFile(gifPath, 'gif-bytes', 'utf8');
     await writeFile(fallbackPath, 'bmp-bytes', 'utf8');
+    await writeFile(mdPath, '# readme', 'utf8');
+    await writeFile(logPath, 'stacktrace', 'utf8');
     await writeFile(oversizedPath, '', 'utf8');
     truncateSync(oversizedPath, 20 * 1024 * 1024 + 1);
 
-    // 无有效图片时直接返回字符串
+    // 无可内联图片（包括纯非图片或非多模态图片格式）时直接返回字符串，绝不伪造 image/png base64
     expect(buildSteeringPiMessageContent('plain text', undefined)).toBe('plain text');
     expect(buildSteeringPiMessageContent('plain text', [])).toBe('plain text');
     expect(buildSteeringPiMessageContent('plain text', [missingPath, oversizedPath, dir])).toBe(
+      'plain text',
+    );
+    expect(buildSteeringPiMessageContent('plain text', [mdPath, logPath, fallbackPath])).toBe(
       'plain text',
     );
 
@@ -1282,6 +1289,8 @@ describe('Pi beacon — 跨 CWD 消费与活跃运行期实时 steering 注入',
       webpPath,
       gifPath,
       fallbackPath,
+      mdPath,
+      logPath,
       missingPath,
       oversizedPath,
     ]);
@@ -1291,7 +1300,6 @@ describe('Pi beacon — 跨 CWD 消费与活跃运行期实时 steering 注入',
       { type: 'image', data: Buffer.from('jpg-bytes', 'utf8').toString('base64'), mimeType: 'image/jpeg' },
       { type: 'image', data: Buffer.from('webp-bytes', 'utf8').toString('base64'), mimeType: 'image/webp' },
       { type: 'image', data: Buffer.from('gif-bytes', 'utf8').toString('base64'), mimeType: 'image/gif' },
-      { type: 'image', data: Buffer.from('bmp-bytes', 'utf8').toString('base64'), mimeType: 'image/png' },
     ]);
   });
 
@@ -1421,6 +1429,107 @@ describe('Pi beacon — 跨 CWD 消费与活跃运行期实时 steering 注入',
     expect(brakeResult?.reason).toContain('按图回退');
     expect(brakeResult?.reason).toContain(externalUserImg);
     expect(existsSync(externalUserImg)).toBe(true);
+  });
+
+  it('tryFlushSoftSteeringLive 支持非图片附件纯文本降级与图文混合仅内联图片', async () => {
+    const dir = await makeTempDir('vigil-pi-live-mixed-');
+    const steeringDir = path.join(dir, 'steering');
+    const repoCwd = '/work/project/train_mrn_app_grabticket';
+    const multicaWorkdir = path.join(dir, 'multica_workspaces', 'ws1', '49b9b99e', 'workdir');
+    await mkdir(multicaWorkdir, { recursive: true });
+    await mkdir(steeringDir, { recursive: true });
+
+    const noteFile = path.join(dir, 'context.md');
+    const logFile = path.join(dir, 'build.log');
+    const shotFile = path.join(dir, 'ui.png');
+    await writeFile(noteFile, '# context', 'utf8');
+    await writeFile(logFile, 'ERR!', 'utf8');
+    await writeFile(shotFile, 'png-bytes', 'utf8');
+
+    const sentMessages: Array<{
+      msg: { customType?: string; content?: unknown; display?: boolean };
+      options?: { deliverAs?: string };
+    }> = [];
+    const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+    agentPulseBeacon(
+      {
+        on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => handlers.set(name, fn),
+        registerTool: () => undefined,
+        sendMessage: (
+          msg: { customType?: string; content?: unknown; display?: boolean },
+          options?: { deliverAs?: string },
+        ) => {
+          sentMessages.push({ msg, options });
+        },
+      },
+      {
+        steeringDir,
+        steeringPollIntervalMs: 30,
+      },
+    );
+
+    const ctx = {
+      sessionManager: {
+        getSessionId: () => 'pi-mixed-1',
+        getSessionFile: () => '/tmp/pi-mixed-1.jsonl',
+        getCwd: () => multicaWorkdir,
+      },
+    };
+    cleanups.push(() => {
+      handlers.get('agent_end')?.({ aborted: false }, ctx);
+    });
+
+    handlers.get('before_agent_start')?.({ prompt: '开始执行' }, ctx);
+
+    // 1) 纯非图片附件：回退纯文本字符串，使用「（见附件）」与通用附件路径提示，且绝不删除原文件
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'pi-mixed-1',
+      mode: 'soft_inject',
+      message: '   ',
+      attachments: [noteFile, logFile],
+      steeringDir,
+    });
+    await viWaitFor(() => sentMessages.length === 1, 'non-image soft_inject flushed');
+    const nonImgContent = sentMessages[0]?.msg.content;
+    expect(typeof nonImgContent).toBe('string');
+    expect(nonImgContent).toContain('（见附件）');
+    expect(nonImgContent).toContain('[用户附件路径（请直接读取/查看）：');
+    expect(nonImgContent).toContain(noteFile);
+    expect(nonImgContent).toContain(logFile);
+    expect(existsSync(noteFile)).toBe(true);
+    expect(existsSync(logFile)).toBe(true);
+
+    // 2) 图文混合附件：文本块包含两种路径与「（见附件）」，image block 仅包含图片
+    enqueueHeadlessSteeringSync({
+      cwd: repoCwd,
+      sessionId: 'pi-mixed-1',
+      mode: 'soft_inject',
+      message: '   ',
+      attachments: [shotFile, logFile],
+      steeringDir,
+    });
+    await viWaitFor(() => sentMessages.length === 2, 'mixed soft_inject flushed');
+    const mixedContent = sentMessages[1]?.msg.content as Array<{
+      type: string;
+      text?: string;
+      data?: string;
+      mimeType?: string;
+    }>;
+    expect(Array.isArray(mixedContent)).toBe(true);
+    expect(mixedContent).toHaveLength(2);
+    expect(mixedContent[0]?.type).toBe('text');
+    expect(mixedContent[0]?.text).toContain('（见附件）');
+    expect(mixedContent[0]?.text).toContain('[用户附件路径（请直接读取/查看）：');
+    expect(mixedContent[0]?.text).toContain(shotFile);
+    expect(mixedContent[0]?.text).toContain(logFile);
+    expect(mixedContent[1]).toEqual({
+      type: 'image',
+      data: Buffer.from('png-bytes', 'utf8').toString('base64'),
+      mimeType: 'image/png',
+    });
+    expect(existsSync(shotFile)).toBe(true);
+    expect(existsSync(logFile)).toBe(true);
   });
 });
 
@@ -1633,7 +1742,7 @@ describe('Pi beacon — Phase 1 + Phase 2 权威护栏同步', () => {
     }
   });
 
-  it('isDangerousBashCommand 补齐强杀/工作区还原规则，且 sqlite3 SQL 单引号字面量不误报', () => {
+  it('isDangerousBashCommand 补齐强杀/批量工作区还原规则，放行显式单文件与 sqlite3 字面量', () => {
     const dangerous = [
       'kill -9 1234',
       'kill -KILL 1234',
@@ -1641,10 +1750,19 @@ describe('Pi beacon — Phase 1 + Phase 2 权威护栏同步', () => {
       'pkill -9 node',
       'pkill --signal=SIGKILL node',
       'killall node',
-      'git checkout -- src/foo.ts',
-      'git -C macos checkout -- Sources/App.swift',
-      'git restore src/foo.ts',
-      'git -C macos restore Sources/App.swift',
+      'git reset --hard',
+      'git checkout -- .',
+      'git checkout -- *',
+      'git checkout -- src/',
+      'git checkout -- src',
+      'git checkout -- :/',
+      'git checkout -- a.ts && git checkout -- .',
+      'git restore .',
+      'git restore src/',
+      'git restore src',
+      'git restore :/',
+      'git restore --staged --worktree .',
+      'git restore -SW src/',
       'git clean -fd',
     ];
     for (const cmd of dangerous) {
@@ -1657,6 +1775,12 @@ describe('Pi beacon — Phase 1 + Phase 2 权威护栏同步', () => {
       'pkill -f "node dev-server"',
       'git checkout main',
       'git checkout -b feat/new',
+      'git checkout origin/master -- pom.xml',
+      'git checkout -- src/foo.ts',
+      'git -C macos checkout -- Sources/App.swift',
+      'git restore src/foo.ts',
+      'git -C macos restore Sources/App.swift',
+      'git restore --staged --worktree src/foo.ts',
       'git restore --staged src/foo.ts',
       'git restore -S .',
       'git clean -nd',
@@ -2084,13 +2208,35 @@ describe('递归 rm 守卫 — guard-config 与 Pi beacon 一致性校验', () =
     }
   });
 
-  it('git restore --staged --worktree 在双端一致拦截，纯 --staged 一致放行', () => {
+  it('git checkout -- / git restore 批量与单文件边界在双端 100% 一致，纯 --staged 一致放行', () => {
     const cases = [
-      { cmd: 'git restore --staged --worktree src/foo.ts', expected: true },
-      { cmd: 'git restore -SW src/foo.ts', expected: true },
-      { cmd: 'rm -rf /tmp/foo && git restore --staged --worktree src/foo.ts', expected: true },
+      { cmd: 'git checkout origin/master -- pom.xml', expected: false },
+      { cmd: 'git checkout -- src/foo.ts', expected: false },
+      { cmd: 'git -C macos checkout -- Sources/App.swift', expected: false },
+      { cmd: 'git checkout -- .gitignore', expected: false },
+      { cmd: 'git checkout -- Makefile', expected: false },
+      { cmd: 'git restore src/foo.ts', expected: false },
+      { cmd: 'git restore --staged --worktree src/foo.ts', expected: false },
+      { cmd: 'git restore -SW src/foo.ts', expected: false },
       { cmd: 'git restore --staged src/foo.ts', expected: false },
-      { cmd: 'git restore -S src/foo.ts', expected: false },
+      { cmd: 'git restore -S .', expected: false },
+      { cmd: 'git checkout -- .', expected: true },
+      { cmd: 'git checkout -- *', expected: true },
+      { cmd: 'git checkout -- src/', expected: true },
+      { cmd: 'git checkout -- src', expected: true },
+      { cmd: 'git checkout -- :/', expected: true },
+      { cmd: 'git checkout -- a.ts && git checkout -- .', expected: true },
+      { cmd: 'git restore .', expected: true },
+      { cmd: 'git restore src/', expected: true },
+      { cmd: 'git restore src', expected: true },
+      { cmd: 'git restore :/', expected: true },
+      { cmd: 'git restore --staged --worktree .', expected: true },
+      { cmd: 'git restore -SW src/', expected: true },
+      { cmd: 'rm -rf /tmp/foo && git restore --staged --worktree .', expected: true },
+      { cmd: 'rm -rf /tmp/foo && git checkout -- src/', expected: true },
+      { cmd: 'rm -rf /tmp/foo && git checkout origin/master -- pom.xml', expected: false },
+      { cmd: 'git reset --hard', expected: true },
+      { cmd: 'git clean -fd', expected: true },
     ];
     for (const { cmd, expected } of cases) {
       expect(isDangerousBashCommand(cmd, repoCwd), `pi: ${cmd}`).toBe(expected);

@@ -1080,12 +1080,17 @@ export class AnomalyEngine {
         const meta = callInfo.get(fact.callId);
         if (meta?.category === 'verify' && !fact.isError) {
           const verifyStack = inferVerifyStackFromCommand(meta.command);
-          if (verifyStack === undefined) {
-            counts.clear();
-          } else {
+          if (verifyStack !== undefined) {
             for (const [key, entry] of counts) {
               const fileStack = inferFileStack(entry.path);
               if (fileStack === undefined || fileStack === verifyStack) {
+                counts.delete(key);
+              }
+            }
+          } else {
+            // Do NOT wipe all languages' churn counts when verify command stack is unknown.
+            for (const [key, entry] of counts) {
+              if (inferFileStack(entry.path) === undefined) {
                 counts.delete(key);
               }
             }
@@ -1396,10 +1401,18 @@ function inferVerifyFamilyFromCommand(
     return 'lint';
   }
   if (/\b(?:tsc|typecheck|mypy|pyright|go\s+vet)\b/.test(lower)) return 'typecheck';
-  if (/\b(?:vitest|jest|mocha|pytest|cargo\s+test|go\s+test|swift\s+test|npm\s+test|pnpm\s+test|yarn\s+test|mvn\s+test|gradle\s+test)\b/.test(lower)) {
+  if (
+    /\b(?:vitest|jest|mocha|pytest|cargo\s+test|go\s+test|swift\s+test|npm\s+test|pnpm\s+test|yarn\s+test)\b/.test(lower) ||
+    /\bmvnw?\b[^;&|\n]*\btest\b/.test(lower) ||
+    /\bgradlew?\b[^;&|\n]*(?::|\s)test\b/.test(lower)
+  ) {
     return 'test';
   }
-  if (/\b(?:npm\s+run\s+build|pnpm\s+build|yarn\s+build|xcodebuild|swift\s+build|go\s+build|cargo\s+build|mvn\s+(?:compile|package))\b/.test(lower)) {
+  if (
+    /\b(?:npm\s+run\s+build|pnpm\s+build|yarn\s+build|xcodebuild|swift\s+build|go\s+build|cargo\s+build)\b/.test(lower) ||
+    /\bmvnw?\b[^;&|\n]*\b(?:compile|package|verify)\b/.test(lower) ||
+    /\bgradlew?\b[^;&|\n]*(?::|\s)(?:build|compile|assemble)\b/.test(lower)
+  ) {
     return 'build';
   }
   return undefined;
@@ -1415,7 +1428,7 @@ function inferVerifyStackFromCommand(command: string | undefined): string | unde
   if (/\bgo\s+(?:test|build|vet|run)\b|\bgolangci-lint\b/.test(lower)) return 'go';
   if (/\b(?:mvn|mvnw|gradle|gradlew|javac|ktlint)\b/.test(lower)) return 'java';
   if (/\bcargo\b/.test(lower)) return 'rust';
-  if (/\b(?:vitest|jest|mocha|tsc|typecheck|npm|pnpm|yarn|bun|eslint|biome|node)\b/.test(lower)) return 'ts';
+  if (/\b(?:vitest|jest|mocha|tsc|typecheck|npm|pnpm|yarn|bun|eslint|biome|oxlint|vite|tsx|tsup|rollup|webpack|node)\b/.test(lower)) return 'ts';
   return undefined;
 }
 

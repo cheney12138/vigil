@@ -1070,7 +1070,7 @@ describe('installAgyHook', () => {
 
   it('HOOK_MATCHER 覆盖全部问答与命令工具别名', () => {
     expect(HOOK_MATCHER).toBe(
-      'ask_question|askQuestion|ask-question|run_command|runCommand|run-command|run_terminal_cmd',
+      'ask_question|askQuestion|ask-question|run_command|runCommand|run-command|run_terminal_cmd|Bash|bash|Shell|shell',
     );
     const regex = new RegExp(`^(?:${HOOK_MATCHER})$`);
     for (const tool of [
@@ -1081,6 +1081,10 @@ describe('installAgyHook', () => {
       'runCommand',
       'run-command',
       'run_terminal_cmd',
+      'Bash',
+      'bash',
+      'Shell',
+      'shell',
     ]) {
       expect(regex.test(tool), tool).toBe(true);
     }

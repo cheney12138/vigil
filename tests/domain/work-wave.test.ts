@@ -2165,6 +2165,33 @@ describe('buildWorkspaceSummaries · v0.8 顶部工作区收口', () => {
     expect(workspaces.map((workspace) => workspace.id)).toEqual(['/w/b1', '/w/b2', '/w/b3']);
   });
 
+  it('默认（或 maxWorkspaces = 0 不限）时，即便运行中与钉住占满 4 个，留存窗口内刚完成的任务仍完整保留', () => {
+    const sessions = [
+      makeSession({ sessionId: 'b1', cwd: '/w/b1', liveState: 'executing_tool', lastActivityAt: TS + 10 }),
+      makeSession({ sessionId: 'b2', cwd: '/w/b2', liveState: 'thinking', lastActivityAt: TS + 9 }),
+      makeSession({ sessionId: 'p1', cwd: '/w/p1', lastActivityAt: TS + 5 }),
+      makeSession({ sessionId: 'p2', cwd: '/w/p2', lastActivityAt: TS + 4 }),
+      makeSession({ sessionId: 'glance', cwd: '/w/glance', lastActivityAt: TS + 500 }),
+    ];
+
+    const defaultKept = buildWorkspaceSummaries(sessions, {
+      nowMs: TS + 1_000,
+      idleWindowMs: 60 * 60 * 1000,
+      pinnedWorkspaceIds: new Set(['/w/p1', '/w/p2']),
+    });
+    expect(defaultKept.map((workspace) => workspace.id)).toContain('/w/glance');
+    expect(defaultKept).toHaveLength(5);
+
+    const explicitUnlimited = buildWorkspaceSummaries(sessions, {
+      nowMs: TS + 1_000,
+      idleWindowMs: 60 * 60 * 1000,
+      maxWorkspaces: 0,
+      pinnedWorkspaceIds: new Set(['/w/p1', '/w/p2']),
+    });
+    expect(explicitUnlimited.map((workspace) => workspace.id)).toContain('/w/glance');
+    expect(explicitUnlimited).toHaveLength(5);
+  });
+
   it('全部过期且无忙碌项时保留最新 1 个有效工作区，避免顶部空白', () => {
     const newer = makeSession({ sessionId: 'stale-new', cwd: '/w/new', lastActivityAt: TS + 200 });
     const older = makeSession({ sessionId: 'stale-old', cwd: '/w/old', lastActivityAt: TS + 100 });

@@ -10,6 +10,7 @@
 
 import { randomBytes } from 'node:crypto';
 import {
+  type Dirent,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -39,6 +40,7 @@ import {
   normalizeProjectExcludePathSync,
   resolveVigilRoot,
   vigilProjectPolicyPath,
+  vigilProjectsDir,
 } from '../managed-artifacts/paths.js';
 import {
   defaultGlobalPolicyPath,
@@ -657,7 +659,7 @@ export function listPersistedPolicyRulesSync(
   const collectFromFile = (
     filePath: string,
     scope: PolicyRuleScope,
-    meta?: { readonly cwd: string; readonly projectName: string },
+    meta?: { readonly cwd?: string; readonly projectName: string },
   ): void => {
     const canonical = canonicalizeForBoundary(filePath);
     if (seenFiles.has(canonical)) return;
@@ -665,6 +667,14 @@ export function listPersistedPolicyRulesSync(
 
     const readRes = readPolicyDocumentStrictSync(filePath);
     if (readRes.kind !== 'ok') return;
+
+    const metaFields =
+      meta === undefined
+        ? {}
+        : {
+            projectName: meta.projectName,
+            ...(meta.cwd !== undefined && meta.cwd.length > 0 ? { cwd: meta.cwd } : {}),
+          };
 
     const rawGuards = Array.isArray(readRes.doc['commandGuards'])
       ? readRes.doc['commandGuards']
@@ -680,7 +690,7 @@ export function listPersistedPolicyRulesSync(
         id: guard.id,
         scope,
         filePath,
-        ...(meta === undefined ? {} : { projectName: meta.projectName, cwd: meta.cwd }),
+        ...metaFields,
         pattern: guard.pattern,
         action: normalizeGuardAction(guard.action),
         reason: guard.reason,
@@ -730,7 +740,7 @@ export function listPersistedPolicyRulesSync(
         id,
         scope,
         filePath,
-        ...(meta === undefined ? {} : { projectName: meta.projectName, cwd: meta.cwd }),
+        ...metaFields,
         files,
         ...(exclude.length > 0 ? { exclude } : {}),
         ...(forbidPattern === undefined ? {} : { forbidPattern }),
@@ -780,7 +790,7 @@ export function listPersistedPolicyRulesSync(
         id,
         scope,
         filePath,
-        ...(meta === undefined ? {} : { projectName: meta.projectName, cwd: meta.cwd }),
+        ...metaFields,
         whenModified,
         ...(exclude.length > 0 ? { exclude } : {}),
         requireVerify,
@@ -808,6 +818,39 @@ export function listPersistedPolicyRulesSync(
     const projectName = nonEmptyTrimmed(ws.projectName) ?? (basename(cwd) || cwd);
     collectFromFile(privateProjectPolicyPath(cwd, pathOpts), 'private_project', {
       cwd,
+      projectName,
+    });
+  }
+
+  // 同时扫描磁盘上所有 ~/.vigil/projects/<slug>/rules.json，避免离线或不在顶栏的项目私有规则在设置页“隐身”无法管理
+  const projectsRoot = vigilProjectsDir(pathOpts);
+  let projectDirEntries: Dirent[] = [];
+  try {
+    projectDirEntries = readdirSync(projectsRoot, { withFileTypes: true });
+  } catch {
+    projectDirEntries = [];
+  }
+  for (const entry of projectDirEntries) {
+    if (!entry.isDirectory()) continue;
+    const projectDir = join(projectsRoot, entry.name);
+    const rulesPath = join(projectDir, 'rules.json');
+    let metaCwd: string | undefined;
+    let metaProjectName: string | undefined;
+    try {
+      const rawMeta = JSON.parse(readFileSync(join(projectDir, 'meta.json'), 'utf8')) as unknown;
+      const metaObj = asPlainRecord(rawMeta);
+      if (metaObj !== undefined) {
+        metaCwd = nonEmptyTrimmed(metaObj['repoRoot']);
+        metaProjectName = nonEmptyTrimmed(metaObj['projectName']);
+      }
+    } catch {
+      // meta.json 缺失或损坏时仍继续展示规则，仅回落目录名
+    }
+    const fallbackName = entry.name.replace(/-[0-9a-f]{8}$/iu, '') || entry.name;
+    const projectName =
+      metaProjectName ?? (metaCwd !== undefined ? basename(metaCwd) || metaCwd : fallbackName);
+    collectFromFile(rulesPath, 'private_project', {
+      ...(metaCwd === undefined ? {} : { cwd: metaCwd }),
       projectName,
     });
   }

@@ -699,7 +699,7 @@ final class AntigravityWayAInteractionTests: XCTestCase {
 
         let cases: [(sessionId: String, choice: NativeAxApprovalChoice, expectedRadioIndex: Int, expectedBadge: String)] = [
             ("agy-direct-once", .allowOnce, 0, "已放行"),
-            ("agy-direct-always", .allowAlways, 1, "始终允许"),
+            ("agy-direct-always", .allowAlways, 1, "原窗口永久允许"),
             ("agy-direct-deny", .deny, 2, "已拦截"),
         ]
 

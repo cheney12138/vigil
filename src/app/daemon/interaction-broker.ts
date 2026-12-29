@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto';
+
 import {
   analyzeApprovalRequest,
   applyApprovalPeerConflicts,
   matchesAllowPattern,
   matchHeadlessGitWriteGuard,
+  matchPrePushInlineMutationCommand,
   type ActivePeerMutation,
   type ApprovalAuditOutcome,
   type ApprovalAuditRecord,
@@ -11,6 +14,16 @@ import {
   type LifecycleState,
   type SessionAlwaysAllowRuleSummary,
 } from '../../domain/index.js';
+import {
+  extractShellRedirections,
+  parseGitCommandTokens,
+  parseGitPushDetails,
+  splitShellPipeSegments,
+  splitShellStatements,
+  stripSafeShellHeredocs,
+  tokenizeShellSegment,
+  unwrapCommandPrefix,
+} from '../../domain/shell-command-utils.js';
 import type {
   BeaconEventKind,
   InteractionRequest,
@@ -41,7 +54,7 @@ const TURN_OR_SESSION_BOUNDARY_KINDS: ReadonlySet<BeaconEventKind> = new Set([
 const MAX_ALWAYS_ALLOW_SESSIONS = 128;
 const MAX_ALWAYS_ALLOW_RULES_PER_SESSION = 64;
 /** 近期决策审计账本环形缓存上限。 */
-const MAX_AUDIT_RECORDS = 50;
+const MAX_AUDIT_RECORDS = 100;
 /** 已放行命令追踪窗口（用于关联随后的 tool_end / action_finished 失败回执）。 */
 const APPROVED_EXECUTION_MATCH_TTL_MS = 5 * 60 * 1000;
 /** 上次失败回执在重试审批卡上的保留时长（10 分钟内有效，成功一次即清空）。 */
@@ -141,6 +154,65 @@ interface InFlightDeferralEntry {
   cancelledReason?: string;
 }
 
+function isDisallowedAlwaysAllowSourceValue(source: string | undefined): boolean {
+  return source === 'security_guard' || source === 'immune_guard';
+}
+
+function hasDisallowedAlwaysAllowSource(request: InteractionRequest): boolean {
+  if (isDisallowedAlwaysAllowSourceValue(request.policyRuleSource)) {
+    return true;
+  }
+  if (
+    Array.isArray(request.policyRuleSources) &&
+    request.policyRuleSources.some((source) => isDisallowedAlwaysAllowSourceValue(source))
+  ) {
+    return true;
+  }
+  if (request.prePushInlineMutation?.matched === true) {
+    return true;
+  }
+  const rawCommand = nonEmpty(request.command);
+  if (rawCommand !== undefined && matchPrePushInlineMutationCommand(rawCommand) !== undefined) {
+    return true;
+  }
+  return false;
+}
+
+function isHighRiskGitPushCommand(rawCommand: string): boolean {
+  const sanitized = stripSafeShellHeredocs(rawCommand);
+  const statements = splitShellStatements(sanitized);
+  for (const statement of statements) {
+    const segments = splitShellPipeSegments(statement);
+    for (const segment of segments) {
+      const tokens = tokenizeShellSegment(segment);
+      if (tokens.length === 0) continue;
+      const { cleanTokens } = extractShellRedirections(tokens);
+      if (cleanTokens.length === 0) continue;
+      const { innerTokens } = unwrapCommandPrefix(cleanTokens);
+      if (innerTokens.length === 0) continue;
+      const gitCmd = parseGitCommandTokens(innerTokens);
+      if (gitCmd.subcommand !== 'push') continue;
+      const details = parseGitPushDetails(gitCmd.subArgs);
+      if (details.isDryRun) continue;
+      if (
+        details.targetsProtectedBranch ||
+        details.isDelete ||
+        details.isForce ||
+        details.isMirror ||
+        details.isCrossBranchMergeToProtected
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hasPolicySource(request: InteractionRequest, target: string): boolean {
+  if (request.policyRuleSource === target) return true;
+  return Array.isArray(request.policyRuleSources) && request.policyRuleSources.includes(target);
+}
+
 /** 交互请求转成一句话「在等什么」，既是 headline 也是 waitingPrompt。 */
 export function interactionPromptOf(request: InteractionRequest): string {
   if (request.kind === 'question') {
@@ -179,6 +251,8 @@ export interface InteractionBrokerOptions {
     snapshot: ApprovalAuditSnapshot,
     lastRuleNotice?: string,
   ) => void;
+  readonly initialAuditRecords?: readonly ApprovalAuditRecord[];
+  readonly onAuditRecord?: (record: ApprovalAuditRecord) => void;
   readonly onLiveCorrection?: (input: LiveCorrectionEventInput) => void;
   readonly getActivePeerMutations?: (
     request: InteractionRequest,
@@ -209,6 +283,9 @@ export class InteractionBroker {
 
   constructor(options: InteractionBrokerOptions) {
     this.options = options;
+    if (options.initialAuditRecords !== undefined && options.initialAuditRecords.length > 0) {
+      this.hydrateAuditRecords(options.initialAuditRecords);
+    }
   }
 
   /** 所有未过期的挂起交互请求（按 createdAt 升序）：重连的 UI 靠它重建确认卡。 */
@@ -923,18 +1000,40 @@ export class InteractionBroker {
     let effectiveResponse = response;
     let lastRuleNotice: string | undefined;
     let shouldEmitAudit = false;
+    const responseDiffFileCount =
+      typeof response.diffFileCount === 'number' &&
+      Number.isFinite(response.diffFileCount) &&
+      response.diffFileCount >= 0
+        ? Math.trunc(response.diffFileCount)
+        : undefined;
+    const responseHasPrePushWarning =
+      typeof response.hasPrePushWarning === 'boolean' ? response.hasPrePushWarning : undefined;
+    const responseAuditMeta = {
+      ...(responseDiffFileCount === undefined ? {} : { diffFileCount: responseDiffFileCount }),
+      ...(responseHasPrePushWarning === undefined
+        ? {}
+        : { hasPrePushWarning: responseHasPrePushWarning }),
+    };
 
     if (entry.request.kind === 'permission') {
       const brief = entry.request.brief ?? this.analyzeBriefForRequest(entry.request);
 
       if (response.action === 'always_allow') {
         this.rememberApprovedExecution(entry.request);
-        if (brief.riskLevel === 'high') {
-          // 安全铁律：高危操作严禁记入任何同类放行规则，强制降级为单次 allow。
+        const disallowedSource = hasDisallowedAlwaysAllowSource(entry.request);
+        if (brief.riskLevel === 'high' || disallowedSource) {
+          // 安全铁律：高危操作、凭据/免疫护栏及推送前内联改文件严禁记入任何同类放行规则，强制降级为单次 allow。
           effectiveResponse = { ...response, action: 'allow' };
-          lastRuleNotice = '高危操作不可设为同类始终允许，已降级为仅放行本次';
+          lastRuleNotice = disallowedSource
+            ? '安全/免疫护栏或推送前内联改文件不可设为同类始终允许，已降级为仅放行本次'
+            : '高危操作不可设为同类始终允许，已降级为仅放行本次';
           this.recordDecisionAudit(entry.request, 'allow', {
-            reason: nonEmpty(response.reason) ?? '高危操作降级为单次放行',
+            reason:
+              nonEmpty(response.reason) ??
+              (disallowedSource
+                ? '安全/免疫护栏不可设为始终允许，已降级为单次放行'
+                : '高危操作降级为单次放行'),
+            ...responseAuditMeta,
           });
           shouldEmitAudit = true;
         } else {
@@ -943,11 +1042,13 @@ export class InteractionBroker {
             this.recordDecisionAudit(entry.request, 'always_allow', {
               matchedPattern: recordedRule.pattern,
               reason: nonEmpty(response.reason),
+              ...responseAuditMeta,
             });
             lastRuleNotice = `已添加会话豁免：${recordedRule.displayLabel}`;
           } else {
             this.recordDecisionAudit(entry.request, 'allow', {
               reason: nonEmpty(response.reason),
+              ...responseAuditMeta,
             });
           }
           shouldEmitAudit = true;
@@ -956,6 +1057,7 @@ export class InteractionBroker {
         this.rememberApprovedExecution(entry.request);
         this.recordDecisionAudit(entry.request, 'allow', {
           reason: nonEmpty(response.reason),
+          ...responseAuditMeta,
         });
         shouldEmitAudit = true;
       } else if (response.action === 'deny') {
@@ -991,6 +1093,7 @@ export class InteractionBroker {
                 ? {}
                 : { ruleId: persistResult.ruleId }),
               ...(denyReason === undefined ? {} : { reason: denyReason }),
+              ...responseAuditMeta,
             });
           } else {
             if (nonEmpty(persistResult?.error) !== undefined) {
@@ -998,11 +1101,13 @@ export class InteractionBroker {
             }
             this.recordDecisionAudit(entry.request, 'deny', {
               reason: nonEmpty(response.reason),
+              ...responseAuditMeta,
             });
           }
         } else {
           this.recordDecisionAudit(entry.request, 'deny', {
             reason: nonEmpty(response.reason),
+            ...responseAuditMeta,
           });
         }
         if (this.options.onLiveCorrection !== undefined) {
@@ -1032,11 +1137,15 @@ export class InteractionBroker {
         shouldEmitAudit = true;
       } else if (response.action === 'fallback_native') {
         if (response.reason === 'timeout') {
-          this.recordDecisionAudit(entry.request, 'timeout', { reason: 'timeout' });
+          this.recordDecisionAudit(entry.request, 'timeout', {
+            reason: 'timeout',
+            ...responseAuditMeta,
+          });
           shouldEmitAudit = true;
         } else if (!isNoiseFallbackReason(response.reason)) {
           this.recordDecisionAudit(entry.request, 'fallback_native', {
             reason: nonEmpty(response.reason),
+            ...responseAuditMeta,
           });
           shouldEmitAudit = true;
         }
@@ -1066,12 +1175,12 @@ export class InteractionBroker {
     request: InteractionRequest,
     brief: ApprovalDecisionBrief,
   ): { readonly pattern: string; readonly displayLabel: string } | undefined {
-    // 安全铁律：high 风险、跨 Agent 冲突及凭据/免疫护栏绝不归类为会话级同类免审
-    if (brief.riskLevel === 'high' || (brief.activeConflicts?.length ?? 0) > 0) {
-      return undefined;
-    }
-    const source = request.policyRuleSource;
-    if (source === 'security_guard' || source === 'immune_guard') {
+    // 安全铁律：high 风险、跨 Agent 冲突及凭据/免疫护栏/推送前内联改文件绝不归类为会话级同类免审
+    if (
+      brief.riskLevel === 'high' ||
+      (brief.activeConflicts?.length ?? 0) > 0 ||
+      hasDisallowedAlwaysAllowSource(request)
+    ) {
       return undefined;
     }
     const rawCommand = nonEmpty(request.command);
@@ -1079,10 +1188,13 @@ export class InteractionBroker {
       return undefined;
     }
 
-    if (source === 'headless_git' || source === 'git_push_release') {
+    if (
+      hasPolicySource(request, 'headless_git') ||
+      hasPolicySource(request, 'git_push_release')
+    ) {
       const pushReleaseMatch = matchGitPushOrReleaseCommand(rawCommand);
       const headlessMatch = matchHeadlessGitWriteGuard(rawCommand);
-      // 严禁把发版/线上变更或 PR/主干直推纳入普通 git 免审桶
+      // 严禁把发版/线上变更或 PR/主干直推/删除/强推/镜像推纳入普通 git 免审桶
       if (pushReleaseMatch?.kind === 'release_deploy') {
         return undefined;
       }
@@ -1095,32 +1207,42 @@ export class InteractionBroker {
         }
         return {
           pattern: 'policy_gate:git_merge',
-          displayLabel: '本会话免审：本地分支 git merge',
+          displayLabel: '本会话同类免审：本地分支 git merge',
         };
       }
       if (headlessMatch?.kind === 'git_push' || pushReleaseMatch?.kind === 'git_push') {
+        if (isHighRiskGitPushCommand(rawCommand)) {
+          return undefined;
+        }
         return {
           pattern: 'policy_gate:git_push',
-          displayLabel: '本会话免审：非强推 git push',
+          displayLabel: '本会话同类免审：非强推 git push',
         };
       }
       if (headlessMatch?.kind === 'git_commit') {
         return {
           pattern: 'policy_gate:git_commit',
-          displayLabel: '本会话免审：后台 git commit',
+          displayLabel: '本会话同类免审：后台 git commit',
         };
       }
       return undefined;
     }
 
-    if (source === 'command_guard') {
+    if (hasPolicySource(request, 'command_guard')) {
       const label = nonEmpty(request.policyRuleLabel);
       if (label === undefined) {
         return undefined;
       }
+      const originScope = request.policyRuleOriginScope ?? 'unknown';
+      const normalizedReason = nonEmpty(request.reason) ? collapse(request.reason!) : '';
+      const scopeTarget = originScope === 'global' ? 'global' : (nonEmpty(request.cwd) ?? '');
+      const patternHash = createHash('sha256')
+        .update(`${scopeTarget}\0${normalizedReason}`)
+        .digest('hex')
+        .slice(0, 8);
       return {
-        pattern: `policy_gate:command_guard:${label}`,
-        displayLabel: `本会话免审：${label}`,
+        pattern: `policy_gate:command_guard:${originScope}:${label}:${patternHash}`,
+        displayLabel: `本会话同类免审：${label}`,
       };
     }
 
@@ -1137,7 +1259,11 @@ export class InteractionBroker {
     if (rules === undefined || rules.size === 0) return undefined;
 
     const brief = request.brief ?? this.analyzeBriefForRequest(request);
-    if (brief.riskLevel === 'high' || (brief.activeConflicts?.length ?? 0) > 0) {
+    if (
+      brief.riskLevel === 'high' ||
+      (brief.activeConflicts?.length ?? 0) > 0 ||
+      hasDisallowedAlwaysAllowSource(request)
+    ) {
       return undefined;
     }
 
@@ -1145,10 +1271,13 @@ export class InteractionBroker {
     const rawCommand = nonEmpty(request.command);
     const collapsedCommand = rawCommand === undefined ? '' : collapse(rawCommand);
     const incomingPolicyGate = this.resolvePolicyGateAlwaysAllowSpec(request, brief);
+    const highRiskPush = rawCommand !== undefined && isHighRiskGitPushCommand(rawCommand);
 
     for (const entry of rules.values()) {
       let matched = false;
-      if (entry.pattern.startsWith('policy_gate:')) {
+      if (entry.pattern === 'policy_gate:git_push' && highRiskPush) {
+        matched = false;
+      } else if (entry.pattern.startsWith('policy_gate:')) {
         matched =
           incomingToolKey === entry.toolName.trim().toLowerCase() &&
           incomingPolicyGate?.pattern === entry.pattern;
@@ -1176,8 +1305,12 @@ export class InteractionBroker {
     if (sessionId === undefined) return undefined;
 
     const brief = request.brief ?? this.analyzeBriefForRequest(request);
-    // 安全铁律：high 风险或跨 Agent 写冲突绝不记录任何同类放行规则
-    if (brief.riskLevel === 'high' || (brief.activeConflicts?.length ?? 0) > 0) {
+    // 安全铁律：high 风险、跨 Agent 写冲突及凭据/免疫护栏/推送前内联改文件绝不记录任何同类放行规则
+    if (
+      brief.riskLevel === 'high' ||
+      (brief.activeConflicts?.length ?? 0) > 0 ||
+      hasDisallowedAlwaysAllowSource(request)
+    ) {
       return undefined;
     }
 
@@ -1239,6 +1372,29 @@ export class InteractionBroker {
     return entry;
   }
 
+  private hydrateAuditRecords(initialRecords: readonly ApprovalAuditRecord[]): void {
+    const deduped = new Map<string, ApprovalAuditRecord>();
+    for (const record of initialRecords) {
+      if (deduped.has(record.id)) {
+        deduped.delete(record.id);
+      }
+      deduped.set(record.id, record);
+      const match = /^audit:.+:(\d+)$/u.exec(record.id);
+      if (match !== null) {
+        const seq = Number(match[1]);
+        if (Number.isSafeInteger(seq) && seq > this.auditSeq) {
+          this.auditSeq = seq;
+        }
+      }
+    }
+    const ordered = [...deduped.values()].sort(
+      (a, b) => a.ts - b.ts || a.id.localeCompare(b.id),
+    );
+    const bounded =
+      ordered.length > MAX_AUDIT_RECORDS ? ordered.slice(-MAX_AUDIT_RECORDS) : ordered;
+    this.auditRecords.push(...bounded);
+  }
+
   private recordDecisionAudit(
     request: InteractionRequest,
     outcome: ApprovalAuditOutcome,
@@ -1246,19 +1402,35 @@ export class InteractionBroker {
       readonly matchedPattern?: string;
       readonly ruleId?: string;
       readonly reason?: string;
+      readonly diffFileCount?: number;
+      readonly hasPrePushWarning?: boolean;
     },
   ): void {
     const brief = request.brief ?? this.analyzeBriefForRequest(request);
     this.auditSeq += 1;
     const ts = this.options.now();
+    const requestId = nonEmpty(request.requestId);
+    const sessionId = nonEmpty(request.sessionId);
     const command = nonEmpty(request.command);
+    const policyRuleLabel = nonEmpty(request.policyRuleLabel);
+    const policyRuleSource = nonEmpty(request.policyRuleSource);
     const reason = nonEmpty(extra?.reason);
     const matchedPattern = nonEmpty(extra?.matchedPattern);
     const ruleId = nonEmpty(extra?.ruleId);
+    const diffFileCount =
+      typeof extra?.diffFileCount === 'number' &&
+      Number.isFinite(extra.diffFileCount) &&
+      extra.diffFileCount >= 0
+        ? Math.trunc(extra.diffFileCount)
+        : undefined;
+    const hasPrePushWarning =
+      typeof extra?.hasPrePushWarning === 'boolean' ? extra.hasPrePushWarning : undefined;
 
     this.pushAuditRecord({
       id: `audit:${request.requestId}:${this.auditSeq}`,
       ts,
+      ...(requestId === undefined ? {} : { requestId }),
+      ...(sessionId === undefined ? {} : { sessionId }),
       agentType: request.agentType,
       projectName: request.projectName,
       cwd: request.cwd,
@@ -1267,9 +1439,13 @@ export class InteractionBroker {
       headline: brief.headline,
       riskLevel: brief.riskLevel,
       outcome,
+      ...(policyRuleLabel === undefined ? {} : { policyRuleLabel }),
+      ...(policyRuleSource === undefined ? {} : { policyRuleSource }),
       ...(matchedPattern === undefined ? {} : { matchedPattern }),
       ...(ruleId === undefined ? {} : { ruleId }),
       ...(reason === undefined ? {} : { reason }),
+      ...(diffFileCount === undefined ? {} : { diffFileCount }),
+      ...(hasPrePushWarning === undefined ? {} : { hasPrePushWarning }),
     });
   }
 
@@ -1277,6 +1453,11 @@ export class InteractionBroker {
     this.auditRecords.push(record);
     if (this.auditRecords.length > MAX_AUDIT_RECORDS) {
       this.auditRecords.splice(0, this.auditRecords.length - MAX_AUDIT_RECORDS);
+    }
+    try {
+      this.options.onAuditRecord?.(record);
+    } catch {
+      // Fail-open: never break approval handling on audit persistence error
     }
   }
 

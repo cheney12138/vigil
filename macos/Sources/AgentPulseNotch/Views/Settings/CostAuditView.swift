@@ -606,7 +606,7 @@ struct CostAuditView: View {
                         badgeTitle: nil,
                         badgeTone: nil,
                         subtitle: sub,
-                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「本机冗余清理」"
+                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「省时与规则清理 → 本机清理」"
                     )
                 }
                 if ablation.zombieCount > 0 {
@@ -617,7 +617,7 @@ struct CostAuditView: View {
                         badgeTitle: nil,
                         badgeTone: nil,
                         subtitle: "发现 \(ablation.zombieCount) 份闲置文件",
-                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「本机冗余清理」"
+                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「省时与规则清理 → 本机清理」"
                     )
                 }
                 return ScorecardColumnModel(

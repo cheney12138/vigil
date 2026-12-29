@@ -330,7 +330,7 @@ public enum FileDiffReader {
         }
 
         let rawComponents = expandedPath.split(separator: "/", omittingEmptySubsequences: true)
-        if rawComponents.contains("..") {
+        if !expandedPath.hasPrefix("/") && rawComponents.contains("..") {
             return nil
         }
 
@@ -780,54 +780,106 @@ public enum FileDiffReader {
             return resolvedPath
         }
 
-        func inspectCommand(_ command: String, initialDir: String?, depth: Int) {
+        func inspectCommand(_ command: String, initialDir: String?, depth: Int, inheritedVars: [String: String] = [:]) {
             guard !command.isEmpty, depth <= 2, results.count < maxReferencedRepoDirs else { return }
             let segments = ApprovalGitDiffInspector.splitShellSegmentsForInspection(command)
-            var currentDir = initialDir
+            var state = ApprovalGitDiffInspector.ShellStateForInspection(initialDir: initialDir, inheritedVars: inheritedVars)
+            var stateStack: [ApprovalGitDiffInspector.ShellStateForInspection] = []
 
             for segment in segments {
                 if results.count >= maxReferencedRepoDirs { return }
-                let tokens = ApprovalGitDiffInspector.tokenizeShellWordsForInspection(segment)
-                guard !tokens.isEmpty else { continue }
-
-                var idx = 0
-                while idx < tokens.count {
-                    let tok = tokens[idx]
-                    if tok == "env" || tok == "rtk" || tok == "sudo" {
-                        idx += 1
-                        continue
-                    }
-                    if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
-                        idx += 1
-                        continue
-                    }
-                    break
-                }
-                guard idx < tokens.count else { continue }
-                let head = tokens[idx]
-                let headBase = URL(fileURLWithPath: head).lastPathComponent.lowercased()
-
-                if head == "cd", idx + 1 < tokens.count {
-                    if let resolved = recordCandidateDir(tokens[idx + 1], baseDir: currentDir) {
-                        currentDir = resolved
+                switch segment {
+                case .subshellEnter:
+                    stateStack.append(state)
+                    continue
+                case .subshellExit:
+                    if let saved = stateStack.popLast() {
+                        state = saved
                     }
                     continue
-                }
+                case let .command(rawSeg, _):
+                    let tokens = ApprovalGitDiffInspector.tokenizeShellWordsForInspection(rawSeg)
+                    guard !tokens.isEmpty else { continue }
 
-                if (headBase == "bash" || headBase == "sh" || headBase == "zsh"),
-                   let cIdx = tokens[(idx + 1)...].firstIndex(where: { $0 == "-c" || $0 == "-lc" }),
-                   cIdx + 1 < tokens.count {
-                    inspectCommand(tokens[cIdx + 1], initialDir: currentDir, depth: depth + 1)
-                    continue
-                }
+                    let idx = ApprovalGitDiffInspector.recordStaticShellVarAssignmentsForInspection(
+                        from: tokens,
+                        into: &state.shellVars,
+                        currentDir: state.currentDir
+                    )
+                    guard idx < tokens.count else { continue }
+                    let head = tokens[idx].text
+                    let headBase = URL(fileURLWithPath: head).lastPathComponent.lowercased()
 
-                if let gitCmd = ApprovalGitDiffInspector.parseGitCommandForInspection(
-                    tokens: Array(tokens[idx...]),
-                    baseDir: currentDir ?? ""
-                ), let explicitDir = gitCmd.explicitDirectory, !explicitDir.isEmpty {
-                    let rawExplicit = gitCmd.rawExplicitDirectory ?? explicitDir
-                    if rawExplicit.hasPrefix("/") || rawExplicit.hasPrefix("~/") || currentDir != nil {
-                        _ = recordCandidateDir(explicitDir, baseDir: currentDir)
+                    if head == "cd" {
+                        let outcome = ApprovalGitDiffInspector.resolveCdTransitionForInspection(
+                            tokens: tokens,
+                            cmdIndex: idx,
+                            state: state,
+                            fallbackDir: nil
+                        )
+                        switch outcome {
+                        case .swapPrevious:
+                            if let prev = state.previousDir, !prev.isEmpty {
+                                let resolved = recordCandidateDir(prev, baseDir: nil)
+                                state.swapWithPreviousDir(resolvedTarget: resolved)
+                            } else {
+                                state.updateCurrentDir(nil)
+                            }
+                        case let .resolved(dest):
+                            if let resolved = recordCandidateDir(dest, baseDir: state.currentDir) {
+                                state.updateCurrentDir(resolved)
+                            } else {
+                                state.updateCurrentDir(nil)
+                            }
+                        case .unresolved:
+                            state.updateCurrentDir(nil)
+                        }
+                        continue
+                    }
+
+                    if head == "pushd" {
+                        let outcome = ApprovalGitDiffInspector.applyPushdForInspection(
+                            tokens: tokens,
+                            cmdIndex: idx,
+                            state: &state,
+                            fallbackDir: nil
+                        )
+                        if let dest = outcome {
+                            if let resolved = recordCandidateDir(dest, baseDir: state.currentDir) {
+                                state.updateCurrentDir(resolved)
+                            } else {
+                                state.updateCurrentDir(nil)
+                            }
+                        }
+                        continue
+                    }
+
+                    if head == "popd" {
+                        ApprovalGitDiffInspector.applyPopdForInspection(state: &state)
+                        continue
+                    }
+
+                    if (headBase == "bash" || headBase == "sh" || headBase == "zsh"),
+                       let cIdx = tokens[(idx + 1)...].firstIndex(where: { $0.text == "-c" || $0.text == "-lc" }),
+                       cIdx + 1 < tokens.count {
+                        inspectCommand(
+                            tokens[cIdx + 1].text,
+                            initialDir: state.currentDir,
+                            depth: depth + 1,
+                            inheritedVars: state.shellVars
+                        )
+                        continue
+                    }
+
+                    if let gitCmd = ApprovalGitDiffInspector.parseGitCommandForInspection(
+                        tokens: Array(tokens[idx...]),
+                        baseDir: state.currentDir ?? "",
+                        shellVars: state.shellVars
+                    ), let explicitDir = gitCmd.explicitDirectory, !explicitDir.isEmpty {
+                        let rawExplicit = gitCmd.rawExplicitDirectory ?? explicitDir
+                        if rawExplicit.hasPrefix("/") || rawExplicit.hasPrefix("~/") || state.currentDir != nil {
+                            _ = recordCandidateDir(explicitDir, baseDir: state.currentDir)
+                        }
                     }
                 }
             }
@@ -1769,6 +1821,7 @@ public enum FileDiffReader {
 public enum ApprovalGitActionKind: String, Equatable, Sendable {
     case commit
     case push
+    case merge
     case stageOrWrite
 }
 
@@ -1785,6 +1838,8 @@ public struct ApprovalGitDiffTarget: Equatable, Sendable {
     public let pushSourceRef: String?
     public let pushTargetBranch: String?
     public let hasPrecedingWriteOrCommitSteps: Bool
+    public let mergeTargetRef: String?
+    public let isDeletePush: Bool
 
     public init(
         repoPath: String,
@@ -1798,7 +1853,9 @@ public struct ApprovalGitDiffTarget: Equatable, Sendable {
         pushRemote: String? = nil,
         pushSourceRef: String? = nil,
         pushTargetBranch: String? = nil,
-        hasPrecedingWriteOrCommitSteps: Bool = false
+        hasPrecedingWriteOrCommitSteps: Bool = false,
+        mergeTargetRef: String? = nil,
+        isDeletePush: Bool = false
     ) {
         self.repoPath = repoPath
         self.repoDisplayName = repoDisplayName
@@ -1812,6 +1869,8 @@ public struct ApprovalGitDiffTarget: Equatable, Sendable {
         self.pushSourceRef = pushSourceRef
         self.pushTargetBranch = pushTargetBranch
         self.hasPrecedingWriteOrCommitSteps = hasPrecedingWriteOrCommitSteps
+        self.mergeTargetRef = mergeTargetRef
+        self.isDeletePush = isDeletePush
     }
 }
 
@@ -1988,6 +2047,22 @@ public enum ApprovalGitDiffInspector {
         "pyc", "pyo", "pyd", "class", "o", "obj", "dylib", "so", "a", "swp", "swo",
     ]
 
+    private static let noiseFileNames: Set<String> = [
+        ".ds_store",
+        "thumbs.db",
+        ".nvmrc",
+        ".node-version",
+        ".python-version",
+        ".ruby-version",
+        ".java-version",
+        ".sdkmanrc",
+        ".tool-versions",
+        ".mise.toml",
+        ".eslintcache",
+        ".stylelintcache",
+        ".tsbuildinfo",
+    ]
+
     public static func isNoiseUntrackedPath(_ relativePath: String) -> Bool {
         let normalized = relativePath
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2006,7 +2081,9 @@ public enum ApprovalGitDiffInspector {
         }
 
         let lowerBasename = basename.lowercased()
-        if lowerBasename == ".ds_store" || lowerBasename == "thumbs.db" || lowerBasename.hasSuffix("~") {
+        if noiseFileNames.contains(lowerBasename)
+            || lowerBasename.hasSuffix(".tsbuildinfo")
+            || lowerBasename.hasSuffix("~") {
             return true
         }
 
@@ -2041,127 +2118,197 @@ public enum ApprovalGitDiffInspector {
             var pushSourceRef: String? = nil
             var pushTargetBranch: String? = nil
             var hasPrecedingWriteOrCommitSteps = false
+            var mergeTargetRef: String? = nil
+            var isDeletePush = false
         }
 
         let trimmedFallback = normalizePath(fallbackCwd)
-        let segments = splitShellSegments(rawCommand)
-        var currentDir: String? = trimmedFallback.isEmpty ? nil : trimmedFallback
+        let segments = splitShellSegmentsStructured(rawCommand)
+        var state = ShellStateForInspection(
+            initialDir: trimmedFallback.isEmpty ? nil : trimmedFallback
+        )
+        var stateStack: [ShellStateForInspection] = []
         var bucketOrder: [String] = []
         var buckets: [String: RepoBucket] = [:]
         var mutatedBucketKeys: Set<String> = []
-        var sawUnscopedPrecedingMutation = false
 
         for segment in segments {
-            let tokens = tokenizeShellWords(segment)
-            guard !tokens.isEmpty else { continue }
-
-            var idx = 0
-            while idx < tokens.count {
-                let tok = tokens[idx]
-                if tok == "env" || tok == "rtk" || tok == "sudo" {
-                    idx += 1
-                    continue
-                }
-                if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
-                    idx += 1
-                    continue
-                }
-                break
-            }
-            guard idx < tokens.count else { continue }
-
-            if tokens[idx] == "cd", idx + 1 < tokens.count {
-                let rawDest = tokens[idx + 1]
-                if rawDest != "-", !rawDest.contains("$"), !rawDest.contains("`") {
-                    let resolvedCd = resolvePath(rawDest, base: currentDir ?? trimmedFallback)
-                    if !resolvedCd.isEmpty {
-                        currentDir = resolvedCd
-                    }
-                } else {
-                    // 动态变量目录（如 `cd $NEW`）无法静态求值，清空当前目录避免后续命令误读外层 fallbackCwd。
-                    currentDir = nil
+            switch segment {
+            case .subshellEnter:
+                stateStack.append(state)
+                continue
+            case .subshellExit:
+                if let saved = stateStack.popLast() {
+                    state = saved
                 }
                 continue
-            }
+            case let .command(rawSeg, heredocBodies):
+                let tokens = tokenizeShellWordsStructured(rawSeg)
+                guard !tokens.isEmpty else { continue }
 
-            let segmentMutates = segmentHasWriteOrCommitMutation(segment: segment, tokens: tokens)
-            let parsedGit = parseGitCommand(tokens: tokens, baseDir: currentDir ?? trimmedFallback)
-            let segmentExplicitDir: String? = {
-                if let explicit = parsedGit?.explicitDirectory {
-                    let norm = normalizePath(explicit)
-                    return norm.isEmpty ? nil : norm
-                }
-                return nil
-            }()
+                let idx = recordStaticShellVarAssignments(
+                    from: tokens,
+                    into: &state.shellVars,
+                    currentDir: state.currentDir ?? trimmedFallback
+                )
+                guard idx < tokens.count else { continue }
 
-            if let gitCommand = parsedGit,
-               writeSubcommands.contains(gitCommand.subcommand) {
-                let activeDir = normalizePath(gitCommand.explicitDirectory ?? currentDir ?? "")
-                guard !activeDir.isEmpty else {
-                    if segmentMutates {
-                        sawUnscopedPrecedingMutation = true
+                let head = tokens[idx].text
+                if head == "cd" {
+                    let outcome = resolveCdTransitionForInspection(
+                        tokens: tokens,
+                        cmdIndex: idx,
+                        state: state,
+                        fallbackDir: trimmedFallback
+                    )
+                    switch outcome {
+                    case .swapPrevious:
+                        if let prev = state.previousDir, !prev.isEmpty {
+                            state.swapWithPreviousDir(resolvedTarget: prev)
+                        } else {
+                            state.updateCurrentDir(nil)
+                        }
+                    case let .resolved(dest):
+                        let resolvedCd = resolvePath(dest, base: state.currentDir ?? trimmedFallback)
+                        state.updateCurrentDir(resolvedCd.isEmpty ? nil : resolvedCd)
+                    case .unresolved:
+                        // 无法静态求值的动态变量目录（如未定义的 `cd $NEW`），清空当前目录避免后续命令误读外层 fallbackCwd。
+                        state.updateCurrentDir(nil)
                     }
                     continue
                 }
 
-                let bucketKey = canonicalPathForPrefixComparison(activeDir)
-                let kind: ApprovalGitActionKind
-                switch gitCommand.subcommand {
-                case "push": kind = .push
-                case "commit": kind = .commit
-                default: kind = .stageOrWrite
+                if head == "pushd" {
+                    if let dest = applyPushdForInspection(
+                        tokens: tokens,
+                        cmdIndex: idx,
+                        state: &state,
+                        fallbackDir: trimmedFallback
+                    ) {
+                        let resolvedPushd = resolvePath(dest, base: state.currentDir ?? trimmedFallback)
+                        state.updateCurrentDir(resolvedPushd.isEmpty ? nil : resolvedPushd)
+                    }
+                    continue
                 }
 
-                var bucket = buckets[bucketKey] ?? {
-                    bucketOrder.append(bucketKey)
-                    return RepoBucket(repoPath: activeDir, matchedActionKind: kind)
+                if head == "popd" {
+                    applyPopdForInspection(state: &state)
+                    continue
+                }
+
+                let baseForCmd = state.currentDir ?? trimmedFallback
+                let segmentMutates = segmentHasWriteOrCommitMutation(
+                    segment: rawSeg,
+                    heredocBodies: heredocBodies,
+                    tokens: tokens,
+                    baseDir: baseForCmd,
+                    shellVars: state.shellVars
+                )
+                let parsedGit = parseGitCommand(
+                    tokens: tokens,
+                    baseDir: baseForCmd,
+                    shellVars: state.shellVars
+                )
+                let segmentExplicitDir: String? = {
+                    if let explicit = parsedGit?.explicitDirectory {
+                        let norm = normalizePath(explicit)
+                        return norm.isEmpty ? nil : norm
+                    }
+                    return nil
                 }()
 
-                if actionPriority(kind) > actionPriority(bucket.matchedActionKind) {
-                    bucket.matchedActionKind = kind
-                }
-
-                switch gitCommand.subcommand {
-                case "push":
-                    bucket.includesPush = true
-                    let parsedPush = parseGitPushArgs(gitCommand.subcommandArgs)
-                    bucket.pushRemote = parsedPush.remote
-                    bucket.pushSourceRef = parsedPush.sourceRef
-                    bucket.pushTargetBranch = parsedPush.targetBranch
-                    if sawUnscopedPrecedingMutation || mutatedBucketKeys.contains(bucketKey) {
-                        bucket.hasPrecedingWriteOrCommitSteps = true
+                if let gitCommand = parsedGit,
+                   writeSubcommands.contains(gitCommand.subcommand) {
+                    let activeDir: String
+                    if gitCommand.hasUnresolvedExplicitDirectory {
+                        activeDir = ""
+                    } else {
+                        activeDir = normalizePath(gitCommand.explicitDirectory ?? state.currentDir ?? "")
                     }
-                case "commit":
-                    bucket.includesWorkingTreeAction = true
-                    parseGitCommitArgs(
-                        gitCommand.subcommandArgs,
-                        baseDir: activeDir,
-                        stagesTrackedOnly: &bucket.stagesTrackedOnly,
-                        explicitPaths: &bucket.explicitPaths
-                    )
-                case "add":
-                    bucket.includesWorkingTreeAction = true
-                    parseGitAddArgs(
-                        gitCommand.subcommandArgs,
-                        baseDir: activeDir,
-                        stagesAll: &bucket.stagesAll,
-                        stagesTrackedOnly: &bucket.stagesTrackedOnly,
-                        explicitPaths: &bucket.explicitPaths
-                    )
-                default:
-                    bucket.includesWorkingTreeAction = true
+                    guard !activeDir.isEmpty else {
+                        continue
+                    }
+
+                    let bucketKey = canonicalPathForPrefixComparison(activeDir)
+                    let kind: ApprovalGitActionKind
+                    switch gitCommand.subcommand {
+                    case "push": kind = .push
+                    case "commit": kind = .commit
+                    case "merge": kind = .merge
+                    default: kind = .stageOrWrite
+                    }
+
+                    if gitCommand.subcommand == "push" {
+                        let parsedPush = parseGitPushArgs(gitCommand.subcommandArgs)
+                        // 跳过 `--dry-run` / `-n` 模拟推送（`-o<val>` 不视为 `-n`）
+                        if parsedPush.isDryRun {
+                            if segmentMutates {
+                                mutatedBucketKeys.insert(bucketKey)
+                            }
+                            continue
+                        }
+                        var bucket = buckets[bucketKey] ?? {
+                            bucketOrder.append(bucketKey)
+                            return RepoBucket(repoPath: activeDir, matchedActionKind: .push)
+                        }()
+                        if actionPriority(.push) > actionPriority(bucket.matchedActionKind) {
+                            bucket.matchedActionKind = .push
+                        }
+                        bucket.includesPush = true
+                        bucket.pushRemote = parsedPush.remote
+                        bucket.pushSourceRef = parsedPush.sourceRef
+                        bucket.pushTargetBranch = parsedPush.targetBranch
+                        bucket.isDeletePush = parsedPush.isDeleteRefspec
+                        if mutatedBucketKeys.contains(bucketKey) {
+                            bucket.hasPrecedingWriteOrCommitSteps = true
+                        }
+                        buckets[bucketKey] = bucket
+                    } else {
+                        var bucket = buckets[bucketKey] ?? {
+                            bucketOrder.append(bucketKey)
+                            return RepoBucket(repoPath: activeDir, matchedActionKind: kind)
+                        }()
+
+                        if actionPriority(kind) > actionPriority(bucket.matchedActionKind) {
+                            bucket.matchedActionKind = kind
+                        }
+
+                        switch gitCommand.subcommand {
+                        case "commit":
+                            bucket.includesWorkingTreeAction = true
+                            parseGitCommitArgs(
+                                gitCommand.subcommandArgs,
+                                baseDir: activeDir,
+                                stagesTrackedOnly: &bucket.stagesTrackedOnly,
+                                explicitPaths: &bucket.explicitPaths
+                            )
+                        case "add":
+                            bucket.includesWorkingTreeAction = true
+                            parseGitAddArgs(
+                                gitCommand.subcommandArgs,
+                                baseDir: activeDir,
+                                stagesAll: &bucket.stagesAll,
+                                stagesTrackedOnly: &bucket.stagesTrackedOnly,
+                                explicitPaths: &bucket.explicitPaths
+                            )
+                        case "merge":
+                            if let ref = parseGitMergeTargetRef(gitCommand.subcommandArgs) {
+                                bucket.mergeTargetRef = ref
+                            }
+                        default:
+                            bucket.includesWorkingTreeAction = true
+                        }
+
+                        buckets[bucketKey] = bucket
+                    }
                 }
 
-                buckets[bucketKey] = bucket
-            }
-
-            if segmentMutates {
-                if let explicitDir = segmentExplicitDir {
-                    mutatedBucketKeys.insert(canonicalPathForPrefixComparison(explicitDir))
-                } else if let cur = currentDir, !cur.isEmpty {
-                    mutatedBucketKeys.insert(canonicalPathForPrefixComparison(cur))
-                } else {
-                    sawUnscopedPrecedingMutation = true
+                if segmentMutates {
+                    if let explicitDir = segmentExplicitDir {
+                        mutatedBucketKeys.insert(canonicalPathForPrefixComparison(explicitDir))
+                    } else if let cur = state.currentDir, !cur.isEmpty {
+                        mutatedBucketKeys.insert(canonicalPathForPrefixComparison(cur))
+                    }
                 }
             }
         }
@@ -2202,7 +2349,9 @@ public enum ApprovalGitDiffInspector {
                 pushRemote: bucket.pushRemote,
                 pushSourceRef: bucket.pushSourceRef,
                 pushTargetBranch: bucket.pushTargetBranch,
-                hasPrecedingWriteOrCommitSteps: bucket.hasPrecedingWriteOrCommitSteps
+                hasPrecedingWriteOrCommitSteps: bucket.hasPrecedingWriteOrCommitSteps,
+                mergeTargetRef: bucket.mergeTargetRef,
+                isDeletePush: bucket.isDeletePush
             )
         }
         return targets
@@ -2224,7 +2373,8 @@ public enum ApprovalGitDiffInspector {
     public static func loadMultiRepoChanges(
         targets: [ApprovalGitDiffTarget],
         maxFiles: Int = 60,
-        maxLinesPerFile: Int = 260
+        maxLinesPerFile: Int = 260,
+        backendPrePushMutation: PrePushInlineMutationInfo? = nil
     ) async -> ApprovalRepoDiffSnapshot {
         let fileLimit = max(1, maxFiles)
         let lineLimit = max(1, maxLinesPerFile)
@@ -2298,7 +2448,9 @@ public enum ApprovalGitDiffInspector {
                     pushRemote: incoming.pushRemote ?? existing.pushRemote,
                     pushSourceRef: incoming.pushSourceRef ?? existing.pushSourceRef,
                     pushTargetBranch: incoming.pushTargetBranch ?? existing.pushTargetBranch,
-                    hasPrecedingWriteOrCommitSteps: existing.hasPrecedingWriteOrCommitSteps || incoming.hasPrecedingWriteOrCommitSteps
+                    hasPrecedingWriteOrCommitSteps: existing.hasPrecedingWriteOrCommitSteps || incoming.hasPrecedingWriteOrCommitSteps,
+                    mergeTargetRef: incoming.mergeTargetRef ?? existing.mergeTargetRef,
+                    isDeletePush: existing.isDeletePush || incoming.isDeletePush
                 )
             } else {
                 mergedOrder.append(key)
@@ -2315,7 +2467,9 @@ public enum ApprovalGitDiffInspector {
                     pushRemote: incoming.pushRemote,
                     pushSourceRef: incoming.pushSourceRef,
                     pushTargetBranch: incoming.pushTargetBranch,
-                    hasPrecedingWriteOrCommitSteps: incoming.hasPrecedingWriteOrCommitSteps
+                    hasPrecedingWriteOrCommitSteps: incoming.hasPrecedingWriteOrCommitSteps,
+                    mergeTargetRef: incoming.mergeTargetRef,
+                    isDeletePush: incoming.isDeletePush
                 )
             }
         }
@@ -2326,7 +2480,8 @@ public enum ApprovalGitDiffInspector {
             let single = await loadRepoChanges(
                 target: singleTarget,
                 maxFiles: fileLimit,
-                maxLinesPerFile: lineLimit
+                maxLinesPerFile: lineLimit,
+                backendPrePushMutation: backendPrePushMutation
             )
             let enrichedFiles = single.files.map { item in
                 let repoRel = item.repoRelativePath ?? item.relativePath
@@ -2380,7 +2535,8 @@ public enum ApprovalGitDiffInspector {
                     let snap = await loadRepoChanges(
                         target: target,
                         maxFiles: fileLimit,
-                        maxLinesPerFile: lineLimit
+                        maxLinesPerFile: lineLimit,
+                        backendPrePushMutation: backendPrePushMutation
                     )
                     return (index, snap)
                 }
@@ -2550,7 +2706,8 @@ public enum ApprovalGitDiffInspector {
     public static func loadRepoChanges(
         target: ApprovalGitDiffTarget,
         maxFiles: Int = 12,
-        maxLinesPerFile: Int = 80
+        maxLinesPerFile: Int = 80,
+        backendPrePushMutation: PrePushInlineMutationInfo? = nil
     ) async -> ApprovalRepoDiffSnapshot {
         await Task.detached(priority: .userInitiated) {
             let fileLimit = max(1, maxFiles)
@@ -2560,6 +2717,8 @@ public enum ApprovalGitDiffInspector {
                 scopeLabel = "即将推送的提交改动"
             } else if target.includesPush && target.includesWorkingTreeAction {
                 scopeLabel = "本次提交并推送改动"
+            } else if target.actionKind == .merge {
+                scopeLabel = "即将合入的分支改动"
             } else {
                 scopeLabel = "本次待提交改动"
             }
@@ -2599,11 +2758,12 @@ public enum ApprovalGitDiffInspector {
                 )
                 let prePushWarning = resolvePrePushWarning(
                     target: target,
-                    hasPreviewItems: !items.isEmpty
+                    hasPreviewItems: !items.isEmpty,
+                    backendPrePushMutation: backendPrePushMutation
                 )
                 let emptyReason: String?
                 if items.isEmpty {
-                    emptyReason = prePushWarning ?? "当前分支暂无待推送的文件改动"
+                    emptyReason = prePushWarning ?? (target.isDeletePush ? "此次推送仅删除远程分支引用" : "当前分支暂无待推送的文件改动")
                 } else {
                     emptyReason = nil
                 }
@@ -2619,6 +2779,53 @@ public enum ApprovalGitDiffInspector {
                     hiddenNoiseFileCount: 0,
                     prePushWarning: prePushWarning,
                     pushTargetLabel: pushResult.pushTargetLabel
+                )
+            }
+
+            // Case 1.5: Pure `git merge <ref>` — preview incoming diff `HEAD..<ref>` instead of dumping unrelated untracked dotfiles.
+            if target.actionKind == .merge && !target.includesPush && !target.includesWorkingTreeAction {
+                let mergeScopeLabel = "即将合入的分支改动"
+                guard let mergeRef = nonEmptyTrimmed(target.mergeTargetRef) else {
+                    return ApprovalRepoDiffSnapshot(
+                        repoPath: repoRoot,
+                        repoDisplayName: target.repoDisplayName,
+                        scopeLabel: mergeScopeLabel,
+                        commitSummary: nil,
+                        files: [],
+                        emptyReason: "当前合并暂无可预览的分支差异",
+                        totalFileCount: 0,
+                        maxLinesPerFileLimit: lineLimit,
+                        hiddenNoiseFileCount: 0
+                    )
+                }
+                let range = "HEAD..\(mergeRef)"
+                let logRes = await FileDiffReader.runGit(
+                    cwd: repoRoot,
+                    arguments: ["log", "--oneline", "-n", "5", range]
+                )
+                let diffRes = await FileDiffReader.runGit(
+                    cwd: repoRoot,
+                    arguments: ["-c", "core.quotePath=false", "diff", "--no-color", "-U3", range]
+                )
+                let sections = diffRes.exitCode == 0 ? splitMultiFileUnifiedDiff(diffRes.stdout) : []
+                let items = buildPushItems(
+                    sections: Array(sections.prefix(fileLimit)),
+                    lineLimit: lineLimit,
+                    repoRoot: repoRoot,
+                    repoDisplayName: target.repoDisplayName
+                )
+                let commitSummary = logRes.exitCode == 0 ? nonEmptyTrimmed(logRes.stdout) : nil
+                return ApprovalRepoDiffSnapshot(
+                    repoPath: repoRoot,
+                    repoDisplayName: target.repoDisplayName,
+                    scopeLabel: mergeScopeLabel,
+                    commitSummary: commitSummary,
+                    files: items,
+                    emptyReason: items.isEmpty ? "目标分支与当前分支无新增文件差异" : nil,
+                    totalFileCount: sections.count,
+                    maxLinesPerFileLimit: lineLimit,
+                    hiddenNoiseFileCount: 0,
+                    pushTargetLabel: mergeRef
                 )
             }
 
@@ -2727,7 +2934,8 @@ public enum ApprovalGitDiffInspector {
 
             let prePushWarning = resolvePrePushWarning(
                 target: target,
-                hasPreviewItems: !items.isEmpty
+                hasPreviewItems: !items.isEmpty,
+                backendPrePushMutation: backendPrePushMutation
             )
 
             let emptyReason: String?
@@ -2766,8 +2974,9 @@ public enum ApprovalGitDiffInspector {
     private static func actionPriority(_ kind: ApprovalGitActionKind) -> Int {
         switch kind {
         case .stageOrWrite: return 1
-        case .commit: return 2
-        case .push: return 3
+        case .merge: return 2
+        case .commit: return 3
+        case .push: return 4
         }
     }
 
@@ -3031,9 +3240,18 @@ public enum ApprovalGitDiffInspector {
 
     private static func resolvePrePushWarning(
         target: ApprovalGitDiffTarget,
-        hasPreviewItems: Bool
+        hasPreviewItems: Bool,
+        backendPrePushMutation: PrePushInlineMutationInfo? = nil
     ) -> String? {
-        guard target.includesPush && target.hasPrecedingWriteOrCommitSteps else {
+        guard target.includesPush else {
+            return nil
+        }
+        if let backend = backendPrePushMutation {
+            guard backend.matched else { return nil }
+            return nonEmptyTrimmed(backend.summary)
+                ?? "推送前检测到内联改文件脚本，请核对命令或退回拆步。"
+        }
+        guard target.hasPrecedingWriteOrCommitSteps else {
             return nil
         }
         if hasPreviewItems {
@@ -3050,9 +3268,21 @@ public enum ApprovalGitDiffInspector {
         sections: [(relativePath: String, statusCode: String, rawSection: String)],
         pushTargetLabel: String?
     ) {
-        let srcRef = nonEmptyTrimmed(target?.pushSourceRef) ?? "HEAD"
         let remote = nonEmptyTrimmed(target?.pushRemote)
         let targetBranch = nonEmptyTrimmed(target?.pushTargetBranch)
+        let explicitTargetLabel: String? = {
+            if let remote, let targetBranch {
+                return "\(remote)/\(targetBranch)"
+            }
+            return targetBranch ?? remote
+        }()
+
+        // Delete refspec (`git push origin :old-branch` / `git push --delete ...`) must never fall back to `HEAD`.
+        if target?.isDeletePush == true {
+            return (nil, [], explicitTargetLabel)
+        }
+
+        let srcRef = nonEmptyTrimmed(target?.pushSourceRef) ?? "HEAD"
 
         let commitSummary: String?
         let rawMultiDiff: String
@@ -3109,8 +3339,19 @@ public enum ApprovalGitDiffInspector {
             return (commitSummary, splitMultiFileUnifiedDiff(rawMultiDiff), pushTargetLabel)
         }
 
-        // Step 3: New remote branch / no upstream — find merge-base against common base refs.
+        // Step 3: New remote branch / no upstream — resolve refs/remotes/<remote>/HEAD before hardcoded base refs.
         var candidateRefs: [String] = []
+        let headRemote = remote ?? "origin"
+        let symRefRes = await FileDiffReader.runGit(
+            cwd: repoRoot,
+            arguments: ["symbolic-ref", "-q", "refs/remotes/\(headRemote)/HEAD"]
+        )
+        if symRefRes.exitCode == 0, let fullRef = nonEmptyTrimmed(symRefRes.stdout) {
+            candidateRefs.append(fullRef)
+            if fullRef.hasPrefix("refs/remotes/") {
+                candidateRefs.append(String(fullRef.dropFirst("refs/remotes/".count)))
+            }
+        }
         if let remote {
             candidateRefs.append("\(remote)/master")
             candidateRefs.append("\(remote)/main")
@@ -3124,13 +3365,6 @@ public enum ApprovalGitDiffInspector {
             arguments: ["rev-parse", "--verify", "--quiet", srcRef]
         )
         let srcSha = srcShaRes.exitCode == 0 ? nonEmptyTrimmed(srcShaRes.stdout) : nil
-
-        let explicitTargetLabel: String? = {
-            if let remote, let targetBranch {
-                return "\(remote)/\(targetBranch)"
-            }
-            return targetBranch ?? remote
-        }()
 
         for candidate in uniqueCandidates {
             let verifyBase = await FileDiffReader.runGit(
@@ -3147,7 +3381,8 @@ public enum ApprovalGitDiffInspector {
                 continue
             }
             if let srcSha, mergeBase == srcSha {
-                continue
+                // 分支已与基线对齐（无新增未推送提交），直接返回空差异，避免回退 `git show HEAD` 误展已推送提交。
+                return (nil, [], explicitTargetLabel ?? candidate)
             }
             let range = "\(mergeBase)..\(srcRef)"
             let logRes = await FileDiffReader.runGit(
@@ -3184,12 +3419,14 @@ public enum ApprovalGitDiffInspector {
 
     private static func parseGitPushArgs(
         _ args: [String]
-    ) -> (remote: String?, sourceRef: String?, targetBranch: String?) {
+    ) -> (remote: String?, sourceRef: String?, targetBranch: String?, isDryRun: Bool, isDeleteRefspec: Bool) {
         let valueFlags: Set<String> = [
             "-o", "--push-option", "--repo", "--receive-pack", "--exec", "--recurse-submodules",
         ]
         var positionals: [String] = []
         var afterDoubleDash = false
+        var isDryRun = false
+        var hasDeleteFlag = false
         var i = 0
         while i < args.count {
             let tok = args[i]
@@ -3208,10 +3445,32 @@ public enum ApprovalGitDiffInspector {
                     continue
                 }
                 if tok.hasPrefix("-o"), tok.count > 2, !tok.hasPrefix("--") {
+                    // `-o<value>` 是 push option，绝不能按短旗标组合误判为 `-n` 或 `-d`。
                     i += 1
                     continue
                 }
-                if tok.hasPrefix("-") {
+                if tok == "--dry-run" {
+                    isDryRun = true
+                    i += 1
+                    continue
+                }
+                if tok == "--delete" {
+                    hasDeleteFlag = true
+                    i += 1
+                    continue
+                }
+                if tok.hasPrefix("--") {
+                    i += 1
+                    continue
+                }
+                if tok.hasPrefix("-"), tok.count > 1 {
+                    let shortFlags = tok.dropFirst()
+                    if shortFlags.contains("n") {
+                        isDryRun = true
+                    }
+                    if shortFlags.contains("d") {
+                        hasDeleteFlag = true
+                    }
                     i += 1
                     continue
                 }
@@ -3222,7 +3481,7 @@ public enum ApprovalGitDiffInspector {
 
         let remote = positionals.first.flatMap { nonEmptyTrimmed($0) }
         guard positionals.count >= 2 else {
-            return (remote, nil, nil)
+            return (remote, nil, nil, isDryRun, hasDeleteFlag)
         }
 
         var refspec = positionals[1].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3230,7 +3489,7 @@ public enum ApprovalGitDiffInspector {
             refspec.removeFirst()
         }
         guard !refspec.isEmpty else {
-            return (remote, nil, nil)
+            return (remote, nil, nil, isDryRun, hasDeleteFlag)
         }
 
         let stripHeadsPrefix: (String) -> String = { raw in
@@ -3240,46 +3499,92 @@ public enum ApprovalGitDiffInspector {
             return raw
         }
 
+        if hasDeleteFlag {
+            let cleanedDst = stripHeadsPrefix(refspec)
+            let targetBranch = cleanedDst.isEmpty ? nil : cleanedDst
+            return (remote, nil, targetBranch, isDryRun, true)
+        }
+
         if let colonIndex = refspec.firstIndex(of: ":") {
             let rawSrc = String(refspec[..<colonIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
             let rawDst = String(refspec[refspec.index(after: colonIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            let sourceRef = rawSrc.isEmpty ? "HEAD" : rawSrc
             let cleanedDst = stripHeadsPrefix(rawDst)
             let targetBranch = cleanedDst.isEmpty ? nil : cleanedDst
-            return (remote, sourceRef, targetBranch)
+            if rawSrc.isEmpty {
+                // `:old-branch` 删除远端引用：绝不能把空源 ref 映射为 `HEAD`！
+                return (remote, nil, targetBranch, isDryRun, true)
+            }
+            return (remote, rawSrc, targetBranch, isDryRun, false)
         }
 
         if refspec.uppercased() == "HEAD" {
-            return (remote, "HEAD", nil)
+            return (remote, "HEAD", nil, isDryRun, false)
         }
         let cleaned = stripHeadsPrefix(refspec)
-        return (remote, refspec, cleaned.isEmpty ? nil : cleaned)
+        return (remote, refspec, cleaned.isEmpty ? nil : cleaned, isDryRun, false)
+    }
+
+    private static func parseGitMergeTargetRef(_ args: [String]) -> String? {
+        let valueFlags: Set<String> = [
+            "-m", "--message", "-F", "--file",
+            "-s", "--strategy", "-X", "--strategy-option",
+            "-S", "--gpg-sign", "--cleanup", "--into-name",
+        ]
+        var afterDoubleDash = false
+        var i = 0
+        while i < args.count {
+            let tok = args[i]
+            if let nextIdx = skipShellRedirection(args: args, index: i) {
+                i = nextIdx
+                continue
+            }
+            if !afterDoubleDash {
+                if tok == "--" {
+                    afterDoubleDash = true
+                    i += 1
+                    continue
+                }
+                if tok == "--abort" || tok == "--quit" || tok == "--continue" {
+                    return nil
+                }
+                if valueFlags.contains(tok) {
+                    i += 2
+                    continue
+                }
+                if tok.hasPrefix("--") {
+                    i += 1
+                    continue
+                }
+                if tok.hasPrefix("-m") || tok.hasPrefix("-F") || tok.hasPrefix("-s") || tok.hasPrefix("-X") || tok.hasPrefix("-S"),
+                   tok.count > 2 {
+                    i += 1
+                    continue
+                }
+                if tok.hasPrefix("-"), tok.count > 1 {
+                    i += 1
+                    continue
+                }
+            }
+            return nonEmptyTrimmed(tok)
+        }
+        return nil
     }
 
     private static func segmentHasWriteOrCommitMutation(
         segment: String,
-        tokens: [String]
+        heredocBodies: [String],
+        tokens: [ShellWordToken],
+        baseDir: String,
+        shellVars: [String: String]
     ) -> Bool {
         if hasUnquotedFileRedirection(segment) {
             return true
         }
 
-        var idx = 0
-        while idx < tokens.count {
-            let tok = tokens[idx]
-            if tok == "env" || tok == "rtk" || tok == "sudo" {
-                idx += 1
-                continue
-            }
-            if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
-                idx += 1
-                continue
-            }
-            break
-        }
-        guard idx < tokens.count else { return false }
-        let cmdToken = tokens[idx]
+        guard let idx = findCommandStartIndex(tokens: tokens) else { return false }
+        let cmdToken = tokens[idx].text
         let baseName = URL(fileURLWithPath: cmdToken).lastPathComponent.lowercased()
+        let argTexts = tokens[(idx + 1)...].map(\.text)
 
         // 注意：`git add` / `git commit` 只打包磁盘已有改动（审阅窗已直接读取工作区/暂存区 Diff），
         // 允许用户在确认 Diff 后一键放行 `commit && push` 合并命令，不再误报为「未落盘改文件脚本」。
@@ -3288,46 +3593,376 @@ public enum ApprovalGitDiffInspector {
             "am", "apply", "reset", "revert", "rm", "mv",
         ]
         if baseName == "git",
-           let gitCmd = parseGitCommand(tokens: tokens, baseDir: ""),
+           let gitCmd = parseGitCommand(tokens: tokens, baseDir: baseDir, shellVars: shellVars),
            mutatingGitSubcommands.contains(gitCmd.subcommand) {
             return true
         }
 
         let tempSafeTools: Set<String> = ["rm", "mkdir", "touch", "tee"]
         if tempSafeTools.contains(baseName) {
-            let pathArgs = tokens[(idx + 1)...].filter { !$0.hasPrefix("-") && !$0.isEmpty }
+            var pathArgs: [String] = []
+            var afterDoubleDash = false
+            var j = 0
+            while j < argTexts.count {
+                let tok = argTexts[j]
+                if !afterDoubleDash && tok == "--" {
+                    afterDoubleDash = true
+                    j += 1
+                    continue
+                }
+                if !afterDoubleDash && tok.hasPrefix("-") && tok.count > 1 {
+                    if baseName == "tee" && tok == "--output-error" {
+                        j += 2
+                        continue
+                    }
+                    j += 1
+                    continue
+                }
+                if baseName == "tee" && tok == "-" {
+                    j += 1
+                    continue
+                }
+                pathArgs.append(tok)
+                j += 1
+            }
             if !pathArgs.isEmpty && pathArgs.allSatisfy(isEphemeralTempPath) {
                 return false
             }
+            return !pathArgs.isEmpty || baseName != "tee"
+        }
+
+        if baseName == "cp" || baseName == "mv" {
             return true
         }
 
-        let mutatingTools: Set<String> = [
-            "cp", "mv", "apply_patch", "patch",
-            "python", "python3", "node", "ruby",
-        ]
-        if mutatingTools.contains(baseName) {
+        if baseName == "patch" || baseName == "apply_patch" {
+            if argTexts.contains("--dry-run") {
+                return false
+            }
             return true
         }
-        if baseName.hasPrefix("python3.") || baseName.hasPrefix("python2.") {
-            return true
+
+        if isPythonBin(baseName) || baseName == "node" || baseName == "ruby" {
+            if !heredocBodies.isEmpty {
+                return true
+            }
+            let sources = collectInlineScriptSources(
+                bin: baseName,
+                args: argTexts
+            )
+            for code in sources {
+                let writesFile: Bool
+                if isPythonBin(baseName) {
+                    writesFile = hasInlinePythonWrite(code)
+                } else if baseName == "node" {
+                    writesFile = hasInlineNodeWrite(code)
+                } else {
+                    writesFile = hasInlineRubyWrite(code)
+                }
+                if writesFile {
+                    return true
+                }
+            }
+            return false
         }
 
         if baseName == "sed" {
-            return tokens[(idx + 1)...].contains { tok in
-                tok == "-i" || tok == "--in-place" || tok.hasPrefix("-i") || tok.hasPrefix("--in-place=")
-            }
+            return detectSedInPlaceEdit(args: argTexts)
         }
         if baseName == "perl" {
-            return tokens[(idx + 1)...].contains { tok in
-                if tok == "-i" || tok.hasPrefix("-i") { return true }
-                if tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.contains("i") {
-                    return true
+            return detectPerlInPlaceEdit(args: argTexts)
+        }
+        return false
+    }
+
+    private static func isPythonBin(_ baseName: String) -> Bool {
+        if baseName == "python" || baseName == "python3" || baseName == "python2" {
+            return true
+        }
+        return baseName.range(of: #"^python[23]\.\d+$"#, options: .regularExpression) != nil
+    }
+
+    private static func collectInlineScriptSources(bin: String, args: [String]) -> [String] {
+        var sources: [String] = []
+        let isPython = isPythonBin(bin)
+        let isNodeOrRuby = bin == "node" || bin == "ruby"
+        var i = 0
+        while i < args.count {
+            let t = args[i]
+            if t == "--" { break }
+            if isPython {
+                if t == "-c", i + 1 < args.count {
+                    sources.append(args[i + 1])
+                    i += 2
+                    continue
                 }
-                return false
+                if t.hasPrefix("-c"), t.count > 2 {
+                    sources.append(String(t.dropFirst(2)))
+                    i += 1
+                    continue
+                }
+            }
+            if isNodeOrRuby {
+                if (t == "-e" || t == "--eval"), i + 1 < args.count {
+                    sources.append(args[i + 1])
+                    i += 2
+                    continue
+                }
+                if t.hasPrefix("--eval=") {
+                    sources.append(String(t.dropFirst("--eval=".count)))
+                    i += 1
+                    continue
+                }
+                if t.hasPrefix("-e"), t.count > 2 {
+                    sources.append(String(t.dropFirst(2)))
+                    i += 1
+                    continue
+                }
+            }
+            i += 1
+        }
+        return sources
+    }
+
+    private static func firstArgIsEphemeralLiteral(_ argsText: String) -> Bool {
+        var trimmed = argsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let kwRange = trimmed.range(of: #"^(?:file|path)\s*=\s*"#, options: .regularExpression) {
+            trimmed = String(trimmed[kwRange.upperBound...])
+        }
+        let chars = Array(trimmed)
+        var first = trimmed
+        var quote: Character? = nil
+        var escaped = false
+        for (idx, ch) in chars.enumerated() {
+            if escaped {
+                escaped = false
+                continue
+            }
+            if ch == "\\", quote != "'" {
+                escaped = true
+                continue
+            }
+            if let q = quote {
+                if ch == q { quote = nil }
+                continue
+            }
+            if ch == "'" || ch == "\"" {
+                quote = ch
+                continue
+            }
+            if ch == "," {
+                first = String(chars[..<idx])
+                break
+            }
+        }
+        let candidate = first.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard candidate.count >= 2,
+              let head = candidate.first, let tail = candidate.last,
+              (head == "'" && tail == "'") || (head == "\"" && tail == "\"") else {
+            return false
+        }
+        let inner = String(candidate.dropFirst().dropLast())
+        if head == "\"" && (inner.contains("\"") || inner.contains("$(") || inner.contains("`")) {
+            return false
+        }
+        return isEphemeralTempPath(inner)
+    }
+
+    private static func hasRegexMatch(_ text: String, pattern: String, checkFirstGroupEphemeral: Bool = false) -> Bool {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return false
+        }
+        let nsRange = NSRange(text.startIndex..., in: text)
+        let matches = regex.matches(in: text, options: [], range: nsRange)
+        if !checkFirstGroupEphemeral {
+            return !matches.isEmpty
+        }
+        for match in matches {
+            guard match.numberOfRanges >= 2,
+                  let argRange = Range(match.range(at: 1), in: text) else {
+                return true
+            }
+            let firstArg = String(text[argRange])
+            if firstArg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !firstArgIsEphemeralLiteral(firstArg) {
+                return true
             }
         }
         return false
+    }
+
+    private static func hasInlinePythonWrite(_ code: String) -> Bool {
+        if hasRegexMatch(
+            code,
+            pattern: #"\bopen\s*\(([^)\n]*),\s*(?:mode\s*=\s*)?['"][^'"]*(?:w|a|x|\+)[^'"]*['"]"#,
+            checkFirstGroupEphemeral: true
+        ) {
+            return true
+        }
+        let patterns = [
+            #"\.write_text\s*\("#,
+            #"\.write_bytes\s*\("#,
+            #"\bshutil\.(?:copy|copy2|copyfile|move)\s*\("#,
+            #"\bos\.(?:replace|rename|remove|unlink)\s*\("#,
+        ]
+        return patterns.contains { hasRegexMatch(code, pattern: $0) }
+    }
+
+    private static func hasInlineNodeWrite(_ code: String) -> Bool {
+        hasRegexMatch(
+            code,
+            pattern: #"\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|rmSync|renameSync|copyFileSync)\s*\(\s*([^,\n)]*)"#,
+            checkFirstGroupEphemeral: true
+        )
+    }
+
+    private static func hasInlineRubyWrite(_ code: String) -> Bool {
+        if hasRegexMatch(
+            code,
+            pattern: #"\b(?:File|IO)\.(?:write|binwrite)\s*\(\s*([^,\n)]*)"#,
+            checkFirstGroupEphemeral: true
+        ) {
+            return true
+        }
+        return hasRegexMatch(
+            code,
+            pattern: #"\bFile\.open\s*\(([^)\n]*),\s*['"][^'"]*(?:w|a|\+)[^'"]*['"]"#,
+            checkFirstGroupEphemeral: true
+        )
+    }
+
+    private static func detectSedInPlaceEdit(args: [String]) -> Bool {
+        var hasInPlace = false
+        var hasExplicitScript = false
+        var positionals: [String] = []
+        var afterDoubleDash = false
+        var i = 0
+        while i < args.count {
+            let t = args[i]
+            if !afterDoubleDash && t == "--" {
+                afterDoubleDash = true
+                i += 1
+                continue
+            }
+            if !afterDoubleDash && t.hasPrefix("-") && t.count > 1 {
+                if t == "--in-place" || t.hasPrefix("--in-place=") {
+                    hasInPlace = true
+                    i += 1
+                    continue
+                }
+                if t == "-i" {
+                    hasInPlace = true
+                    if i + 1 < args.count {
+                        let next = args[i + 1]
+                        if next.isEmpty || next.range(of: #"^\.[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil {
+                            i += 2
+                            continue
+                        }
+                    }
+                    i += 1
+                    continue
+                }
+                if t.hasPrefix("-i") {
+                    hasInPlace = true
+                    i += 1
+                    continue
+                }
+                if t == "-e" || t == "--expression" || t == "-f" || t == "--file" {
+                    hasExplicitScript = true
+                    i += 2
+                    continue
+                }
+                if t.hasPrefix("-e") || t.hasPrefix("-f") || t.hasPrefix("--expression=") || t.hasPrefix("--file=") {
+                    hasExplicitScript = true
+                    i += 1
+                    continue
+                }
+                if t.range(of: #"^-[A-Za-z]*i[A-Za-z]*$"#, options: .regularExpression) != nil {
+                    hasInPlace = true
+                    i += 1
+                    continue
+                }
+                if t == "-l" || t == "--line-length" {
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            positionals.append(t)
+            i += 1
+        }
+        guard hasInPlace else { return false }
+        let fileArgs = hasExplicitScript ? positionals : Array(positionals.dropFirst())
+        if !fileArgs.isEmpty && fileArgs.allSatisfy(isEphemeralTempPath) {
+            return false
+        }
+        return true
+    }
+
+    private static func detectPerlInPlaceEdit(args: [String]) -> Bool {
+        var hasInPlace = false
+        var hasExplicitCode = false
+        var positionals: [String] = []
+        var afterDoubleDash = false
+        var i = 0
+        while i < args.count {
+            let t = args[i]
+            if !afterDoubleDash && t == "--" {
+                afterDoubleDash = true
+                i += 1
+                continue
+            }
+            if !afterDoubleDash && t.hasPrefix("-") && t.count > 1 {
+                if t == "-i" || t.hasPrefix("-i") {
+                    hasInPlace = true
+                    i += 1
+                    continue
+                }
+                if t == "-e" || t == "-E" {
+                    hasExplicitCode = true
+                    i += 2
+                    continue
+                }
+                if t.hasPrefix("-e") || t.hasPrefix("-E") {
+                    hasExplicitCode = true
+                    i += 1
+                    continue
+                }
+                if t == "-I" || t == "-M" || t == "-m" || t == "-C" || t == "-x" {
+                    i += 2
+                    continue
+                }
+                if t.range(of: #"^-[A-Za-z]+$"#, options: .regularExpression) != nil {
+                    let flags = Array(t.dropFirst())
+                    var consumedNext = false
+                    for (offset, ch) in flags.enumerated() {
+                        if ch == "e" || ch == "E" {
+                            // 遇到 `e`/`E` 立即停止扫描短旗标，防止 `perl -ei '1'` 把代码里的 `i` 误判为 `-i`。
+                            hasExplicitCode = true
+                            if offset == flags.count - 1 {
+                                consumedNext = true
+                            }
+                            break
+                        }
+                        if ch == "i" {
+                            hasInPlace = true
+                        }
+                    }
+                    i += consumedNext ? 2 : 1
+                    continue
+                }
+                i += 1
+                continue
+            }
+            positionals.append(t)
+            i += 1
+        }
+        guard hasInPlace else { return false }
+        let fileArgs = hasExplicitCode ? positionals : Array(positionals.dropFirst())
+        if !fileArgs.isEmpty && fileArgs.allSatisfy(isEphemeralTempPath) {
+            return false
+        }
+        return true
     }
 
     private static func isEphemeralTempPath(_ raw: String) -> Bool {
@@ -3338,7 +3973,9 @@ public enum ApprovalGitDiffInspector {
         if stripped == "/dev/null" { return true }
         if stripped == "/tmp" || stripped.hasPrefix("/tmp/") { return true }
         if stripped == "/private/tmp" || stripped.hasPrefix("/private/tmp/") { return true }
-        if stripped.hasPrefix("/var/folders/") { return true }
+        if stripped == "/var/tmp" || stripped.hasPrefix("/var/tmp/") { return true }
+        if stripped == "/private/var/tmp" || stripped.hasPrefix("/private/var/tmp/") { return true }
+        if stripped.hasPrefix("/var/folders/") || stripped.hasPrefix("/private/var/folders/") { return true }
         if stripped == "$TMPDIR" || stripped.hasPrefix("$TMPDIR/") { return true }
         if stripped == "${TMPDIR}" || stripped.hasPrefix("${TMPDIR}/") { return true }
         if stripped == "$TMP" || stripped.hasPrefix("$TMP/") { return true }
@@ -3373,23 +4010,56 @@ public enum ApprovalGitDiffInspector {
                 i += 1
                 continue
             }
-            if ch == ">" {
-                // Skip fd duplications like 2>&1 / >&2
-                var nextIdx = i + 1
+            if ch == "&", i + 1 < chars.count, chars[i + 1] == ">" {
+                var nextIdx = i + 2
                 if nextIdx < chars.count && chars[nextIdx] == ">" {
                     nextIdx += 1
-                }
-                if nextIdx < chars.count && chars[nextIdx] == "&" {
-                    i = nextIdx + 1
-                    continue
                 }
                 while nextIdx < chars.count && chars[nextIdx].isWhitespace {
                     nextIdx += 1
                 }
                 var target = ""
-                while nextIdx < chars.count && !chars[nextIdx].isWhitespace && chars[nextIdx] != ";" && chars[nextIdx] != "&" {
+                while nextIdx < chars.count
+                    && !chars[nextIdx].isWhitespace
+                    && chars[nextIdx] != ";"
+                    && chars[nextIdx] != "&"
+                    && chars[nextIdx] != "|" {
                     target.append(chars[nextIdx])
                     nextIdx += 1
+                }
+                if !isEphemeralTempPath(target) {
+                    return true
+                }
+                i = nextIdx
+                continue
+            }
+            if ch == ">" {
+                var nextIdx = i + 1
+                var isAmpRedirect = false
+                if nextIdx < chars.count && (chars[nextIdx] == ">" || chars[nextIdx] == "|") {
+                    nextIdx += 1
+                } else if nextIdx < chars.count && chars[nextIdx] == "&" {
+                    isAmpRedirect = true
+                    nextIdx += 1
+                }
+                while nextIdx < chars.count && chars[nextIdx].isWhitespace {
+                    nextIdx += 1
+                }
+                var target = ""
+                while nextIdx < chars.count
+                    && !chars[nextIdx].isWhitespace
+                    && chars[nextIdx] != ";"
+                    && chars[nextIdx] != "&"
+                    && chars[nextIdx] != "|" {
+                    target.append(chars[nextIdx])
+                    nextIdx += 1
+                }
+                if isAmpRedirect {
+                    // `2>&1` / `>&2` / `>&-` 是 fd 复制或关闭；`>&out.txt` 是真实文件重定向！
+                    if target == "-" || (!target.isEmpty && target.allSatisfy(\.isASCII) && target.allSatisfy(\.isNumber)) {
+                        i = nextIdx
+                        continue
+                    }
                 }
                 if !isEphemeralTempPath(target) {
                     return true
@@ -3402,114 +4072,677 @@ public enum ApprovalGitDiffInspector {
         return false
     }
 
-    fileprivate static func splitShellSegmentsForInspection(_ command: String) -> [String] {
-        splitShellSegments(command)
+    // MARK: - Unified Shell State, Lexer & Git Parser
+
+    fileprivate struct ShellWordToken: Equatable, Sendable {
+        let text: String
+        let wasSingleQuoted: Bool
+        let wasQuoted: Bool
+        let startsWithQuote: Bool
+        fileprivate let quoteParts: [(text: String, singleQuoted: Bool)]
+
+        static func == (lhs: ShellWordToken, rhs: ShellWordToken) -> Bool {
+            lhs.text == rhs.text
+                && lhs.wasSingleQuoted == rhs.wasSingleQuoted
+                && lhs.wasQuoted == rhs.wasQuoted
+                && lhs.startsWithQuote == rhs.startsWithQuote
+        }
+
+        init(
+            text: String,
+            wasSingleQuoted: Bool = false,
+            wasQuoted: Bool = false,
+            startsWithQuote: Bool = false,
+            quoteParts: [(text: String, singleQuoted: Bool)]? = nil
+        ) {
+            self.text = text
+            self.wasSingleQuoted = wasSingleQuoted
+            self.wasQuoted = wasQuoted
+            self.startsWithQuote = startsWithQuote
+            self.quoteParts = quoteParts ?? [(text, wasSingleQuoted)]
+        }
     }
 
-    fileprivate static func tokenizeShellWordsForInspection(_ segment: String) -> [String] {
-        tokenizeShellWords(segment)
+    fileprivate enum ShellSegment: Equatable, Sendable {
+        case command(String, heredocBodies: [String])
+        case subshellEnter
+        case subshellExit
     }
 
-    fileprivate static func parseGitCommandForInspection(
-        tokens: [String],
-        baseDir: String
-    ) -> (subcommand: String, explicitDirectory: String?, rawExplicitDirectory: String?, subcommandArgs: [String])? {
+    fileprivate struct ShellStateForInspection {
+        var currentDir: String?
+        var previousDir: String?
+        var dirStack: [String?] = []
+        var shellVars: [String: String]
+
+        init(initialDir: String?, inheritedVars: [String: String] = [:]) {
+            self.currentDir = initialDir
+            self.previousDir = inheritedVars["OLDPWD"]
+            var vars = inheritedVars
+            if vars["HOME"] == nil {
+                let home = NSHomeDirectory()
+                if !home.isEmpty {
+                    vars["HOME"] = home
+                }
+            }
+            if let initialDir, !initialDir.isEmpty {
+                vars["PWD"] = initialDir
+            }
+            self.shellVars = vars
+        }
+
+        mutating func updateCurrentDir(_ newDir: String?) {
+            if let old = currentDir, !old.isEmpty, old != newDir {
+                previousDir = old
+                shellVars["OLDPWD"] = old
+            }
+            currentDir = newDir
+            if let newDir, !newDir.isEmpty {
+                shellVars["PWD"] = newDir
+            } else {
+                shellVars.removeValue(forKey: "PWD")
+            }
+        }
+
+        mutating func swapWithPreviousDir(resolvedTarget: String?) {
+            let old = currentDir
+            currentDir = resolvedTarget
+            previousDir = old
+            if let resolvedTarget, !resolvedTarget.isEmpty {
+                shellVars["PWD"] = resolvedTarget
+            } else {
+                shellVars.removeValue(forKey: "PWD")
+            }
+            if let old, !old.isEmpty {
+                shellVars["OLDPWD"] = old
+            } else {
+                shellVars.removeValue(forKey: "OLDPWD")
+            }
+        }
+    }
+
+    fileprivate enum CdTransitionOutcome: Equatable {
+        case resolved(String)
+        case swapPrevious
+        case unresolved
+    }
+
+    fileprivate static func resolveCdTransitionForInspection(
+        tokens: [ShellWordToken],
+        cmdIndex: Int,
+        state: ShellStateForInspection,
+        fallbackDir: String?
+    ) -> CdTransitionOutcome {
+        var i = cmdIndex + 1
+        while i < tokens.count {
+            let tok = tokens[i].text
+            if tok == "--" {
+                i += 1
+                break
+            }
+            if tok == "-P" || tok == "-L" || tok == "-e" || tok == "-@" {
+                i += 1
+                continue
+            }
+            if tok.hasPrefix("-"), tok.count > 1,
+               tok.dropFirst().allSatisfy({ $0 == "P" || $0 == "L" || $0 == "e" || $0 == "@" }) {
+                i += 1
+                continue
+            }
+            break
+        }
+        guard i < tokens.count else {
+            let home = state.shellVars["HOME"] ?? NSHomeDirectory()
+            return home.isEmpty ? .unresolved : .resolved(home)
+        }
+        let destTok = tokens[i]
+        if destTok.text == "-" {
+            return .swapPrevious
+        }
+        let expanded = expandStaticShellVars(
+            token: destTok,
+            vars: state.shellVars,
+            currentDir: state.currentDir ?? fallbackDir
+        )
+        if expanded.isEmpty || expanded.contains("$") || expanded.contains("`") {
+            return .unresolved
+        }
+        return .resolved(expanded)
+    }
+
+    fileprivate static func applyPushdForInspection(
+        tokens: [ShellWordToken],
+        cmdIndex: Int,
+        state: inout ShellStateForInspection,
+        fallbackDir: String?
+    ) -> String? {
+        var i = cmdIndex + 1
+        while i < tokens.count {
+            let tok = tokens[i].text
+            if tok == "--" {
+                i += 1
+                break
+            }
+            if tok == "-n" {
+                i += 1
+                continue
+            }
+            break
+        }
+        guard i < tokens.count else {
+            // 裸 `pushd` 交换栈顶与当前目录
+            if let top = state.dirStack.popLast() {
+                state.dirStack.append(state.currentDir)
+                return top
+            }
+            return nil
+        }
+        state.dirStack.append(state.currentDir)
+        let expanded = expandStaticShellVars(
+            token: tokens[i],
+            vars: state.shellVars,
+            currentDir: state.currentDir ?? fallbackDir
+        )
+        if expanded.isEmpty || expanded.contains("$") || expanded.contains("`") {
+            state.updateCurrentDir(nil)
+            return nil
+        }
+        return expanded
+    }
+
+    fileprivate static func applyPopdForInspection(state: inout ShellStateForInspection) {
+        if let popped = state.dirStack.popLast() {
+            state.updateCurrentDir(popped)
+        }
+    }
+
+    fileprivate struct ParsedGitCommand: Equatable, Sendable {
+        let subcommand: String
+        let explicitDirectory: String?
+        let rawExplicitDirectory: String?
+        let hasUnresolvedExplicitDirectory: Bool
+        let subcommandArgs: [String]
+    }
+
+    fileprivate static func splitShellSegmentsForInspection(_ command: String) -> [ShellSegment] {
+        splitShellSegmentsStructured(command)
+    }
+
+    fileprivate static func tokenizeShellWordsForInspection(_ segment: String) -> [ShellWordToken] {
+        tokenizeShellWordsStructured(segment)
+    }
+
+    fileprivate static func recordStaticShellVarAssignmentsForInspection(
+        from tokens: [ShellWordToken],
+        into vars: inout [String: String],
+        currentDir: String?
+    ) -> Int {
+        recordStaticShellVarAssignments(from: tokens, into: &vars, currentDir: currentDir)
+    }
+
+    fileprivate static func expandStaticShellVarsForInspection(
+        _ token: ShellWordToken,
+        vars: [String: String],
+        currentDir: String? = nil
+    ) -> String {
+        expandStaticShellVars(token: token, vars: vars, currentDir: currentDir)
+    }
+
+    fileprivate static func expandStaticShellVarsForInspection(
+        _ raw: String,
+        vars: [String: String],
+        currentDir: String? = nil
+    ) -> String {
+        expandStaticShellVars(raw, vars: vars, currentDir: currentDir)
+    }
+
+    private static func isValidShellVarName(_ name: String) -> Bool {
+        guard let first = name.unicodeScalars.first else { return false }
+        let isStart = (first >= "A" && first <= "Z") || (first >= "a" && first <= "z") || first == "_"
+        guard isStart else { return false }
+        for scalar in name.unicodeScalars.dropFirst() {
+            let ok = (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "a" && scalar <= "z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "_"
+            if !ok { return false }
+        }
+        return true
+    }
+
+    private static func parseShellVarAssignment(_ token: String) -> (name: String, rawValue: String)? {
+        guard !token.hasPrefix("-"), !token.hasPrefix("/"),
+              let eqIdx = token.firstIndex(of: "=") else {
+            return nil
+        }
+        let name = String(token[..<eqIdx])
+        guard isValidShellVarName(name) else { return nil }
+        let value = String(token[token.index(after: eqIdx)...])
+        return (name, value)
+    }
+
+    private static func parseShellVarAssignment(_ token: ShellWordToken) -> (name: String, valueToken: ShellWordToken)? {
+        guard let (name, rawValue) = parseShellVarAssignment(token.text) else { return nil }
+        let dropCount = name.count + 1
+        var remaining = dropCount
+        var valueParts: [(text: String, singleQuoted: Bool)] = []
+        for part in token.quoteParts {
+            if remaining <= 0 {
+                valueParts.append(part)
+            } else if part.text.count <= remaining {
+                remaining -= part.text.count
+            } else {
+                let tail = String(part.text.dropFirst(remaining))
+                valueParts.append((tail, part.singleQuoted))
+                remaining = 0
+            }
+        }
+        let allSingle = !valueParts.isEmpty && valueParts.allSatisfy(\.singleQuoted)
+        let valueTok = ShellWordToken(
+            text: rawValue,
+            wasSingleQuoted: allSingle,
+            wasQuoted: token.wasQuoted,
+            quoteParts: valueParts
+        )
+        return (name, valueTok)
+    }
+
+    private static func resolveStaticShellVar(
+        _ name: String,
+        vars: [String: String],
+        currentDir: String?
+    ) -> String? {
+        if let value = vars[name] {
+            return value
+        }
+        if name == "PWD", let cur = currentDir, !cur.isEmpty {
+            return cur
+        }
+        if name == "HOME" {
+            let home = NSHomeDirectory()
+            return home.isEmpty ? nil : home
+        }
+        return nil
+    }
+
+    private static func expandStaticShellVars(
+        token: ShellWordToken,
+        vars: [String: String],
+        currentDir: String? = nil
+    ) -> String {
+        if token.wasSingleQuoted {
+            return token.text
+        }
+        var out = ""
+        for part in token.quoteParts {
+            if part.singleQuoted {
+                out.append(part.text)
+            } else {
+                out.append(expandStaticShellVars(part.text, vars: vars, currentDir: currentDir))
+            }
+        }
+        return out
+    }
+
+    private static func expandStaticShellVars(
+        _ raw: String,
+        vars: [String: String],
+        currentDir: String? = nil
+    ) -> String {
+        guard raw.contains("$") else { return raw }
+        let chars = Array(raw)
+        var out = ""
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "$", i + 1 < chars.count {
+                let next = chars[i + 1]
+                if next == "{" {
+                    var j = i + 2
+                    var varName = ""
+                    while j < chars.count && chars[j] != "}" {
+                        varName.append(chars[j])
+                        j += 1
+                    }
+                    if j < chars.count && chars[j] == "}" && isValidShellVarName(varName),
+                       let resolved = resolveStaticShellVar(varName, vars: vars, currentDir: currentDir) {
+                        out.append(resolved)
+                        i = j + 1
+                        continue
+                    }
+                } else if next != "(",
+                          let firstScalar = String(next).unicodeScalars.first,
+                          (firstScalar >= "A" && firstScalar <= "Z")
+                              || (firstScalar >= "a" && firstScalar <= "z")
+                              || firstScalar == "_" {
+                    var j = i + 1
+                    var varName = ""
+                    while j < chars.count,
+                          let scalar = String(chars[j]).unicodeScalars.first,
+                          (scalar >= "A" && scalar <= "Z")
+                              || (scalar >= "a" && scalar <= "z")
+                              || (scalar >= "0" && scalar <= "9")
+                              || scalar == "_" {
+                        varName.append(chars[j])
+                        j += 1
+                    }
+                    if let resolved = resolveStaticShellVar(varName, vars: vars, currentDir: currentDir) {
+                        out.append(resolved)
+                        i = j
+                        continue
+                    }
+                }
+            }
+            out.append(ch)
+            i += 1
+        }
+        return out
+    }
+
+    /// 跳过命令前缀（`env`/`rtk`/`sudo`/`doas`/`timeout` 等与前置环境变量赋值）；
+    /// 若整段是独立的变量赋值（如 `R=/path/to/repo` 或 `export R=/path`），将其静态值写入 `vars` 供后续 `cd "$R"` / `git -C "$R"` 展开。
+    private static func recordStaticShellVarAssignments(
+        from tokens: [ShellWordToken],
+        into vars: inout [String: String],
+        currentDir: String?
+    ) -> Int {
+        guard !tokens.isEmpty else { return 0 }
+
+        let declarationBuiltins: Set<String> = ["export", "local", "readonly", "typeset", "declare"]
+        if declarationBuiltins.contains(tokens[0].text) {
+            for tok in tokens.dropFirst() {
+                if tok.text.hasPrefix("-") { continue }
+                guard let (name, valueTok) = parseShellVarAssignment(tok) else { continue }
+                let expanded = expandStaticShellVars(token: valueTok, vars: vars, currentDir: currentDir)
+                if !expanded.isEmpty, !expanded.contains("$"), !expanded.contains("`") {
+                    vars[name] = expanded
+                } else {
+                    vars.removeValue(forKey: name)
+                }
+            }
+            return tokens.count
+        }
+
         var idx = 0
+        var leadingAssignments: [(String, ShellWordToken)] = []
         while idx < tokens.count {
             let tok = tokens[idx]
-            if tok == "env" || tok == "rtk" {
+            if !tok.startsWithQuote, let parsed = parseShellVarAssignment(tok) {
+                leadingAssignments.append(parsed)
                 idx += 1
                 continue
             }
-            if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
+            if !tok.startsWithQuote, tok.text.contains("="), !tok.text.hasPrefix("-"), !tok.text.hasPrefix("/") {
                 idx += 1
                 continue
             }
             break
         }
-        guard idx < tokens.count else { return nil }
-        let cmd = tokens[idx]
-        guard cmd == "git" || cmd.hasSuffix("/git") else { return nil }
-        idx += 1
 
-        var explicitDirectory: String? = nil
-        var rawExplicitDirectory: String? = nil
-        let optionsWithValue: Set<String> = [
-            "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix",
-        ]
-
-        while idx < tokens.count {
-            let tok = tokens[idx]
-            if tok == "-C" {
-                if idx + 1 < tokens.count {
-                    rawExplicitDirectory = tokens[idx + 1]
-                    explicitDirectory = resolvePath(tokens[idx + 1], base: baseDir)
-                    idx += 2
-                    continue
+        if idx == tokens.count && !leadingAssignments.isEmpty {
+            for (name, valueTok) in leadingAssignments {
+                let expanded = expandStaticShellVars(token: valueTok, vars: vars, currentDir: currentDir)
+                if !expanded.isEmpty, !expanded.contains("$"), !expanded.contains("`") {
+                    vars[name] = expanded
+                } else {
+                    vars.removeValue(forKey: name)
                 }
-                break
             }
-            if tok.hasPrefix("-C"), tok.count > 2 {
-                let raw = String(tok.dropFirst(2))
-                rawExplicitDirectory = raw
-                explicitDirectory = resolvePath(raw, base: baseDir)
-                idx += 1
-                continue
-            }
-            if optionsWithValue.contains(tok) {
-                idx += 2
-                continue
-            }
-            if tok.hasPrefix("-") {
-                idx += 1
-                continue
-            }
-            return (tok.lowercased(), explicitDirectory, rawExplicitDirectory, Array(tokens[(idx + 1)...]))
+            return idx
         }
-        return nil
+
+        if !leadingAssignments.isEmpty {
+            // 若形如 `R=$(mktemp -d)` 因命令替换内含空格被拆成多 token，必须立即失效旧的静态绑定 `R`。
+            for (name, valueTok) in leadingAssignments
+            where !valueTok.wasSingleQuoted && (valueTok.text.contains("$(") || valueTok.text.contains("`")) {
+                vars.removeValue(forKey: name)
+            }
+        }
+
+        return findCommandStartIndex(tokens: tokens) ?? idx
     }
 
-    private static func splitShellSegments(_ command: String) -> [String] {
-        let normalized = command.replacingOccurrences(of: "\r\n", with: "\n")
-        var segments: [String] = []
-        var current = ""
-        var quote: Character? = nil
-        var escaped = false
-        var pendingHeredocs: [String] = []
-        var skippingHeredocBody = false
-        let chars = Array(normalized)
-        var i = 0
+    private static func findCommandStartIndex(tokens: [ShellWordToken]) -> Int? {
+        let simpleWrappers: Set<String> = ["command", "builtin", "exec", "nohup", "time", "rtk"]
+        let sudoValueFlags: Set<String> = ["-u", "-g", "-h", "-p", "-C", "-D", "-U", "-r", "-t"]
+        let doasValueFlags: Set<String> = ["-u", "-C"]
+        let envValueFlags: Set<String> = ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]
+        let timeoutValueFlags: Set<String> = ["-k", "-s", "--kill-after", "--signal"]
 
-        while i < chars.count {
-            if skippingHeredocBody {
-                var line = ""
-                while i < chars.count && chars[i] != "\n" {
-                    line.append(chars[i])
-                    i += 1
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if !tok.startsWithQuote && parseShellVarAssignment(tok.text) != nil {
+                idx += 1
+                continue
+            }
+            if !tok.startsWithQuote && tok.text.contains("=") && !tok.text.hasPrefix("-") && !tok.text.hasPrefix("/") {
+                idx += 1
+                continue
+            }
+            let base = URL(fileURLWithPath: tok.text).lastPathComponent
+            if base == "env" {
+                idx += 1
+                while idx < tokens.count {
+                    let arg = tokens[idx]
+                    if arg.text == "--" {
+                        idx += 1
+                        break
+                    }
+                    if envValueFlags.contains(arg.text) {
+                        idx += 2
+                        continue
+                    }
+                    if arg.text == "-i" || arg.text == "--ignore-environment"
+                        || arg.text.hasPrefix("-u") && arg.text.count > 2 && !arg.text.hasPrefix("--")
+                        || arg.text.hasPrefix("-C") && arg.text.count > 2 && !arg.text.hasPrefix("--")
+                        || arg.text.hasPrefix("--unset=")
+                        || arg.text.hasPrefix("--chdir=")
+                        || (!arg.startsWithQuote && parseShellVarAssignment(arg.text) != nil) {
+                        idx += 1
+                        continue
+                    }
+                    break
                 }
-                if i < chars.count && chars[i] == "\n" {
-                    i += 1
+                continue
+            }
+            if base == "sudo" {
+                idx += 1
+                while idx < tokens.count {
+                    let arg = tokens[idx]
+                    if arg.text == "--" {
+                        idx += 1
+                        break
+                    }
+                    if sudoValueFlags.contains(arg.text) {
+                        idx += 2
+                        continue
+                    }
+                    if arg.text.hasPrefix("-") && arg.text.count > 1 {
+                        idx += 1
+                        continue
+                    }
+                    break
                 }
-                let trimmedLine = line.trimmingCharacters(in: .whitespaces)
-                if let expectedDelimiter = pendingHeredocs.first, trimmedLine == expectedDelimiter {
-                    pendingHeredocs.removeFirst()
-                    if pendingHeredocs.isEmpty {
-                        skippingHeredocBody = false
+                continue
+            }
+            if base == "doas" {
+                idx += 1
+                while idx < tokens.count {
+                    let arg = tokens[idx]
+                    if arg.text == "--" {
+                        idx += 1
+                        break
+                    }
+                    if doasValueFlags.contains(arg.text) {
+                        idx += 2
+                        continue
+                    }
+                    if arg.text.hasPrefix("-") && arg.text.count > 1 {
+                        idx += 1
+                        continue
+                    }
+                    break
+                }
+                continue
+            }
+            if base == "timeout" || base == "gtimeout" {
+                idx += 1
+                while idx < tokens.count {
+                    let arg = tokens[idx]
+                    if arg.text == "--" {
+                        idx += 1
+                        break
+                    }
+                    if timeoutValueFlags.contains(arg.text) {
+                        idx += 2
+                        continue
+                    }
+                    if arg.text.hasPrefix("-") && arg.text.count > 1 {
+                        idx += 1
+                        continue
+                    }
+                    // 跳过 timeout 的 duration 参数（如 `10`, `30s`, `2m`）
+                    idx += 1
+                    break
+                }
+                continue
+            }
+            if simpleWrappers.contains(base) {
+                idx += 1
+                if base == "command" || base == "time" {
+                    while idx < tokens.count && tokens[idx].text == "-p" {
+                        idx += 1
+                    }
+                } else if base == "exec" {
+                    while idx < tokens.count {
+                        let arg = tokens[idx].text
+                        if arg == "-a" {
+                            idx += 2
+                            continue
+                        }
+                        if arg == "-c" || arg == "-l" {
+                            idx += 1
+                            continue
+                        }
+                        break
                     }
                 }
                 continue
             }
+            return idx
+        }
+        return nil
+    }
 
+    fileprivate static func parseGitCommandForInspection(
+        tokens: [ShellWordToken],
+        baseDir: String,
+        shellVars: [String: String] = [:]
+    ) -> ParsedGitCommand? {
+        parseGitCommand(tokens: tokens, baseDir: baseDir, shellVars: shellVars)
+    }
+
+    private static func splitShellSegmentsStructured(_ command: String) -> [ShellSegment] {
+        let normalized = command
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let chars = Array(normalized)
+
+        enum LexContext {
+            case singleQuote
+            case doubleQuote
+            case backtick
+            case cmdSubst(parenDepth: Int)
+        }
+
+        struct PendingHeredoc {
+            var segIndex: Int
+            let delimiter: String
+            let allowTabIndent: Bool
+        }
+
+        var segments: [ShellSegment] = []
+        var pendingHeredocs: [PendingHeredoc] = []
+        var activeHeredocIndices: [Int] = []
+        var current = ""
+        var contextStack: [LexContext] = []
+        var escaped = false
+
+        func commitCommandSegment() {
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let segIdx = segments.count
+                segments.append(.command(trimmed, heredocBodies: []))
+                for hIdx in activeHeredocIndices {
+                    pendingHeredocs[hIdx].segIndex = segIdx
+                }
+            }
+            current = ""
+            activeHeredocIndices.removeAll()
+        }
+
+        func consumePendingHeredocs(from startIdx: Int) -> Int {
+            var j = startIdx
+            for pending in pendingHeredocs {
+                var bodyLines: [String] = []
+                while j < chars.count {
+                    var line = ""
+                    while j < chars.count && chars[j] != "\n" {
+                        line.append(chars[j])
+                        j += 1
+                    }
+                    if j < chars.count && chars[j] == "\n" {
+                        j += 1
+                    }
+                    let candidate = pending.allowTabIndent
+                        ? String(line.drop(while: { $0 == "\t" }))
+                        : line
+                    if candidate == pending.delimiter {
+                        break
+                    }
+                    bodyLines.append(line)
+                }
+                if pending.segIndex >= 0 && pending.segIndex < segments.count,
+                   case let .command(header, existingBodies) = segments[pending.segIndex] {
+                    var updated = existingBodies
+                    updated.append(bodyLines.joined(separator: "\n"))
+                    segments[pending.segIndex] = .command(header, heredocBodies: updated)
+                }
+            }
+            pendingHeredocs.removeAll()
+            return j
+        }
+
+        var i = 0
+        while i < chars.count {
             let ch = chars[i]
+            let top = contextStack.last
+
+            if case .singleQuote = top {
+                current.append(ch)
+                if ch == "'" {
+                    contextStack.removeLast()
+                }
+                i += 1
+                continue
+            }
+
             if escaped {
+                if ch == "\n" {
+                    // POSIX 续行符（\<newline>）直接吞掉
+                    escaped = false
+                    i += 1
+                    continue
+                }
                 current.append(ch)
                 escaped = false
                 i += 1
                 continue
             }
-            if ch == "\\", quote != "'" {
+
+            if ch == "\\" {
                 if i + 1 < chars.count && chars[i + 1] == "\n" {
-                    // POSIX shell 续行符（\<newline>）：在词法切分阶段直接吞掉，避免残留 "\n" 幽灵 token 破坏后续 git/cd 识别
                     i += 2
                     continue
                 }
@@ -3518,34 +4751,121 @@ public enum ApprovalGitDiffInspector {
                 i += 1
                 continue
             }
-            if let q = quote {
-                if ch == q {
-                    quote = nil
+
+            if let active = top {
+                switch active {
+                case .singleQuote:
+                    break
+                case .doubleQuote:
+                    current.append(ch)
+                    if ch == "\"" {
+                        contextStack.removeLast()
+                    } else if ch == "`" {
+                        contextStack.append(.backtick)
+                    } else if ch == "$", i + 1 < chars.count, chars[i + 1] == "(" {
+                        current.append("(")
+                        contextStack.append(.cmdSubst(parenDepth: 1))
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    continue
+                case .backtick:
+                    current.append(ch)
+                    if ch == "`" {
+                        contextStack.removeLast()
+                    } else if ch == "'" {
+                        contextStack.append(.singleQuote)
+                    } else if ch == "\"" {
+                        contextStack.append(.doubleQuote)
+                    } else if ch == "$", i + 1 < chars.count, chars[i + 1] == "(" {
+                        current.append("(")
+                        contextStack.append(.cmdSubst(parenDepth: 1))
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    continue
+                case let .cmdSubst(depth):
+                    if ch == "#" {
+                        let prev = i > 0 ? chars[i - 1] : "\n"
+                        if prev.isWhitespace || prev == ";" || prev == "&" || prev == "|" || prev == "(" {
+                            while i < chars.count && chars[i] != "\n" {
+                                i += 1
+                            }
+                            continue
+                        }
+                    }
+                    current.append(ch)
+                    if ch == "'" {
+                        contextStack.append(.singleQuote)
+                    } else if ch == "\"" {
+                        contextStack.append(.doubleQuote)
+                    } else if ch == "`" {
+                        contextStack.append(.backtick)
+                    } else if ch == "$", i + 1 < chars.count, chars[i + 1] == "(" {
+                        current.append("(")
+                        contextStack.append(.cmdSubst(parenDepth: 1))
+                        i += 2
+                        continue
+                    } else if ch == "(" {
+                        contextStack[contextStack.count - 1] = .cmdSubst(parenDepth: depth + 1)
+                    } else if ch == ")" {
+                        if depth <= 1 {
+                            contextStack.removeLast()
+                        } else {
+                            contextStack[contextStack.count - 1] = .cmdSubst(parenDepth: depth - 1)
+                        }
+                    }
+                    i += 1
+                    continue
                 }
+            }
+
+            // 顶层词法态
+            if ch == "'" {
+                contextStack.append(.singleQuote)
                 current.append(ch)
                 i += 1
                 continue
             }
-            if ch == "'" || ch == "\"" {
-                quote = ch
+            if ch == "\"" {
+                contextStack.append(.doubleQuote)
                 current.append(ch)
                 i += 1
                 continue
             }
-            if ch == "(" && (i == 0 || chars[i - 1] != "$") {
-                if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    segments.append(current)
+            if ch == "`" {
+                contextStack.append(.backtick)
+                current.append(ch)
+                i += 1
+                continue
+            }
+            if ch == "$", i + 1 < chars.count, chars[i + 1] == "(" {
+                contextStack.append(.cmdSubst(parenDepth: 1))
+                current.append("$")
+                current.append("(")
+                i += 2
+                continue
+            }
+            if ch == "#" {
+                let prev = i > 0 ? chars[i - 1] : "\n"
+                if prev.isWhitespace || prev == ";" || prev == "&" || prev == "|" || prev == "(" {
+                    while i < chars.count && chars[i] != "\n" {
+                        i += 1
+                    }
+                    continue
                 }
-                current = ""
+            }
+            if ch == "(" {
+                commitCommandSegment()
+                segments.append(.subshellEnter)
                 i += 1
                 continue
             }
             if ch == ")" {
-                let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    segments.append(current)
-                }
-                current = ""
+                commitCommandSegment()
+                segments.append(.subshellExit)
                 i += 1
                 continue
             }
@@ -3553,54 +4873,78 @@ public enum ApprovalGitDiffInspector {
                i + 1 < chars.count,
                chars[i + 1] == "<",
                !(i + 2 < chars.count && chars[i + 2] == "<") {
-                if let delimiter = parseHeredocDelimiter(chars: chars, startIndex: i + 2) {
-                    pendingHeredocs.append(delimiter)
+                if let parsed = parseHeredocOp(chars: chars, startIndex: i) {
+                    let hIdx = pendingHeredocs.count
+                    pendingHeredocs.append(
+                        PendingHeredoc(
+                            segIndex: -1,
+                            delimiter: parsed.delimiter,
+                            allowTabIndent: parsed.allowTabIndent
+                        )
+                    )
+                    activeHeredocIndices.append(hIdx)
+                    current.append(parsed.raw)
+                    i = parsed.endIndex
+                    continue
                 }
+            }
+            // 保留 fd / 文件重定向 `>&`、`<&`、`&>`、`&>>`，不在此拆分。
+            if (ch == ">" || ch == "<"), i + 1 < chars.count, chars[i + 1] == "&" {
                 current.append(ch)
-                i += 1
+                current.append("&")
+                i += 2
                 continue
             }
-            if ch == ";" {
-                segments.append(current)
-                current = ""
+            if ch == "&", i + 1 < chars.count, chars[i + 1] == ">" {
+                current.append("&")
+                current.append(">")
+                i += 2
+                continue
+            }
+            if ch == "&", i + 1 < chars.count, chars[i + 1] == "&" {
+                commitCommandSegment()
+                i += 2
+                continue
+            }
+            if ch == "|", i + 1 < chars.count, chars[i + 1] == "|" {
+                commitCommandSegment()
+                i += 2
+                continue
+            }
+            if ch == "|", i + 1 < chars.count, chars[i + 1] == "&" {
+                commitCommandSegment()
+                i += 2
+                continue
+            }
+            if ch == ";" || ch == "|" || ch == "&" {
+                commitCommandSegment()
                 i += 1
                 continue
             }
             if ch == "\n" {
-                segments.append(current)
-                current = ""
+                commitCommandSegment()
                 i += 1
                 if !pendingHeredocs.isEmpty {
-                    skippingHeredocBody = true
+                    i = consumePendingHeredocs(from: i)
                 }
                 continue
             }
-            if ch == "&" || ch == "|" {
-                if i + 1 < chars.count && chars[i + 1] == ch {
-                    segments.append(current)
-                    current = ""
-                    i += 2
-                    continue
-                }
-                if ch == "|" {
-                    segments.append(current)
-                    current = ""
-                    i += 1
-                    continue
-                }
-            }
+
             current.append(ch)
             i += 1
         }
-        if !current.isEmpty {
-            segments.append(current)
-        }
+        commitCommandSegment()
         return segments
     }
 
-    private static func parseHeredocDelimiter(chars: [Character], startIndex: Int) -> String? {
-        var j = startIndex
+    private static func parseHeredocOp(
+        chars: [Character],
+        startIndex: Int
+    ) -> (endIndex: Int, delimiter: String, allowTabIndent: Bool, raw: String)? {
+        var j = startIndex + 2
+        var allowTabIndent = false
         if j < chars.count && chars[j] == "-" {
+            allowTabIndent = true
             j += 1
         }
         while j < chars.count && (chars[j] == " " || chars[j] == "\t") {
@@ -3642,24 +4986,60 @@ public enum ApprovalGitDiffInspector {
             delimiter.append(ch)
             j += 1
         }
-        return delimiter.isEmpty ? nil : delimiter
+        guard !delimiter.isEmpty else { return nil }
+        return (j, delimiter, allowTabIndent, String(chars[startIndex..<j]))
     }
 
-    private static func tokenizeShellWords(_ segment: String) -> [String] {
-        var tokens: [String] = []
+    private static func tokenizeShellWordsStructured(_ segment: String) -> [ShellWordToken] {
+        var tokens: [ShellWordToken] = []
         var current = ""
+        var parts: [(text: String, singleQuoted: Bool)] = []
+        var currentPart = ""
+        var currentPartSingle = false
         var hasToken = false
+        var sawSingleQuote = false
+        var sawDoubleQuote = false
+        var startsWithQuote = false
         var quote: Character? = nil
         var escaped = false
+
+        func flushPart() {
+            if !currentPart.isEmpty {
+                parts.append((currentPart, currentPartSingle))
+                currentPart = ""
+            }
+        }
+
+        func commitToken() {
+            flushPart()
+            let wasSingleQuoted = sawSingleQuote && !sawDoubleQuote && (parts.isEmpty || parts.allSatisfy(\.singleQuoted))
+            tokens.append(
+                ShellWordToken(
+                    text: current,
+                    wasSingleQuoted: wasSingleQuoted,
+                    wasQuoted: sawSingleQuote || sawDoubleQuote,
+                    startsWithQuote: startsWithQuote,
+                    quoteParts: parts.isEmpty ? [(current, wasSingleQuoted)] : parts
+                )
+            )
+            current = ""
+            parts.removeAll()
+            currentPart = ""
+            currentPartSingle = false
+            hasToken = false
+            sawSingleQuote = false
+            sawDoubleQuote = false
+            startsWithQuote = false
+        }
 
         for ch in segment {
             if escaped {
                 escaped = false
                 if ch == "\n" {
-                    // POSIX 续行符：\<newline> 整体消除，不生成 "\n" token
                     continue
                 }
                 current.append(ch)
+                currentPart.append(ch)
                 hasToken = true
                 continue
             }
@@ -3669,86 +5049,179 @@ public enum ApprovalGitDiffInspector {
             }
             if let q = quote {
                 if ch == q {
+                    flushPart()
                     quote = nil
+                    currentPartSingle = false
                 } else {
                     current.append(ch)
+                    currentPart.append(ch)
                 }
                 hasToken = true
                 continue
             }
-            if ch == "'" || ch == "\"" {
-                quote = ch
+            if ch == "'" {
+                if !hasToken { startsWithQuote = true }
+                flushPart()
+                quote = "'"
+                currentPartSingle = true
+                sawSingleQuote = true
+                hasToken = true
+                continue
+            }
+            if ch == "\"" {
+                if !hasToken { startsWithQuote = true }
+                flushPart()
+                quote = "\""
+                currentPartSingle = false
+                sawDoubleQuote = true
                 hasToken = true
                 continue
             }
             if ch.isWhitespace {
                 if hasToken {
-                    tokens.append(current)
-                    current = ""
-                    hasToken = false
+                    commitToken()
                 }
                 continue
             }
             current.append(ch)
+            currentPart.append(ch)
             hasToken = true
         }
         if hasToken {
-            tokens.append(current)
+            commitToken()
         }
         return tokens
     }
 
     private static func parseGitCommand(
-        tokens: [String],
-        baseDir: String
-    ) -> (subcommand: String, explicitDirectory: String?, subcommandArgs: [String])? {
-        var idx = 0
-        while idx < tokens.count {
-            let tok = tokens[idx]
-            if tok == "env" || tok == "rtk" {
-                idx += 1
-                continue
-            }
-            if tok.contains("="), !tok.hasPrefix("-"), !tok.hasPrefix("/") {
-                idx += 1
-                continue
-            }
-            break
-        }
-        guard idx < tokens.count else { return nil }
-        let cmd = tokens[idx]
+        tokens: [ShellWordToken],
+        baseDir: String,
+        shellVars: [String: String] = [:]
+    ) -> ParsedGitCommand? {
+        guard let idxStart = findCommandStartIndex(tokens: tokens) else { return nil }
+        let cmd = tokens[idxStart].text
         guard cmd == "git" || cmd.hasSuffix("/git") else { return nil }
-        idx += 1
+        var idx = idxStart + 1
 
         var explicitDirectory: String? = nil
+        var rawExplicitDirectory: String? = nil
+        var hasUnresolvedExplicitDirectory = false
         let optionsWithValue: Set<String> = [
-            "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix",
+            "-c", "--git-dir", "--namespace", "--exec-path", "--super-prefix", "--config-env", "--list-cmds",
         ]
+        let boolFlags: Set<String> = [
+            "--bare", "--no-pager", "-p", "--paginate", "--no-replace-objects",
+            "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+            "--icase-pathspecs", "--no-optional-locks", "--no-advice",
+            "--html-path", "--man-path", "--info-path", "-P",
+        ]
+
+        func applyExplicitDir(from valueTok: ShellWordToken) {
+            let expanded = expandStaticShellVars(token: valueTok, vars: shellVars, currentDir: baseDir)
+            rawExplicitDirectory = expanded
+            if expanded.isEmpty || expanded.contains("$") || expanded.contains("`") {
+                explicitDirectory = nil
+                hasUnresolvedExplicitDirectory = true
+            } else {
+                let effectiveBase = explicitDirectory ?? baseDir
+                explicitDirectory = resolvePath(expanded, base: effectiveBase)
+                hasUnresolvedExplicitDirectory = false
+            }
+        }
+
+        func slicedValueToken(from token: ShellWordToken, dropPrefixCount: Int) -> ShellWordToken {
+            var remaining = dropPrefixCount
+            var valueParts: [(text: String, singleQuoted: Bool)] = []
+            for part in token.quoteParts {
+                if remaining <= 0 {
+                    valueParts.append(part)
+                } else if part.text.count <= remaining {
+                    remaining -= part.text.count
+                } else {
+                    valueParts.append((String(part.text.dropFirst(remaining)), part.singleQuoted))
+                    remaining = 0
+                }
+            }
+            let rawText = String(token.text.dropFirst(dropPrefixCount))
+            let allSingle = !valueParts.isEmpty && valueParts.allSatisfy(\.singleQuoted)
+            return ShellWordToken(
+                text: rawText,
+                wasSingleQuoted: allSingle,
+                wasQuoted: token.wasQuoted,
+                quoteParts: valueParts
+            )
+        }
 
         while idx < tokens.count {
             let tok = tokens[idx]
-            if tok == "-C" {
+            let t = tok.text
+            if t == "-h" || t == "--help" || t == "-v" || t == "--version" {
+                return nil
+            }
+            if t == "-C" {
                 if idx + 1 < tokens.count {
-                    explicitDirectory = resolvePath(tokens[idx + 1], base: baseDir)
+                    applyExplicitDir(from: tokens[idx + 1])
                     idx += 2
                     continue
                 }
                 break
             }
-            if tok.hasPrefix("-C"), tok.count > 2 {
-                explicitDirectory = resolvePath(String(tok.dropFirst(2)), base: baseDir)
+            if t.hasPrefix("-C"), t.count > 2, !t.hasPrefix("--") {
+                applyExplicitDir(from: slicedValueToken(from: tok, dropPrefixCount: 2))
                 idx += 1
                 continue
             }
-            if optionsWithValue.contains(tok) {
+            if t == "--work-tree" {
+                if idx + 1 < tokens.count {
+                    applyExplicitDir(from: tokens[idx + 1])
+                    idx += 2
+                    continue
+                }
+                break
+            }
+            if t.hasPrefix("--work-tree=") {
+                applyExplicitDir(from: slicedValueToken(from: tok, dropPrefixCount: "--work-tree=".count))
+                idx += 1
+                continue
+            }
+            if optionsWithValue.contains(t) {
                 idx += 2
                 continue
             }
-            if tok.hasPrefix("-") {
+            if (t.hasPrefix("-c") && t.count > 2 && !t.hasPrefix("--"))
+                || t.hasPrefix("--git-dir=")
+                || t.hasPrefix("--namespace=")
+                || t.hasPrefix("--super-prefix=")
+                || t.hasPrefix("--config-env=")
+                || t.hasPrefix("--exec-path=")
+                || t.hasPrefix("--list-cmds=")
+                || boolFlags.contains(t) {
                 idx += 1
                 continue
             }
-            return (tok.lowercased(), explicitDirectory, Array(tokens[(idx + 1)...]))
+            if t == "--" {
+                if idx + 1 < tokens.count {
+                    return ParsedGitCommand(
+                        subcommand: tokens[idx + 1].text.lowercased(),
+                        explicitDirectory: explicitDirectory,
+                        rawExplicitDirectory: rawExplicitDirectory,
+                        hasUnresolvedExplicitDirectory: hasUnresolvedExplicitDirectory,
+                        subcommandArgs: tokens[(idx + 2)...].map(\.text)
+                    )
+                }
+                return nil
+            }
+            if t.hasPrefix("-") {
+                idx += 1
+                continue
+            }
+            return ParsedGitCommand(
+                subcommand: t.lowercased(),
+                explicitDirectory: explicitDirectory,
+                rawExplicitDirectory: rawExplicitDirectory,
+                hasUnresolvedExplicitDirectory: hasUnresolvedExplicitDirectory,
+                subcommandArgs: tokens[(idx + 1)...].map(\.text)
+            )
         }
         return nil
     }

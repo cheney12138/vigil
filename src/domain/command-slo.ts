@@ -156,6 +156,8 @@ const T3_PYTHON_MODULES = new Set([
   'compileall',
 ]);
 
+const TIMEOUT_VALUE_FLAGS = new Set(['-k', '-s', '--kill-after', '--signal']);
+
 const INLINE_HEAVY_KEYWORDS_RE =
   /https?:\/\/|\b(?:http|requests|urllib|httpx|aiohttp|fetch|axios|curl|subprocess|popen|sleep|socket)\b/iu;
 
@@ -648,6 +650,7 @@ interface ParsedSegment {
   readonly pipedToHead: boolean;
   readonly isSetupOrSink: boolean;
   readonly isInterpreterOrScript: boolean;
+  readonly hadTimeoutWrapper?: boolean;
 }
 
 export interface CommandBaselineKeys {
@@ -1277,7 +1280,16 @@ function parseInterpreterInvocation(
         continue;
       }
     } else if (isNodeFamily) {
-      if (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print') {
+      if (
+        tok === '-e' ||
+        tok === '--eval' ||
+        tok.startsWith('--eval=') ||
+        (tok.startsWith('-e') && tok.length > 2) ||
+        tok === '-p' ||
+        tok === '--print' ||
+        tok.startsWith('--print=') ||
+        (tok.startsWith('-p') && tok.length > 2)
+      ) {
         inlineMode = true;
         break;
       }
@@ -1439,13 +1451,32 @@ function parseInterpreterInvocation(
   };
 }
 
+function extractShellInlineCommand(tokens: readonly string[]): string | undefined {
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === '--') return undefined;
+    if (tok === '-c' || /^-[a-zA-Z]*c[a-zA-Z]*$/u.test(tok)) {
+      const next = tokens[i + 1];
+      return next !== undefined && next.trim().length > 0 ? next : undefined;
+    }
+    if (/^[-+][a-zA-Z]*o$/u.test(tok)) {
+      i += 1;
+      continue;
+    }
+    if (!tok.startsWith('-')) return undefined;
+  }
+  return undefined;
+}
+
 function classifySegment(
   rawSegment: string,
   fromPipe: boolean,
   pipedToHead: boolean,
+  outerHadTimeout = false,
 ): ParsedSegment | undefined {
   const allTokens = stripRedirections(tokenizeSegment(rawSegment));
   let idx = 0;
+  let hadTimeoutWrapper = outerHadTimeout;
 
   while (idx < allTokens.length) {
     const tok = allTokens[idx]!;
@@ -1466,9 +1497,14 @@ function classifySegment(
       continue;
     }
     if (lower === 'timeout' || lower === 'gtimeout') {
+      hadTimeoutWrapper = true;
       idx += 1;
       while (idx < allTokens.length && allTokens[idx]!.startsWith('-')) {
+        const flag = allTokens[idx]!;
         idx += 1;
+        if (TIMEOUT_VALUE_FLAGS.has(flag) && idx < allTokens.length) {
+          idx += 1;
+        }
       }
       if (idx < allTokens.length && /^\d+(?:\.\d+)?[smhd]?$/iu.test(allTokens[idx]!)) {
         idx += 1;
@@ -1606,6 +1642,7 @@ function classifySegment(
     pipedToHead,
     isSetupOrSink,
     isInterpreterOrScript,
+    ...(hadTimeoutWrapper ? { hadTimeoutWrapper: true } : {}),
   };
 }
 
@@ -1863,7 +1900,11 @@ function classifyCommandTier(
   return 'T2_script_net';
 }
 
-function parseAllSegments(rawCommand: string): ParsedSegment[] {
+function parseAllSegments(
+  rawCommand: string,
+  depth = 0,
+  outerHadTimeout = false,
+): ParsedSegment[] {
   const pieces = splitShellSegments(rawCommand);
   const parsed: ParsedSegment[] = [];
   for (let i = 0; i < pieces.length; i += 1) {
@@ -1873,10 +1914,30 @@ function parseAllSegments(rawCommand: string): ParsedSegment[] {
       piece.toPipe &&
       nextPiece !== undefined &&
       /^(?:head|tail)\b/u.test(nextPiece.text.trim());
-    const seg = classifySegment(piece.text, piece.fromPipe, nextIsHead);
-    if (seg !== undefined) {
-      parsed.push(seg);
+    const seg = classifySegment(piece.text, piece.fromPipe, nextIsHead, outerHadTimeout);
+    if (seg === undefined) {
+      continue;
     }
+    // Unwrap `bash/sh/zsh -c "<inner>"` before tiering & anti-pattern analysis so
+    // `bash -c "mvn clean test"` inherits the real Maven tier instead of T0_instant.
+    if (
+      depth < 4 &&
+      (seg.bin === 'bash' || seg.bin === 'sh' || seg.bin === 'zsh')
+    ) {
+      const innerCmd = extractShellInlineCommand(seg.tokens);
+      if (innerCmd !== undefined) {
+        const innerSegments = parseAllSegments(
+          innerCmd,
+          depth + 1,
+          seg.hadTimeoutWrapper === true,
+        );
+        if (innerSegments.length > 0) {
+          parsed.push(...innerSegments);
+          continue;
+        }
+      }
+    }
+    parsed.push(seg);
   }
   return parsed;
 }
@@ -1965,14 +2026,57 @@ function hasGrepExclude(seg: ParsedSegment): boolean {
   );
 }
 
+const FIND_PRUNE_DIR_RE = /(?:^|\/|\*)(?:node_modules|\.git|dist)(?:$|\/|\*)/u;
+
 function hasFindPruneOrExclude(seg: ParsedSegment): boolean {
-  const raw = seg.raw;
-  return (
-    raw.includes('-prune') ||
-    raw.includes('-maxdepth') ||
-    raw.includes('node_modules') ||
-    raw.includes('.git')
-  );
+  const tokens = seg.tokens;
+  let negatedNext = false;
+  const negatedParenStack: boolean[] = [];
+
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok === '-prune' || tok === '-maxdepth') {
+      return true;
+    }
+    if (tok === '-not' || tok === '!') {
+      negatedNext = true;
+      continue;
+    }
+    if (tok === '(') {
+      negatedParenStack.push(negatedNext);
+      negatedNext = false;
+      continue;
+    }
+    if (tok === ')') {
+      negatedParenStack.pop();
+      negatedNext = false;
+      continue;
+    }
+    const isNegated =
+      negatedNext || negatedParenStack.some((flag) => flag);
+    if (
+      tok === '-path' ||
+      tok === '-ipath' ||
+      tok === '-wholename' ||
+      tok === '-iwholename' ||
+      tok === '-name' ||
+      tok === '-iname'
+    ) {
+      const pattern = tokens[i + 1];
+      if (isNegated && pattern !== undefined && FIND_PRUNE_DIR_RE.test(pattern)) {
+        return true;
+      }
+      i += 1;
+      negatedNext = false;
+      continue;
+    }
+    if (tok === '-o' || tok === '-or' || tok === '-a' || tok === '-and') {
+      negatedNext = false;
+      continue;
+    }
+    negatedNext = false;
+  }
+  return false;
 }
 
 function isRecursiveLs(seg: ParsedSegment): boolean {
@@ -1995,17 +2099,17 @@ function isBroadDirectoryPath(target: string, cwd: string | undefined): boolean 
   if (norm.length === 0) return false;
   if (isLikelyFileWithExtension(norm)) return false;
 
-  // Explicit root / home / multi-repo parent roots
+  // Explicit root / home / multi-repo parent roots (NOT narrow sibling paths like `../other-repo/src`)
   if (
     norm === '/' ||
     norm === '~' ||
     norm === '$HOME' ||
     norm === '${HOME}' ||
     norm === '..' ||
-    norm.startsWith('../') ||
-    /^\/Users\/[^/]+$/u.test(norm) ||
+    /^(?:\.\.\/)+\.\.$/u.test(norm) ||
+    /^\/Users(?:\/[^/]+)?$/u.test(norm) ||
     /^\/Users\/[^/]+\/(?:work|projects?|workspace|code|dev|Documents|Desktop|Library)$/iu.test(norm) ||
-    /^\/(?:usr|var|opt|etc|Applications|System)$/u.test(norm)
+    /^\/(?:usr|var|opt|etc|tmp|Applications|System)$/u.test(norm)
   ) {
     return true;
   }
@@ -2172,7 +2276,17 @@ function hasInterpreterStdinBlocker(seg: ParsedSegment): boolean {
     if (isPython && (tok === '-c' || tok.startsWith('-c') || tok === '-m' || tok.startsWith('-m'))) {
       return false;
     }
-    if (isNode && (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print')) {
+    if (
+      isNode &&
+      (tok === '-e' ||
+        tok === '--eval' ||
+        tok.startsWith('--eval=') ||
+        (tok.startsWith('-e') && tok.length > 2) ||
+        tok === '-p' ||
+        tok === '--print' ||
+        tok.startsWith('--print=') ||
+        (tok.startsWith('-p') && tok.length > 2))
+    ) {
       return false;
     }
     if (isShell && (tok === '-c' || tok === '-s' || /^-[a-zA-Z]*c[a-zA-Z]*$/u.test(tok))) {
@@ -2285,12 +2399,12 @@ function detectAntiPatterns(
       } else {
         const targetsCurrentDir =
           roots.length === 0 || roots.some((r) => r === '.' || r === './');
-        if (seg.pipedToHead) {
+        if (seg.pipedToHead && targetsCurrentDir) {
           addCode('pipe_head_full_scan');
           cap(22_000);
           reasonSummary ??= 'find | head 在凑够行数前会持续全量扫盘';
           targetedFixHint ??= '请限定 find 的子目录并加上 -maxdepth 或排除 node_modules/.git';
-        } else if (targetsCurrentDir || (segments.length > 1 && primarySegment?.bin === 'find')) {
+        } else if (targetsCurrentDir) {
           addCode('broad_dir_unexcluded_scan');
           cap(25_000);
           reasonSummary ??= 'find 递归扫描未排除 node_modules/.git/dist 等大目录';
@@ -2323,8 +2437,8 @@ function detectAntiPatterns(
       }
     }
 
-    // 3. curl without timeout
-    if (seg.bin === 'curl') {
+    // 3. curl without timeout (outer `timeout`/`gtimeout` wrapper satisfies this)
+    if (seg.bin === 'curl' && seg.hadTimeoutWrapper !== true) {
       const hasTimeout = seg.tokens.some(
         (t) =>
           t === '-m' ||
@@ -2341,8 +2455,11 @@ function detectAntiPatterns(
       }
     }
 
-    // 4. Interactive remote commands (ssh/scp/sftp without BatchMode)
-    if (seg.bin === 'ssh' || seg.bin === 'scp' || seg.bin === 'sftp') {
+    // 4. Interactive remote commands (ssh/scp/sftp without BatchMode; outer timeout bounds hang)
+    if (
+      (seg.bin === 'ssh' || seg.bin === 'scp' || seg.bin === 'sftp') &&
+      seg.hadTimeoutWrapper !== true
+    ) {
       if (!seg.raw.includes('BatchMode=yes')) {
         addCode('interactive_remote_cmd');
         cap(30_000);

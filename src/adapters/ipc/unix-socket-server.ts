@@ -564,6 +564,60 @@ function projectNameOf(cwd: string): string {
   return tail.length === 0 ? normalized : tail;
 }
 
+function normalizeMatchedCommandSpans(
+  raw: unknown,
+): readonly { readonly start: number; readonly end: number }[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const spans: { start: number; end: number }[] = [];
+  for (const item of raw) {
+    if (spans.length >= 64) break;
+    if (!isPlainObject(item)) continue;
+    const start = item.start;
+    const end = item.end;
+    if (
+      typeof start !== 'number' ||
+      typeof end !== 'number' ||
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      end <= start
+    ) {
+      continue;
+    }
+    spans.push({ start, end });
+  }
+  return spans.length > 0 ? spans : undefined;
+}
+
+function normalizePrePushInlineMutation(
+  raw: unknown,
+): { readonly matched: boolean; readonly kind: string; readonly summary: string } | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  if (typeof raw.matched !== 'boolean') return undefined;
+  const kind = nonEmptyString(raw.kind);
+  if (kind === undefined) return undefined;
+  const summary = typeof raw.summary === 'string' ? raw.summary.trim().slice(0, 300) : '';
+  return {
+    matched: raw.matched,
+    kind: kind.slice(0, 80),
+    summary,
+  };
+}
+
+function normalizePolicyRuleSources(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const sources: string[] = [];
+  for (const item of raw) {
+    if (sources.length >= 16) break;
+    const source = nonEmptyString(item);
+    if (source === undefined || seen.has(source)) continue;
+    seen.add(source);
+    sources.push(source.slice(0, 64));
+  }
+  return sources.length > 0 ? sources : undefined;
+}
+
 /**
  * 交互请求来自不可信的 hook/extension 客户端：只做「必要字段」硬校验
  * （`requestId` / `kind` / `toolName`），其余字段补默认值，
@@ -586,8 +640,15 @@ function normalizeInteractionRequest(raw: unknown): InteractionRequest | null {
   const toolUseId = nonEmptyString(candidate.toolUseId);
   const agentId = nonEmptyString(candidate.agentId);
   const terminal = normalizeTerminalHint(candidate.terminal);
+  const matchedCommandSpans = normalizeMatchedCommandSpans(candidate.matchedCommandSpans);
+  const prePushInlineMutation = normalizePrePushInlineMutation(candidate.prePushInlineMutation);
+  const policyRuleSources = normalizePolicyRuleSources(candidate.policyRuleSources);
+  const sanitized: Record<string, unknown> = { ...candidate };
+  delete sanitized.matchedCommandSpans;
+  delete sanitized.prePushInlineMutation;
+  delete sanitized.policyRuleSources;
   return {
-    ...candidate,
+    ...sanitized,
     requestId,
     kind: kind as InteractionRequest['kind'],
     agentType: nonEmptyString(candidate.agentType) ?? 'unknown',
@@ -600,6 +661,9 @@ function normalizeInteractionRequest(raw: unknown): InteractionRequest | null {
     ...(toolUseId === undefined ? {} : { toolUseId }),
     ...(agentId === undefined ? {} : { agentId }),
     ...(terminal === undefined ? {} : { terminal }),
+    ...(matchedCommandSpans === undefined ? {} : { matchedCommandSpans }),
+    ...(prePushInlineMutation === undefined ? {} : { prePushInlineMutation }),
+    ...(policyRuleSources === undefined ? {} : { policyRuleSources }),
   } as InteractionRequest;
 }
 
@@ -611,7 +675,26 @@ function normalizeInteractionResponse(raw: unknown): InteractionResponse | null 
   if (requestId === undefined) return null;
   const action = nonEmptyString(candidate.action);
   if (action === undefined || !INTERACTION_ACTIONS.has(action)) return null;
-  return { ...candidate, requestId, action: action as InteractionAction } as InteractionResponse;
+  const {
+    diffFileCount: rawDiffFileCount,
+    hasPrePushWarning: rawHasPrePushWarning,
+    ...rest
+  } = candidate;
+  const diffFileCount =
+    typeof rawDiffFileCount === 'number' &&
+    Number.isFinite(rawDiffFileCount) &&
+    rawDiffFileCount >= 0
+      ? Math.trunc(rawDiffFileCount)
+      : undefined;
+  const hasPrePushWarning =
+    typeof rawHasPrePushWarning === 'boolean' ? rawHasPrePushWarning : undefined;
+  return {
+    ...rest,
+    requestId,
+    action: action as InteractionAction,
+    ...(diffFileCount === undefined ? {} : { diffFileCount }),
+    ...(hasPrePushWarning === undefined ? {} : { hasPrePushWarning }),
+  } as InteractionResponse;
 }
 
 function normalizeAssetOverrideDraft(raw: unknown): AssetOverrideDraft | null {

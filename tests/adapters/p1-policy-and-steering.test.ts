@@ -562,6 +562,59 @@ describe('P1-14: fs-steering-store atomic claim, unknown rejection, and hard_bra
     expect(consumed?.formattedHookMessage).toContain('- /tmp/img-8.png');
     expect(consumed?.formattedHookMessage).not.toContain('/tmp/img-9.png');
   });
+
+  it('uses generic attachment wording for non-image and mixed steering attachments', () => {
+    const dir = makeTempDirSync('vigil-p1-att-nonimg-');
+
+    const nonImgEnqueued = enqueueHeadlessSteeringSync({
+      cwd,
+      sessionId: 'sess-file-only',
+      mode: 'soft_inject',
+      message: '   ',
+      attachments: ['/tmp/trace.log', '/tmp/spec.ts'],
+      nowMs: 7_000,
+      steeringDir: dir,
+    });
+    expect(nonImgEnqueued.message).toBe('（见附件）');
+    expect(
+      peekHeadlessSteeringSync(cwd, { sessionId: 'sess-file-only', nowMs: 7_050, steeringDir: dir })
+        ?.message,
+    ).toBe('（见附件）');
+
+    const nonImgConsumed = consumeHeadlessSteeringSync(cwd, {
+      sessionId: 'sess-file-only',
+      nowMs: 7_100,
+      steeringDir: dir,
+    });
+    expect(nonImgConsumed?.message).toBe('（见附件）');
+    expect(nonImgConsumed?.formattedHookMessage).toContain('（见附件）');
+    expect(nonImgConsumed?.formattedHookMessage).toContain('[用户附件路径（请直接读取/查看）：');
+    expect(nonImgConsumed?.formattedHookMessage).not.toContain('[用户附图路径');
+    expect(nonImgConsumed?.formattedHookMessage).toContain('- /tmp/trace.log');
+    expect(nonImgConsumed?.formattedHookMessage).toContain('- /tmp/spec.ts');
+
+    const mixedEnqueued = enqueueHeadlessSteeringSync({
+      cwd,
+      sessionId: 'sess-mixed',
+      mode: 'hard_brake',
+      message: '',
+      attachments: ['/tmp/shot.PNG', '/tmp/error.log'],
+      nowMs: 7_200,
+      steeringDir: dir,
+    });
+    expect(mixedEnqueued.message).toBe('（见附件）');
+    const mixedConsumed = consumeHeadlessSteeringSync(cwd, {
+      sessionId: 'sess-mixed',
+      nowMs: 7_250,
+      steeringDir: dir,
+    });
+    expect(mixedConsumed?.message).toBe('（见附件）');
+    expect(mixedConsumed?.formattedHookMessage).toContain('（见附件）');
+    expect(mixedConsumed?.formattedHookMessage).toContain('[用户附件路径（请直接读取/查看）：');
+    expect(mixedConsumed?.formattedHookMessage).not.toContain('[用户附图路径');
+    expect(mixedConsumed?.formattedHookMessage).toContain('- /tmp/shot.PNG');
+    expect(mixedConsumed?.formattedHookMessage).toContain('- /tmp/error.log');
+  });
 });
 
 // ============================================================================

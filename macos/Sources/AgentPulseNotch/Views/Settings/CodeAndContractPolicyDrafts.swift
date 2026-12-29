@@ -191,7 +191,9 @@ enum IncidentRuleDraftBuilder {
         guard !tokens.isEmpty else { return nil }
         let baseTokens = tokens.prefix(min(tokens.count, 2))
         let escaped = baseTokens.map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: #"\s+"#)
-        let pattern = #"\b"# + escaped + #"\b"#
+        let lead = shouldAddWordBoundary(to: baseTokens.first?.unicodeScalars.first) ? #"\b"# : ""
+        let trail = shouldAddWordBoundary(to: baseTokens.last?.unicodeScalars.last) ? #"\b"# : ""
+        let pattern = "\(lead)\(escaped)\(trail)"
         let normalizedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
         let scope: PolicyRuleScope = (normalizedCwd?.isEmpty == false) ? .privateProject : .global
         return PolicyRulePrefillDraft(
@@ -202,6 +204,11 @@ enum IncidentRuleDraftBuilder {
             workspaceCwd: (normalizedCwd?.isEmpty == false) ? normalizedCwd : nil,
             sampleCommand: cmd
         )
+    }
+
+    private static func shouldAddWordBoundary(to scalar: Unicode.Scalar?) -> Bool {
+        guard let scalar else { return false }
+        return scalar.isASCII && (CharacterSet.alphanumerics.contains(scalar) || scalar == "_")
     }
 
     static func fromSilentRiskFinding(

@@ -458,4 +458,37 @@ describe('跨宿主 Hook 与 Unified Pipeline — 凭据门禁、脱沙箱与破
       permissionDecision: 'allow',
     });
   });
+
+  it('blocks shell literal secret writes to non-temp files (echo/printf/heredoc/tee) and ignores /tmp', async () => {
+    const dir = await makeTempDir();
+    const realKey = ['sk', 'proj', '9kL2mN8pQ4rS7tU1vW3xY5zA6bC9dE0fG'].join('-');
+
+    for (const cmd of [
+      `echo "${realKey}" > src/key.ts`,
+      `printf "%s" "${realKey}" > src/key.ts`,
+      `cat <<EOF > src/key.ts\nexport const k = "${realKey}";\nEOF`,
+      `echo "${realKey}" | tee src/key.ts`,
+    ]) {
+      const res = evaluateSecretPreToolGuard({
+        agent: 'claude-code',
+        cwd: dir,
+        toolName: 'Bash',
+        toolInput: { command: cmd },
+        secretGuardEnabled: true,
+      });
+      expect(res.decision, cmd).toBe('deny');
+      expect(res.ruleId, cmd).toBe('secret_write_guard');
+    }
+
+    // Writing to /tmp is allowed
+    expect(
+      evaluateSecretPreToolGuard({
+        agent: 'claude-code',
+        cwd: dir,
+        toolName: 'Bash',
+        toolInput: { command: `echo "${realKey}" > /tmp/debug.txt` },
+        secretGuardEnabled: true,
+      }).decision,
+    ).toBe('allow');
+  });
 });

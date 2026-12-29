@@ -2304,7 +2304,7 @@ struct IslandScreenSettingsTab: View {
 
             VigilSettingsStackedRow(
                 title: "顶栏最多显示任务数",
-                tooltip: "运行中和待确认任务始终保留，超出后优先收起最早完成的任务。"
+                tooltip: "默认不限（按上方留存时长自动收起）；设固定数量时，运行中、待确认和已钉住任务始终保留，超出后优先收起最早完成的任务。"
             ) {
                 VigilSegmentedPicker(
                     options: MaxWorkspaceTabsPreset.allCases,
@@ -2872,38 +2872,43 @@ private struct RemoteNotifySettingsSection: View {
                             if !store.lastNotifyTestResults.isEmpty {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(Array(store.lastNotifyTestResults.enumerated()), id: \.offset) { _, result in
-                                        HStack(spacing: 8) {
-                                            Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                                .font(VigilSettingsTypography.captionStrong)
-                                                .foregroundStyle(result.ok ? PulsePalette.emerald : PulsePalette.coral)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: result.ok ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                                    .font(VigilSettingsTypography.captionStrong)
+                                                    .foregroundStyle(result.ok ? PulsePalette.emerald : PulsePalette.coral)
 
-                                            Text(result.channelName.isEmpty ? result.channelId : result.channelName)
-                                                .font(VigilSettingsTypography.captionMedium)
-                                                .foregroundStyle(VigilSettingsTheme.rowTitle)
-                                                .lineLimit(1)
+                                                Text(result.channelName.isEmpty ? result.channelId : result.channelName)
+                                                    .font(VigilSettingsTypography.captionMedium)
+                                                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                                    .lineLimit(1)
 
-                                            VigilSoftTag(title: Self.channelKindLabel(result.kind))
+                                                VigilSoftTag(title: Self.channelKindLabel(result.kind))
 
-                                            Spacer(minLength: 4)
+                                                Spacer(minLength: 4)
 
-                                            if let statusCode = result.statusCode {
-                                                Text("HTTP \(statusCode)")
+                                                if let statusCode = result.statusCode {
+                                                    Text("HTTP \(statusCode)")
+                                                        .font(VigilSettingsTypography.code)
+                                                        .monospacedDigit()
+                                                        .foregroundStyle(VigilSettingsTheme.metaText)
+                                                }
+
+                                                Text("\(result.latencyMs)ms")
                                                     .font(VigilSettingsTypography.code)
                                                     .monospacedDigit()
                                                     .foregroundStyle(VigilSettingsTheme.metaText)
                                             }
 
-                                            Text("\(result.latencyMs)ms")
-                                                .font(VigilSettingsTypography.code)
-                                                .monospacedDigit()
-                                                .foregroundStyle(VigilSettingsTheme.metaText)
-
                                             if let err = result.error, !err.isEmpty {
                                                 Text(err)
                                                     .font(VigilSettingsTypography.caption)
                                                     .foregroundStyle(PulsePalette.coral)
-                                                    .lineLimit(1)
-                                                    .truncationMode(.tail)
+                                                    .lineLimit(4)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                    .textSelection(.enabled)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .help(err)
                                             }
                                         }
                                         .padding(.horizontal, 10)

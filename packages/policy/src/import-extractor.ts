@@ -88,6 +88,8 @@ export function maskCStyleComments(
   options: {
     readonly nestedBlockComments?: boolean;
     readonly backtickStrings?: boolean;
+    readonly nestedTemplateLiterals?: boolean;
+    readonly extendedStringDelimiters?: boolean;
     readonly maskStrings?: boolean;
     readonly maskBacktickStrings?: boolean;
     readonly tripleQuotes?: boolean;
@@ -104,6 +106,188 @@ export function maskCStyleComments(
 
   const pushSlice = (raw: string, masked: boolean): void => {
     out.push(masked ? replaceNonNewlinesWithSpaces(raw) : raw);
+  };
+
+  const scanTemplateLiteral = (depth: number): void => {
+    const maskPart = options.maskStrings === true || options.maskBacktickStrings === true;
+    const start0 = i;
+    i += 1; // opening '`'
+    let segStart = start0;
+    while (i < len) {
+      const tc = source[i]!;
+      if (tc === '\\' && i + 1 < len) {
+        i += 2;
+        continue;
+      }
+      if (tc === '$' && source[i + 1] === '{' && depth < 16) {
+        // Flush text up to and including `${`
+        pushSlice(source.slice(segStart, i + 2), maskPart);
+        i += 2;
+        scanTemplateExpression(depth + 1);
+        segStart = i;
+        continue;
+      }
+      if (tc === '`') {
+        i += 1;
+        pushSlice(source.slice(segStart, i), maskPart);
+        prevNonWs = '`';
+        prevWord = '';
+        return;
+      }
+      i += 1;
+    }
+    pushSlice(source.slice(segStart, i), maskPart);
+    prevNonWs = '`';
+    prevWord = '';
+  };
+
+  const scanTemplateExpression = (depth: number): void => {
+    let braceDepth = 1;
+    let exprPrevNonWs = '';
+    let exprPrevWord = '';
+    while (i < len && braceDepth > 0) {
+      const ec = source[i]!;
+      const enext = source[i + 1];
+      if (ec === '/' && enext === '/') {
+        const start = i;
+        i += 2;
+        while (i < len && source[i] !== '\n') i += 1;
+        pushSlice(source.slice(start, i), options.keepComments !== true);
+        continue;
+      }
+      if (ec === '/' && enext === '*') {
+        const start = i;
+        i += 2;
+        while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
+          i += 1;
+        }
+        if (i < len) i += 2;
+        pushSlice(source.slice(start, i), options.keepComments !== true);
+        continue;
+      }
+      if (ec === '"') {
+        const start = i;
+        i += 1;
+        while (i < len) {
+          if (source[i] === '\\' && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (source[i] === '"' || source[i] === '\n') {
+            if (source[i] === '"') i += 1;
+            break;
+          }
+          i += 1;
+        }
+        pushSlice(source.slice(start, i), options.maskStrings === true);
+        exprPrevNonWs = '"';
+        exprPrevWord = '';
+        continue;
+      }
+      if (ec === "'" && options.singleQuoteStrings !== false) {
+        const start = i;
+        i += 1;
+        while (i < len) {
+          if (source[i] === '\\' && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (source[i] === "'" || source[i] === '\n') {
+            if (source[i] === "'") i += 1;
+            break;
+          }
+          i += 1;
+        }
+        pushSlice(source.slice(start, i), options.maskStrings === true);
+        exprPrevNonWs = "'";
+        exprPrevWord = '';
+        continue;
+      }
+      if (ec === '`') {
+        scanTemplateLiteral(depth);
+        exprPrevNonWs = '`';
+        exprPrevWord = '';
+        continue;
+      }
+      if (
+        options.regexLiterals === true &&
+        ec === '/' &&
+        enext !== '/' &&
+        enext !== '*' &&
+        isRegexLikelyAfter(exprPrevNonWs, exprPrevWord)
+      ) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < len && source[j] !== '\n') {
+          const rc = source[j]!;
+          if (rc === '\\' && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          if (rc === '[') {
+            inClass = true;
+            j += 1;
+            continue;
+          }
+          if (rc === ']') {
+            inClass = false;
+            j += 1;
+            continue;
+          }
+          if (rc === '/' && !inClass) {
+            closed = true;
+            j += 1;
+            while (j < len && /[a-z]/iu.test(source[j]!)) j += 1;
+            break;
+          }
+          j += 1;
+        }
+        if (closed) {
+          pushSlice(source.slice(i, j), options.maskStrings === true);
+          i = j;
+          exprPrevNonWs = '/';
+          exprPrevWord = '';
+          continue;
+        }
+      }
+      if (ec === '{') {
+        braceDepth += 1;
+        out.push(ec);
+        exprPrevNonWs = ec;
+        exprPrevWord = '';
+        i += 1;
+        continue;
+      }
+      if (ec === '}') {
+        braceDepth -= 1;
+        if (braceDepth === 0) {
+          pushSlice('}', options.maskStrings === true || options.maskBacktickStrings === true);
+          i += 1;
+          return;
+        }
+        out.push(ec);
+        exprPrevNonWs = ec;
+        exprPrevWord = '';
+        i += 1;
+        continue;
+      }
+      if (/[A-Za-z_$]/u.test(ec)) {
+        const start = i;
+        while (i < len && isIdentChar(source[i])) i += 1;
+        const word = source.slice(start, i);
+        out.push(word);
+        exprPrevWord = word;
+        exprPrevNonWs = word[word.length - 1] ?? exprPrevNonWs;
+        continue;
+      }
+      if (!/\s/u.test(ec)) {
+        exprPrevNonWs = ec;
+        exprPrevWord = '';
+      }
+      out.push(ec);
+      i += 1;
+    }
   };
 
   while (i < len) {
@@ -248,8 +432,61 @@ export function maskCStyleComments(
       continue;
     }
 
+    // Swift extended string delimiters: #"..."#, ##"..."##, #"""..."""#
+    if (options.extendedStringDelimiters && ch === '#') {
+      let hashCount = 0;
+      let j = i;
+      while (j < len && source[j] === '#') {
+        hashCount += 1;
+        j += 1;
+      }
+      if (source[j] === '"') {
+        const isMultiline = source[j + 1] === '"' && source[j + 2] === '"';
+        const quoteLen = isMultiline ? 3 : 1;
+        const start = i;
+        i = j + quoteLen;
+        while (i < len) {
+          if (source[i] === '\\') {
+            let escHashes = 0;
+            while (escHashes < hashCount && source[i + 1 + escHashes] === '#') {
+              escHashes += 1;
+            }
+            if (escHashes === hashCount) {
+              i += 1 + hashCount + (i + 1 + hashCount < len ? 1 : 0);
+              continue;
+            }
+          }
+          if (!isMultiline && source[i] === '\n') {
+            break;
+          }
+          const matchesQuotes = isMultiline
+            ? source[i] === '"' && source[i + 1] === '"' && source[i + 2] === '"'
+            : source[i] === '"';
+          if (matchesQuotes) {
+            let closeHashes = 0;
+            while (closeHashes < hashCount && source[i + quoteLen + closeHashes] === '#') {
+              closeHashes += 1;
+            }
+            if (closeHashes === hashCount) {
+              i += quoteLen + hashCount;
+              break;
+            }
+          }
+          i += 1;
+        }
+        pushSlice(source.slice(start, i), options.maskStrings === true);
+        prevNonWs = '"';
+        prevWord = '';
+        continue;
+      }
+    }
+
     // Backtick string (Go raw strings / JS template literals)
     if (options.backtickStrings && ch === '`') {
+      if (options.nestedTemplateLiterals) {
+        scanTemplateLiteral(0);
+        continue;
+      }
       const start = i;
       i += 1;
       while (i < len) {
@@ -350,6 +587,7 @@ function scanTsImports(filePath: string, source: string): ExtractedImport[] {
   // Mask comments and regex literals first (keeping line numbers & string literals)
   const clean = maskCStyleComments(source, {
     backtickStrings: true,
+    nestedTemplateLiterals: true,
     maskStrings: false,
     singleQuoteStrings: true,
     regexLiterals: true,
@@ -373,6 +611,26 @@ function scanTsImports(filePath: string, source: string): ExtractedImport[] {
         return { value: clean.slice(pos + 1, j), end: j + 1 };
       }
       if (c === '\n') return undefined;
+      j += 1;
+    }
+    return undefined;
+  };
+
+  const readStaticTemplateLiteral = (pos: number): { value: string; end: number } | undefined => {
+    if (clean[pos] !== '`') return undefined;
+    let j = pos + 1;
+    while (j < len) {
+      const c = clean[j]!;
+      if (c === '\\' && j + 1 < len) {
+        j += 2;
+        continue;
+      }
+      if (c === '$' && clean[j + 1] === '{') {
+        return undefined;
+      }
+      if (c === '`') {
+        return { value: clean.slice(pos + 1, j), end: j + 1 };
+      }
       j += 1;
     }
     return undefined;
@@ -428,19 +686,56 @@ function scanTsImports(filePath: string, source: string): ExtractedImport[] {
       continue;
     }
 
-    // Template literals (skip content; avoid false import hits inside strings)
+    // Template literals (skip content; track nested `${...}` so backticks never desync)
     if (ch === '`') {
+      const stack: number[] = [0]; // top: 0 = inside template text, >0 = brace depth inside `${...}`
       i += 1;
-      while (i < len) {
-        if (clean[i] === '\\' && i + 1 < len) {
-          i += 2;
-          continue;
-        }
-        if (clean[i] === '`') {
+      while (i < len && stack.length > 0) {
+        const mode = stack[stack.length - 1]!;
+        const tc = clean[i]!;
+        if (mode === 0) {
+          if (tc === '\\' && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (tc === '$' && clean[i + 1] === '{') {
+            stack.push(1);
+            i += 2;
+            continue;
+          }
+          if (tc === '`') {
+            stack.pop();
+            i += 1;
+            continue;
+          }
           i += 1;
-          break;
+        } else {
+          if (tc === "'" || tc === '"') {
+            const lit = readStringLiteral(i);
+            i = lit !== undefined ? lit.end : i + 1;
+            continue;
+          }
+          if (tc === '`') {
+            stack.push(0);
+            i += 1;
+            continue;
+          }
+          if (tc === '{') {
+            stack[stack.length - 1] = mode + 1;
+            i += 1;
+            continue;
+          }
+          if (tc === '}') {
+            if (mode === 1) {
+              stack.pop();
+            } else {
+              stack[stack.length - 1] = mode - 1;
+            }
+            i += 1;
+            continue;
+          }
+          i += 1;
         }
-        i += 1;
       }
       prevChar = '`';
       continue;
@@ -487,10 +782,10 @@ function scanTsImports(filePath: string, source: string): ExtractedImport[] {
         if (word === 'import') {
           const afterWs = skipWhitespace(end);
           const nextCh = clean[afterWs];
-          // Dynamic import: import('...')
+          // Dynamic import: import('...') or import(`...`)
           if (nextCh === '(') {
             const argStart = skipWhitespace(afterWs + 1);
-            const lit = readStringLiteral(argStart);
+            const lit = readStringLiteral(argStart) ?? readStaticTemplateLiteral(argStart);
             if (lit !== undefined) {
               const afterLit = skipWhitespace(lit.end);
               if (clean[afterLit] === ')' || clean[afterLit] === ',') {
@@ -535,7 +830,7 @@ function scanTsImports(filePath: string, source: string): ExtractedImport[] {
           const afterWs = skipWhitespace(end);
           if (clean[afterWs] === '(') {
             const argStart = skipWhitespace(afterWs + 1);
-            const lit = readStringLiteral(argStart);
+            const lit = readStringLiteral(argStart) ?? readStaticTemplateLiteral(argStart);
             if (lit !== undefined) {
               const afterLit = skipWhitespace(lit.end);
               if (clean[afterLit] === ')') {
@@ -594,11 +889,15 @@ function scanJavaOrKotlinImports(
     singleQuoteStrings: true,
   });
   const lineStarts = buildLineStarts(clean);
-  // Matches `import [static] com.example.Foo;` or `import com.example.*` (with optional Kotlin `as Alias`)
-  const importRe = /^\s*import\s+(static\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\.\*)?)(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;?/gmu;
+  // Matches `import [static] com.example.Foo;` or `import com.example.*` (Kotlin supports backticked segments & `as Alias`)
+  const importRe =
+    language === 'kotlin'
+      ? /^\s*import\s+(static\s+)?((?:`[^`\r\n.]+`|[A-Za-z_][A-Za-z0-9_]*)(?:\.(?:`[^`\r\n.]+`|[A-Za-z_][A-Za-z0-9_]*))*(?:\.\*)?)(?:\s+as\s+(?:`[^`\r\n]+`|[A-Za-z_][A-Za-z0-9_]*))?\s*;?/gmu
+      : /^\s*import\s+(static\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*(?:\.\*)?)(?:\s+as\s+[A-Za-z_][A-Za-z0-9_]*)?\s*;?/gmu;
   for (const match of clean.matchAll(importRe)) {
-    const target = match[2];
-    if (target === undefined || match.index === undefined) continue;
+    const rawTarget = match[2];
+    if (rawTarget === undefined || match.index === undefined) continue;
+    const target = language === 'kotlin' ? rawTarget.replace(/`/gu, '') : rawTarget;
     const raw = match[0].trim();
     results.push({
       target,
@@ -687,18 +986,186 @@ function resolvePythonRelative(
   };
 }
 
+function collapsePythonLineContinuations(clean: string): {
+  readonly text: string;
+  readonly lineMap: readonly number[];
+} {
+  let out = '';
+  const lineMap: number[] = [];
+  let line = 1;
+  let i = 0;
+  while (i < clean.length) {
+    if (clean[i] === '\\') {
+      let j = i + 1;
+      while (j < clean.length && (clean[j] === ' ' || clean[j] === '\t')) j += 1;
+      if (clean[j] === '\r' && clean[j + 1] === '\n') {
+        out += ' ';
+        lineMap.push(line);
+        line += 1;
+        i = j + 2;
+        continue;
+      }
+      if (clean[j] === '\n') {
+        out += ' ';
+        lineMap.push(line);
+        line += 1;
+        i = j + 1;
+        continue;
+      }
+    }
+    const ch = clean[i]!;
+    out += ch;
+    lineMap.push(line);
+    if (ch === '\n') line += 1;
+    i += 1;
+  }
+  return { text: out, lineMap };
+}
+
+function scanPythonDynamicImports(source: string): ExtractedImport[] {
+  const results: ExtractedImport[] = [];
+  const len = source.length;
+  let i = 0;
+  let line = 1;
+
+  const skipWhitespace = (pos: number): number => {
+    let j = pos;
+    while (j < len && (source[j] === ' ' || source[j] === '\t' || source[j] === '\r' || source[j] === '\n')) {
+      j += 1;
+    }
+    return j;
+  };
+
+  const readPythonStringArg = (pos: number): { value: string; end: number } | undefined => {
+    let p = pos;
+    while (p < len && /[rRuUbBfF]/u.test(source[p]!)) p += 1;
+    const quote = source[p];
+    if (quote !== '"' && quote !== "'") return undefined;
+    if (source[p + 1] === quote && source[p + 2] === quote) return undefined;
+    let j = p + 1;
+    while (j < len) {
+      if (source[j] === '\\' && j + 1 < len) {
+        j += 2;
+        continue;
+      }
+      if (source[j] === quote) {
+        return { value: source.slice(p + 1, j), end: j + 1 };
+      }
+      if (source[j] === '\n') return undefined;
+      j += 1;
+    }
+    return undefined;
+  };
+
+  while (i < len) {
+    const ch = source[i]!;
+    if (ch === '\n') {
+      line += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < len && source[i] !== '\n') i += 1;
+      continue;
+    }
+    if (
+      ch === '"' ||
+      ch === "'" ||
+      (/[rRuUbBfF]/u.test(ch) &&
+        (source[i + 1] === '"' ||
+          source[i + 1] === "'" ||
+          (/[rRuUbBfF]/u.test(source[i + 1] ?? '') &&
+            (source[i + 2] === '"' || source[i + 2] === "'"))))
+    ) {
+      let quotePos = i;
+      while (quotePos < len && /[rRuUbBfF]/u.test(source[quotePos]!)) quotePos += 1;
+      const quote = source[quotePos]!;
+      const isTriple = source[quotePos + 1] === quote && source[quotePos + 2] === quote;
+      i = quotePos + (isTriple ? 3 : 1);
+      while (i < len) {
+        if (source[i] === '\n') line += 1;
+        if (source[i] === '\\' && i + 1 < len) {
+          if (source[i + 1] === '\n') line += 1;
+          i += 2;
+          continue;
+        }
+        if (isTriple) {
+          if (source[i] === quote && source[i + 1] === quote && source[i + 2] === quote) {
+            i += 3;
+            break;
+          }
+        } else if (source[i] === quote || source[i] === '\n') {
+          if (source[i] === quote) i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (/[A-Za-z_]/u.test(ch)) {
+      const prevChar = i > 0 ? source[i - 1] : '';
+      const start = i;
+      while (i < len && /[A-Za-z0-9_]/u.test(source[i]!)) i += 1;
+      const word = source.slice(start, i);
+      if (prevChar !== '.' && (word === '__import__' || word === 'importlib')) {
+        let callOpen: number | undefined;
+        let callStart = start;
+        if (word === '__import__') {
+          const afterWs = skipWhitespace(i);
+          if (source[afterWs] === '(') callOpen = afterWs;
+        } else if (source[i] === '.' && source.slice(i + 1).startsWith('import_module')) {
+          const afterMethod = i + 1 + 'import_module'.length;
+          if (!/[A-Za-z0-9_]/u.test(source[afterMethod] ?? '')) {
+            const afterWs = skipWhitespace(afterMethod);
+            if (source[afterWs] === '(') {
+              callOpen = afterWs;
+              callStart = start;
+            }
+          }
+        }
+        if (callOpen !== undefined) {
+          const argStart = skipWhitespace(callOpen + 1);
+          const lit = readPythonStringArg(argStart);
+          if (lit !== undefined) {
+            const trimmed = lit.value.trim();
+            if (/^[A-Za-z_][A-Za-z0-9_.]*$/u.test(trimmed)) {
+              const closeIdx = source.indexOf(')', lit.end);
+              const rawEnd = closeIdx >= 0 ? closeIdx + 1 : lit.end;
+              results.push({
+                target: trimmed,
+                raw: source.slice(callStart, rawEnd).replace(/\s+/gu, ' ').trim(),
+                line,
+                language: 'python',
+                normalizedPath: trimmed.replace(/\./gu, '/'),
+                isRelative: false,
+              });
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return results;
+}
+
 function scanPythonImports(filePath: string, source: string): ExtractedImport[] {
   const results: ExtractedImport[] = [];
-  const clean = maskPythonStringsAndComments(source);
-  const lineStarts = buildLineStarts(clean);
+  const rawClean = maskPythonStringsAndComments(source);
+  const { text: clean, lineMap } = collapsePythonLineContinuations(rawClean);
+  const lineOf = (offset: number): number => lineMap[offset] ?? 1;
 
-  // `from <module> import <names>` (including multiline parenthesized imports)
+  // `from <module> import <names>` (including multiline parenthesized & backslash-continued imports)
   const fromRe = /^\s*from\s+(\.*[A-Za-z_][A-Za-z0-9_.]*|\.+)\s+import\s+(\([\s\S]*?\)|[^\n]+)/gmu;
   for (const match of clean.matchAll(fromRe)) {
     const rawMod = match[1];
     const importedBlock = match[2];
     if (rawMod === undefined || importedBlock === undefined || match.index === undefined) continue;
-    const line = findLineNumber(lineStarts, match.index);
+    const line = lineOf(match.index);
     const raw = match[0].replace(/\s+/gu, ' ').trim();
 
     if (rawMod.startsWith('.')) {
@@ -751,7 +1218,7 @@ function scanPythonImports(filePath: string, source: string): ExtractedImport[] 
   for (const match of clean.matchAll(importRe)) {
     const rest = match[1];
     if (rest === undefined || match.index === undefined) continue;
-    const line = findLineNumber(lineStarts, match.index);
+    const line = lineOf(match.index);
     const raw = match[0].trim();
     for (const part of rest.split(',')) {
       const mod = part.trim().split(/\s+as\s+/u)[0]?.trim() ?? '';
@@ -767,6 +1234,9 @@ function scanPythonImports(filePath: string, source: string): ExtractedImport[] 
     }
   }
 
+  // Dynamic imports: importlib.import_module('...') and __import__('...')
+  results.push(...scanPythonDynamicImports(source));
+
   return results;
 }
 
@@ -774,6 +1244,7 @@ function scanSwiftImports(source: string): ExtractedImport[] {
   const results: ExtractedImport[] = [];
   const clean = maskCStyleComments(source, {
     nestedBlockComments: true,
+    extendedStringDelimiters: true,
     maskStrings: true,
     tripleQuotes: true,
     singleQuoteStrings: false,
@@ -995,7 +1466,12 @@ function matchSingleForbiddenPattern(imp: ExtractedImport, rawPattern: string): 
   // TypeScript / JS / Go bare module without slash
   for (const candidate of candidates) {
     if (hasWildcard) {
-      if (matchAnyGlob(candidate, [pat])) return true;
+      if (pat.includes(':')) {
+        const re = compilePackageWildcard(pat);
+        if (re !== undefined && re.test(candidate)) return true;
+      } else if (matchAnyGlob(candidate, [pat])) {
+        return true;
+      }
     } else if (candidate === pat || candidate.startsWith(`${pat}/`)) {
       return true;
     }

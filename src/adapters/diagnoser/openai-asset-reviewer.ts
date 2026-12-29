@@ -79,7 +79,7 @@ const REVIEW_SYSTEM_PROMPT = `你是 Vigil 的规则解读与审查顾问。你�
 - "promote"：高价值，建议直接沉淀（如需要可附 0~2 个更精炼版或 L3 硬门禁升维版）。
 - "narrow_scope"：核心有效但作用域太宽或缺少前置条件，建议说明边界风险并给出收窄建议（proposals 可附 0~2 个修订版）。
 - "redundant"：已被现有规则同义覆盖，必须填写 "coveredBy": { "filePath": "...", "excerpt": "..." }。
-- "low_value"：一次性调试噪音或过度拟合，建议忽略（若用户后续点「精修」仍可重写）。
+- "low_value"：一次性调试噪音或过度拟合，建议忽略（若用户后续点「微调」或「重写」仍可改写）。
 
 ## L3 硬门禁（exportKind = "l3_hook"）格式要求
 当某条 proposal 的 exportKind 为 "l3_hook" 时：
@@ -197,7 +197,7 @@ function formatContextBlock(context: AssetReviewContext): string {
       ? `\n\n## L2 可执行技能专项润色提示
 - 这是一条与当前仓库（${candidate.projectName}）绑定的可执行技能工作流（exportKind = "l2_skill"）。
 - 你必须严格遵守命令不可篡改红线：proposal 的 draftContent 中必须原样保留 \`<!-- vigil-executable-skill slug=... -->\` 注释以及 \`\`\`bash 代码块中的每一条命令行（严禁篡改、增删或改写命令本体），仅允许润色标题、\`触发描述：...\`、\`## 适用场景\`、\`## 失败排查\` 与步骤中文说明。
-- 请优先给出 1 条润色版 \`l2_skill\` proposal，确保触发描述明确写明「仅限当前仓库 ${candidate.projectName}」，方便用户一键预览并点击「启用修订版技能」。`
+- 请优先给出 1 条润色版 \`l2_skill\` proposal，确保触发描述明确写明「仅限当前仓库 ${candidate.projectName}」，方便用户一键预览并点击「启用修订版 Skill」。`
       : '';
 
   return `## 候选规范信息
@@ -228,7 +228,7 @@ ${dismissedText}`;
 function buildReviewUserPrompt(input: AssetAiReviewInput): string {
   const l2Hint =
     input.context.candidate.exportKind === 'l2_skill'
-      ? '\n注意：本候选为 L2 可执行技能，请优先给出 1 条润色版 l2_skill proposal（严禁改动 bash 代码块中的任何命令），方便用户一键预览并点击「启用修订版技能」。'
+      ? '\n注意：本候选为 L2 可执行技能，请优先给出 1 条润色版 l2_skill proposal（严禁改动 bash 代码块中的任何命令），方便用户一键预览并点击「启用修订版 Skill」。'
       : '';
   return `${formatContextBlock(input.context)}
 

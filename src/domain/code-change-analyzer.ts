@@ -192,9 +192,16 @@ export function extractVerificationSummary(
     const lines = output.split(/\r?\n/u).map((l) => l.trim()).filter((l) => l.length > 0);
     const errorPatterns: readonly RegExp[] = [
       /\bTS\d{3,5}\b[:\s]/u,
+      /\berror\[E\d+\]/u,
+      /\bBUILD FAILURE\b/u,
+      /^\[ERROR\]/u,
       /\berror:\s+/iu,
       /\b(?:TypeError|ReferenceError|SyntaxError|AssertionError|RangeError):/u,
+      /\bAssertionError\b/u,
+      /\bTraceback\b/u,
+      /\bFAIL:\s+/u,
       /^FAIL\s+/u,
+      /\bFAILED\b/u,
       /^✗\s+/u,
       /Command exited with code [1-9]\d*/u,
       /^##\s*\[(?:FAIL|TIMEOUT|ERROR)\b/iu,
@@ -227,6 +234,21 @@ export function extractVerificationSummary(
     const total = swiftTestMatch[1] ?? '0';
     const failures = swiftTestMatch[2] ?? '0';
     return failures === '0' ? `Swift 测试 ${total}/${total} 通过` : `Swift 测试 ${failures}/${total} 失败`;
+  }
+
+  // Explicit multi-language failure checks BEFORE claiming "测试 N 项通过"
+  const explicitFailedMatch =
+    /\b([1-9]\d*)\s+(?:failed|failures?)\b/iu.exec(output) ??
+    /\b(?:Errors|Failures):\s*([1-9]\d*)\b/u.exec(output);
+  if (explicitFailedMatch !== null && explicitFailedMatch[1] !== undefined) {
+    return `测试 ${explicitFailedMatch[1]} 项失败`;
+  }
+  if (/\bBUILD FAILURE\b/u.test(output)) {
+    return '构建失败 (BUILD FAILURE)';
+  }
+  const goFailMatch = /^---\s*FAIL:\s*(\S+)/mu.exec(output) ?? /^FAIL:\s*(\S+)/mu.exec(output);
+  if (goFailMatch?.[1] !== undefined) {
+    return clipOneLine(`FAIL: ${goFailMatch[1]}`, 88);
   }
 
   const vitestMatch = /(\d+)\s+passed(?:\s*\((\d+)\))?/iu.exec(output);

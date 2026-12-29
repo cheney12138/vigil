@@ -16,6 +16,25 @@ const VALID_WORKSPACE_ID_RE = /^[0-9a-zA-Z_-]{8,64}$/u;
 const MAX_COMMENT_CHARS = 4000;
 const MAX_COMMENT_ATTACHMENTS = 8;
 const DEFAULT_CLI_TIMEOUT_MS = 10_000;
+const IMAGE_ATTACHMENT_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.heic',
+  '.tiff',
+  '.bmp',
+]);
+
+function areAllImageAttachments(attachments: readonly string[]): boolean {
+  return (
+    attachments.length > 0 &&
+    attachments.every((filePath) =>
+      IMAGE_ATTACHMENT_EXTENSIONS.has(path.extname(filePath).toLowerCase()),
+    )
+  );
+}
 
 export type MulticaCliExecutor = (
   args: readonly string[],
@@ -198,7 +217,12 @@ export class MulticaOrchestratorBridge implements OrchestratorBridgePort {
       };
     }
 
-    const effectiveContent = trimmedContent.length > 0 ? trimmedContent : '（见附图）';
+    const effectiveContent =
+      trimmedContent.length > 0
+        ? trimmedContent
+        : areAllImageAttachments(attachments)
+          ? '（见附图）'
+          : '（见附件）';
     const content = truncateCodepoints(effectiveContent, MAX_COMMENT_CHARS);
     const trimmedCwd = request.cwd?.trim();
     const cwd = trimmedCwd !== undefined && trimmedCwd.length > 0 ? trimmedCwd : undefined;

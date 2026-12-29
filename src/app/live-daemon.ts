@@ -22,6 +22,11 @@ import {
 import { DatabaseSync } from 'node:sqlite';
 
 import {
+  appendApprovalAuditRecordSync,
+  loadRecentApprovalAuditRecordsSync,
+  sanitizeApprovalAuditRecordForDisk,
+} from '../adapters/approval-audit/fs-approval-audit-store.js';
+import {
   extractSubagentKillSignal,
   type SubagentKillSignal,
 } from '../adapters/antigravity/parser.js';
@@ -88,6 +93,7 @@ import type {
   SessionAutoCompactStatus,
   SessionProjection,
   WorkWave,
+  WorkspacePolicyEvaluation,
   WorkspaceSummary,
 } from '../domain/types.js';
 import {
@@ -106,6 +112,7 @@ import {
 import {
   readChecklistLedgerFromGuardStateSync,
   syncChecklistLedgerToGuardStateSync,
+  syncCodeRedlineStopViolationsSync,
   waiveChecklistInGuardStateSync,
 } from './immune-shadow-hook.js';
 import {
@@ -131,6 +138,7 @@ import {
 import {
   detectExecutionSurface,
   isHeadlessOrchestratedWorkdir,
+  resolveWaveSteeringCapabilities,
 } from '../domain/headless-control.js';
 import { buildDeterministicTraceId } from '../domain/immune-trace.js';
 import {
@@ -192,6 +200,7 @@ import {
   normalizeSessionId,
   peekHeadlessSteeringSync,
   persistGuardConfigFieldsSync,
+  readSteeringAutonomyModeSync,
 } from '../adapters/headless-steering/fs-steering-store.js';
 import {
   LlmConfigManager,
@@ -1598,7 +1607,7 @@ export class LiveDaemon {
   private readonly notifiedSettledWaveIds = new Set<string>();
   private readonly notifiedStalledSessionKeys = new Set<string>();
   private idleWorkspaceWindowMs = 2 * 60 * 60 * 1000;
-  private maxWorkspaces = 4;
+  private maxWorkspaces = 0;
   private readonly dismissedCompletedWorkspaces = new Map<string, number>();
   private readonly pinnedWorkspaceIds = new Set<string>();
   private readonly pinnedWorkspaceSessionIds = new Set<string>();
@@ -1616,6 +1625,7 @@ export class LiveDaemon {
   private readonly recordedKillAllByParent = new Map<string, number>();
   private readonly recordedMergedSubagentIds = new Set<string>();
   private readonly recordedPreImmuneTraceIds = new Set<string>();
+  private readonly autoSteeredRedlineKeys = new Set<string>();
   private readonly externalTaskResolvers: readonly ExternalTaskResolverPort[];
   private readonly orchestratorBridges: readonly OrchestratorBridgePort[];
   private readonly pendingSteeringByCwd = new Map<string, PendingHeadlessSteeringSummary>();
@@ -1624,6 +1634,7 @@ export class LiveDaemon {
   private readonly checklistOverlayBySessionId = new Map<string, ChecklistSessionOverlay>();
   private focusFilter: FocusFilterConfig = DEFAULT_FOCUS_FILTER;
   private static readonly MAX_RECORDED_VERDICTS = 256;
+  private static readonly MAX_AUTO_STEERED_REDLINE_KEYS = 512;
   private static readonly MAX_SEEN_PROJECT_DIRS = 256;
   private static readonly WIRE_MAX_TEXT_CHARS = 300;
   private static readonly WIRE_MAX_ALERT_DETAIL_CHARS = 240;
@@ -1633,7 +1644,7 @@ export class LiveDaemon {
   private static readonly MIN_IDLE_RETENTION_MINUTES = 5;
   private static readonly MAX_IDLE_RETENTION_MINUTES = 720;
   private static readonly MIN_MAX_WORKSPACES = 2;
-  private static readonly MAX_MAX_WORKSPACES = 8;
+  private static readonly MAX_MAX_WORKSPACES = 32;
 
   constructor(options: LiveDaemonOptions) {
     this.options = options;
@@ -1759,7 +1770,40 @@ export class LiveDaemon {
       now: () => this.now(),
       log: (message) => this.log(message),
     });
+    const auditStoreOptions =
+      this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir };
     this.interactions = new InteractionBroker({
+      initialAuditRecords: loadRecentApprovalAuditRecordsSync(auditStoreOptions, 100),
+      onAuditRecord: (record) => {
+        appendApprovalAuditRecordSync(record, auditStoreOptions);
+        const sanitized = sanitizeApprovalAuditRecordForDisk(record);
+        const commandPreview =
+          sanitized.command === undefined
+            ? undefined
+            : sanitized.command.length > 400
+              ? `${sanitized.command.slice(0, 399)}…`
+              : sanitized.command;
+        this.trace('approval_decision', {
+          id: sanitized.id,
+          requestId: sanitized.requestId,
+          sessionId: sanitized.sessionId,
+          agentType: sanitized.agentType,
+          projectName: sanitized.projectName,
+          cwd: sanitized.cwd,
+          toolName: sanitized.toolName,
+          headline: sanitized.headline,
+          riskLevel: sanitized.riskLevel,
+          outcome: sanitized.outcome,
+          policyRuleLabel: sanitized.policyRuleLabel,
+          policyRuleSource: sanitized.policyRuleSource,
+          ruleId: sanitized.ruleId,
+          matchedPattern: sanitized.matchedPattern,
+          diffFileCount: sanitized.diffFileCount,
+          hasPrePushWarning: sanitized.hasPrePushWarning,
+          reason: sanitized.reason,
+          commandPreview,
+        });
+      },
       findSession: (request) => this.findSessionForInteraction(request),
       getSessionByKey: (key) => this.records.get(key),
       onSessionUpdated: (record) => this.broadcastUpdate(record),
@@ -1988,6 +2032,9 @@ export class LiveDaemon {
                   },
                   traceDbPath,
                 );
+              }
+              if (best !== undefined) {
+                this.syncPolicyRedlinesForRecord(best, cwd, evaluation);
               }
             },
             now: () => this.now(),
@@ -4008,10 +4055,14 @@ export class LiveDaemon {
       }
     }
     if (config.maxWorkspaces !== undefined && Number.isFinite(config.maxWorkspaces)) {
-      const nextMax = Math.min(
-        LiveDaemon.MAX_MAX_WORKSPACES,
-        Math.max(LiveDaemon.MIN_MAX_WORKSPACES, Math.round(config.maxWorkspaces)),
-      );
+      const rounded = Math.round(config.maxWorkspaces);
+      const nextMax =
+        rounded <= 0
+          ? 0
+          : Math.min(
+              LiveDaemon.MAX_MAX_WORKSPACES,
+              Math.max(LiveDaemon.MIN_MAX_WORKSPACES, rounded),
+            );
       if (nextMax !== this.maxWorkspaces) {
         this.maxWorkspaces = nextMax;
         changed = true;
@@ -4369,9 +4420,10 @@ export class LiveDaemon {
 
   private buildVisibleWorkspaces(limitToCap: boolean): readonly WorkspaceSummary[] {
     const nowMs = this.now();
-    const candidateLimit = limitToCap
+    const effectiveCap = limitToCap && this.maxWorkspaces > 0;
+    const candidateLimit = effectiveCap
       ? this.maxWorkspaces + this.dismissedCompletedWorkspaces.size
-      : MAX_SNAPSHOT_SESSIONS;
+      : 0;
     const { contextBudgetBySessionId, autoCompactStatusBySessionId } =
       this.collectSessionContextPolicyMaps();
     const rawWorkspaces = buildWorkspaceSummaries(this.getSnapshots(), {
@@ -4445,7 +4497,7 @@ export class LiveDaemon {
       this.scheduleRuntimeStateSave();
     }
 
-    const visible = !limitToCap
+    const visible = !effectiveCap
       ? [...protectedList, ...idle]
       : [...protectedList, ...idle.slice(0, Math.max(0, this.maxWorkspaces - protectedList.length))];
     this.updatePinnedWorkspaceSessionIds(visible);
@@ -9619,9 +9671,133 @@ export class LiveDaemon {
     return matches;
   }
 
+  private syncPolicyRedlinesForRecord(
+    best: SessionRecord,
+    cwd: string,
+    evaluation: WorkspacePolicyEvaluation | undefined,
+  ): void {
+    const redViolations =
+      evaluation?.codeViolations.filter((v) => v.severity === 'red') ?? [];
+    const ts = this.now();
+    const targetCwd = best.cwd || cwd;
+    const hasIsolatedHome = nonEmpty(this.options.homeDir) !== undefined;
+    const isTestEnv = process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test';
+
+    // 1. Always sync pendingStopCodeRedlines so Stop/agent_end hooks catch bash/python-written
+    //    redlines under shadow_code_redline_stop === 'soft_block' and clear them once resolved.
+    if (hasIsolatedHome || !isTestEnv) {
+      syncCodeRedlineStopViolationsSync({
+        sessionId: best.sessionId,
+        cwd: targetCwd,
+        violations: redViolations.map((v) => ({
+          ruleId: v.ruleId,
+          summary: v.reason,
+          ...(v.filePath !== undefined && v.filePath.length > 0
+            ? { affectedFiles: [v.filePath] }
+            : {}),
+        })),
+        nowMs: ts,
+        ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+      });
+    }
+
+    // 2. In autopilot mode, auto-enqueue one deduplicated soft_inject steering message for active waves.
+    if (
+      redViolations.length === 0 ||
+      !best.isActive ||
+      best.draining ||
+      evaluation === undefined
+    ) {
+      return;
+    }
+
+    const hasIsolatedSteering =
+      this.options.steeringDir !== undefined || hasIsolatedHome;
+    if (!hasIsolatedSteering && isTestEnv) {
+      return;
+    }
+
+    const autonomyMode = readSteeringAutonomyModeSync({
+      ...(this.options.homeDir === undefined ? {} : { homeDir: this.options.homeDir }),
+      ...(this.options.guardConfigPath === undefined
+        ? {}
+        : { guardConfigPath: this.options.guardConfigPath }),
+    });
+    if (autonomyMode !== 'autopilot') {
+      return;
+    }
+
+    const steeringCaps = resolveWaveSteeringCapabilities(best.agentType);
+    const supportsSteer =
+      steeringCaps.canSoftInject || isHeadlessOrchestratedWorkdir(targetCwd);
+    if (!supportsSteer) {
+      return;
+    }
+
+    const violationSig = redViolations
+      .map((v) => `${v.ruleId}:${v.filePath ?? ''}:${v.line ?? ''}`)
+      .sort()
+      .join('|');
+    const dedupKey = `${best.sessionId}::${evaluation.waveId}::${violationSig}`;
+    if (this.autoSteeredRedlineKeys.has(dedupKey)) {
+      return;
+    }
+    if (this.autoSteeredRedlineKeys.size >= LiveDaemon.MAX_AUTO_STEERED_REDLINE_KEYS) {
+      const oldest = this.autoSteeredRedlineKeys.values().next().value;
+      if (oldest !== undefined) {
+        this.autoSteeredRedlineKeys.delete(oldest);
+      }
+    }
+    this.autoSteeredRedlineKeys.add(dedupKey);
+
+    const summaryItems = redViolations
+      .slice(0, 3)
+      .map((v) => {
+        const loc =
+          v.filePath !== undefined && v.filePath.length > 0
+            ? ` (${v.filePath}${v.line !== undefined ? `:${String(v.line)}` : ''})`
+            : '';
+        const text = (v.fixPrompt.trim().length > 0 ? v.fixPrompt : v.reason).trim();
+        return `${v.ruleId}${loc}: ${text}`;
+      })
+      .join('；');
+    const message = `[Vigil 红线违约自动纠偏] 检测到 ${String(redViolations.length)} 项红色规范违约：${summaryItems}`;
+
+    try {
+      const steeringDir = this.resolveSteeringDir();
+      enqueueHeadlessSteeringSync({
+        cwd: targetCwd,
+        sessionId: best.sessionId,
+        mode: 'soft_inject',
+        message,
+        nowMs: ts,
+        steeringDir,
+      });
+      this.log(
+        `[vigil] autopilot 已自动注入红线纠偏指令（session=${best.sessionId}, wave=${evaluation.waveId}, violations=${String(redViolations.length)}）`,
+      );
+      this.trace('redline_auto_steer', {
+        sessionId: best.sessionId,
+        waveId: evaluation.waveId,
+        cwd: targetCwd,
+        agentType: best.agentType,
+        violationCount: redViolations.length,
+        ruleIds: redViolations.map((v) => v.ruleId),
+      });
+    } catch {
+      /* fail-open */
+    }
+  }
+
   private handlePolicyUpdated(cwdKey: string): void {
     const best = this.findBestRecordForCwd(cwdKey);
     if (best !== undefined) {
+      const evaluation = this.policyTracker?.getPolicyEvaluationMap().get(cwdKey);
+      const hasRedViolation =
+        evaluation?.codeViolations.some((v) => v.severity === 'red') === true;
+      if (!hasRedViolation) {
+        this.syncPolicyRedlinesForRecord(best, best.cwd || cwdKey, evaluation);
+      }
       this.broadcastUpdate(best);
     }
   }

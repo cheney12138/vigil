@@ -629,7 +629,7 @@ export class ProjectRetrospectiveService {
     if (this.synthesizer === undefined) {
       return {
         ok: false,
-        message: '未配置可用外部模型，请先在「AI 工具与模型」中启用模型后再复盘',
+        message: '未配置可用外部模型，请先在「工具与运行 → 外部模型」中启用模型后再复盘',
         snapshot: this.getSnapshot(),
       };
     }
@@ -823,7 +823,7 @@ export class ProjectRetrospectiveService {
     const message =
       adoptOutcome.boundFileCount !== undefined && adoptOutcome.boundFileCount > 0
         ? `已启用并绑定 ${adoptOutcome.boundFileCount} 个关联文件（AI 触达时自动递纸条提醒）：${item.title}`
-        : `已启用并同步至「已启用与审计」：${item.title}`;
+        : `已启用并同步至「规则管理 → 生效中规则」：${item.title}`;
     const snapshot = this.getSnapshot();
     this.emitSnapshot(snapshot, {
       lastActionMessage: message,

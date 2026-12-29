@@ -58,6 +58,8 @@ export interface SkillRuntimePreToolGuardInput {
   readonly policyDbPath?: string;
   /** 延迟到实际向模型投递时再写入 skill_runtime warn 审计（如 AGY PreInvocation 通道）。 */
   readonly deferBypassAudit?: boolean;
+  /** 仅评估不立即写入 mutatedPaths（供统一管线在后续免疫/门禁 deny 检查通过后再落账）。 */
+  readonly deferMutationMark?: boolean;
 }
 
 export interface SkillRuntimePreToolGuardResult {
@@ -983,6 +985,9 @@ export function evaluateSkillRuntimePreToolGuard(
     });
 
     if (isMutationTool) {
+      if (input.deferMutationMark === true) {
+        return ALLOW_RESULT;
+      }
       const relPaths = extractRepoRelativeMutatedPaths(input.toolName, input.toolInput, cleanCwd);
       if (relPaths.length === 0) {
         return ALLOW_RESULT;
@@ -1018,8 +1023,8 @@ export function evaluateSkillRuntimePreToolGuard(
       const missingSummary = primary.missingSteps.slice(0, 3).join('、');
       const reason =
         primary.missingSteps.length > 0
-          ? `提交前缺验收：本轮修改了 ${filesSummary}，尚未跑通：${missingSummary}。可直接补跑，或执行 ${runCommand} 一键完成，也可以在灵动岛本次放行。`
-          : `提交前缺验收：本轮修改了 ${filesSummary}，尚未完成「${primary.skill.title}」验收步骤。可执行 ${runCommand} 后再提交，或在灵动岛本次放行。`;
+          ? `提交前缺验收：本轮修改了 ${filesSummary}，尚未跑通：${missingSummary}。可直接补跑，或执行 ${runCommand} 一键完成，也可以在灵动岛点「允许本次」。`
+          : `提交前缺验收：本轮修改了 ${filesSummary}，尚未完成「${primary.skill.title}」验收步骤。可执行 ${runCommand} 后再提交，或在灵动岛点「允许本次」。`;
 
       recordPolicyHitBestEffort(
         {

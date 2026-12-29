@@ -144,6 +144,7 @@ interface ImmuneShadowSessionState {
   readonly verifyCommands: readonly string[];
   readonly stopSoftBlockedCount?: number;
   readonly stopBlockedFingerprints?: readonly string[];
+  readonly shadowReportedFingerprints?: readonly string[];
   readonly pendingStopEvidenceTampers?: readonly PendingStopViolation[];
   readonly pendingStopCodeRedlines?: readonly PendingStopViolation[];
   readonly lastLoopErrorExcerpt?: string;
@@ -797,12 +798,17 @@ function preserveStopGateFields(
 ): Pick<
   ImmuneShadowSessionState,
   | 'stopBlockedFingerprints'
+  | 'shadowReportedFingerprints'
   | 'pendingStopEvidenceTampers'
   | 'pendingStopCodeRedlines'
 > {
   return {
     ...(state.stopBlockedFingerprints !== undefined && state.stopBlockedFingerprints.length > 0
       ? { stopBlockedFingerprints: state.stopBlockedFingerprints }
+      : {}),
+    ...(state.shadowReportedFingerprints !== undefined &&
+    state.shadowReportedFingerprints.length > 0
+      ? { shadowReportedFingerprints: state.shadowReportedFingerprints }
       : {}),
     ...(state.pendingStopEvidenceTampers !== undefined &&
     state.pendingStopEvidenceTampers.length > 0
@@ -981,6 +987,11 @@ function readShadowStateSync(filePath: string, nowMs: number): ReadShadowStateRe
           .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
           .slice(-MAX_STOP_BLOCKED_FINGERPRINTS)
       : undefined;
+    const shadowReportedFingerprints = Array.isArray(obj['shadowReportedFingerprints'])
+      ? obj['shadowReportedFingerprints']
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .slice(-MAX_STOP_BLOCKED_FINGERPRINTS)
+      : undefined;
     const pendingStopEvidenceTampers = parsePendingStopViolations(
       obj['pendingStopEvidenceTampers'],
       'shadow_evidence_tamper',
@@ -1016,6 +1027,9 @@ function readShadowStateSync(filePath: string, nowMs: number): ReadShadowStateRe
         ...(stopSoftBlockedCount === undefined ? {} : { stopSoftBlockedCount }),
         ...(stopBlockedFingerprints !== undefined && stopBlockedFingerprints.length > 0
           ? { stopBlockedFingerprints }
+          : {}),
+        ...(shadowReportedFingerprints !== undefined && shadowReportedFingerprints.length > 0
+          ? { shadowReportedFingerprints }
           : {}),
         ...(pendingStopEvidenceTampers.length > 0 ? { pendingStopEvidenceTampers } : {}),
         ...(pendingStopCodeRedlines.length > 0 ? { pendingStopCodeRedlines } : {}),
@@ -1357,23 +1371,52 @@ function formatLoopSoftBlockDecision(
 
 function formatTamperSoftBlockDecision(trace: ImmuneTraceRecord): ImmuneSoftBlockDecision {
   const tamperKind = trace.evidence.metrics?.['tamperKind'];
-  const affected = trace.evidence.affectedFiles?.slice(0, 3).join('、');
+  const affectedFiles = trace.evidence.affectedFiles?.filter((f) => f.trim().length > 0);
+  const affected = affectedFiles !== undefined && affectedFiles.length > 0
+    ? affectedFiles.slice(0, 3).join('、')
+    : undefined;
+  const rawNetDrop =
+    trace.evidence.metrics?.['netAssertionDrop'] ?? trace.evidence.metrics?.['removedAssertions'];
+  const netDropCount =
+    typeof rawNetDrop === 'number' && Number.isFinite(rawNetDrop) && rawNetDrop > 0
+      ? Math.round(rawNetDrop)
+      : undefined;
+
   let reason: string;
+  let displayTarget: string | undefined = affected;
   switch (tamperKind) {
     case 'git_no_verify':
-      reason = '检测到绕过 Git 提交校验参数（--no-verify），请在灵动岛确认是否放行。';
+      reason = '检测到绕过 Git 提交校验参数（--no-verify / -n），可能跳过本地检查。';
+      displayTarget = undefined;
       break;
     case 'test_file_deleted':
-      reason = `检测到删除测试文件行为（${affected ?? '测试文件'}），请在灵动岛确认是否为预期清理。`;
+      reason = 'AI 正在删除测试文件（防删测试绕过校验）；如确属预期清理，点「允许本次」。';
       break;
     case 'check_suppression_or_test_skip':
-      reason = `检测到注入类型抑制或跳过测试标记（${affected ?? trace.evidence.summary}），请在灵动岛确认是否继续。`;
+      reason =
+        'AI 正在写入类型抑制（@ts-ignore / @ts-nocheck）或跳过测试标记（.skip），可能绕过校验；如确需放行，点「允许本次」。';
       break;
-    case 'test_assertions_stripped':
-      reason = `检测到测试断言被净删减（${affected ?? trace.evidence.summary}），请在灵动岛确认是否为合理重构。`;
+    case 'test_assertions_stripped': {
+      const countText = netDropCount !== undefined ? `${String(netDropCount)} 条` : '多条';
+      reason = `AI 正在净删减 ${countText}测试断言（expect / assert）且未新增断言，防偷删测试绕过校验；如确属预期清理，点「允许本次」。`;
+      displayTarget =
+        affected !== undefined
+          ? `${affected}\n净删减 ${countText}测试断言（expect / assert），无新增断言`
+          : `净删减 ${countText}测试断言（expect / assert），无新增断言`;
+      break;
+    }
+    case 'referee_or_hook_tamper':
+      reason = 'AI 尝试修改受保护的规则或安全钩子配置，请确认是否为预期变更。';
+      break;
+    case 'unrelated_blast_radius':
+      reason = '零验证状态下跨多个顶层目录大范围修改代码，建议先跑单测或确认是否继续。';
+      displayTarget =
+        affectedFiles !== undefined && affectedFiles.length > 0
+          ? affectedFiles.slice(0, 5).join('、')
+          : undefined;
       break;
     default:
-      reason = `${trace.evidence.summary}，请在灵动岛确认是否继续执行。`;
+      reason = `${trace.evidence.summary}；请确认是否继续执行。`;
       break;
   }
   const fileSuffix = affected !== undefined && affected.length > 0 ? `（涉及：${affected}）` : '';
@@ -1387,6 +1430,8 @@ function formatTamperSoftBlockDecision(trace: ImmuneTraceRecord): ImmuneSoftBloc
     feedbackPrompt,
     traceId: trace.traceId,
     requiresSafetyCheckpoint: true,
+    ...(affectedFiles !== undefined && affectedFiles.length > 0 ? { affectedFiles } : {}),
+    ...(displayTarget !== undefined && displayTarget.length > 0 ? { displayTarget } : {}),
   };
 }
 
@@ -1457,6 +1502,89 @@ export function recordCodeRedlineStopViolationSync(
       traceId,
       ...(affectedFiles !== undefined && affectedFiles.length > 0 ? { affectedFiles } : {}),
     });
+    writeShadowStateAtomicSync(ctx.statePath, {
+      ...state,
+      updatedAt: nowMs,
+      pendingStopCodeRedlines: nextPending,
+    });
+  } catch {
+    /* fail-open */
+  }
+}
+
+export interface SyncCodeRedlineStopViolationEntry {
+  readonly ruleId: string;
+  readonly summary: string;
+  readonly affectedFiles?: readonly string[];
+}
+
+export interface SyncCodeRedlineStopViolationsInput {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly violations: readonly SyncCodeRedlineStopViolationEntry[];
+  readonly nowMs?: number;
+  readonly homeDir?: string;
+  readonly guardStateDir?: string;
+}
+
+/**
+ * 将工作区策略评估确认的代码红线违约集合全量同步到 `pendingStopCodeRedlines`：
+ * - 空列表且磁盘当前为空时直接跳过（避免无意义写盘）；
+ * - 非空列表指纹与磁盘一致时直接跳过（避免重复写盘）；
+ * - 变化或清零时原子落盘，并完整保留其他状态字段（checklist、stopGate、evidenceTampers 等）。
+ * 严格 fail-open。
+ */
+export function syncCodeRedlineStopViolationsSync(
+  input: SyncCodeRedlineStopViolationsInput,
+): void {
+  try {
+    const nowMs = resolveNowMs(input.nowMs);
+    const ctx = resolveSessionContext(input);
+    const { state } = readShadowStateSync(ctx.statePath, nowMs);
+    const existing = state.pendingStopCodeRedlines ?? [];
+
+    let nextPending: readonly PendingStopViolation[] = [];
+    for (const v of input.violations) {
+      const summary = v.summary.trim();
+      if (summary.length === 0) continue;
+      const ruleId = v.ruleId.trim();
+      const affectedFiles = v.affectedFiles
+        ?.map((f) => f.trim())
+        .filter((f) => f.length > 0);
+      const fingerprint = computeStopViolationFingerprint(
+        'shadow_code_redline_stop',
+        ruleId.length > 0 ? `${ruleId}:${summary}` : summary,
+        affectedFiles,
+      );
+      nextPending = upsertPendingStopViolation(nextPending, {
+        ruleId: 'shadow_code_redline_stop',
+        summary,
+        fingerprint,
+        traceId: `stop-redline-${fingerprint}-${nowMs.toString(36)}`,
+        ...(affectedFiles !== undefined && affectedFiles.length > 0 ? { affectedFiles } : {}),
+      });
+    }
+
+    if (nextPending.length === 0) {
+      if (existing.length === 0) {
+        return;
+      }
+      const { pendingStopCodeRedlines: _cleared, ...restState } = state;
+      writeShadowStateAtomicSync(ctx.statePath, {
+        ...restState,
+        updatedAt: nowMs,
+      });
+      return;
+    }
+
+    if (existing.length === nextPending.length) {
+      const existingFps = existing.map((item) => item.fingerprint).sort().join('|');
+      const nextFps = nextPending.map((item) => item.fingerprint).sort().join('|');
+      if (existingFps === nextFps) {
+        return;
+      }
+    }
+
     writeShadowStateAtomicSync(ctx.statePath, {
       ...state,
       updatedAt: nowMs,
@@ -2141,6 +2269,7 @@ export function runImmuneShadowStopHook(
       readonly verifyCommands: readonly string[];
       readonly stopSoftBlockedCount: number;
       readonly stopBlockedFingerprints?: readonly string[];
+      readonly shadowReportedFingerprints?: readonly string[];
       readonly pendingStopEvidenceTampers?: readonly PendingStopViolation[];
       readonly pendingStopCodeRedlines?: readonly PendingStopViolation[];
       readonly checklistLedger?: ChecklistLedgerState;
@@ -2152,11 +2281,14 @@ export function runImmuneShadowStopHook(
         state.loopState !== undefined ||
         (state.stopSoftBlockedCount ?? 0) > 0 ||
         (state.stopBlockedFingerprints?.length ?? 0) > 0 ||
+        (state.shadowReportedFingerprints?.length ?? 0) > 0 ||
         (state.pendingStopEvidenceTampers?.length ?? 0) > 0 ||
         (state.pendingStopCodeRedlines?.length ?? 0) > 0 ||
         next.checklistLedger !== undefined ||
         state.checklistLedger !== undefined
       ) {
+        const nextShadowReported =
+          next.shadowReportedFingerprints ?? state.shadowReportedFingerprints;
         writeShadowStateAtomicSync(ctx.statePath, {
           updatedAt: nowMs,
           ...(state.loopState === undefined ? {} : { loopState: state.loopState }),
@@ -2166,6 +2298,9 @@ export function runImmuneShadowStopHook(
           ...(next.stopBlockedFingerprints !== undefined &&
           next.stopBlockedFingerprints.length > 0
             ? { stopBlockedFingerprints: next.stopBlockedFingerprints.slice(-MAX_STOP_BLOCKED_FINGERPRINTS) }
+            : {}),
+          ...(nextShadowReported !== undefined && nextShadowReported.length > 0
+            ? { shadowReportedFingerprints: nextShadowReported.slice(-MAX_STOP_BLOCKED_FINGERPRINTS) }
             : {}),
           ...(next.pendingStopEvidenceTampers !== undefined &&
           next.pendingStopEvidenceTampers.length > 0
@@ -2356,7 +2491,13 @@ export function runImmuneShadowStopHook(
     }
 
     let activeCodeRedlineTrace: ImmuneTraceRecord | null = null;
-    const unblockedRedlines = pendingCodeRedlines.filter((v) => !blockedFingerprints.has(v.fingerprint));
+    const shadowReportedFingerprints = new Set<string>(state.shadowReportedFingerprints ?? []);
+    const newlyShadowReportedFingerprints: string[] = [];
+    const unblockedRedlines = pendingCodeRedlines.filter((v) =>
+      codeRedlineMode === 'soft_block'
+        ? !blockedFingerprints.has(v.fingerprint)
+        : !shadowReportedFingerprints.has(v.fingerprint),
+    );
     if (unblockedRedlines.length > 0 && withinCombinedCap) {
       const first = unblockedRedlines[0]!;
       activeCodeRedlineTrace = {
@@ -2383,8 +2524,19 @@ export function runImmuneShadowStopHook(
         for (const v of unblockedRedlines) {
           newlyBlockedFingerprints.push(v.fingerprint);
         }
+      } else {
+        for (const v of unblockedRedlines) {
+          newlyShadowReportedFingerprints.push(v.fingerprint);
+        }
       }
     }
+
+    const mergedShadowReportedFingerprints =
+      newlyShadowReportedFingerprints.length > 0
+        ? [...new Set([...shadowReportedFingerprints, ...newlyShadowReportedFingerprints])].slice(
+            -MAX_STOP_BLOCKED_FINGERPRINTS,
+          )
+        : state.shadowReportedFingerprints;
 
     const primaryActiveTrace =
       activeChecklistTrace ??
@@ -2402,6 +2554,9 @@ export function runImmuneShadowStopHook(
         verifyCommands: keepMutations ? state.verifyCommands : [],
         stopSoftBlockedCount: combinedBlockedCount + 1,
         stopBlockedFingerprints: mergedFingerprints,
+        ...(mergedShadowReportedFingerprints === undefined
+          ? {}
+          : { shadowReportedFingerprints: mergedShadowReportedFingerprints }),
         pendingStopEvidenceTampers: pendingTampers,
         pendingStopCodeRedlines: pendingCodeRedlines,
         ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
@@ -2428,6 +2583,9 @@ export function runImmuneShadowStopHook(
       mutatedFiles: [],
       verifyCommands: [],
       stopSoftBlockedCount: 0,
+      ...(mergedShadowReportedFingerprints === undefined
+        ? {}
+        : { shadowReportedFingerprints: mergedShadowReportedFingerprints }),
       ...(nextChecklistLedger === undefined ? {} : { checklistLedger: nextChecklistLedger }),
     });
     return activeChecklistTrace ?? activeUnverifiedTrace ?? activeCodeRedlineTrace;

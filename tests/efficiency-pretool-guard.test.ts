@@ -957,4 +957,17 @@ describe('Pi Beacon — 自包含防浪费护栏与开关隔离', () => {
       await toolCall({ toolName: 'bash', input: { command: 'grep -r secret .' } }, ctx),
     ).toBeUndefined();
   });
+
+  it('detectHasHeavyDirInTarget catches nested monorepo heavy dirs within bounded BFS depth', async () => {
+    const dir = await makeTempDir('vigil-monorepo-');
+    await mkdir(path.join(dir, 'packages', 'app', 'node_modules'), { recursive: true });
+    await mkdir(path.join(dir, 'clean-pkg', 'src'), { recursive: true });
+    await mkdir(path.join(dir, 'a', 'b', 'c', 'd', 'e', 'node_modules'), { recursive: true });
+
+    const { detectHasHeavyDirInTarget } = await import('../src/app/efficiency-pretool-guard.js');
+    expect(detectHasHeavyDirInTarget('packages', dir)).toBe(true);
+    expect(detectHasHeavyDirInTarget('clean-pkg', dir)).toBe(false);
+    // Beyond max depth (3) should not scan unboundedly
+    expect(detectHasHeavyDirInTarget('a', dir)).toBe(false);
+  });
 });

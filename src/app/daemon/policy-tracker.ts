@@ -36,6 +36,7 @@ function fingerprintEvaluation(evaluation: WorkspacePolicyEvaluation): string {
     evaluation.ruleCount,
     evaluation.codeViolations,
     evaluation.contractGaps,
+    evaluation.contractExemptFiles ?? [],
   ]);
 }
 

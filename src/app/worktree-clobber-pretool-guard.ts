@@ -22,8 +22,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 
 import {
   evaluateWorktreeClobberCommand,
-  extractBlindGitAddCommand,
-  extractGitWorktreeRestorePaths,
+  extractAllBlindGitAddCommands,
+  extractAllGitWorktreeRestores,
 } from '../domain/worktree-clobber-guard.js';
 import {
   isRuntimeGuardrailHintsEnabledSync,
@@ -420,9 +420,9 @@ export function evaluateWorktreeClobberPreToolGuard(
     }
 
     // 0ms 零 I/O 预检：99.9% 常规命令直接放行
-    const blindAdd = extractBlindGitAddCommand(command);
-    const restore = extractGitWorktreeRestorePaths(command);
-    if (blindAdd === undefined && restore === undefined) {
+    const allBlindAdds = extractAllBlindGitAddCommands(command);
+    const allRestores = extractAllGitWorktreeRestores(command);
+    if (allBlindAdds.length === 0 && allRestores.length === 0) {
       return ALLOW_RESULT;
     }
 
@@ -430,37 +430,32 @@ export function evaluateWorktreeClobberPreToolGuard(
       typeof input.nowMs === 'number' && Number.isFinite(input.nowMs)
         ? input.nowMs
         : Date.now();
-    const gitCwdArg = restore?.gitCwdArg ?? blindAdd?.gitCwdArg;
-    const targetDir = resolveGitTargetDir(input.cwd, gitCwdArg);
-    const peerLookupCwd =
-      gitCwdArg !== undefined && !isAbsolute(gitCwdArg) && input.cwd !== undefined && input.cwd.trim().length > 0
-        ? resolve(input.cwd.trim())
-        : (targetDir ?? input.cwd);
 
-    const activePeerMutatedFiles = readActivePeerMutatedFilesForCwdSync(
-      peerLookupCwd,
-      input.sessionId,
-      {
-        ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
-        ...(input.guardStateDir === undefined ? {} : { guardStateDir: input.guardStateDir }),
-        ...(input.activePeersPath === undefined ? {} : { activePeersPath: input.activePeersPath }),
-        nowMs,
+    const cacheOpts: ActivePeerCacheOptions = {
+      ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
+      ...(input.guardStateDir === undefined ? {} : { guardStateDir: input.guardStateDir }),
+      ...(input.activePeersPath === undefined ? {} : { activePeersPath: input.activePeersPath }),
+      nowMs,
+    };
+
+    const peerCache = new Map<string, readonly string[]>();
+    const getPeersForCwd = (lookupCwd: string | undefined): readonly string[] => {
+      const key = lookupCwd ?? '';
+      const cached = peerCache.get(key);
+      if (cached !== undefined) return cached;
+      const peers = readActivePeerMutatedFilesForCwdSync(lookupCwd, input.sessionId, cacheOpts);
+      peerCache.set(key, peers);
+      return peers;
+    };
+
+    const recordAndDeny = (
+      evaluation: {
+        readonly reason?: string;
+        readonly targetEncoded?: string;
       },
-    );
-
-    const untrackedFiles =
-      blindAdd !== undefined && activePeerMutatedFiles.length === 0
-        ? listUntrackedFilesFailOpen(targetDir)
-        : [];
-
-    const evaluation = evaluateWorktreeClobberCommand({
-      command,
-      activePeerMutatedFiles,
-      untrackedFiles,
-    });
-
-    if (evaluation.decision === 'deny') {
-      const projectKey = resolveProjectKey(peerLookupCwd ?? input.cwd);
+      projectCwd: string | undefined,
+    ): WorktreeClobberPreToolGuardResult => {
+      const projectKey = resolveProjectKey(projectCwd ?? input.cwd);
       recordPolicyHitBestEffort(
         {
           agent: input.agent,
@@ -482,6 +477,59 @@ export function evaluateWorktreeClobberPreToolGuard(
           ? {}
           : { targetEncoded: evaluation.targetEncoded }),
       };
+    };
+
+    // 逐段校验所有 restore/checkout 阶段，各自绑定自己的 gitCwdArg 与仓库目录
+    for (const restore of allRestores) {
+      const targetDir = resolveGitTargetDir(input.cwd, restore.gitCwdArg);
+      const peerLookupCwd =
+        restore.gitCwdArg !== undefined &&
+        !isAbsolute(restore.gitCwdArg) &&
+        input.cwd !== undefined &&
+        input.cwd.trim().length > 0
+          ? resolve(input.cwd.trim())
+          : (targetDir ?? input.cwd);
+      const activePeerMutatedFiles = getPeersForCwd(peerLookupCwd);
+      if (activePeerMutatedFiles.length === 0) continue;
+
+      const stageCmd =
+        restore.kind === 'checkout'
+          ? `${restore.gitCwdArg !== undefined ? `git -C ${JSON.stringify(restore.gitCwdArg)} ` : 'git '}checkout -- ${restore.paths.map((p) => JSON.stringify(p)).join(' ')}`
+          : `${restore.gitCwdArg !== undefined ? `git -C ${JSON.stringify(restore.gitCwdArg)} ` : 'git '}restore --worktree -- ${restore.paths.map((p) => JSON.stringify(p)).join(' ')}`;
+
+      const evaluation = evaluateWorktreeClobberCommand({
+        command: stageCmd,
+        activePeerMutatedFiles,
+        ...(peerLookupCwd === undefined ? {} : { repoRoot: peerLookupCwd }),
+      });
+      if (evaluation.decision === 'deny') {
+        return recordAndDeny(evaluation, peerLookupCwd);
+      }
+    }
+
+    // 逐段校验所有 blind git add 阶段，各自绑定自己的 gitCwdArg 与未跟踪敏感文件扫描
+    for (const blindAdd of allBlindAdds) {
+      const targetDir = resolveGitTargetDir(input.cwd, blindAdd.gitCwdArg);
+      const peerLookupCwd =
+        blindAdd.gitCwdArg !== undefined &&
+        !isAbsolute(blindAdd.gitCwdArg) &&
+        input.cwd !== undefined &&
+        input.cwd.trim().length > 0
+          ? resolve(input.cwd.trim())
+          : (targetDir ?? input.cwd);
+      const activePeerMutatedFiles = getPeersForCwd(peerLookupCwd);
+      const untrackedFiles =
+        activePeerMutatedFiles.length === 0 ? listUntrackedFilesFailOpen(targetDir) : [];
+
+      const evaluation = evaluateWorktreeClobberCommand({
+        command: blindAdd.stage,
+        activePeerMutatedFiles,
+        untrackedFiles,
+        ...(peerLookupCwd === undefined ? {} : { repoRoot: peerLookupCwd }),
+      });
+      if (evaluation.decision === 'deny') {
+        return recordAndDeny(evaluation, peerLookupCwd);
+      }
     }
 
     return ALLOW_RESULT;

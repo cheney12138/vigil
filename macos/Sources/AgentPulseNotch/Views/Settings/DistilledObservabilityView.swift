@@ -1142,7 +1142,7 @@ struct DistilledObservabilityView: View {
 
             if workbenchMode == .combined {
                 VigilFilterPill(
-                    title: "本机冗余清理",
+                    title: "本机清理",
                     count: hasAblationSnapshot && zombieCount > 0 ? zombieCount : nil,
                     dotColor: hasAblationSnapshot && zombieCount > 0 ? PulsePalette.amber : nil,
                     isSelected: isLocalCleanupSelected
@@ -1787,6 +1787,7 @@ struct DistilledObservabilityView: View {
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
+                            .help(scopesSummary)
                     }
 
                     // 生效范围与落盘隔离条

@@ -8,9 +8,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   POLICY_SCHEMA_VERSION,
   evaluateCodeRules,
+  evaluateCommandGuards,
   evaluateCommentPolicy,
   extractCommentBlocks,
   extractImports,
+  isSafeRegexPattern,
+  matchGlob,
   matchesForbiddenImport,
   parsePolicyJson,
   type AgentPulsePolicy,
@@ -614,6 +617,19 @@ describe('parser / evaluator / fs-policy-loader / fs-policy-writer v2 兼容', (
     const rulesRaw = await readFile(path.join(repoRoot, '.agentpulse', 'rules.json'), 'utf8');
     const policy = parsePolicyJson(rulesRaw);
 
+    expect(policy.parseWarnings ?? []).toEqual([]);
+    expect(policy.commandGuards.map((r) => r.id)).toEqual([
+      'no-pkill-9',
+      'no-adhoc-codesign',
+    ]);
+    expect(evaluateCommandGuards('pkill -9 node', policy)?.rule.id).toBe('no-pkill-9');
+    expect(evaluateCommandGuards('pkill -f -9 node', policy)?.rule.id).toBe('no-pkill-9');
+    expect(evaluateCommandGuards('pkill -TERM node', policy)).toBeUndefined();
+    expect(evaluateCommandGuards('codesign --sign - foo.app', policy)?.rule.id).toBe('no-adhoc-codesign');
+    expect(evaluateCommandGuards('codesign -s - foo.app', policy)?.rule.id).toBe('no-adhoc-codesign');
+    expect(evaluateCommandGuards('codesign --sign=- foo.app', policy)?.rule.id).toBe('no-adhoc-codesign');
+    expect(evaluateCommandGuards('codesign --sign "Vigil Local Dev" foo.app', policy)).toBeUndefined();
+
     expect(policy.codeRules.map((r) => r.id)).toEqual([
       'domain-no-node-io',
       'ports-pure-contract',
@@ -664,5 +680,239 @@ describe('parser / evaluator / fs-policy-loader / fs-policy-writer v2 兼容', (
     expect(
       violations.map((v) => `${v.ruleId} @ ${v.filePath}:${v.line ?? 0} — ${v.reason}`),
     ).toEqual([]);
+  });
+
+  it('parser 记录无效/不安全/内联标志(?s)正则到 parseWarnings，并放行有界无歧义分组', () => {
+    expect(isSafeRegexPattern('\\bpkill\\s+(?:-[A-Za-z]+\\s+){0,8}-9\\b')).toBe(true);
+    expect(isSafeRegexPattern('(?s)catch.*logger\\.warn')).toBe(false);
+    expect(isSafeRegexPattern('(a+)+')).toBe(false);
+    expect(isSafeRegexPattern('(a+){0,8}')).toBe(false);
+
+    const parsed = parsePolicyJson(
+      JSON.stringify({
+        commandGuards: [
+          { id: 'bad-nested', pattern: '(a+)+', action: 'deny', reason: 'nested' },
+        ],
+        codeRules: [
+          { id: 'bad-flag', files: ['**/*.java'], forbidPattern: '(?s)catch.*logger\\.warn', severity: 'red', reason: 'flag' },
+        ],
+      }),
+    );
+    expect(parsed.commandGuards).toEqual([]);
+    expect(parsed.codeRules).toEqual([]);
+    expect(parsed.parseWarnings?.length).toBe(2);
+    expect(parsed.parseWarnings?.map((w) => w.id)).toEqual(['bad-nested', 'bad-flag']);
+  });
+
+  it('node:* 子路径匹配 + 多语言提取器加固（模板字面量 / Swift 扩展字符串 / Kotlin 反引号 / Python 动态导入与续行）', async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const rulesRaw = await readFile(path.join(repoRoot, '.agentpulse', 'rules.json'), 'utf8');
+    const policy = parsePolicyJson(rulesRaw);
+
+    const tsSamples = [
+      "import { readFile } from 'node:fs/promises';",
+      "const m = await import('node:fs/promises');",
+      'const m = await import(`node:fs/promises`);',
+      "const m = require('node:fs/promises');",
+    ];
+    for (const sample of tsSamples) {
+      const domainHits = evaluateCodeRules([{ path: 'src/domain/sample.ts', content: sample }], policy);
+      const portsHits = evaluateCodeRules([{ path: 'src/ports/sample.ts', content: sample }], policy);
+      expect(domainHits.map((h) => h.ruleId)).toContain('domain-no-node-io');
+      expect(portsHits.map((h) => h.ruleId)).toContain('ports-pure-contract');
+    }
+
+    const nestedTpl = [
+      'const s = `outer ${`inner`} still outer // not comment`;',
+      "import { readFile } from 'node:fs/promises';",
+    ].join('\n');
+    expect(extractImports('src/domain/tpl.ts', nestedTpl).map((i) => i.target)).toEqual([
+      'node:fs/promises',
+    ]);
+
+    const swiftExtended = [
+      'let a = #"import UIKit"#',
+      'let b = ##"escaped \\#" still string import AppKit"##',
+      'import Foundation',
+    ].join('\n');
+    expect(extractImports('Sources/Core.swift', swiftExtended).map((i) => i.target)).toEqual([
+      'Foundation',
+    ]);
+
+    const ktBacktick = 'import com.company.infra.`in`.Helper\n';
+    expect(extractImports('src/Svc.kt', ktBacktick).map((i) => i.target)).toEqual([
+      'com.company.infra.in.Helper',
+    ]);
+
+    const pyDynamic = [
+      'from app.infra import \\',
+      '    repo',
+      "m1 = importlib.import_module('sqlite3')",
+      "m2 = __import__('subprocess')",
+      'txt = "importlib.import_module(\'fake\')"',
+    ].join('\n');
+    const pyImports = extractImports('src/worker.py', pyDynamic);
+    expect(pyImports.map((i) => i.target)).toEqual(['app.infra', 'sqlite3', 'subprocess']);
+    expect(pyImports[0]?.line).toBe(1);
+    expect(pyImports[1]?.line).toBe(3);
+    expect(pyImports[2]?.line).toBe(4);
+  });
+
+  it('glob 边界：** 仅在路径边界作 globstar 并支持基础字符类 [a-z]', () => {
+    expect(matchGlob('a/xb', 'a/**b')).toBe(true);
+    expect(matchGlob('a/b', 'a/**b')).toBe(true);
+    expect(matchGlob('a/x/yb', 'a/**b')).toBe(false);
+    expect(matchGlob('src/foo.ts', 'src/[a-z]*.ts')).toBe(true);
+    expect(matchGlob('src/Foo.ts', 'src/[a-z]*.ts')).toBe(false);
+    expect(matchGlob('src/abc.ts', 'src/[!0-9]*.ts')).toBe(true);
+    expect(matchGlob('src/1abc.ts', 'src/[!0-9]*.ts')).toBe(false);
+  });
+
+  it('evaluator：跨行 forbidPattern 不误杀仅修改中间行的存量代码块，支持管道解释器与非捕获组字符串扫描', () => {
+    const policy: AgentPulsePolicy = {
+      version: 1,
+      commandGuards: [
+        { id: 'no-pkill-9', pattern: '\\bpkill\\s+-9\\b', action: 'deny', reason: 'no pkill -9' },
+      ],
+      deliveryContracts: [],
+      codeRules: [
+        {
+          id: 'no-catch-warn',
+          files: ['**/*.java'],
+          forbidPattern: 'catch\\s*\\([^)]{0,80}\\)\\s*\\{[\\s\\S]{0,200}logger\\.warn\\(',
+          severity: 'red',
+          reason: '禁止 catch 中打 warn',
+        },
+        {
+          id: 'no-secret-literal',
+          files: ['**/*.ts'],
+          forbidPattern: '(?:SECRET|PASSWORD)',
+          severity: 'red',
+          reason: '禁止硬编码敏感词',
+        },
+      ],
+    };
+
+    const beforeJava = [
+      'try {',
+      '  work();',
+      '} catch (Exception e) {',
+      '  String x = "old";',
+      '  logger.warn("legacy");',
+      '}',
+    ].join('\n');
+    const middleEditedJava = beforeJava.replace('String x = "old";', 'String x = "renamed";');
+
+    // Case B (no beforeContent): only middle line 4 changed -> must NOT fire
+    expect(
+      evaluateCodeRules(
+        [
+          {
+            path: 'Svc.java',
+            content: middleEditedJava,
+            addedLineNumbers: new Set([4]),
+            restrictForbidToAddedLines: true,
+          },
+        ],
+        policy,
+      ),
+    ).toEqual([]);
+
+    // Case A (with beforeContent): middle line 4 changed, count unchanged, endLine 5 untouched -> must NOT fire
+    expect(
+      evaluateCodeRules(
+        [
+          {
+            path: 'Svc.java',
+            content: middleEditedJava,
+            beforeContent: beforeJava,
+            addedLineNumbers: new Set([4]),
+            restrictForbidToAddedLines: true,
+          },
+        ],
+        policy,
+      ),
+    ).toEqual([]);
+
+    // Tail line 5 added -> MUST fire and report line 5 with snippet containing logger.warn
+    const addedTailHits = evaluateCodeRules(
+      [
+        {
+          path: 'Svc.java',
+          content: middleEditedJava,
+          addedLineNumbers: new Set([5]),
+          restrictForbidToAddedLines: true,
+        },
+      ],
+      policy,
+    );
+    expect(addedTailHits).toHaveLength(1);
+    expect(addedTailHits[0]?.line).toBe(5);
+    expect(addedTailHits[0]?.snippet).toContain('logger.warn');
+
+    // Variable piped to shell/interpreter -> MUST be caught
+    expect(evaluateCommandGuards('CMD="pkill -9 foo"; echo $CMD | sh', policy)?.rule.id).toBe('no-pkill-9');
+    expect(evaluateCommandGuards('CMD="pkill -9 foo"; printf \'%s\' "$CMD" | bash', policy)?.rule.id).toBe('no-pkill-9');
+    expect(evaluateCommandGuards('CMD="pkill -9 foo"; echo $CMD | grep foo', policy)).toBeUndefined();
+
+    // Non-capturing group (?:SECRET|PASSWORD) must NOT blindly mask string literals
+    const tsSecret = [
+      'const doc = `',
+      '# Heading inside template',
+      'const k = "SECRET";',
+      '`;',
+      'export const real = "SECRET";',
+    ].join('\n');
+    const secretHits = evaluateCodeRules([{ path: 'src/cfg.ts', content: tsSecret }], policy);
+    expect(secretHits).toHaveLength(1);
+    expect(secretHits[0]?.ruleId).toBe('no-secret-literal');
+    // Line 2 `# Heading` must NOT be blanked in TS template literals
+    const headingHits = evaluateCodeRules(
+      [
+        { path: 'src/md.ts', content: 'const t = `\n# MARKER_TOKEN\n`;\n' },
+      ],
+      {
+        version: 1,
+        commandGuards: [],
+        deliveryContracts: [],
+        codeRules: [
+          {
+            id: 'no-marker',
+            files: ['**/*.ts'],
+            forbidPattern: 'MARKER_TOKEN',
+            severity: 'red',
+            reason: 'no marker',
+          },
+        ],
+      },
+    );
+    expect(headingHits).toHaveLength(1);
+    expect(headingHits[0]?.line).toBe(2);
+  });
+
+  it('comment-policy：拦截 Go [TODO] 非符号标签与非声明前的无标签 /** fix later */', () => {
+    const goSrc = 'package app\nfunc f() {\n  // [TODO] fix later\n  _ = 1\n}\n';
+    const goViolations = evaluateCommentPolicy(
+      'pkg/app/f.go',
+      goSrc,
+      { mode: 'structured_only', scope: 'whole_file' },
+    );
+    expect(goViolations.map((v) => v.line)).toEqual([3]);
+
+    const javaSrc = 'class Foo {\n  void run() {\n    /** fix later */\n    return;\n  }\n}\n';
+    const javaViolations = evaluateCommentPolicy(
+      'Foo.java',
+      javaSrc,
+      { mode: 'structured_only', scope: 'whole_file' },
+    );
+    expect(javaViolations.map((v) => v.line)).toEqual([3]);
+
+    const tsSrc = 'export function f() {\n  /** fix later */\n  return 1;\n}\n';
+    const tsViolations = evaluateCommentPolicy(
+      'src/f.ts',
+      tsSrc,
+      { mode: 'structured_only', scope: 'whole_file' },
+    );
+    expect(tsViolations.map((v) => v.line)).toEqual([2]);
   });
 });

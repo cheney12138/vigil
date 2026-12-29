@@ -687,7 +687,7 @@ describe('Approval Decision Flow', () => {
     );
   });
 
-  it('6. 审计环形缓存上限 50 条、时间倒序排列且过滤内部噪声 fallback_native', async () => {
+  it('6. 审计环形缓存上限 100 条、时间倒序排列且过滤内部噪声 fallback_native', async () => {
     const { broker, tick } = createBrokerHarness();
 
     // 内部降噪项（no_ui_subscribers / superseded）不应污染审计流
@@ -707,8 +707,8 @@ describe('Approval Decision Flow', () => {
     broker.handleResponse({ requestId: 'req-noise-2', action: 'allow' });
     await pReplacement;
 
-    // 连续写入 55 条真实决策，验证截断到最近 50 条且 ts 倒序
-    for (let i = 1; i <= 55; i += 1) {
+    // 连续写入 105 条真实决策，验证截断到最近 100 条且 ts 倒序
+    for (let i = 1; i <= 105; i += 1) {
       tick(10);
       const reqId = `req-ring-${i}`;
       const p = broker.enqueue(
@@ -719,9 +719,9 @@ describe('Approval Decision Flow', () => {
     }
 
     const snap = broker.getApprovalAuditSnapshot();
-    expect(snap.records).toHaveLength(50);
-    expect(snap.records[0]?.command).toBe('echo item-55');
-    expect(snap.records[49]?.command).toBe('echo item-6');
+    expect(snap.records).toHaveLength(100);
+    expect(snap.records[0]?.command).toBe('echo item-105');
+    expect(snap.records[99]?.command).toBe('echo item-6');
     expect(snap.records.some((r) => r.outcome === 'fallback_native')).toBe(false);
     for (let i = 1; i < snap.records.length; i += 1) {
       expect(snap.records[i - 1]!.ts).toBeGreaterThanOrEqual(snap.records[i]!.ts);

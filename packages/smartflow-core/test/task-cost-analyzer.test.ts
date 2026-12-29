@@ -439,7 +439,7 @@ test("4. rework_trap_tax attributes trial-and-error trap loops above 15k gate an
   assert.ok(finding);
   assert.equal(finding.title, "同一报错反复重试空转");
   assert.equal(finding.actionKind, "distill_asset");
-  assert.ok(finding.habitTip?.includes("拦截慢搜索与重复报错空转"));
+  assert.ok(finding.habitTip?.includes("在「安全与防浪费拦截 → 自动护栏」开启防卡死与慢搜拦截"));
   assert.equal(finding.wastedBurnTokens, 21_600);
   assert.equal(finding.amplifiedCacheTokens, 0);
   assert.equal(/\bburn\b/i.test(finding.summary), false);

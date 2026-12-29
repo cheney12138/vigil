@@ -123,7 +123,7 @@ function playbookTitleOf(playbookId: HarnessPlaybookId): string {
   return HARNESS_PLAYBOOK_CATALOG.find((meta) => meta.id === playbookId)?.title ?? playbookId;
 }
 
-const IDLE_EVIDENCE_SUMMARY = '尚未体检，等待后台分析或点击「立即体检」';
+const IDLE_EVIDENCE_SUMMARY = '尚未分析，等待后台分析或点击刷新';
 
 interface AgentBucketAggregate {
   readonly agent: string;

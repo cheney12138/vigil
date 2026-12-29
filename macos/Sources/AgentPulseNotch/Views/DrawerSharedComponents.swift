@@ -55,16 +55,50 @@ struct CompactAlertStrip: View {
     var actionHelp: String? = nil
     var onAction: (() -> Void)? = nil
 
+    @State private var isExpanded = false
+
     private var tint: Color { isCritical ? PulsePalette.coral : PulsePalette.warn }
 
+    private var canExpand: Bool {
+        reason.count > 42 || reason.contains("\n")
+    }
+
     var body: some View {
-        HStack(alignment: .center, spacing: 5) {
-            Text(reason)
-                .font(NotchTypography.rowSecondary)
-                .lineSpacing(2)
-                .foregroundStyle(PulsePalette.bodyText)
-                .lineLimit(1)
-                .truncationMode(.tail)
+        HStack(alignment: isExpanded ? .top : .center, spacing: 5) {
+            if canExpand {
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(reason)
+                            .font(NotchTypography.rowSecondary)
+                            .lineSpacing(2)
+                            .foregroundStyle(PulsePalette.bodyText)
+                            .lineLimit(isExpanded ? nil : 2)
+                            .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(isExpanded ? "收起 ⌃" : "展开 ⌄")
+                            .font(NotchTypography.microBadge)
+                            .foregroundStyle(tint.opacity(0.85))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .focusEffectDisabled()
+                .help(reason)
+            } else {
+                Text(reason)
+                    .font(NotchTypography.rowSecondary)
+                    .lineSpacing(2)
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(reason)
+            }
 
             Spacer(minLength: 4)
 
@@ -612,6 +646,7 @@ struct SiblingWorktreeOverlapBanner: View {
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(items.count == 1 ? message : "\(message)\n涉及：\(items.map(\.filePath).joined(separator: "\n"))")
 
                 if let onOpenFile, !primary.filePath.isEmpty {
                     Button {
@@ -709,6 +744,7 @@ struct ContractConflictBanner: View {
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(summary)
 
                 if let onCopySyncPrompt, !trimmedPrompt.isEmpty {
                     Button {
@@ -1381,9 +1417,11 @@ struct DeliveryReceiptStrip: View {
                             Text(detail)
                                 .font(NotchTypography.rowSecondary)
                                 .foregroundStyle(PulsePalette.secondaryText)
-                                .lineLimit(1)
+                                .lineLimit(2)
                                 .truncationMode(.tail)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .padding(.leading, 16)
+                                .help(detail)
                         }
                     }
                 }
@@ -2052,6 +2090,8 @@ struct UnifiedAlertPanel: View {
     var onWhitelistCommand: (() -> Void)? = nil
     var isCalmObservationOnly: Bool = false
 
+    @State private var expandedEntryIds: Set<String> = []
+
     private var hasRed: Bool {
         entries.contains(where: \.isRed)
     }
@@ -2288,13 +2328,46 @@ struct UnifiedAlertPanel: View {
                     }
                 }
 
-                Text(item.reason)
-                    .font(NotchTypography.rowSecondary)
-                    .lineSpacing(2)
-                    .foregroundStyle(PulsePalette.bodyText)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
+                let isExpanded = expandedEntryIds.contains(item.id)
+                let canExpand = item.reason.count > 48 || item.reason.contains("\n")
+                if canExpand {
+                    Button {
+                        if isExpanded {
+                            expandedEntryIds.remove(item.id)
+                        } else {
+                            expandedEntryIds.insert(item.id)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.reason)
+                                .font(NotchTypography.rowSecondary)
+                                .lineSpacing(2)
+                                .foregroundStyle(PulsePalette.bodyText)
+                                .lineLimit(isExpanded ? nil : 2)
+                                .truncationMode(.tail)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Text(isExpanded ? "收起 ⌃" : "展开 ⌄")
+                                .font(NotchTypography.microBadge)
+                                .foregroundStyle(itemTint.opacity(0.85))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help(item.reason)
+                } else {
+                    Text(item.reason)
+                        .font(NotchTypography.rowSecondary)
+                        .lineSpacing(2)
+                        .foregroundStyle(PulsePalette.bodyText)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(item.reason)
+                }
             }
         }
     }
@@ -2305,6 +2378,8 @@ struct PolicyViolationsStrip: View {
     let violations: [PolicyViolationItem]
     var showCopyButtons: Bool = true
     var onCopyFix: (String) -> Void
+
+    @State private var expandedViolationKeys: Set<String> = []
 
     private var hasRed: Bool {
         violations.contains(where: \.isRed)
@@ -2321,7 +2396,7 @@ struct PolicyViolationsStrip: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(visible.enumerated()), id: \.offset) { entry in
-                    violationRow(entry.element)
+                    violationRow(entry.element, index: entry.offset)
                 }
 
                 if overflowCount > 0 {
@@ -2346,10 +2421,14 @@ struct PolicyViolationsStrip: View {
         }
     }
 
-    private func violationRow(_ item: PolicyViolationItem) -> some View {
+    private func violationRow(_ item: PolicyViolationItem, index: Int) -> some View {
         let itemTint = item.isRed ? PulsePalette.coral : PulsePalette.warn
         let reasonText = stripRedundantLocationSuffix(item.reason, location: item.locationLabel)
+        let displayReason = reasonText.isEmpty ? item.ruleId : reasonText
         let trimmedFix = item.fixPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rowKey = "\(item.ruleId):\(item.locationLabel ?? ""):\(index)"
+        let isExpanded = expandedViolationKeys.contains(rowKey)
+        let canExpand = displayReason.count > 48 || displayReason.contains("\n")
 
         return HStack(alignment: .top, spacing: 6) {
             VStack(alignment: .leading, spacing: 2) {
@@ -2361,13 +2440,44 @@ struct PolicyViolationsStrip: View {
                         .truncationMode(.middle)
                 }
 
-                Text(reasonText.isEmpty ? item.ruleId : reasonText)
-                    .font(NotchTypography.rowSecondary)
-                    .lineSpacing(2)
-                    .foregroundStyle(item.isRed ? PulsePalette.bodyText : PulsePalette.secondaryText)
-                    .lineLimit(2)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
+                if canExpand {
+                    Button {
+                        if isExpanded {
+                            expandedViolationKeys.remove(rowKey)
+                        } else {
+                            expandedViolationKeys.insert(rowKey)
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(displayReason)
+                                .font(NotchTypography.rowSecondary)
+                                .lineSpacing(2)
+                                .foregroundStyle(item.isRed ? PulsePalette.bodyText : PulsePalette.secondaryText)
+                                .lineLimit(isExpanded ? nil : 2)
+                                .truncationMode(.tail)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Text(isExpanded ? "收起 ⌃" : "展开 ⌄")
+                                .font(NotchTypography.microBadge)
+                                .foregroundStyle(itemTint.opacity(0.85))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help(displayReason)
+                } else {
+                    Text(displayReason)
+                        .font(NotchTypography.rowSecondary)
+                        .lineSpacing(2)
+                        .foregroundStyle(item.isRed ? PulsePalette.bodyText : PulsePalette.secondaryText)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(displayReason)
+                }
             }
 
             Spacer(minLength: 4)
@@ -2554,9 +2664,54 @@ func dedupeKey(_ raw: String) -> String {
     return singleLinePrompt(raw).trimmingCharacters(in: noise)
 }
 
-/// 波次叙事文本清洗：压成一行、去掉英文模板前缀，全空返回 nil。
+/// 波次叙事文本清洗：压成一行、去掉中英文模板废话前缀与 Markdown 列表/标题标记，全空返回 nil。
 func readableWaveText(_ raw: String) -> String? {
-    let normalized = singleLinePrompt(raw)
+    var normalized = singleLinePrompt(raw)
+    guard !normalized.isEmpty else { return nil }
+
+    let boilerplatePrefixes = [
+        "完成。本次运行摘要：", "完成。本次运行摘要:",
+        "完成！本次运行摘要：", "完成！本次运行摘要:",
+        "已完成。本次运行摘要：", "已完成。本次运行摘要:",
+        "本次运行摘要：", "本次运行摘要:",
+        "运行摘要：", "运行摘要:",
+        "执行摘要：", "执行摘要:",
+        "任务摘要：", "任务摘要:",
+    ]
+
+    var didStripBoilerplate = false
+    var didStrip = true
+    while didStrip && !normalized.isEmpty {
+        didStrip = false
+        // 剥离 markdown 标题前缀 `#+ `
+        if normalized.hasPrefix("#") {
+            let trimmedHashes = normalized.drop { $0 == "#" }
+            if let first = trimmedHashes.first, first.isWhitespace {
+                normalized = trimmedHashes.trimmingCharacters(in: .whitespacesAndNewlines)
+                didStrip = true
+                continue
+            }
+        }
+        // 剥离列表前缀 `- ` / `* ` / `• ` / `· `
+        for bullet in ["- ", "* ", "• ", "· "] where normalized.hasPrefix(bullet) {
+            normalized = String(normalized.dropFirst(bullet.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            didStrip = true
+            break
+        }
+        if didStrip { continue }
+        // 单次剥离明确的中文 agent 汇报模板头（不误伤「收件箱：/摘要：」等正常业务主语）
+        if !didStripBoilerplate {
+            for prefix in boilerplatePrefixes where normalized.hasPrefix(prefix) {
+                normalized = String(normalized.dropFirst(prefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                didStripBoilerplate = true
+                didStrip = true
+                break
+            }
+        }
+    }
+
     guard !normalized.isEmpty else { return nil }
     let lowered = normalized.lowercased()
     let templatePrefixes = [
@@ -2643,6 +2798,7 @@ struct SessionSummaryCard: View {
                     .foregroundStyle(PulsePalette.secondaryText)
                     .lineLimit(2)
                     .truncationMode(.tail)
+                    .help(session.projection.currentTurnPrompt)
             }
 
             HStack(spacing: 5) {
@@ -2673,6 +2829,7 @@ struct SessionSummaryCard: View {
                         .foregroundStyle(PulsePalette.bodyText)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
+                        .help(prompt)
                     Spacer(minLength: 0)
                 }
             }
@@ -2713,6 +2870,7 @@ struct SessionSummaryCard: View {
                 .foregroundStyle(PulsePalette.primaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .help(label)
             if let elapsed {
                 Text(elapsed)
                     .font(NotchTypography.microBadgeMono)
@@ -2949,6 +3107,7 @@ struct TurnCard: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .help(text)
         }
     }
 
@@ -3019,6 +3178,7 @@ struct TurnCard: View {
                 .foregroundStyle(PulsePalette.secondaryText)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .help(turn.toolsSummary)
             Spacer(minLength: 0)
         }
     }
@@ -3139,6 +3299,7 @@ struct EpisodeCard: View {
                 .foregroundStyle(PulsePalette.secondaryText)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
+                .help(toolsSummary)
             Spacer(minLength: 0)
         }
     }

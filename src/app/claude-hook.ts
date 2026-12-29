@@ -171,7 +171,11 @@ function normalizeClaudeCodeRuleToolCall(
       tail === 'deletefile' ||
       tail === 'remove_file'
     ) {
-      return { toolName: 'write_file', toolInput: normalizedInput, isMutating: true };
+      const mapped =
+        tail === 'delete_file' || tail === 'deletefile' || tail === 'remove_file'
+          ? 'write_file'
+          : tail;
+      return { toolName: mapped, toolInput: normalizedInput, isMutating: true };
     }
     if (
       !MCP_READ_ONLY_TAIL_RE.test(tail) &&
@@ -186,6 +190,62 @@ function normalizeClaudeCodeRuleToolCall(
     }
   }
   return { toolName, toolInput: normalizedInput, isMutating: false };
+}
+
+const CLAUDE_SHELL_BINARIES: ReadonlySet<string> = new Set([
+  'zsh',
+  'bash',
+  'sh',
+  'dash',
+  'fish',
+  'ksh',
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+]);
+
+function extractClaudeShellCommand(
+  toolInput: Record<string, unknown>,
+): string | undefined {
+  for (const key of [
+    'command',
+    'cmd',
+    'script',
+    'shell_command',
+    'commandLine',
+    'CommandLine',
+    'command_line',
+    'args',
+    'argv',
+  ]) {
+    const raw = toolInput[key];
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) return trimmed;
+      continue;
+    }
+    if (Array.isArray(raw)) {
+      const parts = raw
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0);
+      if (parts.length === 0) continue;
+      const shellBin = basename(parts[0]!).toLowerCase();
+      if (CLAUDE_SHELL_BINARIES.has(shellBin) && parts.length >= 3) {
+        for (let i = 1; i < parts.length - 1; i += 1) {
+          const flag = parts[i]!.toLowerCase();
+          if (flag === '/c' || /^-[a-z]*c[a-z]*$/u.test(flag)) {
+            const inner = parts[i + 1]!.trim();
+            if (inner.length > 0) return inner;
+          }
+        }
+      }
+      return parts.join(' ');
+    }
+  }
+  return undefined;
 }
 
 const CLAUDE_SHELL_TOOLS: ReadonlySet<string> = new Set([
@@ -1058,9 +1118,7 @@ function buildClaudeBeaconEvent(
   const cwd = pickString(root, ['cwd', 'working_directory']);
   const toolName = pickString(root, ['tool_name', 'toolName']);
   const toolCallId = pickString(root, ['tool_use_id', 'toolUseId', 'tool_call_id']);
-  const commandSnippet = clipSnippet(
-    pickString(toolInput, ['command', 'cmd', 'script', 'shell_command']),
-  );
+  const commandSnippet = clipSnippet(extractClaudeShellCommand(toolInput));
   const targetPath = clipSnippet(
     pickString(toolInput, [
       'file_path',
@@ -1283,7 +1341,7 @@ export async function handleClaudeCompatibleHook(
       const isError = hookEventName === 'PostToolUseFailure' || root.is_error === true;
       const errorText = isError ? extractHookErrorText(root) : undefined;
       const outcomeCommand = isClaudeShellTool(toolName)
-        ? pickString(toolInput, ['command', 'cmd', 'script', 'shell_command'])
+        ? extractClaudeShellCommand(toolInput)
         : undefined;
       const postToolCall = normalizeClaudeCodeRuleToolCall(toolName, rawToolInput, toolInput);
       runUnifiedPostToolPipeline(
@@ -1530,6 +1588,7 @@ export async function handleClaudeCompatibleHook(
   //    - soft_inject 与 tool_start 仅在确认不被本地红线/交互拒绝时再消费与发送，避免被 deny 吞掉。
   if (hookEventName === 'PreToolUse') {
     const isHeadlessSession = isHeadlessRuntimeProcess(cwd, deps.env ?? process.env);
+    const resolvedIsHeadless = deps.isHeadless ?? isHeadlessSession;
     const steeringDir =
       deps.steeringDir ??
       (deps.homeDir !== undefined ? join(deps.homeDir, '.agentpulse', 'steering') : undefined);
@@ -1568,7 +1627,7 @@ export async function handleClaudeCompatibleHook(
 
     const codeRuleCall = normalizeClaudeCodeRuleToolCall(toolName, rawToolInput, toolInput);
     const shellCommand = isClaudeShellTool(toolName)
-      ? pickString(toolInput, ['command', 'cmd', 'script', 'shell_command'])
+      ? extractClaudeShellCommand(toolInput)
       : undefined;
 
     const pipelineResult = runUnifiedPreToolPipeline(
@@ -1608,7 +1667,7 @@ export async function handleClaudeCompatibleHook(
         ...(deps.runtimeGuardrailHintsEnabled === undefined
           ? {}
           : { runtimeGuardrailHintsEnabled: deps.runtimeGuardrailHintsEnabled }),
-        isHeadless: deps.isHeadless ?? isHeadlessSession,
+        isHeadless: resolvedIsHeadless,
       },
       {
         fileHintsMode: 'sync',
@@ -1616,7 +1675,7 @@ export async function handleClaudeCompatibleHook(
         codeRuleToolInput: codeRuleCall.toolInput,
         skillToolName: codeRuleCall.toolName,
         skillToolInput: codeRuleCall.toolInput,
-        checkHeadlessGit: isHeadlessSession,
+        checkHeadlessGit: resolvedIsHeadless,
         checkDangerousCommand: true,
         evaluateEfficiency: true,
       },
@@ -1676,6 +1735,7 @@ export async function handleClaudeCompatibleHook(
     let softSteeringContext: string | undefined;
     let commandGateDecision: 'allow' | undefined;
     let commandGateContext: string | undefined;
+    let sawFallbackNative = false;
     const projectKey = pipelineResult.context.projectKey;
 
     for (const item of pipelineResult.pendingConfirmations) {
@@ -1783,6 +1843,18 @@ export async function handleClaudeCompatibleHook(
               ? `用户已在 Vigil 灵动岛选择本次会话永久放行（always_allow）：${item.ruleId}`
               : undefined,
           );
+          if (sawFallbackNative) {
+            return allowContext !== undefined
+              ? {
+                  stdoutJson: {
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse',
+                      additionalContext: allowContext,
+                    },
+                  },
+                }
+              : {};
+          }
           return {
             stdoutJson: {
               hookSpecificOutput: {
@@ -1794,6 +1866,7 @@ export async function handleClaudeCompatibleHook(
           };
         }
 
+        sawFallbackNative = true;
         recordClaudeDecision(deps, {
           agentType: profile.agentType,
           action: 'confirm',
@@ -1837,6 +1910,15 @@ export async function handleClaudeCompatibleHook(
         policyRuleSource: item.kind,
         ...(item.kind === 'command_guard' && item.matchedRule?.originScope !== undefined
           ? { policyRuleOriginScope: item.matchedRule.originScope }
+          : {}),
+        ...('policyRuleSources' in item && item.policyRuleSources !== undefined
+          ? { policyRuleSources: item.policyRuleSources }
+          : {}),
+        ...('matchedCommandSpans' in item && item.matchedCommandSpans !== undefined
+          ? { matchedCommandSpans: item.matchedCommandSpans }
+          : {}),
+        ...('prePushInlineMutation' in item && item.prePushInlineMutation !== undefined
+          ? { prePushInlineMutation: item.prePushInlineMutation }
           : {}),
         agentType: profile.agentType,
         sessionId,
@@ -1935,6 +2017,7 @@ export async function handleClaudeCompatibleHook(
         }
         commandGateDecision = 'allow';
       } else {
+        sawFallbackNative = true;
         recordClaudeDecision(deps, {
           agentType: profile.agentType,
           action: 'confirm',
@@ -2007,7 +2090,7 @@ export async function handleClaudeCompatibleHook(
       ...pipelineResult.additionalContexts,
       runtimeHintContext,
     );
-    if (commandGateDecision === 'allow') {
+    if (commandGateDecision === 'allow' && !sawFallbackNative) {
       return {
         stdoutJson: {
           hookSpecificOutput: {

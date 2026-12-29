@@ -12,6 +12,7 @@ import {
   type CommentPolicyScope,
   type DeliveryContractMode,
   type DeliveryContractRule,
+  type PolicyParseWarning,
   type PolicyRuleSource,
   type PolicySeverity,
 } from './types.js';
@@ -66,6 +67,8 @@ export const MAX_POLICY_REGEX_LENGTH = 512;
 const REGEX_CACHE_MAX_ENTRIES = 512;
 const MAX_REGEX_GROUP_DEPTH = 8;
 const MAX_REGEX_QUANTIFIER_BOUND = 1000;
+const MAX_BOUNDED_DISJOINT_REPEAT = 16;
+const UNSUPPORTED_INLINE_FLAG_RE = /^\?[imsx-]+(?::|\))/u;
 
 const compiledRegexCache = new Map<string, RegExp>();
 
@@ -74,6 +77,7 @@ interface QuantifierParseResult {
   readonly repeating: boolean;
   readonly minZero: boolean;
   readonly nextPos: number;
+  readonly max?: number;
   readonly invalid?: boolean;
 }
 
@@ -129,7 +133,13 @@ function parseQuantifierAt(pattern: string, pos: number): QuantifierParseResult 
       nextPos += 1;
     }
     const repeating = max === undefined ? true : max >= 2;
-    return { matched: true, repeating, minZero: min === 0, nextPos };
+    return {
+      matched: true,
+      repeating,
+      minZero: min === 0,
+      nextPos,
+      ...(max === undefined ? {} : { max }),
+    };
   }
   return { matched: false, repeating: false, minZero: false, nextPos: pos };
 }
@@ -205,10 +215,122 @@ function hasAmbiguousAlternation(alternatives: readonly string[]): boolean {
   return false;
 }
 
+type DisjointCharBucket = 'ws' | 'alpha' | 'digit' | `lit:${string}`;
+
+function classifyDisjointClassBody(body: string): DisjointCharBucket | undefined {
+  if (body.length === 0 || body[0] === '^') return undefined;
+  const buckets = new Set<DisjointCharBucket>();
+  let i = 0;
+  while (i < body.length) {
+    if (body[i] === '\\') {
+      const next = body[i + 1];
+      if (next === undefined) return undefined;
+      if (next === 's') buckets.add('ws');
+      else if (next === 'd') buckets.add('digit');
+      else if ('wDSWpP'.includes(next)) return undefined;
+      else if (/\s/u.test(next)) buckets.add('ws');
+      else if (/[A-Za-z]/u.test(next)) buckets.add('alpha');
+      else if (/[0-9]/u.test(next)) buckets.add('digit');
+      else buckets.add(`lit:${next}`);
+      i += 2;
+      continue;
+    }
+    if (i + 2 < body.length && body[i + 1] === '-') {
+      const start = body.charCodeAt(i);
+      const end = body.charCodeAt(i + 2);
+      if (start > end) return undefined;
+      const isUpper = start >= 65 && end <= 90;
+      const isLower = start >= 97 && end <= 122;
+      const isDigit = start >= 48 && end <= 57;
+      if (isUpper || isLower) buckets.add('alpha');
+      else if (isDigit) buckets.add('digit');
+      else return undefined;
+      i += 3;
+      continue;
+    }
+    const ch = body[i]!;
+    if (/\s/u.test(ch)) buckets.add('ws');
+    else if (/[A-Za-z]/u.test(ch)) buckets.add('alpha');
+    else if (/[0-9]/u.test(ch)) buckets.add('digit');
+    else buckets.add(`lit:${ch}`);
+    i += 1;
+  }
+  return buckets.size === 1 ? [...buckets][0] : undefined;
+}
+
 /**
- * Deterministic structural pre-check rejecting excessively long patterns and
- * catastrophic ReDoS constructs (nested quantifiers, empty-matching loops,
- * overlapping quantified alternations) without invoking `new RegExp`.
+ * Accepts a bounded repetition of a flat group (no nested groups, alternation,
+ * backrefs, or empty match) when every atom maps to a pairwise-disjoint
+ * character bucket — e.g. `(?:-[A-Za-z]+\s+){0,8}`.
+ */
+function isDisjointFlatGroupBody(body: string): boolean {
+  const seenBuckets = new Set<DisjointCharBucket>();
+  let atomCount = 0;
+  let i = 0;
+  while (i < body.length) {
+    const ch = body[i]!;
+    let bucket: DisjointCharBucket | undefined;
+    let atomEnd = i + 1;
+    if (ch === '(' || ch === ')' || ch === '|' || ch === '.') {
+      return false;
+    }
+    if (ch === '\\') {
+      const next = body[i + 1];
+      if (next === undefined) return false;
+      if (next === 's') bucket = 'ws';
+      else if (next === 'd') bucket = 'digit';
+      else if ('wDSWpP'.includes(next) || (next >= '1' && next <= '9') || next === 'b' || next === 'B') {
+        return false;
+      } else if (/\s/u.test(next)) bucket = 'ws';
+      else if (/[A-Za-z]/u.test(next)) bucket = 'alpha';
+      else if (/[0-9]/u.test(next)) bucket = 'digit';
+      else bucket = `lit:${next}`;
+      atomEnd = i + 2;
+    } else if (ch === '[') {
+      let j = i + 1;
+      if (j < body.length && body[j] === '^') return false;
+      if (j < body.length && body[j] === ']') j += 1;
+      let closed = false;
+      while (j < body.length) {
+        if (body[j] === '\\') {
+          j += 2;
+          continue;
+        }
+        if (body[j] === ']') {
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (!closed) return false;
+      bucket = classifyDisjointClassBody(body.slice(i + 1, j));
+      atomEnd = j + 1;
+    } else if (/\s/u.test(ch)) {
+      bucket = 'ws';
+    } else if (/[A-Za-z]/u.test(ch)) {
+      bucket = 'alpha';
+    } else if (/[0-9]/u.test(ch)) {
+      bucket = 'digit';
+    } else {
+      bucket = `lit:${ch}`;
+    }
+    if (bucket === undefined || seenBuckets.has(bucket)) {
+      return false;
+    }
+    const q = parseQuantifierAt(body, atomEnd);
+    if (q.invalid) return false;
+    seenBuckets.add(bucket);
+    atomCount += 1;
+    i = q.matched ? q.nextPos : atomEnd;
+  }
+  return atomCount >= 2;
+}
+
+/**
+ * Deterministic structural pre-check rejecting excessively long patterns,
+ * unsupported inline flags, and catastrophic ReDoS constructs (nested
+ * quantifiers, empty-matching loops, overlapping quantified alternations)
+ * without invoking `new RegExp`.
  */
 export function isSafeRegexPattern(pattern: string): boolean {
   if (typeof pattern !== 'string') return false;
@@ -293,6 +415,9 @@ export function isSafeRegexPattern(pattern: string): boolean {
       }
       let bodyStart = i + 1;
       if (pattern[bodyStart] === '?') {
+        if (UNSUPPORTED_INLINE_FLAG_RE.test(pattern.slice(bodyStart))) {
+          return false;
+        }
         const marker = pattern.slice(bodyStart, bodyStart + 3);
         if (marker === '?<=' || marker === '?<!') {
           bodyStart += 3;
@@ -361,8 +486,18 @@ export function isSafeRegexPattern(pattern: string): boolean {
       }
 
       if (q.matched && q.repeating) {
-        if (frame.hasQuantifier || frame.hasBackref || frame.canMatchEmpty) {
+        if (frame.hasBackref || frame.canMatchEmpty) {
           return false;
+        }
+        if (frame.hasQuantifier) {
+          const isSafeBoundedDisjoint =
+            !frame.hasAlternation &&
+            q.max !== undefined &&
+            q.max <= MAX_BOUNDED_DISJOINT_REPEAT &&
+            isDisjointFlatGroupBody(pattern.slice(frame.altStart, i));
+          if (!isSafeBoundedDisjoint) {
+            return false;
+          }
         }
         if (frame.hasAlternation && hasAmbiguousAlternation(frame.alternatives)) {
           return false;
@@ -455,6 +590,19 @@ export function compilePolicyRegex(pattern: string, flags = 'u'): RegExp | undef
   }
 }
 
+function describeInvalidRegexReason(pattern: string): string {
+  if (/(?<!\\)\(\?[imsx-]+(?::|\))/u.test(pattern)) {
+    return '包含 JS RegExp 不支持的内联标志（如 (?s) / (?i)）';
+  }
+  if (pattern.length > MAX_POLICY_REGEX_LENGTH) {
+    return `正则长度超出上限（${MAX_POLICY_REGEX_LENGTH}）`;
+  }
+  if (!isSafeRegexPattern(pattern)) {
+    return '正则未通过 ReDoS 安全校验（存在嵌套量词、空匹配循环或非法分组）';
+  }
+  return '正则语法无效';
+}
+
 function isValidRegex(pattern: string): boolean {
   return compilePolicyRegex(pattern, 'u') !== undefined;
 }
@@ -467,7 +615,10 @@ function parseSeverity(value: unknown): PolicySeverity {
   return value === 'amber' ? 'amber' : 'red';
 }
 
-function parseCommandGuards(raw: unknown): CommandGuardRule[] {
+function parseCommandGuards(
+  raw: unknown,
+  warnings: PolicyParseWarning[],
+): CommandGuardRule[] {
   if (!Array.isArray(raw)) return [];
   const rules: CommandGuardRule[] = [];
   for (const item of raw) {
@@ -478,9 +629,23 @@ function parseCommandGuards(raw: unknown): CommandGuardRule[] {
     const reason = nonEmptyString(obj['reason']);
     const action = obj['action'] === 'deny' || obj['action'] === 'confirm' ? obj['action'] : undefined;
     if (id === undefined || pattern === undefined || reason === undefined || action === undefined) {
+      warnings.push({
+        section: 'commandGuards',
+        ...(id === undefined ? {} : { id }),
+        ...(pattern === undefined ? {} : { pattern }),
+        reason: '规则缺少必填字段（id / pattern / action / reason）',
+      });
       continue;
     }
-    if (!isValidRegex(pattern)) continue;
+    if (!isValidRegex(pattern)) {
+      warnings.push({
+        section: 'commandGuards',
+        id,
+        pattern,
+        reason: describeInvalidRegexReason(pattern),
+      });
+      continue;
+    }
     const excludeProjects = excludeProjectList(obj['excludeProjects']);
     const enabled = typeof obj['enabled'] === 'boolean' ? obj['enabled'] : undefined;
     const assetId = nonEmptyString(obj['assetId']);
@@ -499,7 +664,11 @@ function parseCommandGuards(raw: unknown): CommandGuardRule[] {
   return rules;
 }
 
-function parseCommentPolicy(value: unknown): CommentPolicyConfig | undefined {
+function parseCommentPolicy(
+  value: unknown,
+  warnings: PolicyParseWarning[],
+  ruleId: string,
+): CommentPolicyConfig | undefined {
   const obj = asRecord(value);
   if (obj === undefined) return undefined;
   const rawMode = obj['mode'];
@@ -510,10 +679,19 @@ function parseCommentPolicy(value: unknown): CommentPolicyConfig | undefined {
   const scope: CommentPolicyScope | undefined =
     rawScope === 'added_lines_only' || rawScope === 'whole_file' ? rawScope : undefined;
   const rawIssueRefPattern = nonEmptyString(obj['issueRefPattern']);
-  const issueRefPattern =
-    rawIssueRefPattern !== undefined && isValidRegex(rawIssueRefPattern)
-      ? rawIssueRefPattern
-      : undefined;
+  let issueRefPattern: string | undefined;
+  if (rawIssueRefPattern !== undefined) {
+    if (isValidRegex(rawIssueRefPattern)) {
+      issueRefPattern = rawIssueRefPattern;
+    } else {
+      warnings.push({
+        section: 'codeRules',
+        id: ruleId,
+        pattern: rawIssueRefPattern,
+        reason: `commentPolicy.issueRefPattern 无效：${describeInvalidRegexReason(rawIssueRefPattern)}`,
+      });
+    }
+  }
   const allowUrls = typeof obj['allowUrls'] === 'boolean' ? obj['allowUrls'] : undefined;
   const allowIssueRefs =
     typeof obj['allowIssueRefs'] === 'boolean' ? obj['allowIssueRefs'] : undefined;
@@ -532,7 +710,10 @@ function parseCommentPolicy(value: unknown): CommentPolicyConfig | undefined {
   };
 }
 
-function parseCodeRules(raw: unknown): CodeRedlineRule[] {
+function parseCodeRules(
+  raw: unknown,
+  warnings: PolicyParseWarning[],
+): CodeRedlineRule[] {
   if (!Array.isArray(raw)) return [];
   const rules: CodeRedlineRule[] = [];
   for (const item of raw) {
@@ -544,15 +725,36 @@ function parseCodeRules(raw: unknown): CodeRedlineRule[] {
     const protectPath = obj['protectPath'] === true;
     const forbidPattern = nonEmptyString(obj['forbidPattern']);
     const forbidImportsFrom = stringList(obj['forbidImportsFrom']);
-    const commentPolicy = parseCommentPolicy(obj['commentPolicy']);
-    if (id === undefined || files.length === 0 || reason === undefined) continue;
-    if (forbidPattern !== undefined && !isValidRegex(forbidPattern)) continue;
+    if (id === undefined || files.length === 0 || reason === undefined) {
+      warnings.push({
+        section: 'codeRules',
+        ...(id === undefined ? {} : { id }),
+        ...(forbidPattern === undefined ? {} : { pattern: forbidPattern }),
+        reason: '规则缺少必填字段（id / files / reason）',
+      });
+      continue;
+    }
+    if (forbidPattern !== undefined && !isValidRegex(forbidPattern)) {
+      warnings.push({
+        section: 'codeRules',
+        id,
+        pattern: forbidPattern,
+        reason: describeInvalidRegexReason(forbidPattern),
+      });
+      continue;
+    }
+    const commentPolicy = parseCommentPolicy(obj['commentPolicy'], warnings, id);
     if (
       !protectPath &&
       forbidPattern === undefined &&
       forbidImportsFrom.length === 0 &&
       commentPolicy === undefined
     ) {
+      warnings.push({
+        section: 'codeRules',
+        id,
+        reason: '规则未配置有效约束（protectPath / forbidPattern / forbidImportsFrom / commentPolicy）',
+      });
       continue;
     }
     const exclude = stringList(obj['exclude']);
@@ -590,7 +792,10 @@ function parseDeliveryContractMode(value: unknown): DeliveryContractMode | undef
     : undefined;
 }
 
-function parseDeliveryContracts(raw: unknown): DeliveryContractRule[] {
+function parseDeliveryContracts(
+  raw: unknown,
+  warnings: PolicyParseWarning[],
+): DeliveryContractRule[] {
   if (!Array.isArray(raw)) return [];
   const rules: DeliveryContractRule[] = [];
   for (const item of raw) {
@@ -600,7 +805,20 @@ function parseDeliveryContracts(raw: unknown): DeliveryContractRule[] {
     const whenModified = stringList(obj['whenModified']);
     const mode = parseDeliveryContractMode(obj['mode']);
     const isExemptMode = mode === 'exempt' || mode === 'syntax_only';
-    const requireVerify = stringList(obj['requireVerify']).filter(isValidRegex);
+    const rawRequireVerify = stringList(obj['requireVerify']);
+    const requireVerify: string[] = [];
+    for (const pat of rawRequireVerify) {
+      if (isValidRegex(pat)) {
+        requireVerify.push(pat);
+      } else {
+        warnings.push({
+          section: 'deliveryContracts',
+          ...(id === undefined ? {} : { id }),
+          pattern: pat,
+          reason: describeInvalidRegexReason(pat),
+        });
+      }
+    }
     const label = nonEmptyString(obj['label']) ?? (isExemptMode ? '项目契约豁免' : undefined);
     const verifyHint = isExemptMode
       ? typeof obj['verifyHint'] === 'string'
@@ -614,6 +832,11 @@ function parseDeliveryContracts(raw: unknown): DeliveryContractRule[] {
       label === undefined ||
       verifyHint === undefined
     ) {
+      warnings.push({
+        section: 'deliveryContracts',
+        ...(id === undefined ? {} : { id }),
+        reason: '交付契约缺少必填字段或无有效 requireVerify 正则',
+      });
       continue;
     }
     const exclude = stringList(obj['exclude']);
@@ -640,7 +863,8 @@ function parseDeliveryContracts(raw: unknown): DeliveryContractRule[] {
 
 /**
  * Tolerantly parses raw JSON text into an `AgentPulsePolicy`.
- * Invalid JSON or malformed individual rules are silently skipped (fail-safe).
+ * Invalid JSON or malformed individual rules are skipped (fail-safe) and
+ * skipped rules are recorded in `parseWarnings` when present.
  */
 export function parsePolicyJson(rawText: string): AgentPulsePolicy {
   try {
@@ -649,11 +873,16 @@ export function parsePolicyJson(rawText: string): AgentPulsePolicy {
     if (root === undefined) {
       return EMPTY_POLICY;
     }
+    const parseWarnings: PolicyParseWarning[] = [];
+    const commandGuards = parseCommandGuards(root['commandGuards'], parseWarnings);
+    const codeRules = parseCodeRules(root['codeRules'], parseWarnings);
+    const deliveryContracts = parseDeliveryContracts(root['deliveryContracts'], parseWarnings);
     return {
       version: POLICY_SCHEMA_VERSION,
-      commandGuards: parseCommandGuards(root['commandGuards']),
-      codeRules: parseCodeRules(root['codeRules']),
-      deliveryContracts: parseDeliveryContracts(root['deliveryContracts']),
+      commandGuards,
+      codeRules,
+      deliveryContracts,
+      ...(parseWarnings.length > 0 ? { parseWarnings } : {}),
     };
   } catch {
     return EMPTY_POLICY;
@@ -697,6 +926,10 @@ export function mergePolicies(
   const g = globalPolicy ?? EMPTY_POLICY;
   const r = repoPolicy ?? EMPTY_POLICY;
   const allowDowngrade = options?.allowDowngrade ?? false;
+  const parseWarnings = [
+    ...(g.parseWarnings ?? []),
+    ...(r.parseWarnings ?? []),
+  ];
   return {
     version: POLICY_SCHEMA_VERSION,
     commandGuards: mergeRulesById(
@@ -714,5 +947,6 @@ export function mergePolicies(
       r.deliveryContracts,
       (existing) => !allowDowngrade && existing.enabled !== false,
     ),
+    ...(parseWarnings.length > 0 ? { parseWarnings } : {}),
   };
 }

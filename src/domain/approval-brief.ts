@@ -18,6 +18,7 @@ import {
   extractShellWrapperCommand,
   hasShellCommandSubstitution,
   parseGitCommandTokens,
+  parseGitPushDetails,
   parseSubcommandSkippingFlags,
   shellCommandBasename,
   splitShellPipeSegments,
@@ -92,6 +93,8 @@ export type ApprovalAuditOutcome =
 export interface ApprovalAuditRecord {
   readonly id: string;
   readonly ts: number;
+  readonly requestId?: string;
+  readonly sessionId?: string;
   readonly agentType: string;
   readonly projectName: string;
   readonly cwd: string;
@@ -100,9 +103,13 @@ export interface ApprovalAuditRecord {
   readonly headline: string;
   readonly riskLevel: ApprovalRiskLevel;
   readonly outcome: ApprovalAuditOutcome;
+  readonly policyRuleLabel?: string;
+  readonly policyRuleSource?: string;
   readonly matchedPattern?: string;
   readonly ruleId?: string;
   readonly reason?: string;
+  readonly diffFileCount?: number;
+  readonly hasPrePushWarning?: boolean;
 }
 
 export interface SessionAlwaysAllowRuleSummary {
@@ -192,11 +199,17 @@ export interface ApprovalAuditSnapshot {
   readonly ts: number;
 }
 
+export interface ApprovalCommandHighlightSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface AnalyzeApprovalInput {
   readonly toolName: string;
   readonly command?: string;
   readonly reason?: string;
   readonly cwd?: string;
+  readonly targetPaths?: readonly string[];
   readonly requestSessionId?: string;
   readonly activePeerMutations?: readonly ActivePeerMutation[];
   readonly hasActiveWaveCheckpoint?: boolean;
@@ -238,6 +251,8 @@ const WRITE_TOOL_NAMES = new Set([
   'write_file',
   'write_to_file',
   'create_file',
+  'apply_edits',
+  'mcp_agy-fast_fast_apply_edits',
   'replace_file_content',
   'multi_replace_file_content',
   'replace_string_in_file',
@@ -246,6 +261,22 @@ const WRITE_TOOL_NAMES = new Set([
   'patch_file',
   'apply_patch',
 ]);
+
+function isWriteToolName(normalizedTool: string): boolean {
+  if (WRITE_TOOL_NAMES.has(normalizedTool)) {
+    return true;
+  }
+  return /^mcp_[a-z0-9_-]*(?:apply_edits|edit_file|write_file|write_to_file|patch_file)$/.test(
+    normalizedTool,
+  );
+}
+
+const PROTECTED_RULE_PATH_RE =
+  /(?:^|[/\s'"=])(?:\.agentpulse\/rules\.json|AGENTS\.md|CLAUDE\.md|\.claude\/settings(?:\.local)?\.json|\.cursor\/rules(?:\/|$)|guard-config\.json)(?:$|[/\s'"])/i;
+
+function isProtectedRulePathText(text: string): boolean {
+  return PROTECTED_RULE_PATH_RE.test(text);
+}
 
 const WEB_READ_TOOL_NAMES = new Set([
   'webfetch',
@@ -2188,23 +2219,36 @@ function evaluateSingleCommand(
       factors.push('纯只读');
       isGitRead = true;
     } else if (subcmd === 'push') {
-      const pushPosArgs = extractNonFlagArgsSkippingValues(subArgs, GIT_PUSH_VALUE_FLAGS);
-      const isDryRun = hasGitPushDryRun(subArgTexts);
-      const isForce = hasGitPushForceFlag(subArgTexts, pushPosArgs);
-      if (isDryRun) {
+      const pushDetails = parseGitPushDetails(subArgs);
+      if (pushDetails.isDryRun) {
         factors.push('纯只读');
         isGitRead = true;
         headlineHint = '模拟推送代码到远端（dry-run）';
-      } else if (isForce) {
+      } else if (pushDetails.isForce) {
         risk = maxRisk(risk, 'high');
         factors.push('强制推送');
         headlineHint = '强制推送代码到远端仓库';
+      } else if (pushDetails.isDelete) {
+        risk = maxRisk(risk, 'high');
+        factors.push('删除远端分支');
+        headlineHint = '删除远端 Git 分支或标签';
+      } else if (pushDetails.isMirror) {
+        risk = maxRisk(risk, 'high');
+        factors.push('镜像推送');
+        headlineHint = '镜像推送覆盖远端仓库';
+      } else if (pushDetails.targetsProtectedBranch) {
+        risk = maxRisk(risk, 'high');
+        factors.push('推送受保护分支');
+        headlineHint = '直接推送到受保护主分支';
       } else {
         risk = maxRisk(risk, 'medium');
         factors.push('Git 变更');
         headlineHint = '推送代码到远端仓库';
       }
-      targets.push(...pushPosArgs.slice(0, 2));
+      const pushTargets: string[] = [];
+      if (pushDetails.remote) pushTargets.push(pushDetails.remote);
+      pushTargets.push(...pushDetails.refspecs);
+      targets.push(...pushTargets.slice(0, 2));
     } else if (subcmd === 'reset' && subArgTexts.includes('--hard')) {
       risk = maxRisk(risk, 'high');
       factors.push('丢弃本地变更');
@@ -3334,6 +3378,9 @@ function buildShellHeadline(parsed: ParsedCommandResult): string {
     if (f.includes('系统提权')) return '以管理员权限执行命令';
     if (f.includes('不可逆删除')) return '递归删除工作区目录';
     if (f.includes('强制推送')) return '强制推送代码到远端仓库';
+    if (f.includes('删除远端分支')) return '删除远端 Git 分支或标签';
+    if (f.includes('镜像推送')) return '镜像推送覆盖远端仓库';
+    if (f.includes('推送受保护分支')) return '直接推送到受保护主分支';
     if (f.includes('丢弃本地变更')) return '不可逆丢弃本地 Git 变更';
     if (f.includes('外发数据')) {
       return (
@@ -4476,7 +4523,7 @@ function detectApprovalFileConflicts(
   }
 
   let rawCandidates: string[];
-  if (WRITE_TOOL_NAMES.has(normalizedTool)) {
+  if (isWriteToolName(normalizedTool)) {
     rawCandidates = extractWriteToolTargetCandidates(input.command, input.reason, briefTargets);
   } else if (SHELL_TOOL_NAMES.has(normalizedTool) || (input.command && input.command.trim().length > 0)) {
     rawCandidates = input.command ? extractShellWriteCandidates(input.command, input.cwd) : [];
@@ -6123,18 +6170,35 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
     };
   }
 
-  if (WRITE_TOOL_NAMES.has(normalizedTool)) {
-    const isSensitive = isSensitivePathText(rawCommand);
-    const writeTargets = extractWriteToolTargetCandidates(rawCommand, input.reason, undefined);
+  if (isWriteToolName(normalizedTool)) {
+    const contextText = [rawCommand, input.reason ?? '', ...(input.targetPaths ?? [])].join(' ');
+    const isSensitive = isSensitivePathText(contextText);
+    const isProtectedRule = !isSensitive && isProtectedRulePathText(contextText);
+    const isTestAssertionStrip = /净删减.*断言|删减.*测试断言|test_assertions_stripped/u.test(
+      contextText,
+    );
+    const isTestFileDelete = /删除测试文件|test_file_deleted/u.test(contextText);
+    const isCheckSuppression =
+      /类型抑制|跳过测试标记|check_suppression_or_test_skip/u.test(contextText);
+    const writeTargets = [
+      ...extractWriteToolTargetCandidates(rawCommand, input.reason, input.targetPaths),
+    ];
+    const isRawInternalMcpName = /^mcp_[a-z0-9_-]+$/iu.test(rawCommand);
+    const displayTargets =
+      rawCommand.length > 0 && !isRawInternalMcpName
+        ? extractNonShellTargets(rawCommand)
+        : (input.targetPaths ?? []).slice(0, 3);
+    const safeRiskHighlight =
+      rawCommand.length > 0 && !isRawInternalMcpName ? [truncateHighlight(rawCommand)] : [];
     const isOutsideWorkspace =
       input.cwd !== undefined &&
       input.cwd.trim().length > 0 &&
       writeTargets.some((target) => isPathOutsideCwd(target, input.cwd));
     const reversibilityInfo =
-      isSensitive || isOutsideWorkspace
+      isSensitive || isProtectedRule || isOutsideWorkspace
         ? finalizeReversibility(
             'local_state_change',
-            '修改工作区外或敏感文件',
+            isProtectedRule ? '修改受保护的规则文件' : '修改工作区外或敏感文件',
             input.hasActiveWaveCheckpoint,
           )
         : finalizeReversibility(
@@ -6147,18 +6211,57 @@ export function analyzeApprovalRequest(input: AnalyzeApprovalInput): ApprovalDec
           riskLevel: 'high',
           headline: '修改敏感配置或系统文件',
           factors: ['敏感路径', '写入文件'],
-          targets: extractNonShellTargets(rawCommand),
-          riskHighlights: rawCommand ? [truncateHighlight(rawCommand)] : [],
+          targets: displayTargets,
+          riskHighlights: safeRiskHighlight,
           ...reversibilityInfo,
         }
-      : {
-          riskLevel: 'medium',
-          headline: '修改工作区文件',
-          factors: ['修改工作区'],
-          targets: extractNonShellTargets(rawCommand),
-          riskHighlights: rawCommand ? [truncateHighlight(rawCommand)] : [],
-          ...reversibilityInfo,
-        };
+      : isProtectedRule
+        ? {
+            riskLevel: 'high',
+            headline: '修改受保护的规则文件',
+            factors: ['受保护规则', '写入文件'],
+            targets: displayTargets,
+            riskHighlights:
+              safeRiskHighlight.length > 0
+                ? safeRiskHighlight
+                : displayTargets.slice(0, 1).map((t) => truncateHighlight(t)),
+            ...reversibilityInfo,
+          }
+        : isTestAssertionStrip
+          ? {
+              riskLevel: 'medium',
+              headline: '删减测试断言',
+              factors: ['测试文件', '删减断言'],
+              targets: displayTargets,
+              riskHighlights: [],
+              ...reversibilityInfo,
+            }
+          : isTestFileDelete
+            ? {
+                riskLevel: 'high',
+                headline: '删除测试文件',
+                factors: ['测试文件', '删除文件'],
+                targets: displayTargets,
+                riskHighlights: [],
+                ...reversibilityInfo,
+              }
+            : isCheckSuppression
+              ? {
+                  riskLevel: 'medium',
+                  headline: '跳过测试或抑制类型检查',
+                  factors: ['弱化校验', '写入文件'],
+                  targets: displayTargets,
+                  riskHighlights: [],
+                  ...reversibilityInfo,
+                }
+              : {
+                  riskLevel: 'medium',
+                  headline: '修改工作区文件',
+                  factors: ['修改工作区'],
+                  targets: displayTargets,
+                  riskHighlights: safeRiskHighlight,
+                  ...reversibilityInfo,
+                };
     return applyApprovalPeerConflicts(baseBrief, input);
   }
 
@@ -6253,4 +6356,399 @@ export function matchesAllowPattern(
 
   const normalizedCommand = (input.command ?? '').trim().replace(/\s+/g, ' ');
   return normalizedCommand.length > 0 && normalizedCommand === normalizedPattern;
+}
+
+// ============================================================================
+// Deterministic Command Highlight Spans (UTF-16 [start, end))
+// ============================================================================
+
+const HIGHLIGHT_EXEC_HEREDOC_BINS: ReadonlySet<string> = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'ash',
+  'mksh',
+  'python',
+  'python3',
+  'node',
+  'ruby',
+  'perl',
+]);
+
+const HIGHLIGHT_PROSE_FLAG_RE =
+  /(^|[\s])(-m|--message|--body|--title|--notes|--comment|--description|--prompt|--summary)(\s+|=)("((?:\\.|[^"\\])*)"|'([^']*)')/gu;
+
+const HIGHLIGHT_DEFAULT_PATTERNS: Readonly<
+  Record<
+    'command_guard' | 'headless_git' | 'git_push_release' | 'dangerous_command' | 'security_guard' | 'immune_guard',
+    readonly RegExp[]
+  >
+> = {
+  command_guard: [
+    /\brm\s+(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\b[^;&|\n]*/giu,
+    /\bgit\s+reset\s+--hard\b[^;&|\n]*/giu,
+    /\bgit\s+clean\s+(?:-[A-Za-z]*f|--force)\b[^;&|\n]*/giu,
+    /\bgit\s+push\b[^;&|\n]*(?:--force(?:-with-lease)?|-f\b|--delete\b|-d\b|--mirror\b|\+[^\s]+|:[^\s]+)/giu,
+    /\b(?:sudo|doas)\b[^;&|\n]*/giu,
+    /\bchmod\s+(?:-[A-Za-z]+\s+)*[0-7]*777\b[^;&|\n]*/giu,
+    /\bkill(?:all)?\s+(?:-[A-Za-z]*9|-SIGKILL|-KILL)\b[^;&|\n]*/giu,
+  ],
+  dangerous_command: [
+    /\brm\s+(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\b[^;&|\n]*/giu,
+    /\bgit\s+reset\s+--hard\b[^;&|\n]*/giu,
+    /\bgit\s+clean\s+(?:-[A-Za-z]*f|--force)\b[^;&|\n]*/giu,
+    /\bgit\s+push\b[^;&|\n]*(?:--force(?:-with-lease)?|-f\b|--delete\b|-d\b|--mirror\b|\+[^\s]+|:[^\s]+)/giu,
+    /\b(?:sudo|doas)\b[^;&|\n]*/giu,
+    /\bchmod\s+(?:-[A-Za-z]+\s+)*[0-7]*777\b[^;&|\n]*/giu,
+    /\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA|INDEX)|TRUNCATE\s+TABLE|DELETE\s+FROM)\b[^;&|\n]*/giu,
+  ],
+  headless_git: [
+    /\bgit\s+(?:push|reset\s+--hard|clean\s+-[A-Za-z]*f|rebase|merge|cherry-pick|branch\s+-D)\b[^;&|\n]*/giu,
+  ],
+  git_push_release: [
+    /\bgit\s+push\b[^;&|\n]*/giu,
+    /\bmcak\s+release\b[^;&|\n]*/giu,
+    /\bnpm\s+publish\b[^;&|\n]*/giu,
+  ],
+  security_guard: [
+    /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+|\/root)\/\.(?:ssh|aws|netrc|kube)\S*/giu,
+    /(?:^|[\s'"=@<])\.ssh\/\S*/giu,
+    /(?:^|[/\s'"@<])\.env(?:\.[A-Za-z0-9_.-]+)?/giu,
+    /\bsecurity\s+(?:find-generic-password|find-internet-password|dump-keychain)\b[^;&|\n]*/giu,
+    /\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY)\b/giu,
+  ],
+  immune_guard: [
+    /\brm\s+(?:-[A-Za-z]*r[A-Za-z]*|--recursive)\b[^;&|\n]*/giu,
+    /\bgit\s+(?:reset\s+--hard|push\b[^;&|\n]*(?:--force|-f\b))\b[^;&|\n]*/giu,
+  ],
+};
+
+function isHighlightCommentStart(input: string, index: number): boolean {
+  if (input[index] !== '#') return false;
+  if (index === 0) return true;
+  const prev = input[index - 1]!;
+  return (
+    prev === ' ' ||
+    prev === '\t' ||
+    prev === '\n' ||
+    prev === '\r' ||
+    prev === ';' ||
+    prev === '&' ||
+    prev === '|' ||
+    prev === '(' ||
+    prev === ')'
+  );
+}
+
+function locateHighlightableSegmentSpans(command: string): ApprovalCommandHighlightSpan[] {
+  const spans: ApprovalCommandHighlightSpan[] = [];
+  const n = command.length;
+  let segStart = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  const pendingHeredocs: Array<{ readonly delimiter: string; readonly stripTabs: boolean; readonly keepBody: boolean }> = [];
+  let lineStart = 0;
+
+  const pushSeg = (end: number): void => {
+    if (end > segStart) {
+      const slice = command.slice(segStart, end);
+      if (slice.trim().length > 0) {
+        spans.push({ start: segStart, end });
+      }
+    }
+    segStart = end;
+  };
+
+  let i = 0;
+  while (i < n) {
+    // Handle heredoc body lines before normal scanning
+    if (pendingHeredocs.length > 0 && i === lineStart) {
+      const lineEndIdx = command.indexOf('\n', i);
+      const eol = lineEndIdx >= 0 ? lineEndIdx : n;
+      const rawLine = command.slice(i, eol);
+      const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      const cur = pendingHeredocs[0]!;
+      const candidate = cur.stripTabs ? lineNoCr.replace(/^\t+/u, '') : lineNoCr;
+      if (candidate === cur.delimiter) {
+        pendingHeredocs.shift();
+        segStart = lineEndIdx >= 0 ? lineEndIdx + 1 : n;
+      } else if (!cur.keepBody) {
+        segStart = lineEndIdx >= 0 ? lineEndIdx + 1 : n;
+      }
+      if (!cur.keepBody || candidate === cur.delimiter) {
+        i = lineEndIdx >= 0 ? lineEndIdx + 1 : n;
+        lineStart = i;
+        continue;
+      }
+    }
+
+    const ch = command[i]!;
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      if (ch === '\n') lineStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\') {
+      if (command[i + 1] === '\n') lineStart = i + 2;
+      i += 2;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === '`') inBacktick = false;
+      if (ch === '\n') lineStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      else if (ch === '`') inBacktick = true;
+      if (ch === '\n') lineStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inBacktick = true;
+      i += 1;
+      continue;
+    }
+    if (isHighlightCommentStart(command, i)) {
+      pushSeg(i);
+      const lineEndIdx = command.indexOf('\n', i);
+      const eol = lineEndIdx >= 0 ? lineEndIdx + 1 : n;
+      segStart = eol;
+      lineStart = eol;
+      i = eol;
+      continue;
+    }
+    // Detect heredoc operator `<<` / `<<-`
+    if (ch === '<' && command[i + 1] === '<' && command[i - 1] !== '<' && command[i + 2] !== '<') {
+      const stripTabs = command[i + 2] === '-';
+      let j = stripTabs ? i + 3 : i + 2;
+      while (j < n && (command[j] === ' ' || command[j] === '\t')) j += 1;
+      let delim = '';
+      let dSingle = false;
+      let dDouble = false;
+      while (j < n) {
+        const dc = command[j]!;
+        if (dSingle) {
+          if (dc === "'") dSingle = false;
+          else delim += dc;
+          j += 1;
+          continue;
+        }
+        if (dDouble) {
+          if (dc === '"') dDouble = false;
+          else delim += dc;
+          j += 1;
+          continue;
+        }
+        if (dc === ' ' || dc === '\t' || dc === '\r' || dc === '\n' || dc === ';' || dc === '&' || dc === '|' || dc === '<' || dc === '>') {
+          break;
+        }
+        if (dc === "'") {
+          dSingle = true;
+          j += 1;
+          continue;
+        }
+        if (dc === '"') {
+          dDouble = true;
+          j += 1;
+          continue;
+        }
+        if (dc === '\\' && j + 1 < n) {
+          delim += command[j + 1]!;
+          j += 2;
+          continue;
+        }
+        delim += dc;
+        j += 1;
+      }
+      if (delim.length > 0) {
+        const headerSeg = command.slice(segStart, i).trim();
+        const headerTokens = tokenizeShellSegment(headerSeg);
+        const headBin = headerTokens.length > 0 ? shellCommandBasename(headerTokens[0]!.text) : '';
+        pendingHeredocs.push({
+          delimiter: delim,
+          stripTabs,
+          keepBody: HIGHLIGHT_EXEC_HEREDOC_BINS.has(headBin),
+        });
+      }
+      i = j;
+      continue;
+    }
+
+    const next = command[i + 1];
+    const prev = i > 0 ? command[i - 1] : '';
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|') || (ch === '|' && next === '&')) {
+      pushSeg(i);
+      segStart = i + 2;
+      i += 2;
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r') {
+      pushSeg(i);
+      segStart = i + 1;
+      if (ch === '\n') lineStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '|' && next !== '|' && prev !== '|' && prev !== '>') {
+      pushSeg(i);
+      segStart = i + 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '&' && next !== '>' && prev !== '>' && prev !== '<' && prev !== '|') {
+      pushSeg(i);
+      segStart = i + 1;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+
+  pushSeg(n);
+  return spans;
+}
+
+function maskProseFlagValuesPreservingLength(segText: string): string {
+  HIGHLIGHT_PROSE_FLAG_RE.lastIndex = 0;
+  return segText.replace(
+    HIGHLIGHT_PROSE_FLAG_RE,
+    (
+      _full,
+      prefix: string,
+      flag: string,
+      sep: string,
+      quoted: string,
+    ): string => {
+      const q = quoted[0]!;
+      const innerLen = Math.max(0, quoted.length - 2);
+      return `${prefix}${flag}${sep}${q}${' '.repeat(innerLen)}${q}`;
+    },
+  );
+}
+
+function mergeHighlightSpans(spans: readonly ApprovalCommandHighlightSpan[]): ApprovalCommandHighlightSpan[] {
+  if (spans.length <= 1) return [...spans];
+  const sorted = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: ApprovalCommandHighlightSpan[] = [sorted[0]!];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const prev = merged[merged.length - 1]!;
+    const cur = sorted[i]!;
+    if (cur.start <= prev.end) {
+      merged[merged.length - 1] = {
+        start: prev.start,
+        end: Math.max(prev.end, cur.end),
+      };
+    } else {
+      merged.push(cur);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Computes exact UTF-16 `[start, end)` highlight spans inside the original `command`
+ * by scanning individual parsed shell segments (never matching across `&&`/`;`/`|`,
+ * comments, data heredocs, or quoted prose flags such as `-m "..."`).
+ */
+export function computeApprovalCommandHighlightSpans(
+  command: string,
+  options?: {
+    readonly rulePattern?: string;
+    readonly kind?:
+      | 'command_guard'
+      | 'headless_git'
+      | 'git_push_release'
+      | 'dangerous_command'
+      | 'security_guard'
+      | 'immune_guard';
+  },
+): ApprovalCommandHighlightSpan[] {
+  if (command.length === 0) {
+    return [];
+  }
+
+  const segmentSpans = locateHighlightableSegmentSpans(command);
+  if (segmentSpans.length === 0) {
+    return [];
+  }
+
+  const rawRulePattern = options?.rulePattern?.trim();
+  const patterns: Array<RegExp | string> = [];
+
+  if (rawRulePattern && rawRulePattern.length > 0) {
+    try {
+      patterns.push(new RegExp(rawRulePattern, 'giu'));
+    } catch {
+      try {
+        patterns.push(new RegExp(rawRulePattern, 'gi'));
+      } catch {
+        patterns.push(rawRulePattern);
+      }
+    }
+  } else {
+    const kind = options?.kind ?? 'command_guard';
+    patterns.push(...HIGHLIGHT_DEFAULT_PATTERNS[kind]);
+  }
+
+  const rawMatches: ApprovalCommandHighlightSpan[] = [];
+
+  for (const seg of segmentSpans) {
+    const origSeg = command.slice(seg.start, seg.end);
+    const maskedSeg = maskProseFlagValuesPreservingLength(origSeg);
+
+    for (const pattern of patterns) {
+      if (typeof pattern === 'string') {
+        const lowerMask = maskedSeg.toLowerCase();
+        const lowerPat = pattern.toLowerCase();
+        let searchFrom = 0;
+        while (searchFrom < lowerMask.length) {
+          const idx = lowerMask.indexOf(lowerPat, searchFrom);
+          if (idx < 0) break;
+          const endIdx = idx + pattern.length;
+          if (maskedSeg.slice(idx, endIdx).trim().length > 0) {
+            rawMatches.push({ start: seg.start + idx, end: seg.start + endIdx });
+          }
+          searchFrom = Math.max(endIdx, idx + 1);
+        }
+      } else {
+        pattern.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = pattern.exec(maskedSeg)) !== null) {
+          if (m[0].length === 0) {
+            pattern.lastIndex += 1;
+            continue;
+          }
+          const matchedText = maskedSeg.slice(m.index, m.index + m[0].length);
+          if (matchedText.trim().length > 0) {
+            const leadTrim = matchedText.length - matchedText.trimStart().length;
+            const trailTrim = matchedText.length - matchedText.trimEnd().length;
+            const start = seg.start + m.index + leadTrim;
+            const end = seg.start + m.index + m[0].length - trailTrim;
+            if (end > start) {
+              rawMatches.push({ start, end });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return mergeHighlightSpans(rawMatches);
 }

@@ -648,10 +648,12 @@ struct WaveTimelineSection: View {
             if let detail = timelineDetail(step) {
                 Text(detail)
                     .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(PulsePalette.metaText)
-                    .lineLimit(1)
+                    .foregroundStyle(step.isFailed ? PulsePalette.coral.opacity(0.84) : PulsePalette.metaText)
+                    .lineLimit(step.isFailed ? 2 : 1)
                     .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: step.isFailed)
                     .padding(.leading, 20)
+                    .help(detail)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3303,19 +3305,23 @@ struct WaveSubtasksSection: View {
 
                 TopologyNodeVisuals.statusGlyph(for: node, markedFalsePositive: isFP)
 
-                Text(readableWaveText(node.label) ?? node.label)
-                    .font(NotchTypography.rowPrimary)
-                    .foregroundStyle(PulsePalette.bodyText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if let reason {
-                    Text("· \(reason)")
-                        .font(NotchTypography.rowSecondaryRegular)
-                        .foregroundStyle(PulsePalette.metaText)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(readableWaveText(node.label) ?? node.label)
+                        .font(NotchTypography.rowPrimary)
+                        .foregroundStyle(PulsePalette.bodyText)
                         .lineLimit(1)
                         .truncationMode(.tail)
+
+                    if let reason {
+                        Text(reason)
+                            .font(NotchTypography.rowSecondaryRegular)
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(reason)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Spacer(minLength: 4)
 
@@ -3339,7 +3345,8 @@ struct WaveSubtasksSection: View {
                 }
                 .fixedSize()
             }
-            .frame(height: 26)
+            .padding(.vertical, reason == nil ? 0 : 2)
+            .frame(minHeight: 26)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3853,9 +3860,11 @@ private struct WaveTopologyNodeRowView: View {
                         Text(reason)
                             .font(NotchTypography.rowSecondaryRegular)
                             .foregroundStyle(node.status == .stalled || node.reconciliation.verdict == .failingClaim ? PulsePalette.coral.opacity(0.92) : PulsePalette.secondaryText)
-                            .lineLimit(1)
+                            .lineLimit(isEvidenceExpanded ? nil : 2)
                             .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .help(reason)
                     } else {
                         Spacer(minLength: 0)
                     }
@@ -4055,8 +4064,9 @@ private struct WaveTopologyNodeRowView: View {
                                         .font(NotchTypography.rowSecondaryRegular)
                                         .lineSpacing(2)
                                         .foregroundStyle(PulsePalette.secondaryText)
-                                        .lineLimit(2)
+                                        .lineLimit(nil)
                                         .fixedSize(horizontal: false, vertical: true)
+                                        .help(summaryText)
                                 }
                             }
                         }
@@ -4068,8 +4078,9 @@ private struct WaveTopologyNodeRowView: View {
                                 .monospacedDigit()
                                 .lineSpacing(2)
                                 .foregroundStyle(PulsePalette.metaText)
-                                .lineLimit(2)
+                                .lineLimit(nil)
                                 .fixedSize(horizontal: false, vertical: true)
+                                .help(metricsLine)
                         }
                     } else if isLoading {
                         Text("正在读取判定依据…")
@@ -4077,12 +4088,14 @@ private struct WaveTopologyNodeRowView: View {
                             .foregroundStyle(PulsePalette.metaText)
                     } else {
                         let fallbackSummary = node.reconciliation.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                        Text(fallbackSummary.isEmpty ? "暂无更多证据详情" : fallbackSummary)
+                        let fallbackText = fallbackSummary.isEmpty ? "暂无更多证据详情" : fallbackSummary
+                        Text(fallbackText)
                             .font(NotchTypography.rowSecondaryRegular)
                             .lineSpacing(2)
                             .foregroundStyle(PulsePalette.secondaryText)
-                            .lineLimit(2)
+                            .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
+                            .help(fallbackText)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

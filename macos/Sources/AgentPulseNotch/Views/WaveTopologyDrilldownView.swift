@@ -1053,6 +1053,30 @@ enum TopologyNodeVisuals {
         return "耗时占比 \(pct)%"
     }
 
+    /// 将占比精炼并入 Inspector 顶栏右侧指标串（如 `2m 56s · 1.5M` → `2m 56s · 占 33% · 1.5M`），消除孤立的「耗时占比」单行。
+    static func compactInspectorMetricBadge(
+        baseMetric: String,
+        shareDetail: String?
+    ) -> String {
+        guard let shareDetail,
+              let range = shareDetail.range(of: #"\d+%"#, options: .regularExpression) else {
+            return baseMetric
+        }
+        let shareToken = "占 \(shareDetail[range])"
+        let trimmedBase = baseMetric.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBase.isEmpty else { return shareToken }
+        let parts = trimmedBase
+            .components(separatedBy: " · ")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if parts.count >= 2 {
+            var merged = [parts[0], shareToken]
+            merged.append(contentsOf: parts.dropFirst())
+            return merged.joined(separator: " · ")
+        }
+        return "\(trimmedBase) · \(shareToken)"
+    }
+
     private static func pill(_ text: String, tint: Color, background: Color) -> some View {
         Text(text)
             .font(NotchTypography.microBadgeBold)
@@ -1548,7 +1572,7 @@ private struct TopologySubStepRailRow<Content: View>: View {
 
     var body: some View {
         content()
-            .frame(height: rowHeight)
+            .frame(minHeight: rowHeight, alignment: .top)
             .padding(.top, topPadding)
             .padding(.leading, contentIndent)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1660,6 +1684,7 @@ struct WaveTopologyDrilldownView: View {
     @State private var showAllCompletedInTree = false
     @State private var dagContainerWidth: CGFloat = 468
     @State private var expandedEvidenceNodeIds: Set<String> = []
+    @State private var expandedFilesNodeIds: Set<String> = []
     @State private var localFalsePositiveNodeIds: Set<String> = []
     @State private var copiedNodeId: String? = nil
     @State private var copyResetTask: Task<Void, Never>? = nil
@@ -2446,22 +2471,25 @@ struct WaveTopologyDrilldownView: View {
             }
 
             if let conclusion {
-                HStack(alignment: .center, spacing: 5) {
+                HStack(alignment: isExpanded ? .top : .center, spacing: 5) {
                     Image(systemName: conclusion.iconName)
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(conclusion.color)
                         .frame(width: 11, height: 11)
+                        .padding(.top, isExpanded ? 2 : 0)
 
                     Text(conclusion.text)
                         .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(conclusion.color)
-                        .lineLimit(1)
+                        .lineLimit(isExpanded ? 4 : 1)
                         .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: isExpanded)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.leading, TopologyTreeRailGeometry.subStepContentIndent)
                 .padding(.top, 1)
                 .padding(.bottom, 1)
+                .help(conclusion.text)
             }
 
             if showsSubSteps {
@@ -2501,18 +2529,21 @@ struct WaveTopologyDrilldownView: View {
                             isLast: stepIdx == subSteps.count - 1 && !continuesToDirectChild,
                             mode: railMode
                         ) {
-                            HStack(alignment: .center, spacing: 6) {
+                            HStack(alignment: isExpanded ? .top : .center, spacing: 6) {
                                 Image(systemName: step.iconName)
                                     .font(.system(size: 10.5, weight: isActiveTarget ? .medium : .regular))
                                     .foregroundStyle(iconColor)
                                     .frame(width: 13, height: 13)
+                                    .padding(.top, isExpanded ? 2 : 0)
 
                                 Text(step.text)
                                     .font(.system(size: 11.5, weight: isActiveTarget && step.tone == .active ? .medium : .regular))
                                     .foregroundStyle(stepColor)
-                                    .lineLimit(1)
+                                    .lineLimit(isExpanded ? 4 : 1)
                                     .truncationMode(.tail)
+                                    .fixedSize(horizontal: false, vertical: isExpanded)
                                     .frame(maxWidth: .infinity, alignment: .leading)
+                                    .help(step.text)
                             }
                         }
                     }
@@ -3375,18 +3406,28 @@ struct WaveTopologyDrilldownView: View {
         let hasRemediation = !isFinished && !isMarkedFP && WaveSubtasksSection.shouldShowRemediationAction(for: node)
         let prompt = node.remediationPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let reason = TopologyNodeVisuals.primaryReasonText(for: node) ?? "运行正常"
-        let filesSummary = formatFilesLine(node)
+        let allFiles = formatUniqueFileNames(node)
+        let filesExpanded = expandedFilesNodeIds.contains(node.id)
         let shareDetail = TopologyNodeVisuals.siblingDurationShareDetail(
             for: node,
             in: topology.nodes,
             waveIsRunning: waveIsRunning
         )
         let isEvidenceOpen = expandedEvidenceNodeIds.contains(node.id)
-        let metricBadge = isFinished
+        let rawMetricBadge = isFinished
             ? WaveSubtasksSection.formatAttributionBadge(node.attribution, depth: node.depth, isFinished: true)
             : TopologyNodeVisuals.formatInspectorMetrics(node.attribution, depth: node.depth)
+        let metricBadge = TopologyNodeVisuals.compactInspectorMetricBadge(
+            baseMetric: rawMetricBadge,
+            shareDetail: shareDetail
+        )
+        let hasFooterActions = traceId != nil || (hasRemediation && !prompt.isEmpty)
+        let showsFooterRow = !allFiles.isEmpty || hasFooterActions
+        let isAttentionState = TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isMarkedFP)
+            || TopologyNodeVisuals.isWarning(node, markedFalsePositive: isMarkedFP, waveIsRunning: waveIsRunning)
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 7) {
+            // 1. 顶栏：节点名 + 状态胶囊 | 合并后的紧凑指标（含耗时占比）
             HStack(alignment: .center, spacing: 6) {
                 Circle()
                     .fill(accent)
@@ -3402,44 +3443,76 @@ struct WaveTopologyDrilldownView: View {
 
                 Spacer(minLength: 6)
 
-                Text(metricBadge)
-                    .font(NotchTypography.microBadgeMono)
-                    .monospacedDigit()
-                    .foregroundStyle(PulsePalette.metaText)
-                    .lineLimit(1)
-                    .fixedSize()
+                if !metricBadge.isEmpty {
+                    Text(metricBadge)
+                        .font(NotchTypography.microBadgeMono)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.metaText)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .help(shareDetail ?? rawMetricBadge)
+                }
             }
 
+            // 2. 主结论 / 诊断说明
             Text(reason)
                 .font(NotchTypography.rowSecondaryRegular)
-                .foregroundStyle(PulsePalette.secondaryText)
-                .lineLimit(2)
+                .foregroundStyle(isAttentionState ? PulsePalette.bodyText.opacity(0.88) : PulsePalette.secondaryText)
+                .lineLimit(4)
                 .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
+                .help(reason)
 
-            if let shareDetail {
-                Text(shareDetail)
-                    .font(NotchTypography.rowSecondaryRegular)
-                    .monospacedDigit()
-                    .foregroundStyle(PulsePalette.metaText)
-                    .lineLimit(1)
-            }
+            // 3. 底栏：左改动文件胶囊 + 右侧操作按钮同行对齐（彻底消灭左下角大块留白与拦腰截碎的 3 文件平铺）
+            if showsFooterRow {
+                HStack(alignment: .center, spacing: 8) {
+                    if allFiles.count == 1, let onlyFile = allFiles.first {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 9, weight: .medium))
+                            Text(onlyFile)
+                                .font(NotchTypography.microBadgeMono)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .foregroundStyle(PulsePalette.metaText)
+                        .help(onlyFile)
+                    } else if allFiles.count >= 2 {
+                        Button {
+                            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                                if filesExpanded {
+                                    expandedFilesNodeIds.remove(node.id)
+                                } else {
+                                    expandedFilesNodeIds.insert(node.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.text")
+                                    .font(.system(size: 9, weight: .medium))
+                                Text("改动 \(allFiles.count) 个文件")
+                                    .font(NotchTypography.microBadgeMedium)
+                                    .monospacedDigit()
+                                Image(systemName: filesExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 8, weight: .semibold))
+                            }
+                            .foregroundStyle(filesExpanded ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white.opacity(filesExpanded ? 0.10 : 0.05))
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help(allFiles.joined(separator: "\n"))
+                    }
 
-            if let filesSummary {
-                Text("改动：\(filesSummary)")
-                    .font(NotchTypography.microBadgeMono)
-                    .foregroundStyle(PulsePalette.metaText)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-
-            if isEvidenceOpen, let traceId {
-                traceEvidenceBlock(node: node, traceId: traceId, isMarkedFP: isMarkedFP)
-            }
-
-            if traceId != nil || (hasRemediation && !prompt.isEmpty) {
-                HStack(spacing: 6) {
-                    Spacer(minLength: 0)
+                    Spacer(minLength: 4)
 
                     if let traceId {
                         evidenceToggleButton(nodeId: node.id, traceId: traceId, isOpen: isEvidenceOpen)
@@ -3453,12 +3526,47 @@ struct WaveTopologyDrilldownView: View {
                     }
                 }
             }
+
+            // 4. 按需展开：完整改动文件列表（每行 1 文件，绝不拦腰截碎）
+            if filesExpanded && allFiles.count >= 2 {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(allFiles, id: \.self) { fileName in
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 8.5, weight: .regular))
+                                .foregroundStyle(PulsePalette.metaText)
+                            Text(fileName)
+                                .font(NotchTypography.microBadgeMono)
+                                .foregroundStyle(PulsePalette.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(0.03))
+                )
+            }
+
+            if isEvidenceOpen, let traceId {
+                traceEvidenceBlock(node: node, traceId: traceId, isMarkedFP: isMarkedFP)
+            }
         }
-        .padding(10)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(PulsePalette.silkSubFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5)
         )
     }
 
@@ -3474,18 +3582,50 @@ struct WaveTopologyDrilldownView: View {
                 let ruleText = detail.ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
                 let summaryText = detail.evidence.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !ruleText.isEmpty || !summaryText.isEmpty {
-                    Text([ruleText, summaryText].filter { !$0.isEmpty }.joined(separator: " · "))
+                    let combinedText = [ruleText, summaryText].filter { !$0.isEmpty }.joined(separator: " · ")
+                    Text(combinedText)
                         .font(NotchTypography.rowSecondaryRegular)
                         .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(2)
+                        .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
+                        .help(combinedText)
                 }
                 if let files = detail.evidence.affectedFiles, !files.isEmpty {
-                    let names = files.prefix(3).map { URL(fileURLWithPath: $0).lastPathComponent }
-                    Text("涉及：\(names.joined(separator: ", "))")
-                        .font(NotchTypography.microBadgeMono)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .lineLimit(1)
+                    let names = files.map { URL(fileURLWithPath: $0).lastPathComponent }
+                    let evidenceFilesKey = "evidence:\(node.id)"
+                    let isFilesExpanded = expandedFilesNodeIds.contains(evidenceFilesKey)
+                    let shownNames = isFilesExpanded ? names : Array(names.prefix(3))
+                    let suffix = (!isFilesExpanded && names.count > 3) ? " 等 \(names.count) 项" : (isFilesExpanded && names.count > 3 ? "（收起）" : "")
+                    let text = "涉及：\(shownNames.joined(separator: ", "))\(suffix)"
+                    if names.count > 3 {
+                        Button {
+                            withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                                if isFilesExpanded {
+                                    expandedFilesNodeIds.remove(evidenceFilesKey)
+                                } else {
+                                    expandedFilesNodeIds.insert(evidenceFilesKey)
+                                }
+                            }
+                        } label: {
+                            Text(text)
+                                .font(NotchTypography.microBadgeMono)
+                                .foregroundStyle(PulsePalette.metaText)
+                                .lineLimit(isFilesExpanded ? nil : 1)
+                                .fixedSize(horizontal: false, vertical: isFilesExpanded)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(false)
+                        .focusEffectDisabled()
+                        .help(files.joined(separator: "\n"))
+                    } else {
+                        Text(text)
+                            .font(NotchTypography.microBadgeMono)
+                            .foregroundStyle(PulsePalette.metaText)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .help(files.joined(separator: "\n"))
+                    }
                 }
             } else if isLoading {
                 Text("正在读取判定依据…")
@@ -3493,10 +3633,13 @@ struct WaveTopologyDrilldownView: View {
                     .foregroundStyle(PulsePalette.metaText)
             } else {
                 let fallback = node.reconciliation.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-                Text(fallback.isEmpty ? "暂无更多证据详情" : fallback)
+                let fallbackText = fallback.isEmpty ? "暂无更多证据详情" : fallback
+                Text(fallbackText)
                     .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(PulsePalette.secondaryText)
-                    .lineLimit(2)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(fallbackText)
             }
 
             if isMarkedFP {
@@ -3594,7 +3737,7 @@ struct WaveTopologyDrilldownView: View {
 
     // MARK: - Helpers
 
-    private func formatFilesLine(_ node: AgentTopologyNode) -> String? {
+    private func formatUniqueFileNames(_ node: AgentTopologyNode) -> [String] {
         let files = (node.conflictingFiles ?? []).isEmpty ? node.touchedFiles : (node.conflictingFiles ?? []) + node.touchedFiles
         var uniqueNames: [String] = []
         var seen: Set<String> = []
@@ -3607,12 +3750,7 @@ struct WaveTopologyDrilldownView: View {
                 uniqueNames.append(display)
             }
         }
-        guard !uniqueNames.isEmpty else { return nil }
-        let prefix = uniqueNames.prefix(3).joined(separator: " · ")
-        if uniqueNames.count > 3 {
-            return "\(prefix) 等 \(uniqueNames.count) 项"
-        }
-        return prefix
+        return uniqueNames
     }
 
     private func prefetchTraceDetailIfNeeded(for nodeId: String?) {

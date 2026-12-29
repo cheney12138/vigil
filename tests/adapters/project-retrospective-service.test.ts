@@ -344,7 +344,7 @@ describe('ProjectRetrospectiveService', () => {
     const result = await service.runRetrospective(repoDir);
     expect(result.ok).toBe(false);
     expect(result.message).toContain('未配置可用外部模型');
-    expect(result.message).toContain('AI 工具与模型');
+    expect(result.message).toContain('工具与运行 → 外部模型');
     expect(result.snapshot.projects.length).toBe(1);
   });
 

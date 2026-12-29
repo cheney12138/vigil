@@ -2308,23 +2308,26 @@ struct CodeRulesManagementSection: View {
                     .foregroundStyle(rule.enabled ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("文件：\(filesSummary)")
                         .font(VigilSettingsTypography.code)
                         .foregroundStyle(rule.enabled ? VigilSettingsTheme.rowDescription : VigilSettingsTheme.metaText)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.middle)
-
-                    Text("·")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help("文件：\(filesSummary)")
 
                     if !rule.normalizedForbidImportsFrom.isEmpty {
-                        Text("禁引用：\(rule.normalizedForbidImportsFrom.joined(separator: ", "))")
+                        let importsSummary = rule.normalizedForbidImportsFrom.joined(separator: ", ")
+                        Text("禁引用：\(importsSummary)")
                             .font(VigilSettingsTypography.code)
                             .foregroundStyle(rule.enabled ? PulsePalette.sky.opacity(0.88) : VigilSettingsTheme.metaText)
-                            .lineLimit(1)
+                            .lineLimit(2)
                             .truncationMode(.middle)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .help("禁引用：\(importsSummary)")
                     } else if rule.commentPolicy?.isActive == true {
                         Text("注释规范（仅新增行）")
                             .font(VigilSettingsTypography.captionMedium)
@@ -2336,11 +2339,13 @@ struct CodeRulesManagementSection: View {
                             .foregroundStyle(rule.enabled ? PulsePalette.sky.opacity(0.88) : VigilSettingsTheme.metaText)
                             .lineLimit(1)
                     } else if let pattern = rule.forbidPattern, !pattern.isEmpty {
-                        Text(pattern)
+                        Text("禁用正则：\(pattern)")
                             .font(VigilSettingsTypography.code)
                             .foregroundStyle(rule.enabled ? VigilSettingsTheme.regexText : Color.white.opacity(0.24))
-                            .lineLimit(1)
+                            .lineLimit(2)
                             .truncationMode(.middle)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .help("禁用正则：\(pattern)")
                     }
                 }
@@ -2349,8 +2354,9 @@ struct CodeRulesManagementSection: View {
                     Text("建议：\(trimmedFixHint)")
                         .font(VigilSettingsTypography.caption)
                         .foregroundStyle(VigilSettingsTheme.metaText)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
                         .help(trimmedFixHint)
                 }
             }
@@ -3149,22 +3155,23 @@ struct DeliveryContractsManagementSection: View {
                     .foregroundStyle(contract.enabled ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text("触发：\(whenSummary)")
                         .font(VigilSettingsTypography.code)
                         .foregroundStyle(contract.enabled ? VigilSettingsTheme.rowDescription : VigilSettingsTheme.metaText)
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.middle)
-
-                    Text("·")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(whenSummary)
 
                     Text("检查：\(contract.verifyHint)")
                         .font(VigilSettingsTypography.code)
                         .foregroundStyle(contract.enabled ? VigilSettingsTheme.regexText : Color.white.opacity(0.24))
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .help(contract.verifyHint)
                 }
             }

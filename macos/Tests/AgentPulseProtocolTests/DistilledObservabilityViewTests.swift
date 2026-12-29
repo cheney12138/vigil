@@ -722,7 +722,6 @@ final class DistilledObservabilityViewTests: XCTestCase {
         let cases: [(DistillSkillEvolutionAction, String)] = [
             (.escalateL3Gate, "escalate_l3_gate"),
             (.revokeL3Gate, "revoke_l3_gate"),
-            (.downgradeL1Rule, "downgrade_l1_rule"),
         ]
         for (action, expectedRaw) in cases {
             let data = try JSONEncoder().encode(
@@ -755,7 +754,7 @@ final class DistilledObservabilityViewTests: XCTestCase {
         XCTAssertEqual(sentAction, .escalateL3Gate)
 
         // in-flight 期间重复点击被忽略
-        store.evolveDistilledSkill(assetId: "skill-77", action: .downgradeL1Rule)
+        store.evolveDistilledSkill(assetId: "skill-77", action: .revokeL3Gate)
         XCTAssertEqual(recorder.snapshot().count, 1)
 
         // 收到成功 ack 后清理 in-flight 并更新提示消息

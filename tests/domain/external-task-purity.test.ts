@@ -327,6 +327,48 @@ describe('M8.3 外部任务接口通用化与纯度守卫', () => {
     expect(existsSync(userImg)).toBe(true);
   });
 
+  it('3b. MulticaOrchestratorBridge 纯非图片附件评论：补全「（见附件）」、透传 --attachment 且不删用户原文件', async () => {
+    const externalDir = await mkdtemp(path.join(os.tmpdir(), 'vigil-user-doc-att-'));
+    tempDirs.push(externalDir);
+    const userLog = path.join(externalDir, 'error.log');
+    const userDoc = path.join(externalDir, 'notes.md');
+    await writeFile(userLog, 'boom', 'utf8');
+    await writeFile(userDoc, '# notes', 'utf8');
+
+    const cliCalls: Array<{ args: readonly string[]; stdinText: string }> = [];
+    const bridge = new MulticaOrchestratorBridge({
+      execCli: async (args, stdinText) => {
+        cliCalls.push({ args, stdinText });
+        return { stdout: JSON.stringify({ ok: true }), stderr: '' };
+      },
+    });
+
+    const res = await bridge.postFollowUpComment({
+      provider: 'multica',
+      issueId: 'TRA-102',
+      content: '   ',
+      attachments: [userLog, userDoc],
+    });
+    expect(res.ok).toBe(true);
+    expect(cliCalls).toHaveLength(1);
+    expect(cliCalls[0]!.stdinText).toBe('（见附件）');
+    expect(cliCalls[0]!.args).toEqual([
+      'issue',
+      'comment',
+      'add',
+      'TRA-102',
+      '--attachment',
+      userLog,
+      '--attachment',
+      userDoc,
+      '--content-stdin',
+      '--output',
+      'json',
+    ]);
+    expect(existsSync(userLog)).toBe(true);
+    expect(existsSync(userDoc)).toBe(true);
+  });
+
   it('4. IPC orchestrator_post_comment 支持纯图片附件与 attachments 透传', async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), 'vigil-ipc-att-'));
     tempDirs.push(dir);

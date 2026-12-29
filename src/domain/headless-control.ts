@@ -7,13 +7,16 @@ import type { ExternalTaskProviderParser } from './types.js';
 import {
   type ShellToken,
   extractCommandSubstitutions,
+  extractNestedShellCommands,
   extractShellRedirections,
-  extractShellWrapperCommand,
   parseGitCommandTokens,
-  scanCommandSubstitutionEnd,
+  parseGitPushDetails,
   shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  stripSafeShellHeredocs,
   tokenizeShellSegment,
-  unwrapPrivilegeTokens,
+  unwrapCommandPrefix,
 } from './shell-command-utils.js';
 
 export type ExecutionSurface = 'interactive' | 'headless_orchestrated';
@@ -142,24 +145,16 @@ export interface HeadlessGitGuardMatch {
 const GIT_PUSH_MATCH: HeadlessGitGuardMatch = {
   kind: 'git_push',
   label: '无窗运行时推送远端',
-  reason: '后台任务准备推送代码到远程，可先点「查看改动」确认；如有问题点「退回修改」，AI 会按意见继续改',
+  reason: '后台任务准备推送代码到远程，可先点「审阅」查看改动；在审阅窗点「退回修改」（或卡片更多菜单点「退回并写意见」），AI 会按意见继续改',
 };
 
 const GIT_COMMIT_MATCH: HeadlessGitGuardMatch = {
   kind: 'git_commit',
   label: '无窗运行时本地提交',
-  reason: '后台任务准备提交代码，可先点「查看改动」确认；如有问题点「退回修改」，AI 会按意见继续改',
+  reason: '后台任务准备提交代码，可先点「审阅」查看改动；在审阅窗点「退回修改」（或卡片更多菜单点「退回并写意见」），AI 会按意见继续改',
 };
 
-const MAX_SHELL_UNWRAP_DEPTH = 3;
-const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=.*$/u;
-const WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
-  'command',
-  'builtin',
-  'exec',
-  'nohup',
-  'time',
-]);
+const MAX_SHELL_UNWRAP_DEPTH = 4;
 const GIT_COMMIT_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '-m',
   '--message',
@@ -250,210 +245,138 @@ export function detectExecutionSurface(
   return 'interactive';
 }
 
-function splitGuardSegmentStrings(command: string): string[] {
-  const parts: string[] = [];
-  let start = 0;
-  let inSingle = false;
-  let inDouble = false;
-  let inBacktick = false;
+const SHELL_CONTROL_PREFIXES: ReadonlySet<string> = new Set([
+  'if',
+  'then',
+  'elif',
+  'else',
+  'fi',
+  'do',
+  'done',
+  '!',
+  '{',
+  '}',
+]);
 
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
-    const next = command[i + 1];
+function stripLeadingControlKeywords(tokens: readonly ShellToken[]): readonly ShellToken[] {
+  let idx = 0;
+  while (idx < tokens.length && !tokens[idx]!.wasQuoted && SHELL_CONTROL_PREFIXES.has(tokens[idx]!.text)) {
+    idx += 1;
+  }
+  return idx > 0 ? tokens.slice(idx) : tokens;
+}
 
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
+function hasHelpOrDryRunFlagForCommit(subArgs: readonly ShellToken[]): boolean {
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const arg = subArgs[i]!.text;
+    if (arg === '--') break;
+    if (arg === '--help' || arg === '-h' || arg === '--dry-run') {
+      return true;
     }
-    if (ch === '\\') {
+    if (GIT_COMMIT_VALUE_FLAGS.has(arg)) {
       i += 1;
       continue;
     }
-    if (inBacktick) {
-      if (ch === '`') inBacktick = false;
+    if (arg.startsWith('--') && arg.includes('=')) {
       continue;
     }
-    if (inDouble) {
-      if (ch === '"') {
-        inDouble = false;
-        continue;
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k]!;
+        if (ch === 'm' || ch === 'F' || ch === 'C' || ch === 'c' || ch === 't') {
+          if (k === arg.length - 1 && i + 1 < subArgs.length) {
+            i += 1;
+          }
+          break;
+        }
       }
-      if (ch === '$' && next === '(') {
-        i = scanCommandSubstitutionEnd(command, i);
-        continue;
-      }
-      if (ch === '`') {
-        inBacktick = true;
-      }
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === '`') {
-      inBacktick = true;
-      continue;
-    }
-    if (ch === '$' && next === '(') {
-      i = scanCommandSubstitutionEnd(command, i);
-      continue;
-    }
-
-    let sepLen = 0;
-    if (ch === '\n' || ch === '\r' || ch === ';' || ch === '(' || ch === ')') {
-      sepLen = 1;
-    } else if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      sepLen = 2;
-    } else if (ch === '|' && command[i - 1] !== '>') {
-      sepLen = 1;
-    } else if (ch === '&' && next !== '>' && command[i - 1] !== '>' && command[i - 1] !== '<') {
-      sepLen = 1;
-    }
-
-    if (sepLen > 0) {
-      const piece = command.slice(start, i).trim();
-      if (piece.length > 0) parts.push(piece);
-      i += sepLen - 1;
-      start = i + 1;
     }
   }
-
-  const tail = command.slice(start).trim();
-  if (tail.length > 0) parts.push(tail);
-  return parts;
+  return false;
 }
 
-function splitShellSegmentsTokens(command: string): ShellToken[][] {
-  const segmentStrings = splitGuardSegmentStrings(command);
-  const result: ShellToken[][] = [];
-  for (const seg of segmentStrings) {
-    const rawTokens = tokenizeShellSegment(seg);
-    const { cleanTokens } = extractShellRedirections(rawTokens);
-    if (cleanTokens.length > 0) {
-      result.push([...cleanTokens]);
+function hasHelpFlagForPush(subArgs: readonly ShellToken[]): boolean {
+  for (let i = 0; i < subArgs.length; i += 1) {
+    const arg = subArgs[i]!.text;
+    if (arg === '--') break;
+    if (arg === '--help' || arg === '-h') {
+      return true;
+    }
+    if (GIT_PUSH_VALUE_FLAGS.has(arg)) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--') && arg.includes('=')) {
+      continue;
+    }
+    if (arg.startsWith('-') && !arg.startsWith('--') && arg.length > 1) {
+      for (let k = 1; k < arg.length; k += 1) {
+        const ch = arg[k]!;
+        if (ch === 'o') {
+          // Everything after `-o` is the attached push option value.
+          break;
+        }
+        if (ch === 'h') return true;
+      }
     }
   }
-  return result;
+  return false;
 }
 
 function classifyGitSegment(
-  tokens: readonly ShellToken[],
+  rawTokens: readonly ShellToken[],
   depth: number,
 ): 'git_push' | 'git_commit' | undefined {
-  let idx = 0;
-  while (idx < tokens.length) {
-    const tok = tokens[idx]!;
-    if (!tok.wasQuoted && ENV_ASSIGNMENT_RE.test(tok.text)) {
-      idx += 1;
-      continue;
-    }
-    const base = shellCommandBasename(tok.text);
-    if (base === 'env') {
-      idx += 1;
-      while (idx < tokens.length) {
-        const envTok = tokens[idx]!;
-        const envArg = envTok.text;
-        if (
-          (!envTok.wasQuoted && ENV_ASSIGNMENT_RE.test(envArg)) ||
-          envArg === '-i' ||
-          envArg === '--ignore-environment'
-        ) {
-          idx += 1;
-          continue;
-        }
-        if (
-          envArg === '-u' ||
-          envArg === '--unset' ||
-          envArg === '-C' ||
-          envArg === '--chdir' ||
-          envArg === '-S' ||
-          envArg === '--split-string'
-        ) {
-          idx += 2;
-          continue;
-        }
-        break;
-      }
-      continue;
-    }
-    if (base === 'sudo' || base === 'doas' || base === 'su') {
-      const { innerTokens } = unwrapPrivilegeTokens(tokens.slice(idx));
-      idx = tokens.length - innerTokens.length;
-      continue;
-    }
-    if (base === 'timeout') {
-      idx += 1;
-      while (idx < tokens.length && tokens[idx]!.text.startsWith('-')) {
-        const flag = tokens[idx]!.text;
-        if (flag === '-s' || flag === '-k') {
-          idx += 2;
-        } else {
-          idx += 1;
-        }
-      }
-      if (idx < tokens.length && /^\d+[smhd]?$/iu.test(tokens[idx]!.text)) {
-        idx += 1;
-      }
-      continue;
-    }
-    if (WRAPPER_COMMANDS.has(base)) {
-      idx += 1;
-      continue;
-    }
-    break;
-  }
-
-  if (idx >= tokens.length) {
+  const { cleanTokens } = extractShellRedirections(rawTokens);
+  const tokens = stripLeadingControlKeywords(cleanTokens);
+  if (tokens.length === 0) {
     return undefined;
   }
 
-  const remaining = tokens.slice(idx);
-  const innerScript = extractShellWrapperCommand(remaining);
-  if (innerScript !== undefined && depth < MAX_SHELL_UNWRAP_DEPTH) {
-    return matchGitGuardKind(innerScript, depth + 1);
+  let hasCommit = false;
+
+  if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+    for (const nested of extractNestedShellCommands(tokens)) {
+      const nestedHit = matchGitGuardKind(nested, depth + 1);
+      if (nestedHit === 'git_push') {
+        return 'git_push';
+      }
+      if (nestedHit === 'git_commit') {
+        hasCommit = true;
+      }
+    }
   }
 
-  const cmdToken = remaining[0]!;
+  const { innerTokens } = unwrapCommandPrefix(tokens);
+  if (innerTokens.length === 0) {
+    return hasCommit ? 'git_commit' : undefined;
+  }
+
+  const cmdToken = innerTokens[0]!;
   if (shellCommandBasename(cmdToken.text) !== 'git') {
-    return undefined;
+    return hasCommit ? 'git_commit' : undefined;
   }
 
-  const { subcommand, subArgs, hadHelpOrVersionBeforeSubcmd } = parseGitCommandTokens(remaining);
+  const { subcommand, subArgs, hadHelpOrVersionBeforeSubcmd } = parseGitCommandTokens(innerTokens);
   if (hadHelpOrVersionBeforeSubcmd || (subcommand !== 'push' && subcommand !== 'commit')) {
-    return undefined;
+    return hasCommit ? 'git_commit' : undefined;
   }
 
-  // 检查子命令选项（遇 `--` 后不再当作选项解析，且跳过带值参数如 `-m "--dry-run"`）
-  for (let i = 0; i < subArgs.length; i += 1) {
-    const arg = subArgs[i]!.text;
-    if (arg === '--') {
-      break;
+  if (subcommand === 'push') {
+    if (hasHelpFlagForPush(subArgs)) {
+      return hasCommit ? 'git_commit' : undefined;
     }
-    if (subcommand === 'commit') {
-      if (GIT_COMMIT_VALUE_FLAGS.has(arg) || /^-[A-Za-z]*[mFCct]$/u.test(arg)) {
-        i += 1;
-        continue;
-      }
-    } else if (subcommand === 'push') {
-      if (GIT_PUSH_VALUE_FLAGS.has(arg)) {
-        i += 1;
-        continue;
-      }
+    const pushDetails = parseGitPushDetails(subArgs);
+    if (pushDetails.isDryRun) {
+      return hasCommit ? 'git_commit' : undefined;
     }
-    if (arg === '--help' || arg === '-h' || arg === '--dry-run') {
-      return undefined;
-    }
-    if (subcommand === 'push' && /^-[A-Za-z]*n[A-Za-z]*$/u.test(arg)) {
-      return undefined;
-    }
+    return 'git_push';
   }
 
-  return subcommand === 'push' ? 'git_push' : 'git_commit';
+  if (hasHelpOrDryRunFlagForCommit(subArgs)) {
+    return hasCommit ? 'git_commit' : undefined;
+  }
+  return 'git_commit';
 }
 
 function matchGitGuardKind(command: string, depth: number): 'git_push' | 'git_commit' | undefined {
@@ -461,10 +384,15 @@ function matchGitGuardKind(command: string, depth: number): 'git_push' | 'git_co
     return undefined;
   }
 
+  const stripped = stripSafeShellHeredocs(command);
+  if (stripped.trim().length === 0) {
+    return undefined;
+  }
+
   let hasCommit = false;
 
   if (depth < MAX_SHELL_UNWRAP_DEPTH) {
-    for (const subCmd of extractCommandSubstitutions(command)) {
+    for (const subCmd of extractCommandSubstitutions(stripped)) {
       const subHit = matchGitGuardKind(subCmd, depth + 1);
       if (subHit === 'git_push') {
         return 'git_push';
@@ -475,14 +403,16 @@ function matchGitGuardKind(command: string, depth: number): 'git_push' | 'git_co
     }
   }
 
-  const segments = splitShellSegmentsTokens(command);
-  for (const tokens of segments) {
-    const hit = classifyGitSegment(tokens, depth);
-    if (hit === 'git_push') {
-      return 'git_push';
-    }
-    if (hit === 'git_commit') {
-      hasCommit = true;
+  for (const statement of splitShellStatements(stripped)) {
+    for (const pipeSeg of splitShellPipeSegments(statement)) {
+      const rawTokens = tokenizeShellSegment(pipeSeg);
+      const hit = classifyGitSegment(rawTokens, depth);
+      if (hit === 'git_push') {
+        return 'git_push';
+      }
+      if (hit === 'git_commit') {
+        hasCommit = true;
+      }
     }
   }
 

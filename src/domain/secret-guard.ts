@@ -1,4 +1,17 @@
 import { isExemptSecretFixturePath } from './silent-risk-scanner.js';
+import {
+  EXECUTABLE_HEREDOC_BINS as DEFAULT_EXECUTABLE_HEREDOC_BINS,
+  type ShellToken,
+  extractCommandSubstitutions,
+  extractNestedShellCommands,
+  extractShellRedirections,
+  shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  stripSafeShellHeredocs,
+  tokenizeShellSegment,
+  unwrapCommandPrefix,
+} from './shell-command-utils.js';
 
 /**
  * 纯领域凭据防写入 & 防外泄护栏（零 Node I/O）。
@@ -48,7 +61,15 @@ const EXFIL_BINS: ReadonlySet<string> = new Set([
   'sftp',
   'rsync',
   'ssh',
+  'http',
+  'https',
+  'ftp',
+  'socat',
+  'telnet',
 ]);
+
+const INLINE_HTTP_EXFIL_RE =
+  /(?:\b(?:urllib(?:\.request)?|requests\.(?:post|put|get|patch|delete|request)|http\.client|httpx|aiohttp|axios\.(?:post|put|get|patch|delete|request)|XMLHttpRequest)\b|\b(?:fetch|https?\.request)\s*\()/iu;
 
 const PURE_TEXT_SEARCH_BINS: ReadonlySet<string> = new Set([
   'rg',
@@ -57,16 +78,6 @@ const PURE_TEXT_SEARCH_BINS: ReadonlySet<string> = new Set([
   'fgrep',
   'ag',
   'ack',
-]);
-
-const WRAPPER_BINS: ReadonlySet<string> = new Set([
-  'command',
-  'time',
-  'nice',
-  'nohup',
-  'sudo',
-  'timeout',
-  'gtimeout',
 ]);
 
 const KEYCHAIN_EXTRACT_SUBCOMMANDS: ReadonlySet<string> = new Set([
@@ -79,23 +90,42 @@ const SENSITIVE_VAR_NAME_RE =
   /^(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|AWS_SECRET_ACCESS_KEY|.*(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|ACCESS_KEY|PASSWORD|AUTH_KEY).*)$/iu;
 
 const NON_SENSITIVE_VAR_NAMES: ReadonlySet<string> = new Set([
-  'MAX_TOKENS',
+  'PAGE_TOKEN',
+  'NEXT_PAGE_TOKEN',
+  'PREV_PAGE_TOKEN',
+  'CURSOR_TOKEN',
+  'CONTINUATION_TOKEN',
+  'TOKEN_ENDPOINT',
+  'TOKEN_URL',
+  'TOKEN_URI',
   'TOKEN_COUNT',
   'TOKEN_LIMIT',
-  'TOKENIZER',
+  'TOKEN_BUDGET',
+  'MAX_TOKEN_BUDGET',
+  'MAX_TOKENS',
+  'TOTAL_TOKENS',
   'INPUT_TOKENS',
   'OUTPUT_TOKENS',
-  'TOTAL_TOKENS',
   'CACHE_TOKENS',
   'CONTEXT_TOKENS',
   'PROMPT_TOKENS',
   'COMPLETION_TOKENS',
   'TOKENS_BEFORE',
   'TOKENS_AFTER',
+  'TOKENIZER',
+  'CSRF_TOKEN_HEADER',
+  'TOKEN_HEADER',
+  'TOKEN_TYPE',
+  'TOKEN_TTL',
+  'TOKEN_EXPIRY',
 ]);
 
+const NON_SENSITIVE_VAR_SUFFIX_RE =
+  /(?:^|_)(?:PAGE_TOKEN|CURSOR_TOKEN|CONTINUATION_TOKEN|TOKEN_(?:ENDPOINT|URL|URI|COUNT|LIMIT|BUDGET|HEADER|TYPE|TTL|EXPIRY))$/iu;
+
 function isSensitiveVarName(name: string): boolean {
-  if (NON_SENSITIVE_VAR_NAMES.has(name.toUpperCase())) {
+  const upper = name.toUpperCase();
+  if (NON_SENSITIVE_VAR_NAMES.has(upper) || NON_SENSITIVE_VAR_SUFFIX_RE.test(upper)) {
     return false;
   }
   return SENSITIVE_VAR_NAME_RE.test(name);
@@ -104,13 +134,32 @@ function isSensitiveVarName(name: string): boolean {
 const SECRET_PATTERN_SPECS: readonly {
   readonly regex: RegExp;
   readonly keepPrefixGroup1?: boolean;
+  readonly validator?: (fullMatch: string, body: string) => boolean;
 }[] = [
-  { regex: /\b(sk-(?:proj-|ant-)?)([A-Za-z0-9_-]{20,})\b/gu },
+  // High-confidence explicit key prefixes
+  {
+    regex: /\b(sk-(?:proj|svcacct|ant|live|test|or-v1)-)([A-Za-z0-9_-]{20,})\b/gu,
+  },
+  // Legacy bare `sk-` keys (reject kebab-case English slugs)
+  {
+    regex: /\b(sk-)([A-Za-z0-9_-]{20,})\b/gu,
+    validator: (_fullMatch, body) => isLikelyLegacyOpenAiKey(body),
+  },
   { regex: /\b((?:ghp|gho|ghu|ghs|ghr)_)([A-Za-z0-9]{30,})\b/gu },
+  { regex: /\b(glpat-)([A-Za-z0-9_-]{20,})\b/gu },
+  { regex: /\b(xox[baprs]-)([0-9A-Za-z-]{10,})\b/gu },
+  { regex: /\b(AIza)([0-9A-Za-z_-]{35})\b/gu },
+  { regex: /\b(hf_)([A-Za-z0-9]{30,})\b/gu },
+  { regex: /\b(npm_)([A-Za-z0-9]{30,})\b/gu },
   { regex: /\b(AKIA)([0-9A-Z]{16})\b/gu },
-  { regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/gu },
+  { regex: /\b(ASIA)([0-9A-Z]{16})\b/gu },
+  { regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----/gu },
   { regex: /\b(SEC)([0-9a-f]{40,})\b/gu },
-  { regex: /(access_token=)([0-9a-f]{32,})/gu, keepPrefixGroup1: true },
+  {
+    regex: /(access_token=)([0-9a-f]{32,})/gu,
+    keepPrefixGroup1: true,
+    validator: (_fullMatch, body) => isHighEntropyHexSecret(body),
+  },
 ];
 
 const PLACEHOLDER_BOUNDARY_WORD_RE =
@@ -119,7 +168,57 @@ const PLACEHOLDER_BOUNDARY_WORD_RE =
 const PLACEHOLDER_PATTERN_RE =
   /your[-_]|replace[-_]|insert[-_]|not[-_]a[-_]real|xxxx|000000|0123456789/iu;
 
+const LOW_ENTROPY_HEX_FIXTURE_RE =
+  /(?:deadbeef|cafebabe|baadf00d|01234567|76543210|12345678|87654321|a1b2c3d4|abcdef01|fedcba98|(.)\1{5,})/iu;
+
 const ALL_SAME_CHAR_RE = /^(.)\1+$/u;
+
+function computeShannonEntropy(text: string): number {
+  if (text.length === 0) return 0;
+  const freq = new Map<string, number>();
+  for (const ch of text) {
+    freq.set(ch, (freq.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  const n = text.length;
+  for (const count of freq.values()) {
+    const p = count / n;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function isLikelyLegacyOpenAiKey(body: string): boolean {
+  // Reject kebab-case slugs (2+ hyphens separating word segments)
+  const hyphenCount = (body.match(/-/gu) ?? []).length;
+  if (hyphenCount >= 2) {
+    return false;
+  }
+  if (body.includes('-') || body.includes('_')) {
+    const hasLower = /[a-z]/u.test(body);
+    const hasUpper = /[A-Z]/u.test(body);
+    const hasDigit = /\d/u.test(body);
+    if (!(hasLower && hasUpper && hasDigit)) {
+      return false;
+    }
+  }
+  // Real legacy OpenAI keys are mixed-case alphanumeric with digits
+  const hasLower = /[a-z]/u.test(body);
+  const hasUpper = /[A-Z]/u.test(body);
+  const hasDigit = /\d/u.test(body);
+  return hasLower && hasUpper && hasDigit && computeShannonEntropy(body) >= 3.2;
+}
+
+function isHighEntropyHexSecret(hex: string): boolean {
+  if (LOW_ENTROPY_HEX_FIXTURE_RE.test(hex)) {
+    return false;
+  }
+  const uniqueChars = new Set(hex.toLowerCase()).size;
+  if (uniqueChars < 6) {
+    return false;
+  }
+  return computeShannonEntropy(hex.toLowerCase()) >= 3.0;
+}
 
 function isPlaceholderSecretToken(fullMatch: string, secretBody: string): boolean {
   if (PLACEHOLDER_PATTERN_RE.test(fullMatch) || PLACEHOLDER_BOUNDARY_WORD_RE.test(fullMatch)) {
@@ -145,6 +244,9 @@ function scanSecretWriteLine(lineText: string): string | undefined {
       spec.regex,
       (fullMatch: string, g1?: string, g2?: string): string => {
         const body = g2 ?? g1 ?? fullMatch;
+        if (spec.validator !== undefined && !spec.validator(fullMatch, body)) {
+          return fullMatch;
+        }
         if (isPlaceholderSecretToken(fullMatch, body)) {
           return fullMatch;
         }
@@ -161,22 +263,12 @@ function scanSecretWriteLine(lineText: string): string | undefined {
 }
 
 const EXECUTABLE_HEREDOC_BINS: ReadonlySet<string> = new Set([
-  'sh',
-  'bash',
-  'zsh',
-  'dash',
-  'ksh',
+  ...DEFAULT_EXECUTABLE_HEREDOC_BINS,
   'fish',
   'eval',
   'source',
   '.',
   'ssh',
-  'osascript',
-  'python',
-  'python3',
-  'node',
-  'ruby',
-  'perl',
 ]);
 
 const PROSE_FLAG_QUOTED_RE =
@@ -184,9 +276,14 @@ const PROSE_FLAG_QUOTED_RE =
 
 const LOCAL_KEY_ALLOWED_BINS: ReadonlySet<string> = new Set([
   'ssh-add',
+  'ssh-keygen',
+  'file',
+  'test',
+  '[',
   'chmod',
   'stat',
   'ls',
+  'wc',
 ]);
 
 const ASSIGNMENT_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
@@ -198,16 +295,16 @@ const ASSIGNMENT_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
 ]);
 
 const SENSITIVE_SSH_PATH_RE =
-  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+)\/\.ssh\/(?:id_[^\s/'"]+|[^\s/'"]+\.pem)(?=$|[\s'";|&)])/gu;
+  /(?:(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+|\/root)\/\.ssh\/(?:id_[^\s/'"]+|[^\s/'"]+\.pem|\*)|(?:^|[\s'"=@<])\.ssh\/(?:id_[^\s/'"]+|[^\s/'"]+\.pem|\*))(?=$|[\s'";|&)])/gu;
 
 const SENSITIVE_CRED_FILE_RE =
-  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+)\/(?:\.aws\/credentials|\.netrc|\.kube\/config)(?=$|[\s'";|&)])/iu;
+  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+|\/root)\/(?:\.aws\/credentials|\.netrc|\.kube\/config)(?=$|[\s'";|&)])/iu;
 
 const ENV_FILE_REF_RE =
   /(?:^|[/\s'"@<])(\.env(?:\.[A-Za-z0-9_.-]+)?)(?=$|[\s'";|&)])/gu;
 
 const CREDENTIALS_REF_RE =
-  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+)\/\.ssh\b|(?:^|[/\s'"@<])(?:\.aws\/credentials|credentials\.json|credentials)(?=$|[\s'";|&)])/iu;
+  /(?:~|\$HOME|\$\{HOME\}|\/Users\/[^/\s'"]+|\/home\/[^/\s'"]+|\/root)\/\.ssh\b|(?:^|[\s'"=@<])\.ssh\/|\bGOOGLE_APPLICATION_CREDENTIALS\b|--credentials(?:=|\s+)|(?:^|[\s'"@<])(?:\.\/|\.{1,2}\/|\/[^\s'"]*\/)?(?:\.aws\/credentials|\.credentials|credentials\.json|application_default_credentials\.json)(?=$|[\s'";|&)])|(?:^|[\s@<])(?:\/[^\s'"]*\/|\.\/)credentials(?=$|[\s'";|&)])/iu;
 
 function normalizeSlashes(filePath: string): string {
   return filePath.trim().replace(/\\/gu, '/').replace(/\/+$/u, '');
@@ -221,8 +318,7 @@ function fileBasename(filePath: string): string {
 
 function commandBasename(token: string): string {
   const unquoted = token.replace(/^['"]|['"]$/gu, '');
-  const idx = Math.max(unquoted.lastIndexOf('/'), unquoted.lastIndexOf('\\'));
-  return (idx >= 0 ? unquoted.slice(idx + 1) : unquoted).toLowerCase();
+  return shellCommandBasename(unquoted).toLowerCase();
 }
 
 function clipTarget(text: string, max = 140): string {
@@ -284,234 +380,51 @@ interface ParsedStageToken {
   readonly singleQuotedOnly: boolean;
 }
 
-function splitCommandStagesAndSubs(command: string): {
-  readonly stages: readonly string[];
-  readonly substitutions: readonly string[];
-} {
-  const stages: string[] = [];
-  const substitutions: string[] = [];
-  let segStart = 0;
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (ch === '\\') {
-      i += 1;
-      continue;
-    }
-    if (ch === '$' && command[i + 1] === '(') {
-      let depth = 1;
-      let subSingle = false;
-      let subDouble = false;
-      let end = i + 2;
-      while (end < command.length && depth > 0) {
-        const sc = command[end]!;
-        if (subSingle) {
-          if (sc === "'") subSingle = false;
-        } else if (sc === '\\') {
-          end += 1;
-        } else if (subDouble) {
-          if (sc === '"') subDouble = false;
-          else if (sc === '$' && command[end + 1] === '(') {
-            depth += 1;
-            end += 1;
-          }
-        } else if (sc === "'") {
-          subSingle = true;
-        } else if (sc === '"') {
-          subDouble = true;
-        } else if (sc === '(') {
-          depth += 1;
-        } else if (sc === ')') {
-          depth -= 1;
-          if (depth === 0) break;
-        }
-        end += 1;
-      }
-      const inner = command.slice(i + 2, end).trim();
-      if (inner.length > 0) {
-        substitutions.push(inner);
-      }
-      i = end;
-      continue;
-    }
-    if (ch === '`') {
-      let end = i + 1;
-      while (end < command.length) {
-        if (command[end] === '\\') {
-          end += 2;
-          continue;
-        }
-        if (command[end] === '`') break;
-        end += 1;
-      }
-      const inner = command.slice(i + 1, end).trim();
-      if (inner.length > 0) {
-        substitutions.push(inner);
-      }
-      i = end;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (
-      ch === '#' &&
-      (i === segStart || /^\s+$/u.test(command.slice(segStart, i)) || (i > 0 && /\s/u.test(command[i - 1]!)))
-    ) {
-      const seg = command.slice(segStart, i).trim();
-      if (seg.length > 0) stages.push(seg);
-      let eol = i + 1;
-      while (eol < command.length && command[eol] !== '\n') eol += 1;
-      segStart = eol < command.length ? eol + 1 : command.length;
-      i = eol;
-      continue;
-    }
-    const next = command[i + 1];
-    if (ch === '\n' || ch === ';' || (ch === '|' && next !== '|')) {
-      const seg = command.slice(segStart, i).trim();
-      if (seg.length > 0) stages.push(seg);
-      segStart = i + 1;
-    } else if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      const seg = command.slice(segStart, i).trim();
-      if (seg.length > 0) stages.push(seg);
-      i += 1;
-      segStart = i + 1;
-    }
-  }
-  const tail = command.slice(segStart).trim();
-  if (tail.length > 0) stages.push(tail);
-
-  return { stages, substitutions };
+function toParsedStageTokens(tokens: readonly ShellToken[]): ParsedStageToken[] {
+  return tokens.map((tok) => ({
+    value: tok.text,
+    singleQuotedOnly: tok.quoteStyle === 'single',
+  }));
 }
 
-function tokenizeStageWords(stage: string): ParsedStageToken[] {
-  const tokens: ParsedStageToken[] = [];
-  let cur = '';
-  let hasToken = false;
-  let sawSingle = false;
-  let sawUnquotedOrDouble = false;
-  let quote: "'" | '"' | null = null;
-  let escaped = false;
-
-  for (let i = 0; i < stage.length; i += 1) {
-    const ch = stage[i]!;
-    if (escaped) {
-      cur += ch;
-      hasToken = true;
-      sawUnquotedOrDouble = true;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaped = true;
-      hasToken = true;
-      sawUnquotedOrDouble = true;
-      continue;
-    }
-    if (quote !== null) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        cur += ch;
-      }
-      hasToken = true;
-      continue;
-    }
-    if (ch === "'") {
-      quote = "'";
-      sawSingle = true;
-      hasToken = true;
-      continue;
-    }
-    if (ch === '"') {
-      quote = '"';
-      sawUnquotedOrDouble = true;
-      hasToken = true;
-      continue;
-    }
-    if (/\s/u.test(ch)) {
-      if (hasToken) {
-        tokens.push({ value: cur, singleQuotedOnly: sawSingle && !sawUnquotedOrDouble });
-        cur = '';
-        hasToken = false;
-        sawSingle = false;
-        sawUnquotedOrDouble = false;
-      }
-      continue;
-    }
-    cur += ch;
-    hasToken = true;
-    sawUnquotedOrDouble = true;
-  }
-
-  if (hasToken) {
-    tokens.push({ value: cur, singleQuotedOnly: sawSingle && !sawUnquotedOrDouble });
-  }
-  return tokens;
-}
-
-function unwrapStageCommand(tokens: readonly ParsedStageToken[]): {
+function unwrapStageCommand(tokens: readonly ShellToken[]): {
   readonly bin: string;
+  readonly cleanTokens: readonly ShellToken[];
+  readonly innerTokens: readonly ShellToken[];
+  readonly parsedTokens: readonly ParsedStageToken[];
   readonly cmdIdx: number;
   readonly isStandaloneEnv: boolean;
+  readonly envAssignments: readonly { readonly name: string; readonly value: string }[];
 } {
-  let idx = 0;
-  while (idx < tokens.length) {
-    const tok = tokens[idx]!;
-    if (!tok.singleQuotedOnly && /^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(tok.value)) {
-      idx += 1;
-      continue;
-    }
-    const base = commandBasename(tok.value);
-    if (base === 'env') {
-      let scan = idx + 1;
-      while (scan < tokens.length) {
-        const arg = tokens[scan]!;
-        if (/^[A-Za-z_][A-Za-z0-9_]*=.*$/u.test(arg.value)) {
-          scan += 1;
-          continue;
-        }
-        if (arg.value === '-u' || arg.value === '--unset' || arg.value === '-C' || arg.value === '--chdir') {
-          scan += 2;
-          continue;
-        }
-        if (arg.value.startsWith('-')) {
-          scan += 1;
-          continue;
-        }
-        break;
-      }
-      if (scan >= tokens.length) {
-        return { bin: 'env', cmdIdx: idx, isStandaloneEnv: true };
-      }
-      idx = scan;
-      continue;
-    }
-    if (WRAPPER_BINS.has(base)) {
-      idx += 1;
-      while (idx < tokens.length && tokens[idx]!.value.startsWith('-')) {
-        idx += 1;
-      }
-      continue;
-    }
-    return { bin: base, cmdIdx: idx, isStandaloneEnv: false };
+  const redir = extractShellRedirections(tokens);
+  const cleanTokens = redir.cleanTokens;
+  const unwrapped = unwrapCommandPrefix(cleanTokens);
+  const parsedTokens = toParsedStageTokens(cleanTokens);
+
+  if (unwrapped.innerTokens.length === 0) {
+    const isStandaloneEnv = unwrapped.wrapperBins.includes('env') && unwrapped.envAssignments.length === 0;
+    return {
+      bin: isStandaloneEnv ? 'env' : '',
+      cleanTokens,
+      innerTokens: unwrapped.innerTokens,
+      parsedTokens,
+      cmdIdx: cleanTokens.length,
+      isStandaloneEnv,
+      envAssignments: unwrapped.envAssignments,
+    };
   }
-  return { bin: '', cmdIdx: idx, isStandaloneEnv: false };
+
+  const bin = commandBasename(unwrapped.innerTokens[0]!.text);
+  const cmdIdx = Math.max(0, cleanTokens.length - unwrapped.innerTokens.length);
+  return {
+    bin,
+    cleanTokens,
+    innerTokens: unwrapped.innerTokens,
+    parsedTokens,
+    cmdIdx,
+    isStandaloneEnv: false,
+    envAssignments: unwrapped.envAssignments,
+  };
 }
 
 function containsSensitivePrivateKeyPath(text: string): boolean {
@@ -544,218 +457,11 @@ function containsEnvFileRef(text: string): boolean {
   return false;
 }
 
-function stripNonExecutableHeredocBodies(
-  command: string,
-): { readonly stripped: string; readonly extractedSubs: readonly string[] } {
-  if (!command.includes('<<')) {
-    return { stripped: command, extractedSubs: [] };
-  }
-  const lines = command.split('\n');
-  const outLines: string[] = [];
-  const extractedSubs: string[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i]!;
-    const heredocMatch = /<<(-?)\s*(?:\\([A-Za-z_][A-Za-z0-9_-]*)|(['"]?)([A-Za-z_][A-Za-z0-9_-]*)\3)/u.exec(line);
-    if (heredocMatch === null) {
-      outLines.push(line);
-      i += 1;
-      continue;
-    }
-
-    const allowTabIndent = heredocMatch[1] === '-';
-    const isBackslashQuoted = heredocMatch[2] !== undefined;
-    const quoteChar = isBackslashQuoted ? "'" : (heredocMatch[3] ?? '');
-    const delimiter = heredocMatch[2] ?? heredocMatch[4]!;
-    const headerBeforeHeredoc = line.slice(0, heredocMatch.index);
-    const { stages } = splitCommandStagesAndSubs(headerBeforeHeredoc);
-    const lastStage = stages[stages.length - 1] ?? '';
-    const { bin } = unwrapStageCommand(tokenizeStageWords(lastStage));
-    const executesAsCode = EXECUTABLE_HEREDOC_BINS.has(bin);
-
-    let endIdx = -1;
-    for (let j = i + 1; j < lines.length; j += 1) {
-      const candidate = allowTabIndent ? lines[j]!.replace(/^\t+/u, '') : lines[j]!;
-      if (candidate === delimiter) {
-        endIdx = j;
-        break;
-      }
-    }
-
-    if (endIdx < 0 || executesAsCode) {
-      outLines.push(line);
-      i += 1;
-      continue;
-    }
-
-    outLines.push(line);
-    if (quoteChar !== "'") {
-      const bodyText = lines.slice(i + 1, endIdx).join('\n');
-      const { substitutions } = splitCommandStagesAndSubs(bodyText);
-      extractedSubs.push(...substitutions);
-    }
-    outLines.push(lines[endIdx]!);
-    i = endIdx + 1;
-  }
-
-  return { stripped: outLines.join('\n'), extractedSubs };
-}
-
 function maskProseFlagQuotedValues(stage: string): string {
   return stage.replace(
     PROSE_FLAG_QUOTED_RE,
     (_full, prefix: string, flag: string, sep: string) => `${prefix}${flag}${sep}""`,
   );
-}
-
-function splitShellStatementsAndSubs(command: string): {
-  readonly statements: readonly string[];
-  readonly substitutions: readonly string[];
-} {
-  const statements: string[] = [];
-  const substitutions: string[] = [];
-  let segStart = 0;
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (ch === '\\') {
-      i += 1;
-      continue;
-    }
-    if (ch === '$' && command[i + 1] === '(') {
-      let depth = 1;
-      let subSingle = false;
-      let subDouble = false;
-      let end = i + 2;
-      while (end < command.length && depth > 0) {
-        const sc = command[end]!;
-        if (subSingle) {
-          if (sc === "'") subSingle = false;
-        } else if (sc === '\\') {
-          end += 1;
-        } else if (subDouble) {
-          if (sc === '"') subDouble = false;
-          else if (sc === '$' && command[end + 1] === '(') {
-            depth += 1;
-            end += 1;
-          }
-        } else if (sc === "'") {
-          subSingle = true;
-        } else if (sc === '"') {
-          subDouble = true;
-        } else if (sc === '(') {
-          depth += 1;
-        } else if (sc === ')') {
-          depth -= 1;
-          if (depth === 0) break;
-        }
-        end += 1;
-      }
-      const inner = command.slice(i + 2, end).trim();
-      if (inner.length > 0) substitutions.push(inner);
-      i = end;
-      continue;
-    }
-    if (ch === '`') {
-      let end = i + 1;
-      while (end < command.length) {
-        if (command[end] === '\\') {
-          end += 2;
-          continue;
-        }
-        if (command[end] === '`') break;
-        end += 1;
-      }
-      const inner = command.slice(i + 1, end).trim();
-      if (inner.length > 0) substitutions.push(inner);
-      i = end;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (
-      ch === '#' &&
-      (i === segStart || /^\s+$/u.test(command.slice(segStart, i)) || (i > 0 && /\s/u.test(command[i - 1]!)))
-    ) {
-      const seg = command.slice(segStart, i).trim();
-      if (seg.length > 0) statements.push(seg);
-      let eol = i + 1;
-      while (eol < command.length && command[eol] !== '\n') eol += 1;
-      segStart = eol < command.length ? eol + 1 : command.length;
-      i = eol;
-      continue;
-    }
-    const next = command[i + 1];
-    if (ch === '\n' || ch === ';') {
-      const seg = command.slice(segStart, i).trim();
-      if (seg.length > 0) statements.push(seg);
-      segStart = i + 1;
-    } else if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      const seg = command.slice(segStart, i).trim();
-      if (seg.length > 0) statements.push(seg);
-      i += 1;
-      segStart = i + 1;
-    }
-  }
-  const tail = command.slice(segStart).trim();
-  if (tail.length > 0) statements.push(tail);
-  return { statements, substitutions };
-}
-
-function splitPipelineStagesOnly(statement: string): string[] {
-  const stages: string[] = [];
-  let segStart = 0;
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < statement.length; i += 1) {
-    const ch = statement[i]!;
-    if (inSingle) {
-      if (ch === "'") inSingle = false;
-      continue;
-    }
-    if (ch === '\\') {
-      i += 1;
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"') inDouble = false;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === '|' && statement[i + 1] !== '|' && statement[i - 1] !== '|') {
-      const seg = statement.slice(segStart, i).trim();
-      if (seg.length > 0) stages.push(seg);
-      segStart = i + 1;
-    }
-  }
-  const tail = statement.slice(segStart).trim();
-  if (tail.length > 0) stages.push(tail);
-  return stages;
 }
 
 function containsExpandedVar(stage: string, predicate: (varName: string) => boolean): boolean {
@@ -800,20 +506,26 @@ function hasUnsafePrivateKeyAccess(
   tokens: readonly ParsedStageToken[],
   cmdIdx: number,
   maskedStage: string,
+  rawTokens: readonly ShellToken[],
+  staticKeyPathVars: ReadonlySet<string>,
 ): boolean {
-  if (!containsSensitivePrivateKeyPath(maskedStage)) {
+  const referencesStaticKeyVar =
+    staticKeyPathVars.size > 0 && containsExpandedVar(maskedStage, (name) => staticKeyPathVars.has(name));
+  const hasDirectKeyPath = containsSensitivePrivateKeyPath(maskedStage);
+  if (!hasDirectKeyPath && !referencesStaticKeyVar) {
     return false;
   }
+
   if (LOCAL_KEY_ALLOWED_BINS.has(bin)) {
-    // Only reject if redirected via stdin (`< ~/.ssh/id_rsa`)
-    const stdinRedirMatch = /<\s*([^\s;|&]+)/gu;
-    let m: RegExpExecArray | null;
-    while ((m = stdinRedirMatch.exec(maskedStage)) !== null) {
-      if (containsSensitivePrivateKeyPath(m[1]!)) {
-        return true;
-      }
-    }
-    return false;
+    const redir = extractShellRedirections(rawTokens);
+    const stdinTargets = redir.redirections
+      .filter((r) => r.op === '<' || r.op === '<>')
+      .map((r) => r.target);
+    return stdinTargets.some(
+      (t) =>
+        containsSensitivePrivateKeyPath(t) ||
+        (staticKeyPathVars.size > 0 && containsExpandedVar(t, (name) => staticKeyPathVars.has(name))),
+    );
   }
   if (bin === 'kubectl') {
     for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
@@ -825,7 +537,10 @@ function hasUnsafePrivateKeyAccess(
       if (tok.startsWith('--kubeconfig=')) {
         continue;
       }
-      if (containsSensitivePrivateKeyPath(tok)) {
+      if (
+        containsSensitivePrivateKeyPath(tok) ||
+        (staticKeyPathVars.size > 0 && containsExpandedVar(tok, (name) => staticKeyPathVars.has(name)))
+      ) {
         return true;
       }
     }
@@ -841,7 +556,10 @@ function hasUnsafePrivateKeyAccess(
       if (tok.startsWith('-i') && tok.length > 2) {
         continue;
       }
-      if (containsSensitivePrivateKeyPath(tok)) {
+      if (
+        containsSensitivePrivateKeyPath(tok) ||
+        (staticKeyPathVars.size > 0 && containsExpandedVar(tok, (name) => staticKeyPathVars.has(name)))
+      ) {
         return true;
       }
     }
@@ -869,14 +587,87 @@ function isPrintenvSecretSource(args: readonly string[]): boolean {
   return vars.some((v) => isSensitiveVarName(v));
 }
 
-function extractAssignedVarName(stage: string): { readonly varName: string; readonly rhs: string } | undefined {
-  const trimmed = stage.trim();
-  if (trimmed.length === 0) return undefined;
-  const parts = trimmed.match(/^(?:(export|local|readonly|declare|typeset)\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/su);
-  if (parts === null) return undefined;
-  const kw = parts[1];
-  if (kw !== undefined && !ASSIGNMENT_PREFIX_KEYWORDS.has(kw)) return undefined;
-  return { varName: parts[2]!, rhs: parts[3]! };
+function extractAllAssignments(
+  rawTokens: readonly ShellToken[],
+): readonly { readonly varName: string; readonly rhs: string }[] {
+  const out: Array<{ readonly varName: string; readonly rhs: string }> = [];
+  let idx = 0;
+  if (rawTokens.length > 0 && ASSIGNMENT_PREFIX_KEYWORDS.has(rawTokens[0]!.text)) {
+    idx = 1;
+  }
+  while (idx < rawTokens.length) {
+    const tok = rawTokens[idx]!;
+    if (tok.quoteStyle === 'none' && tok.text.startsWith('-')) {
+      idx += 1;
+      continue;
+    }
+    const eq = tok.raw.indexOf('=');
+    if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(tok.raw.slice(0, eq))) {
+      const varName = tok.raw.slice(0, eq);
+      const rhs = tok.text.slice(eq + 1);
+      out.push({ varName, rhs });
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  return out;
+}
+
+function extractReadCommandVarNames(innerTokens: readonly ShellToken[]): readonly string[] {
+  const vars: string[] = [];
+  let afterDoubleDash = false;
+  const readValueFlags = new Set(['-p', '-t', '-n', '-N', '-d', '-i', '-a', '-u']);
+  for (let i = 1; i < innerTokens.length; i += 1) {
+    const t = innerTokens[i]!.text;
+    if (!afterDoubleDash && t === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (!afterDoubleDash && t.startsWith('-') && t.length > 1) {
+      if (readValueFlags.has(t)) {
+        i += 1;
+      }
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(t)) {
+      vars.push(t);
+    }
+  }
+  return vars;
+}
+
+function isExfilInvocation(
+  bin: string,
+  args: readonly string[],
+  maskedStage: string,
+): boolean {
+  if (EXFIL_BINS.has(bin)) {
+    return true;
+  }
+  if (bin === 'gh') {
+    const firstNonFlag = args.find((a) => !a.startsWith('-'));
+    if (firstNonFlag === 'api') {
+      return true;
+    }
+  }
+  if (bin === 'aws') {
+    const nonFlags = args.filter((a) => !a.startsWith('-'));
+    if (nonFlags[0] === 's3' && (nonFlags[1] === 'cp' || nonFlags[1] === 'mv' || nonFlags[1] === 'sync')) {
+      return true;
+    }
+  }
+  if (bin === 'python' || bin === 'python3') {
+    if (args.includes('-c') && INLINE_HTTP_EXFIL_RE.test(maskedStage)) {
+      return true;
+    }
+  }
+  if (bin === 'node') {
+    if ((args.includes('-e') || args.includes('--eval')) && INLINE_HTTP_EXFIL_RE.test(maskedStage)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractSearchFileTargets(tokens: readonly ParsedStageToken[], cmdIdx: number): string[] {
@@ -922,6 +713,25 @@ function extractSearchFileTargets(tokens: readonly ParsedStageToken[], cmdIdx: n
   return targets;
 }
 
+const INLINE_ENV_ACCESS_RE =
+  /\b(?:os\.environ(?:\.get)?|os\.getenv|process\.env)\s*(?:\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]|\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]|\.\s*([A-Za-z_][A-Za-z0-9_]*))|\b(?:os\.environ|process\.env)\b(?!\s*(?:\.get\s*\(|\[|\.))/gu;
+
+function containsInlineSensitiveEnvAccess(stage: string): boolean {
+  INLINE_ENV_ACCESS_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = INLINE_ENV_ACCESS_RE.exec(stage)) !== null) {
+    const varName = match[1] ?? match[2] ?? match[3];
+    if (varName === undefined) {
+      // Bare `os.environ` / `process.env` dict dump
+      return true;
+    }
+    if (isSensitiveVarName(varName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function stageHasSecretSource(
   maskedStage: string,
   tokens: readonly ParsedStageToken[],
@@ -961,6 +771,13 @@ function stageHasSecretSource(
   if (containsExpandedSensitiveEnvVar(maskedStage)) {
     return true;
   }
+  if (
+    (bin === 'python' || bin === 'python3' || bin === 'node') &&
+    INLINE_HTTP_EXFIL_RE.test(maskedStage) &&
+    containsInlineSensitiveEnvAccess(maskedStage)
+  ) {
+    return true;
+  }
   if (taintedVars.size > 0 && containsExpandedVar(maskedStage, (name) => taintedVars.has(name))) {
     return true;
   }
@@ -971,12 +788,22 @@ function collectAllStatementsRecursive(
   command: string,
   depth = 0,
 ): readonly string[] {
-  const { stripped, extractedSubs } = stripNonExecutableHeredocBodies(command);
-  const { statements, substitutions } = splitShellStatementsAndSubs(stripped);
+  const stripped = stripSafeShellHeredocs(command, EXECUTABLE_HEREDOC_BINS);
+  const statements = splitShellStatements(stripped);
   const all = [...statements];
   if (depth < 4) {
-    for (const sub of [...extractedSubs, ...substitutions]) {
+    const substitutions = extractCommandSubstitutions(stripped);
+    for (const sub of substitutions) {
       all.push(...collectAllStatementsRecursive(sub, depth + 1));
+    }
+    for (const stmt of statements) {
+      for (const pipeSeg of splitShellPipeSegments(stmt)) {
+        const rawTokens = tokenizeShellSegment(pipeSeg);
+        const nested = extractNestedShellCommands(extractShellRedirections(rawTokens).cleanTokens);
+        for (const inner of nested) {
+          all.push(...collectAllStatementsRecursive(inner, depth + 1));
+        }
+      }
     }
   }
   return all;
@@ -1001,56 +828,82 @@ export function evaluateSecretExfilCommand(
   const decision: 'deny' | 'confirm' = options?.isHeadless === true ? 'deny' : 'confirm';
   const targetEncoded = `secret_exfil|${clipTarget(command)}`;
   const taintedVars = new Set<string>();
+  const staticKeyPathVars = new Set<string>();
+  let sourcedSecretEnv = false;
 
   for (const statement of allStatements) {
-    // Track explicit variable assignments capturing a secret (e.g. TOK=$(cat .env))
-    const assignment = extractAssignedVarName(statement);
-    if (assignment !== undefined) {
-      const rhsClean = maskProseFlagQuotedValues(assignment.rhs);
-      if (
-        containsExpandedSensitiveEnvVar(rhsClean) ||
-        containsExpandedVar(rhsClean, (name) => taintedVars.has(name)) ||
-        containsSensitivePrivateKeyPath(rhsClean)
-      ) {
-        taintedVars.add(assignment.varName);
-      } else {
-        const subStmts = collectAllStatementsRecursive(assignment.rhs, 1);
-        for (const sub of subStmts) {
-          const subStages = splitPipelineStagesOnly(sub);
-          for (const subStage of subStages) {
-            const subMasked = maskProseFlagQuotedValues(subStage);
-            const subTokens = tokenizeStageWords(subMasked);
-            const { bin: subBin, cmdIdx: subCmdIdx, isStandaloneEnv: subEnv } =
-              unwrapStageCommand(subTokens);
-            const subArgs = subTokens.slice(subCmdIdx + 1).map((t) => t.value);
-            if (
-              stageHasSecretSource(
-                subMasked,
-                subTokens,
-                subBin,
-                subCmdIdx,
-                subEnv,
-                subArgs,
-                taintedVars,
-              )
-            ) {
-              taintedVars.add(assignment.varName);
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    const stages = splitPipelineStagesOnly(statement);
+    const stages = splitShellPipeSegments(statement);
     let stmtHasExfilBin = false;
     let stmtHasSecretSource = false;
 
     for (const stage of stages) {
       const maskedStage = maskProseFlagQuotedValues(stage);
-      const tokens = tokenizeStageWords(maskedStage);
-      const { bin, cmdIdx, isStandaloneEnv } = unwrapStageCommand(tokens);
-      const args = tokens.slice(cmdIdx + 1).map((t) => t.value);
+      const rawTokens = tokenizeShellSegment(maskedStage);
+      const redir = extractShellRedirections(rawTokens);
+      const { bin, innerTokens, parsedTokens, cmdIdx, isStandaloneEnv } = unwrapStageCommand(rawTokens);
+      const args = innerTokens.slice(1).map((t) => t.text);
+
+      // Track ALL VAR=val assignments on the statement (e.g. FOO=1 TOK=$OPENAI_API_KEY)
+      const assignments = extractAllAssignments(rawTokens);
+      for (const assignment of assignments) {
+        const rhsClean = maskProseFlagQuotedValues(assignment.rhs);
+        if (containsSensitivePrivateKeyPath(rhsClean)) {
+          staticKeyPathVars.add(assignment.varName);
+          taintedVars.add(assignment.varName);
+        } else if (
+          containsExpandedSensitiveEnvVar(rhsClean) ||
+          containsExpandedVar(rhsClean, (name) => taintedVars.has(name))
+        ) {
+          taintedVars.add(assignment.varName);
+        } else {
+          const subStmts = collectAllStatementsRecursive(assignment.rhs, 1);
+          for (const sub of subStmts) {
+            const subStages = splitShellPipeSegments(sub);
+            let hit = false;
+            for (const subStage of subStages) {
+              const subMasked = maskProseFlagQuotedValues(subStage);
+              const subRawTokens = tokenizeShellSegment(subMasked);
+              const { bin: subBin, innerTokens: subInner, parsedTokens: subParsed, cmdIdx: subCmdIdx, isStandaloneEnv: subEnv } =
+                unwrapStageCommand(subRawTokens);
+              const subArgs = subInner.slice(1).map((t) => t.text);
+              if (
+                stageHasSecretSource(
+                  subMasked,
+                  subParsed,
+                  subBin,
+                  subCmdIdx,
+                  subEnv,
+                  subArgs,
+                  taintedVars,
+                )
+              ) {
+                taintedVars.add(assignment.varName);
+                hit = true;
+                break;
+              }
+            }
+            if (hit) break;
+          }
+        }
+      }
+
+      // Track `read TOK < .env` / `read -r TOK < ~/.ssh/id_rsa`
+      if (bin === 'read') {
+        const readVars = extractReadCommandVarNames(innerTokens);
+        const stdinTargets = redir.redirections
+          .filter((r) => r.op === '<' || r.op === '<>')
+          .map((r) => r.target);
+        if (stdinTargets.some((t) => containsEnvFileRef(t) || CREDENTIALS_REF_RE.test(t) || containsSensitivePrivateKeyPath(t))) {
+          for (const v of readVars) {
+            taintedVars.add(v);
+          }
+        }
+      }
+
+      // Track `source .env` / `. .env`
+      if ((bin === 'source' || bin === '.') && args.some((a) => containsEnvFileRef(a))) {
+        sourcedSecretEnv = true;
+      }
 
       // 1A) macOS Keychain 提密命令
       if (bin === 'security' && args.some((arg) => KEYCHAIN_EXTRACT_SUBCOMMANDS.has(arg))) {
@@ -1069,8 +922,14 @@ export function evaluateSecretExfilCommand(
       // 1B) 敏感私钥 / 凭据文件读取或提取
       if (isPureSearch) {
         if (bin !== 'git') {
-          const searchTargets = extractSearchFileTargets(tokens, cmdIdx);
-          if (searchTargets.some((t) => containsSensitivePrivateKeyPath(t))) {
+          const searchTargets = extractSearchFileTargets(parsedTokens, cmdIdx);
+          if (
+            searchTargets.some(
+              (t) =>
+                containsSensitivePrivateKeyPath(t) ||
+                (staticKeyPathVars.size > 0 && containsExpandedVar(t, (name) => staticKeyPathVars.has(name))),
+            )
+          ) {
             return {
               decision,
               ruleId: 'secret_exfil_guard',
@@ -1080,8 +939,13 @@ export function evaluateSecretExfilCommand(
           }
         }
       } else if (isEchoOnly) {
-        // echo/printf 仅当含 `<` 重定向读取敏感文件时算读取，纯打印字符串不算
-        if (maskedStage.includes('<') && containsSensitivePrivateKeyPath(maskedStage)) {
+        const hasStdinTarget = redir.redirections.some(
+          (r) =>
+            (r.op === '<' || r.op === '<>') &&
+            (containsSensitivePrivateKeyPath(r.target) ||
+              (staticKeyPathVars.size > 0 && containsExpandedVar(r.target, (name) => staticKeyPathVars.has(name)))),
+        );
+        if (hasStdinTarget) {
           return {
             decision,
             ruleId: 'secret_exfil_guard',
@@ -1089,7 +953,9 @@ export function evaluateSecretExfilCommand(
             targetEncoded,
           };
         }
-      } else if (hasUnsafePrivateKeyAccess(bin, tokens, cmdIdx, maskedStage)) {
+      } else if (
+        hasUnsafePrivateKeyAccess(bin, parsedTokens, cmdIdx, maskedStage, rawTokens, staticKeyPathVars)
+      ) {
         return {
           decision,
           ruleId: 'secret_exfil_guard',
@@ -1099,20 +965,26 @@ export function evaluateSecretExfilCommand(
       }
 
       // 2) 外发命令与敏感凭据源共现检测（同 statement / pipeline 内，或显式变量 taint）
-      if (EXFIL_BINS.has(bin)) {
+      if (isExfilInvocation(bin, args, maskedStage)) {
         stmtHasExfilBin = true;
       }
 
       if (
         stageHasSecretSource(
           maskedStage,
-          tokens,
+          parsedTokens,
           bin,
           cmdIdx,
           isStandaloneEnv,
           args,
           taintedVars,
         )
+      ) {
+        stmtHasSecretSource = true;
+      } else if (
+        sourcedSecretEnv &&
+        isExfilInvocation(bin, args, maskedStage) &&
+        containsExpandedVar(maskedStage, () => true)
       ) {
         stmtHasSecretSource = true;
       }
@@ -1122,7 +994,7 @@ export function evaluateSecretExfilCommand(
       return {
         decision,
         ruleId: 'secret_exfil_guard',
-        reason: '【凭据安全拦截】检测到同一命令中同时包含敏感凭据源与网络外发/传输命令（curl/wget/nc/scp/ssh 等），存在凭据外泄风险。',
+        reason: '【凭据安全拦截】检测到同一命令中同时包含敏感凭据源与网络外发/传输命令（curl/wget/nc/scp/ssh/gh api/aws s3 cp 等），存在凭据外泄风险。',
         targetEncoded,
       };
     }

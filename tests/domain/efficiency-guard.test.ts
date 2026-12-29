@@ -405,8 +405,10 @@ describe('efficiency_runaway_search 校准（重目录精准判断与文案修�
     expect(analyzeRunawayShellCommand("find . -not -path '*/target/*' -name '*.rs'")).toBeUndefined();
     expect(analyzeRunawayShellCommand("find . ! -path '*/.build/*' -name '*.swift'")).toBeUndefined();
     expect(analyzeRunawayShellCommand("find . -not -path '*/DerivedData/*'")).toBeUndefined();
-    expect(analyzeRunawayShellCommand('grep -rn --exclude-dir=target foo .')).toBeUndefined();
-    expect(analyzeRunawayShellCommand('grep -rn --exclude-dir=.build foo .')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn --exclude-dir=.git foo .')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn --exclude-dir=node_modules foo .')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('grep -rn --exclude-dir=target foo .')?.kind).toBe('runaway_grep');
+    expect(analyzeRunawayShellCommand('grep -rn --exclude-dir=.build foo .')?.kind).toBe('runaway_grep');
     expect(analyzeRunawayShellCommand('grep -rn foo .', { hasLargeDirs: false })).toBeUndefined();
   });
 
@@ -514,6 +516,67 @@ describe('analyzeInteractiveHangCommand（Watch / 流式日志 / 裸 REPL 防挂
     }
 
     expect(analyzeInteractiveHangCommand('npx vitest', { isBackground: true })).toBeUndefined();
+  });
+
+  it('hardens heredoc wrappers, comment apostrophes, wrapper/cmdsub recursion, excludes, maxdepth, npm/pnpm/yarn test --watch, stderr-only cat, and docker/kubectl flags', () => {
+    // 1. Executable heredoc wrapper
+    expect(
+      analyzeRunawayShellCommand('timeout 10 bash <<EOF\ngrep -r foo .\nEOF')?.kind,
+    ).toBe('runaway_grep');
+
+    // 2. Comment apostrophe must not swallow following command
+    expect(
+      analyzeInteractiveHangCommand("echo ok # don't wait\ntail -f app.log")?.kind,
+    ).toBe('interactive_hang');
+
+    // 3. Wrapper / command substitution recursion
+    expect(analyzeRunawayShellCommand("bash -c 'grep -r foo .'")).toMatchObject({
+      kind: 'runaway_grep',
+    });
+    expect(analyzeRunawayShellCommand('echo "$(grep -r foo .)"')).toMatchObject({
+      kind: 'runaway_grep',
+    });
+
+    // 4. grep --exclude-dir requires .git or node_modules (exact match, not dist/my_dist_backup)
+    expect(analyzeRunawayShellCommand('grep -r TODO . --exclude-dir=dist')?.kind).toBe(
+      'runaway_grep',
+    );
+    expect(analyzeRunawayShellCommand('grep -r TODO . --exclude-dir=my_dist_backup')?.kind).toBe(
+      'runaway_grep',
+    );
+    expect(
+      analyzeRunawayShellCommand('grep -r TODO . --exclude-dir={.git,node_modules}'),
+    ).toBeUndefined();
+
+    // 5. find requires bounded maxdepth (<= 6) or real heavy-dir exclusion (not just .git alone or maxdepth 99)
+    expect(
+      analyzeRunawayShellCommand("find . -not -path '*/.git/*' -name '*.ts'")?.kind,
+    ).toBe('runaway_find');
+    expect(analyzeRunawayShellCommand('find . -maxdepth 99 -name "*.ts"')?.kind).toBe(
+      'runaway_find',
+    );
+    expect(analyzeRunawayShellCommand('find . -maxdepth 6 -name "*.ts"')).toBeUndefined();
+
+    // 6. Package-manager `test` watch invocations
+    expect(analyzeInteractiveHangCommand('npm test -- --watch')?.kind).toBe('interactive_hang');
+    expect(analyzeInteractiveHangCommand('pnpm test --watch')?.kind).toBe('interactive_hang');
+    expect(analyzeInteractiveHangCommand('yarn test --watch')?.kind).toBe('interactive_hang');
+    expect(analyzeInteractiveHangCommand('npm test -- --watch=false')).toBeUndefined();
+
+    // 7. Stderr-only redirect 2>/dev/null does NOT disqualify unbounded cat
+    expect(extractUnboundedCatTarget('cat huge.log 2>/dev/null')).toBe('huge.log');
+    expect(extractUnboundedCatTarget('cat huge.log > out.log')).toBeUndefined();
+
+    // 8. docker/kubectl global value flags before `logs -f`
+    expect(analyzeInteractiveHangCommand('docker -c prod logs -f app')?.kind).toBe(
+      'interactive_hang',
+    );
+    expect(analyzeInteractiveHangCommand('docker --config /etc/docker logs -f app')?.kind).toBe(
+      'interactive_hang',
+    );
+    expect(analyzeInteractiveHangCommand('kubectl --as admin logs -f pod-1')?.kind).toBe(
+      'interactive_hang',
+    );
   });
 
   it('拦截流式日志跟踪 tail -f / kubectl logs -f / docker logs -f / journalctl -f，放行一次性读取', () => {

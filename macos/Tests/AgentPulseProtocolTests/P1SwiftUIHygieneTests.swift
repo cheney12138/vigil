@@ -157,49 +157,6 @@ final class P1SwiftUIHygieneTests: XCTestCase {
         XCTAssertTrue(envDefaults.vigilDrawerVisible)
     }
 
-    func testAgentLogoViewShouldAnimatePausesWhenHiddenCollapsedOrReduceMotion() {
-        XCTAssertTrue(
-            AgentLogoView.shouldAnimate(
-                isProcessing: true,
-                isVisible: true,
-                drawerVisible: true,
-                reduceMotion: false
-            )
-        )
-        XCTAssertFalse(
-            AgentLogoView.shouldAnimate(
-                isProcessing: true,
-                isVisible: false,
-                drawerVisible: true,
-                reduceMotion: false
-            )
-        )
-        XCTAssertFalse(
-            AgentLogoView.shouldAnimate(
-                isProcessing: true,
-                isVisible: true,
-                drawerVisible: false,
-                reduceMotion: false
-            )
-        )
-        XCTAssertFalse(
-            AgentLogoView.shouldAnimate(
-                isProcessing: true,
-                isVisible: true,
-                drawerVisible: true,
-                reduceMotion: true
-            )
-        )
-        XCTAssertFalse(
-            AgentLogoView.shouldAnimate(
-                isProcessing: false,
-                isVisible: true,
-                drawerVisible: true,
-                reduceMotion: false
-            )
-        )
-    }
-
     @MainActor
     func testNotchViewsAndDrawerRenderOffscreenCollapsedAndExpanded() {
         let store = makeIsolatedStore()

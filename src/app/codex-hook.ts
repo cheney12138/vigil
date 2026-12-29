@@ -1714,6 +1714,7 @@ export async function handleCodexHook(
   }
 
   const isHeadlessSession = isHeadlessRuntimeProcess(cwd, deps.env ?? process.env);
+  const resolvedIsHeadless = deps.isHeadless ?? isHeadlessSession;
   const unwrappedShell = isCodexShellTool(toolName) ? unwrapCodexShellCommand(toolInput) : undefined;
   const shellCommandForRules = unwrappedShell ?? unwrapCodexShellCommand(toolInput);
 
@@ -1756,11 +1757,11 @@ export async function handleCodexHook(
         ...(deps.runtimeGuardrailHintsEnabled === undefined
           ? {}
           : { runtimeGuardrailHintsEnabled: deps.runtimeGuardrailHintsEnabled }),
-        isHeadless: deps.isHeadless ?? isHeadlessSession,
+        isHeadless: resolvedIsHeadless,
       },
       {
         fileHintsMode: 'sync',
-        checkHeadlessGit: isHeadlessSession,
+        checkHeadlessGit: resolvedIsHeadless,
         checkDangerousCommand: true,
         evaluateEfficiency: true,
       },
@@ -1786,6 +1787,7 @@ export async function handleCodexHook(
     const projectKey = pipelineResult.context.projectKey;
     const commandSummary = shellCommandForRules ?? summarizeCodexInput(toolName || 'tool', toolInput);
     let commandGateAllowDecision = false;
+    let sawFallbackNative = false;
 
     const buildAllowAdditionalContext = (): string | undefined =>
       combineAdditionalContext(
@@ -1877,6 +1879,9 @@ export async function handleCodexHook(
             },
             deps.policyDbPath,
           );
+          if (sawFallbackNative) {
+            return buildPreToolUseContextResult(buildAllowAdditionalContext());
+          }
           return {
             stdoutJson: buildCodexDecisionStdout(
               'PreToolUse',
@@ -1887,6 +1892,7 @@ export async function handleCodexHook(
           };
         }
 
+        sawFallbackNative = true;
         recordCodexDecision(deps, {
           action: 'confirm',
           ruleId: item.ruleId,
@@ -1915,6 +1921,15 @@ export async function handleCodexHook(
         policyRuleSource: item.kind,
         ...(item.kind === 'command_guard' && item.matchedRule?.originScope !== undefined
           ? { policyRuleOriginScope: item.matchedRule.originScope }
+          : {}),
+        ...('policyRuleSources' in item && item.policyRuleSources !== undefined
+          ? { policyRuleSources: item.policyRuleSources }
+          : {}),
+        ...('matchedCommandSpans' in item && item.matchedCommandSpans !== undefined
+          ? { matchedCommandSpans: item.matchedCommandSpans }
+          : {}),
+        ...('prePushInlineMutation' in item && item.prePushInlineMutation !== undefined
+          ? { prePushInlineMutation: item.prePushInlineMutation }
           : {}),
         agentType: CODEX_AGENT_TYPE,
         sessionId,
@@ -1979,22 +1994,11 @@ export async function handleCodexHook(
             deps.policyDbPath,
           );
         }
-        if (
-          response.action === 'always_allow' &&
-          item.kind === 'command_guard' &&
-          shellCommandForRules !== undefined
-        ) {
-          const rulesPath = deps.rulesPath ?? defaultCodexRulesPath(deps.codexRoot);
-          await appendCodexPrefixRule(shellCommandForRules, rulesPath).catch(() => false);
-        } else if (
-          response.action === 'always_allow' &&
-          item.kind === 'command_guard' &&
-          parseCodexMcpToolName(toolName) !== undefined
-        ) {
-          await persistCodexMcpToolApproval(toolName, configTomlPath).catch(() => false);
-        }
+        // 安全铁律：Vigil 会话级 policy_gate (command_guard) 的 always_allow 绝不静默持久化为永久 Codex prefix/MCP 规则；
+        // 由 Daemon InteractionBroker 持有唯一且可撤销的窄化会话白名单。
         commandGateAllowDecision = true;
       } else {
+        sawFallbackNative = true;
         recordCodexDecision(deps, {
           action: 'confirm',
           ruleId: item.ruleId,
@@ -2045,7 +2049,7 @@ export async function handleCodexHook(
       softSteeringContext = steeringDirective.formattedHookMessage;
     }
     await emitPreToolStart();
-    if (commandGateAllowDecision) {
+    if (commandGateAllowDecision && !sawFallbackNative) {
       return {
         stdoutJson: buildCodexDecisionStdout(
           'PreToolUse',
@@ -2074,10 +2078,11 @@ export async function handleCodexHook(
     ...(deps.globalPolicyPath === undefined ? {} : { globalPolicyPath: deps.globalPolicyPath }),
     ...(deps.policy === undefined ? {} : { policy: deps.policy }),
     ...(deps.env === undefined ? {} : { env: deps.env }),
+    isHeadless: resolvedIsHeadless,
   });
   const permStage3 = evaluateCommandPreToolGuard(permCtx, {
-    checkHeadlessGit: isHeadlessSession,
-    checkDangerousCommand: false,
+    checkHeadlessGit: resolvedIsHeadless,
+    checkDangerousCommand: true,
     recordPolicyHitOnDeny: true,
   });
 
@@ -2129,10 +2134,16 @@ export async function handleCodexHook(
       ...(hasStage3Confirm && permStage3.source !== undefined
         ? { policyRuleSource: permStage3.source }
         : {}),
+      ...(hasStage3Confirm && permStage3.policyRuleSources !== undefined
+        ? { policyRuleSources: permStage3.policyRuleSources }
+        : {}),
       ...(hasStage3Confirm &&
       permStage3.source === 'command_guard' &&
       permStage3.matchedRule?.originScope !== undefined
         ? { policyRuleOriginScope: permStage3.matchedRule.originScope }
+        : {}),
+      ...(hasStage3Confirm && permStage3.prePushInlineMutation !== undefined
+        ? { prePushInlineMutation: permStage3.prePushInlineMutation }
         : {}),
       agentType: CODEX_AGENT_TYPE,
       sessionId,
@@ -2201,6 +2212,8 @@ export async function handleCodexHook(
       if (
         response.action === 'always_allow' &&
         !isHeadlessGitGate &&
+        !isPolicyCommandGuard &&
+        guardRuleId === undefined &&
         shellCommandForRules !== undefined
       ) {
         const rulesPath = deps.rulesPath ?? defaultCodexRulesPath(deps.codexRoot);
@@ -2208,6 +2221,8 @@ export async function handleCodexHook(
       } else if (
         response.action === 'always_allow' &&
         !isHeadlessGitGate &&
+        !isPolicyCommandGuard &&
+        guardRuleId === undefined &&
         parseCodexMcpToolName(toolName) !== undefined
       ) {
         await persistCodexMcpToolApproval(toolName, configTomlPath).catch(() => false);

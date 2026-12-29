@@ -2359,6 +2359,7 @@ struct ExperienceCandidateRow: View {
     @State private var sandboxSampleText: String = ""
     @State private var isEvidenceExpanded: Bool = false
     @State private var showReviewDetails: Bool = false
+    @State private var isCoveredExcerptExpanded: Bool = false
 
     private var traceExpandAnimation: Animation? {
         reduceMotion ? nil : VigilSettingsMotion.hover
@@ -3378,18 +3379,44 @@ struct ExperienceCandidateRow: View {
                                                 .foregroundStyle(PulsePalette.secondaryText)
                                                 .lineLimit(1)
                                                 .truncationMode(.middle)
+                                                .help(coveredBy.filePath)
                                         }
                                         if !coveredBy.excerpt.isEmpty {
-                                            Text(coveredBy.excerpt)
-                                                .font(VigilSettingsTypography.code)
-                                                .foregroundStyle(VigilSettingsTheme.metaText)
-                                                .lineLimit(3)
-                                                .padding(8)
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                                        .fill(VigilSettingsTheme.codeSurface)
-                                                )
+                                            let isExcerptLong = coveredBy.excerpt.count > 120
+                                                || coveredBy.excerpt.split(separator: "\n", omittingEmptySubsequences: false).count > 3
+                                            VStack(alignment: .leading, spacing: 4) {
+                                                Text(coveredBy.excerpt)
+                                                    .font(VigilSettingsTypography.code)
+                                                    .foregroundStyle(VigilSettingsTheme.metaText)
+                                                    .lineLimit(isCoveredExcerptExpanded ? nil : 3)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                    .textSelection(.enabled)
+                                                    .padding(8)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                                            .fill(VigilSettingsTheme.codeSurface)
+                                                    )
+
+                                                if isExcerptLong {
+                                                    Button {
+                                                        withAnimation(traceExpandAnimation) {
+                                                            isCoveredExcerptExpanded.toggle()
+                                                        }
+                                                    } label: {
+                                                        HStack(spacing: 3) {
+                                                            Text(isCoveredExcerptExpanded ? "收起片段" : "展开完整片段")
+                                                            Image(systemName: isCoveredExcerptExpanded ? "chevron.up" : "chevron.down")
+                                                                .font(.system(size: 9, weight: .semibold))
+                                                        }
+                                                        .font(VigilSettingsTypography.caption)
+                                                        .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                    .focusable(false)
+                                                    .focusEffectDisabled()
+                                                }
+                                            }
                                         }
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)

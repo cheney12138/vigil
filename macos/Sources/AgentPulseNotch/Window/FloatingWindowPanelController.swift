@@ -483,6 +483,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        panel.appearance = NSAppearance(named: .darkAqua)
         panel.hasShadow = true
         panel.animationBehavior = .none
         panel.isMovableByWindowBackground = false

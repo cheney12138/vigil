@@ -97,11 +97,26 @@ export interface DeliveryContractRule {
   readonly source?: PolicyRuleSource;
 }
 
+export type PolicyParseWarningSection =
+  | 'commandGuards'
+  | 'codeRules'
+  | 'deliveryContracts'
+  | 'fileHints'
+  | 'skillRules';
+
+export interface PolicyParseWarning {
+  readonly section: PolicyParseWarningSection;
+  readonly id?: string;
+  readonly reason: string;
+  readonly pattern?: string;
+}
+
 export interface AgentPulsePolicy {
   readonly version: typeof POLICY_SCHEMA_VERSION;
   readonly commandGuards: readonly CommandGuardRule[];
   readonly codeRules: readonly CodeRedlineRule[];
   readonly deliveryContracts: readonly DeliveryContractRule[];
+  readonly parseWarnings?: readonly PolicyParseWarning[];
 }
 
 export interface CommandGuardMatch {
@@ -114,6 +129,8 @@ export interface MutatedFileContent {
   readonly path: string;
   /** Optional UTF-8 text content of the file (omitted for deleted/binary/unreadable files). */
   readonly content?: string;
+  /** Optional UTF-8 text content before the edit (used to avoid blaming unchanged multiline matches). */
+  readonly beforeContent?: string;
   /** Optional 1-indexed line numbers added/modified in this mutation (used by commentPolicy when scope is 'added_lines_only'). */
   readonly addedLineNumbers?: ReadonlySet<number>;
   /**

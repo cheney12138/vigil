@@ -27,6 +27,10 @@ import {
   evaluateWorktreeClobberCommand,
   isSensitiveUntrackedFilePath,
 } from '../../src/domain/worktree-clobber-guard.js';
+import {
+  evaluateWorktreeClobberPreToolGuard,
+  writeActivePeerMutationsCacheSync,
+} from '../../src/app/worktree-clobber-pretool-guard.js';
 
 const tempDirs: string[] = [];
 
@@ -329,11 +333,16 @@ describe('P0 #4 + P1 #7: guard-config merge-write, bypasses, and --dry-run', () 
     expect(typeof parsed['updatedAt']).toBe('number');
   });
 
-  it('catches git -C /repo push --force and git restore --staged --worktree', () => {
+  it('catches git -C /repo push --force and bulk git restore --staged --worktree', () => {
     expect(isDangerousCommand('git -C /repo push --force origin feat')).toBe(true);
     expect(isDangerousCommand('git -c core.pager=cat push -f origin feat')).toBe(true);
-    expect(isDangerousCommand('git restore --staged --worktree file.ts')).toBe(true);
-    expect(isDestructiveGitWorktreeCommand('git restore --staged --worktree file.ts')).toBe(true);
+    expect(isDangerousCommand('git restore --staged --worktree .')).toBe(true);
+    expect(isDestructiveGitWorktreeCommand('git restore --staged --worktree .')).toBe(true);
+    expect(isDangerousCommand('git restore --staged --worktree src/')).toBe(true);
+    expect(isDestructiveGitWorktreeCommand('git restore --staged --worktree src/')).toBe(true);
+    expect(isDangerousCommand('git restore --staged --worktree file.ts')).toBe(false);
+    expect(isDestructiveGitWorktreeCommand('git restore --staged --worktree file.ts')).toBe(false);
+    expect(isDangerousCommand('git restore --staged .')).toBe(false);
     expect(isDangerousCommand('git restore --staged file.ts')).toBe(false);
   });
 
@@ -543,5 +552,58 @@ describe('P2 #11: worktree_clobber_guard .env code ext and git -C overlap', () =
         activePeerMutatedFiles: ['subdir/foo.ts'],
       }).decision,
     ).toBe('deny');
+  });
+
+  it('evaluates every stage independently in worktree-clobber-pretool-guard with its own gitCwdArg', () => {
+    const dir = makeTempDir('vigil-wc-multi-');
+    const repoA = join(dir, 'repo-a');
+    const repoB = join(dir, 'repo-b');
+    const peersPath = join(dir, 'active-peers.json');
+    const dbPath = join(dir, 'missing', 'trace.db');
+    const nowMs = Date.now();
+
+    writeActivePeerMutationsCacheSync(
+      [
+        {
+          sessionId: 'peer-a',
+          cwd: repoA,
+          mutatedFiles: ['peer-file.ts'],
+          updatedAt: nowMs,
+        },
+        {
+          sessionId: 'peer-b',
+          cwd: repoB,
+          mutatedFiles: ['other.ts'],
+          updatedAt: nowMs,
+        },
+      ],
+      { activePeersPath: peersPath, nowMs },
+    );
+
+    const secondStageClobber = evaluateWorktreeClobberPreToolGuard({
+      agent: 'claude',
+      sessionId: 'self',
+      cwd: repoA,
+      toolName: 'Bash',
+      toolInput: { command: 'git checkout -- safe.ts && git checkout -- peer-file.ts' },
+      activePeersPath: peersPath,
+      policyDbPath: dbPath,
+      runtimeGuardrailHintsEnabled: true,
+      nowMs,
+    });
+    expect(secondStageClobber.decision).toBe('deny');
+
+    const crossRepoAdd = evaluateWorktreeClobberPreToolGuard({
+      agent: 'claude',
+      sessionId: 'self',
+      cwd: repoA,
+      toolName: 'Bash',
+      toolInput: { command: `git checkout -- safe.ts && git -C ${repoB} add -A` },
+      activePeersPath: peersPath,
+      policyDbPath: dbPath,
+      runtimeGuardrailHintsEnabled: true,
+      nowMs,
+    });
+    expect(crossRepoAdd.decision).toBe('deny');
   });
 });

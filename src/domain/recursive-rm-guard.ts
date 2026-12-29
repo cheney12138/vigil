@@ -16,31 +16,511 @@
 //      (c) 工作区内单个明确后缀的普通非敏感文件（如 `rm -rf lane_resp.json`、`rm -rf src/Foo.java`）。
 // ============================================================================
 
-import { extractGitWorktreeRestorePaths } from './worktree-clobber-guard.js';
+import {
+  type GitCommandParseResult,
+  type ShellToken as UtilShellToken,
+  EXECUTABLE_HEREDOC_BINS,
+  SHELL_WRAPPER_BINS,
+  extractCommandSubstitutions,
+  extractNestedShellCommands,
+  extractShellRedirections,
+  parseGitCommandTokens,
+  parseGitPushDetails,
+  shellCommandBasename,
+  splitShellPipeSegments,
+  splitShellStatements,
+  stripSafeShellHeredocs,
+  tokenizeShellSegment,
+  unwrapCommandPrefix,
+} from './shell-command-utils.js';
+import { isBulkDestructiveGitRestore } from './worktree-clobber-guard.js';
 
 export const SAFE_TMPDIR_SENTINEL = '__VIGIL_SAFE_TMPDIR__';
 export const SAFE_MKTEMP_SENTINEL = '__VIGIL_SAFE_MKTEMP__';
 export const UNSAFE_VAR_SENTINEL = '__VIGIL_UNSAFE_VAR__';
 
-/** 匹配带递归标志的 `rm`（支持 `rm -rf`、`rm -fr`、`rm -f -r`、`rm --force --recursive` 等）。 */
+/** 匹配带递归标志的 `rm`（支持 `rm -rf`、`rm -fr`、`rm --preserve-root=all -rf /`、`rm /etc/foo -rf` 等）。 */
 export const RECURSIVE_RM_PATTERN =
-  /\brm\s+(?:(?:-[a-zA-Z]+|--[a-zA-Z-]+)\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/;
+  /\brm\s+(?:[^\n;&|]*\s+)?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s|$)/;
 
-/** 非 rm 类高危命令模式：只要命中其中任何一条，绝不作为安全 rm 清理豁免。 */
+/** 非 rm 类高危命令模式（保留导出以兼容旧调用方；主判定路径已升级为 token 解析）。 */
 export const NON_RM_DANGEROUS_PATTERNS: readonly RegExp[] = [
   /\bsudo\s+/,
   /\bchmod\s+(?:-[A-Za-z-]+\s+)*(?:0?777)\b/,
   /\bchown\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*R\b/,
   /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+push\b[^\n]*?(?:--force(?:-with-lease|-if-includes)?\b|(?:^|\s)-[a-zA-Z]*f[a-zA-Z]*\b)/,
   /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+reset\b[^\n]*--hard\b/,
-  /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+checkout\b[^\n]*\s--\s+\S/,
   /\bgit(?:\s+-C\s+\S+|\s+-c\s+\S+)*\s+clean\b[^\n]*(?:-[a-zA-Z]*f|--force\b)/,
+  /\bfind\b[^\n]*\s-delete(?:\s|$)/,
   /\bmkfs(?:\.[A-Za-z0-9]+)?\b/,
   /\bdd\s+[^\n]*\bif=/,
   /\bkill\s+(?:-\S+\s+)*(?:-9|-s\s*(?:9|KILL|SIGKILL)|-(?:SIG)?KILL)\b/,
   /\bpkill\b[^\n]*(?:-9\b|-(?:SIG)?KILL\b|--signal(?:=|\s+)(?:9|(?:SIG)?KILL)\b)/,
   /\bkillall\b/,
 ];
+
+const FIND_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-name',
+  '-iname',
+  '-path',
+  '-ipath',
+  '-regex',
+  '-iregex',
+  '-wholename',
+  '-iwholename',
+  '-lname',
+  '-ilname',
+  '-type',
+  '-xtype',
+  '-perm',
+  '-size',
+  '-mtime',
+  '-mmin',
+  '-ctime',
+  '-cmin',
+  '-atime',
+  '-amin',
+  '-user',
+  '-group',
+  '-uid',
+  '-gid',
+  '-maxdepth',
+  '-mindepth',
+  '-printf',
+  '-fprintf',
+  '-fls',
+  '-fprint',
+  '-fprint0',
+  '-newer',
+  '-anewer',
+  '-cnewer',
+  '-samefile',
+  '-inum',
+  '-links',
+  '-fstype',
+  '-regextype',
+]);
+
+const FIND_EXEC_FLAGS: ReadonlySet<string> = new Set([
+  '-exec',
+  '-execdir',
+  '-ok',
+  '-okdir',
+]);
+
+const GIT_RESET_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '--pathspec-from-file',
+]);
+
+const GIT_CLEAN_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-e',
+  '--exclude',
+]);
+
+const GIT_CHECKOUT_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-b',
+  '-B',
+  '--orphan',
+  '--conflict',
+  '--unified',
+  '-U',
+  '--inter-hunk-context',
+  '--pathspec-from-file',
+]);
+
+const GIT_SWITCH_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-c',
+  '-C',
+  '--create',
+  '--force-create',
+  '--orphan',
+  '--conflict',
+]);
+
+const SOURCE_CONTAINER_DIRS: ReadonlySet<string> = new Set([
+  'src',
+  'lib',
+  'app',
+  'source',
+  'sources',
+  'main',
+  'java',
+  'kotlin',
+  'swift',
+  'internal',
+  'pkg',
+  'cmd',
+]);
+
+const MONOREPO_CONTAINER_DIRS: ReadonlySet<string> = new Set([
+  'packages',
+  'apps',
+  'services',
+  'modules',
+  'crates',
+  'libs',
+  'plugins',
+  'extensions',
+]);
+
+const MAX_DANGEROUS_UNWRAP_DEPTH = 4;
+
+/** 判断 `rm` token 列表是否带递归标志（支持标志位于目标参数之后及 `--preserve-root=all` 等 `=` 参数）。 */
+function rmTokensAreRecursive(args: readonly UtilShellToken[]): boolean {
+  for (const tok of args) {
+    const t = tok.text;
+    if (t === '--') break;
+    if (t === '--recursive') return true;
+    if (t.startsWith('-') && !t.startsWith('--') && t.length > 1 && /[rR]/u.test(t.slice(1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 判断 `find` 参数是否包含 `-delete` 或在 `-exec/-ok` 中嵌套高危命令。 */
+function findTokensAreDangerous(args: readonly UtilShellToken[], depth: number): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i]!;
+    const t = tok.text;
+    if (!tok.wasQuoted && t === '-delete') {
+      return true;
+    }
+    if (FIND_VALUE_FLAGS.has(t)) {
+      i += 1;
+      continue;
+    }
+    if (FIND_EXEC_FLAGS.has(t)) {
+      const execTokens: UtilShellToken[] = [];
+      let j = i + 1;
+      while (j < args.length) {
+        const et = args[j]!.text;
+        if (et === ';' || et === '+') break;
+        execTokens.push(args[j]!);
+        j += 1;
+      }
+      if (execTokens.length > 0 && depth < MAX_DANGEROUS_UNWRAP_DEPTH) {
+        const joined = execTokens.map((et) => et.raw).join(' ');
+        if (hasRecursiveRmCommand(joined, depth + 1) || hasNonRmDangerousCommand(joined, depth + 1)) {
+          return true;
+        }
+      }
+      i = j;
+    }
+  }
+  return false;
+}
+
+function hasShortOrLongFlag(
+  args: readonly UtilShellToken[],
+  valueFlags: ReadonlySet<string>,
+  matchLong: (flag: string) => boolean,
+  shortChars: string,
+): boolean {
+  for (let i = 0; i < args.length; i += 1) {
+    const t = args[i]!.text;
+    if (t === '--') break;
+    if (t.startsWith('-') && t.length > 1) {
+      if (matchLong(t)) return true;
+      if (t.startsWith('--')) {
+        if (!t.includes('=') && valueFlags.has(t) && i + 1 < args.length) {
+          i += 1;
+        }
+        continue;
+      }
+      for (let k = 1; k < t.length; k += 1) {
+        const ch = t[k]!;
+        if (shortChars.includes(ch)) return true;
+        if (valueFlags.has(`-${ch}`) && k === t.length - 1 && i + 1 < args.length) {
+          i += 1;
+          break;
+        }
+        if (valueFlags.has(`-${ch}`)) break;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 判断解析后的 `git` 命令是否属于破坏性工作区/暂存区变更命令（不含 `push`）。
+ */
+export function isDestructiveGitCommandTokens(git: GitCommandParseResult): boolean {
+  if (git.hadHelpOrVersionBeforeSubcmd) return false;
+  if (git.subcommand === 'reset') {
+    return hasShortOrLongFlag(git.subArgs, GIT_RESET_VALUE_FLAGS, (f) => f === '--hard', '');
+  }
+  if (git.subcommand === 'clean') {
+    const isDryRun = hasShortOrLongFlag(git.subArgs, GIT_CLEAN_VALUE_FLAGS, (f) => f === '--dry-run', 'n');
+    if (isDryRun) return false;
+    return hasShortOrLongFlag(git.subArgs, GIT_CLEAN_VALUE_FLAGS, (f) => f === '--force', 'f');
+  }
+  if (git.subcommand === 'checkout') {
+    return hasShortOrLongFlag(git.subArgs, GIT_CHECKOUT_VALUE_FLAGS, (f) => f === '--force', 'f');
+  }
+  if (git.subcommand === 'switch') {
+    return hasShortOrLongFlag(
+      git.subArgs,
+      GIT_SWITCH_VALUE_FLAGS,
+      (f) => f === '--force' || f === '--discard-changes',
+      'f',
+    );
+  }
+  if (git.subcommand === 'stash') {
+    const action = git.subArgs.find((tok) => !tok.text.startsWith('-'))?.text;
+    return action === 'drop' || action === 'clear';
+  }
+  return false;
+}
+
+function isKillForceSignal(sig: string): boolean {
+  const upper = sig.toUpperCase();
+  return upper === '9' || upper === 'KILL' || upper === 'SIGKILL';
+}
+
+function isDangerousNonRmInnerCommand(
+  innerTokens: readonly UtilShellToken[],
+  privileged: boolean,
+  depth: number,
+): boolean {
+  if (privileged) return true;
+  if (innerTokens.length === 0) return false;
+  const bin = shellCommandBasename(innerTokens[0]!.text);
+  const args = innerTokens.slice(1);
+
+  if (bin === 'find') {
+    return findTokensAreDangerous(args, depth);
+  }
+  if (bin === 'chmod') {
+    for (let i = 0; i < args.length; i += 1) {
+      const t = args[i]!.text;
+      if (t === '--') {
+        const next = args[i + 1]?.text;
+        return next !== undefined && /^0?777$/u.test(next);
+      }
+      if (t.startsWith('-') && t.length > 1) {
+        if (t === '--reference') i += 1;
+        continue;
+      }
+      return /^0?777$/u.test(t);
+    }
+    return false;
+  }
+  if (bin === 'chown') {
+    return hasShortOrLongFlag(args, new Set(['--from']), (f) => f === '--recursive', 'R');
+  }
+  if (bin === 'mkfs' || bin.startsWith('mkfs.')) {
+    return true;
+  }
+  if (bin === 'dd') {
+    return args.some((tok) => tok.text.startsWith('if='));
+  }
+  if (bin === 'killall') {
+    return true;
+  }
+  if (bin === 'kill') {
+    for (let i = 0; i < args.length; i += 1) {
+      const t = args[i]!.text;
+      if (t === '--') break;
+      if (t === '-s' && i + 1 < args.length) {
+        if (isKillForceSignal(args[i + 1]!.text)) return true;
+        i += 1;
+        continue;
+      }
+      if (t.startsWith('-s') && t.length > 2) {
+        if (isKillForceSignal(t.slice(2))) return true;
+        continue;
+      }
+      if (t.startsWith('-') && t.length > 1) {
+        if (isKillForceSignal(t.slice(1))) return true;
+      }
+    }
+    return false;
+  }
+  if (bin === 'pkill') {
+    for (let i = 0; i < args.length; i += 1) {
+      const t = args[i]!.text;
+      if (t === '--') break;
+      if (t === '--signal' && i + 1 < args.length) {
+        if (isKillForceSignal(args[i + 1]!.text)) return true;
+        i += 1;
+        continue;
+      }
+      if (t.startsWith('--signal=')) {
+        if (isKillForceSignal(t.slice('--signal='.length))) return true;
+        continue;
+      }
+      if (t.startsWith('-') && t.length > 1 && isKillForceSignal(t.slice(1))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (bin === 'git') {
+    const git = parseGitCommandTokens(innerTokens);
+    if (isDestructiveGitCommandTokens(git)) return true;
+    if (git.subcommand === 'push' && !git.hadHelpOrVersionBeforeSubcmd) {
+      const push = parseGitPushDetails(git.subArgs);
+      if (!push.isDryRun && (push.isForce || push.isDelete || push.isMirror)) {
+        return true;
+      }
+    }
+  }
+  if (bin === 'trap' && depth < MAX_DANGEROUS_UNWRAP_DEPTH) {
+    let actionIdx = 1;
+    if (innerTokens[actionIdx]?.text === '--') actionIdx += 1;
+    const action = innerTokens[actionIdx]?.text;
+    if (action !== undefined && action.trim().length > 0 && action !== '-') {
+      if (hasNonRmDangerousCommand(action, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function stripLeadingShellControlTokens(tokens: readonly UtilShellToken[]): readonly UtilShellToken[] {
+  let idx = 0;
+  while (idx < tokens.length && !tokens[idx]!.wasQuoted && CONTROL_WORD_PREFIXES.has(tokens[idx]!.text)) {
+    idx += 1;
+  }
+  return idx > 0 ? tokens.slice(idx) : tokens;
+}
+
+const CONTROL_WORD_PREFIXES: ReadonlySet<string> = new Set([
+  'if',
+  'then',
+  'elif',
+  'else',
+  'fi',
+  'do',
+  'done',
+  '!',
+  '{',
+  '}',
+  'while',
+  'until',
+]);
+
+/**
+ * 基于可执行扫描面（剥离安全 heredoc / 注释 / 非执行引号文本）检测命令是否包含递归 `rm`。
+ */
+export function hasRecursiveRmCommand(command: string, depth = 0): boolean {
+  if (typeof command !== 'string' || command.trim().length === 0) return false;
+  const execStripped = stripSafeShellHeredocs(command, EXECUTABLE_HEREDOC_BINS);
+  if (execStripped.trim().length === 0) return false;
+
+  if (depth < MAX_DANGEROUS_UNWRAP_DEPTH) {
+    for (const sub of extractCommandSubstitutions(execStripped)) {
+      if (hasRecursiveRmCommand(sub, depth + 1)) return true;
+    }
+  }
+
+  for (const stmt of splitShellStatements(execStripped)) {
+    for (const seg of splitShellPipeSegments(stmt)) {
+      const rawTokens = tokenizeShellSegment(seg);
+      const { cleanTokens } = extractShellRedirections(rawTokens);
+      const tokens = stripLeadingShellControlTokens(cleanTokens);
+      if (tokens.length === 0) continue;
+
+      if (depth < MAX_DANGEROUS_UNWRAP_DEPTH) {
+        for (const nested of extractNestedShellCommands(tokens)) {
+          if (hasRecursiveRmCommand(nested, depth + 1)) return true;
+        }
+      }
+
+      const unwrapped = unwrapCommandPrefix(tokens);
+      const inner = unwrapped.innerTokens;
+      if (inner.length === 0) continue;
+      const bin = shellCommandBasename(inner[0]!.text);
+      if (bin === 'rm' && rmTokensAreRecursive(inner.slice(1))) {
+        return true;
+      }
+      if (bin === 'trap' && depth < MAX_DANGEROUS_UNWRAP_DEPTH) {
+        let actionIdx = 1;
+        if (inner[actionIdx]?.text === '--') actionIdx += 1;
+        const action = inner[actionIdx]?.text;
+        if (action !== undefined && action.trim().length > 0 && action !== '-') {
+          if (hasRecursiveRmCommand(action, depth + 1)) return true;
+        }
+      }
+    }
+  }
+
+  // 检查非 shell 可执行 heredoc 正文（如 `python3 <<EOF\nos.system("rm -rf /")\nEOF`）
+  const shellStripped = stripSafeShellHeredocs(command, SHELL_WRAPPER_BINS);
+  if (execStripped !== shellStripped) {
+    const execLines = execStripped.split('\n');
+    const shellLines = shellStripped.split('\n');
+    const extraLines: string[] = [];
+    for (let i = 0; i < execLines.length; i += 1) {
+      if (execLines[i] !== shellLines[i]) {
+        extraLines.push(execLines[i]!);
+      }
+    }
+    if (extraLines.length > 0 && RECURSIVE_RM_PATTERN.test(extraLines.join('\n'))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * 基于可执行扫描面（剥离安全 heredoc / 注释 / 非执行引号文本）检测非 `rm` 类高危命令。
+ */
+export function hasNonRmDangerousCommand(command: string, depth = 0): boolean {
+  if (typeof command !== 'string' || command.trim().length === 0) return false;
+  const execStripped = stripSafeShellHeredocs(command, EXECUTABLE_HEREDOC_BINS);
+  if (execStripped.trim().length === 0) return false;
+
+  if (depth < MAX_DANGEROUS_UNWRAP_DEPTH) {
+    for (const sub of extractCommandSubstitutions(execStripped)) {
+      if (hasNonRmDangerousCommand(sub, depth + 1)) return true;
+    }
+  }
+
+  for (const stmt of splitShellStatements(execStripped)) {
+    for (const seg of splitShellPipeSegments(stmt)) {
+      const rawTokens = tokenizeShellSegment(seg);
+      const { cleanTokens } = extractShellRedirections(rawTokens);
+      const tokens = stripLeadingShellControlTokens(cleanTokens);
+      if (tokens.length === 0) continue;
+
+      if (depth < MAX_DANGEROUS_UNWRAP_DEPTH) {
+        for (const nested of extractNestedShellCommands(tokens)) {
+          if (hasNonRmDangerousCommand(nested, depth + 1)) return true;
+        }
+      }
+
+      const unwrapped = unwrapCommandPrefix(tokens);
+      if (isDangerousNonRmInnerCommand(unwrapped.innerTokens, unwrapped.privileged, depth)) {
+        return true;
+      }
+    }
+  }
+
+  // 检查非 shell 可执行 heredoc 正文是否包含非 rm 高危命令
+  const shellStripped = stripSafeShellHeredocs(command, SHELL_WRAPPER_BINS);
+  if (execStripped !== shellStripped) {
+    const execLines = execStripped.split('\n');
+    const shellLines = shellStripped.split('\n');
+    const extraLines: string[] = [];
+    for (let i = 0; i < execLines.length; i += 1) {
+      if (execLines[i] !== shellLines[i]) {
+        extraLines.push(execLines[i]!);
+      }
+    }
+    if (extraLines.length > 0) {
+      const extraBody = extraLines.join('\n');
+      if (NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(extraBody))) {
+        return true;
+      }
+    }
+  }
+
+  return isBulkDestructiveGitRestore(command);
+}
 
 /** 工作区内可随时重建的构建产物、缓存、依赖与临时子目录白名单。 */
 export const SAFE_BUILD_CACHE_DIRS: ReadonlySet<string> = new Set([
@@ -167,10 +647,13 @@ interface ShellToken {
   readonly hasUnsafeBraceExpansion: boolean;
 }
 
+type SegmentJoinOp = 'none' | 'seq' | 'and' | 'or' | 'pipe';
+
 interface ShellSegment {
   readonly kind: 'command' | 'subshell_push' | 'subshell_pop';
   readonly raw: string;
   readonly tokens: readonly ShellToken[];
+  readonly prevJoinOp: SegmentJoinOp;
 }
 
 /**
@@ -308,6 +791,7 @@ function splitShellSegments(command: string): ShellSegment[] | undefined {
   let inToken = false;
   let segStart = 0;
   let subshellDepth = 0;
+  let pendingJoinOp: SegmentJoinOp = 'none';
 
   let quote: 'none' | 'single' | 'double' = 'none';
   let escaped = false;
@@ -340,13 +824,14 @@ function splitShellSegments(command: string): ShellSegment[] | undefined {
     inToken = false;
   };
 
-  const flushSegment = (endIdx: number): void => {
+  const flushSegment = (endIdx: number, nextJoinOp: SegmentJoinOp = 'seq'): void => {
     flushToken();
     const raw = command.slice(segStart, endIdx).trim();
     if (tokens.length > 0 || raw.length > 0) {
-      segments.push({ kind: 'command', raw, tokens });
+      segments.push({ kind: 'command', raw, tokens, prevJoinOp: pendingJoinOp });
     }
     tokens = [];
+    pendingJoinOp = nextJoinOp;
   };
 
   for (let i = 0; i < command.length; i += 1) {
@@ -401,13 +886,15 @@ function splitShellSegments(command: string): ShellSegment[] | undefined {
     }
 
     // quote === 'none'
-    if (ch === '#' && !inToken && tokens.length === 0) {
-      // 跳过行内注释直到换行
+    if (ch === '#' && !inToken) {
+      // 跳过行首或词边界后的行内注释直到换行（修复 `rm -rf /tmp/foo # cleanup`）
       const nlIdx = command.indexOf('\n', i);
       if (nlIdx < 0) {
+        flushSegment(i, 'seq');
         segStart = command.length;
         break;
       }
+      flushSegment(i, 'seq');
       i = nlIdx;
       segStart = nlIdx + 1;
       continue;
@@ -451,9 +938,10 @@ function splitShellSegments(command: string): ShellSegment[] | undefined {
     }
 
     if (ch === '(') {
-      flushSegment(i);
+      flushSegment(i, pendingJoinOp);
       subshellDepth += 1;
-      segments.push({ kind: 'subshell_push', raw: '(', tokens: [] });
+      segments.push({ kind: 'subshell_push', raw: '(', tokens: [], prevJoinOp: pendingJoinOp });
+      pendingJoinOp = 'none';
       segStart = i + 1;
       continue;
     }
@@ -461,26 +949,37 @@ function splitShellSegments(command: string): ShellSegment[] | undefined {
       if (subshellDepth <= 0) {
         return undefined;
       }
-      flushSegment(i);
+      flushSegment(i, 'seq');
       subshellDepth -= 1;
-      segments.push({ kind: 'subshell_pop', raw: ')', tokens: [] });
+      segments.push({ kind: 'subshell_pop', raw: ')', tokens: [], prevJoinOp: 'none' });
       segStart = i + 1;
       continue;
     }
 
-    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
-      flushSegment(i);
+    if (ch === '&' && next === '&') {
+      flushSegment(i, 'and');
       i += 1;
       segStart = i + 1;
       continue;
     }
-    if (ch === ';' || ch === '|' || ch === '\n') {
-      flushSegment(i);
+    if (ch === '|' && next === '|') {
+      flushSegment(i, 'or');
+      i += 1;
+      segStart = i + 1;
+      continue;
+    }
+    if (ch === '|' && next !== '|') {
+      flushSegment(i, 'pipe');
+      segStart = i + 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      flushSegment(i, 'seq');
       segStart = i + 1;
       continue;
     }
     if (ch === '&' && next !== '>' && (i === 0 || command[i - 1] !== '>')) {
-      flushSegment(i);
+      flushSegment(i, 'seq');
       segStart = i + 1;
       continue;
     }
@@ -546,14 +1045,8 @@ function posixDirname(resolvedPath: string): string | undefined {
   if (resolvedPath.split('/').some((seg) => seg === '..')) {
     return undefined;
   }
-  // 禁止 `dirname "$(mktemp -d)"` 逃逸到 $TMPDIR 根目录
-  if (resolvedPath === SAFE_MKTEMP_SENTINEL) {
-    return SAFE_TMPDIR_SENTINEL;
-  }
-  if (resolvedPath === SAFE_TMPDIR_SENTINEL) {
-    return '/';
-  }
   const stripped = resolvedPath.length > 1 ? resolvedPath.replace(/\/+$/u, '') : resolvedPath;
+  // 禁止 `dirname "$(mktemp -d)"` 逃逸到 $TMPDIR 根目录
   if (stripped === SAFE_MKTEMP_SENTINEL) {
     return SAFE_TMPDIR_SENTINEL;
   }
@@ -708,6 +1201,11 @@ function evaluateSafeCommandSub(
         if (!isSafeExpandedTempPath(tpl)) {
           return undefined;
         }
+        const tplDir = posixDirname(tpl);
+        if (tplDir === undefined) {
+          return undefined;
+        }
+        return `${tplDir}/${SAFE_MKTEMP_SENTINEL}`;
       } else {
         // 无 `/` 的模板名：仅在显式 `-t` 或 `-p <safe-tmp>` 时必定落在临时目录（否则 BSD mktemp 建在 cwd）
         if (!hasTFlag && explicitDir === undefined) {
@@ -718,7 +1216,10 @@ function evaluateSafeCommandSub(
         }
       }
     }
-    return SAFE_MKTEMP_SENTINEL;
+    if (explicitDir !== undefined) {
+      return `${explicitDir.replace(/\/+$/u, '')}/${SAFE_MKTEMP_SENTINEL}`;
+    }
+    return `${SAFE_TMPDIR_SENTINEL}/${SAFE_MKTEMP_SENTINEL}`;
   }
 
   // 2) `dirname <single-path>`
@@ -837,7 +1338,7 @@ export function isSafeExpandedTempPath(resolved: string): boolean {
     if (sub.length === 0) return true;
     const segs = sub.split('/').filter((s) => s.length > 0);
     if (segs.some((s) => s === '.' || s === '..')) return false;
-    return !/[*?\[]/.test(segs[0]!);
+    return true;
   }
 
   let subPath: string | undefined;
@@ -967,8 +1468,25 @@ function isSafeBuildOrCacheRelPath(relPath: string): boolean {
   const segs = relPath.split('/').filter((s) => s.length > 0);
   if (segs.length === 0) return false;
   if (segs.some((s) => s === '.git' || s === '.' || s === '..')) return false;
-  // 路径任一段或末段命中可重建构建/缓存/依赖目录（如 `dist`、`active-biz/target`、`node_modules/@types/foo`、`macos/.build/debug`）
-  return segs.some((seg) => SAFE_BUILD_CACHE_DIRS.has(seg));
+  // 1) 顶层构建/缓存/依赖目录（如 `dist`、`dist/assets`、`node_modules/@types/foo`、`__pycache__`）
+  if (SAFE_BUILD_CACHE_DIRS.has(segs[0]!)) {
+    return true;
+  }
+  // 2) 源码容器目录开头（如 `src/build`、`lib/dist`、`app/out`）绝不豁免
+  if (SOURCE_CONTAINER_DIRS.has(segs[0]!)) {
+    return false;
+  }
+  // 3) Monorepo 工作区前缀下的构建目录（如 `packages/<pkg>/dist`、`apps/<app>/.next`），
+  //    绝不豁免 `apps/out/data` 或 `packages/foo/src/build`
+  if (MONOREPO_CONTAINER_DIRS.has(segs[0]!)) {
+    return (
+      segs.length >= 3 &&
+      !SOURCE_CONTAINER_DIRS.has(segs[1]!) &&
+      SAFE_BUILD_CACHE_DIRS.has(segs[2]!)
+    );
+  }
+  // 4) 单模块子目录下的构建目录（如 `macos/.build/debug`、`active-biz/target`）
+  return segs.length >= 2 && SAFE_BUILD_CACHE_DIRS.has(segs[1]!);
 }
 
 /**
@@ -1151,90 +1669,85 @@ function parseAssignmentToken(
   return { name, value: expanded ?? UNSAFE_VAR_SENTINEL };
 }
 
-const HEREDOC_OP_PATTERN =
-  /<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*)|([A-Za-z_][A-Za-z0-9_-]*))/gu;
-
 /**
- * 跳过严格闭合且正文无高危命令（对未加引号的 heredoc 同时要求无命令替换）的 heredoc 正文，
- * 避免 `python3 - "$T" <<'EOF'\nfoo()\n# don't\nEOF\nrm -rf "$(dirname "$T")"` 因正文语法误判。
- * Fail-closed：未闭合、或正文内含 `rm -rf` / 其他高危模式时一律返回 `undefined`。
+ * 使用 quote-aware `stripSafeShellHeredocs` 剥离数据型 / 非 shell heredoc 正文，
+ * 避免 `echo "<<EOF"` 误判为未闭合 heredoc、也避免 `python3 - "$T" <<'EOF'` 内引号干扰 shell 分词。
+ * 若 shell 解释器或可执行 heredoc 正文内含递归 `rm` / 高危命令，一律 fail-closed 返回 `undefined`。
  */
 function stripSafeHeredocBodies(command: string): string | undefined {
   if (!command.includes('<<')) {
     return command;
   }
-  const lines = command.split('\n');
-  const kept: string[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i]!;
-    const pending: Array<{
-      readonly stripTabs: boolean;
-      readonly delim: string;
-      readonly unquoted: boolean;
-    }> = [];
-    HEREDOC_OP_PATTERN.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = HEREDOC_OP_PATTERN.exec(line)) !== null) {
-      // 排除 `<<<` here-string
-      if (line[match.index + 2] === '<') continue;
-      const quotedDelim = match[2] ?? match[3] ?? match[4];
-      const unquotedDelim = match[5];
-      const delim = quotedDelim ?? unquotedDelim;
-      if (delim) {
-        pending.push({
-          stripTabs: match[1] === '-',
-          delim,
-          unquoted: unquotedDelim !== undefined,
-        });
+  const execStripped = stripSafeShellHeredocs(command, EXECUTABLE_HEREDOC_BINS);
+  const shellStripped = stripSafeShellHeredocs(command, SHELL_WRAPPER_BINS);
+  const dataStripped = stripSafeShellHeredocs(command, new Set());
+
+  if (execStripped !== dataStripped) {
+    const execLines = execStripped.split('\n');
+    const dataLines = dataStripped.split('\n');
+    const extraLines: string[] = [];
+    for (let i = 0; i < execLines.length; i += 1) {
+      if (execLines[i] !== dataLines[i]) {
+        extraLines.push(execLines[i]!);
       }
     }
-    if (pending.length === 0) {
-      kept.push(line);
-      i += 1;
-      continue;
-    }
-    kept.push(
-      line.replace(HEREDOC_OP_PATTERN, (full, _s, _q1, _q2, _q3, _u, offset: number) =>
-        line[offset + 2] === '<' ? full : ' ',
-      ),
-    );
-    i += 1;
-    for (const spec of pending) {
-      let closed = false;
-      const bodyLines: string[] = [];
-      while (i < lines.length) {
-        const candidate = lines[i]!;
-        const normalized = spec.stripTabs ? candidate.replace(/^\t+/u, '') : candidate;
-        i += 1;
-        if (normalized === spec.delim) {
-          closed = true;
-          break;
-        }
-        bodyLines.push(candidate);
-      }
-      if (!closed) {
-        return undefined;
-      }
-      const body = bodyLines.join('\n');
+    if (extraLines.length > 0) {
+      const extraBody = extraLines.join('\n');
       if (
-        RECURSIVE_RM_PATTERN.test(body) ||
-        NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(body))
+        RECURSIVE_RM_PATTERN.test(extraBody) ||
+        NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(extraBody)) ||
+        isBulkDestructiveGitRestore(extraBody)
       ) {
-        return undefined;
-      }
-      if (spec.unquoted && (body.includes('$(') || body.includes('`'))) {
         return undefined;
       }
     }
   }
-  return kept.join('\n');
+  return shellStripped;
 }
 
 interface EvalScope {
   readonly envVars: Map<string, string>;
+  readonly conditionalVars: Set<string>;
+  readonly maybeUnsetVars: Set<string>;
+  conditionalCd: boolean;
+  branchDepth: number;
   currentCwd: string | undefined;
   cwdExplicitlyChanged: boolean;
+}
+
+const BARE_VAR_OR_DIRNAME_TARGET_RE =
+  /^(?:"?(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})"?|"?\$\(\s*dirname\s+(?:--\s+)?"?(?:\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})"?\s*\)"?)$/u;
+
+function targetReferencesMaybeUnsetUnsafeForm(
+  target: ShellToken,
+  maybeUnsetVars: ReadonlySet<string>,
+): boolean {
+  if (maybeUnsetVars.size === 0) return false;
+  const surface = target.plainText.trim();
+  let referenced = false;
+  for (const name of maybeUnsetVars) {
+    const varRe = new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`, 'u');
+    if (varRe.test(surface)) {
+      referenced = true;
+      break;
+    }
+  }
+  if (!referenced) return false;
+  // Bare `$V` (`rm -rf ""` -> no-op) and bare `$(dirname "$V")` (`rm -rf "."` -> POSIX rm refuses)
+  // are safe even if `&&` short-circuited; any prefix/suffix (e.g. `"$V"/*` -> `/*` or `"$V/sub"` -> `/sub`)
+  // could expand into root deletion and must be blocked.
+  return !BARE_VAR_OR_DIRNAME_TARGET_RE.test(surface);
+}
+
+function taintConditionalState(scope: EvalScope): void {
+  for (const varName of scope.conditionalVars) {
+    scope.envVars.set(varName, UNSAFE_VAR_SENTINEL);
+  }
+  scope.conditionalVars.clear();
+  if (scope.conditionalCd) {
+    scope.currentCwd = '/';
+    scope.conditionalCd = false;
+  }
 }
 
 function evaluateRecursiveRmSegments(
@@ -1249,13 +1762,10 @@ function evaluateRecursiveRmSegments(
   if (depth > 2) return { ok: false, foundRecursiveRm: false };
   const trimmed = command.trim();
   if (trimmed.length === 0) return { ok: false, foundRecursiveRm: false };
-  if (
-    NON_RM_DANGEROUS_PATTERNS.some((pattern) => pattern.test(trimmed)) ||
-    extractGitWorktreeRestorePaths(trimmed)?.kind === 'restore'
-  ) {
+  if (hasNonRmDangerousCommand(trimmed)) {
     return { ok: false, foundRecursiveRm: false };
   }
-  if (!RECURSIVE_RM_PATTERN.test(trimmed)) {
+  if (!hasRecursiveRmCommand(trimmed)) {
     return { ok: false, foundRecursiveRm: false };
   }
 
@@ -1271,6 +1781,10 @@ function evaluateRecursiveRmSegments(
   const scopeStack: EvalScope[] = [
     {
       envVars: new Map<string, string>(inheritedEnv),
+      conditionalVars: new Set<string>(),
+      maybeUnsetVars: new Set<string>(),
+      conditionalCd: false,
+      branchDepth: 0,
       currentCwd: inheritedCwd ?? initialCwd,
       cwdExplicitlyChanged: inheritedCwdChanged,
     },
@@ -1281,8 +1795,15 @@ function evaluateRecursiveRmSegments(
     const scope = scopeStack[scopeStack.length - 1]!;
 
     if (segment.kind === 'subshell_push') {
+      if (segment.prevJoinOp === 'seq' || segment.prevJoinOp === 'none' || segment.prevJoinOp === 'or') {
+        taintConditionalState(scope);
+      }
       scopeStack.push({
         envVars: new Map<string, string>(scope.envVars),
+        conditionalVars: new Set<string>(),
+        maybeUnsetVars: new Set<string>(scope.maybeUnsetVars),
+        conditionalCd: false,
+        branchDepth: scope.branchDepth,
         currentCwd: scope.currentCwd,
         cwdExplicitlyChanged: scope.cwdExplicitlyChanged,
       });
@@ -1296,19 +1817,67 @@ function evaluateRecursiveRmSegments(
       continue;
     }
 
+    // 离开 `&&` 链（遇 `;` / `\n` / `||`）时，把仅在条件分支里赋值的变量与 cd 全部污染为不安全
+    if (segment.prevJoinOp === 'seq' || segment.prevJoinOp === 'or') {
+      taintConditionalState(scope);
+    }
+
     const tokens = stripRedirectionTokens(segment.tokens);
     if (tokens.length === 0) continue;
+
+    let isConditionalAssignOrCd =
+      scope.branchDepth > 0 || segment.prevJoinOp === 'and' || segment.prevJoinOp === 'or';
 
     let idx = 0;
     while (idx < tokens.length) {
       const tok = tokens[idx]!;
-      if (!tok.quoted && SHELL_CONTROL_PREFIXES.has(tok.plainText)) {
-        idx += 1;
-        continue;
+      if (!tok.quoted) {
+        if (
+          tok.plainText === 'if' ||
+          tok.plainText === 'case' ||
+          tok.plainText === 'for' ||
+          tok.plainText === 'while' ||
+          tok.plainText === 'until'
+        ) {
+          scope.branchDepth += 1;
+          isConditionalAssignOrCd = true;
+          idx += 1;
+          continue;
+        }
+        if (tok.plainText === 'fi' || tok.plainText === 'esac' || tok.plainText === 'done') {
+          if (scope.branchDepth > 0) scope.branchDepth -= 1;
+          idx += 1;
+          continue;
+        }
+        if (tok.plainText === 'then' || tok.plainText === 'elif' || tok.plainText === 'else') {
+          isConditionalAssignOrCd = true;
+          idx += 1;
+          continue;
+        }
+        if (SHELL_CONTROL_PREFIXES.has(tok.plainText)) {
+          idx += 1;
+          continue;
+        }
       }
       const assignment = parseAssignmentToken(tok, scope.envVars);
       if (assignment === undefined) break;
-      scope.envVars.set(assignment.name, assignment.value);
+      if (scope.branchDepth > 0 || segment.prevJoinOp === 'or') {
+        scope.envVars.set(assignment.name, UNSAFE_VAR_SENTINEL);
+        scope.maybeUnsetVars.delete(assignment.name);
+      } else if (segment.prevJoinOp === 'and') {
+        const hadPriorValue = scope.envVars.has(assignment.name);
+        scope.envVars.set(assignment.name, assignment.value);
+        if (hadPriorValue) {
+          scope.conditionalVars.add(assignment.name);
+          scope.maybeUnsetVars.delete(assignment.name);
+        } else {
+          scope.maybeUnsetVars.add(assignment.name);
+        }
+      } else {
+        scope.envVars.set(assignment.name, assignment.value);
+        scope.conditionalVars.delete(assignment.name);
+        scope.maybeUnsetVars.delete(assignment.name);
+      }
       idx += 1;
     }
 
@@ -1337,7 +1906,23 @@ function evaluateRecursiveRmSegments(
       for (let j = idx + 1; j < tokens.length; j += 1) {
         const assignment = parseAssignmentToken(tokens[j]!, scope.envVars);
         if (assignment !== undefined) {
-          scope.envVars.set(assignment.name, assignment.value);
+          if (scope.branchDepth > 0 || segment.prevJoinOp === 'or') {
+            scope.envVars.set(assignment.name, UNSAFE_VAR_SENTINEL);
+            scope.maybeUnsetVars.delete(assignment.name);
+          } else if (segment.prevJoinOp === 'and') {
+            const hadPriorValue = scope.envVars.has(assignment.name);
+            scope.envVars.set(assignment.name, assignment.value);
+            if (hadPriorValue) {
+              scope.conditionalVars.add(assignment.name);
+              scope.maybeUnsetVars.delete(assignment.name);
+            } else {
+              scope.maybeUnsetVars.add(assignment.name);
+            }
+          } else {
+            scope.envVars.set(assignment.name, assignment.value);
+            scope.conditionalVars.delete(assignment.name);
+            scope.maybeUnsetVars.delete(assignment.name);
+          }
         } else if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(tokens[j]!.plainText)) {
           continue;
         } else if (!tokens[j]!.quoted && tokens[j]!.plainText.startsWith('-')) {
@@ -1351,6 +1936,10 @@ function evaluateRecursiveRmSegments(
 
     if (cmdBase === 'cd') {
       scope.cwdExplicitlyChanged = true;
+      if (scope.branchDepth > 0 || segment.prevJoinOp === 'or') {
+        scope.currentCwd = '/';
+        continue;
+      }
       let argIdx = idx + 1;
       while (
         argIdx < tokens.length &&
@@ -1376,6 +1965,11 @@ function evaluateRecursiveRmSegments(
           scope.currentCwd = undefined;
         }
       }
+      if (isConditionalAssignOrCd && segment.prevJoinOp === 'and') {
+        scope.conditionalCd = true;
+      } else {
+        scope.conditionalCd = false;
+      }
       continue;
     }
 
@@ -1386,7 +1980,7 @@ function evaluateRecursiveRmSegments(
         actionIdx += 1;
       }
       const actionTok = tokens[actionIdx];
-      if (actionTok !== undefined && RECURSIVE_RM_PATTERN.test(actionTok.plainText)) {
+      if (actionTok !== undefined && hasRecursiveRmCommand(actionTok.plainText, depth + 1)) {
         const trapBody = actionTok.plainText;
         const trapResult = evaluateRecursiveRmSegments(
           trapBody,
@@ -1406,7 +2000,7 @@ function evaluateRecursiveRmSegments(
     }
 
     if (cmdBase !== 'rm') {
-      if (RECURSIVE_RM_PATTERN.test(segment.raw)) {
+      if (hasRecursiveRmCommand(segment.raw, depth + 1)) {
         return { ok: false, foundRecursiveRm };
       }
       continue;
@@ -1442,6 +2036,9 @@ function evaluateRecursiveRmSegments(
 
     foundRecursiveRm = true;
     for (const target of targets) {
+      if (targetReferencesMaybeUnsetUnsafeForm(target, scope.maybeUnsetVars)) {
+        return { ok: false, foundRecursiveRm };
+      }
       const resolved = resolveTokenValue(target, scope.envVars);
       if (
         resolved === undefined ||

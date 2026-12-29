@@ -146,17 +146,79 @@ function compileSingleGlob(glob: string): RegExp {
     const ch = normalized[i]!;
     if (ch === '*') {
       if (normalized[i + 1] === '*') {
-        // `/**/` matches zero or more directories; trailing `/**` matches anything inside
-        if (normalized[i + 2] === '/') {
-          regex += '(?:.*/)?';
-          i += 3;
+        const prevIsBoundary = i === 0 || normalized[i - 1] === '/';
+        const nextChar = normalized[i + 2];
+        const nextIsBoundary = nextChar === undefined || nextChar === '/';
+        if (prevIsBoundary && nextIsBoundary) {
+          // `/**/` matches zero or more directories; trailing `/**` matches anything inside
+          if (nextChar === '/') {
+            regex += '(?:.*/)?';
+            i += 3;
+            continue;
+          }
+          regex += '.*';
+          i += 2;
           continue;
         }
-        regex += '.*';
-        i += 2;
+        // Non-boundary `**` (e.g. `a/**b`) collapses to single-segment wildcard
+        while (normalized[i] === '*') {
+          i += 1;
+        }
+        regex += '[^/]*';
         continue;
       }
       regex += '[^/]*';
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      let j = i + 1;
+      if (j < normalized.length && (normalized[j] === '!' || normalized[j] === '^')) {
+        j += 1;
+      }
+      if (j < normalized.length && normalized[j] === ']') {
+        j += 1;
+      }
+      let closed = false;
+      while (j < normalized.length) {
+        if (normalized[j] === '\\' && j + 1 < normalized.length) {
+          j += 2;
+          continue;
+        }
+        if (normalized[j] === ']') {
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        let body = normalized.slice(i + 1, j);
+        let negated = false;
+        if (body.startsWith('!') || body.startsWith('^')) {
+          negated = true;
+          body = body.slice(1);
+        }
+        let classRegex = '[';
+        if (negated) {
+          classRegex += '^';
+        }
+        for (let k = 0; k < body.length; k += 1) {
+          const bc = body[k]!;
+          if (bc === '\\' && k + 1 < body.length) {
+            classRegex += `\\${body[k + 1]!}`;
+            k += 1;
+          } else if (bc === '[') {
+            classRegex += '\\[';
+          } else {
+            classRegex += bc;
+          }
+        }
+        classRegex += ']';
+        regex += classRegex;
+        i = j + 1;
+        continue;
+      }
+      regex += '\\[';
       i += 1;
       continue;
     }

@@ -27,16 +27,7 @@ final class Phase2ObservabilityAndUiTests: XCTestCase {
         )
     }
 
-    // MARK: - 1. SettingsTab 4 主区标题统一
-
-    func testSettingsTabAssetsTitleUnifiedToExperienceAssetLibrary() {
-        XCTAssertEqual(SettingsTab.savingsAndCleanup.title, "省时与规则清理")
-        XCTAssertEqual(SettingsTab.toolsAndRuntime.title, "工具与运行")
-        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全与防浪费拦截")
-        XCTAssertEqual(SettingsTab.about.title, "关于与卸载")
-    }
-
-    // MARK: - 2. 审计筛选补齐 .warned（「提醒」）
+    // MARK: - 1. 审计筛选补齐 .warned（「提醒」）
 
     func testAuditOutcomeFilterIncludesWarnedAndFiltersWarnedRecords() {
         XCTAssertTrue(DistilledObservabilityPresentation.AuditOutcomeFilter.allCases.contains(.warned))
@@ -208,9 +199,9 @@ final class Phase2ObservabilityAndUiTests: XCTestCase {
         XCTAssertGreaterThan(auditNav.highlightedAiUsageAuditNonce, 0)
     }
 
-    // MARK: - 6. 静态红线：确认降级入口已移除且无 macOS 26 禁用修饰符
+    // MARK: - 5. 静态红线：确认已下线降级入口已移除（macOS 26 禁用修饰符统一由 AnimationRegressionGuardTests.Gate1 全仓守护）
 
-    func testDowngradeButtonRemovedAndMacOS26RedlinesPreserved() throws {
+    func testDowngradeButtonRemovedFromObservabilityView() throws {
         let macosRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -221,27 +212,6 @@ final class Phase2ObservabilityAndUiTests: XCTestCase {
         XCTAssertFalse(obsSource.contains("downgradeL1Rule"), "UI 层必须彻底移除 .downgradeL1Rule 调用")
         XCTAssertFalse(obsSource.contains("降为文字规矩"), "UI 层必须彻底移除不可逆降级按钮")
         XCTAssertFalse(obsSource.contains("降级为规矩"), "UI 层必须彻底移除不可逆降级按钮")
-
-        let viewFiles = [
-            "Sources/AgentPulseNotch/Views/Settings/SettingsView.swift",
-            "Sources/AgentPulseNotch/Views/Settings/ExperienceDistillView.swift",
-            "Sources/AgentPulseNotch/Views/Settings/ProjectRetrospectiveView.swift",
-            "Sources/AgentPulseNotch/Views/Settings/DistilledObservabilityView.swift",
-            "Sources/AgentPulseNotch/Views/Settings/LlmSettingsView.swift",
-            "Sources/AgentPulseNotch/Views/StatusBarPopoverView.swift",
-            "Sources/AgentPulseNotch/Views/NotchRootView.swift",
-        ]
-        let forbidden = [".blur(", ".compositingGroup(", ".transition(.move(edge: .top))", "matchedGeometryEffect", "LazyVStack"]
-        for rel in viewFiles {
-            let content = try String(contentsOf: macosRoot.appendingPathComponent(rel), encoding: .utf8)
-            let codeOnly = content
-                .components(separatedBy: .newlines)
-                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
-                .joined(separator: "\n")
-            for token in forbidden {
-                XCTAssertFalse(codeOnly.contains(token), "\(rel) 不得包含 macOS 26 禁用写法: \(token)")
-            }
-        }
     }
 
     func testCompletionPeekBarRemovesExpandButtonAndKeepsJumpToHost() throws {

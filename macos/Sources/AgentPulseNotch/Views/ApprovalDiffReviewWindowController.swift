@@ -770,11 +770,14 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         let capturedGeneration = loadGeneration
         session.isLoading = true
 
+        let backendPrePushMutation = session.request?.prePushInlineMutation
+
         loadTask = Task { @MainActor [weak self] in
             let snapshot = await ApprovalGitDiffInspector.loadMultiRepoChanges(
                 targets: targets,
                 maxFiles: ApprovalDiffReviewSession.fullLoadMaxFiles,
-                maxLinesPerFile: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile
+                maxLinesPerFile: ApprovalDiffReviewSession.fullLoadMaxLinesPerFile,
+                backendPrePushMutation: backendPrePushMutation
             )
             guard !Task.isCancelled,
                   let self,
@@ -1434,7 +1437,9 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
                 action: action,
                 reason: reason,
                 persistDenyRule: persistDenyRule,
-                denyRulePattern: denyRulePattern
+                denyRulePattern: denyRulePattern,
+                diffFileCount: session.snapshot?.totalFileCount,
+                hasPrePushWarning: session.snapshot.map { $0.prePushWarning != nil }
             )
         )
         close()
@@ -1467,7 +1472,12 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             store.respondToNativeAxInteraction(requestId: request.requestId, choice: .openPanel)
         } else {
             store.respondToInteraction(
-                InteractionResponse(requestId: request.requestId, action: .fallbackNative)
+                InteractionResponse(
+                    requestId: request.requestId,
+                    action: .fallbackNative,
+                    diffFileCount: session.snapshot?.totalFileCount,
+                    hasPrePushWarning: session.snapshot.map { $0.prePushWarning != nil }
+                )
             )
             if !store.isPinned {
                 store.setExpanded(false)
@@ -2017,12 +2027,14 @@ struct ApprovalDiffReviewView: View {
                     Text("\(resolvedLabel)：\(prevReason)")
                         .font(NotchTypography.rowSecondary)
                         .foregroundStyle(PulsePalette.bodyText)
-                        .lineLimit(2)
+                        .lineLimit(4)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 7)
                 .background(PulsePalette.coral.opacity(0.09))
+                .help("\(resolvedLabel)：\(prevReason)")
 
                 Rectangle()
                     .fill(PulsePalette.hairline)
@@ -2266,6 +2278,7 @@ struct ApprovalDiffReviewView: View {
         let displayAnchor = trimmedAnchorTitle.isEmpty ? "指定锚点" : trimmedAnchorTitle
         let shortTime = WaveFlightRecorderPresentation.formatShortTime(capturedAt)
         let timeSuffix = (capturedAt > 0 && shortTime != "--:--") ? " (\(shortTime))" : ""
+        let fullRollbackHelp = "以下为回退至「\(displayAnchor)」\(timeSuffix)后将恢复的文件差异（仅预览，尚未执行回退）"
         return HStack(alignment: .center, spacing: 8) {
             Text("回退预览")
                 .font(NotchTypography.microBadge)
@@ -2278,16 +2291,18 @@ struct ApprovalDiffReviewView: View {
                 )
                 .fixedSize()
 
-            Text("以下为回退至「\(displayAnchor)」\(timeSuffix)后将恢复的文件差异（仅预览，尚未执行回退）")
+            Text("回退至「\(displayAnchor)」\(timeSuffix)的文件差异 · 仅预览，未执行")
                 .font(NotchTypography.rowSecondary)
                 .foregroundStyle(PulsePalette.bodyText)
-                .lineLimit(1)
+                .lineLimit(2)
                 .truncationMode(.tail)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(Color.black.opacity(0.24))
+        .help(fullRollbackHelp)
     }
 
     private var requestInvalidatedBanner: some View {
@@ -2325,7 +2340,8 @@ struct ApprovalDiffReviewView: View {
     }
 
     private func prePushWarningBanner(_ warning: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
+        let isZeroDiffPrePush = InteractionPromptCard.isZeroDiffPrePushMutation(session.snapshot)
+        return HStack(alignment: .center, spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(PulsePalette.amber)
@@ -2333,11 +2349,16 @@ struct ApprovalDiffReviewView: View {
             Text(warning)
                 .font(NotchTypography.rowSecondary)
                 .foregroundStyle(PulsePalette.amber.opacity(0.95))
-                .lineLimit(2)
+                .lineLimit(nil)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .help(warning)
 
-            if isApprovalMode && !isOpenHostOnlyMode && !isAxDrivenTransport && !session.isRequestInvalidated {
+            if isApprovalMode
+                && !isOpenHostOnlyMode
+                && !isAxDrivenTransport
+                && !session.isRequestInvalidated
+                && !(isZeroDiffPrePush && !session.isFeedbackComposerVisible) {
                 InteractionActionButton(
                     title: "退回拆步",
                     tint: PulsePalette.amber,
@@ -2429,14 +2450,34 @@ struct ApprovalDiffReviewView: View {
         let triggerSummary = resolvedApprovalTriggerSummary
         let commandLines = Self.formattedInspectableCommandLines(rawCommand)
 
+        let ruleLabel = (approvalRequest?.policyRuleLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let triggerSourceLabel = ruleLabel.isEmpty ? "触发原因" : "规则触发"
+        let isLongCommand = commandLines.count > 8 || rawCommand.count > 480
+
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 if !triggerSummary.isEmpty {
-                    Text(triggerSummary)
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(triggerSourceLabel)
+                            .font(NotchTypography.microBadgeMedium)
+                            .foregroundStyle(PulsePalette.amber)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(PulsePalette.amber.opacity(0.14))
+                            )
+                            .fixedSize()
+
+                        Text(triggerSummary)
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     Text("待执行命令")
                         .font(NotchTypography.rowSecondary)
@@ -2465,19 +2506,30 @@ struct ApprovalDiffReviewView: View {
             }
 
             if !rawCommand.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
+                let commandLinesContent = VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(commandLines.enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.system(size: 11, weight: .regular, design: .monospaced))
                             .foregroundStyle(PulsePalette.bodyText)
                             .textSelection(.enabled)
-                            .lineLimit(2)
-                            .truncationMode(.middle)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
+
+                Group {
+                    if isLongCommand {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            commandLinesContent
+                        }
+                        .frame(maxHeight: 220)
+                    } else {
+                        commandLinesContent
+                    }
+                }
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color.black.opacity(0.34))
@@ -2948,19 +3000,11 @@ struct ApprovalDiffReviewView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(PulsePalette.amber)
 
-                Text("待执行完整命令（尚未落盘，可直接审阅改动脚本）")
+                Text("待执行完整命令")
                     .font(NotchTypography.rowSecondaryStrong)
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if !triggerSummary.isEmpty {
-                    Text(triggerSummary)
-                        .font(NotchTypography.microBadge)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
+                    .fixedSize()
 
                 Spacer(minLength: 6)
 
@@ -2994,6 +3038,23 @@ struct ApprovalDiffReviewView: View {
             Rectangle()
                 .fill(PulsePalette.hairline)
                 .frame(height: 1)
+
+            if !triggerSummary.isEmpty {
+                Text(triggerSummary)
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.metaText)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.16))
+
+                Rectangle()
+                    .fill(PulsePalette.hairline)
+                    .frame(height: 1)
+            }
 
             GeometryReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
@@ -3097,7 +3158,8 @@ struct ApprovalDiffReviewView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
-                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 240, alignment: .leading)
+                        .layoutPriority(0)
                     }
 
                     if ctx.pushTarget != nil && commitParts != nil {
@@ -3121,6 +3183,7 @@ struct ApprovalDiffReviewView: View {
                                 .truncationMode(.tail)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(1)
                     } else {
                         Spacer(minLength: 0)
                     }
@@ -3672,10 +3735,15 @@ struct ApprovalDiffReviewView: View {
                 Spacer(minLength: 12)
 
                 HStack(spacing: 8) {
+                    let isZeroDiffPrePush = InteractionPromptCard.isZeroDiffPrePushMutation(session.snapshot)
+
                     if let agentType = approvalRequest?.agentType,
-                       InteractionPromptCard.showsSessionAlwaysAllowButton(
+                       InteractionPromptCard.allowsSessionAlwaysAllowButton(
                            agentType: agentType,
-                           riskLevel: effectiveBrief?.riskLevel
+                           riskLevel: effectiveBrief?.riskLevel,
+                           snapshot: session.snapshot,
+                           policyRuleSources: approvalRequest?.policyRuleSources,
+                           prePushInlineMutation: approvalRequest?.prePushInlineMutation
                        ) {
                         InteractionActionButton(
                             title: "本会话同类免审",
@@ -3686,13 +3754,38 @@ struct ApprovalDiffReviewView: View {
                         }
                     }
 
-                    InteractionActionButton(
-                        title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
-                        tint: PulsePalette.emerald,
-                        style: (session.isFeedbackComposerVisible && hasFeedback) ? .neutral : .filled,
-                        isDisabled: session.isSubmitting || session.isRequestInvalidated
-                    ) {
-                        onSubmitProtocol(.allow, nil, nil, nil)
+                    if isZeroDiffPrePush && !session.isFeedbackComposerVisible {
+                        InteractionActionButton(
+                            title: "无 Diff 仍放行",
+                            style: .neutral,
+                            isDisabled: session.isSubmitting || session.isRequestInvalidated
+                        ) {
+                            onSubmitProtocol(.allow, nil, nil, nil)
+                        }
+
+                        InteractionActionButton(
+                            title: "退回拆步",
+                            tint: PulsePalette.amber,
+                            style: .filled,
+                            isDisabled: session.isSubmitting || session.isRequestInvalidated
+                        ) {
+                            onSubmitProtocol(
+                                .deny,
+                                "用户在改动审阅浮窗退回了本次操作并给出修改意见：「\(ApprovalDiffReviewSession.splitStepFeedbackTemplate)」。请不要中止任务，直接按此意见修改并重新验证后再继续。",
+                                nil,
+                                nil
+                            )
+                        }
+                        .help("一键退回并要求 AI 先落盘修改供审阅 Diff，再执行推送")
+                    } else {
+                        InteractionActionButton(
+                            title: supportsAlwaysAllowHook ? "允许本次" : "允许执行",
+                            tint: PulsePalette.emerald,
+                            style: (session.isFeedbackComposerVisible && hasFeedback) ? .neutral : .filled,
+                            isDisabled: session.isSubmitting || session.isRequestInvalidated
+                        ) {
+                            onSubmitProtocol(.allow, nil, nil, nil)
+                        }
                     }
                 }
             }
@@ -3702,8 +3795,15 @@ struct ApprovalDiffReviewView: View {
     private func persistDenyRuleRow(_ suggestion: ApprovalDenyRuleSuggestion) -> some View {
         let displayLabel = suggestion.displayLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let checkboxText = displayLabel.isEmpty
-            ? "以后自动拦截此类命令（可在设置「安全拦截」取消）"
-            : "以后自动拦截「\(displayLabel)」（可在设置「安全拦截」取消）"
+            ? "以后自动拦截此类命令"
+            : "以后自动拦截「\(displayLabel)」"
+        let trimmedReason = suggestion.reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let helpText = [
+            trimmedReason,
+            "可在设置「安全与防浪费拦截 → 自定义规则」取消",
+        ]
+        .filter { !$0.isEmpty }
+        .joined(separator: "\n")
 
         return Button {
             session.persistDenyRuleChecked.toggle()
@@ -3729,8 +3829,8 @@ struct ApprovalDiffReviewView: View {
                 Text(checkboxText)
                     .font(NotchTypography.rowSecondaryRegular)
                     .foregroundStyle(session.persistDenyRuleChecked ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .contentShape(Rectangle())
@@ -3738,7 +3838,7 @@ struct ApprovalDiffReviewView: View {
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
-        .help(suggestion.reason)
+        .help(helpText)
     }
 
     // MARK: - Helpers

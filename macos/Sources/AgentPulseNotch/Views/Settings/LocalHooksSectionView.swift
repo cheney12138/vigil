@@ -592,7 +592,7 @@ private struct LocalHookRowView: View, Equatable {
 
     @ViewBuilder
     private var secondaryMetadataLine: some View {
-        HStack(alignment: .center, spacing: 6) {
+        VStack(alignment: .leading, spacing: 3) {
             if !item.events.isEmpty {
                 eventTokensRow
             } else if !displayPathText.isEmpty {
@@ -601,16 +601,12 @@ private struct LocalHookRowView: View, Equatable {
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .help(displayPathText)
             }
 
             if let conflict = primaryVisibleConflict {
                 let reason = conflict.reason.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !reason.isEmpty {
-                    if !item.events.isEmpty {
-                        Text("·")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                    }
                     Text(reason)
                         .font(VigilSettingsTypography.caption)
                         .foregroundStyle(
@@ -618,8 +614,11 @@ private struct LocalHookRowView: View, Equatable {
                                 ? PulsePalette.coral.opacity(0.92)
                                 : PulsePalette.amber.opacity(0.92)
                         )
-                        .lineLimit(1)
+                        .lineLimit(2)
                         .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .help(reason)
                 }
             }
         }

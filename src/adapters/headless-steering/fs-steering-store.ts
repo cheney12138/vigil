@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 
 import {
   formatHeadlessSteeringMessage,
@@ -38,6 +38,24 @@ export const DEFAULT_IMMUNE_RULE_MODES: ImmuneRuleModeMap = Object.freeze({
 
 const DEFAULT_STEERING_TTL_MS = 15 * 60 * 1000;
 const MAX_STEERING_ATTACHMENTS = 8;
+const IMAGE_ATTACHMENT_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.heic',
+  '.tiff',
+  '.bmp',
+]);
+
+function isImageAttachmentPath(filePath: string): boolean {
+  return IMAGE_ATTACHMENT_EXTENSIONS.has(extname(filePath).toLowerCase());
+}
+
+function areAllImageAttachments(attachments: readonly string[]): boolean {
+  return attachments.length > 0 && attachments.every(isImageAttachmentPath);
+}
 
 interface StoredHeadlessSteering {
   readonly id: string;
@@ -188,7 +206,9 @@ function readStoredSteeringSync(filePath: string): StoredHeadlessSteering | unde
       trimmedMessage.length > 0
         ? trimmedMessage
         : attachments !== undefined
-          ? '（见附图）'
+          ? areAllImageAttachments(attachments)
+            ? '（见附图）'
+            : '（见附件）'
           : '';
     if (
       typeof obj.id !== 'string' ||
@@ -935,7 +955,13 @@ export function enqueueHeadlessSteeringSync(input: {
   const attachments = normalizeSteeringAttachments(input.attachments);
   const rawTrimmed = input.message.trim();
   const trimmedMessage =
-    rawTrimmed.length > 0 ? rawTrimmed : attachments !== undefined ? '（见附图）' : '';
+    rawTrimmed.length > 0
+      ? rawTrimmed
+      : attachments !== undefined
+        ? areAllImageAttachments(attachments)
+          ? '（见附图）'
+          : '（见附件）'
+        : '';
   const stored: StoredHeadlessSteering = {
     id: randomUUID(),
     cwd: normalizeCwdKey(input.cwd),
@@ -1140,7 +1166,10 @@ function formatHookMessageWithAttachments(stored: StoredHeadlessSteering): strin
     return base;
   }
   const lines = stored.attachments.map((p) => `- ${p}`).join('\n');
-  return `${base}\n[用户附图路径（可用读图工具查看）：\n${lines}]`;
+  const header = areAllImageAttachments(stored.attachments)
+    ? '用户附图路径（可用读图工具查看）：'
+    : '用户附件路径（请直接读取/查看）：';
+  return `${base}\n[${header}\n${lines}]`;
 }
 
 function toConsumedSteeringResult(stored: StoredHeadlessSteering): PendingHeadlessSteeringSummary & {

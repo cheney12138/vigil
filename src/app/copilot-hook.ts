@@ -57,6 +57,7 @@ import {
   runUnifiedPostToolPipeline,
   runUnifiedPreToolPipeline,
 } from './hooks/unified-hook-pipeline.js';
+import { runImmuneShadowStopHook } from './immune-shadow-hook.js';
 import { captureTerminalRoutingHint } from './terminal-env.js';
 import { registerDefaultExternalTaskProviders } from './external-task-providers.js';
 
@@ -82,6 +83,7 @@ const COPILOT_BEACON_EVENT_MAP: Readonly<Record<string, BeaconEventKind>> = {
   pretooluse: 'tool_start',
   posttooluse: 'tool_end',
   erroroccurred: 'agent_settled',
+  stop: 'agent_settled',
   sessionend: 'session_end',
 };
 
@@ -702,8 +704,8 @@ export async function handleCopilotHook(
           codeRuleToolName: guardToolName,
           fileHintToolName,
           skillToolName: guardToolName,
-          checkHeadlessGit: false,
-          checkDangerousCommand: false,
+          checkHeadlessGit: isHeadlessSession,
+          checkDangerousCommand: true,
           evaluateEfficiency: true,
         },
       );
@@ -799,6 +801,32 @@ export async function handleCopilotHook(
       }
 
       return PRE_TOOL_ALLOW_RESULT;
+    }
+
+    if (eventNorm === 'stop' || eventNorm === 'sessionend') {
+      try {
+        const stopResult = runImmuneShadowStopHook({
+          agent: COPILOT_HOOK_AGENT_TYPE,
+          sessionId,
+          cwd,
+          nowMs: ts,
+          ...(deps.homeDir === undefined ? {} : { homeDir: deps.homeDir }),
+          ...(deps.guardStateDir === undefined ? {} : { guardStateDir: deps.guardStateDir }),
+          ...(deps.guardConfigPath === undefined ? {} : { guardConfigPath: deps.guardConfigPath }),
+          ...(deps.policyDbPath === undefined ? {} : { dbPath: deps.policyDbPath }),
+        });
+        if (eventNorm === 'stop' && stopResult?.softBlock !== undefined) {
+          return {
+            stdoutJson: {
+              permissionDecision: 'deny',
+              permissionDecisionReason: stopResult.softBlock.feedbackPrompt,
+            },
+          };
+        }
+      } catch {
+        /* fail-open */
+      }
+      return {};
     }
 
     if (eventNorm === 'sessionstart') {

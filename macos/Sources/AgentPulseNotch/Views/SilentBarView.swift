@@ -1,7 +1,7 @@
 import SwiftUI
 
 // ============================================================================
-// SilentBarView — 自由浮窗模式折叠态静默长条（352 × 34pt OLED 胶囊）
+// SilentBarView — 自由浮窗模式折叠态静默长条（184 × 34pt OLED 胶囊）
 //
 // 职责：
 //   - 与 CollapsedPillView 共享 CollapsedStatusSnapshot，保持状态灯/动效语义零漂移
@@ -563,6 +563,46 @@ struct SilentBarView: View {
         }
     }
 
+    private var hidesLeftLabelForWideBadge: Bool {
+        showsApprovalPill || !store.isConnected || status.isWaitingUser
+    }
+
+    private var rightBadgeSummaryText: String? {
+        if showsApprovalPill {
+            return "待审批"
+        }
+        if !store.isConnected {
+            return "未连接"
+        }
+        if status.hasActiveFileConflict || status.isAlerting {
+            return "告警"
+        }
+        if status.isWaitingUser {
+            return "待确认"
+        }
+        if let fraction = Self.resolvedSingleTaskFraction(for: status.activeWorkspace) {
+            return fraction
+        }
+        if let peek = activeCompletionPeek {
+            return peek.tone == .success ? "已完成" : (peek.tone == .warn ? "有提醒" : "失败")
+        }
+        return nil
+    }
+
+    private var barTooltipText: String {
+        if showMultiAgentTicker, let item = currentTickerItem {
+            let detail = item.detailText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !detail.isEmpty && detail != item.badgeLabel {
+                return "\(item.badgeLabel) · \(detail)"
+            }
+            return item.badgeLabel
+        }
+        if let summary = rightBadgeSummaryText {
+            return "\(resolvedProjectName) · \(summary)"
+        }
+        return resolvedProjectName
+    }
+
     private var resolvedProjectName: String {
         if let wsName = status.activeWorkspace?.projectName.trimmingCharacters(in: .whitespacesAndNewlines),
            !wsName.isEmpty {
@@ -639,6 +679,7 @@ struct SilentBarView: View {
                     onDragMoved: onDragMoved,
                     onDragEnded: onDragEnded
                 )
+                .help(barTooltipText)
             }
         }
         .overlay {
@@ -738,12 +779,14 @@ struct SilentBarView: View {
             )
             .frame(width: 36, height: 23)
 
-            Text(resolvedProjectName)
-                .font(NotchTypography.rowPrimaryStrong)
-                .foregroundStyle(PulsePalette.primaryText)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if !hidesLeftLabelForWideBadge {
+                Text(resolvedProjectName)
+                    .font(NotchTypography.rowPrimaryStrong)
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

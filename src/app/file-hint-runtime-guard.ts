@@ -52,6 +52,8 @@ export interface FileHintPreToolGuardInput {
   readonly guardStateDir?: string;
   readonly policyDbPath?: string;
   readonly enabledOverride?: boolean;
+  /** 仅匹配不标记已投递/不写审计，由上层在最终 allow 后调用 markFileHintsDeliveredSync 提交。 */
+  readonly deferMarkDelivered?: boolean;
 }
 
 export interface FileHintPreToolGuardResult {
@@ -62,6 +64,8 @@ export interface FileHintPreToolGuardResult {
 
 export interface StagedFileHintEntry {
   readonly ruleId: string;
+  readonly dedupKey?: string;
+  readonly canonicalCwd?: string;
   readonly assetId: string;
   readonly matchedFile: string;
   readonly toolName: string;
@@ -85,6 +89,8 @@ interface FileHintSessionPaths {
 
 interface DeliveredFileHintRecord {
   readonly ruleId: string;
+  readonly dedupKey?: string;
+  readonly canonicalCwd?: string;
   readonly deliveredAt: number;
 }
 
@@ -479,6 +485,45 @@ function hashEntryKey(key: string): string {
   return createHash('sha256').update(key).digest('hex').slice(0, 24);
 }
 
+function resolveCanonicalHintCwd(cwd: string | undefined): string {
+  const clean = typeof cwd === 'string' ? cwd.trim() : '';
+  if (clean.length === 0) return '';
+  return resolveCanonicalProjectRootSync(clean);
+}
+
+function buildFileHintDedupKey(ruleId: string, canonicalCwd: string): string {
+  return canonicalCwd.length > 0 ? `${canonicalCwd}\0${ruleId}` : ruleId;
+}
+
+function collectExcludedRuleIdsForCwd(
+  state: {
+    readonly deliveredRuleIds: readonly string[];
+    readonly activePending: readonly StagedFileHintEntry[];
+  },
+  canonicalCwd: string,
+): Set<string> {
+  const excluded = new Set<string>();
+  const prefix = canonicalCwd.length > 0 ? `${canonicalCwd}\0` : '';
+  for (const key of state.deliveredRuleIds) {
+    const sepIdx = key.indexOf('\0');
+    if (sepIdx < 0) {
+      excluded.add(key);
+    } else if (prefix.length > 0 && key.startsWith(prefix)) {
+      excluded.add(key.slice(prefix.length));
+    }
+  }
+  for (const entry of state.activePending) {
+    if (
+      entry.canonicalCwd === undefined ||
+      entry.canonicalCwd.length === 0 ||
+      (canonicalCwd.length > 0 && entry.canonicalCwd === canonicalCwd)
+    ) {
+      excluded.add(entry.ruleId);
+    }
+  }
+  return excluded;
+}
+
 function normalizeStringArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) {
     return [];
@@ -519,8 +564,18 @@ function parseStagedEntry(raw: unknown): StagedFileHintEntry | undefined {
   ) {
     return undefined;
   }
+  const dedupKey =
+    typeof obj['dedupKey'] === 'string' && obj['dedupKey'].trim().length > 0
+      ? obj['dedupKey']
+      : undefined;
+  const canonicalCwd =
+    typeof obj['canonicalCwd'] === 'string' && obj['canonicalCwd'].trim().length > 0
+      ? obj['canonicalCwd'].trim()
+      : undefined;
   return {
     ruleId,
+    ...(dedupKey === undefined ? {} : { dedupKey }),
+    ...(canonicalCwd === undefined ? {} : { canonicalCwd }),
     assetId,
     matchedFile,
     toolName,
@@ -669,6 +724,10 @@ function readSessionFileHintStateSync(
   const deliveredSeen = new Set<string>();
   for (const { parsed } of readEntryFilesSync(paths.deliveredDir)) {
     const ruleId = typeof parsed['ruleId'] === 'string' ? parsed['ruleId'].trim() : '';
+    const dedupKey =
+      typeof parsed['dedupKey'] === 'string' && parsed['dedupKey'].length > 0
+        ? parsed['dedupKey']
+        : ruleId;
     const deliveredAt = parsed['deliveredAt'];
     if (
       ruleId.length === 0 ||
@@ -678,9 +737,9 @@ function readSessionFileHintStateSync(
     ) {
       continue;
     }
-    if (!deliveredSeen.has(ruleId)) {
-      deliveredSeen.add(ruleId);
-      deliveredRuleIds.push(ruleId);
+    if (!deliveredSeen.has(dedupKey)) {
+      deliveredSeen.add(dedupKey);
+      deliveredRuleIds.push(dedupKey);
     }
   }
 
@@ -692,7 +751,8 @@ function readSessionFileHintStateSync(
       expiredStagedFileNames.push(fileName);
       continue;
     }
-    if (deliveredSeen.has(entry.ruleId)) {
+    const entryKey = entry.dedupKey ?? entry.ruleId;
+    if (deliveredSeen.has(entryKey) || (entry.canonicalCwd === undefined && deliveredSeen.has(entry.ruleId))) {
       expiredStagedFileNames.push(fileName);
       continue;
     }
@@ -708,10 +768,11 @@ function readSessionFileHintStateSync(
   const activePending: StagedFileHintEntry[] = [];
   const pendingSeen = new Set<string>();
   for (const item of stagedRecords) {
-    if (pendingSeen.has(item.entry.ruleId)) {
+    const entryKey = item.entry.dedupKey ?? item.entry.ruleId;
+    if (pendingSeen.has(entryKey)) {
       continue;
     }
-    pendingSeen.add(item.entry.ruleId);
+    pendingSeen.add(entryKey);
     activePending.push(item.entry);
   }
 
@@ -884,6 +945,7 @@ export function evaluateFileHintPreToolGuard(
     }
 
     const nowMs = resolveNowMs(input.nowMs);
+    const canonicalCwd = resolveCanonicalHintCwd(cleanCwd);
     const paths = resolveFileHintSessionPaths({
       ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
       ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
@@ -891,10 +953,7 @@ export function evaluateFileHintPreToolGuard(
       ...(input.guardStateDir === undefined ? {} : { guardStateDir: input.guardStateDir }),
     });
     const state = readSessionFileHintStateSync(paths, nowMs);
-    const excludedRuleIds = new Set<string>([
-      ...state.deliveredRuleIds,
-      ...state.activePending.map((entry) => entry.ruleId),
-    ]);
+    const excludedRuleIds = collectExcludedRuleIdsForCwd(state, canonicalCwd);
 
     const matchedRules = matchProjectFileHints({
       targetPaths,
@@ -910,21 +969,81 @@ export function evaluateFileHintPreToolGuard(
       return UNMATCHED_RESULT;
     }
 
-    for (const m of matchedRules) {
+    if (input.deferMarkDelivered !== true) {
+      markFileHintsDeliveredSync({
+        agent: input.agent,
+        ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+        cwd: cleanCwd,
+        toolName: input.toolName,
+        matchedRules,
+        nowMs,
+        ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
+        ...(input.vigilRoot === undefined ? {} : { vigilRoot: input.vigilRoot }),
+        ...(input.guardStateDir === undefined ? {} : { guardStateDir: input.guardStateDir }),
+        ...(input.policyDbPath === undefined ? {} : { policyDbPath: input.policyDbPath }),
+      });
+    }
+
+    return {
+      matched: true,
+      additionalContext,
+      matchedRules,
+    };
+  } catch {
+    return UNMATCHED_RESULT;
+  }
+}
+
+/**
+ * 将已匹配的 file-hints 原子标记为已投递并补记 `policy_hits`（供延迟提交管线在最终 allow 后调用）。
+ */
+export function markFileHintsDeliveredSync(input: {
+  readonly agent: string;
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly toolName: string;
+  readonly matchedRules: readonly MatchedFileHint[];
+  readonly nowMs?: number;
+  readonly homeDir?: string;
+  readonly vigilRoot?: string;
+  readonly guardStateDir?: string;
+  readonly policyDbPath?: string;
+}): void {
+  try {
+    if (shouldBypassInTestEnv(input) || input.matchedRules.length === 0) {
+      return;
+    }
+    const cleanCwd = typeof input.cwd === 'string' ? input.cwd.trim() : '';
+    const canonicalCwd = resolveCanonicalHintCwd(cleanCwd);
+    const nowMs = resolveNowMs(input.nowMs);
+    const paths = resolveFileHintSessionPaths({
+      ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
+      ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
+      ...(input.vigilRoot === undefined ? {} : { vigilRoot: input.vigilRoot }),
+      ...(input.guardStateDir === undefined ? {} : { guardStateDir: input.guardStateDir }),
+    });
+
+    for (const m of input.matchedRules) {
+      const dedupKey = buildFileHintDedupKey(m.rule.id, canonicalCwd);
       const deliveredRecord: DeliveredFileHintRecord = {
         ruleId: m.rule.id,
+        dedupKey,
+        ...(canonicalCwd.length > 0 ? { canonicalCwd } : {}),
         deliveredAt: nowMs,
       };
       writeJsonAtomicSync(
-        join(paths.deliveredDir, `${hashEntryKey(m.rule.id)}.json`),
+        join(paths.deliveredDir, `${hashEntryKey(dedupKey)}.json`),
         deliveredRecord,
       );
     }
     markSessionMarkerSync(paths, nowMs);
     maybeCleanupExpiredFileHintSessionsSync(paths.fileHintsRoot, nowMs);
 
-    const projectKey = basename(cleanCwd) || 'project';
-    for (const m of matchedRules) {
+    const projectKey =
+      canonicalCwd.length > 0
+        ? basename(canonicalCwd) || 'project'
+        : basename(cleanCwd) || 'project';
+    for (const m of input.matchedRules) {
       recordPolicyHitBestEffort(
         {
           agent: input.agent,
@@ -940,14 +1059,8 @@ export function evaluateFileHintPreToolGuard(
         input.policyDbPath,
       );
     }
-
-    return {
-      matched: true,
-      additionalContext,
-      matchedRules,
-    };
   } catch {
-    return UNMATCHED_RESULT;
+    /* fail-open */
   }
 }
 
@@ -988,6 +1101,7 @@ export function stageFileHintForNextModelCall(
     }
 
     const nowMs = resolveNowMs(input.nowMs);
+    const canonicalCwd = resolveCanonicalHintCwd(cleanCwd);
     const paths = resolveFileHintSessionPaths({
       ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
       ...(input.homeDir === undefined ? {} : { homeDir: input.homeDir }),
@@ -999,10 +1113,7 @@ export function stageFileHintForNextModelCall(
       return NO_STAGED_RESULT;
     }
 
-    const excludedRuleIds = new Set<string>([
-      ...state.deliveredRuleIds,
-      ...state.activePending.map((entry) => entry.ruleId),
-    ]);
+    const excludedRuleIds = collectExcludedRuleIdsForCwd(state, canonicalCwd);
 
     const matchedRules = matchProjectFileHints({
       targetPaths,
@@ -1023,8 +1134,11 @@ export function stageFileHintForNextModelCall(
       if (note === undefined || note.length === 0) {
         continue;
       }
+      const dedupKey = buildFileHintDedupKey(m.rule.id, canonicalCwd);
       newEntries.push({
         ruleId: m.rule.id,
+        dedupKey,
+        ...(canonicalCwd.length > 0 ? { canonicalCwd } : {}),
         assetId: m.rule.assetId,
         matchedFile: m.matchedFile,
         toolName: input.toolName,
@@ -1039,7 +1153,7 @@ export function stageFileHintForNextModelCall(
 
     for (const entry of newEntries) {
       writeJsonAtomicSync(
-        join(paths.stagedDir, `${hashEntryKey(entry.ruleId)}.json`),
+        join(paths.stagedDir, `${hashEntryKey(entry.dedupKey ?? entry.ruleId)}.json`),
         entry,
       );
     }
@@ -1115,9 +1229,12 @@ export function consumeStagedFileHints(input: {
     }
 
     for (const entry of deliveredEntries) {
-      const ruleHash = hashEntryKey(entry.ruleId);
+      const entryKey = entry.dedupKey ?? entry.ruleId;
+      const ruleHash = hashEntryKey(entryKey);
       const deliveredRecord: DeliveredFileHintRecord = {
         ruleId: entry.ruleId,
+        ...(entry.dedupKey === undefined ? {} : { dedupKey: entry.dedupKey }),
+        ...(entry.canonicalCwd === undefined ? {} : { canonicalCwd: entry.canonicalCwd }),
         deliveredAt: nowMs,
       };
       writeJsonAtomicSync(join(paths.deliveredDir, `${ruleHash}.json`), deliveredRecord);

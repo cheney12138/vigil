@@ -105,21 +105,25 @@ struct ExternalTaskOverviewTreeModel: Equatable {
     static func parentWaveSubtitle(for wave: WorkWave) -> String? {
         if wave.isRunning {
             return readableWaveText(wave.currentStepLabel ?? "")
-                ?? readableWaveText(wave.liveProgressNote ?? "")
-                ?? wave.liveWorkerNarrative.flatMap { readableWaveText($0) }
-                ?? readableWaveText(wave.summary)
                 ?? "运行中"
         }
         if wave.health == .alert || wave.hasVisibleRedAlert() {
             return readableWaveText(wave.activeGuardrail?.reason ?? "")
+                ?? readableWaveText(wave.activeAlertBanner ?? "")
                 ?? readableWaveText(wave.stopAttribution?.reason ?? "")
-                ?? readableWaveText(wave.deliveryReceipt?.summary ?? "")
-                ?? readableWaveText(wave.summary)
                 ?? "需要关注"
         }
-        return readableWaveText(wave.deliveryReceipt?.summary ?? "")
-            ?? readableWaveText(wave.summary)
-            ?? "已完成"
+        // 已结束且健康的父任务不在抬头硬塞长 summary，由视图层统一回落至结构化进度摘要。
+        return nil
+    }
+
+    static func parentWaveAlertHelp(for wave: WorkWave) -> String? {
+        guard !wave.isRunning, (wave.health == .alert || wave.hasVisibleRedAlert()) else { return nil }
+        return nonEmptyTrimmed(wave.activeGuardrail?.reason)
+            ?? nonEmptyTrimmed(wave.activeAlertBanner)
+            ?? nonEmptyTrimmed(wave.stopAttribution?.reason)
+            ?? nonEmptyTrimmed(wave.deliveryReceipt?.summary)
+            ?? nonEmptyTrimmed(wave.summary)
     }
 
     static func childRowSubtitle(for row: ExternalTaskOverviewChildRow) -> String? {
@@ -128,20 +132,36 @@ struct ExternalTaskOverviewTreeModel: Equatable {
             return readableWaveText(wave.activeGuardrail?.reason ?? "")
                 ?? readableWaveText(wave.activeAlertBanner ?? "")
                 ?? readableWaveText(wave.stopAttribution?.reason ?? "")
-                ?? readableWaveText(wave.deliveryReceipt?.summary ?? "")
-                ?? readableWaveText(wave.summary)
                 ?? "需要关注"
         }
         if row.isRunning {
             return readableWaveText(wave.currentStepLabel ?? "")
-                ?? readableWaveText(wave.liveProgressNote ?? "")
-                ?? wave.liveWorkerNarrative.flatMap { readableWaveText($0) }
-                ?? readableWaveText(wave.summary)
+                ?? "运行中"
         }
         if row.isDone {
-            return readableWaveText(wave.deliveryReceipt?.summary ?? "")
-                ?? readableWaveText(wave.summary)
-                ?? (row.liveStatus == .completed ? "已关单" : "已完成")
+            guard wave.durationSeconds != nil else { return nil }
+            return row.liveStatus == .completed ? "已关单" : "本机已完成"
+        }
+        return nil
+    }
+
+    static func childRowHelpDetail(for row: ExternalTaskOverviewChildRow) -> String? {
+        guard let wave = row.matchedWave else { return nil }
+        if row.isAlert {
+            return nonEmptyTrimmed(wave.activeGuardrail?.reason)
+                ?? nonEmptyTrimmed(wave.activeAlertBanner)
+                ?? nonEmptyTrimmed(wave.stopAttribution?.reason)
+                ?? nonEmptyTrimmed(wave.deliveryReceipt?.summary)
+                ?? nonEmptyTrimmed(wave.summary)
+        }
+        if row.isRunning {
+            return nonEmptyTrimmed(wave.liveProgressNote)
+                ?? nonEmptyTrimmed(wave.currentStepLabel)
+                ?? nonEmptyTrimmed(wave.summary)
+        }
+        if row.isDone {
+            return nonEmptyTrimmed(wave.deliveryReceipt?.summary)
+                ?? nonEmptyTrimmed(wave.summary)
         }
         return nil
     }
@@ -466,6 +486,18 @@ struct ExternalTaskAllOverviewTreeCard: View {
                 parentHeaderSubtitle(for: model)
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+            if canInspectParent {
+                HStack(spacing: 2) {
+                    Text("详情")
+                        .font(.system(size: 11, weight: .regular))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundStyle(PulsePalette.metaText.opacity(isParentHeaderHovered ? 0.95 : 0.72))
+                .fixedSize()
+                .padding(.trailing, 2)
+            }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
@@ -499,40 +531,34 @@ struct ExternalTaskAllOverviewTreeCard: View {
     private func parentHeaderSubtitle(for model: ExternalTaskOverviewTreeModel) -> some View {
         if let parentWave = model.parentWave,
            let subtitle = ExternalTaskOverviewTreeModel.parentWaveSubtitle(for: parentWave) {
+            let isAlert = !parentWave.isRunning && (parentWave.health == .alert || parentWave.hasVisibleRedAlert())
+            let alertHelp = ExternalTaskOverviewTreeModel.parentWaveAlertHelp(for: parentWave)
             HStack(alignment: .center, spacing: 5) {
                 if parentWave.isRunning {
                     Circle()
                         .fill(PulsePalette.emerald)
                         .frame(width: 5, height: 5)
-                } else if parentWave.health == .alert || parentWave.hasVisibleRedAlert() {
+                } else if isAlert {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(TopologyOLED.alertAccent)
-                } else {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(TopologyOLED.doneAccent)
                 }
 
                 Text(subtitle)
                     .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(
-                        parentWave.isRunning
-                            ? PulsePalette.secondaryText
-                            : ((parentWave.health == .alert || parentWave.hasVisibleRedAlert())
-                                ? TopologyOLED.alertText
-                                : PulsePalette.secondaryText)
-                    )
+                    .foregroundStyle(isAlert ? TopologyOLED.alertText : PulsePalette.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .help(alertHelp ?? subtitle)
             }
         } else {
             let summary = ExternalTaskRequirementStrip.progressSummaryText(
                 visibleTree: visibleTree,
                 waves: focusedWaves
             )
-            if !summary.isEmpty {
-                Text(summary)
+            let fallbackText = summary.isEmpty ? (model.parentWave != nil ? "已完成" : "") : summary
+            if !fallbackText.isEmpty {
+                Text(fallbackText)
                     .font(.system(size: 11.5, weight: .regular))
                     .monospacedDigit()
                     .foregroundStyle(PulsePalette.metaText)
@@ -609,6 +635,12 @@ struct ExternalTaskAllOverviewTreeCard: View {
         let cleanTitle = ExternalTaskOverviewTreeModel.cleanDisplayTitle(item.node.title)
         let trimmedIdentifier = item.node.identifier.trimmingCharacters(in: .whitespacesAndNewlines)
         let subtitle = ExternalTaskOverviewTreeModel.childRowSubtitle(for: item)
+        let childHelpDetail = ExternalTaskOverviewTreeModel.childRowHelpDetail(for: item)
+        let childTooltip: String = {
+            let header = "切换至子任务 \(trimmedIdentifier.isEmpty ? cleanTitle : trimmedIdentifier)"
+            guard let childHelpDetail, !childHelpDetail.isEmpty else { return header }
+            return "\(header)\n\(childHelpDetail)"
+        }()
 
         return Button {
             onSelectSubIssue(item.node.id)
@@ -673,7 +705,7 @@ struct ExternalTaskAllOverviewTreeCard: View {
                 hoveredChildId = hovering ? item.node.id : (hoveredChildId == item.node.id ? nil : hoveredChildId)
             }
         }
-        .help("切换至子任务 \(trimmedIdentifier.isEmpty ? cleanTitle : trimmedIdentifier)")
+        .help(childTooltip)
     }
 
     @ViewBuilder

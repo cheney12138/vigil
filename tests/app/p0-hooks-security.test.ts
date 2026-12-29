@@ -315,11 +315,11 @@ describe('P0-4: Claude PermissionRequest always_allow 禁止下发 Bash(*) 裸�
 });
 
 // ============================================================================
-// P0-5: Pi 绝不按 ruleId 缓存 always_allow 导致 git commit 旁路 git push
+// P0-5: Pi 无窗 git commit 不重复弹窗；git push 仍受门禁拦截且 always_allow 不旁路 --force
 // ============================================================================
 
-describe('P0-5: Pi always_allow 不按粗粒度 ruleId 缓存，git commit 放行后 git push 仍受门禁拦截', () => {
-  it('无窗目录对 git commit 返回 always_allow 后，后续 git push 与 git push --force 仍向 Daemon 请求并可被拒绝', async () => {
+describe('P0-5: Pi 无窗 git commit 免审批，always_allow 不按粗粒度 ruleId 旁路 git push --force', () => {
+  it('无窗目录本地 git commit 不弹窗；git push 与 git push --force 均向 Daemon 请求且 --force 绝不被旁路', async () => {
     const fakeHome = await makeTempDir('vigil-p0-5-');
     const socketPath = path.join(fakeHome, 'pulse.sock');
     process.env.HOME = fakeHome;
@@ -333,7 +333,7 @@ describe('P0-5: Pi always_allow 不按粗粒度 ruleId 缓存，git commit 放�
       onBeacon: () => undefined,
       onInteractionRequest: async (request): Promise<InteractionResponse> => {
         receivedRequests.push(request);
-        if (request.command?.includes('git commit')) {
+        if (request.command === 'git push origin feat/safe') {
           return { requestId: request.requestId, action: 'always_allow' };
         }
         return {
@@ -364,7 +364,7 @@ describe('P0-5: Pi always_allow 不按粗粒度 ruleId 缓存，git commit 放�
     const toolCall = handlers.get('tool_call');
     if (!toolCall) throw new Error('Pi beacon did not register tool_call');
 
-    // 1) git commit 拿到 always_allow
+    // 1) 本地可逆 git commit 不弹窗
     const commitRes = await toolCall(
       {
         toolName: 'bash',
@@ -374,11 +374,9 @@ describe('P0-5: Pi always_allow 不按粗粒度 ruleId 缓存，git commit 放�
       ctx,
     );
     expect(commitRes).toBeUndefined();
-    expect(receivedRequests).toHaveLength(1);
-    expect(receivedRequests[0]?.origin).toBe('vigil_policy_hook');
-    expect(receivedRequests[0]?.policyRuleLabel).toBe('无窗防乱提交护栏');
+    expect(receivedRequests).toHaveLength(0);
 
-    // 2) 后续 git push origin main 绝不能被 git commit 的 always_allow 旁路
+    // 2) git push origin main 触发无窗防乱推护栏并可被拒绝
     const pushRes = await toolCall(
       {
         toolName: 'bash',
@@ -388,11 +386,25 @@ describe('P0-5: Pi always_allow 不按粗粒度 ruleId 缓存，git commit 放�
       ctx,
     );
     expect(pushRes).toEqual({ block: true, reason: '禁止无窗推送远端' });
+    expect(receivedRequests).toHaveLength(1);
+    expect(receivedRequests[0]?.origin).toBe('vigil_policy_hook');
+    expect(receivedRequests[0]?.policyRuleLabel).toBe('无窗防乱推护栏');
+
+    // 3) 普通非 force git push 拿到 always_allow
+    const safePushRes = await toolCall(
+      {
+        toolName: 'bash',
+        toolCallId: 'call-push-safe',
+        input: { command: 'git push origin feat/safe' },
+      },
+      ctx,
+    );
+    expect(safePushRes).toBeUndefined();
     expect(receivedRequests).toHaveLength(2);
     expect(receivedRequests[1]?.origin).toBe('vigil_policy_hook');
     expect(receivedRequests[1]?.policyRuleLabel).toBe('无窗防乱推护栏');
 
-    // 3) git push --force 也绝不能被旁路
+    // 4) 后续 git push --force 绝不能被普通 git push 的 always_allow 旁路
     const forcePushRes = await toolCall(
       {
         toolName: 'bash',
@@ -403,17 +415,19 @@ describe('P0-5: Pi always_allow 不按粗粒度 ruleId 缓存，git commit 放�
     );
     expect(forcePushRes).toEqual({ block: true, reason: '禁止无窗推送远端' });
     expect(receivedRequests).toHaveLength(3);
+    expect(receivedRequests[2]?.origin).toBe('vigil_policy_hook');
+    expect(receivedRequests[2]?.policyRuleLabel).toBe('无窗防乱推护栏');
 
-    // 4) 再次执行相同的 git commit 仍经由 Daemon 仲裁（保证 UI 白名单撤销即时生效）
-    const commitAgainRes = await toolCall(
+    // 5) 再次执行相同的普通 git push 仍经由 Daemon 仲裁（保证 UI 白名单撤销即时生效）
+    const safePushAgainRes = await toolCall(
       {
         toolName: 'bash',
-        toolCallId: 'call-commit-2',
-        input: { command: 'git commit -m "wip"' },
+        toolCallId: 'call-push-safe-2',
+        input: { command: 'git push origin feat/safe' },
       },
       ctx,
     );
-    expect(commitAgainRes).toBeUndefined();
+    expect(safePushAgainRes).toBeUndefined();
     expect(receivedRequests).toHaveLength(4);
   });
 

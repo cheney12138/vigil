@@ -699,7 +699,7 @@ describe('Skill Evolution Lifecycle & Deep L2 Workbench', () => {
     // Disable active asset -> refreshSnapshotAfterMutation({ restoredAssetId }) immediately brings it back
     const disableRes = workbench.disableActiveAsset(cand!.id);
     expect(disableRes.ok).toBe(true);
-    expect(disableRes.message).toContain('已退回「经验沉淀」待审列表');
+    expect(disableRes.message).toContain('已退回「规则管理 → 待审建议」列表');
 
     const restored = workbench.refreshSnapshotAfterMutation({
       nowMs: now + 80,

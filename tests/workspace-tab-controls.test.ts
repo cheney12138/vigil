@@ -395,19 +395,30 @@ describe('workspace tab controls', () => {
 
     harness.setNow(now);
 
-    // Default maxWorkspaces = 4: keeps 4 most recent completed workspaces
-    expect(harness.daemon.getWorkspaces()).toHaveLength(4);
+    // Default maxWorkspaces = 0 (unlimited): keeps all 6 completed workspaces within 120m retention
+    expect(harness.daemon.getWorkspaces()).toHaveLength(6);
+    expect(harness.daemon.getWorkspaces().map((ws) => ws.cwd)).toContain('/Users/dev/proj-old');
 
-    // Increase maxWorkspaces to 6 (input 20 clamps to 8; 6 keeps all 6 including 30m-old under 120m retention)
+    // Explicitly cap maxWorkspaces to 4: keeps 4 most recent completed workspaces
     harness.ipc.messages.length = 0;
-    harness.daemon.updateWorkspaceDisplayConfig({ maxWorkspaces: 20 });
+    harness.daemon.updateWorkspaceDisplayConfig({ maxWorkspaces: 4 });
+    expect(harness.daemon.getWorkspaces()).toHaveLength(4);
+    expect(harness.ipc.messages.at(-1)?.type).toBe('snapshot');
+
+    // Restore unlimited via maxWorkspaces = 0 (keeps all 6 including 30m-old under 120m retention)
+    harness.ipc.messages.length = 0;
+    harness.daemon.updateWorkspaceDisplayConfig({ maxWorkspaces: 0 });
     expect(harness.daemon.getWorkspaces()).toHaveLength(6);
     expect(harness.daemon.getWorkspaces().map((ws) => ws.cwd)).toContain('/Users/dev/proj-old');
     expect(harness.ipc.messages.at(-1)?.type).toBe('snapshot');
 
-    // Clamp maxWorkspaces below 2 -> 2
+    // Clamp positive maxWorkspaces below 2 -> 2
     harness.daemon.updateWorkspaceDisplayConfig({ maxWorkspaces: 1 });
     expect(harness.daemon.getWorkspaces()).toHaveLength(2);
+
+    // Positive maxWorkspaces above 32 clamps to 32 (keeps all 6)
+    harness.daemon.updateWorkspaceDisplayConfig({ maxWorkspaces: 100 });
+    expect(harness.daemon.getWorkspaces()).toHaveLength(6);
 
     // Restore maxWorkspaces to 6 and shrink idleRetentionMinutes to 15 (30m-old workspace is hidden)
     harness.daemon.updateWorkspaceDisplayConfig({ maxWorkspaces: 6, idleRetentionMinutes: 15 });
@@ -662,21 +673,41 @@ describe('workspace tab controls', () => {
         ),
       'initial snapshot',
     );
-    expect(initialSnapshot.workspaces).toHaveLength(4);
+    expect(initialSnapshot.workspaces).toHaveLength(5);
 
-    // Update maxWorkspaces to 6 over IPC
+    // Restrict maxWorkspaces to 4 over IPC
     client.send({
       type: 'workspace_display_config',
       idleRetentionMinutes: 120,
-      maxWorkspaces: 6,
+      maxWorkspaces: 4,
+    });
+
+    const cappedSnapshot = await waitFor(
+      () =>
+        client.messages.find(
+          (msg): msg is Extract<IpcServerMessage, { type: 'snapshot' }> =>
+            msg.type === 'snapshot' && (msg.workspaces?.length ?? 0) === 4,
+        ),
+      'capped snapshot after workspace_display_config',
+    );
+    expect(cappedSnapshot.workspaces).toHaveLength(4);
+
+    // Restore unlimited (maxWorkspaces = 0) over IPC
+    const beforeExpandCount = client.messages.length;
+    client.send({
+      type: 'workspace_display_config',
+      idleRetentionMinutes: 120,
+      maxWorkspaces: 0,
     });
 
     const expandedSnapshot = await waitFor(
       () =>
-        client.messages.find(
-          (msg): msg is Extract<IpcServerMessage, { type: 'snapshot' }> =>
-            msg.type === 'snapshot' && (msg.workspaces?.length ?? 0) === 5,
-        ),
+        client.messages
+          .slice(beforeExpandCount)
+          .find(
+            (msg): msg is Extract<IpcServerMessage, { type: 'snapshot' }> =>
+              msg.type === 'snapshot' && (msg.workspaces?.length ?? 0) === 5,
+          ),
       'expanded snapshot after workspace_display_config',
     );
     expect(expandedSnapshot.workspaces).toHaveLength(5);

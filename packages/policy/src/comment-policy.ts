@@ -60,7 +60,22 @@ const SWIFT_DOCSTRING_TAGS_RE =
 const SWIFT_DIRECTIVE_RE =
   /^\s*\/\/\s*(?:MARK:|swift-tools-version:|swiftlint:(?:disable|enable)\b|swift-format-ignore\b)/iu;
 
-const GO_DOC_LINK_RE = /\[[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\]/u;
+const GO_DOC_LINK_GLOBAL_RE = /\[([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\]/gu;
+const NON_SYMBOL_COMMENT_TAGS: ReadonlySet<string> = new Set([
+  'TODO',
+  'FIXME',
+  'NOTE',
+  'WARN',
+  'HACK',
+  'XXX',
+  'BUG',
+]);
+const JAVA_DECL_RE =
+  /^(?:(?:public|private|protected|static|final|abstract|sealed|non-sealed|default|synchronized|native|open|internal|override|data|inline|suspend|value|companion|const|lateinit)\s+)*(?:class|interface|enum|record|object|fun|val|var|typealias)\b|^(?:(?:public|private|protected|static|final|abstract|default|synchronized|native|open|internal|override|inline|suspend)\s+)+[A-Za-z_$][\w<>,?[\]\s]*\([^;]*$/u;
+const TS_DECL_RE =
+  /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|namespace|get|set)\b|^(?:public|private|protected|static|readonly|override|abstract|async)\s+/u;
+const SWIFT_DECL_RE =
+  /^(?:(?:public|internal|private|fileprivate|open|final|indirect|nonisolated|static|class|override|mutating|nonmutating|convenience|required|dynamic)\s+)*(?:class|struct|enum|protocol|actor|func|var|let|typealias|init|subscript|extension|associatedtype)\b/u;
 const GO_DIRECTIVE_RE =
   /^\s*\/\/(?:go:(?:build|generate|embed|noinline|nosplit|linkname|wasmimport|norace|uintptrescapes)\b|\s*\+build\b|\s*nolint(?::[^\s]+)?\b|\s*lint:ignore\b)/u;
 const GO_PACKAGE_DOC_RE = /^Package\s+([A-Za-z_][A-Za-z0-9_]*)\b/u;
@@ -628,6 +643,50 @@ function isMandatoryDirectiveOrHeader(block: CommentBlock): boolean {
   }
 }
 
+function hasGoDocLink(text: string): boolean {
+  for (const match of text.matchAll(GO_DOC_LINK_GLOBAL_RE)) {
+    const sym = match[1];
+    if (sym === undefined) continue;
+    if (!sym.includes('.') && NON_SYMBOL_COMMENT_TAGS.has(sym.toUpperCase())) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function findNextDeclarationLine(
+  sourceLines: readonly string[],
+  afterLine1Indexed: number,
+): string | undefined {
+  for (let idx = afterLine1Indexed; idx < Math.min(sourceLines.length, afterLine1Indexed + 8); idx += 1) {
+    const trimmed = (sourceLines[idx] ?? '').trim();
+    if (trimmed.length === 0) continue;
+    if (trimmed.startsWith('@')) continue;
+    return trimmed;
+  }
+  return undefined;
+}
+
+function isFollowedByDeclaration(
+  block: CommentBlock,
+  sourceLines: readonly string[],
+): boolean {
+  const nextLine = findNextDeclarationLine(sourceLines, block.endLine);
+  if (nextLine === undefined) return false;
+  switch (block.language) {
+    case 'java':
+    case 'kotlin':
+      return JAVA_DECL_RE.test(nextLine);
+    case 'ts':
+      return TS_DECL_RE.test(nextLine);
+    case 'swift':
+      return SWIFT_DECL_RE.test(nextLine);
+    default:
+      return false;
+  }
+}
+
 function hasLanguageDocLink(block: CommentBlock): boolean {
   switch (block.language) {
     case 'java':
@@ -640,7 +699,7 @@ function hasLanguageDocLink(block: CommentBlock): boolean {
     case 'swift':
       return SWIFT_DOC_LINK_RE.test(block.text);
     case 'go':
-      return GO_DOC_LINK_RE.test(block.text);
+      return hasGoDocLink(block.text);
   }
 }
 
@@ -652,17 +711,17 @@ function isLanguageDocstring(block: CommentBlock, sourceLines: readonly string[]
     case 'kotlin':
       return (
         block.kind === 'doc' &&
-        (JAVA_DOCSTRING_TAGS_RE.test(block.text) || block.bodyText.trim().length > 0)
+        (JAVA_DOCSTRING_TAGS_RE.test(block.text) || isFollowedByDeclaration(block, sourceLines))
       );
     case 'ts':
       return (
         block.kind === 'doc' &&
-        (TS_DOCSTRING_TAGS_RE.test(block.text) || block.bodyText.trim().length > 0)
+        (TS_DOCSTRING_TAGS_RE.test(block.text) || isFollowedByDeclaration(block, sourceLines))
       );
     case 'swift':
       return (
         block.kind === 'doc' &&
-        (SWIFT_DOCSTRING_TAGS_RE.test(block.text) || block.bodyText.trim().length > 0)
+        (SWIFT_DOCSTRING_TAGS_RE.test(block.text) || isFollowedByDeclaration(block, sourceLines))
       );
     case 'go': {
       if (block.kind !== 'line' || !block.isStandaloneLine) return false;
