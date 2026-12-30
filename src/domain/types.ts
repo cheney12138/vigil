@@ -1409,6 +1409,7 @@ export interface WorkspaceSummary {
   readonly externalTaskRequirement?: ExternalTaskContext;
   readonly ownership?: ExternalTaskOwnership;
   readonly ownerName?: string;
+  readonly stalePiBeacon?: boolean;
 }
 
 export type NotchDotTone = 'idle' | 'active' | 'watch' | 'alert';

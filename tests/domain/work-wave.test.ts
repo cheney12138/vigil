@@ -7324,3 +7324,26 @@ describe('buildWorkspaceSummaries · path-form parentSessionId 归并 & 活跃 s
     ]);
   });
 });
+
+describe('buildWorkspaceSummaries · stalePiBeacon 聚合', () => {
+  it('任一 session 标记 stalePiBeacon 时工作区置 true，否则省略该键', () => {
+    const clean = makeSession({ sessionId: 'pi-clean', cwd: '/Users/dev/repo-clean', projectName: 'repo-clean' });
+    const cleanWs = buildWorkspaceSummaries([clean])[0]!;
+    expect(cleanWs.stalePiBeacon).toBeUndefined();
+    expect('stalePiBeacon' in cleanWs).toBe(false);
+
+    const stale = makeSession({
+      sessionId: 'pi-stale',
+      cwd: '/Users/dev/repo-stale',
+      projectName: 'repo-stale',
+      stalePiBeacon: true,
+    });
+    const peerClean = makeSession({
+      sessionId: 'pi-peer',
+      cwd: '/Users/dev/repo-stale',
+      projectName: 'repo-stale',
+    });
+    const staleWs = buildWorkspaceSummaries([peerClean, stale])[0]!;
+    expect(staleWs.stalePiBeacon).toBe(true);
+  });
+});

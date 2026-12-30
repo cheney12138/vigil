@@ -811,6 +811,17 @@ public final class PulseStore {
         }.count
     }
 
+    /// 进程内暂隐「旧版常驻 Pi 插件提醒」的工作区 ID 集合（不落盘）。
+    public var dismissedStalePiBeaconWorkspaceIds: Set<String> = []
+
+    public func dismissStalePiBeaconHint(workspaceId: String) {
+        dismissedStalePiBeaconWorkspaceIds.insert(workspaceId)
+    }
+
+    public func isStalePiBeaconHintDismissed(workspaceId: String) -> Bool {
+        dismissedStalePiBeaconWorkspaceIds.contains(workspaceId)
+    }
+
     /// 灵动岛旁路 `/btw` 轻量问答内存会话表（按 waveId 隔离，阅后即焚不落盘，上限 24 条）。
     public private(set) var btwSessionsByWaveId: [String: BtwWaveSessionState] = [:]
 
@@ -9403,12 +9414,20 @@ public final class PulseStore {
                 worktreeMeta: workspace.worktreeMeta,
                 siblingWorktreeOverlaps: workspace.siblingWorktreeOverlaps,
                 ownership: workspace.ownership,
-                ownerName: workspace.ownerName
+                ownerName: workspace.ownerName,
+                stalePiBeacon: workspace.stalePiBeacon
             )
         }
         let stabilizedWorkspaces = stabilizeWorkspaceOrder(projectedWorkspaces)
         if workspaces != stabilizedWorkspaces {
             workspaces = stabilizedWorkspaces
+        }
+        if !dismissedStalePiBeaconWorkspaceIds.isEmpty {
+            let stillStaleIds = Set(stabilizedWorkspaces.filter(\.hasStalePiBeacon).map(\.id))
+            let pruned = dismissedStalePiBeaconWorkspaceIds.intersection(stillStaleIds)
+            if pruned != dismissedStalePiBeaconWorkspaceIds {
+                dismissedStalePiBeaconWorkspaceIds = pruned
+            }
         }
     }
 

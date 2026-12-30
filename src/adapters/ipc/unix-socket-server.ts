@@ -491,9 +491,13 @@ function normalizeBeaconEvent(raw: unknown): BeaconEvent | null {
   const terminal = normalizeTerminalHint(candidate.terminal);
   const planSteps = normalizePlanSteps(candidate.planSteps);
   const compaction = normalizeBeaconCompaction(candidate.compaction);
+  const beaconVersion = finiteNumber(candidate.beaconVersion);
+  const beaconFingerprint = nonEmptyString(candidate.beaconFingerprint)?.slice(0, 32);
   const sanitized: Record<string, unknown> = { ...candidate };
   delete sanitized.planSteps;
   delete sanitized.compaction;
+  delete sanitized.beaconVersion;
+  delete sanitized.beaconFingerprint;
   return {
     ...sanitized,
     kind: kind as BeaconEventKind,
@@ -504,6 +508,8 @@ function normalizeBeaconEvent(raw: unknown): BeaconEvent | null {
     ...(terminal === undefined ? {} : { terminal }),
     ...(planSteps === undefined ? {} : { planSteps }),
     ...(compaction === undefined ? {} : { compaction }),
+    ...(beaconVersion === undefined ? {} : { beaconVersion }),
+    ...(beaconFingerprint === undefined ? {} : { beaconFingerprint }),
   } as BeaconEvent;
 }
 

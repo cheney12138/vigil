@@ -23,6 +23,8 @@ import {
 import { handleAgyPreToolUse } from '../src/app/agy-hook.js';
 import { isPiBeaconInstalled } from '../src/app/daemon/source-registry.js';
 import { LiveDaemon } from '../src/app/live-daemon.js';
+import { multicaExternalTaskProvider } from '../src/adapters/multica/provider.js';
+import { registerExternalTaskProvider } from '../src/domain/external-task.js';
 import { SessionEngine } from '../src/domain/index.js';
 import { UnixSocketClient, UnixSocketServer } from '../src/adapters/ipc/index.js';
 import type {
@@ -36,7 +38,9 @@ import type {
 import agentPulseBeacon, {
   analyzePiInteractiveHangCommand,
   analyzePiRunawayBashCommand,
+  buildBeaconEvent,
   buildSteeringPiMessageContent,
+  computeBeaconFileFingerprintSync,
   consumeHeadlessSteeringSync as consumePiHeadlessSteeringSync,
   evaluatePiCommandGuards,
   evaluatePiSecretExfilCommand,
@@ -52,6 +56,8 @@ import agentPulseBeacon, {
   isSafeRecursiveRmCommand as isPiSafeRecursiveRmCommand,
   isSafeTempCleanupCommand as isPiSafeTempCleanupCommand,
   isSecretGuardEnabledSync as isPiSecretGuardEnabledSync,
+  LOADED_BEACON_FINGERPRINT,
+  PI_BEACON_VERSION,
   readPiImmuneRuleModesSync,
   recordPiPolicyHitBestEffort,
   sendBeaconWithHint,
@@ -2271,5 +2277,215 @@ describe('递归 rm 守卫 — guard-config 与 Pi beacon 一致性校验', () =
       expect(shouldPromptDangerousCommand(cmd, tmpWorkspace), `app prompt: ${cmd}`).toBe(false);
       expect(isDangerousBashCommand(cmd, tmpWorkspace), `pi prompt: ${cmd}`).toBe(false);
     }
+  });
+});
+
+// ============================================================================
+// stalePiBeacon 旧版常驻 Pi 插件检测（Beacon 指纹 + Daemon + IPC 归一化）
+// ============================================================================
+
+describe('stalePiBeacon 旧版常驻 Pi 插件检测', () => {
+  it('buildBeaconEvent 携带 beaconVersion 与 12 位小写 hex LOADED_BEACON_FINGERPRINT', () => {
+    expect(LOADED_BEACON_FINGERPRINT).toMatch(/^[0-9a-f]{12}$/);
+    expect(computeBeaconFileFingerprintSync('/nonexistent/agent-pulse-beacon.ts')).toBeUndefined();
+
+    const event = buildBeaconEvent('session_start', { sessionManager: { getSessionId: () => 's-fp' }, cwd: '/tmp/proj' });
+    expect(event.beaconVersion).toBe(PI_BEACON_VERSION);
+    expect(event.beaconFingerprint).toBe(LOADED_BEACON_FINGERPRINT);
+  });
+
+  it('LiveDaemon 端到端判定旧版无指纹、指纹不匹配、/reload 恢复、session_end 清除及零误报场景', async () => {
+    registerExternalTaskProvider(multicaExternalTaskProvider);
+
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'vigil-stale-beacon-'));
+    tempDirs.push(dir);
+    const socketPath = path.join(dir, 'daemon.sock');
+    const guardConfigPath = path.join(dir, 'guard-config.json');
+    const extDir = path.join(dir, '.pi', 'agent', 'extensions');
+    const diskBeaconPath = path.join(extDir, 'agent-pulse-beacon.ts');
+    await mkdir(extDir, { recursive: true });
+    await writeFile(diskBeaconPath, '// current disk beacon v1\n', 'utf8');
+    const diskFingerprint = computeBeaconFileFingerprintSync(diskBeaconPath);
+    expect(diskFingerprint).toMatch(/^[0-9a-f]{12}$/);
+
+    const noopIngestion: LiveIngestionPort = {
+      start: async () => {},
+      stop: async () => {},
+      watchFile: async () => {},
+      getWatchedFiles: () => [],
+    };
+    const noopDiagnoser: SemanticDiagnoserPort = {
+      name: 'noop',
+      diagnose: async () => {
+        throw new Error('unused');
+      },
+    };
+
+    const server = new UnixSocketServer({ socketPath });
+    const daemon = new LiveDaemon({
+      ingestion: noopIngestion,
+      ipc: server,
+      diagnoser: noopDiagnoser,
+      createEngine: () => new SessionEngine(),
+      enableCodexAppServer: false,
+      runtimeStateStore: null,
+      homeDir: dir,
+      guardConfigPath,
+      broadcastDebounceMs: 25,
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+
+    const client = new UnixSocketClient({ socketPath, reconnect: false });
+    const received: IpcServerMessage[] = [];
+    client.onMessage((msg) => received.push(msg));
+    await client.connect();
+    cleanups.push(() => client.close());
+
+    const projectCwd = path.join(dir, 'my-repo');
+    await mkdir(projectCwd, { recursive: true });
+    const sessionPath = path.join(dir, 'session-old.jsonl');
+    await writeFile(sessionPath, '', 'utf8');
+    const now = Date.now();
+
+    // 1. 旧版不带指纹的交互式 Pi beacon → stalePiBeacon === true（同时验证非法字段被剥离）
+    client.send({
+      type: 'beacon',
+      event: {
+        kind: 'session_start',
+        agentType: 'pi',
+        sessionId: 'pi-stale-1',
+        sessionPath,
+        cwd: projectCwd,
+        ts: now,
+        beaconVersion: 'not-a-number' as unknown as number,
+        beaconFingerprint: '   ',
+      },
+    });
+    await viWaitFor(
+      () => daemon.getSnapshots().some((s) => s.sessionId === 'pi-stale-1' && s.stalePiBeacon === true),
+      'legacy beacon without fingerprint flagged stale',
+    );
+
+    // 2. 指纹不匹配的 Pi beacon（活跃态进入工作区聚合）→ snapshot 与 workspace 均标记 stalePiBeacon === true
+    client.send({
+      type: 'beacon',
+      event: {
+        kind: 'user_prompt_submit',
+        agentType: 'pi',
+        sessionId: 'pi-stale-1',
+        sessionPath,
+        cwd: projectCwd,
+        ts: now + 100,
+        beaconVersion: 3,
+        beaconFingerprint: 'deadbeef0000',
+      },
+    });
+    await viWaitFor(
+      () => daemon.getSnapshots().some((s) => s.sessionId === 'pi-stale-1' && s.liveState === 'thinking' && s.stalePiBeacon === true),
+      'mismatched fingerprint flagged stale',
+    );
+    expect(daemon.getWorkspaces().find((w) => w.cwd === projectCwd)?.stalePiBeacon).toBe(true);
+
+    // 3. 切回 idle 后模拟 /reload（session_start 携带与磁盘一致的指纹）→ stalePiBeacon 自动清除并及时广播
+    daemon.handleBeacon({
+      kind: 'agent_settled',
+      agentType: 'pi',
+      sessionId: 'pi-stale-1',
+      sessionPath,
+      cwd: projectCwd,
+      ts: now + 150,
+      beaconFingerprint: 'deadbeef0000',
+    });
+    await viWaitFor(
+      () => daemon.getSnapshots().some((s) => s.sessionId === 'pi-stale-1' && s.liveState === 'idle' && s.stalePiBeacon === true),
+      'settled stale session',
+    );
+    received.length = 0;
+    client.send({
+      type: 'beacon',
+      event: {
+        kind: 'session_start',
+        agentType: 'pi',
+        sessionId: 'pi-stale-1',
+        sessionPath,
+        cwd: projectCwd,
+        ts: now + 200,
+        beaconVersion: 3,
+        beaconFingerprint: diskFingerprint,
+      },
+    });
+    await viWaitFor(
+      () =>
+        received.some(
+          (m) =>
+            m.type === 'session_update' &&
+            m.session.sessionId === 'pi-stale-1' &&
+            m.session.stalePiBeacon === undefined,
+        ),
+      'reload broadcast cleared stalePiBeacon',
+    );
+    expect(daemon.getWorkspaces().find((w) => w.cwd === projectCwd)?.stalePiBeacon).toBeUndefined();
+
+    // 4. 先置为 stale，再发 session_end → 清除
+    daemon.handleBeacon({
+      kind: 'user_prompt_submit',
+      agentType: 'pi',
+      sessionId: 'pi-stale-1',
+      sessionPath,
+      cwd: projectCwd,
+      ts: now + 250,
+      beaconFingerprint: '000011112222',
+    });
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-stale-1')?.stalePiBeacon).toBe(true);
+    daemon.handleBeacon({
+      kind: 'session_end',
+      agentType: 'pi',
+      sessionId: 'pi-stale-1',
+      sessionPath,
+      cwd: projectCwd,
+      ts: now + 300,
+    });
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-stale-1')?.stalePiBeacon).toBeUndefined();
+
+    // 5. 零误报：非 Pi (claude-code) 与无头外部任务工作区 (multica_workspaces)
+    const claudePath = path.join(dir, 'claude.jsonl');
+    await writeFile(claudePath, '', 'utf8');
+    daemon.handleBeacon({
+      kind: 'session_start',
+      agentType: 'claude-code',
+      sessionId: 'claude-1',
+      sessionPath: claudePath,
+      cwd: projectCwd,
+      ts: now + 350,
+    });
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'claude-1')?.stalePiBeacon).toBeUndefined();
+
+    const multicaCwd = '/Users/dev/multica_workspaces/11111111-2222-3333-4444-555555555555/a1b2c3d4/workdir';
+    const multicaPath = path.join(dir, 'multica.jsonl');
+    await writeFile(multicaPath, '', 'utf8');
+    daemon.handleBeacon({
+      kind: 'session_start',
+      agentType: 'pi',
+      sessionId: 'pi-multica-1',
+      sessionPath: multicaPath,
+      cwd: multicaCwd,
+      ts: now + 400,
+      beaconFingerprint: 'deadbeef0000',
+    });
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-multica-1')?.stalePiBeacon).toBeUndefined();
+
+    // 6. 零误报：磁盘无 beacon 文件
+    await rm(diskBeaconPath, { force: true });
+    daemon.handleBeacon({
+      kind: 'user_prompt_submit',
+      agentType: 'pi',
+      sessionId: 'pi-no-disk-1',
+      sessionPath,
+      cwd: projectCwd,
+      ts: now + 450,
+      beaconFingerprint: 'deadbeef0000',
+    });
+    expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-no-disk-1')?.stalePiBeacon).toBeUndefined();
   });
 });

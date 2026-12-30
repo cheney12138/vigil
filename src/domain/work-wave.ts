@@ -154,6 +154,7 @@ export interface WorkWaveSessionInput {
   readonly waitingPrompt?: string;
   readonly stalledDiagnosis?: StalledCommandDiagnosis;
   readonly externalTask?: ExternalTaskContext;
+  readonly stalePiBeacon?: boolean;
   readonly projection: SessionProjection;
 }
 
@@ -5984,6 +5985,8 @@ function reconcileWaveExternalRepos(
     }
   }
 
+  const stalePiBeacon = sessions.some((session) => session.stalePiBeacon === true);
+
   return {
     id: workspaceId,
     projectName,
@@ -6013,6 +6016,7 @@ function reconcileWaveExternalRepos(
     ...(workspaceOwnership.ownerName === undefined
       ? {}
       : { ownerName: workspaceOwnership.ownerName }),
+    ...(stalePiBeacon ? { stalePiBeacon: true } : {}),
   };
 }
 

@@ -81,6 +81,10 @@ export interface SessionRecord {
   waitingPrompt?: string;
   /** Once a beacon touched this session it owns the live state machine. */
   beaconDriven: boolean;
+  /** Whether a Pi beacon event was received over Unix socket in this daemon lifetime. */
+  piBeaconSeenViaSocket?: boolean;
+  /** Last reported Pi beacon content fingerprint (12-char SHA-256 hex). */
+  piBeaconFingerprint?: string;
   /** 是否观测到真实活动（prompt/工具/交互/事实）；纯 `session_start`/`session_end` 不置位。 */
   hasSeenRealActivity?: boolean;
   engine: SessionEnginePort;

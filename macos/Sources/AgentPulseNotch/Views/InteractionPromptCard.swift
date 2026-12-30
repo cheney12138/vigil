@@ -1718,14 +1718,10 @@ private struct InteractionCardBody: View {
 
                         Spacer(minLength: 6)
 
-                        HStack(spacing: 3) {
-                            Text("审阅")
-                                .font(NotchTypography.rowSecondary)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                        }
-                        .foregroundStyle(isDiffStripHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
-                        .fixedSize()
+                        VigilDiffActionBadge(
+                            title: "看 Diff",
+                            isHovered: isDiffStripHovered
+                        )
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)

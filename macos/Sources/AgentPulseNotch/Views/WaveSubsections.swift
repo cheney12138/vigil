@@ -4270,6 +4270,7 @@ struct WaveConclusionSection: View {
     var suppressDeliveryLine: Bool = false
     var isStalled: Bool = false
     var isSchemeAQuotedReply: Bool = false
+    var onCopyInlineToken: ((String) -> Void)? = nil
 
     /// 清理结束态回复里残留的 Markdown 二级标题 / 表格分隔符噪音（如 `## ... |---|---|`），保留干净人话结论。
     static func cleanReplySummary(_ raw: String) -> String {
@@ -4325,7 +4326,19 @@ struct WaveConclusionSection: View {
 
     @ViewBuilder
     private func deliveryLine(_ text: String) -> some View {
-        if isSchemeAQuotedReply {
+        if let onCopyInlineToken {
+            InlineCopyableText(
+                text: text,
+                baseFont: isSchemeAQuotedReply ? NotchTypography.subagentDetail : NotchTypography.rowSecondary,
+                baseColor: isSchemeAQuotedReply ? Color(agentPulseHex: 0xC8CDD6) : PulsePalette.secondaryText,
+                monoFont: .system(size: isSchemeAQuotedReply ? 12 : 11, weight: .medium, design: .monospaced),
+                tokenColor: PulsePalette.sky,
+                lineLimit: isSchemeAQuotedReply ? 3 : 2,
+                lineSpacing: 3.0,
+                includeQuotes: isSchemeAQuotedReply,
+                onCopyToken: onCopyInlineToken
+            )
+        } else if isSchemeAQuotedReply {
             let endsWithEllipsis = text.hasSuffix("…") || text.hasSuffix("...")
             let openQuote = Text("“")
                 .font(.system(size: 12.5, weight: .regular, design: .serif))

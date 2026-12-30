@@ -234,13 +234,14 @@ struct SchemeAFilesTileSummary: Equatable {
 
 // MARK: - Telemetry Tiles Row & Inline Inspector Drawer
 
-/// Scheme A 12 列非对称（3:4:5）遥测瓦片行 + 单例内联哑光检查抽屉。
+/// Scheme A C-v3 12 列非对称（3 : 3.5 : 5.5）单行 36pt 哑光分段遥测条 + 单例内联检查抽屉。
 struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer: View>: View {
     let plan: SchemeAPlanTileSummary?
     let steps: SchemeAStepsTileSummary?
     let files: SchemeAFilesTileSummary?
     @Binding var activePanel: SchemeAInspectorPanel?
     let onTogglePanel: (SchemeAInspectorPanel) -> Void
+    let onOpenFullWaveDiff: (() -> Void)?
     @ViewBuilder let planDrawer: () -> PlanDrawer
     @ViewBuilder let stepsDrawer: () -> StepsDrawer
     @ViewBuilder let filesDrawer: () -> FilesDrawer
@@ -253,6 +254,7 @@ struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer
         files: SchemeAFilesTileSummary?,
         activePanel: Binding<SchemeAInspectorPanel?>,
         onTogglePanel: @escaping (SchemeAInspectorPanel) -> Void,
+        onOpenFullWaveDiff: (() -> Void)? = nil,
         @ViewBuilder planDrawer: @escaping () -> PlanDrawer,
         @ViewBuilder stepsDrawer: @escaping () -> StepsDrawer,
         @ViewBuilder filesDrawer: @escaping () -> FilesDrawer
@@ -262,6 +264,7 @@ struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer
         self.files = files
         self._activePanel = activePanel
         self.onTogglePanel = onTogglePanel
+        self.onOpenFullWaveDiff = onOpenFullWaveDiff
         self.planDrawer = planDrawer
         self.stepsDrawer = stepsDrawer
         self.filesDrawer = filesDrawer
@@ -270,7 +273,7 @@ struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer
     static func columnWeights(hasPlan: Bool, hasSteps: Bool, hasFiles: Bool) -> [CGFloat] {
         switch (hasPlan, hasSteps, hasFiles) {
         case (true, true, true):
-            return [3, 4, 5]
+            return [3, 3.5, 5.5]
         case (false, true, true), (true, false, true), (true, true, false):
             return [5, 7]
         case (true, false, false), (false, true, false), (false, false, true):
@@ -309,46 +312,69 @@ struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer
         }
     }
 
+    private var visiblePanels: [SchemeAInspectorPanel] {
+        var result: [SchemeAInspectorPanel] = []
+        if plan != nil { result.append(.plan) }
+        if steps != nil { result.append(.steps) }
+        if files != nil { result.append(.files) }
+        return result
+    }
+
+    private func showsLeadingDivider(for panel: SchemeAInspectorPanel) -> Bool {
+        guard let index = visiblePanels.firstIndex(of: panel), index > 0 else {
+            return false
+        }
+        let previousPanel = visiblePanels[index - 1]
+        return resolvedActivePanel != panel && resolvedActivePanel != previousPanel
+    }
+
     var body: some View {
         if !weights.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                SchemeAProportionalRowLayout(weights: weights, spacing: 8) {
+                SchemeAProportionalRowLayout(weights: weights, spacing: 0) {
                     if let plan {
-                        SchemeAMetricTileButton(
+                        SchemeASegmentButton(
                             panel: .plan,
-                            title: "清单",
-                            isOpen: activePanel == .plan,
-                            riskDotTint: nil,
+                            isOpen: resolvedActivePanel == .plan,
+                            showsLeadingDivider: showsLeadingDivider(for: .plan),
                             onTap: { onTogglePanel(.plan) }
-                        ) {
-                            planTileBody(plan)
+                        ) { labelTint in
+                            planSegmentBody(plan, labelTint: labelTint)
                         }
                     }
 
                     if let steps {
-                        SchemeAMetricTileButton(
+                        SchemeASegmentButton(
                             panel: .steps,
-                            title: "执行步骤",
-                            isOpen: activePanel == .steps,
-                            riskDotTint: nil,
+                            isOpen: resolvedActivePanel == .steps,
+                            showsLeadingDivider: showsLeadingDivider(for: .steps),
                             onTap: { onTogglePanel(.steps) }
-                        ) {
-                            stepsTileBody(steps)
+                        ) { labelTint in
+                            stepsSegmentBody(steps, labelTint: labelTint)
                         }
                     }
 
                     if let files {
-                        SchemeAMetricTileButton(
+                        SchemeASegmentButton(
                             panel: .files,
-                            title: files.title,
-                            isOpen: activePanel == .files,
-                            riskDotTint: files.hasRiskIndicator ? files.riskTint : nil,
+                            isOpen: resolvedActivePanel == .files,
+                            showsLeadingDivider: showsLeadingDivider(for: .files),
                             onTap: { onTogglePanel(.files) }
-                        ) {
-                            filesTileBody(files)
+                        ) { labelTint in
+                            filesSegmentBody(files, labelTint: labelTint)
                         }
                     }
                 }
+                .frame(height: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(PulsePalette.matteTile)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(PulsePalette.hairline, lineWidth: 0.5)
+                )
 
                 if let active = resolvedActivePanel {
                     SchemeABoundedDrawerScrollContainer(maxHeight: 184) {
@@ -376,117 +402,111 @@ struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer
     }
 
     @ViewBuilder
-    private func planTileBody(_ summary: SchemeAPlanTileSummary) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 1) {
+    private func planSegmentBody(_ summary: SchemeAPlanTileSummary, labelTint: Color) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            HStack(alignment: .center, spacing: 4) {
+                Text("清单")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(labelTint)
+                    .lineLimit(1)
+
+                if summary.hasWarningHighlight {
+                    Circle()
+                        .fill(summary.statusTint)
+                        .frame(width: 5, height: 5)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
                 Text("\(summary.doneCount)")
-                    .font(NotchTypography.tileFigure)
+                    .font(.system(size: 12, weight: .semibold))
                     .monospacedDigit()
-                    .tracking(-0.35)
                     .foregroundStyle(PulsePalette.primaryText)
                     .lineLimit(1)
                 Text("/\(summary.totalCount)")
-                    .font(NotchTypography.tileDenom)
+                    .font(.system(size: 11.5, weight: .regular))
                     .monospacedDigit()
                     .foregroundStyle(PulsePalette.metaText)
                     .lineLimit(1)
             }
-
-            Spacer(minLength: 2)
-
-            Text(summary.statusText)
-                .font(NotchTypography.metricMeta)
-                .foregroundStyle(summary.statusTint)
-                .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
     @ViewBuilder
-    private func stepsTileBody(_ summary: SchemeAStepsTileSummary) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(summary.stepCount)")
-                    .font(NotchTypography.tileFigure)
-                    .monospacedDigit()
-                    .tracking(-0.35)
-                    .foregroundStyle(PulsePalette.primaryText)
-                    .lineLimit(1)
-                Text("步")
-                    .font(NotchTypography.metricMeta)
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .lineLimit(1)
-            }
+    private func stepsSegmentBody(_ summary: SchemeAStepsTileSummary, labelTint: Color) -> some View {
+        HStack(alignment: .center, spacing: 6) {
+            Text("执行步骤")
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(labelTint)
+                .lineLimit(1)
 
             Spacer(minLength: 4)
 
-            if summary.isWaveRunning,
-               let startedAt = summary.liveStepStartedAtMs,
-               startedAt > 0 {
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text("本步")
-                        .font(NotchTypography.metricMeta)
-                        .foregroundStyle(PulsePalette.metaText)
-                        .lineLimit(1)
-                    LiveElapsedText(
-                        startedAtMs: startedAt,
-                        tint: PulsePalette.secondaryText,
-                        prefix: "",
-                        stuckThresholdSeconds: .infinity,
-                        waveStartedAtMs: nil,
-                        isPaused: !summary.isDrawerVisible,
-                        font: NotchTypography.metricMetaStrong,
-                        useClockFormat: true
-                    )
-                }
-            } else {
-                Text(summary.settledStatusText)
-                    .font(NotchTypography.metricMeta)
-                    .foregroundStyle(PulsePalette.metaText)
-                    .lineLimit(1)
-            }
+            Text("\(summary.stepCount) 步")
+                .font(.system(size: 12, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(PulsePalette.primaryText)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
     @ViewBuilder
-    private func filesTileBody(_ summary: SchemeAFilesTileSummary) -> some View {
+    private func filesSegmentBody(_ summary: SchemeAFilesTileSummary, labelTint: Color) -> some View {
         let addedText = Self.formatGroupedLineDelta(summary.addedLines, prefix: "+")
         let removedText = Self.formatGroupedLineDelta(summary.removedLines, prefix: "-")
 
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text("\(summary.fileCount)")
-                    .font(NotchTypography.tileFigure)
-                    .monospacedDigit()
-                    .tracking(-0.35)
-                    .foregroundStyle(PulsePalette.primaryText)
+        HStack(alignment: .center, spacing: 6) {
+            HStack(alignment: .center, spacing: 4) {
+                Text(summary.title)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(labelTint)
                     .lineLimit(1)
-                Text("文件")
-                    .font(NotchTypography.metricMeta)
-                    .foregroundStyle(PulsePalette.secondaryText)
-                    .lineLimit(1)
+
+                if summary.hasRiskIndicator {
+                    Circle()
+                        .fill(summary.riskTint)
+                        .frame(width: 5, height: 5)
+                }
             }
 
             Spacer(minLength: 4)
 
-            if addedText != nil || removedText != nil {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text("\(summary.fileCount) 文件")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.primaryText)
+                    .lineLimit(1)
+
+                if addedText != nil || removedText != nil {
+                    Text("·")
+                        .font(.system(size: 11, weight: .regular))
+                        .foregroundStyle(PulsePalette.tertiaryText)
+                        .lineLimit(1)
+
                     if let addedText {
                         Text(addedText)
-                            .font(NotchTypography.tileDelta)
+                            .font(.system(size: 11.5, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(PulsePalette.emerald)
                             .lineLimit(1)
                     }
+
                     if let removedText {
                         Text(removedText)
-                            .font(NotchTypography.tileDelta)
+                            .font(.system(size: 11.5, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(PulsePalette.coral)
                             .lineLimit(1)
                     }
                 }
-                .fixedSize(horizontal: true, vertical: false)
             }
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -498,7 +518,60 @@ struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer
         case .steps:
             stepsDrawer()
         case .files:
-            filesDrawer()
+            if let files {
+                VStack(alignment: .leading, spacing: 8) {
+                    filesDrawerHeader(files)
+                    filesDrawer()
+                }
+            } else {
+                filesDrawer()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func filesDrawerHeader(_ summary: SchemeAFilesTileSummary) -> some View {
+        let addedText = Self.formatGroupedLineDelta(summary.addedLines, prefix: "+")
+        let removedText = Self.formatGroupedLineDelta(summary.removedLines, prefix: "-")
+
+        HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(summary.title) · \(summary.fileCount) 文件")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(PulsePalette.metaText)
+                    .lineLimit(1)
+
+                if let addedText {
+                    Text(addedText)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.emerald)
+                        .lineLimit(1)
+                }
+
+                if let removedText {
+                    Text(removedText)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.coral)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if let onOpenFullWaveDiff {
+                VigilDiffActionButton(
+                    title: "看 Diff",
+                    helpText: "在独立只读窗口查看本轮完整代码改动",
+                    action: onOpenFullWaveDiff
+                )
+            }
+
+            SchemeADrawerCollapseButton {
+                onTogglePanel(.files)
+            }
         }
     }
 }
@@ -515,14 +588,46 @@ private struct SchemeABoundedDrawerScrollContainer<Content: View>: View {
     }
 }
 
-/// 纯扁平哑光遥测瓦片按钮（零描边，hover / active 仅靠色阶变化表达）。
-private struct SchemeAMetricTileButton<BodyContent: View>: View {
+/// 文件改动抽屉头部轻量收起按钮。
+private struct SchemeADrawerCollapseButton: View {
+    let action: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("收起")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(isHovered ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(NotchMotion.hover) {
+                    isHovered = hovering
+                }
+            }
+        }
+    }
+}
+
+/// C-v3 单行 36pt 哑光分段按钮（零描边，hover / active 仅靠色阶变化表达）。
+private struct SchemeASegmentButton<BodyContent: View>: View {
     let panel: SchemeAInspectorPanel
-    let title: String
     let isOpen: Bool
-    let riskDotTint: Color?
+    let showsLeadingDivider: Bool
     let onTap: () -> Void
-    @ViewBuilder let bodyContent: () -> BodyContent
+    @ViewBuilder let bodyContent: (Color) -> BodyContent
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
@@ -530,52 +635,27 @@ private struct SchemeAMetricTileButton<BodyContent: View>: View {
     private var surfaceFill: Color {
         if isOpen { return PulsePalette.matteTileActive }
         if isHovered { return PulsePalette.matteTileHover }
-        return PulsePalette.matteTile
+        return Color.clear
     }
 
     private var labelTint: Color {
         (isOpen || isHovered) ? PulsePalette.secondaryText : PulsePalette.metaText
     }
 
-    private var chevronTint: Color {
-        isOpen ? PulsePalette.primaryText : PulsePalette.metaText.opacity(isHovered ? 1.0 : 0.65)
-    }
-
     var body: some View {
         Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 5) {
-                    Text(title)
-                        .font(NotchTypography.tileLabel)
-                        .foregroundStyle(labelTint)
-                        .lineLimit(1)
-
-                    if let riskDotTint {
-                        Circle()
-                            .fill(riskDotTint)
-                            .frame(width: 5, height: 5)
+            bodyContent(labelTint)
+                .padding(.horizontal, 11)
+                .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .center)
+                .background(surfaceFill)
+                .overlay(alignment: .leading) {
+                    if showsLeadingDivider {
+                        Rectangle()
+                            .fill(Color(agentPulseHex: 0xE2EAF8).opacity(0.08))
+                            .frame(width: 1, height: 18)
                     }
-
-                    Spacer(minLength: 4)
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .medium))
-                        .foregroundStyle(chevronTint)
-                        .rotationEffect(.degrees(isOpen ? 90 : 0))
-                        .animation(reduceMotion ? nil : NotchMotion.contentResize, value: isOpen)
                 }
-
-                bodyContent()
-            }
-            .padding(.top, 10)
-            .padding(.bottom, 11)
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(surfaceFill)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(false)

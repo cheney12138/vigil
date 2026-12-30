@@ -824,8 +824,6 @@ struct DeliveryReceiptStrip: View {
 
     @State private var isConfirmingRollback = false
     @State private var selectedRollbackAnchorId: String? = nil
-    @State private var isDiffButtonHovered = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(
         receipt: DeliveryReceipt?,
@@ -1516,10 +1514,6 @@ struct DeliveryReceiptStrip: View {
         }
     }
 
-    private var isDiffPrimary: Bool {
-        !canRiskFix && followUpPrompt == nil
-    }
-
     private func riskFixButton(label: String, action: @escaping () -> Void) -> some View {
         let buttonTint = hasHighSilentRisk ? PulsePalette.coral : PulsePalette.amber
         let isCommentAction = label.contains("发评论") || label.contains("评论") || label.contains("打回") || label.contains("回评")
@@ -1630,33 +1624,12 @@ struct DeliveryReceiptStrip: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if let previewAnchor, let onPreviewAnchorDiff {
-                    Button {
+                    VigilDiffActionButton(
+                        title: "看 Diff",
+                        helpText: "在独立窗口预览回退到此时间点将恢复的文件差异"
+                    ) {
                         onPreviewAnchorDiff(previewAnchor)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "doc.text.magnifyingglass")
-                                .font(.system(size: 9.5, weight: .medium))
-                            Text("预览改动")
-                                .font(NotchTypography.rowSecondary)
-                        }
-                        .foregroundStyle(PulsePalette.bodyText)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.white.opacity(0.055))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(PulsePalette.hairline, lineWidth: 0.5)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .fixedSize()
-                    .help("在独立窗口预览回退到此时间点将恢复的文件差异")
                 }
             }
 
@@ -1821,47 +1794,12 @@ struct DeliveryReceiptStrip: View {
 
     private func diffToggleButton(action: @escaping () -> Void) -> some View {
         let title = isDiffActive ? "收起 Diff" : "看 Diff"
-        let foreground: Color = if isDiffActive {
-            PulsePalette.sky
-        } else if isDiffPrimary {
-            PulsePalette.primaryText
-        } else {
-            isDiffButtonHovered ? PulsePalette.primaryText : PulsePalette.secondaryText
-        }
-        let fill: Color = if isDiffActive {
-            PulsePalette.sky.opacity(isDiffButtonHovered ? 0.22 : 0.14)
-        } else if isDiffPrimary {
-            isDiffButtonHovered ? Color.white.opacity(0.14) : PulsePalette.silkSliderFill
-        } else {
-            isDiffButtonHovered ? PulsePalette.silkSubFillHover : Color.clear
-        }
-        return Button(action: action) {
-            Text(title)
-                .font(NotchTypography.rowSecondaryStrong)
-                .lineLimit(1)
-                .foregroundStyle(foreground)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(fill)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .fixedSize()
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .focusEffectDisabled()
-        .onHover { hovering in
-            if reduceMotion {
-                isDiffButtonHovered = hovering
-            } else {
-                withAnimation(NotchMotion.hover) {
-                    isDiffButtonHovered = hovering
-                }
-            }
-        }
-        .help(isDiffActive ? "收起代码改动差异" : "在独立只读窗口查看本轮完整代码改动")
+        return VigilDiffActionButton(
+            title: title,
+            isActive: isDiffActive,
+            helpText: isDiffActive ? "收起代码改动差异" : "在独立只读窗口查看本轮完整代码改动",
+            action: action
+        )
     }
 
     private func handoffCopyButton(_ handoff: String, action: @escaping (String) -> Void) -> some View {
@@ -1951,6 +1889,68 @@ private struct ReceiptGhostActionButton: View {
         .focusable(false)
         .focusEffectDisabled()
         .disabled(isDisabled)
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(NotchMotion.hover) {
+                    isHovered = hovering
+                }
+            }
+        }
+        .help(helpText)
+    }
+}
+
+/// 统一天蓝色「看 Diff」胶囊徽标（供外层已是 Button 的整行摘要条如审批卡复用，避免 Button 嵌套 Button）。
+struct VigilDiffActionBadge: View {
+    let title: String
+    var isActive: Bool = false
+    var isHovered: Bool = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let fillOpacity: Double = isActive
+            ? (isHovered ? 0.28 : 0.22)
+            : (isHovered ? 0.24 : 0.14)
+        let strokeOpacity: Double = (isActive || isHovered) ? 0.48 : 0.32
+
+        Text(title)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundStyle(PulsePalette.sky)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background(shape.fill(PulsePalette.sky.opacity(fillOpacity)))
+            .overlay(
+                shape.strokeBorder(PulsePalette.sky.opacity(strokeOpacity), lineWidth: 0.75)
+            )
+            .contentShape(shape)
+    }
+}
+
+/// 统一天蓝色「看 Diff」胶囊按钮（用于交付质检条、回退锚点确认条、文件改动抽屉顶栏）。
+struct VigilDiffActionButton: View {
+    let title: String
+    var isActive: Bool = false
+    var helpText: String = "在独立只读窗口查看代码改动"
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button(action: action) {
+            VigilDiffActionBadge(
+                title: title,
+                isActive: isActive,
+                isHovered: isHovered
+            )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
         .onHover { hovering in
             if reduceMotion {
                 isHovered = hovering

@@ -873,4 +873,225 @@ final class Wave2CardDockAndTopologyUITests: XCTestCase {
             )
         )
     }
+
+    func testWorkspaceSummaryDecodesStalePiBeacon() throws {
+        let staleJSON = """
+        {
+          "id": "ws-stale-pi",
+          "projectName": "agentBuild",
+          "cwd": "/tmp/agentBuild",
+          "stalePiBeacon": true
+        }
+        """
+        let staleWorkspace = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(staleJSON.utf8))
+        XCTAssertEqual(staleWorkspace.stalePiBeacon, true)
+        XCTAssertTrue(staleWorkspace.hasStalePiBeacon)
+
+        let legacyJSON = """
+        {
+          "id": "ws-legacy",
+          "projectName": "agentBuild",
+          "cwd": "/tmp/agentBuild"
+        }
+        """
+        let legacyWorkspace = try JSONDecoder().decode(WorkspaceSummary.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacyWorkspace.stalePiBeacon)
+        XCTAssertFalse(legacyWorkspace.hasStalePiBeacon)
+    }
+
+    @MainActor
+    func testPulseStoreDismissesAndClearsStalePiBeaconHintOnRecovery() {
+        let store = PulseStore(userDefaults: makeIsolatedDefaults())
+        let staleWorkspace = WorkspaceSummary(
+            id: "ws-pi",
+            projectName: "agentBuild",
+            cwd: "/tmp/agentBuild",
+            stalePiBeacon: true
+        )
+        store.applySnapshot(sessions: [], workspaces: [staleWorkspace])
+        XCTAssertFalse(store.isStalePiBeaconHintDismissed(workspaceId: "ws-pi"))
+
+        store.dismissStalePiBeaconHint(workspaceId: "ws-pi")
+        XCTAssertTrue(store.isStalePiBeaconHintDismissed(workspaceId: "ws-pi"))
+
+        // 快照仍为 stale 时保持暂隐
+        store.applySnapshot(sessions: [], workspaces: [staleWorkspace])
+        XCTAssertTrue(store.isStalePiBeaconHintDismissed(workspaceId: "ws-pi"))
+
+        // /reload 恢复后（stalePiBeacon != true）自动清除暂隐记录
+        let recoveredWorkspace = WorkspaceSummary(
+            id: "ws-pi",
+            projectName: "agentBuild",
+            cwd: "/tmp/agentBuild",
+            stalePiBeacon: false
+        )
+        store.applySnapshot(sessions: [], workspaces: [recoveredWorkspace])
+        XCTAssertFalse(store.isStalePiBeaconHintDismissed(workspaceId: "ws-pi"))
+
+        // 再次变旧时不会沿用旧的暂隐状态
+        store.applySnapshot(sessions: [], workspaces: [staleWorkspace])
+        XCTAssertFalse(store.isStalePiBeaconHintDismissed(workspaceId: "ws-pi"))
+    }
+
+    @MainActor
+    func testStalePiBeaconHintPredicateAndOffscreenRender() throws {
+        let staleWorkspace = WorkspaceSummary(
+            id: "ws-stale-render",
+            projectName: "agentBuild",
+            cwd: "/tmp/agentBuild",
+            stalePiBeacon: true
+        )
+        let freshWorkspace = WorkspaceSummary(
+            id: "ws-fresh-render",
+            projectName: "agentBuild",
+            cwd: "/tmp/agentBuild",
+            stalePiBeacon: false
+        )
+
+        XCTAssertTrue(
+            WaveCard.shouldShowStalePiBeaconHint(
+                workspace: staleWorkspace,
+                isFocusCard: true,
+                isDismissed: false
+            )
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowStalePiBeaconHint(
+                workspace: staleWorkspace,
+                isFocusCard: false,
+                isDismissed: false
+            )
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowStalePiBeaconHint(
+                workspace: staleWorkspace,
+                isFocusCard: true,
+                isDismissed: true
+            )
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowStalePiBeaconHint(
+                workspace: freshWorkspace,
+                isFocusCard: true,
+                isDismissed: false
+            )
+        )
+        XCTAssertFalse(
+            WaveCard.shouldShowStalePiBeaconHint(
+                workspace: nil,
+                isFocusCard: true,
+                isDismissed: false
+            )
+        )
+
+        let wave = try decodeWave("""
+        {
+          "id": "w-stale-pi-render",
+          "mode": "single_turn",
+          "isRunning": false,
+          "startedAt": 1760000000000,
+          "endedAt": 1760000010000,
+          "title": "检查旧版插件提醒渲染",
+          "summary": "已完成",
+          "health": "healthy",
+          "primarySessionId": "s-stale-pi",
+          "agentTypes": ["pi"]
+        }
+        """)
+        let workspaceWithWave = WorkspaceSummary(
+            id: "ws-stale-render",
+            projectName: "agentBuild",
+            cwd: "/tmp/agentBuild",
+            primarySessionId: "s-stale-pi",
+            waves: [wave],
+            stalePiBeacon: true
+        )
+        let store = PulseStore(userDefaults: makeIsolatedDefaults())
+        store.isExpanded = true
+        store.visualExpanded = true
+        store.applySnapshot(sessions: [], workspaces: [workspaceWithWave])
+
+        let cardView = WaveCard(
+            store: store,
+            wave: wave,
+            isFocusCard: true
+        )
+        let host = NSHostingView(rootView: cardView.frame(width: 520))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+
+    @MainActor
+    func testStitchCv3ComposerDockAndMultiLineCopyableSummaryOffscreenRender() throws {
+        let runningWave = try decodeWave("""
+        {
+          "id": "w-cv3-running",
+          "mode": "single_turn",
+          "isRunning": true,
+          "startedAt": 1760000000000,
+          "agentTypes": ["claude_code"],
+          "primarySessionId": "s-cv3-running",
+          "liveProgressNote": "正在分支 feat/cv3-dynamic-island 上更新 WaveCardView.swift（参考提交 a1b2c3d）并同步清理 `dockCircularSendButton` 与 `SchemeATelemetryTilesRow` 的交互接线。",
+          "codeChanges": [
+            { "path": "macos/Sources/AgentPulseNotch/Views/WaveCardView.swift", "addedLines": 42, "removedLines": 18 }
+          ],
+          "executionSurface": "headless_orchestrated",
+          "steeringCapabilities": {
+            "canSoftInject": true,
+            "canHardBrake": true
+          }
+        }
+        """)
+
+        let settledExternalWave = try decodeWave("""
+        {
+          "id": "w-cv3-settled",
+          "mode": "single_turn",
+          "isRunning": false,
+          "startedAt": 1760000000000,
+          "endedAt": 1760000045000,
+          "title": "升级灵动岛 C-v3 视觉体系",
+          "summary": "已合入 feat/cv3-dynamic-island\\n- 更新 WaveCardView.swift 的底栏胶囊切换器与 24×24 圆形发送按钮\\n- 校验提交 6b21b0a 与 `InlineCopyableText` 点击复制行为",
+          "health": "healthy",
+          "agentTypes": ["codex"],
+          "primarySessionId": "s-cv3-settled",
+          "codeChanges": [
+            { "path": "macos/Sources/AgentPulseNotch/Views/WaveCardView.swift", "addedLines": 42, "removedLines": 18 }
+          ],
+          "executionSurface": "headless_orchestrated",
+          "externalTask": {
+            "provider": "multica",
+            "issueId": "issue-cv3",
+            "identifier": "TRA-3001",
+            "title": "升级灵动岛 C-v3 视觉体系"
+          }
+        }
+        """)
+
+        let workspace = WorkspaceSummary(
+            id: "ws-cv3",
+            projectName: "agentBuild",
+            cwd: "/tmp/agentBuild",
+            primarySessionId: "s-cv3-running",
+            waves: [runningWave, settledExternalWave]
+        )
+        let store = PulseStore(userDefaults: makeIsolatedDefaults())
+        store.isExpanded = true
+        store.visualExpanded = true
+        store.applySnapshot(sessions: [], workspaces: [workspace])
+
+        let runningHost = NSHostingView(
+            rootView: WaveCard(store: store, wave: runningWave, isFocusCard: true).frame(width: 580)
+        )
+        runningHost.layoutSubtreeIfNeeded()
+        XCTAssertTrue(runningHost.fittingSize.height.isFinite)
+        XCTAssertGreaterThan(runningHost.fittingSize.height, 0)
+
+        let settledHost = NSHostingView(
+            rootView: WaveCard(store: store, wave: settledExternalWave, isFocusCard: true).frame(width: 580)
+        )
+        settledHost.layoutSubtreeIfNeeded()
+        XCTAssertTrue(settledHost.fittingSize.height.isFinite)
+        XCTAssertGreaterThan(settledHost.fittingSize.height, 0)
+    }
 }

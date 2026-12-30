@@ -178,6 +178,8 @@ export interface BeaconEvent {
   readonly planSteps?: readonly PlanStepItem[];
   readonly compaction?: BeaconCompactionPayload;
   readonly requiresSafetyCheckpoint?: boolean;
+  readonly beaconVersion?: number;
+  readonly beaconFingerprint?: string;
 }
 
 // ============================================================================
@@ -212,6 +214,7 @@ export interface LiveSessionSnapshot {
   readonly stalledDiagnosis?: StalledCommandDiagnosis;
   readonly externalTask?: ExternalTaskContext;
   readonly terminal?: TerminalRoutingHint;
+  readonly stalePiBeacon?: boolean;
   readonly projection: SessionProjection;
 }
 

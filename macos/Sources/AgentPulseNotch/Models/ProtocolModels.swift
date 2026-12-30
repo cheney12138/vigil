@@ -7295,6 +7295,8 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
     public let ownerName: String?
     /// M10.2: 跨 Worktree / 跨 Agent 导出接口契约破坏性变更冲突列表。旧版 daemon 不发 → nil。
     public let contractConflicts: [ContractConflictDetail]?
+    /// 常驻 Pi 进程仍在运行旧版插件时由 daemon 标记为 true。旧版 daemon 不发 → nil。
+    public let stalePiBeacon: Bool?
 
     public init(
         id: String,
@@ -7319,7 +7321,8 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         siblingWorktreeOverlaps: [SiblingWorktreeOverlap]? = nil,
         ownership: ExternalTaskOwnership? = nil,
         ownerName: String? = nil,
-        contractConflicts: [ContractConflictDetail]? = nil
+        contractConflicts: [ContractConflictDetail]? = nil,
+        stalePiBeacon: Bool? = nil
     ) {
         self.id = id
         self.projectName = projectName
@@ -7344,6 +7347,7 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         self.ownership = ownership
         self.ownerName = ownerName
         self.contractConflicts = contractConflicts
+        self.stalePiBeacon = stalePiBeacon
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -7351,7 +7355,7 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         case totalSessionCount, health, lastActivityAt, headline, waves, steeringGuidance
         case activeAlertBanner, fileConflicts, activeConflictPrompt, gitSummary
         case externalTaskRequirement, worktreeMeta, siblingWorktreeOverlaps
-        case ownership, ownerName, contractConflicts
+        case ownership, ownerName, contractConflicts, stalePiBeacon
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -7392,7 +7396,10 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         } else {
             contractConflicts = nil
         }
+        stalePiBeacon = container.tolerant(Bool.self, forKey: .stalePiBeacon)
     }
+
+    public var hasStalePiBeacon: Bool { stalePiBeacon == true }
 
     public static func isExternalTaskWorkspaceId(_ id: String) -> Bool {
         let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
