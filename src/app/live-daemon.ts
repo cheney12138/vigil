@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -1578,6 +1579,14 @@ export class LiveDaemon {
   private readonly llmIpc: LlmIpcHandlersController;
   private readonly distillIpc: DistillIpcHandlers;
   private clientFocusState: ClientFocusState | undefined;
+  private diskPiBeaconFingerprintCache:
+    | {
+        readonly path: string;
+        readonly mtimeMs: number;
+        readonly size: number;
+        readonly fingerprint: string | undefined;
+      }
+    | undefined;
   private lastNonEmptyMountedAgy: { readonly ids: readonly string[]; readonly at: number } | undefined;
   private readonly paneFocusProber: PaneFocusProber;
   private stallTimer: ReturnType<typeof setInterval> | undefined;
@@ -6769,6 +6778,7 @@ export class LiveDaemon {
       record.hasSeenRealActivity = true;
     }
     const wasBusy = isBusyState(record.liveState);
+    const prevStalePiBeacon = this.isSessionPiBeaconStale(record);
     if (sessionPath !== undefined) {
       if (!isSubagentBeaconOnParent || record.sourcePath === undefined) {
         record.sourcePath = sessionPath;
@@ -6800,6 +6810,15 @@ export class LiveDaemon {
         record.terminal = event.terminal;
         if (changed) {
           this.scheduleRuntimeStateSave();
+        }
+      }
+      if (event.agentType === 'pi') {
+        if (event.kind === 'session_end') {
+          record.piBeaconSeenViaSocket = false;
+          record.piBeaconFingerprint = undefined;
+        } else {
+          record.piBeaconSeenViaSocket = true;
+          record.piBeaconFingerprint = nonEmpty(event.beaconFingerprint);
         }
       }
       record.beaconDriven = true;
@@ -6877,7 +6896,11 @@ export class LiveDaemon {
       });
     }
     this.syncExternalTaskContext(record);
+    const stalePiBeaconChanged = prevStalePiBeacon !== this.isSessionPiBeaconStale(record);
     this.broadcastUpdate(record);
+    if (stalePiBeaconChanged && this.broadcastDebounceMs > 0 && this.started) {
+      this.flushPendingBroadcasts();
+    }
     this.observeGitForRecord(record, wasBusy);
     const observerWorkspaces = this.buildObserverWorkspacesForRecord(record, false);
     this.observePolicyForRecord(record, wasBusy, false, observerWorkspaces);
@@ -11236,6 +11259,62 @@ export class LiveDaemon {
     };
   }
 
+  private getCurrentDiskPiBeaconFingerprint(): string | undefined {
+    const filePath = join(
+      nonEmpty(this.options.homeDir) ?? homedir(),
+      '.pi',
+      'agent',
+      'extensions',
+      'agent-pulse-beacon.ts',
+    );
+    try {
+      const stat = statSync(filePath);
+      const cached = this.diskPiBeaconFingerprintCache;
+      if (
+        cached !== undefined &&
+        cached.path === filePath &&
+        cached.mtimeMs === stat.mtimeMs &&
+        cached.size === stat.size
+      ) {
+        return cached.fingerprint;
+      }
+      const content = readFileSync(filePath);
+      const fingerprint = createHash('sha256').update(content).digest('hex').slice(0, 12);
+      this.diskPiBeaconFingerprintCache = {
+        path: filePath,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        fingerprint,
+      };
+      return fingerprint;
+    } catch {
+      this.diskPiBeaconFingerprintCache = undefined;
+      return undefined;
+    }
+  }
+
+  private isSessionPiBeaconStale(record: SessionRecord): boolean {
+    if (record.agentType !== 'pi') {
+      return false;
+    }
+    if (record.piBeaconSeenViaSocket !== true) {
+      return false;
+    }
+    if (
+      parseExternalTaskWorkdirPath(record.cwd) !== undefined ||
+      record.externalTask !== undefined
+    ) {
+      return false;
+    }
+    const diskFingerprint = this.getCurrentDiskPiBeaconFingerprint();
+    if (diskFingerprint === undefined) {
+      return false;
+    }
+    return (
+      record.piBeaconFingerprint === undefined || record.piBeaconFingerprint !== diskFingerprint
+    );
+  }
+
   private toSnapshot(record: SessionRecord): LiveSessionSnapshot {
     const rawProjection = record.engine.getProjection();
     const needsIdentityBackfill =
@@ -11260,6 +11339,7 @@ export class LiveDaemon {
       record.parentSessionId,
       record.key,
     ).resolved;
+    const stalePiBeacon = this.isSessionPiBeaconStale(record);
     return this.immuneTraceCoordinator.decorateSessionWithAlertTraces({
       sessionId: record.sessionId,
       agentType: record.agentType,
@@ -11279,6 +11359,7 @@ export class LiveDaemon {
       ...(record.stalledDiagnosis === undefined ? {} : { stalledDiagnosis: record.stalledDiagnosis }),
       ...(record.externalTask === undefined ? {} : { externalTask: record.externalTask }),
       ...(record.terminal === undefined ? {} : { terminal: record.terminal }),
+      ...(stalePiBeacon ? { stalePiBeacon: true } : {}),
       projection,
     });
   }

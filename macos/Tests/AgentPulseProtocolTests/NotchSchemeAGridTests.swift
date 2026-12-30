@@ -9,11 +9,11 @@ final class NotchSchemeAGridTests: XCTestCase {
 
     private typealias EmptyTilesRow = SchemeATelemetryTilesRow<EmptyView, EmptyView, EmptyView>
 
-    // MARK: - 1. 12 列 3:4:5 权重与优雅降级
+    // MARK: - 1. 12 列 3:3.5:5.5 权重与优雅降级
 
     func testColumnWeightsAllocateExact345AndGracefulDegradation() {
         let allThree = EmptyTilesRow.columnWeights(hasPlan: true, hasSteps: true, hasFiles: true)
-        XCTAssertEqual(allThree, [3, 4, 5])
+        XCTAssertEqual(allThree, [3, 3.5, 5.5])
         XCTAssertEqual(allThree.reduce(0, +), 12)
 
         let twoTileCombos: [(Bool, Bool, Bool)] = [
@@ -246,6 +246,81 @@ final class NotchSchemeAGridTests: XCTestCase {
             expandedRingHost.fittingSize.width,
             "隐藏 token 比例时上下文环宽度应更紧凑"
         )
+    }
+
+    @MainActor
+    func testCompactSingleRowHeightAndFilesDrawerFullWaveDiffAction() {
+        let width: CGFloat = 548
+        let planSummary = SchemeAPlanTileSummary(
+            doneCount: 3,
+            totalCount: 5,
+            statusText: "运行中",
+            statusTint: PulsePalette.amber,
+            hasWarningHighlight: true
+        )
+        let stepsSummary = SchemeAStepsTileSummary(
+            stepCount: 14,
+            isWaveRunning: true,
+            liveStepStartedAtMs: 1_759_260_000_000,
+            waveStartedAtMs: 1_759_260_000_000,
+            isDrawerVisible: true,
+            settledStatusText: "已完成"
+        )
+        let filesSummary = SchemeAFilesTileSummary(
+            fileCount: 7,
+            addedLines: 1248,
+            removedLines: 386,
+            hasRiskIndicator: true
+        )
+
+        let collapsedRow = SchemeATelemetryTilesRow(
+            plan: planSummary,
+            steps: stepsSummary,
+            files: filesSummary,
+            activePanel: .constant(nil),
+            onTogglePanel: { _ in },
+            planDrawer: { Text("Plan inspector") },
+            stepsDrawer: { Text("Steps inspector") },
+            filesDrawer: { Text("Files inspector") }
+        )
+        .frame(width: width)
+        .environment(\.colorScheme, .dark)
+
+        let collapsedHost = NSHostingView(rootView: collapsedRow)
+        collapsedHost.frame = NSRect(x: 0, y: 0, width: width, height: 80)
+        collapsedHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(collapsedHost.fittingSize.height, 0)
+        XCTAssertLessThanOrEqual(
+            collapsedHost.fittingSize.height,
+            48,
+            "折叠态单行分段遥测条高度应保持紧凑（<= 48pt）"
+        )
+
+        var diffActionOpened = false
+        let expandedWithDiff = SchemeATelemetryTilesRow(
+            plan: planSummary,
+            steps: stepsSummary,
+            files: filesSummary,
+            activePanel: .constant(.files),
+            onTogglePanel: { _ in },
+            onOpenFullWaveDiff: { diffActionOpened = true },
+            planDrawer: { Text("Plan inspector") },
+            stepsDrawer: { Text("Steps inspector") },
+            filesDrawer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("NotchSchemeAClusterView.swift")
+                    Text("WaveSubsections.swift")
+                }
+            }
+        )
+        .frame(width: width)
+        .environment(\.colorScheme, .dark)
+
+        let expandedHost = NSHostingView(rootView: expandedWithDiff)
+        expandedHost.frame = NSRect(x: 0, y: 0, width: width, height: 220)
+        expandedHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(expandedHost.fittingSize.height, collapsedHost.fittingSize.height)
+        XCTAssertFalse(diffActionOpened)
     }
 
     @MainActor

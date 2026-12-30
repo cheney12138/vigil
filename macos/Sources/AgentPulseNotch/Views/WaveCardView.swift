@@ -1308,7 +1308,10 @@ struct WaveCard: View {
                 activeDeliveryReceipt: activeDeliveryReceipt,
                 suppressDeliveryLine: settledSummaryInHeader != nil,
                 isStalled: isStalled,
-                isSchemeAQuotedReply: true
+                isSchemeAQuotedReply: true,
+                onCopyInlineToken: { token in
+                    store.copyToClipboard(token, toast: "已复制 \(token)")
+                }
             )
         }
         if isLiveOrActivePlan && !isFocusCard {
@@ -1358,18 +1361,22 @@ struct WaveCard: View {
                     promptText: primaryHeadlineText,
                     activeDeliveryReceipt: activeDeliveryReceipt,
                     suppressDeliveryLine: settledSummaryInHeader != nil,
-                    isStalled: isStalled
+                    isStalled: isStalled,
+                    onCopyInlineToken: { token in
+                        store.copyToClipboard(token, toast: "已复制 \(token)")
+                    }
                 )
             }
 
             autoCompactReceiptStrip
             liveDistillStrip
             immuneReadyHintStrip
+            stalePiBeaconHintStrip
         }
 
         evidenceContent
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, (isFocusCard && hasEvidenceSection) ? 8 : 0)
+            .padding(.top, (isFocusCard && (hasEvidenceSection || visibleStalePiBeaconWorkspace != nil)) ? 8 : 0)
 
         // Zone 3.5: 阅后即焚 /btw 旁路问答浮条（紧贴底栏正上方，零系统 .popover / Menu）
         btwSideAskStripSlot
@@ -1425,6 +1432,24 @@ struct WaveCard: View {
             isDrawerVisible: settledOrAnimatingVisible
         )
         let filesSummary = buildSchemeAFilesSummary(changes: changes)
+        let waveCommands = Self.extractCommandTexts(from: wave)
+        let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
+            for: wave,
+            workspaceCwd: sectionWorkspaceCwd,
+            commands: waveCommands
+        )
+        let canOpenFullDiff = Self.canToggleWaveDiff(
+            workspaceCwd: sectionWorkspaceCwd,
+            changes: changes,
+            targetRepo: wave.externalTask?.targetRepo,
+            receipt: activeDeliveryReceipt,
+            extraRepoRoots: waveReferencedRepoRoots,
+            commands: waveCommands
+        )
+        let fullDiffTargetPath = Self.preferredDiffTargetPath(
+            codeChanges: changes,
+            silentRisk: wave.silentRisk
+        )
 
         let defaultPlanOpen = false
         let resolvedActivePanel: SchemeAInspectorPanel? = {
@@ -1447,6 +1472,14 @@ struct WaveCard: View {
                 onTogglePanel: { panel in
                     toggleSchemeAPanel(panel, current: resolvedActivePanel)
                 },
+                onOpenFullWaveDiff: canOpenFullDiff ? {
+                    openWaveDiffWindow(
+                        initialSelectedPath: fullDiffTargetPath,
+                        changes: changes,
+                        workspaceCwd: sectionWorkspaceCwd,
+                        extraRepoRoots: waveReferencedRepoRoots
+                    )
+                } : nil,
                 planDrawer: {
                     WavePlanStepsSection(
                         steps: planSteps,
@@ -3577,7 +3610,7 @@ struct WaveCard: View {
             hasSecondaryHeaderContent: hasSecondaryHeaderContent
         )
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
             if let compactContextLine {
                 Text(compactContextLine)
                     .font(NotchTypography.tileLabel)
@@ -3596,16 +3629,23 @@ struct WaveCard: View {
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                // Row 1: Balanced 12-Col Identity Bar
+                let opticalBarMetrics = HeaderMascotLayoutMetrics(
+                    layoutWidth: mascotMetrics.layoutWidth,
+                    layoutHeight: 32,
+                    visualSize: mascotMetrics.visualSize,
+                    opticalOffsetX: mascotMetrics.opticalOffsetX,
+                    opticalOffsetY: mascotMetrics.opticalOffsetY
+                )
+                // Row 1: Balanced 12-Col Identity Bar (razor-slim 32pt per Stitch C-v3)
                 HStack(alignment: .center, spacing: 8) {
-                    mascotNarrateButton(metrics: mascotMetrics)
+                    mascotNarrateButton(metrics: opticalBarMetrics)
 
                     statusRow(settledSummaryInHeader: settledSummaryInHeader)
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(minHeight: 40)
+                .frame(minHeight: 32)
 
-                // Row 2: Full 12-Col Hero Intent (8pt below Identity Bar)
+                // Row 2: Full 12-Col Hero Intent (6pt below Identity Bar)
                 if let headlineText {
                     headlineBlock(headlineText: headlineText, triggerLine: triggerLine)
                 } else if hasLiveProgressNote {
@@ -5792,16 +5832,16 @@ struct WaveCard: View {
         HStack(spacing: 2) {
             Button(action: onSelectPrimary) {
                 Text(labels.primary)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(primaryActive ? PulsePalette.primaryText : PulsePalette.metaText)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(primaryActive ? PulsePalette.primaryText : PulsePalette.secondaryText)
                     .padding(.horizontal, 8)
-                    .frame(height: 24)
+                    .frame(height: 20)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        Capsule()
                             .fill(primaryActive ? PulsePalette.mattePillActive : Color.clear)
                     )
                     .fixedSize()
-                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .focusable(false)
@@ -5810,37 +5850,84 @@ struct WaveCard: View {
 
             Button(action: onSelectBtw) {
                 Text(labels.sideAsk)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(btwActive ? PulsePalette.violet : PulsePalette.metaText)
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
+                    .padding(.horizontal, 7)
+                    .frame(height: 20)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        Capsule()
                             .fill(btwActive ? PulsePalette.mattePillActive : Color.clear)
                     )
                     .fixedSize()
-                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .focusable(false)
             .focusEffectDisabled()
             .help("切换为 /btw 旁路问答（仅查当前摘要，不打断任务也不发表公开评论）")
         }
+        .padding(2)
+        .frame(height: 24)
+        .background(
+            Capsule()
+                .fill(PulsePalette.matteDrawer)
+        )
         .fixedSize()
     }
 
     /// 无底栏卡片通过「问一句」展开的独立 `/btw` 单徽章（不伪造纠偏/评论兄妹段）。
     private var standaloneBtwModeBadge: some View {
         Text(Self.dockModeSegmentLabels(isSettledExternal: false).sideAsk)
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
             .foregroundStyle(PulsePalette.violet)
             .padding(.horizontal, 8)
-            .frame(height: 24)
+            .frame(height: 20)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                Capsule()
                     .fill(PulsePalette.mattePillActive)
             )
+            .padding(2)
+            .frame(height: 24)
+            .background(
+                Capsule()
+                    .fill(PulsePalette.matteDrawer)
+            )
             .fixedSize()
+    }
+
+    /// Stitch C-v3 底栏统一 24×24 圆形 `↑` 发送按钮（亮白可发态 / 哑光空态 / 迷你忙碌态）。
+    @ViewBuilder
+    private func dockCircularSendButton(
+        canSend: Bool,
+        isBusy: Bool,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(canSend ? PulsePalette.primaryText : PulsePalette.mattePillActive)
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.6)
+                        .frame(width: 10, height: 10)
+                } else {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(canSend ? PulsePalette.darkButtonLabel : PulsePalette.metaText)
+                }
+            }
+            .frame(width: 24, height: 24)
+            .contentShape(Circle())
+        }
+        .buttonStyle(TactileActionButtonStyle())
+        .focusable(false)
+        .focusEffectDisabled()
+        .disabled(!canSend)
+        .opacity(canSend || isBusy ? 1.0 : 0.72)
+        .accessibilityLabel(accessibilityLabel)
+        .help(accessibilityLabel)
     }
 
     private func activateBtwMode(openStandalone: Bool) {
@@ -6033,35 +6120,14 @@ struct WaveCard: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
 
-                if isInFlight {
-                    SubtleStepLoadingSpinner(
-                        size: 10,
-                        lineWidth: 1.4,
-                        tint: PulsePalette.violet,
-                        isAnimating: !reduceMotion && store.isExpanded && store.visualExpanded
-                    )
-                }
-
-                Button {
+                dockCircularSendButton(
+                    canSend: canSubmit,
+                    isBusy: isInFlight,
+                    accessibilityLabel: "问一句"
+                ) {
                     guard canSubmit else { return }
                     submitBtwQuestion()
-                } label: {
-                    Text("问一句")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(canSubmit ? PulsePalette.darkButtonLabel : PulsePalette.secondaryText)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(canSubmit ? PulsePalette.violet : PulsePalette.mattePillActive)
-                        )
-                        .fixedSize()
                 }
-                .buttonStyle(TactileActionButtonStyle())
-                .focusable(false)
-                .focusEffectDisabled()
-                .disabled(!canSubmit)
-                .opacity(canSubmit ? 1.0 : 0.55)
 
                 if isStandalone {
                     Button {
@@ -6079,17 +6145,19 @@ struct WaveCard: View {
                     .help("收起 /btw 旁路问答（Esc）")
                 }
             }
-            .padding(.horizontal, 5)
-            .frame(minHeight: 34)
+            .padding(.horizontal, 6)
+            .frame(minHeight: 36)
             .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(isBtwFocused ? PulsePalette.matteDockFocused : PulsePalette.matteDock)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
-                        isBtwFocused ? PulsePalette.violet.opacity(0.42) : Color.clear,
-                        lineWidth: 1.0
+                        isBtwFocused
+                            ? PulsePalette.violet.opacity(0.42)
+                            : Color(agentPulseHex: 0xE2EAF8).opacity(0.08),
+                        lineWidth: 0.75
                     )
             )
         }
@@ -6534,40 +6602,17 @@ struct WaveCard: View {
                         handleAddInlineImage(for: .softSteering)
                     }
 
-                    if isInputActive {
-                        Button {
-                            guard canSend else { return }
-                            submitSoftSteering(
-                                workspaceCwd: workspaceCwd,
-                                resolvedSessionId: resolvedSessionId,
-                                message: trimmedSteering
-                            )
-                        } label: {
-                            HStack(spacing: 3) {
-                                if isBusy {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.6)
-                                        .frame(width: 9, height: 9)
-                                }
-                                Text(submitLabel)
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(canSend ? Color.black.opacity(0.92) : PulsePalette.secondaryText)
-                            .padding(.horizontal, 8)
-                            .frame(height: 24)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(canSend ? PulsePalette.sky : PulsePalette.mattePillActive)
-                            )
-                            .fixedSize()
-                        }
-                        .buttonStyle(TactileActionButtonStyle())
-                        .focusable(false)
-                        .focusEffectDisabled()
-                        .disabled(!canSend)
-                        .opacity(canSend ? 1.0 : 0.55)
-                        .transition(.opacity)
+                    dockCircularSendButton(
+                        canSend: canSend,
+                        isBusy: isBusy,
+                        accessibilityLabel: submitLabel
+                    ) {
+                        guard canSend else { return }
+                        submitSoftSteering(
+                            workspaceCwd: workspaceCwd,
+                            resolvedSessionId: resolvedSessionId,
+                            message: trimmedSteering
+                        )
                     }
 
                     if wave.canHardBrakeSteering {
@@ -6582,17 +6627,17 @@ struct WaveCard: View {
                         }
                     }
                 }
-                .padding(.horizontal, 5)
-                .frame(minHeight: 34)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 36)
                 .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(isInputActive ? PulsePalette.matteDockFocused : PulsePalette.matteDock)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(
-                            isInputActive ? Color.white.opacity(0.14) : Color.clear,
-                            lineWidth: 1.0
+                            Color(agentPulseHex: 0xE2EAF8).opacity(isInputActive ? 0.16 : 0.08),
+                            lineWidth: 0.75
                         )
                 )
             }
@@ -6715,54 +6760,31 @@ struct WaveCard: View {
                     handleAddInlineImage(for: .followUpComment)
                 }
 
-                if isCommentInputActive {
-                    Button {
-                        guard canPost else { return }
-                        submitFollowUpComment(
-                            provider: resolvedProvider,
-                            issueId: trimmedIssueId,
-                            cwd: resolvedCwd,
-                            content: trimmedComment
-                        )
-                    } label: {
-                        HStack(spacing: 3) {
-                            if isBusy {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .scaleEffect(0.6)
-                                    .frame(width: 9, height: 9)
-                            }
-                            Text("发评论")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .foregroundStyle(canPost ? Color.black.opacity(0.92) : PulsePalette.secondaryText)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(canPost ? PulsePalette.sky : PulsePalette.mattePillActive)
-                        )
-                        .fixedSize()
-                    }
-                    .buttonStyle(TactileActionButtonStyle())
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .disabled(!canPost)
-                    .opacity(canPost ? 1.0 : 0.55)
-                    .transition(.opacity)
+                dockCircularSendButton(
+                    canSend: canPost,
+                    isBusy: isBusy,
+                    accessibilityLabel: "发评论"
+                ) {
+                    guard canPost else { return }
+                    submitFollowUpComment(
+                        provider: resolvedProvider,
+                        issueId: trimmedIssueId,
+                        cwd: resolvedCwd,
+                        content: trimmedComment
+                    )
                 }
             }
-            .padding(.horizontal, 5)
-            .frame(minHeight: 34)
+            .padding(.horizontal, 6)
+            .frame(minHeight: 36)
             .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(isCommentInputActive ? PulsePalette.matteDockFocused : PulsePalette.matteDock)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(
-                        isCommentInputActive ? Color.white.opacity(0.14) : Color.clear,
-                        lineWidth: 1.0
+                        Color(agentPulseHex: 0xE2EAF8).opacity(isCommentInputActive ? 0.16 : 0.08),
+                        lineWidth: 0.75
                     )
             )
         }
@@ -7372,15 +7394,38 @@ struct WaveCard: View {
            let rawNote = wave.liveProgressNote?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawNote.isEmpty {
             let strippedNote = Self.strippingOuterQuotes(rawNote)
-            let displayNote = Self.insertingSoftBreaksForLongTokens(strippedNote)
-            let canExpand = strippedNote.count > 36 || strippedNote.contains("\n")
-            let endsWithEllipsis = strippedNote.hasSuffix("…") || strippedNote.hasSuffix("...")
-            let content = progressNoteContent(
-                displayNote: displayNote,
-                endsWithEllipsis: endsWithEllipsis,
+            let canExpand = strippedNote.count > 72 || strippedNote.components(separatedBy: "\n").count > 3
+            progressNoteContent(
+                noteText: strippedNote,
                 asHeroIntent: asHeroIntent,
                 canExpand: canExpand
             )
+        }
+    }
+
+    @ViewBuilder
+    private func progressNoteContent(
+        noteText: String,
+        asHeroIntent: Bool,
+        canExpand: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            InlineCopyableText(
+                text: noteText,
+                baseFont: asHeroIntent
+                    ? .system(size: 13.5, weight: .regular)
+                    : .system(size: 13, weight: .regular),
+                baseColor: asHeroIntent ? PulsePalette.primaryText : PulsePalette.secondaryText,
+                monoFont: .system(size: asHeroIntent ? 12.5 : 12, weight: .medium, design: .monospaced),
+                tokenColor: PulsePalette.sky,
+                lineLimit: isProgressExpanded ? nil : 3,
+                lineSpacing: 3.0,
+                includeQuotes: true,
+                onCopyToken: { token in
+                    store.copyToClipboard(token, toast: "已复制 \(token)")
+                }
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if canExpand {
                 Button {
@@ -7388,50 +7433,18 @@ struct WaveCard: View {
                         isProgressExpanded.toggle()
                     }
                 } label: {
-                    content
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    Text(isProgressExpanded ? "收起 ⌃" : "展开 ⌄")
+                        .font(NotchTypography.microBadge)
+                        .foregroundStyle(PulsePalette.metaText.opacity(0.85))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .focusable(false)
                 .focusEffectDisabled()
                 .help(isProgressExpanded ? "收起完整进度说明" : "点击展开完整进度说明")
-            } else {
-                content
             }
         }
-    }
-
-    @ViewBuilder
-    private func progressNoteContent(
-        displayNote: String,
-        endsWithEllipsis: Bool,
-        asHeroIntent: Bool,
-        canExpand: Bool = false
-    ) -> some View {
-        let quoteSize: CGFloat = asHeroIntent ? 12.5 : 11.5
-        let openQuote = Text("“")
-            .font(.system(size: quoteSize, weight: .regular, design: .serif))
-            .foregroundColor(Color.white.opacity(asHeroIntent ? 0.36 : 0.32))
-        let bodyText = Text(displayNote)
-            .font(asHeroIntent ? NotchTypography.subagentDetail : NotchTypography.rowPrimaryRegular)
-            .foregroundColor(asHeroIntent ? Color(agentPulseHex: 0xC8CDD6) : Color.white.opacity(0.64))
-        let closeQuote = Text(endsWithEllipsis ? "" : "”")
-            .font(.system(size: quoteSize, weight: .regular, design: .serif))
-            .foregroundColor(Color.white.opacity(asHeroIntent ? 0.36 : 0.32))
-        VStack(alignment: .leading, spacing: 2) {
-            (openQuote + bodyText + closeQuote)
-                .lineSpacing(asHeroIntent ? 3.0 : 2.5)
-                .lineLimit(isProgressExpanded ? nil : 2)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            if canExpand {
-                Text(isProgressExpanded ? "收起 ⌃" : "展开 ⌄")
-                    .font(NotchTypography.microBadge)
-                    .foregroundStyle(PulsePalette.metaText.opacity(0.85))
-            }
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - ③ 内嵌告警条（红/琥珀左竖线 + 一句具体原因 + 可选复制纠偏指令）
@@ -7939,6 +7952,102 @@ struct WaveCard: View {
         return isFocusCard
     }
 
+    static func shouldShowStalePiBeaconHint(
+        workspace: WorkspaceSummary?,
+        isFocusCard: Bool,
+        isDismissed: Bool
+    ) -> Bool {
+        guard isFocusCard, !isDismissed, let workspace else { return false }
+        return workspace.hasStalePiBeacon
+    }
+
+    private var visibleStalePiBeaconWorkspace: WorkspaceSummary? {
+        guard let workspace = owningWorkspace else { return nil }
+        guard Self.shouldShowStalePiBeaconHint(
+            workspace: workspace,
+            isFocusCard: isFocusCard,
+            isDismissed: store.isStalePiBeaconHintDismissed(workspaceId: workspace.id)
+        ) else { return nil }
+        return workspace
+    }
+
+    @ViewBuilder
+    private var stalePiBeaconHintStrip: some View {
+        if let workspace = visibleStalePiBeaconWorkspace {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(PulsePalette.amber)
+
+                Text("该 Pi 窗口仍在运行旧版插件，终端输入 /reload 即可生效")
+                    .font(NotchTypography.rowSecondary)
+                    .foregroundStyle(PulsePalette.bodyText)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 4) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("/reload", forType: .string)
+                        store.showToast("已复制 /reload，回 Pi 终端粘贴回车即可")
+                    } label: {
+                        Text("复制 /reload")
+                            .font(NotchTypography.microBadgeMedium)
+                            .foregroundStyle(PulsePalette.amber)
+                            .padding(.horizontal, 7)
+                            .frame(height: 20)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(PulsePalette.amber.opacity(0.14))
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("复制 /reload 命令，切回该 Pi 终端粘贴回车即可热重载最新护栏")
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : NotchMotion.stateChange) {
+                            store.dismissStalePiBeaconHint(workspaceId: workspace.id)
+                        }
+                    } label: {
+                        Text("×")
+                            .font(NotchTypography.microBadgeMedium)
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .padding(.horizontal, 6)
+                            .frame(height: 20)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Color.white.opacity(0.055))
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .fixedSize()
+                    }
+                    .buttonStyle(TactileActionButtonStyle())
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("本次会话暂不再提醒")
+                    .accessibilityLabel("暂隐旧版 Pi 插件提醒")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(PulsePalette.amber.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(PulsePalette.amber.opacity(0.22), lineWidth: 0.5)
+            )
+            .transition(.opacity)
+        }
+    }
+
     @ViewBuilder
     private var immuneReadyHintStrip: some View {
         let readyCount = store.immuneReadyCount
@@ -8169,30 +8278,30 @@ private struct SchemeAPausePillButton: View {
         let isElevated = isHovered && !isDisabled
         Button(action: action) {
             Text("暂停")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(isElevated ? Color(agentPulseHex: 0xFFC2BE) : Color(agentPulseHex: 0xF58F89))
                 .padding(.horizontal, 10)
                 .frame(height: 24)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(PulsePalette.coral.opacity(isElevated ? 0.28 : 0.16))
+                    Capsule()
+                        .fill(isElevated ? PulsePalette.coral.opacity(0.24) : PulsePalette.matteTileHover)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    Capsule()
                         .strokeBorder(
-                            PulsePalette.coral.opacity(isElevated ? 0.48 : 0.22),
+                            PulsePalette.coral.opacity(isElevated ? 0.45 : 0.16),
                             lineWidth: isElevated ? 0.75 : 0.5
                         )
                 )
                 .shadow(
-                    color: isElevated ? PulsePalette.coral.opacity(0.24) : Color.clear,
+                    color: isElevated ? PulsePalette.coral.opacity(0.20) : Color.clear,
                     radius: isElevated ? 4 : 0,
                     x: 0,
                     y: isElevated ? 2 : 0
                 )
                 .scaleEffect(isElevated && !reduceMotion ? 1.03 : 1.0)
                 .offset(y: isElevated && !reduceMotion ? -1.0 : 0)
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Capsule())
                 .fixedSize()
         }
         .buttonStyle(TactileActionButtonStyle())

@@ -45,8 +45,26 @@ import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep as pathSep } from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 
 export const PI_BEACON_VERSION = 3;
+
+export function computeBeaconFileFingerprintSync(filePath) {
+  try {
+    const content = readFileSync(filePath);
+    return createHash('sha256').update(content).digest('hex').slice(0, 12);
+  } catch {
+    return undefined;
+  }
+}
+
+export const LOADED_BEACON_FINGERPRINT = (() => {
+  try {
+    return computeBeaconFileFingerprintSync(fileURLToPath(import.meta.url));
+  } catch {
+    return undefined;
+  }
+})();
 
 /** 命令/路径摘要截断上限（与 Daemon 侧存档策略一致）。 */
 const MAX_SNIPPET_LENGTH = 512;
@@ -12086,6 +12104,10 @@ export function buildBeaconEvent(kind, ctx, extra) {
     parentSessionId,
     ...(subagentType !== undefined ? { subagentType } : {}),
     ...(terminal !== undefined ? { terminal } : {}),
+    beaconVersion: PI_BEACON_VERSION,
+    ...(LOADED_BEACON_FINGERPRINT !== undefined
+      ? { beaconFingerprint: LOADED_BEACON_FINGERPRINT }
+      : {}),
     ts: Date.now(),
   };
   if (extra && typeof extra === 'object') {
