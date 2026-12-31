@@ -30,6 +30,7 @@ import {
 import { evaluateDeliveryReceipt, evaluateRuntimeGuardrails } from './quality-guard.js';
 import { evaluateStopAttribution } from './stop-attribution.js';
 import { aggregateTurnTelemetry } from './wave-telemetry.js';
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 
 /**
  * Turn-level roll-up (Layer 2, pure deterministic projection).
@@ -1542,6 +1543,9 @@ function sliceFactsByPromptTurn(
   const normalizedBase = Number.isFinite(baseTurnIndex) && baseTurnIndex > 0 ? Math.floor(baseTurnIndex) : 0;
   let currentTurn = normalizedBase - 1;
   for (const fact of facts) {
+    if (isSyntheticKeepaliveFact(fact)) {
+      continue;
+    }
     if (fact.kind === 'user_prompt') {
       currentTurn += 1;
       byTurn.set(currentTurn, {
@@ -1728,7 +1732,9 @@ export function buildTurnProjections(
   }
   const promptSlices = sliceFactsByPromptTurn(options?.facts, options?.baseTurnIndex);
   const turnGroups = groupByTurn(episodes);
-  const hasAnyUserPrompt = ledgerFacts.some((fact) => fact.kind === 'user_prompt');
+  const hasAnyUserPrompt = ledgerFacts.some(
+    (fact) => fact.kind === 'user_prompt' && !isSyntheticKeepaliveFact(fact),
+  );
   const fallbackTurn0Slice: PromptTurnSlice | undefined =
     !hasAnyUserPrompt &&
     turnGroups.length === 1 &&

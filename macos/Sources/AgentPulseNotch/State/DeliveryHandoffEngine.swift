@@ -617,6 +617,91 @@ public enum FileDiffReader {
 
     private static let maxGitAncestorWalkDepth = 6
     private static let maxReferencedRepoDirs = 12
+    private static let pathInspectionCacheTTL: TimeInterval = 8.0
+
+    private enum CachedOptionalString {
+        case some(String)
+        case none
+    }
+
+    private struct InspectablePathKey: Hashable {
+        let rawPath: String
+        let workspaceCwd: String
+    }
+
+    private struct ReferencedRepoDirsKey: Hashable {
+        let baseCwd: String?
+        let mutatingOnly: Bool
+        let commands: [String]
+    }
+
+    private final class BoundedTTLCache<Key: Hashable, Value>: @unchecked Sendable {
+        private struct Entry {
+            let value: Value
+            let expiresAt: TimeInterval
+        }
+
+        private let lock = NSLock()
+        private let ttl: TimeInterval
+        private let maxEntries: Int
+        private var storage: [Key: Entry] = [:]
+
+        init(ttl: TimeInterval, maxEntries: Int) {
+            self.ttl = ttl
+            self.maxEntries = maxEntries
+        }
+
+        func get(_ key: Key, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Value? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = storage[key] else { return nil }
+            if now >= entry.expiresAt {
+                storage.removeValue(forKey: key)
+                return nil
+            }
+            return entry.value
+        }
+
+        func set(_ value: Value, forKey key: Key, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+            lock.lock()
+            defer { lock.unlock() }
+            if storage.count >= maxEntries, storage[key] == nil {
+                storage.removeAll(keepingCapacity: true)
+            }
+            storage[key] = Entry(value: value, expiresAt: now + ttl)
+        }
+
+        func removeAll() {
+            lock.lock()
+            storage.removeAll(keepingCapacity: true)
+            lock.unlock()
+        }
+    }
+
+    private static let canonicalizePathCache = BoundedTTLCache<String, String>(
+        ttl: pathInspectionCacheTTL,
+        maxEntries: 512
+    )
+    private static let nearestGitAncestorCache = BoundedTTLCache<String, CachedOptionalString>(
+        ttl: pathInspectionCacheTTL,
+        maxEntries: 512
+    )
+    private static let inspectableLocalPathCache = BoundedTTLCache<InspectablePathKey, Bool>(
+        ttl: pathInspectionCacheTTL,
+        maxEntries: 512
+    )
+    private static let referencedRepoDirsCache = BoundedTTLCache<ReferencedRepoDirsKey, [String]>(
+        ttl: pathInspectionCacheTTL,
+        maxEntries: 256
+    )
+
+    static func clearPathInspectionCachesForTesting() {
+        canonicalizePathCache.removeAll()
+        nearestGitAncestorCache.removeAll()
+        inspectableLocalPathCache.removeAll()
+        referencedRepoDirsCache.removeAll()
+    }
+
     private static let subRepoNoiseDirectoryNames: Set<String> = [
         ".git",
         "node_modules",
@@ -641,6 +726,15 @@ public enum FileDiffReader {
 
     /// 规范化物理绝对路径用于跨仓合并与去重（解析软链并统一 macOS `/private/var`、`/private/tmp` 别名）。
     static func canonicalizePath(_ rawPath: String) -> String {
+        if let cached = canonicalizePathCache.get(rawPath) {
+            return cached
+        }
+        let result = computeCanonicalizePath(rawPath)
+        canonicalizePathCache.set(result, forKey: rawPath)
+        return result
+    }
+
+    private static func computeCanonicalizePath(_ rawPath: String) -> String {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let expanded = expandHomePathIfNeeded(trimmed) else { return "" }
         let standardized = URL(fileURLWithPath: expanded).standardizedFileURL
@@ -661,6 +755,22 @@ public enum FileDiffReader {
     }
 
     static func nearestGitAncestorDir(for path: String) -> String? {
+        let cacheKey = canonicalizePath(path)
+        guard !cacheKey.isEmpty else { return nil }
+        if let cached = nearestGitAncestorCache.get(cacheKey) {
+            switch cached {
+            case let .some(dir):
+                return dir
+            case .none:
+                return nil
+            }
+        }
+        let result = computeNearestGitAncestorDir(for: path)
+        nearestGitAncestorCache.set(result.map(CachedOptionalString.some) ?? .none, forKey: cacheKey)
+        return result
+    }
+
+    private static func computeNearestGitAncestorDir(for path: String) -> String? {
         guard let expanded = expandHomePathIfNeeded(path) else { return nil }
         let fm = FileManager.default
         let standardized = URL(fileURLWithPath: expanded).standardizedFileURL
@@ -688,6 +798,16 @@ public enum FileDiffReader {
 
     /// 同步判定单条改动路径是否可在本地审阅 Diff（排除 `/tmp`、已删除非 Git 文件与远端容器路径）。
     public static func isInspectableLocalChangePath(_ rawPath: String, workspaceCwd: String) -> Bool {
+        let key = InspectablePathKey(rawPath: rawPath, workspaceCwd: workspaceCwd)
+        if let cached = inspectableLocalPathCache.get(key) {
+            return cached
+        }
+        let result = computeIsInspectableLocalChangePath(rawPath, workspaceCwd: workspaceCwd)
+        inspectableLocalPathCache.set(result, forKey: key)
+        return result
+    }
+
+    private static func computeIsInspectableLocalChangePath(_ rawPath: String, workspaceCwd: String) -> Bool {
         let trimmedRaw = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRaw.isEmpty,
               !trimmedRaw.contains("\0"),
@@ -722,14 +842,38 @@ public enum FileDiffReader {
     }
 
     /// 从执行命令中提取本机真实存在且属于 Git 仓库的目录（支持 `cd`、`git <flags> -C`、续行符与相对路径），按首次出现顺序去重。
+    /// 当 `mutatingOnly == true` 时，仅记录实际执行了写文件或 Git 写子命令的目录，忽略纯只读 `cd` / `git -C` 访问。
     public static func extractReferencedLocalRepoDirs(
         from commands: [String],
-        baseCwd: String? = nil
+        baseCwd: String? = nil,
+        mutatingOnly: Bool = false
+    ) -> [String] {
+        guard !commands.isEmpty else { return [] }
+        let key = ReferencedRepoDirsKey(baseCwd: baseCwd, mutatingOnly: mutatingOnly, commands: commands)
+        if let cached = referencedRepoDirsCache.get(key) {
+            return cached
+        }
+        let result = computeExtractReferencedLocalRepoDirs(
+            from: commands,
+            baseCwd: baseCwd,
+            mutatingOnly: mutatingOnly
+        )
+        referencedRepoDirsCache.set(result, forKey: key)
+        return result
+    }
+
+    private static func computeExtractReferencedLocalRepoDirs(
+        from commands: [String],
+        baseCwd: String? = nil,
+        mutatingOnly: Bool = false
     ) -> [String] {
         guard !commands.isEmpty else { return [] }
         let fm = FileManager.default
         var results: [String] = []
         var seenRoots: Set<String> = []
+        let mutatingGitSubcommands: Set<String> = [
+            "add", "commit", "rm", "mv", "apply", "cherry-pick", "merge", "rebase",
+        ]
 
         let normalizedBaseCwd: String? = {
             guard let raw = baseCwd?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -740,7 +884,7 @@ public enum FileDiffReader {
             return stripTrailingSlash(URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL.path)
         }()
 
-        func recordCandidateDir(_ rawDir: String, baseDir: String?) -> String? {
+        func recordCandidateDir(_ rawDir: String, baseDir: String?, record: Bool = true) -> String? {
             let trimmed = rawDir.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty,
                   trimmed != "-",
@@ -772,12 +916,75 @@ public enum FileDiffReader {
             guard fm.fileExists(atPath: resolvedPath, isDirectory: &isDir), isDir.boolValue else {
                 return nil
             }
-            if let gitRoot = nearestGitAncestorDir(for: resolvedPath),
+            if record,
+               let gitRoot = nearestGitAncestorDir(for: resolvedPath),
                results.count < maxReferencedRepoDirs,
                seenRoots.insert(gitRoot).inserted {
                 results.append(gitRoot)
             }
             return resolvedPath
+        }
+
+        func hasInPlaceFlag(
+            tokens: [ApprovalGitDiffInspector.ShellWordToken],
+            cmdIndex: Int,
+            tool: String
+        ) -> Bool {
+            var i = cmdIndex + 1
+            while i < tokens.count {
+                let tok = tokens[i].text
+                if tok == "--" { break }
+                if tok == "-i" || tok == "--in-place" || tok.hasPrefix("--in-place=") {
+                    return true
+                }
+                if tool == "sed", tok.hasPrefix("-e") || tok.hasPrefix("-f") || tok.hasPrefix("-l") {
+                    i += (tok.count == 2) ? 2 : 1
+                    continue
+                }
+                if tool == "perl",
+                   tok.hasPrefix("-I") || tok.hasPrefix("-M") || tok.hasPrefix("-m") || tok.hasPrefix("-e") || tok.hasPrefix("-E") {
+                    i += (tok.count == 2) ? 2 : 1
+                    continue
+                }
+                if tok.hasPrefix("-"), !tok.hasPrefix("--"), tok.count > 1, tok.dropFirst().contains("i") {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+
+        func segmentSuggestsMutation(
+            rawSeg: String,
+            heredocBodies: [String],
+            tokens: [ApprovalGitDiffInspector.ShellWordToken],
+            cmdIndex: Int,
+            headBase: String
+        ) -> Bool {
+            if ApprovalGitDiffInspector.hasUnquotedFileRedirectionForInspection(rawSeg) {
+                return true
+            }
+            if headBase == "python"
+                || headBase == "python3"
+                || headBase.hasPrefix("python3.")
+                || headBase == "node"
+                || headBase == "ruby" {
+                return true
+            }
+            if (headBase == "sed" || headBase == "perl"),
+               hasInPlaceFlag(tokens: tokens, cmdIndex: cmdIndex, tool: headBase) {
+                return true
+            }
+            if headBase == "tee" || headBase == "cp" || headBase == "mv" || headBase == "rm" {
+                return true
+            }
+            if headBase == "patch" || headBase == "apply_patch" {
+                return !tokens[(cmdIndex + 1)...].contains(where: { $0.text == "--dry-run" })
+            }
+            if headBase == "cat", !heredocBodies.isEmpty || rawSeg.contains("<<") {
+                return true
+            }
+            return false
         }
 
         func inspectCommand(_ command: String, initialDir: String?, depth: Int, inheritedVars: [String: String] = [:]) {
@@ -797,7 +1004,7 @@ public enum FileDiffReader {
                         state = saved
                     }
                     continue
-                case let .command(rawSeg, _):
+                case let .command(rawSeg, heredocBodies):
                     let tokens = ApprovalGitDiffInspector.tokenizeShellWordsForInspection(rawSeg)
                     guard !tokens.isEmpty else { continue }
 
@@ -820,13 +1027,13 @@ public enum FileDiffReader {
                         switch outcome {
                         case .swapPrevious:
                             if let prev = state.previousDir, !prev.isEmpty {
-                                let resolved = recordCandidateDir(prev, baseDir: nil)
+                                let resolved = recordCandidateDir(prev, baseDir: nil, record: !mutatingOnly)
                                 state.swapWithPreviousDir(resolvedTarget: resolved)
                             } else {
                                 state.updateCurrentDir(nil)
                             }
                         case let .resolved(dest):
-                            if let resolved = recordCandidateDir(dest, baseDir: state.currentDir) {
+                            if let resolved = recordCandidateDir(dest, baseDir: state.currentDir, record: !mutatingOnly) {
                                 state.updateCurrentDir(resolved)
                             } else {
                                 state.updateCurrentDir(nil)
@@ -845,7 +1052,7 @@ public enum FileDiffReader {
                             fallbackDir: nil
                         )
                         if let dest = outcome {
-                            if let resolved = recordCandidateDir(dest, baseDir: state.currentDir) {
+                            if let resolved = recordCandidateDir(dest, baseDir: state.currentDir, record: !mutatingOnly) {
                                 state.updateCurrentDir(resolved)
                             } else {
                                 state.updateCurrentDir(nil)
@@ -875,11 +1082,32 @@ public enum FileDiffReader {
                         tokens: Array(tokens[idx...]),
                         baseDir: state.currentDir ?? "",
                         shellVars: state.shellVars
-                    ), let explicitDir = gitCmd.explicitDirectory, !explicitDir.isEmpty {
-                        let rawExplicit = gitCmd.rawExplicitDirectory ?? explicitDir
-                        if rawExplicit.hasPrefix("/") || rawExplicit.hasPrefix("~/") || state.currentDir != nil {
-                            _ = recordCandidateDir(explicitDir, baseDir: state.currentDir)
+                    ) {
+                        let hasRedirection = ApprovalGitDiffInspector.hasUnquotedFileRedirectionForInspection(rawSeg)
+                        let isMutatingGit = mutatingGitSubcommands.contains(gitCmd.subcommand)
+                        if let explicitDir = gitCmd.explicitDirectory, !explicitDir.isEmpty {
+                            let rawExplicit = gitCmd.rawExplicitDirectory ?? explicitDir
+                            if (!mutatingOnly || isMutatingGit || hasRedirection),
+                               (rawExplicit.hasPrefix("/") || rawExplicit.hasPrefix("~/") || state.currentDir != nil) {
+                                _ = recordCandidateDir(explicitDir, baseDir: state.currentDir, record: true)
+                            }
+                        } else if mutatingOnly && (isMutatingGit || hasRedirection),
+                                  let currentDir = state.currentDir {
+                            _ = recordCandidateDir(currentDir, baseDir: nil, record: true)
                         }
+                        continue
+                    }
+
+                    if mutatingOnly,
+                       let currentDir = state.currentDir,
+                       segmentSuggestsMutation(
+                           rawSeg: rawSeg,
+                           heredocBodies: heredocBodies,
+                           tokens: tokens,
+                           cmdIndex: idx,
+                           headBase: headBase
+                       ) {
+                        _ = recordCandidateDir(currentDir, baseDir: nil, record: true)
                     }
                 }
             }
@@ -2123,7 +2351,7 @@ public enum ApprovalGitDiffInspector {
         }
 
         let trimmedFallback = normalizePath(fallbackCwd)
-        let segments = splitShellSegmentsStructured(rawCommand)
+        let segments = expandStaticForLoops(in: splitShellSegmentsStructured(rawCommand))
         var state = ShellStateForInspection(
             initialDir: trimmedFallback.isEmpty ? nil : trimmedFallback
         )
@@ -4265,7 +4493,7 @@ public enum ApprovalGitDiffInspector {
     }
 
     fileprivate static func splitShellSegmentsForInspection(_ command: String) -> [ShellSegment] {
-        splitShellSegmentsStructured(command)
+        expandStaticForLoops(in: splitShellSegmentsStructured(command))
     }
 
     fileprivate static func tokenizeShellWordsForInspection(_ segment: String) -> [ShellWordToken] {
@@ -4635,6 +4863,10 @@ public enum ApprovalGitDiffInspector {
         return nil
     }
 
+    fileprivate static func hasUnquotedFileRedirectionForInspection(_ segment: String) -> Bool {
+        hasUnquotedFileRedirection(segment)
+    }
+
     fileprivate static func parseGitCommandForInspection(
         tokens: [ShellWordToken],
         baseDir: String,
@@ -4935,6 +5167,237 @@ public enum ApprovalGitDiffInspector {
         }
         commitCommandSegment()
         return segments
+    }
+
+    private static let staticForLoopMaxDepth = 2
+    private static let staticForLoopMaxItems = 16
+
+    /// 展开静态 `for <var> in <items...>; do ...; done` 循环：
+    /// 仅展开静态字面量/静态变量项（跳过含 `$(`、`` ` ``、`*`、`?`、`[` 的动态或通配项），
+    /// 最多递归展开 2 层、单层最多展开 16 项；若未闭合或过滤后无静态项，安全回退保留原始段。
+    fileprivate static func expandStaticForLoops(
+        in segments: [ShellSegment],
+        depth: Int = 0
+    ) -> [ShellSegment] {
+        guard depth < staticForLoopMaxDepth, !segments.isEmpty else {
+            return segments
+        }
+
+        var result: [ShellSegment] = []
+        var i = 0
+        while i < segments.count {
+            guard case let .command(rawSeg, _) = segments[i],
+                  let header = parseStaticForLoopHeader(rawSeg),
+                  i + 1 < segments.count,
+                  case let .command(doRaw, doHeredocs) = segments[i + 1] else {
+                result.append(segments[i])
+                i += 1
+                continue
+            }
+
+            let doCheck = stripLeadingDoKeyword(from: doRaw)
+            guard doCheck.matched else {
+                result.append(segments[i])
+                i += 1
+                continue
+            }
+
+            var bodySegments: [ShellSegment] = []
+            var doneIndex: Int? = nil
+            var loopDepth = 1
+            var j = i + 2
+
+            if !doCheck.remainder.isEmpty {
+                if isDoneSegment(doCheck.remainder) {
+                    doneIndex = i + 1
+                } else {
+                    bodySegments.append(.command(doCheck.remainder, heredocBodies: doHeredocs))
+                    if isLoopOpenerSegment(doCheck.remainder) {
+                        loopDepth += 1
+                    }
+                }
+            }
+
+            if doneIndex == nil {
+                while j < segments.count {
+                    let seg = segments[j]
+                    if case let .command(segRaw, _) = seg {
+                        if isLoopOpenerSegment(segRaw) {
+                            loopDepth += 1
+                        } else if isDoneSegment(segRaw) {
+                            loopDepth -= 1
+                            if loopDepth == 0 {
+                                doneIndex = j
+                                break
+                            }
+                        }
+                    }
+                    bodySegments.append(seg)
+                    j += 1
+                }
+            }
+
+            guard let matchedDoneIndex = doneIndex else {
+                // 未闭合的 `for` 循环，安全回退保留原始段。
+                result.append(segments[i])
+                i += 1
+                continue
+            }
+
+            guard !header.items.isEmpty else {
+                // 过滤后无静态项（如 `for r in $(ls); do ...; done`），安全回退保留原始段。
+                result.append(contentsOf: segments[i...matchedDoneIndex])
+                i = matchedDoneIndex + 1
+                continue
+            }
+
+            let expandedBody = expandStaticForLoops(in: bodySegments, depth: depth + 1)
+            for item in header.items.prefix(staticForLoopMaxItems) {
+                let rhs = shellAssignmentValue(for: item)
+                result.append(.command("\(header.varName)=\(rhs)", heredocBodies: []))
+                result.append(contentsOf: expandedBody)
+            }
+            i = matchedDoneIndex + 1
+        }
+        return result
+    }
+
+    private static func parseStaticForLoopHeader(
+        _ rawSeg: String
+    ) -> (varName: String, items: [ShellWordToken])? {
+        let tokens = tokenizeShellWordsStructured(rawSeg)
+        guard tokens.count >= 3,
+              !tokens[0].wasQuoted, tokens[0].text == "for",
+              !tokens[1].wasQuoted, isValidShellVarName(tokens[1].text),
+              !tokens[2].wasQuoted, tokens[2].text == "in" else {
+            return nil
+        }
+
+        var items: [ShellWordToken] = []
+        var cmdSubstDepth = 0
+        var inBacktick = false
+
+        for tok in tokens.dropFirst(3) {
+            var tokenIsDynamic = cmdSubstDepth > 0 || inBacktick
+            for part in tok.quoteParts where !part.singleQuoted {
+                let chars = Array(part.text)
+                var c = 0
+                while c < chars.count {
+                    let ch = chars[c]
+                    if ch == "`" {
+                        inBacktick.toggle()
+                        tokenIsDynamic = true
+                        c += 1
+                        continue
+                    }
+                    if ch == "$", c + 1 < chars.count, chars[c + 1] == "(" {
+                        cmdSubstDepth += 1
+                        tokenIsDynamic = true
+                        c += 2
+                        continue
+                    }
+                    if cmdSubstDepth > 0 {
+                        if ch == "(" {
+                            cmdSubstDepth += 1
+                        } else if ch == ")" {
+                            cmdSubstDepth -= 1
+                        }
+                        c += 1
+                        continue
+                    }
+                    c += 1
+                }
+            }
+
+            if tokenIsDynamic || tok.text.isEmpty {
+                continue
+            }
+
+            let hasDynamicOrGlob = tok.quoteParts.contains { part in
+                !part.singleQuoted && (
+                    part.text.contains("$(")
+                        || part.text.contains("`")
+                        || part.text.contains("*")
+                        || part.text.contains("?")
+                        || part.text.contains("[")
+                )
+            }
+            if !hasDynamicOrGlob {
+                items.append(tok)
+            }
+        }
+
+        return (tokens[1].text, items)
+    }
+
+    private static func stripLeadingDoKeyword(
+        from rawSeg: String
+    ) -> (matched: Bool, remainder: String) {
+        let trimmed = rawSeg.drop(while: { $0.isWhitespace })
+        guard trimmed.hasPrefix("do") else {
+            return (false, rawSeg)
+        }
+        let afterDo = trimmed.dropFirst(2)
+        if afterDo.isEmpty {
+            return (true, "")
+        }
+        guard let nextChar = afterDo.first, nextChar.isWhitespace else {
+            return (false, rawSeg)
+        }
+        let remainder = afterDo.drop(while: { $0.isWhitespace })
+        return (true, String(remainder))
+    }
+
+    private static func isLoopOpenerSegment(_ rawSeg: String) -> Bool {
+        let tokens = tokenizeShellWordsStructured(rawSeg)
+        guard let first = tokens.first, !first.wasQuoted else { return false }
+        return first.text == "for"
+            || first.text == "while"
+            || first.text == "until"
+            || first.text == "select"
+    }
+
+    private static func isDoneSegment(_ rawSeg: String) -> Bool {
+        let tokens = tokenizeShellWordsStructured(rawSeg)
+        guard let first = tokens.first, !first.wasQuoted, first.text == "done" else {
+            return false
+        }
+        if tokens.count == 1 {
+            return true
+        }
+        let args = tokens.map(\.text)
+        var i = 1
+        while i < args.count {
+            if let nextIdx = skipShellRedirection(args: args, index: i) {
+                i = nextIdx
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func shellSingleQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func shellAssignmentValue(for token: ShellWordToken) -> String {
+        if token.wasSingleQuoted || !token.text.contains("$") {
+            return shellSingleQuoted(token.text)
+        }
+        var out = ""
+        for part in token.quoteParts {
+            if part.singleQuoted {
+                out += shellSingleQuoted(part.text)
+            } else {
+                let escaped = part.text
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                    .replacingOccurrences(of: "`", with: "\\`")
+                out += "\"\(escaped)\""
+            }
+        }
+        return out.isEmpty ? "''" : out
     }
 
     private static func parseHeredocOp(

@@ -99,7 +99,10 @@ import {
   reconcileWaveWithGitTruth,
 } from './git-reconciler.js';
 import { buildWaveLiveTelemetry } from './wave-telemetry.js';
-import { evaluateSessionHygiene } from './session-hygiene.js';
+import {
+  evaluateSessionHygiene,
+  type SessionHygieneCacheKeepaliveContext,
+} from './session-hygiene.js';
 import { reconcileWaveWithSilentRisk } from './silent-risk-scanner.js';
 import {
   buildChecklistCompletionAudit,
@@ -212,6 +215,11 @@ export interface WorkWaveOptions {
   readonly autoCompactStatusBySessionId?: ReadonlyMap<string, SessionAutoCompactStatus>;
   /** 可选：按 sessionId 归类的高水位任务清单覆盖态（含人工豁免与 Hook 拦截计数，纯数据，无 I/O）。 */
   readonly checklistOverlayBySessionId?: ReadonlyMap<string, ChecklistSessionOverlay>;
+  /** 可选：按 sessionId 归类的跨 Agent KV-Cache 保活上下文（纯数据，无 I/O）。 */
+  readonly cacheKeepaliveContextBySessionId?: ReadonlyMap<
+    string,
+    SessionHygieneCacheKeepaliveContext
+  >;
 }
 
 const DEFAULT_WAVE_GAP_MS = 5 * 60 * 1000;
@@ -3170,6 +3178,60 @@ const STOP_ATTRIBUTION_PRIORITY: Readonly<Record<StopAttributionKind, number>> =
   user_aborted: 1,
 };
 
+function entryParentSessionId(entry: WorkerEntry): string | undefined {
+  return nonEmpty(entry.worker.parentSessionId ?? entry.session.parentSessionId);
+}
+
+function entryFinishedTimestamp(entry: WorkerEntry): number {
+  return entry.turn?.endedAt ?? entry.worker.endedAt ?? entry.worker.startedAt;
+}
+
+/**
+ * When a parallel_wave groups a single root parent session with its explicit child subagents
+ * (e.g. a Pi or external-task main session spawning local subagents via `parentSessionId`), return that
+ * root parent so terminal stop attribution follows the parent's outcome rather than letting an
+ * obsolete replaced subagent's error taint the completed parent wave.
+ */
+function findImplicitRootParentEntry(
+  entries: readonly WorkerEntry[],
+): WorkerEntry | undefined {
+  const roots = entries.filter((entry) => entryParentSessionId(entry) === undefined);
+  if (roots.length !== 1) {
+    return undefined;
+  }
+  const root = roots[0]!;
+  const rootId = root.session.sessionId;
+  const hasExplicitChild = entries.some(
+    (entry) => entry !== root && entryParentSessionId(entry) === rootId,
+  );
+  return hasExplicitChild ? root : undefined;
+}
+
+function isSupersededFailedSubagent(
+  entry: WorkerEntry,
+  entries: readonly WorkerEntry[],
+): boolean {
+  const parentId = entryParentSessionId(entry);
+  if (parentId === undefined) {
+    return false;
+  }
+  const failedAt = entryFinishedTimestamp(entry);
+  return entries.some((other) => {
+    if (other === entry || workerIsRunning(other)) {
+      return false;
+    }
+    if (other.turn?.stopAttribution !== undefined || other.worker.liveState === 'aborted') {
+      return false;
+    }
+    const isParentOrSibling =
+      other.session.sessionId === parentId || entryParentSessionId(other) === parentId;
+    if (!isParentOrSibling) {
+      return false;
+    }
+    return entryFinishedTimestamp(other) > failedAt;
+  });
+}
+
 function mergeStopAttribution(
   entries: readonly WorkerEntry[],
   isRunning: boolean,
@@ -3195,6 +3257,9 @@ function mergeStopAttribution(
     }
     const attr = entry.turn?.stopAttribution;
     if (attr === undefined) {
+      continue;
+    }
+    if (isSupersededFailedSubagent(entry, entries)) {
       continue;
     }
     const score = STOP_ATTRIBUTION_PRIORITY[attr.kind];
@@ -3309,7 +3374,8 @@ function buildParallelWave(
   const liveProgressNote = counts.isRunning ? pickLiveProgressNote(entries) : undefined;
   const planSteps = pickPlanSteps(primaryTurn, entries);
   const deliveryReceipt = hasActiveStalled ? undefined : mergeDeliveryReceipts(entries);
-  const stopAttribution = mergeStopAttribution(entries, counts.isRunning);
+  const implicitRootParent = findImplicitRootParentEntry(entries);
+  const stopAttribution = mergeStopAttribution(entries, counts.isRunning, implicitRootParent);
   const parallelTurns = entries
     .map((entry) => entry.turn)
     .filter((entryTurn): entryTurn is TurnProjection => entryTurn !== undefined);
@@ -4205,9 +4271,17 @@ function buildOrchestratedWave(
   const view = annotationViewFor(orchestrator.projection, turn);
   const cleanedPrompt = cleanPromptText(turn.userPrompt);
   const stageTitle = nonEmpty(view.stageTitle);
+  // 本地非外部任务主控（例如在常规仓库内运行的 Antigravity / Claude 主对话）
+  // 绝不从单个子任务反向继承 externalTask，防止子任务 prompt 提及外部任务路径时
+  // 把整个本地主控波次与工作区顶栏标签“夺舍”为外部任务。
+  const orchestratorIsLocalNonExternal =
+    orchestrator.externalTask === undefined &&
+    parseExternalTaskWorkdirPath(orchestrator.cwd) === undefined;
   const waveTask =
     orchestrator.externalTask ??
-    pickBestExternalTaskContext(entries.map((entry) => entry.session.externalTask));
+    (orchestratorIsLocalNonExternal
+      ? undefined
+      : pickBestExternalTaskContext(entries.map((entry) => entry.session.externalTask)));
   const taskTitle = nonEmpty(waveTask?.title);
   const title =
     stageTitle ??
@@ -5095,6 +5169,7 @@ function buildWorkspaceSummary(
   contextBudgetBySessionId?: ReadonlyMap<string, ResolvedContextBudget>,
   autoCompactStatusBySessionId?: ReadonlyMap<string, SessionAutoCompactStatus>,
   checklistOverlayBySessionId?: ReadonlyMap<string, ChecklistSessionOverlay>,
+  cacheKeepaliveContextBySessionId?: ReadonlyMap<string, SessionHygieneCacheKeepaliveContext>,
 ): WorkspaceSummary {
   const isExternalTaskGroup =
     isExternalTaskWorkspaceId(workspaceId) ||
@@ -5377,6 +5452,49 @@ function collectWaveExternalRepoRefs(
   return [...byRepo.values()];
 }
 
+function normalizeAbsPath(raw: string): string {
+  const collapsed = raw.trim().replace(/\\/gu, '/').replace(/\/{2,}/gu, '/');
+  if (collapsed.length <= 1) {
+    return collapsed;
+  }
+  return collapsed.replace(/\/+$/u, '');
+}
+
+function isPathInsideDir(filePath: string, repoDir: string): boolean {
+  const normFile = normalizeAbsPath(filePath);
+  const normDir = normalizeAbsPath(repoDir);
+  if (normFile.length === 0 || normDir.length === 0) {
+    return false;
+  }
+  if (normDir === '/') {
+    return normFile.startsWith('/');
+  }
+  return normFile === normDir || normFile.startsWith(`${normDir}/`);
+}
+
+function isProvenCleanWithBaseline(
+  wave: WorkWave,
+  externalGitInput: WorkspaceGitInput | undefined,
+): boolean {
+  if (externalGitInput === undefined || !externalGitInput.latest.isGitRepo) {
+    return false;
+  }
+  const baselineMatchesWave =
+    externalGitInput.baseline !== undefined &&
+    externalGitInput.baselineWaveKey !== undefined &&
+    (externalGitInput.baselineWaveKey === wave.id ||
+      (wave.primaryTurnId !== undefined && externalGitInput.baselineWaveKey === wave.primaryTurnId));
+  const sameHead =
+    baselineMatchesWave &&
+    externalGitInput.baseline?.headCommit !== undefined &&
+    externalGitInput.baseline.headCommit === externalGitInput.latest.headCommit;
+  const workingTreeClean =
+    externalGitInput.latest.modifiedFiles.length === 0 &&
+    externalGitInput.latest.untrackedFiles.length === 0 &&
+    (externalGitInput.latest.fileDeltas?.length ?? 0) === 0;
+  return sameHead && workingTreeClean;
+}
+
 function reconcileWaveExternalRepos(
   wave: WorkWave,
   waveCwd: string,
@@ -5389,45 +5507,75 @@ function reconcileWaveExternalRepos(
   if (externalRefs.length === 0) {
     return wave;
   }
+
+  let nextWave: WorkWave = wave;
+  const reconciledChangedRepos = new Set<string>();
+  const provenCleanRepos = new Set<string>();
+  const hasGitTruth = gitTruthByCwd !== undefined && gitTruthByCwd.size > 0;
+  const normWaveCwd = normalizeCwdKey(waveCwd) || waveCwd;
+
+  if (hasGitTruth) {
+    for (const ref of externalRefs) {
+      const externalGitInput = lookupByCwd(gitTruthByCwd, ref.repoDir, ref.repoDir);
+      if (isProvenCleanWithBaseline(nextWave, externalGitInput)) {
+        provenCleanRepos.add(ref.repoDir);
+      }
+      const pairKey = `${normWaveCwd}::${ref.repoDir}`;
+      if (reconciledExternalPairs.has(pairKey)) {
+        continue;
+      }
+      if (externalGitInput === undefined) {
+        continue;
+      }
+      reconciledExternalPairs.add(pairKey);
+      const prevWave = nextWave;
+      nextWave = reconcileWaveWithGitTruth(nextWave, externalGitInput, waveCwd, {
+        externalRepoRoot: ref.repoDir,
+        hasWriteCommandInRepo: ref.hasWriteCommand,
+        ...(ref.mentionedBasenames.size === 0
+          ? {}
+          : { commandMentionedBasenames: ref.mentionedBasenames }),
+      });
+      if (nextWave !== prevWave) {
+        reconciledChangedRepos.add(ref.repoDir);
+      }
+    }
+  }
+
   const mergedRepoRoots: string[] = [];
   const seenRepoRoots = new Set<string>();
-  for (const existingRoot of wave.referencedRepoRoots ?? []) {
+  for (const existingRoot of nextWave.referencedRepoRoots ?? []) {
     if (existingRoot.length > 0 && !seenRepoRoots.has(existingRoot)) {
       seenRepoRoots.add(existingRoot);
       mergedRepoRoots.push(existingRoot);
     }
   }
+  const codeChanges = nextWave.codeChanges ?? [];
   for (const ref of externalRefs) {
-    if (ref.repoDir.length > 0 && !seenRepoRoots.has(ref.repoDir)) {
+    if (ref.repoDir.length === 0 || seenRepoRoots.has(ref.repoDir)) {
+      continue;
+    }
+    const hasChangesInRepo =
+      reconciledChangedRepos.has(ref.repoDir) ||
+      codeChanges.some((c) => isPathInsideDir(c.path, ref.repoDir));
+    const hasUnprovenWrite = ref.hasWriteCommand && !provenCleanRepos.has(ref.repoDir);
+    if (hasChangesInRepo || hasUnprovenWrite) {
       seenRepoRoots.add(ref.repoDir);
       mergedRepoRoots.push(ref.repoDir);
     }
   }
-  let nextWave: WorkWave =
-    mergedRepoRoots.length > 0 ? { ...wave, referencedRepoRoots: mergedRepoRoots } : wave;
-  if (gitTruthByCwd === undefined || gitTruthByCwd.size === 0) {
+
+  if (mergedRepoRoots.length === 0) {
     return nextWave;
   }
-  const normWaveCwd = normalizeCwdKey(waveCwd) || waveCwd;
-  for (const ref of externalRefs) {
-    const pairKey = `${normWaveCwd}::${ref.repoDir}`;
-    if (reconciledExternalPairs.has(pairKey)) {
-      continue;
-    }
-    const externalGitInput = lookupByCwd(gitTruthByCwd, ref.repoDir, ref.repoDir);
-    if (externalGitInput === undefined) {
-      continue;
-    }
-    reconciledExternalPairs.add(pairKey);
-    nextWave = reconcileWaveWithGitTruth(nextWave, externalGitInput, waveCwd, {
-      externalRepoRoot: ref.repoDir,
-      hasWriteCommandInRepo: ref.hasWriteCommand,
-      ...(ref.mentionedBasenames.size === 0
-        ? {}
-        : { commandMentionedBasenames: ref.mentionedBasenames }),
-    });
+  const existingRoots = nextWave.referencedRepoRoots ?? [];
+  if (
+    existingRoots.length === mergedRepoRoots.length &&
+    existingRoots.every((root, idx) => root === mergedRepoRoots[idx])
+  ) {
+    return nextWave;
   }
-  return nextWave;
+  return { ...nextWave, referencedRepoRoots: mergedRepoRoots };
 }
 
   const gitInput = lookupByCwd(gitTruthByCwd, workspaceOwner.cwd, workspaceId);
@@ -5652,6 +5800,7 @@ function reconcileWaveExternalRepos(
       const suppression = hygieneSuppressionMap?.get(hygieneSessionId);
       const contextBudget = contextBudgetBySessionId?.get(hygieneSessionId);
       const autoCompactStatus = autoCompactStatusBySessionId?.get(hygieneSessionId);
+      const cacheKeepaliveContext = cacheKeepaliveContextBySessionId?.get(hygieneSessionId);
       if (hygieneTelemetry !== undefined || footprint !== undefined) {
         const congestionRefNowMs =
           nowMs ??
@@ -5675,6 +5824,7 @@ function reconcileWaveExternalRepos(
           coldCacheAlertEnabled: coldCacheAlertEnabled === true,
           ...(contextBudget === undefined ? {} : { contextBudget }),
           ...(autoCompactStatus === undefined ? {} : { autoCompactStatus }),
+          ...(cacheKeepaliveContext === undefined ? {} : { cacheKeepaliveContext }),
         });
         const suppressed = sessionHygiene.decision?.suppressedReason;
         if (
@@ -5683,7 +5833,8 @@ function reconcileWaveExternalRepos(
           suppressed === 'snoozed_by_user' ||
           suppressed === 'false_positive_muted' ||
           suppressed === 'post_compaction_grace' ||
-          suppressed === 'auto_compact_managed'
+          suppressed === 'auto_compact_managed' ||
+          cacheKeepaliveContext !== undefined
         ) {
           attachedSessionHygiene = sessionHygiene;
         }
@@ -6510,6 +6661,28 @@ function adoptExternalTaskWorkspaceRefSubagents(
   sessions: readonly WorkWaveSessionInput[],
 ): WorkWaveSessionInput[] {
   const knownSessionIds = new Set(sessions.map((s) => s.sessionId));
+  const sessionById = new Map(sessions.map((s) => [s.sessionId, s] as const));
+  const hasKnownLocalNonExternalAncestor = (session: WorkWaveSessionInput): boolean => {
+    const visited = new Set<string>([session.sessionId]);
+    let parentId = nonEmpty(session.parentSessionId);
+    let sawKnownAncestor = false;
+    while (parentId !== undefined && !visited.has(parentId)) {
+      visited.add(parentId);
+      const parent = sessionById.get(parentId);
+      if (parent === undefined) {
+        break;
+      }
+      sawKnownAncestor = true;
+      if (
+        parent.externalTask !== undefined ||
+        parseExternalTaskWorkdirPath(parent.cwd) !== undefined
+      ) {
+        return false;
+      }
+      parentId = nonEmpty(parent.parentSessionId);
+    }
+    return sawKnownAncestor;
+  };
   const parentEntries: ExternalTaskParentIndexEntry[] = [];
   const byPairKey = new Map<string, ExternalTaskParentIndexEntry>();
   const byTaskShortId = new Map<string, ExternalTaskParentIndexEntry>();
@@ -6597,6 +6770,11 @@ function adoptExternalTaskWorkspaceRefSubagents(
 
   return sessions.map((session) => {
     if (session.externalTask !== undefined || parseExternalTaskWorkdirPath(session.cwd) !== undefined) {
+      return session;
+    }
+    // 已明确归属于本地非外部任务父会话的子代理（例如本地 Antigravity/Claude 主对话派发的子任务）
+    // 即使 prompt 里引用了某个外部任务工作区路径做调试或单测，也绝不能被外部任务劫持认领。
+    if (hasKnownLocalNonExternalAncestor(session)) {
       return session;
     }
 
@@ -6836,6 +7014,7 @@ export function buildWorkspaceSummaries(
         options?.contextBudgetBySessionId,
         options?.autoCompactStatusBySessionId,
         options?.checklistOverlayBySessionId,
+        options?.cacheKeepaliveContextBySessionId,
       ),
     );
   }

@@ -1102,9 +1102,9 @@ export function tableExists(db: DatabaseSync, tableName: string): boolean {
 }
 
 const SQLITE_RO_PRAGMAS =
-  'PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;';
+  'PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = DEFAULT;';
 const SQLITE_RW_PRAGMAS =
-  'PRAGMA busy_timeout = 3000; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY;';
+  'PRAGMA busy_timeout = 3000; PRAGMA cache_size = -4000; PRAGMA temp_store = DEFAULT;';
 const MAX_ENSURED_ASSETS_SCHEMA_PATHS = 32;
 const ensuredAssetsSchemaSignatures = new Map<string, string>();
 
@@ -1152,6 +1152,69 @@ export function openReadOnlyDb(dbPath: string): DatabaseSync | undefined {
       }
     }
     return undefined;
+  }
+}
+
+export function ensureTraceDbPerformanceIndexes(dbPath: string): void {
+  if (!existsSync(dbPath)) {
+    return;
+  }
+  const ro = openReadOnlyDb(dbPath);
+  if (ro === undefined) {
+    return;
+  }
+  const missingStatements: string[] = [];
+  try {
+    const hasIndex = (name: string): boolean =>
+      ro
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ? LIMIT 1")
+        .get(name) !== undefined;
+    if (tableExists(ro, 'tool_invocations') && !hasIndex('idx_inv_ts')) {
+      missingStatements.push(
+        'CREATE INDEX IF NOT EXISTS idx_inv_ts ON tool_invocations(timestamp DESC);',
+      );
+    }
+    if (tableExists(ro, 'signals')) {
+      if (!hasIndex('idx_signals_detected_at')) {
+        missingStatements.push(
+          'CREATE INDEX IF NOT EXISTS idx_signals_detected_at ON signals(detected_at DESC);',
+        );
+      }
+      if (!hasIndex('idx_signals_type_detected')) {
+        missingStatements.push(
+          'CREATE INDEX IF NOT EXISTS idx_signals_type_detected ON signals(signal_type, detected_at DESC);',
+        );
+      }
+    }
+  } catch {
+    return;
+  } finally {
+    try {
+      ro.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
+  if (missingStatements.length === 0) {
+    return;
+  }
+  let rw: DatabaseSync | undefined;
+  try {
+    rw = new DatabaseSync(dbPath);
+    rw.exec(SQLITE_RW_PRAGMAS);
+    for (const stmt of missingStatements) {
+      rw.exec(stmt);
+    }
+  } catch {
+    // Best-effort upgrade migration; read-only callers still succeed without throwing
+  } finally {
+    if (rw !== undefined) {
+      try {
+        rw.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
   }
 }
 

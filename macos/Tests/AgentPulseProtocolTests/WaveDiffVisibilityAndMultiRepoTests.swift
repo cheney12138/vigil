@@ -420,4 +420,109 @@ final class WaveDiffVisibilityAndMultiRepoTests: XCTestCase {
             ["\(repoAName)/Primary.swift", "\(repoBName)/Extra.swift"]
         )
     }
+
+    // MARK: - TRA-2149 Regression: Read-Only External Repo Must Not Expose Empty Diff Button
+
+    func testDeletedNonGitFileWithReadOnlyExternalRepoHidesDiffButton() throws {
+        let nonGitWorkdir = try makeTempDir(prefix: "tra-2149-non-git-workdir")
+        let externalRepo = try makeTempDir(prefix: "tra-2149-readonly-repo")
+        try runGitSync(in: externalRepo, ["init"])
+        try runGitSync(in: externalRepo, ["config", "user.email", "vigil@example.com"])
+        try runGitSync(in: externalRepo, ["config", "user.name", "Vigil Test"])
+        try "class Demo {}\n".write(to: externalRepo.appendingPathComponent("Demo.swift"), atomically: true, encoding: .utf8)
+        try runGitSync(in: externalRepo, ["add", "."])
+        try runGitSync(in: externalRepo, ["commit", "-m", "chore: baseline"])
+
+        let changes = [
+            FileChangeSummary(path: "save.json", addedLines: 15, removedLines: 0),
+            FileChangeSummary(path: "plan-edited.xml", addedLines: 40, removedLines: 12),
+        ]
+        let receipt = DeliveryReceipt(
+            verdict: "read_only",
+            summary: "改 1 数据/文档 · 无需编译验证",
+            mutatedSourceFiles: 0,
+            mutatedNonCodeFiles: 1
+        )
+        let commands = ["修改 save.json (+15/-0)", "修改代码"]
+
+        XCTAssertFalse(
+            WaveCard.canToggleWaveDiff(
+                workspaceCwd: nonGitWorkdir.path,
+                changes: changes,
+                receipt: receipt,
+                extraRepoRoots: [externalRepo.path],
+                commands: commands
+            )
+        )
+    }
+
+    func testReadOnlyExternalRepoPlusWorkdirPythonScriptDoesNotCrossContaminateDiffButton() throws {
+        let nonGitWorkdir = try makeTempDir(prefix: "tra-2149-cross-workdir")
+        let repoA = try makeTempDir(prefix: "tra-2149-repo-a")
+        try runGitSync(in: repoA, ["init"])
+
+        let commands = [
+            "cd \(repoA.path) && rg foo",
+            "cd \(nonGitWorkdir.path) && python3 flow_save.py",
+        ]
+
+        XCTAssertEqual(
+            FileDiffReader.extractReferencedLocalRepoDirs(
+                from: commands,
+                baseCwd: nonGitWorkdir.path,
+                mutatingOnly: true
+            ),
+            []
+        )
+        XCTAssertFalse(
+            WaveCard.canToggleWaveDiff(
+                workspaceCwd: nonGitWorkdir.path,
+                changes: [FileChangeSummary(path: "plan-edited.xml", addedLines: 10, removedLines: 2)],
+                receipt: nil,
+                extraRepoRoots: [repoA.path],
+                commands: commands
+            )
+        )
+    }
+
+    func testMutatingExternalRepoCommandRemainsInspectable() throws {
+        let nonGitWorkdir = try makeTempDir(prefix: "tra-2149-mutating-workdir")
+        let repoA = try makeTempDir(prefix: "tra-2149-mutating-repo-a")
+        let repoB = try makeTempDir(prefix: "tra-2149-mutating-repo-b")
+        try runGitSync(in: repoA, ["init"])
+        try runGitSync(in: repoB, ["init"])
+
+        let commands = [
+            "cd \(repoA.path) && python3 patch.py",
+            "git -C \(repoB.path) commit -m \"feat\"",
+        ]
+        let expected = [
+            repoA.resolvingSymlinksInPath().path,
+            repoB.resolvingSymlinksInPath().path,
+        ]
+        XCTAssertEqual(
+            FileDiffReader.extractReferencedLocalRepoDirs(
+                from: commands,
+                baseCwd: nonGitWorkdir.path,
+                mutatingOnly: true
+            ),
+            expected
+        )
+        XCTAssertTrue(
+            WaveCard.canToggleWaveDiff(
+                workspaceCwd: nonGitWorkdir.path,
+                changes: [],
+                receipt: nil,
+                extraRepoRoots: [repoA.path, repoB.path],
+                commands: commands
+            )
+        )
+    }
+
+    func testWorkdirSaveJsonIsEphemeralWhileProjectSaveJsonIsNot() {
+        XCTAssertTrue(WaveCodeChangesSection.isTemporaryPath("/tmp-free/task/workdir/save.json"))
+        XCTAssertTrue(WaveCodeChangesSection.isTemporaryPath("workdir/save.json"))
+        XCTAssertTrue(WaveCodeChangesSection.isTemporaryPath("/var/data/workspace/save.json"))
+        XCTAssertFalse(WaveCodeChangesSection.isTemporaryPath("/Users/dev/project/src/save.json"))
+    }
 }

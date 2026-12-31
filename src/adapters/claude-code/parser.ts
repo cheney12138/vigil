@@ -360,6 +360,7 @@ export class ClaudeCodeSessionParser {
   private lastTs = 0;
   private lineCounter = 0;
   private callSeq = 0;
+  private static readonly MAX_SEEN_FACT_IDS = 4096;
   private readonly seenFactIds = new Set<string>();
   private readonly seenToolUseIds = new Set<string>();
   /** Maps `message.id` -> whether an `assistant_note` carrying usage has already been emitted. */
@@ -1151,18 +1152,28 @@ export class ClaudeCodeSessionParser {
 
   private uniqueId(base: string): string {
     if (!this.seenFactIds.has(base)) {
-      this.seenFactIds.add(base);
+      this.recordSeenFactId(base);
       return base;
     }
     let suffix = 2;
     for (;;) {
       const candidate = `${base}~${suffix}`;
       if (!this.seenFactIds.has(candidate)) {
-        this.seenFactIds.add(candidate);
+        this.recordSeenFactId(candidate);
         return candidate;
       }
       suffix += 1;
     }
+  }
+
+  private recordSeenFactId(id: string): void {
+    if (this.seenFactIds.size >= ClaudeCodeSessionParser.MAX_SEEN_FACT_IDS) {
+      const oldest = this.seenFactIds.values().next().value;
+      if (oldest !== undefined) {
+        this.seenFactIds.delete(oldest);
+      }
+    }
+    this.seenFactIds.add(id);
   }
 }
 

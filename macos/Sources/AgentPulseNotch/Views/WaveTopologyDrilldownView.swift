@@ -1670,6 +1670,8 @@ struct WaveTopologyDrilldownView: View {
     var initialMode: TopologyDrilldownMode = .tree
     let onBack: () -> Void
     var onCopyRemediation: ((String) -> Void)? = nil
+    var onOpenNodeDiff: ((String) -> Void)? = nil
+    var onJumpToHost: (() -> Void)? = nil
     var traceDetailLookup: ((String) -> ImmuneTraceDetailDTO?)? = nil
     var traceLoadingLookup: ((String) -> Bool)? = nil
     var traceFeedbackLookup: ((String) -> String?)? = nil
@@ -1704,6 +1706,8 @@ struct WaveTopologyDrilldownView: View {
         initialMode: TopologyDrilldownMode = .tree,
         onBack: @escaping () -> Void,
         onCopyRemediation: ((String) -> Void)? = nil,
+        onOpenNodeDiff: ((String) -> Void)? = nil,
+        onJumpToHost: (() -> Void)? = nil,
         traceDetailLookup: ((String) -> ImmuneTraceDetailDTO?)? = nil,
         traceLoadingLookup: ((String) -> Bool)? = nil,
         traceFeedbackLookup: ((String) -> String?)? = nil,
@@ -1716,6 +1720,8 @@ struct WaveTopologyDrilldownView: View {
         self.initialMode = initialMode
         self.onBack = onBack
         self.onCopyRemediation = onCopyRemediation
+        self.onOpenNodeDiff = onOpenNodeDiff
+        self.onJumpToHost = onJumpToHost
         self.traceDetailLookup = traceDetailLookup
         self.traceLoadingLookup = traceLoadingLookup
         self.traceFeedbackLookup = traceFeedbackLookup
@@ -2135,20 +2141,46 @@ struct WaveTopologyDrilldownView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(spacing: 6) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(pill.tint)
-                        .frame(width: 5.5, height: 5.5)
-                    Text(pill.text)
-                        .font(.system(size: 11, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(pill.tint)
+                if waveMood == .alert {
+                    Button {
+                        focusNextAlertNode()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(pill.tint)
+                                .frame(width: 5.5, height: 5.5)
+                            Text(pill.text)
+                                .font(.system(size: 11, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(pill.tint)
+                                .fixedSize()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule(style: .continuous).fill(pill.fill))
+                        .contentShape(Capsule(style: .continuous))
                         .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .help("点击定位并展开待处理的异常子任务")
+                } else {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(pill.tint)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(pill.text)
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(pill.tint)
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule(style: .continuous).fill(pill.fill))
+                    .fixedSize()
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Capsule(style: .continuous).fill(pill.fill))
-                .fixedSize()
 
                 segmentedModeSwitcher
             }
@@ -2697,12 +2729,81 @@ struct WaveTopologyDrilldownView: View {
         }
     }
 
+    /// 为任意「需处理」节点解析一键处理动作（不再因 `!isFinished` 误杀已结束失败/未验真节点）。
+    static func resolvedRemediationAction(
+        for node: AgentTopologyNode,
+        isMarkedFP: Bool,
+        waveIsRunning: Bool
+    ) -> (prompt: String, label: String)? {
+        guard !isMarkedFP else { return nil }
+        let isFinished = TopologyNodeVisuals.isNodeFinished(node, waveIsRunning: waveIsRunning)
+        let isAlert = TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: false)
+        let shouldShow = WaveSubtasksSection.shouldShowRemediationAction(for: node) || isAlert
+        guard shouldShow else { return nil }
+
+        let backendPrompt = node.remediationPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedPrompt: String
+        if !backendPrompt.isEmpty {
+            resolvedPrompt = backendPrompt
+        } else {
+            let reason = node.reconciliation.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            let files = node.touchedFiles
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .prefix(4)
+                .map { URL(fileURLWithPath: $0).lastPathComponent }
+                .joined(separator: "、")
+            let filePart = files.isEmpty ? "" : "（涉及文件：\(files)）"
+            let reasonPart = reason.isEmpty ? "存在异常需处理" : reason
+            resolvedPrompt = "请主控 Agent 针对子任务「\(node.label)」执行定向处理：\(reasonPart)\(filePart)。请排查原因修复并重新验证通过。"
+        }
+        let label = isFinished ? "复制修复指令" : "复制纠偏"
+        return (resolvedPrompt, label)
+    }
+
+    private func focusNextAlertNode() {
+        let alerts = childNodes.filter { isNodeAlert($0) }
+        guard !alerts.isEmpty else { return }
+        let currentId = mode == .tree ? expandedNodeId : selectedDagNodeId
+        let nextNode: AgentTopologyNode
+        if let currentId,
+           let idx = alerts.firstIndex(where: { $0.id == currentId }),
+           alerts.count > 1 {
+            nextNode = alerts[(idx + 1) % alerts.count]
+        } else {
+            nextNode = alerts[0]
+        }
+        withAnimation(reduceMotion ? nil : NotchMotion.contentResize) {
+            if mode == .tree {
+                expandedNodeId = nextNode.id
+            } else {
+                selectedDagNodeId = nextNode.id
+            }
+        }
+        prefetchTraceDetailIfNeeded(for: nextNode.id)
+    }
+
+    private func firstInspectableFilePath(for node: AgentTopologyNode) -> String? {
+        let candidates = (node.conflictingFiles ?? []) + node.touchedFiles
+        for raw in candidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
     @ViewBuilder
     private func compactNodeInlineActions(node: AgentTopologyNode, isMarkedFP: Bool) -> some View {
-        let isFinished = TopologyNodeVisuals.isNodeFinished(node, waveIsRunning: waveIsRunning)
         let traceId = TopologyNodeVisuals.trimmedTraceId(for: node)
-        let hasRemediation = !isFinished && !isMarkedFP && WaveSubtasksSection.shouldShowRemediationAction(for: node)
-        let prompt = node.remediationPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let remediation = Self.resolvedRemediationAction(
+            for: node,
+            isMarkedFP: isMarkedFP,
+            waveIsRunning: waveIsRunning
+        )
+        let isAlert = TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isMarkedFP)
+        let diffFilePath = isAlert ? firstInspectableFilePath(for: node) : nil
         let isEvidenceOpen = expandedEvidenceNodeIds.contains(node.id)
 
         if isEvidenceOpen, let traceId {
@@ -2710,16 +2811,22 @@ struct WaveTopologyDrilldownView: View {
                 .padding(.top, 2)
         }
 
-        if traceId != nil || (hasRemediation && !prompt.isEmpty) {
+        if remediation != nil || (diffFilePath != nil && onOpenNodeDiff != nil) || (isAlert && onJumpToHost != nil) || traceId != nil {
             HStack(spacing: 6) {
+                if let remediation {
+                    copyRemediationButton(nodeId: node.id, prompt: remediation.prompt, label: remediation.label)
+                }
+                if let diffFilePath, let onOpenNodeDiff {
+                    openNodeDiffButton(filePath: diffFilePath, action: onOpenNodeDiff)
+                }
+                if isAlert, let onJumpToHost {
+                    jumpToHostActionButton(action: onJumpToHost)
+                }
                 if let traceId {
                     evidenceToggleButton(nodeId: node.id, traceId: traceId, isOpen: isEvidenceOpen)
                     if !isMarkedFP {
                         markFalsePositiveButton(nodeId: node.id, traceId: traceId)
                     }
-                }
-                if hasRemediation && !prompt.isEmpty {
-                    copyRemediationButton(nodeId: node.id, prompt: prompt, label: "复制纠偏")
                 }
                 Spacer(minLength: 0)
             }
@@ -3403,8 +3510,13 @@ struct WaveTopologyDrilldownView: View {
         )
         let accent = TopologyNodeVisuals.accentColor(for: node, markedFalsePositive: isMarkedFP, waveIsRunning: waveIsRunning)
         let traceId = TopologyNodeVisuals.trimmedTraceId(for: node)
-        let hasRemediation = !isFinished && !isMarkedFP && WaveSubtasksSection.shouldShowRemediationAction(for: node)
-        let prompt = node.remediationPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let remediation = Self.resolvedRemediationAction(
+            for: node,
+            isMarkedFP: isMarkedFP,
+            waveIsRunning: waveIsRunning
+        )
+        let isAlert = TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isMarkedFP)
+        let diffFilePath = isAlert ? firstInspectableFilePath(for: node) : nil
         let reason = TopologyNodeVisuals.primaryReasonText(for: node) ?? "运行正常"
         let allFiles = formatUniqueFileNames(node)
         let filesExpanded = expandedFilesNodeIds.contains(node.id)
@@ -3421,7 +3533,10 @@ struct WaveTopologyDrilldownView: View {
             baseMetric: rawMetricBadge,
             shareDetail: shareDetail
         )
-        let hasFooterActions = traceId != nil || (hasRemediation && !prompt.isEmpty)
+        let hasFooterActions = traceId != nil
+            || remediation != nil
+            || (diffFilePath != nil && onOpenNodeDiff != nil)
+            || (isAlert && onJumpToHost != nil)
         let showsFooterRow = !allFiles.isEmpty || hasFooterActions
         let isAttentionState = TopologyNodeVisuals.isSevereAlert(node, markedFalsePositive: isMarkedFP)
             || TopologyNodeVisuals.isWarning(node, markedFalsePositive: isMarkedFP, waveIsRunning: waveIsRunning)
@@ -3521,8 +3636,16 @@ struct WaveTopologyDrilldownView: View {
                         }
                     }
 
-                    if hasRemediation && !prompt.isEmpty {
-                        copyRemediationButton(nodeId: node.id, prompt: prompt, label: "复制纠偏")
+                    if let diffFilePath, let onOpenNodeDiff {
+                        openNodeDiffButton(filePath: diffFilePath, action: onOpenNodeDiff)
+                    }
+
+                    if isAlert, let onJumpToHost {
+                        jumpToHostActionButton(action: onJumpToHost)
+                    }
+
+                    if let remediation {
+                        copyRemediationButton(nodeId: node.id, prompt: remediation.prompt, label: remediation.label)
                     }
                 }
             }
@@ -3733,6 +3856,55 @@ struct WaveTopologyDrilldownView: View {
         .buttonStyle(.plain)
         .focusable(false)
         .focusEffectDisabled()
+        .help("复制定向修复指令，粘贴给主控 AI 处理此子任务异常")
+    }
+
+    private func openNodeDiffButton(filePath: String, action: @escaping (String) -> Void) -> some View {
+        Button {
+            action(filePath)
+        } label: {
+            Text("看 Diff")
+                .font(NotchTypography.microBadgeMedium)
+                .foregroundStyle(PulsePalette.bodyText)
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white.opacity(0.07))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .help("打开只读 Diff 审阅窗查看该子任务改动的文件")
+    }
+
+    private func jumpToHostActionButton(action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+        } label: {
+            HStack(spacing: 3) {
+                Text("去窗口")
+                    .font(NotchTypography.microBadgeMedium)
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(PulsePalette.bodyText)
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.white.opacity(0.07))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .help("切回对应的 Agent 宿主窗口继续处理")
     }
 
     // MARK: - Helpers

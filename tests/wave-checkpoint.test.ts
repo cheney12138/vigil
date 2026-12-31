@@ -1312,4 +1312,95 @@ describe('WaveCheckpointTracker & InteractionBroker linkage', () => {
 
     tracker.stop();
   });
+
+  it('clears stale rollbackFiles when a ready wave drops from non-empty observed files to empty, while preserving rolled_back records', async () => {
+    const cwd = '/tmp/vigil-clear-stale-repo';
+    const mockPort: WaveCheckpointPort = {
+      capture: vi.fn(async (targetCwd: string, waveId: string) => ({
+        checkpointId: `ckpt-${waveId}`,
+        waveId,
+        cwd: targetCwd,
+        repoRoot: targetCwd,
+        treeSha: 'dddddddddddddddddddddddddddddddddddddddd',
+        capturedAt: 1_735_000_000_000,
+      })),
+      rollback: vi.fn(async (req) => ({
+        ok: true,
+        checkpointId: req.checkpointId,
+        restoredFiles: req.filePaths,
+        removedNewFiles: [],
+        safetyCheckpointId: 'safety-stale',
+        summary: `已回退 ${req.filePaths.length} 个文件`,
+      })),
+      undoRollback: vi.fn(async (checkpointId: string) => ({
+        ok: true,
+        checkpointId,
+        restoredFiles: [],
+        removedNewFiles: [],
+        summary: '已撤销回退',
+      })),
+    };
+
+    const tracker = new WaveCheckpointTracker({
+      checkpointPort: mockPort,
+      onUpdated: () => undefined,
+    });
+
+    const waveWithTransient = makeWave({
+      id: 'wave-transient',
+      mutationCount: 0,
+      codeChanges: [],
+    });
+    tracker.observeWorkspaceWave(cwd, waveWithTransient);
+    await vi.waitFor(() => {
+      expect(tracker.hasActiveCheckpoint(cwd)).toBe(true);
+    });
+    tracker.observeWorkspaceWave(cwd, {
+      ...waveWithTransient,
+      mutationCount: 1,
+      codeChanges: [{ path: '0', addedLines: 0, removedLines: 0, symbols: [] }],
+    });
+    expect(tracker.getCheckpointInputMap().get(cwd)?.checkpoint.rollbackFiles).toEqual(['0']);
+
+    // Wave drops back to 0 observed files while still ready -> stale rollbackFiles must clear
+    tracker.observeWorkspaceWave(cwd, {
+      ...waveWithTransient,
+      mutationCount: 0,
+      codeChanges: [],
+    });
+    const cleared = tracker.getCheckpointInputMap().get(cwd)?.checkpoint;
+    expect(cleared?.status).toBe('ready');
+    expect(cleared?.rollbackFiles).toEqual([]);
+    expect(cleared?.rollbackFileCount).toBe(0);
+
+    // Rolled back wave keeps its rollbackFiles even if subsequent wave refresh reports []
+    const waveRolledBack = makeWave({
+      id: 'wave-rolled-back',
+      mutationCount: 0,
+      codeChanges: [],
+    });
+    tracker.observeWorkspaceWave(cwd, waveRolledBack);
+    await vi.waitFor(() => {
+      expect(tracker.getCheckpointInputMap().get(cwd)?.checkpoint.checkpointId).toBe(
+        'ckpt-wave-rolled-back',
+      );
+    });
+    tracker.observeWorkspaceWave(cwd, {
+      ...waveRolledBack,
+      mutationCount: 1,
+      codeChanges: [{ path: 'src/a.ts', addedLines: 2, removedLines: 0, symbols: [] }],
+    });
+    const rb = await tracker.rollbackWave({ cwd, waveId: 'wave-rolled-back' });
+    expect(rb.ok).toBe(true);
+    tracker.observeWorkspaceWave(cwd, {
+      ...waveRolledBack,
+      mutationCount: 0,
+      codeChanges: [],
+    });
+    const preserved = tracker.getCheckpointInputMap().get(cwd)?.checkpoint;
+    expect(preserved?.status).toBe('rolled_back');
+    expect(preserved?.rollbackFiles).toEqual(['src/a.ts']);
+
+    tracker.stop();
+  });
 });

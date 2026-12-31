@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 
@@ -303,7 +303,22 @@ export function readCorpusSnippet(
     : full;
 }
 
-export function collectSkillCorpusFiles(skillsRoot: string, out: string[]): void {
+export const MAX_CORPUS_TOTAL_CHARS = 512 * 1024;
+
+function canonicalCorpusPath(filePath: string): string {
+  const resolved = resolve(filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export function collectSkillCorpusFiles(
+  skillsRoot: string,
+  out: string[],
+  referenceOut?: string[],
+): void {
   if (!existsSync(skillsRoot)) {
     return;
   }
@@ -313,6 +328,7 @@ export function collectSkillCorpusFiles(skillsRoot: string, out: string[]): void
   } catch {
     return;
   }
+  const refBucket = referenceOut ?? [];
   for (const name of dirs) {
     if (name.startsWith('.') || name.startsWith('_backup')) {
       continue;
@@ -330,25 +346,36 @@ export function collectSkillCorpusFiles(skillsRoot: string, out: string[]): void
       out.push(skillFile);
     }
     collectMarkdownFilesRecursive(join(skillDir, 'rules'), out);
-    collectMarkdownFilesRecursive(join(skillDir, 'references'), out);
+    collectMarkdownFilesRecursive(join(skillDir, 'references'), refBucket);
+  }
+  if (referenceOut === undefined && refBucket.length > 0) {
+    out.push(...refBucket);
   }
 }
 
 export function buildCorpusPoolFromFiles(
   filePaths: readonly string[],
   cache: Map<string, string | null>,
+  maxTotalChars = MAX_CORPUS_TOTAL_CHARS,
 ): CorpusPool {
   const chunks: string[] = [];
   const seen = new Set<string>();
+  let totalChars = 0;
   for (const filePath of filePaths) {
-    const resolved = resolve(filePath);
-    if (seen.has(resolved)) {
+    if (totalChars >= maxTotalChars) {
+      break;
+    }
+    const canonical = canonicalCorpusPath(filePath);
+    if (seen.has(canonical)) {
       continue;
     }
-    seen.add(resolved);
-    const snippet = readCorpusSnippet(resolved, cache);
+    seen.add(canonical);
+    const snippet = readCorpusSnippet(canonical, cache);
     if (snippet !== null && snippet.length > 0) {
-      chunks.push(snippet);
+      const remaining = maxTotalChars - totalChars;
+      const bounded = snippet.length > remaining ? snippet.slice(0, remaining) : snippet;
+      chunks.push(bounded);
+      totalChars += bounded.length;
     }
   }
   const rawText = chunks.join('\n');
@@ -371,10 +398,12 @@ export function buildGlobalCorpus(
     join(homeDir, '.gemini', 'config', 'AGENTS.md'),
     join(homeDir, '.agentpulse', 'rules.json'),
   ];
-  collectSkillCorpusFiles(join(homeDir, '.agents', 'skills'), files);
-  collectSkillCorpusFiles(join(homeDir, '.pi', 'agent', 'skills'), files);
   collectMarkdownFilesRecursive(vigilHandbookRulesDir(pathOpts), files);
   collectMarkdownFilesRecursive(vigilHandbookProjectsDir(pathOpts), files);
+  const referenceFiles: string[] = [];
+  collectSkillCorpusFiles(join(homeDir, '.agents', 'skills'), files, referenceFiles);
+  collectSkillCorpusFiles(join(homeDir, '.pi', 'agent', 'skills'), files, referenceFiles);
+  files.push(...referenceFiles);
   return buildCorpusPoolFromFiles(files, cache);
 }
 

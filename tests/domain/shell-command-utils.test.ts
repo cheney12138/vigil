@@ -337,3 +337,45 @@ describe('upgraded git & subcommand parsers', () => {
     expect(res.positionals).toEqual(['origin', 'main']);
   });
 });
+
+describe('POSIX line continuation stripping', () => {
+  it('strips \\<newline> and \\<CRLF> outside single quotes and preserves literals inside single quotes', () => {
+    const multilineCheckout = [
+      'cd /repo && base=$(git merge-base origin/master HEAD) && git checkout $base -- \\',
+      '  src/main/java/A.java \\',
+      '  src/main/java/B.java \\',
+      '  && echo "reverted"',
+    ].join('\n');
+
+    expect(splitShellStatements(multilineCheckout)).toEqual([
+      'cd /repo',
+      'base=$(git merge-base origin/master HEAD)',
+      'git checkout $base --   src/main/java/A.java   src/main/java/B.java',
+      'echo "reverted"',
+    ]);
+
+    expect(splitShellStatements('echo foo\\\nbar\r\necho baz')).toEqual(['echo foobar', 'echo baz']);
+    expect(splitShellStatements('echo foo\\\r\nbar && echo "a\\\nb"')).toEqual([
+      'echo foobar',
+      'echo "ab"',
+    ]);
+    expect(splitShellStatements("echo 'a\\\nb'")).toEqual(["echo 'a\\\nb'"]);
+
+    // Direct tokenizeShellSegment calls without splitOutsideQuotes
+    expect(
+      tokenizeShellSegment('git checkout $base -- \\\n  src/A.java \\\r\n  src/B.java').map(
+        (t) => t.text,
+      ),
+    ).toEqual(['git', 'checkout', '$base', '--', 'src/A.java', 'src/B.java']);
+
+    expect(tokenizeShellSegment('foo\\\nbar foo\\\r\nbar "a\\\nb" "c\\\r\nd"').map((t) => t.text)).toEqual([
+      'foobar',
+      'foobar',
+      'ab',
+      'cd',
+    ]);
+
+    expect(tokenizeShellSegment("'a\\\nb'").map((t) => t.text)).toEqual(['a\\\nb']);
+    expect(tokenizeShellSegment('foo \\\n\\\n  bar').map((t) => t.text)).toEqual(['foo', 'bar']);
+  });
+});

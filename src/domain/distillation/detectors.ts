@@ -92,6 +92,59 @@ const PROTECTED_TARGETS = new Set([
   'origin/master',
 ]);
 
+export interface UnwrappedFeedbackReason {
+  readonly raw: string;
+  readonly text: string;
+  readonly fromDiffReviewWindow: boolean;
+  readonly fromIslandReturn: boolean;
+  readonly wasWrapped: boolean;
+}
+
+const VIGIL_FEEDBACK_WRAPPER_RE =
+  /^用户在(改动审阅浮窗|灵动岛)退回了(?:本次操作|当前任务)并给出修改意见：[「"“]([\s\S]*?)[」"”]。?(?:\s*请不要中止[\s\S]*)?$/u;
+
+const EPHEMERAL_GIT_SUBCMDS = new Set(['push', 'checkout', 'switch', 'merge', 'rebase']);
+const EPHEMERAL_BRANCH_PREFIX_RE =
+  /^(?:refs\/heads\/)?(?:feature|feat|fix|bugfix|hotfix|chore|refactor|test|docs|wip|dev|tmp|temp|exp|pr)\//iu;
+const TICKET_ID_IN_BRANCH_RE = /\b(?:[A-Z]{2,10}-\d{3,}|fedo-\d+)\b/iu;
+const GIT_VALUE_SKIP_FLAGS = new Set(['-m', '--message', '-o', '--push-option']);
+const GIT_REMOTES = new Set(['origin', 'upstream']);
+
+/**
+ * 剥离 Vigil 改动审阅浮窗 / 灵动岛退回意见的系统包装模板，保留干净的用户原文与来源标记。
+ */
+export function unwrapVigilFeedbackWrapper(reason: string | undefined): UnwrappedFeedbackReason {
+  const trimmed = (reason ?? '').trim();
+  if (!trimmed) {
+    return {
+      raw: '',
+      text: '',
+      fromDiffReviewWindow: false,
+      fromIslandReturn: false,
+      wasWrapped: false,
+    };
+  }
+  const match = VIGIL_FEEDBACK_WRAPPER_RE.exec(trimmed);
+  if (!match) {
+    return {
+      raw: trimmed,
+      text: trimmed,
+      fromDiffReviewWindow: false,
+      fromIslandReturn: false,
+      wasWrapped: false,
+    };
+  }
+  const source = match[1];
+  const inner = (match[2] ?? '').trim();
+  return {
+    raw: trimmed,
+    text: inner,
+    fromDiffReviewWindow: source === '改动审阅浮窗',
+    fromIslandReturn: source === '灵动岛',
+    wasWrapped: true,
+  };
+}
+
 const HOLLOW_REJECT_REASONS = new Set([
   '不行',
   '算了',
@@ -101,6 +154,15 @@ const HOLLOW_REJECT_REASONS = new Set([
   '不用了',
   '暂停',
   '跳过',
+  '测试',
+  '好的',
+  '很不错',
+  'nice很不错',
+  '拆分步骤',
+  'test',
+  'testing',
+  'nice',
+  'ok',
   'no',
   'nope',
   'cancel',
@@ -407,6 +469,12 @@ export function buildExactCommandFingerprint(command: string): CommandFingerprin
 
       if (GENERIC_READONLY_GIT_SUBCMDS.has(subLower) && uniqueFlags.length === 0) {
         isOverlyGeneric = true;
+      } else if (
+        (subLower === 'add' || subLower === 'fetch' || subLower === 'pull') &&
+        uniqueFlags.length === 0 &&
+        !positionals.some((p) => PROTECTED_TARGETS.has(p.toLowerCase()))
+      ) {
+        isOverlyGeneric = true;
       } else if (keyTokens.length === 2 && (subLower === 'checkout' || subLower === 'branch' || subLower === 'tag')) {
         isOverlyGeneric = true;
       }
@@ -572,9 +640,89 @@ export function isNoiseErrorSignature(signature: string): boolean {
   return false;
 }
 
+/**
+ * 识别针对一次性特性/工单分支的常规无危险参数 Git 操作（如 `git push origin feat/xxx`）。
+ * 受保护分支（main/master/prod/release）或包含危险参数（--force/-f/--delete 等）时严格返回 false。
+ */
+export function isEphemeralGitBranchCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+
+  const { tokens } = unwrapCommandToTokens(trimmed);
+  if (tokens.length === 0) return false;
+  const bin = shellCommandBasename(tokens[0]!.text).toLowerCase();
+  if (bin !== 'git') return false;
+
+  const parsed = parseGitCommandTokens(tokens);
+  const subLower = parsed.subcommand.toLowerCase();
+  if (!EPHEMERAL_GIT_SUBCMDS.has(subLower)) {
+    return false;
+  }
+
+  const subTexts = parsed.subArgs.map((t) => t.text);
+  const positionals: string[] = [];
+  for (let i = 0; i < subTexts.length; i += 1) {
+    const t = subTexts[i]!;
+    if (t === '--') {
+      break;
+    }
+    if (
+      DANGEROUS_FLAGS.has(t) ||
+      (subLower === 'commit' && t === '-n') ||
+      (subLower === 'clean' && /^-[a-zA-Z]*f[a-zA-Z]*$/u.test(t)) ||
+      (subLower === 'reset' && t === '--hard') ||
+      (subLower === 'branch' && (t === '-D' || t === '--delete')) ||
+      (subLower === 'push' && t.startsWith('-') && !t.startsWith('--') && t.includes('f'))
+    ) {
+      return false;
+    }
+    if (GIT_VALUE_SKIP_FLAGS.has(t)) {
+      i += 1;
+      continue;
+    }
+    if (t.startsWith('-')) {
+      continue;
+    }
+    positionals.push(t);
+  }
+
+  let hasEphemeralTarget = false;
+  for (const pos of positionals) {
+    const posLower = pos.toLowerCase();
+    if (GIT_REMOTES.has(posLower)) {
+      continue;
+    }
+    const colonIdx = pos.indexOf(':');
+    if (colonIdx >= 0 && pos.slice(0, colonIdx).trim() === '') {
+      // 删除远端分支 refspec（如 `:feature/foo`）属于高风险操作
+      return false;
+    }
+    const target = (colonIdx >= 0 ? pos.slice(colonIdx + 1) : pos).trim();
+    if (!target) continue;
+
+    const targetLower = target.toLowerCase();
+    const targetNoRefs = targetLower.replace(/^refs\/heads\//u, '');
+    if (
+      PROTECTED_TARGETS.has(targetLower) ||
+      PROTECTED_TARGETS.has(targetNoRefs)
+    ) {
+      return false;
+    }
+
+    const strippedRemote = target.replace(/^(?:origin|upstream)\//iu, '');
+    if (
+      EPHEMERAL_BRANCH_PREFIX_RE.test(strippedRemote) ||
+      TICKET_ID_IN_BRANCH_RE.test(strippedRemote)
+    ) {
+      hasEphemeralTarget = true;
+    }
+  }
+
+  return hasEphemeralTarget;
+}
+
 function isMeaningfulReason(reason: string | undefined): boolean {
-  if (!reason) return false;
-  const trimmed = reason.trim();
+  const trimmed = unwrapVigilFeedbackWrapper(reason).text;
   if (!trimmed) return false;
   const normalized = trimmed.toLowerCase().replace(/[\s，。！？,.!?、；;：:]+/gu, '');
   if (normalized.length < 6) {
@@ -681,6 +829,7 @@ export function detectApprovalRejectAtoms(
     latestAt: number;
     triggeredInLiveFlow: boolean;
     isGenericOnly: boolean;
+    allFromDiffReviewWindow: boolean;
   }
 
   const buckets = new Map<string, Bucket>();
@@ -690,13 +839,15 @@ export function detectApprovalRejectAtoms(
     const scope = input.scope ?? 'project';
     const scopePrefix = scope === 'global' ? 'global' : input.projectKey ?? input.projectName;
     const fp = buildExactCommandFingerprint(input.command);
-    const meaningful = isMeaningfulReason(input.reason);
-    const reasonKey = meaningful ? `${scopePrefix}::reason::${normalizeReasonKey(input.reason!)}` : undefined;
+    const unwrapped = unwrapVigilFeedbackWrapper(input.reason);
+    const cleanReason = unwrapped.text.length > 0 ? unwrapped.text : undefined;
+    const meaningful = isMeaningfulReason(cleanReason);
+    const reasonKey = meaningful ? `${scopePrefix}::reason::${normalizeReasonKey(cleanReason!)}` : undefined;
 
     const fingerprint = !fp.isOverlyGeneric && fp.fingerprint
       ? fp.fingerprint
       : meaningful
-        ? `reason:${normalizeReasonKey(input.reason!)}`
+        ? `reason:${normalizeReasonKey(cleanReason!)}`
         : fp.fingerprint || input.command.trim();
 
     let bucketKey = `${scopePrefix}::cmd::${fingerprint}`;
@@ -722,6 +873,7 @@ export function detectApprovalRejectAtoms(
         latestAt: input.timestamp,
         triggeredInLiveFlow: false,
         isGenericOnly: fp.isOverlyGeneric && !meaningful,
+        allFromDiffReviewWindow: unwrapped.fromDiffReviewWindow,
       };
       buckets.set(bucketKey, bucket);
     }
@@ -731,8 +883,10 @@ export function detectApprovalRejectAtoms(
       bucket.latestAt = input.timestamp;
     }
     bucket.sessions.add(sessionKeyOf(input.sessionId, input.timestamp, idx));
-    if (input.reason && input.reason.trim().length > 0 && !bucket.userReasons.includes(input.reason.trim())) {
-      bucket.userReasons.push(input.reason.trim());
+    bucket.allFromDiffReviewWindow =
+      bucket.allFromDiffReviewWindow && unwrapped.fromDiffReviewWindow;
+    if (cleanReason && !bucket.userReasons.includes(cleanReason)) {
+      bucket.userReasons.push(cleanReason);
     }
     if (meaningful && (input.triggeredInLiveFlow ?? true)) {
       bucket.triggeredInLiveFlow = true;
@@ -744,7 +898,7 @@ export function detectApprovalRejectAtoms(
       sessionId: input.sessionId,
       turnId: input.turnId,
       command: input.command,
-      quote: input.reason?.trim() || input.command.trim(),
+      quote: cleanReason || input.command.trim(),
       timestamp: input.timestamp,
       projectName: input.projectName,
     });
@@ -753,7 +907,16 @@ export function detectApprovalRejectAtoms(
   const atoms: SignalAtom[] = [];
   for (const bucket of buckets.values()) {
     const primaryReason = bucket.userReasons[0];
-    const qualityFlags: AtomQualityFlag[] = bucket.isGenericOnly ? ['overly_generic_command'] : [];
+    const qualityFlags: AtomQualityFlag[] = [];
+    if (bucket.isGenericOnly) {
+      qualityFlags.push('overly_generic_command');
+    }
+    if (bucket.allFromDiffReviewWindow) {
+      qualityFlags.push('diff_review_feedback_not_command_guard');
+    }
+    if (isEphemeralGitBranchCommand(bucket.rawCommand)) {
+      qualityFlags.push('ephemeral_git_branch_command');
+    }
     const summary = primaryReason
       ? `审批拒绝「${bucket.fingerprint}」：${primaryReason}`
       : `连续拒绝或高风险拦截命令「${bucket.fingerprint}」`;

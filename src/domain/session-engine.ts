@@ -5,6 +5,7 @@ import {
 } from './anomaly-engine.js';
 import type { AnomalyThresholds } from './anomaly-engine.js';
 import { DEFAULT_MAX_CLOSED_EPISODES, EpisodeProjector } from './episode-projector.js';
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 import { applyChecklistUpdate } from './checklist-ledger.js';
 import { LifecycleFSM } from './lifecycle-fsm.js';
 import { buildSteeringGuidance } from './steering-guidance.js';
@@ -136,11 +137,13 @@ export class SessionEngine {
     this.ledger.push(fact);
     this.factsById.set(fact.id, fact);
 
+    const isSyntheticKeepalive = isSyntheticKeepaliveFact(fact);
+
     if (fact.kind === 'session_meta') {
       this.sessionId = fact.sessionId;
       this.agentType = fact.agentType;
       this.cwd = fact.cwd;
-    } else if (fact.kind === 'user_prompt') {
+    } else if (fact.kind === 'user_prompt' && !isSyntheticKeepalive) {
       this.latestUserPromptIndex = this.ledger.length - 1;
       if (
         this.firstPrompt === undefined ||
@@ -150,42 +153,44 @@ export class SessionEngine {
       }
     }
 
-    this.fsm.apply(fact);
-    this.projector.apply(fact);
-    const turnIndex = this.projector.getCurrentTurnIndex();
-    if (fact.kind === 'user_prompt') {
-      this.sawUserPromptSinceLastPlan = true;
-    } else if (fact.kind === 'plan_updated') {
-      this.checklistLedger = applyChecklistUpdate({
-        ...(this.checklistLedger === undefined ? {} : { prev: this.checklistLedger }),
-        steps: fact.steps,
-        ...(fact.stepIds === undefined ? {} : { stepIds: fact.stepIds }),
-        ...(fact.deletedStepIds === undefined ? {} : { deletedStepIds: fact.deletedStepIds }),
-        turnIndex,
-        nowMs: fact.ts,
-        ...(fact.sourceTool === undefined ? {} : { sourceTool: fact.sourceTool }),
-        factId: fact.id,
-        isAfterNewUserPrompt: this.sawUserPromptSinceLastPlan,
-      });
-      this.sawUserPromptSinceLastPlan = false;
-    }
-    if (fact.kind === 'user_prompt' || fact.kind === 'action_started') {
-      this.turnLastErrorMessages.delete(turnIndex);
-    } else if (fact.kind === 'assistant_note') {
-      if (fact.stopReason === 'error') {
-        const errMsg = fact.errorMessage?.trim();
-        if (errMsg !== undefined && errMsg.length > 0) {
-          this.turnLastErrorMessages.set(turnIndex, errMsg);
-        }
-      } else {
-        this.turnLastErrorMessages.delete(turnIndex);
+    if (!isSyntheticKeepalive) {
+      this.fsm.apply(fact);
+      this.projector.apply(fact);
+      const turnIndex = this.projector.getCurrentTurnIndex();
+      if (fact.kind === 'user_prompt') {
+        this.sawUserPromptSinceLastPlan = true;
+      } else if (fact.kind === 'plan_updated') {
+        this.checklistLedger = applyChecklistUpdate({
+          ...(this.checklistLedger === undefined ? {} : { prev: this.checklistLedger }),
+          steps: fact.steps,
+          ...(fact.stepIds === undefined ? {} : { stepIds: fact.stepIds }),
+          ...(fact.deletedStepIds === undefined ? {} : { deletedStepIds: fact.deletedStepIds }),
+          turnIndex,
+          nowMs: fact.ts,
+          ...(fact.sourceTool === undefined ? {} : { sourceTool: fact.sourceTool }),
+          factId: fact.id,
+          isAfterNewUserPrompt: this.sawUserPromptSinceLastPlan,
+        });
+        this.sawUserPromptSinceLastPlan = false;
       }
-    }
-    if (this.turnLastErrorMessages.size > 64) {
-      const minRetainedTurn = this.projector.getArchivedTurnCount();
-      for (const idx of this.turnLastErrorMessages.keys()) {
-        if (idx < minRetainedTurn) {
-          this.turnLastErrorMessages.delete(idx);
+      if (fact.kind === 'user_prompt' || fact.kind === 'action_started') {
+        this.turnLastErrorMessages.delete(turnIndex);
+      } else if (fact.kind === 'assistant_note') {
+        if (fact.stopReason === 'error') {
+          const errMsg = fact.errorMessage?.trim();
+          if (errMsg !== undefined && errMsg.length > 0) {
+            this.turnLastErrorMessages.set(turnIndex, errMsg);
+          }
+        } else {
+          this.turnLastErrorMessages.delete(turnIndex);
+        }
+      }
+      if (this.turnLastErrorMessages.size > 64) {
+        const minRetainedTurn = this.projector.getArchivedTurnCount();
+        for (const idx of this.turnLastErrorMessages.keys()) {
+          if (idx < minRetainedTurn) {
+            this.turnLastErrorMessages.delete(idx);
+          }
         }
       }
     }
@@ -429,7 +434,8 @@ export class SessionEngine {
 
   private findLastUserPromptIndex(): number {
     for (let index = this.ledger.length - 1; index >= 0; index -= 1) {
-      if (this.ledger[index]?.kind === 'user_prompt') {
+      const candidate = this.ledger[index];
+      if (candidate?.kind === 'user_prompt' && !isSyntheticKeepaliveFact(candidate)) {
         return index;
       }
     }
@@ -445,7 +451,7 @@ export class SessionEngine {
     });
     for (const fact of evicted) {
       this.archivedFactCount += 1;
-      if (fact.kind === 'user_prompt') {
+      if (fact.kind === 'user_prompt' && !isSyntheticKeepaliveFact(fact)) {
         this.evictedPromptCount += 1;
       }
       if (this.archivedExploredDirs.size < MAX_ARCHIVED_EXPLORED_DIRS) {

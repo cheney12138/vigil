@@ -56,6 +56,10 @@ export interface PolicyIpcHandlersContext {
     readonly preventInteractiveHangEnabled?: boolean;
     readonly secretGuardEnabled?: boolean;
     readonly coldCacheAlertEnabled?: boolean;
+    readonly cacheKeepaliveEnabled?: boolean;
+    readonly cacheKeepaliveMaxPings?: number;
+    readonly cacheKeepalivePauseOnBattery?: boolean;
+    readonly cacheKeepaliveMinContextTokens?: number;
   }) => void;
   readonly setDangerousCommandGuardEnabled: (enabled: boolean) => void;
   readonly setGitPushAndReleaseGuardEnabled?: (enabled: boolean) => void;
@@ -357,7 +361,11 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
         extra?.preventRunawayCommandEnabled !== undefined ||
         extra?.preventInteractiveHangEnabled !== undefined ||
         extra?.secretGuardEnabled !== undefined ||
-        extra?.coldCacheAlertEnabled !== undefined
+        extra?.coldCacheAlertEnabled !== undefined ||
+        extra?.cacheKeepaliveEnabled !== undefined ||
+        extra?.cacheKeepaliveMaxPings !== undefined ||
+        extra?.cacheKeepalivePauseOnBattery !== undefined ||
+        extra?.cacheKeepaliveMinContextTokens !== undefined
       ) {
         ctx.setEfficiencyGuardConfig({
           ...(extra.preventRepeatLargeReadEnabled === undefined
@@ -375,6 +383,18 @@ export function createPolicyIpcHandlers(ctx: PolicyIpcHandlersContext): PolicyIp
           ...(extra.coldCacheAlertEnabled === undefined
             ? {}
             : { coldCacheAlertEnabled: extra.coldCacheAlertEnabled }),
+          ...(extra.cacheKeepaliveEnabled === undefined
+            ? {}
+            : { cacheKeepaliveEnabled: extra.cacheKeepaliveEnabled }),
+          ...(extra.cacheKeepaliveMaxPings === undefined
+            ? {}
+            : { cacheKeepaliveMaxPings: extra.cacheKeepaliveMaxPings }),
+          ...(extra.cacheKeepalivePauseOnBattery === undefined
+            ? {}
+            : { cacheKeepalivePauseOnBattery: extra.cacheKeepalivePauseOnBattery }),
+          ...(extra.cacheKeepaliveMinContextTokens === undefined
+            ? {}
+            : { cacheKeepaliveMinContextTokens: extra.cacheKeepaliveMinContextTokens }),
         });
       }
       if (extra?.agyIslandQuestionReplyEnabled !== undefined) {

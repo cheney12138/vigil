@@ -823,6 +823,7 @@ struct DeliveryReceiptStrip: View {
     var headerTrailingView: AnyView? = nil
 
     @State private var isConfirmingRollback = false
+    @State private var isMoreActionsExpanded = false
     @State private var selectedRollbackAnchorId: String? = nil
 
     init(
@@ -1229,12 +1230,46 @@ struct DeliveryReceiptStrip: View {
         trimmedRiskFixLabel != nil && onRiskFix != nil
     }
 
+    private var hasPrimaryActionButton: Bool {
+        canRiskFix || followUpPrompt != nil
+    }
+
+    private var canHandoff: Bool {
+        trimmedHandoff != nil && onCopyHandoff != nil
+    }
+
+    private var canWaiveChecklist: Bool {
+        hasIncompletePlan && onWaiveChecklist != nil
+    }
+
+    private var canShowRollbackInRow: Bool {
+        !canUndoRollback && canRollback
+    }
+
+    private var overflowActionCount: Int {
+        (canHandoff ? 1 : 0)
+            + (canShowRollbackInRow ? 1 : 0)
+            + (canWaiveChecklist ? 1 : 0)
+    }
+
+    private var directActionCount: Int {
+        (hasPrimaryActionButton ? 1 : 0)
+            + (onToggleDiff != nil ? 1 : 0)
+            + (canUndoRollback ? 1 : 0)
+    }
+
+    private var shouldFoldOverflowActions: Bool {
+        guard overflowActionCount > 0 else { return false }
+        return (hasPrimaryActionButton && overflowActionCount >= 1)
+            || canWaiveChecklist
+            || (directActionCount + overflowActionCount > 3)
+    }
+
     private var hasAnyActionButton: Bool {
         onToggleDiff != nil
-            || canRiskFix
-            || followUpPrompt != nil
-            || (hasIncompletePlan && onWaiveChecklist != nil)
-            || (trimmedHandoff != nil && onCopyHandoff != nil)
+            || hasPrimaryActionButton
+            || canWaiveChecklist
+            || canHandoff
             || canRollback
             || canUndoRollback
     }
@@ -1380,9 +1415,33 @@ struct DeliveryReceiptStrip: View {
                     }
 
                     if hasAnyActionButton {
-                        HStack(alignment: .center, spacing: 4) {
-                            actionButtonsRow
-                            Spacer(minLength: 0)
+                        if shouldFoldOverflowActions {
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .center, spacing: 6) {
+                                    actionButtonsRow
+                                    ReceiptInlineOverflowDrawer(isExpanded: isMoreActionsExpanded) {
+                                        overflowInlineSeparator
+                                        overflowActionButtons
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(alignment: .center, spacing: 6) {
+                                        actionButtonsRow
+                                        Spacer(minLength: 0)
+                                    }
+                                    if isMoreActionsExpanded {
+                                        overflowActionsTray
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        } else {
+                            HStack(alignment: .center, spacing: 6) {
+                                actionButtonsRow
+                                Spacer(minLength: 0)
+                            }
                         }
                     }
                 }
@@ -1446,6 +1505,10 @@ struct DeliveryReceiptStrip: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
+            if !embeddedInHeader && shouldFoldOverflowActions && isMoreActionsExpanded {
+                overflowActionsTray
+            }
+
             if receipt != nil, let note = rolledBackStatusNote {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.uturn.backward.circle")
@@ -1466,10 +1529,12 @@ struct DeliveryReceiptStrip: View {
         }
         .onChange(of: checkpoint?.checkpointId) { _, _ in
             isConfirmingRollback = false
+            isMoreActionsExpanded = false
             selectedRollbackAnchorId = nil
         }
         .onChange(of: checkpoint?.status) { _, _ in
             isConfirmingRollback = false
+            isMoreActionsExpanded = false
             selectedRollbackAnchorId = nil
         }
 
@@ -1487,31 +1552,79 @@ struct DeliveryReceiptStrip: View {
         } else if let prompt = followUpPrompt {
             followUpCopyButton(prompt)
         }
-        if hasIncompletePlan, let onWaiveChecklist {
-            ReceiptGhostActionButton(
-                icon: nil,
-                iconSize: 9,
-                title: "忽略提醒",
-                foreground: PulsePalette.secondaryText,
-                hoverForeground: PulsePalette.primaryText,
-                defaultFill: Color.clear,
-                hoverFill: PulsePalette.silkSubFillHover,
-                strokeColor: nil,
-                helpText: "忽略这些未完项提醒，消除提示且后续停机不再打回",
-                action: onWaiveChecklist
-            )
-        }
         if let onToggleDiff {
             diffToggleButton(action: onToggleDiff)
         }
-        if let handoff = trimmedHandoff, let onCopyHandoff {
-            handoffCopyButton(handoff, action: onCopyHandoff)
-        }
         if canUndoRollback {
             undoRollbackButton()
-        } else if canRollback {
-            rollbackButton()
         }
+        if shouldFoldOverflowActions {
+            ReceiptMoreActionsButton(
+                isActive: isMoreActionsExpanded || isConfirmingRollback,
+                isExpanded: isMoreActionsExpanded
+            ) {
+                isMoreActionsExpanded.toggle()
+            }
+        } else {
+            if let handoff = trimmedHandoff, let onCopyHandoff {
+                handoffCopyButton(handoff, action: onCopyHandoff)
+            }
+            if canShowRollbackInRow {
+                rollbackButton()
+            }
+            if canWaiveChecklist, let onWaiveChecklist {
+                waiveChecklistButton(action: onWaiveChecklist)
+            }
+        }
+    }
+
+    private var overflowInlineSeparator: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.12))
+            .frame(width: 1, height: 12)
+            .padding(.horizontal, 1)
+    }
+
+    @ViewBuilder
+    private var overflowActionButtons: some View {
+        if let handoff = trimmedHandoff, let onCopyHandoff {
+            handoffCopyButton(handoff) { value in
+                isMoreActionsExpanded = false
+                onCopyHandoff(value)
+            }
+        }
+        if canShowRollbackInRow {
+            rollbackButton(closesOverflowOnTap: true)
+        }
+        if canWaiveChecklist, let onWaiveChecklist {
+            waiveChecklistButton {
+                isMoreActionsExpanded = false
+                onWaiveChecklist()
+            }
+        }
+    }
+
+    private var overflowActionsTray: some View {
+        HStack(alignment: .center, spacing: 6) {
+            overflowActionButtons
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 2)
+    }
+
+    private func waiveChecklistButton(action: @escaping () -> Void) -> some View {
+        ReceiptGhostActionButton(
+            icon: nil,
+            iconSize: 9,
+            title: "忽略清单提醒",
+            foreground: Color.white.opacity(0.76),
+            hoverForeground: Color.white.opacity(0.94),
+            defaultFill: Color.white.opacity(0.05),
+            hoverFill: Color.white.opacity(0.10),
+            strokeColor: Color.white.opacity(0.09),
+            helpText: "忽略这些未完项提醒，消除提示且后续停机不再打回",
+            action: action
+        )
     }
 
     private func riskFixButton(label: String, action: @escaping () -> Void) -> some View {
@@ -1526,33 +1639,38 @@ struct DeliveryReceiptStrip: View {
             hoverForeground: buttonTint,
             defaultFill: buttonTint.opacity(0.14),
             hoverFill: buttonTint.opacity(0.22),
-            strokeColor: nil,
+            strokeColor: buttonTint.opacity(0.32),
+            horizontalPadding: 10,
             helpText: isCommentAction ? "带入修复与验收清单并展开评论框，发送后将公开发表到外部任务工单并唤醒 AI 重跑" : "复制本轮问题修复与验收指令，直接粘贴给 Agent 执行",
             action: action
         )
     }
 
-    private func rollbackButton() -> some View {
-        // 撤销保持克制轻文字态，绝不与主操作争抢彩色描边胶囊；仅在点开二次确认时点亮琥珀态。
-        let isEmphasized = isConfirmingRollback
-        let foreground = isEmphasized ? PulsePalette.amber : PulsePalette.secondaryText
-        let hoverForeground = PulsePalette.amber
-        let defaultFill = isEmphasized ? PulsePalette.amber.opacity(0.14) : Color.clear
-        let hoverFill = isEmphasized ? PulsePalette.amber.opacity(0.20) : PulsePalette.silkSubFillHover
+    private func rollbackButton(closesOverflowOnTap: Bool = false) -> some View {
+        let isConfirming = isConfirmingRollback
+        let title = isConfirming ? "收起撤销" : "撤销改动…"
+        let foreground = isConfirming ? Color.white.opacity(0.88) : Color.white.opacity(0.76)
+        let hoverForeground = isConfirming ? Color.white.opacity(0.96) : PulsePalette.amber
+        let defaultFill = isConfirming ? Color.white.opacity(0.09) : Color.white.opacity(0.05)
+        let hoverFill = isConfirming ? Color.white.opacity(0.13) : Color.white.opacity(0.10)
+        let strokeColor = isConfirming ? Color.white.opacity(0.14) : Color.white.opacity(0.09)
 
         return ReceiptGhostActionButton(
             icon: nil,
             iconSize: 9,
-            title: "撤销改动…",
+            title: title,
             foreground: foreground,
             hoverForeground: hoverForeground,
             defaultFill: defaultFill,
             hoverFill: hoverFill,
-            strokeColor: nil,
+            strokeColor: strokeColor,
             isLoading: isCheckpointBusy,
             isDisabled: isCheckpointBusy,
-            helpText: "仅撤销本轮改动，不影响其他修改"
+            helpText: isConfirming ? "收起撤销确认" : "仅撤销本轮改动，不影响其他修改"
         ) {
+            if closesOverflowOnTap {
+                isMoreActionsExpanded = false
+            }
             let nextConfirming = !isConfirmingRollback
             isConfirmingRollback = nextConfirming
             onConfirmingRollbackChange?(nextConfirming)
@@ -1571,8 +1689,9 @@ struct DeliveryReceiptStrip: View {
             foreground: PulsePalette.amber,
             hoverForeground: PulsePalette.amber,
             defaultFill: PulsePalette.amber.opacity(0.14),
-            hoverFill: PulsePalette.amber.opacity(0.20),
-            strokeColor: nil,
+            hoverFill: PulsePalette.amber.opacity(0.22),
+            strokeColor: PulsePalette.amber.opacity(0.32),
+            horizontalPadding: 10,
             isLoading: isCheckpointBusy,
             isDisabled: isCheckpointBusy,
             helpText: "还原刚刚撤销的本轮改动"
@@ -1599,24 +1718,29 @@ struct DeliveryReceiptStrip: View {
         let selectedAnchor = showMultiAnchorSelector ? activeSelectedAnchor : nil
         let previewAnchor = previewTargetAnchor(for: cp)
 
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .top, spacing: 7) {
-                Image(systemName: "arrow.uturn.backward.circle.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(PulsePalette.amber)
-                    .padding(.top, 1)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: previewText == nil ? .center : .top, spacing: 8) {
+                Image(systemName: "arrow.uturn.backward")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(confirmTint.opacity(0.9))
+                    .frame(width: 20, height: 20)
+                    .background(
+                        Circle()
+                            .fill(confirmTint.opacity(0.12))
+                    )
+                    .padding(.top, previewText == nil ? 0 : 1)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("仅撤销本轮改动的 \(totalCount) 个文件")
                         .font(NotchTypography.rowPrimaryStrong)
                         .monospacedDigit()
-                        .foregroundStyle(Color.white.opacity(0.94))
+                        .foregroundStyle(PulsePalette.primaryText)
                         .lineLimit(1)
 
                     if let previewText {
                         Text(previewText)
                             .font(NotchTypography.rowSecondaryMono)
-                            .foregroundStyle(Color.white.opacity(0.72))
+                            .foregroundStyle(PulsePalette.secondaryText)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -1624,7 +1748,7 @@ struct DeliveryReceiptStrip: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if let previewAnchor, let onPreviewAnchorDiff {
-                    VigilDiffActionButton(
+                    RollbackInlineDiffButton(
                         title: "看 Diff",
                         helpText: "在独立窗口预览回退到此时间点将恢复的文件差异"
                     ) {
@@ -1634,122 +1758,77 @@ struct DeliveryReceiptStrip: View {
             }
 
             if showMultiAnchorSelector {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     ForEach(selectableAnchors) { anchor in
                         let isSelected = selectedAnchor?.checkpointId == anchor.checkpointId
-                        let deltaText = WaveFlightRecorderPresentation.anchorCompactDeltaText(anchor)
-                        Button {
+                        RollbackAnchorOptionRow(
+                            anchor: anchor,
+                            isSelected: isSelected,
+                            accentColor: confirmTint
+                        ) {
                             selectedRollbackAnchorId = anchor.checkpointId
-                        } label: {
-                            HStack(alignment: .center, spacing: 6) {
-                                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(isSelected ? confirmTint : PulsePalette.secondaryText)
-                                    .frame(width: 12, alignment: .center)
-
-                                Text(WaveFlightRecorderPresentation.formatShortTime(anchor.capturedAt))
-                                    .font(NotchTypography.microBadgeMono)
-                                    .monospacedDigit()
-                                    .foregroundStyle(isSelected ? PulsePalette.bodyText : PulsePalette.metaText)
-                                    .fixedSize()
-
-                                Text(WaveFlightRecorderPresentation.anchorDisplayTitle(anchor))
-                                    .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
-                                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.bodyText)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-
-                                Spacer(minLength: 6)
-
-                                if let deltaText {
-                                    Text(deltaText)
-                                        .font(NotchTypography.rowSecondary)
-                                        .monospacedDigit()
-                                        .foregroundStyle(PulsePalette.metaText)
-                                        .fixedSize()
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(isSelected ? Color.white.opacity(0.06) : Color.white.opacity(0.025))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(isSelected ? Color.white.opacity(0.16) : PulsePalette.hairline, lineWidth: 0.5)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .focusEffectDisabled()
                     }
                 }
             }
 
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 0.5)
+
             HStack(alignment: .center, spacing: 6) {
                 Text(cp.isPostMutationBaseline ? "快照拍于首改后 · 早期改动可能保留" : "不影响其他修改 · 撤销后可随时还原")
                     .font(NotchTypography.rowSecondary)
-                    .foregroundStyle(cp.isPostMutationBaseline ? PulsePalette.warn.opacity(0.9) : PulsePalette.metaText)
+                    .foregroundStyle(cp.isPostMutationBaseline ? PulsePalette.warn.opacity(0.88) : PulsePalette.metaText)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 Spacer(minLength: 8)
 
-                Button {
+                RollbackConfirmActionButton(
+                    title: "取消",
+                    font: NotchTypography.rowSecondary,
+                    foreground: PulsePalette.secondaryText,
+                    hoverForeground: PulsePalette.primaryText,
+                    defaultFill: .clear,
+                    hoverFill: Color.white.opacity(0.06),
+                    strokeColor: nil,
+                    hoverStrokeColor: nil,
+                    horizontalPadding: 8
+                ) {
                     isConfirmingRollback = false
                     onConfirmingRollbackChange?(false)
-                } label: {
-                    Text("取消")
-                        .font(NotchTypography.rowSecondary)
-                        .foregroundStyle(PulsePalette.secondaryText)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.white.opacity(0.055))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(PulsePalette.hairline, lineWidth: 0.5)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
-                .fixedSize()
 
                 if let anchor = selectedAnchor {
-                    Button {
+                    RollbackConfirmActionButton(
+                        title: "撤回并复制接力",
+                        font: NotchTypography.rowSecondary,
+                        foreground: PulsePalette.bodyText,
+                        hoverForeground: PulsePalette.primaryText,
+                        defaultFill: Color.white.opacity(0.06),
+                        hoverFill: Color.white.opacity(0.10),
+                        strokeColor: Color.white.opacity(0.09),
+                        hoverStrokeColor: Color.white.opacity(0.14),
+                        horizontalPadding: 9
+                    ) {
                         isConfirmingRollback = false
                         onConfirmingRollbackChange?(false)
                         onRollbackToAnchor?(anchor, true)
-                    } label: {
-                        Text("撤回并复制接力")
-                            .font(NotchTypography.rowSecondary)
-                            .foregroundStyle(PulsePalette.bodyText)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.white.opacity(0.055))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .stroke(PulsePalette.hairline, lineWidth: 0.5)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    .buttonStyle(.plain)
-                    .focusable(false)
-                    .focusEffectDisabled()
-                    .fixedSize()
                 }
 
-                Button {
+                RollbackConfirmActionButton(
+                    title: "确认撤销",
+                    font: NotchTypography.rowSecondaryStrong,
+                    foreground: confirmTint,
+                    hoverForeground: confirmTint,
+                    defaultFill: confirmTint.opacity(0.18),
+                    hoverFill: confirmTint.opacity(0.26),
+                    strokeColor: confirmTint.opacity(0.30),
+                    hoverStrokeColor: confirmTint.opacity(0.42),
+                    horizontalPadding: 11
+                ) {
                     isConfirmingRollback = false
                     onConfirmingRollbackChange?(false)
                     if let anchor = selectedAnchor {
@@ -1757,38 +1836,19 @@ struct DeliveryReceiptStrip: View {
                     } else {
                         onRollbackCheckpoint?()
                     }
-                } label: {
-                    Text("确认撤销")
-                        .font(NotchTypography.rowSecondaryStrong)
-                        .foregroundStyle(confirmTint)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(confirmTint.opacity(0.16))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(confirmTint.opacity(0.28), lineWidth: 0.5)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .focusable(false)
-                .focusEffectDisabled()
-                .fixedSize()
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.black.opacity(0.32))
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.white.opacity(0.045))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(PulsePalette.amber.opacity(0.26), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.5)
         )
     }
 
@@ -1797,6 +1857,7 @@ struct DeliveryReceiptStrip: View {
         return VigilDiffActionButton(
             title: title,
             isActive: isDiffActive,
+            isSecondary: hasPrimaryActionButton,
             helpText: isDiffActive ? "收起代码改动差异" : "在独立只读窗口查看本轮完整代码改动",
             action: action
         )
@@ -1807,11 +1868,11 @@ struct DeliveryReceiptStrip: View {
             icon: nil,
             iconSize: 9,
             title: "接力",
-            foreground: PulsePalette.secondaryText,
-            hoverForeground: PulsePalette.primaryText,
-            defaultFill: .clear,
-            hoverFill: PulsePalette.silkSubFillHover,
-            strokeColor: nil,
+            foreground: Color.white.opacity(0.76),
+            hoverForeground: Color.white.opacity(0.94),
+            defaultFill: Color.white.opacity(0.05),
+            hoverFill: Color.white.opacity(0.10),
+            strokeColor: Color.white.opacity(0.09),
             helpText: "复制接力摘要供新会话粘贴，不会关闭当前窗口"
         ) {
             action(handoff)
@@ -1829,13 +1890,120 @@ struct DeliveryReceiptStrip: View {
             title: followUpActionLabel,
             foreground: tint,
             hoverForeground: tint,
-            defaultFill: tint.opacity(isGentleWarn ? 0.11 : 0.15),
-            hoverFill: tint.opacity(isGentleWarn ? 0.18 : 0.23),
-            strokeColor: nil,
+            defaultFill: tint.opacity(0.14),
+            hoverFill: tint.opacity(0.22),
+            strokeColor: tint.opacity(0.32),
+            horizontalPadding: 10,
             helpText: resolvedHelp
         ) {
             onCopyFollowUp(prompt)
         }
+    }
+}
+
+/// 纯横向抽屉滑出容器：利用 `Layout.animatableData` 同步驱动宽度展开与子视图横向平移，
+/// 展开时从 `[···]` 右边缘向右滑出、收起时向左缩回，零高度跳动、零文字挤压、静置 0 CPU。
+private struct HorizontalDrawerLayout: Layout {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        let ideal = subview.sizeThatFits(.unspecified)
+        let clamped = min(1, max(0, progress))
+        return CGSize(width: ideal.width * clamped, height: ideal.height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let subview = subviews.first else { return }
+        let ideal = subview.sizeThatFits(.unspecified)
+        // 右边缘锚定 bounds.maxX，使内容如实体抽屉般从左侧 [···] 后方向右推拉
+        let x = bounds.maxX - ideal.width
+        subview.place(
+            at: CGPoint(x: x, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(ideal)
+        )
+    }
+}
+
+private struct ReceiptInlineOverflowDrawer<Content: View>: View {
+    let isExpanded: Bool
+    @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let progress: CGFloat = isExpanded ? 1 : 0
+        HorizontalDrawerLayout(progress: progress) {
+            HStack(alignment: .center, spacing: 6) {
+                content()
+            }
+            .frame(height: 24)
+            .opacity(isExpanded ? 1 : 0)
+        }
+        .frame(height: 24)
+        .clipped()
+        .allowsHitTesting(isExpanded)
+        .accessibilityHidden(!isExpanded)
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.84),
+            value: isExpanded
+        )
+    }
+}
+
+private struct ReceiptMoreActionsButton: View {
+    let isActive: Bool
+    var isExpanded: Bool = false
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let fillOpacity: Double = isActive ? (isHovered ? 0.17 : 0.13) : (isHovered ? 0.10 : 0.05)
+        let strokeOpacity: Double = isActive ? (isHovered ? 0.30 : 0.24) : (isHovered ? 0.20 : 0.10)
+
+        Button(action: action) {
+            Image(systemName: isExpanded ? "chevron.left" : "ellipsis")
+                .font(.system(size: isExpanded ? 10 : 11, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(isActive ? 0.94 : (isHovered ? 0.90 : 0.72)))
+                .frame(width: 28, height: 24)
+                .background(shape.fill(Color.white.opacity(fillOpacity)))
+                .overlay(
+                    shape.strokeBorder(Color.white.opacity(strokeOpacity), lineWidth: 0.75)
+                )
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(NotchMotion.hover) {
+                    isHovered = hovering
+                }
+            }
+        }
+        .accessibilityLabel(isExpanded ? "收起更多操作" : "更多操作")
+        .help(isExpanded ? "收起更多操作" : "更多操作")
     }
 }
 
@@ -1848,6 +2016,7 @@ private struct ReceiptGhostActionButton: View {
     var defaultFill: Color = .clear
     let hoverFill: Color
     var strokeColor: Color? = nil
+    var horizontalPadding: CGFloat = 9
     var isLoading: Bool = false
     var isDisabled: Bool = false
     let helpText: String
@@ -1857,7 +2026,7 @@ private struct ReceiptGhostActionButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         let activeForeground = isHovered ? (hoverForeground ?? foreground) : foreground
 
         Button(action: action) {
@@ -1872,15 +2041,15 @@ private struct ReceiptGhostActionButton: View {
                         .font(.system(size: iconSize, weight: .semibold))
                 }
                 Text(title)
-                    .font(NotchTypography.rowSecondaryStrong)
+                    .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
             }
             .foregroundStyle(activeForeground)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
+            .padding(.horizontal, horizontalPadding)
+            .frame(height: 24)
             .background(shape.fill(isHovered ? hoverFill : defaultFill))
             .overlay(
-                shape.stroke(strokeColor ?? Color.clear, lineWidth: 0.5)
+                shape.strokeBorder(strokeColor ?? Color.clear, lineWidth: 0.75)
             )
             .contentShape(shape)
             .fixedSize()
@@ -1902,38 +2071,225 @@ private struct ReceiptGhostActionButton: View {
     }
 }
 
-/// 统一天蓝色「看 Diff」胶囊徽标（供外层已是 Button 的整行摘要条如审批卡复用，避免 Button 嵌套 Button）。
+private struct RollbackInlineDiffButton: View {
+    let title: String
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 10, weight: .medium))
+                Text(title)
+                    .font(NotchTypography.rowSecondary)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.white.opacity(isHovered ? 0.94 : 0.72))
+            .padding(.horizontal, 7)
+            .frame(height: 22)
+            .background(
+                shape.fill(isHovered ? Color.white.opacity(0.06) : Color.clear)
+            )
+            .contentShape(shape)
+            .fixedSize()
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(NotchMotion.hover) {
+                    isHovered = hovering
+                }
+            }
+        }
+        .help(helpText)
+    }
+}
+
+private struct RollbackAnchorOptionRow: View {
+    let anchor: FlightAnchorEntry
+    let isSelected: Bool
+    let accentColor: Color
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let deltaText = WaveFlightRecorderPresentation.anchorCompactDeltaText(anchor)
+        let fillColor: Color = if isSelected {
+            Color.white.opacity(isHovered ? 0.09 : 0.07)
+        } else {
+            isHovered ? Color.white.opacity(0.04) : Color.clear
+        }
+
+        Button(action: action) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isSelected ? accentColor : PulsePalette.secondaryText)
+                    .frame(width: 12, alignment: .center)
+
+                Text(WaveFlightRecorderPresentation.formatShortTime(anchor.capturedAt))
+                    .font(NotchTypography.microBadgeMono)
+                    .monospacedDigit()
+                    .foregroundStyle(isSelected ? PulsePalette.bodyText : PulsePalette.metaText)
+                    .fixedSize()
+
+                Text(WaveFlightRecorderPresentation.anchorDisplayTitle(anchor))
+                    .font(isSelected ? NotchTypography.rowSecondaryStrong : NotchTypography.rowSecondary)
+                    .foregroundStyle(isSelected ? PulsePalette.primaryText : PulsePalette.bodyText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                if let deltaText {
+                    Text(deltaText)
+                        .font(NotchTypography.rowSecondary)
+                        .monospacedDigit()
+                        .foregroundStyle(PulsePalette.metaText)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(shape.fill(fillColor))
+            .overlay(
+                shape.strokeBorder(
+                    isSelected ? Color.white.opacity(0.14) : Color.clear,
+                    lineWidth: 0.5
+                )
+            )
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(NotchMotion.hover) {
+                    isHovered = hovering
+                }
+            }
+        }
+    }
+}
+
+private struct RollbackConfirmActionButton: View {
+    let title: String
+    let font: Font
+    let foreground: Color
+    let hoverForeground: Color
+    let defaultFill: Color
+    let hoverFill: Color
+    let strokeColor: Color?
+    let hoverStrokeColor: Color?
+    var horizontalPadding: CGFloat = 10
+    let action: () -> Void
+
+    @State private var isHovered = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let activeStroke = (isHovered ? hoverStrokeColor : strokeColor) ?? Color.clear
+
+        Button(action: action) {
+            Text(title)
+                .font(font)
+                .foregroundStyle(isHovered ? hoverForeground : foreground)
+                .lineLimit(1)
+                .padding(.horizontal, horizontalPadding)
+                .frame(height: 24)
+                .background(shape.fill(isHovered ? hoverFill : defaultFill))
+                .overlay(shape.strokeBorder(activeStroke, lineWidth: 0.5))
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .focusEffectDisabled()
+        .fixedSize()
+        .onHover { hovering in
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(NotchMotion.hover) {
+                    isHovered = hovering
+                }
+            }
+        }
+    }
+}
+
+/// 统一「看 Diff」胶囊徽标（供外层已是 Button 的整行摘要条如审批卡复用，避免 Button 嵌套 Button）。
+/// 默认天蓝色主态；当同行已有高优先级主操作（如修复指令）时传 `isSecondary: true` 退为克制中性态。
 struct VigilDiffActionBadge: View {
     let title: String
     var isActive: Bool = false
     var isHovered: Bool = false
+    var isSecondary: Bool = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        let fillOpacity: Double = isActive
-            ? (isHovered ? 0.28 : 0.22)
-            : (isHovered ? 0.24 : 0.14)
-        let strokeOpacity: Double = (isActive || isHovered) ? 0.48 : 0.32
+        let foreground: Color = isSecondary
+            ? Color.white.opacity(isActive ? 0.96 : 0.88)
+            : PulsePalette.sky
+        let fill: Color = if isSecondary {
+            Color.white.opacity(
+                isActive
+                    ? (isHovered ? 0.16 : 0.11)
+                    : (isHovered ? 0.11 : 0.06)
+            )
+        } else {
+            PulsePalette.sky.opacity(
+                isActive
+                    ? (isHovered ? 0.28 : 0.22)
+                    : (isHovered ? 0.24 : 0.14)
+            )
+        }
+        let stroke: Color = if isSecondary {
+            Color.white.opacity(
+                isActive
+                    ? (isHovered ? 0.30 : 0.22)
+                    : (isHovered ? 0.22 : 0.12)
+            )
+        } else {
+            PulsePalette.sky.opacity((isActive || isHovered) ? 0.48 : 0.32)
+        }
 
         Text(title)
             .font(.system(size: 11.5, weight: .medium))
-            .foregroundStyle(PulsePalette.sky)
+            .foregroundStyle(foreground)
             .lineLimit(1)
             .fixedSize()
             .padding(.horizontal, 10)
             .frame(height: 24)
-            .background(shape.fill(PulsePalette.sky.opacity(fillOpacity)))
+            .background(shape.fill(fill))
             .overlay(
-                shape.strokeBorder(PulsePalette.sky.opacity(strokeOpacity), lineWidth: 0.75)
+                shape.strokeBorder(stroke, lineWidth: 0.75)
             )
             .contentShape(shape)
     }
 }
 
-/// 统一天蓝色「看 Diff」胶囊按钮（用于交付质检条、回退锚点确认条、文件改动抽屉顶栏）。
+/// 统一「看 Diff」胶囊按钮（用于交付质检条、回退锚点确认条、文件改动抽屉顶栏）。
 struct VigilDiffActionButton: View {
     let title: String
     var isActive: Bool = false
+    var isSecondary: Bool = false
     var helpText: String = "在独立只读窗口查看代码改动"
     let action: () -> Void
 
@@ -1945,7 +2301,8 @@ struct VigilDiffActionButton: View {
             VigilDiffActionBadge(
                 title: title,
                 isActive: isActive,
-                isHovered: isHovered
+                isHovered: isHovered,
+                isSecondary: isSecondary
             )
         }
         .buttonStyle(.plain)

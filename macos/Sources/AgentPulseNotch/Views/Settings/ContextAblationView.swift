@@ -268,10 +268,10 @@ struct ContextAblationView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                                 .fill(PulsePalette.sky.opacity(0.14))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                                         .stroke(PulsePalette.sky.opacity(0.32), lineWidth: 1)
                                 )
                         )
@@ -357,10 +357,10 @@ struct ContextAblationView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(Color.white.opacity(0.04))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
                     )
             )
@@ -585,7 +585,7 @@ struct ContextAblationView: View {
                         if item.isSymlink == true {
                             HStack(spacing: 3) {
                                 Image(systemName: "link")
-                                    .font(.system(size: 10, weight: .regular))
+                                    .font(VigilSettingsTypography.caption)
                                 Text("多工具共享")
                                     .font(.system(size: 11, weight: .regular))
                             }
@@ -682,7 +682,7 @@ struct ContextAblationView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                     .fill(fillColor)
             )
             .fixedSize(horizontal: true, vertical: false)
@@ -737,10 +737,10 @@ struct ContextAblationView: View {
         } label: {
             HStack(spacing: 4) {
                 Text(isExpanded ? "收起失效引用" : "查看 \(count) 处失效引用")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .monospacedDigit()
                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
             }
             .foregroundStyle(PulsePalette.amber.opacity(0.92))
         }
@@ -789,7 +789,7 @@ struct ContextAblationView: View {
                             HStack(spacing: 3) {
                                 Text("定位")
                                 Image(systemName: "arrow.up.forward")
-                                    .font(.system(size: 9, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
                             }
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(PulsePalette.sky)
@@ -827,11 +827,11 @@ struct ContextAblationView: View {
         } label: {
             HStack(spacing: 4) {
                 Text("\(item.mechanicalCandidates.count) 条可转为拦截规则")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .monospacedDigit()
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .rotationEffect(.degrees(isExpanded ? 180 : 0))
                     .animation(expandCollapseAnimation, value: isExpanded)
             }
@@ -954,7 +954,7 @@ struct ContextAblationView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: isDocCopied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10, weight: .regular))
+                            .font(VigilSettingsTypography.caption)
                         Text(isDocCopied ? "已复制整篇指令" : "复制文档精简指令")
                             .font(.system(size: 11, weight: .regular))
                     }
@@ -1046,7 +1046,7 @@ struct ContextAblationView: View {
                     let scopeLabel = Self.ruleScopeDisplayLabel(firstRule.scope)
                     coverageStatusLine(
                         icon: "checkmark.shield",
-                        text: "已有代码红线覆盖：\(scopeLabel) · \(Self.codeRuleDisplaySummary(firstRule))",
+                        text: "已有代码规则覆盖：\(scopeLabel) · \(Self.codeRuleDisplaySummary(firstRule))",
                         color: PulsePalette.emerald.opacity(0.92)
                     )
                 } else if let contractCoverage,
@@ -1078,7 +1078,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "查看/修改规则",
-                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 命令拦截」查看或修改该已有规则"
+                            help: "跳转至「防误操作与规则 → 自定义规则 → 命令拦截」查看或修改该已有规则"
                         ) {
                             navigation?.openPersistedPolicyRule(firstRule.id)
                         }
@@ -1118,7 +1118,7 @@ struct ContextAblationView: View {
 
                         candidateSubtleLinkButton(
                             title: "查看已有规则",
-                            help: "前往「安全与防浪费拦截 → 自定义规则」查看或编辑已覆盖部分的拦截规则"
+                            help: "前往「防误操作与规则 → 自定义规则」查看或编辑已覆盖部分的拦截规则"
                         ) {
                             navigation?.openPersistedPolicyRule(firstRule.id)
                         }
@@ -1126,7 +1126,7 @@ struct ContextAblationView: View {
                 } else {
                     candidatePrimaryLinkButton(
                         title: "添加命令拦截",
-                        help: "跳转至「安全与防浪费拦截 → 自定义规则 → 命令拦截」并预填规则，保存后可在面板随时查看、修改或关闭"
+                        help: "跳转至「防误操作与规则 → 自定义规则 → 命令拦截」并预填规则，保存后可在面板随时查看、修改或关闭"
                     ) {
                         let draft = Self.buildPolicyRuleDraft(
                             for: candidate,
@@ -1142,7 +1142,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "查看/修改红线",
-                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 代码禁写规则」查看或修改该已有规则"
+                            help: "跳转至「防误操作与规则 → 自定义规则 → 代码规则」查看或修改该已有规则"
                         ) {
                             navigation?.openPersistedCodeRule(firstRule.id)
                         }
@@ -1150,7 +1150,7 @@ struct ContextAblationView: View {
                         candidateCopySecondaryButton(
                             title: isCandidateCopied ? "已复制" : "复制精简指令",
                             isCopied: isCandidateCopied,
-                            help: "复制给项目 Agent 删除这条已由 Vigil 代码红线覆盖的文档冗余描述"
+                            help: "复制给项目 Agent 删除这条已由 Vigil 代码规则覆盖的文档冗余描述"
                         ) {
                             copyCandidatePromptToPasteboard(
                                 Self.redundantCodeRuleRemovalPrompt(
@@ -1165,8 +1165,8 @@ struct ContextAblationView: View {
                 } else {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
-                            title: "添加代码红线",
-                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 代码禁写规则」并预填规则，保存后可在面板随时查看、修改或关闭"
+                            title: "添加代码规则",
+                            help: "跳转至「防误操作与规则 → 自定义规则 → 代码规则」并预填规则，保存后可在面板随时查看、修改或关闭"
                         ) {
                             let draft = Self.buildCodeRuleDraft(for: candidate, item: item)
                             navigation?.openCodeRuleDraft(draft)
@@ -1190,7 +1190,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "查看/修改契约",
-                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 提交前检查」查看或修改该已有契约"
+                            help: "跳转至「防误操作与规则 → 自定义规则 → 结束前必检」查看或修改该已有契约"
                         ) {
                             navigation?.openPersistedDeliveryContract(firstContract.id)
                         }
@@ -1230,7 +1230,7 @@ struct ContextAblationView: View {
 
                         candidateSubtleLinkButton(
                             title: "查看已有检查",
-                            help: "前往「安全与防浪费拦截 → 自定义规则」查看或编辑已覆盖部分的提交前检查"
+                            help: "前往「防误操作与规则 → 自定义规则」查看或编辑已覆盖部分的结束前必检"
                         ) {
                             navigation?.openPersistedDeliveryContract(firstContract.id)
                         }
@@ -1239,7 +1239,7 @@ struct ContextAblationView: View {
                     VStack(alignment: .trailing, spacing: 6) {
                         candidatePrimaryLinkButton(
                             title: "添加提交前检查",
-                            help: "跳转至「安全与防浪费拦截 → 自定义规则 → 提交前检查」并预填检查项，保存后可在面板随时查看、修改或关闭"
+                            help: "跳转至「防误操作与规则 → 自定义规则 → 结束前必检」并预填检查项，保存后可在面板随时查看、修改或关闭"
                         ) {
                             let draft = Self.buildDeliveryContractDraft(
                                 for: candidate,
@@ -1289,7 +1289,7 @@ struct ContextAblationView: View {
     private func coverageStatusLine(icon: String, text: String, color: Color) -> some View {
         HStack(spacing: 5) {
             Image(systemName: icon)
-                .font(.system(size: 10, weight: .medium))
+                .font(VigilSettingsTypography.captionMedium)
             Text(text)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -1308,7 +1308,7 @@ struct ContextAblationView: View {
                 Text(title)
                     .lineLimit(1)
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
             }
             .font(.system(size: 11, weight: .semibold))
             .foregroundStyle(PulsePalette.sky)
@@ -1335,7 +1335,7 @@ struct ContextAblationView: View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 10, weight: .regular))
+                    .font(VigilSettingsTypography.caption)
                 Text(title)
                     .lineLimit(1)
             }
@@ -1369,7 +1369,7 @@ struct ContextAblationView: View {
                 Text(title)
                     .lineLimit(1)
                 Image(systemName: "arrow.up.right")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
             }
             .font(.system(size: 11, weight: .regular))
             .foregroundStyle(Color.white.opacity(0.58))
@@ -1490,10 +1490,10 @@ struct ContextAblationView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                         .fill(PulsePalette.sky.opacity(0.14))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                                 .stroke(PulsePalette.sky.opacity(0.32), lineWidth: 1)
                         )
                 )
@@ -2642,8 +2642,8 @@ struct ContextAblationView: View {
     ) -> String {
         let docPath = abbreviatedPath(item.path)
         let cleanedRule = cleanMarkdownExcerpt(candidate.lineExcerpt)
-        let ruleSummary = matchedRules.first.map(codeRuleDisplaySummary) ?? "代码红线"
-        return "请删除 \(docPath) 中「\(cleanedRule)」这条冗余描述——该约束已由 Vigil 代码红线（\(ruleSummary)）在编辑后自动检查拦截，无需每轮重复注入上下文。"
+        let ruleSummary = matchedRules.first.map(codeRuleDisplaySummary) ?? "代码规则"
+        return "请删除 \(docPath) 中「\(cleanedRule)」这条冗余描述——该约束已由 Vigil 代码规则（\(ruleSummary)）在编辑后自动检查拦截，无需每轮重复注入上下文。"
     }
 
     // MARK: - 提交前必检（.deliveryContract）双向覆盖与预填
@@ -3060,7 +3060,7 @@ private struct ContextAblationToolbar: View {
                             .foregroundStyle(Color.white.opacity(0.88))
                             .lineLimit(1)
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .medium))
+                            .font(VigilSettingsTypography.captionMedium)
                             .foregroundStyle(Color.white.opacity(0.48))
                             .rotationEffect(.degrees(isAgentPopoverPresented ? 180 : 0))
                             .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isAgentPopoverPresented)
@@ -3164,7 +3164,7 @@ private struct ContextAblationToolbar: View {
 
                 if isSelected {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(VigilSettingsTypography.captionStrong)
                         .foregroundStyle(PulsePalette.sky)
                 }
 

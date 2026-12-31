@@ -9,9 +9,9 @@ enum PolicyPreGateCategory: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .commandGuards: return "命令拦截"
-        case .codeRules: return "代码禁写规则"
-        case .deliveryContracts: return "提交前检查"
+        case .commandGuards: return "命令规则"
+        case .codeRules: return "代码规则"
+        case .deliveryContracts: return "结束前必检"
         }
     }
 }

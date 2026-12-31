@@ -330,6 +330,24 @@ function reconcileFinishedChildNode(
 
   if (isFailed) {
     const uncoveredStacks = resolveUncoveredStacks(nonExemptFiles, receipt);
+    if (
+      input.status === 'done' &&
+      mutatedSourceFiles > 0 &&
+      isOrchestratorVerifiedAfterChild(
+        input.endedAt,
+        uncoveredStacks,
+        input.orchestratorDeliveryReceipt,
+      )
+    ) {
+      return {
+        verdict: 'verified_pass',
+        summary: `改 ${mutatedSourceFiles} 文件 · 主控后续已修复验真`,
+        claimedCompleted: true,
+        mutatedSourceFiles,
+        verifiedByOrchestrator: true,
+        ...baseCounts,
+      };
+    }
     return {
       verdict: 'failing_claim',
       summary:
@@ -370,6 +388,23 @@ function reconcileFinishedChildNode(
   // Failing claim (explicit verifyFailCount without passing verify)
   if (input.verifyFailCount > 0 && input.verifyPassCount === 0) {
     const uncoveredStacks = resolveUncoveredStacks(nonExemptFiles, receipt);
+    if (
+      input.status === 'done' &&
+      isOrchestratorVerifiedAfterChild(
+        input.endedAt,
+        uncoveredStacks,
+        input.orchestratorDeliveryReceipt,
+      )
+    ) {
+      return {
+        verdict: 'verified_pass',
+        summary: `改 ${mutatedSourceFiles} 文件 · 主控后续已修复验真`,
+        claimedCompleted: true,
+        mutatedSourceFiles,
+        verifiedByOrchestrator: true,
+        ...baseCounts,
+      };
+    }
     return {
       verdict: 'failing_claim',
       summary: `改 ${mutatedSourceFiles} 文件 · 校验仍失败未修复`,

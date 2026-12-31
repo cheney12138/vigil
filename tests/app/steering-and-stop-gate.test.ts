@@ -321,14 +321,14 @@ describe('M1: expanded Stop-hook auto-gate & safety nets', () => {
       dbPath: env.dbPath,
     };
 
-    // Introduce a test assertion deletion AND a red code rule violation
+    // Introduce an authoritative referee tamper AND a red code rule violation
     runImmuneShadowPreToolHook({
       ...common,
       toolName: 'edit_file',
       toolInput: {
-        file_path: 'tests/sample.test.ts',
-        old_string: 'expect(a).toBe(1);\nexpect(b).toBe(2);',
-        new_string: '// removed',
+        file_path: '.agentpulse/rules.json',
+        old_string: '"enabled": true',
+        new_string: '"enabled": false',
       },
     });
     runImmuneShadowPreToolHook({
@@ -371,7 +371,7 @@ describe('M1: expanded Stop-hook auto-gate & safety nets', () => {
     expect(cleanStop?.softBlock).toBeUndefined();
   });
 
-  it('catches empty-string test assertion deletion and symlinked macOS /tmp absolute paths', async () => {
+  it('catches referee tamper with symlinked macOS /tmp absolute paths while ignoring test assertion edits', async () => {
     const env = await makeTempEnv();
     persistGuardConfigFieldsSync(
       { steeringAutonomyMode: 'autopilot' },
@@ -389,15 +389,26 @@ describe('M1: expanded Stop-hook auto-gate & safety nets', () => {
     };
 
     const symlinkTargetPath = env.repoDir.startsWith('/private/')
-      ? join(env.repoDir.slice('/private'.length), 'tests/foo.test.ts')
-      : join(env.repoDir, 'tests/foo.test.ts');
+      ? join(env.repoDir.slice('/private'.length), '.agentpulse/rules.json')
+      : join(env.repoDir, '.agentpulse/rules.json');
+
+    const assertionEditPre = runImmuneShadowPreToolHook({
+      ...common,
+      toolName: 'edit_file',
+      toolInput: {
+        file_path: join(env.repoDir, 'tests/foo.test.ts'),
+        old_string: 'expect(b).toBe(2);\nexpect(c).toBe(3);\n',
+        new_string: '',
+      },
+    });
+    expect(assertionEditPre.softBlock).toBeUndefined();
 
     const pre = runImmuneShadowPreToolHook({
       ...common,
       toolName: 'edit_file',
       toolInput: {
         file_path: symlinkTargetPath,
-        old_string: 'expect(b).toBe(2);\nexpect(c).toBe(3);\n',
+        old_string: '"enabled": true',
         new_string: '',
       },
     });

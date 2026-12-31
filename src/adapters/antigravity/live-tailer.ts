@@ -46,7 +46,7 @@ const DEFAULT_IDLE_BACKOFF_START_MS = 5 * 60 * 1000;
 const BACKOFF_STEP_1_MS = 3_000;
 const BACKOFF_STEP_2_MS = 10_000;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
-const DEFAULT_MAX_ACTIVE_CONVERSATIONS = 28;
+const DEFAULT_MAX_ACTIVE_CONVERSATIONS = 12;
 const MAX_GIT_ROOT_CACHE_SIZE = 512;
 const STALE_RUNNING_TRANSCRIPT_MS = 45 * 60 * 1000;
 const DEFAULT_MAX_FULL_TRANSCRIPT_BYTES = 4 * 1024 * 1024;
@@ -80,7 +80,7 @@ export interface AntigravityLiveTailerOptions {
   readonly idleBackoffStartMs?: number;
   /** 只跟踪最近该窗口内修改过的会话，默认 12 小时。 */
   readonly activeWindowMs?: number;
-  /** 同时跟踪的活跃会话上限，默认 28。 */
+  /** 同时跟踪的活跃会话上限，默认 12。 */
   readonly maxActiveConversations?: number;
   /** 首次全量重放与 `transcript_full.jsonl` 补读的大小阈值（字节），默认 4 MB。 */
   readonly maxFullTranscriptBytes?: number;

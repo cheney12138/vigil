@@ -234,6 +234,24 @@ struct SchemeAFilesTileSummary: Equatable {
 
 // MARK: - Telemetry Tiles Row & Inline Inspector Drawer
 
+private enum SchemeALineDeltaFormatter {
+    private static let lock = NSLock()
+    private static let groupedLineDeltaFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = true
+        formatter.maximumFractionDigits = 0
+        return formatter
+    }()
+
+    static func format(_ count: Int) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return groupedLineDeltaFormatter.string(from: NSNumber(value: count)) ?? String(count)
+    }
+}
+
 /// Scheme A C-v3 12 列非对称（3 : 3.5 : 5.5）单行 36pt 哑光分段遥测条 + 单例内联检查抽屉。
 struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer: View>: View {
     let plan: SchemeAPlanTileSummary?
@@ -286,12 +304,7 @@ struct SchemeATelemetryTilesRow<PlanDrawer: View, StepsDrawer: View, FilesDrawer
     /// 整数千分位增删行数格式化；`count <= 0` 返回 `nil`（绝不渲染 `+0` / `-0`）。
     static func formatGroupedLineDelta(_ count: Int, prefix: String) -> String? {
         guard count > 0 else { return nil }
-        let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.numberStyle = .decimal
-        formatter.usesGroupingSeparator = true
-        formatter.maximumFractionDigits = 0
-        let formatted = formatter.string(from: NSNumber(value: count)) ?? String(count)
+        let formatted = SchemeALineDeltaFormatter.format(count)
         return "\(prefix)\(formatted)"
     }
 

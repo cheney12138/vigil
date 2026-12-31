@@ -12,6 +12,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { FsLocalHookRegistry } from '../src/adapters/local-hooks/fs-local-hook-registry.js';
+import {
+  buildLocalHooksSnapshot,
+  classifyLocalHookConflicts,
+  type LocalHookItem,
+} from '../src/domain/local-hooks.js';
 
 const tempDirs: string[] = [];
 
@@ -200,13 +205,14 @@ describe('FsLocalHookRegistry', () => {
     expect(billion!.riskLevel).toBe('warn');
     expect(billion!.conflicts.some((c) => c.code === 'compact_overlap')).toBe(true);
 
-    // Check Antigravity context-compact-reminder conflicts (Stop -> high + compact_overlap)
+    // Check Antigravity context-compact-reminder conflicts (non-explicit Stop -> warn + compact_overlap)
     const compactReminder = snapshot.items.find((i) => i.name === 'context-compact-reminder');
     expect(compactReminder).toBeDefined();
-    expect(compactReminder!.riskLevel).toBe('high');
+    expect(compactReminder!.riskLevel).toBe('warn');
     expect(compactReminder!.conflicts.map((c) => c.code)).toEqual(
       expect.arrayContaining(['blocking_stop', 'compact_overlap']),
     );
+    expect(compactReminder!.conflicts.find((c) => c.code === 'blocking_stop')?.label).toBe('挂载结束钩子');
 
     // Check Claude gitnexus-hook.cjs aggregation across 4 events into 1 item
     const gitnexus = snapshot.items.find(
@@ -217,10 +223,15 @@ describe('FsLocalHookRegistry', () => {
     expect(gitnexus!.events).toEqual(['PreToolUse', 'PostToolUse', 'Stop', 'SessionStart']);
     expect(gitnexus!.matchers).toEqual(['Bash|Edit', 'Edit']);
     expect(gitnexus!.displayConfigPath).toBe('~/.claude/settings.json');
-    expect(gitnexus!.riskLevel).toBe('high');
+    expect(gitnexus!.riskLevel).toBe('warn');
     expect(gitnexus!.conflicts.map((c) => c.code)).toEqual(
       expect.arrayContaining(['blocking_stop', 'pre_tool_overlap']),
     );
+    expect(gitnexus!.conflicts.find((c) => c.code === 'blocking_stop')?.level).toBe('warn');
+    expect(gitnexus!.conflicts.find((c) => c.code === 'pre_tool_overlap')).toMatchObject({
+      level: 'info',
+      label: '上下文增强',
+    });
 
     // Check Claude Vigil aggregation
     const claudeVigil = snapshot.items.find(
@@ -488,5 +499,161 @@ describe('FsLocalHookRegistry', () => {
     expect(
       existsSync(join(home, '.vigil', 'muted-pi-extensions', `${piDirItem.id}-team-kit`)),
     ).toBe(false);
+  });
+});
+
+describe('classifyLocalHookConflicts', () => {
+  function toItem(
+    id: string,
+    input: Parameters<typeof classifyLocalHookConflicts>[0],
+  ): LocalHookItem {
+    const { riskLevel, conflicts } = classifyLocalHookConflicts(input);
+    return {
+      id,
+      name: input.name,
+      agentType: 'claude-code',
+      originKind: input.pluginName ? 'plugin' : 'user_config',
+      ...(input.pluginName ? { pluginName: input.pluginName } : {}),
+      status: input.status,
+      isVigil: input.isVigil,
+      events: input.events,
+      matchers: [],
+      commandPreview: input.commandPreview,
+      ...(input.scriptPath ? { scriptPath: input.scriptPath } : {}),
+      configPath: '/tmp/settings.json',
+      displayConfigPath: '~/.claude/settings.json',
+      entryCount: input.events.length,
+      riskLevel,
+      conflicts,
+      canMute: !input.isVigil,
+      canUninstall: !input.isVigil,
+    };
+  }
+
+  it('classifies known read-only telemetry hooks on Stop as info without inflating conflict/blocking counts', () => {
+    const claudePilot = toItem('claude-pilot', {
+      isVigil: false,
+      status: 'active',
+      name: 'claude-code-loongsuite-pilot-hook.sh',
+      commandPreview: 'bash ~/.claude/hooks/claude-code-loongsuite-pilot-hook.sh',
+      events: ['Stop'],
+    });
+    expect(claudePilot.riskLevel).toBe('info');
+    expect(claudePilot.conflicts).toEqual([
+      expect.objectContaining({ code: 'dual_telemetry', level: 'info', label: '第三方监听' }),
+    ]);
+
+    const codexPilot = toItem('codex-pilot', {
+      isVigil: false,
+      status: 'active',
+      name: 'codex-loongsuite-pilot-hook.sh',
+      commandPreview: 'bash ~/.codex/hooks/codex-loongsuite-pilot-hook.sh',
+      events: ['Stop'],
+    });
+    expect(codexPilot.riskLevel).toBe('info');
+    expect(codexPilot.conflicts).toEqual([
+      expect.objectContaining({ code: 'dual_telemetry', level: 'info', label: '第三方监听' }),
+    ]);
+
+    const snapshot = buildLocalHooksSnapshot([claudePilot, codexPilot], 1000);
+    expect(snapshot.summary.conflictCount).toBe(0);
+    expect(snapshot.summary.blockingStopCount).toBe(0);
+  });
+
+  it('classifies memory plugin hooks (thedotmack / claude-mem) on Stop as info memory/listener plugin', () => {
+    const memoryHook = toItem('claude-mem', {
+      isVigil: false,
+      status: 'active',
+      name: 'worker-hook',
+      pluginName: 'thedotmack',
+      commandPreview: 'node ~/.claude/plugins/thedotmack/claude-mem.js',
+      events: ['SessionStart', 'Stop', 'PostToolUse'],
+    });
+    expect(memoryHook.riskLevel).toBe('info');
+    expect(memoryHook.conflicts).toEqual([
+      expect.objectContaining({
+        code: 'dual_telemetry',
+        level: 'info',
+        label: '记忆 / 监听插件',
+      }),
+    ]);
+
+    const snapshot = buildLocalHooksSnapshot([memoryHook], 1000);
+    expect(snapshot.summary.conflictCount).toBe(0);
+    expect(snapshot.summary.blockingStopCount).toBe(0);
+  });
+
+  it('classifies gitnexus PreToolUse/PostToolUse hook as info context enrichment', () => {
+    const gitnexus = toItem('gitnexus', {
+      isVigil: false,
+      status: 'active',
+      name: 'gitnexus-hook.cjs',
+      commandPreview: 'node ~/.claude/hooks/gitnexus-hook.cjs',
+      events: ['PreToolUse', 'PostToolUse'],
+    });
+    expect(gitnexus.riskLevel).toBe('info');
+    expect(gitnexus.conflicts).toEqual([
+      expect.objectContaining({
+        code: 'pre_tool_overlap',
+        level: 'info',
+        label: '上下文增强',
+      }),
+    ]);
+
+    const snapshot = buildLocalHooksSnapshot([gitnexus], 1000);
+    expect(snapshot.summary.conflictCount).toBe(0);
+    expect(snapshot.summary.blockingStopCount).toBe(0);
+  });
+
+  it('still warns on compact overlap, escalates explicit Stop blockers to high, and warns on unknown Stop hooks', () => {
+    const billion = toItem('billion', {
+      isVigil: false,
+      status: 'active',
+      name: 'billion-context',
+      commandPreview: 'node /opt/billion-context/hook.js',
+      events: ['PreInvocation', 'Stop'],
+    });
+    expect(billion.riskLevel).toBe('warn');
+    expect(billion.conflicts.some((c) => c.code === 'compact_overlap' && c.level === 'warn')).toBe(
+      true,
+    );
+
+    const ralph = toItem('ralph', {
+      isVigil: false,
+      status: 'active',
+      name: 'ralph-stop-blocker.sh',
+      commandPreview: 'bash ~/.claude/hooks/ralph-stop-blocker.sh',
+      events: ['Stop'],
+    });
+    expect(ralph.riskLevel).toBe('high');
+    expect(ralph.conflicts).toEqual([
+      expect.objectContaining({
+        code: 'blocking_stop',
+        level: 'high',
+        label: '可能阻断结束',
+        reason: expect.stringContaining('continue: false'),
+      }),
+    ]);
+
+    const customStop = toItem('custom-stop', {
+      isVigil: false,
+      status: 'active',
+      name: 'my-stop.sh',
+      commandPreview: 'bash ~/.claude/hooks/my-stop.sh',
+      events: ['Stop'],
+    });
+    expect(customStop.riskLevel).toBe('warn');
+    expect(customStop.conflicts).toEqual([
+      expect.objectContaining({
+        code: 'blocking_stop',
+        level: 'warn',
+        label: '挂载结束钩子',
+        reason: expect.stringContaining('block 或 continue: false'),
+      }),
+    ]);
+
+    const snapshot = buildLocalHooksSnapshot([billion, ralph, customStop], 1000);
+    expect(snapshot.summary.conflictCount).toBe(3);
+    expect(snapshot.summary.blockingStopCount).toBe(3);
   });
 });

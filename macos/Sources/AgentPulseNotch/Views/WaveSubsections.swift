@@ -1049,7 +1049,7 @@ struct WaveCodeChangesSection: View {
         if normalized.hasPrefix(".agent_context/") || normalized.contains("/.agent_context/") {
             return true
         }
-        let ephemeralNames = ["reply.md", "delivery.md", "issue_context.md"]
+        let ephemeralNames = ["reply.md", "delivery.md", "issue_context.md", "save.json"]
         for name in ephemeralNames {
             if normalized == "workdir/\(name)"
                 || normalized == "workspace/\(name)"
@@ -4333,6 +4333,10 @@ struct WaveConclusionSection: View {
                 baseColor: isSchemeAQuotedReply ? Color(agentPulseHex: 0xC8CDD6) : PulsePalette.secondaryText,
                 monoFont: .system(size: isSchemeAQuotedReply ? 12 : 11, weight: .medium, design: .monospaced),
                 tokenColor: PulsePalette.sky,
+                nsBaseFont: isSchemeAQuotedReply
+                    ? NSFont.systemFont(ofSize: 12, weight: .regular)
+                    : NSFont.systemFont(ofSize: 10, weight: .medium),
+                nsMonoFont: NSFont.monospacedSystemFont(ofSize: isSchemeAQuotedReply ? 12 : 11, weight: .medium),
                 lineLimit: isSchemeAQuotedReply ? 3 : 2,
                 lineSpacing: 3.0,
                 includeQuotes: isSchemeAQuotedReply,
@@ -4341,13 +4345,13 @@ struct WaveConclusionSection: View {
         } else if isSchemeAQuotedReply {
             let endsWithEllipsis = text.hasSuffix("…") || text.hasSuffix("...")
             let openQuote = Text("“")
-                .font(.system(size: 12.5, weight: .regular, design: .serif))
+                .font(.system(size: 12, weight: .regular, design: .serif))
                 .foregroundColor(Color.white.opacity(0.36))
             let bodyText = Text(text)
                 .font(NotchTypography.subagentDetail)
                 .foregroundColor(Color(agentPulseHex: 0xC8CDD6))
             let closeQuote = Text(endsWithEllipsis ? "" : "”")
-                .font(.system(size: 12.5, weight: .regular, design: .serif))
+                .font(.system(size: 12, weight: .regular, design: .serif))
                 .foregroundColor(Color.white.opacity(0.36))
             (openQuote + bodyText + closeQuote)
                 .lineSpacing(3.0)

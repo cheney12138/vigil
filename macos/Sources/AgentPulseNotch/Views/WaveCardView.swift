@@ -75,6 +75,8 @@ struct WaveCard: View {
     var externalTaskBannerTitle: String? = nil
     /// 顶部已挂出外部任务无框子单切换条（标题归入卡片头部，同时隐藏本地 IDE 跳转按钮）。
     var hasExternalTaskRequirementRail: Bool = false
+    /// 由 `ExpandedDrawerView` 按稳定槽位托管的 Scheme A 检查面板绑定；未传入时退回卡片本地 `@State`。
+    var externalActiveSchemeAPanel: Binding<SchemeAInspectorPanel?>? = nil
 
     /// 已结束卡片执行步骤默认收起，需用户手动点击展开。
     @State private var timelineExpanded = false
@@ -795,6 +797,21 @@ struct WaveCard: View {
         subtasksExpandedOverride ?? false
     }
 
+    private var currentSchemeAPanel: SchemeAInspectorPanel? {
+        if let externalActiveSchemeAPanel {
+            return externalActiveSchemeAPanel.wrappedValue
+        }
+        return activeSchemeAPanel
+    }
+
+    private func setCurrentSchemeAPanel(_ next: SchemeAInspectorPanel?) {
+        if let externalActiveSchemeAPanel {
+            externalActiveSchemeAPanel.wrappedValue = next
+        } else {
+            activeSchemeAPanel = next
+        }
+    }
+
     /// 刘海收起、滑动重开或切换卡片/项目时，重置所有手动展开过的折叠区，恢复「仅展开当前执行步骤」默认态。
     private func resetTransientDisclosureStates() {
         timelineExpanded = false
@@ -804,10 +821,18 @@ struct WaveCard: View {
         planStepsExpandedOverride = nil
         isProgressExpanded = false
         selectedDiffPath = nil
-        activeSchemeAPanel = nil
+        setCurrentSchemeAPanel(nil)
         expandedHygieneEvidenceKey = nil
         isShowingTopologyDrilldown = false
         topologyFocusNodeId = nil
+    }
+
+    /// 仅当灵动岛已收起（展开态与视觉展开态均为 `false`）时，才在 `wave.id` 切换时重置折叠披露状态。
+    nonisolated static func shouldResetDisclosuresOnWaveChange(
+        isExpanded: Bool,
+        visualExpanded: Bool
+    ) -> Bool {
+        !isExpanded && !visualExpanded
     }
 
     // MARK: - Body
@@ -1041,7 +1066,19 @@ struct WaveCard: View {
     private func applyDisclosureLifecycleModifiers<Content: View>(_ content: Content) -> some View {
         content
             .onChange(of: wave.id) { oldWaveId, _ in
-                resetTransientDisclosureStates()
+                if Self.shouldResetDisclosuresOnWaveChange(
+                    isExpanded: store.isExpanded,
+                    visualExpanded: store.visualExpanded
+                ) {
+                    resetTransientDisclosureStates()
+                } else {
+                    // 灵动岛仍处于展开聚焦态时，仅清理严格绑定旧 waveId 的瞬态项，
+                    // 保留用户已点开的 改动 / 执行步骤 / 清单 面板与展开状态。
+                    selectedDiffPath = nil
+                    expandedHygieneEvidenceKey = nil
+                    isShowingTopologyDrilldown = false
+                    topologyFocusNodeId = nil
+                }
                 worktreeConfirmMode = nil
                 isSteeringMenuExpanded = false
                 isEditingSoftSteering = false
@@ -1176,7 +1213,26 @@ struct WaveCard: View {
                 }
             },
             onCopyRemediation: { prompt in
-                store.copyToClipboard(prompt, toast: "节点纠偏指令已复制 ✓")
+                store.copyToClipboard(prompt, toast: "定向修复指令已复制 ✓")
+            },
+            onOpenNodeDiff: { path in
+                let workspaceCwd = (owningWorkspace?.cwd ?? store.selectedWorkspace?.cwd ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let waveCommands = Self.extractCommandTexts(from: wave)
+                let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
+                    for: wave,
+                    workspaceCwd: workspaceCwd,
+                    commands: waveCommands
+                )
+                openWaveDiffWindow(
+                    initialSelectedPath: path,
+                    changes: wave.codeChanges ?? [],
+                    workspaceCwd: workspaceCwd,
+                    extraRepoRoots: waveReferencedRepoRoots
+                )
+            },
+            onJumpToHost: {
+                store.activateWavePanel(wave, workspace: store.selectedWorkspace ?? owningWorkspace)
             },
             traceDetailLookup: { traceId in
                 store.immuneTraceDetails[traceId]
@@ -1206,6 +1262,44 @@ struct WaveCard: View {
         )
     }
 
+    private struct WaveDiffInspectionContext {
+        let canOpenDiff: Bool
+    }
+
+    private func computeWaveDiffInspectionContext(
+        workspaceCwd: String,
+        changes: [FileChangeSummary]
+    ) -> WaveDiffInspectionContext {
+        let trimmedCwd = workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCwd.isEmpty else {
+            return WaveDiffInspectionContext(canOpenDiff: false)
+        }
+        let nonTempChanges = changes.filter { !WaveCodeChangesSection.isTemporaryPath($0.path) }
+        if nonTempChanges.contains(where: { FileDiffReader.isInspectableLocalChangePath($0.path, workspaceCwd: trimmedCwd) }) {
+            return WaveDiffInspectionContext(canOpenDiff: true)
+        }
+        let waveCommands = Self.extractCommandTexts(from: wave)
+        let mutatingRepos = FileDiffReader.extractReferencedLocalRepoDirs(
+            from: waveCommands,
+            baseCwd: trimmedCwd,
+            mutatingOnly: true
+        )
+        let diffButtonExtraRepoRoots = Self.mergeUniqueCanonicalRepoRoots(
+            base: wave.referencedRepoRoots ?? [],
+            extra: mutatingRepos
+        )
+        let canOpen = Self.canToggleWaveDiff(
+            workspaceCwd: trimmedCwd,
+            changes: changes,
+            targetRepo: wave.externalTask?.targetRepo,
+            receipt: activeDeliveryReceipt,
+            extraRepoRoots: diffButtonExtraRepoRoots,
+            commands: waveCommands,
+            precomputedMutatingRepos: mutatingRepos
+        )
+        return WaveDiffInspectionContext(canOpenDiff: canOpen)
+    }
+
     @ViewBuilder
     private func mainCardContent(
         changes: [FileChangeSummary],
@@ -1231,13 +1325,19 @@ struct WaveCard: View {
             guidanceFallback: guidanceFallback,
             repeatedFailureText: repeatedFailureText
         ) != nil
+        let needsDiffInspection = (hasEvidenceSection && isFocusCard)
+            || (hasSettledDeliveryReceipt && (embedsReceiptInHeader || (!hasUnifiedAlert && !hasStopFault && !hasFallbackAlert)))
+        let diffInspection = needsDiffInspection
+            ? computeWaveDiffInspectionContext(workspaceCwd: sectionWorkspaceCwd, changes: changes)
+            : nil
 
         // Zone 1: 干净头部（移除脆弱 ··· 盲盒，仅保留标题、元信息与右上单一外跳 ↗）
         headerZone(
             headlineText: headerHeadlineText,
             triggerLine: nil,
             embedsReceiptInHeader: embedsReceiptInHeader,
-            settledSummaryInHeader: settledSummaryInHeader
+            settledSummaryInHeader: settledSummaryInHeader,
+            precomputedDiffInspection: diffInspection
         )
 
         if allowsOnboardingBubble,
@@ -1280,7 +1380,10 @@ struct WaveCard: View {
         } else if hasFallbackAlert {
             fallbackFinishedAlertStrip
         } else if !embedsReceiptInHeader {
-            deliveryReceiptStrip(embeddedInHeader: false)
+            deliveryReceiptStrip(
+                embeddedInHeader: false,
+                precomputedDiffInspection: diffInspection
+            )
         }
 
         testTamperingWarningStrip
@@ -1340,7 +1443,8 @@ struct WaveCard: View {
                         planSteps: planSteps,
                         effectiveWaveRunning: effectiveWaveRunning,
                         hasSubtasks: hasSubtasks,
-                        sectionWorkspaceCwd: sectionWorkspaceCwd
+                        sectionWorkspaceCwd: sectionWorkspaceCwd,
+                        precomputedDiffInspection: diffInspection
                     )
                 } else {
                     mainCardEvidenceSection(
@@ -1414,7 +1518,8 @@ struct WaveCard: View {
         planSteps: [PlanStepItem],
         effectiveWaveRunning: Bool,
         hasSubtasks: Bool,
-        sectionWorkspaceCwd: String
+        sectionWorkspaceCwd: String,
+        precomputedDiffInspection: WaveDiffInspectionContext? = nil
     ) -> some View {
         let canRollbackFiles = Self.canRollbackCheckpointFiles(
             checkpoint: wave.checkpoint,
@@ -1432,20 +1537,10 @@ struct WaveCard: View {
             isDrawerVisible: settledOrAnimatingVisible
         )
         let filesSummary = buildSchemeAFilesSummary(changes: changes)
-        let waveCommands = Self.extractCommandTexts(from: wave)
-        let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
-            for: wave,
+        let canOpenFullDiff = (precomputedDiffInspection ?? computeWaveDiffInspectionContext(
             workspaceCwd: sectionWorkspaceCwd,
-            commands: waveCommands
-        )
-        let canOpenFullDiff = Self.canToggleWaveDiff(
-            workspaceCwd: sectionWorkspaceCwd,
-            changes: changes,
-            targetRepo: wave.externalTask?.targetRepo,
-            receipt: activeDeliveryReceipt,
-            extraRepoRoots: waveReferencedRepoRoots,
-            commands: waveCommands
-        )
+            changes: changes
+        )).canOpenDiff
         let fullDiffTargetPath = Self.preferredDiffTargetPath(
             codeChanges: changes,
             silentRisk: wave.silentRisk
@@ -1453,14 +1548,14 @@ struct WaveCard: View {
 
         let defaultPlanOpen = false
         let resolvedActivePanel: SchemeAInspectorPanel? = {
-            if let activeSchemeAPanel {
-                return activeSchemeAPanel
+            if let currentPanel = currentSchemeAPanel {
+                return currentPanel
             }
             return defaultPlanOpen ? .plan : nil
         }()
         let activePanelBinding = Binding<SchemeAInspectorPanel?>(
             get: { resolvedActivePanel },
-            set: { activeSchemeAPanel = $0 }
+            set: { setCurrentSchemeAPanel($0) }
         )
 
         VStack(alignment: .leading, spacing: 8) {
@@ -1473,6 +1568,12 @@ struct WaveCard: View {
                     toggleSchemeAPanel(panel, current: resolvedActivePanel)
                 },
                 onOpenFullWaveDiff: canOpenFullDiff ? {
+                    let waveCommands = Self.extractCommandTexts(from: wave)
+                    let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
+                        for: wave,
+                        workspaceCwd: sectionWorkspaceCwd,
+                        commands: waveCommands
+                    )
                     openWaveDiffWindow(
                         initialSelectedPath: fullDiffTargetPath,
                         changes: changes,
@@ -1533,20 +1634,9 @@ struct WaveCard: View {
     private func toggleSchemeAPanel(_ panel: SchemeAInspectorPanel, current: SchemeAInspectorPanel?) {
         let applyChange = {
             if current == panel {
-                activeSchemeAPanel = nil
-                switch panel {
-                case .plan:
-                    planStepsExpandedOverride = false
-                case .steps:
-                    timelineExpanded = false
-                case .files:
-                    codeChangesOverride = false
-                }
+                setCurrentSchemeAPanel(nil)
             } else {
-                activeSchemeAPanel = panel
-                planStepsExpandedOverride = (panel == .plan)
-                timelineExpanded = (panel == .steps)
-                codeChangesOverride = (panel == .files)
+                setCurrentSchemeAPanel(panel)
             }
         }
         if reduceMotion {
@@ -2168,7 +2258,10 @@ struct WaveCard: View {
     }
 
     @ViewBuilder
-    private func deliveryReceiptStrip(embeddedInHeader: Bool) -> some View {
+    private func deliveryReceiptStrip(
+        embeddedInHeader: Bool,
+        precomputedDiffInspection: WaveDiffInspectionContext? = nil
+    ) -> some View {
         if hasSettledDeliveryReceipt {
             let changes = sourceChanges
 
@@ -2266,20 +2359,10 @@ struct WaveCard: View {
                 codeChanges: wave.codeChanges,
                 silentRisk: wave.silentRisk
             )
-            let waveCommands = Self.extractCommandTexts(from: wave)
-            let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
-                for: wave,
+            let canToggleDiff = (precomputedDiffInspection ?? computeWaveDiffInspectionContext(
                 workspaceCwd: workspaceCwd,
-                commands: waveCommands
-            )
-            let canToggleDiff = Self.canToggleWaveDiff(
-                workspaceCwd: workspaceCwd,
-                changes: changes,
-                targetRepo: wave.externalTask?.targetRepo,
-                receipt: activeDeliveryReceipt,
-                extraRepoRoots: waveReferencedRepoRoots,
-                commands: waveCommands
-            )
+                changes: changes
+            )).canOpenDiff
             let shouldSuppressEmptyExternalStrip = !embeddedInHeader
                 && activeDeliveryReceipt == nil
                 && !hasVisibleCheckpointAction
@@ -2297,6 +2380,12 @@ struct WaveCard: View {
                 isConfigOnly: isConfigOnly,
                 isDiffActive: false,
                 onToggleDiff: canToggleDiff ? {
+                    let waveCommands = Self.extractCommandTexts(from: wave)
+                    let waveReferencedRepoRoots = Self.resolveExtraRepoRoots(
+                        for: wave,
+                        workspaceCwd: workspaceCwd,
+                        commands: waveCommands
+                    )
                     openWaveDiffWindow(
                         initialSelectedPath: diffTargetPath,
                         changes: changes,
@@ -2451,15 +2540,33 @@ struct WaveCard: View {
         workspaceCwd: String,
         commands: [String]? = nil
     ) -> [String] {
-        let resolvedCommands = commands ?? extractCommandTexts(from: wave)
-        let fromCommands = FileDiffReader.extractReferencedLocalRepoDirs(
-            from: resolvedCommands,
-            baseCwd: workspaceCwd
+        mergeExtraRepoRoots(
+            for: wave,
+            workspaceCwd: workspaceCwd,
+            commands: commands,
+            mutatingOnly: false
         )
+    }
+
+    /// 供 `[看 Diff]` 入口显隐判断使用：仅从命令中提取带真实写入信号的外部 Git 仓库路径，避免纯只读跨仓查询误显空 Diff 按钮。
+    static func resolveExtraRepoRootsForDiffButton(
+        for wave: WorkWave,
+        workspaceCwd: String,
+        commands: [String]? = nil
+    ) -> [String] {
+        mergeExtraRepoRoots(
+            for: wave,
+            workspaceCwd: workspaceCwd,
+            commands: commands,
+            mutatingOnly: true
+        )
+    }
+
+    private static func mergeUniqueCanonicalRepoRoots(base: [String], extra: [String]) -> [String] {
         var merged: [String] = []
         var seen: Set<String> = []
 
-        for raw in (wave.referencedRepoRoots ?? []) + fromCommands {
+        for raw in base + extra {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             let canon = FileDiffReader.canonicalizePath(trimmed)
@@ -2469,6 +2576,24 @@ struct WaveCard: View {
             }
         }
         return merged
+    }
+
+    private static func mergeExtraRepoRoots(
+        for wave: WorkWave,
+        workspaceCwd: String,
+        commands: [String]?,
+        mutatingOnly: Bool
+    ) -> [String] {
+        let resolvedCommands = commands ?? extractCommandTexts(from: wave)
+        let fromCommands = FileDiffReader.extractReferencedLocalRepoDirs(
+            from: resolvedCommands,
+            baseCwd: workspaceCwd,
+            mutatingOnly: mutatingOnly
+        )
+        return mergeUniqueCanonicalRepoRoots(
+            base: wave.referencedRepoRoots ?? [],
+            extra: fromCommands
+        )
     }
 
     static func extractCommandTexts(from wave: WorkWave) -> [String] {
@@ -2515,24 +2640,58 @@ struct WaveCard: View {
         targetRepo: String? = nil,
         receipt: DeliveryReceipt? = nil,
         extraRepoRoots: [String] = [],
-        commands: [String] = []
+        commands: [String] = [],
+        precomputedMutatingRepos: [String]? = nil,
+        precomputedMentionedRepos: [String]? = nil
     ) -> Bool {
         let trimmedCwd = workspaceCwd.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedCwd.isEmpty else { return false }
         let nonTempChanges = changes.filter { !WaveCodeChangesSection.isTemporaryPath($0.path) }
-        if !nonTempChanges.isEmpty {
-            return FileDiffReader.hasInspectableWaveDiff(
-                workspaceCwd: trimmedCwd,
-                changes: nonTempChanges,
-                targetRepo: targetRepo,
-                extraRepoRoots: extraRepoRoots
-            )
+        if nonTempChanges.contains(where: { FileDiffReader.isInspectableLocalChangePath($0.path, workspaceCwd: trimmedCwd) }) {
+            return true
         }
         guard !extraRepoRoots.isEmpty else { return false }
-        let hasMutationSignal = (receipt?.mutatedSourceFiles ?? 0) > 0
-            || (receipt?.mutatedNonCodeFiles ?? 0) > 0
-            || commandsSuggestFileMutation(commands)
-        guard hasMutationSignal else { return false }
+
+        let hasExternalWriteSignal: Bool = {
+            if (receipt?.mutatedSourceFiles ?? 0) > 0 {
+                return true
+            }
+            if !commands.isEmpty {
+                let mutatingRepos = precomputedMutatingRepos ?? FileDiffReader.extractReferencedLocalRepoDirs(
+                    from: commands,
+                    baseCwd: trimmedCwd,
+                    mutatingOnly: true
+                )
+                if !mutatingRepos.isEmpty {
+                    let normalizedExtraRoots = Set(extraRepoRoots.compactMap { raw -> String? in
+                        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return nil }
+                        let canon = FileDiffReader.canonicalizePath(trimmed)
+                        let path = canon.isEmpty ? trimmed : canon
+                        return FileDiffReader.nearestGitAncestorDir(for: path) ?? path
+                    })
+                    if mutatingRepos.contains(where: { repo in
+                        let canon = FileDiffReader.canonicalizePath(repo)
+                        let path = canon.isEmpty ? repo : canon
+                        return normalizedExtraRoots.contains(FileDiffReader.nearestGitAncestorDir(for: path) ?? path)
+                    }) {
+                        return true
+                    }
+                }
+                let mentionedRepos = precomputedMentionedRepos ?? FileDiffReader.extractReferencedLocalRepoDirs(
+                    from: commands,
+                    baseCwd: trimmedCwd,
+                    mutatingOnly: false
+                )
+                if mentionedRepos.isEmpty && commandsSuggestFileMutation(commands) {
+                    return true
+                }
+                return false
+            }
+            return changes.isEmpty && (receipt?.mutatedNonCodeFiles ?? 0) > 0
+        }()
+        guard hasExternalWriteSignal else { return false }
+
         return FileDiffReader.hasInspectableWaveDiff(
             workspaceCwd: trimmedCwd,
             changes: [],
@@ -2765,8 +2924,123 @@ struct WaveCard: View {
         return "建议开新会话"
     }
 
+    struct SettledCacheWarmthCalloutModel: Equatable, Sendable {
+        enum DotTone: Equatable, Sendable {
+            case sky
+            case muted
+        }
+
+        let sessionId: String
+        let label: String
+        let trailingMutedTag: String?
+        let actionTitle: String?
+        let dotTone: DotTone
+    }
+
+    static func formatCacheWarmthRemaining(_ remainingMs: Int?) -> String {
+        guard let remainingMs, remainingMs > 0 else {
+            return "即将"
+        }
+        let totalSeconds = max(1, Int(ceil(Double(remainingMs) / 1000.0)))
+        if totalSeconds >= 60 {
+            let minutes = totalSeconds / 60
+            let seconds = totalSeconds % 60
+            if seconds == 0 {
+                return "\(minutes)分"
+            }
+            return "\(minutes)分\(seconds)秒"
+        }
+        return "\(totalSeconds)秒"
+    }
+
+    static func settledCacheWarmthCalloutModel(
+        wave: WorkWave,
+        isFocusCard: Bool,
+        coldCacheAlertEnabled: Bool,
+        cacheKeepaliveEnabled: Bool,
+        isSnoozed: Bool,
+        isLocallyPaused: Bool = false
+    ) -> SettledCacheWarmthCalloutModel? {
+        guard !wave.isRunning,
+              !wave.isHeadlessOrchestrated,
+              isFocusCard,
+              !isSnoozed,
+              !shouldShowSettledHygieneCallout(
+                  wave: wave,
+                  isFocusCard: isFocusCard,
+                  coldCacheAlertEnabled: coldCacheAlertEnabled,
+                  isSnoozed: isSnoozed
+              ),
+              let hygiene = wave.sessionHygiene,
+              let warmth = hygiene.cacheWarmth else {
+            return nil
+        }
+
+        let isCooling = warmth.state == .cooling
+        let isWithinArmedWindow = (warmth.keepaliveStatus == .pinging || warmth.keepaliveStatus == .armed)
+            && (warmth.remainingMs.map { $0 <= 90_000 } ?? false)
+        guard isCooling || isWithinArmedWindow else { return nil }
+        guard coldCacheAlertEnabled || cacheKeepaliveEnabled else { return nil }
+
+        let formattedRemaining = formatCacheWarmthRemaining(warmth.remainingMs)
+
+        if (warmth.keepaliveStatus == .pausedGuard && warmth.guardReason == "session_paused")
+            || (isLocallyPaused && (warmth.keepaliveStatus == .armed || warmth.keepaliveStatus == .pinging)) {
+            return SettledCacheWarmthCalloutModel(
+                sessionId: hygiene.sessionId,
+                label: "已暂停保活 · \(formattedRemaining) 后变冷",
+                trailingMutedTag: nil,
+                actionTitle: "恢复",
+                dotTone: .muted
+            )
+        }
+
+        if warmth.keepaliveStatus == .armed || warmth.keepaliveStatus == .pinging {
+            let label = warmth.keepalivePingCount == 0
+                ? "准备续温 · \(formattedRemaining)"
+                : "缓存保活中 · \(warmth.keepalivePingCount)/\(warmth.keepaliveMaxPings) 次"
+            return SettledCacheWarmthCalloutModel(
+                sessionId: hygiene.sessionId,
+                label: label,
+                trailingMutedTag: nil,
+                actionTitle: "暂停",
+                dotTone: .sky
+            )
+        }
+
+        if warmth.keepaliveStatus == .alertOnly || warmth.keepaliveStatus == .off {
+            guard coldCacheAlertEnabled else { return nil }
+            let trailingTag = (warmth.capability == .alertOnly && cacheKeepaliveEnabled)
+                ? (warmth.guardReason == "sidecar_unavailable" ? "Sidecar 未就绪" : "当前客户端仅提醒")
+                : nil
+            return SettledCacheWarmthCalloutModel(
+                sessionId: hygiene.sessionId,
+                label: "缓存约 \(formattedRemaining) 后变冷",
+                trailingMutedTag: trailingTag,
+                actionTitle: nil,
+                dotTone: .muted
+            )
+        }
+
+        return nil
+    }
+
+    private var activeSettledCacheWarmthCalloutModel: SettledCacheWarmthCalloutModel? {
+        guard let hygiene = wave.sessionHygiene else { return nil }
+        let isSnoozed = store.isSessionHygieneSnoozed(for: hygiene)
+        return Self.settledCacheWarmthCalloutModel(
+            wave: wave,
+            isFocusCard: isFocusCard,
+            coldCacheAlertEnabled: store.coldCacheAlertEnabled,
+            cacheKeepaliveEnabled: store.cacheKeepaliveEnabled,
+            isSnoozed: isSnoozed,
+            isLocallyPaused: store.pausedKeepaliveSessionIds.contains(hygiene.sessionId)
+        )
+    }
+
     /// 极简收口建议单行条：仅直出「compact / 开新会话」二选一核心动作与轻量忽略 `×`；
     /// 冗余水位明细、依据表、目录跳转、临时文件清理与误报反馈全部按需收进可展开抽屉。
+    /// 若无更高优先级体检条且命中缓存冷却/保活窗口，则复用同一单槽位展示克制的缓存保活提示。
     @ViewBuilder
     private var sessionHygieneSettledCallout: some View {
         if isShowingSettledHygieneCallout,
@@ -2955,6 +3229,60 @@ struct WaveCard: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .strokeBorder(borderTint, lineWidth: 0.5)
+            )
+        } else if let warmthModel = activeSettledCacheWarmthCalloutModel {
+            HStack(alignment: .center, spacing: 6) {
+                Circle()
+                    .fill(warmthModel.dotTone == .sky ? PulsePalette.sky : PulsePalette.metaText)
+                    .frame(width: 5.5, height: 5.5)
+
+                Text(warmthModel.label)
+                    .font(NotchTypography.rowSecondaryStrong)
+                    .foregroundStyle(warmthModel.dotTone == .sky ? PulsePalette.primaryText : PulsePalette.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                if let trailingMutedTag = warmthModel.trailingMutedTag {
+                    Text(trailingMutedTag)
+                        .font(NotchTypography.microBadge)
+                        .foregroundStyle(PulsePalette.metaText)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+
+                if let actionTitle = warmthModel.actionTitle {
+                    Button {
+                        store.toggleCacheKeepalivePause(sessionId: warmthModel.sessionId)
+                    } label: {
+                        Text(actionTitle)
+                            .font(NotchTypography.rowSecondary)
+                            .foregroundStyle(PulsePalette.secondaryText)
+                            .padding(.horizontal, 6)
+                            .frame(height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.white.opacity(0.08))
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                    .focusEffectDisabled()
+                    .fixedSize()
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(PulsePalette.silkElevatedFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
             )
         }
     }
@@ -3596,9 +3924,10 @@ struct WaveCard: View {
         headlineText: String?,
         triggerLine: String?,
         embedsReceiptInHeader: Bool,
-        settledSummaryInHeader: String?
+        settledSummaryInHeader: String?,
+        precomputedDiffInspection: WaveDiffInspectionContext? = nil
     ) -> some View {
-        let showSettledCallout = isShowingSettledHygieneCallout
+        let showSettledCallout = isShowingSettledHygieneCallout || activeSettledCacheWarmthCalloutModel != nil
         let compactContextLine = Self.resolveCompactExternalTaskContextLine(
             for: wave,
             bannerIdentifier: externalTaskBannerIdentifier,
@@ -3622,10 +3951,14 @@ struct WaveCard: View {
             }
 
             if embedsReceiptInHeader {
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     mascotNarrateButton(metrics: mascotMetrics)
+                        .padding(.top, 1)
 
-                    deliveryReceiptStrip(embeddedInHeader: true)
+                    deliveryReceiptStrip(
+                        embeddedInHeader: true,
+                        precomputedDiffInspection: precomputedDiffInspection
+                    )
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
             } else {
@@ -7345,49 +7678,6 @@ struct WaveCard: View {
         return trimmed
     }
 
-    /// 对 >= 18 字符的超长连续 ASCII 标识符（如 Java 驼峰方法名、文件路径）在驼峰/点号/下划线处插入零宽断点，
-    /// 避免整词甩到下一行造成上一行右侧出现大块空洞；未超宽时 0px 完全不可见。
-    private static func insertingSoftBreaksForLongTokens(_ text: String) -> String {
-        guard text.count >= 18 else { return text }
-        var result = ""
-        result.reserveCapacity(text.count + 16)
-        var token = ""
-
-        func flushToken() {
-            guard !token.isEmpty else { return }
-            if token.count >= 18 {
-                let chars = Array(token)
-                for i in chars.indices {
-                    let ch = chars[i]
-                    if i > 0 {
-                        let prev = chars[i - 1]
-                        let isCamelBoundary = prev.isLowercase && ch.isUppercase
-                        let afterDelimiter = prev == "." || prev == "_" || prev == "/" || prev == "-"
-                        if isCamelBoundary || afterDelimiter {
-                            result.append("\u{200B}")
-                        }
-                    }
-                    result.append(ch)
-                }
-            } else {
-                result.append(token)
-            }
-            token.removeAll(keepingCapacity: true)
-        }
-
-        for ch in text {
-            let isAsciiTokenChar = ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "." || ch == "/" || ch == "-")
-            if isAsciiTokenChar {
-                token.append(ch)
-            } else {
-                flushToken()
-                result.append(ch)
-            }
-        }
-        flushToken()
-        return result
-    }
-
     @ViewBuilder
     private func progressNoteBlock(asHeroIntent: Bool = false) -> some View {
         if wave.isRunning,
@@ -7412,12 +7702,12 @@ struct WaveCard: View {
         VStack(alignment: .leading, spacing: 3) {
             InlineCopyableText(
                 text: noteText,
-                baseFont: asHeroIntent
-                    ? .system(size: 13.5, weight: .regular)
-                    : .system(size: 13, weight: .regular),
+                baseFont: NotchTypography.subagentDetail,
                 baseColor: asHeroIntent ? PulsePalette.primaryText : PulsePalette.secondaryText,
-                monoFont: .system(size: asHeroIntent ? 12.5 : 12, weight: .medium, design: .monospaced),
+                monoFont: .system(size: 12, weight: .medium, design: .monospaced),
                 tokenColor: PulsePalette.sky,
+                nsBaseFont: NSFont.systemFont(ofSize: 12, weight: .regular),
+                nsMonoFont: NSFont.monospacedSystemFont(ofSize: 12, weight: .medium),
                 lineLimit: isProgressExpanded ? nil : 3,
                 lineSpacing: 3.0,
                 includeQuotes: true,

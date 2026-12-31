@@ -1,3 +1,4 @@
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 import type {
   ActionStartedFact,
   AssistantNoteFact,
@@ -255,7 +256,7 @@ export function evaluateStopAttribution(
   let lastNote: AssistantNoteFact | undefined;
   for (let index = input.facts.length - 1; index >= 0; index -= 1) {
     const fact = input.facts[index];
-    if (fact !== undefined && fact.kind === 'assistant_note') {
+    if (fact !== undefined && fact.kind === 'assistant_note' && !isSyntheticKeepaliveFact(fact)) {
       lastNoteIndex = index;
       lastNote = fact;
       break;
@@ -266,7 +267,11 @@ export function evaluateStopAttribution(
   }
 
   for (let index = lastNoteIndex + 1; index < input.facts.length; index += 1) {
-    const kind = input.facts[index]?.kind;
+    const fact = input.facts[index];
+    if (fact === undefined || isSyntheticKeepaliveFact(fact)) {
+      continue;
+    }
+    const kind = fact.kind;
     if (
       kind === 'action_started' ||
       kind === 'action_finished' ||

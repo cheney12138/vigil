@@ -474,6 +474,32 @@ struct ExperienceDistillView: View {
         return trimmed
     }
 
+    internal static func expandedBriefSummary(for candidate: AssetCandidate) -> String? {
+        var parts: [String] = []
+        if candidate.hitCount > 0 {
+            if candidate.distinctSessionCount > 1 {
+                parts.append("命中 \(candidate.hitCount) 次 · 跨 \(candidate.distinctSessionCount) 个会话")
+            } else {
+                parts.append("命中 \(candidate.hitCount) 次")
+            }
+        }
+        let trimmedDetectorId = candidate.detectorId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedDetectorId == "semantic_correction" {
+            parts.append("AI 对话提取")
+        } else {
+            let mappedLabel = trimmedDetectorId.flatMap { rawId -> String? in
+                guard !rawId.isEmpty else { return nil }
+                let mapped = detectorDisplayName(for: rawId).trimmingCharacters(in: .whitespacesAndNewlines)
+                return mapped.isEmpty ? nil : mapped
+            }
+            let fallbackLabel = candidate.detectorLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let label = mappedLabel ?? (fallbackLabel?.isEmpty == false ? fallbackLabel : nil) {
+                parts.append("来源：\(label)")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     static func buildDetectorTogglePatch(
         detectorId: String,
         nextValue: Bool,
@@ -831,53 +857,29 @@ struct ExperienceDistillView: View {
                 promotedSuccessBanner(notice)
             }
 
-            if !isShowingAutoCaptureMode {
-                ProjectRetrospectiveView(
-                    store: store,
-                    autoCaptureCount: allCandidates.count,
-                    onOpenAutoCapture: {
-                        showProjectRetrospective = false
-                    },
-                    onOpenModelSettings: {
-                        if let onOpenModelSettings {
-                            onOpenModelSettings()
-                        } else {
-                            store.requestOpenSettings(tab: .toolsAndRuntime, dataSourcesSubtab: .models)
-                        }
-                    },
-                    onOpenActiveRules: {
-                        if let onOpenActiveRules {
-                            onOpenActiveRules()
-                        } else {
-                            SettingsNavigationModel.requestPendingWorkshopSubtab(.rulesAndCleanup)
-                            store.requestOpenSettings(tab: .savingsAndCleanup)
-                        }
-                    }
-                )
+            if let notice = store.distillMigrationNotice {
+                migrationNoticeBanner(notice)
+            }
+
+            filterAndStatusSection
+
+            if !isLlmEnabled && !dismissedLlmGuideBanner {
+                llmGuideBanner
+            }
+
+            if store.distillIdleBudgetStatus?.manualDefaultMigratedNotice == true {
+                manualDefaultMigratedBanner
+            }
+
+            if showPolicyPanel {
+                distillPolicyPanel
+            }
+
+            if activeListMode == .rejected {
+                rejectedCandidatesDrawer
             } else {
-                if let notice = store.distillMigrationNotice {
-                    migrationNoticeBanner(notice)
-                }
-
-                filterAndStatusSection
-
-                if !isLlmEnabled && !dismissedLlmGuideBanner {
-                    llmGuideBanner
-                }
-
-                if store.distillIdleBudgetStatus?.manualDefaultMigratedNotice == true {
-                    manualDefaultMigratedBanner
-                }
-
-                if showPolicyPanel {
-                    distillPolicyPanel
-                }
-
-                if activeListMode == .rejected {
-                    rejectedCandidatesDrawer
-                } else {
-                    if store.assetCandidates.isEmpty {
-                        emptyWorkshopSection
+                if store.assetCandidates.isEmpty {
+                    emptyWorkshopSection
                     } else if scopedCandidates.isEmpty {
                         emptyScopeSection
                     } else if visibleCandidates.isEmpty {
@@ -886,7 +888,6 @@ struct ExperienceDistillView: View {
                         pendingCandidatesListSection
                     }
                 }
-            }
         }
         .onAppear {
             lastObservedActiveRuleCount = store.activeDistilledRuleCount
@@ -972,34 +973,74 @@ struct ExperienceDistillView: View {
         let retroPending = pendingRetrospectiveCount
 
         return HStack(alignment: .center, spacing: 8) {
-            VigilFilterPill(
-                title: "自动捕捉",
-                count: autoCount,
-                dotColor: autoCount > 0 ? PulsePalette.sky : nil,
-                isSelected: isShowingAutoCaptureMode
-            ) {
-                showProjectRetrospective = false
-            }
-
-            VigilFilterPill(
-                title: "项目深度复盘",
-                count: retroPending > 0 ? retroPending : nil,
-                dotColor: retroPending > 0 ? PulsePalette.emerald : nil,
-                isSelected: !isShowingAutoCaptureMode
-            ) {
-                showProjectRetrospective = true
-            }
-
-            Spacer(minLength: 8)
-
-            Text(isShowingAutoCaptureMode ? "按项目隔离生效，启用前不会修改其他项目" : "按项目回看历史会话，按需提取规则建议")
+            Text("自动捕捉 \(autoCount) 条 · 按项目隔离生效")
                 .font(VigilSettingsTypography.caption)
+                .monospacedDigit()
                 .foregroundStyle(VigilSettingsTheme.metaText)
                 .lineLimit(1)
                 .truncationMode(.tail)
+
+            Spacer(minLength: 8)
+
+            VigilGhostLinkButton(
+                title: retroPending > 0 ? "项目深度复盘 (\(retroPending))" : "项目深度复盘 ›",
+                icon: "text.magnifyingglass",
+                tint: retroPending > 0 ? PulsePalette.emerald : PulsePalette.sky
+            ) {
+                showProjectRetrospective = true
+            }
+            .help("按项目回看历史会话，按需提取规则建议")
         }
         .padding(.top, 4)
         .padding(.bottom, 6)
+        .sheet(isPresented: $showProjectRetrospective) {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("项目深度复盘")
+                        .font(VigilSettingsTypography.cardTitle)
+                        .foregroundStyle(VigilSettingsTheme.cardTitle)
+                    Spacer()
+                    VigilActionButton(title: "完成", tone: .neutral, compact: true) {
+                        showProjectRetrospective = false
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(VigilSettingsTheme.groupBackground)
+
+                VigilSettingsDivider()
+
+                ScrollView {
+                    ProjectRetrospectiveView(
+                        store: store,
+                        autoCaptureCount: allCandidates.count,
+                        onOpenAutoCapture: {
+                            showProjectRetrospective = false
+                        },
+                        onOpenModelSettings: {
+                            showProjectRetrospective = false
+                            if let onOpenModelSettings {
+                                onOpenModelSettings()
+                            } else {
+                                store.requestOpenSettings(tab: .toolsAndRuntime, dataSourcesSubtab: .models)
+                            }
+                        },
+                        onOpenActiveRules: {
+                            showProjectRetrospective = false
+                            if let onOpenActiveRules {
+                                onOpenActiveRules()
+                            } else {
+                                SettingsNavigationModel.requestPendingWorkshopSubtab(.rulesAndCleanup)
+                                store.requestOpenSettings(tab: .savingsAndCleanup)
+                            }
+                        }
+                    )
+                    .padding(16)
+                }
+            }
+            .frame(minWidth: 680, idealWidth: 740, minHeight: 520, idealHeight: 620)
+            .background(VigilSettingsTheme.contentBackground)
+        }
     }
 
     private func promotedSuccessBanner(_ message: String) -> some View {
@@ -1492,7 +1533,7 @@ struct ExperienceDistillView: View {
                         .frame(width: 6, height: 6)
                 } else {
                     Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 10, weight: .medium))
+                        .font(VigilSettingsTypography.captionMedium)
                         .foregroundStyle(VigilSettingsTheme.metaText)
                 }
                 Text(isFiltered ? selectedCapability.title : "全部类型")
@@ -1500,7 +1541,7 @@ struct ExperienceDistillView: View {
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.rowTitleMuted)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
                     .rotationEffect(.degrees(isCapabilityPopoverPresented ? 180 : 0))
                     .animation(expandCollapseAnimation, value: isCapabilityPopoverPresented)
@@ -1509,10 +1550,10 @@ struct ExperienceDistillView: View {
             .padding(.vertical, 4)
             .frame(minHeight: 24)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(isFiltered ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.045))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(
                                 isFiltered ? PulsePalette.sky.opacity(0.30) : VigilSettingsTheme.groupBorder,
                                 lineWidth: 1
@@ -1549,7 +1590,7 @@ struct ExperienceDistillView: View {
                                 .foregroundStyle(VigilSettingsTheme.metaText)
                             if isSelected {
                                 Image(systemName: "checkmark")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
                                     .foregroundStyle(PulsePalette.sky)
                             }
                         }
@@ -1643,7 +1684,7 @@ struct ExperienceDistillView: View {
                                     let singleTab = scopedTabs[1]
                                     HStack(spacing: 5) {
                                         Image(systemName: singleTab.id == "global" ? "globe" : "folder")
-                                            .font(.system(size: 10, weight: .medium))
+                                            .font(VigilSettingsTypography.captionMedium)
                                             .foregroundStyle(VigilSettingsTheme.metaText)
                                         Text("\(singleTab.label) · \(singleTab.count)")
                                             .font(VigilSettingsTypography.captionMedium)
@@ -2538,7 +2579,7 @@ struct ExperienceCandidateRow: View {
             || combined.range(of: #""protectPath"\s*:\s*true"#, options: .regularExpression) != nil {
             return ("路径保护规则", "shield.lefthalf.filled", PulsePalette.coral)
         }
-        if combined.contains("codeRule") || combined.contains("代码红线") || combined.contains("forbidPattern") {
+        if combined.contains("codeRule") || combined.contains("代码规则") || combined.contains("代码红线") || combined.contains("forbidPattern") {
             return ("代码规范拦截", "shield.lefthalf.filled", PulsePalette.coral)
         }
         if combined.contains("deliveryContract") || combined.contains("交付") || combined.contains("requireVerify") {
@@ -2803,15 +2844,38 @@ struct ExperienceCandidateRow: View {
                         overBroadWarningBanner(warning)
                     }
 
-                    targetAndPreviewBlock
-
-                    if review != nil || isReviewInFlight || reviewError != nil {
-                        aiReviewClinicBlock
+                    if let briefSummary = ExperienceDistillView.expandedBriefSummary(for: candidate) {
+                        Text(briefSummary)
+                            .font(VigilSettingsTypography.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    if hasEvidenceDetails {
-                        collapsibleEvidenceBlock
+                    VigilDisclosureRow(
+                        title: "查看详情与试测",
+                        summary: (review != nil ? "含 AI 解读" : (hasEvidenceDetails ? "含回放与依据" : "规则预览与编辑")),
+                        defaultExpanded: false
+                    ) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            targetAndPreviewBlock
+
+                            if review != nil || isReviewInFlight || reviewError != nil {
+                                aiReviewClinicBlock
+                            }
+
+                            if hasEvidenceDetails {
+                                collapsibleEvidenceBlock
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
                     }
+                    .background(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .fill(VigilSettingsTheme.insetSurface)
+                    )
 
                     bottomActionBar
                 }
@@ -3407,7 +3471,7 @@ struct ExperienceCandidateRow: View {
                                                         HStack(spacing: 3) {
                                                             Text(isCoveredExcerptExpanded ? "收起片段" : "展开完整片段")
                                                             Image(systemName: isCoveredExcerptExpanded ? "chevron.up" : "chevron.down")
-                                                                .font(.system(size: 9, weight: .semibold))
+                                                                .font(VigilSettingsTypography.captionStrong)
                                                         }
                                                         .font(VigilSettingsTypography.caption)
                                                         .foregroundStyle(PulsePalette.sky.opacity(0.88))
@@ -4233,7 +4297,7 @@ struct ExperienceCandidateRow: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "xmark.circle")
                                         .font(VigilSettingsTypography.captionStrong)
-                                    Text("试测反例: \(currentL3.blockedExample)")
+                                    Text("应拦截示例: \(currentL3.blockedExample)")
                                         .font(VigilSettingsTypography.code)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
@@ -4259,7 +4323,7 @@ struct ExperienceCandidateRow: View {
                                 HStack(spacing: 5) {
                                     Image(systemName: "checkmark.circle")
                                         .font(VigilSettingsTypography.captionStrong)
-                                    Text("试测正例: \(currentL3.allowedExample)")
+                                    Text("应放行示例: \(currentL3.allowedExample)")
                                         .font(VigilSettingsTypography.code)
                                         .lineLimit(1)
                                         .truncationMode(.tail)

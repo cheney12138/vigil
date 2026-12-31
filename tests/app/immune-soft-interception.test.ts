@@ -384,7 +384,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(isSecretGuardEnabledSync(env.homeDir, env.guardConfigPath)).toBe(true);
   });
 
-  it('shadow_loop_breaker = soft_block enforces Tier 1 (unchanged >= 2 -> deny 3rd + escape hatch 4th) and Tier 2 (same fingerprint >= 3 across edits -> deny 4th)', () => {
+  it('shadow_loop_breaker = soft_block enforces Tier 1 (unchanged >= 3 -> deny 4th + escape hatch 5th) and Tier 2 (same fingerprint >= 4 across edits -> deny 5th)', () => {
     const env = setupIsolatedEnv();
     const store = createImmuneTraceStore({ dbPath: env.dbPath });
     persistGuardConfigFieldsSync(
@@ -397,8 +397,8 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     const errorOutput =
       "src/app.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.";
 
-    // --- Tier 1: no code edits between failures -> denies 3rd retry and allows 4th via escape hatch ---
-    for (let i = 0; i < 2; i += 1) {
+    // --- Tier 1: no code edits between failures -> denies 4th retry and allows 5th via escape hatch ---
+    for (let i = 0; i < 3; i += 1) {
       const pre = runUnifiedPreToolPipeline({
         agent: 'claude-code',
         cwd: env.repoDir,
@@ -435,7 +435,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       });
     }
 
-    const tier1Third = runUnifiedPreToolPipeline({
+    const tier1Fourth = runUnifiedPreToolPipeline({
       agent: 'claude-code',
       cwd: env.repoDir,
       sessionId: 'loop-tier1-1',
@@ -450,14 +450,14 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       dangerousCommandGuardEnabled: false,
       preventRepeatLargeReadEnabled: false,
       preventRunawayCommandEnabled: false,
-      nowMs: baseMs + 12_000,
+      nowMs: baseMs + 17_000,
     });
-    expect(tier1Third.decision).toBe('deny');
-    expect(tier1Third.denySource).toBe('immune_guard');
-    expect(tier1Third.denyRuleId).toBe('shadow_loop_breaker');
-    expect(tier1Third.blockReason).toContain('未修改任何代码');
+    expect(tier1Fourth.decision).toBe('deny');
+    expect(tier1Fourth.denySource).toBe('immune_guard');
+    expect(tier1Fourth.denyRuleId).toBe('shadow_loop_breaker');
+    expect(tier1Fourth.blockReason).toContain('未修改任何代码');
 
-    const tier1FourthEscape = runUnifiedPreToolPipeline({
+    const tier1FifthEscape = runUnifiedPreToolPipeline({
       agent: 'claude-code',
       cwd: env.repoDir,
       sessionId: 'loop-tier1-1',
@@ -472,12 +472,12 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       dangerousCommandGuardEnabled: false,
       preventRepeatLargeReadEnabled: false,
       preventRunawayCommandEnabled: false,
-      nowMs: baseMs + 14_000,
+      nowMs: baseMs + 19_000,
     });
-    expect(tier1FourthEscape.decision).toBe('allow');
+    expect(tier1FifthEscape.decision).toBe('allow');
 
-    // --- Tier 2: intermediate edit_file resets Tier 1; 3 identical fingerprint failures deny 4th retry ---
-    for (let i = 0; i < 3; i += 1) {
+    // --- Tier 2: intermediate edit_file resets Tier 1; 4 identical fingerprint failures deny 5th retry ---
+    for (let i = 0; i < 4; i += 1) {
       const pre = runUnifiedPreToolPipeline({
         agent: 'claude-code',
         cwd: env.repoDir,
@@ -534,8 +534,8 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       });
     }
 
-    // 4th retry -> softBlock deny + active trace persisted
-    const preFourth = runUnifiedPreToolPipeline({
+    // 5th retry -> softBlock deny + active trace persisted
+    const preFifth = runUnifiedPreToolPipeline({
       agent: 'claude-code',
       cwd: env.repoDir,
       sessionId: 'loop-soft-1',
@@ -550,17 +550,17 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       dangerousCommandGuardEnabled: false,
       preventRepeatLargeReadEnabled: false,
       preventRunawayCommandEnabled: false,
-      nowMs: baseMs + 20_000,
+      nowMs: baseMs + 25_000,
     });
 
-    expect(preFourth.decision).toBe('deny');
-    expect(preFourth.denySource).toBe('immune_guard');
-    expect(preFourth.denyRuleId).toBe('shadow_loop_breaker');
-    expect(preFourth.immuneSoftBlock?.action).toBe('deny');
-    expect(preFourth.immuneSoftBlock?.requiresSafetyCheckpoint).toBe(false);
-    expect(preFourth.blockReason).toContain('npm run typecheck');
-    expect(preFourth.blockReason).toContain('error ts2322');
-    expect(preFourth.blockReason).toContain("Type 'string' is not assignable to type 'number'");
+    expect(preFifth.decision).toBe('deny');
+    expect(preFifth.denySource).toBe('immune_guard');
+    expect(preFifth.denyRuleId).toBe('shadow_loop_breaker');
+    expect(preFifth.immuneSoftBlock?.action).toBe('deny');
+    expect(preFifth.immuneSoftBlock?.requiresSafetyCheckpoint).toBe(false);
+    expect(preFifth.blockReason).toContain('npm run typecheck');
+    expect(preFifth.blockReason).toContain('error ts2322');
+    expect(preFifth.blockReason).toContain("Type 'string' is not assignable to type 'number'");
 
     const activeTraces = store.listRecent({
       sessionId: 'loop-soft-1',
@@ -626,6 +626,7 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(noVerifyResult.pendingConfirmations).toHaveLength(1);
     expect(noVerifyResult.pendingConfirmations[0]?.kind).toBe('immune_guard');
 
+    // Retired test_file_deleted no longer triggers shadow_evidence_tamper
     const deleteTestResult = runImmuneShadowPreToolHook({
       agent: 'codex',
       cwd: env.repoDir,
@@ -638,15 +639,14 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       dbPath: env.dbPath,
       nowMs: 1_700_002_005_000,
     });
-    expect(deleteTestResult).toHaveLength(1);
-    expect(deleteTestResult.softBlock?.action).toBe('confirm');
-    expect(deleteTestResult.softBlock?.requiresSafetyCheckpoint).toBe(true);
+    expect(deleteTestResult).toHaveLength(0);
+    expect(deleteTestResult.softBlock).toBeUndefined();
 
     const activeTraces = store.listRecent({
       ruleId: 'shadow_evidence_tamper',
       category: 'immune_active',
     });
-    expect(activeTraces).toHaveLength(2);
+    expect(activeTraces).toHaveLength(1);
     expect(activeTraces.every((t) => t.mode === 'soft_block')).toBe(true);
 
     // Default mode (no explicit shadow_evidence_tamper config) triggers soft_block confirm for referee_or_hook_tamper with safety checkpoint
@@ -1113,11 +1113,11 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       toolInput: {
         edits: [
           {
-            path: 'tests/sample.test.ts',
+            path: '.agentpulse/rules.json',
             hunks: [
               {
-                target: '  expect(1).toBe(1);\n  expect(2).toBe(2);\n  expect(3).toBe(3);',
-                replacement: '  // cleaned',
+                target: '"enabled": true',
+                replacement: '"enabled": false',
               },
             ],
           },
@@ -1137,10 +1137,9 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
     expect(res.decision).toBe('confirm');
     const confirmItem = res.pendingConfirmations.find((item) => item.kind === 'immune_guard');
     expect(confirmItem).toBeDefined();
-    expect(confirmItem?.kind === 'immune_guard' ? confirmItem.command : '').toContain('tests/sample.test.ts');
+    expect(confirmItem?.kind === 'immune_guard' ? confirmItem.command : '').toContain('.agentpulse/rules.json');
     expect(confirmItem?.kind === 'immune_guard' ? confirmItem.command : '').not.toContain('mcp_agy-fast_fast_apply_edits');
     expect(confirmItem?.kind === 'immune_guard' ? confirmItem.matchedCommandSpans : undefined).toBeUndefined();
-    expect(confirmItem?.reason).toContain('3 条测试断言');
     expect(confirmItem?.reason).not.toContain('请在灵动岛确认');
 
     const brief = analyzeApprovalRequest({
@@ -1148,9 +1147,8 @@ describe('immune-soft-interception (Milestone 7 Track 1C)', () => {
       command: confirmItem?.kind === 'immune_guard' ? confirmItem.command : '',
       reason: confirmItem?.reason,
       cwd: env.repoDir,
-      targetPaths: ['tests/sample.test.ts'],
+      targetPaths: ['.agentpulse/rules.json'],
     });
-    expect(brief.headline).toBe('删减测试断言');
-    expect(brief.riskHighlights).toEqual([]);
+    expect(brief.riskHighlights).toEqual(['.agentpulse/rules.json']);
   });
 });

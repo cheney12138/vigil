@@ -459,6 +459,25 @@ final class HygieneArchitectureGuardTests: XCTestCase {
         )
         pillRenderer.scale = 2.0
         XCTAssertNotNil(pillRenderer.cgImage)
+
+        let peekPill = CollapsedPillView(
+            store: store,
+            metrics: metrics,
+            isHovered: false,
+            onTap: {},
+            containerWidth: 360,
+            topEarInset: 8,
+            hideLeadingEyes: true
+        )
+        XCTAssertTrue(peekPill.hideLeadingEyes)
+        let peekPillRenderer = ImageRenderer(
+            content: peekPill
+                .frame(width: 360, height: 34)
+                .background(Color.black)
+                .environment(\.colorScheme, .dark)
+        )
+        peekPillRenderer.scale = 2.0
+        XCTAssertNotNil(peekPillRenderer.cgImage)
     }
 
     @MainActor

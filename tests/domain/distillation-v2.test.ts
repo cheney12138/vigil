@@ -16,11 +16,13 @@ import {
   detectRealEnvTrapAtoms,
   detectSemanticCorrectionAtoms,
   detectWaveRollbackAtoms,
+  isEphemeralGitBranchCommand,
   isForbiddenBroadRegex,
   isNoiseErrorSignature,
   normalizeDistillPolicyConfig,
   qualifyAtom,
   runDistillationPipeline,
+  unwrapVigilFeedbackWrapper,
   verifyWithHonestShadowReplay,
   type LegacyActiveAssetInput,
   type SignalAtom,
@@ -1018,5 +1020,180 @@ describe('distillation v2 — Wave 1 gates, live flow & policy store persistence
     expect(reloaded.getPolicy().enabledDetectors.workflow_skill).toBe(true);
     expect(reloaded.getPolicy().autoL2ScriptsEnabled).toBe(true);
     expect(reloaded.getState().workflowSkillDefaultDisabledMigrated).toBe(true);
+  });
+});
+
+describe('distillation v2 — Vigil feedback wrapper, ephemeral git branch & reason title fixes', () => {
+  it('unwraps Vigil feedback wrappers and rejects wrapped hollow reasons', () => {
+    const fromDiff = unwrapVigilFeedbackWrapper(
+      '用户在改动审阅浮窗退回了本次操作并给出修改意见：「nice. 很不错」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+    );
+    expect(fromDiff).toEqual({
+      raw: '用户在改动审阅浮窗退回了本次操作并给出修改意见：「nice. 很不错」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+      text: 'nice. 很不错',
+      fromDiffReviewWindow: true,
+      fromIslandReturn: false,
+      wasWrapped: true,
+    });
+
+    const fromIsland = unwrapVigilFeedbackWrapper(
+      '用户在灵动岛退回了当前任务并给出修改意见：「test」。请不要中止当前任务，按用户意见修改。',
+    );
+    expect(fromIsland.text).toBe('test');
+    expect(fromIsland.fromDiffReviewWindow).toBe(false);
+    expect(fromIsland.fromIslandReturn).toBe(true);
+    expect(fromIsland.wasWrapped).toBe(true);
+
+    const plain = unwrapVigilFeedbackWrapper('禁止强推 main 分支');
+    expect(plain).toEqual({
+      raw: '禁止强推 main 分支',
+      text: '禁止强推 main 分支',
+      fromDiffReviewWindow: false,
+      fromIslandReturn: false,
+      wasWrapped: false,
+    });
+
+    // 空洞意见被 40 字系统模板包裹时，绝不能虚胖通过意义检验或单次复现门槛
+    const hollowAtom = detectApprovalRejectAtoms([
+      {
+        sessionId: 's-wrap-1',
+        projectKey: 'core',
+        projectName: 'core',
+        command: 'git push origin main',
+        reason:
+          '用户在灵动岛退回了本次操作并给出修改意见：「nice. 很不错」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        timestamp: NOW,
+        triggeredInLiveFlow: true,
+      },
+    ])[0]!;
+    expect(hollowAtom.userReason).toBe('nice. 很不错');
+    expect(hollowAtom.evidence[0]?.quote).toBe('nice. 很不错');
+    expect(hollowAtom.triggeredInLiveFlow).toBe(false);
+
+    const pipeRes = runDistillationPipeline({
+      nowMs: NOW,
+      coreProjectKeys: ['core'],
+      prebuiltAtoms: [hollowAtom],
+    });
+    expect(pipeRes.candidates).toHaveLength(0);
+    expect(pipeRes.rejected[0]?.filteredReasonCode).toBe('insufficient_recurrence');
+
+    // 改动审阅浮窗退回打标 diff_review_feedback_not_command_guard 并在 noise_filter 拦截
+    const diffReviewAtom = detectApprovalRejectAtoms([
+      {
+        sessionId: 's-diff-1',
+        projectKey: 'core',
+        projectName: 'core',
+        command: 'git commit -m "wip"',
+        reason:
+          '用户在改动审阅浮窗退回了本次操作并给出修改意见：「这里边界条件漏了空数组判断，请补上单测」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        timestamp: NOW,
+        triggeredInLiveFlow: true,
+      },
+    ])[0]!;
+    expect(diffReviewAtom.userReason).toBe('这里边界条件漏了空数组判断，请补上单测');
+    expect(diffReviewAtom.qualityFlags).toContain('diff_review_feedback_not_command_guard');
+    const diffQual = qualifyAtom(diffReviewAtom, {
+      policy: DEFAULT_DISTILL_POLICY_CONFIG,
+      dismissedMemories: [],
+      hasLlmConfigured: false,
+      existingRuleDocs: [],
+    });
+    expect(diffQual.accepted).toBe(false);
+    expect(diffQual.filteredReasonCode).toBe('diff_review_feedback_not_command_guard');
+  });
+
+  it('identifies ephemeral git branch commands while preserving protected & dangerous commands', () => {
+    // 一次性特性 / 工单分支常规操作 -> true
+    expect(
+      isEphemeralGitBranchCommand(
+        'git push origin feature/UFIIP-2025-97063133/add-taxi-coupon-location',
+      ),
+    ).toBe(true);
+    expect(
+      isEphemeralGitBranchCommand(
+        'git push origin HEAD:feature/UFIIP-2025-97063133/add-taxi-coupon-location',
+      ),
+    ).toBe(true);
+    expect(isEphemeralGitBranchCommand('git push -u origin feat/station-taxi-entry')).toBe(true);
+    expect(isEphemeralGitBranchCommand('git push origin release/fedo-112197')).toBe(true);
+    expect(isEphemeralGitBranchCommand('git checkout -b fix/ui-bug')).toBe(true);
+    expect(isEphemeralGitBranchCommand('git switch refactor/cleanup')).toBe(true);
+    expect(isEphemeralGitBranchCommand('git merge origin/feat/taxi')).toBe(true);
+    expect(isEphemeralGitBranchCommand('git rebase chore/deps')).toBe(true);
+
+    // 受保护分支 / 危险参数 / pathspec -> false
+    expect(isEphemeralGitBranchCommand('git push origin main')).toBe(false);
+    expect(isEphemeralGitBranchCommand('git push origin HEAD:main')).toBe(false);
+    expect(isEphemeralGitBranchCommand('git push origin feat/a main')).toBe(false);
+    expect(isEphemeralGitBranchCommand('git push --force origin feat/foo')).toBe(false);
+    expect(isEphemeralGitBranchCommand('git push -f origin feat/foo')).toBe(false);
+    expect(isEphemeralGitBranchCommand('git push -fu origin feat/foo')).toBe(false);
+    expect(isEphemeralGitBranchCommand('git push origin :feature/foo')).toBe(false);
+    expect(isEphemeralGitBranchCommand('git checkout main')).toBe(false);
+    expect(isEphemeralGitBranchCommand('git checkout -- feat/file.ts')).toBe(false);
+
+    // 常规无危险参数 git add / git fetch / git pull 标为过于宽泛，受保护或带危险标志除外
+    expect(buildExactCommandFingerprint('git add src/a.ts').isOverlyGeneric).toBe(true);
+    expect(buildExactCommandFingerprint('git fetch origin').isOverlyGeneric).toBe(true);
+    expect(buildExactCommandFingerprint('git pull origin').isOverlyGeneric).toBe(true);
+    expect(buildExactCommandFingerprint('git pull origin main').isOverlyGeneric).toBe(false);
+    expect(buildExactCommandFingerprint('git fetch --all').isOverlyGeneric).toBe(false);
+
+    // 端到端管道：一次性分支拒绝进入 noise_filter，且编译器拒绝编译 L3 正则
+    const ephemeralAtom = detectApprovalRejectAtoms([
+      {
+        sessionId: 's-eph-1',
+        projectKey: 'core',
+        projectName: 'core',
+        command: 'git push origin feature/UFIIP-2025-97063133/add-taxi-coupon-location',
+        reason: '先不要推送这个特性分支，等接口联调完再说',
+        timestamp: NOW,
+        triggeredInLiveFlow: true,
+      },
+    ])[0]!;
+    expect(ephemeralAtom.qualityFlags).toContain('ephemeral_git_branch_command');
+    const ephPipe = runDistillationPipeline({
+      nowMs: NOW,
+      coreProjectKeys: ['core'],
+      prebuiltAtoms: [ephemeralAtom],
+    });
+    expect(ephPipe.candidates).toHaveLength(0);
+    expect(ephPipe.rejected[0]?.filteredReasonCode).toBe('ephemeral_git_branch_command');
+
+    const ephCompiled = compileQualifiedAtom({
+      atom: ephemeralAtom,
+      accepted: true,
+      trace: [],
+    });
+    expect(ephCompiled.targetLayer).toBe('L1');
+    expect(ephCompiled.policyRule).toBeUndefined();
+    expect(ephCompiled.downgradedFromL3Reason).toContain('一次性特性或工单分支');
+  });
+
+  it('never emits echoed 拦截「reason:...」 titles when downgraded to L1', () => {
+    const atom = detectApprovalRejectAtoms([
+      {
+        sessionId: 's-reason-title',
+        projectKey: 'core',
+        projectName: 'core',
+        command: 'python3',
+        reason:
+          '用户在灵动岛退回了本次操作并给出修改意见：「必须先激活项目专属 venv 虚拟环境再执行脚本」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        timestamp: NOW,
+        triggeredInLiveFlow: true,
+      },
+    ])[0]!;
+
+    expect(atom.fingerprint.startsWith('reason:')).toBe(true);
+    const compiled = compileQualifiedAtom({
+      atom,
+      accepted: true,
+      trace: [],
+    });
+    expect(compiled.targetLayer).toBe('L1');
+    expect(compiled.title).toBe('必须先激活项目专属 venv 虚拟环境再执行脚本');
+    expect(compiled.title).not.toContain('拦截「reason:');
+    expect(compiled.draftContent).not.toContain('拦截「reason:');
   });
 });

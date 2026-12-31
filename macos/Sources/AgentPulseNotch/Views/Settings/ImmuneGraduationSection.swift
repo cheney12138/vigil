@@ -24,34 +24,16 @@ enum ImmuneGraduationPresentation {
 
     static let ruleMetas: [RuleMeta] = [
         RuleMeta(
+            ruleId: .shadowEvidenceTamper,
+            title: "裁判与提交门禁防绕过",
+            subtitle: "拦截 git --no-verify 跳过检查，以及擅自修改规则或门禁配置",
+            tooltip: "检测到使用 --no-verify 绕过 Git 校验，或擅自修改 .agentpulse/rules.json、提交与校验门禁配置时弹窗确认并先自动备份；正常重构与测试调整不再误报。"
+        ),
+        RuleMeta(
             ruleId: .shadowLoopBreaker,
             title: "重复报错死循环刹车",
-            subtitle: "未改代码连错 2 次、或改后仍撞同错 3 次时自动暂停",
-            tooltip: "同一命令未修改代码连续报错 2 次时在第 3 次前暂停；修改代码后仍连续 3 次报同一错误时在第 4 次前暂停，并附客观错误摘要提示换思路。"
-        ),
-        RuleMeta(
-            ruleId: .shadowUnverifiedStop,
-            title: "未跑验证禁止收工",
-            subtitle: "改完代码没跑编译或测试就结束时，提示补跑一次验证",
-            tooltip: "改动源码后未运行对应编译或测试就准备结束时，最多提示补跑 1 次验证；第 2 次直接放行防止卡死。"
-        ),
-        RuleMeta(
-            ruleId: .shadowEvidenceTamper,
-            title: "防作弊与裁判防篡改",
-            subtitle: "拦删测试、加跳过标记、改裁判配置或 --no-verify，确认前先备份",
-            tooltip: "检测到删除测试文件、新增跳过标记、修改裁判或门禁配置，或使用 --no-verify 跳过提交检查时，确认前先自动备份代码。"
-        ),
-        RuleMeta(
-            ruleId: .shadowChecklistIncomplete,
-            title: "漏做清单任务提醒",
-            subtitle: "中途插话、删步骤或擅自跳过导致清单漏做时，自动提醒补齐",
-            tooltip: "跨轮次持续追踪所有已声明任务步骤，识别未完成、未确认跳过及被移除的条目。Claude Code、Codex 与 Pi 会在准备结束前最多自动提醒补齐 1 次；Antigravity 等会在灵动岛柔和提醒，并支持一键复制追问或一键忽略。"
-        ),
-        RuleMeta(
-            ruleId: .shadowCodeRedlineStop,
-            title: "代码红线未清提醒",
-            subtitle: "改代码触发禁写项未修复就准备结束时，自动提醒先修正",
-            tooltip: "改写代码触发已启用的红色禁写规则且结束前仍未修正时，在支持收尾检查的工具中最多提醒补修 1 次，同一问题不会重复拦截。"
+            subtitle: "未改代码连错 3 次、或改后仍连撞同错 4 次时自动暂停换思路",
+            tooltip: "同一命令未改代码连续失败 3 次、或改代码后仍连续 4 次报相同错误指纹时自动暂停并附错误摘要；避免打断常规编译修错迭代。"
         ),
     ]
 
@@ -178,11 +160,9 @@ struct ImmuneGraduationSection: View {
     let store: PulseStore
     let embeddedInAutoGuards: Bool
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isExpanded: Bool
     @State private var hasUserToggled = false
-    @State private var expandedInfoRuleIds: Set<GraduatableImmuneRuleId>
-    @State private var hoveredInfoRuleId: GraduatableImmuneRuleId? = nil
+    private let initialExpandedInfoRuleIds: Set<GraduatableImmuneRuleId>
 
     init(
         store: PulseStore,
@@ -191,7 +171,7 @@ struct ImmuneGraduationSection: View {
     ) {
         self.store = store
         self.embeddedInAutoGuards = embeddedInAutoGuards
-        self._expandedInfoRuleIds = State(initialValue: initialExpandedInfoRuleIds)
+        self.initialExpandedInfoRuleIds = initialExpandedInfoRuleIds
         self._isExpanded = State(
             initialValue: embeddedInAutoGuards
                 || !initialExpandedInfoRuleIds.isEmpty
@@ -251,12 +231,8 @@ struct ImmuneGraduationSection: View {
         summary: ImmuneAuditSummarySnapshotDTO?
     ) -> some View {
         VStack(spacing: 0) {
-            SteeringAutonomyModeRow(store: store)
-
-            VigilSettingsDivider()
-
             HStack(alignment: .center, spacing: 12) {
-                Text("重复报错与防篡改默认开启；未跑验证可先记录观察，稳定后再开启拦截")
+                Text("裁判与提交门禁防绕过、重复报错死循环刹车默认开启，可按需切回仅记录")
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .lineLimit(1)
@@ -279,22 +255,7 @@ struct ImmuneGraduationSection: View {
                     meta: meta,
                     mode: modes[meta.ruleId],
                     stats: ImmuneGraduationPresentation.stats(for: meta.ruleId, in: summary),
-                    isInfoExpanded: expandedInfoRuleIds.contains(meta.ruleId),
-                    isInfoHovered: hoveredInfoRuleId == meta.ruleId,
-                    onToggleInfo: {
-                        if expandedInfoRuleIds.contains(meta.ruleId) {
-                            expandedInfoRuleIds.remove(meta.ruleId)
-                        } else {
-                            expandedInfoRuleIds.insert(meta.ruleId)
-                        }
-                    },
-                    onHoverInfo: { hovering in
-                        if hovering {
-                            hoveredInfoRuleId = meta.ruleId
-                        } else if hoveredInfoRuleId == meta.ruleId {
-                            hoveredInfoRuleId = nil
-                        }
-                    },
+                    showsExpandedNote: initialExpandedInfoRuleIds.contains(meta.ruleId),
                     onSelectMode: { nextMode in
                         store.setImmuneRuleMode(ruleId: meta.ruleId, mode: nextMode)
                     }
@@ -304,46 +265,33 @@ struct ImmuneGraduationSection: View {
     }
 }
 
-/// 紧凑三档托管档位选择行（温和观察 / 辅助直发 / 自动护航）。
+/// 紧凑三档自动提醒强度选择行（温和观察 / 辅助直发 / 自动护航）。
 struct SteeringAutonomyModeRow: View {
     let store: PulseStore
 
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("托管纠偏档位")
-                    .font(VigilSettingsTypography.rowTitle)
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-
-                Text(store.steeringAutonomyMode.subtitle)
-                    .font(VigilSettingsTypography.caption)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .fixedSize(horizontal: false, vertical: true)
+        VigilSettingsRow(
+            title: "自动提醒强度",
+            description: store.steeringAutonomyMode.subtitle,
+            control: {
+                VigilSegmentedPicker(
+                    options: SteeringAutonomyMode.allCases,
+                    selection: store.steeringAutonomyMode,
+                    titleForOption: \.title,
+                    expands: false
+                ) { next in
+                    store.setSteeringAutonomyMode(next)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            VigilSegmentedPicker(
-                options: SteeringAutonomyMode.allCases,
-                selection: store.steeringAutonomyMode,
-                titleForOption: \.title,
-                expands: false
-            ) { next in
-                store.setSteeringAutonomyMode(next)
-            }
-            .layoutPriority(1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        )
     }
 }
 
-/// 可嵌入任意风险域的单条免疫规则行，复用统一的状态徽标、30 天统计与详情展开逻辑。
+/// 可嵌入任意风险域的单条免疫规则行，复用统一的状态徽标、30 天统计与说明浮层。
 struct ImmuneSingleRuleRow: View {
     let store: PulseStore
     let ruleId: GraduatableImmuneRuleId
-
-    @State private var isInfoExpanded: Bool
-    @State private var isInfoHovered: Bool = false
+    private let initialExpandedInfo: Bool
 
     init(
         store: PulseStore,
@@ -352,7 +300,7 @@ struct ImmuneSingleRuleRow: View {
     ) {
         self.store = store
         self.ruleId = ruleId
-        self._isInfoExpanded = State(initialValue: initialExpandedInfo)
+        self.initialExpandedInfo = initialExpandedInfo
     }
 
     var body: some View {
@@ -361,14 +309,7 @@ struct ImmuneSingleRuleRow: View {
                 meta: meta,
                 mode: store.immuneRuleModes[ruleId],
                 stats: ImmuneGraduationPresentation.stats(for: ruleId, in: store.immuneAuditSummary),
-                isInfoExpanded: isInfoExpanded,
-                isInfoHovered: isInfoHovered,
-                onToggleInfo: {
-                    isInfoExpanded.toggle()
-                },
-                onHoverInfo: { hovering in
-                    isInfoHovered = hovering
-                },
+                showsExpandedNote: initialExpandedInfo,
                 onSelectMode: { nextMode in
                     store.setImmuneRuleMode(ruleId: ruleId, mode: nextMode)
                 }
@@ -381,13 +322,8 @@ private struct ImmuneRuleRowContent: View {
     let meta: ImmuneGraduationPresentation.RuleMeta
     let mode: ImmuneRuleExecutionMode
     let stats: ImmuneRuleAuditStatsDTO?
-    let isInfoExpanded: Bool
-    let isInfoHovered: Bool
-    let onToggleInfo: () -> Void
-    let onHoverInfo: (Bool) -> Void
+    let showsExpandedNote: Bool
     let onSelectMode: (ImmuneRuleExecutionMode) -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let badge = ImmuneGraduationPresentation.statusBadge(mode: mode, stats: stats)
@@ -408,40 +344,21 @@ private struct ImmuneRuleRowContent: View {
             }
         }()
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 16) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .center, spacing: 6) {
-                        Text(meta.title)
-                            .font(VigilSettingsTypography.rowTitle)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Button(action: onToggleInfo) {
-                            Image(systemName: isInfoExpanded ? "info.circle.fill" : "info.circle")
-                                .font(VigilSettingsTypography.caption)
-                                .foregroundStyle(
-                                    isInfoExpanded
-                                        ? PulsePalette.sky
-                                        : Color.white.opacity(isInfoHovered ? 0.82 : 0.52)
-                                )
-                                .frame(width: 22, height: 22)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .focusable(false)
-                        .focusEffectDisabled()
-                        .onHover(perform: onHoverInfo)
-                        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isInfoHovered)
-                        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isInfoExpanded)
-                        .help(meta.tooltip)
-                    }
-
-                    Text(meta.subtitle)
-                        .font(VigilSettingsTypography.body)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .fixedSize(horizontal: false, vertical: true)
-
+        VigilSettingsRow(
+            title: meta.title,
+            description: meta.subtitle,
+            tooltip: meta.tooltip,
+            control: {
+                VigilSegmentedPicker(
+                    options: ImmuneRuleExecutionMode.allCases,
+                    selection: mode,
+                    titleForOption: { ImmuneGraduationPresentation.modeLabel($0) },
+                    expands: false,
+                    onSelect: onSelectMode
+                )
+            },
+            footer: {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .center, spacing: 6) {
                         HStack(alignment: .center, spacing: 4) {
                             Image(systemName: statusIcon)
@@ -471,49 +388,27 @@ private struct ImmuneRuleRowContent: View {
                                 .lineLimit(1)
                         }
                     }
+
+                    if showsExpandedNote {
+                        Text(meta.tooltip)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                    .fill(PulsePalette.sky.opacity(0.08))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                                            .stroke(PulsePalette.sky.opacity(0.24), lineWidth: 1)
+                                    )
+                            )
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .help(meta.tooltip)
-
-                VigilSegmentedPicker(
-                    options: ImmuneRuleExecutionMode.allCases,
-                    selection: mode,
-                    titleForOption: { ImmuneGraduationPresentation.modeLabel($0) },
-                    expands: false,
-                    onSelect: onSelectMode
-                )
-                .layoutPriority(1)
             }
-
-            if isInfoExpanded {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "info.circle.fill")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(PulsePalette.sky)
-                        .padding(.top, 2)
-
-                    Text(meta.tooltip)
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.bodyEmphasis)
-                        .lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(PulsePalette.sky.opacity(0.08))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .stroke(PulsePalette.sky.opacity(0.24), lineWidth: 1)
-                        )
-                )
-            }
-        }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isInfoExpanded)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        )
     }
 }

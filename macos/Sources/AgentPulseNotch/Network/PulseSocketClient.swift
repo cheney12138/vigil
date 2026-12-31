@@ -24,6 +24,7 @@ public final class PulseSocketClient: @unchecked Sendable {
     private static let sendTimeoutSeconds: Int = 2
     private static let maxLineBytes = 16 * 1024 * 1024
     private static let readChunkSize = 64 * 1024
+    internal static let receiveBufferShrinkThresholdBytes = 256 * 1024
 
     // MARK: - Public state
 
@@ -39,8 +40,14 @@ public final class PulseSocketClient: @unchecked Sendable {
     private var fileDescriptor: Int32 = -1
     private var readSource: DispatchSourceRead?
     private var receiveBuffer = Data()
+    private var receiveBufferPeakBytes: Int = 0
     private var receiveScanOffset: Int = 0
+    private var lastDecodedSessionUpdateKey: Data?
+    private var lastDecodedSnapshotKey: Data?
     private var scratch = [UInt8](repeating: 0, count: PulseSocketClient.readChunkSize)
+
+    internal var decodedFrameCountForTesting: Int = 0
+    internal var skippedDuplicateFrameCountForTesting: Int = 0
 
     private var messageHandler: (@Sendable (IpcServerMessage) -> Void)?
     private var statusHandler: (@Sendable (Bool) -> Void)?
@@ -245,7 +252,8 @@ public final class PulseSocketClient: @unchecked Sendable {
 
         fileDescriptor = fd
         updateConnectedPeerPid(from: fd)
-        receiveBuffer.removeAll(keepingCapacity: true)
+        receiveBuffer = Data()
+        receiveBufferPeakBytes = 0
         receiveScanOffset = 0
         startReadSource(fd)
 
@@ -324,8 +332,11 @@ public final class PulseSocketClient: @unchecked Sendable {
         readSource = nil
         let fd = fileDescriptor
         fileDescriptor = -1
-        receiveBuffer.removeAll(keepingCapacity: true)
+        receiveBuffer.removeAll(keepingCapacity: false)
+        receiveBufferPeakBytes = 0
         receiveScanOffset = 0
+        lastDecodedSessionUpdateKey = nil
+        lastDecodedSnapshotKey = nil
         if let source {
             // Close `fd` only in `source`'s cancel handler after GCD guarantees no more callbacks.
             source.cancel()
@@ -376,6 +387,19 @@ public final class PulseSocketClient: @unchecked Sendable {
         }
     }
 
+    /// Releases oversized backing storage once the line buffer drains back to empty.
+    @discardableResult
+    internal static func shrinkReceiveBufferIfNeeded(
+        _ buffer: inout Data,
+        peakBytes: inout Int,
+        thresholdBytes: Int = receiveBufferShrinkThresholdBytes
+    ) -> Bool {
+        guard buffer.isEmpty, peakBytes > thresholdBytes else { return false }
+        buffer = Data()
+        peakBytes = 0
+        return true
+    }
+
     private func receiveAvailable() {
         guard fileDescriptor >= 0 else { return }
 
@@ -386,6 +410,9 @@ public final class PulseSocketClient: @unchecked Sendable {
 
         if count > 0 {
             receiveBuffer.append(contentsOf: scratch[0..<count])
+            if receiveBuffer.count > receiveBufferPeakBytes {
+                receiveBufferPeakBytes = receiveBuffer.count
+            }
             drainBufferedLines()
             return
         }
@@ -425,13 +452,117 @@ public final class PulseSocketClient: @unchecked Sendable {
         // Unterminated garbage larger than the frame budget: drop it instead of
         // letting the buffer grow without bound (OOM guard).
         if receiveBuffer.count > Self.maxLineBytes {
-            receiveBuffer.removeAll(keepingCapacity: true)
+            receiveBuffer.removeAll(keepingCapacity: false)
+            receiveBufferPeakBytes = 0
             receiveScanOffset = 0
         }
 
-        for line in linesToEmit {
+        Self.shrinkReceiveBufferIfNeeded(&receiveBuffer, peakBytes: &receiveBufferPeakBytes)
+
+        let coalescedLines = Self.coalesceBurstLines(linesToEmit)
+        for line in coalescedLines {
             emit(line: line)
         }
+    }
+
+    // MARK: - Burst Coalescing & Duplicate Skip
+
+    private static let typeSessionUpdateToken = Data("\"type\":\"session_update\"".utf8)
+    private static let typeSnapshotToken = Data("\"type\":\"snapshot\"".utf8)
+    private static let typeSessionRemovedToken = Data("\"type\":\"session_removed\"".utf8)
+    private static let sessionObjectToken = Data("\"session\":{".utf8)
+    private static let sessionIdKeyToken = Data("\"sessionId\":\"".utf8)
+    private static let workspacesArrayToken = Data("\"workspaces\":[".utf8)
+    private static let trailingTsToken = Data(",\"ts\":".utf8)
+
+    private enum BurstFrameKind {
+        case sessionUpdate(sessionId: Data, hasWorkspaces: Bool)
+        case snapshot
+        case sessionRemoved
+        case other
+    }
+
+    private static func classifyBurstFrame(_ line: Data) -> BurstFrameKind {
+        let prefixEnd = line.index(line.startIndex, offsetBy: min(line.count, 96))
+        let prefix = line[line.startIndex..<prefixEnd]
+        if prefix.range(of: typeSessionUpdateToken) != nil {
+            guard let sessionId = extractSessionUpdateSessionId(from: line) else {
+                return .other
+            }
+            let hasWorkspaces = line.range(of: workspacesArrayToken) != nil
+            return .sessionUpdate(sessionId: sessionId, hasWorkspaces: hasWorkspaces)
+        }
+        if prefix.range(of: typeSnapshotToken) != nil {
+            return .snapshot
+        }
+        if prefix.range(of: typeSessionRemovedToken) != nil {
+            return .sessionRemoved
+        }
+        return .other
+    }
+
+    private static func extractSessionUpdateSessionId(from line: Data) -> Data? {
+        guard let sessionRange = line.range(of: sessionObjectToken) else { return nil }
+        let searchRange = sessionRange.upperBound..<line.endIndex
+        guard let keyRange = line.range(of: sessionIdKeyToken, in: searchRange) else { return nil }
+        let valueStart = keyRange.upperBound
+        let valueEndSearch = line.index(valueStart, offsetBy: min(line.distance(from: valueStart, to: line.endIndex), 256))
+        guard let quoteIndex = line[valueStart..<valueEndSearch].firstIndex(of: 0x22) else { return nil }
+        return Data(line[valueStart..<quoteIndex])
+    }
+
+    /// Coalesces superseded `session_update` frames for the same session within a single read burst
+    /// without ever dropping a `workspaces` update or any non-coalesceable frame (interactions, RPCs, etc.).
+    internal static func coalesceBurstLines(_ lines: [Data]) -> [Data] {
+        guard lines.count > 1 else { return lines }
+        var kinds: [BurstFrameKind] = []
+        kinds.reserveCapacity(lines.count)
+        var latestIndexBySession: [Data: Int] = [:]
+        var latestWorkspacesIndexBySession: [Data: Int] = [:]
+
+        for (idx, line) in lines.enumerated() {
+            let trimmed = line.last == 0x0D ? line.dropLast() : line[...]
+            let kind = classifyBurstFrame(Data(trimmed))
+            kinds.append(kind)
+            if case let .sessionUpdate(sessionId, hasWorkspaces) = kind {
+                latestIndexBySession[sessionId] = idx
+                if hasWorkspaces {
+                    latestWorkspacesIndexBySession[sessionId] = idx
+                }
+            }
+        }
+
+        var result: [Data] = []
+        result.reserveCapacity(lines.count)
+        for (idx, line) in lines.enumerated() {
+            if case let .sessionUpdate(sessionId, hasWorkspaces) = kinds[idx] {
+                if hasWorkspaces {
+                    if let latestWs = latestWorkspacesIndexBySession[sessionId], latestWs > idx {
+                        continue
+                    }
+                } else if let latestAny = latestIndexBySession[sessionId], latestAny > idx {
+                    continue
+                }
+            }
+            result.append(line)
+        }
+        return result
+    }
+
+    /// Returns `line` without a trailing `,"ts":<digits>}` segment so consecutive frames that differ
+    /// only by wall-clock timestamp compare byte-equal before invoking `JSONDecoder`.
+    internal static func stripTrailingTimestamp(from line: Data) -> Data {
+        guard line.last == 0x7D else { return line } // '}'
+        let searchCount = min(line.count, 48)
+        let searchStart = line.index(line.endIndex, offsetBy: -searchCount)
+        guard let tsRange = line.range(of: trailingTsToken, options: .backwards, in: searchStart..<line.endIndex) else {
+            return line
+        }
+        let digitsSlice = line[tsRange.upperBound..<line.index(before: line.endIndex)]
+        guard !digitsSlice.isEmpty, digitsSlice.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else {
+            return line
+        }
+        return Data(line[line.startIndex..<tsRange.lowerBound])
     }
 
     private func emit(line rawLine: Data) {
@@ -440,8 +571,43 @@ public final class PulseSocketClient: @unchecked Sendable {
             line.removeLast()
         }
         guard !line.isEmpty, line.count <= Self.maxLineBytes else { return }
+
+        let kind = Self.classifyBurstFrame(line)
+        let dedupeKey: Data?
+        switch kind {
+        case .sessionUpdate:
+            let key = Self.stripTrailingTimestamp(from: line)
+            if key == lastDecodedSessionUpdateKey {
+                skippedDuplicateFrameCountForTesting += 1
+                return
+            }
+            dedupeKey = key
+        case .snapshot:
+            let key = Self.stripTrailingTimestamp(from: line)
+            if key == lastDecodedSnapshotKey {
+                skippedDuplicateFrameCountForTesting += 1
+                return
+            }
+            dedupeKey = key
+        case .sessionRemoved:
+            lastDecodedSessionUpdateKey = nil
+            dedupeKey = nil
+        case .other:
+            dedupeKey = nil
+        }
+
         do {
             let message = try decoder.decode(IpcServerMessage.self, from: line)
+            decodedFrameCountForTesting += 1
+            switch kind {
+            case .sessionUpdate:
+                lastDecodedSessionUpdateKey = dedupeKey
+            case .snapshot:
+                lastDecodedSnapshotKey = dedupeKey
+                lastDecodedSessionUpdateKey = nil
+            case .sessionRemoved, .other:
+                break
+            }
             messageHandler?(message)
         } catch {
             // Unknown/garbled frame: skip it, keep the connection alive.

@@ -1874,4 +1874,55 @@ final class DistillationV2SettingsUITests: XCTestCase {
         )
         XCTAssertEqual(explicitGlobalFirst.map(\.id), ["global", "projA", "projB", "projNewSmall"])
     }
+
+    func testExpandedBriefSummaryNeverExposesSourceDigestHash() throws {
+        let localCandidate = AssetCandidate(
+            id: "cand-local-digest",
+            fingerprint: "fp-local-digest",
+            projectName: "agentBuild",
+            title: "拒绝危险命令",
+            draftContent: "- deny dangerous cmd",
+            targetPath: "/tmp/local.md",
+            displayTargetPath: "~/.vigil/handbook/local.md",
+            hitCount: 2,
+            distinctSessionCount: 2,
+            sourceDigest: "f99d44a4650c38c1",
+            detectorId: "approval_reject_exact"
+        )
+        let localSummary = try XCTUnwrap(ExperienceDistillView.expandedBriefSummary(for: localCandidate))
+        XCTAssertFalse(localSummary.contains("f99d44a4650c38c1"))
+        XCTAssertTrue(localSummary.contains("命中 2 次"))
+        XCTAssertTrue(localSummary.contains("跨 2 个会话"))
+        XCTAssertTrue(localSummary.contains("审批弹窗里拒绝的命令"))
+
+        let semanticCandidate = AssetCandidate(
+            id: "cand-semantic-digest",
+            fingerprint: "fp-semantic-digest",
+            projectName: "agentBuild",
+            title: "偏好简洁回复",
+            draftContent: "- keep replies concise",
+            targetPath: "/tmp/semantic.md",
+            displayTargetPath: "~/.vigil/handbook/semantic.md",
+            hitCount: 1,
+            distinctSessionCount: 1,
+            sourceDigest: "deadbeef01234567",
+            detectorId: "semantic_correction"
+        )
+        let semanticSummary = try XCTUnwrap(ExperienceDistillView.expandedBriefSummary(for: semanticCandidate))
+        XCTAssertFalse(semanticSummary.contains("deadbeef01234567"))
+        XCTAssertTrue(semanticSummary.contains("命中 1 次"))
+        XCTAssertTrue(semanticSummary.contains("AI 对话提取"))
+
+        let viewURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/Settings/ExperienceDistillView.swift")
+        let source = try String(contentsOf: viewURL, encoding: .utf8)
+        XCTAssertFalse(source.contains("let briefSummary = candidate.sourceDigest"))
+        XCTAssertNil(
+            source.range(of: #"Text\([^)]*sourceDigest"#, options: .regularExpression),
+            "ExperienceDistillView.swift 不得将 candidate.sourceDigest 直接传给 Text(...)"
+        )
+    }
 }

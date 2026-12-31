@@ -2339,6 +2339,64 @@ function evaluateSingleCommand(
       targets.push(
         ...extractNonFlagArgsSkippingValues(subArgs, new Set(['-s', '--source'])).slice(0, 2),
       );
+    } else if (subcmd === 'checkout') {
+      const checkoutValueFlags = new Set([
+        '-b',
+        '-B',
+        '--orphan',
+        '--conflict',
+        '--unified',
+        '-U',
+        '--inter-hunk-context',
+        '--pathspec-from-file',
+      ]);
+      let hasForce = false;
+      let afterDoubleDash = false;
+      let hasPathAfterDoubleDash = false;
+      for (let i = 0; i < subArgTexts.length; i++) {
+        const a = subArgTexts[i]!;
+        if (!afterDoubleDash && a === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (afterDoubleDash) {
+          if (a.length > 0) hasPathAfterDoubleDash = true;
+          continue;
+        }
+        if (
+          checkoutValueFlags.has(a) &&
+          i + 1 < subArgTexts.length
+        ) {
+          i++;
+          continue;
+        }
+        if (
+          a.startsWith('-b') ||
+          a.startsWith('-B') ||
+          a.startsWith('-U') ||
+          a.startsWith('--pathspec-from-file=') ||
+          a.startsWith('--conflict=') ||
+          a.startsWith('--unified=') ||
+          a.startsWith('--inter-hunk-context=')
+        ) {
+          continue;
+        }
+        if (a === '--force' || (a.startsWith('-') && !a.startsWith('--') && a.includes('f'))) {
+          hasForce = true;
+        }
+      }
+      if (hasPathAfterDoubleDash || hasForce) {
+        risk = maxRisk(risk, 'high');
+        factors.push('丢弃本地变更');
+        headlineHint = '覆盖或还原工作区文件';
+      } else {
+        risk = maxRisk(risk, 'medium');
+        factors.push('Git 变更');
+        headlineHint = '切换或创建 Git 分支';
+      }
+      targets.push(
+        ...extractNonFlagArgsSkippingValues(subArgs, checkoutValueFlags).slice(0, 2),
+      );
     } else if (GIT_MUTATION_SUBCMDS.has(subcmd)) {
       risk = maxRisk(risk, 'medium');
       factors.push('Git 变更');
@@ -3263,7 +3321,8 @@ function analyzeShellCommandInternal(
       } else if (
         evalResult.risk === 'medium' &&
         (evalResult.headlineHint === '清理本地构建/缓存目录' ||
-          evalResult.headlineHint === '删除工作区文件') &&
+          evalResult.headlineHint === '删除工作区文件' ||
+          evalResult.headlineHint === '切换或创建 Git 分支') &&
         !mediumHeadlineHint
       ) {
         mediumHeadlineHint = evalResult.headlineHint;
@@ -3381,7 +3440,10 @@ function buildShellHeadline(parsed: ParsedCommandResult): string {
     if (f.includes('删除远端分支')) return '删除远端 Git 分支或标签';
     if (f.includes('镜像推送')) return '镜像推送覆盖远端仓库';
     if (f.includes('推送受保护分支')) return '直接推送到受保护主分支';
-    if (f.includes('丢弃本地变更')) return '不可逆丢弃本地 Git 变更';
+    if (f.includes('丢弃本地变更')) {
+      if (parsed.headlineHint === '覆盖或还原工作区文件') return parsed.headlineHint;
+      return '不可逆丢弃本地 Git 变更';
+    }
     if (f.includes('外发数据')) {
       return (
         parsed.outboundHeadlineHint ??
@@ -3406,7 +3468,10 @@ function buildShellHeadline(parsed: ParsedCommandResult): string {
   if (parsed.risk === 'medium') {
     const f = parsed.factors;
     if (f.includes('依赖变更')) return '安装或更新项目依赖';
-    if (f.includes('Git 变更')) return '执行 Git 仓库变更操作';
+    if (f.includes('Git 变更')) {
+      if (parsed.headlineHint === '切换或创建 Git 分支') return parsed.headlineHint;
+      return '执行 Git 仓库变更操作';
+    }
     if (
       parsed.headlineHint === '清理本地构建/缓存目录' ||
       parsed.headlineHint === '删除工作区文件'
@@ -3482,6 +3547,25 @@ function buildDenyRuleSuggestion(command: string, parsed: ParsedCommandResult): 
       regexPattern: '\\bgit\\b[^;&|\\n]*\\s+push\\b.*(?:--force(?:-with-lease)?|-f\\b)',
       displayLabel: 'git push --force / -f',
       reason: '阻止强制推送覆盖远端分支历史',
+    },
+    {
+      condition: parsed.factors.includes('删除远端分支'),
+      regexPattern: '\\bgit\\b[^;&|\\n]*\\s+push\\b[^;&|\\n]*(?:--delete\\b|\\s+:\\S+)',
+      displayLabel: 'git push --delete',
+      reason: '阻止删除远端 Git 分支或标签',
+    },
+    {
+      condition: parsed.factors.includes('镜像推送'),
+      regexPattern: '\\bgit\\b[^;&|\\n]*\\s+push\\b[^;&|\\n]*--mirror\\b',
+      displayLabel: 'git push --mirror',
+      reason: '阻止镜像推送覆盖远端仓库',
+    },
+    {
+      condition: parsed.factors.includes('推送受保护分支'),
+      regexPattern:
+        '\\bgit\\b[^;&|\\n]*\\s+push\\b[^;&|\\n]*(?:\\s|:)(?:refs/heads/)?(?:main|master)(?:\\s|$|;|&|\\|)',
+      displayLabel: 'git push 到主干分支',
+      reason: '阻止直接推送代码到受保护主分支',
     },
     {
       condition: parsed.factors.includes('不可逆删除'),

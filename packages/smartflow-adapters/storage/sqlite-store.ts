@@ -239,6 +239,7 @@ CREATE INDEX IF NOT EXISTS idx_inv_turn_id ON tool_invocations(turn_id);
 CREATE INDEX IF NOT EXISTS idx_inv_skeleton ON tool_invocations(cmd_skeleton, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_inv_err_fp ON tool_invocations(error_fingerprint, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_inv_target ON tool_invocations(primary_target);
+CREATE INDEX IF NOT EXISTS idx_inv_ts ON tool_invocations(timestamp DESC);
 
 ${FTS_TABLES_DDL}
 
@@ -256,6 +257,8 @@ CREATE TABLE IF NOT EXISTS signals (
   status            TEXT NOT NULL DEFAULT 'raw'
 );
 CREATE INDEX IF NOT EXISTS idx_signals_fp ON signals(signal_type, fingerprint, detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_signals_detected_at ON signals(detected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_signals_type_detected ON signals(signal_type, detected_at DESC);
 
 CREATE TABLE IF NOT EXISTS assets (
   asset_id               TEXT PRIMARY KEY,
@@ -539,7 +542,7 @@ export class SqliteTraceStore implements TraceStore {
       this.db = new DatabaseSync(dbPath, { readOnly: true });
       try {
         this.db.exec(
-          `PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY;`,
+          `PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA cache_size = -4000; PRAGMA temp_store = DEFAULT;`,
         );
       } catch {
         // Ignore pragma failures on read-only handles.
@@ -553,7 +556,7 @@ export class SqliteTraceStore implements TraceStore {
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec(
-        `PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY;`,
+        `PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA cache_size = -4000; PRAGMA temp_store = DEFAULT;`,
       );
       this.db.exec(SCHEMA_DDL);
       this.migrateInteractionVerdictsSchema();

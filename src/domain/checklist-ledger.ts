@@ -1,3 +1,4 @@
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 import { buildDeterministicTraceId } from './immune-trace.js';
 import type {
   ChecklistCompletionAudit,
@@ -655,6 +656,25 @@ function pruneCrossCycleStaleItems(
     return mergedItems;
   }
 
+  // 1) Timestamp-based self-healing (immune to turnIndex resets across /compact or restarts):
+  //    if one snapshot carries a strictly newer birth timestamp than the other, prune any
+  //    unmatched pre-birth historical items whose lastUpdatedAt predates the newer cycle's birth.
+  const minAtPrimary = ledgerMinFirstSeenAt(primary);
+  const minAtSecondary = ledgerMinFirstSeenAt(secondary);
+  if (minAtPrimary !== minAtSecondary) {
+    const cleanByTime = minAtPrimary > minAtSecondary ? primary : secondary;
+    const cleanIds = new Set(cleanByTime.items.map((item) => item.itemId));
+    const cleanMinAt = ledgerMinFirstSeenAt(cleanByTime);
+    const hasPreBirthStale = mergedItems.some(
+      (item) => !cleanIds.has(item.itemId) && item.lastUpdatedAt < cleanMinAt,
+    );
+    if (hasPreBirthStale) {
+      return mergedItems.filter(
+        (item) => cleanIds.has(item.itemId) || item.lastUpdatedAt >= cleanMinAt,
+      );
+    }
+  }
+
   const minTurnPrimary = ledgerMinFirstSeenTurnIndex(primary);
   const minTurnSecondary = ledgerMinFirstSeenTurnIndex(secondary);
   if (minTurnPrimary === minTurnSecondary) {
@@ -697,6 +717,17 @@ export function mergeChecklistLedgers(
     if (
       (isChecklistLedgerSettled(byTimeOlder) && byTimeNewer.updatedAt > byTimeOlder.updatedAt) ||
       byTimeNewer.updatedAt - byTimeOlder.updatedAt > DEFAULT_CHECKLIST_LEDGER_TTL_MS
+    ) {
+      return byTimeNewer;
+    }
+
+    // Time-based disjoint cycle guard (immune to turnIndex rollback across /compact or daemon restarts):
+    // a newer plan that started strictly after the older ledger's last update and shares zero items
+    // is an independent cycle even if the older ledger retains a stale `dropped` item or higher legacy turnIndex.
+    if (
+      (byTimeNewer.items.length >= 2 || isChecklistLedgerSettled(byTimeNewer)) &&
+      ledgerMinFirstSeenAt(byTimeNewer) > byTimeOlder.updatedAt &&
+      !ledgersShareAnyItem(byTimeOlder, byTimeNewer)
     ) {
       return byTimeNewer;
     }
@@ -763,13 +794,19 @@ export function mergeChecklistLedgers(
   const lastBlockedUnresolvedHash =
     primary.lastBlockedUnresolvedHash ?? secondary.lastBlockedUnresolvedHash;
 
-  const finalItems = pruneCrossCycleStaleItems(primary, secondary, [...byId.values()]);
+  const mergedValues = [...byId.values()];
+  const finalItems = pruneCrossCycleStaleItems(primary, secondary, mergedValues);
+  const prunedAny = finalItems.length < mergedValues.length;
+  const boundedItems = boundLedgerItems(finalItems);
+  const resolvedLastPlanTurnIndex = prunedAny
+    ? boundedItems.reduce((acc, item) => Math.max(acc, item.lastSeenTurnIndex), 0)
+    : Math.max(a.lastPlanTurnIndex, b.lastPlanTurnIndex);
 
   return {
     ledgerId: primary.ledgerId,
-    items: boundLedgerItems(finalItems),
+    items: boundedItems,
     updatedAt: Math.max(a.updatedAt, b.updatedAt),
-    lastPlanTurnIndex: Math.max(a.lastPlanTurnIndex, b.lastPlanTurnIndex),
+    lastPlanTurnIndex: resolvedLastPlanTurnIndex,
     autoBlockCount,
     ...(lastBlockedUnresolvedHash !== undefined ? { lastBlockedUnresolvedHash } : {}),
     sourceTools: mergedSourceTools,
@@ -1092,6 +1129,9 @@ export function projectChecklistLedgerFromFacts(
   let ledger: ChecklistLedgerState | undefined;
 
   for (const fact of facts) {
+    if (isSyntheticKeepaliveFact(fact)) {
+      continue;
+    }
     if (fact.kind === 'user_prompt') {
       turnIndex += 1;
       sawPromptSinceLastPlan = true;

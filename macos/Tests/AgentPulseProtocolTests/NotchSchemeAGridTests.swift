@@ -548,4 +548,190 @@ final class NotchSchemeAGridTests: XCTestCase {
             try png.write(to: URL(fileURLWithPath: outPath), options: .atomic)
         }
     }
+
+    // MARK: - 6. 展开聚焦期 tab 稳定性防抖（Bug #2）
+
+    private func makeTestWave(
+        id: String,
+        primarySessionId: String,
+        externalTaskIdentifier: String? = nil,
+        externalTaskIssueId: String? = nil
+    ) throws -> WorkWave {
+        let externalTaskJSON: String
+        if let externalTaskIssueId {
+            let identifierField: String
+            if let externalTaskIdentifier {
+                identifierField = "\"identifier\": \"\(externalTaskIdentifier)\","
+            } else {
+                identifierField = ""
+            }
+            externalTaskJSON = """
+            "externalTask": {
+              \(identifierField)
+              "issueId": "\(externalTaskIssueId)"
+            },
+            """
+        } else {
+            externalTaskJSON = ""
+        }
+        let json = """
+        {
+          "id": "\(id)",
+          "mode": "single_turn",
+          "isOrchestrated": false,
+          "title": "",
+          "userPrompt": "test",
+          "isRunning": true,
+          "startedAt": 1759260000000,
+          "agentTypes": ["antigravity"],
+          "primarySessionId": "\(primarySessionId)",
+          "health": "healthy",
+          "evidenceLevel": "static_only",
+          \(externalTaskJSON)
+          "workers": []
+        }
+        """
+        return try JSONDecoder().decode(WorkWave.self, from: Data(json.utf8))
+    }
+
+    func testStableWaveCardSlotIdsRemainConstantAcrossSingleCardTransitions() throws {
+        let transitioningIds = [
+            "wave:single:s1:latest",
+            "wave:single:s1:turn-1",
+            "wave:orchestrated:s1:turn-1",
+            "wave:single:s1:turn-2",
+            "wave:parallel:s1+s2",
+        ]
+        let slotIds = try transitioningIds.map { waveId in
+            let wave = try makeTestWave(id: waveId, primarySessionId: "s1")
+            return ExpandedDrawerView.stableWaveCardSlotIds(
+                for: [wave],
+                workspaceId: "ws-1",
+                externalTaskId: nil
+            )
+        }
+        for ids in slotIds {
+            XCTAssertEqual(ids, ["ws-1::all::primary"])
+        }
+
+        let scopedWave = try makeTestWave(id: "wave:single:s1:turn-3", primarySessionId: "s1")
+        XCTAssertEqual(
+            ExpandedDrawerView.stableWaveCardSlotIds(
+                for: [scopedWave],
+                workspaceId: "ws-1",
+                externalTaskId: "issue-42"
+            ),
+            ["ws-1::issue-42::primary"]
+        )
+    }
+
+    func testStableWaveCardSlotIdsForMultiWavesUseStableUniqueKeys() throws {
+        let waveA1 = try makeTestWave(
+            id: "wave:single:s1:latest",
+            primarySessionId: "sess-a",
+            externalTaskIdentifier: "TRA-101",
+            externalTaskIssueId: "issue-101"
+        )
+        let waveA2 = try makeTestWave(
+            id: "wave:single:s1:turn-2",
+            primarySessionId: "sess-a",
+            externalTaskIdentifier: "TRA-101",
+            externalTaskIssueId: "issue-101"
+        )
+        let waveB = try makeTestWave(
+            id: "wave:single:s2:latest",
+            primarySessionId: "sess-b",
+            externalTaskIdentifier: nil,
+            externalTaskIssueId: "issue-202"
+        )
+        let waveC1 = try makeTestWave(id: "wave:single:s3:turn-1", primarySessionId: "sess-shared")
+        let waveC2 = try makeTestWave(id: "wave:single:s3:turn-2", primarySessionId: "sess-shared")
+        let waveEmpty = try makeTestWave(id: "wave:single:s4:turn-1", primarySessionId: "   ")
+
+        let firstPass = ExpandedDrawerView.stableWaveCardSlotIds(
+            for: [waveA1, waveB, waveC1, waveC2, waveEmpty],
+            workspaceId: "ws-multi",
+            externalTaskId: nil
+        )
+        XCTAssertEqual(firstPass, [
+            "ws-multi::all::tra-101",
+            "ws-multi::all::issue-202",
+            "ws-multi::all::sess-shared",
+            "ws-multi::all::sess-shared#1",
+            "ws-multi::all::slot-4",
+        ])
+        XCTAssertEqual(Set(firstPass).count, firstPass.count, "多波次槽位 ID 必须严格唯一")
+
+        let waveC1Updated = try makeTestWave(id: "wave:orchestrated:s3:turn-9", primarySessionId: "sess-shared")
+        let waveC2Updated = try makeTestWave(id: "wave:parallel:s3+s5", primarySessionId: "sess-shared")
+        let secondPass = ExpandedDrawerView.stableWaveCardSlotIds(
+            for: [waveA2, waveB, waveC1Updated, waveC2Updated, waveEmpty],
+            workspaceId: "ws-multi",
+            externalTaskId: nil
+        )
+        XCTAssertEqual(secondPass, firstPass, "wave.id 变更时多波次槽位 ID 应保持不变")
+    }
+
+    func testShouldResetDisclosuresOnWaveChangeOnlyWhenCollapsed() {
+        XCTAssertFalse(
+            WaveCard.shouldResetDisclosuresOnWaveChange(isExpanded: true, visualExpanded: true)
+        )
+        XCTAssertFalse(
+            WaveCard.shouldResetDisclosuresOnWaveChange(isExpanded: true, visualExpanded: false)
+        )
+        XCTAssertFalse(
+            WaveCard.shouldResetDisclosuresOnWaveChange(isExpanded: false, visualExpanded: true)
+        )
+        XCTAssertTrue(
+            WaveCard.shouldResetDisclosuresOnWaveChange(isExpanded: false, visualExpanded: false)
+        )
+    }
+
+    func testExpandedDrawerUsesStableSlotIdsAndClearsSchemeAPanelOnCollapse() throws {
+        let drawerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AgentPulseProtocolTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // macos
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/ExpandedDrawerView.swift")
+        let rawSource = try String(contentsOf: drawerURL, encoding: .utf8)
+
+        XCTAssertFalse(
+            rawSource.contains("ForEach(Array(primaryWaves.enumerated()), id: \\.element.id)"),
+            "ExpandedDrawerView 不得再使用易变的 wave.id 作为 primaryWaves 的 ForEach 身份"
+        )
+        XCTAssertTrue(rawSource.contains("ForEach(keyedPrimaryWaves, id: \\.slotId)"))
+        XCTAssertTrue(rawSource.contains("schemeAPanelSlotStore.resetAll()"))
+        XCTAssertTrue(rawSource.contains("externalActiveSchemeAPanel: schemeAPanelBinding(for: item.slotId)"))
+        XCTAssertTrue(rawSource.contains("externalActiveSchemeAPanel: schemeAPanelBinding(for: \"\\(workspace.id)::parent\")"))
+        XCTAssertFalse(
+            rawSource.contains("isAtMaxHeightCap: store.desiredExpandedHeight"),
+            "ExpandedDrawerView.body 不得直接读取 store.desiredExpandedHeight，应下沉到 DrawerBottomFadeOverlay 叶子视图"
+        )
+    }
+
+    @MainActor
+    func testSchemeAPanelSlotStoreStabilityAndIsolationAndReset() {
+        let slotStore = SchemeAPanelSlotStore()
+        let primarySlot = slotStore.slotState(for: "ws-1::all::primary")
+        let siblingSlot = slotStore.slotState(for: "ws-1::all::sibling")
+
+        // 模拟展开态内 wave.id 抖动后重新获取相同槽位：必须返回同一对象实例且保留用户已点开的面板
+        primarySlot.activePanel = .plan
+        let samePrimarySlot = slotStore.slotState(for: "ws-1::all::primary")
+        XCTAssertTrue(primarySlot === samePrimarySlot)
+        XCTAssertEqual(samePrimarySlot.activePanel, .plan)
+        XCTAssertNil(siblingSlot.activePanel)
+
+        // 兄弟槽位独立变更不得影响主槽位
+        siblingSlot.activePanel = .files
+        XCTAssertEqual(primarySlot.activePanel, .plan)
+        XCTAssertEqual(siblingSlot.activePanel, .files)
+        XCTAssertEqual(slotStore.cachedSlotCount, 2)
+
+        // 收起 / 切换工作区 / 切换子单时清空所有槽位，同时让仍持有引用的视图立刻观察到 nil
+        slotStore.resetAll()
+        XCTAssertNil(primarySlot.activePanel)
+        XCTAssertNil(siblingSlot.activePanel)
+        XCTAssertEqual(slotStore.cachedSlotCount, 0)
+    }
 }

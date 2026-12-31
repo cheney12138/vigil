@@ -606,7 +606,7 @@ struct CostAuditView: View {
                         badgeTitle: nil,
                         badgeTone: nil,
                         subtitle: sub,
-                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「省时与规则清理 → 本机清理」"
+                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「审计与成效中心 → 本机清理」"
                     )
                 }
                 if ablation.zombieCount > 0 {
@@ -617,7 +617,7 @@ struct CostAuditView: View {
                         badgeTitle: nil,
                         badgeTone: nil,
                         subtitle: "发现 \(ablation.zombieCount) 份闲置文件",
-                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「省时与规则清理 → 本机清理」"
+                        tooltip: "统计常驻系统提示词中的规则与技能体积，点击前往「审计与成效中心 → 本机清理」"
                     )
                 }
                 return ScorecardColumnModel(
@@ -701,7 +701,7 @@ struct CostAuditView: View {
                 .buttonStyle(.plain)
                 .focusable(false)
                 .focusEffectDisabled()
-                .help("前往「省时与规则清理 → 本机清理」查看闲置文件")
+                .help("前往「审计与成效中心 → 本机清理」查看闲置文件")
             }
             .padding(.vertical, 12)
         }
@@ -1023,7 +1023,7 @@ struct CostAuditView: View {
                         ForEach(items.filter { $0.usage > 0 }, id: \.row.id) { item in
                             let fraction = CGFloat(item.usage) / CGFloat(grandTotal)
                             let barWidth = max(6, (proxy.size.width - CGFloat(max(0, items.count - 1)) * 2) * fraction)
-                            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            Capsule(style: .continuous)
                                 .fill(AgentBrand.accentColor(for: item.row.agent).opacity(0.86))
                                 .frame(width: barWidth, height: 5)
                         }

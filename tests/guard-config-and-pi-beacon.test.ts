@@ -59,6 +59,7 @@ import agentPulseBeacon, {
   LOADED_BEACON_FINGERPRINT,
   PI_BEACON_VERSION,
   readPiImmuneRuleModesSync,
+  readVigilKeepalivePolicySync,
   recordPiPolicyHitBestEffort,
   sendBeaconWithHint,
 } from '../extensions/pi/agent-pulse-beacon.ts';
@@ -2487,5 +2488,259 @@ describe('stalePiBeacon 旧版常驻 Pi 插件检测', () => {
       beaconFingerprint: 'deadbeef0000',
     });
     expect(daemon.getSnapshots().find((s) => s.sessionId === 'pi-no-disk-1')?.stalePiBeacon).toBeUndefined();
+  });
+});
+
+// ============================================================================
+// Pi native CacheWarmer governance (cache_warming_decision)
+// ============================================================================
+
+describe('Pi cache_warming_decision governance', () => {
+  function setupPiKeepaliveBeacon(homeDir: string, options: { env?: Record<string, string | undefined> } = {}) {
+    const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+    agentPulseBeacon(
+      {
+        on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+          handlers.set(name, handler);
+        },
+        registerTool: () => undefined,
+      },
+      { homeDir, ...(options.env ? { env: options.env } : {}) },
+    );
+    const makeCtx = (
+      sessionId = 'pi-warm-1',
+      cwd = '/tmp/normal-project',
+      parentSession?: string,
+    ) => ({
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getSessionFile: () => `/tmp/${sessionId}.jsonl`,
+        getCwd: () => cwd,
+        ...(parentSession ? { getHeader: () => ({ parentSession }) } : {}),
+      },
+    });
+    return {
+      decision: handlers.get('cache_warming_decision')!,
+      sessionStart: handlers.get('session_start')!,
+      agentStart: handlers.get('agent_start')!,
+      input: handlers.get('input')!,
+      shutdown: handlers.get('session_shutdown')!,
+      makeCtx,
+    };
+  }
+
+  async function writePolicy(homeDir: string, policy: Record<string, unknown>) {
+    const dir = path.join(homeDir, '.agentpulse');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'keepalive-policy.json'), JSON.stringify(policy), 'utf8');
+  }
+
+  it('缺失策略时默认 enabled=true，显式 enabled=false 或损坏 JSON 时停止保活', async () => {
+    const fakeHome = await makeTempDir('vigil-pi-warm-');
+    expect(readVigilKeepalivePolicySync(fakeHome)).toEqual({ enabled: true });
+
+    const dir = path.join(fakeHome, '.agentpulse');
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'keepalive-policy.json'), JSON.stringify({ enabled: false }), 'utf8');
+    expect(readVigilKeepalivePolicySync(fakeHome)).toMatchObject({ enabled: false });
+
+    const { decision, makeCtx } = setupPiKeepaliveBeacon(fakeHome);
+    expect(
+      decision({ action: 'warm', warmCost: 0.01, missCost: 0.2 }, makeCtx()),
+    ).toEqual({ action: 'stop' });
+
+    await writeFile(path.join(dir, 'keepalive-policy.json'), '{broken json', 'utf8');
+    expect(readVigilKeepalivePolicySync(fakeHome)).toEqual({ enabled: false });
+    expect(
+      decision({ action: 'warm', warmCost: 0.01, missCost: 0.2 }, makeCtx()),
+    ).toEqual({ action: 'stop' });
+  });
+
+  it('永不把 Pi 自身给出的 stop 覆写为 warm', async () => {
+    const fakeHome = await makeTempDir('vigil-pi-warm-');
+    await writePolicy(fakeHome, {
+      version: 1,
+      updatedAt: Date.now(),
+      enabled: true,
+      maxPingsPerIdleWindow: 3,
+      maxProfitableReadRatio: 0.12,
+      pauseOnBattery: false,
+      allowLatencyPriorityModels: true,
+      hostPresence: { isSleeping: false, isScreenLocked: false, isLowPowerMode: false, isOnBattery: false },
+      pausedSessionIds: [],
+    });
+    const { decision, makeCtx } = setupPiKeepaliveBeacon(fakeHome);
+    expect(
+      decision({ action: 'stop', warmCost: 0.001, missCost: 1.0 }, makeCtx()),
+    ).toEqual({ action: 'stop' });
+  });
+
+  it('主机睡眠/锁屏/低电量/电池暂停时拒绝保活', async () => {
+    const fakeHome = await makeTempDir('vigil-pi-warm-');
+    const { decision, makeCtx } = setupPiKeepaliveBeacon(fakeHome);
+    const basePolicy = {
+      version: 1,
+      updatedAt: Date.now(),
+      enabled: true,
+      maxPingsPerIdleWindow: 3,
+      maxProfitableReadRatio: 0.12,
+      pauseOnBattery: true,
+      allowLatencyPriorityModels: false,
+      pausedSessionIds: [],
+    };
+    for (const hostPresence of [
+      { isSleeping: true, isScreenLocked: false, isLowPowerMode: false, isOnBattery: false },
+      { isSleeping: false, isScreenLocked: true, isLowPowerMode: false, isOnBattery: false },
+      { isSleeping: false, isScreenLocked: false, isLowPowerMode: true, isOnBattery: false },
+      { isSleeping: false, isScreenLocked: false, isLowPowerMode: false, isOnBattery: true },
+    ]) {
+      await writePolicy(fakeHome, { ...basePolicy, hostPresence });
+      expect(
+        decision({ action: 'warm', warmCost: 0.01, missCost: 0.2 }, makeCtx()),
+      ).toEqual({ action: 'stop' });
+    }
+    // pauseOnBattery=false 允许电池下继续
+    await writePolicy(fakeHome, {
+      ...basePolicy,
+      pauseOnBattery: false,
+      hostPresence: { isSleeping: false, isScreenLocked: false, isLowPowerMode: false, isOnBattery: true },
+    });
+    expect(
+      decision({ action: 'warm', warmCost: 0.01, missCost: 0.2 }, makeCtx()),
+    ).toEqual({ action: 'warm' });
+  });
+
+  it('无头工作区、子代理及 pausedSessionIds 均停止保活', async () => {
+    const fakeHome = await makeTempDir('vigil-pi-warm-');
+    await writePolicy(fakeHome, {
+      version: 1,
+      updatedAt: Date.now(),
+      enabled: true,
+      maxPingsPerIdleWindow: 3,
+      maxProfitableReadRatio: 0.12,
+      pauseOnBattery: false,
+      allowLatencyPriorityModels: false,
+      hostPresence: { isSleeping: false, isScreenLocked: false, isLowPowerMode: false, isOnBattery: false },
+      pausedSessionIds: ['pi-paused'],
+    });
+    const { decision, makeCtx } = setupPiKeepaliveBeacon(fakeHome);
+
+    expect(
+      decision(
+        { action: 'warm', warmCost: 0.01, missCost: 0.2 },
+        makeCtx('pi-headless', '/Users/dev/multica_workspaces/abc/workdir'),
+      ),
+    ).toEqual({ action: 'stop' });
+    expect(
+      decision(
+        { action: 'warm', warmCost: 0.01, missCost: 0.2 },
+        makeCtx('pi-sub', '/tmp/normal-project', 'parent-session-1'),
+      ),
+    ).toEqual({ action: 'stop' });
+    expect(
+      decision(
+        { action: 'warm', warmCost: 0.01, missCost: 0.2 },
+        makeCtx('pi-paused', '/tmp/normal-project'),
+      ),
+    ).toEqual({ action: 'stop' });
+  });
+
+  it('按空闲窗口计数限制 maxPingsPerIdleWindow 并在 agent_start/input/session_start 重置，且校验经济性阈值', async () => {
+    const fakeHome = await makeTempDir('vigil-pi-warm-');
+    const socketPath = path.join(fakeHome, 'vigil.sock');
+    const receivedBeacons: Array<Record<string, unknown>> = [];
+    const server = createServer((socket) => {
+      socket.setEncoding('utf8');
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk;
+        let idx = buf.indexOf('\n');
+        while (idx !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          idx = buf.indexOf('\n');
+          if (!line) continue;
+          const parsed = JSON.parse(line) as { type?: string; event?: Record<string, unknown> };
+          if (parsed.type === 'beacon' && parsed.event) receivedBeacons.push(parsed.event);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    process.env.AGENT_PULSE_SOCKET_PATH = socketPath;
+
+    await writePolicy(fakeHome, {
+      version: 1,
+      updatedAt: Date.now(),
+      enabled: true,
+      maxPingsPerIdleWindow: 2,
+      maxProfitableReadRatio: 0.12,
+      pauseOnBattery: false,
+      allowLatencyPriorityModels: false,
+      hostPresence: { isSleeping: false, isScreenLocked: false, isLowPowerMode: false, isOnBattery: false },
+      pausedSessionIds: [],
+    });
+
+    const { decision, agentStart, input, sessionStart, makeCtx } = setupPiKeepaliveBeacon(fakeHome);
+    const ctx = makeCtx('pi-quota-1');
+
+    // 经济性超限（0.02 / 0.10 = 0.20 > 0.12 * 1.25 = 0.15）
+    expect(decision({ action: 'warm', warmCost: 0.02, missCost: 0.1 }, ctx)).toEqual({
+      action: 'stop',
+    });
+
+    // 正常通过 2 次，第 3 次被 maxPingsPerIdleWindow=2 拦截
+    expect(decision({ action: 'warm', warmCost: 0.01, missCost: 0.1 }, ctx)).toEqual({
+      action: 'warm',
+    });
+    expect(decision({ action: 'warm', warmCost: 0.01, missCost: 0.1 }, ctx)).toEqual({
+      action: 'warm',
+    });
+    expect(decision({ action: 'warm', warmCost: 0.01, missCost: 0.1 }, ctx)).toEqual({
+      action: 'stop',
+    });
+
+    // agent_start / input / session_start 重置计数
+    agentStart({}, ctx);
+    expect(decision({ action: 'warm', warmCost: 0.01, missCost: 0.1 }, ctx)).toEqual({
+      action: 'warm',
+    });
+    input({ text: 'hi' }, ctx);
+    expect(decision({ action: 'warm', warmCost: 0.01, missCost: 0.1 }, ctx)).toEqual({
+      action: 'warm',
+    });
+    expect(decision({ action: 'warm', warmCost: 0.01, missCost: 0.1 }, ctx)).toEqual({
+      action: 'warm',
+    });
+    expect(decision({ action: 'warm', warmCost: 0.01, missCost: 0.1 }, ctx)).toEqual({
+      action: 'stop',
+    });
+    sessionStart({ reason: 'resume' }, ctx);
+    expect(decision({ action: 'warm', warmCost: 0.01, missCost: 0.1 }, ctx)).toEqual({
+      action: 'warm',
+    });
+
+    // allowLatencyPriorityModels=true 允许高比率模型
+    await writePolicy(fakeHome, {
+      version: 1,
+      updatedAt: Date.now(),
+      enabled: true,
+      maxPingsPerIdleWindow: 3,
+      maxProfitableReadRatio: 0.12,
+      pauseOnBattery: false,
+      allowLatencyPriorityModels: true,
+      hostPresence: { isSleeping: false, isScreenLocked: false, isLowPowerMode: false, isOnBattery: false },
+      pausedSessionIds: [],
+    });
+    expect(decision({ action: 'warm', warmCost: 0.05, missCost: 0.1 }, ctx)).toEqual({
+      action: 'warm',
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(
+      receivedBeacons.some(
+        (b) => b.synthetic === 'cache_keepalive' && b.sessionId === 'pi-quota-1',
+      ),
+    ).toBe(true);
   });
 });

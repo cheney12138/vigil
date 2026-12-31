@@ -94,7 +94,11 @@ export {
   extractSessionHygieneTelemetry,
   formatCompactBytes,
 } from './session-hygiene.js';
-export type { SessionHygieneThresholds } from './session-hygiene.js';
+export type {
+  SessionHygieneCacheKeepaliveContext,
+  SessionHygieneThresholds,
+} from './session-hygiene.js';
+export * from './cache-warmth.js';
 export { SessionEngine } from './session-engine.js';
 export {
   isHighImpactConfigPath,

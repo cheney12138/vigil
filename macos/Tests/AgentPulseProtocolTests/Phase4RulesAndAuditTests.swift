@@ -631,8 +631,8 @@ final class Phase4RulesAndAuditTests: XCTestCase {
             [
                 .islandScreen,
                 .rulesAndAudit,
-                .savingsAndCleanup,
                 .toolsAndRuntime,
+                .savingsAndCleanup,
             ]
         )
         XCTAssertTrue(SettingsTab.primaryTabs.contains(.rulesAndAudit))
@@ -2123,5 +2123,204 @@ final class Phase4RulesAndAuditTests: XCTestCase {
         let image = try XCTUnwrap(renderer.cgImage)
         XCTAssertEqual(image.width, 760 * 2)
         XCTAssertEqual(image.height, 720 * 2)
+    }
+
+    // MARK: - Audit Ledger Pagination & Lazy Action Kind
+
+    private func makeDummyAuditRecords(count: Int) -> [ApprovalAuditRecord] {
+        (0..<count).map { index in
+            ApprovalAuditRecord(
+                id: "rec-\(index)",
+                ts: Double(1_759_260_000_000 + index * 1000),
+                agentType: "claude-code",
+                projectName: "agentBuild",
+                cwd: "/Users/dev/agentBuild",
+                toolName: "Bash",
+                command: "echo \(index)",
+                headline: "命令 \(index)",
+                riskLevel: .low,
+                outcome: .allow
+            )
+        }
+    }
+
+    @MainActor
+    func testAuditPageSliceEmptySingleMultiAndClamped() {
+        let emptyPage = RulesAndAuditView.auditPageSlice(records: [], pageIndex: 0)
+        XCTAssertTrue(emptyPage.items.isEmpty)
+        XCTAssertEqual(emptyPage.clampedPage, 0)
+        XCTAssertEqual(emptyPage.totalPages, 0)
+        XCTAssertEqual(emptyPage.rangeStart, 0)
+        XCTAssertEqual(emptyPage.rangeEnd, 0)
+
+        let tenRecords = makeDummyAuditRecords(count: 10)
+        let singlePage = RulesAndAuditView.auditPageSlice(records: tenRecords, pageIndex: 0)
+        XCTAssertEqual(singlePage.items.count, 10)
+        XCTAssertEqual(singlePage.clampedPage, 0)
+        XCTAssertEqual(singlePage.totalPages, 1)
+        XCTAssertEqual(singlePage.rangeStart, 1)
+        XCTAssertEqual(singlePage.rangeEnd, 10)
+
+        let singlePageOutOfBounds = RulesAndAuditView.auditPageSlice(records: tenRecords, pageIndex: 5)
+        XCTAssertEqual(singlePageOutOfBounds.clampedPage, 0)
+        XCTAssertEqual(singlePageOutOfBounds.rangeStart, 1)
+        XCTAssertEqual(singlePageOutOfBounds.rangeEnd, 10)
+
+        let hundredRecords = makeDummyAuditRecords(count: 100)
+        let page0 = RulesAndAuditView.auditPageSlice(records: hundredRecords, pageIndex: 0)
+        XCTAssertEqual(page0.items.count, 15)
+        XCTAssertEqual(page0.items.first?.id, "rec-0")
+        XCTAssertEqual(page0.items.last?.id, "rec-14")
+        XCTAssertEqual(page0.clampedPage, 0)
+        XCTAssertEqual(page0.totalPages, 7)
+        XCTAssertEqual(page0.rangeStart, 1)
+        XCTAssertEqual(page0.rangeEnd, 15)
+
+        let page1 = RulesAndAuditView.auditPageSlice(records: hundredRecords, pageIndex: 1)
+        XCTAssertEqual(page1.items.count, 15)
+        XCTAssertEqual(page1.items.first?.id, "rec-15")
+        XCTAssertEqual(page1.items.last?.id, "rec-29")
+        XCTAssertEqual(page1.clampedPage, 1)
+        XCTAssertEqual(page1.totalPages, 7)
+        XCTAssertEqual(page1.rangeStart, 16)
+        XCTAssertEqual(page1.rangeEnd, 30)
+
+        let lastPage = RulesAndAuditView.auditPageSlice(records: hundredRecords, pageIndex: 6)
+        XCTAssertEqual(lastPage.items.count, 10)
+        XCTAssertEqual(lastPage.items.first?.id, "rec-90")
+        XCTAssertEqual(lastPage.items.last?.id, "rec-99")
+        XCTAssertEqual(lastPage.clampedPage, 6)
+        XCTAssertEqual(lastPage.totalPages, 7)
+        XCTAssertEqual(lastPage.rangeStart, 91)
+        XCTAssertEqual(lastPage.rangeEnd, 100)
+
+        let clampedHigh = RulesAndAuditView.auditPageSlice(records: hundredRecords, pageIndex: 99)
+        XCTAssertEqual(clampedHigh.clampedPage, 6)
+        XCTAssertEqual(clampedHigh.rangeStart, 91)
+        XCTAssertEqual(clampedHigh.rangeEnd, 100)
+
+        let clampedLow = RulesAndAuditView.auditPageSlice(records: hundredRecords, pageIndex: -3)
+        XCTAssertEqual(clampedLow.clampedPage, 0)
+        XCTAssertEqual(clampedLow.rangeStart, 1)
+        XCTAssertEqual(clampedLow.rangeEnd, 15)
+    }
+
+    @MainActor
+    func testAuditRecordRowActionKindMatchesAuditRecordRowAction() {
+        let cases: [ApprovalAuditRecord] = [
+            ApprovalAuditRecord(
+                id: "kind-efficiency",
+                ts: 100,
+                agentType: "claude-code",
+                projectName: "agentBuild",
+                cwd: "/Users/dev/agentBuild",
+                toolName: "Read",
+                command: "README.md",
+                headline: "重复读文件已拦截",
+                riskLevel: .low,
+                outcome: .policyBlock,
+                ruleId: "efficiency_read_dedup"
+            ),
+            ApprovalAuditRecord(
+                id: "kind-vigil-policy",
+                ts: 200,
+                agentType: "claude-code",
+                projectName: "agentBuild",
+                cwd: "/Users/dev/agentBuild",
+                toolName: "Bash",
+                command: "git push --force",
+                headline: "禁止强推远端分支",
+                riskLevel: .high,
+                outcome: .policyBlock,
+                ruleId: "rule-force-push"
+            ),
+            ApprovalAuditRecord(
+                id: "kind-vigil-label",
+                ts: 250,
+                agentType: "pi",
+                projectName: "honour",
+                cwd: "/Users/dev/honour",
+                toolName: "bash",
+                command: "git checkout -b feat/foo",
+                headline: "执行 Git 仓库变更操作",
+                riskLevel: .medium,
+                outcome: .allow,
+                policyRuleLabel: "sf-guard-4e96c9e3fd2d"
+            ),
+            ApprovalAuditRecord(
+                id: "kind-native-command",
+                ts: 300,
+                agentType: "claude-code",
+                projectName: "agentBuild",
+                cwd: "/Users/dev/agentBuild",
+                toolName: "Bash",
+                command: "git push --force origin main",
+                headline: "用户拒绝强制推送",
+                riskLevel: .high,
+                outcome: .deny
+            ),
+            ApprovalAuditRecord(
+                id: "kind-native-headline-only",
+                ts: 350,
+                agentType: "codex",
+                projectName: "agentBuild",
+                cwd: "/Users/dev/agentBuild",
+                toolName: "Bash",
+                command: nil,
+                headline: "运行 `npm test`",
+                riskLevel: .low,
+                outcome: .allow
+            ),
+            ApprovalAuditRecord(
+                id: "kind-native-non-generic-tool",
+                ts: 380,
+                agentType: "codex",
+                projectName: "agentBuild",
+                cwd: "/Users/dev/agentBuild",
+                toolName: "write_file",
+                command: nil,
+                headline: "",
+                riskLevel: .medium,
+                outcome: .deny
+            ),
+            ApprovalAuditRecord(
+                id: "kind-empty-generic-shell",
+                ts: 400,
+                agentType: "codex",
+                projectName: "agentBuild",
+                cwd: "/Users/dev/agentBuild",
+                toolName: "bash",
+                command: nil,
+                headline: "",
+                riskLevel: .low,
+                outcome: .deny
+            ),
+            ApprovalAuditRecord(
+                id: "kind-empty",
+                ts: 500,
+                agentType: "codex",
+                projectName: "agentBuild",
+                cwd: "/Users/dev/agentBuild",
+                toolName: "",
+                command: nil,
+                headline: "",
+                riskLevel: .low,
+                outcome: .deny
+            ),
+        ]
+
+        for record in cases {
+            let kind = RulesAndAuditView.auditRecordRowActionKind(for: record)
+            let expectedKind: RulesAndAuditView.AuditRecordRowActionKind?
+            switch RulesAndAuditView.auditRecordRowAction(for: record) {
+            case .viewRules:
+                expectedKind = .viewRules
+            case .convertToRule:
+                expectedKind = .convertToRule
+            case nil:
+                expectedKind = nil
+            }
+            XCTAssertEqual(kind, expectedKind, "Mismatch for record \(record.id)")
+        }
     }
 }

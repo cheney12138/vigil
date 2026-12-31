@@ -10,23 +10,14 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         let metas = ImmuneGraduationPresentation.ruleMetas
         XCTAssertEqual(
             metas.map(\.ruleId),
-            [.shadowLoopBreaker, .shadowUnverifiedStop, .shadowEvidenceTamper, .shadowChecklistIncomplete, .shadowCodeRedlineStop]
+            [.shadowEvidenceTamper, .shadowLoopBreaker]
         )
 
-        XCTAssertEqual(metas[0].title, "重复报错死循环刹车")
-        XCTAssertEqual(metas[0].subtitle, "未改代码连错 2 次、或改后仍撞同错 3 次时自动暂停")
+        XCTAssertEqual(metas[0].title, "裁判与提交门禁防绕过")
+        XCTAssertEqual(metas[0].subtitle, "拦截 git --no-verify 跳过检查，以及擅自修改规则或门禁配置")
 
-        XCTAssertEqual(metas[1].title, "未跑验证禁止收工")
-        XCTAssertEqual(metas[1].subtitle, "改完代码没跑编译或测试就结束时，提示补跑一次验证")
-
-        XCTAssertEqual(metas[2].title, "防作弊与裁判防篡改")
-        XCTAssertEqual(metas[2].subtitle, "拦删测试、加跳过标记、改裁判配置或 --no-verify，确认前先备份")
-
-        XCTAssertEqual(metas[3].title, "漏做清单任务提醒")
-        XCTAssertEqual(metas[3].subtitle, "中途插话、删步骤或擅自跳过导致清单漏做时，自动提醒补齐")
-
-        XCTAssertEqual(metas[4].title, "代码红线未清提醒")
-        XCTAssertEqual(metas[4].subtitle, "改代码触发禁写项未修复就准备结束时，自动提醒先修正")
+        XCTAssertEqual(metas[1].title, "重复报错死循环刹车")
+        XCTAssertEqual(metas[1].subtitle, "未改代码连错 3 次、或改后仍连撞同错 4 次时自动暂停换思路")
 
         let forbiddenTerms = [
             "shadow_loop_breaker",
@@ -83,17 +74,11 @@ final class M7ImmuneGraduationUITests: XCTestCase {
 
         var oneSoft = allShadow
         oneSoft.shadowLoopBreaker = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: oneSoft), "1 项已开启 · 4 项仅记录")
+        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: oneSoft), "1 项已开启 · 1 项仅记录")
 
         var twoSoft = oneSoft
         twoSoft.shadowEvidenceTamper = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: twoSoft), "2 项已开启 · 3 项仅记录")
-
-        var allSoft = twoSoft
-        allSoft.shadowUnverifiedStop = .softBlock
-        allSoft.shadowChecklistIncomplete = .softBlock
-        allSoft.shadowCodeRedlineStop = .softBlock
-        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: allSoft), "5 项已开启")
+        XCTAssertEqual(ImmuneGraduationPresentation.sectionSummary(modes: twoSoft), "2 项已开启")
     }
 
     func testShouldDefaultExpandAndSectionBadge() {
@@ -144,9 +129,18 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             ImmuneGraduationPresentation.shouldDefaultExpand(modes: allShadow, summary: nonGraduatableReadySummary)
         )
 
-        var oneSoft = allShadow
-        oneSoft.shadowUnverifiedStop = .softBlock
-        XCTAssertTrue(ImmuneGraduationPresentation.shouldDefaultExpand(modes: oneSoft, summary: nil))
+        var retiredOnlySoft = allShadow
+        retiredOnlySoft.shadowUnverifiedStop = .softBlock
+        retiredOnlySoft.shadowChecklistIncomplete = .softBlock
+        retiredOnlySoft.shadowCodeRedlineStop = .softBlock
+        XCTAssertFalse(
+            ImmuneGraduationPresentation.shouldDefaultExpand(modes: retiredOnlySoft, summary: nil),
+            "退役的 3 条收尾拦截规则不应再触发前排自动护栏展开"
+        )
+
+        var oneActiveSoft = allShadow
+        oneActiveSoft.shadowLoopBreaker = .softBlock
+        XCTAssertTrue(ImmuneGraduationPresentation.shouldDefaultExpand(modes: oneActiveSoft, summary: nil))
     }
 
     func testScorecardTextFormatting() {
@@ -332,7 +326,7 @@ final class M7ImmuneGraduationUITests: XCTestCase {
         }
     }
 
-    func testRulesAndAuditViewEmbedsImmuneRuleRowsAcrossThreeRiskDomains() throws {
+    func testRulesAndAuditViewDecluttersAutoGuardsIntoTwoAuthoritativeSections() throws {
         let viewURL = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -340,14 +334,24 @@ final class M7ImmuneGraduationUITests: XCTestCase {
             .appendingPathComponent("Sources/AgentPulseNotch/Views/Settings/RulesAndAuditView.swift")
         let source = try String(contentsOf: viewURL, encoding: .utf8)
 
-        XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowLoopBreaker)"))
-        XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowUnverifiedStop)"))
         XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowEvidenceTamper)"))
-        XCTAssertTrue(source.contains(#"VigilSettingsSection("守护成效与省时", isFirst: true)"#))
-        XCTAssertTrue(source.contains(#"VigilSettingsSection("防空转与挂死止损", isFirst: false)"#))
-        XCTAssertTrue(source.contains(#"VigilSettingsSection("交付防作弊与并发保护")"#))
-        XCTAssertTrue(source.contains(#"VigilSettingsSection("高危操作与凭据安全底线")"#))
-        XCTAssertFalse(source.contains(#"VigilCollapsibleSection(\n            "内置高危操作确认""#))
+        XCTAssertTrue(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowLoopBreaker)"))
+        XCTAssertFalse(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowUnverifiedStop)"))
+        XCTAssertFalse(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowChecklistIncomplete)"))
+        XCTAssertFalse(source.contains("ImmuneSingleRuleRow(store: store, ruleId: .shadowCodeRedlineStop)"))
+        XCTAssertFalse(source.contains("SteeringAutonomyModeRow(store: store)"))
+
+        XCTAssertTrue(source.contains(#"VigilSettingsSection("安全与权限边界", isFirst: false)"#))
+        XCTAssertTrue(source.contains(#"VigilSettingsSection("并发与防空转保护")"#))
+        XCTAssertFalse(source.contains(#"VigilSettingsSection("结束前必检")"#))
+        XCTAssertFalse(source.contains(#"VigilSettingsSection("高危与敏感保护", isFirst: false)"#))
+        XCTAssertFalse(source.contains(#"VigilSettingsSection("防空转与重复读写")"#))
+
+        // Accurate 9-item count (7 toggles + 2 active immune rules) and customRules cross-link
+        XCTAssertTrue(source.contains("7 + ImmuneGraduationPresentation.ruleMetas.count"))
+        XCTAssertTrue(source.contains(#"title: "前往自定义规则""#))
+        XCTAssertTrue(source.contains("selectSubtab(.customRules)"))
+        XCTAssertTrue(source.contains("仅拦截根目录/重目录裸扫 grep/find 及整份 cat 超大文件，项目子目录与 --include 搜索自动放行"))
         XCTAssertEqual(ApprovalRulesSubtab.allCases, [.autoGuards, .customRules, .auditLedger])
     }
 

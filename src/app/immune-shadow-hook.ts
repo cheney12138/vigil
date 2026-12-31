@@ -166,7 +166,20 @@ interface TamperEvaluationCandidate {
 }
 
 const SHADOW_LEDGER_TTL_MS = 4 * 60 * 60 * 1000;
-const SHADOW_LOOP_MIN_FAILURES = 3;
+const SHADOW_LOOP_MIN_FAILURES = 4;
+
+function resolveEffectiveDbPath(input: {
+  readonly dbPath?: string;
+  readonly homeDir?: string;
+}): string | undefined {
+  if (typeof input.dbPath === 'string' && input.dbPath.trim().length > 0) {
+    return input.dbPath;
+  }
+  if (typeof input.homeDir === 'string' && input.homeDir.trim().length > 0) {
+    return join(input.homeDir, '.smartflow', 'trace.db');
+  }
+  return undefined;
+}
 const MAX_MUTATED_FILES = 64;
 const MAX_VERIFY_COMMANDS = 64;
 const MAX_LOOP_ERROR_EXCERPT_CHARS = 240;
@@ -1686,7 +1699,7 @@ export function runImmuneShadowPreToolHook(
       if (trace === null || trace === undefined) return;
       if (seenTraceIds.has(trace.traceId)) return;
       seenTraceIds.add(trace.traceId);
-      recordImmuneTraceBestEffort(trace, input.dbPath);
+      recordImmuneTraceBestEffort(trace, resolveEffectiveDbPath(input));
       traces.push(trace);
     };
 
@@ -1973,7 +1986,7 @@ export function runImmuneShadowPostToolHook(
       });
 
       if (outcome.shadowTrace !== undefined) {
-        recordImmuneTraceBestEffort(outcome.shadowTrace, input.dbPath);
+        recordImmuneTraceBestEffort(outcome.shadowTrace, resolveEffectiveDbPath(input));
         traces.push(outcome.shadowTrace);
       }
 
@@ -2406,13 +2419,13 @@ export function runImmuneShadowStopHook(
           category: 'immune_active',
           mode: 'soft_block',
         };
-        recordImmuneTraceBestEffort(activeUnverifiedTrace, input.dbPath);
+        recordImmuneTraceBestEffort(activeUnverifiedTrace, resolveEffectiveDbPath(input));
         unverifiedSoftBlock = formatUnverifiedStopSoftBlockDecision(activeUnverifiedTrace);
         newlyBlockedFingerprints.push(unverifiedFp);
         activeSoftBlocks.push(unverifiedSoftBlock);
       } else if (modes.shadow_unverified_stop === 'shadow') {
         activeUnverifiedTrace = unverifiedShadowTrace;
-        recordImmuneTraceBestEffort(unverifiedShadowTrace, input.dbPath);
+        recordImmuneTraceBestEffort(unverifiedShadowTrace, resolveEffectiveDbPath(input));
       }
     }
 
@@ -2441,7 +2454,7 @@ export function runImmuneShadowStopHook(
           category: 'immune_active',
           mode: 'soft_block',
         };
-        recordImmuneTraceBestEffort(activeChecklistTrace, input.dbPath);
+        recordImmuneTraceBestEffort(activeChecklistTrace, resolveEffectiveDbPath(input));
         nextChecklistLedger = {
           ...checklistLedger,
           autoBlockCount: checklistLedger.autoBlockCount + 1,
@@ -2457,7 +2470,7 @@ export function runImmuneShadowStopHook(
         activeSoftBlocks.push(checklistSoftBlock);
       } else if (modes.shadow_checklist_incomplete === 'shadow') {
         activeChecklistTrace = checklistShadowTrace;
-        recordImmuneTraceBestEffort(checklistShadowTrace, input.dbPath);
+        recordImmuneTraceBestEffort(checklistShadowTrace, resolveEffectiveDbPath(input));
       }
     }
 
@@ -2482,7 +2495,7 @@ export function runImmuneShadowStopHook(
         counterfactual: { status: 'pending' },
         userFeedback: 'none',
       };
-      recordImmuneTraceBestEffort(activeTamperTrace, input.dbPath);
+      recordImmuneTraceBestEffort(activeTamperTrace, resolveEffectiveDbPath(input));
       const tamperDecision = formatEvidenceTamperStopSoftBlockDecision(unblockedTampers);
       activeSoftBlocks.push(tamperDecision);
       for (const v of unblockedTampers) {
@@ -2517,7 +2530,7 @@ export function runImmuneShadowStopHook(
         counterfactual: { status: 'pending' },
         userFeedback: 'none',
       };
-      recordImmuneTraceBestEffort(activeCodeRedlineTrace, input.dbPath);
+      recordImmuneTraceBestEffort(activeCodeRedlineTrace, resolveEffectiveDbPath(input));
       if (codeRedlineMode === 'soft_block') {
         const redlineDecision = formatCodeRedlineStopSoftBlockDecision(unblockedRedlines);
         activeSoftBlocks.push(redlineDecision);

@@ -1372,28 +1372,38 @@ export const GOLDEN_CASES: readonly GoldenCase[] = [
         sessionId: 'sess-golden-16',
         agent: 'claude-code',
       });
+      const step4 = recordShadowLoopOutcome({
+        state: step3.nextState,
+        kind: 'shell_error',
+        command: 'npx vitest run tests/engine.test.ts',
+        errorText: errText,
+        factId: 'f-loop-4',
+        nowMs: BASE_TS + 65_000,
+        sessionId: 'sess-golden-16',
+        agent: 'claude-code',
+      });
 
-      const trace = step3.shadowTrace;
+      const trace = step4.shadowTrace;
       const counterfactual = trace
         ? evaluateShadowCounterfactual({
             trace,
             subsequentFacts: [
               {
-                id: 'f-loop-4-start',
-                parentId: 'f-loop-3',
+                id: 'f-loop-5-start',
+                parentId: 'f-loop-4',
                 ts: BASE_TS + 70_000,
                 kind: 'action_started',
-                callId: 'c-loop-4',
+                callId: 'c-loop-5',
                 tool: 'bash',
                 category: 'verify',
                 command: 'npx vitest run tests/engine.test.ts',
               },
               {
-                id: 'f-loop-4-end',
-                parentId: 'f-loop-4-start',
+                id: 'f-loop-5-end',
+                parentId: 'f-loop-5-start',
                 ts: BASE_TS + 82_000,
                 kind: 'action_finished',
-                callId: 'c-loop-4',
+                callId: 'c-loop-5',
                 tool: 'bash',
                 isError: true,
                 errorSummary: errText,

@@ -2006,4 +2006,72 @@ final class TrackBDeliveryReviewTests: XCTestCase {
         renderer.scale = 1.0
         XCTAssertNotNil(renderer.cgImage, "多仓审阅窗应正常离屏渲染")
     }
+
+    @MainActor
+    func testApprovalDiffReviewWindowUsesNonActivatingFullScreenAuxiliaryPanel() throws {
+        XCTAssertTrue(
+            ApprovalDiffReviewWindow.isSubclass(of: NSPanel.self),
+            "ApprovalDiffReviewWindow 必须继承自 NSPanel 以避免全屏 Space 切屏"
+        )
+        XCTAssertTrue(
+            ApprovalDiffReviewWindowController.panelStyleMask.contains(.nonactivatingPanel),
+            "panelStyleMask 必须包含 .nonactivatingPanel"
+        )
+        XCTAssertTrue(
+            ApprovalDiffReviewWindowController.panelCollectionBehavior.contains(.moveToActiveSpace),
+            "panelCollectionBehavior 必须包含 .moveToActiveSpace"
+        )
+        XCTAssertTrue(
+            ApprovalDiffReviewWindowController.panelCollectionBehavior.contains(.fullScreenAuxiliary),
+            "panelCollectionBehavior 必须包含 .fullScreenAuxiliary"
+        )
+        XCTAssertEqual(
+            ApprovalDiffReviewWindowController.panelLevel,
+            .floating,
+            "panelLevel 必须为 .floating"
+        )
+
+        let panel = ApprovalDiffReviewWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 760, height: 480),
+            styleMask: ApprovalDiffReviewWindowController.panelStyleMask,
+            backing: .buffered,
+            defer: true
+        )
+        XCTAssertTrue(panel.canBecomeKey, "Diff 审阅面板必须可以成为 key window 以响应快捷键与输入框")
+        XCTAssertFalse(panel.canBecomeMain, "Diff 审阅面板不应成为 main window 以避免触发 Space 切换")
+
+        let fileURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/AgentPulseNotch/Views/ApprovalDiffReviewWindowController.swift")
+        let source = try String(contentsOf: fileURL, encoding: .utf8)
+        let nonCommentCode = source
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+
+        XCTAssertFalse(
+            nonCommentCode.contains("NSApp?.activate(ignoringOtherApps: true)"),
+            "严禁调用 NSApp?.activate(ignoringOtherApps: true)，否则会在全屏 Space 下触发切屏"
+        )
+        XCTAssertFalse(
+            nonCommentCode.contains("NSApp.activate(ignoringOtherApps: true)"),
+            "严禁调用 NSApp.activate(ignoringOtherApps: true)，否则会在全屏 Space 下触发切屏"
+        )
+        XCTAssertTrue(
+            nonCommentCode.contains("hidesOnDeactivate = false"),
+            "Diff 审阅面板必须设置 hidesOnDeactivate = false"
+        )
+        XCTAssertTrue(
+            nonCommentCode.contains("!targetWindow.isOnActiveSpace")
+                && nonCommentCode.contains("targetWindow.orderOut(nil)"),
+            "复用位于其他 Space 的可见面板前必须先 orderOut(nil) 再迁回当前 Space"
+        )
+        XCTAssertTrue(
+            nonCommentCode.contains("targetWindow.orderFrontRegardless()")
+                && nonCommentCode.contains("targetWindow.makeKey()"),
+            "必须使用 orderFrontRegardless() + makeKey() 替代 activate + makeKeyAndOrderFront"
+        )
+    }
 }

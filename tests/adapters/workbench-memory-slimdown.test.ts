@@ -523,10 +523,10 @@ describe('Workbench & CommandBaselines Memory Slim-Down', () => {
       'utf8',
     );
     expect(distillSrc).toContain(
-      'PRAGMA busy_timeout = 1500; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;',
+      'PRAGMA busy_timeout = 1500; PRAGMA cache_size = -2000; PRAGMA temp_store = DEFAULT;',
     );
     const retroMatches = retroSrc.match(
-      /PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;/gu,
+      /PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = DEFAULT;/gu,
     );
     expect(retroMatches?.length).toBe(2);
   });

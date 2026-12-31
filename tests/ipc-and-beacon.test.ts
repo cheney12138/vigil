@@ -933,6 +933,9 @@ describe('agent-pulse-beacon 扩展', () => {
     agentPulseBeacon(pi);
     expect([...handlers.keys()]).toEqual([
       'session_start',
+      'agent_start',
+      'input',
+      'cache_warming_decision',
       'before_agent_start',
       'tool_execution_start',
       'tool_execution_update',
@@ -954,10 +957,15 @@ describe('agent-pulse-beacon 扩展', () => {
         getCwd: () => '/work/quiet',
       },
     };
-    for (const handler of handlers.values()) {
-      await expect(
-        Promise.resolve(handler({ toolName: 'bash', args: { command: 'ls' } }, ctx)),
-      ).resolves.toBeUndefined();
+    for (const [name, handler] of handlers.entries()) {
+      const result = await Promise.resolve(
+        handler({ toolName: 'bash', args: { command: 'ls' } }, ctx),
+      );
+      if (name === 'cache_warming_decision') {
+        expect(result).toEqual({ action: 'stop' });
+      } else {
+        expect(result).toBeUndefined();
+      }
     }
     await delay(120);
   });

@@ -584,4 +584,64 @@ describe('cross-agent peer file conflict detection (0-Token)', () => {
     expect(agentsMdBrief.riskLevel).toBe('high');
     expect(agentsMdBrief.headline).toBe('修改受保护的规则文件');
   });
+
+  it('distinguishes destructive git checkout (-- paths / -f) from branch switching headlines', () => {
+    const restoreFileBrief = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: [
+        'cd /repo && base=$(git merge-base origin/master HEAD) && git checkout $base -- \\',
+        '  src/main/java/Foo.java \\',
+        '  src/main/java/Bar.java \\',
+        '  && echo "reverted"',
+      ].join('\n'),
+    });
+    expect(restoreFileBrief.riskLevel).toBe('high');
+    expect(restoreFileBrief.factors).toContain('丢弃本地变更');
+    expect(restoreFileBrief.headline).toBe('覆盖或还原工作区文件');
+
+    const forceCheckoutBrief = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'git checkout -f main',
+    });
+    expect(forceCheckoutBrief.riskLevel).toBe('high');
+    expect(forceCheckoutBrief.factors).toContain('丢弃本地变更');
+    expect(forceCheckoutBrief.headline).toBe('覆盖或还原工作区文件');
+
+    const forceLongBrief = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'git checkout --force main',
+    });
+    expect(forceLongBrief.riskLevel).toBe('high');
+    expect(forceLongBrief.headline).toBe('覆盖或还原工作区文件');
+
+    const switchBranchBrief = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'git checkout main',
+    });
+    expect(switchBranchBrief.riskLevel).toBe('medium');
+    expect(switchBranchBrief.factors).toContain('Git 变更');
+    expect(switchBranchBrief.headline).toBe('切换或创建 Git 分支');
+
+    const createBranchBrief = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'git checkout -b fix/foo',
+    });
+    expect(createBranchBrief.riskLevel).toBe('medium');
+    expect(createBranchBrief.factors).toContain('Git 变更');
+    expect(createBranchBrief.headline).toBe('切换或创建 Git 分支');
+
+    const createBranchAttachedBrief = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'git checkout -bfix-branch',
+    });
+    expect(createBranchAttachedBrief.riskLevel).toBe('medium');
+    expect(createBranchAttachedBrief.headline).toBe('切换或创建 Git 分支');
+
+    const createBranchNamedFlagBrief = analyzeApprovalRequest({
+      toolName: 'Bash',
+      command: 'git checkout -b -f',
+    });
+    expect(createBranchNamedFlagBrief.riskLevel).toBe('medium');
+    expect(createBranchNamedFlagBrief.headline).toBe('切换或创建 Git 分支');
+  });
 });

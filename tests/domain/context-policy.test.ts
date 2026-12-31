@@ -32,6 +32,7 @@ import type {
   FactEvent,
   SessionAutoCompactStatus,
   TurnProjection,
+  WorkspaceGitInput,
 } from '../../src/domain/types.js';
 
 const TS = 1_736_200_000_000;
@@ -1194,5 +1195,254 @@ describe('SSOT Synergy: CompactionFact.tokensAfter, session-hygiene & WorkWave',
       '/Users/dev/repo-b',
       '/Users/dev/repo-a',
     ]);
+  });
+
+  it('excludes read-only external repos with no discovered changes from WorkWave.referencedRepoRoots', () => {
+    const readonlyRepo = '/Users/dev/readonly-repo';
+    const turn = makeTurn({
+      id: 'turn-readonly',
+      turnIndex: 0,
+      startedAt: TS,
+      endedAt: TS + 5_000,
+      mutationCount: 0,
+      verifyPassCount: 0,
+      touchedFiles: [],
+      referencedRepos: [{ repoDir: readonlyRepo, hasWriteCommand: false }],
+    });
+    const gitTruthByCwd = new Map<string, WorkspaceGitInput>([
+      [
+        readonlyRepo,
+        {
+          latest: {
+            cwd: readonlyRepo,
+            isGitRepo: true,
+            headCommit: 'abc123',
+            modifiedFiles: [],
+            untrackedFiles: [],
+            fileDeltas: [],
+            capturedAt: TS + 5_000,
+          },
+        },
+      ],
+    ]);
+    const summaries = buildWorkspaceSummaries(
+      [
+        {
+          sessionId: 'sess-readonly-ext',
+          agentType: 'pi',
+          cwd: CWD,
+          projectName: 'agent-pulse',
+          liveState: 'idle',
+          lastActivityAt: TS + 5_000,
+          headline: 'TRA-2149 readonly lookup',
+          projection: {
+            sessionId: 'sess-readonly-ext',
+            agentType: 'pi',
+            cwd: CWD,
+            lifecycleState: 'idle',
+            health: 'healthy',
+            currentTurnPrompt: 'TRA-2149 readonly lookup',
+            episodes: [],
+            turns: [turn],
+            alerts: [],
+            annotations: [],
+            summary: {
+              totalTurns: 1,
+              totalFacts: 2,
+              totalActions: 2,
+              totalMutations: 0,
+              totalVerifies: 0,
+              verifyPassCount: 0,
+              verifyFailCount: 0,
+              probeCount: 0,
+              errorCount: 0,
+              compactionCount: 0,
+              uniqueTouchedFiles: [],
+              durationMs: 5_000,
+              unverifiedMutationsRemaining: 0,
+            },
+            pendingL2Triggers: [],
+          },
+        },
+      ],
+      { gitTruthByCwd },
+    );
+    expect(summaries[0]?.waves[0]?.referencedRepoRoots).toBeUndefined();
+  });
+
+  it('excludes write-command external repos proven clean against the wave baseline', () => {
+    const cleanRepo = '/Users/dev/clean-write-repo';
+    const turn = makeTurn({
+      id: 'turn-clean-write',
+      turnIndex: 0,
+      startedAt: TS,
+      endedAt: TS + 5_000,
+      mutationCount: 0,
+      verifyPassCount: 0,
+      touchedFiles: [],
+      referencedRepos: [{ repoDir: cleanRepo, hasWriteCommand: true }],
+    });
+    const gitTruthByCwd = new Map<string, WorkspaceGitInput>([
+      [
+        cleanRepo,
+        {
+          baselineWaveKey: 'turn-clean-write',
+          baseline: {
+            cwd: cleanRepo,
+            isGitRepo: true,
+            headCommit: 'deadbeef',
+            modifiedFiles: [],
+            untrackedFiles: [],
+            fileDeltas: [],
+            capturedAt: TS,
+          },
+          latest: {
+            cwd: cleanRepo,
+            isGitRepo: true,
+            headCommit: 'deadbeef',
+            modifiedFiles: [],
+            untrackedFiles: [],
+            fileDeltas: [],
+            capturedAt: TS + 5_000,
+          },
+        },
+      ],
+    ]);
+    const summaries = buildWorkspaceSummaries(
+      [
+        {
+          sessionId: 'sess-clean-write',
+          agentType: 'pi',
+          cwd: CWD,
+          projectName: 'agent-pulse',
+          liveState: 'idle',
+          lastActivityAt: TS + 5_000,
+          headline: 'clean write repo',
+          projection: {
+            sessionId: 'sess-clean-write',
+            agentType: 'pi',
+            cwd: CWD,
+            lifecycleState: 'idle',
+            health: 'healthy',
+            currentTurnPrompt: 'clean write repo',
+            episodes: [],
+            turns: [turn],
+            alerts: [],
+            annotations: [],
+            summary: {
+              totalTurns: 1,
+              totalFacts: 2,
+              totalActions: 2,
+              totalMutations: 0,
+              totalVerifies: 0,
+              verifyPassCount: 0,
+              verifyFailCount: 0,
+              probeCount: 0,
+              errorCount: 0,
+              compactionCount: 0,
+              uniqueTouchedFiles: [],
+              durationMs: 5_000,
+              unverifiedMutationsRemaining: 0,
+            },
+            pendingL2Triggers: [],
+          },
+        },
+      ],
+      { gitTruthByCwd },
+    );
+    expect(summaries[0]?.waves[0]?.referencedRepoRoots).toBeUndefined();
+  });
+
+  it('includes read-only external repos when gitTruthByCwd discovers a real dirty change', () => {
+    const dirtyRepo = '/Users/dev/dirty-readonly-repo';
+    const turn = makeTurn({
+      id: 'turn-dirty-readonly',
+      turnIndex: 0,
+      startedAt: TS,
+      endedAt: TS + 5_000,
+      mutationCount: 0,
+      verifyPassCount: 0,
+      touchedFiles: [],
+      referencedRepos: [{ repoDir: dirtyRepo, hasWriteCommand: false }],
+    });
+    const gitTruthByCwd = new Map<string, WorkspaceGitInput>([
+      [
+        dirtyRepo,
+        {
+          baselineWaveKey: 'turn-dirty-readonly',
+          baseline: {
+            cwd: dirtyRepo,
+            isGitRepo: true,
+            headCommit: 'aaa111',
+            modifiedFiles: [],
+            untrackedFiles: [],
+            fileDeltas: [],
+            capturedAt: TS,
+          },
+          latest: {
+            cwd: dirtyRepo,
+            isGitRepo: true,
+            headCommit: 'aaa111',
+            modifiedFiles: ['src/feature.ts'],
+            untrackedFiles: [],
+            fileDeltas: [
+              {
+                path: 'src/feature.ts',
+                status: 'modified',
+                addedLines: 4,
+                removedLines: 1,
+              },
+            ],
+            capturedAt: TS + 5_000,
+          },
+        },
+      ],
+    ]);
+    const summaries = buildWorkspaceSummaries(
+      [
+        {
+          sessionId: 'sess-dirty-readonly',
+          agentType: 'pi',
+          cwd: CWD,
+          projectName: 'agent-pulse',
+          liveState: 'idle',
+          lastActivityAt: TS + 5_000,
+          headline: 'dirty readonly repo',
+          projection: {
+            sessionId: 'sess-dirty-readonly',
+            agentType: 'pi',
+            cwd: CWD,
+            lifecycleState: 'idle',
+            health: 'healthy',
+            currentTurnPrompt: 'dirty readonly repo',
+            episodes: [],
+            turns: [turn],
+            alerts: [],
+            annotations: [],
+            summary: {
+              totalTurns: 1,
+              totalFacts: 2,
+              totalActions: 2,
+              totalMutations: 0,
+              totalVerifies: 0,
+              verifyPassCount: 0,
+              verifyFailCount: 0,
+              probeCount: 0,
+              errorCount: 0,
+              compactionCount: 0,
+              uniqueTouchedFiles: [],
+              durationMs: 5_000,
+              unverifiedMutationsRemaining: 0,
+            },
+            pendingL2Triggers: [],
+          },
+        },
+      ],
+      { gitTruthByCwd },
+    );
+    expect(summaries[0]?.waves[0]?.referencedRepoRoots).toEqual([dirtyRepo]);
+    expect(summaries[0]?.waves[0]?.codeChanges?.map((c) => c.path)).toContain(
+      `${dirtyRepo}/src/feature.ts`,
+    );
   });
 });

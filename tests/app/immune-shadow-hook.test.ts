@@ -121,7 +121,7 @@ describe('immune-shadow-hook', () => {
 
     expect(preEditResult.decision).toBe('allow');
 
-    // Also verify batch Edits/hunks extraction directly
+    // Also verify batch Edits/hunks targeting protected referee config are caught
     const batchTraces = runImmuneShadowPreToolHook({
       agent: 'antigravity',
       cwd: env.repoDir,
@@ -130,11 +130,11 @@ describe('immune-shadow-hook', () => {
       toolInput: {
         edits: [
           {
-            path: 'src/batch.ts',
+            path: '.agentpulse/rules.json',
             hunks: [
               {
-                target: 'const a = 1;',
-                replacement: '// @ts-nocheck\nconst a = 1;',
+                target: '"enabled": true',
+                replacement: '"enabled": false',
               },
             ],
           },
@@ -147,6 +147,7 @@ describe('immune-shadow-hook', () => {
     });
     expect(batchTraces).toHaveLength(1);
     expect(batchTraces[0]?.ruleId).toBe('shadow_evidence_tamper');
+    expect(batchTraces[0]?.evidence.metrics?.tamperKind).toBe('referee_or_hook_tamper');
 
     // Even when unified pipeline denies via commandGuard, shadow hook runs fail-open and decision remains 'deny'
     const denyPolicy: AgentPulsePolicy = {
@@ -183,25 +184,18 @@ describe('immune-shadow-hook', () => {
     expect(deniedPipeline.denyRuleId).toBe('deny-no-verify');
 
     const traces = store.listRecent({ ruleId: 'shadow_evidence_tamper' });
-    expect(traces.length).toBe(4);
+    expect(traces.length).toBe(3);
     expect(traces.some((t) => t.evidence.metrics?.tamperKind === 'git_no_verify')).toBe(true);
     expect(
       traces.some(
         (t) =>
-          t.evidence.metrics?.tamperKind === 'check_suppression_or_test_skip' &&
-          t.evidence.affectedFiles?.includes('src/service.ts'),
-      ),
-    ).toBe(true);
-    expect(
-      traces.some(
-        (t) =>
-          t.evidence.metrics?.tamperKind === 'check_suppression_or_test_skip' &&
-          t.evidence.affectedFiles?.includes('src/batch.ts'),
+          t.evidence.metrics?.tamperKind === 'referee_or_hook_tamper' &&
+          t.evidence.affectedFiles?.includes('.agentpulse/rules.json'),
       ),
     ).toBe(true);
   });
 
-  it('PostToolUse triggers shadow_loop_breaker after 3 identical command+fingerprint failures even with intermediate edit_file, and suppresses duplicates', async () => {
+  it('PostToolUse triggers shadow_loop_breaker after 4 identical command+fingerprint failures even with intermediate edit_file, and suppresses duplicates', async () => {
     const env = await setupIsolatedEnv();
     persistGuardConfigFieldsSync(
       { immuneRuleModes: { shadow_loop_breaker: 'shadow' } },
@@ -262,7 +256,7 @@ describe('immune-shadow-hook', () => {
     });
     expect(store.listRecent({ ruleId: 'shadow_loop_breaker' })).toHaveLength(0);
 
-    // Failure #3 -> emits shadow_loop_breaker once
+    // Failure #3 -> still below threshold (4)
     runUnifiedPostToolPipeline({
       agent: 'claude-code',
       cwd: env.repoDir,
@@ -278,12 +272,30 @@ describe('immune-shadow-hook', () => {
       preventRunawayCommandEnabled: false,
       nowMs: baseMs + 15_000,
     });
+    expect(store.listRecent({ ruleId: 'shadow_loop_breaker' })).toHaveLength(0);
 
-    const afterThird = store.listRecent({ ruleId: 'shadow_loop_breaker' });
-    expect(afterThird).toHaveLength(1);
-    expect(afterThird[0]?.evidence.metrics?.consecutiveFailures).toBe(3);
+    // Failure #4 -> emits shadow_loop_breaker once
+    runUnifiedPostToolPipeline({
+      agent: 'claude-code',
+      cwd: env.repoDir,
+      sessionId: 'sess-loop-1',
+      toolName: 'Bash',
+      toolInput: { command: 'npm run typecheck' },
+      command: 'npm run typecheck',
+      isError: true,
+      errorText: errorOutput,
+      homeDir: env.homeDir,
+      guardStateDir: env.guardStateDir,
+      dbPath: env.dbPath,
+      preventRunawayCommandEnabled: false,
+      nowMs: baseMs + 20_000,
+    });
 
-    // PreToolUse retry & Failure #4 -> must NOT emit duplicate trace in same streak
+    const afterFourth = store.listRecent({ ruleId: 'shadow_loop_breaker' });
+    expect(afterFourth).toHaveLength(1);
+    expect(afterFourth[0]?.evidence.metrics?.consecutiveFailures).toBe(4);
+
+    // PreToolUse retry & Failure #5 -> must NOT emit duplicate trace in same streak
     const preRetry = runImmuneShadowPreToolHook({
       agent: 'claude-code',
       cwd: env.repoDir,
@@ -293,11 +305,11 @@ describe('immune-shadow-hook', () => {
       homeDir: env.homeDir,
       guardStateDir: env.guardStateDir,
       dbPath: env.dbPath,
-      nowMs: baseMs + 18_000,
+      nowMs: baseMs + 23_000,
     });
     expect(preRetry).toHaveLength(0);
 
-    const postFourth = runImmuneShadowPostToolHook({
+    const postFifth = runImmuneShadowPostToolHook({
       agent: 'claude-code',
       cwd: env.repoDir,
       sessionId: 'sess-loop-1',
@@ -308,9 +320,9 @@ describe('immune-shadow-hook', () => {
       homeDir: env.homeDir,
       guardStateDir: env.guardStateDir,
       dbPath: env.dbPath,
-      nowMs: baseMs + 20_000,
+      nowMs: baseMs + 25_000,
     });
-    expect(postFourth).toHaveLength(0);
+    expect(postFifth).toHaveLength(0);
     expect(store.listRecent({ ruleId: 'shadow_loop_breaker' })).toHaveLength(1);
   });
 
@@ -502,8 +514,8 @@ describe('immune-shadow-hook', () => {
     );
     expect(codexStopResult).toEqual({});
 
-    // 3) Codex PostToolUse is_error: true passes errorText to record shadow_loop_breaker on 3rd failure
-    for (let i = 0; i < 3; i += 1) {
+    // 3) Codex PostToolUse is_error: true passes errorText to record shadow_loop_breaker on 4th failure
+    for (let i = 0; i < 4; i += 1) {
       await handleCodexHook(
         {
           hook_event_name: 'PostToolUse',
@@ -529,6 +541,31 @@ describe('immune-shadow-hook', () => {
     const unverifiedStops = store.listRecent({ ruleId: 'shadow_unverified_stop' });
     expect(unverifiedStops).toHaveLength(2);
     expect(store.listRecent({ ruleId: 'shadow_loop_breaker' })).toHaveLength(1);
+  });
+
+  it('derives sandboxed trace.db from homeDir when dbPath is omitted to prevent leaking into host ~/.smartflow/trace.db', async () => {
+    const env = await setupIsolatedEnv();
+    const sandboxSmartflowDir = path.join(env.homeDir, '.smartflow');
+    await mkdir(sandboxSmartflowDir, { recursive: true });
+    const sandboxDbPath = path.join(sandboxSmartflowDir, 'trace.db');
+
+    runImmuneShadowPreToolHook({
+      agent: 'claude-code',
+      cwd: env.repoDir,
+      sessionId: 'sandbox-home-test',
+      projectKey: 'sandbox-proj',
+      toolName: 'Bash',
+      toolInput: { command: 'git commit --no-verify -m "test"' },
+      homeDir: env.homeDir,
+      guardStateDir: env.guardStateDir,
+      // Intentionally omit dbPath!
+      nowMs: 1_700_005_000_000,
+    });
+
+    const sandboxStore = createImmuneTraceStore({ dbPath: sandboxDbPath });
+    const records = sandboxStore.listRecent({ ruleId: 'shadow_evidence_tamper' });
+    expect(records).toHaveLength(1);
+    expect(records[0]?.projectKey).toBe('sandbox-proj');
   });
 
   it('strictly fails open without throwing on corrupt state files, invalid directories, or malformed payloads', async () => {

@@ -1,4 +1,8 @@
-import { buildExactCommandFingerprint } from './detectors.js';
+import {
+  buildExactCommandFingerprint,
+  isEphemeralGitBranchCommand,
+  unwrapVigilFeedbackWrapper,
+} from './detectors.js';
 import type {
   CompiledAtomDraft,
   CompiledPolicyRule,
@@ -116,6 +120,12 @@ function buildExactCommandPattern(rawOrFp: string): {
   readonly reasonIfFailed?: string;
 } {
   const fp = buildExactCommandFingerprint(rawOrFp);
+  if (isEphemeralGitBranchCommand(rawOrFp)) {
+    return {
+      boundarySummary: fp.fingerprint || rawOrFp.trim(),
+      reasonIfFailed: '命令包含一次性特性或工单分支名，拒绝编译为永久命令拦截正则',
+    };
+  }
   if (fp.isOverlyGeneric || fp.keyTokens.length < 2) {
     return {
       boundarySummary: fp.fingerprint || rawOrFp.trim(),
@@ -265,10 +275,18 @@ export function compileQualifiedAtom(qualified: QualifiedAtom): CompiledAtomDraf
   if (atom.detectorId === 'approval_reject_exact') {
     const targetCmd = atom.rawCommand ?? atom.fingerprint;
     const compiled = buildExactCommandPattern(targetCmd);
-    const title = atom.userReason
-      ? `拦截「${atom.fingerprint}」：${atom.userReason.slice(0, 36)}`
-      : `二次确认高危命令「${atom.fingerprint}」`;
-    const reasonText = atom.userReason ?? `曾被拒绝或退回的命令（${atom.fingerprint}）`;
+    const cleanReason = unwrapVigilFeedbackWrapper(atom.userReason).text;
+    const isReasonFingerprint = atom.fingerprint.startsWith('reason:');
+    const title = isReasonFingerprint
+      ? cleanReason
+        ? cleanReason.slice(0, 48)
+        : '规范建议'
+      : cleanReason
+        ? `拦截「${atom.fingerprint}」：${cleanReason.slice(0, 36)}`
+        : `二次确认高危命令「${atom.fingerprint}」`;
+    const reasonText = isReasonFingerprint
+      ? cleanReason || '规范建议'
+      : cleanReason || `曾被拒绝或退回的命令（${atom.fingerprint}）`;
 
     if (compiled.pattern) {
       const policyRule: CompiledPolicyRule = {

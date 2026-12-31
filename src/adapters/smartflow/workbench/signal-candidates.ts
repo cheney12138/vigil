@@ -28,6 +28,7 @@ import {
   mergeOverlappingWorkflowCandidates,
   qualifyAtom,
   qualifyWorkflowSkillSteps,
+  unwrapVigilFeedbackWrapper,
   type MergedWorkflowCandidate,
   type QualificationContext,
   type WorkflowMergeCandidateInput,
@@ -2099,6 +2100,66 @@ export function buildAutoDeliveryContractCandidates(
   return out;
 }
 
+const MULTICA_WORKSPACE_SEGMENT = '/multica_workspaces/';
+const DIFF_REVIEW_SPLIT_STEPS_PRESET_RE = /^请先将改文件\/提交与|先拆分后再提交/u;
+
+function isTemporaryWorkspacePath(filePath: string | undefined): boolean {
+  if (!filePath) return false;
+  const normalized = filePath.replace(/\\/gu, '/');
+  if (normalized.includes(MULTICA_WORKSPACE_SEGMENT)) {
+    return true;
+  }
+  return IGNORED_SIGNAL_PROJECTS.has(basename(normalized).toLowerCase());
+}
+
+function extractRepoPathFromCommand(command: string | undefined): string | undefined {
+  if (!command) return undefined;
+  const patterns = [
+    /(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/gu,
+    /\bgit\s+-C\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/gu,
+  ];
+  for (const re of patterns) {
+    for (const match of command.matchAll(re)) {
+      const rawCandidate = (match[1] ?? match[2] ?? match[3] ?? '').trim();
+      if (!rawCandidate || !rawCandidate.startsWith('/')) continue;
+      if (rawCandidate.includes('..')) continue;
+      if (isTemporaryWorkspacePath(rawCandidate)) continue;
+      const resolvedCandidate = resolve(rawCandidate);
+      if (isTemporaryWorkspacePath(resolvedCandidate)) continue;
+      if (existsSync(resolvedCandidate)) {
+        return resolvedCandidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+function resolvePermanentRepoFromProjectName(
+  rawProjName: string | undefined,
+  projectMap: ReadonlyMap<string, ResolvedProject>,
+): ResolvedProject | undefined {
+  if (!rawProjName || !rawProjName.includes('·')) return undefined;
+  const parts = rawProjName.split('·');
+  const repoName = parts[parts.length - 1]?.trim();
+  if (!repoName) return undefined;
+  const candidate = resolveProject(repoName, projectMap);
+  if (candidate.projectCwd !== undefined && !isTemporaryWorkspacePath(candidate.projectCwd)) {
+    return candidate;
+  }
+  const repoLower = repoName.toLowerCase();
+  for (const entry of projectMap.values()) {
+    if (
+      entry.projectCwd !== undefined &&
+      !isTemporaryWorkspacePath(entry.projectCwd) &&
+      (entry.projectName.toLowerCase() === repoLower ||
+        basename(entry.projectCwd).toLowerCase() === repoLower)
+    ) {
+      return entry;
+    }
+  }
+  return undefined;
+}
+
 export function buildLiveCorrectionCandidates(
   ctx: Pick<SignalCandidateContext, 'homeDir' | 'pathOpts' | 'policyStore' | 'candidateAtomFingerprints'>,
   db: DatabaseSync,
@@ -2143,6 +2204,7 @@ export function buildLiveCorrectionCandidates(
 
     const rawCwd = asNonEmptyString(row.cwd) ?? asNonEmptyString(row.project_key);
     const rawProjName = asNonEmptyString(row.project_name);
+    const command = asNonEmptyString(row.command);
     let resolvedFromMap = resolveProject(rawCwd, projectMap);
     if (resolvedFromMap.projectCwd === undefined && rawProjName !== undefined) {
       resolvedFromMap = resolveProject(rawProjName, projectMap);
@@ -2156,15 +2218,41 @@ export function buildLiveCorrectionCandidates(
         }
       }
     }
-    const effectiveCwd = resolvedFromMap.projectCwd ?? rawCwd;
+    let effectiveCwd = resolvedFromMap.projectCwd ?? rawCwd;
+    let recoveredFromTempWorkdir = false;
+    if (isTemporaryWorkspacePath(effectiveCwd)) {
+      const recoveredPath = extractRepoPathFromCommand(command);
+      if (recoveredPath !== undefined) {
+        effectiveCwd = recoveredPath;
+        recoveredFromTempWorkdir = true;
+        resolvedFromMap = resolveProject(recoveredPath, projectMap);
+        if (resolvedFromMap.projectCwd === undefined) {
+          resolvedFromMap = {
+            ...resolvedFromMap,
+            projectKey: recoveredPath,
+            projectCwd: recoveredPath,
+            projectName: basename(recoveredPath) || resolvedFromMap.projectName,
+            exists: true,
+          };
+        }
+      } else {
+        const byName = resolvePermanentRepoFromProjectName(rawProjName, projectMap);
+        if (byName !== undefined && byName.projectCwd !== undefined) {
+          resolvedFromMap = byName;
+          effectiveCwd = byName.projectCwd;
+          recoveredFromTempWorkdir = true;
+        }
+      }
+    }
     const scope: 'project' | 'global' = effectiveCwd !== undefined ? 'project' : 'global';
     const projectName =
       resolvedFromMap.projectCwd !== undefined
         ? resolvedFromMap.projectName
         : (asNonEmptyString(row.project_name) ??
           (effectiveCwd !== undefined ? basename(effectiveCwd) || effectiveCwd : '全局'));
-    const projectKey =
-      resolvedFromMap.projectKey ?? asNonEmptyString(row.project_key) ?? effectiveCwd;
+    const projectKey = recoveredFromTempWorkdir
+      ? (resolvedFromMap.projectKey ?? effectiveCwd)
+      : (resolvedFromMap.projectKey ?? asNonEmptyString(row.project_key) ?? effectiveCwd);
     const scopeKey = scope === 'global' ? 'global' : projectKey ?? projectName;
     if (effectiveCwd !== undefined) {
       cwdByScopeKey.set(scopeKey, effectiveCwd);
@@ -2175,7 +2263,6 @@ export function buildLiveCorrectionCandidates(
 
     const ts = asFiniteNumber(row.timestamp) ?? v2Ctx.nowMs;
     const sessionId = asNonEmptyString(row.session_id);
-    const command = asNonEmptyString(row.command);
     const reason = asNonEmptyString(row.reason);
     const detail = asNonEmptyString(row.detail);
     const title = asNonEmptyString(row.title) ?? kind;
@@ -2187,18 +2274,53 @@ export function buildLiveCorrectionCandidates(
       if (command === undefined && reason === undefined) {
         continue;
       }
+      const unwrapped = unwrapVigilFeedbackWrapper(reason);
+      if (kind === 'approval_deny' && unwrapped.fromDiffReviewWindow) {
+        const cleanText = unwrapped.text.trim();
+        if (
+          cleanText.length === 0 ||
+          DIFF_REVIEW_SPLIT_STEPS_PRESET_RE.test(cleanText)
+        ) {
+          continue;
+        }
+        const rawKey = `live_sem:diff_review:${cleanText.toLowerCase().replace(/\s+/gu, ' ')}`;
+        const cachedVerdict = ctx.policyStore.getCachedSemanticVerdict(rawKey);
+        semanticInputs.push({
+          ...(sessionId === undefined ? {} : { sessionId }),
+          ...(projectKey === undefined ? {} : { projectKey }),
+          projectName,
+          scope,
+          fingerprint: rawKey,
+          userText: cleanText,
+          ...(cachedVerdict === undefined ? {} : { preExistingVerdict: cachedVerdict }),
+          timestamp: ts,
+          triggeredInLiveFlow: true,
+          evidence: [
+            {
+              ...(sessionId === undefined ? {} : { sessionId }),
+              ...(command === undefined ? {} : { command }),
+              quote: clipText(cleanText, 260),
+              timestamp: ts,
+              projectName,
+            },
+          ],
+        });
+        continue;
+      }
+
       const cmdOrTitle = command ?? title;
       if (kind === 'approval_deny_rule') {
         const exactFp = buildExactCommandFingerprint(cmdOrTitle).fingerprint || cmdOrTitle;
         denyRuleEventFingerprints.add(`${scopeKey}::${exactFp}`);
       }
+      const cleanReason = unwrapped.text.length > 0 ? unwrapped.text : undefined;
       approvalInputs.push({
         ...(sessionId === undefined ? {} : { sessionId }),
         ...(projectKey === undefined ? {} : { projectKey }),
         projectName,
         scope,
         command: cmdOrTitle,
-        ...(reason === undefined ? {} : { reason }),
+        ...(cleanReason === undefined ? {} : { reason: cleanReason }),
         decision: kind === 'approval_deny_rule' ? 'deny' : 'reject',
         timestamp: ts,
         triggeredInLiveFlow: true,

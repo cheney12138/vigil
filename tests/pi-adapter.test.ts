@@ -281,12 +281,13 @@ describe('parsePiSessionJsonl — 工具调用与结果', () => {
     expect(finished[1]?.durationMs).toBe(3210);
   });
 
-  it('非核心行（model_change / usage / custom / label / thinking_level_change）安全跳过', () => {
+  it('非核心行（model_change / 普通 usage / custom / label / thinking_level_change）安全跳过，cache_warm 解析为保活合成事实', () => {
     const content = toJsonl([
       header(),
       { type: 'model_change', id: 'm1', parentId: null, timestamp: TS0, provider: 'p', modelId: 'm' },
       { type: 'thinking_level_change', id: 't1', parentId: 'm1', timestamp: TS0, thinkingLevel: 'medium' },
-      { type: 'usage', id: 'us1', parentId: 't1', timestamp: TS0, kind: 'cache_warm', provider: 'p', model: 'm', usage: {} },
+      { type: 'usage', id: 'us0', parentId: 't1', timestamp: TS0, kind: 'stats', provider: 'p', model: 'm', usage: {} },
+      { type: 'usage', id: 'us1', parentId: 'us0', timestamp: TS0, kind: 'cache_warm', provider: 'p', model: 'm', usage: {} },
       { type: 'custom', id: 'c1', parentId: 'us1', timestamp: TS0, customType: 'starline-tps', data: { tps: 1 } },
       { type: 'label', id: 'l1', parentId: 'c1', timestamp: TS0, targetId: 'us1', label: 'x' },
       { type: 'session_info', id: 'si1', parentId: 'l1', timestamp: TS0, name: 'hi' },
@@ -294,7 +295,13 @@ describe('parsePiSessionJsonl — 工具调用与结果', () => {
     ]);
 
     const result = parsePiSessionJsonl(content);
-    expect(result.events.map((event) => event.kind)).toEqual(['session_meta', 'user_prompt']);
+    expect(result.events.map((event) => event.kind)).toEqual([
+      'session_meta',
+      'assistant_note',
+      'user_prompt',
+    ]);
+    const warmNote = result.events[1];
+    expect(warmNote?.kind === 'assistant_note' ? warmNote.synthetic : undefined).toBe('cache_keepalive');
     expect(result.warnings).toEqual([]);
   });
 });

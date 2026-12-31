@@ -15,9 +15,15 @@ import { StringDecoder } from 'node:string_decoder';
 const DEFAULT_CHUNK_BYTES = 256 * 1024;
 const NEWLINE_BYTE = 0x0a;
 
+export const DEFAULT_MAX_INITIAL_REPLAY_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_INITIAL_REPLAY_TAIL_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_HEADER_SNIFF_BYTES = 16 * 1024;
+
 export interface ChunkedFileReadOptions {
   readonly chunkBytes?: number;
   readonly startOffset?: number;
+  /** 从文件中间开始读取（`startOffset > 0`）时，丢弃首条可能被截断的不完整行。 */
+  readonly discardPartialFirstLine?: boolean;
 }
 
 export interface ChunkedFileReadResult {
@@ -42,6 +48,76 @@ function resolveStartOffset(startOffset?: number): number {
 }
 
 /**
+ * 计算首次全量回放的起始字节偏移：
+ * 文件不超过 `maxReplayBytes` 时从 0 开始完整读取；
+ * 否则只读取末尾 `tailWindowBytes` 窗口，避免历史大日志在启动时撑爆堆内存。
+ */
+export function resolveInitialReplayOffset(
+  fileSize: number,
+  maxReplayBytes: number = DEFAULT_MAX_INITIAL_REPLAY_BYTES,
+  tailWindowBytes: number = DEFAULT_INITIAL_REPLAY_TAIL_BYTES,
+): number {
+  if (!Number.isFinite(fileSize) || fileSize <= 0) {
+    return 0;
+  }
+  const effectiveMax =
+    Number.isFinite(maxReplayBytes) && maxReplayBytes > 0
+      ? Math.floor(maxReplayBytes)
+      : DEFAULT_MAX_INITIAL_REPLAY_BYTES;
+  if (fileSize <= effectiveMax) {
+    return 0;
+  }
+  const effectiveTail =
+    Number.isFinite(tailWindowBytes) && tailWindowBytes > 0
+      ? Math.floor(tailWindowBytes)
+      : DEFAULT_INITIAL_REPLAY_TAIL_BYTES;
+  return Math.max(0, Math.floor(fileSize) - Math.min(effectiveTail, effectiveMax));
+}
+
+/**
+ * 从文件头部只读取前 `maxBytes` 字节，提取最多 `maxLines` 条非空完整行（用于尾窗回放时保留会话元数据头）。
+ */
+export async function readLeadingLines(
+  filePath: string,
+  maxLines = 3,
+  maxBytes: number = DEFAULT_HEADER_SNIFF_BYTES,
+): Promise<string[]> {
+  if (maxLines <= 0 || maxBytes <= 0) {
+    return [];
+  }
+  let handle;
+  try {
+    handle = await open(filePath, 'r');
+    const buf = Buffer.allocUnsafe(Math.floor(maxBytes));
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    if (bytesRead <= 0) {
+      return [];
+    }
+    const slice = buf.subarray(0, bytesRead);
+    const hasTrailingNewline = slice[slice.length - 1] === NEWLINE_BYTE;
+    const rawLines = slice.toString('utf8').split('\n');
+    // 若读取截断在缓冲区上限且末尾无换行，丢弃最后一段不完整行。
+    if (!hasTrailingNewline && bytesRead === buf.length && rawLines.length > 0) {
+      rawLines.pop();
+    }
+    const result: string[] = [];
+    for (const raw of rawLines) {
+      const trimmed = raw.trim();
+      if (trimmed.length === 0) continue;
+      result.push(trimmed);
+      if (result.length >= maxLines) {
+        break;
+      }
+    }
+    return result;
+  } catch {
+    return [];
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
  * 按固定字节分块流式读取文件，逐条为每个以 `\n` 结尾的完整行触发 `onLine`。
  * 返回累计读取字节数、下一个完整行起点偏移 `nextOffset`、以及末尾未换行片段。
  */
@@ -52,6 +128,7 @@ export async function readFileLinesChunked(
 ): Promise<ChunkedFileReadResult> {
   const chunkBytes = resolveChunkBytes(options?.chunkBytes);
   const startOffset = resolveStartOffset(options?.startOffset);
+  const shouldDiscardFirstLine = options?.discardPartialFirstLine === true && startOffset > 0;
 
   const handle = await open(filePath, 'r');
   try {
@@ -60,6 +137,7 @@ export async function readFileLinesChunked(
     let totalBytesRead = 0;
     let carry = '';
     let tailChunks: Buffer[] = [];
+    let droppedFirstLine = !shouldDiscardFirstLine;
 
     for (;;) {
       const { bytesRead } = await handle.read(chunk, 0, chunkBytes, startOffset + totalBytesRead);
@@ -81,7 +159,11 @@ export async function readFileLinesChunked(
       let lineStart = 0;
       let nlIndex = decoded.indexOf('\n');
       while (nlIndex !== -1) {
-        onLine(decoded.slice(lineStart, nlIndex));
+        if (!droppedFirstLine) {
+          droppedFirstLine = true;
+        } else {
+          onLine(decoded.slice(lineStart, nlIndex));
+        }
         lineStart = nlIndex + 1;
         nlIndex = decoded.indexOf('\n', lineStart);
       }

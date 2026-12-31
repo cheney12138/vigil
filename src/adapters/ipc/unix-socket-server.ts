@@ -27,6 +27,7 @@ import type {
   AutoCompactCircuitReason,
   AutoCompactCircuitState,
   AutoCompactSkipReason,
+  CacheKeepaliveAuditSnapshot,
   CompactionTriggerSource,
   ContextCompactPresetId,
   ContextPolicySnapshot,
@@ -288,6 +289,10 @@ export interface UnixSocketServerOptions {
       readonly preventInteractiveHangEnabled?: boolean;
       readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
+      readonly cacheKeepaliveEnabled?: boolean;
+      readonly cacheKeepaliveMaxPings?: number;
+      readonly cacheKeepalivePauseOnBattery?: boolean;
+      readonly cacheKeepaliveMinContextTokens?: number;
       readonly agyIslandQuestionReplyEnabled?: boolean;
       readonly steeringAutonomyMode?: 'observe' | 'assist' | 'autopilot';
       readonly immuneRuleModes?: Partial<ImmuneRuleModeMap> & {
@@ -971,6 +976,10 @@ export class UnixSocketServer implements IpcServerPort {
           readonly preventInteractiveHangEnabled?: boolean;
           readonly secretGuardEnabled?: boolean;
           readonly coldCacheAlertEnabled?: boolean;
+          readonly cacheKeepaliveEnabled?: boolean;
+          readonly cacheKeepaliveMaxPings?: number;
+          readonly cacheKeepalivePauseOnBattery?: boolean;
+          readonly cacheKeepaliveMinContextTokens?: number;
           readonly agyIslandQuestionReplyEnabled?: boolean;
           readonly immuneRuleModes?: Partial<ImmuneRuleModeMap>;
           readonly trustedProjects?: readonly string[];
@@ -1059,6 +1068,16 @@ export class UnixSocketServer implements IpcServerPort {
   }
 
   broadcast(message: IpcServerMessage): void {
+    let hasSubscriber = false;
+    for (const state of this.clients) {
+      if (state.subscribed && !state.closed) {
+        hasSubscriber = true;
+        break;
+      }
+    }
+    if (!hasSubscriber) {
+      return;
+    }
     let payload: string;
     try {
       payload = `${JSON.stringify(message)}\n`;
@@ -1066,7 +1085,7 @@ export class UnixSocketServer implements IpcServerPort {
       return;
     }
     for (const state of [...this.clients]) {
-      if (!state.subscribed) continue;
+      if (!state.subscribed || state.closed) continue;
       if (state.socket.writableLength > MAX_SUBSCRIBER_BUFFER_BYTES) {
         this.dropClient(state);
         continue;
@@ -1088,6 +1107,14 @@ export class UnixSocketServer implements IpcServerPort {
   broadcastAutoCompactAudit(snapshot: AutoCompactAuditSnapshot): void {
     this.broadcast({
       type: 'auto_compact_audit_snapshot',
+      snapshot,
+      ts: Date.now(),
+    });
+  }
+
+  broadcastCacheKeepaliveAudit(snapshot: CacheKeepaliveAuditSnapshot): void {
+    this.broadcast({
+      type: 'cache_keepalive_audit_snapshot',
       snapshot,
       ts: Date.now(),
     });
@@ -1603,6 +1630,21 @@ export class UnixSocketServer implements IpcServerPort {
       case 'command_slo_remove_override':
         this.handleCommandSloRemoveOverride(state, message);
         return;
+      case 'host_presence_update':
+        this.handleHostPresenceUpdate(state, message);
+        return;
+      case 'cache_keepalive_session_toggle':
+        this.handleCacheKeepaliveSessionToggle(state, message);
+        return;
+      case 'cache_keepalive_audit_get':
+        this.handleCacheKeepaliveAuditGet(state, message);
+        return;
+      case 'cache_keepalive_audit_clear':
+        this.handleCacheKeepaliveAuditClear(state);
+        return;
+      case 'cache_keepalive_sidecar_install':
+        this.handleCacheKeepaliveSidecarInstall(state, message);
+        return;
       default:
         this.write(state, {
           type: 'error',
@@ -1664,7 +1706,13 @@ export class UnixSocketServer implements IpcServerPort {
       ts: Date.now(),
     });
     if (assetCandidates !== undefined || this.handlers?.getAssetWorkbenchSnapshot !== undefined) {
-      this.write(state, this.buildAssetCandidatesUpdateMessage());
+      this.write(
+        state,
+        this.buildAssetCandidatesUpdateMessage(undefined, undefined, assetWorkbenchSnap, {
+          // 紧随 snapshot 下发时若 snapshot 已携带同一份 distilledObservability，避免单次订阅重复编码传输。
+          omitObservability: assetWorkbenchSnap?.observability !== undefined,
+        }),
+      );
     }
     if (costAuditSnapshot !== undefined) {
       this.write(state, {
@@ -2016,6 +2064,7 @@ export class UnixSocketServer implements IpcServerPort {
     lastDecision?: AssetDecisionResult,
     overrideCandidates?: readonly AssetCandidate[],
     overrideSnapshot?: AssetWorkbenchSnapshot,
+    options?: { readonly omitObservability?: boolean },
   ): Extract<IpcServerMessage, { type: 'asset_candidates_update' }> {
     const snap = overrideSnapshot ?? this.handlers?.getAssetWorkbenchSnapshot?.();
     const assetCandidates =
@@ -2042,7 +2091,7 @@ export class UnixSocketServer implements IpcServerPort {
             ...(snap.unreadCandidateIds === undefined
               ? {}
               : { unreadCandidateIds: snap.unreadCandidateIds }),
-            ...(snap.observability === undefined
+            ...(snap.observability === undefined || options?.omitObservability === true
               ? {}
               : { distilledObservability: snap.observability }),
           }),
@@ -3123,6 +3172,80 @@ export class UnixSocketServer implements IpcServerPort {
       });
   }
 
+  private handleHostPresenceUpdate(
+    _state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'host_presence_update' }>,
+  ): void {
+    const raw = message as {
+      isSleeping?: unknown;
+      isScreenLocked?: unknown;
+      isLowPowerMode?: unknown;
+      isOnBattery?: unknown;
+    };
+    if (
+      typeof raw.isSleeping !== 'boolean' ||
+      typeof raw.isScreenLocked !== 'boolean' ||
+      typeof raw.isLowPowerMode !== 'boolean' ||
+      typeof raw.isOnBattery !== 'boolean'
+    ) {
+      return;
+    }
+    try {
+      this.handlers?.onHostPresenceUpdate?.({
+        isSleeping: raw.isSleeping,
+        isScreenLocked: raw.isScreenLocked,
+        isLowPowerMode: raw.isLowPowerMode,
+        isOnBattery: raw.isOnBattery,
+      });
+    } catch {
+      /* 宿主机电源/锁屏状态上报为尽力而为，不打断连接 */
+    }
+  }
+
+  private handleCacheKeepaliveSessionToggle(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'cache_keepalive_session_toggle' }>,
+  ): void {
+    const raw = message as { sessionId?: unknown; paused?: unknown };
+    const sessionId = nonEmptyString(raw.sessionId);
+    if (sessionId === undefined || typeof raw.paused !== 'boolean') {
+      this.write(state, {
+        type: 'error',
+        message: 'cache_keepalive_session_toggle 缺少 sessionId 或布尔型 paused 字段',
+        ts: Date.now(),
+      });
+      return;
+    }
+    const handler = this.handlers?.onCacheKeepaliveSessionToggle;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'cache_keepalive_session_toggle',
+        ok: false,
+        detail: '保活会话开关处理器未启用',
+        ts: Date.now(),
+      });
+      return;
+    }
+    try {
+      handler({ sessionId, paused: raw.paused });
+      this.write(state, {
+        type: 'ack',
+        requestType: 'cache_keepalive_session_toggle',
+        ok: true,
+        ts: Date.now(),
+      });
+    } catch (error: unknown) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'cache_keepalive_session_toggle',
+        ok: false,
+        detail: (error as Error).message,
+        ts: Date.now(),
+      });
+    }
+  }
+
   private handleClientFocusState(
     _state: ClientState,
     message: Extract<IpcClientMessage, { type: 'client_focus_state' }>,
@@ -3315,6 +3438,16 @@ export class UnixSocketServer implements IpcServerPort {
     const rawSecretGuard = (message as { secretGuardEnabled?: unknown }).secretGuardEnabled;
     const rawColdCacheAlert = (message as { coldCacheAlertEnabled?: unknown })
       .coldCacheAlertEnabled;
+    const rawCacheKeepaliveEnabled = (message as { cacheKeepaliveEnabled?: unknown })
+      .cacheKeepaliveEnabled;
+    const rawCacheKeepaliveMaxPings = (message as { cacheKeepaliveMaxPings?: unknown })
+      .cacheKeepaliveMaxPings;
+    const rawCacheKeepalivePauseOnBattery = (
+      message as { cacheKeepalivePauseOnBattery?: unknown }
+    ).cacheKeepalivePauseOnBattery;
+    const rawCacheKeepaliveMinContextTokens = (
+      message as { cacheKeepaliveMinContextTokens?: unknown }
+    ).cacheKeepaliveMinContextTokens;
     const rawAgyIslandQuestionReply = (message as { agyIslandQuestionReplyEnabled?: unknown })
       .agyIslandQuestionReplyEnabled;
     const rawSteeringAutonomyMode = (message as { steeringAutonomyMode?: unknown })
@@ -3391,6 +3524,52 @@ export class UnixSocketServer implements IpcServerPort {
       this.write(state, {
         type: 'error',
         message: 'runtime_guardrail_config 的 coldCacheAlertEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (
+      rawCacheKeepaliveEnabled !== undefined &&
+      typeof rawCacheKeepaliveEnabled !== 'boolean'
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 cacheKeepaliveEnabled 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (
+      rawCacheKeepaliveMaxPings !== undefined &&
+      (typeof rawCacheKeepaliveMaxPings !== 'number' ||
+        !Number.isFinite(rawCacheKeepaliveMaxPings))
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 cacheKeepaliveMaxPings 必须为数字',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (
+      rawCacheKeepalivePauseOnBattery !== undefined &&
+      typeof rawCacheKeepalivePauseOnBattery !== 'boolean'
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 cacheKeepalivePauseOnBattery 必须为布尔值',
+        ts: Date.now(),
+      });
+      return;
+    }
+    if (
+      rawCacheKeepaliveMinContextTokens !== undefined &&
+      (typeof rawCacheKeepaliveMinContextTokens !== 'number' ||
+        !Number.isFinite(rawCacheKeepaliveMinContextTokens))
+    ) {
+      this.write(state, {
+        type: 'error',
+        message: 'runtime_guardrail_config 的 cacheKeepaliveMinContextTokens 必须为数字',
         ts: Date.now(),
       });
       return;
@@ -3537,7 +3716,11 @@ export class UnixSocketServer implements IpcServerPort {
       rawPreventRunawayCommand !== undefined ||
       rawPreventInteractiveHang !== undefined ||
       rawSecretGuard !== undefined ||
-      rawColdCacheAlert !== undefined;
+      rawColdCacheAlert !== undefined ||
+      rawCacheKeepaliveEnabled !== undefined ||
+      rawCacheKeepaliveMaxPings !== undefined ||
+      rawCacheKeepalivePauseOnBattery !== undefined ||
+      rawCacheKeepaliveMinContextTokens !== undefined;
     const hasImmuneRuleModes = immuneRuleModes !== undefined;
     const hasSteeringAutonomyMode = steeringAutonomyMode !== undefined;
     const hasProjectLists =
@@ -3617,6 +3800,18 @@ export class UnixSocketServer implements IpcServerPort {
         ...(rawColdCacheAlert === undefined
           ? {}
           : { coldCacheAlertEnabled: rawColdCacheAlert }),
+        ...(rawCacheKeepaliveEnabled === undefined
+          ? {}
+          : { cacheKeepaliveEnabled: rawCacheKeepaliveEnabled }),
+        ...(rawCacheKeepaliveMaxPings === undefined
+          ? {}
+          : { cacheKeepaliveMaxPings: rawCacheKeepaliveMaxPings }),
+        ...(rawCacheKeepalivePauseOnBattery === undefined
+          ? {}
+          : { cacheKeepalivePauseOnBattery: rawCacheKeepalivePauseOnBattery }),
+        ...(rawCacheKeepaliveMinContextTokens === undefined
+          ? {}
+          : { cacheKeepaliveMinContextTokens: rawCacheKeepaliveMinContextTokens }),
         ...(rawAgyIslandQuestionReply === undefined
           ? {}
           : { agyIslandQuestionReplyEnabled: rawAgyIslandQuestionReply }),
@@ -6656,6 +6851,203 @@ export class UnixSocketServer implements IpcServerPort {
         this.dropClient(client);
       }
     }
+  }
+
+  private handleCacheKeepaliveAuditGet(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'cache_keepalive_audit_get' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    let windowDays: number | undefined;
+    let limit: number | undefined;
+    if (raw.windowDays !== undefined) {
+      if (
+        typeof raw.windowDays !== 'number' ||
+        !Number.isFinite(raw.windowDays) ||
+        raw.windowDays <= 0
+      ) {
+        const msg = 'cache_keepalive_audit_get 参数 windowDays 非法（必须为正数）';
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_audit_get',
+          ok: false,
+          detail: msg,
+          message: msg,
+          ts: Date.now(),
+        });
+        return;
+      }
+      windowDays = Math.floor(raw.windowDays);
+    }
+    if (raw.limit !== undefined) {
+      if (typeof raw.limit !== 'number' || !Number.isFinite(raw.limit) || raw.limit <= 0) {
+        const msg = 'cache_keepalive_audit_get 参数 limit 非法（必须为正数）';
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_audit_get',
+          ok: false,
+          detail: msg,
+          message: msg,
+          ts: Date.now(),
+        });
+        return;
+      }
+      limit = Math.floor(raw.limit);
+    }
+
+    const req =
+      windowDays === undefined && limit === undefined
+        ? undefined
+        : {
+            ...(windowDays === undefined ? {} : { windowDays }),
+            ...(limit === undefined ? {} : { limit }),
+          };
+    const handler = this.handlers?.onCacheKeepaliveAuditGet;
+    if (handler === undefined) {
+      const cached = this.handlers?.getCacheKeepaliveAuditSnapshot?.(req);
+      if (cached !== undefined) {
+        const ts = Date.now();
+        this.write(state, { type: 'cache_keepalive_audit_snapshot', snapshot: cached, ts });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_audit_get',
+          ok: true,
+          ts,
+        });
+        return;
+      }
+      this.write(state, {
+        type: 'ack',
+        requestType: 'cache_keepalive_audit_get',
+        ok: false,
+        detail: '缓存保活审计处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler(req))
+      .then((snapshot) => {
+        const ts = Date.now();
+        this.write(state, { type: 'cache_keepalive_audit_snapshot', snapshot, ts });
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_audit_get',
+          ok: true,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_audit_get',
+          ok: false,
+          detail,
+          message: detail,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleCacheKeepaliveAuditClear(state: ClientState): void {
+    const handler = this.handlers?.onCacheKeepaliveAuditClear;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'cache_keepalive_audit_clear',
+        ok: false,
+        detail: '缓存保活审计处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    void Promise.resolve()
+      .then(() => handler())
+      .then((maybeSnapshot) => {
+        const snapshot = maybeSnapshot ?? this.handlers?.getCacheKeepaliveAuditSnapshot?.();
+        const ts = Date.now();
+        if (snapshot !== undefined) {
+          this.broadcastCacheKeepaliveAudit(snapshot);
+        }
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_audit_clear',
+          ok: true,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_audit_clear',
+          ok: false,
+          detail,
+          message: detail,
+          ts: Date.now(),
+        });
+      });
+  }
+
+  private handleCacheKeepaliveSidecarInstall(
+    state: ClientState,
+    message: Extract<IpcClientMessage, { type: 'cache_keepalive_sidecar_install' }>,
+  ): void {
+    const raw = message as unknown as Record<string, unknown>;
+    if (raw.uninstall !== undefined && typeof raw.uninstall !== 'boolean') {
+      const msg = 'cache_keepalive_sidecar_install 参数 uninstall 非法（必须为布尔值）';
+      this.write(state, {
+        type: 'ack',
+        requestType: 'cache_keepalive_sidecar_install',
+        ok: false,
+        detail: msg,
+        message: msg,
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const handler = this.handlers?.onCacheKeepaliveSidecarInstall;
+    if (handler === undefined) {
+      this.write(state, {
+        type: 'ack',
+        requestType: 'cache_keepalive_sidecar_install',
+        ok: false,
+        detail: 'Antigravity 保活 Sidecar 安装处理器未注册',
+        ts: Date.now(),
+      });
+      return;
+    }
+
+    const req = raw.uninstall === undefined ? {} : { uninstall: raw.uninstall };
+    void Promise.resolve()
+      .then(() => handler(req))
+      .then((result) => {
+        const ts = Date.now();
+        this.broadcastCacheKeepaliveAudit(result.snapshot);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_sidecar_install',
+          ok: result.ok,
+          detail: result.message,
+          message: result.message,
+          ts,
+        });
+      })
+      .catch((error: unknown) => {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.write(state, {
+          type: 'ack',
+          requestType: 'cache_keepalive_sidecar_install',
+          ok: false,
+          detail,
+          message: detail,
+          ts: Date.now(),
+        });
+      });
   }
 
   private handleAutoCompactAuditGet(

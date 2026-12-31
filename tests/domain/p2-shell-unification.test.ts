@@ -125,8 +125,8 @@ describe('P1-2: Shell command unification & risk/reversibility consistency', () 
         command: 'git --work-tree=/tmp/wt checkout -- .',
         cwd: REPO_CWD,
       });
-      expect(workTreeCheckout.riskLevel).toBe('medium');
-      expect(workTreeCheckout.factors).toContain('Git 变更');
+      expect(workTreeCheckout.riskLevel).toBe('high');
+      expect(workTreeCheckout.factors).toContain('丢弃本地变更');
       expect(workTreeCheckout.reversibility).toBe('local_state_change');
 
       const resetHard = analyzeApprovalRequest({
@@ -294,8 +294,17 @@ describe('P2-2: Precise denyRuleSuggestion with leading global flags', () => {
       },
       {
         cmd: 'git -C /repo push origin main',
-        benignCmds: ['git -C /repo status', 'git -C /repo diff'],
+        benignCmds: ['git -C /repo status', 'git -C /repo diff', 'git -C /repo push origin feat/x'],
         forbiddenPatterns: ['\\bgit\\s+-C\\b', '\\bgit\\b'],
+      },
+      {
+        cmd: 'git checkout -q -b test/hook-verify && echo "x" >> README.md && git commit -m "t" && git push origin test/hook-verify:master 2>&1',
+        benignCmds: [
+          'git checkout -b feat/new',
+          'git checkout master',
+          'git push origin feat/new',
+        ],
+        forbiddenPatterns: ['\\bgit\\s+checkout\\b', '\\bgit\\b'],
       },
       {
         cmd: 'git -C /repo reset --hard HEAD~1',

@@ -434,6 +434,38 @@ describe('3. unified-hook-pipeline: pre-push deny priority, highlights, efficien
     expect(result.prePushInlineMutation?.matched).toBe(true);
   });
 
+  it('hard-denies pre_push_inline_mutation_split when git_push_release hits merge_master (direct push to master/main)', async () => {
+    const dir = await makeTempDir();
+    const env = makeGitRepoWithSkillAndRule(dir);
+    const cmd =
+      'git checkout -q -b test/hook-verify && echo "hook test $(date +%s)" >> README.md && git add README.md && git commit -q -m "chore: hook verify test" && git fetch -q origin master && git rebase -q origin/master && git push origin test/hook-verify:master 2>&1';
+    const res = runUnifiedPreToolPipeline(
+      {
+        agent: 'codex',
+        cwd: env.repoDir,
+        sessionId: 's-codex-merge-master',
+        toolName: 'Bash',
+        toolInput: { command: cmd },
+        command: cmd,
+        homeDir: env.homeDir,
+        guardConfigPath: env.configPath,
+        nowMs: 1_500,
+        isHeadless: false,
+        dangerousCommandGuardEnabled: true,
+        gitPushAndReleaseGuardEnabled: true,
+      },
+      {
+        fileHintsMode: 'sync',
+        checkHeadlessGit: false,
+        checkDangerousCommand: true,
+        evaluateEfficiency: true,
+      },
+    );
+    expect(res.decision).toBe('deny');
+    expect(res.denyRuleId).toBe('pre_push_inline_mutation_split');
+    expect(res.pendingConfirmations).toEqual([]);
+  });
+
   it('collects all policyRuleSources by priority and emits matchedCommandSpans + prePushInlineMutation', async () => {
     const dir = await makeTempDir();
     const env = makeGitRepoWithSkillAndRule(dir);

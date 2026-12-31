@@ -943,7 +943,6 @@ struct DistilledObservabilityView: View {
                     }
                 )
             case .activeRules:
-                topSummaryBar
                 if let notice = store.distillObservabilityNotice {
                     observabilityNoticeBanner(notice)
                 }
@@ -951,7 +950,6 @@ struct DistilledObservabilityView: View {
                 softHabitsCollapsibleSection
                     .id("vigil-soft-habits-section")
             case .audit:
-                topSummaryBar
                 if let notice = store.distillObservabilityNotice {
                     observabilityNoticeBanner(notice)
                 }
@@ -1131,14 +1129,44 @@ struct DistilledObservabilityView: View {
             VigilFilterPill(
                 title: RulesCleanupTopFilter.activeRules.title,
                 count: activeRules.isEmpty ? nil : activeRules.count,
-                isSelected: effectiveTopFilter == .activeRules || effectiveTopFilter == .audit
+                isSelected: effectiveTopFilter == .activeRules
             ) {
-                if effectiveTopFilter != .activeRules && effectiveTopFilter != .audit {
-                    topFilter = .activeRules
-                }
+                topFilter = .activeRules
+            }
+
+            VigilFilterPill(
+                title: RulesCleanupTopFilter.audit.title,
+                count: auditRecords.isEmpty ? nil : auditRecords.count,
+                isSelected: effectiveTopFilter == .audit
+            ) {
+                topFilter = .audit
             }
 
             Spacer(minLength: 8)
+
+            if effectiveTopFilter == .activeRules || effectiveTopFilter == .audit {
+                if effectiveTopFilter == .activeRules {
+                    VigilGhostLinkButton(
+                        title: showLoadingSchematic ? "收起图解" : "加载原理",
+                        icon: showLoadingSchematic ? "chevron.up" : "point.3.connected.trianglepath.dotted"
+                    ) {
+                        showLoadingSchematic.toggle()
+                    }
+                    .help(showLoadingSchematic ? "收起按项目按需加载机制示意图" : "查看按项目按需加载机制示意图")
+                }
+
+                VigilActionButton(
+                    title: store.isLocalDistillRefreshing ? "刷新中…" : "刷新",
+                    icon: store.isLocalDistillRefreshing ? "hourglass" : "arrow.clockwise",
+                    tone: .neutral,
+                    compact: true
+                ) {
+                    store.triggerDistillScanNow(includeSemanticJudge: false)
+                }
+                .disabled(store.isDistillScanning)
+                .opacity(store.isDistillScanning ? 0.72 : 1.0)
+                .help("刷新生效中规则表现与近期触发记录")
+            }
 
             if workbenchMode == .combined {
                 VigilFilterPill(
@@ -1208,7 +1236,7 @@ struct DistilledObservabilityView: View {
 
             let legacyCount = store.managedArtifacts?.summary.legacyCount ?? 0
             VigilCollapsibleSection(
-                "Vigil 托管文件与旧版迁移盘点",
+                "Vigil 写入的文件与旧版迁移盘点",
                 summary: managedInventorySummary,
                 badge: legacyCount > 0 ? "待迁移 \(legacyCount)" : nil,
                 badgeTint: PulsePalette.amber,
@@ -1411,7 +1439,7 @@ struct DistilledObservabilityView: View {
                     } else if scopeTabs.count == 2, let onlyScopeTab = scopeTabs.last {
                         HStack(spacing: 5) {
                             Image(systemName: onlyScopeTab.isGlobal ? "globe" : "folder")
-                                .font(.system(size: 10, weight: .medium))
+                                .font(VigilSettingsTypography.captionMedium)
                                 .foregroundStyle(VigilSettingsTheme.metaText)
                             Text("\(onlyScopeTab.label) · \(onlyScopeTab.count)")
                                 .font(VigilSettingsTypography.captionMedium)
@@ -1466,14 +1494,14 @@ struct DistilledObservabilityView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "line.3.horizontal.decrease")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
                 Text(isFiltered ? ruleKindFilter.title : "全部类型")
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.rowTitleMuted)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
                     .rotationEffect(.degrees(isRuleKindPopoverPresented ? 180 : 0))
                     .animation(chevronAnimation, value: isRuleKindPopoverPresented)
@@ -1481,10 +1509,10 @@ struct DistilledObservabilityView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(isFiltered ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.045))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(
                                 isFiltered ? PulsePalette.sky.opacity(0.30) : VigilSettingsTheme.groupBorder,
                                 lineWidth: 1
@@ -1522,7 +1550,7 @@ struct DistilledObservabilityView: View {
                                 .foregroundStyle(Color.white.opacity(isSelected ? 0.78 : 0.45))
                             if isSelected {
                                 Image(systemName: "checkmark")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
                                     .foregroundStyle(PulsePalette.sky)
                             }
                         }
@@ -2483,14 +2511,14 @@ struct DistilledObservabilityView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: auditProjectFilter == "global" ? "globe" : "folder")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
                 Text(isFiltered ? selectedLabel : "全部项目")
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.rowTitleMuted)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
                     .rotationEffect(.degrees(isAuditProjectPopoverPresented ? 180 : 0))
                     .animation(chevronAnimation, value: isAuditProjectPopoverPresented)
@@ -2498,10 +2526,10 @@ struct DistilledObservabilityView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(isFiltered ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.045))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(
                                 isFiltered ? PulsePalette.sky.opacity(0.30) : VigilSettingsTheme.groupBorder,
                                 lineWidth: 1
@@ -2534,7 +2562,7 @@ struct DistilledObservabilityView: View {
                                 .foregroundStyle(Color.white.opacity(isSelected ? 0.78 : 0.45))
                             if isSelected {
                                 Image(systemName: "checkmark")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
                                     .foregroundStyle(PulsePalette.sky)
                             }
                         }
@@ -2565,14 +2593,14 @@ struct DistilledObservabilityView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "line.3.horizontal.decrease")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
                 Text(isFiltered ? auditKindFilter.title : "全部类型")
                     .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.rowTitleMuted)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(isFiltered ? PulsePalette.sky : VigilSettingsTheme.metaText)
                     .rotationEffect(.degrees(isAuditKindPopoverPresented ? 180 : 0))
                     .animation(chevronAnimation, value: isAuditKindPopoverPresented)
@@ -2580,10 +2608,10 @@ struct DistilledObservabilityView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(isFiltered ? PulsePalette.sky.opacity(0.14) : Color.white.opacity(0.045))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(
                                 isFiltered ? PulsePalette.sky.opacity(0.30) : VigilSettingsTheme.groupBorder,
                                 lineWidth: 1
@@ -2612,7 +2640,7 @@ struct DistilledObservabilityView: View {
                             Spacer(minLength: 8)
                             if isSelected {
                                 Image(systemName: "checkmark")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(VigilSettingsTypography.captionStrong)
                                     .foregroundStyle(PulsePalette.sky)
                             }
                         }
@@ -2756,7 +2784,7 @@ struct DistilledObservabilityView: View {
     private var softHabitsSummary: String {
         let count = softHabitPlaybooks.count
         if count > 0 {
-            return "\(count) 项软习惯 · 仅在需要时写入指令文件"
+            return "\(count) 项协作偏好 · 仅在需要时写入指令文件"
         }
         return "按需向各工具指令文件写入通用协作习惯"
     }

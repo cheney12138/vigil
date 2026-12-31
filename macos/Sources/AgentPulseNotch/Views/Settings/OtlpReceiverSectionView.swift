@@ -150,23 +150,35 @@ enum OtlpReceiverPresentation {
 
 struct OtlpReceiverSectionView: View {
     let store: PulseStore
+    let embeddedInDisclosure: Bool
 
     @State private var selectedPreset: OtlpReceiverPresentation.ConfigPreset = .genericSdk
     @State private var portInput: String
+    @State private var showPortConfig: Bool
     @State private var showConfigSnippet: Bool
     @State private var showUndetectedTools: Bool
     @State private var copiedConfigRecently: Bool = false
     @State private var copyFeedbackTask: Task<Void, Never>?
     @FocusState private var isPortFieldFocused: Bool
 
+    @MainActor
+    static func disclosureSummary(for store: PulseStore) -> String {
+        let port = store.otlpReceiverStatus?.port ?? OtlpReceiverStatus.defaultPort
+        let enabled = store.otlpReceiverStatus?.enabled ?? true
+        return enabled ? "已开启 · 端口 \(port)" : "已关闭 · 端口 \(port)"
+    }
+
     init(
         store: PulseStore,
         initialShowConfig: Bool = false,
-        initialShowUndetectedTools: Bool = false
+        initialShowUndetectedTools: Bool = false,
+        embeddedInDisclosure: Bool = false
     ) {
         self.store = store
+        self.embeddedInDisclosure = embeddedInDisclosure
         let initialPort = store.otlpReceiverStatus?.port ?? OtlpReceiverStatus.defaultPort
         self._portInput = State(initialValue: String(initialPort))
+        self._showPortConfig = State(initialValue: false)
         self._showConfigSnippet = State(initialValue: initialShowConfig)
         self._showUndetectedTools = State(initialValue: initialShowUndetectedTools)
     }
@@ -238,17 +250,30 @@ struct OtlpReceiverSectionView: View {
         return all.filter { !$0.installed && !$0.detectedOnDisk }
     }
 
-    var body: some View {
-        VigilSettingsSection("其他 AI 工具接入") {
-            statusHeaderRow
+    @ViewBuilder
+    private var sectionRows: some View {
+        statusHeaderRow
 
-            if effectiveEnabled {
-                VigilSettingsDivider()
-                telemetryAndPortRow
-                VigilSettingsDivider()
-                toolIntegrationsRow
-                VigilSettingsDivider()
-                manualSnippetRow
+        if effectiveEnabled {
+            VigilSettingsDivider()
+            telemetryAndPortRow
+            VigilSettingsDivider()
+            toolIntegrationsRow
+            VigilSettingsDivider()
+            manualSnippetRow
+        }
+    }
+
+    var body: some View {
+        Group {
+            if embeddedInDisclosure {
+                VStack(spacing: 0) {
+                    sectionRows
+                }
+            } else {
+                VigilSettingsSection("其他 AI 工具接入") {
+                    sectionRows
+                }
             }
         }
         .onAppear {
@@ -325,76 +350,103 @@ struct OtlpReceiverSectionView: View {
         let agents = Array(status.activeAgents.prefix(4))
         let showRestoreDefault = currentPort != OtlpReceiverStatus.defaultPort
             || (parsedInputPort != nil && parsedInputPort != OtlpReceiverStatus.defaultPort)
+        let isPortForcedVisible = isPortFieldFocused
+            || currentPort != OtlpReceiverStatus.defaultPort
+            || status.state == .portConflict
+            || status.state == .error
+        let isPortExpanded = showPortConfig || isPortForcedVisible
 
-        return HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(OtlpReceiverPresentation.telemetrySummary(for: status))
-                    .font(VigilSettingsTypography.body)
-                    .monospacedDigit()
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .fixedSize(horizontal: false, vertical: true)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(OtlpReceiverPresentation.telemetrySummary(for: status))
+                        .font(VigilSettingsTypography.body)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                if !agents.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(agents) { agent in
-                            VigilSoftTag(
-                                title: "\(agent.displayName) · \(agent.eventCount)",
-                                tint: PulsePalette.sky,
-                                fillOpacity: 0.12
-                            )
+                    if !agents.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(agents) { agent in
+                                VigilSoftTag(
+                                    title: "\(agent.displayName) · \(agent.eventCount)",
+                                    tint: PulsePalette.sky,
+                                    fillOpacity: 0.12
+                                )
+                            }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                VigilDisclosureLink(
+                    title: "端口 \(currentPort)",
+                    isExpanded: isPortExpanded
+                ) {
+                    if !isPortForcedVisible {
+                        showPortConfig.toggle()
+                    }
+                }
+                .monospacedDigit()
+                .layoutPriority(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 8) {
-                Text("端口")
-                    .font(VigilSettingsTypography.captionMedium)
-                    .foregroundStyle(VigilSettingsTheme.metaText)
+            if isPortExpanded {
+                HStack(spacing: 8) {
+                    Text("监听端口")
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(VigilSettingsTheme.metaText)
 
-                TextField("12138", text: $portInput)
-                    .font(VigilSettingsTypography.codeMedium)
-                    .monospacedDigit()
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    .textFieldStyle(.plain)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 76)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                            .fill(Color.black.opacity(0.28))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                    .stroke(Color.white.opacity(isPortFieldFocused ? 0.26 : 0.10), lineWidth: 1)
-                            )
-                    )
-                    .focused($isPortFieldFocused)
-                    .onSubmit {
+                    TextField("12138", text: $portInput)
+                        .font(VigilSettingsTypography.codeMedium)
+                        .monospacedDigit()
+                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                        .textFieldStyle(.plain)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 76)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                .fill(Color.black.opacity(0.28))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(Color.white.opacity(isPortFieldFocused ? 0.26 : 0.10), lineWidth: 1)
+                                )
+                        )
+                        .focused($isPortFieldFocused)
+                        .onSubmit {
+                            commitPortInput()
+                        }
+
+                    VigilActionButton(
+                        title: store.isOtlpReceiverUpdating && store.updatingOtlpToolId == nil ? "保存中…" : "保存端口",
+                        tone: canSavePort ? .accent : .neutral,
+                        compact: true
+                    ) {
                         commitPortInput()
                     }
+                    .disabled(!canSavePort)
+                    .opacity(canSavePort ? 1.0 : 0.45)
 
-                VigilActionButton(
-                    title: store.isOtlpReceiverUpdating && store.updatingOtlpToolId == nil ? "保存中…" : "保存端口",
-                    tone: canSavePort ? .accent : .neutral,
-                    compact: true
-                ) {
-                    commitPortInput()
-                }
-                .disabled(!canSavePort)
-                .opacity(canSavePort ? 1.0 : 0.45)
-
-                if showRestoreDefault {
-                    VigilGhostLinkButton(title: "恢复 12138", icon: nil) {
-                        portInput = String(OtlpReceiverStatus.defaultPort)
-                        store.setOtlpReceiverPort(OtlpReceiverStatus.defaultPort)
+                    if showRestoreDefault {
+                        VigilGhostLinkButton(title: "恢复 12138", icon: nil) {
+                            portInput = String(OtlpReceiverStatus.defaultPort)
+                            store.setOtlpReceiverPort(OtlpReceiverStatus.defaultPort)
+                        }
+                        .disabled(store.isOtlpReceiverUpdating)
+                        .opacity(store.isOtlpReceiverUpdating ? 0.45 : 1.0)
                     }
-                    .disabled(store.isOtlpReceiverUpdating)
-                    .opacity(store.isOtlpReceiverUpdating ? 0.45 : 1.0)
+
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                        .fill(VigilSettingsTheme.insetSurface)
+                )
             }
-            .layoutPriority(1)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)

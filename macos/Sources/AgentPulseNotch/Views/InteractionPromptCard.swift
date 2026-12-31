@@ -198,7 +198,8 @@ struct InteractionPromptCard: View {
             && reversibility != .irreversibleExternal
     }
 
-    /// 审阅条可见性判定：若加载完毕后既无任何文件改动又无推送前内联改写告警，直接隐藏，不渲染无意义的「工作区暂无文本改动 · 审阅 >」。
+    /// 审阅条可见性判定：仅在加载中或确实存在已落盘文件改动时渲染「看 Diff」入口条；
+    /// 0 文件时绝不渲染误导性的「看 Diff」按钮（推送前内联改写告警由独立 `prePushWarningBanner` 承担）。
     nonisolated static func shouldRenderGitChangesSummaryStrip(
         snapshot: ApprovalRepoDiffSnapshot?,
         isLoading: Bool
@@ -206,7 +207,7 @@ struct InteractionPromptCard: View {
         guard let snapshot else {
             return isLoading
         }
-        return !snapshot.files.isEmpty || snapshot.prePushWarning != nil
+        return !snapshot.files.isEmpty
     }
 
     /// 规则拦截来源分类（用于审批卡片徽标、精准跳转与一键免审 eligibility）。
@@ -1615,41 +1616,66 @@ private struct InteractionCardBody: View {
                     )
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: (gitDiffSnapshot?.prePushWarning != nil && gitDiffSnapshot?.files.isEmpty == true)
-                            ? "exclamationmark.triangle.fill"
-                            : "arrow.triangle.branch")
+                        Image(systemName: "arrow.triangle.branch")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle((gitDiffSnapshot?.prePushWarning != nil && gitDiffSnapshot?.files.isEmpty == true)
-                                ? PulsePalette.amber
-                                : PulsePalette.sky)
+                            .foregroundStyle(PulsePalette.sky)
 
                         if let snapshot = gitDiffSnapshot {
-                            if snapshot.files.isEmpty {
-                                Text("含未落盘的内联改文件脚本")
-                                    .font(NotchTypography.rowSecondaryStrong)
-                                    .foregroundStyle(PulsePalette.amber)
-                                    .lineLimit(1)
+                            let repoCount = snapshot.repoGroups.count
+                            let prefix: String = {
+                                if repoCount > 1 {
+                                    return "\(repoCount) 个仓库 · "
+                                }
+                                return primaryTarget.actionKind == .push ? "即将推送 " : "待提交 "
+                            }()
+                            let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
+                            let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
+
+                            if snapshot.hasTruncatedFiles {
+                                let countLabel = repoCount > 1
+                                    ? "\(repoCount) 仓 · \(snapshot.files.count)/\(snapshot.totalFileCount) 文件"
+                                    : "\(prefix)\(snapshot.files.count)/\(snapshot.totalFileCount) 文件"
+                                HStack(spacing: 5) {
+                                    Text(countLabel)
+                                        .font(NotchTypography.rowSecondaryStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.primaryText)
+
+                                    Text("·")
+                                        .font(NotchTypography.rowSecondary)
+                                        .foregroundStyle(PulsePalette.tertiaryText)
+
+                                    Text("+\(added)")
+                                        .font(NotchTypography.rowSecondaryMonoStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.emerald)
+
+                                    Text("-\(removed)")
+                                        .font(NotchTypography.rowSecondaryMonoStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.coral)
+                                }
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                             } else {
-                                let repoCount = snapshot.repoGroups.count
-                                let prefix: String = {
+                                HStack(spacing: 5) {
+                                    Text("\(prefix)\(snapshot.files.count) 个文件")
+                                        .font(NotchTypography.rowSecondaryStrong)
+                                        .monospacedDigit()
+                                        .foregroundStyle(PulsePalette.primaryText)
+                                        .lineLimit(1)
+
                                     if repoCount > 1 {
-                                        return "\(repoCount) 个仓库 · "
-                                    }
-                                    return primaryTarget.actionKind == .push ? "即将推送 " : "待提交 "
-                                }()
-                                let added = snapshot.files.reduce(0) { $0 + $1.addedCount }
-                                let removed = snapshot.files.reduce(0) { $0 + $1.removedCount }
-
-                                if snapshot.hasTruncatedFiles {
-                                    let countLabel = repoCount > 1
-                                        ? "\(repoCount) 仓 · \(snapshot.files.count)/\(snapshot.totalFileCount) 文件"
-                                        : "\(prefix)\(snapshot.files.count)/\(snapshot.totalFileCount) 文件"
-                                    HStack(spacing: 5) {
-                                        Text(countLabel)
-                                            .font(NotchTypography.rowSecondaryStrong)
+                                        Text("+\(added)")
+                                            .font(NotchTypography.rowSecondaryMonoStrong)
                                             .monospacedDigit()
-                                            .foregroundStyle(PulsePalette.primaryText)
+                                            .foregroundStyle(PulsePalette.emerald)
 
+                                        Text("-\(removed)")
+                                            .font(NotchTypography.rowSecondaryMonoStrong)
+                                            .monospacedDigit()
+                                            .foregroundStyle(PulsePalette.coral)
+                                    } else {
                                         Text("·")
                                             .font(NotchTypography.rowSecondary)
                                             .foregroundStyle(PulsePalette.tertiaryText)
@@ -1664,44 +1690,8 @@ private struct InteractionCardBody: View {
                                             .monospacedDigit()
                                             .foregroundStyle(PulsePalette.coral)
                                     }
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                                } else {
-                                    HStack(spacing: 5) {
-                                        Text("\(prefix)\(snapshot.files.count) 个文件")
-                                            .font(NotchTypography.rowSecondaryStrong)
-                                            .monospacedDigit()
-                                            .foregroundStyle(PulsePalette.primaryText)
-                                            .lineLimit(1)
-
-                                        if repoCount > 1 {
-                                            Text("+\(added)")
-                                                .font(NotchTypography.rowSecondaryMonoStrong)
-                                                .monospacedDigit()
-                                                .foregroundStyle(PulsePalette.emerald)
-
-                                            Text("-\(removed)")
-                                                .font(NotchTypography.rowSecondaryMonoStrong)
-                                                .monospacedDigit()
-                                                .foregroundStyle(PulsePalette.coral)
-                                        } else {
-                                            Text("·")
-                                                .font(NotchTypography.rowSecondary)
-                                                .foregroundStyle(PulsePalette.tertiaryText)
-
-                                            Text("+\(added)")
-                                                .font(NotchTypography.rowSecondaryMonoStrong)
-                                                .monospacedDigit()
-                                                .foregroundStyle(PulsePalette.emerald)
-
-                                            Text("-\(removed)")
-                                                .font(NotchTypography.rowSecondaryMonoStrong)
-                                                .monospacedDigit()
-                                                .foregroundStyle(PulsePalette.coral)
-                                        }
-                                    }
-                                    .lineLimit(1)
                                 }
+                                .lineLimit(1)
                             }
                         } else {
                             HStack(spacing: 5) {
@@ -1874,7 +1864,7 @@ private struct InteractionCardBody: View {
         let trimmedReason = suggestion.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let helpText = [
             trimmedReason,
-            "可在设置「安全与防浪费拦截 → 自定义规则」取消",
+            "可在设置「防误操作与规则 → 自定义规则」取消",
         ]
         .filter { !$0.isEmpty }
         .joined(separator: "\n")

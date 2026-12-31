@@ -1008,6 +1008,136 @@ public struct SessionHygieneReason: Codable, Equatable, Sendable {
     }
 }
 
+/// Prompt 缓存温度状态（与 `src/domain/types.ts` CacheWarmthState 1:1 对齐）。
+public enum CacheWarmthState: String, Codable, Sendable, Equatable {
+    case hot
+    case cooling
+    case cold
+    case exempt
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = CacheWarmthState(rawValue: raw) ?? .exempt
+    }
+}
+
+/// 客户端缓存保活能力分级（与 `src/domain/types.ts` CacheKeepaliveCapability 1:1 对齐）。
+public enum CacheKeepaliveCapability: String, Codable, Sendable, Equatable {
+    case nativeSilent = "native_silent"
+    case nativeTurn = "native_turn"
+    case alertOnly = "alert_only"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = CacheKeepaliveCapability(rawValue: raw) ?? .alertOnly
+    }
+}
+
+/// 会话级缓存保活状态机（与 `src/domain/types.ts` CacheKeepaliveStatus 1:1 对齐）。
+public enum CacheKeepaliveStatus: String, Codable, Sendable, Equatable {
+    case off
+    case armed
+    case pinging
+    case pausedGuard = "paused_guard"
+    case exhausted
+    case alertOnly = "alert_only"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = CacheKeepaliveStatus(rawValue: raw) ?? .off
+    }
+}
+
+/// 会话 Prompt 缓存温度与自动保活实时投影（0-Token 确定性，随 SessionHygieneReport 下发）。
+public struct CacheWarmthProjection: Codable, Equatable, Sendable {
+    public let state: CacheWarmthState
+    public let cacheSupported: Bool
+    public let ttlMs: Int
+    public let ttlSource: String
+    public let lastWarmTs: Double?
+    public let expiresAt: Double?
+    public let remainingMs: Int?
+    public let estimatedReadRatio: Double?
+    public let capability: CacheKeepaliveCapability
+    public let keepaliveStatus: CacheKeepaliveStatus
+    public let keepalivePingCount: Int
+    public let keepaliveMaxPings: Int
+    public let keepaliveTokensSpent: Int?
+    public let nextPingAt: Double?
+    public let guardReason: String?
+
+    public init(
+        state: CacheWarmthState,
+        cacheSupported: Bool = false,
+        ttlMs: Int = 0,
+        ttlSource: String = "",
+        lastWarmTs: Double? = nil,
+        expiresAt: Double? = nil,
+        remainingMs: Int? = nil,
+        estimatedReadRatio: Double? = nil,
+        capability: CacheKeepaliveCapability = .alertOnly,
+        keepaliveStatus: CacheKeepaliveStatus = .off,
+        keepalivePingCount: Int = 0,
+        keepaliveMaxPings: Int = 3,
+        keepaliveTokensSpent: Int? = nil,
+        nextPingAt: Double? = nil,
+        guardReason: String? = nil
+    ) {
+        self.state = state
+        self.cacheSupported = cacheSupported
+        self.ttlMs = ttlMs
+        self.ttlSource = ttlSource
+        self.lastWarmTs = lastWarmTs
+        self.expiresAt = expiresAt
+        self.remainingMs = remainingMs
+        self.estimatedReadRatio = estimatedReadRatio
+        self.capability = capability
+        self.keepaliveStatus = keepaliveStatus
+        self.keepalivePingCount = keepalivePingCount
+        self.keepaliveMaxPings = keepaliveMaxPings
+        self.keepaliveTokensSpent = keepaliveTokensSpent
+        self.nextPingAt = nextPingAt
+        self.guardReason = guardReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state
+        case cacheSupported
+        case ttlMs
+        case ttlSource
+        case lastWarmTs
+        case expiresAt
+        case remainingMs
+        case estimatedReadRatio
+        case capability
+        case keepaliveStatus
+        case keepalivePingCount
+        case keepaliveMaxPings
+        case keepaliveTokensSpent
+        case nextPingAt
+        case guardReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        state = container.tolerant(CacheWarmthState.self, forKey: .state) ?? .exempt
+        cacheSupported = container.tolerant(Bool.self, forKey: .cacheSupported) ?? false
+        ttlMs = container.tolerant(Int.self, forKey: .ttlMs) ?? 0
+        ttlSource = container.tolerant(String.self, forKey: .ttlSource) ?? ""
+        lastWarmTs = container.tolerant(Double.self, forKey: .lastWarmTs)
+        expiresAt = container.tolerant(Double.self, forKey: .expiresAt)
+        remainingMs = container.tolerant(Int.self, forKey: .remainingMs)
+        estimatedReadRatio = container.tolerant(Double.self, forKey: .estimatedReadRatio)
+        capability = container.tolerant(CacheKeepaliveCapability.self, forKey: .capability) ?? .alertOnly
+        keepaliveStatus = container.tolerant(CacheKeepaliveStatus.self, forKey: .keepaliveStatus) ?? .off
+        keepalivePingCount = container.tolerant(Int.self, forKey: .keepalivePingCount) ?? 0
+        keepaliveMaxPings = container.tolerant(Int.self, forKey: .keepaliveMaxPings) ?? 3
+        keepaliveTokensSpent = container.tolerant(Int.self, forKey: .keepaliveTokensSpent)
+        nextPingAt = container.tolerant(Double.self, forKey: .nextPingAt)
+        guardReason = container.tolerant(String.self, forKey: .guardReason)
+    }
+}
+
 /// 会话长寿与膨胀体检报告（0-Token 确定性，随 WorkWave 下发）。
 public struct SessionHygieneReport: Codable, Equatable, Sendable {
     public let sessionId: String
@@ -1039,6 +1169,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
     public let lastPreCompactionTokens: Int?
     public let compactionRetentionRatio: Double?
     public let prefixRetentionRatio: Double?
+    public let cacheWarmth: CacheWarmthProjection?
 
     public var isRolloverRecommended: Bool { level == "rollover_recommended" }
     public var isWatch: Bool { level == "watch" }
@@ -1072,7 +1203,8 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         decision: SessionHygieneDecision? = nil,
         lastPreCompactionTokens: Int? = nil,
         compactionRetentionRatio: Double? = nil,
-        prefixRetentionRatio: Double? = nil
+        prefixRetentionRatio: Double? = nil,
+        cacheWarmth: CacheWarmthProjection? = nil
     ) {
         self.sessionId = sessionId
         self.level = level
@@ -1103,6 +1235,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         self.lastPreCompactionTokens = lastPreCompactionTokens
         self.compactionRetentionRatio = compactionRetentionRatio
         self.prefixRetentionRatio = prefixRetentionRatio
+        self.cacheWarmth = cacheWarmth
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1113,6 +1246,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         case latestContextTokens, contextWindowTokens, recentCacheHitRatio, recentUncachedTokens, activeWindowImageCount
         case idleMinutes, traceId
         case decision, lastPreCompactionTokens, compactionRetentionRatio, prefixRetentionRatio
+        case cacheWarmth
     }
 
     public init(from decoder: Decoder) throws {
@@ -1146,6 +1280,7 @@ public struct SessionHygieneReport: Codable, Equatable, Sendable {
         lastPreCompactionTokens = container.tolerant(Int.self, forKey: .lastPreCompactionTokens)
         compactionRetentionRatio = container.tolerant(Double.self, forKey: .compactionRetentionRatio)
         prefixRetentionRatio = container.tolerant(Double.self, forKey: .prefixRetentionRatio)
+        cacheWarmth = container.tolerant(CacheWarmthProjection.self, forKey: .cacheWarmth)
     }
 }
 
@@ -4617,6 +4752,7 @@ public struct LiveSessionSnapshot: Codable, Sendable, Identifiable, Equatable {
 private struct LossyDecodableElement<T: Decodable>: Decodable {
     let value: T?
 
+    @inline(__always)
     init(from decoder: Decoder) throws {
         self.value = try? T(from: decoder)
     }
@@ -4624,23 +4760,34 @@ private struct LossyDecodableElement<T: Decodable>: Decodable {
 
 extension KeyedDecodingContainer {
     /// 宽容解码：缺字段、类型不认识、枚举 rawValue 未来新增 → 一律回落 nil。
+    @inline(__always)
     fileprivate func tolerant<T: Decodable>(_ type: T.Type, forKey key: Key) -> T? {
+        guard contains(key) else { return nil }
         guard let value = try? decodeIfPresent(type, forKey: key) else { return nil }
         return value
     }
 
-    /// 宽容数组解码：单个元素损坏时跳过该元素，绝不因一条脏数据打挂整帧快照。
+    /// 宽容数组解码：先走零包装快路径；仅在单个元素损坏时回落逐项跳过，绝不因一条脏数据打挂整帧快照。
+    @inline(__always)
     fileprivate func lossyArray<T: Decodable>(_ type: T.Type, forKey key: Key) -> [T] {
+        guard contains(key) else { return [] }
+        if let clean = try? decodeIfPresent([T].self, forKey: key) {
+            return clean
+        }
         guard let wrapped = try? decodeIfPresent([LossyDecodableElement<T>].self, forKey: key) else {
             return []
         }
         return wrapped.compactMap(\.value)
     }
 
-    /// 可选宽容数组解码：字段缺省或为 null 时返回 nil；存在数组时跳过损坏元素。
+    /// 可选宽容数组解码：字段缺省或为 null 时返回 nil；先走零包装快路径，存在脏元素时跳过损坏元素。
+    @inline(__always)
     fileprivate func lossyOptionalArray<T: Decodable>(_ type: T.Type, forKey key: Key) -> [T]? {
         guard contains(key) else { return nil }
         if (try? decodeNil(forKey: key)) == true { return nil }
+        if let clean = try? decode([T].self, forKey: key) {
+            return clean
+        }
         guard let wrapped = try? decodeIfPresent([LossyDecodableElement<T>].self, forKey: key) else {
             return nil
         }
@@ -5411,6 +5558,276 @@ public struct AutoCompactAuditSnapshot: Codable, Equatable, Sendable {
         summary = container.tolerant(AutoCompactAuditSummary.self, forKey: .summary)
             ?? .empty(windowDays: decodedWindowDays)
         records = container.lossyArray(AutoCompactAuditRecord.self, forKey: .records)
+    }
+}
+
+// ============================================================================
+// 缓存保活审计记录（Cache Keepalive Audit）
+// ============================================================================
+
+public enum CacheKeepaliveAuditOutcome: String, Codable, Equatable, Sendable, CaseIterable {
+    case hit = "hit"
+    case dispatched = "dispatched"
+    case missCold = "miss_cold"
+    case skipped = "skipped"
+    case failed = "failed"
+    case unknown = "unknown"
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        self = CacheKeepaliveAuditOutcome(rawValue: raw) ?? .unknown
+    }
+
+    public var label: String {
+        switch self {
+        case .hit: return "命中"
+        case .dispatched: return "已续温"
+        case .missCold: return "冷断"
+        case .skipped: return "跳过"
+        case .failed: return "失败"
+        case .unknown: return "未知"
+        }
+    }
+
+    public var isWarmed: Bool {
+        self == .hit || self == .dispatched
+    }
+
+    public var isIssue: Bool {
+        self == .missCold || self == .failed
+    }
+
+    /// 语义色调键（供 UI 层映射至调色板，保持协议模型与 SwiftUI 解耦）。
+    public var semanticTone: String {
+        switch self {
+        case .hit: return "emerald"
+        case .dispatched: return "sky"
+        case .missCold: return "amber"
+        case .failed: return "coral"
+        case .skipped, .unknown: return "neutral"
+        }
+    }
+}
+
+public struct CacheKeepaliveAuditRecord: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let ts: Double
+    public let sessionId: String
+    public let agentType: String
+    public let projectName: String?
+    public let model: String?
+    public let provider: String?
+    public let capability: CacheKeepaliveCapability
+    public let outcome: CacheKeepaliveAuditOutcome
+    public let contextTokens: Int?
+    public let cacheReadTokens: Int?
+    public let uncachedInputTokens: Int?
+    public let estimatedReadRatio: Double?
+    public let estimatedSavedTokens: Int?
+    public let pingIndex: Int?
+    public let maxPings: Int?
+    public let guardReason: String?
+    public let errorMessage: String?
+
+    public init(
+        id: String,
+        ts: Double,
+        sessionId: String = "",
+        agentType: String = "pi",
+        projectName: String? = nil,
+        model: String? = nil,
+        provider: String? = nil,
+        capability: CacheKeepaliveCapability = .alertOnly,
+        outcome: CacheKeepaliveAuditOutcome = .unknown,
+        contextTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        uncachedInputTokens: Int? = nil,
+        estimatedReadRatio: Double? = nil,
+        estimatedSavedTokens: Int? = nil,
+        pingIndex: Int? = nil,
+        maxPings: Int? = nil,
+        guardReason: String? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.ts = ts
+        self.sessionId = sessionId
+        self.agentType = agentType
+        self.projectName = projectName
+        self.model = model
+        self.provider = provider
+        self.capability = capability
+        self.outcome = outcome
+        self.contextTokens = contextTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.uncachedInputTokens = uncachedInputTokens
+        self.estimatedReadRatio = estimatedReadRatio
+        self.estimatedSavedTokens = estimatedSavedTokens
+        self.pingIndex = pingIndex
+        self.maxPings = maxPings
+        self.guardReason = guardReason
+        self.errorMessage = errorMessage
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, ts, sessionId, agentType, projectName, model, provider
+        case capability, outcome, contextTokens, cacheReadTokens
+        case uncachedInputTokens, estimatedReadRatio, estimatedSavedTokens
+        case pingIndex, maxPings, guardReason, errorMessage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(String.self, forKey: .id) ?? UUID().uuidString
+        ts = container.tolerant(Double.self, forKey: .ts) ?? 0
+        sessionId = container.tolerant(String.self, forKey: .sessionId) ?? ""
+        agentType = container.tolerant(String.self, forKey: .agentType) ?? "pi"
+        projectName = container.tolerant(String.self, forKey: .projectName)
+        model = container.tolerant(String.self, forKey: .model)
+        provider = container.tolerant(String.self, forKey: .provider)
+        capability = container.tolerant(CacheKeepaliveCapability.self, forKey: .capability) ?? .alertOnly
+        outcome = container.tolerant(CacheKeepaliveAuditOutcome.self, forKey: .outcome) ?? .unknown
+        contextTokens = container.tolerant(Int.self, forKey: .contextTokens)
+        cacheReadTokens = container.tolerant(Int.self, forKey: .cacheReadTokens)
+        uncachedInputTokens = container.tolerant(Int.self, forKey: .uncachedInputTokens)
+        estimatedReadRatio = container.tolerant(Double.self, forKey: .estimatedReadRatio)
+        estimatedSavedTokens = container.tolerant(Int.self, forKey: .estimatedSavedTokens)
+        pingIndex = container.tolerant(Int.self, forKey: .pingIndex)
+        maxPings = container.tolerant(Int.self, forKey: .maxPings)
+        guardReason = container.tolerant(String.self, forKey: .guardReason)
+        errorMessage = container.tolerant(String.self, forKey: .errorMessage)
+    }
+}
+
+public struct CacheKeepaliveAuditSummary: Codable, Equatable, Sendable {
+    public let windowDays: Int
+    public let totalRecords: Int
+    public let warmedCount: Int
+    public let verifiedHitCount: Int
+    public let missColdCount: Int
+    public let skippedCount: Int
+    public let failedCount: Int
+    public let totalCacheReadTokens: Int
+    public let estimatedSavedTokens: Int
+    public let lastWarmedAt: Double?
+    public let skipReasonCounts: [String: Int]
+
+    public init(
+        windowDays: Int = 14,
+        totalRecords: Int = 0,
+        warmedCount: Int = 0,
+        verifiedHitCount: Int = 0,
+        missColdCount: Int = 0,
+        skippedCount: Int = 0,
+        failedCount: Int = 0,
+        totalCacheReadTokens: Int = 0,
+        estimatedSavedTokens: Int = 0,
+        lastWarmedAt: Double? = nil,
+        skipReasonCounts: [String: Int] = [:]
+    ) {
+        self.windowDays = windowDays
+        self.totalRecords = totalRecords
+        self.warmedCount = warmedCount
+        self.verifiedHitCount = verifiedHitCount
+        self.missColdCount = missColdCount
+        self.skippedCount = skippedCount
+        self.failedCount = failedCount
+        self.totalCacheReadTokens = totalCacheReadTokens
+        self.estimatedSavedTokens = estimatedSavedTokens
+        self.lastWarmedAt = lastWarmedAt
+        self.skipReasonCounts = skipReasonCounts
+    }
+
+    public static func empty(windowDays: Int = 14) -> CacheKeepaliveAuditSummary {
+        CacheKeepaliveAuditSummary(windowDays: windowDays)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case windowDays, totalRecords, warmedCount, verifiedHitCount, missColdCount
+        case skippedCount, failedCount, totalCacheReadTokens, estimatedSavedTokens
+        case lastWarmedAt, skipReasonCounts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        windowDays = container.tolerant(Int.self, forKey: .windowDays) ?? 14
+        totalRecords = container.tolerant(Int.self, forKey: .totalRecords) ?? 0
+        warmedCount = container.tolerant(Int.self, forKey: .warmedCount) ?? 0
+        verifiedHitCount = container.tolerant(Int.self, forKey: .verifiedHitCount) ?? 0
+        missColdCount = container.tolerant(Int.self, forKey: .missColdCount) ?? 0
+        skippedCount = container.tolerant(Int.self, forKey: .skippedCount) ?? 0
+        failedCount = container.tolerant(Int.self, forKey: .failedCount) ?? 0
+        totalCacheReadTokens = container.tolerant(Int.self, forKey: .totalCacheReadTokens) ?? 0
+        estimatedSavedTokens = container.tolerant(Int.self, forKey: .estimatedSavedTokens) ?? 0
+        lastWarmedAt = container.tolerant(Double.self, forKey: .lastWarmedAt)
+        skipReasonCounts = (try? container.decodeIfPresent([String: Int].self, forKey: .skipReasonCounts)) ?? [:]
+    }
+}
+
+public enum CacheKeepaliveSidecarStatus: String, Codable, Equatable, Sendable {
+    case running
+    case installedInactive = "installed_inactive"
+    case notInstalled = "not_installed"
+    case notApplicable = "not_applicable"
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? ""
+        self = CacheKeepaliveSidecarStatus(rawValue: raw) ?? .unknown
+    }
+}
+
+public struct CacheKeepaliveAuditSnapshot: Codable, Equatable, Sendable {
+    public let windowDays: Int
+    public let generatedAt: Double
+    public let summary: CacheKeepaliveAuditSummary
+    public let records: [CacheKeepaliveAuditRecord]
+    public let agySidecarStatus: CacheKeepaliveSidecarStatus?
+    public let agySidecarTargetDir: String?
+
+    public init(
+        windowDays: Int = 14,
+        generatedAt: Double = 0,
+        summary: CacheKeepaliveAuditSummary? = nil,
+        records: [CacheKeepaliveAuditRecord] = [],
+        agySidecarStatus: CacheKeepaliveSidecarStatus? = nil,
+        agySidecarTargetDir: String? = nil
+    ) {
+        self.windowDays = windowDays
+        self.generatedAt = generatedAt
+        self.summary = summary ?? .empty(windowDays: windowDays)
+        self.records = records
+        self.agySidecarStatus = agySidecarStatus
+        self.agySidecarTargetDir = agySidecarTargetDir
+    }
+
+    public static func empty(windowDays: Int = 14) -> CacheKeepaliveAuditSnapshot {
+        CacheKeepaliveAuditSnapshot(
+            windowDays: windowDays,
+            generatedAt: 0,
+            summary: .empty(windowDays: windowDays),
+            records: [],
+            agySidecarStatus: nil,
+            agySidecarTargetDir: nil
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case windowDays, generatedAt, summary, records, agySidecarStatus, agySidecarTargetDir
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedWindowDays = container.tolerant(Int.self, forKey: .windowDays) ?? 14
+        windowDays = decodedWindowDays
+        generatedAt = container.tolerant(Double.self, forKey: .generatedAt) ?? 0
+        summary = container.tolerant(CacheKeepaliveAuditSummary.self, forKey: .summary)
+            ?? .empty(windowDays: decodedWindowDays)
+        records = container.lossyArray(CacheKeepaliveAuditRecord.self, forKey: .records)
+        agySidecarStatus = try container.decodeIfPresent(CacheKeepaliveSidecarStatus.self, forKey: .agySidecarStatus)
+        agySidecarTargetDir = try container.decodeIfPresent(String.self, forKey: .agySidecarTargetDir)
     }
 }
 
@@ -7483,7 +7900,17 @@ public struct WorkspaceSummary: Codable, Sendable, Identifiable, Equatable {
         if isBusy {
             return waves.filter(\.isRunning).contains(where: \.hasWaitingUser)
         }
-        return false
+        return waves.first?.workers.contains(where: { $0.liveState == .waitingUser }) == true
+    }
+
+    /// 顶部焦点波次是否正处于活跃停滞态（未确定性收口且处于 stalled，属于运行中长任务而非已完成项）。
+    public var hasLeadingActiveStalledWave: Bool {
+        guard let leading = waves.first else { return false }
+        if !leading.isRunning && leading.endedAt != nil {
+            return false
+        }
+        return leading.activeGuardrail?.code == "stalled"
+            || leading.workers.contains(where: { $0.liveState == .stalled })
     }
 
     /// 工作区当前是否存在并发文件撞车（仅在工作区处于忙碌态时生效）。
@@ -15301,6 +15728,8 @@ public enum IpcServerMessage: Sendable, Equatable {
     case contextPolicySnapshot(ContextPolicySnapshot)
     /// 无头自动整理审计记录快照（独立下发，保持 snapshot 关联值结构向后兼容）。
     case autoCompactAuditSnapshot(snapshot: AutoCompactAuditSnapshot, ts: Double)
+    /// 缓存保活审计记录快照。
+    case cacheKeepaliveAuditSnapshot(snapshot: CacheKeepaliveAuditSnapshot, ts: Double)
     /// 本地 Loopback OTLP/HTTP 通用接收器状态回执（M9.1）。
     case otlpReceiverStatus(status: OtlpReceiverStatus, ts: Double)
     /// 全本机 Coding Agent Hook 盘点与冲突治理快照。
@@ -15727,6 +16156,10 @@ extension IpcServerMessage: Decodable {
             let snapshot = container.tolerant(AutoCompactAuditSnapshot.self, forKey: .snapshot)
                 ?? .empty()
             self = .autoCompactAuditSnapshot(snapshot: snapshot, ts: ts)
+        case "cache_keepalive_audit_snapshot":
+            let snapshot = container.tolerant(CacheKeepaliveAuditSnapshot.self, forKey: .snapshot)
+                ?? .empty()
+            self = .cacheKeepaliveAuditSnapshot(snapshot: snapshot, ts: ts)
         case "otlp_receiver_status":
             let status = container.tolerant(OtlpReceiverStatus.self, forKey: .status)
                 ?? OtlpReceiverStatus.placeholderDisabled
@@ -15844,6 +16277,10 @@ public enum IpcClientMessage: Sendable, Encodable {
         preventInteractiveHangEnabled: Bool? = nil,
         secretGuardEnabled: Bool? = nil,
         coldCacheAlertEnabled: Bool? = nil,
+        cacheKeepaliveEnabled: Bool? = nil,
+        cacheKeepaliveMaxPings: Int? = nil,
+        cacheKeepalivePauseOnBattery: Bool? = nil,
+        cacheKeepaliveMinContextTokens: Int? = nil,
         agyIslandQuestionReplyEnabled: Bool? = nil,
         immuneRuleModes: [String: String]? = nil,
         steeringAutonomyMode: String? = nil,
@@ -16097,6 +16534,12 @@ public enum IpcClientMessage: Sendable, Encodable {
     case autoCompactAuditGet(windowDays: Int? = nil, limit: Int? = nil)
     /// 清空无头自动整理审计记录。
     case autoCompactAuditClear
+    /// 查询缓存保活审计记录快照。
+    case cacheKeepaliveAuditGet(windowDays: Int? = nil, limit: Int? = nil)
+    /// 清空缓存保活审计记录。
+    case cacheKeepaliveAuditClear
+    /// 一键安装或卸载 Antigravity 极简保活 Sidecar 组件。
+    case cacheKeepaliveSidecarInstall(uninstall: Bool? = nil)
     /// 查询本地 Loopback OTLP/HTTP 接收器状态。
     case otlpReceiverGet
     /// 更新本地 Loopback OTLP/HTTP 接收器开关或端口。
@@ -16132,6 +16575,15 @@ public enum IpcClientMessage: Sendable, Encodable {
     case commandSloSetSensitivity(requestId: String? = nil, sensitivity: CommandStallSensitivity)
     /// 移除单条或清空命令免打扰规则。
     case commandSloRemoveOverride(requestId: String? = nil, key: String? = nil, clearAll: Bool? = nil)
+    /// 上报宿主机睡眠、锁屏、低电量模式与电池供电状态（供缓存保活守卫判定）。
+    case hostPresenceUpdate(
+        isSleeping: Bool,
+        isScreenLocked: Bool,
+        isLowPowerMode: Bool,
+        isOnBattery: Bool
+    )
+    /// 会话级手动暂停或恢复缓存自动保活。
+    case cacheKeepaliveSessionToggle(sessionId: String, paused: Bool)
 
     private enum CodingKeys: String, CodingKey {
         case type, ts, sessionId, episodeId, turnId, response, decision, control, state, days, sync
@@ -16140,6 +16592,8 @@ public enum IpcClientMessage: Sendable, Encodable {
         case requestId, config, target
         case enabled, dangerousCommandGuardEnabled, gitPushAndReleaseGuardEnabled, headlessGitGuardEnabled
         case preventRepeatLargeReadEnabled, preventRunawayCommandEnabled, preventInteractiveHangEnabled, secretGuardEnabled, coldCacheAlertEnabled
+        case cacheKeepaliveEnabled, cacheKeepaliveMaxPings, cacheKeepalivePauseOnBattery, cacheKeepaliveMinContextTokens
+        case isSleeping, isScreenLocked, isLowPowerMode, isOnBattery, paused, uninstall
         case agyIslandQuestionReplyEnabled, immuneRuleModes, steeringAutonomyMode
         case trustedProjects, dangerousCommandExcludeProjects, gitPushAndReleaseExcludeProjects
         case ruleKey, clearAll
@@ -16241,6 +16695,10 @@ public enum IpcClientMessage: Sendable, Encodable {
             preventInteractiveHangEnabled,
             secretGuardEnabled,
             coldCacheAlertEnabled,
+            cacheKeepaliveEnabled,
+            cacheKeepaliveMaxPings,
+            cacheKeepalivePauseOnBattery,
+            cacheKeepaliveMinContextTokens,
             agyIslandQuestionReplyEnabled,
             immuneRuleModes,
             steeringAutonomyMode,
@@ -16258,6 +16716,10 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(preventInteractiveHangEnabled, forKey: .preventInteractiveHangEnabled)
             try container.encodeIfPresent(secretGuardEnabled, forKey: .secretGuardEnabled)
             try container.encodeIfPresent(coldCacheAlertEnabled, forKey: .coldCacheAlertEnabled)
+            try container.encodeIfPresent(cacheKeepaliveEnabled, forKey: .cacheKeepaliveEnabled)
+            try container.encodeIfPresent(cacheKeepaliveMaxPings, forKey: .cacheKeepaliveMaxPings)
+            try container.encodeIfPresent(cacheKeepalivePauseOnBattery, forKey: .cacheKeepalivePauseOnBattery)
+            try container.encodeIfPresent(cacheKeepaliveMinContextTokens, forKey: .cacheKeepaliveMinContextTokens)
             try container.encodeIfPresent(agyIslandQuestionReplyEnabled, forKey: .agyIslandQuestionReplyEnabled)
             try container.encodeIfPresent(immuneRuleModes, forKey: .immuneRuleModes)
             try container.encodeIfPresent(steeringAutonomyMode, forKey: .steeringAutonomyMode)
@@ -16615,6 +17077,15 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(limit, forKey: .limit)
         case .autoCompactAuditClear:
             try container.encode("auto_compact_audit_clear", forKey: .type)
+        case let .cacheKeepaliveAuditGet(windowDays, limit):
+            try container.encode("cache_keepalive_audit_get", forKey: .type)
+            try container.encodeIfPresent(windowDays, forKey: .windowDays)
+            try container.encodeIfPresent(limit, forKey: .limit)
+        case .cacheKeepaliveAuditClear:
+            try container.encode("cache_keepalive_audit_clear", forKey: .type)
+        case let .cacheKeepaliveSidecarInstall(uninstall):
+            try container.encode("cache_keepalive_sidecar_install", forKey: .type)
+            try container.encodeIfPresent(uninstall, forKey: .uninstall)
         case .otlpReceiverGet:
             try container.encode("otlp_receiver_get", forKey: .type)
         case let .otlpReceiverConfig(enabled, port):
@@ -16662,6 +17133,16 @@ public enum IpcClientMessage: Sendable, Encodable {
             try container.encodeIfPresent(requestId, forKey: .requestId)
             try container.encodeIfPresent(key, forKey: .key)
             try container.encodeIfPresent(clearAll, forKey: .clearAll)
+        case let .hostPresenceUpdate(isSleeping, isScreenLocked, isLowPowerMode, isOnBattery):
+            try container.encode("host_presence_update", forKey: .type)
+            try container.encode(isSleeping, forKey: .isSleeping)
+            try container.encode(isScreenLocked, forKey: .isScreenLocked)
+            try container.encode(isLowPowerMode, forKey: .isLowPowerMode)
+            try container.encode(isOnBattery, forKey: .isOnBattery)
+        case let .cacheKeepaliveSessionToggle(sessionId, paused):
+            try container.encode("cache_keepalive_session_toggle", forKey: .type)
+            try container.encode(sessionId, forKey: .sessionId)
+            try container.encode(paused, forKey: .paused)
         }
     }
 }

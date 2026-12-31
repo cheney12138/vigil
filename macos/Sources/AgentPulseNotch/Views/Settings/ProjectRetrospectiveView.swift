@@ -466,7 +466,7 @@ struct ProjectRetrospectiveView: View {
                 }
 
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(VigilSettingsTypography.captionMedium)
                     .foregroundStyle(Color.white.opacity(0.48))
                     .rotationEffect(.degrees(isProjectPickerPresented ? 180 : 0))
                     .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isProjectPickerPresented)
@@ -1856,7 +1856,7 @@ private struct RetrospectiveProjectPickerRow: View {
 
                     if !maskedPath.isEmpty {
                         Text(maskedPath)
-                            .font(.system(size: 10, weight: .regular, design: .monospaced))
+                            .font(VigilSettingsTypography.code)
                             .foregroundStyle(Color.white.opacity(0.48))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1902,21 +1902,21 @@ private struct RetrospectiveProjectPickerRow: View {
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(
                         isSelected
                             ? PulsePalette.emerald.opacity(0.11)
                             : (isHovered ? Color.white.opacity(0.06) : Color.clear)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(
                                 isSelected ? PulsePalette.emerald.opacity(0.26) : Color.clear,
                                 lineWidth: 1
                             )
                     )
             )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous))
         }
         .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
         .focusable(false)

@@ -39,6 +39,7 @@ import {
 } from '../claude-hook.js';
 import { parseJsoncObject } from '../config-file-editor.js';
 import {
+  areCodexVigilHooksTrustedSync,
   defaultCodexHooksPath,
   defaultCodexRootDir,
   installCodexHook,
@@ -82,6 +83,12 @@ import type {
   HarnessAdoptionRecordInput,
   HarnessAdoptionRecorderPort,
 } from '../../adapters/smartflow/harness-adoption-recorder.js';
+import {
+  defaultAgyKeepaliveSourceDir,
+  installAgyKeepaliveSidecar,
+  isAgyKeepaliveSidecarOptedOutSync,
+} from '../../adapters/keepalive/index.js';
+import { readCacheKeepaliveConfigSync } from '../../adapters/headless-steering/fs-steering-store.js';
 import { getAdapterHealthStatus } from '../../adapters/shared/adapter-health.js';
 
 export const MANAGED_SOURCE_IDS: readonly ManagedAgentSourceId[] = [
@@ -394,6 +401,9 @@ export class SourceRegistry implements LiveIngestionPort {
       const needsRepair =
         !this.isHookInstalled(sourceId) || this.isLegacyHookMissingModernEvents(sourceId);
       if (!needsRepair) {
+        if (sourceId === 'antigravity') {
+          await this.ensureAgyKeepaliveSidecarSyncedIfAllowed();
+        }
         continue;
       }
 
@@ -461,10 +471,16 @@ export class SourceRegistry implements LiveIngestionPort {
           ['SessionStart', 'PreToolUse', 'PostToolUse'],
         );
       case 'codex':
-        return isHooksMapMissingEvents(
-          readJsoncObjectSafeSync(this.codexHooksPath)?.hooks,
-          ['hook codex', 'vigil-codex-hook'],
-          ['SessionStart', 'PreToolUse', 'PostToolUse'],
+        return (
+          isHooksMapMissingEvents(
+            readJsoncObjectSafeSync(this.codexHooksPath)?.hooks,
+            ['hook codex', 'vigil-codex-hook'],
+            ['SessionStart', 'PreToolUse', 'PostToolUse'],
+          ) ||
+          !areCodexVigilHooksTrustedSync(
+            this.codexHooksPath,
+            join(dirname(this.codexHooksPath), 'config.toml'),
+          )
         );
       case 'dsh':
         return isHooksMapMissingEvents(
@@ -477,6 +493,33 @@ export class SourceRegistry implements LiveIngestionPort {
           readJsoncObjectSafeSync(this.copilotHookPath)?.hooks,
           ['sessionStart', 'preToolUse', 'postToolUse'],
         );
+    }
+  }
+
+  private async ensureAgyKeepaliveSidecarSyncedIfAllowed(): Promise<boolean> {
+    if (isAgyKeepaliveSidecarOptedOutSync(this.homeDir)) {
+      return false;
+    }
+    const keepaliveCfg = readCacheKeepaliveConfigSync(this.homeDir);
+    if (!keepaliveCfg.enabled) {
+      return false;
+    }
+    const sourceDir = defaultAgyKeepaliveSourceDir();
+    if (!existsSync(sourceDir)) {
+      return false;
+    }
+    try {
+      const sidecarRes = await installAgyKeepaliveSidecar({
+        sourceDir,
+        homeDir: this.homeDir,
+      });
+      if (sidecarRes.changed) {
+        this.log(`已自动同步 Antigravity 保活 Sidecar：${sidecarRes.targetDir}`);
+      }
+      return sidecarRes.changed;
+    } catch (error) {
+      this.log(`自动同步 Antigravity 保活 Sidecar 失败：${errorMessage(error)}`);
+      return false;
     }
   }
 
@@ -496,7 +539,20 @@ export class SourceRegistry implements LiveIngestionPort {
           hooksJsonPath: this.agyHooksJsonPath,
           cliDistPath: this.cliDistPath,
         });
-        return res.changed;
+        let sidecarChanged = false;
+        const sourceDir = defaultAgyKeepaliveSourceDir();
+        if (existsSync(sourceDir)) {
+          try {
+            const sidecarRes = await installAgyKeepaliveSidecar({
+              sourceDir,
+              homeDir: this.homeDir,
+            });
+            sidecarChanged = sidecarRes.changed;
+          } catch (error) {
+            this.log(`自动升级 Antigravity 保活 Sidecar 失败：${errorMessage(error)}`);
+          }
+        }
+        return res.changed || sidecarChanged;
       }
       case 'claude-code': {
         const res = await installClaudeHook({
@@ -1048,6 +1104,20 @@ export class SourceRegistry implements LiveIngestionPort {
             cliDistPath: this.cliDistPath,
             uninstall,
           });
+          try {
+            const sourceDir = defaultAgyKeepaliveSourceDir();
+            if (uninstall || existsSync(sourceDir)) {
+              await installAgyKeepaliveSidecar({
+                sourceDir,
+                homeDir: this.homeDir,
+                uninstall,
+              });
+            }
+          } catch (error) {
+            this.log(
+              `${uninstall ? '卸载' : '安装'} Antigravity 保活 Sidecar 失败：${errorMessage(error)}`,
+            );
+          }
           message = uninstall ? '已卸载 Antigravity Hook' : '已安装 Antigravity Hook';
           break;
         }

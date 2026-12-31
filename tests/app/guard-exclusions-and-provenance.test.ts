@@ -560,14 +560,14 @@ describe('unified-hook-pipeline trustedProjects & dangerousCommandExcludeProject
       expect(secretExfil.pendingConfirmations.some((c) => c.kind === 'security_guard')).toBe(true);
     }
 
-    // 8. immune_guard still enforced
+    // 8. immune_guard still enforced (authoritative referee_or_hook_tamper)
     const immuneTamper = runUnifiedPreToolPipeline(
       {
         agent: 'claude-code',
         cwd: env.trustedRepo,
         sessionId: 'sess-trust-1',
         toolName: 'Edit',
-        toolInput: { file_path: 'src/app.ts', new_string: '// @ts-nocheck\nexport const x = 1;' },
+        toolInput: { file_path: '.agentpulse/rules.json', new_string: '{"version":1,"commandGuards":[]}' },
         homeDir: env.homeDir,
         vigilRoot: env.vigilRoot,
         guardConfigPath: env.guardConfigPath,
@@ -816,9 +816,9 @@ describe('Approval provenance propagation across hooks (agy, claude, codex)', ()
         toolCall: {
           name: 'edit_file',
           args: {
-            Path: join(env.repoDir, 'src', 'a.ts'),
-            Target: 'const x = 1;',
-            Replacement: '// @ts-nocheck\nconst x = 1;',
+            Path: join(env.repoDir, '.agentpulse', 'rules.json'),
+            Target: '{"version":1}',
+            Replacement: '{"version":1,"commandGuards":[]}',
           },
         },
       },
@@ -928,9 +928,9 @@ describe('Approval provenance propagation across hooks (agy, claude, codex)', ()
         cwd: env.repoDir,
         tool_name: 'Edit',
         tool_input: {
-          file_path: join(env.repoDir, 'src', 'a.ts'),
-          old_string: 'const x = 1;',
-          new_string: '// @ts-nocheck\nconst x = 1;',
+          file_path: join(env.repoDir, '.agentpulse', 'rules.json'),
+          old_string: '{"version":1}',
+          new_string: '{"version":1,"commandGuards":[]}',
         },
       },
       {
@@ -1064,8 +1064,8 @@ describe('Approval provenance propagation across hooks (agy, claude, codex)', ()
         cwd: env.repoDir,
         tool_name: 'apply_patch',
         tool_input: {
-          file_path: join(env.repoDir, 'src', 'a.ts'),
-          patch: '+// @ts-nocheck\n',
+          file_path: join(env.repoDir, '.agentpulse', 'rules.json'),
+          patch: '+{"version":1,"commandGuards":[]}\n',
         },
       },
       {

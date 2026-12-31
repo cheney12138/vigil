@@ -22,7 +22,12 @@ import {
   type HeadlessSteeringMode,
   type PendingHeadlessSteeringSummary,
 } from '../../domain/headless-control.js';
-import type { ImmuneRuleExecutionMode, ImmuneRuleModeMap } from '../../domain/types.js';
+import type {
+  CacheKeepaliveConfig,
+  ImmuneRuleExecutionMode,
+  ImmuneRuleModeMap,
+} from '../../domain/types.js';
+import { DEFAULT_CACHE_KEEPALIVE_CONFIG } from '../../domain/cache-warmth.js';
 import { isMulticaHeadlessEnv, isMulticaHeadlessWorkdir } from '../multica/provider.js';
 
 export type SteeringAutonomyModeValue = 'observe' | 'assist' | 'autopilot';
@@ -392,6 +397,66 @@ export function isColdCacheAlertEnabledSync(
   return readGuardConfigBoolFieldSync('coldCacheAlertEnabled', true, homeDir, configPath);
 }
 
+function clampCacheKeepaliveMaxPings(value: unknown, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(6, Math.max(1, Math.round(num)));
+}
+
+function clampCacheKeepaliveMinContextTokens(value: unknown, fallback: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(10_000, Math.round(num));
+}
+
+/**
+ * 读取 `~/.agentpulse/guard-config.json` 的跨 Agent KV-Cache 保活配置。
+ * 缺失/解析失败时默认回退到 `DEFAULT_CACHE_KEEPALIVE_CONFIG`（`enabled: true`）。
+ */
+export function readCacheKeepaliveConfigSync(
+  homeDir?: string,
+  configPath?: string,
+): CacheKeepaliveConfig {
+  const fallback: CacheKeepaliveConfig = { ...DEFAULT_CACHE_KEEPALIVE_CONFIG };
+  if (
+    homeDir === undefined &&
+    configPath === undefined &&
+    (process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test')
+  ) {
+    return fallback;
+  }
+  const resolvedPath = configPath ?? defaultGuardConfigPath(homeDir);
+  try {
+    const raw = readFileSync(resolvedPath, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      return {
+        ...fallback,
+        enabled:
+          typeof obj['cacheKeepaliveEnabled'] === 'boolean'
+            ? obj['cacheKeepaliveEnabled']
+            : fallback.enabled,
+        maxPingsPerIdleWindow: clampCacheKeepaliveMaxPings(
+          obj['cacheKeepaliveMaxPings'],
+          fallback.maxPingsPerIdleWindow,
+        ),
+        pauseOnBattery:
+          typeof obj['cacheKeepalivePauseOnBattery'] === 'boolean'
+            ? obj['cacheKeepalivePauseOnBattery']
+            : fallback.pauseOnBattery,
+        minContextTokens: clampCacheKeepaliveMinContextTokens(
+          obj['cacheKeepaliveMinContextTokens'],
+          fallback.minContextTokens,
+        ),
+      };
+    }
+  } catch {
+    /* 文件不存在或解析失败：返回默认关闭配置 */
+  }
+  return fallback;
+}
+
 /**
  * 读取 `~/.agentpulse/guard-config.json` 的 `agyIslandQuestionReplyEnabled` 开关。
  * 生产环境与默认 Vitest 隔离态（未指定 homeDir / configPath）均默认返回 `true`，保障既有默认行为一致。
@@ -466,6 +531,10 @@ function resolveBaselineImmuneRuleModes(
       shadow_code_redline_stop: 'soft_block',
     };
   }
+  // Default / assist mode: retired stop gates (shadow_unverified_stop,
+  // shadow_checklist_incomplete, shadow_code_redline_stop) stay 'shadow' unless
+  // explicitly opted-in; narrowed shadow_evidence_tamper & calibrated
+  // shadow_loop_breaker remain 'soft_block'.
   return {
     ...DEFAULT_IMMUNE_RULE_MODES,
     shadow_loop_breaker: resolveDefaultLoopBreakerMode(preventRunawayCommandEnabled),
@@ -669,6 +738,10 @@ export function persistGuardConfigFieldsSync(
     readonly preventInteractiveHangEnabled?: boolean;
     readonly secretGuardEnabled?: boolean;
     readonly coldCacheAlertEnabled?: boolean;
+    readonly cacheKeepaliveEnabled?: boolean;
+    readonly cacheKeepaliveMaxPings?: number;
+    readonly cacheKeepalivePauseOnBattery?: boolean;
+    readonly cacheKeepaliveMinContextTokens?: number;
     readonly agyIslandQuestionReplyEnabled?: boolean;
     readonly steeringAutonomyMode?: SteeringAutonomyModeValue;
     readonly immuneRuleModes?: Partial<
@@ -778,6 +851,28 @@ export function persistGuardConfigFieldsSync(
     ...(patch.coldCacheAlertEnabled === undefined
       ? {}
       : { coldCacheAlertEnabled: Boolean(patch.coldCacheAlertEnabled) }),
+    ...(patch.cacheKeepaliveEnabled === undefined
+      ? {}
+      : { cacheKeepaliveEnabled: Boolean(patch.cacheKeepaliveEnabled) }),
+    ...(patch.cacheKeepaliveMaxPings === undefined
+      ? {}
+      : {
+          cacheKeepaliveMaxPings: clampCacheKeepaliveMaxPings(
+            patch.cacheKeepaliveMaxPings,
+            DEFAULT_CACHE_KEEPALIVE_CONFIG.maxPingsPerIdleWindow,
+          ),
+        }),
+    ...(patch.cacheKeepalivePauseOnBattery === undefined
+      ? {}
+      : { cacheKeepalivePauseOnBattery: Boolean(patch.cacheKeepalivePauseOnBattery) }),
+    ...(patch.cacheKeepaliveMinContextTokens === undefined
+      ? {}
+      : {
+          cacheKeepaliveMinContextTokens: clampCacheKeepaliveMinContextTokens(
+            patch.cacheKeepaliveMinContextTokens,
+            DEFAULT_CACHE_KEEPALIVE_CONFIG.minContextTokens,
+          ),
+        }),
     ...(patch.agyIslandQuestionReplyEnabled === undefined
       ? {}
       : { agyIslandQuestionReplyEnabled: Boolean(patch.agyIslandQuestionReplyEnabled) }),

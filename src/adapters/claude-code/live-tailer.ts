@@ -14,7 +14,14 @@ import path from 'node:path';
 
 import type { FactEvent } from '../../domain/types.js';
 import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
-import { readFileLinesChunked } from '../shared/chunked-file-reader.js';
+import {
+  DEFAULT_HEADER_SNIFF_BYTES,
+  DEFAULT_INITIAL_REPLAY_TAIL_BYTES,
+  DEFAULT_MAX_INITIAL_REPLAY_BYTES,
+  readFileLinesChunked,
+  readLeadingLines,
+  resolveInitialReplayOffset,
+} from '../shared/chunked-file-reader.js';
 import {
   CLAUDE_CODE_AGENT_TYPE,
   ClaudeCodeSessionParser,
@@ -34,6 +41,7 @@ const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
 const EVICTION_QUIET_MS = 60_000;
 const DISCOVERY_THROTTLE_MAX_MS = 4_000;
 const MAX_WALK_DEPTH = 4;
+const REPLAY_EMIT_CHUNK_EVENTS = 2_000;
 const NEWLINE = 0x0a;
 
 export interface ClaudeCodeLiveTailerOptions extends ClaudeCodeParserOptions {
@@ -44,6 +52,8 @@ export interface ClaudeCodeLiveTailerOptions extends ClaudeCodeParserOptions {
   readonly now?: () => number;
   readonly maxActiveFiles?: number;
   readonly activeWindowMs?: number;
+  readonly maxFullReplayBytes?: number;
+  readonly tailWindowBytes?: number;
   readonly onLog?: (message: string) => void;
 }
 
@@ -64,6 +74,8 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
   private readonly now: () => number;
   private readonly maxActiveFiles: number;
   private readonly activeWindowMs: number;
+  private readonly maxFullReplayBytes: number;
+  private readonly tailWindowBytes: number;
   private readonly parserOptions: ClaudeCodeParserOptions;
   private readonly onLog: ((message: string) => void) | undefined;
 
@@ -102,6 +114,18 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
       options?.activeWindowMs !== undefined && options.activeWindowMs > 0
         ? Math.floor(options.activeWindowMs)
         : DEFAULT_ACTIVE_WINDOW_MS;
+    this.maxFullReplayBytes =
+      options?.maxFullReplayBytes !== undefined &&
+      Number.isFinite(options.maxFullReplayBytes) &&
+      options.maxFullReplayBytes > 0
+        ? Math.floor(options.maxFullReplayBytes)
+        : DEFAULT_MAX_INITIAL_REPLAY_BYTES;
+    this.tailWindowBytes =
+      options?.tailWindowBytes !== undefined &&
+      Number.isFinite(options.tailWindowBytes) &&
+      options.tailWindowBytes > 0
+        ? Math.floor(options.tailWindowBytes)
+        : DEFAULT_INITIAL_REPLAY_TAIL_BYTES;
     this.onLog = options?.onLog;
     this.parserOptions = {
       ...(options?.classifyAction !== undefined ? { classifyAction: options.classifyAction } : {}),
@@ -400,11 +424,84 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
   }
 
   private async replayFull(cursor: FileCursor): Promise<void> {
+    let fileSize = 0;
+    try {
+      fileSize = (await stat(cursor.filePath)).size;
+    } catch {
+      this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
+      return;
+    }
+
+    const startOffset = resolveInitialReplayOffset(
+      fileSize,
+      this.maxFullReplayBytes,
+      this.tailWindowBytes,
+    );
     const parser = this.createParser(cursor.filePath);
-    const events: FactEvent[] = [];
-    const warnings: string[] = [];
+    if (startOffset > 0) {
+      const leadLines = await readLeadingLines(cursor.filePath, 3, DEFAULT_HEADER_SNIFF_BYTES);
+      let metaSid: string | undefined;
+      let metaCwd: string | undefined;
+      for (const raw of leadLines) {
+        try {
+          const obj = JSON.parse(raw) as unknown;
+          if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) continue;
+          const record = obj as Record<string, unknown>;
+          if (metaSid === undefined && typeof record['sessionId'] === 'string') {
+            const trimmed = record['sessionId'].trim();
+            if (trimmed.length > 0) metaSid = trimmed;
+          }
+          if (metaCwd === undefined && typeof record['cwd'] === 'string') {
+            const trimmed = record['cwd'].trim();
+            if (trimmed.length > 0) metaCwd = trimmed;
+          }
+          if (
+            metaCwd === undefined &&
+            typeof record['attachment'] === 'object' &&
+            record['attachment'] !== null
+          ) {
+            const snap = (record['attachment'] as Record<string, unknown>)['snapshot'];
+            if (typeof snap === 'object' && snap !== null) {
+              const wd = (snap as Record<string, unknown>)['workingDirectory'];
+              if (typeof wd === 'string' && wd.trim().length > 0) {
+                metaCwd = wd.trim();
+              }
+            }
+          }
+        } catch {
+          // 忽略损坏的首行元数据
+        }
+      }
+      if (metaSid !== undefined || metaCwd !== undefined) {
+        parser.feed(
+          JSON.stringify({
+            type: 'attachment',
+            ...(metaSid !== undefined ? { sessionId: metaSid } : {}),
+            ...(metaCwd !== undefined ? { cwd: metaCwd } : {}),
+          }),
+        );
+      }
+    }
+
+    cursor.parser = parser;
+    let events: FactEvent[] = [];
+    let warnings: string[] = [];
+    let emittedAny = false;
     let batchLines: string[] = [];
     let batchChars = 0;
+
+    const emitBuffered = (): void => {
+      if (events.length === 0) return;
+      const chunkEvents = events;
+      const chunkWarnings = warnings;
+      events = [];
+      warnings = [];
+      const isReset = !emittedAny;
+      emittedAny = true;
+      this.emit(chunkEvents, chunkWarnings, isReset, cursor);
+    };
+
     const flushBatch = (): void => {
       if (batchLines.length === 0) return;
       const res = parser.feed(batchLines.join('\n'));
@@ -412,17 +509,24 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
       for (const w of res.warnings) warnings.push(w);
       batchLines = [];
       batchChars = 0;
+      if (events.length >= REPLAY_EMIT_CHUNK_EVENTS) {
+        emitBuffered();
+      }
     };
 
     let readResult;
     try {
-      readResult = await readFileLinesChunked(cursor.filePath, (line) => {
-        batchLines.push(line);
-        batchChars += line.length;
-        if (batchChars >= 128 * 1024) {
-          flushBatch();
-        }
-      });
+      readResult = await readFileLinesChunked(
+        cursor.filePath,
+        (line) => {
+          batchLines.push(line);
+          batchChars += line.length;
+          if (batchChars >= 128 * 1024) {
+            flushBatch();
+          }
+        },
+        startOffset > 0 ? { startOffset, discardPartialFirstLine: true } : undefined,
+      );
     } catch {
       this.tracked.delete(cursor.filePath);
       this.explicitlyWatched.delete(cursor.filePath);
@@ -431,19 +535,15 @@ export class ClaudeCodeLiveTailer implements LiveIngestionPort {
 
     cursor.byteOffset = readResult.nextOffset;
     cursor.remainder = readResult.remainderBytes;
-    cursor.parser = parser;
 
-    if (readResult.nextOffset === 0) {
+    if (readResult.bytesRead === 0 || (startOffset === 0 && readResult.nextOffset === 0)) {
       cursor.ready = false;
       return;
     }
 
     flushBatch();
     cursor.ready = true;
-
-    if (events.length > 0) {
-      this.emit(events, warnings, true, cursor);
-    }
+    emitBuffered();
   }
 
   private async readIncremental(cursor: FileCursor, size: number): Promise<void> {

@@ -104,11 +104,11 @@ struct ManagedArtifactsView: View {
                         Text("尚未连接后台服务")
                             .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        Text("连接后自动盘点本机托管文件。")
+                        Text("连接后自动盘点本机 Vigil 写入的文件。")
                             .font(VigilSettingsTypography.caption)
                             .foregroundStyle(VigilSettingsTheme.rowDescription)
                     } else {
-                        Text("等待扫描托管清单")
+                        Text("等待扫描 Vigil 写入的文件")
                             .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                     }
@@ -342,7 +342,7 @@ struct ManagedArtifactsView: View {
     }
 
     private var emptyInventorySection: some View {
-        VigilSettingsSection("托管清单") {
+        VigilSettingsSection("Vigil 写入的文件") {
             HStack(alignment: .center, spacing: 10) {
                 Image(systemName: "checkmark.shield.fill")
                     .font(VigilSettingsTypography.cardTitle)
@@ -980,7 +980,7 @@ struct ManagedArtifactsView: View {
     // MARK: - 分组 3：安全卸载中心
 
     private var uninstallSummarySection: some View {
-        VigilSettingsSection("托管文件", isFirst: true) {
+        VigilSettingsSection("Vigil 写入的文件", isFirst: true) {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     if let snapshot {
@@ -1001,16 +1001,16 @@ struct ManagedArtifactsView: View {
                                 .foregroundStyle(VigilSettingsTheme.rowTitle)
                         }
                     } else if !store.isConnected {
-                        Text("连接后查看本机托管文件明细")
+                        Text("连接后查看本机 Vigil 写入的文件明细")
                             .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                     } else {
-                        Text("等待扫描托管清单")
+                        Text("等待扫描 Vigil 写入的文件")
                             .font(VigilSettingsTypography.rowTitle)
                             .foregroundStyle(VigilSettingsTheme.rowTitle)
                     }
 
-                    Text("规则、文档与旧版迁移盘点已移至「省时与规则清理 → 本机清理」。")
+                    Text("规则、文档与旧版迁移盘点已移至「审计与成效中心 → 本机清理」。")
                         .font(VigilSettingsTypography.caption)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                 }
@@ -1151,7 +1151,7 @@ struct ManagedArtifactsView: View {
         if isExecutableScriptArtifact(item) {
             return ("工作流 Skill", PulsePalette.violet)
         }
-        return ("托管手册", PulsePalette.emerald)
+        return ("项目手册", PulsePalette.emerald)
     }
 
     private func togglePreview(_ itemId: String) {
@@ -1188,6 +1188,7 @@ struct ManagedArtifactsView: View {
 
 // MARK: - 轻量行内控件
 
+/// 与 `VigilTwoStepResetControl` 同源的两步确认危险操作控件（支持自定义文案与进行中态，统一使用 `VigilSettingsMotion`）。
 private struct TwoStepDangerousActionControl: View {
     let idleTitle: String
     let confirmTitle: String
@@ -1242,8 +1243,8 @@ private struct TwoStepDangerousActionControl: View {
         }
         .animation(
             reduceMotion
-                ? .easeOut(duration: 0.14)
-                : .spring(response: 0.24, dampingFraction: 0.82),
+                ? VigilSettingsMotion.hover
+                : VigilSettingsMotion.stateChange,
             value: isConfirming
         )
         .onDisappear {
@@ -1325,12 +1326,12 @@ enum ArtifactEffectivenessAction: String, Equatable, Sendable {
     func tooltip(for item: ManagedArtifactItem) -> String {
         switch self {
         case .upgradeL3:
-            return "前往「安全与防浪费拦截 → 自定义规则」并预填命令拦截规则草稿"
+            return "前往「防误操作与规则 → 自定义规则」并预填命令拦截规则草稿"
         case .narrowOrRemove:
             if item.category == .policyGuard {
-                return "前往「安全与防浪费拦截 → 自定义规则」定位并收窄对应拦截规则"
+                return "前往「防误操作与规则 → 自定义规则」定位并收窄对应拦截规则"
             }
-            return "打开对应托管文件以收窄或精简规则范围"
+            return "打开对应项目手册以收窄或精简规则范围"
         case .uninstallDormant:
             return item.removable
                 ? "触发单条卸载二次确认，移除长期未触发项"

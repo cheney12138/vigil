@@ -4218,6 +4218,151 @@ describe('buildWorkspaceSummaries · Multica 子 Issue 严格隔离与波次对�
     expect(single?.title).toBe('实现核心链路');
   });
 
+  it('主从 parallel_wave 中旧子代理报 LLM 429 后被换路由新子代理与主控成功收口时，不向整波次冒泡旧报错', () => {
+    const issue2150 = {
+      provider: 'multica',
+      providerLabel: 'Multica',
+      rootIssueId: 'root-2149',
+      rootIdentifier: 'TRA-2149',
+      issueId: 'issue-2150',
+      identifier: 'TRA-2150',
+      title: 'TRA-2150 研发: 占座优化-登录引导优化C端部分',
+    };
+    const oldSubagentError = {
+      kind: 'llm_api_error' as const,
+      blame: 'llm' as const,
+      severity: 'red' as const,
+      label: 'LLM 接口报错',
+      reason: 'LLM 接口报错（glm-5.3-flash）：catboss API error (429): Friday upstream429',
+      resumePrompt: '请重试',
+      retryable: true,
+      model: 'friday-personal/glm-5.3-flash',
+      provider: 'catboss',
+      stopReason: 'error',
+    };
+    const sessions: WorkWaveSessionInput[] = [
+      makeSession({
+        sessionId: 'pi-parent-2150',
+        agentType: 'pi',
+        cwd: '/tmp/multica/75f6edb9/workdir',
+        liveState: 'idle',
+        lastActivityAt: TS + 600_000,
+        externalTask: issue2150,
+        projection: makeProjection({
+          sessionId: 'pi-parent-2150',
+          cwd: '/tmp/multica/75f6edb9/workdir',
+          turns: [
+            makeTurn({
+              id: 'turn-parent',
+              userPrompt: '删掉这个子代理吧，换成 catboss 的模型路由',
+              startedAt: TS,
+              endedAt: TS + 600_000,
+            }),
+          ],
+        }),
+      }),
+      makeSession({
+        sessionId: 'pi-old-subagent-429',
+        agentType: 'pi',
+        parentSessionId: 'pi-parent-2150',
+        cwd: '/tmp/multica/75f6edb9/workdir',
+        liveState: 'aborted',
+        lastActivityAt: TS + 120_000,
+        externalTask: issue2150,
+        projection: makeProjection({
+          sessionId: 'pi-old-subagent-429',
+          cwd: '/tmp/multica/75f6edb9/workdir',
+          turns: [
+            makeTurn({
+              id: 'turn-old-sub',
+              startedAt: TS + 20_000,
+              endedAt: TS + 120_000,
+              stopAttribution: oldSubagentError,
+            }),
+          ],
+        }),
+      }),
+      makeSession({
+        sessionId: 'pi-new-subagent-ok',
+        agentType: 'pi',
+        parentSessionId: 'pi-parent-2150',
+        cwd: '/tmp/multica/75f6edb9/workdir',
+        liveState: 'idle',
+        lastActivityAt: TS + 540_000,
+        externalTask: issue2150,
+        projection: makeProjection({
+          sessionId: 'pi-new-subagent-ok',
+          cwd: '/tmp/multica/75f6edb9/workdir',
+          turns: [
+            makeTurn({
+              id: 'turn-new-sub',
+              startedAt: TS + 240_000,
+              endedAt: TS + 540_000,
+            }),
+          ],
+        }),
+      }),
+    ];
+
+    const ws = buildWorkspaceSummaries(sessions)[0]!;
+    expect(ws.waves).toHaveLength(1);
+    const wave = ws.waves[0]!;
+    expect(wave.mode).toBe('parallel_wave');
+    expect(wave.stopAttribution).toBeUndefined();
+    expect(wave.health).toBe('healthy');
+  });
+
+  it('主从 parallel_wave 中若主会话自身报 LLM 错，仍应准确上报主会话报错', () => {
+    const parentError = {
+      kind: 'llm_api_error' as const,
+      blame: 'llm' as const,
+      severity: 'red' as const,
+      label: 'LLM 接口报错',
+      reason: 'LLM 接口报错：parent 503',
+      resumePrompt: '请重试',
+      retryable: true,
+    };
+    const sessions: WorkWaveSessionInput[] = [
+      makeSession({
+        sessionId: 'pi-parent-err',
+        agentType: 'pi',
+        cwd: '/tmp/multica/err-case/workdir',
+        liveState: 'aborted',
+        lastActivityAt: TS + 200_000,
+        projection: makeProjection({
+          sessionId: 'pi-parent-err',
+          cwd: '/tmp/multica/err-case/workdir',
+          turns: [
+            makeTurn({
+              id: 'turn-p-err',
+              startedAt: TS,
+              endedAt: TS + 200_000,
+              stopAttribution: parentError,
+            }),
+          ],
+        }),
+      }),
+      makeSession({
+        sessionId: 'pi-child-ok',
+        agentType: 'pi',
+        parentSessionId: 'pi-parent-err',
+        cwd: '/tmp/multica/err-case/workdir',
+        liveState: 'idle',
+        lastActivityAt: TS + 150_000,
+        projection: makeProjection({
+          sessionId: 'pi-child-ok',
+          cwd: '/tmp/multica/err-case/workdir',
+          turns: [makeTurn({ id: 'turn-c-ok', startedAt: TS + 10_000, endedAt: TS + 150_000 })],
+        }),
+      }),
+    ];
+
+    const ws = buildWorkspaceSummaries(sessions)[0]!;
+    const wave = ws.waves[0]!;
+    expect(wave.stopAttribution?.kind).toBe('llm_api_error');
+    expect(wave.health).toBe('alert');
+  });
+
   it('trimMulticaWaves 公平保留每个子 Issue 至少最新 2 条波次与全部运行中波次', () => {
     const rootIssue = { provider: 'multica', providerLabel: 'Multica', rootIssueId: 'root-100', rootIdentifier: 'PROJ-100' };
     const sessions: WorkWaveSessionInput[] = [
@@ -6399,6 +6544,108 @@ describe('buildWorkspaceSummaries · P0 止血回归（thinking 防孤儿覆盖 
         wave.workers.every((worker) => worker.sessionId === 'sess-old-manual'),
       ),
     ).toBe(true);
+  });
+
+  it('本地非外部任务主控派发的子代理即使在 prompt 中引用 multica_workspaces 路径做排查/单测，也不得被外部任务劫持或把本地工作区顶栏改名', () => {
+    const wsUuid = 'a1b0b60f-bb9d-45aa-9a0f-df2f61ba264e';
+    const taskShortId = '75f6edb9';
+    const multicaParent = makeSession({
+      sessionId: 'pi-tra-2150',
+      agentType: 'pi',
+      cwd: `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir`,
+      projectName: 'workdir',
+      liveState: 'thinking',
+      isActive: true,
+      lastActivityAt: TS + 20_000,
+      externalTask: {
+        provider: 'multica',
+        providerLabel: 'Multica',
+        workspaceId: wsUuid,
+        taskShortId,
+        issueId: 'issue-2150',
+        identifier: 'TRA-2150',
+        title: '研发：占座优化',
+        rootIssueId: 'issue-2149',
+        rootIdentifier: 'TRA-2149',
+        rootTitle: '占座优化-登录引导优化C端部分',
+      },
+      projection: makeProjection({
+        sessionId: 'pi-tra-2150',
+        cwd: `/Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir`,
+        turns: [
+          makeTurn({
+            id: 'turn-multica-1',
+            startedAt: TS,
+            userPrompt: '执行 Multica 任务',
+            isRunning: true,
+            endedAt: undefined,
+          }),
+        ],
+      }),
+    });
+
+    const localAgyMaster = makeSession({
+      sessionId: 'agy-agentbuild-master',
+      agentType: 'antigravity',
+      cwd: '/Users/dev/work/agentBuild',
+      projectName: 'agentBuild',
+      liveState: 'idle',
+      lastActivityAt: TS + 30_000,
+      projection: makeProjection({
+        sessionId: 'agy-agentbuild-master',
+        cwd: '/Users/dev/work/agentBuild',
+        turns: [
+          makeTurn({
+            id: 'turn-local-1',
+            startedAt: TS + 2_000,
+            endedAt: TS + 30_000,
+            userPrompt: '修复 Swift 静态 for 循环 Diff 解析',
+          }),
+        ],
+      }),
+    });
+
+    const localAgySubagent = makeSession({
+      sessionId: 'agy-agentbuild-sub',
+      agentType: 'antigravity',
+      parentSessionId: 'agy-agentbuild-master',
+      subagentType: 'self',
+      cwd: '/Users/dev/work/agentBuild',
+      projectName: 'agentBuild',
+      liveState: 'idle',
+      lastActivityAt: TS + 28_000,
+      projection: makeProjection({
+        sessionId: 'agy-agentbuild-sub',
+        cwd: '/Users/dev/work/agentBuild',
+        turns: [
+          makeTurn({
+            id: 'turn-local-sub-1',
+            startedAt: TS + 5_000,
+            endedAt: TS + 28_000,
+            userPrompt: `请为如下真实命令补充单测：cd /Users/dev/multica_workspaces/${wsUuid}/${taskShortId}/workdir && for r in honour galaxy; do (cd $r && git push); done`,
+          }),
+        ],
+      }),
+    });
+
+    const workspaces = buildWorkspaceSummaries([
+      multicaParent,
+      localAgyMaster,
+      localAgySubagent,
+    ]);
+
+    const localWs = workspaces.find((ws) => ws.cwd === '/Users/dev/work/agentBuild');
+    const multicaWs = workspaces.find((ws) => ws.id === 'multica:TRA-2149');
+    expect(localWs).toBeDefined();
+    expect(multicaWs).toBeDefined();
+    expect(localWs?.projectName).toBe('agentBuild');
+    expect(localWs?.externalTaskRequirement).toBeUndefined();
+    expect(localWs?.waves).toHaveLength(1);
+    expect(localWs?.waves[0]?.externalTask).toBeUndefined();
+    expect(
+      localWs?.waves[0]?.workers.every((w) => w.externalTask === undefined),
+    ).toBe(true);
+    expect(workspaces.filter((ws) => ws.projectName === 'TRA-2149')).toHaveLength(1);
   });
 });
 

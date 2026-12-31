@@ -995,6 +995,7 @@ final class AnimationRegressionGuardTests: XCTestCase {
         }
 
         // 4. ExpandedDrawerView 必须仅在达到 maxExpandedHeight 上限时显示「下滑查看更多」提示
+        //    （通过独立叶视图 DrawerBottomFadeOverlay 隔离 store.desiredExpandedHeight 订阅，避免高度变化触发整树二次重绘）
         let drawerSource = Self.stripSwiftComments(
             from: try String(
                 contentsOf: Self.sourcesRoot().appendingPathComponent("Views/ExpandedDrawerView.swift"),
@@ -1002,12 +1003,12 @@ final class AnimationRegressionGuardTests: XCTestCase {
             )
         )
         XCTAssertTrue(
-            drawerSource.contains("isAtMaxHeightCap: store.desiredExpandedHeight >= NotchGeometry.maxExpandedHeight - 2"),
-            "ExpandedDrawerView 必须向 DrawerVerticalScrollContainer 传递 isAtMaxHeightCap"
+            drawerSource.contains("DrawerBottomFadeOverlay("),
+            "DrawerVerticalScrollContainer 必须通过 DrawerBottomFadeOverlay 承载底部渐变与「下滑查看更多」"
         )
         XCTAssertTrue(
-            drawerSource.contains("let showBottomCue = isAtMaxHeightCap && edgeState.canScrollDown"),
-            "DrawerVerticalScrollContainer 必须用 isAtMaxHeightCap 抑制高度增长瞬态闪烁的「下滑查看更多」"
+            drawerSource.contains("let showBottomCue = canScrollDown\n            && store.desiredExpandedHeight >= NotchGeometry.maxExpandedHeight - 2"),
+            "DrawerBottomFadeOverlay 必须用 desiredExpandedHeight >= maxExpandedHeight - 2 抑制高度增长瞬态闪烁的「下滑查看更多」"
         )
     }
 
@@ -1267,5 +1268,82 @@ final class AnimationRegressionGuardTests: XCTestCase {
             XCTAssertGreaterThan(dotDelta, -4.5, "角标蓝点不得在首帧抢跑到 -6pt 终态（实测 Δ=\(dotDelta)）")
             XCTAssertLessThan(abs(dotDelta - pillDelta), 0.5, "角标蓝点与圆角底色胶囊必须同步位移，不得分离（dot Δ=\(dotDelta), pill Δ=\(pillDelta)）")
         }
+    }
+
+    func testOrganicSoundwaveSamplerProducesBoundedNonRepeatingTrajectories() {
+        struct SeededRNG: RandomNumberGenerator {
+            var state: UInt64
+            mutating func next() -> UInt64 {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return state
+            }
+        }
+
+        var sampler = OrganicSoundwaveSampler()
+        var rng = SeededRNG(state: 0x5EED_C0DE_1234_5678)
+        var prevLevels = sampler.levels
+        var signatures: [Int] = []
+        var intervals: Set<Int> = []
+
+        for _ in 0..<24 {
+            let step = sampler.nextStep(energetic: true, using: &rng)
+            XCTAssertEqual(step.levels.count, OrganicSoundwaveSampler.barCount)
+            for value in step.levels {
+                XCTAssertGreaterThanOrEqual(value, OrganicSoundwaveSampler.minLevel)
+                XCTAssertLessThanOrEqual(value, OrganicSoundwaveSampler.maxLevel)
+            }
+            let maxDelta = zip(prevLevels, step.levels).map { abs($0 - $1) }.max() ?? 0
+            XCTAssertGreaterThan(maxDelta, 0.05, "每一拍必须产生可见位移，禁止卡死静止")
+            let sig = OrganicSoundwaveSampler.quantizedSignature(step.levels)
+            if let lastSig = signatures.last {
+                XCTAssertNotEqual(sig, lastSig, "相邻拍不得重复完全相同的音浪轮廓")
+            }
+            signatures.append(sig)
+            intervals.insert(step.intervalMs)
+            prevLevels = step.levels
+        }
+
+        XCTAssertGreaterThanOrEqual(Set(signatures).count, 16, "24 拍内应具备高多样性的非重复音浪轨迹")
+        XCTAssertGreaterThanOrEqual(intervals.count, 8, "节拍间隔应随机抖动而非机械等间隔")
+    }
+
+    @MainActor
+    func testOrganicSoundwaveUsesCoreAnimationAndStopsOnDetach() throws {
+        // 1) 源码守卫：严禁回退为 SwiftUI LinearGradient + withAnimation(.spring(...)) 驱动（会引爆 FluidSpringAnimation / ResolvedGradientVector）。
+        let pillURL = Self.sourcesRoot().appendingPathComponent("Views/CollapsedPillView.swift")
+        let source = try String(contentsOf: pillURL, encoding: .utf8)
+        let marker = "struct OrganicSoundwaveView: View {"
+        let start = try XCTUnwrap(source.range(of: marker), "未找到 OrganicSoundwaveView 定义")
+        let tail = String(source[start.lowerBound...])
+        XCTAssertTrue(tail.contains("OrganicSoundwaveRepresentable"), "OrganicSoundwaveView 必须桥接纯 CoreAnimation 视图")
+        XCTAssertTrue(tail.contains("CASpringAnimation"), "音浪动画必须使用 CASpringAnimation 在渲染服务插值")
+        XCTAssertFalse(tail.contains("LinearGradient("), "OrganicSoundwaveView 不得逐帧插值 SwiftUI LinearGradient")
+        XCTAssertFalse(tail.contains("withAnimation(.spring("), "OrganicSoundwaveView 不得用 SwiftUI spring 驱动逐帧动画")
+        XCTAssertFalse(tail.contains("TimelineView("), "OrganicSoundwaveView 不得包含 TimelineView")
+
+        // 2) 运行态生命周期守卫：挂窗启动、隐藏/离窗立即取消调度器
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 80, height: 40),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let soundwave = OrganicSoundwaveNSView(
+            frame: NSRect(x: 0, y: 0, width: OrganicSoundwaveView.totalWidth, height: OrganicSoundwaveView.maxBarHeight)
+        )
+        window.contentView?.addSubview(soundwave)
+        defer { soundwave.removeFromSuperview() }
+
+        soundwave.apply(color: PulsePalette.emerald, shouldAnimate: true, energetic: false)
+        XCTAssertTrue(soundwave.isSchedulerActive, "可见运行态应激活音浪 CoreAnimation 调度")
+        XCTAssertEqual(soundwave.layer?.sublayers?.count, OrganicSoundwaveSampler.barCount)
+
+        soundwave.apply(color: PulsePalette.emerald, shouldAnimate: false, energetic: false)
+        XCTAssertFalse(soundwave.isSchedulerActive, "关闭动画后应立即取消调度")
+
+        soundwave.apply(color: PulsePalette.emerald, shouldAnimate: true, energetic: true)
+        XCTAssertTrue(soundwave.isSchedulerActive)
+        soundwave.viewWillMove(toWindow: nil)
+        XCTAssertFalse(soundwave.isSchedulerActive, "脱离窗口时必须立即取消调度防泄漏")
     }
 }

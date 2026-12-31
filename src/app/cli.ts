@@ -1561,7 +1561,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
     { HygieneSnoozeStore },
     { SqliteTrapMemoryAdapter },
     { SqliteCommandBaselinesAdapter, defaultSmartFlowTraceDbPath },
-    { SqliteAssetWorkbenchAdapter },
+    { SqliteAssetWorkbenchAdapter, ensureTraceDbPerformanceIndexes },
     { DistillPolicyStore },
     { cleanupLegacySkillGateDeliveryContractsSync },
     { SqliteHarnessAdoptionRecorder },
@@ -1756,6 +1756,7 @@ async function runDaemon(options: CliOptions): Promise<number> {
       llmConfigManager.resolveActiveAssetReview() !== undefined ||
       llmConfigManager.resolveActiveDiagnosis() !== undefined,
   });
+  ensureTraceDbPerformanceIndexes(defaultSmartFlowTraceDbPath());
   const commandBaselinesAdapter = new SqliteCommandBaselinesAdapter();
   const commandBaselines = commandBaselinesAdapter.loadBaselines();
   const processProbe = new MacOsProcessProbeAdapter();
@@ -2646,12 +2647,34 @@ async function runInstallAgyHook(options: CliOptions): Promise<number> {
   try {
     const { installAgyHook } = await import('./agy-hook.js');
     const result = await installAgyHook(options.uninstall ? { uninstall: true } : {});
+    let sidecarLine: string | undefined;
+    try {
+      const { installAgyKeepaliveSidecar } = await import(
+        '../adapters/keepalive/fs-keepalive-sidecar-installer.js'
+      );
+      const sidecarResult = await installAgyKeepaliveSidecar(
+        options.uninstall ? { uninstall: true } : {},
+      );
+      if (options.uninstall) {
+        sidecarLine = sidecarResult.changed
+          ? `已卸载 Antigravity 保活 Sidecar：${sidecarResult.targetDir}`
+          : `未安装 Antigravity 保活 Sidecar（${sidecarResult.targetDir}），无需卸载。`;
+      } else {
+        sidecarLine = sidecarResult.changed
+          ? `已安装/更新 Antigravity 保活 Sidecar：${sidecarResult.targetDir}（请在 Antigravity 插件管理中启用 Vigil Keepalive Sidecar）`
+          : `Antigravity 保活 Sidecar 已是最新：${sidecarResult.targetDir}`;
+      }
+    } catch (sidecarError) {
+      const detail = sidecarError instanceof Error ? sidecarError.message : String(sidecarError);
+      sidecarLine = `警告：${options.uninstall ? '卸载' : '安装'} Antigravity 保活 Sidecar 失败（不影响 Hook）：${detail}`;
+    }
     if (options.uninstall) {
       process.stdout.write(
         [
           result.changed
             ? `已卸载 Antigravity Hook：${result.hooksJsonPath}（仅删除 "agent-pulse" 键）`
             : `未安装 Antigravity Hook（${result.hooksJsonPath} 中没有 "agent-pulse" 键），无需卸载。`,
+          ...(sidecarLine === undefined ? [] : [sidecarLine]),
           '',
           '其它工具的 hooks（如 "codeisland"）保持原样。',
           '',
@@ -2665,6 +2688,7 @@ async function runInstallAgyHook(options: CliOptions): Promise<number> {
         result.changed
           ? `已安装 Antigravity PreToolUse Hook：${result.hooksJsonPath}`
           : `Antigravity PreToolUse Hook 已是最新，无需重复安装：${result.hooksJsonPath}`,
+        ...(sidecarLine === undefined ? [] : [sidecarLine]),
         '',
         `  注册键      "agent-pulse"（其它工具 hooks 原样保留）`,
         `  matcher     ask_question|run_command`,

@@ -1,4 +1,5 @@
 import { classifyAction } from './action-classifier.js';
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 import { isVerificationOutputFeature } from './code-change-analyzer.js';
 import type {
   ActionCategory,
@@ -238,6 +239,12 @@ export class EpisodeProjector {
   }
 
   apply(event: FactEvent): EpisodeProjectorStep {
+    if (isSyntheticKeepaliveFact(event)) {
+      return {
+        closedEpisode: undefined,
+        currentEpisode: this.current === undefined ? undefined : this.snapshot(this.current),
+      };
+    }
     this.totalFacts += 1;
     if (this.firstTs === undefined) {
       this.firstTs = event.ts;

@@ -1,0 +1,8 @@
+{
+  "display_name": "Vigil Cache Keepalive Sidecar",
+  "description": "Minimal zero-pollution Antigravity sidecar executing Vigil-approved KV-cache keepalive probes via official agentapi.",
+  "command": "node",
+  "args": ["keepalive-sidecar.mjs"],
+  "restart_policy": "always",
+  "agent_permissions": { "allows_user_interactions": false }
+}

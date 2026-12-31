@@ -248,7 +248,7 @@ function openReadOnlyDb(dbPath: string): DatabaseSync | undefined {
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;');
+      db.exec('PRAGMA busy_timeout = 3000; PRAGMA cache_size = -2000; PRAGMA temp_store = DEFAULT;');
     } catch {
       // Ignore pragma failures in read-only mode.
     }

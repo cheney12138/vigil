@@ -129,7 +129,7 @@ describe('evaluateEfficiencyPreToolGuard — 慢命令、物理重目录检测�
     const findRes = evaluateEfficiencyPreToolGuard({
       ...baseOpts,
       toolName: 'bash',
-      toolInput: { command: 'find . -name "*.ts"' },
+      toolInput: { command: 'find . -type f' },
     });
     expect(findRes.decision).toBe('deny');
     expect(findRes.ruleId).toBe('efficiency_runaway_search');
@@ -334,7 +334,7 @@ describe('evaluateEfficiencyPreToolGuard — 重复报错统一收口至 shadow_
       }).decision,
     ).toBe('allow');
 
-    // 通过 unified pipeline 由 shadow_loop_breaker 统一执行未改代码 2 次后拦停第 3 次 + 逃生舱放行第 4 次
+    // 通过 unified pipeline 由 shadow_loop_breaker 统一执行未改代码 3 次后拦停第 4 次 + 逃生舱放行第 5 次
     const pipelineOpts = {
       agent: 'claude-code',
       sessionId: 'sess-loop-unified',
@@ -348,7 +348,7 @@ describe('evaluateEfficiencyPreToolGuard — 重复报错统一收口至 shadow_
       preventRunawayCommandEnabled: true,
     };
 
-    for (let i = 0; i < 2; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
       runUnifiedPostToolPipeline({
         ...pipelineOpts,
         toolName: 'bash',
@@ -358,17 +358,6 @@ describe('evaluateEfficiencyPreToolGuard — 重复报错统一收口至 shadow_
       });
     }
 
-    const third = runUnifiedPreToolPipeline({
-      ...pipelineOpts,
-      toolName: 'bash',
-      toolInput: { command: 'npm test' },
-      command: 'npm test',
-      nowMs: 2_010_000,
-    });
-    expect(third.decision).toBe('deny');
-    expect(third.denyRuleId).toBe('shadow_loop_breaker');
-
-    // 第 4 次逃生舱放行
     const fourth = runUnifiedPreToolPipeline({
       ...pipelineOpts,
       toolName: 'bash',
@@ -376,29 +365,35 @@ describe('evaluateEfficiencyPreToolGuard — 重复报错统一收口至 shadow_
       command: 'npm test',
       nowMs: 2_015_000,
     });
-    expect(fourth.decision).toBe('allow');
+    expect(fourth.decision).toBe('deny');
+    expect(fourth.denyRuleId).toBe('shadow_loop_breaker');
 
-    // 重新连错 2 次后修改文件，未改代码计数被重置，后续执行放行
-    runUnifiedPostToolPipeline({
+    // 第 5 次逃生舱放行
+    const fifth = runUnifiedPreToolPipeline({
       ...pipelineOpts,
       toolName: 'bash',
-      toolInput: { command: 'npm run check' },
-      isError: true,
+      toolInput: { command: 'npm test' },
+      command: 'npm test',
       nowMs: 2_020_000,
     });
-    runUnifiedPostToolPipeline({
-      ...pipelineOpts,
-      toolName: 'bash',
-      toolInput: { command: 'npm run check' },
-      isError: true,
-      nowMs: 2_025_000,
-    });
+    expect(fifth.decision).toBe('allow');
+
+    // 重新连错 3 次后修改文件，未改代码计数被重置，后续执行放行
+    for (let i = 0; i < 3; i += 1) {
+      runUnifiedPostToolPipeline({
+        ...pipelineOpts,
+        toolName: 'bash',
+        toolInput: { command: 'npm run check' },
+        isError: true,
+        nowMs: 2_025_000 + i * 2000,
+      });
+    }
     runUnifiedPostToolPipeline({
       ...pipelineOpts,
       toolName: 'edit_file',
       toolInput: { file_path: 'src/a.ts', old_string: 'a', new_string: 'b' },
       isError: false,
-      nowMs: 2_026_000,
+      nowMs: 2_032_000,
     });
     expect(
       runUnifiedPreToolPipeline({
@@ -406,7 +401,7 @@ describe('evaluateEfficiencyPreToolGuard — 重复报错统一收口至 shadow_
         toolName: 'bash',
         toolInput: { command: 'npm run check' },
         command: 'npm run check',
-        nowMs: 2_027_000,
+        nowMs: 2_033_000,
       }).decision,
     ).toBe('allow');
   });
@@ -542,8 +537,8 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       permissionDecision: 'deny',
     });
 
-    // PostToolUseFailure x2 -> 第 3 次 Bash 被刹车
-    for (let i = 0; i < 2; i += 1) {
+    // PostToolUseFailure x3 -> 第 4 次 Bash 被刹车
+    for (let i = 0; i < 3; i += 1) {
       clock += 2_000;
       await handleClaudeCompatibleHook(
         {
@@ -679,8 +674,8 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       permissionDecision: 'deny',
     });
 
-    // PostToolUse is_error: true 连错 2 次 -> 第 3 次被刹车
-    for (let i = 0; i < 2; i += 1) {
+    // PostToolUse is_error: true 连错 3 次 -> 第 4 次被刹车
+    for (let i = 0; i < 3; i += 1) {
       clock += 2_000;
       await handleCodexHook(
         {
@@ -783,7 +778,7 @@ describe('跨 Hook 防浪费集成与零回归验证', () => {
       permissionDecision: 'deny',
     });
 
-    for (let i = 0; i < 2; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
       clock += 2_000;
       await handleCopilotHook(
         {

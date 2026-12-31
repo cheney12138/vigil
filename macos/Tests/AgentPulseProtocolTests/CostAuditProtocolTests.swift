@@ -351,7 +351,7 @@ final class CostAuditProtocolTests: XCTestCase {
         )
 
         XCTAssertFalse(ManagedArtifactsView.isExecutableScriptArtifact(handbookItem))
-        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: handbookItem)?.title, "托管手册")
+        XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: handbookItem)?.title, "项目手册")
         XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemById))
         XCTAssertEqual(ManagedArtifactsView.handbookSkillTagMeta(for: scriptItemById)?.title, "工作流 Skill")
         XCTAssertTrue(ManagedArtifactsView.isExecutableScriptArtifact(scriptItemByPath))

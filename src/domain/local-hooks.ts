@@ -86,8 +86,26 @@ export interface LocalHookMutationResult {
 const COMPACT_OVERLAP_RE =
   /(?:compact|context[-_]?remind|billion[-_]?context|token[-_]?guard|context[-_]?policy|memory[-_]?rehydrat|400k)/iu;
 
-const TELEMETRY_OVERLAP_RE =
-  /(?:herdr|loongsuite|catpaw-pilot|agent-state|claude-mem|telemetry|beacon|pulse)/iu;
+const KNOWN_READONLY_TELEMETRY_OR_MEMORY_RE =
+  /(?:herdr|loongsuite|catpaw-pilot|agent-state|thedotmack|claude-mem|telemetry|beacon|pulse)/iu;
+
+const MEMORY_PLUGIN_RE = /(?:thedotmack|claude-mem)/iu;
+
+const KNOWN_CONTEXT_ENRICH_PRETOOL_RE = /(?:gitnexus)/iu;
+
+const EXPLICIT_STOP_BLOCKER_RE =
+  /(?:block|ralph|gate|guard|enforce|verify|check|lint|deny|prevent|loop)/iu;
+
+function buildReadonlyTelemetryConflict(haystack: string): LocalHookConflictInfo {
+  const isMemoryPlugin = MEMORY_PLUGIN_RE.test(haystack);
+  return {
+    code: 'dual_telemetry',
+    level: 'info',
+    label: isMemoryPlugin ? '记忆 / 监听插件' : '第三方监听',
+    reason:
+      '只读遥测或记忆落盘类 Hook，通常可与 Vigil 安全共存，不会阻断会话结束；若不需要可随时屏蔽。',
+  };
+}
 
 const RISK_RANK: Readonly<Record<LocalHookRiskLevel, number>> = {
   high: 0,
@@ -113,10 +131,10 @@ export function highestRiskLevel(conflicts: readonly LocalHookConflictInfo[]): L
 /**
  * 纯确定性冲突/风险评估：
  * - Vigil 自身 Hook 不标记冲突；
- * - 外部 Hook 挂载 `Stop` 时标为 `high`（可能阻断对话结束或强行续跑）；
- * - 外部 Hook 涉及上下文压缩/提醒且挂在 `PreInvocation` / `Stop` / `PreCompact` / `UserPromptSubmit` 时标为 `warn`；
- * - 外部 Hook 挂载 `PreToolUse` 时标为 `warn`（与 Vigil 执行前拦截串行叠加）；
- * - 其余常见第三方状态监听 Hook 标为 `info`（提示来源，不渲染恐慌告警）。
+ * - 已知只读遥测 / 记忆落盘 Hook（非压缩重叠、非 PreToolUse/PermissionRequest）优先标为 `info`；
+ * - 其余外部 Hook 挂载 `Stop` 时，命中显式阻断词标为 `high`（可能阻断结束），否则标为 `warn`（挂载结束钩子）；
+ * - 外部 Hook 涉及上下文压缩/提醒且挂在 `PreInvocation` / `Stop` / `PreCompact` / `UserPromptSubmit` / `pi_extension` 时标为 `warn`；
+ * - 外部 Hook 挂载 `PreToolUse` / `PermissionRequest` 时，已知上下文增强类（如 gitnexus）标为 `info`，其余标为 `warn`。
  */
 export function classifyLocalHookConflicts(input: {
   readonly isVigil: boolean;
@@ -144,18 +162,6 @@ export function classifyLocalHookConflicts(input: {
     .join(' ')
     .trim();
 
-  const conflicts: LocalHookConflictInfo[] = [];
-
-  if (normalizedEvents.has('stop')) {
-    conflicts.push({
-      code: 'blocking_stop',
-      level: 'high',
-      label: '可能阻断结束',
-      reason:
-        '挂载在 Stop 生命周期，返回 continue 时会阻止会话正常结束并触发额外续跑（如 Stop hook blocked termination）。',
-    });
-  }
-
   const touchesContextLifecycle =
     normalizedEvents.has('preinvocation') ||
     normalizedEvents.has('stop') ||
@@ -163,7 +169,38 @@ export function classifyLocalHookConflicts(input: {
     normalizedEvents.has('userpromptsubmit') ||
     normalizedEvents.has('pi_extension');
 
-  if (COMPACT_OVERLAP_RE.test(haystack) && (touchesContextLifecycle || normalizedEvents.size === 0)) {
+  const isCompactOverlap =
+    COMPACT_OVERLAP_RE.test(haystack) && (touchesContextLifecycle || normalizedEvents.size === 0);
+
+  // Priority 1 — Known read-only telemetry / memory hooks
+  if (
+    KNOWN_READONLY_TELEMETRY_OR_MEMORY_RE.test(haystack) &&
+    !isCompactOverlap &&
+    !normalizedEvents.has('pretooluse') &&
+    !normalizedEvents.has('permissionrequest')
+  ) {
+    return {
+      riskLevel: 'info',
+      conflicts: [buildReadonlyTelemetryConflict(haystack)],
+    };
+  }
+
+  const conflicts: LocalHookConflictInfo[] = [];
+
+  // Priority 2 — External Stop hooks (non-whitelisted)
+  if (normalizedEvents.has('stop')) {
+    const isExplicitBlocker = EXPLICIT_STOP_BLOCKER_RE.test(haystack);
+    conflicts.push({
+      code: 'blocking_stop',
+      level: isExplicitBlocker ? 'high' : 'warn',
+      label: isExplicitBlocker ? '可能阻断结束' : '挂载结束钩子',
+      reason:
+        '挂载在 Stop 生命周期，若返回 block 或 continue: false 会阻止会话正常结束并触发额外续跑（如 Stop hook blocked termination）。',
+    });
+  }
+
+  // Priority 3 — Context compact / reminder overlap
+  if (isCompactOverlap) {
     conflicts.push({
       code: 'compact_overlap',
       level: 'warn',
@@ -172,22 +209,28 @@ export function classifyLocalHookConflicts(input: {
     });
   }
 
+  // Priority 4 — PreToolUse / PermissionRequest overlap
   if (normalizedEvents.has('pretooluse') || normalizedEvents.has('permissionrequest')) {
-    conflicts.push({
-      code: 'pre_tool_overlap',
-      level: 'warn',
-      label: '拦截链路叠加',
-      reason: '与 Vigil 同挂在工具执行前（PreToolUse / PermissionRequest），串行触发可能增加延迟或产生叠加拦截。',
-    });
+    if (KNOWN_CONTEXT_ENRICH_PRETOOL_RE.test(haystack) && !isCompactOverlap) {
+      conflicts.push({
+        code: 'pre_tool_overlap',
+        level: 'info',
+        label: '上下文增强',
+        reason: '在工具执行前补充上下文信息，通常与 Vigil 互补共存；若感知明显变慢可按需屏蔽。',
+      });
+    } else {
+      conflicts.push({
+        code: 'pre_tool_overlap',
+        level: 'warn',
+        label: '拦截链路叠加',
+        reason: '与 Vigil 同挂在工具执行前（PreToolUse / PermissionRequest），串行触发可能增加延迟或产生叠加拦截。',
+      });
+    }
   }
 
-  if (conflicts.length === 0 && TELEMETRY_OVERLAP_RE.test(haystack)) {
-    conflicts.push({
-      code: 'dual_telemetry',
-      level: 'info',
-      label: '第三方监听',
-      reason: '第三方状态/遥测监听 Hook，通常可与 Vigil 共存；若不需要可随时一键屏蔽。',
-    });
+  // Fallback — Known telemetry/memory hooks that did not trigger higher-priority rules
+  if (conflicts.length === 0 && KNOWN_READONLY_TELEMETRY_OR_MEMORY_RE.test(haystack)) {
+    conflicts.push(buildReadonlyTelemetryConflict(haystack));
   }
 
   return {

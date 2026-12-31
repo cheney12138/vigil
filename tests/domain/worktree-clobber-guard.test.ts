@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   evaluateWorktreeClobberCommand,
+  extractAllGitWorktreeRestores,
   extractBlindGitAddCommand,
   extractGitWorktreeRestorePaths,
   isBulkDestructiveGitRestore,
@@ -269,5 +270,37 @@ describe('evaluateWorktreeClobberCommand', () => {
     // Exempt .env.local.example and .env.dist
     expect(isSensitiveUntrackedFilePath('.env.local.example')).toBe(false);
     expect(isSensitiveUntrackedFilePath('.env.dist')).toBe(false);
+  });
+
+  it('handles multiline POSIX backslash-continued git checkout without false root/backslash tokens', () => {
+    const files = [
+      'src/main/java/com/example/Foo.java',
+      'src/main/java/com/example/Bar.java',
+      'src/main/java/com/example/Baz.java',
+      'src/main/java/com/example/Qux.java',
+      'src/main/java/com/example/Alpha.java',
+      'src/main/java/com/example/Beta.java',
+      'src/main/java/com/example/Gamma.java',
+      'src/main/java/com/example/Delta.java',
+    ];
+    const cmd = [
+      'cd /repo && base=$(git merge-base origin/master HEAD) && git checkout $base -- \\',
+      ...files.map((f) => `  ${f} \\`),
+      '  && echo "reverted"',
+    ].join('\n');
+
+    const restores = extractAllGitWorktreeRestores(cmd);
+    expect(restores).toHaveLength(1);
+    expect(restores[0]).toEqual({
+      kind: 'checkout',
+      paths: files,
+      isWildcard: false,
+    });
+    expect(isBulkDestructiveGitRestore(cmd)).toBe(false);
+
+    // True bulk targets across line continuations must still be caught
+    expect(isBulkDestructiveGitRestore('git checkout -- \\\n  .')).toBe(true);
+    expect(isBulkDestructiveGitRestore('git checkout -- \\\r\n  src/')).toBe(true);
+    expect(isBulkDestructiveGitRestore("git checkout -- \\\n  '*.java'")).toBe(true);
   });
 });

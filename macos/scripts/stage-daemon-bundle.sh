@@ -32,6 +32,8 @@ REQUIRED_ARTIFACTS=(
   "$REPO_ROOT/packages/smartflow-adapters/dist/index.js"
   "$REPO_ROOT/apps/smartflow-cli/dist/index.js"
   "$REPO_ROOT/extensions/pi/agent-pulse-beacon.ts"
+  "$REPO_ROOT/extensions/antigravity-keepalive/plugin.json"
+  "$REPO_ROOT/extensions/antigravity-keepalive/sidecars/keepalive/keepalive-sidecar.mjs"
 )
 
 for artifact in "${REQUIRED_ARTIFACTS[@]}"; do
@@ -47,6 +49,7 @@ mkdir -p \
   "$TARGET_DIR/dist" \
   "$TARGET_DIR/apps/smartflow-cli/dist" \
   "$TARGET_DIR/extensions/pi" \
+  "$TARGET_DIR/extensions/antigravity-keepalive" \
   "$TARGET_DIR/node_modules/@agentpulse/policy/dist" \
   "$TARGET_DIR/node_modules/@smartflow/core/dist" \
   "$TARGET_DIR/node_modules/@smartflow/adapters/dist"
@@ -61,6 +64,9 @@ rsync -aL --exclude='*.tsbuildinfo' --exclude='*.map' --exclude='.DS_Store' \
 
 rsync -aL --exclude='*.tsbuildinfo' --exclude='.DS_Store' \
   "$REPO_ROOT/extensions/pi/" "$TARGET_DIR/extensions/pi/"
+
+rsync -aL --exclude='*.tsbuildinfo' --exclude='.DS_Store' \
+  "$REPO_ROOT/extensions/antigravity-keepalive/" "$TARGET_DIR/extensions/antigravity-keepalive/"
 
 cp "$REPO_ROOT/packages/policy/package.json" "$TARGET_DIR/node_modules/@agentpulse/policy/package.json"
 rsync -aL --exclude='*.tsbuildinfo' --exclude='*.map' --exclude='.DS_Store' \

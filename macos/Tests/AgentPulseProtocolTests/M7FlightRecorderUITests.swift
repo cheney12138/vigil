@@ -573,4 +573,53 @@ final class M7FlightRecorderUITests: XCTestCase {
         )
         XCTAssertEqual(errorSnapshot.emptyReason, "锚点快照已被清理")
     }
+
+    // MARK: - 6. Action Bar Toolbar Uniformity & Overflow Regression Guard
+
+    func testDeliveryReceiptStripActionBarUsesUniformGeometrySingleAccentAndOverflow() throws {
+        let viewsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/AgentPulseNotch/Views", isDirectory: true)
+
+        let source = try String(
+            contentsOf: viewsDir.appendingPathComponent("DrawerSharedComponents.swift"),
+            encoding: .utf8
+        )
+        let stripStart = try XCTUnwrap(source.range(of: "struct DeliveryReceiptStrip: View"))
+        let stripEnd = try XCTUnwrap(
+            source.range(of: "struct HistoricalTrapStrip: View", range: stripStart.upperBound..<source.endIndex)
+        )
+        let stripSlice = String(source[stripStart.lowerBound..<stripEnd.lowerBound])
+
+        XCTAssertTrue(stripSlice.contains("isSecondary: hasPrimaryActionButton"))
+        XCTAssertTrue(stripSlice.contains("ReceiptMoreActionsButton"))
+        XCTAssertTrue(stripSlice.contains("shouldFoldOverflowActions"))
+        XCTAssertTrue(stripSlice.contains("\"忽略清单提醒\""))
+        XCTAssertFalse(stripSlice.contains("\"忽略提醒\""))
+        XCTAssertTrue(stripSlice.contains("isMoreActionsExpanded = false"))
+        XCTAssertTrue(stripSlice.contains("frame(height: 24)"))
+        XCTAssertTrue(stripSlice.contains("RoundedRectangle(cornerRadius: 7, style: .continuous)"))
+        XCTAssertTrue(stripSlice.contains(".font(.system(size: 11.5, weight: .medium))"))
+        XCTAssertTrue(stripSlice.contains("var isSecondary: Bool = false"))
+        XCTAssertTrue(stripSlice.contains("overflowInlineSeparator"))
+        XCTAssertTrue(stripSlice.contains("overflowActionButtons"))
+        XCTAssertTrue(stripSlice.contains("ReceiptInlineOverflowDrawer"))
+        XCTAssertTrue(source.contains("private struct HorizontalDrawerLayout: Layout"))
+
+        let waveSource = try String(
+            contentsOf: viewsDir.appendingPathComponent("WaveCardView.swift"),
+            encoding: .utf8
+        )
+        let headerStart = try XCTUnwrap(waveSource.range(of: "if embedsReceiptInHeader {"))
+        let headerEnd = try XCTUnwrap(
+            waveSource.range(of: "} else {", range: headerStart.upperBound..<waveSource.endIndex)
+        )
+        let headerSlice = String(waveSource[headerStart.lowerBound..<headerEnd.lowerBound])
+        XCTAssertTrue(
+            headerSlice.contains("HStack(alignment: .top, spacing: 8)"),
+            "WaveCardView 头部眼眸需顶对齐，展开次级操作或撤销确认条时不得纵向位移"
+        )
+    }
 }

@@ -145,7 +145,7 @@ function hasLegacyTraceData(traceDbPath: string): boolean {
   try {
     db = new DatabaseSync(traceDbPath, { readOnly: true });
     try {
-      db.exec('PRAGMA busy_timeout = 1500; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;');
+      db.exec('PRAGMA busy_timeout = 1500; PRAGMA cache_size = -2000; PRAGMA temp_store = DEFAULT;');
     } catch {
       // Ignore pragma errors
     }

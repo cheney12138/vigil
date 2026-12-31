@@ -14,7 +14,14 @@ import path from 'node:path';
 
 import type { FactEvent } from '../../domain/types.js';
 import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
-import { readFileLinesChunked } from '../shared/chunked-file-reader.js';
+import {
+  DEFAULT_HEADER_SNIFF_BYTES,
+  DEFAULT_INITIAL_REPLAY_TAIL_BYTES,
+  DEFAULT_MAX_INITIAL_REPLAY_BYTES,
+  readFileLinesChunked,
+  readLeadingLines,
+  resolveInitialReplayOffset,
+} from '../shared/chunked-file-reader.js';
 import {
   DSH_AGENT_TYPE,
   DshSessionParser,
@@ -36,6 +43,9 @@ const DEFAULT_MAX_ACTIVE_FILES = 16;
 const DEFAULT_ACTIVE_WINDOW_MS = 12 * 60 * 60 * 1000;
 const EVICTION_QUIET_MS = 60_000;
 const DISCOVERY_THROTTLE_MAX_MS = 4_000;
+const REPLAY_EMIT_CHUNK_EVENTS = 2_000;
+const MAX_ZSTD_FILE_BYTES = 32 * 1024 * 1024;
+const ZSTD_DECOMPRESS_COOLDOWN_MS = 3_000;
 const NEWLINE = 0x0a;
 
 export interface DshLiveTailerOptions extends DshParserOptions {
@@ -46,6 +56,10 @@ export interface DshLiveTailerOptions extends DshParserOptions {
   readonly now?: () => number;
   readonly maxActiveFiles?: number;
   readonly activeWindowMs?: number;
+  readonly maxFullReplayBytes?: number;
+  readonly tailWindowBytes?: number;
+  readonly maxZstdFileBytes?: number;
+  readonly zstdDecompressCooldownMs?: number;
   readonly onLog?: (message: string) => void;
 }
 
@@ -57,6 +71,8 @@ interface FileCursor {
   remainder: Buffer;
   lastMtimeMs: number;
   lastSize: number;
+  lastZstdDecompressAtMs: number;
+  zstdOversizeWarned: boolean;
   ready: boolean;
 }
 
@@ -67,6 +83,10 @@ export class DshLiveTailer implements LiveIngestionPort {
   private readonly now: () => number;
   private readonly maxActiveFiles: number;
   private readonly activeWindowMs: number;
+  private readonly maxFullReplayBytes: number;
+  private readonly tailWindowBytes: number;
+  private readonly maxZstdFileBytes: number;
+  private readonly zstdDecompressCooldownMs: number;
   private readonly parserOptions: DshParserOptions;
   private readonly onLog: ((message: string) => void) | undefined;
 
@@ -105,6 +125,30 @@ export class DshLiveTailer implements LiveIngestionPort {
       options?.activeWindowMs !== undefined && options.activeWindowMs > 0
         ? Math.floor(options.activeWindowMs)
         : DEFAULT_ACTIVE_WINDOW_MS;
+    this.maxFullReplayBytes =
+      options?.maxFullReplayBytes !== undefined &&
+      Number.isFinite(options.maxFullReplayBytes) &&
+      options.maxFullReplayBytes > 0
+        ? Math.floor(options.maxFullReplayBytes)
+        : DEFAULT_MAX_INITIAL_REPLAY_BYTES;
+    this.tailWindowBytes =
+      options?.tailWindowBytes !== undefined &&
+      Number.isFinite(options.tailWindowBytes) &&
+      options.tailWindowBytes > 0
+        ? Math.floor(options.tailWindowBytes)
+        : DEFAULT_INITIAL_REPLAY_TAIL_BYTES;
+    this.maxZstdFileBytes =
+      options?.maxZstdFileBytes !== undefined &&
+      Number.isFinite(options.maxZstdFileBytes) &&
+      options.maxZstdFileBytes > 0
+        ? Math.floor(options.maxZstdFileBytes)
+        : MAX_ZSTD_FILE_BYTES;
+    this.zstdDecompressCooldownMs =
+      options?.zstdDecompressCooldownMs !== undefined &&
+      Number.isFinite(options.zstdDecompressCooldownMs) &&
+      options.zstdDecompressCooldownMs >= 0
+        ? Math.floor(options.zstdDecompressCooldownMs)
+        : ZSTD_DECOMPRESS_COOLDOWN_MS;
     this.onLog = options?.onLog;
     this.parserOptions = {
       ...(options?.classifyAction !== undefined ? { classifyAction: options.classifyAction } : {}),
@@ -238,6 +282,8 @@ export class DshLiveTailer implements LiveIngestionPort {
       remainder: Buffer.alloc(0),
       lastMtimeMs: -1,
       lastSize: -1,
+      lastZstdDecompressAtMs: 0,
+      zstdOversizeWarned: false,
       ready: false,
     };
   }
@@ -286,10 +332,31 @@ export class DshLiveTailer implements LiveIngestionPort {
     }
 
     if (cursor.isZstd) {
+      if (info.size > this.maxZstdFileBytes) {
+        cursor.lastMtimeMs = info.mtimeMs;
+        cursor.lastSize = info.size;
+        cursor.ready = true;
+        if (!cursor.zstdOversizeWarned) {
+          cursor.zstdOversizeWarned = true;
+          this.onLog?.(
+            `DSH zstd 文件超过上限（${info.size} > ${this.maxZstdFileBytes} 字节），已跳过解压: ${cursor.filePath}`,
+          );
+        }
+        return;
+      }
+      cursor.zstdOversizeWarned = false;
       if (cursor.ready && info.mtimeMs === cursor.lastMtimeMs && info.size === cursor.lastSize) {
         return;
       }
       if (cursor.ready) {
+        const now = this.now();
+        if (
+          cursor.lastZstdDecompressAtMs > 0 &&
+          now >= cursor.lastZstdDecompressAtMs &&
+          now - cursor.lastZstdDecompressAtMs < this.zstdDecompressCooldownMs
+        ) {
+          return;
+        }
         this.recordActivity();
       }
       await this.refreshZstd(cursor, info.mtimeMs, info.size);
@@ -324,6 +391,7 @@ export class DshLiveTailer implements LiveIngestionPort {
       return;
     }
 
+    cursor.lastZstdDecompressAtMs = this.now();
     const decoded = decodeDshSessionBuffer(buffer, cursor.filePath);
     cursor.lastMtimeMs = mtimeMs;
     cursor.lastSize = size;
@@ -426,11 +494,77 @@ export class DshLiveTailer implements LiveIngestionPort {
   }
 
   private async replayFullJsonl(cursor: FileCursor): Promise<void> {
+    let fileSize = 0;
+    try {
+      fileSize = (await stat(cursor.filePath)).size;
+    } catch {
+      this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
+      return;
+    }
+
+    const startOffset = resolveInitialReplayOffset(
+      fileSize,
+      this.maxFullReplayBytes,
+      this.tailWindowBytes,
+    );
     const parser = this.createParser(cursor.filePath);
-    const events: FactEvent[] = [];
-    const warnings: string[] = [];
+    let events: FactEvent[] = [];
+    let warnings: string[] = [];
+
+    if (startOffset > 0) {
+      const leadLines = await readLeadingLines(cursor.filePath, 3, DEFAULT_HEADER_SNIFF_BYTES);
+      for (let i = 0; i < leadLines.length; i += 1) {
+        const raw = leadLines[i]!;
+        try {
+          const obj = JSON.parse(raw) as unknown;
+          if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) continue;
+          const record = obj as Record<string, unknown>;
+          const rawType = typeof record['type'] === 'string' ? record['type'].trim().toLowerCase() : undefined;
+          const isExplicitHeader =
+            rawType === 'session_header' ||
+            rawType === 'session/header' ||
+            rawType === 'header' ||
+            rawType === 'session';
+          const isImplicitHeader =
+            i === 0 &&
+            rawType === undefined &&
+            (typeof record['id'] === 'string' ||
+              typeof record['sessionId'] === 'string' ||
+              typeof record['session_id'] === 'string' ||
+              record['createdAt'] !== undefined ||
+              record['created_at'] !== undefined ||
+              typeof record['workspace'] === 'string' ||
+              typeof record['projectDir'] === 'string' ||
+              typeof record['agentPreset'] === 'string');
+          if (isExplicitHeader || isImplicitHeader) {
+            const res = parser.feed(raw);
+            for (const ev of res.events) events.push(ev);
+            for (const w of res.warnings) warnings.push(w);
+            break;
+          }
+        } catch {
+          // 忽略损坏的首行元数据
+        }
+      }
+    }
+
+    cursor.parser = parser;
+    let emittedAny = false;
     let batchLines: string[] = [];
     let batchChars = 0;
+
+    const emitBuffered = (): void => {
+      if (events.length === 0) return;
+      const chunkEvents = events;
+      const chunkWarnings = warnings;
+      events = [];
+      warnings = [];
+      const isReset = !emittedAny;
+      emittedAny = true;
+      this.emit(chunkEvents, chunkWarnings, isReset, cursor);
+    };
+
     const flushBatch = (): void => {
       if (batchLines.length === 0) return;
       const res = parser.feed(batchLines.join('\n'));
@@ -438,17 +572,24 @@ export class DshLiveTailer implements LiveIngestionPort {
       for (const w of res.warnings) warnings.push(w);
       batchLines = [];
       batchChars = 0;
+      if (events.length >= REPLAY_EMIT_CHUNK_EVENTS) {
+        emitBuffered();
+      }
     };
 
     let readResult;
     try {
-      readResult = await readFileLinesChunked(cursor.filePath, (line) => {
-        batchLines.push(line);
-        batchChars += line.length;
-        if (batchChars >= 128 * 1024) {
-          flushBatch();
-        }
-      });
+      readResult = await readFileLinesChunked(
+        cursor.filePath,
+        (line) => {
+          batchLines.push(line);
+          batchChars += line.length;
+          if (batchChars >= 128 * 1024) {
+            flushBatch();
+          }
+        },
+        startOffset > 0 ? { startOffset, discardPartialFirstLine: true } : undefined,
+      );
     } catch {
       this.tracked.delete(cursor.filePath);
       this.explicitlyWatched.delete(cursor.filePath);
@@ -457,19 +598,15 @@ export class DshLiveTailer implements LiveIngestionPort {
 
     cursor.byteOffset = readResult.nextOffset;
     cursor.remainder = readResult.remainderBytes;
-    cursor.parser = parser;
 
-    if (readResult.nextOffset === 0) {
+    if (readResult.bytesRead === 0 || (startOffset === 0 && readResult.nextOffset === 0)) {
       cursor.ready = false;
       return;
     }
 
     flushBatch();
     cursor.ready = true;
-
-    if (events.length > 0) {
-      this.emit(events, warnings, true, cursor);
-    }
+    emitBuffered();
   }
 
   private async readIncrementalJsonl(cursor: FileCursor, size: number): Promise<void> {

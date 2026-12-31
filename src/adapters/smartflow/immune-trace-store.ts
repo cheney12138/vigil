@@ -149,7 +149,13 @@ interface RawSummaryRow {
 }
 
 function isTestEnvironment(): boolean {
-  return process.env['VITEST'] === 'true' || process.env['NODE_ENV'] === 'test';
+  return (
+    process.env['VITEST'] === 'true' ||
+    Boolean(process.env['VITEST_WORKER_ID']) ||
+    process.env['NODE_ENV'] === 'test' ||
+    Boolean(process.env['JEST_WORKER_ID']) ||
+    Boolean(process.env['NODE_TEST_CONTEXT'])
+  );
 }
 
 function normalizeExplicitDbPath(dbPath: string | undefined): string | undefined {

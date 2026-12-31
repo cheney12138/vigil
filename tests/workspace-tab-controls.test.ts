@@ -1196,4 +1196,56 @@ describe('workspace tab controls', () => {
       harness.daemon.getWorkspaces()[0]?.externalTaskRequirement?.issueTree?.map((n) => n.identifier),
     ).toEqual(['TRA-2149', 'TRA-2150', 'TRA-2153']);
   });
+
+  it('clearCompletedWorkspaces protects actively stalled and pending-interaction workspaces while clearing truly idle ones', async () => {
+    const harness = createDaemonHarness(BASE_TS);
+    daemons.push(harness.daemon);
+    await harness.daemon.start();
+
+    // 1) Stalled long-running Multica/Pi task (executing_tool + real checkStalled -> liveState = 'stalled')
+    harness.seedSession({
+      sessionId: 'sess-stalled-multica',
+      cwd: '/Users/dev/multica-stalled',
+      ts: BASE_TS + 1_000,
+      busy: true,
+    });
+    harness.ingestion.emit({
+      sessionId: 'sess-stalled-multica',
+      agentType: 'pi',
+      cwd: '/Users/dev/multica-stalled',
+      sourcePath: '/Users/dev/multica-stalled/.pi/sess-stalled-multica.jsonl',
+      events: [
+        {
+          id: 'sess-stalled-multica-tool',
+          parentId: 'sess-stalled-multica-prompt',
+          ts: BASE_TS + 2_000,
+          kind: 'action_started',
+          toolCallId: 'call-stalled-1',
+          toolName: 'bash',
+          actionCategory: 'probe',
+          detail: 'python3 sync_data.py',
+        },
+      ],
+      warnings: [],
+    });
+    harness.setNow(BASE_TS + 20 * 60_000);
+    harness.daemon.checkStalled();
+    expect(
+      harness.daemon.getSnapshots().find((s) => s.sessionId === 'sess-stalled-multica')?.liveState,
+    ).toBe('stalled');
+
+    // 2) Truly idle completed workspace
+    harness.seedSession({
+      sessionId: 'sess-idle-done',
+      cwd: '/Users/dev/proj-done',
+      ts: BASE_TS + 20 * 60_000 + 1_000,
+      busy: false,
+    });
+
+    const cleared = harness.daemon.clearCompletedWorkspaces();
+    expect(cleared).toBe(1);
+    const remainingIds = harness.daemon.getWorkspaces().map((ws) => ws.id);
+    expect(remainingIds).toContain('/Users/dev/multica-stalled');
+    expect(remainingIds).not.toContain('/Users/dev/proj-done');
+  });
 });

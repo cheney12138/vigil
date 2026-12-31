@@ -627,9 +627,13 @@ export function evaluateCommandPreToolGuard(
 
   const commandGuardConfirm = guardHit !== undefined && guardHit.rule.action === 'confirm';
   const looksLikeGitPush = /\bgit\b[\s\S]*\bpush\b/iu.test(command);
+  const gitPushReleasePushHit =
+    gitPushReleaseHit?.kind === 'git_push' ||
+    gitPushReleaseHit?.kind === 'merge_master' ||
+    (gitPushReleaseHit !== undefined && looksLikeGitPush);
   const pushGateApplies =
     headlessGitPushHit ||
-    gitPushReleaseHit?.kind === 'git_push' ||
+    gitPushReleasePushHit ||
     (dangerousGuardHit && looksLikeGitPush) ||
     (commandGuardConfirm && looksLikeGitPush);
 
@@ -652,7 +656,7 @@ export function evaluateCommandPreToolGuard(
   if (inlineMutation !== undefined) {
     const primarySource: CommandPreToolGuardSource = headlessGitPushHit
       ? 'headless_git'
-      : gitPushReleaseHit?.kind === 'git_push'
+      : gitPushReleasePushHit
         ? 'git_push_release'
         : dangerousGuardHit
           ? 'dangerous_command'

@@ -1106,24 +1106,13 @@ describe('ImmuneTraceCoordinator', () => {
       },
     ];
 
-    // 2 failures -> no trace yet
-    const firstPass = coordinator.evaluateStreamShadowLoop({
-      sessionId: 'sess-stream-pi',
-      waveId: 'wave-1',
-      agent: 'pi',
-      projectKey: '/workspace/demo',
-      facts,
-      nowMs: baseTs + 5000,
-    });
-    expect(firstPass).toHaveLength(0);
-
-    // 3rd identical failure arrives in incremental update
-    const updatedFacts: FactEvent[] = [
+    // 3 failures -> no trace yet (threshold is 4)
+    const threeFailures: FactEvent[] = [
       ...facts,
       {
         id: 's3',
         parentId: 'f2',
-        ts: baseTs + 6000,
+        ts: baseTs + 5000,
         kind: 'action_started',
         callId: 'c3',
         tool: 'bash',
@@ -1133,9 +1122,43 @@ describe('ImmuneTraceCoordinator', () => {
       {
         id: 'f3',
         parentId: 's3',
-        ts: baseTs + 7000,
+        ts: baseTs + 6000,
         kind: 'action_finished',
         callId: 'c3',
+        tool: 'bash',
+        isError: true,
+        errorSummary: 'TypeError: Cannot read properties of undefined',
+      },
+    ];
+    const firstPass = coordinator.evaluateStreamShadowLoop({
+      sessionId: 'sess-stream-pi',
+      waveId: 'wave-1',
+      agent: 'pi',
+      projectKey: '/workspace/demo',
+      facts: threeFailures,
+      nowMs: baseTs + 6500,
+    });
+    expect(firstPass).toHaveLength(0);
+
+    // 4th identical failure arrives in incremental update
+    const updatedFacts: FactEvent[] = [
+      ...threeFailures,
+      {
+        id: 's4',
+        parentId: 'f3',
+        ts: baseTs + 7000,
+        kind: 'action_started',
+        callId: 'c4',
+        tool: 'bash',
+        category: 'verify',
+        command: 'npx vitest run',
+      },
+      {
+        id: 'f4',
+        parentId: 's4',
+        ts: baseTs + 7500,
+        kind: 'action_finished',
+        callId: 'c4',
         tool: 'bash',
         isError: true,
         errorSummary: 'TypeError: Cannot read properties of undefined',
@@ -1194,6 +1217,8 @@ describe('ImmuneTraceCoordinator', () => {
       { id: 'hf2', parentId: 'hs2', ts: baseTs + 4000, kind: 'action_finished', callId: 'hc2', tool: 'run_command', isError: true, errorSummary: hookErr },
       { id: 'hs3', parentId: 'hf2', ts: baseTs + 5000, kind: 'action_started', callId: 'hc3', tool: 'run_command', category: 'verify', command: hookCmd },
       { id: 'hf3', parentId: 'hs3', ts: baseTs + 6000, kind: 'action_finished', callId: 'hc3', tool: 'run_command', isError: true, errorSummary: hookErr },
+      { id: 'hs4', parentId: 'hf3', ts: baseTs + 7000, kind: 'action_started', callId: 'hc4', tool: 'run_command', category: 'verify', command: hookCmd },
+      { id: 'hf4', parentId: 'hs4', ts: baseTs + 8000, kind: 'action_finished', callId: 'hc4', tool: 'run_command', isError: true, errorSummary: hookErr },
     ];
     const dedupedStream = coordinator.evaluateStreamShadowLoop({
       sessionId: 'sess-hook-dedup',

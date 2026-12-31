@@ -72,6 +72,8 @@ export interface UserPromptFact extends FactBase {
   readonly text: string;
   /** Number of image attachments carried directly on this user prompt. */
   readonly imageCount?: number;
+  /** Synthetic origin tag when emitted by Vigil automation (e.g. KV-cache keepalive). */
+  readonly synthetic?: 'cache_keepalive';
 }
 
 export interface AssistantNoteFact extends FactBase {
@@ -100,6 +102,8 @@ export interface AssistantNoteFact extends FactBase {
   readonly timestampAnchor?: 'start' | 'end';
   /** True when the adapter did not capture assistant message content (e.g. privacy-redacted OTLP telemetry), so empty `text` must not be misclassified as an empty LLM response. */
   readonly contentRedacted?: boolean;
+  /** Synthetic origin tag when emitted by Vigil automation (e.g. KV-cache keepalive). */
+  readonly synthetic?: 'cache_keepalive';
 }
 
 export interface ActionStartedFact extends FactBase {
@@ -715,6 +719,10 @@ export interface ArchivedHygieneBaseline {
   readonly sessionAgentType?: string;
   /** Fact ID of an opening prompt kept in ledger[0] after already being folded. */
   readonly skipFactId?: string;
+  /** Durable model-scoped indicator that at least one real KV-cache hit was observed. */
+  readonly everSawCacheHit?: boolean;
+  /** Model name associated with `everSawCacheHit` so model switches invalidate the flag cleanly. */
+  readonly everSawCacheHitModel?: string;
 }
 
 /** Pure session-level longevity & bloat metrics derived from FactEvent[] (zero Node I/O). */
@@ -749,7 +757,15 @@ export interface SessionHygieneTelemetry {
   readonly latencySampleCount: number;
   readonly hasMemoryDriftAlert: boolean;
   readonly model?: string;
+  readonly provider?: string;
+  readonly everSawCacheHit?: boolean;
   readonly lastCacheActivityTs?: number;
+  /** Idle-window synthetic keepalive pings that hit cache (reset on next real user prompt). */
+  readonly keepalivePingCount?: number;
+  /** Cumulative tokens spent on synthetic keepalive pings in the current session window. */
+  readonly keepaliveTokensSpent?: number;
+  /** True when a synthetic keepalive returned `cacheReadTokens === 0` in the current idle window. */
+  readonly keepaliveCircuitBroken?: boolean;
 }
 
 /** Deterministic 0-token Session Longevity & Bloat Hygiene report attached to WorkWave. */
@@ -785,6 +801,8 @@ export interface SessionHygieneReport {
   readonly traceId?: string;
   /** Authoritative Single-Source-of-Truth causal decision contract. */
   readonly decision?: SessionHygieneDecision;
+  /** Cross-agent KV-cache warmth & keepalive projection. */
+  readonly cacheWarmth?: CacheWarmthProjection;
 }
 
 export type SilentRiskCode =
@@ -2330,4 +2348,135 @@ export interface ImmuneSoftBlockDecision {
   readonly safetyCheckpointId?: string;
   readonly affectedFiles?: readonly string[];
   readonly displayTarget?: string;
+}
+
+// ============================================================================
+// Cross-Agent KV-Cache Warmth & Keepalive (Layer 2 pure contracts)
+// ============================================================================
+
+export type CacheWarmthState = 'hot' | 'cooling' | 'cold' | 'exempt';
+
+export type CacheKeepaliveCapability = 'native_silent' | 'native_turn' | 'alert_only';
+
+export type CacheKeepaliveStatus =
+  | 'off'
+  | 'armed'
+  | 'pinging'
+  | 'paused_guard'
+  | 'exhausted'
+  | 'alert_only';
+
+export type CacheKeepaliveGuardReason =
+  | 'disabled'
+  | 'unsupported_agent'
+  | 'sidecar_unavailable'
+  | 'small_context'
+  | 'no_cache_support'
+  | 'cost_unprofitable'
+  | 'long_ttl_exempt'
+  | 'short_ttl_exempt'
+  | 'subagent_exempt'
+  | 'headless_exempt'
+  | 'session_running'
+  | 'pending_interaction'
+  | 'already_cold'
+  | 'max_pings_reached'
+  | 'host_sleeping'
+  | 'host_screen_locked'
+  | 'host_low_power'
+  | 'host_on_battery'
+  | 'concurrency_cap'
+  | 'session_paused';
+
+export interface CacheKeepaliveConfig {
+  readonly enabled: boolean;
+  readonly minContextTokens: number;
+  readonly maxPingsPerIdleWindow: number;
+  readonly preExpiryLeadSec: number;
+  readonly maxProfitableReadRatio: number;
+  readonly pauseOnBattery: boolean;
+  readonly allowLatencyPriorityModels?: boolean;
+}
+
+export interface HostPresenceState {
+  readonly isSleeping: boolean;
+  readonly isScreenLocked: boolean;
+  readonly isLowPowerMode: boolean;
+  readonly isOnBattery: boolean;
+  readonly updatedAt?: number;
+}
+
+export interface CacheWarmthProjection {
+  readonly state: CacheWarmthState;
+  readonly cacheSupported: boolean;
+  readonly ttlMs: number;
+  readonly ttlSource: 'empirical' | 'model_profile' | 'default';
+  readonly lastWarmTs?: number;
+  readonly expiresAt?: number;
+  readonly remainingMs?: number;
+  readonly estimatedReadRatio?: number;
+  readonly capability: CacheKeepaliveCapability;
+  readonly keepaliveStatus: CacheKeepaliveStatus;
+  readonly keepalivePingCount: number;
+  readonly keepaliveMaxPings: number;
+  readonly keepaliveTokensSpent?: number;
+  readonly nextPingAt?: number;
+  readonly guardReason?: CacheKeepaliveGuardReason;
+}
+
+export type CacheKeepaliveAuditOutcome =
+  | 'hit'
+  | 'dispatched'
+  | 'miss_cold'
+  | 'skipped'
+  | 'failed';
+
+export interface CacheKeepaliveAuditRecord {
+  readonly id: string;
+  readonly ts: number;
+  readonly sessionId: string;
+  readonly agentType: string;
+  readonly projectName?: string;
+  readonly model?: string;
+  readonly provider?: string;
+  readonly capability: CacheKeepaliveCapability;
+  readonly outcome: CacheKeepaliveAuditOutcome;
+  readonly contextTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly uncachedInputTokens?: number;
+  readonly estimatedReadRatio?: number;
+  readonly estimatedSavedTokens?: number;
+  readonly pingIndex?: number;
+  readonly maxPings?: number;
+  readonly guardReason?: CacheKeepaliveGuardReason;
+  readonly errorMessage?: string;
+}
+
+export interface CacheKeepaliveAuditSummary {
+  readonly windowDays: number;
+  readonly totalRecords: number;
+  readonly warmedCount: number;
+  readonly verifiedHitCount: number;
+  readonly missColdCount: number;
+  readonly skippedCount: number;
+  readonly failedCount: number;
+  readonly totalCacheReadTokens: number;
+  readonly estimatedSavedTokens: number;
+  readonly lastWarmedAt?: number;
+  readonly skipReasonCounts: Readonly<Record<string, number>>;
+}
+
+export type CacheKeepaliveSidecarStatus =
+  | 'running'
+  | 'installed_inactive'
+  | 'not_installed'
+  | 'not_applicable';
+
+export interface CacheKeepaliveAuditSnapshot {
+  readonly windowDays: number;
+  readonly generatedAt: number;
+  readonly summary: CacheKeepaliveAuditSummary;
+  readonly records: readonly CacheKeepaliveAuditRecord[];
+  readonly agySidecarStatus?: CacheKeepaliveSidecarStatus;
+  readonly agySidecarTargetDir?: string;
 }

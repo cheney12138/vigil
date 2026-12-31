@@ -1,7 +1,10 @@
 import type {
   ArchivedHygieneBaseline,
   ArchivedHygieneCacheSample,
+  CacheKeepaliveConfig,
+  CacheWarmthProjection,
   FactEvent,
+  HostPresenceState,
   HygieneDecisionSeverity,
   HygieneGuidanceTier,
   HygieneRecommendedAction,
@@ -22,7 +25,32 @@ import type {
   SessionHygieneTelemetry,
   TurnProjection,
 } from './types.js';
+import {
+  calibrateEmpiricalTtlMs,
+  evaluateCacheWarmth,
+  isSyntheticKeepaliveFact,
+  resolveModelCacheProfile,
+} from './cache-warmth.js';
 import { resolveEffectiveContextWindow } from './wave-telemetry.js';
+
+export interface SessionHygieneCacheKeepaliveContext {
+  readonly agentType?: string;
+  readonly facts?: readonly FactEvent[];
+  readonly isSubagent?: boolean;
+  readonly isHeadless?: boolean;
+  readonly hasPendingInteraction?: boolean;
+  readonly isSessionPaused?: boolean;
+  readonly keepalivePingCount?: number;
+  readonly keepaliveTokensSpent?: number;
+  readonly keepaliveCircuitBroken?: boolean;
+  readonly isPinging?: boolean;
+  readonly activeKeepaliveCount?: number;
+  readonly maxConcurrentKeepalives?: number;
+  readonly withinConcurrencyCap?: boolean;
+  readonly sidecarAvailable?: boolean;
+  readonly hostPresence?: HostPresenceState;
+  readonly config?: Partial<CacheKeepaliveConfig>;
+}
 
 /**
  * Pure 0-token Orthogonal Causal Session Hygiene SSOT engine (Layer 2).
@@ -169,6 +197,11 @@ interface HygieneAccumulatorState {
   hadPrefixThrashBeforeCompaction: boolean;
   hadPrefixThrashInWindow: boolean;
   everSawCacheHit: boolean;
+  everSawCacheHitModel: string | undefined;
+  latestProvider: string | undefined;
+  keepalivePingCount: number;
+  keepaliveTokensSpent: number;
+  keepaliveCircuitBroken: boolean;
   recentCacheSamples: ArchivedHygieneCacheSample[];
   totalCacheSamplesCount: number;
   trailingCacheMissStreak: number;
@@ -203,6 +236,19 @@ function createHygieneState(baseline?: ArchivedHygieneBaseline): HygieneAccumula
       ? (baseline?.activeWindowImageCount ?? (compactionCount === 0 ? preCompactionImages : 0))
       : 0);
 
+  const baselineEverSawCacheHit =
+    baseline?.everSawCacheHit === true &&
+    (baseline.everSawCacheHitModel === undefined ||
+      baseline.everSawCacheHitModel === baseline.latestModel);
+  const everSawCacheHit =
+    baselineEverSawCacheHit ||
+    (baseline?.recentCacheSamples?.some((sample) => sample.hitRatio > 0) ?? false);
+  const everSawCacheHitModel = baselineEverSawCacheHit
+    ? (baseline?.everSawCacheHitModel ?? baseline?.latestModel)
+    : everSawCacheHit
+      ? baseline?.latestModel
+      : undefined;
+
   return {
     firstTs: baseline?.firstTs,
     lastTs: baseline?.lastTs,
@@ -230,7 +276,12 @@ function createHygieneState(baseline?: ArchivedHygieneBaseline): HygieneAccumula
     trailingPrefixMissStreak: baseline?.trailingPrefixMissStreak ?? 0,
     hadPrefixThrashBeforeCompaction: baseline?.hadPrefixThrashBeforeCompaction ?? false,
     hadPrefixThrashInWindow: baseline?.hadPrefixThrashInWindow ?? false,
-    everSawCacheHit: baseline?.recentCacheSamples?.some((sample) => sample.hitRatio > 0) ?? false,
+    everSawCacheHit,
+    everSawCacheHitModel,
+    latestProvider: undefined,
+    keepalivePingCount: 0,
+    keepaliveTokensSpent: 0,
+    keepaliveCircuitBroken: false,
     recentCacheSamples: recentCache,
     totalCacheSamplesCount: baseline?.totalCacheSamplesCount ?? recentCache.length,
     trailingCacheMissStreak: baseline?.trailingCacheMissStreak ?? 0,
@@ -316,6 +367,40 @@ function stepHygieneState(
     if (countArchivedFacts) {
       state.archivedTotalFacts += 1;
     }
+    if (isSyntheticKeepaliveFact(fact)) {
+      if (fact.kind === 'assistant_note') {
+        const spent =
+          toNonNegativeInt(fact.totalTokens) > 0
+            ? toNonNegativeInt(fact.totalTokens)
+            : toNonNegativeInt(fact.uncachedInputTokens) +
+              toNonNegativeInt(fact.cacheReadTokens) +
+              toNonNegativeInt(fact.cacheWriteTokens) +
+              toNonNegativeInt(fact.outputTokens);
+        if (spent > 0) {
+          state.keepaliveTokensSpent += spent;
+        }
+        const hasError =
+          fact.stopReason === 'error' ||
+          (fact.errorMessage !== undefined && fact.errorMessage.trim().length > 0);
+        if (
+          !hasError &&
+          fact.cacheReadTokens !== undefined &&
+          Number.isFinite(fact.cacheReadTokens) &&
+          fact.cacheReadTokens > 0
+        ) {
+          if (Number.isFinite(fact.ts)) {
+            state.lastCacheActivityTs = fact.ts;
+            state.lastLlmStepTs = fact.ts;
+          }
+          state.keepalivePingCount += 1;
+          state.everSawCacheHit = true;
+          state.everSawCacheHitModel = state.latestModel ?? nonEmptyText(fact.model);
+        } else if (fact.cacheReadTokens === 0) {
+          state.keepaliveCircuitBroken = true;
+        }
+      }
+      continue;
+    }
     if (Number.isFinite(fact.ts)) {
       state.firstTs = state.firstTs === undefined ? fact.ts : Math.min(state.firstTs, fact.ts);
       state.lastTs = state.lastTs === undefined ? fact.ts : Math.max(state.lastTs, fact.ts);
@@ -330,6 +415,8 @@ function stepHygieneState(
       }
       case 'user_prompt': {
         state.promptCount += 1;
+        state.keepalivePingCount = 0;
+        state.keepaliveCircuitBroken = false;
         const imgDelta = toNonNegativeInt(fact.imageCount);
         state.activeWindowPromptImageCount += imgDelta;
         if (state.compactionCount === 0) {
@@ -501,12 +588,17 @@ function stepHygieneState(
         state.pendingStartAnchoredNote = undefined;
         const prevModel = state.latestModel;
         const model = nonEmptyText(fact.model);
+        const provider = nonEmptyText(fact.provider);
         const modelChanged = model !== undefined && prevModel !== undefined && model !== prevModel;
         if (model !== undefined) {
           state.latestModel = model;
         }
+        if (provider !== undefined) {
+          state.latestProvider = provider;
+        }
         if (modelChanged) {
           state.latestModelContextWindow = undefined;
+          state.latestProvider = provider;
           state.awaitingCacheColdStart = true;
           state.recentCacheSamples = [];
           state.totalCacheSamplesCount = 0;
@@ -517,6 +609,7 @@ function stepHygieneState(
           state.trailingPrefixMissStreak = 0;
           state.hadPrefixThrashInWindow = false;
           state.everSawCacheHit = false;
+          state.everSawCacheHitModel = undefined;
           state.earlyLatencySamples = [];
           state.recentLatencySamples = [];
           state.latencySampleCount = 0;
@@ -589,6 +682,7 @@ function stepHygieneState(
 
         if (cacheRead > 0) {
           state.everSawCacheHit = true;
+          state.everSawCacheHitModel = state.latestModel;
         }
         const isPrefixIdleGap =
           state.lastLlmStepTs !== undefined &&
@@ -739,6 +833,10 @@ export function foldHygieneBaseline(
       : { pendingStartAnchoredNote: state.pendingStartAnchoredNote }),
     ...(state.sessionAgentType === undefined ? {} : { sessionAgentType: state.sessionAgentType }),
     ...(effectiveSkipFactId === undefined ? {} : { skipFactId: effectiveSkipFactId }),
+    ...(state.everSawCacheHit ? { everSawCacheHit: true } : {}),
+    ...(state.everSawCacheHit && state.everSawCacheHitModel !== undefined
+      ? { everSawCacheHitModel: state.everSawCacheHitModel }
+      : {}),
   };
 }
 
@@ -969,7 +1067,12 @@ export function extractSessionHygieneTelemetry(input: {
     latencySampleCount,
     hasMemoryDriftAlert,
     ...(latestModel === undefined ? {} : { model: latestModel }),
+    ...(state.latestProvider === undefined ? {} : { provider: state.latestProvider }),
+    ...(state.everSawCacheHit ? { everSawCacheHit: true } : {}),
     ...(lastCacheActivityTs === undefined ? {} : { lastCacheActivityTs }),
+    ...(state.keepalivePingCount > 0 ? { keepalivePingCount: state.keepalivePingCount } : {}),
+    ...(state.keepaliveTokensSpent > 0 ? { keepaliveTokensSpent: state.keepaliveTokensSpent } : {}),
+    ...(state.keepaliveCircuitBroken ? { keepaliveCircuitBroken: true } : {}),
   };
 }
 
@@ -1357,6 +1460,7 @@ export function evaluateSessionHygiene(input: {
   readonly coldCacheAlertEnabled?: boolean;
   readonly contextBudget?: ResolvedContextBudget;
   readonly autoCompactStatus?: SessionAutoCompactStatus;
+  readonly cacheKeepaliveContext?: SessionHygieneCacheKeepaliveContext;
 }): SessionHygieneReport {
   const telemetry = input.telemetry;
   const footprint = input.footprint;
@@ -1494,7 +1598,16 @@ export function evaluateSessionHygiene(input: {
     ((calcWindow !== undefined && reclaimableTokens / calcWindow >= COMPACT_MIN_RECLAIM_RATIO) ||
       reclaimableTokens >= COMPACT_MIN_RECLAIM_TOKENS);
 
-  // Idle cold-cache detection (opt-in)
+  // Idle cold-cache detection (opt-in) — calibrated per model TTL so long-TTL models
+  // (e.g. glm-5.4 45m, gemini-4-neon 25m, deepseek-v4 60m) never false-alarm at 10m.
+  const modelCacheProfile = resolveModelCacheProfile(telemetry?.model, telemetry?.provider);
+  const calibratedCacheTtl =
+    input.cacheKeepaliveContext?.facts !== undefined
+      ? calibrateEmpiricalTtlMs(input.cacheKeepaliveContext.facts, modelCacheProfile)
+      : { ttlMs: modelCacheProfile.ttlMs, ttlSource: modelCacheProfile.ttlSource };
+  const effectiveIdleColdMinMs = Math.max(IDLE_COLD_MIN_MS, calibratedCacheTtl.ttlMs + 60_000);
+  const effectiveIdleColdMinMinutes = Math.max(10, Math.round(effectiveIdleColdMinMs / 60_000));
+
   let idleMinutes: number | undefined;
   let hasIdleColdCondition = false;
   if (
@@ -1508,12 +1621,71 @@ export function evaluateSessionHygiene(input: {
     Number.isFinite(input.nowMs)
   ) {
     const idleMs = input.nowMs - telemetry.lastCacheActivityTs;
-    if (idleMs >= IDLE_COLD_MIN_MS && idleMs <= IDLE_COLD_MAX_MS) {
+    if (idleMs >= effectiveIdleColdMinMs && idleMs <= IDLE_COLD_MAX_MS) {
       hasIdleColdCondition = true;
-      idleMinutes = Math.max(10, Math.round(idleMs / 60_000));
+      idleMinutes = Math.max(effectiveIdleColdMinMinutes, Math.round(idleMs / 60_000));
     }
   }
   const isOptInIdleCold = hasIdleColdCondition && input.coldCacheAlertEnabled === true;
+
+  // Cross-agent KV-cache warmth & keepalive projection
+  let cacheWarmth: CacheWarmthProjection | undefined;
+  if (
+    input.cacheKeepaliveContext !== undefined ||
+    (telemetry !== undefined &&
+      input.nowMs !== undefined &&
+      Number.isFinite(input.nowMs) &&
+      (telemetry.everSawCacheHit === true || telemetry.lastCacheActivityTs !== undefined))
+  ) {
+    const ctx = input.cacheKeepaliveContext;
+    const evalNowMs =
+      input.nowMs !== undefined && Number.isFinite(input.nowMs)
+        ? input.nowMs
+        : (telemetry?.lastCacheActivityTs ?? 0);
+    const effectivePingCount = ctx?.keepalivePingCount ?? telemetry?.keepalivePingCount;
+    const effectiveTokensSpent = ctx?.keepaliveTokensSpent ?? telemetry?.keepaliveTokensSpent;
+    const effectiveCircuitBroken =
+      ctx?.keepaliveCircuitBroken ?? telemetry?.keepaliveCircuitBroken;
+    cacheWarmth = evaluateCacheWarmth({
+      nowMs: evalNowMs,
+      ...(ctx?.agentType === undefined ? {} : { agentType: ctx.agentType }),
+      ...(telemetry?.model === undefined ? {} : { model: telemetry.model }),
+      ...(telemetry?.provider === undefined ? {} : { provider: telemetry.provider }),
+      ...(ctx?.facts === undefined ? {} : { facts: ctx.facts }),
+      ...(telemetry?.lastCacheActivityTs === undefined
+        ? {}
+        : { lastWarmTs: telemetry.lastCacheActivityTs }),
+      ...(rawLatestTokens === undefined ? {} : { latestContextTokens: rawLatestTokens }),
+      ...(telemetry?.everSawCacheHit === undefined
+        ? {}
+        : { everSawCacheHit: telemetry.everSawCacheHit }),
+      ...(ctx?.isSubagent === undefined ? {} : { isSubagent: ctx.isSubagent }),
+      isHeadless: ctx?.isHeadless ?? input.isHeadlessSurface,
+      isRunning: input.isRunning,
+      ...(ctx?.hasPendingInteraction === undefined
+        ? {}
+        : { hasPendingInteraction: ctx.hasPendingInteraction }),
+      ...(ctx?.isSessionPaused === undefined ? {} : { isSessionPaused: ctx.isSessionPaused }),
+      ...(effectivePingCount === undefined ? {} : { keepalivePingCount: effectivePingCount }),
+      ...(effectiveTokensSpent === undefined ? {} : { keepaliveTokensSpent: effectiveTokensSpent }),
+      ...(effectiveCircuitBroken === undefined
+        ? {}
+        : { keepaliveCircuitBroken: effectiveCircuitBroken }),
+      ...(ctx?.isPinging === undefined ? {} : { isPinging: ctx.isPinging }),
+      ...(ctx?.activeKeepaliveCount === undefined
+        ? {}
+        : { activeKeepaliveCount: ctx.activeKeepaliveCount }),
+      ...(ctx?.maxConcurrentKeepalives === undefined
+        ? {}
+        : { maxConcurrentKeepalives: ctx.maxConcurrentKeepalives }),
+      ...(ctx?.withinConcurrencyCap === undefined
+        ? {}
+        : { withinConcurrencyCap: ctx.withinConcurrencyCap }),
+      ...(ctx?.sidecarAvailable === undefined ? {} : { sidecarAvailable: ctx.sidecarAvailable }),
+      ...(ctx?.hostPresence === undefined ? {} : { hostPresence: ctx.hostPresence }),
+      ...(ctx?.config === undefined ? {} : { config: ctx.config }),
+    }).projection;
+  }
 
   // --------------------------------------------------------------------------
   // Step 1: Orthogonal Causal Classification (P0..P4)
@@ -2091,5 +2263,6 @@ export function evaluateSessionHygiene(input: {
     ...(trashablePaths === undefined ? {} : { trashablePaths }),
     ...(isOptInIdleCold && !mutedOut && idleMinutes !== undefined ? { idleMinutes } : {}),
     decision,
+    ...(cacheWarmth === undefined ? {} : { cacheWarmth }),
   };
 }

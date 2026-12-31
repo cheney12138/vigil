@@ -20,6 +20,7 @@ import {
   type AutoCompactCircuitReason,
   type AutoCompactCircuitState,
   type AutoCompactSkipReason,
+  type CacheKeepaliveAuditSnapshot,
   type CommandLivenessSeverity,
   type CommandSloConfigSnapshot,
   type CommandSloOverrideEntry,
@@ -180,6 +181,8 @@ export interface BeaconEvent {
   readonly requiresSafetyCheckpoint?: boolean;
   readonly beaconVersion?: number;
   readonly beaconFingerprint?: string;
+  /** Synthetic origin tag when emitted by Vigil automation (e.g. KV-cache keepalive). */
+  readonly synthetic?: 'cache_keepalive';
 }
 
 // ============================================================================
@@ -1036,6 +1039,10 @@ export type IpcClientMessage =
       readonly preventInteractiveHangEnabled?: boolean;
       readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
+      readonly cacheKeepaliveEnabled?: boolean;
+      readonly cacheKeepaliveMaxPings?: number;
+      readonly cacheKeepalivePauseOnBattery?: boolean;
+      readonly cacheKeepaliveMinContextTokens?: number;
       readonly agyIslandQuestionReplyEnabled?: boolean;
       readonly steeringAutonomyMode?: 'observe' | 'assist' | 'autopilot';
       readonly immuneRuleModes?: Partial<ImmuneRuleModeMap> & {
@@ -1456,6 +1463,33 @@ export type IpcClientMessage =
       readonly requestId?: string;
       readonly key?: string;
       readonly clearAll?: boolean;
+    }
+  | {
+      readonly type: 'host_presence_update';
+      readonly isSleeping: boolean;
+      readonly isScreenLocked: boolean;
+      readonly isLowPowerMode: boolean;
+      readonly isOnBattery: boolean;
+    }
+  | {
+      readonly type: 'cache_keepalive_session_toggle';
+      readonly sessionId: string;
+      readonly paused: boolean;
+    }
+  | {
+      readonly type: 'cache_keepalive_audit_get';
+      readonly requestId?: string;
+      readonly windowDays?: number;
+      readonly limit?: number;
+    }
+  | {
+      readonly type: 'cache_keepalive_audit_clear';
+      readonly requestId?: string;
+    }
+  | {
+      readonly type: 'cache_keepalive_sidecar_install';
+      readonly requestId?: string;
+      readonly uninstall?: boolean;
     };
 
 export type IpcServerMessage =
@@ -1775,6 +1809,11 @@ export type IpcServerMessage =
       readonly ts: number;
     }
   | {
+      readonly type: 'cache_keepalive_audit_snapshot';
+      readonly snapshot: CacheKeepaliveAuditSnapshot;
+      readonly ts: number;
+    }
+  | {
       readonly type: 'otlp_receiver_status';
       readonly status: OtlpReceiverStatus;
       readonly ts: number;
@@ -1985,6 +2024,16 @@ export interface IpcServerHandlers {
   }) => Promise<{ readonly ok: boolean; readonly review?: AssetAiReview; readonly error?: string }>;
   readonly onSourceControl?: (control: SourceControlAction) => Promise<SourceControlResult> | SourceControlResult;
   readonly onClientFocusState?: (state: ClientFocusState) => void;
+  readonly onHostPresenceUpdate?: (state: {
+    readonly isSleeping: boolean;
+    readonly isScreenLocked: boolean;
+    readonly isLowPowerMode: boolean;
+    readonly isOnBattery: boolean;
+  }) => void;
+  readonly onCacheKeepaliveSessionToggle?: (req: {
+    readonly sessionId: string;
+    readonly paused: boolean;
+  }) => void;
   readonly onFocusFilterUpdate?: (filter: {
     readonly focusMineOnly: boolean;
     readonly claimedKeys?: readonly string[];
@@ -2010,6 +2059,10 @@ export interface IpcServerHandlers {
       readonly preventInteractiveHangEnabled?: boolean;
       readonly secretGuardEnabled?: boolean;
       readonly coldCacheAlertEnabled?: boolean;
+      readonly cacheKeepaliveEnabled?: boolean;
+      readonly cacheKeepaliveMaxPings?: number;
+      readonly cacheKeepalivePauseOnBattery?: boolean;
+      readonly cacheKeepaliveMinContextTokens?: number;
       readonly agyIslandQuestionReplyEnabled?: boolean;
       readonly steeringAutonomyMode?: 'observe' | 'assist' | 'autopilot';
       readonly immuneRuleModes?: Partial<ImmuneRuleModeMap> & {
@@ -2418,6 +2471,25 @@ export interface IpcServerHandlers {
     | Promise<AutoCompactAuditSnapshot | void>
     | AutoCompactAuditSnapshot
     | void;
+  readonly getCacheKeepaliveAuditSnapshot?: (options?: {
+    readonly windowDays?: number;
+    readonly limit?: number;
+  }) => CacheKeepaliveAuditSnapshot;
+  readonly onCacheKeepaliveAuditGet?: (options?: {
+    readonly windowDays?: number;
+    readonly limit?: number;
+  }) => Promise<CacheKeepaliveAuditSnapshot> | CacheKeepaliveAuditSnapshot;
+  readonly onCacheKeepaliveAuditClear?: () =>
+    | Promise<CacheKeepaliveAuditSnapshot | void>
+    | CacheKeepaliveAuditSnapshot
+    | void;
+  readonly onCacheKeepaliveSidecarInstall?: (options: {
+    readonly uninstall?: boolean;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly message: string;
+    readonly snapshot: CacheKeepaliveAuditSnapshot;
+  }>;
   readonly getOtlpReceiverStatus?: () => OtlpReceiverStatus | undefined;
   readonly onOtlpReceiverGet?: () => Promise<OtlpReceiverStatus> | OtlpReceiverStatus;
   readonly onOtlpReceiverConfig?: (

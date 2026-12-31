@@ -162,10 +162,9 @@ public struct NotchRootView: View {
             }
         }()
 
-        let expandedHeightAnimation: Animation? = {
-            guard !reduceMotion && expanded && store.isExpanded else { return nil }
-            return store.isAnimatingExpansion ? NotchMotion.panelExpand : NotchMotion.contentResize
-        }()
+        let expandedHeightAnimation: Animation? = (!reduceMotion && expanded && store.isExpanded && !store.isAnimatingExpansion)
+            ? NotchMotion.contentResize
+            : nil
 
         let isDndRetracted = store.visualDndRetracted && !expanded && !store.isExpanded
         let retractTransform = Self.dndRetractTransform(
@@ -214,7 +213,7 @@ public struct NotchRootView: View {
         .onChange(of: expanded) { oldValue, newValue in
             if !oldValue && newValue {
                 isWakeSweepActive = false
-                triggerHorizonSweep()
+                triggerHorizonSweep(delayNanoseconds: 340_000_000)
             } else if !newValue && !peeking {
                 cancelHorizonSweep()
             }
@@ -312,11 +311,20 @@ public struct NotchRootView: View {
         var resetTx = Transaction()
         resetTx.disablesAnimations = true
         withTransaction(resetTx) {
-            isHorizonSweeping = true
+            isHorizonSweeping = false
             horizonSweepProgress = 0
         }
         horizonSweepTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: delayNanoseconds)
+            guard !Task.isCancelled else { return }
+            var startTx = Transaction()
+            startTx.disablesAnimations = true
+            withTransaction(startTx) {
+                isHorizonSweeping = true
+                horizonSweepProgress = 0
+            }
+            // 等待一帧提交，确保扫光层先以 progress = 0 挂载，再插值到 1 而非被 SwiftUI 合并跳帧
+            try? await Task.sleep(nanoseconds: 16_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.52)) {
                 horizonSweepProgress = 1
@@ -378,9 +386,9 @@ public struct NotchRootView: View {
             shape.fill(PulsePalette.island)
                 .shadow(
                     color: Color.black.opacity(expanded ? 0.22 : (peeking ? 0.16 : 0)),
-                    radius: expanded ? 6 : (peeking ? 5 : 0),
+                    radius: 6,
                     x: 0,
-                    y: expanded ? 3 : (peeking ? 2 : 0)
+                    y: 3
                 )
 
             // 展开态保持 True Dynamic Island 纯黑硬件一体感（零顶部高光洗灰）；仅折叠态/微展态保留极淡微光。
@@ -414,7 +422,8 @@ public struct NotchRootView: View {
                 isHovered: isHovered,
                 onTap: handleCollapsedOrPeekTap,
                 containerWidth: collapsedOrPeekWidth,
-                topEarInset: pillUsesPeekGeometry ? 8 : NotchShape.collapsedEarWidth
+                topEarInset: pillUsesPeekGeometry ? 8 : NotchShape.collapsedEarWidth,
+                hideLeadingEyes: pillUsesPeekGeometry
             )
             .environment(\.vigilDrawerVisible, !expanded && !store.visualDndRetracted && !store.isAnimatingExpansion)
             .frame(width: collapsedOrPeekWidth, height: metrics.collapsedSize.height)

@@ -1129,8 +1129,46 @@ export function parsePiSessionJsonl(
         continue;
       }
 
+      case 'usage': {
+        if (raw['kind'] !== 'cache_warm') {
+          continue;
+        }
+        const usage = asObject(raw['usage']);
+        const inputRaw = asNumber(usage?.['input']);
+        const cacheReadRaw = asNumber(usage?.['cacheRead']);
+        const cacheWriteRaw = asNumber(usage?.['cacheWrite']);
+        const provider = nonEmptyString(asString(raw['provider'])) ?? currentProvider;
+        const model = nonEmptyString(asString(raw['model'])) ?? currentModel;
+        const uncachedInputTokens = Math.max(
+          0,
+          Math.round((inputRaw ?? 0) + (cacheWriteRaw ?? 0)),
+        );
+        const cacheReadTokens = Math.max(0, Math.round(cacheReadRaw ?? 0));
+        const cacheWriteTokens =
+          cacheWriteRaw !== undefined ? Math.max(0, Math.round(cacheWriteRaw)) : undefined;
+        const totalTokens = uncachedInputTokens + cacheReadTokens;
+        const note: AssistantNoteFact = {
+          kind: 'assistant_note',
+          id: `${entry.id}:cache_warm`,
+          parentId: previousFactId,
+          ts,
+          text: '',
+          hasThinking: false,
+          synthetic: 'cache_keepalive',
+          stopReason: 'cache_warm',
+          ...(model !== undefined ? { model } : {}),
+          ...(provider !== undefined ? { provider } : {}),
+          uncachedInputTokens,
+          cacheReadTokens,
+          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+          ...(totalTokens > 0 ? { totalTokens } : {}),
+        };
+        pushFact(note);
+        continue;
+      }
+
       default:
-        // thinking_level_change / usage / custom / label /
+        // thinking_level_change / non-cache_warm usage / custom / label /
         // context_edit / custom_message 等非核心行：安全跳过。
         continue;
     }

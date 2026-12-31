@@ -63,6 +63,12 @@ export const HEAVY_DIR_NAMES: readonly string[] = [
 ];
 
 const HEAVY_DIR_NAME_SET: ReadonlySet<string> = new Set(HEAVY_DIR_NAMES);
+const RUNAWAY_VENDOR_DIR_NAMES: ReadonlySet<string> = new Set([
+  'node_modules',
+  '.git',
+  '.build',
+  'DerivedData',
+]);
 
 export interface LargeReadLedgerEntry {
   readonly filePath: string;
@@ -324,6 +330,26 @@ function isSafeTargetedPath(target: string): boolean {
   );
 }
 
+function isGlobalRootPath(target: string): boolean {
+  const trimmed = target.trim().replace(/^["']|["']$/gu, '').replace(/\\/gu, '/');
+  if (trimmed.length === 0) return false;
+  if (trimmed === '/' || trimmed === '~' || trimmed === '~/') return true;
+  if (
+    trimmed === '$HOME' ||
+    trimmed === '$HOME/' ||
+    trimmed === '${HOME}' ||
+    trimmed === '${HOME}/'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isRepoRootTarget(target: string): boolean {
+  const norm = normalizeTargetPath(target);
+  return norm === '.' || norm === '..' || norm === '*' || norm === './*';
+}
+
 function isPathInsideHeavyDir(target: string): boolean {
   if (isSinglePackageNodeModulesPath(target)) {
     return false;
@@ -333,7 +359,7 @@ function isPathInsideHeavyDir(target: string): boolean {
     return false;
   }
   const parts = norm.split('/').filter(Boolean);
-  return parts.some((seg) => HEAVY_DIR_NAME_SET.has(seg));
+  return parts.some((seg) => RUNAWAY_VENDOR_DIR_NAMES.has(seg));
 }
 
 function expandExcludeDirEntries(rawVal: string): string[] {
@@ -372,6 +398,7 @@ interface RunawayStageAnalysis {
   readonly runaway: boolean;
   readonly targetRoots: readonly string[];
   readonly targetingIgnoredDir: boolean;
+  readonly alwaysRunaway?: boolean;
 }
 
 function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): RunawayStageAnalysis {
@@ -385,6 +412,7 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
 
   let isRecursive = false;
   let hasExcludeLargeDir = false;
+  let hasScopingFilter = false;
   let hasExplicitPatternFlag = false;
   let afterDoubleDash = false;
   const positionalArgs: string[] = [];
@@ -402,6 +430,19 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
       }
       if ((tok === '-d' || tok === '--directories') && tokens[i + 1]?.text === 'recurse') {
         isRecursive = true;
+        i += 1;
+        continue;
+      }
+      if (
+        tok.startsWith('--include=') ||
+        tok.startsWith('--exclude=') ||
+        tok.startsWith('--exclude-from=')
+      ) {
+        hasScopingFilter = true;
+        continue;
+      }
+      if (tok === '--include' || tok === '--exclude' || tok === '--exclude-from') {
+        hasScopingFilter = true;
         i += 1;
         continue;
       }
@@ -457,11 +498,33 @@ function isRunawayGrepStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
   if (nonSafeRoots.length === 0) {
     return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
   }
-  const targetingIgnoredDir = nonSafeRoots.some((arg) => isPathInsideHeavyDir(arg));
+
+  const alwaysRunawayRoots = nonSafeRoots.filter(
+    (arg) => isGlobalRootPath(arg) || isPathInsideHeavyDir(arg),
+  );
+  if (alwaysRunawayRoots.length > 0) {
+    const targetingIgnoredDir = alwaysRunawayRoots.some((arg) => isPathInsideHeavyDir(arg));
+    return {
+      runaway: true,
+      targetRoots: alwaysRunawayRoots,
+      targetingIgnoredDir,
+      alwaysRunaway: true,
+    };
+  }
+
+  // Only flag bare repo-root scans when no scoping filter (--include / --exclude / --exclude-dir) is present.
+  // Explicit clean subdirectories (src/, macos/, packages/, Sources/, docs/, target/, dist/, etc.) pass.
+  if (hasScopingFilter) {
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
+  }
+  const repoRoots = nonSafeRoots.filter((arg) => isRepoRootTarget(arg));
+  if (repoRoots.length === 0) {
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
+  }
   return {
     runaway: true,
-    targetRoots: nonSafeRoots,
-    targetingIgnoredDir,
+    targetRoots: repoRoots,
+    targetingIgnoredDir: false,
   };
 }
 
@@ -512,6 +575,8 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
   const targetingIgnoredDir = nonSafeRoots.some((arg) => isPathInsideHeavyDir(arg));
 
   let hasBoundedMaxDepth = false;
+  let hasExcessiveMaxDepth = false;
+  let hasNameFilter = false;
   const excludedHeavyDirs = new Set<string>();
   const pendingPruneDirs = new Set<string>();
 
@@ -519,16 +584,24 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
     const tok = tokens[i]!.text;
     if (tok === '-maxdepth') {
       const depthStr = tokens[i + 1]?.text ?? '';
-      if (/^\d+$/u.test(depthStr) && Number(depthStr) <= MAX_FIND_BOUNDED_DEPTH) {
-        hasBoundedMaxDepth = true;
+      if (/^\d+$/u.test(depthStr)) {
+        if (Number(depthStr) <= MAX_FIND_BOUNDED_DEPTH) {
+          hasBoundedMaxDepth = true;
+        } else {
+          hasExcessiveMaxDepth = true;
+        }
       }
       i += 1;
       continue;
     }
     if (tok.startsWith('-maxdepth=')) {
       const depthStr = tok.slice('-maxdepth='.length);
-      if (/^\d+$/u.test(depthStr) && Number(depthStr) <= MAX_FIND_BOUNDED_DEPTH) {
-        hasBoundedMaxDepth = true;
+      if (/^\d+$/u.test(depthStr)) {
+        if (Number(depthStr) <= MAX_FIND_BOUNDED_DEPTH) {
+          hasBoundedMaxDepth = true;
+        } else {
+          hasExcessiveMaxDepth = true;
+        }
       }
       continue;
     }
@@ -536,11 +609,14 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
       pendingPruneDirs.clear();
       continue;
     }
-    if (tok === '-path' || tok === '-wholename' || tok === '-ipath' || tok === '-name') {
+    if (tok === '-path' || tok === '-wholename' || tok === '-ipath' || tok === '-name' || tok === '-iname') {
       const pattern = tokens[i + 1]?.text ?? '';
-      if (tok === '-name') {
-        for (const dir of HEAVY_DIR_NAMES) {
-          if (pattern === dir) pendingPruneDirs.add(dir);
+      if (tok === '-name' || tok === '-iname') {
+        hasNameFilter = true;
+        if (tok === '-name') {
+          for (const dir of HEAVY_DIR_NAMES) {
+            if (pattern === dir) pendingPruneDirs.add(dir);
+          }
         }
       } else {
         for (const dir of extractMatchingHeavyDirs(pattern)) {
@@ -587,10 +663,36 @@ function isRunawayFindStage(tokens: readonly ShellToken[], cmdIdx: number): Runa
     return { runaway: false, targetRoots: nonSafeRoots, targetingIgnoredDir };
   }
 
+  // Global roots (/, ~, $HOME) and explicit vendor dirs (node_modules, .git, .build, DerivedData)
+  // are always runaway without bounded maxdepth or real heavy-dir exclusion.
+  const alwaysRunawayRoots = nonSafeRoots.filter(
+    (arg) => isGlobalRootPath(arg) || isPathInsideHeavyDir(arg),
+  );
+  if (alwaysRunawayRoots.length > 0) {
+    return {
+      runaway: true,
+      targetRoots: alwaysRunawayRoots,
+      targetingIgnoredDir: alwaysRunawayRoots.some((arg) => isPathInsideHeavyDir(arg)),
+      alwaysRunaway: true,
+    };
+  }
+
+  // Explicit clean subdirectories (src/, macos/, packages/, Sources/, docs/, target/, dist/, etc.) pass.
+  // For repo-root `.`, only block bare unscoped scans (no -name/-iname or explicit excessive -maxdepth > 6).
+  const repoRoots = nonSafeRoots.filter((arg) => isRepoRootTarget(arg));
+  if (repoRoots.length === 0) {
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
+  }
+  const hasOnlyGitExclusion =
+    excludedHeavyDirs.size > 0 && excludedHeavyDirs.has('.git') && !hasRealHeavyDirExclusion;
+  if (hasNameFilter && !hasExcessiveMaxDepth && !hasOnlyGitExclusion) {
+    return { runaway: false, targetRoots: [], targetingIgnoredDir: false };
+  }
+
   return {
     runaway: true,
-    targetRoots: nonSafeRoots,
-    targetingIgnoredDir,
+    targetRoots: repoRoots,
+    targetingIgnoredDir: false,
   };
 }
 
@@ -744,6 +846,9 @@ function shouldFlagRunawaySearch(
 ): boolean {
   if (!analysis.runaway) {
     return false;
+  }
+  if (analysis.alwaysRunaway === true) {
+    return true;
   }
   if (context?.hasHeavyDirInTarget !== undefined) {
     return analysis.targetRoots.some(

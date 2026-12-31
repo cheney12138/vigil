@@ -769,6 +769,16 @@ export function splitOutsideQuotes(
       continue;
     }
     if (ch === '\\') {
+      if (
+        !inBacktick &&
+        (input[i + 1] === '\n' || (input[i + 1] === '\r' && input[i + 2] === '\n'))
+      ) {
+        buffer += input.slice(chunkStart, i);
+        const skip = input[i + 1] === '\r' ? 2 : 1;
+        i += skip;
+        chunkStart = i + 1;
+        continue;
+      }
       i++;
       continue;
     }
@@ -904,6 +914,17 @@ export function tokenizeShellSegment(segment: string): ShellToken[] {
     while (i < n && /\s/.test(segment[i]!)) i++;
     if (i >= n) break;
 
+    if (segment[i] === '\\' && i + 1 < n) {
+      if (segment[i + 1] === '\n') {
+        i += 2;
+        continue;
+      }
+      if (segment[i + 1] === '\r' && segment[i + 2] === '\n') {
+        i += 3;
+        continue;
+      }
+    }
+
     if (segment[i] === '#') {
       i = scanCommentEnd(segment, i);
       continue;
@@ -940,6 +961,14 @@ export function tokenizeShellSegment(segment: string): ShellToken[] {
       if (inDouble) {
         if (ch === '\\' && i + 1 < n) {
           const next = segment[i + 1]!;
+          if (next === '\n') {
+            i += 2;
+            continue;
+          }
+          if (next === '\r' && segment[i + 2] === '\n') {
+            i += 3;
+            continue;
+          }
           if (next === '"' || next === '\\' || next === '$' || next === '`') {
             text += next;
             i += 2;
@@ -1004,7 +1033,16 @@ export function tokenizeShellSegment(segment: string): ShellToken[] {
         continue;
       }
       if (ch === '\\' && i + 1 < n) {
-        text += segment[i + 1]!;
+        const next = segment[i + 1]!;
+        if (next === '\n') {
+          i += 2;
+          continue;
+        }
+        if (next === '\r' && segment[i + 2] === '\n') {
+          i += 3;
+          continue;
+        }
+        text += next;
         sawUnquoted = true;
         i += 2;
         continue;

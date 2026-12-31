@@ -26,6 +26,7 @@ const NOISE_PATH_PATTERNS: readonly RegExp[] = [
   /\/subagent-artifacts\//iu,
   /(?:^|\/)\.agent_context\//iu,
   /(?:^|\/)(?:workdir|workspace)\/(?:reply|delivery|issue_context)\.md$/iu,
+  /(?:^|\/)(?:workdir|workspace)\/save\.json$/iu,
   /\.(?:png|jpe?g|webp|gif|bmp|ico|svg\.tmp|log)$/iu,
 ];
 

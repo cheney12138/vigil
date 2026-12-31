@@ -256,6 +256,76 @@ describe('subagent-reconciler', () => {
     expect(traces).toHaveLength(0);
   });
 
+  it('4b. clears concurrent-failure child verdict once orchestrator subsequently passes matching stack verification', () => {
+    const orchestratorDeliveryReceipt: DeliveryReceipt = {
+      verdict: 'verified_pass',
+      summary: 'Swift 测试 113/113 通过',
+      mutatedSourceFiles: 1,
+      verifiedStacks: ['swift'],
+      lastVerifyPassTs: BASE_TS + 20_000,
+    };
+    // Child finished (`status: 'done'`) after touching NotchRootView.swift, hit a concurrent test failure,
+    // then parent fixed & ran full Swift suite green after child.endedAt.
+    const reconciledByParent = makeNode(
+      makeInput({
+        id: 'worker-concurrent-fail-then-parent-pass',
+        label: 'NotchRootView Optimizer',
+        status: 'done',
+        endedAt: BASE_TS + 10_000,
+        touchedFiles: ['macos/Sources/AgentPulseNotch/Views/NotchRootView.swift'],
+        verifyPassCount: 0,
+        verifyFailCount: 1,
+        turn: makeTurn({
+          id: 'turn-w-fail',
+          episodeIds: ['ep-w-fail'],
+          representativeEpisodeId: 'ep-w-fail',
+          deliveryReceipt: {
+            verdict: 'failing_exit',
+            summary: 'Swift 测试失败',
+            mutatedSourceFiles: 1,
+            uncoveredStacks: ['swift'],
+          },
+        }),
+        orchestratorDeliveryReceipt,
+      }),
+    );
+    expect(reconciledByParent.reconciliation.verdict).toBe('verified_pass');
+    expect(reconciledByParent.reconciliation.verifiedByOrchestrator).toBe(true);
+    expect(reconciledByParent.reconciliation.summary).toContain('主控后续已修复验真');
+    expect(buildTargetedRemediationPrompt(reconciledByParent)).toBeUndefined();
+    expect(evaluateTopologyShadowTraces(makeTree([reconciledByParent]), TRACE_META)).toHaveLength(0);
+
+    // Must NOT clear if child itself crashed (`status: 'failed'`) or parent verified wrong stack.
+    const crashedChild = makeNode(
+      makeInput({
+        id: 'worker-crashed',
+        status: 'failed',
+        endedAt: BASE_TS + 10_000,
+        touchedFiles: ['macos/Sources/AgentPulseNotch/Views/NotchRootView.swift'],
+        verifyPassCount: 0,
+        verifyFailCount: 1,
+        orchestratorDeliveryReceipt,
+      }),
+    );
+    expect(crashedChild.reconciliation.verdict).toBe('failing_claim');
+
+    const wrongStackParent = makeNode(
+      makeInput({
+        id: 'worker-wrong-stack-parent',
+        status: 'done',
+        endedAt: BASE_TS + 10_000,
+        touchedFiles: ['macos/Sources/AgentPulseNotch/Views/NotchRootView.swift'],
+        verifyPassCount: 0,
+        verifyFailCount: 1,
+        orchestratorDeliveryReceipt: {
+          ...orchestratorDeliveryReceipt,
+          verifiedStacks: ['ts'],
+        },
+      }),
+    );
+    expect(wrongStackParent.reconciliation.verdict).toBe('failing_claim');
+  });
+
   it('5. keeps unverified_claim when orchestrator verify ran BEFORE child ended or missed child tech stack', () => {
     const beforeEndReceipt: DeliveryReceipt = {
       verdict: 'verified_pass',

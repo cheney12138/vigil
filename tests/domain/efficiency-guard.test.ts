@@ -76,10 +76,14 @@ describe('analyzeRunawayShellCommand', () => {
     expect(f1?.targetEncoded).toBe('grep|grep -rn foo .');
     expectNoBannedJargon(f1?.reason);
 
-    expect(analyzeRunawayShellCommand('grep -R foo src')?.kind).toBe('runaway_grep');
+    expect(analyzeRunawayShellCommand('grep -R foo src')).toBeUndefined();
     expect(analyzeRunawayShellCommand('grep --recursive foo')?.kind).toBe('runaway_grep');
-    expect(analyzeRunawayShellCommand('egrep -rnI "bar" packages/')?.kind).toBe('runaway_grep');
+    expect(analyzeRunawayShellCommand('egrep -rnI "bar" packages/')).toBeUndefined();
     expect(analyzeRunawayShellCommand('env FOO=1 grep -rn foo .')?.kind).toBe('runaway_grep');
+    expect(analyzeRunawayShellCommand('grep -rn foo ~')?.kind).toBe('runaway_grep');
+    expect(analyzeRunawayShellCommand('grep -rn foo /')?.kind).toBe('runaway_grep');
+    expect(analyzeRunawayShellCommand('grep -rn foo $HOME')?.kind).toBe('runaway_grep');
+    expect(analyzeRunawayShellCommand('grep -rn --include=*.ts foo node_modules')?.kind).toBe('runaway_grep');
   });
 
   it('allows safe grep, rg, git grep, single-file grep, and quoted text', () => {
@@ -90,6 +94,8 @@ describe('analyzeRunawayShellCommand', () => {
       'grep -rn foo src/domain/efficiency-guard.ts',
       'grep -rn --exclude-dir=.git --exclude-dir=node_modules foo .',
       'grep -rn --exclude-dir=node_modules foo .',
+      'grep -rl "enum CommonOrderTaskTypeEnum" --include=*.java .',
+      'grep -rn "struct CacheWarmth|enum State" macos/ src/',
       'echo "grep -rn foo ."',
       'printf "%s" "find . -name *.ts"',
     ];
@@ -99,17 +105,26 @@ describe('analyzeRunawayShellCommand', () => {
   });
 
   it('flags unbounded find when hasLargeDirs is not false and allows bounded/excluded find', () => {
-    const finding = analyzeRunawayShellCommand('find . -name "*.ts"');
+    const finding = analyzeRunawayShellCommand('find . -type f');
     expect(finding).toBeDefined();
     expect(finding?.kind).toBe('runaway_find');
     expect(finding?.ruleId).toBe('efficiency_runaway_search');
-    expect(finding?.targetEncoded).toBe('find|find . -name "*.ts"');
+    expect(finding?.targetEncoded).toBe('find|find . -type f');
     expectNoBannedJargon(finding?.reason);
 
     expect(
-      analyzeRunawayShellCommand('find . -name "*.ts"', { hasLargeDirs: false }),
+      analyzeRunawayShellCommand('find . -type f', { hasLargeDirs: false }),
     ).toBeUndefined();
+    expect(analyzeRunawayShellCommand('find . -name "*.ts"')).toBeUndefined();
     expect(analyzeRunawayShellCommand('find . -maxdepth 3 -name "*.ts"')).toBeUndefined();
+    expect(analyzeRunawayShellCommand("find src packages extensions -type f \\( -name '*.ts' \\)")).toBeUndefined();
+    expect(analyzeRunawayShellCommand('find macos/Sources/AgentPulseNotch -type f')).toBeUndefined();
+    expect(analyzeRunawayShellCommand('find Sources Packages/GlanceCore Tools docs/adr -type f')).toBeUndefined();
+    expect(analyzeRunawayShellCommand("find target -name 'EntranceInfoV2.class'")).toBeUndefined();
+    expect(analyzeRunawayShellCommand("find dist -name '*.js'")).toBeUndefined();
+    expect(analyzeRunawayShellCommand('find ~ -name "*.ts"')?.kind).toBe('runaway_find');
+    expect(analyzeRunawayShellCommand('find / -name "foo"')?.kind).toBe('runaway_find');
+    expect(analyzeRunawayShellCommand('find $HOME -type f')?.kind).toBe('runaway_find');
     expect(
       analyzeRunawayShellCommand("find . -path '*/node_modules' -prune -o -name '*.ts' -print"),
     ).toBeUndefined();

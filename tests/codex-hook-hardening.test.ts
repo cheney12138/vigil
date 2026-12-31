@@ -6,8 +6,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  areCodexVigilHooksTrustedSync,
   buildCodexHookCommand,
+  buildCodexHookTrustKey,
+  collectVigilCodexHookTrustEntries,
   combineAdditionalContext,
+  computeCodexHookTrustedHash,
   ensureCodexHooksFeatureEnabled,
   extractSafePrefixTokens,
   findDeclaredCodexMcpServerId,
@@ -17,10 +21,16 @@ import {
   readCodexApprovalsReviewer,
   readCodexApprovalsReviewerFromToml,
   removeCodexConfigTomlFeaturesHooks,
+  removeCodexConfigTomlHookTrust,
   updateCodexConfigTomlFeaturesHooks,
+  updateCodexConfigTomlHookTrust,
 } from '../src/app/codex-hook.js';
+import {
+  SourceRegistry,
+  type WatchableIngestionPort,
+} from '../src/app/daemon/source-registry.js';
 import { enqueueHeadlessSteeringSync } from '../src/adapters/headless-steering/fs-steering-store.js';
-import type { BeaconEvent, InteractionRequest, RuntimeGuardrailHint } from '../src/ports/index.js';
+import type { BeaconEvent, InteractionRequest, LiveFactsBatch, RuntimeGuardrailHint } from '../src/ports/index.js';
 
 const tempDirs: string[] = [];
 
@@ -1130,6 +1140,412 @@ describe('codex hook — PreToolUse 全放行路径 runtimeHint 合并', () => {
       }
       expect(out?.additionalContext).toContain(`约束-${action}`);
       expect(out?.additionalContext).toContain(hintMessage);
+    }
+  });
+});
+
+// ============================================================================
+// 8. Codex 0.180+ Hook Trust Gate（trusted_hash、3s 超时收敛、自动修复、git_push_release）
+// ============================================================================
+
+class NoopMockTailer implements WatchableIngestionPort {
+  async start(_onBatch: (batch: LiveFactsBatch) => void): Promise<void> {}
+  async stop(): Promise<void> {}
+  watchFile(_filePath: string): void {}
+}
+
+describe('codex hook hardening — Codex 0.180+ Hook Trust Gate & git_push_release', () => {
+  it('computeCodexHookTrustedHash 逐位复现真实 Codex 0.180 hooks/list 哈希并正确处理 timeout clamp 与 matcher 规则', () => {
+    // 1) 与本机 catpaw-pilot otel-codex-hook 在 Codex 0.180 app-server hooks/list 返回的真实哈希完全一致
+    expect(
+      computeCodexHookTrustedHash('SessionStart', {
+        matcher: '*',
+        hooks: [
+          {
+            type: 'command',
+            command: '/Users/qianyuchen/.catpaw-pilot/hooks/codex-loongsuite-pilot-hook.sh session-start',
+          },
+        ],
+      }),
+    ).toBe('sha256:f4db1275137550b896e133d16e105b334943f06e162951ae1a8b9f6dc000b8b0');
+
+    expect(
+      computeCodexHookTrustedHash('UserPromptSubmit', {
+        matcher: '*',
+        hooks: [
+          {
+            type: 'command',
+            command: '/Users/qianyuchen/.catpaw-pilot/hooks/codex-loongsuite-pilot-hook.sh user-prompt-submit',
+          },
+        ],
+      }),
+    ).toBe('sha256:a6ef5884d5dd524146d0bf053746082a4921d3c07c5d925830f79c522d29cb1e');
+
+    expect(
+      computeCodexHookTrustedHash('Stop', {
+        matcher: '*',
+        hooks: [
+          {
+            type: 'command',
+            command: '/Users/qianyuchen/.catpaw-pilot/hooks/codex-loongsuite-pilot-hook.sh stop',
+          },
+        ],
+      }),
+    ).toBe('sha256:56eb35780031190d25169746da0b9abb97ddc5ad05a617a6470314425be31d66');
+
+    // 2) UserPromptSubmit / Stop 忽略 matcher 字段
+    const stopWithMatcher = computeCodexHookTrustedHash('Stop', {
+      matcher: 'Bash',
+      hooks: [{ type: 'command', command: 'echo stop', timeout: 5 }],
+    });
+    const stopWithoutMatcher = computeCodexHookTrustedHash('Stop', {
+      hooks: [{ type: 'command', command: 'echo stop', timeout: 5 }],
+    });
+    expect(stopWithMatcher).toBe(stopWithoutMatcher);
+
+    // 3) SessionStart 保留 matcher 字段（与 matcherless 事件区分）
+    const sessionWithMatcher = computeCodexHookTrustedHash('SessionStart', {
+      matcher: '*',
+      hooks: [{ type: 'command', command: 'echo start', timeout: 5 }],
+    });
+    const sessionWithoutMatcher = computeCodexHookTrustedHash('SessionStart', {
+      hooks: [{ type: 'command', command: 'echo start', timeout: 5 }],
+    });
+    expect(sessionWithMatcher).not.toBe(sessionWithoutMatcher);
+
+    // 4) SessionEnd 与 Interrupt 将 timeout 收敛到 3s（5s 与 3s 哈希完全一致，0s 夹紧到 1s）
+    for (const ev of ['SessionEnd', 'Interrupt'] as const) {
+      const hash5 = computeCodexHookTrustedHash(ev, {
+        hooks: [{ type: 'command', command: 'echo end', timeout: 5 }],
+      });
+      const hash3 = computeCodexHookTrustedHash(ev, {
+        hooks: [{ type: 'command', command: 'echo end', timeout: 3 }],
+      });
+      const hash0 = computeCodexHookTrustedHash(ev, {
+        hooks: [{ type: 'command', command: 'echo end', timeout: 0 }],
+      });
+      const hash1 = computeCodexHookTrustedHash(ev, {
+        hooks: [{ type: 'command', command: 'echo end', timeout: 1 }],
+      });
+      expect(hash5).toBe(hash3);
+      expect(hash0).toBe(hash1);
+      expect(hash3).not.toBe(hash1);
+    }
+
+    // 5) PreToolUse 保留 timeout = 86400 且 default additionalContextLimit = 2500 不影响哈希
+    const preDefaultAcl = computeCodexHookTrustedHash('PreToolUse', {
+      hooks: [{ type: 'command', command: '/usr/bin/node /opt/cli.js hook codex', timeout: 86400 }],
+    });
+    const preExplicit2500 = computeCodexHookTrustedHash('PreToolUse', {
+      hooks: [
+        {
+          type: 'command',
+          command: '/usr/bin/node /opt/cli.js hook codex',
+          timeout: 86400,
+          additionalContextLimit: 2500,
+        },
+      ],
+    });
+    const preCustomAcl = computeCodexHookTrustedHash('PreToolUse', {
+      hooks: [
+        {
+          type: 'command',
+          command: '/usr/bin/node /opt/cli.js hook codex',
+          timeout: 86400,
+          additionalContextLimit: 4000,
+        },
+      ],
+    });
+    expect(preDefaultAcl).toBe(preExplicit2500);
+    expect(preCustomAcl).not.toBe(preDefaultAcl);
+  });
+
+  it('installCodexHook 写入全部 12 个事件信任哈希（第三方占 group 0 时正确计为 group 1），收敛 SessionEnd/Interrupt 为 3s，幂等且保留第三方 otel 信任块', async () => {
+    const dir = await makeTempDir('vigil-codex-trust-');
+    const hooksPath = path.join(dir, 'hooks.json');
+    const configTomlPath = path.join(dir, 'config.toml');
+    const cliDistPath = '/opt/vigil/dist/app/cli.js';
+    const customNode = '/opt/homebrew/bin/node';
+
+    const thirdPartyTrustBlock = [
+      '# BEGIN otel-codex-hook trust',
+      `[hooks.state.${JSON.stringify(`${path.resolve(hooksPath)}:session_start:0:0`)}]`,
+      'trusted_hash = "sha256:f4db1275137550b896e133d16e105b334943f06e162951ae1a8b9f6dc000b8b0"',
+      '',
+      `[hooks.state.${JSON.stringify(`${path.resolve(hooksPath)}:user_prompt_submit:0:0`)}]`,
+      'trusted_hash = "sha256:a6ef5884d5dd524146d0bf053746082a4921d3c07c5d925830f79c522d29cb1e"',
+      '',
+      `[hooks.state.${JSON.stringify(`${path.resolve(hooksPath)}:stop:0:0`)}]`,
+      'trusted_hash = "sha256:56eb35780031190d25169746da0b9abb97ddc5ad05a617a6470314425be31d66"',
+      '',
+      '# END otel-codex-hook trust',
+    ].join('\n');
+
+    await writeFile(
+      hooksPath,
+      JSON.stringify(
+        {
+          hooks: {
+            SessionStart: [
+              {
+                matcher: '*',
+                hooks: [
+                  {
+                    type: 'command',
+                    command: '/Users/qianyuchen/.catpaw-pilot/hooks/codex-loongsuite-pilot-hook.sh session-start',
+                  },
+                ],
+              },
+            ],
+            UserPromptSubmit: [
+              {
+                matcher: '*',
+                hooks: [
+                  {
+                    type: 'command',
+                    command: '/Users/qianyuchen/.catpaw-pilot/hooks/codex-loongsuite-pilot-hook.sh user-prompt-submit',
+                  },
+                ],
+              },
+            ],
+            Stop: [
+              {
+                matcher: '*',
+                hooks: [
+                  {
+                    type: 'command',
+                    command: '/Users/qianyuchen/.catpaw-pilot/hooks/codex-loongsuite-pilot-hook.sh stop',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    await writeFile(
+      configTomlPath,
+      ['model = "gpt-5"', '', thirdPartyTrustBlock, ''].join('\n'),
+      'utf8',
+    );
+
+    const installed = await installCodexHook({
+      hooksPath,
+      configTomlPath,
+      cliDistPath,
+      nodeExecutable: customNode,
+    });
+    expect(installed.installed).toBe(true);
+    expect(installed.changed).toBe(true);
+
+    // 验证 SessionEnd 与 Interrupt timeout 已收敛为 3s
+    const parsedHooks = JSON.parse(await readFile(hooksPath, 'utf8')) as {
+      hooks: Record<string, Array<{ hooks: Array<{ command: string; timeout?: number }> }>>;
+    };
+    expect(parsedHooks.hooks.SessionEnd?.[0]?.hooks[0]?.timeout).toBe(3);
+    expect(parsedHooks.hooks.Interrupt?.[0]?.hooks[0]?.timeout).toBe(3);
+    expect(parsedHooks.hooks.PreToolUse?.[0]?.hooks[0]?.timeout).toBe(86400);
+
+    // 验证全部 12 条 Vigil trust entries 均已写入且 groupIndex 正确
+    const trustEntries = collectVigilCodexHookTrustEntries(hooksPath, parsedHooks.hooks);
+    expect(trustEntries).toHaveLength(12);
+    const trustKeys = new Set(trustEntries.map((e) => e.key));
+    expect(trustKeys.has(buildCodexHookTrustKey(hooksPath, 'SessionStart', 1, 0)!)).toBe(true);
+    expect(trustKeys.has(buildCodexHookTrustKey(hooksPath, 'UserPromptSubmit', 1, 0)!)).toBe(true);
+    expect(trustKeys.has(buildCodexHookTrustKey(hooksPath, 'Stop', 1, 0)!)).toBe(true);
+    expect(trustKeys.has(buildCodexHookTrustKey(hooksPath, 'PreToolUse', 0, 0)!)).toBe(true);
+    expect(trustKeys.has(buildCodexHookTrustKey(hooksPath, 'SessionEnd', 0, 0)!)).toBe(true);
+    expect(trustKeys.has(buildCodexHookTrustKey(hooksPath, 'Interrupt', 0, 0)!)).toBe(true);
+
+    const afterInstallToml = await readFile(configTomlPath, 'utf8');
+    expect(afterInstallToml).toContain(thirdPartyTrustBlock);
+    expect(afterInstallToml).toContain('# BEGIN vigil-codex-hook trust');
+    expect(afterInstallToml).toContain('# END vigil-codex-hook trust');
+    for (const entry of trustEntries) {
+      expect(afterInstallToml).toContain(`[hooks.state.${JSON.stringify(entry.key)}]`);
+      expect(afterInstallToml).toContain(`trusted_hash = ${JSON.stringify(entry.hash)}`);
+    }
+    expect(areCodexVigilHooksTrustedSync(hooksPath, configTomlPath)).toBe(true);
+
+    // 幂等重装
+    const reinstalled = await installCodexHook({
+      hooksPath,
+      configTomlPath,
+      cliDistPath,
+      nodeExecutable: customNode,
+    });
+    expect(reinstalled.changed).toBe(false);
+    expect(await readFile(configTomlPath, 'utf8')).toBe(afterInstallToml);
+
+    // 卸载清理 Vigil trust 块，第三方 otel trust 块逐字节保留
+    const uninstalled = await installCodexHook({
+      hooksPath,
+      configTomlPath,
+      cliDistPath,
+      nodeExecutable: customNode,
+      uninstall: true,
+      rollbackFeaturesHooks: false,
+    });
+    expect(uninstalled.installed).toBe(false);
+    expect(uninstalled.changed).toBe(true);
+    const afterUninstallToml = await readFile(configTomlPath, 'utf8');
+    expect(afterUninstallToml).toContain(thirdPartyTrustBlock);
+    expect(afterUninstallToml).not.toContain('# BEGIN vigil-codex-hook trust');
+    expect(afterUninstallToml).not.toContain('# END vigil-codex-hook trust');
+    expect(afterUninstallToml).not.toContain('pre_tool_use:0:0');
+    expect(afterUninstallToml).toContain('hooks = true');
+  });
+
+  it('updateCodexConfigTomlHookTrust 清理块外重复/过期同 key 表且不误删第三方表；areCodexVigilHooksTrustedSync 精准检测缺失/过期哈希', async () => {
+    const dir = await makeTempDir('vigil-codex-trust-stale-');
+    const hooksPath = path.join(dir, 'hooks.json');
+    const configTomlPath = path.join(dir, 'config.toml');
+
+    await installCodexHook({
+      hooksPath,
+      configTomlPath,
+      cliDistPath: '/opt/vigil/dist/app/cli.js',
+      nodeExecutable: '/usr/local/bin/node',
+    });
+    expect(areCodexVigilHooksTrustedSync(hooksPath, configTomlPath)).toBe(true);
+
+    // 1) 篡改某条 trusted_hash -> 返回 false
+    const goodToml = await readFile(configTomlPath, 'utf8');
+    const tamperedToml = goodToml.replace(/trusted_hash = "sha256:[0-9a-f]+"/u, 'trusted_hash = "sha256:0000"');
+    await writeFile(configTomlPath, tamperedToml, 'utf8');
+    expect(areCodexVigilHooksTrustedSync(hooksPath, configTomlPath)).toBe(false);
+
+    // 2) 还原后修改 hooks.json 的命令 -> 返回 false
+    await writeFile(configTomlPath, goodToml, 'utf8');
+    const goodHooks = await readFile(hooksPath, 'utf8');
+    await writeFile(hooksPath, goodHooks.replace('/opt/vigil/dist/app/cli.js', '/opt/other/dist/app/cli.js'), 'utf8');
+    expect(areCodexVigilHooksTrustedSync(hooksPath, configTomlPath)).toBe(false);
+
+    // 3) updateCodexConfigTomlHookTrust 清除块外与目标 key 相同的旧表，保留第三方 key
+    const preKey = buildCodexHookTrustKey(hooksPath, 'PreToolUse', 0, 0)!;
+    const thirdKey = `${path.resolve(hooksPath)}:session_start:0:0`;
+    const withDupAndThird = [
+      `[hooks.state.${JSON.stringify(thirdKey)}]`,
+      'trusted_hash = "sha256:keep-third-party"',
+      '',
+      `[hooks.state.${JSON.stringify(preKey)}]`,
+      'trusted_hash = "sha256:stale-outside"',
+      '',
+      '[mcp_servers.demo]',
+      'command = "npx"',
+      '',
+    ].join('\n');
+    const updated = updateCodexConfigTomlHookTrust(withDupAndThird, hooksPath, [
+      { key: preKey, hash: 'sha256:fresh-vigil' },
+    ]);
+    expect(updated.changed).toBe(true);
+    expect(updated.content).toContain(`[hooks.state.${JSON.stringify(thirdKey)}]\ntrusted_hash = "sha256:keep-third-party"`);
+    expect(updated.content).not.toContain('sha256:stale-outside');
+    expect(updated.content).toContain(`[hooks.state.${JSON.stringify(preKey)}]\ntrusted_hash = "sha256:fresh-vigil"`);
+    expect(updated.content).toContain('[mcp_servers.demo]');
+
+    // removeCodexConfigTomlHookTrust 仅移除 Vigil 托管块
+    const removed = removeCodexConfigTomlHookTrust(updated.content, hooksPath);
+    expect(removed.changed).toBe(true);
+    expect(removed.content).toContain('sha256:keep-third-party');
+    expect(removed.content).not.toContain('sha256:fresh-vigil');
+    expect(removed.content).not.toContain('# BEGIN vigil-codex-hook trust');
+  });
+
+  it('SourceRegistry 在 hooks.json 已存在但 config.toml 缺少 trusted_hash 时自动触发修复', async () => {
+    const home = await makeTempDir('vigil-codex-autorepair-');
+    const codexDir = path.join(home, '.codex');
+    const hooksPath = path.join(codexDir, 'hooks.json');
+    const configTomlPath = path.join(codexDir, 'config.toml');
+    const cliDistPath = '/opt/vigil/dist/app/cli.js';
+    await mkdir(codexDir, { recursive: true });
+
+    await installCodexHook({
+      hooksPath,
+      configTomlPath,
+      cliDistPath,
+      nodeExecutable: '/usr/local/bin/node',
+    });
+    // 模拟升级前状态：hooks.json 有 Vigil 条目，但 config.toml 只有 [features] hooks = true 没有 trusted_hash
+    await writeFile(configTomlPath, '[features]\nhooks = true\n', 'utf8');
+    expect(areCodexVigilHooksTrustedSync(hooksPath, configTomlPath)).toBe(false);
+
+    const registry = new SourceRegistry({
+      tailers: {
+        pi: new NoopMockTailer(),
+        antigravity: new NoopMockTailer(),
+        'claude-code': new NoopMockTailer(),
+        codex: new NoopMockTailer(),
+        workbuddy: new NoopMockTailer(),
+      },
+      homeDir: home,
+      stateDir: path.join(home, '.agentpulse'),
+      codexHooksPath: hooksPath,
+      cliDistPath,
+    });
+
+    const repair = await registry.verifyAndRepairHooks();
+    expect(repair.repairedSources).toContain('codex');
+    expect(areCodexVigilHooksTrustedSync(hooksPath, configTomlPath)).toBe(true);
+  });
+
+  it('handleCodexHook PreToolUse 对 Bash 与 exec_command 的 git push origin test/hook-verify:master 触发 git_push_release 确认并支持拒绝', async () => {
+    const dir = await makeTempDir('vigil-codex-gitpush-');
+    const configTomlPath = path.join(dir, 'missing-config.toml');
+    const guardConfigPath = path.join(dir, 'guard-config.json');
+    await writeFile(
+      guardConfigPath,
+      JSON.stringify({ gitPushAndReleaseGuardEnabled: true }),
+      'utf8',
+    );
+    const cmd = 'git push origin test/hook-verify:master';
+
+    for (const toolName of ['Bash', 'exec_command'] as const) {
+      const requests: InteractionRequest[] = [];
+      const denyRes = await handleCodexHook(
+        {
+          hook_event_name: 'PreToolUse',
+          session_id: `cx-push-${toolName}`,
+          cwd: dir,
+          tool_name: toolName,
+          tool_input: { command: cmd },
+        },
+        {
+          homeDir: dir,
+          configTomlPath,
+          guardConfigPath,
+          policy: {
+            version: 1,
+            commandGuards: [],
+            codeRules: [],
+            deliveryContracts: [],
+          },
+          dangerousCommandGuardEnabled: false,
+          sendBeacon: () => undefined,
+          requestInteraction: async (req) => {
+            requests.push(req);
+            return {
+              requestId: req.requestId,
+              action: 'deny',
+              reason: '测试拒绝推送到 master',
+            };
+          },
+        },
+      );
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.policyRuleSource).toBe('git_push_release');
+      expect(requests[0]?.command).toBe(cmd);
+      expect(denyRes.stdoutJson).toEqual({
+        hookSpecificOutput: {
+          hookEventName: 'PreToolUse',
+          permissionDecision: 'deny',
+          permissionDecisionReason: '测试拒绝推送到 master',
+        },
+      });
     }
   });
 });

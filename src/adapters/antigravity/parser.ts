@@ -661,6 +661,12 @@ function isTruthyFlag(value: unknown): boolean {
   return false;
 }
 
+function isVigilKeepalivePrompt(content: string): boolean {
+  const rawTrimmed = content.trim();
+  if (rawTrimmed.startsWith('[vigil-keepalive:')) return true;
+  return cleanAgyUserContent(content).startsWith('[vigil-keepalive:');
+}
+
 function isKeepaliveSystemMessage(content: string): boolean {
   return /\bReply with OK only\.?\b/iu.test(content);
 }
@@ -675,6 +681,7 @@ export class AntigravityTranscriptParser {
   private readonly normalizeFingerprint: (text: string) => string;
   private readonly resolveModelContextWindow?: (model: string) => number | undefined;
 
+  private static readonly MAX_SEEN_FACT_IDS = 4096;
   private readonly seenFactIds = new Set<string>();
   private readonly modelsExceedingDefaultCap = new Set<string>();
   private readonly queue: PendingToolCall[] = [];
@@ -692,6 +699,8 @@ export class AntigravityTranscriptParser {
   /** Billion-Context 等插件触发的 KV-Cache 保活心跳（Reply with OK only. → OK），绝不唤醒已结束会话或污染进度文案。 */
   private pendingKeepalivePing = false;
   private lastKeepaliveAt = 0;
+  /** Vigil 自身发出的 `[vigil-keepalive:<nonce>]` 探测轮次，配对下一条 assistant 回复以标注 `synthetic: 'cache_keepalive'`。 */
+  private pendingVigilKeepalive = false;
   /** 用户发出 `/compact` 后、对应 `CHECKPOINT` 落盘或被新步骤取代前正处于上下文压缩阶段。 */
   private pendingCompaction = false;
 
@@ -744,7 +753,7 @@ export class AntigravityTranscriptParser {
 
   /** 是否正处于或刚完成一次 KV-Cache 保活心跳（20s 窗口内且无真实用户/工具新动作）。 */
   isKeepaliveRecent(nowMs: number): boolean {
-    if (this.pendingKeepalivePing) return true;
+    if (this.pendingKeepalivePing || this.pendingVigilKeepalive) return true;
     if (this.lastKeepaliveAt <= 0) return false;
     const elapsed = nowMs - this.lastKeepaliveAt;
     return elapsed >= 0 && elapsed < 20_000;
@@ -900,28 +909,61 @@ export class AntigravityTranscriptParser {
       type === 'ERROR_MESSAGE' &&
       (asString(entry['content']) ?? '').trim().length === 0 &&
       (asString(entry['error']) ?? '').trim().length === 0;
+    const rawContentForKeepalive = asString(entry['content']) ?? '';
+    const isVigilKeepalivePromptStep =
+      type === 'USER_INPUT' && isVigilKeepalivePrompt(rawContentForKeepalive);
+    const isVigilKeepaliveReplyStep =
+      type === 'PLANNER_RESPONSE' &&
+      this.pendingVigilKeepalive &&
+      (asArray(entry['tool_calls'])?.length ?? 0) === 0;
     const isKeepalivePingStep =
+      !isVigilKeepalivePromptStep &&
       (type === 'SYSTEM_MESSAGE' || type === 'USER_INPUT') &&
-      isKeepaliveSystemMessage(asString(entry['content']) ?? '');
+      isKeepaliveSystemMessage(rawContentForKeepalive);
     const isKeepaliveAckStep =
+      !isVigilKeepaliveReplyStep &&
       type === 'PLANNER_RESPONSE' &&
       this.pendingKeepalivePing &&
       (asArray(entry['tool_calls'])?.length ?? 0) === 0 &&
-      isKeepaliveAckText(asString(entry['content']) ?? '');
+      isKeepaliveAckText(rawContentForKeepalive);
 
-    if (!isEmptyErrorStep && !isKeepalivePingStep && !isKeepaliveAckStep) {
+    if (
+      !isEmptyErrorStep &&
+      !isKeepalivePingStep &&
+      !isKeepaliveAckStep &&
+      !isVigilKeepalivePromptStep &&
+      !isVigilKeepaliveReplyStep
+    ) {
       this.lastTs = Math.max(this.lastTs, ts);
     }
 
     switch (type) {
       case 'USER_INPUT': {
         const content = asString(entry['content']) ?? '';
+        if (isVigilKeepalivePromptStep) {
+          this.pendingVigilKeepalive = true;
+          this.pendingKeepalivePing = false;
+          this.lastKeepaliveAt = ts;
+          const cleaned = cleanAgyUserContent(content);
+          const fact: UserPromptFact = {
+            kind: 'user_prompt',
+            id: this.uniqueId(`${stepBase}:prompt`),
+            parentId: this.previousFactId,
+            ts,
+            text: cleaned.length > 0 ? cleaned : content.trim(),
+            synthetic: 'cache_keepalive',
+          };
+          this.register(fact);
+          events.push(fact);
+          return { events, warnings };
+        }
         if (isKeepalivePingStep) {
           this.pendingKeepalivePing = true;
           this.lastKeepaliveAt = ts;
           return { events, warnings };
         }
         if (source !== 'USER_EXPLICIT') return { events, warnings };
+        this.pendingVigilKeepalive = false;
         const text = cleanAgyUserContent(content);
         const imageCount = countAgyImageMedia(entry['media']);
         if (isCompactPrompt(text)) {
@@ -1055,11 +1097,35 @@ export class AntigravityTranscriptParser {
           ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
           ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
         };
+        if (isVigilKeepaliveReplyStep) {
+          this.pendingVigilKeepalive = false;
+          this.pendingKeepalivePing = false;
+          this.lastKeepaliveAt = ts;
+          const trimmedReply = content.trim();
+          const note: AssistantNoteFact = {
+            kind: 'assistant_note',
+            id: this.uniqueId(`${stepBase}:note`),
+            parentId: this.previousFactId,
+            ts,
+            text: trimmedReply.length > 0 ? summarize(content, NOTE_TEXT_LIMIT) : '',
+            hasThinking: thinkingLength > 0,
+            synthetic: 'cache_keepalive',
+            stopReason: 'stop',
+            toolCallCount: 0,
+            ...(model === undefined ? {} : { model }),
+            ...tokenUsageFields,
+            ...noteHygieneFields,
+          };
+          this.register(note);
+          events.push(note);
+          return { events, warnings };
+        }
         if (isKeepaliveAckStep) {
           this.pendingKeepalivePing = false;
           this.lastKeepaliveAt = ts;
           return { events, warnings };
         }
+        this.pendingVigilKeepalive = false;
         this.pendingKeepalivePing = false;
         this.lastKeepaliveAt = 0;
         this.pendingCompaction = false;
@@ -1831,6 +1897,7 @@ export class AntigravityTranscriptParser {
     events: FactEvent[],
     imageCount = 0,
   ): void {
+    this.pendingVigilKeepalive = false;
     this.pendingKeepalivePing = false;
     this.lastKeepaliveAt = 0;
     this.pendingCompaction = false;
@@ -1874,23 +1941,38 @@ export class AntigravityTranscriptParser {
 
   private register(fact: FactEvent): void {
     this.previousFactId = fact.id;
-    this.lastTs = Math.max(this.lastTs, fact.ts);
+    const isSyntheticKeepalive =
+      (fact.kind === 'user_prompt' || fact.kind === 'assistant_note') &&
+      fact.synthetic === 'cache_keepalive';
+    if (!isSyntheticKeepalive) {
+      this.lastTs = Math.max(this.lastTs, fact.ts);
+    }
   }
 
   private uniqueId(base: string): string {
     if (!this.seenFactIds.has(base)) {
-      this.seenFactIds.add(base);
+      this.recordSeenFactId(base);
       return base;
     }
     let suffix = 2;
     for (;;) {
       const candidate = `${base}~${suffix}`;
       if (!this.seenFactIds.has(candidate)) {
-        this.seenFactIds.add(candidate);
+        this.recordSeenFactId(candidate);
         return candidate;
       }
       suffix += 1;
     }
+  }
+
+  private recordSeenFactId(id: string): void {
+    if (this.seenFactIds.size >= AntigravityTranscriptParser.MAX_SEEN_FACT_IDS) {
+      const oldest = this.seenFactIds.values().next().value;
+      if (oldest !== undefined) {
+        this.seenFactIds.delete(oldest);
+      }
+    }
+    this.seenFactIds.add(id);
   }
 }
 

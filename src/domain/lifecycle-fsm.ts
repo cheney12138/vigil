@@ -1,3 +1,4 @@
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 import type { FactEvent, LifecycleState } from './types.js';
 
 /**
@@ -49,6 +50,9 @@ export class LifecycleFSM {
   }
 
   apply(event: FactEvent): LifecycleState {
+    if (isSyntheticKeepaliveFact(event)) {
+      return this.state;
+    }
     switch (event.kind) {
       case 'user_prompt': {
         this.state = 'thinking';

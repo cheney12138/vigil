@@ -171,6 +171,9 @@ final class LoginItemStatusModel {
 }
 
 final class SettingsPanelWindow: NSWindow {
+    var onToggleSearch: (() -> Void)?
+    var onEscapeKey: (() -> Bool)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 
@@ -208,7 +211,14 @@ final class SettingsPanelWindow: NSWindow {
             performClose(nil)
             return true
         }
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "k" {
+            onToggleSearch?()
+            return true
+        }
         if flags.isEmpty, event.keyCode == 53 {
+            if onEscapeKey?() == true {
+                return true
+            }
             performClose(nil)
             return true
         }
@@ -235,6 +245,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var appBecomeActiveObserver: NSObjectProtocol?
     private var pendingSystemRefreshTask: Task<Void, Never>?
     private var idleTeardownTask: Task<Void, Never>?
+    private var didReleaseColdPayloads = false
     var onIdleTeardown: (@MainActor () -> Void)?
 
     static func shouldPollAccessibility(for tab: SettingsTab) -> Bool {
@@ -369,6 +380,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             existing.contentViewController = nil
             window = nil
         }
+        didReleaseColdPayloads = true
+        store.releaseColdSettingsPayloads()
     }
 
     func show(
@@ -396,6 +409,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     ) {
         idleTeardownTask?.cancel()
         idleTeardownTask = nil
+        if didReleaseColdPayloads {
+            didReleaseColdPayloads = false
+            if !Self.isRunningTests,
+               store.isConnected,
+               store.totalRejectedCandidateCount > 0,
+               store.rejectedAssetCandidates.isEmpty {
+                store.refreshSnapshot()
+            }
+        }
         Self.activeController = self
         var instantTx = Transaction()
         instantTx.disablesAnimations = true
@@ -586,6 +608,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         hostingController.view.focusRingType = .none
         newWindow.contentViewController = hostingController
         newWindow.title = "Vigil 设置"
+        newWindow.onToggleSearch = { [weak navigation] in
+            navigation?.toggleSearch()
+        }
+        newWindow.onEscapeKey = { [weak navigation] in
+            guard let navigation, navigation.isSearchPresented else { return false }
+            navigation.dismissSearch()
+            return true
+        }
 
         positionSlightlyAboveCenter(newWindow, size: defaultSize)
 

@@ -1,4 +1,9 @@
-import { buildExactCommandFingerprint, isNoiseErrorSignature } from './detectors.js';
+import {
+  buildExactCommandFingerprint,
+  isEphemeralGitBranchCommand,
+  isNoiseErrorSignature,
+  unwrapVigilFeedbackWrapper,
+} from './detectors.js';
 import type {
   DismissedNegativeMemory,
   DistillPolicyConfig,
@@ -42,6 +47,15 @@ const HOLLOW_REASON_SET = new Set([
   '取消',
   '不要',
   '不用了',
+  '测试',
+  '好的',
+  '很不错',
+  'nice很不错',
+  '拆分步骤',
+  'test',
+  'testing',
+  'nice',
+  'ok',
   '波次变更回退',
   '波次回退',
   '回退',
@@ -53,8 +67,9 @@ const HOLLOW_REASON_SET = new Set([
 ]);
 
 function hasMeaningfulReasonText(text: string | undefined): boolean {
-  if (!text) return false;
-  const compact = text.trim().toLowerCase().replace(/[\s，。！？,.!?、；;：:]+/gu, '');
+  const unwrapped = unwrapVigilFeedbackWrapper(text).text;
+  if (!unwrapped) return false;
+  const compact = unwrapped.toLowerCase().replace(/[\s，。！？,.!?、；;：:]+/gu, '');
   return compact.length >= 6 && !HOLLOW_REASON_SET.has(compact);
 }
 
@@ -281,8 +296,17 @@ interface PreIndexedRuleClause {
   readonly hasNormativeBoundary: boolean;
 }
 
-const RULE_DOC_CLAUSE_CACHE_MAX = 64;
+const RULE_DOC_CLAUSE_CACHE_MAX = 8;
 const ruleDocClauseCache = new Map<string, readonly PreIndexedRuleClause[]>();
+
+/** Clears the per-run pre-indexed rule clause cache so multi-MB shingle sets are never pinned between workbench refreshes. */
+export function clearRuleDocClauseCache(): void {
+  ruleDocClauseCache.clear();
+}
+
+export function getRuleDocClauseCacheSizeForTesting(): number {
+  return ruleDocClauseCache.size;
+}
 
 function getPreIndexedRuleClauses(content: string): readonly PreIndexedRuleClause[] {
   const cached = ruleDocClauseCache.get(content);
@@ -515,6 +539,28 @@ export function qualifyAtom(
       '噪音与日常开发循环过滤',
       '属于“改业务代码→重跑测试通过”的正常开发循环，不沉淀为环境避坑指南',
       'normal_source_fix_cycle',
+    );
+  }
+
+  if (flags.has('diff_review_feedback_not_command_guard')) {
+    return rejectWith(
+      'noise_filter',
+      '噪音与日常开发循环过滤',
+      '属于改动审阅浮窗的代码评审退回意见，不编译为永久命令拦截规则',
+      'diff_review_feedback_not_command_guard',
+    );
+  }
+
+  if (
+    atom.detectorId === 'approval_reject_exact' &&
+    (flags.has('ephemeral_git_branch_command') ||
+      (atom.rawCommand !== undefined && isEphemeralGitBranchCommand(atom.rawCommand)))
+  ) {
+    return rejectWith(
+      'noise_filter',
+      '噪音与日常开发循环过滤',
+      `命令「${atom.rawCommand ?? atom.fingerprint}」属于一次性特性或工单分支的常规 Git 操作，不沉淀为永久命令拦截规则`,
+      'ephemeral_git_branch_command',
     );
   }
 

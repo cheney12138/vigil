@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 // ============================================================================
@@ -10,16 +11,47 @@ import SwiftUI
 // MARK: - 共享品牌图标资源与高保真绘制
 
 enum VigilBrandIconAsset {
+    static let maxIconPixelSize: Int = 256
     static let image: NSImage? = loadBrandIcon()
 
-    private static func loadBrandIcon() -> NSImage? {
-        if let url = Bundle.main.url(forResource: "app_icon_ui", withExtension: "png"),
-           let image = NSImage(contentsOf: url) {
-            return image
+    internal static func loadDownsampledImage(
+        from url: URL,
+        maxPixelSize: Int = maxIconPixelSize
+    ) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(
+            url as CFURL,
+            [kCGImageSourceShouldCache: false] as CFDictionary
+        ) else {
+            return nil
         }
-        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
-           let image = NSImage(contentsOf: url) {
-            return image
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: 128, height: 128))
+    }
+
+    private static func loadBrandIcon() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "app_icon_ui", withExtension: "png") {
+            if let downsampled = loadDownsampledImage(from: url) {
+                return downsampled
+            }
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
+        }
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
+            if let downsampled = loadDownsampledImage(from: url) {
+                return downsampled
+            }
+            if let image = NSImage(contentsOf: url) {
+                return image
+            }
         }
         // SwiftPM 测试 / 无 .app bundle 时的源码相对路径兜底
         let fallbackURL = URL(fileURLWithPath: #filePath)
@@ -29,6 +61,9 @@ enum VigilBrandIconAsset {
             .deletingLastPathComponent() // Sources
             .deletingLastPathComponent() // macos
             .appendingPathComponent("Resources/app_icon_ui.png")
+        if let downsampled = loadDownsampledImage(from: fallbackURL) {
+            return downsampled
+        }
         if let image = NSImage(contentsOf: fallbackURL) {
             return image
         }

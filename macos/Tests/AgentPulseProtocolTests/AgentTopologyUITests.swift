@@ -1773,4 +1773,106 @@ final class AgentTopologyUITests: XCTestCase {
         XCTAssertFalse(deep[2].isLastSibling)
         XCTAssertTrue(deep[3].isLastSibling)
     }
+
+    func testResolvedRemediationActionExposesActionableFixForFinishedAlertNodes() throws {
+        // 1. 已结束但「校验仍失败未修复」的子节点绝不能被 !isFinished 误杀，必须露出「复制修复指令」
+        let finishedFailingNode = makeNode(
+            id: "child-fail-1",
+            parentId: "root",
+            depth: 1,
+            label: "NotchRootView Optimizer",
+            status: .done,
+            health: .alert,
+            reconciliation: SubagentReconciliationReport(
+                verdict: .failingClaim,
+                summary: "改 1 文件 · 校验仍失败未修复",
+                claimedCompleted: true,
+                mutatedSourceFiles: 1,
+                verifyPassCount: 0,
+                verifyFailCount: 1
+            ),
+            remediationPrompt: "请排查 NotchRootView.swift 校验失败项并修复。"
+        )
+        let finishedAction = try XCTUnwrap(
+            WaveTopologyDrilldownView.resolvedRemediationAction(
+                for: finishedFailingNode,
+                isMarkedFP: false,
+                waveIsRunning: false
+            )
+        )
+        XCTAssertEqual(finishedAction.label, "复制修复指令")
+        XCTAssertEqual(finishedAction.prompt, "请排查 NotchRootView.swift 校验失败项并修复。")
+
+        // 2. 即使后端未提供 remediationPrompt，严重告警节点仍应生成兜底可复制指令
+        let fallbackAlertNode = makeNode(
+            id: "child-fail-no-prompt",
+            parentId: "root",
+            depth: 1,
+            label: "Fallback Node",
+            status: .done,
+            health: .alert,
+            reconciliation: SubagentReconciliationReport(
+                verdict: .failingClaim,
+                summary: "改 1 文件 · 校验仍失败未修复",
+                claimedCompleted: true,
+                mutatedSourceFiles: 1,
+                verifyPassCount: 0,
+                verifyFailCount: 1
+            ),
+            remediationPrompt: nil
+        )
+        let fallbackAction = try XCTUnwrap(
+            WaveTopologyDrilldownView.resolvedRemediationAction(
+                for: fallbackAlertNode,
+                isMarkedFP: false,
+                waveIsRunning: false
+            )
+        )
+        XCTAssertEqual(fallbackAction.label, "复制修复指令")
+        XCTAssertTrue(fallbackAction.prompt.contains("a.ts"))
+
+        // 3. 标为误报后不再露出处理指令
+        XCTAssertNil(
+            WaveTopologyDrilldownView.resolvedRemediationAction(
+                for: finishedFailingNode,
+                isMarkedFP: true,
+                waveIsRunning: false
+            )
+        )
+
+        // 4. 运行中卡死节点文案保持「复制纠偏」
+        let runningStalledNode = makeNode(
+            id: "child-stalled",
+            parentId: "root",
+            depth: 1,
+            label: "Stalled Worker",
+            status: .stalled,
+            health: .alert,
+            attribution: AgentTopologyNodeAttribution(
+                elapsedMs: 60_000,
+                activeMs: 15_000,
+                blockedMs: 45_000,
+                durationShare: 0.75,
+                isCriticalPath: true,
+                isBottleneck: true
+            ),
+            reconciliation: SubagentReconciliationReport(
+                verdict: .inProgress,
+                summary: "疑似阻塞",
+                claimedCompleted: false,
+                mutatedSourceFiles: 0,
+                verifyPassCount: 0,
+                verifyFailCount: 0
+            ),
+            remediationPrompt: "请引导 Stalled Worker 继续执行。"
+        )
+        let runningAction = try XCTUnwrap(
+            WaveTopologyDrilldownView.resolvedRemediationAction(
+                for: runningStalledNode,
+                isMarkedFP: false,
+                waveIsRunning: true
+            )
+        )
+        XCTAssertEqual(runningAction.label, "复制纠偏")
+    }
 }

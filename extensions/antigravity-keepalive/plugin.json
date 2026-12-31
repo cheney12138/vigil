@@ -1,0 +1,6 @@
+{
+  "name": "vigil-keepalive",
+  "displayName": "Vigil Keepalive Sidecar",
+  "version": "0.1.0",
+  "description": "Minimal zero-pollution Antigravity plugin providing only background agentapi KV-cache keepalive controlled by Vigil. Zero MCP servers, zero hooks, zero rules."
+}

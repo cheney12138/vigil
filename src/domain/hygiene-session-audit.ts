@@ -1,3 +1,4 @@
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 import type {
   AssistantNoteFact,
   FactEvent,
@@ -140,9 +141,10 @@ export function evaluateHygieneCounterfactual(
 
   const hasUserOrWorkAfter = afterFacts.some(
     (fact) =>
-      fact.kind === 'user_prompt' ||
-      fact.kind === 'action_started' ||
-      fact.kind === 'assistant_note',
+      !isSyntheticKeepaliveFact(fact) &&
+      (fact.kind === 'user_prompt' ||
+        fact.kind === 'action_started' ||
+        fact.kind === 'assistant_note'),
   );
 
   if (!hasUserOrWorkAfter && nowMs - trace.timestamp >= ROLLOVER_IDLE_CONFIRM_MS) {
@@ -156,7 +158,7 @@ export function evaluateHygieneCounterfactual(
   const postNotes: Array<{ readonly index: number; readonly fact: AssistantNoteFact }> = [];
   for (let i = 0; i < afterFacts.length; i += 1) {
     const fact = afterFacts[i];
-    if (fact?.kind === 'assistant_note') {
+    if (fact?.kind === 'assistant_note' && !isSyntheticKeepaliveFact(fact)) {
       postNotes.push({ index: i, fact });
     }
   }
@@ -181,7 +183,7 @@ export function evaluateHygieneCounterfactual(
         }
         for (let j = entry.index + 1; j < afterFacts.length; j += 1) {
           const next = afterFacts[j];
-          if (next === undefined) {
+          if (next === undefined || isSyntheticKeepaliveFact(next)) {
             continue;
           }
           if (
@@ -209,7 +211,7 @@ export function evaluateHygieneCounterfactual(
 
       for (let j = entry.index - 1; j >= 0; j -= 1) {
         const prev = afterFacts[j];
-        if (prev === undefined) {
+        if (prev === undefined || isSyntheticKeepaliveFact(prev)) {
           continue;
         }
         if (
@@ -233,6 +235,9 @@ export function evaluateHygieneCounterfactual(
 
     let errorCount = 0;
     for (const fact of afterFacts) {
+      if (isSyntheticKeepaliveFact(fact)) {
+        continue;
+      }
       if (fact.kind === 'action_finished' && fact.isError === true) {
         errorCount += 1;
       } else if (

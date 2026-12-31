@@ -70,14 +70,22 @@ final class SettingsCopyHygieneTests: XCTestCase {
 
     func testTopLevelSettingsTabTitlesAndBrandSloganPreserved() throws {
         XCTAssertEqual(
+            SettingsTab.configTabs,
+            [.islandScreen, .rulesAndAudit, .toolsAndRuntime]
+        )
+        XCTAssertEqual(
+            SettingsTab.observeTabs,
+            [.savingsAndCleanup]
+        )
+        XCTAssertEqual(
             SettingsTab.primaryTabs,
-            [.islandScreen, .rulesAndAudit, .savingsAndCleanup, .toolsAndRuntime]
+            [.islandScreen, .rulesAndAudit, .toolsAndRuntime, .savingsAndCleanup]
         )
         XCTAssertEqual(SettingsTab.islandScreen.title, "灵动岛与提醒")
-        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "安全与防浪费拦截")
-        XCTAssertEqual(SettingsTab.savingsAndCleanup.title, "省时与规则清理")
-        XCTAssertEqual(SettingsTab.toolsAndRuntime.title, "工具与运行")
-        XCTAssertEqual(SettingsTab.about.title, "关于与卸载")
+        XCTAssertEqual(SettingsTab.rulesAndAudit.title, "防误操作与规则")
+        XCTAssertEqual(SettingsTab.toolsAndRuntime.title, "AI 工具与运行策略")
+        XCTAssertEqual(SettingsTab.savingsAndCleanup.title, "审计与成效中心")
+        XCTAssertEqual(SettingsTab.about.title, "系统与关于")
 
         let settingsViewURL = try settingsViewsDirectoryURL()
             .appendingPathComponent("SettingsView.swift")

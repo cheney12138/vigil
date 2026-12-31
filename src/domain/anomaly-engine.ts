@@ -1,4 +1,5 @@
 import { classifyAction, normalizeErrorFingerprint } from './action-classifier.js';
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 import { isVerificationOutputFeature } from './code-change-analyzer.js';
 import type {
   Episode,
@@ -864,7 +865,7 @@ export class AnomalyEngine {
 
     for (let order = 0; order < facts.length; order += 1) {
       const fact = facts[order];
-      if (fact === undefined) {
+      if (fact === undefined || isSyntheticKeepaliveFact(fact)) {
         continue;
       }
       if (fact.kind === 'user_prompt' || fact.kind === 'compaction') {
@@ -1216,6 +1217,9 @@ export class AnomalyEngine {
     };
 
     for (const fact of facts) {
+      if (isSyntheticKeepaliveFact(fact)) {
+        continue;
+      }
       if (fact.kind === 'user_prompt') {
         flushDrift(true);
         continue;
@@ -1283,6 +1287,9 @@ export class AnomalyEngine {
     >();
 
     for (const fact of facts) {
+      if (isSyntheticKeepaliveFact(fact)) {
+        continue;
+      }
       if (fact.kind === 'user_prompt' || fact.kind === 'compaction') {
         for (const [k, entry] of counts) {
           if (entry.count >= watch && entry.episodeId !== undefined) {

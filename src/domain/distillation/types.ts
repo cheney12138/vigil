@@ -134,7 +134,9 @@ export type AtomQualityFlag =
   | 'noise_error_signature'
   | 'normal_source_fix_cycle'
   | 'overly_generic_command'
-  | 'casual_chatter_or_unstructured';
+  | 'casual_chatter_or_unstructured'
+  | 'diff_review_feedback_not_command_guard'
+  | 'ephemeral_git_branch_command';
 
 export interface SignalAtom {
   readonly atomId: string;

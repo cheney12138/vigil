@@ -67,7 +67,7 @@ afterEach(async () => {
 });
 
 describe('M7 hook & daemon calibration regressions', () => {
-  it('propagates errorText in handleAgyPostToolUse to drive shadow_loop_breaker across 3 identical failures', () => {
+  it('propagates errorText in handleAgyPostToolUse to drive shadow_loop_breaker across 4 identical failures', () => {
     const root = makeTempDir();
     const homeDir = join(root, 'home');
     const repoDir = join(root, 'repo');
@@ -75,7 +75,7 @@ describe('M7 hook & daemon calibration regressions', () => {
     const policyDbPath = join(root, 'trace.db');
     let nowMs = 1_736_100_000_000;
 
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       nowMs += 2000;
       const res = handleAgyPostToolUse(
         {
@@ -117,7 +117,7 @@ describe('M7 hook & daemon calibration regressions', () => {
     let nowMs = 1_736_100_100_000;
 
     // Exit code 0 must NEVER be treated as error even if output mentions error-like words
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       nowMs += 2000;
       handleAgyPostToolUse(
         {
@@ -142,7 +142,7 @@ describe('M7 hook & daemon calibration regressions', () => {
     expect(store.listRecent({ sessionId: 'agy-exit-0', ruleId: 'shadow_loop_breaker' })).toHaveLength(0);
 
     // Non-zero exit code line without explicit isError=true MUST trigger error detection & errorText extraction
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       nowMs += 2000;
       handleAgyPostToolUse(
         {
@@ -177,7 +177,7 @@ describe('M7 hook & daemon calibration regressions', () => {
     const policyDbPath = join(root, 'trace.db');
     let nowMs = 1_736_100_200_000;
 
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       nowMs += 2000;
       const res = await handleCopilotHook(
         {

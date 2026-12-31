@@ -862,4 +862,98 @@ final class OpticalEyesTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 12. 紧凑刘海眼眸帧率封顶与非 working 态 0 Hz 去重
+
+    @MainActor
+    func testCompactPillCapsTransientCadenceAndDeduplicatesStaticEmotions() throws {
+        // 1) shader timeSec 仅在 .working 生效；.alert/.waiting 必须归零以实现 GPU 帧去重
+        XCTAssertEqual(
+            OpticalEyesMetalNSView.effectiveShaderTime(
+                timeSec: 12.345,
+                emotion: .alert,
+                engine: .scanline,
+                quantizeDotMatrixTime: false
+            ),
+            0
+        )
+        XCTAssertEqual(
+            OpticalEyesMetalNSView.effectiveShaderTime(
+                timeSec: 12.345,
+                emotion: .waiting,
+                engine: .dotMatrix,
+                quantizeDotMatrixTime: true
+            ),
+            0
+        )
+
+        // 2) dotMatrix .working 稳态按 0.11s 量化，匹配片元着色器 stepTick
+        let q1 = OpticalEyesMetalNSView.effectiveShaderTime(
+            timeSec: 1.12,
+            emotion: .working,
+            engine: .dotMatrix,
+            quantizeDotMatrixTime: true
+        )
+        let q2 = OpticalEyesMetalNSView.effectiveShaderTime(
+            timeSec: 1.19,
+            emotion: .working,
+            engine: .dotMatrix,
+            quantizeDotMatrixTime: true
+        )
+        XCTAssertEqual(q1, q2, accuracy: 0.0001)
+
+        // 3) 紧凑 36×21 刘海眼眸在 .working 瞬态也不得拉升到 120 Hz，且 .alert / .waiting 稳态停表 0 Hz
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 120, height: 80),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let pillEye = OpticalEyesMetalNSView(frame: NSRect(x: 0, y: 0, width: 36, height: 21))
+        window.contentView?.addSubview(pillEye)
+        defer { pillEye.removeFromSuperview() }
+
+        let workingConfig = OpticalEyesRenderConfig(
+            specimen: .claudeCode,
+            emotion: .working,
+            engine: .scanline,
+            width: 36,
+            height: 21,
+            displayScale: 2.0,
+            isVisible: true,
+            drawerVisible: true,
+            reduceMotion: false,
+            gazeEnabled: false,
+            pointerActive: false,
+            blinkPhaseOffset: 10.0
+        )
+        pillEye.apply(config: workingConfig, gazeTracker: nil)
+        let workingInterval = try XCTUnwrap(pillEye.effectiveCadenceInterval(for: workingConfig))
+        XCTAssertGreaterThanOrEqual(workingInterval, 1.0 / 30.0 - 0.0001, "紧凑刘海眼眸不得触发 120 Hz 帧率")
+
+        for staticEmotion in [OpticalEyeEmotion.alert, .waiting] {
+            let staticView = OpticalEyesMetalNSView(frame: NSRect(x: 0, y: 0, width: 36, height: 21))
+            window.contentView?.addSubview(staticView)
+            let cfg = OpticalEyesRenderConfig(
+                specimen: .claudeCode,
+                emotion: staticEmotion,
+                engine: .scanline,
+                width: 36,
+                height: 21,
+                displayScale: 2.0,
+                isVisible: true,
+                drawerVisible: true,
+                reduceMotion: false,
+                gazeEnabled: false,
+                pointerActive: false,
+                blinkPhaseOffset: 10.0
+            )
+            staticView.apply(config: cfg, gazeTracker: nil)
+            XCTAssertFalse(
+                staticView.isDisplayLinkActive,
+                "\(staticEmotion.code) 稳态无 shader time 动画，必须停表 0 Hz"
+            )
+            staticView.removeFromSuperview()
+        }
+    }
 }

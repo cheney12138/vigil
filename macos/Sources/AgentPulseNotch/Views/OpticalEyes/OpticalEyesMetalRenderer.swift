@@ -481,9 +481,9 @@ inline SpecimenPalette getSpecimenColors(int spec, float4 tintA, float4 tintB) {
     };
 }
 
-inline float3 evalSymmetricAurora(float mx, float my) {
+inline float3 evalSymmetricAurora(float mx, float my, float phaseShift) {
     float ang = atan2(my, mx);
-    float u = fract((ang + M_PI_F) / (2.0f * M_PI_F));
+    float u = fract((ang + M_PI_F) / (2.0f * M_PI_F) + phaseShift);
     float3 cB = float3(56.0f, 158.0f, 255.0f) / 255.0f;
     float3 cY = float3(255.0f, 206.0f, 52.0f) / 255.0f;
     float3 cG = float3(46.0f, 224.0f, 128.0f) / 255.0f;
@@ -637,7 +637,7 @@ inline EyeSample sampleWholeFace(
         float sr = length(float2(sx, sy));
         float crestLum = 0.0f;
         if (sr < 0.19f) {
-            float rot = emo == 1 ? sin(timeSec * 1.8f) * 0.065f : 0.0f;
+            float rot = emo == 1 ? timeSec * 0.85f : 0.0f;
             float hubR = mix(0.024f, 0.046f, compact);
             float m = 1.0f - smoothstep01(hubR * 0.72f, hubR * 1.25f, sr);
             float rayHalfW = mix(0.0125f, 0.025f, compact);
@@ -717,7 +717,7 @@ inline EyeSample sampleWholeFace(
             ? clamp01(0.5f + (cy * 0.72f + cx * 0.18f))
             : clamp01(0.5f - (cy * 0.72f + cx * 0.18f));
         float workPulse = emo == 1
-            ? 0.055f * sin(timeSec * 2.8f - ribbonProgress * 3.14f)
+            ? 0.095f * sin(timeSec * 3.1f - ribbonProgress * 3.14f)
             : 0.0f;
         float underShadow = smoothstep01(0.12f, 0.90f, ribbonProgress);
 
@@ -795,21 +795,31 @@ inline EyeSample sampleWholeFace(
         float rimMask = smoothstep01(-rimThick - 0.04f, -rimThick + 0.03f, dVisible) * insideLens;
         float innerMask = (1.0f - smoothstep01(-rimThick - 0.02f, -rimThick + 0.05f, dVisible)) * insideLens;
 
-        float px = ex - (gx * 0.24f + pupilShiftX * 0.72f);
-        float py = ey - gy * 0.18f;
-        float dStar = safePow(abs(px) / 0.42f, 0.70f) + safePow(abs(py) / 0.42f, 0.70f);
+        float px = ex - (gx * 0.30f + pupilShiftX * 0.72f);
+        float py = ey - gy * 0.22f;
+        float starRot = emo == 1 ? sin(timeSec * 2.2f + side * 0.35f) * 0.16f : 0.0f;
+        float sCos = cos(starRot);
+        float sSin = sin(starRot);
+        float spx = px * sCos - py * sSin;
+        float spy = px * sSin + py * sCos;
+        float starBreath = emo == 1 ? (1.0f + 0.11f * sin(timeSec * 3.4f)) : 1.0f;
+        float starR = 0.42f * starBreath;
+        float dStar = safePow(abs(spx) / starR, 0.70f) + safePow(abs(spy) / starR, 0.70f);
         float starCore = (1.0f - smoothstep01(0.72f, 1.02f, dStar)) * innerMask * pupilScale;
 
-        float diagP = (ex * 0.74f + ey * 0.67f) - gx * 0.18f;
-        float band = (1.0f - smoothstep01(0.08f, 0.28f, abs(diagP + 0.36f))) * 0.22f;
+        float sweepShift = emo == 1 ? sin(timeSec * 1.45f) * 0.48f : 0.0f;
+        float diagP = (ex * 0.74f + ey * 0.67f) - gx * 0.18f - sweepShift;
+        float band = (1.0f - smoothstep01(0.08f, 0.28f, abs(diagP + 0.36f))) * (emo == 1 ? 0.28f : 0.22f);
         float tintFloor = 0.09f + 0.09f * clamp01((-ey + 0.55f) * 0.75f);
         float slashLum = (tintFloor + band) * innerMask;
 
         float3 pureWhite = float3(252.0f, 253.0f, 255.0f) / 255.0f;
         float sleepGain = mix(1.0f, 0.42f, sleepMix);
-        float3 rimSpectrum = evalSymmetricAurora(ox, ey);
+        float auroraPhase = emo == 1 ? (timeSec * 0.24f) : 0.0f;
+        float3 rimSpectrum = evalSymmetricAurora(ox, ey, auroraPhase);
 
-        float rimLum = clamp01(rimMask * (0.94f + 0.06f * clamp01(-ey)) * sleepGain * dim);
+        float rimBreath = emo == 1 ? (0.94f + 0.06f * sin(timeSec * 2.6f - ox * 1.2f)) : 1.0f;
+        float rimLum = clamp01(rimMask * (0.94f + 0.06f * clamp01(-ey)) * rimBreath * sleepGain * dim);
         float starLum = clamp01(starCore * 0.99f * dim);
         float glassLum = clamp01(slashLum * sleepGain * dim);
 
@@ -869,8 +879,9 @@ inline EyeSample sampleWholeFace(
         float3 baseCol = side < 0.0f ? coral : ocean;
         float3 eyeRgb = mix(baseCol, white, max(0.0f, (1.0f - dEye) * 0.26f));
 
+        float goldPulse = emo == 1 ? (0.86f + 0.14f * sin(timeSec * 3.2f)) : 1.0f;
         float goldSd = sdRoundRect(nx, ny + 0.32f, 0.068f, 0.068f, 0.022f);
-        float goldLum = (1.0f - smoothstep01(-0.018f, 0.018f, goldSd)) * mix(0.95f, 0.30f, sleepMix);
+        float goldLum = (1.0f - smoothstep01(-0.018f, 0.018f, goldSd)) * mix(0.95f, 0.30f, sleepMix) * goldPulse;
 
         if (goldLum >= eyeLum && goldLum > 0.02f) {
             return { clamp01(goldLum), mix(gold, white, 0.22f), 0.0f, float3(0.0f) };
@@ -1417,10 +1428,22 @@ final class OpticalEyesAnimatorBox {
             desiredGaze = override
         } else if emotion == .working {
             if now >= nextMicroSaccadeTime {
-                let jitterX = Double.random(in: -0.18...0.18)
-                let jitterY = Double.random(in: -0.10...0.10)
-                microSaccadeTarget = CGPoint(x: jitterX, y: jitterY)
-                nextMicroSaccadeTime = now + Double.random(in: 2.8...4.2)
+                // 不规则「读代码 / 思考」眼神扫视：幅度需在 36×21pt 折叠眼眸下肉眼清晰可见，
+                // 避免连续停在原地或机械左右摆动
+                let prevX = Double(microSaccadeTarget.x)
+                var nextX = Double.random(in: -0.66...0.66)
+                if abs(nextX - prevX) < 0.34 {
+                    nextX = prevX >= 0
+                        ? Double.random(in: -0.66 ... -0.22)
+                        : Double.random(in: 0.22...0.66)
+                }
+                let nextY = Double.random(in: -0.28...0.24)
+                microSaccadeTarget = CGPoint(x: nextX, y: nextY)
+                // 大多数为 0.65~1.55s 灵动扫视，小概率停顿 1.8~2.4s 模拟短暂凝神思考
+                let holdPause = Double.random(in: 0...1) < 0.22
+                nextMicroSaccadeTime = now + (holdPause
+                    ? Double.random(in: 1.8...2.4)
+                    : Double.random(in: 0.65...1.55))
             }
             desiredGaze = microSaccadeTarget
         } else if emotion == .waiting {
@@ -1429,7 +1452,8 @@ final class OpticalEyesAnimatorBox {
             desiredGaze = .zero
         }
 
-        let gazeFactor = CGFloat(1.0 - exp(-10.0 * dt))
+        let gazeSpeed = emotion == .working ? 13.5 : 10.0
+        let gazeFactor = CGFloat(1.0 - exp(-gazeSpeed * dt))
         currentGaze = CGPoint(
             x: currentGaze.x + (desiredGaze.x - currentGaze.x) * gazeFactor,
             y: currentGaze.y + (desiredGaze.y - currentGaze.y) * gazeFactor
@@ -1569,6 +1593,7 @@ final class OpticalEyesMetalNSView: NSView {
         metalLayer.backgroundColor = CGColor.clear
         metalLayer.presentsWithTransaction = false
         metalLayer.displaySyncEnabled = false
+        metalLayer.maximumDrawableCount = 2
         return metalLayer
     }
 
@@ -1740,6 +1765,31 @@ final class OpticalEyesMetalNSView: NSView {
         }
     }
 
+    static func isCompactPill(width: CGFloat, height: CGFloat) -> Bool {
+        width <= 48 && height <= 28
+    }
+
+    static func effectiveShaderTime(
+        timeSec: TimeInterval,
+        emotion: OpticalEyeEmotion,
+        engine: OpticalEyeRenderEngine,
+        quantizeDotMatrixTime: Bool
+    ) -> Float {
+        guard emotion == .working else {
+            return 0
+        }
+        var wrapped = timeSec.truncatingRemainder(dividingBy: 3600.0)
+        if quantizeDotMatrixTime && engine == .dotMatrix {
+            // 与 Metal 片元着色器 `floor(timeSec / 0.11f)` 完全对齐，消除空帧 GPU 提交。
+            wrapped = floor(wrapped / 0.11) * 0.11
+        }
+        return Float(wrapped)
+    }
+
+    func effectiveCadenceInterval(for config: OpticalEyesRenderConfig) -> TimeInterval? {
+        desiredCadenceInterval(for: config)
+    }
+
     private func desiredCadenceInterval(for config: OpticalEyesRenderConfig) -> TimeInterval? {
         guard config.isVisible, config.drawerVisible, !config.reduceMotion else {
             return nil
@@ -1751,16 +1801,30 @@ final class OpticalEyesMetalNSView: NSView {
             targetGazeOverride: targetGaze,
             pointerActive: config.pointerActive
         ) ?? false
-        let isTransient = needsTransition || isBlinkActive || config.pointerActive || gazeSettling
+        let isCompactPill = Self.isCompactPill(width: config.width, height: config.height)
+        // 36×21 紧凑刘海眼眸无鼠标追踪需求：微扫视/眨眼最高控制在 30 Hz，避免 120 Hz 空转与 drawable 等待抖动。
+        let highRateGaze = gazeSettling && (!isCompactPill || config.pointerActive)
+        let isTransient = needsTransition || isBlinkActive || config.pointerActive || highRateGaze
 
-        return OpticalEyesCadencePolicy.frameInterval(
+        // 着色器仅在 .working (emo == 1) 消费 timeSec；.alert / .waiting 稳态无逐帧像素变化，直接停表至 0 Hz。
+        if !isTransient && (config.emotion == .alert || config.emotion == .waiting) {
+            return nil
+        }
+
+        guard let interval = OpticalEyesCadencePolicy.frameInterval(
             emotion: config.emotion,
             engine: config.engine,
             isVisible: config.isVisible,
             drawerVisible: config.drawerVisible,
             reduceMotion: config.reduceMotion,
             isTransientActive: isTransient
-        )
+        ) else {
+            return nil
+        }
+        if isCompactPill && !config.pointerActive {
+            return max(interval, 1.0 / 30.0)
+        }
+        return interval
     }
 
     private func updateDisplayLinkState() {
@@ -1849,13 +1913,22 @@ final class OpticalEyesMetalNSView: NSView {
             blinkValue: blinkValue,
             reduceMotion: config.reduceMotion
         )
+        let isTransientMotion = isBlinkActive
+            || config.pointerActive
+            || animator.needsTransition(to: config.emotion)
+            || animator.needsGazeSettle(
+                for: config.emotion,
+                targetGazeOverride: config.gazeEnabled ? gazeTracker?.targetGaze : nil,
+                pointerActive: config.pointerActive
+            )
         latestUniforms = makeUniforms(
             config: config,
             pose: frame.pose,
             tint: frame.tint,
             gaze: frame.gaze,
             blink: blinkValue,
-            timeSec: frame.timeSec
+            timeSec: frame.timeSec,
+            quantizeDotMatrixTime: !isTransientMotion
         )
         renderFrameIfNeeded(force: false)
 
@@ -1951,9 +2024,15 @@ final class OpticalEyesMetalNSView: NSView {
         tint: OpticalEyeTintPose,
         gaze: CGPoint,
         blink: Float,
-        timeSec: TimeInterval
+        timeSec: TimeInterval,
+        quantizeDotMatrixTime: Bool = false
     ) -> OpticalEyesUniforms {
-        let wrappedTime = timeSec.truncatingRemainder(dividingBy: 3600.0)
+        let shaderTime = Self.effectiveShaderTime(
+            timeSec: timeSec,
+            emotion: config.emotion,
+            engine: config.engine,
+            quantizeDotMatrixTime: quantizeDotMatrixTime
+        )
         return OpticalEyesUniforms.make(
             widthPt: Float(config.width),
             heightPt: Float(config.height),
@@ -1961,7 +2040,7 @@ final class OpticalEyesMetalNSView: NSView {
             emotion: config.emotion,
             engine: config.engine,
             dpr: Float(max(config.displayScale, 1)),
-            timeSec: Float(wrappedTime),
+            timeSec: shaderTime,
             blink: blink,
             pose: pose,
             gazeX: Float(gaze.x),

@@ -50,7 +50,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
     private static let deferredKeyWindowReleaseDelay: TimeInterval = 0.26
     private static let repositionAnimationDuration: TimeInterval = 0.18
     private static let fullscreenProbeMinInterval: CFAbsoluteTime = 2.0
-    private static let pointerCheckThrottleInterval: CFAbsoluteTime = 0.016
+    private nonisolated static let pointerCheckThrottleInterval: CFAbsoluteTime = 0.016
     private static let magneticCaptureHapticCooldown: CFAbsoluteTime = 0.12
     private static let magneticLatchHapticMinGap: CFAbsoluteTime = 0.09
 
@@ -111,7 +111,7 @@ final class FloatingWindowPanelController: DesktopOverlayController {
     private var savedPrePushTopY: CGFloat?
     private var autoExpandedForApprovalFromShade = false
     private var isPointerInsidePanel = false
-    private var lastPointerMoveEvaluationAt: CFAbsoluteTime = 0
+    private let lastPointerMoveEvaluationAt = OSAllocatedUnfairLock<CFAbsoluteTime>(initialState: 0)
 
     private var screenParametersObserver: NSObjectProtocol?
     private var windowKeyBecomeObserver: NSObjectProtocol?
@@ -3007,25 +3007,37 @@ final class FloatingWindowPanelController: DesktopOverlayController {
 
     private func installPointerMoveMonitors() {
         guard globalMouseMoveMonitor == nil else { return }
+        let lastEvaluatedAt = lastPointerMoveEvaluationAt
+        let isDraggingAtomic = isUserDraggingAtomic
         globalMouseMoveMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged]
         ) { [weak self] _ in
-            guard let self, !self.isUserDraggingAtomic.withLock({ $0 }) else { return }
+            guard !isDraggingAtomic.withLock({ $0 }) else { return }
             let now = CFAbsoluteTimeGetCurrent()
+            let shouldRun = lastEvaluatedAt.withLock { last -> Bool in
+                guard now - last >= Self.pointerCheckThrottleInterval else { return false }
+                last = now
+                return true
+            }
+            guard shouldRun else { return }
             Task { @MainActor [weak self] in
-                guard let self, !self.isUserDragging, now - self.lastPointerMoveEvaluationAt >= Self.pointerCheckThrottleInterval else { return }
-                self.lastPointerMoveEvaluationAt = now
+                guard let self, !self.isUserDragging else { return }
                 self.updatePointerInsideState(at: NSEvent.mouseLocation)
             }
         }
         localMouseMoveMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.mouseMoved, .leftMouseDragged]
         ) { [weak self] event in
-            guard let self, !self.isUserDraggingAtomic.withLock({ $0 }) else { return event }
+            guard !isDraggingAtomic.withLock({ $0 }) else { return event }
             let now = CFAbsoluteTimeGetCurrent()
+            let shouldRun = lastEvaluatedAt.withLock { last -> Bool in
+                guard now - last >= Self.pointerCheckThrottleInterval else { return false }
+                last = now
+                return true
+            }
+            guard shouldRun else { return event }
             MainActor.assumeIsolated {
-                guard !self.isUserDragging, now - self.lastPointerMoveEvaluationAt >= Self.pointerCheckThrottleInterval else { return }
-                self.lastPointerMoveEvaluationAt = now
+                guard let self, !self.isUserDragging else { return }
                 self.updatePointerInsideState(at: NSEvent.mouseLocation)
             }
             return event

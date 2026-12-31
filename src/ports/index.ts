@@ -434,3 +434,4 @@ export interface LocalHookRegistryPort {
 export * from './live.js';
 export * from './managed-artifacts.js';
 export * from './context-policy.js';
+export * from './cache-keepalive.js';

@@ -108,6 +108,53 @@ export function defaultGuardConfigPath(homeDir) {
   return join(homeDir ?? homedir(), '.agentpulse', 'guard-config.json');
 }
 
+export function defaultKeepalivePolicyPath(homeDir) {
+  return join(homeDir ?? homedir(), '.agentpulse', 'keepalive-policy.json');
+}
+
+/**
+ * 读取 Vigil 跨 Agent 保活策略（<1ms 同步只读）：
+ * - 策略文件缺失（ENOENT）时默认 `{ enabled: true }`，仍受 Pi `action === 'warm'` 与各项护栏约束；
+ * - 策略文件存在且显式设置 `enabled: false` 时严格尊重；
+ * - 策略文件损坏/异常时安全回退 `{ enabled: false }`。
+ */
+export function readVigilKeepalivePolicySync(homeDir) {
+  const explicitHomeDir =
+    typeof homeDir === 'string' && homeDir.trim().length > 0 ? homeDir.trim() : undefined;
+  const policyPath = defaultKeepalivePolicyPath(explicitHomeDir);
+  try {
+    const stat = statSync(policyPath);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > 64 * 1024) {
+      return { enabled: false };
+    }
+    const raw = readFileSync(policyPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { enabled: false };
+    }
+    const hp =
+      parsed.hostPresence &&
+      typeof parsed.hostPresence === 'object' &&
+      !Array.isArray(parsed.hostPresence)
+        ? parsed.hostPresence
+        : undefined;
+    const pausedSessionIds = Array.isArray(parsed.pausedSessionIds)
+      ? parsed.pausedSessionIds.filter((id) => typeof id === 'string')
+      : [];
+    return {
+      ...parsed,
+      enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : true,
+      ...(hp ? { hostPresence: hp } : {}),
+      pausedSessionIds,
+    };
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === 'ENOENT') {
+      return { enabled: true };
+    }
+    return { enabled: false };
+  }
+}
+
 function parseGuardEnvToggle(raw) {
   if (typeof raw !== 'string') return undefined;
   const normalized = raw.trim().toLowerCase();
@@ -15409,6 +15456,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   const piStopAutoBlockCountBySession = new Map();
   const piStopBlockedFingerprintsBySession = new Map();
   const piStopGateFollowUpSessions = new Set();
+  const piCacheWarmCountBySession = new Map();
   const MAX_PI_STOP_BLOCKS_PER_WAVE = 2;
 
   const normalizePiChecklistTitle = (raw) =>
@@ -15590,9 +15638,90 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
   }
 
   safeOn(pi, 'session_start', (event, ctx) => {
+    piCacheWarmCountBySession.delete(sessionIdOf(ctx));
     emitBeacon('session_start', ctx, {
       stopReason: clip(event?.reason),
     });
+  });
+
+  safeOn(pi, 'agent_start', (_event, ctx) => {
+    piCacheWarmCountBySession.delete(sessionIdOf(ctx));
+  });
+
+  safeOn(pi, 'input', (_event, ctx) => {
+    piCacheWarmCountBySession.delete(sessionIdOf(ctx));
+  });
+
+  safeOn(pi, 'cache_warming_decision', (event, ctx) => {
+    // 绝不覆写 Pi 自身因 replayability / 经济性 / deadline 等给出的 stop 决策。
+    if (event?.action !== 'warm') {
+      return { action: 'stop' };
+    }
+    const keepaliveHomeDir =
+      nonEmptyTrimmed(pluginOptions?.homeDir) ?? nonEmptyTrimmed(guardOptions?.homeDir);
+    const policy = readVigilKeepalivePolicySync(keepaliveHomeDir);
+    if (!policy.enabled) {
+      return { action: 'stop' };
+    }
+    const hp =
+      policy.hostPresence && typeof policy.hostPresence === 'object' ? policy.hostPresence : {};
+    if (
+      hp.isSleeping === true ||
+      hp.isScreenLocked === true ||
+      hp.isLowPowerMode === true ||
+      (policy.pauseOnBattery === true && hp.isOnBattery === true)
+    ) {
+      return { action: 'stop' };
+    }
+    const sid = sessionIdOf(ctx);
+    const cwd = cwdOf(ctx);
+    const isHeadless = isHeadlessOrchestratedCwd(cwd, pluginOptions?.env ?? process.env);
+    let hasParentSession = false;
+    try {
+      const sm = ctx?.sessionManager;
+      const header = typeof sm?.getHeader === 'function' ? sm.getHeader() : undefined;
+      hasParentSession =
+        typeof header?.parentSession === 'string' && header.parentSession.trim().length > 0;
+    } catch {
+      hasParentSession = false;
+    }
+    const isSubagent =
+      parentSessionIdOf() !== undefined ||
+      Boolean(getSessionSubagentType(sid)) ||
+      hasParentSession;
+    const isPaused =
+      Array.isArray(policy.pausedSessionIds) && policy.pausedSessionIds.includes(sid);
+    if (isHeadless || isSubagent || isPaused) {
+      return { action: 'stop' };
+    }
+    const rawMaxPings = Number(policy.maxPingsPerIdleWindow ?? 3);
+    const maxPings = Number.isFinite(rawMaxPings)
+      ? Math.min(6, Math.max(1, Math.floor(rawMaxPings)))
+      : 3;
+    const currentCount = piCacheWarmCountBySession.get(sid) ?? 0;
+    if (currentCount >= maxPings) {
+      return { action: 'stop' };
+    }
+    const warmCost = Number(event?.warmCost);
+    const missCost = Number(event?.missCost);
+    if (Number.isFinite(warmCost) && Number.isFinite(missCost) && missCost > 0) {
+      const rawRatio = Number(policy.maxProfitableReadRatio ?? 0.12);
+      const maxRatio = Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : 0.12;
+      const effectiveRatio = warmCost / missCost;
+      if (effectiveRatio > maxRatio * 1.25 && policy.allowLatencyPriorityModels !== true) {
+        return { action: 'stop' };
+      }
+    }
+    if (!piCacheWarmCountBySession.has(sid) && piCacheWarmCountBySession.size >= MAX_SESSION_CACHE_ENTRIES) {
+      const oldest = piCacheWarmCountBySession.keys().next().value;
+      if (oldest !== undefined) piCacheWarmCountBySession.delete(oldest);
+    }
+    piCacheWarmCountBySession.set(sid, currentCount + 1);
+    emitBeacon('agent_settled', ctx, {
+      synthetic: 'cache_keepalive',
+      stopReason: 'cache_keepalive',
+    });
+    return { action: 'warm' };
   });
 
   safeOn(pi, 'before_agent_start', (event, ctx) => {
@@ -16706,6 +16835,7 @@ export default function agentPulseBeacon(pi, pluginOptions = {}) {
     piStopAutoBlockCountBySession.delete(sid);
     piStopBlockedFingerprintsBySession.delete(sid);
     piStopGateFollowUpSessions.delete(sid);
+    piCacheWarmCountBySession.delete(sid);
     const sidPrefix = `${sid}:`;
     for (const key of piToolUpdateHeartbeatAt.keys()) {
       if (key.startsWith(sidPrefix)) {

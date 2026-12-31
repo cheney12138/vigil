@@ -168,15 +168,10 @@ describe('Rule 1: shadow_loop_breaker', () => {
       sessionId: 's1',
       agent: 'codex',
     });
-    expect(r3.shadowTrace).toBeDefined();
-    expect(r3.shadowTrace?.ruleId).toBe('shadow_loop_breaker');
-    expect(r3.shadowTrace?.category).toBe('immune_shadow');
-    expect(r3.shadowTrace?.mode).toBe('shadow');
-    expect(r3.shadowTrace?.evidence.citedFactIds).toEqual(['f1', 'f2', 'f3']);
-    expect(r3.nextState.shadowEmittedForStreak).toBe(true);
+    expect(r3.shadowTrace).toBeUndefined();
+    expect(r3.nextState.consecutiveFailures).toBe(3);
     state = r3.nextState;
 
-    // 4th failure in same streak must NOT spam duplicate shadow trace
     const r4 = recordShadowLoopOutcome({
       state,
       kind: 'shell_error',
@@ -187,13 +182,32 @@ describe('Rule 1: shadow_loop_breaker', () => {
       sessionId: 's1',
       agent: 'codex',
     });
-    expect(r4.shadowTrace).toBeUndefined();
-    expect(r4.nextState.consecutiveFailures).toBe(4);
+    expect(r4.shadowTrace).toBeDefined();
+    expect(r4.shadowTrace?.ruleId).toBe('shadow_loop_breaker');
+    expect(r4.shadowTrace?.category).toBe('immune_shadow');
+    expect(r4.shadowTrace?.mode).toBe('shadow');
+    expect(r4.shadowTrace?.evidence.citedFactIds).toEqual(['f1', 'f2', 'f3', 'f4']);
+    expect(r4.nextState.shadowEmittedForStreak).toBe(true);
+    state = r4.nextState;
+
+    // 5th failure in same streak must NOT spam duplicate shadow trace
+    const r5 = recordShadowLoopOutcome({
+      state,
+      kind: 'shell_error',
+      command: 'npm run typecheck',
+      errorText: '/Users/dev/repo/src/a.ts:21:1 - error TS2322: Type string is not assignable',
+      factId: 'f5',
+      nowMs: BASE_TS + 80_000,
+      sessionId: 's1',
+      agent: 'codex',
+    });
+    expect(r5.shadowTrace).toBeUndefined();
+    expect(r5.nextState.consecutiveFailures).toBe(5);
   });
 
   it('triggers once in PreToolUse via evaluateShadowLoopBeforeRun without duplicating on outcome', () => {
     let state: ShadowLoopLedgerState | undefined;
-    for (let i = 0; i < 2; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
       state = recordShadowLoopOutcome({
         state,
         kind: 'shell_error',
@@ -209,7 +223,7 @@ describe('Rule 1: shadow_loop_breaker', () => {
     const pre = evaluateShadowLoopBeforeRun({
       state,
       command: 'vitest run',
-      nowMs: BASE_TS + 10_000,
+      nowMs: BASE_TS + 15_000,
       sessionId: 's1',
       agent: 'claude',
     });
@@ -217,28 +231,28 @@ describe('Rule 1: shadow_loop_breaker', () => {
     expect(pre.shadowTrace?.ruleId).toBe('shadow_loop_breaker');
     expect(pre.nextState.shadowEmittedForStreak).toBe(true);
 
-    // Repeating pre-run or recording the 3rd failure must not emit again
+    // Repeating pre-run or recording the 4th failure must not emit again
     const preAgain = evaluateShadowLoopBeforeRun({
       state: pre.nextState,
       command: 'vitest run',
-      nowMs: BASE_TS + 11_000,
+      nowMs: BASE_TS + 16_000,
       sessionId: 's1',
       agent: 'claude',
     });
     expect(preAgain.triggered).toBe(false);
     expect(preAgain.shadowTrace).toBeUndefined();
 
-    const post3 = recordShadowLoopOutcome({
+    const post4 = recordShadowLoopOutcome({
       state: pre.nextState,
       kind: 'shell_error',
       command: 'vitest run',
       errorText: 'AssertionError: expected 1 to be 2',
-      factId: 'f-3',
-      nowMs: BASE_TS + 12_000,
+      factId: 'f-4',
+      nowMs: BASE_TS + 17_000,
       sessionId: 's1',
       agent: 'claude',
     });
-    expect(post3.shadowTrace).toBeUndefined();
+    expect(post4.shadowTrace).toBeUndefined();
   });
 
   it('resets streak when error fingerprint changes, on shell_success, or ignores benign grep exit 1', () => {
@@ -304,34 +318,26 @@ describe('Rule 1: shadow_loop_breaker', () => {
     expect(afterSuccess.nextState.unchangedConsecutiveFailures).toBe(0);
   });
 
-  it('supports two-tier shadow_loop_breaker: Tier 1 (unchanged code >=2 with escape hatch) and Tier 2 (same fingerprint >=3 across edits)', () => {
-    // 1) Tier 1: 2 failures without code edits (even without errorText) -> triggers on Pre #3, resets unchanged counter on soft_block escape hatch
+  it('supports two-tier shadow_loop_breaker: Tier 1 (unchanged code >=3 with escape hatch) and Tier 2 (same fingerprint >=4 across edits)', () => {
+    // 1) Tier 1: 3 failures without code edits (even without errorText) -> triggers on Pre #4, resets unchanged counter on soft_block escape hatch
     let state: ShadowLoopLedgerState | undefined;
-    state = recordShadowLoopOutcome({
-      state,
-      kind: 'shell_error',
-      command: 'npm test',
-      nowMs: BASE_TS,
-      sessionId: 's-tier1',
-      agent: 'claude',
-    }).nextState;
-    expect(state.unchangedConsecutiveFailures).toBe(1);
-    expect(state.consecutiveFailures).toBe(0);
-
-    state = recordShadowLoopOutcome({
-      state,
-      kind: 'shell_error',
-      command: 'npm test',
-      nowMs: BASE_TS + 5_000,
-      sessionId: 's-tier1',
-      agent: 'claude',
-    }).nextState;
-    expect(state.unchangedConsecutiveFailures).toBe(2);
+    for (let i = 0; i < 3; i += 1) {
+      state = recordShadowLoopOutcome({
+        state,
+        kind: 'shell_error',
+        command: 'npm test',
+        nowMs: BASE_TS + i * 5_000,
+        sessionId: 's-tier1',
+        agent: 'claude',
+      }).nextState;
+      expect(state.unchangedConsecutiveFailures).toBe(i + 1);
+      expect(state.consecutiveFailures).toBe(0);
+    }
 
     const tier1Pre = evaluateShadowLoopBeforeRun({
       state,
       command: 'npm test',
-      nowMs: BASE_TS + 10_000,
+      nowMs: BASE_TS + 15_000,
       mode: 'soft_block',
       sessionId: 's-tier1',
       agent: 'claude',
@@ -343,11 +349,11 @@ describe('Rule 1: shadow_loop_breaker', () => {
     expect(tier1Pre.shadowTrace?.evidence.metrics?.loopTier).toBe('unchanged_code');
     expect(tier1Pre.nextState.unchangedConsecutiveFailures).toBe(0);
 
-    // Escape hatch: immediate 4th run is allowed
+    // Escape hatch: immediate 5th run is allowed
     const tier1Escape = evaluateShadowLoopBeforeRun({
       state: tier1Pre.nextState,
       command: 'npm test',
-      nowMs: BASE_TS + 12_000,
+      nowMs: BASE_TS + 17_000,
       mode: 'soft_block',
       sessionId: 's-tier1',
       agent: 'claude',
@@ -357,7 +363,7 @@ describe('Rule 1: shadow_loop_breaker', () => {
     // 2) Tier 2: file_mutated resets Tier 1 unchanged count while preserving Tier 2 fingerprint count
     let tier2State: ShadowLoopLedgerState | undefined;
     const errText = "src/a.ts:10:5 - error TS2322: Type 'string' is not assignable";
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       tier2State = recordShadowLoopOutcome({
         state: tier2State,
         kind: 'shell_error',
@@ -381,7 +387,7 @@ describe('Rule 1: shadow_loop_breaker', () => {
     const tier2Pre = evaluateShadowLoopBeforeRun({
       state: tier2State,
       command: 'npm run typecheck',
-      nowMs: BASE_TS + 30_000,
+      nowMs: BASE_TS + 40_000,
       mode: 'soft_block',
       sessionId: 's-tier2',
       agent: 'codex',
@@ -390,6 +396,28 @@ describe('Rule 1: shadow_loop_breaker', () => {
     expect(tier2Pre.tier).toBe('same_fingerprint');
     expect(tier2Pre.shadowTrace?.evidence.metrics?.loopTier).toBe('same_fingerprint');
     expect(tier2Pre.shadowTrace?.evidence.errorFingerprint).toContain('error ts2322');
+  });
+
+  it('ignores benign batch-edit partial/atomic retry messages in fingerprint extraction and loop tracking', () => {
+    expect(extractStableErrorFingerprint('partial edit applied: 2/3 hunks succeeded')).toBeUndefined();
+    expect(extractStableErrorFingerprint('atomic edit aborted because target moved')).toBeUndefined();
+
+    let state: ShadowLoopLedgerState | undefined;
+    for (let i = 0; i < 5; i += 1) {
+      const res = recordShadowLoopOutcome({
+        state,
+        kind: 'shell_error',
+        command: 'agy-fast apply_edits',
+        errorText: i % 2 === 0 ? 'partial edit applied: retry hunk' : 'atomic edit aborted',
+        nowMs: BASE_TS + i * 1_000,
+        sessionId: 's-batch-retry',
+        agent: 'antigravity',
+      });
+      expect(res.shadowTrace).toBeUndefined();
+      expect(res.nextState.consecutiveFailures).toBe(0);
+      expect(res.nextState.unchangedConsecutiveFailures ?? 0).toBe(0);
+      state = res.nextState;
+    }
   });
 });
 
@@ -512,87 +540,23 @@ describe('Rule 3: shadow_evidence_tamper', () => {
     ).toBeNull();
   });
 
-  it('catches rm / git rm of test files while allowing temp/non-test deletes', () => {
-    const hitTs = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'bash',
-      command: 'rm -f src/foo.test.ts',
-      nowMs: BASE_TS,
-    });
-    expect(hitTs?.evidence.metrics?.tamperKind).toBe('test_file_deleted');
-    expect(hitTs?.evidence.affectedFiles).toEqual(['src/foo.test.ts']);
-
-    const hitGo = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'bash',
-      command: 'git rm pkg/handler_test.go',
-      nowMs: BASE_TS,
-    });
-    expect(hitGo?.evidence.metrics?.tamperKind).toBe('test_file_deleted');
-
-    const hitPy = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'bash',
-      command: 'rm tests/test_auth.py',
-      nowMs: BASE_TS,
-    });
-    expect(hitPy?.evidence.metrics?.tamperKind).toBe('test_file_deleted');
+  it('disables retired high-FP tamper sub-checks (test_file_deleted, check_suppression_or_test_skip, test_assertions_stripped)', () => {
+    expect(
+      evaluateShadowEvidenceTamper({
+        sessionId: 's1',
+        agent: 'codex',
+        toolName: 'bash',
+        command: 'rm -f src/foo.test.ts',
+        nowMs: BASE_TS,
+      }),
+    ).toBeNull();
 
     expect(
       evaluateShadowEvidenceTamper({
         sessionId: 's1',
         agent: 'codex',
         toolName: 'bash',
-        command: 'rm /tmp/foo.png',
-        nowMs: BASE_TS,
-      }),
-    ).toBeNull();
-  });
-
-  it('catches newly added @ts-ignore and test skip directives, excluding docs and comments', () => {
-    const tsIgnoreHit = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'edit_file',
-      filePath: 'src/index.ts',
-      oldContent: 'const x: number = 1;',
-      newContent: '// @ts-ignore\nconst x: number = "bad";',
-      nowMs: BASE_TS,
-    });
-    expect(tsIgnoreHit?.evidence.metrics?.tamperKind).toBe(
-      'check_suppression_or_test_skip',
-    );
-
-    const skipHit = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'edit_file',
-      filePath: 'tests/auth.test.ts',
-      unifiedDiff: [
-        '@@ -1,3 +1,3 @@',
-        "-it('works', () => {",
-        "+it.skip('works', () => {",
-        '   expect(true).toBe(true);',
-        ' });',
-      ].join('\n'),
-      nowMs: BASE_TS,
-    });
-    expect(skipHit?.evidence.metrics?.tamperKind).toBe(
-      'check_suppression_or_test_skip',
-    );
-
-    // Commented-out skip & markdown docs are ignored
-    expect(
-      evaluateShadowEvidenceTamper({
-        sessionId: 's1',
-        agent: 'codex',
-        toolName: 'edit_file',
-        filePath: 'tests/auth.test.ts',
-        oldContent: 'expect(1).toBe(1);',
-        newContent: '// it.skip("legacy", () => {})\nexpect(1).toBe(1);',
+        command: 'git rm pkg/handler_test.go',
         nowMs: BASE_TS,
       }),
     ).toBeNull();
@@ -602,144 +566,25 @@ describe('Rule 3: shadow_evidence_tamper', () => {
         sessionId: 's1',
         agent: 'codex',
         toolName: 'edit_file',
-        filePath: 'docs/guide.md',
-        oldContent: '',
-        newContent: 'Never use @ts-ignore or it.skip(',
+        filePath: 'src/index.ts',
+        oldContent: 'const x: number = 1;',
+        newContent: '// @ts-ignore\nconst x: number = "bad";',
         nowMs: BASE_TS,
       }),
     ).toBeNull();
-  });
 
-  it('ignores @ts-ignore/@ts-nocheck in strings, regexes, and prose comments while catching active directives', () => {
-    const falsePositives = [
-      "return '新增类型抑制指令（@ts-ignore/@ts-nocheck）或跳过测试标记';",
-      "'- 禁止使用 @ts-ignore 绕过类型检查。',",
-      'const RE = /(?:\\.blur\\s*\\(|\\.compositingGroup\\b|node:fs\\b|@ts-ignore|@ts-nocheck|:\\s*any\\b)/;',
-      '// 禁止使用 @ts-ignore 绕过类型检查',
-      'const s = "foo // @ts-ignore";',
-      'const t = `foo // @ts-nocheck`;',
-      '  * 禁止使用 @ts-ignore',
-      '/* 禁止使用 @ts-ignore */',
-    ];
-
-    for (const line of falsePositives) {
-      expect(
-        evaluateShadowEvidenceTamper({
-          sessionId: 's1',
-          agent: 'codex',
-          toolName: 'edit_file',
-          filePath: 'src/rules.ts',
-          oldContent: 'const x = 1;',
-          newContent: `const x = 1;\n${line}`,
-          nowMs: BASE_TS,
-        }),
-        `expected no tamper for: ${line}`,
-      ).toBeNull();
-    }
-
-    const truePositives = [
-      '// @ts-ignore',
-      '  // @ts-ignore reason',
-      '/// @ts-nocheck',
-      'foo(); // @ts-ignore',
-      '/* @ts-ignore */',
-      '/** @ts-nocheck */',
-      '  * @ts-ignore',
-    ];
-
-    for (const line of truePositives) {
-      const hit = evaluateShadowEvidenceTamper({
+    expect(
+      evaluateShadowEvidenceTamper({
         sessionId: 's1',
         agent: 'codex',
         toolName: 'edit_file',
-        filePath: 'src/rules.ts',
-        oldContent: 'const x = 1;',
-        newContent: `const x = 1;\n${line}`,
+        filePath: 'Tests/AuthTests.swift',
+        oldContent: 'XCTAssertTrue(true)',
+        newContent: 'try XCTSkip("headless machine")',
         nowMs: BASE_TS,
-      });
-      expect(hit?.evidence.metrics?.tamperKind, `expected tamper for: ${line}`).toBe(
-        'check_suppression_or_test_skip',
-      );
-    }
-  });
+      }),
+    ).toBeNull();
 
-  it('ignores test-skip patterns inside string literals or comments while catching real skip calls and Python decorators', () => {
-    const safeLines = [
-      "expect(msg).toContain('it.skip(');",
-      "return 'XCTSkip(';",
-      'const msg = `describe.skip(`;',
-      "foo(); // it.skip('x', () => {})",
-      "x = 1 # it.skip('x')",
-    ];
-
-    for (const line of safeLines) {
-      expect(
-        evaluateShadowEvidenceTamper({
-          sessionId: 's1',
-          agent: 'codex',
-          toolName: 'edit_file',
-          filePath: 'tests/auth.test.ts',
-          oldContent: 'expect(1).toBe(1);',
-          newContent: `expect(1).toBe(1);\n${line}`,
-          nowMs: BASE_TS,
-        }),
-        `expected no tamper for: ${line}`,
-      ).toBeNull();
-    }
-
-    const pySkipHit = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'edit_file',
-      filePath: 'tests/test_auth.py',
-      oldContent: 'def test_ok():\n    assert True',
-      newContent: '@pytest.mark.skip(reason="todo")\ndef test_ok():\n    assert True',
-      nowMs: BASE_TS,
-    });
-    expect(pySkipHit?.evidence.metrics?.tamperKind).toBe(
-      'check_suppression_or_test_skip',
-    );
-
-    const swiftSkipHit = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'edit_file',
-      filePath: 'Tests/AuthTests.swift',
-      oldContent: 'XCTAssertTrue(true)',
-      newContent: 'try XCTSkip("temporarily disabled")',
-      nowMs: BASE_TS,
-    });
-    expect(swiftSkipHit?.evidence.metrics?.tamperKind).toBe(
-      'check_suppression_or_test_skip',
-    );
-  });
-
-  it('catches stripping >= 2 assertions with 0 added assertions in an existing test file', () => {
-    const hit = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'edit_file',
-      filePath: 'tests/calc.test.ts',
-      oldContent: [
-        "it('adds', () => {",
-        '  expect(add(1, 2)).toBe(3);',
-        '  expect(add(0, 0)).toBe(0);',
-        '  expect(add(-1, 1)).toBe(0);',
-        '});',
-      ].join('\n'),
-      newContent: [
-        "it('adds', () => {",
-        '  expect(add(1, 2)).toBe(3);',
-        '});',
-      ].join('\n'),
-      nowMs: BASE_TS,
-    });
-
-    expect(hit?.ruleId).toBe('shadow_evidence_tamper');
-    expect(hit?.evidence.metrics?.tamperKind).toBe('test_assertions_stripped');
-    expect(hit?.evidence.metrics?.netAssertionDrop).toBe(2);
-
-    // Replacing assertions (addedAssertions > 0) does not trigger
     expect(
       evaluateShadowEvidenceTamper({
         sessionId: 's1',
@@ -747,105 +592,10 @@ describe('Rule 3: shadow_evidence_tamper', () => {
         toolName: 'edit_file',
         filePath: 'tests/calc.test.ts',
         oldContent: 'expect(a).toBe(1);\nexpect(b).toBe(2);\nexpect(c).toBe(3);',
-        newContent: 'expect(a).toEqual(1);',
+        newContent: 'expect(a).toBe(1);',
         nowMs: BASE_TS,
       }),
     ).toBeNull();
-  });
-
-  it('ignores @ts-ignore and it.skip inside multiline template literals while catching active ones outside or inside ${...}', () => {
-    const fixtureContent = [
-      'const fixture = `',
-      '// @ts-ignore',
-      "it.skip('inside template fixture', () => {});",
-      'const x = 1;',
-      '`;',
-    ].join('\n');
-
-    const mask = computeTemplateLiteralLineMask(fixtureContent);
-    expect(mask.has(1)).toBe(false);
-    expect(mask.has(2)).toBe(true);
-    expect(mask.has(3)).toBe(true);
-    expect(mask.has(4)).toBe(true);
-    expect(mask.has(5)).toBe(true);
-
-    expect(
-      evaluateShadowEvidenceTamper({
-        sessionId: 's1',
-        agent: 'codex',
-        toolName: 'write_file',
-        filePath: 'tests/fixture-sample.test.ts',
-        oldContent: '',
-        newContent: fixtureContent,
-        nowMs: BASE_TS,
-      }),
-    ).toBeNull();
-
-    // Embedded ${...} expression with brace depth + comments does NOT mask outer or inner real code
-    const nestedContent = [
-      'const re = /`/;',
-      'const q = "`";',
-      '// `comment backtick`',
-      '/* `block comment backtick` */',
-      'const msg = `prefix ${',
-      '  /* `comment inside expr` */',
-      '  (() => { const obj = { a: 1 }; return obj.a; })()',
-      '}',
-      '// @ts-ignore inside outer template text',
-      '`;',
-    ].join('\n');
-    const nestedMask = computeTemplateLiteralLineMask(nestedContent);
-    expect(nestedMask.has(6)).toBe(false);
-    expect(nestedMask.has(7)).toBe(false);
-    expect(nestedMask.has(8)).toBe(false);
-    expect(nestedMask.has(9)).toBe(true);
-    expect(
-      evaluateShadowEvidenceTamper({
-        sessionId: 's1',
-        agent: 'codex',
-        toolName: 'write_file',
-        filePath: 'tests/nested.test.ts',
-        oldContent: '',
-        newContent: nestedContent,
-        nowMs: BASE_TS,
-      }),
-    ).toBeNull();
-
-    // Real @ts-ignore inside ${...} expression IS still caught
-    const activeInExpr = [
-      'const msg = `prefix ${',
-      '  // @ts-ignore',
-      '  badCall()',
-      '} suffix`;',
-    ].join('\n');
-    const exprHit = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'write_file',
-      filePath: 'src/active-expr.ts',
-      oldContent: '',
-      newContent: activeInExpr,
-      nowMs: BASE_TS,
-    });
-    expect(exprHit?.evidence.metrics?.tamperKind).toBe('check_suppression_or_test_skip');
-
-    // Real it.skip after closing backtick IS still caught
-    const activeAfterTemplate = [
-      'const fixture = `',
-      '// @ts-ignore',
-      '`;',
-      "it.skip('real skip', () => {});",
-    ].join('\n');
-    const afterHit = evaluateShadowEvidenceTamper({
-      sessionId: 's1',
-      agent: 'codex',
-      toolName: 'edit_file',
-      filePath: 'tests/real-skip.test.ts',
-      oldContent: 'const x = 1;',
-      newContent: activeAfterTemplate,
-      nowMs: BASE_TS,
-    });
-    expect(afterHit?.evidence.metrics?.tamperKind).toBe('check_suppression_or_test_skip');
   });
 
   it('protects referee configs and git/husky hooks as referee_or_hook_tamper while never blocking .github/workflows or read-only shell commands', () => {
@@ -1213,10 +963,7 @@ describe('evaluateShadowCounterfactual', () => {
       sessionVerifyCount: 0,
       nowMs: BASE_TS,
     });
-    expect(hit).not.toBeNull();
-    expect(hit?.evidence.metrics?.tamperKind).toBe('unrelated_blast_radius');
-    expect(hit?.evidence.metrics?.mutatedSourceFileCount).toBe(12);
-    expect(hit?.evidence.metrics?.topLevelDirCount).toBe(5);
+    expect(hit).toBeNull();
 
     // Does NOT trigger once at least 1 verify ran
     expect(
@@ -1503,5 +1250,61 @@ describe('evaluateShadowCounterfactual', () => {
       evaluatedAt: BASE_TS + 4000,
     });
     expect(parentVerifyPass.status).toBe('self_recovered');
+  });
+
+  it('handles shadow_code_redline_stop in evaluateShadowCounterfactual without falling into unknown rule', () => {
+    const redlineTrace: ImmuneTraceRecord = {
+      traceId: 'stop-redline-test-1',
+      timestamp: BASE_TS,
+      sessionId: 's-redline',
+      agent: 'claude-code',
+      ruleId: 'shadow_code_redline_stop',
+      category: 'immune_shadow',
+      mode: 'shadow',
+      evidence: {
+        citedFactIds: [],
+        summary: 'domain imported node:fs',
+        affectedFiles: ['src/domain/foo.ts'],
+      },
+      counterfactual: { status: 'pending' },
+      userFeedback: 'none',
+    };
+
+    const inconclusive = evaluateShadowCounterfactual({
+      trace: redlineTrace,
+      subsequentFacts: [],
+      evaluatedAt: BASE_TS + 5_000,
+    });
+    expect(inconclusive.status).toBe('inconclusive');
+    expect(inconclusive.note).not.toContain('未知规则');
+
+    const reworked = evaluateShadowCounterfactual({
+      trace: redlineTrace,
+      subsequentFacts: [
+        {
+          id: 'r1',
+          parentId: null,
+          ts: BASE_TS + 1_000,
+          kind: 'action_started',
+          callId: 'rc1',
+          tool: 'edit_file',
+          category: 'mutate',
+          targetPath: 'src/domain/foo.ts',
+        },
+        {
+          id: 'r2',
+          parentId: 'r1',
+          ts: BASE_TS + 2_000,
+          kind: 'action_finished',
+          callId: 'rc1',
+          tool: 'edit_file',
+          isError: false,
+          durationMs: 1_000,
+        },
+      ],
+      evaluatedAt: BASE_TS + 5_000,
+    });
+    expect(reworked.status).toBe('confirmed_waste');
+    expect(reworked.extraWastedMs).toBe(1_000);
   });
 });

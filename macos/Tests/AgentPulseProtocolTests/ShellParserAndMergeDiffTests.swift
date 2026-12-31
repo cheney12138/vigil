@@ -325,4 +325,78 @@ final class ShellParserAndMergeDiffTests: XCTestCase {
             "Actual highlights: \(highlighted.riskHighlights)"
         )
     }
+
+    // MARK: - 7. Static `for` loop expansion for multi-repo git diff review
+
+    func testExtractInspectableGitReposExpandsRealWorldMultiRepoForPushWithPipeline() {
+        let workdir = "/Users/qianyuchen/multica_workspaces/a1b0b60f-bb9d-45aa-9a0f-df2f61ba264e/75f6edb9/workdir"
+        let cmd = #"cd /Users/qianyuchen/multica_workspaces/a1b0b60f-bb9d-45aa-9a0f-df2f61ba264e/75f6edb9/workdir && for r in honour galaxy; do (cd $r && echo "=== $r push ===" && git push -q origin HEAD 2>&1 | tail -2; git log --oneline -1); done; echo; echo "=== playbook: deploy command for lane ones97025683 ==="; grep -nE "cargo|deploy|泳道|ones97025683" 操作手册-TRA2150.md | grep -iE "cargo-cli|stack deploy|deploy " | head -4"#
+
+        let targets = ApprovalGitDiffInspector.extractInspectableGitRepos(
+            command: cmd,
+            fallbackCwd: "/tmp/fallback"
+        )
+        XCTAssertEqual(targets.count, 2)
+        XCTAssertEqual(targets[0].repoPath, "\(workdir)/honour")
+        XCTAssertEqual(targets[0].actionKind, .push)
+        XCTAssertTrue(targets[0].includesPush)
+        XCTAssertEqual(targets[0].pushRemote, "origin")
+        XCTAssertEqual(targets[0].pushSourceRef, "HEAD")
+
+        XCTAssertEqual(targets[1].repoPath, "\(workdir)/galaxy")
+        XCTAssertEqual(targets[1].actionKind, .push)
+        XCTAssertTrue(targets[1].includesPush)
+        XCTAssertEqual(targets[1].pushRemote, "origin")
+        XCTAssertEqual(targets[1].pushSourceRef, "HEAD")
+    }
+
+    func testExtractInspectableGitReposExpandsInlineDoForLoop() {
+        let cmd = #"for repo in repo-a repo-b; do git -C "$repo" push origin main; done"#
+        let targets = ApprovalGitDiffInspector.extractInspectableGitRepos(
+            command: cmd,
+            fallbackCwd: "/Users/dev/ws"
+        )
+        XCTAssertEqual(targets.count, 2)
+        XCTAssertEqual(targets[0].repoPath, "/Users/dev/ws/repo-a")
+        XCTAssertEqual(targets[0].actionKind, .push)
+        XCTAssertEqual(targets[0].pushRemote, "origin")
+        XCTAssertEqual(targets[0].pushTargetBranch, "main")
+
+        XCTAssertEqual(targets[1].repoPath, "/Users/dev/ws/repo-b")
+        XCTAssertEqual(targets[1].actionKind, .push)
+        XCTAssertEqual(targets[1].pushRemote, "origin")
+        XCTAssertEqual(targets[1].pushTargetBranch, "main")
+    }
+
+    func testExtractInspectableGitReposExpandsMultilineForLoopWithCommit() {
+        let cmd = """
+        for r in a b
+        do
+          (cd "$r" && git add -A && git commit -m "wip")
+        done
+        """
+        let targets = ApprovalGitDiffInspector.extractInspectableGitRepos(
+            command: cmd,
+            fallbackCwd: "/Users/dev/ws"
+        )
+        XCTAssertEqual(targets.count, 2)
+        XCTAssertEqual(targets[0].repoPath, "/Users/dev/ws/a")
+        XCTAssertEqual(targets[0].actionKind, .commit)
+        XCTAssertTrue(targets[0].includesWorkingTreeAction)
+        XCTAssertTrue(targets[0].stagesAll)
+
+        XCTAssertEqual(targets[1].repoPath, "/Users/dev/ws/b")
+        XCTAssertEqual(targets[1].actionKind, .commit)
+        XCTAssertTrue(targets[1].includesWorkingTreeAction)
+        XCTAssertTrue(targets[1].stagesAll)
+    }
+
+    func testExtractInspectableGitReposReturnsEmptyForDynamicForLoop() {
+        let cmd = #"for r in $(ls); do (cd "$r" && git push); done"#
+        let targets = ApprovalGitDiffInspector.extractInspectableGitRepos(
+            command: cmd,
+            fallbackCwd: "/Users/dev/ws"
+        )
+        XCTAssertTrue(targets.isEmpty)
+    }
 }

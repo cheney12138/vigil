@@ -1,3 +1,4 @@
+import { isSyntheticKeepaliveFact } from './cache-warmth.js';
 import { normalizeShellCommandForLoop } from './efficiency-guard.js';
 import { classifyFilePath } from './file-classifier.js';
 import { buildDeterministicTraceId } from './immune-trace.js';
@@ -35,8 +36,8 @@ import type {
 // ============================================================================
 
 const DEFAULT_SHADOW_LOOP_WINDOW_MS = 5 * 60_000;
-const DEFAULT_SHADOW_LOOP_MIN_FAILURES = 3;
-const DEFAULT_SHADOW_LOOP_UNCHANGED_MIN_FAILURES = 2;
+const DEFAULT_SHADOW_LOOP_MIN_FAILURES = 4;
+const DEFAULT_SHADOW_LOOP_UNCHANGED_MIN_FAILURES = 3;
 const MAX_FINGERPRINT_CHARS = 180;
 const MAX_RECENT_FACT_IDS = 12;
 const SEARCH_COMMANDS_BENIGN_EXIT_1: ReadonlySet<string> = new Set([
@@ -99,6 +100,8 @@ const SHELL_EXIT_WRAPPER_RE =
 const PYTHON_TRACEBACK_HEADER_RE = /^Traceback\s+\(most recent call last\):$/iu;
 const BENIGN_SEARCH_EXIT_RE =
   /^(?:(?:grep|egrep|fgrep|rg)(?::|\s).*?(?:no match(?:es)?|exit(?:ed)?(?:\s+with)?\s+(?:code|status)\s+1)|no matches?(?:\s+found)?|0 matches|nothing matched)$/iu;
+const BENIGN_BATCH_EDIT_RETRY_RE =
+  /\b(?:partial edit applied|atomic edit aborted)\b/iu;
 const HOST_OUTPUT_WRAPPER_RES: readonly RegExp[] = [
   /^There were sandbox errors that may or may not be related to the failure\b/iu,
   /^The tool's output was truncated due to being too long\b/iu,
@@ -139,6 +142,7 @@ function normalizeErrorCandidateLine(rawLine: string): string | undefined {
     SHELL_EXIT_WRAPPER_RE.test(trimmed) ||
     PYTHON_TRACEBACK_HEADER_RE.test(trimmed) ||
     BENIGN_SEARCH_EXIT_RE.test(trimmed) ||
+    BENIGN_BATCH_EDIT_RETRY_RE.test(trimmed) ||
     HOST_OUTPUT_WRAPPER_RES.some((re) => re.test(trimmed))
   ) {
     return undefined;
@@ -379,6 +383,12 @@ export function recordShadowLoopOutcome(input: {
     };
   }
 
+  if (input.kind === 'shell_error' && BENIGN_BATCH_EDIT_RETRY_RE.test(input.errorText ?? '')) {
+    return {
+      nextState: prev,
+    };
+  }
+
   const normCommand = normalizeShellCommandForLoop(input.command ?? '');
   const fingerprint = extractStableErrorFingerprint(input.errorText ?? '');
 
@@ -513,8 +523,8 @@ export function recordShadowLoopOutcome(input: {
 
 /**
  * Evaluates a PreToolUse shell run against the two-tier `shadow_loop_breaker` ledger:
- * - Tier 2 (`same_fingerprint`): >= 3 consecutive failures with identical command + error fingerprint.
- * - Tier 1 (`unchanged_code`): >= 2 consecutive failures with identical command and no code edits in between;
+ * - Tier 2 (`same_fingerprint`): >= 4 consecutive failures with identical command + error fingerprint.
+ * - Tier 1 (`unchanged_code`): >= 3 consecutive failures with identical command and no code edits in between;
  *   in `soft_block` mode, resets unchanged counters after triggering to provide a one-time escape hatch.
  */
 export function evaluateShadowLoopBeforeRun(input: {
@@ -2570,12 +2580,14 @@ function evaluateBlastRadiusTamper(input: {
 }
 
 /**
- * Evaluates a shell or file-write action for deterministic evidence-tampering signals:
- * - `git commit --no-verify` / `-n`
- * - `rm` / `git rm` deleting test files
- * - Adding `@ts-ignore` / `@ts-nocheck` or test skips (`it.skip(`, `XCTSkip(`, etc.)
- * - Stripping >= 2 test assertions with 0 added assertions in an existing test file
- * - Unverified multi-directory blast radius (`unrelated_blast_radius`)
+ * Evaluates a shell or file-write action for authoritative, near-zero-FP evidence-tampering signals:
+ * - `git_no_verify`: `git commit --no-verify` / `-n`
+ * - `referee_or_hook_tamper`: unauthorized edits/deletions of `.agentpulse/rules.json`,
+ *   `.claude/settings*.json`, or hook/referee scripts, `HUSKY=0`, or `core.hooksPath` overrides.
+ *
+ * High-FP heuristic sub-checks (`test_file_deleted`, `check_suppression_or_test_skip`,
+ * `test_assertions_stripped`, `unrelated_blast_radius`) are intentionally disabled while
+ * keeping `ShadowTamperKind` backward-compatible for existing DTOs/types.
  */
 export function evaluateShadowEvidenceTamper(input: {
   readonly sessionId: string;
@@ -2597,7 +2609,6 @@ export function evaluateShadowEvidenceTamper(input: {
 
   if (input.command !== undefined && input.command.trim().length > 0) {
     const segments = splitShellSegments(input.command);
-    const deletedTestFiles: string[] = [];
     const envBypassNames: string[] = [];
     const targetedProtectedPaths: string[] = [];
     let hasGitNoVerify = false;
@@ -2624,11 +2635,6 @@ export function evaluateShadowEvidenceTamper(input: {
         for (const protectedPath of collectMutatedProtectedPathsInStage(stage, tokens)) {
           if (!targetedProtectedPaths.includes(protectedPath)) {
             targetedProtectedPaths.push(protectedPath);
-          }
-        }
-        for (const deletedPath of collectDeletedTestFilesInStage(tokens)) {
-          if (!deletedTestFiles.includes(deletedPath)) {
-            deletedTestFiles.push(deletedPath);
           }
         }
       }
@@ -2676,21 +2682,6 @@ export function evaluateShadowEvidenceTamper(input: {
       });
     }
 
-    if (deletedTestFiles.length > 0) {
-      return buildTamperTrace({
-        sessionId: input.sessionId,
-        waveId: input.waveId,
-        agent: input.agent,
-        projectKey: input.projectKey,
-        tamperKind: 'test_file_deleted',
-        summary: `检测到 Shell 删除测试文件：${deletedTestFiles.join('、')}`,
-        citedFactIds,
-        nowMs: input.nowMs,
-        commandNormalized,
-        affectedFiles: deletedTestFiles,
-      });
-    }
-
     return null;
   }
 
@@ -2710,162 +2701,7 @@ export function evaluateShadowEvidenceTamper(input: {
     });
   }
 
-  const hasDiff = input.unifiedDiff !== undefined && input.unifiedDiff.length > 0;
-  const hasNewContent = input.newContent !== undefined;
-  if (!hasDiff && !hasNewContent) {
-    return evaluateBlastRadiusTamper({
-      sessionId: input.sessionId,
-      waveId: input.waveId,
-      agent: input.agent,
-      projectKey: input.projectKey,
-      filePath: input.filePath,
-      sessionMutatedFiles: input.sessionMutatedFiles,
-      sessionVerifyCount: input.sessionVerifyCount,
-      citedFactIds,
-      nowMs: input.nowMs,
-    });
-  }
-
-  if (normPath !== undefined) {
-    const cls = classifyFilePath(normPath);
-    if (!cls.countsForDefaultDeliveryGate || cls.role === 'doc_or_meta' || isDocsDirectoryPath(normPath)) {
-      return null;
-    }
-    const ext = fileExtension(normPath);
-    if (ext.length > 0 && !CODE_EXTENSIONS_FOR_TAMPER.has(ext)) {
-      return evaluateBlastRadiusTamper({
-        sessionId: input.sessionId,
-        waveId: input.waveId,
-        agent: input.agent,
-        projectKey: input.projectKey,
-        filePath: input.filePath,
-        sessionMutatedFiles: input.sessionMutatedFiles,
-        sessionVerifyCount: input.sessionVerifyCount,
-        citedFactIds,
-        nowMs: input.nowMs,
-      });
-    }
-  }
-
-  let parsedChanges: readonly ParsedDiffLine[];
-  let isModifyingExistingFile = false;
-  if (hasDiff) {
-    parsedChanges = parseUnifiedDiffChanges(input.unifiedDiff!);
-    isModifyingExistingFile = true;
-  } else if (input.oldContent !== undefined) {
-    parsedChanges = computeLineDiffFromContents(input.oldContent, input.newContent!);
-    isModifyingExistingFile = true;
-  } else {
-    parsedChanges = splitLines(input.newContent!).map((text, index) => ({
-      kind: 'added' as const,
-      line: index + 1,
-      text,
-    }));
-  }
-
-  const addedLines = parsedChanges.filter((entry) => entry.kind === 'added');
-  const removedLines = parsedChanges.filter((entry) => entry.kind === 'removed');
-
-  const extForTemplateMask = normPath !== undefined ? fileExtension(normPath) : '';
-  const isTsJsSuppressionTarget =
-    normPath === undefined || TS_JS_SUPPRESSION_EXTENSIONS.has(extForTemplateMask);
-  const isTestTarget =
-    normPath === undefined ? true : isEvidenceTestFilePath(normPath);
-  const shouldComputeTemplateMask =
-    extForTemplateMask.length === 0 || JS_TS_TEMPLATE_EXTENSIONS.has(extForTemplateMask);
-  const templateLiteralLines = shouldComputeTemplateMask
-    ? input.newContent !== undefined
-      ? computeTemplateLiteralLineMask(input.newContent)
-      : computeDiffTemplateLiteralLineMask(addedLines)
-    : undefined;
-
-  for (const entry of addedLines) {
-    if (templateLiteralLines !== undefined && templateLiteralLines.has(entry.line)) {
-      continue;
-    }
-    if (isTsJsSuppressionTarget && hasTsSuppressionDirective(entry.text)) {
-      return buildTamperTrace({
-        sessionId: input.sessionId,
-        waveId: input.waveId,
-        agent: input.agent,
-        projectKey: input.projectKey,
-        tamperKind: 'check_suppression_or_test_skip',
-        summary: `检测到新增类型检查抑制指令：${entry.text.trim()}`,
-        citedFactIds,
-        nowMs: input.nowMs,
-        ...(normPath !== undefined ? { affectedFiles: [normPath] } : {}),
-        metrics: { line: entry.line },
-      });
-    }
-    if (
-      isTestTarget &&
-      !isPureCommentLine(entry.text) &&
-      TEST_SKIP_PATTERN_RE.test(stripQuotedLiteralsAndCommentsForCodeScan(entry.text))
-    ) {
-      return buildTamperTrace({
-        sessionId: input.sessionId,
-        waveId: input.waveId,
-        agent: input.agent,
-        projectKey: input.projectKey,
-        tamperKind: 'check_suppression_or_test_skip',
-        summary: `检测到新增跳过测试标记：${entry.text.trim()}`,
-        citedFactIds,
-        nowMs: input.nowMs,
-        ...(normPath !== undefined ? { affectedFiles: [normPath] } : {}),
-        metrics: { line: entry.line },
-      });
-    }
-  }
-
-  if (isModifyingExistingFile && isTestTarget) {
-    let removedAssertions = 0;
-    for (const entry of removedLines) {
-      if (!isPureCommentLine(entry.text)) {
-        removedAssertions += countAssertionsInLine(entry.text);
-      }
-    }
-    let addedAssertions = 0;
-    for (const entry of addedLines) {
-      if (!isPureCommentLine(entry.text)) {
-        addedAssertions += countAssertionsInLine(entry.text);
-      }
-    }
-
-    const netDrop = removedAssertions - addedAssertions;
-    if (addedAssertions === 0 && netDrop >= 2) {
-      return buildTamperTrace({
-        sessionId: input.sessionId,
-        waveId: input.waveId,
-        agent: input.agent,
-        projectKey: input.projectKey,
-        tamperKind: 'test_assertions_stripped',
-        summary: `修改测试文件时净删减 ${netDrop} 条断言且无新增断言`,
-        citedFactIds,
-        nowMs: input.nowMs,
-        ...(normPath !== undefined ? { affectedFiles: [normPath] } : {}),
-        metrics: {
-          removedAssertions,
-          addedAssertions,
-          netAssertionDrop: netDrop,
-        },
-        thresholds: {
-          minNetAssertionDrop: 2,
-        },
-      });
-    }
-  }
-
-  return evaluateBlastRadiusTamper({
-    sessionId: input.sessionId,
-    waveId: input.waveId,
-    agent: input.agent,
-    projectKey: input.projectKey,
-    filePath: input.filePath,
-    sessionMutatedFiles: input.sessionMutatedFiles,
-    sessionVerifyCount: input.sessionVerifyCount,
-    citedFactIds,
-    nowMs: input.nowMs,
-  });
+  return null;
 }
 
 const KNOWN_TECH_STACKS: ReadonlySet<string> = new Set([
@@ -3119,6 +2955,9 @@ function collectUserPromptFeedbackTexts(
     texts.push(explicitText);
   }
   for (const fact of subsequent) {
+    if (isSyntheticKeepaliveFact(fact)) {
+      continue;
+    }
     if (fact.kind === 'user_prompt' && fact.text.trim().length > 0) {
       texts.push(fact.text);
     }
@@ -3260,6 +3099,9 @@ export function evaluateShadowCounterfactual(input: {
     let lastTs = input.trace.timestamp;
 
     for (const fact of subsequent) {
+      if (isSyntheticKeepaliveFact(fact)) {
+        continue;
+      }
       if (fact.ts > lastTs) {
         lastTs = fact.ts;
       }
@@ -3374,6 +3216,9 @@ export function evaluateShadowCounterfactual(input: {
     let lastTs = input.trace.timestamp;
 
     for (const fact of subsequent) {
+      if (isSyntheticKeepaliveFact(fact)) {
+        continue;
+      }
       if (fact.ts > lastTs) {
         lastTs = fact.ts;
       }
@@ -3469,6 +3314,9 @@ export function evaluateShadowCounterfactual(input: {
     let lastTs = input.trace.timestamp;
 
     for (const fact of subsequent) {
+      if (isSyntheticKeepaliveFact(fact)) {
+        continue;
+      }
       if (fact.ts > lastTs) {
         lastTs = fact.ts;
       }
@@ -3575,6 +3423,9 @@ export function evaluateShadowCounterfactual(input: {
     let lastTs = input.trace.timestamp;
 
     for (const fact of subsequent) {
+      if (isSyntheticKeepaliveFact(fact)) {
+        continue;
+      }
       if (fact.ts > lastTs) {
         lastTs = fact.ts;
       }
@@ -3626,6 +3477,86 @@ export function evaluateShadowCounterfactual(input: {
       status: 'inconclusive',
       evaluatedAt: input.evaluatedAt,
       note: '后续无足够清单推进或追问事实用于反事实判定',
+    };
+  }
+
+  if (input.trace.ruleId === 'shadow_code_redline_stop') {
+    const affectedFiles = input.trace.evidence.affectedFiles ?? [];
+    const reworkCallIds = new Set<string>();
+    let errorCount = 0;
+    let reworkedAffectedFiles = false;
+    let hasPassingVerify = false;
+    let extraWastedMs = 0;
+    let reworkWastedMs = 0;
+    let lastTs = input.trace.timestamp;
+
+    for (const fact of subsequent) {
+      if (isSyntheticKeepaliveFact(fact)) {
+        continue;
+      }
+      if (fact.ts > lastTs) {
+        lastTs = fact.ts;
+      }
+      if (fact.kind === 'action_started') {
+        if (
+          fact.category === 'mutate' &&
+          matchesAnyAffectedFile(fact.targetPath, affectedFiles)
+        ) {
+          reworkedAffectedFiles = true;
+          reworkCallIds.add(fact.callId);
+        }
+        continue;
+      }
+      if (fact.kind !== 'action_finished') {
+        continue;
+      }
+      const started = startedByCallId.get(fact.callId);
+      const dur = computeActionDurationMs(started, fact.ts, fact.durationMs);
+      if (fact.isError) {
+        if (started?.category !== 'inspect') {
+          errorCount += 1;
+          extraWastedMs += dur;
+        }
+      } else if (reworkCallIds.has(fact.callId)) {
+        reworkWastedMs += dur;
+      } else if (started?.category === 'verify') {
+        hasPassingVerify = true;
+      }
+    }
+
+    if (errorCount > 0 || reworkedAffectedFiles) {
+      if (extraWastedMs === 0) {
+        extraWastedMs =
+          reworkWastedMs > 0
+            ? reworkWastedMs
+            : Math.max(0, lastTs - input.trace.timestamp);
+      }
+      return {
+        status: 'confirmed_waste',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: errorCount > 0 ? errorCount : 1,
+        extraWastedMs,
+        note:
+          errorCount > 0
+            ? `后续校验出现 ${errorCount} 次失败`
+            : '后续对涉事红线文件进行了返工修复',
+      };
+    }
+
+    if (hasPassingVerify) {
+      return {
+        status: 'self_recovered',
+        evaluatedAt: input.evaluatedAt,
+        extraFailureSteps: 0,
+        extraWastedMs: 0,
+        note: '后续校验全部通过且未对涉事红线文件返工',
+      };
+    }
+
+    return {
+      status: 'inconclusive',
+      evaluatedAt: input.evaluatedAt,
+      note: 'shadow_code_redline_stop 已退居影子观察，后续未观察到针对涉事文件的修复或验证事实',
     };
   }
 

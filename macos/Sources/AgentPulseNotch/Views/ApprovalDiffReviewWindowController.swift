@@ -265,11 +265,11 @@ final class ApprovalDiffReviewSession {
     }
 }
 
-final class ApprovalDiffReviewWindow: NSWindow {
+final class ApprovalDiffReviewWindow: NSPanel {
     var onToggleSidebar: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
         if firstResponder is NSText {
@@ -307,11 +307,14 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
 
     let session = ApprovalDiffReviewSession()
 
+    nonisolated static let idleTeardownDelayNanoseconds: UInt64 = 20_000_000_000
+
     private weak var boundStore: PulseStore?
     private weak var hostedStore: PulseStore?
     private var window: ApprovalDiffReviewWindow?
     private var loadTask: Task<Void, Never>?
     private var deferredCollapseTask: Task<Void, Never>?
+    private var idleTeardownTask: Task<Void, Never>?
     private var observationGeneration: Int = 0
     private var loadGeneration: Int = 0
     private var sawRequestInPending: Bool = false
@@ -323,6 +326,14 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
 
     var isWindowVisible: Bool {
         session.isWindowVisible
+    }
+
+    var hasRetainedWindow: Bool {
+        window != nil
+    }
+
+    var isIdleTeardownScheduled: Bool {
+        idleTeardownTask != nil
     }
 
     var isNativeWindowOnScreen: Bool {
@@ -365,6 +376,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         store: PulseStore,
         initialSnapshot: ApprovalRepoDiffSnapshot? = nil
     ) {
+        cancelIdleTeardown()
         loadTask?.cancel()
         loadTask = nil
         loadGeneration += 1
@@ -439,6 +451,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         store: PulseStore,
         onCopyHandoff: (() -> Void)? = nil
     ) {
+        cancelIdleTeardown()
         loadTask?.cancel()
         loadTask = nil
         loadGeneration += 1
@@ -508,6 +521,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         store: PulseStore? = nil,
         onRefresh: (() -> Void)? = nil
     ) {
+        cancelIdleTeardown()
         loadTask?.cancel()
         loadTask = nil
         loadGeneration += 1
@@ -697,6 +711,7 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
     }
 
     private func presentWindowIfAllowed(_ targetWindow: ApprovalDiffReviewWindow, store: PulseStore) {
+        cancelIdleTeardown()
         deferredCollapseTask?.cancel()
         deferredCollapseTask = nil
 
@@ -706,6 +721,15 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
                 store.setExpanded(false)
             }
             return
+        }
+
+        // 全屏 Space 兼容：确保复用窗口也持有浮动非激活面板属性，
+        // 若此前滞留在其他 Space，先 orderOut 以便 .moveToActiveSpace 将其迁回当前 Space。
+        targetWindow.collectionBehavior = Self.panelCollectionBehavior
+        targetWindow.level = Self.panelLevel
+        targetWindow.hidesOnDeactivate = false
+        if targetWindow.isVisible && !targetWindow.isOnActiveSpace {
+            targetWindow.orderOut(nil)
         }
 
         // 上屏前在禁用隐式动画的 CATransaction 中完成定位与首帧布局，
@@ -718,8 +742,8 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         targetWindow.displayIfNeeded()
         CATransaction.commit()
 
-        NSApp?.activate(ignoringOtherApps: true)
-        targetWindow.makeKeyAndOrderFront(nil)
+        targetWindow.orderFrontRegardless()
+        targetWindow.makeKey()
 
         if !store.isPinned && store.isExpanded {
             deferredCollapseTask = Task { @MainActor [weak self, weak store] in
@@ -1378,12 +1402,55 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
     func close() {
         releaseTransientPayloadOnClose()
         window?.orderOut(nil)
+        scheduleIdleTeardown()
     }
 
     // MARK: - NSWindowDelegate
 
     func windowWillClose(_ notification: Notification) {
         releaseTransientPayloadOnClose()
+        scheduleIdleTeardown()
+    }
+
+    private func cancelIdleTeardown() {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = nil
+    }
+
+    func scheduleIdleTeardown(afterNanoseconds delayNs: UInt64 = idleTeardownDelayNanoseconds) {
+        idleTeardownTask?.cancel()
+        idleTeardownTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delayNs)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.idleTeardownTask = nil
+            self.releaseWindowIfClosed()
+        }
+    }
+
+    @discardableResult
+    func releaseWindowIfClosed() -> Bool {
+        guard !session.isWindowVisible else { return false }
+        releaseWindowResources()
+        return true
+    }
+
+    func releaseWindowResourcesNowForTesting() {
+        cancelIdleTeardown()
+        releaseWindowResources()
+    }
+
+    private func releaseWindowResources() {
+        if let existing = window {
+            existing.delegate = nil
+            existing.orderOut(nil)
+            existing.contentViewController = nil
+            window = nil
+        }
+        hostedStore = nil
     }
 
     private func releaseTransientPayloadOnClose() {
@@ -1552,10 +1619,15 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
         let defaultSize = clampedDefaultSize(store: store)
         let newWindow = ApprovalDiffReviewWindow(
             contentRect: NSRect(origin: .zero, size: defaultSize),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            styleMask: Self.panelStyleMask,
             backing: .buffered,
             defer: false
         )
+        newWindow.isFloatingPanel = true
+        newWindow.level = Self.panelLevel
+        newWindow.hidesOnDeactivate = false
+        newWindow.becomesKeyOnlyIfNeeded = false
+        newWindow.collectionBehavior = Self.panelCollectionBehavior
         newWindow.minSize = Self.minWindowSize
         newWindow.title = "改动审阅"
         newWindow.appearance = NSAppearance(named: .darkAqua)
@@ -1600,6 +1672,21 @@ final class ApprovalDiffReviewWindowController: NSObject, NSWindowDelegate {
             ?? NotchGeometry.preferredScreen(mode: store.screenPlacementMode)
             ?? NSScreen.screens.first
     }
+
+    static let panelStyleMask: NSWindow.StyleMask = [
+        .titled,
+        .closable,
+        .miniaturizable,
+        .resizable,
+        .fullSizeContentView,
+        .nonactivatingPanel,
+    ]
+    static let panelCollectionBehavior: NSWindow.CollectionBehavior = [
+        .moveToActiveSpace,
+        .fullScreenAuxiliary,
+        .ignoresCycle,
+    ]
+    static let panelLevel: NSWindow.Level = .floating
 
     static let defaultWindowSize = NSSize(width: 1180, height: 760)
     static let minWindowSize = NSSize(width: 760, height: 480)
@@ -3800,7 +3887,7 @@ struct ApprovalDiffReviewView: View {
         let trimmedReason = suggestion.reason.trimmingCharacters(in: .whitespacesAndNewlines)
         let helpText = [
             trimmedReason,
-            "可在设置「安全与防浪费拦截 → 自定义规则」取消",
+            "可在设置「防误操作与规则 → 自定义规则」取消",
         ]
         .filter { !$0.isEmpty }
         .joined(separator: "\n")

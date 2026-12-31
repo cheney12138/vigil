@@ -597,6 +597,66 @@ describe('Checklist Completion Gate · pure domain High-Water Ledger', () => {
     ]);
   });
 
+  it('prevents cross-cycle stitching and self-heals polluted guard-state even when /compact rolls turnIndex backward below a stale dropped ledger', () => {
+    const MIN_MS = 60 * 1000;
+
+    // Earlier unsettled ledger (turnIndex 32) carrying a dropped step from 30 minutes ago
+    const oldInitial = applyChecklistUpdate({
+      steps: [
+        { title: '并行推进护栏瘦身与架构蓝图', status: 'done' },
+        { title: '重启 Daemon 实测 CPU 和内存', status: 'in_progress' },
+      ],
+      turnIndex: 32,
+      nowMs: T0 + 1 * MIN_MS,
+      sourceTool: 'update_steps',
+    });
+    const oldUnsettled = applyChecklistUpdate({
+      prev: oldInitial,
+      steps: [{ title: '并行推进护栏瘦身与架构蓝图', status: 'done' }],
+      turnIndex: 32,
+      nowMs: T0 + 5 * MIN_MS,
+      sourceTool: 'update_steps',
+    });
+    expect(isChecklistLedgerSettled(oldUnsettled)).toBe(false);
+    expect(oldUnsettled.lastPlanTurnIndex).toBe(32);
+
+    // After /compact, projection starts a fresh 4-step plan at lower turnIndex 19 (35 minutes later)
+    const freshAfterCompact = applyChecklistUpdate({
+      steps: [
+        { title: '核查蒸馏逻辑与卡片渲染代码', status: 'done' },
+        { title: '修复 TS 审阅退回过滤与规则归属', status: 'done' },
+        { title: '修复 Swift 卡片摘要显示与测试', status: 'done' },
+        { title: '全量验证并重启守护进程与应用', status: 'done' },
+      ],
+      turnIndex: 19,
+      nowMs: T0 + 40 * MIN_MS,
+      sourceTool: 'update_steps',
+    });
+    expect(freshAfterCompact.ledgerId).not.toBe(oldUnsettled.ledgerId);
+    expect(freshAfterCompact.lastPlanTurnIndex).toBe(19);
+
+    // 1) Cross-ledgerId merge MUST keep only the newer disjoint plan despite 19 < 32
+    const mergedForward = mergeChecklistLedgers(oldUnsettled, freshAfterCompact);
+    const mergedReverse = mergeChecklistLedgers(freshAfterCompact, oldUnsettled);
+    expect(mergedForward?.ledgerId).toBe(freshAfterCompact.ledgerId);
+    expect(mergedForward?.items).toHaveLength(4);
+    expect(mergedForward?.lastPlanTurnIndex).toBe(19);
+    expect(mergedReverse?.ledgerId).toBe(freshAfterCompact.ledgerId);
+    expect(mergedReverse?.items).toHaveLength(4);
+
+    // 2) Same-ledgerId polluted disk snapshot (minTurn == 19 on both sides, old items carry higher lastSeenTurnIndex 32)
+    //    MUST self-heal via timestamp comparison and reset lastPlanTurnIndex back down to the clean items.
+    const pollutedDisk = {
+      ...freshAfterCompact,
+      lastPlanTurnIndex: 32,
+      items: [...freshAfterCompact.items, ...oldUnsettled.items],
+    };
+    const healed = mergeChecklistLedgers(pollutedDisk, freshAfterCompact);
+    expect(healed?.items.map((i) => i.title)).toEqual(freshAfterCompact.items.map((i) => i.title));
+    expect(healed?.lastPlanTurnIndex).toBe(19);
+    expect(isChecklistLedgerSettled(healed)).toBe(true);
+  });
+
   it('evaluates counterfactuals accurately for shadow_checklist_incomplete', () => {
     const ledger = applyChecklistUpdate({
       steps: [

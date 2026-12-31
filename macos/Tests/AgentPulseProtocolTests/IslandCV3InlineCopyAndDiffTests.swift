@@ -133,6 +133,78 @@ final class IslandCV3InlineCopyAndDiffTests: XCTestCase {
         XCTAssertFalse(truncatedText.hasSuffix("”"))
     }
 
+    func testLongIdentifiersInsertSoftBreaksForDisplayWhileKeepingCopyValueClean() throws {
+        let sample = "我来核实细节：A7 路由（状态实现 → AbstractBusinessService.payNotify），分支 feature/UFIIP-2025-97063133/add-taxi-coupon-location。"
+        let attr = InlineCopyableTextBuilder.buildAttributedString(
+            from: sample,
+            baseFont: NotchTypography.subagentDetail,
+            baseColor: PulsePalette.bodyText,
+            monoFont: .system(size: 12, weight: .medium, design: .monospaced),
+            includeQuotes: true
+        )
+        let rendered = String(attr.characters)
+        XCTAssertTrue(
+            rendered.contains("Abstract\u{200B}Business\u{200B}Service.\u{200B}pay\u{200B}Notify"),
+            "超长 Java 类名方法名应插入零宽软断点以避免上一行右侧留白: \(rendered)"
+        )
+        XCTAssertEqual(
+            rendered.replacingOccurrences(of: "\u{200B}", with: ""),
+            "“\(sample)”"
+        )
+
+        let branchLink = try XCTUnwrap(attr.runs.compactMap(\.link).first)
+        let decodedCopy = InlineCopyableTextBuilder.decodeCopyValue(from: branchLink)
+        XCTAssertEqual(decodedCopy, "feature/UFIIP-2025-97063133/add-taxi-coupon-location")
+        XCTAssertFalse(decodedCopy?.contains("\u{200B}") ?? true, "复制出的分支名绝不能混入零宽字符")
+    }
+
+    func testCJKParagraphsUseJustifiedAlignmentEliminatingTrailingGapWhileEnglishStaysLeft() throws {
+        let cjkMixed = "5 组 TS 测试已全部跑通 (96/96)，com.agentpulse.daemon 已重启生效 (PID 56887)，正等待 mcak dev && mcak doctor 完成 Vigil.app 部署体检"
+        let nsAttr = InlineCopyableTextBuilder.buildNSAttributedString(
+            from: cjkMixed,
+            baseFont: NSFont.systemFont(ofSize: 13.5, weight: .regular),
+            baseColor: .white,
+            monoFont: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium),
+            tokenColor: .systemBlue,
+            lineSpacing: 3.0,
+            includeQuotes: true
+        )
+        let paraStyle = try XCTUnwrap(nsAttr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertEqual(paraStyle.alignment, .justified, "含中文混排段落应启用两端对齐以消除行尾空白")
+
+        // 验证在 530pt 宽度下第一行贴满右边距（无 55pt 锯齿空白）
+        let storage = NSTextStorage(attributedString: nsAttr)
+        let container = NSTextContainer(size: NSSize(width: 530, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.maximumNumberOfLines = 3
+        container.lineBreakMode = .byTruncatingTail
+        let lm = NSLayoutManager()
+        lm.addTextContainer(container)
+        storage.addLayoutManager(lm)
+        lm.ensureLayout(for: container)
+
+        var firstLineWidth: CGFloat = 0
+        lm.enumerateLineFragments(forGlyphRange: lm.glyphRange(for: container)) { _, usedRect, _, _, stop in
+            firstLineWidth = usedRect.width
+            stop.pointee = true
+        }
+        XCTAssertGreaterThanOrEqual(firstLineWidth, 526, "第一行应两端对齐贴满 530pt 容器右边距，实际 \(firstLineWidth)")
+
+        // 纯英文段落应维持左对齐避免拉出大空格河
+        let pureEnglish = "Fixed ApprovalDiffReviewWindowController nonactivatingPanel behavior across fullscreen Spaces"
+        let engAttr = InlineCopyableTextBuilder.buildNSAttributedString(
+            from: pureEnglish,
+            baseFont: NSFont.systemFont(ofSize: 13.5, weight: .regular),
+            baseColor: .white,
+            monoFont: NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium),
+            tokenColor: .systemBlue,
+            lineSpacing: 3.0,
+            includeQuotes: false
+        )
+        let engStyle = try XCTUnwrap(engAttr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertEqual(engStyle.alignment, .left, "纯英文段落应维持左对齐")
+    }
+
     // MARK: - 3. Offscreen Rendering
 
     @MainActor
@@ -155,17 +227,97 @@ final class IslandCV3InlineCopyAndDiffTests: XCTestCase {
         let controlsView = HStack(spacing: 8) {
             VigilDiffActionBadge(title: "看 Diff")
             VigilDiffActionBadge(title: "看 Diff", isActive: true, isHovered: true)
+            VigilDiffActionBadge(title: "看 Diff", isSecondary: true)
+            VigilDiffActionBadge(title: "收起 Diff", isActive: true, isHovered: true, isSecondary: true)
             VigilDiffActionButton(title: "看 Diff", action: {})
             VigilDiffActionButton(title: "收起 Diff", isActive: true, action: {})
+            VigilDiffActionButton(title: "看 Diff", isSecondary: true, action: {})
         }
         .padding(8)
         .background(Color.black)
         .environment(\.colorScheme, .dark)
 
         let controlsHost = NSHostingView(rootView: controlsView)
-        controlsHost.frame = NSRect(x: 0, y: 0, width: 360, height: 48)
+        controlsHost.frame = NSRect(x: 0, y: 0, width: 520, height: 48)
         controlsHost.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(controlsHost.fittingSize.width, 0)
         XCTAssertGreaterThan(controlsHost.fittingSize.height, 0)
+    }
+
+    @MainActor
+    func testFindMatchesCacheAndJustifiedInlineTextNSViewHeightMemoization() {
+        InlineCopyableTextBuilder.clearFindMatchesCacheForTesting()
+        let sample = "已在 `npm run typecheck` 通过后更新 InlineCopyableText.swift，提交 a5fe4773c3。"
+        let first = InlineCopyableTextBuilder.findMatches(in: sample)
+        let second = InlineCopyableTextBuilder.findMatches(in: sample)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(second.map(\.copyValue), ["npm run typecheck", "InlineCopyableText.swift", "a5fe4773c3"])
+
+        let view = JustifiedInlineTextNSView(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        let baseFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+        let monoFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        let baseColor = NSColor(srgbRed: 0.8, green: 0.82, blue: 0.86, alpha: 1.0)
+        let tokenColor = NSColor(srgbRed: 0.35, green: 0.65, blue: 1.0, alpha: 1.0)
+
+        view.updateContent(
+            text: sample,
+            baseFont: baseFont,
+            baseColor: baseColor,
+            monoFont: monoFont,
+            tokenColor: tokenColor,
+            lineLimit: 3,
+            lineSpacing: 3.0,
+            includeQuotes: true
+        )
+        let h1 = view.measureHeight(forWidth: 200.2)
+        let h1Quantized = view.measureHeight(forWidth: 200.1)
+        XCTAssertEqual(h1, h1Quantized)
+
+        // Repeating updateContent with equivalent color/font instances must stay stable.
+        view.updateContent(
+            text: sample,
+            baseFont: baseFont,
+            baseColor: baseColor,
+            monoFont: monoFont,
+            tokenColor: tokenColor,
+            lineLimit: 3,
+            lineSpacing: 3.0,
+            includeQuotes: true
+        )
+        XCTAssertEqual(view.measureHeight(forWidth: 200.2), h1)
+
+        // Changing content must invalidate cached height.
+        let longer = String(repeating: sample, count: 4)
+        view.updateContent(
+            text: longer,
+            baseFont: baseFont,
+            baseColor: baseColor,
+            monoFont: monoFont,
+            tokenColor: tokenColor,
+            lineLimit: 6,
+            lineSpacing: 3.0,
+            includeQuotes: false
+        )
+        XCTAssertGreaterThan(view.measureHeight(forWidth: 200.2), h1)
+    }
+
+    func testFileDiffReaderPathInspectionCachesHandleHitsAndClearing() throws {
+        FileDiffReader.clearPathInspectionCachesForTesting()
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vigil-cache-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            FileDiffReader.clearPathInspectionCachesForTesting()
+        }
+
+        // Negative miss for .git ancestor is cached until cleared.
+        XCTAssertNil(FileDiffReader.nearestGitAncestorDir(for: tempRoot.path))
+        let dotGit = tempRoot.appendingPathComponent(".git", isDirectory: true)
+        try FileManager.default.createDirectory(at: dotGit, withIntermediateDirectories: true)
+        XCTAssertNil(FileDiffReader.nearestGitAncestorDir(for: tempRoot.path))
+
+        FileDiffReader.clearPathInspectionCachesForTesting()
+        XCTAssertNotNil(FileDiffReader.nearestGitAncestorDir(for: tempRoot.path))
     }
 }

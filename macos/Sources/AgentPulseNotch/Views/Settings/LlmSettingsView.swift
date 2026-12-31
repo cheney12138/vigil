@@ -113,19 +113,7 @@ enum LlmUsageAuditHelper {
     }
 
     static func formatTokenCount(_ count: Int) -> String {
-        if count <= 0 {
-            return "0"
-        }
-        if count < 1_000 {
-            return "\(count)"
-        }
-        if count < 1_000_000 {
-            return String(format: "%.1fk", Double(count) / 1_000.0)
-        }
-        if count < 1_000_000_000 {
-            return String(format: "%.1fM", Double(count) / 1_000_000.0)
-        }
-        return String(format: "%.1fB", Double(count) / 1_000_000_000.0)
+        VigilSettingsFormat.tokens(max(0, count)).replacingOccurrences(of: " tok", with: "")
     }
 
     static func formatLatency(_ ms: Int) -> String {
@@ -999,8 +987,8 @@ struct LlmSettingsView: View {
             ? LlmUsageAuditHelper.formatLatency(stats.avgLatencyMs)
             : "—"
 
-        return HStack(alignment: .top, spacing: 0) {
-            auditMetricColumn(
+        return HStack(spacing: 8) {
+            auditKpiTile(
                 title: "总消耗 Token",
                 value: totalValue,
                 valueTint: stats.totalTokens > 0 ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText,
@@ -1008,9 +996,7 @@ struct LlmSettingsView: View {
                 subtitleTint: VigilSettingsTheme.metaText
             )
 
-            auditVerticalDivider
-
-            auditMetricColumn(
+            auditKpiTile(
                 title: "模型调用",
                 value: callSummary.valueText,
                 valueTint: callSummary.hasDegraded ? PulsePalette.amber : (callSummary.totalRemoteCalls > 0 ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText),
@@ -1018,9 +1004,7 @@ struct LlmSettingsView: View {
                 subtitleTint: callSummary.hasDegraded ? PulsePalette.coral : VigilSettingsTheme.metaText
             )
 
-            auditVerticalDivider
-
-            auditMetricColumn(
+            auditKpiTile(
                 title: "缓存命中节省",
                 value: cacheValue,
                 valueTint: cacheActive ? PulsePalette.emerald : VigilSettingsTheme.metaText,
@@ -1028,9 +1012,7 @@ struct LlmSettingsView: View {
                 subtitleTint: stats.localCacheHits > 0 ? PulsePalette.emerald : VigilSettingsTheme.metaText
             )
 
-            auditVerticalDivider
-
-            auditMetricColumn(
+            auditKpiTile(
                 title: "平均耗时",
                 value: latencyValue,
                 valueTint: stats.remoteCalls > 0 ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText,
@@ -1038,27 +1020,21 @@ struct LlmSettingsView: View {
                 subtitleTint: VigilSettingsTheme.metaText
             )
         }
+        .padding(.horizontal, 16)
         .padding(.vertical, 12)
     }
 
-    private var auditVerticalDivider: some View {
-        Rectangle()
-            .fill(VigilSettingsTheme.rowDivider)
-            .frame(width: 1)
-            .padding(.vertical, 3)
-    }
-
-    private func auditMetricColumn(
+    private func auditKpiTile(
         title: String,
         value: String,
         valueTint: Color,
         subtitle: String,
         subtitleTint: Color
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(VigilSettingsTypography.captionMedium)
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                .font(VigilSettingsTypography.caption)
+                .foregroundStyle(VigilSettingsTheme.metaText)
                 .lineLimit(1)
 
             Text(value)
@@ -1072,11 +1048,16 @@ struct LlmSettingsView: View {
                 .font(VigilSettingsTypography.caption)
                 .monospacedDigit()
                 .foregroundStyle(subtitleTint)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                .fill(VigilSettingsTheme.insetSurface)
+        )
     }
 
     private func auditCategoryBreakdownBlock(_ stats: LlmUsageWindowStats) -> some View {
@@ -1428,7 +1409,7 @@ struct LlmSettingsView: View {
             "自动读取到的本机模型",
             summary: autoDiscoveredProfiles.isEmpty ? "暂未发现" : "\(autoDiscoveredProfiles.count) 个可用（只读）",
             topPadding: 10,
-            defaultExpanded: true
+            defaultExpanded: false
         ) {
             if autoDiscoveredProfiles.isEmpty {
                 emptyListRow("暂未在本机发现已登录渠道，可点击上方「刷新」重试。")
@@ -1626,10 +1607,10 @@ struct LlmSettingsView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                         .fill(PulsePalette.coral.opacity(0.08))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                                 .stroke(PulsePalette.coral.opacity(0.24), lineWidth: 1)
                         )
                 )
@@ -1656,10 +1637,10 @@ struct LlmSettingsView: View {
                 .foregroundStyle(Color.white.opacity(0.78))
                 .frame(width: 28, height: 26)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                         .fill(Color.white.opacity(0.06))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                                 .stroke(Color.white.opacity(0.11), lineWidth: 1)
                         )
                 )
@@ -2072,10 +2053,10 @@ struct LlmSettingsView: View {
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                     .fill(tint.opacity(0.10))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
                             .stroke(tint.opacity(0.26), lineWidth: 1)
                     )
             )

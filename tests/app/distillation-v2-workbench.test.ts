@@ -2740,4 +2740,209 @@ describe('Distillation v2 Workbench (Phase A2 End-to-End)', () => {
     );
     expect(skillMdContent).not.toContain('git push');
   });
+
+  it('diverts diff-review returns, strips island wrapper, filters ephemeral git branches, and recovers Multica workdir paths', async () => {
+    const home = await makeTempDir('vigil-v2-noise-fix-home-');
+    const repoA = path.join(home, 'work', 'project', 'honour-taxi-entrance');
+    const repoB = path.join(home, 'work', 'project', 'honour');
+    const multicaWorkdirA = path.join(
+      home,
+      'multica_workspaces',
+      '11111111-2222-3333-4444-555555555555',
+      'abc123',
+      'workdir',
+    );
+    const multicaWorkdirB = path.join(
+      home,
+      'multica_workspaces',
+      '11111111-2222-3333-4444-555555555555',
+      'def456',
+      'workdir',
+    );
+    await mkdir(repoA, { recursive: true });
+    await mkdir(repoB, { recursive: true });
+    await mkdir(multicaWorkdirA, { recursive: true });
+    await mkdir(multicaWorkdirB, { recursive: true });
+
+    const dbDir = path.join(home, '.smartflow');
+    await mkdir(dbDir, { recursive: true });
+    const dbPath = path.join(dbDir, 'trace.db');
+    const now = Date.now();
+    const db = createFullTraceDb(dbPath);
+    db.prepare(
+      `INSERT INTO sessions (session_id, agent, cwd, project_key, started_at, last_active_at)
+       VALUES (?, 'claude-code', ?, ?, ?, ?)`,
+    ).run('s-honour', repoB, repoB, now - 10_000, now);
+    db.close();
+
+    // 1) 审阅浮窗 + 内置「拆分步骤」预设 -> 直接忽略
+    recordLiveCorrectionBestEffort(
+      {
+        kind: 'approval_deny',
+        agent: 'claude-code',
+        cwd: repoB,
+        projectName: 'honour',
+        title: '审阅退回',
+        command: 'git commit -m "wip"',
+        reason:
+          '用户在改动审阅浮窗退回了本次操作并给出修改意见：「请先将改文件/提交与验证操作拆分，先拆分后再提交」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        sessionId: 's-diff-split',
+        timestamp: now - 5_000,
+      },
+      dbPath,
+    );
+
+    // 2) 审阅浮窗 + 空洞测试文本 -> 分流 semantic_correction 后在 noise_filter 拦截
+    recordLiveCorrectionBestEffort(
+      {
+        kind: 'approval_deny',
+        agent: 'claude-code',
+        cwd: repoB,
+        projectName: 'honour',
+        title: '审阅退回',
+        command: 'git commit -m "wip"',
+        reason:
+          '用户在改动审阅浮窗退回了本次操作并给出修改意见：「test」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        sessionId: 's-diff-test',
+        timestamp: now - 4_500,
+      },
+      dbPath,
+    );
+
+    // 3) 审阅浮窗 + 真实强约束 -> 走 semantic_correction 而不是 approval_reject_exact
+    recordLiveCorrectionBestEffort(
+      {
+        kind: 'approval_deny',
+        agent: 'claude-code',
+        cwd: repoB,
+        projectName: 'honour',
+        title: '审阅退回',
+        command: 'git commit -m "wip"',
+        reason:
+          '用户在改动审阅浮窗退回了本次操作并给出修改意见：「禁止在 Util 工具类中定义业务静态内部类」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        sessionId: 's-diff-rule',
+        timestamp: now - 4_000,
+      },
+      dbPath,
+    );
+
+    // 4) 一次性特性/工单分支常规 git push -> 在 noise_filter 以 ephemeral_git_branch_command 拦下
+    recordLiveCorrectionBestEffort(
+      {
+        kind: 'approval_deny',
+        agent: 'claude-code',
+        cwd: repoB,
+        projectName: 'honour',
+        title: '拒绝推送',
+        command: 'git push origin feature/UFIIP-2025-97063133/add-taxi-coupon-location',
+        reason:
+          '用户在灵动岛退回了本次操作并给出修改意见：「先确认下变更范围再推分支」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        sessionId: 's-eph-push',
+        timestamp: now - 3_500,
+      },
+      dbPath,
+    );
+
+    // 5) Multica workdir 通过 command 中的 cd <realRepo> 还原真实仓库路径
+    recordLiveCorrectionBestEffort(
+      {
+        kind: 'approval_deny',
+        agent: 'claude-code',
+        cwd: multicaWorkdirA,
+        projectName: 'workdir',
+        title: '禁止强推主分支',
+        command: `cd "${repoA}" && git push --force origin main`,
+        reason:
+          '用户在灵动岛退回了本次操作并给出修改意见：「严禁未经评审强推主分支」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        sessionId: 's-multica-cd',
+        timestamp: now - 3_000,
+      },
+      dbPath,
+    );
+
+    // 6) Multica workdir 无 cd 时通过 projectName 中的 "TRA-2165 · honour" 还原常驻仓库
+    recordLiveCorrectionBestEffort(
+      {
+        kind: 'approval_deny',
+        agent: 'claude-code',
+        cwd: multicaWorkdirB,
+        projectName: 'TRA-2165 · honour',
+        title: '禁止清空未跟踪文件',
+        command: 'git clean -fdx',
+        reason:
+          '用户在灵动岛退回了本次操作并给出修改意见：「禁止未经确认清空未跟踪文件」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        sessionId: 's-multica-name',
+        timestamp: now - 2_500,
+      },
+      dbPath,
+    );
+
+    // 7) 泛化命令带理由降级 L1 时不出现 `拦截「reason:` 复读标题
+    recordLiveCorrectionBestEffort(
+      {
+        kind: 'approval_deny',
+        agent: 'claude-code',
+        cwd: repoB,
+        projectName: 'honour',
+        title: '拒绝 python3',
+        command: 'python3',
+        reason:
+          '用户在灵动岛退回了本次操作并给出修改意见：「必须先激活专属虚拟环境再执行脚本」。请不要中止任务，直接按此意见修改并重新验证后再继续。',
+        sessionId: 's-reason-clean',
+        timestamp: now - 2_000,
+      },
+      dbPath,
+    );
+
+    const workbench = new SqliteAssetWorkbenchAdapter({ dbPath, homeDir: home });
+    const snap = workbench.getWorkbenchSnapshot();
+    const candidates = snap.candidates;
+    const rejected = snap.rejectedCandidates;
+
+    // 审阅浮窗 + 内置预设 / 空洞文本 / 一次性分支 均不得进入待审候选
+    expect(
+      candidates.some((c) => c.title.includes('请先将改文件') || c.title.includes('test')),
+    ).toBe(false);
+    expect(
+      candidates.some((c) => c.title.includes('UFIIP-2025-97063133')),
+    ).toBe(false);
+    // 审阅浮窗强约束绝不进入 approval_reject_exact（未配模型时在 semantic_judge 被拦截）
+    expect(
+      candidates.some(
+        (c) => c.detectorId === 'approval_reject_exact' && c.title.includes('Util 工具类'),
+      ),
+    ).toBe(false);
+    expect(
+      rejected.some(
+        (r) =>
+          r.detectorId === 'semantic_correction' &&
+          r.summary.includes('Util 工具类'),
+      ),
+    ).toBe(true);
+    expect(
+      rejected.some((r) => r.filteredReasonCode === 'ephemeral_git_branch_command'),
+    ).toBe(true);
+
+    // Multica workdir 路径还原校验
+    const recoveredCd = candidates.find((c) => c.title.includes('严禁未经评审强推主分支'));
+    expect(recoveredCd).toBeDefined();
+    expect(recoveredCd?.projectName).toBe('honour-taxi-entrance');
+    expect(recoveredCd?.projectCwd).toBe(repoA);
+    expect(recoveredCd?.targetPath).not.toContain('workdir');
+    expect(recoveredCd?.evidences[0]?.quote).not.toContain('用户在灵动岛退回了');
+
+    const recoveredName = candidates.find((c) => c.title.includes('禁止未经确认清空未跟踪文件'));
+    expect(recoveredName).toBeDefined();
+    expect(recoveredName?.projectName).toBe('honour');
+    expect(recoveredName?.projectCwd).toBe(repoB);
+    expect(recoveredName?.targetPath).not.toContain('workdir');
+
+    // reason: 指纹降级 L1 标题干净无复读
+    const reasonCand = candidates.find((c) =>
+      c.title.includes('必须先激活专属虚拟环境再执行脚本'),
+    );
+    expect(reasonCand).toBeDefined();
+    expect(reasonCand?.exportKind).toBe('l1_rule');
+    expect(reasonCand?.title).not.toContain('拦截「reason:');
+  });
 });

@@ -558,7 +558,10 @@ function extractFileDeltas(truth: WorkspaceGroundTruth): GitFileDelta[] {
 
 /**
  * Computes file deltas introduced or expanded between `baseline` and `latest`.
- * When `headCommit` changed (or baseline was not a Git repo), returns all `latest` deltas.
+ * When baseline was not a Git repo, returns all `latest` deltas.
+ * When `headCommit` changed, returns tracked `latest` deltas (since `git diff HEAD`
+ * is relative to HEAD) while still excluding/diffing pre-existing `untracked` files
+ * (since untracked files are independent of HEAD).
  */
 export function diffGitGroundTruth(
   baseline: WorkspaceGroundTruth,
@@ -568,7 +571,7 @@ export function diffGitGroundTruth(
     return [];
   }
   const latestDeltas = extractFileDeltas(latest);
-  if (!baseline.isGitRepo || baseline.headCommit !== latest.headCommit) {
+  if (!baseline.isGitRepo) {
     return latestDeltas;
   }
 
@@ -576,6 +579,31 @@ export function diffGitGroundTruth(
   const baseByPath = new Map<string, GitFileDelta>();
   for (const delta of baseDeltas) {
     baseByPath.set(delta.path, delta);
+  }
+
+  if (baseline.headCommit !== latest.headCommit) {
+    const diff: GitFileDelta[] = [];
+    for (const entry of latestDeltas) {
+      if (entry.status === 'untracked') {
+        const base = baseByPath.get(entry.path);
+        if (base !== undefined && base.status === 'untracked') {
+          if (entry.addedLines === base.addedLines && entry.removedLines === base.removedLines) {
+            continue;
+          }
+          if (entry.addedLines >= base.addedLines && entry.removedLines >= base.removedLines) {
+            diff.push({
+              path: entry.path,
+              status: 'untracked',
+              addedLines: entry.addedLines - base.addedLines,
+              removedLines: entry.removedLines - base.removedLines,
+            });
+            continue;
+          }
+        }
+      }
+      diff.push(entry);
+    }
+    return diff;
   }
 
   const diff: GitFileDelta[] = [];

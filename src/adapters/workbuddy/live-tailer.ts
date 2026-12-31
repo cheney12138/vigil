@@ -14,7 +14,14 @@ import path from 'node:path';
 
 import type { FactEvent } from '../../domain/types.js';
 import type { LiveFactsBatch, LiveIngestionPort } from '../../ports/live.js';
-import { readFileLinesChunked } from '../shared/chunked-file-reader.js';
+import {
+  DEFAULT_HEADER_SNIFF_BYTES,
+  DEFAULT_INITIAL_REPLAY_TAIL_BYTES,
+  DEFAULT_MAX_INITIAL_REPLAY_BYTES,
+  readFileLinesChunked,
+  readLeadingLines,
+  resolveInitialReplayOffset,
+} from '../shared/chunked-file-reader.js';
 import {
   defaultWorkBuddyProjectsDir,
   defaultWorkBuddyRoot,
@@ -38,6 +45,7 @@ const EVICTION_QUIET_MS = 60_000;
 const DISCOVERY_THROTTLE_MAX_MS = 4_000;
 const DB_REFRESH_TTL_MS = 10_000;
 const MAX_WALK_DEPTH = 4;
+const REPLAY_EMIT_CHUNK_EVENTS = 2_000;
 const NEWLINE = 0x0a;
 
 export interface WorkBuddyLiveTailerOptions extends WorkBuddyParserOptions {
@@ -48,6 +56,8 @@ export interface WorkBuddyLiveTailerOptions extends WorkBuddyParserOptions {
   now?: () => number;
   maxActiveFiles?: number;
   activeWindowMs?: number;
+  maxFullReplayBytes?: number;
+  tailWindowBytes?: number;
   onLog?: (message: string) => void;
 }
 
@@ -69,6 +79,8 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
   private readonly now: () => number;
   private readonly maxActiveFiles: number;
   private readonly activeWindowMs: number;
+  private readonly maxFullReplayBytes: number;
+  private readonly tailWindowBytes: number;
   private readonly parserOptions: WorkBuddyParserOptions;
   private readonly onLog: ((message: string) => void) | undefined;
 
@@ -110,6 +122,18 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
       options?.activeWindowMs !== undefined && options.activeWindowMs > 0
         ? Math.floor(options.activeWindowMs)
         : DEFAULT_ACTIVE_WINDOW_MS;
+    this.maxFullReplayBytes =
+      options?.maxFullReplayBytes !== undefined &&
+      Number.isFinite(options.maxFullReplayBytes) &&
+      options.maxFullReplayBytes > 0
+        ? Math.floor(options.maxFullReplayBytes)
+        : DEFAULT_MAX_INITIAL_REPLAY_BYTES;
+    this.tailWindowBytes =
+      options?.tailWindowBytes !== undefined &&
+      Number.isFinite(options.tailWindowBytes) &&
+      options.tailWindowBytes > 0
+        ? Math.floor(options.tailWindowBytes)
+        : DEFAULT_INITIAL_REPLAY_TAIL_BYTES;
     this.onLog = options?.onLog;
     this.parserOptions = {
       ...(options?.classifyAction !== undefined ? { classifyAction: options.classifyAction } : {}),
@@ -453,11 +477,83 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
   }
 
   private async replayFull(cursor: FileCursor): Promise<void> {
+    let fileSize = 0;
+    try {
+      fileSize = (await stat(cursor.filePath)).size;
+    } catch {
+      this.tracked.delete(cursor.filePath);
+      this.explicitlyWatched.delete(cursor.filePath);
+      return;
+    }
+
+    const startOffset = resolveInitialReplayOffset(
+      fileSize,
+      this.maxFullReplayBytes,
+      this.tailWindowBytes,
+    );
     const parser = this.createParser(cursor.filePath);
-    const events: FactEvent[] = [];
-    const warnings: string[] = [];
+    let events: FactEvent[] = [];
+    let warnings: string[] = [];
+
+    if (startOffset > 0) {
+      const leadLines = await readLeadingLines(cursor.filePath, 3, DEFAULT_HEADER_SNIFF_BYTES);
+      let fedSessionMeta = false;
+      let fallbackCwd: string | undefined;
+      let fallbackModel: string | undefined;
+      for (const raw of leadLines) {
+        try {
+          const obj = JSON.parse(raw) as unknown;
+          if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) continue;
+          const record = obj as Record<string, unknown>;
+          if (record['type'] === 'session-meta') {
+            const res = parser.feed(raw);
+            for (const ev of res.events) events.push(ev);
+            for (const w of res.warnings) warnings.push(w);
+            fedSessionMeta = true;
+            break;
+          }
+          if (fallbackCwd === undefined && typeof record['cwd'] === 'string') {
+            const trimmed = record['cwd'].trim();
+            if (trimmed.length > 0) fallbackCwd = trimmed;
+          }
+          if (fallbackModel === undefined && typeof record['model'] === 'string') {
+            const trimmed = record['model'].trim();
+            if (trimmed.length > 0) fallbackModel = trimmed;
+          }
+        } catch {
+          // 忽略损坏的首行元数据
+        }
+      }
+      if (!fedSessionMeta && (fallbackCwd !== undefined || fallbackModel !== undefined)) {
+        parser.backfillContext(fallbackCwd, fallbackModel);
+      }
+    }
+
+    cursor.parser = parser;
+    let emittedAny = false;
     let batchLines: string[] = [];
     let batchChars = 0;
+
+    const emitBuffered = (): void => {
+      if (events.length === 0) return;
+      let chunkEvents = events;
+      const chunkWarnings = warnings;
+      events = [];
+      warnings = [];
+      const isReset = !emittedAny;
+      if (isReset && !parser.isMetaEmitted) {
+        const meta = parser.buildSessionMeta(parser.lastTimestamp);
+        const first = chunkEvents[0];
+        if (first !== undefined && first.parentId === null) {
+          chunkEvents = [meta, { ...first, parentId: meta.id } as FactEvent, ...chunkEvents.slice(1)];
+        } else {
+          chunkEvents = [meta, ...chunkEvents];
+        }
+      }
+      emittedAny = true;
+      this.emit(chunkEvents, chunkWarnings, isReset, cursor);
+    };
+
     const flushBatch = (): void => {
       if (batchLines.length === 0) return;
       const res = parser.feed(batchLines.join('\n'));
@@ -465,17 +561,24 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
       for (const w of res.warnings) warnings.push(w);
       batchLines = [];
       batchChars = 0;
+      if (events.length >= REPLAY_EMIT_CHUNK_EVENTS) {
+        emitBuffered();
+      }
     };
 
     let readResult;
     try {
-      readResult = await readFileLinesChunked(cursor.filePath, (line) => {
-        batchLines.push(line);
-        batchChars += line.length;
-        if (batchChars >= 128 * 1024) {
-          flushBatch();
-        }
-      });
+      readResult = await readFileLinesChunked(
+        cursor.filePath,
+        (line) => {
+          batchLines.push(line);
+          batchChars += line.length;
+          if (batchChars >= 128 * 1024) {
+            flushBatch();
+          }
+        },
+        startOffset > 0 ? { startOffset, discardPartialFirstLine: true } : undefined,
+      );
     } catch {
       this.tracked.delete(cursor.filePath);
       this.explicitlyWatched.delete(cursor.filePath);
@@ -484,9 +587,8 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
 
     cursor.byteOffset = readResult.nextOffset;
     cursor.remainder = readResult.remainderBytes;
-    cursor.parser = parser;
 
-    if (readResult.nextOffset === 0) {
+    if (readResult.bytesRead === 0 || (startOffset === 0 && readResult.nextOffset === 0)) {
       cursor.ready = false;
       return;
     }
@@ -494,20 +596,10 @@ export class WorkBuddyLiveTailer implements LiveIngestionPort {
     flushBatch();
     cursor.ready = true;
 
-    let finalEvents = events;
-    if (!cursor.parser.isMetaEmitted) {
-      const meta = cursor.parser.buildSessionMeta(cursor.parser.lastTimestamp);
-      const first = events[0];
-      if (first !== undefined && first.parentId === null) {
-        finalEvents = [meta, { ...first, parentId: meta.id } as FactEvent, ...events.slice(1)];
-      } else {
-        finalEvents = [meta, ...events];
-      }
+    if (!emittedAny && events.length === 0 && !parser.isMetaEmitted) {
+      events.push(parser.buildSessionMeta(parser.lastTimestamp));
     }
-
-    if (finalEvents.length > 0) {
-      this.emit(finalEvents, warnings, true, cursor);
-    }
+    emitBuffered();
   }
 
   private async readIncremental(cursor: FileCursor, size: number): Promise<void> {

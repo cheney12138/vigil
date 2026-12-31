@@ -4641,7 +4641,8 @@ final class PulseStoreInteractionTests: XCTestCase {
             emptyReason: nil,
             prePushWarning: "命令在推送前内嵌了未执行的改文件脚本"
         )
-        XCTAssertTrue(
+        // 0 个已落盘文件时绝不渲染「看 Diff」入口条（由独立 prePushWarningBanner 展示告警，避免“无 Diff 却亮看 Diff”自相矛盾）
+        XCTAssertFalse(
             InteractionPromptCard.shouldRenderGitChangesSummaryStrip(
                 snapshot: warningOnlySnapshot,
                 isLoading: false

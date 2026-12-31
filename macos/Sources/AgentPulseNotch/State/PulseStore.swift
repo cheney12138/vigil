@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit.ps
 import Observation
 
 extension VigilPreferenceKeys {
@@ -7,7 +8,240 @@ extension VigilPreferenceKeys {
     public static let preventInteractiveHangEnabled = "vigil.guard.preventInteractiveHang"
     public static let secretGuardEnabled = "vigil.guard.secretGuard"
     public static let coldCacheAlertEnabled = "vigil.guard.coldCacheAlert"
+    public static let cacheKeepaliveEnabled = "vigil.guard.cacheKeepaliveEnabled"
+    public static let cacheKeepaliveMaxPings = "vigil.guard.cacheKeepaliveMaxPings"
+    public static let cacheKeepalivePauseOnBattery = "vigil.guard.cacheKeepalivePauseOnBattery"
     public static let pinnedWorkspaceIds = "vigil.pinnedWorkspaceIds"
+}
+
+/// 宿主机睡眠、锁屏、低电量与电池供电状态快照（供缓存保活守卫使用）。
+public struct HostPresenceState: Equatable, Sendable {
+    public var isSleeping: Bool
+    public var isScreenLocked: Bool
+    public var isLowPowerMode: Bool
+    public var isOnBattery: Bool
+
+    public init(
+        isSleeping: Bool = false,
+        isScreenLocked: Bool = false,
+        isLowPowerMode: Bool = false,
+        isOnBattery: Bool = false
+    ) {
+        self.isSleeping = isSleeping
+        self.isScreenLocked = isScreenLocked
+        self.isLowPowerMode = isLowPowerMode
+        self.isOnBattery = isOnBattery
+    }
+}
+
+/// 监听系统睡眠/唤醒、锁屏/解锁、低电量模式与电池供电变化，并以防抖方式上报给 `PulseStore`。
+@MainActor
+public final class HostPresenceMonitor {
+    public var onChange: ((HostPresenceState, _ immediate: Bool) -> Void)?
+
+    private let batteryStateProvider: () -> Bool
+    private let lowPowerModeProvider: () -> Bool
+    private let debounceNanoseconds: UInt64
+    private var isStarted = false
+
+    private(set) var currentState: HostPresenceState = HostPresenceState()
+    nonisolated(unsafe) private var debounceTask: Task<Void, Never>?
+    nonisolated(unsafe) private var workspaceObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var distributedObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var defaultObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var powerSourceRunLoopSource: CFRunLoopSource?
+
+    public init(
+        debounceNanoseconds: UInt64 = 150_000_000,
+        batteryStateProvider: @escaping () -> Bool = { HostPresenceMonitor.queryIsOnBattery() },
+        lowPowerModeProvider: @escaping () -> Bool = { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    ) {
+        self.debounceNanoseconds = debounceNanoseconds
+        self.batteryStateProvider = batteryStateProvider
+        self.lowPowerModeProvider = lowPowerModeProvider
+    }
+
+    deinit {
+        debounceTask?.cancel()
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        let distCenter = DistributedNotificationCenter.default()
+        for observer in distributedObservers {
+            distCenter.removeObserver(observer)
+        }
+        let nc = NotificationCenter.default
+        for observer in defaultObservers {
+            nc.removeObserver(observer)
+        }
+        if let source = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+    }
+
+    nonisolated public static func queryIsOnBattery() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let sourceType = IOPSGetProvidingPowerSourceType(info)?.takeRetainedValue() as String? else {
+            return false
+        }
+        return sourceType == kIOPSBatteryPowerValue
+    }
+
+    public func start() {
+        guard !isStarted else { return }
+        isStarted = true
+
+        currentState.isLowPowerMode = lowPowerModeProvider()
+        currentState.isOnBattery = batteryStateProvider()
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.willSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.update(isSleeping: true, immediate: true)
+                }
+            }
+        )
+        workspaceObservers.append(
+            wsCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.update(isSleeping: false, refreshPower: true, immediate: false)
+                }
+            }
+        )
+
+        let distCenter = DistributedNotificationCenter.default()
+        distributedObservers.append(
+            distCenter.addObserver(
+                forName: NSNotification.Name("com.apple.screenIsLocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.update(isScreenLocked: true, immediate: false)
+                }
+            }
+        )
+        distributedObservers.append(
+            distCenter.addObserver(
+                forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.update(isScreenLocked: false, refreshPower: true, immediate: false)
+                }
+            }
+        )
+
+        let nc = NotificationCenter.default
+        defaultObservers.append(
+            nc.addObserver(
+                forName: .NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshPowerState()
+                }
+            }
+        )
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        if let source = IOPSNotificationCreateRunLoopSource({ ctx in
+            guard let ctx else { return }
+            let monitor = Unmanaged<HostPresenceMonitor>.fromOpaque(ctx).takeUnretainedValue()
+            Task { @MainActor [weak monitor] in
+                monitor?.refreshPowerState()
+            }
+        }, context)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoopSource = source
+        }
+
+        onChange?(currentState, true)
+    }
+
+    public func stop() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            wsCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+
+        let distCenter = DistributedNotificationCenter.default()
+        for observer in distributedObservers {
+            distCenter.removeObserver(observer)
+        }
+        distributedObservers.removeAll()
+
+        let nc = NotificationCenter.default
+        for observer in defaultObservers {
+            nc.removeObserver(observer)
+        }
+        defaultObservers.removeAll()
+
+        if let source = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            powerSourceRunLoopSource = nil
+        }
+        isStarted = false
+    }
+
+    internal func update(
+        isSleeping: Bool? = nil,
+        isScreenLocked: Bool? = nil,
+        isLowPowerMode: Bool? = nil,
+        isOnBattery: Bool? = nil,
+        refreshPower: Bool = false,
+        immediate: Bool = false
+    ) {
+        var next = currentState
+        if let isSleeping { next.isSleeping = isSleeping }
+        if let isScreenLocked { next.isScreenLocked = isScreenLocked }
+        if refreshPower {
+            next.isLowPowerMode = lowPowerModeProvider()
+            next.isOnBattery = batteryStateProvider()
+        }
+        if let isLowPowerMode { next.isLowPowerMode = isLowPowerMode }
+        if let isOnBattery { next.isOnBattery = isOnBattery }
+        currentState = next
+        scheduleEmit(next, immediate: immediate)
+    }
+
+    internal func refreshPowerState() {
+        update(
+            isLowPowerMode: lowPowerModeProvider(),
+            isOnBattery: batteryStateProvider(),
+            immediate: false
+        )
+    }
+
+    private func scheduleEmit(_ snapshot: HostPresenceState, immediate: Bool) {
+        debounceTask?.cancel()
+        if immediate || debounceNanoseconds == 0 {
+            debounceTask = nil
+            onChange?(snapshot, immediate)
+            return
+        }
+        let delay = debounceNanoseconds
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.onChange?(self.currentState, false)
+        }
+    }
 }
 
 // ============================================================================
@@ -436,6 +670,16 @@ public final class PulseStore {
     public var secretGuardEnabled: Bool
     /// 省时防浪费护栏：长对话变冷前灵动岛提前提醒（默认开启）。
     public var coldCacheAlertEnabled: Bool
+    /// 长对话闲置自动保活缓存开关（默认开启，内置费率与硬件安全护栏）。
+    public var cacheKeepaliveEnabled: Bool
+    /// 单次空闲周期内自动保活上限（默认 3 次，限制在 2...4）。
+    public var cacheKeepaliveMaxPings: Int
+    /// 使用电池供电时自动暂停缓存保活（默认开启）。
+    public var cacheKeepalivePauseOnBattery: Bool
+    /// 本地已手动暂停缓存保活的会话 ID 集合。
+    public private(set) var pausedKeepaliveSessionIds: Set<String> = []
+    /// 最近一次已知的宿主机睡眠 / 锁屏 / 省电 / 电池状态。
+    public private(set) var hostPresence: HostPresenceState = HostPresenceState()
     /// 任务卡片状态栏是否显示会话累计 Token 与估算费用（默认关闭）。
     public var showSessionTokenUsage: Bool
     /// 任务卡片头部上下文用量指示器的显示模式（默认仅显示百分比圆环）。
@@ -750,6 +994,14 @@ public final class PulseStore {
     public var autoCompactAuditWindowDays: Int = 14
     public private(set) var isAutoCompactAuditLoading: Bool = false
 
+    /// 缓存保活审计快照（由后台 SSOT 持久化与下发）。
+    public private(set) var cacheKeepaliveAudit: CacheKeepaliveAuditSnapshot? = nil
+    public var cacheKeepaliveAuditWindowDays: Int = 14
+    public private(set) var isCacheKeepaliveAuditLoading: Bool = false
+    /// Antigravity 极简保活 Sidecar 一键安装/卸载状态与反馈。
+    public private(set) var isCacheKeepaliveSidecarBusy: Bool = false
+    public private(set) var cacheKeepaliveSidecarFeedback: String? = nil
+
     /// 本地 Loopback OTLP/HTTP 通用接收器状态（M9.1）。
     public private(set) var otlpReceiverStatus: OtlpReceiverStatus?
     public private(set) var isOtlpReceiverUpdating: Bool = false
@@ -903,6 +1155,8 @@ public final class PulseStore {
     @ObservationIgnored private var contextPolicyActionTimeoutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var contextPolicyFeedbackTask: Task<Void, Never>?
     @ObservationIgnored private var autoCompactAuditTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var cacheKeepaliveAuditTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var cacheKeepaliveSidecarTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var otlpReceiverUpdateTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var localHooksRefreshTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var localHooksMutateTimeoutTasks: [String: Task<Void, Never>] = [:]
@@ -965,6 +1219,8 @@ public final class PulseStore {
     internal static let focusKeepaliveIntervalSeconds: TimeInterval = 60
     @ObservationIgnored private var lastSentWorkspaceDisplayConfigSignature: String?
     @ObservationIgnored private var lastSentRuntimeGuardrailConfigSignature: String?
+    @ObservationIgnored private var lastSentHostPresence: HostPresenceState?
+    @ObservationIgnored private let hostPresenceMonitor = HostPresenceMonitor()
     @ObservationIgnored private var lastSentFocusFilterSignature: String?
     @ObservationIgnored private var hasSyncedFocusFilterOnSnapshot = false
 
@@ -1223,6 +1479,22 @@ public final class PulseStore {
             forKey: VigilPreferenceKeys.coldCacheAlertEnabled,
             defaultValue: true
         )
+        self.cacheKeepaliveEnabled = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.cacheKeepaliveEnabled,
+            defaultValue: true
+        )
+        if userDefaults.object(forKey: VigilPreferenceKeys.cacheKeepaliveMaxPings) == nil {
+            self.cacheKeepaliveMaxPings = 3
+        } else {
+            let storedMaxPings = userDefaults.integer(forKey: VigilPreferenceKeys.cacheKeepaliveMaxPings)
+            self.cacheKeepaliveMaxPings = min(max(storedMaxPings, 2), 4)
+        }
+        self.cacheKeepalivePauseOnBattery = Self.readBool(
+            from: userDefaults,
+            forKey: VigilPreferenceKeys.cacheKeepalivePauseOnBattery,
+            defaultValue: true
+        )
         // 存量用户一次性迁移：默认关闭「卡片显示会话 Token 消耗」，
         // 迁移完成后保留用户后续手动开启的偏好。
         if !userDefaults.bool(forKey: VigilPreferenceKeys.migratedCardDisplayOptionalMetricsOffV1) {
@@ -1371,6 +1643,16 @@ public final class PulseStore {
                 }
             }
         }
+        hostPresenceMonitor.onChange = { [weak self] state, immediate in
+            self?.updateHostPresence(
+                isSleeping: state.isSleeping,
+                isScreenLocked: state.isScreenLocked,
+                isLowPowerMode: state.isLowPowerMode,
+                isOnBattery: state.isOnBattery,
+                force: immediate
+            )
+        }
+        hostPresenceMonitor.start()
         client.start(
             onMessage: { [weak self] message in
                 Task { @MainActor [weak self] in
@@ -1399,6 +1681,7 @@ public final class PulseStore {
             pushClientFocusState(force: true)
             pushWorkspaceDisplayConfig(force: true)
             pushRuntimeGuardrailConfig(force: true)
+            pushHostPresenceUpdate(force: true)
             hasSyncedFocusFilterOnSnapshot = false
             lastSentFocusFilterSignature = nil
             syncFocusFilterToDaemon()
@@ -1430,6 +1713,8 @@ public final class PulseStore {
             clearInFlightSources()
             clearInFlightLlmRequests()
             clearInFlightAutoCompactAuditRequests()
+            clearInFlightCacheKeepaliveAuditRequests()
+            clearInFlightCacheKeepaliveSidecarRequests()
             clearInFlightNotifyRequests()
             clearInFlightCheckpointRequests()
             clearInFlightHeadlessControlRequests()
@@ -1443,6 +1728,7 @@ public final class PulseStore {
             lastSentFocusAt = nil
             lastSentWorkspaceDisplayConfigSignature = nil
             lastSentRuntimeGuardrailConfigSignature = nil
+            lastSentHostPresence = nil
             lastSentFocusFilterSignature = nil
             hasSyncedFocusFilterOnSnapshot = false
             clearDaemonPendingInteractionsOnDisconnect()
@@ -1466,10 +1752,13 @@ public final class PulseStore {
             NSWorkspace.shared.notificationCenter.removeObserver(frontmostAppObserver)
             self.frontmostAppObserver = nil
         }
+        hostPresenceMonitor.stop()
+        hostPresenceMonitor.onChange = nil
         lastSentFocusSignature = nil
             lastSentFocusAt = nil
         lastSentWorkspaceDisplayConfigSignature = nil
         lastSentRuntimeGuardrailConfigSignature = nil
+        lastSentHostPresence = nil
         lastSentFocusFilterSignature = nil
         hasSyncedFocusFilterOnSnapshot = false
         client.stop()
@@ -1483,6 +1772,8 @@ public final class PulseStore {
         clearInFlightSources()
         clearInFlightLlmRequests()
         clearInFlightAutoCompactAuditRequests()
+        clearInFlightCacheKeepaliveAuditRequests()
+        clearInFlightCacheKeepaliveSidecarRequests()
         clearInFlightNotifyRequests()
         clearInFlightWorktreeRequests()
         clearInFlightCheckpointRequests()
@@ -1513,12 +1804,38 @@ public final class PulseStore {
         }
     }
 
+    internal static let systemWakeDebounceSeconds: TimeInterval = 2.0
+    @ObservationIgnored private var lastSystemWakeHandledAt: TimeInterval?
+
     /// Immediately recovers the daemon socket and prunes expired interactions on system/screen wake.
-    public func handleSystemWake() {
+    public func handleSystemWake(
+        force: Bool = false,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        if !force,
+           let last = lastSystemWakeHandledAt,
+           nowUptime >= last,
+           nowUptime - last < Self.systemWakeDebounceSeconds {
+            return
+        }
+        lastSystemWakeHandledAt = nowUptime
         AppTraceRecorder.shared.record("system_wake_reconnect")
         client.reconnectOrPing()
         pruneExpiredInteractions()
         syncAxApprovalBridgePolling()
+    }
+
+    /// Releases heavy Settings-only audit/inventory payloads when the Settings window is torn down.
+    /// Preserves active sessions/workspaces, `approvalAudit` (used by approval cards & Diff review),
+    /// and summary models directly observed by `StatusBarPopoverView`.
+    public func releaseColdSettingsPayloads() {
+        rejectedAssetCandidates = []
+        managedArtifacts = nil
+        llmUsageAudit = nil
+        hygieneSessionAudit = nil
+        autoCompactAudit = nil
+        cacheKeepaliveAudit = nil
+        localHooksSnapshot = nil
     }
 
     // MARK: - UI intents
@@ -2452,6 +2769,99 @@ public final class PulseStore {
         pushRuntimeGuardrailConfig(force: true)
     }
 
+    public func setCacheKeepaliveEnabled(_ enabled: Bool) {
+        guard cacheKeepaliveEnabled != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_cache_keepalive", "enabled": enabled ? "true" : "false"]
+        )
+        cacheKeepaliveEnabled = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.cacheKeepaliveEnabled)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setCacheKeepaliveMaxPings(_ maxPings: Int) {
+        let clamped = min(max(maxPings, 2), 4)
+        guard cacheKeepaliveMaxPings != clamped else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "set_cache_keepalive_max_pings", "maxPings": "\(clamped)"]
+        )
+        cacheKeepaliveMaxPings = clamped
+        userDefaults.set(clamped, forKey: VigilPreferenceKeys.cacheKeepaliveMaxPings)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func setCacheKeepalivePauseOnBattery(_ enabled: Bool) {
+        guard cacheKeepalivePauseOnBattery != enabled else { return }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "toggle_cache_keepalive_pause_on_battery", "enabled": enabled ? "true" : "false"]
+        )
+        cacheKeepalivePauseOnBattery = enabled
+        userDefaults.set(enabled, forKey: VigilPreferenceKeys.cacheKeepalivePauseOnBattery)
+        writeGuardConfigFile()
+        pushRuntimeGuardrailConfig(force: true)
+    }
+
+    public func toggleCacheKeepalivePause(sessionId: String) {
+        let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let paused: Bool
+        if pausedKeepaliveSessionIds.contains(trimmed) {
+            pausedKeepaliveSessionIds.remove(trimmed)
+            paused = false
+        } else {
+            pausedKeepaliveSessionIds.insert(trimmed)
+            paused = true
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "toggle_cache_keepalive_session_pause",
+                "sessionId": trimmed,
+                "paused": paused ? "true" : "false",
+            ]
+        )
+        client.send(.cacheKeepaliveSessionToggle(sessionId: trimmed, paused: paused))
+    }
+
+    public func updateHostPresence(
+        isSleeping: Bool,
+        isScreenLocked: Bool,
+        isLowPowerMode: Bool,
+        isOnBattery: Bool,
+        force: Bool = false
+    ) {
+        let next = HostPresenceState(
+            isSleeping: isSleeping,
+            isScreenLocked: isScreenLocked,
+            isLowPowerMode: isLowPowerMode,
+            isOnBattery: isOnBattery
+        )
+        hostPresence = next
+        pushHostPresenceUpdate(force: force)
+    }
+
+    public func pushHostPresenceUpdate(force: Bool = false) {
+        guard isConnected else { return }
+        let snapshot = hostPresence
+        if !force, lastSentHostPresence == snapshot {
+            return
+        }
+        lastSentHostPresence = snapshot
+        client.send(
+            .hostPresenceUpdate(
+                isSleeping: snapshot.isSleeping,
+                isScreenLocked: snapshot.isScreenLocked,
+                isLowPowerMode: snapshot.isLowPowerMode,
+                isOnBattery: snapshot.isOnBattery
+            )
+        )
+    }
+
     public func setShowSessionTokenUsage(_ enabled: Bool) {
         guard showSessionTokenUsage != enabled else { return }
         AppTraceRecorder.shared.record(
@@ -2543,8 +2953,22 @@ public final class PulseStore {
         }
     }
 
+    public func isWorkspaceClearable(_ workspace: WorkspaceSummary) -> Bool {
+        guard !workspace.isBusy,
+              !pinnedWorkspaceIds.contains(workspace.id),
+              !workspace.hasLeadingActiveStalledWave,
+              !workspace.hasWaitingUser,
+              !workspace.waves.contains(where: \.isRunning) else {
+            return false
+        }
+        if pendingInteractions.contains(where: { Self.interaction($0, belongsTo: workspace) }) {
+            return false
+        }
+        return true
+    }
+
     public var clearableCompletedWorkspaceCount: Int {
-        displayWorkspaces.filter { !$0.isBusy && !pinnedWorkspaceIds.contains($0.id) }.count
+        displayWorkspaces.filter { isWorkspaceClearable($0) }.count
     }
 
     public var hasClearableCompletedWorkspaces: Bool {
@@ -2554,7 +2978,7 @@ public final class PulseStore {
     public func clearCompletedWorkspaces() {
         let clearableIds = Set(
             displayWorkspaces
-                .filter { !$0.isBusy && !pinnedWorkspaceIds.contains($0.id) }
+                .filter { isWorkspaceClearable($0) }
                 .map(\.id)
         )
         let clearableCount = clearableIds.count
@@ -2630,6 +3054,9 @@ public final class PulseStore {
         preventRunawayCommandEnabled = true
         secretGuardEnabled = true
         coldCacheAlertEnabled = true
+        cacheKeepaliveEnabled = true
+        cacheKeepaliveMaxPings = 3
+        cacheKeepalivePauseOnBattery = true
         showSessionTokenUsage = false
         contextDisplayMode = .ringPercent
         opticalEyeRenderEngine = .scanline
@@ -2680,6 +3107,9 @@ public final class PulseStore {
         userDefaults.set(true, forKey: VigilPreferenceKeys.preventRunawayCommandEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.secretGuardEnabled)
         userDefaults.set(true, forKey: VigilPreferenceKeys.coldCacheAlertEnabled)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.cacheKeepaliveEnabled)
+        userDefaults.set(3, forKey: VigilPreferenceKeys.cacheKeepaliveMaxPings)
+        userDefaults.set(true, forKey: VigilPreferenceKeys.cacheKeepalivePauseOnBattery)
         userDefaults.set(false, forKey: VigilPreferenceKeys.showSessionTokenUsage)
         userDefaults.set(ContextDisplayMode.ringPercent.rawValue, forKey: VigilPreferenceKeys.contextDisplayMode)
         userDefaults.set(OpticalEyeRenderEngine.scanline.rawValue, forKey: VigilPreferenceKeys.opticalEyeRenderEngine)
@@ -5611,13 +6041,16 @@ public final class PulseStore {
         let runawayCommandEnabled = preventRunawayCommandEnabled
         let secretGuard = secretGuardEnabled
         let coldCacheEnabled = coldCacheAlertEnabled
+        let keepaliveEnabled = cacheKeepaliveEnabled
+        let keepaliveMaxPings = cacheKeepaliveMaxPings
+        let keepalivePauseOnBattery = cacheKeepalivePauseOnBattery
         let ruleModesDict = immuneRuleModes.toWireDictionary()
         let autonomyRaw = steeringAutonomyMode.rawValue
         let ruleModesSignature = "\(immuneRuleModes.shadowLoopBreaker.rawValue),\(immuneRuleModes.shadowUnverifiedStop.rawValue),\(immuneRuleModes.shadowEvidenceTamper.rawValue),\(immuneRuleModes.shadowChecklistIncomplete.rawValue),\(immuneRuleModes.shadowCodeRedlineStop.rawValue),\(autonomyRaw)"
         let trustedSignature = trustedProjects.joined(separator: "\u{0}")
         let dangerousExcludeSignature = dangerousCommandExcludeProjects.joined(separator: "\u{0}")
         let gitPushExcludeSignature = gitPushAndReleaseExcludeProjects.joined(separator: "\u{0}")
-        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(gitPushReleaseGuardEnabled)|\(headlessGuardEnabled)|\(interactiveHangEnabled)|\(runawayCommandEnabled)|\(secretGuard)|\(coldCacheEnabled)|\(agyQuestionReplyEnabled)|\(ruleModesSignature)|\(trustedSignature)|\(dangerousExcludeSignature)|\(gitPushExcludeSignature)"
+        let signature = "\(hintsEnabled)|\(dangerousGuardEnabled)|\(gitPushReleaseGuardEnabled)|\(headlessGuardEnabled)|\(interactiveHangEnabled)|\(runawayCommandEnabled)|\(secretGuard)|\(coldCacheEnabled)|\(keepaliveEnabled)|\(keepaliveMaxPings)|\(keepalivePauseOnBattery)|\(agyQuestionReplyEnabled)|\(ruleModesSignature)|\(trustedSignature)|\(dangerousExcludeSignature)|\(gitPushExcludeSignature)"
         if !force, lastSentRuntimeGuardrailConfigSignature == signature {
             return
         }
@@ -5632,6 +6065,9 @@ public final class PulseStore {
                 preventInteractiveHangEnabled: interactiveHangEnabled,
                 secretGuardEnabled: secretGuard,
                 coldCacheAlertEnabled: coldCacheEnabled,
+                cacheKeepaliveEnabled: keepaliveEnabled,
+                cacheKeepaliveMaxPings: keepaliveMaxPings,
+                cacheKeepalivePauseOnBattery: keepalivePauseOnBattery,
                 agyIslandQuestionReplyEnabled: agyQuestionReplyEnabled,
                 immuneRuleModes: ruleModesDict,
                 steeringAutonomyMode: autonomyRaw,
@@ -5766,6 +6202,9 @@ public final class PulseStore {
         dict["preventRunawayCommandEnabled"] = preventRunawayCommandEnabled
         dict["secretGuardEnabled"] = secretGuardEnabled
         dict["coldCacheAlertEnabled"] = coldCacheAlertEnabled
+        dict["cacheKeepaliveEnabled"] = cacheKeepaliveEnabled
+        dict["cacheKeepaliveMaxPings"] = cacheKeepaliveMaxPings
+        dict["cacheKeepalivePauseOnBattery"] = cacheKeepalivePauseOnBattery
         dict["immuneRuleModes"] = immuneRuleModes.toWireDictionary()
         dict["steeringAutonomyMode"] = steeringAutonomyMode.rawValue
         dict["trustedProjects"] = trustedProjects
@@ -8237,8 +8676,11 @@ public final class PulseStore {
             } else {
                 nextSessions.append(session)
             }
-            rawSessions = Self.sortedByRecency(nextSessions)
-            if let incomingWorkspaces {
+            let sortedSessions = Self.sortedByRecency(nextSessions)
+            if rawSessions != sortedSessions {
+                rawSessions = sortedSessions
+            }
+            if let incomingWorkspaces, rawWorkspaces != incomingWorkspaces {
                 rawWorkspaces = incomingWorkspaces
             }
             reconcileDisplayedSnapshots()
@@ -8910,6 +9352,9 @@ public final class PulseStore {
         case let .autoCompactAuditSnapshot(snapshot, _):
             applyAutoCompactAuditSnapshot(snapshot)
 
+        case let .cacheKeepaliveAuditSnapshot(snapshot, _):
+            applyCacheKeepaliveAuditSnapshot(snapshot)
+
         case let .otlpReceiverStatus(status, _):
             applyOtlpReceiverStatus(status)
 
@@ -9105,6 +9550,26 @@ public final class PulseStore {
                     let msg = trimmedDetail.isEmpty ? "清空无头自动整理记录失败，请稍后重试" : trimmedDetail
                     showToast(msg)
                 }
+            case "cache_keepalive_audit_get":
+                clearInFlightCacheKeepaliveAuditRequests()
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "读取缓存保活记录失败，请稍后重试" : trimmedDetail
+                    showToast(msg)
+                }
+            case "cache_keepalive_audit_clear":
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "清空缓存保活记录失败，请稍后重试" : trimmedDetail
+                    showToast(msg)
+                }
+            case "cache_keepalive_sidecar_install":
+                clearInFlightCacheKeepaliveSidecarRequests()
+                if !ok {
+                    let msg = trimmedDetail.isEmpty ? "操作 Antigravity 保活组件失败，请稍后重试" : trimmedDetail
+                    cacheKeepaliveSidecarFeedback = msg
+                    showToast(msg)
+                } else if !trimmedDetail.isEmpty {
+                    cacheKeepaliveSidecarFeedback = trimmedDetail
+                }
             case "otlp_receiver_get", "otlp_receiver_config", "otlp_tool_control":
                 isOtlpReceiverUpdating = false
                 updatingOtlpToolId = nil
@@ -9158,26 +9623,33 @@ public final class PulseStore {
         otlpReceiver incomingOtlpReceiver: OtlpReceiverStatus? = nil,
         commandSloConfig incomingCommandSloConfig: CommandSloConfigSnapshot? = nil
     ) {
-        rawSessions = Self.sortedByRecency(incoming)
-        if let incomingWorkspaces { rawWorkspaces = incomingWorkspaces }
+        let sortedSessions = Self.sortedByRecency(incoming)
+        if rawSessions != sortedSessions {
+            rawSessions = sortedSessions
+        }
+        if let incomingWorkspaces, rawWorkspaces != incomingWorkspaces {
+            rawWorkspaces = incomingWorkspaces
+        }
         if let usage, llmUsage != usage { llmUsage = usage }
         if notchState != incomingNotch { notchState = incomingNotch }
         if let incomingAgentSources, !incomingAgentSources.isEmpty, agentSources != incomingAgentSources {
             agentSources = incomingAgentSources
         }
-        if let incomingHarnessWorkshop {
+        if let incomingHarnessWorkshop, harnessWorkshop != incomingHarnessWorkshop {
             harnessWorkshop = incomingHarnessWorkshop
         }
         if let incomingManagedArtifacts {
-            managedArtifacts = incomingManagedArtifacts
+            if managedArtifacts != incomingManagedArtifacts {
+                managedArtifacts = incomingManagedArtifacts
+            }
             isManagedArtifactsRefreshing = false
             managedArtifactsRefreshTimeoutTask?.cancel()
             managedArtifactsRefreshTimeoutTask = nil
         }
-        if let incomingLlmConfig {
+        if let incomingLlmConfig, llmConfig != incomingLlmConfig {
             llmConfig = incomingLlmConfig
         }
-        if let incomingApprovalAudit {
+        if let incomingApprovalAudit, approvalAudit != incomingApprovalAudit {
             approvalAudit = incomingApprovalAudit
         }
         if let incomingDistilledObservability {
@@ -11530,6 +12002,85 @@ public final class PulseStore {
         isAutoCompactAuditLoading = false
         autoCompactAuditTimeoutTask?.cancel()
         autoCompactAuditTimeoutTask = nil
+    }
+
+    // MARK: - 缓存保活审计（Cache Keepalive Audit）
+
+    public func refreshCacheKeepaliveAudit(windowDays: Int? = nil, limit: Int = 100) {
+        let targetDays = windowDays ?? cacheKeepaliveAuditWindowDays
+        cacheKeepaliveAuditWindowDays = targetDays
+        isCacheKeepaliveAuditLoading = true
+        cacheKeepaliveAuditTimeoutTask?.cancel()
+        cacheKeepaliveAuditTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.isCacheKeepaliveAuditLoading {
+                self.isCacheKeepaliveAuditLoading = false
+                self.cacheKeepaliveAuditTimeoutTask = nil
+            }
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "cache_keepalive_audit_get",
+                "windowDays": String(targetDays),
+                "limit": String(limit),
+            ]
+        )
+        client.send(.cacheKeepaliveAuditGet(windowDays: targetDays, limit: limit))
+    }
+
+    public func clearCacheKeepaliveAudit() {
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: ["action": "cache_keepalive_audit_clear"]
+        )
+        client.send(.cacheKeepaliveAuditClear)
+    }
+
+    public func applyCacheKeepaliveAuditSnapshot(_ snapshot: CacheKeepaliveAuditSnapshot) {
+        cacheKeepaliveAudit = snapshot
+        if snapshot.windowDays > 0 {
+            cacheKeepaliveAuditWindowDays = snapshot.windowDays
+        }
+        isCacheKeepaliveAuditLoading = false
+        cacheKeepaliveAuditTimeoutTask?.cancel()
+        cacheKeepaliveAuditTimeoutTask = nil
+        clearInFlightCacheKeepaliveSidecarRequests()
+    }
+
+    public func installAgyKeepaliveSidecar(uninstall: Bool = false) {
+        isCacheKeepaliveSidecarBusy = true
+        cacheKeepaliveSidecarFeedback = nil
+        cacheKeepaliveSidecarTimeoutTask?.cancel()
+        cacheKeepaliveSidecarTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.isCacheKeepaliveSidecarBusy {
+                self.isCacheKeepaliveSidecarBusy = false
+                self.cacheKeepaliveSidecarTimeoutTask = nil
+            }
+        }
+        AppTraceRecorder.shared.record(
+            "user_action",
+            data: [
+                "action": "cache_keepalive_sidecar_install",
+                "uninstall": uninstall ? "true" : "false",
+            ]
+        )
+        client.send(.cacheKeepaliveSidecarInstall(uninstall: uninstall))
+    }
+
+    private func clearInFlightCacheKeepaliveAuditRequests() {
+        isCacheKeepaliveAuditLoading = false
+        cacheKeepaliveAuditTimeoutTask?.cancel()
+        cacheKeepaliveAuditTimeoutTask = nil
+    }
+
+    private func clearInFlightCacheKeepaliveSidecarRequests() {
+        isCacheKeepaliveSidecarBusy = false
+        cacheKeepaliveSidecarTimeoutTask?.cancel()
+        cacheKeepaliveSidecarTimeoutTask = nil
     }
 
     // MARK: - 本地 Loopback OTLP/HTTP 接收器（M9.1）

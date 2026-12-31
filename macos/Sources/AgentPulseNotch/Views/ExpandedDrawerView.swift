@@ -98,6 +98,43 @@ extension EnvironmentValues {
     }
 }
 
+/// 单张 `WaveCard` 槽位独立的 Scheme A 检查面板状态（改动 / 执行步骤 / 清单）。
+/// 只有读取 `slotState.activePanel` 的那个 `WaveCard` 会订阅变更；
+/// 点击「清单」不会失效 `ExpandedDrawerView.body` 或任何兄弟 `WaveCard`。
+@MainActor
+@Observable
+final class SchemeASlotPanelState {
+    var activePanel: SchemeAInspectorPanel?
+}
+
+/// 稳定槽位状态容器（故意不标记为 `@Observable`，仅按 `slotId` 惰性返回稳定引用）。
+@MainActor
+final class SchemeAPanelSlotStore {
+    private var slots: [String: SchemeASlotPanelState] = [:]
+
+    func slotState(for slotId: String) -> SchemeASlotPanelState {
+        if let existing = slots[slotId] {
+            return existing
+        }
+        let created = SchemeASlotPanelState()
+        slots[slotId] = created
+        return created
+    }
+
+    func resetAll(removeEntries: Bool = true) {
+        for slot in slots.values where slot.activePanel != nil {
+            slot.activePanel = nil
+        }
+        if removeEntries {
+            slots.removeAll()
+        }
+    }
+
+    var cachedSlotCount: Int {
+        slots.count
+    }
+}
+
 struct ExpandedDrawerView: View {
     let store: PulseStore
     let metrics: NotchMetrics
@@ -124,6 +161,10 @@ struct ExpandedDrawerView: View {
     @State private var lastAppliedFocusWorkspaceId: String? = nil
     @State private var showManualDaemonCommand: Bool = false
     @State private var frozenInteractionsForCollapse: [InteractionRequest] = []
+    /// 展开会话内按稳定槽位托管 Scheme A 检查面板（改动 / 执行步骤 / 清单），
+    /// 避免 wave.id 随工具步/轮次/编排形态切换时丢失用户已点开的面板，
+    /// 并通过独立槽位 `@Observable` 引用隔离失效范围。
+    @State private var schemeAPanelSlotStore = SchemeAPanelSlotStore()
 
     /// 展开态内容需要避开屏幕顶部的物理刘海（尽量贴紧刘海下缘，不留多余黑带）。
     private var topInset: CGFloat {
@@ -339,9 +380,9 @@ struct ExpandedDrawerView: View {
             }
 
             DrawerVerticalScrollContainer(
+                store: store,
                 drawerWidth: drawerWidth,
-                hideBottomPill: store.isExpanded && store.toastMessage != nil,
-                isAtMaxHeightCap: store.desiredExpandedHeight >= NotchGeometry.maxExpandedHeight - 2
+                hideBottomPill: store.isExpanded && store.toastMessage != nil
             ) {
                 VStack(alignment: .leading, spacing: 8) {
                     if let step = store.activeOnboardingStep,
@@ -451,6 +492,7 @@ struct ExpandedDrawerView: View {
             onDisappearAction: {
                 heightReportTask?.cancel()
                 heightReportTask = nil
+                schemeAPanelSlotStore.resetAll()
             },
             onHeaderHeightChange: { height in
                 guard height > 0, abs(height - measuredHeaderHeight) >= 0.5 else { return }
@@ -475,6 +517,7 @@ struct ExpandedDrawerView: View {
                 reportDesiredHeightImmediatelyIfAllowed()
             } else if !store.visualExpanded && !store.isAnimatingExpansion {
                 frozenInteractionsForCollapse = []
+                schemeAPanelSlotStore.resetAll()
             }
         }
         .onChange(of: liveInteractionLayoutKey) { _, _ in
@@ -487,6 +530,7 @@ struct ExpandedDrawerView: View {
                 triggerOnboardingIfNeeded()
             } else if !store.isExpanded && !store.isAnimatingExpansion {
                 frozenInteractionsForCollapse = []
+                schemeAPanelSlotStore.resetAll()
             }
         }
         .onChange(of: store.selectedWorkspace?.waves.map(\.id) ?? []) { _, _ in
@@ -502,6 +546,7 @@ struct ExpandedDrawerView: View {
         }
         .onChange(of: store.selectedWorkspaceId) { _, newWorkspaceId in
             inspectingRootExternalTask = false
+            schemeAPanelSlotStore.resetAll()
             if store.pendingExternalTaskFocusId != nil {
                 consumePendingExternalTaskFocus()
             } else if lastAppliedFocusWorkspaceId == newWorkspaceId {
@@ -513,11 +558,13 @@ struct ExpandedDrawerView: View {
         }
         .onChange(of: selectedExternalTaskId) { _, _ in
             inspectingRootExternalTask = false
+            schemeAPanelSlotStore.resetAll()
         }
         .onChange(of: store.isAnimatingExpansion) { _, animating in
             if !animating {
                 if !store.isExpanded && !store.visualExpanded {
                     frozenInteractionsForCollapse = []
+                    schemeAPanelSlotStore.resetAll()
                 }
                 scheduleDesiredHeightReport()
             }
@@ -799,6 +846,51 @@ struct ExpandedDrawerView: View {
         return nil
     }
 
+    /// 为展开抽屉里的 `WaveCard` 计算稳定槽位 ID，隔离执行期 `wave.id` 抖动
+    /// （如 `:latest` → `:turn-N`、`wave:single` ↔ `wave:orchestrated` ↔ `wave:parallel`）。
+    nonisolated static func stableWaveCardSlotIds(
+        for waves: [WorkWave],
+        workspaceId: String,
+        externalTaskId: String?
+    ) -> [String] {
+        let scope = "\(workspaceId)::\(externalTaskId ?? "all")"
+        if waves.count <= 1 {
+            return ["\(scope)::primary"]
+        }
+        var counts: [String: Int] = [:]
+        var usedKeys: Set<String> = []
+        return waves.enumerated().map { index, wave in
+            let baseKey: String
+            if let identifier = wave.externalTask?.identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !identifier.isEmpty {
+                baseKey = identifier.lowercased()
+            } else if let issueId = wave.externalTask?.issueId.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !issueId.isEmpty {
+                baseKey = issueId
+            } else {
+                let sessionId = wave.primarySessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+                baseKey = sessionId.isEmpty ? "slot-\(index)" : sessionId
+            }
+            var occurrence = counts[baseKey, default: 0]
+            var uniqueKey = occurrence == 0 ? baseKey : "\(baseKey)#\(occurrence)"
+            while usedKeys.contains(uniqueKey) {
+                occurrence += 1
+                uniqueKey = "\(baseKey)#\(occurrence)"
+            }
+            counts[baseKey] = occurrence + 1
+            usedKeys.insert(uniqueKey)
+            return "\(scope)::\(uniqueKey)"
+        }
+    }
+
+    private func schemeAPanelBinding(for slotId: String) -> Binding<SchemeAInspectorPanel?> {
+        let slotState = schemeAPanelSlotStore.slotState(for: slotId)
+        return Binding(
+            get: { slotState.activePanel },
+            set: { slotState.activePanel = $0 }
+        )
+    }
+
     // MARK: - 当下焦点任务卡（灵动岛只聚焦实时或最新一轮）
 
     /// 任务区主结构：
@@ -959,7 +1051,8 @@ struct ExpandedDrawerView: View {
                         allowsOnboardingBubble: true,
                         externalTaskBannerIdentifier: overviewModel.rootIdentifier,
                         externalTaskBannerTitle: overviewModel.rootTitle,
-                        hasExternalTaskRequirementRail: true
+                        hasExternalTaskRequirementRail: true,
+                        externalActiveSchemeAPanel: schemeAPanelBinding(for: "\(workspace.id)::parent")
                     )
                 }
             } else if primaryWaves.isEmpty && remoteNodes.isEmpty {
@@ -993,17 +1086,25 @@ struct ExpandedDrawerView: View {
                     remoteNodes: remoteNodes,
                     requirement: workspace.externalTaskRequirement
                 )
-                ForEach(Array(primaryWaves.enumerated()), id: \.element.id) { item in
+                let primarySlotIds = Self.stableWaveCardSlotIds(
+                    for: primaryWaves,
+                    workspaceId: workspace.id,
+                    externalTaskId: activeIssueNode?.id
+                )
+                let keyedPrimaryWaves = Array(primaryWaves.enumerated()).map { item in
+                    (slotId: primarySlotIds[item.offset], offset: item.offset, wave: item.element)
+                }
+                ForEach(keyedPrimaryWaves, id: \.slotId) { item in
                     // 仅运行中的焦点卡才允许回落继承工作区级运行时告警 / 纠偏建议；
                     // 已确定性收口完成（!isRunning）的卡片绝不继承同工作区其他会话或残留的 stalled 告警。
                     let runtimeFallbacks = Self.resolvedRuntimeFallbacks(
-                        for: item.element,
+                        for: item.wave,
                         in: workspace,
                         isPrimaryWave: item.offset == 0
                     )
                     WaveCard(
                         store: store,
-                        wave: item.element,
+                        wave: item.wave,
                         isFocusCard: true,
                         alertBannerFallback: runtimeFallbacks.alertBanner,
                         guidanceFallback: runtimeFallbacks.guidance,
@@ -1013,7 +1114,8 @@ struct ExpandedDrawerView: View {
                         allowsOnboardingBubble: item.offset == 0,
                         externalTaskBannerIdentifier: activeBannerContext.identifier,
                         externalTaskBannerTitle: activeBannerContext.title,
-                        hasExternalTaskRequirementRail: showsExternalTaskStrip
+                        hasExternalTaskRequirementRail: showsExternalTaskStrip,
+                        externalActiveSchemeAPanel: schemeAPanelBinding(for: item.slotId)
                     )
                 }
                 if let req = workspace.externalTaskRequirement, !remoteNodes.isEmpty {
@@ -2440,9 +2542,9 @@ struct ExternalTaskRemoteNodeCard: View {
 ///    仅在「到达/离开顶部或底部」的布尔值翻转时更新状态，滚动过程中零 SwiftUI 重绘，保持原生 120Hz 丝滑度；
 /// 2. 直接用 `contentSize - containerSize - contentOffset` 计算剩余距离，滚到底部立即隐藏渐隐与「下滑查看更多」提示。
 private struct DrawerVerticalScrollContainer<Content: View>: View {
+    let store: PulseStore
     let drawerWidth: CGFloat
     let hideBottomPill: Bool
-    let isAtMaxHeightCap: Bool
     @ViewBuilder let content: () -> Content
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -2453,7 +2555,14 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
         scrollView
             .frame(width: drawerWidth)
             .overlay(alignment: .top) { topFade }
-            .overlay(alignment: .bottom) { bottomFade }
+            .overlay(alignment: .bottom) {
+                DrawerBottomFadeOverlay(
+                    store: store,
+                    hideBottomPill: hideBottomPill,
+                    canScrollDown: edgeState.canScrollDown,
+                    reduceMotion: reduceMotion
+                )
+            }
     }
 
     @ViewBuilder
@@ -2529,10 +2638,20 @@ private struct DrawerVerticalScrollContainer<Content: View>: View {
         .animation(reduceMotion ? nil : NotchMotion.hover, value: edgeState.canScrollUp)
         .allowsHitTesting(false)
     }
+}
 
-    private var bottomFade: some View {
-        let showBottomCue = isAtMaxHeightCap && edgeState.canScrollDown
-        return ZStack(alignment: .bottom) {
+/// 底部渐隐提示叶子视图：仅在确实可向下滚动时才订阅 `store.desiredExpandedHeight`，
+/// 避免抽屉高度回写时二次失效 `ExpandedDrawerView` 与整棵 `WaveCard` 子树。
+private struct DrawerBottomFadeOverlay: View {
+    let store: PulseStore
+    let hideBottomPill: Bool
+    let canScrollDown: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        let showBottomCue = canScrollDown
+            && store.desiredExpandedHeight >= NotchGeometry.maxExpandedHeight - 2
+        ZStack(alignment: .bottom) {
             LinearGradient(
                 stops: [
                     .init(color: PulsePalette.island.opacity(0), location: 0),

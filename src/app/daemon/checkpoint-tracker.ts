@@ -304,12 +304,14 @@ export class WaveCheckpointTracker {
       if (sessionIds.length > 0) {
         existing.sessionIds = sessionIds;
       }
+      const hadObservedFiles = existing.lastObservedFiles.length > 0;
       existing.lastObservedFiles = observedFiles;
-      if (
-        (existing.status === 'ready' || existing.status === 'undone') &&
-        observedFiles.length > 0
-      ) {
-        existing.rollbackFiles = observedFiles;
+      if (existing.status === 'ready' || existing.status === 'undone') {
+        if (observedFiles.length > 0) {
+          existing.rollbackFiles = observedFiles;
+        } else if (existing.status === 'ready' && hadObservedFiles) {
+          existing.rollbackFiles = [];
+        }
       }
       return;
     }

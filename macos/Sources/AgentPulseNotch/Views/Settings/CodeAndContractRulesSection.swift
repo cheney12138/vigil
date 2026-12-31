@@ -3,7 +3,7 @@ import Foundation
 import SwiftUI
 
 // ============================================================================
-// CodeAndContractRulesSection — 代码红线（codeRules）与提交前必检（deliveryContracts）
+// CodeAndContractRulesSection — 代码规则（codeRules）与结束前必检（deliveryContracts）
 //
 // 设计与渲染红线：
 // 1. 严禁使用 `.blur(...)`、`.compositingGroup()`、`.transition(.move(edge: .top))`、
@@ -649,7 +649,7 @@ struct VigilDarkRuleScopePicker: View {
                     .truncationMode(.middle)
 
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .rotationEffect(.degrees(isPresented ? 180 : 0))
                     .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isPresented)
@@ -914,6 +914,8 @@ struct VigilRuleExcludeProjectsPicker: View {
     var accentTint: Color = PulsePalette.amber
     var emptyIconName: String = "globe"
     var selectedIconName: String = "checkmark.shield.fill"
+    var triggerLabelOverride: String? = nil
+    var popoverPrecedenceNote: String? = nil
     let onChange: ([String]) -> Void
     let onPickCustomFolder: () -> Void
 
@@ -1014,34 +1016,12 @@ struct VigilRuleExcludeProjectsPicker: View {
         return options
     }
 
-    private var normalizedExcluded: [String] {
-        Self.normalizedPaths(excludedPaths)
-    }
-
-    private var hasExclusions: Bool {
-        !normalizedExcluded.isEmpty
-    }
-
-    private var excludedSet: Set<String> {
-        Set(normalizedExcluded)
-    }
-
-    private var allOptions: [KnownProjectOption] {
-        Self.mergedOptions(knownProjects: knownProjects, excludedPaths: normalizedExcluded)
-    }
-
-    private var filteredOptions: [KnownProjectOption] {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !trimmed.isEmpty else { return allOptions }
-        return allOptions.filter {
-            $0.name.lowercased().contains(trimmed)
-                || $0.cwd.lowercased().contains(trimmed)
+    private func triggerTitle(normalized: [String]) -> String {
+        if let triggerLabelOverride {
+            return triggerLabelOverride
         }
-    }
-
-    private var triggerTitle: String {
-        Self.summaryLabel(
-            for: normalizedExcluded,
+        return Self.summaryLabel(
+            for: normalized,
             knownProjects: knownProjects,
             compact: compact,
             emptyLabel: emptyLabel,
@@ -1051,9 +1031,9 @@ struct VigilRuleExcludeProjectsPicker: View {
         )
     }
 
-    private var triggerHelpText: String {
+    private func triggerHelpText(normalized: [String], hasExclusions: Bool) -> String {
         if hasExclusions {
-            let names = normalizedExcluded.map {
+            let names = normalized.map {
                 Self.projectDisplayName(for: $0, knownProjects: knownProjects)
             }.joined(separator: "、")
             return "\(helpSelectedPrefix)：\(names)（及其 worktree）；点击调整"
@@ -1062,13 +1042,17 @@ struct VigilRuleExcludeProjectsPicker: View {
     }
 
     var body: some View {
-        Button {
+        let normalized = Self.normalizedPaths(excludedPaths)
+        let hasExclusions = !normalized.isEmpty
+        let resolvedTitle = triggerTitle(normalized: normalized)
+
+        let button = Button {
             isPresented.toggle()
         } label: {
             if compact {
-                compactTriggerLabel
+                compactTriggerLabel(hasExclusions: hasExclusions, title: resolvedTitle)
             } else {
-                regularTriggerLabel
+                regularTriggerLabel(hasExclusions: hasExclusions, title: resolvedTitle)
             }
         }
         .buttonStyle(VigilSubtlePressButtonStyle(reduceMotion: reduceMotion))
@@ -1076,20 +1060,24 @@ struct VigilRuleExcludeProjectsPicker: View {
         .focusable(false)
         .focusEffectDisabled()
         .onHover { isTriggerHovered = $0 }
-        .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isTriggerHovered)
-        .help(triggerHelpText)
         .onChange(of: isPresented) { _, presented in
             if !presented {
                 searchQuery = ""
             }
         }
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            popoverContent
+            popoverContent(normalized: normalized, hasExclusions: hasExclusions)
                 .presentationBackground(VigilSettingsTheme.popoverBackground)
+        }
+
+        if compact {
+            button
+        } else {
+            button.help(triggerHelpText(normalized: normalized, hasExclusions: hasExclusions))
         }
     }
 
-    private var regularTriggerLabel: some View {
+    private func regularTriggerLabel(hasExclusions: Bool, title: String) -> some View {
         let strokeColor: Color = {
             if hasExclusions {
                 return accentTint.opacity((isTriggerHovered || isPresented) ? 0.56 : 0.36)
@@ -1104,14 +1092,14 @@ struct VigilRuleExcludeProjectsPicker: View {
                 .font(VigilSettingsTypography.captionMedium)
                 .foregroundStyle(hasExclusions ? accentTint : VigilSettingsTheme.metaText)
 
-            Text(triggerTitle)
+            Text(title)
                 .font(VigilSettingsTypography.control)
                 .foregroundStyle(hasExclusions ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.rowDescription)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
             Image(systemName: "chevron.down")
-                .font(.system(size: 9, weight: .semibold))
+                .font(VigilSettingsTypography.captionStrong)
                 .foregroundStyle(hasExclusions ? accentTint.opacity(0.9) : VigilSettingsTheme.metaText)
                 .rotationEffect(.degrees(isPresented ? 180 : 0))
                 .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isPresented)
@@ -1137,7 +1125,7 @@ struct VigilRuleExcludeProjectsPicker: View {
         .contentShape(RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous))
     }
 
-    private var compactTriggerLabel: some View {
+    private func compactTriggerLabel(hasExclusions: Bool, title: String) -> some View {
         let foreground = hasExclusions ? accentTint : VigilSettingsTheme.rowDescription
         let fillColor = hasExclusions
             ? accentTint.opacity(isPresented ? 0.22 : (isTriggerHovered ? 0.18 : 0.14))
@@ -1149,18 +1137,18 @@ struct VigilRuleExcludeProjectsPicker: View {
         return HStack(spacing: 4) {
             if hasExclusions {
                 Image(systemName: selectedIconName)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(accentTint)
             }
 
-            Text(triggerTitle)
+            Text(title)
                 .font(VigilSettingsTypography.captionMedium)
                 .foregroundStyle(foreground)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
             Image(systemName: "chevron.down")
-                .font(.system(size: 7.5, weight: .semibold))
+                .font(VigilSettingsTypography.captionStrong)
                 .foregroundStyle(hasExclusions ? accentTint.opacity(0.85) : VigilSettingsTheme.metaText)
                 .rotationEffect(.degrees(isPresented ? 180 : 0))
                 .animation(reduceMotion ? nil : VigilSettingsMotion.hover, value: isPresented)
@@ -1178,8 +1166,18 @@ struct VigilRuleExcludeProjectsPicker: View {
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
 
-    private var popoverContent: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func popoverContent(normalized: [String], hasExclusions: Bool) -> some View {
+        let excludedSet = Set(normalized)
+        let allOptions = Self.mergedOptions(knownProjects: knownProjects, excludedPaths: normalized)
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filteredOptions = trimmed.isEmpty
+            ? allOptions
+            : allOptions.filter {
+                $0.name.lowercased().contains(trimmed)
+                    || $0.cwd.lowercased().contains(trimmed)
+            }
+
+        return VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(popoverTitle)
                     .font(VigilSettingsTypography.controlStrong)
@@ -1189,6 +1187,14 @@ struct VigilRuleExcludeProjectsPicker: View {
                     .font(VigilSettingsTypography.caption)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .fixedSize(horizontal: false, vertical: true)
+
+                if let popoverPrecedenceNote {
+                    Text(popoverPrecedenceNote)
+                        .font(VigilSettingsTypography.captionMedium)
+                        .foregroundStyle(PulsePalette.sky.opacity(0.88))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                }
             }
             .padding(.horizontal, 4)
 
@@ -1233,7 +1239,7 @@ struct VigilRuleExcludeProjectsPicker: View {
                 ScrollView(.vertical, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(filteredOptions) { option in
-                            excludeProjectRow(option)
+                            excludeProjectRow(option, normalized: normalized, excludedSet: excludedSet)
                         }
                     }
                 }
@@ -1289,12 +1295,16 @@ struct VigilRuleExcludeProjectsPicker: View {
         .frame(width: 326)
     }
 
-    private func excludeProjectRow(_ option: KnownProjectOption) -> some View {
+    private func excludeProjectRow(
+        _ option: KnownProjectOption,
+        normalized: [String],
+        excludedSet: Set<String>
+    ) -> some View {
         let isExcluded = excludedSet.contains(option.cwd)
         let abbreviated = CodeAndContractPolicyValidator.abbreviatedPath(option.cwd)
 
         return Button {
-            let next = Self.toggling(option.cwd, in: normalizedExcluded)
+            let next = Self.toggling(option.cwd, in: normalized)
             onChange(next)
         } label: {
             HStack(spacing: 8) {
@@ -1470,7 +1480,7 @@ private struct PolicyDeleteControlGroup: View {
     }
 }
 
-// MARK: - 代码红线管理区（CodeRulesManagementSection）
+// MARK: - 代码规则管理区（CodeRulesManagementSection）
 
 struct CodeRulesManagementSection: View {
     let store: PulseStore
@@ -1479,6 +1489,8 @@ struct CodeRulesManagementSection: View {
     @Binding var pendingDraft: CodeRulePrefillDraft?
     @Binding var pendingInspectRuleId: String?
     let onPickProjectFolder: (String?, @escaping (KnownProjectOption) -> Void) -> Void
+    var showAddButton: Bool = true
+    var showRulesJsonButton: Bool = true
 
     @State private var isAdding = false
     @State private var addForm = CodeRuleFormState()
@@ -1538,56 +1550,69 @@ struct CodeRulesManagementSection: View {
     }
 
     private var userCodeRulesCard: some View {
-        VigilSettingsSection("代码禁写规则", isFirst: true) {
-            HStack(alignment: .center, spacing: 12) {
-                Text(
-                    userCodeRules.isEmpty
-                        ? "写入或改代码前按路径与正则拦截"
-                        : "已启用 \(userCodeRules.filter(\.enabled).count) / \(userCodeRules.count) 条"
-                )
-                .font(VigilSettingsTypography.body)
-                .monospacedDigit()
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .fixedSize(horizontal: false, vertical: true)
+        let enabledCount = userCodeRules.filter(\.enabled).count
+        let showToolbar = showAddButton || showRulesJsonButton
 
-                Spacer(minLength: 8)
+        return VigilSettingsSection(
+            "代码规则",
+            summary: userCodeRules.isEmpty ? nil : "已启用 \(enabledCount) / \(userCodeRules.count)",
+            isFirst: true
+        ) {
+            if showToolbar {
+                HStack(alignment: .center, spacing: 12) {
+                    Text(
+                        userCodeRules.isEmpty
+                            ? "写入或改代码前按路径与规则拦截"
+                            : "已启用 \(enabledCount) / \(userCodeRules.count) 条"
+                    )
+                    .font(VigilSettingsTypography.body)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
-                    VigilActionButton(
-                        title: isAdding ? "收起表单" : "新增代码规则",
-                        icon: isAdding ? "chevron.up" : "plus",
-                        tone: isAdding ? .neutral : .primary
-                    ) {
-                        let next = !isAdding
-                        if next {
-                            resetEditForm()
-                            confirmingDeleteKey = nil
-                            addForm = CodeRuleFormState(projectCwd: defaultProjectCwd)
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        if showAddButton {
+                            VigilActionButton(
+                                title: isAdding ? "收起表单" : "新增代码规则",
+                                icon: isAdding ? "chevron.up" : "plus",
+                                tone: isAdding ? .neutral : .primary
+                            ) {
+                                let next = !isAdding
+                                if next {
+                                    resetEditForm()
+                                    confirmingDeleteKey = nil
+                                    addForm = CodeRuleFormState(projectCwd: defaultProjectCwd)
+                                }
+                                isAdding = next
+                            }
                         }
-                        isAdding = next
-                    }
 
-                    VigilActionButton(
-                        title: "打开 rules.json",
-                        icon: "doc.text",
-                        tone: .neutral
-                    ) {
-                        CodeAndContractPolicyValidator.openGlobalPolicyFile(store: store)
+                        if showRulesJsonButton {
+                            VigilActionButton(
+                                title: "打开 rules.json",
+                                icon: "doc.text",
+                                tone: .neutral
+                            ) {
+                                CodeAndContractPolicyValidator.openGlobalPolicyFile(store: store)
+                            }
+                            .help("打开本地规则文件（若不存在将自动创建）")
+                        }
                     }
-                    .help("打开本地规则文件（若不存在将自动创建）")
+                    .layoutPriority(1)
                 }
-                .layoutPriority(1)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                VigilSettingsDivider()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
 
             if isAdding {
-                VigilSettingsDivider()
                 inlineAddCodeRuleForm
                     .id("vigil-add-code-rule-form")
+                VigilSettingsDivider()
             }
-
-            VigilSettingsDivider()
 
             if userCodeRules.isEmpty {
                 HStack(spacing: 12) {
@@ -1596,7 +1621,7 @@ struct CodeRulesManagementSection: View {
                         .foregroundStyle(PulsePalette.sky.opacity(0.84))
                         .frame(width: 28, height: 28)
 
-                    Text("暂未配置代码禁写规则，点击右上角添加。")
+                    Text("暂未配置代码规则，点击顶部「+ 新建」添加。")
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1605,7 +1630,7 @@ struct CodeRulesManagementSection: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
             } else {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(userCodeRules.enumerated()), id: \.element.id) { index, rule in
                         if index > 0 {
                             VigilSettingsDivider()
@@ -1629,7 +1654,7 @@ struct CodeRulesManagementSection: View {
             summary: "\(repoCodeRules.count) 条已生效",
             isExpanded: $isRepoRulesExpanded
         ) {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(repoCodeRules.enumerated()), id: \.element.id) { index, rule in
                     if index > 0 {
                         VigilSettingsDivider()
@@ -1758,6 +1783,20 @@ struct CodeRulesManagementSection: View {
             && !trimmedPattern.isEmpty
             && !regexResult.isValid
 
+        let advancedSummary: String = {
+            if hasInvalidRegex { return "正则语法有误" }
+            switch form.wrappedValue.mode {
+            case .boundary:
+                let importsCount = CodeAndContractPolicyValidator.parsePatterns(form.wrappedValue.forbidImportsFromRaw).count
+                return importsCount > 0 ? "架构边界 · \(importsCount) 项禁引" : "架构边界"
+            case .commentPolicy:
+                return form.wrappedValue.commentPolicy.isActive ? "注释规范已启用" : "注释规范"
+            case .patternOrProtect:
+                if form.wrappedValue.isProtectPath { return "路径保护模式" }
+                return trimmedPattern.isEmpty ? "默认按作用文件" : "已配置禁用正则"
+            }
+        }()
+
         return VStack(alignment: .leading, spacing: 10) {
             PolicyScopePickerRow(
                 scope: form.scope,
@@ -1781,213 +1820,17 @@ struct CodeRulesManagementSection: View {
                     .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 10) {
-                    Text("作用文件")
-                        .font(VigilSettingsTypography.control)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .frame(width: 78, alignment: .leading)
-
-                    TextField("必填，多个 Glob 用逗号或换行分隔，如 src/domain/**", text: form.filesRaw)
-                        .textFieldStyle(.plain)
-                        .font(VigilSettingsTypography.bodyCode)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
-                }
-
-                HStack(alignment: .top, spacing: 10) {
-                    Color.clear.frame(width: 78, height: 1)
-                    PolicyQuickGlobChipsStrip(
-                        presets: Self.quickFileGlobPresets,
-                        rawGlobs: form.filesRaw
-                    )
-                }
-            }
-
             HStack(alignment: .center, spacing: 10) {
-                Text("排除文件")
+                Text("作用文件")
                     .font(VigilSettingsTypography.control)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .frame(width: 78, alignment: .leading)
 
-                TextField("选填，如 **/*.test.ts, **/tests/**", text: form.excludeRaw)
+                TextField("必填，多个文件路径匹配用逗号或换行分隔，如 src/domain/**", text: form.filesRaw)
                     .textFieldStyle(.plain)
                     .font(VigilSettingsTypography.bodyCode)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
                     .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
-            }
-
-            HStack(alignment: .center, spacing: 10) {
-                Text("拦截模式")
-                    .font(VigilSettingsTypography.control)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .frame(width: 78, alignment: .leading)
-
-                VigilSegmentedPicker(
-                    options: CodeRuleModeOption.allCases,
-                    selection: form.wrappedValue.mode,
-                    titleForOption: \.title,
-                    expands: false
-                ) { next in
-                    form.wrappedValue.mode = next
-                }
-
-                Spacer(minLength: 0)
-            }
-
-            if form.wrappedValue.mode == .boundary {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center, spacing: 10) {
-                        Text("禁止引用")
-                            .font(VigilSettingsTypography.control)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .frame(width: 78, alignment: .leading)
-
-                        TextField("多个包名或目录用逗号分隔，如 src/adapters/**, node:fs, com.company.infra.**", text: form.forbidImportsFromRaw)
-                            .textFieldStyle(.plain)
-                            .font(VigilSettingsTypography.bodyCode)
-                            .foregroundStyle(VigilSettingsTheme.rowTitle)
-                            .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
-                    }
-
-                    HStack(alignment: .center, spacing: 10) {
-                        Text("开箱预设")
-                            .font(VigilSettingsTypography.caption)
-                            .foregroundStyle(VigilSettingsTheme.metaText)
-                            .frame(width: 78, alignment: .leading)
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(CodeRuleBoundaryPreset.builtIn) { preset in
-                                    Button {
-                                        form.wrappedValue.reason = preset.reason
-                                        form.wrappedValue.filesRaw = preset.files.joined(separator: ", ")
-                                        form.wrappedValue.excludeRaw = preset.exclude.joined(separator: ", ")
-                                        form.wrappedValue.forbidImportsFromRaw = preset.forbidImportsFrom.joined(separator: ", ")
-                                        form.wrappedValue.fixHint = preset.fixHint
-                                    } label: {
-                                        Text(preset.title)
-                                            .font(VigilSettingsTypography.captionMedium)
-                                            .foregroundStyle(PulsePalette.sky.opacity(0.90))
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 4)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                    .fill(PulsePalette.sky.opacity(0.10))
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .focusable(false)
-                                    .focusEffectDisabled()
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if form.wrappedValue.mode == .commentPolicy {
-                commentPolicyEditorFields(form: form)
-            } else {
-                HStack(alignment: .center, spacing: 10) {
-                    Color.clear.frame(width: 78, height: 1)
-
-                    HStack(spacing: 8) {
-                        VigilAnimatedToggle(
-                            isOn: form.wrappedValue.isProtectPath,
-                            accessibilityTitle: "保护路径（禁止修改）"
-                        ) { next in
-                            form.wrappedValue.isProtectPath = next
-                        }
-
-                        Text("直接保护路径（命中「作用文件」即拦停修改，无需填写正则）")
-                            .font(VigilSettingsTypography.captionMedium)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    }
-                }
-
-                if !form.wrappedValue.isProtectPath {
-                    HStack(alignment: .top, spacing: 10) {
-                        Text("禁用正则")
-                            .font(VigilSettingsTypography.control)
-                            .foregroundStyle(VigilSettingsTheme.rowDescription)
-                            .frame(width: 78, alignment: .leading)
-                            .padding(.top, 8)
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            TextField(#"例如：\bimport\s+.*from\s+['"]node:fs['"]"#, text: form.forbidPattern)
-                                .textFieldStyle(.plain)
-                                .font(VigilSettingsTypography.bodyCode)
-                                .foregroundStyle(VigilSettingsTheme.rowTitle)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .fill(Color.black.opacity(0.28))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                        .stroke(
-                                            hasInvalidRegex
-                                                ? PulsePalette.coral.opacity(0.68)
-                                                : Color.white.opacity(0.10),
-                                            lineWidth: 1
-                                        )
-                                )
-
-                            if hasInvalidRegex, let err = regexResult.errorMessage {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "exclamationmark.triangle")
-                                        .font(VigilSettingsTypography.captionStrong)
-                                    Text(err)
-                                        .font(VigilSettingsTypography.captionMedium)
-                                }
-                                .foregroundStyle(PulsePalette.coral.opacity(0.92))
-                            }
-
-                            HStack(spacing: 12) {
-                                HStack(spacing: 8) {
-                                    VigilAnimatedToggle(
-                                        isOn: form.wrappedValue.ignoreCommentLines,
-                                        accessibilityTitle: "忽略注释行"
-                                    ) { next in
-                                        form.wrappedValue.ignoreCommentLines = next
-                                    }
-
-                                    Text("忽略注释行（//、#、/*）")
-                                        .font(VigilSettingsTypography.captionMedium)
-                                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                }
-
-                                Spacer(minLength: 0)
-
-                                VigilDisclosureLink(
-                                    title: "试测代码行",
-                                    isExpanded: form.wrappedValue.isSandboxExpanded
-                                ) {
-                                    form.wrappedValue.isSandboxExpanded.toggle()
-                                }
-                            }
-
-                            if form.wrappedValue.isSandboxExpanded {
-                                codeSandboxRow(form: form)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                } else {
-                    HStack(alignment: .center, spacing: 10) {
-                        Color.clear.frame(width: 78, height: 1)
-
-                        HStack(spacing: 6) {
-                            Image(systemName: "lock.shield")
-                                .font(VigilSettingsTypography.captionStrong)
-                                .foregroundStyle(PulsePalette.sky)
-                            Text("命中「作用文件」即触发拦截或告警")
-                                .font(VigilSettingsTypography.caption)
-                                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
             }
 
             HStack(alignment: .center, spacing: 10) {
@@ -2008,18 +1851,238 @@ struct CodeRulesManagementSection: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(alignment: .center, spacing: 10) {
-                Text("修复建议")
-                    .font(VigilSettingsTypography.control)
-                    .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    .frame(width: 78, alignment: .leading)
+            VigilDisclosureRow(
+                title: "高级匹配与注释规则",
+                summary: advancedSummary,
+                summaryTint: hasInvalidRegex ? PulsePalette.coral : VigilSettingsTheme.rowDescription,
+                defaultExpanded: hasInvalidRegex
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Text("快捷路径")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
+                                .frame(width: 78, alignment: .leading)
+                                .padding(.top, 4)
 
-                TextField("选填，告诉 Agent 命中后如何改写（例如：改用 Port 接口注入）", text: form.fixHint)
-                    .textFieldStyle(.plain)
-                    .font(VigilSettingsTypography.body)
-                    .foregroundStyle(VigilSettingsTheme.rowTitle)
-                    .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
+                            PolicyQuickGlobChipsStrip(
+                                presets: Self.quickFileGlobPresets,
+                                rawGlobs: form.filesRaw
+                            )
+                        }
+                    }
+
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("排除文件")
+                            .font(VigilSettingsTypography.control)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 78, alignment: .leading)
+
+                        TextField("选填，如 **/*.test.ts, **/tests/**", text: form.excludeRaw)
+                            .textFieldStyle(.plain)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
+                    }
+
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("拦截模式")
+                            .font(VigilSettingsTypography.control)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 78, alignment: .leading)
+
+                        VigilSegmentedPicker(
+                            options: CodeRuleModeOption.allCases,
+                            selection: form.wrappedValue.mode,
+                            titleForOption: \.title,
+                            expands: false
+                        ) { next in
+                            form.wrappedValue.mode = next
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+
+                    if form.wrappedValue.mode == .boundary {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .center, spacing: 10) {
+                                Text("禁止引用")
+                                    .font(VigilSettingsTypography.control)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                    .frame(width: 78, alignment: .leading)
+
+                                TextField("多个包名或目录用逗号分隔，如 src/adapters/**, node:fs, com.company.infra.**", text: form.forbidImportsFromRaw)
+                                    .textFieldStyle(.plain)
+                                    .font(VigilSettingsTypography.bodyCode)
+                                    .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                    .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
+                            }
+
+                            HStack(alignment: .center, spacing: 10) {
+                                Text("开箱预设")
+                                    .font(VigilSettingsTypography.caption)
+                                    .foregroundStyle(VigilSettingsTheme.metaText)
+                                    .frame(width: 78, alignment: .leading)
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        ForEach(CodeRuleBoundaryPreset.builtIn) { preset in
+                                            Button {
+                                                form.wrappedValue.reason = preset.reason
+                                                form.wrappedValue.filesRaw = preset.files.joined(separator: ", ")
+                                                form.wrappedValue.excludeRaw = preset.exclude.joined(separator: ", ")
+                                                form.wrappedValue.forbidImportsFromRaw = preset.forbidImportsFrom.joined(separator: ", ")
+                                                form.wrappedValue.fixHint = preset.fixHint
+                                            } label: {
+                                                Text(preset.title)
+                                                    .font(VigilSettingsTypography.captionMedium)
+                                                    .foregroundStyle(PulsePalette.sky.opacity(0.90))
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 4)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                                            .fill(PulsePalette.sky.opacity(0.10))
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .focusable(false)
+                                            .focusEffectDisabled()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if form.wrappedValue.mode == .commentPolicy {
+                        commentPolicyEditorFields(form: form)
+                    } else {
+                        HStack(alignment: .center, spacing: 10) {
+                            Color.clear.frame(width: 78, height: 1)
+
+                            HStack(spacing: 8) {
+                                VigilAnimatedToggle(
+                                    isOn: form.wrappedValue.isProtectPath,
+                                    accessibilityTitle: "保护路径（禁止修改）"
+                                ) { next in
+                                    form.wrappedValue.isProtectPath = next
+                                }
+
+                                Text("直接保护路径（命中「作用文件」即拦停修改，无需填写正则）")
+                                    .font(VigilSettingsTypography.captionMedium)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            }
+                        }
+
+                        if !form.wrappedValue.isProtectPath {
+                            HStack(alignment: .top, spacing: 10) {
+                                Text("禁用正则")
+                                    .font(VigilSettingsTypography.control)
+                                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                    .frame(width: 78, alignment: .leading)
+                                    .padding(.top, 8)
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    TextField(#"例如：\bimport\s+.*from\s+['"]node:fs['"]"#, text: form.forbidPattern)
+                                        .textFieldStyle(.plain)
+                                        .font(VigilSettingsTypography.bodyCode)
+                                        .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                                .fill(Color.black.opacity(0.28))
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                                .stroke(
+                                                    hasInvalidRegex
+                                                        ? PulsePalette.coral.opacity(0.68)
+                                                        : Color.white.opacity(0.10),
+                                                    lineWidth: 1
+                                                )
+                                        )
+
+                                    if hasInvalidRegex, let err = regexResult.errorMessage {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "exclamationmark.triangle")
+                                                .font(VigilSettingsTypography.captionStrong)
+                                            Text(err)
+                                                .font(VigilSettingsTypography.captionMedium)
+                                        }
+                                        .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                                    }
+
+                                    HStack(spacing: 12) {
+                                        HStack(spacing: 8) {
+                                            VigilAnimatedToggle(
+                                                isOn: form.wrappedValue.ignoreCommentLines,
+                                                accessibilityTitle: "忽略注释行"
+                                            ) { next in
+                                                form.wrappedValue.ignoreCommentLines = next
+                                            }
+
+                                            Text("忽略注释行（//、#、/*）")
+                                                .font(VigilSettingsTypography.captionMedium)
+                                                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                        }
+
+                                        Spacer(minLength: 0)
+
+                                        VigilDisclosureLink(
+                                            title: "试测代码行",
+                                            isExpanded: form.wrappedValue.isSandboxExpanded
+                                        ) {
+                                            form.wrappedValue.isSandboxExpanded.toggle()
+                                        }
+                                    }
+
+                                    if form.wrappedValue.isSandboxExpanded {
+                                        codeSandboxRow(form: form)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        } else {
+                            HStack(alignment: .center, spacing: 10) {
+                                Color.clear.frame(width: 78, height: 1)
+
+                                HStack(spacing: 6) {
+                                    Image(systemName: "lock.shield")
+                                        .font(VigilSettingsTypography.captionStrong)
+                                        .foregroundStyle(PulsePalette.sky)
+                                    Text("命中「作用文件」即触发拦截或告警")
+                                        .font(VigilSettingsTypography.caption)
+                                        .foregroundStyle(VigilSettingsTheme.rowDescription)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("修复建议")
+                            .font(VigilSettingsTypography.control)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 78, alignment: .leading)
+
+                        TextField("选填，告诉 Agent 命中后如何改写（例如：改用 Port 接口注入）", text: form.fixHint)
+                            .textFieldStyle(.plain)
+                            .font(VigilSettingsTypography.body)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.groupBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+                    )
+            )
         }
     }
 
@@ -2205,7 +2268,29 @@ struct CodeRulesManagementSection: View {
 
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
+                Text(headline)
+                    .font(VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(rule.enabled ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                let metaParts: [String] = {
+                    var parts: [String] = []
+                    if !rule.normalizedForbidImportsFrom.isEmpty {
+                        parts.append("架构边界")
+                    }
+                    if rule.commentPolicy?.isActive == true {
+                        parts.append("注释规范")
+                    }
+                    if rule.source == "smartflow" {
+                        parts.append("来自复盘")
+                    }
+                    if rule.hitCount > 0 {
+                        parts.append("命中 \(rule.hitCount) 次")
+                    }
+                    return parts
+                }()
+
+                HStack(spacing: 8) {
                     VigilSoftTag(
                         title: severityOption.title,
                         tint: severityOption.tint,
@@ -2263,50 +2348,23 @@ struct CodeRulesManagementSection: View {
                             }
                         )
                     } else {
-                        VigilSoftTag(
-                            title: scopeTitle,
-                            tint: VigilSettingsTheme.rowDescription,
-                            fillOpacity: 0.06
-                        )
+                        Text(scopeTitle)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
                     }
 
-                    if !rule.normalizedForbidImportsFrom.isEmpty {
-                        VigilSoftTag(
-                            title: "架构边界",
-                            tint: PulsePalette.sky,
-                            fillOpacity: 0.14
-                        )
-                    }
-
-                    if rule.commentPolicy?.isActive == true {
-                        VigilSoftTag(
-                            title: "注释规范",
-                            tint: PulsePalette.amber,
-                            fillOpacity: 0.14
-                        )
-                    }
-
-                    if rule.source == "smartflow" {
-                        VigilSoftTag(
-                            title: "来自复盘",
-                            tint: VigilSettingsTheme.rowDescription,
-                            fillOpacity: 0.08
-                        )
-                    }
-
-                    if rule.hitCount > 0 {
-                        Text("命中 \(rule.hitCount) 次")
-                            .font(VigilSettingsTypography.captionMedium)
+                    if !metaParts.isEmpty {
+                        Text("·")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(Color.white.opacity(0.24))
+                        Text(metaParts.joined(separator: " · "))
+                            .font(VigilSettingsTypography.caption)
                             .monospacedDigit()
-                            .foregroundStyle(PulsePalette.sky.opacity(0.84))
-                            .fixedSize()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
                     }
                 }
-
-                Text(headline)
-                    .font(VigilSettingsTypography.rowTitle)
-                    .foregroundStyle(rule.enabled ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
-                    .fixedSize(horizontal: false, vertical: true)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("文件：\(filesSummary)")
@@ -2316,7 +2374,6 @@ struct CodeRulesManagementSection: View {
                         .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .help("文件：\(filesSummary)")
 
                     if !rule.normalizedForbidImportsFrom.isEmpty {
                         let importsSummary = rule.normalizedForbidImportsFrom.joined(separator: ", ")
@@ -2327,7 +2384,6 @@ struct CodeRulesManagementSection: View {
                             .truncationMode(.middle)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .help("禁引用：\(importsSummary)")
                     } else if rule.commentPolicy?.isActive == true {
                         Text("注释规范（仅新增行）")
                             .font(VigilSettingsTypography.captionMedium)
@@ -2346,7 +2402,6 @@ struct CodeRulesManagementSection: View {
                             .truncationMode(.middle)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .help("禁用正则：\(pattern)")
                     }
                 }
 
@@ -2357,7 +2412,6 @@ struct CodeRulesManagementSection: View {
                         .lineLimit(2)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: true)
-                        .help(trimmedFixHint)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2372,7 +2426,7 @@ struct CodeRulesManagementSection: View {
                 } else {
                     VigilAnimatedToggle(
                         isOn: rule.enabled,
-                        accessibilityTitle: "启用代码禁写规则 \(headline)"
+                        accessibilityTitle: "启用代码规则 \(headline)"
                     ) { next in
                         store.upsertCodeRule(
                             scope: rule.scope,
@@ -2635,7 +2689,7 @@ struct CodeRulesManagementSection: View {
     }
 }
 
-// MARK: - 提交前必检契约管理区（DeliveryContractsManagementSection）
+// MARK: - 结束前必检管理区（DeliveryContractsManagementSection）
 
 struct DeliveryContractsManagementSection: View {
     let store: PulseStore
@@ -2644,6 +2698,8 @@ struct DeliveryContractsManagementSection: View {
     @Binding var pendingDraft: DeliveryContractPrefillDraft?
     @Binding var pendingInspectRuleId: String?
     let onPickProjectFolder: (String?, @escaping (KnownProjectOption) -> Void) -> Void
+    var showAddButton: Bool = true
+    var showRulesJsonButton: Bool = true
 
     @State private var isAdding = false
     @State private var addForm = DeliveryContractFormState()
@@ -2702,56 +2758,69 @@ struct DeliveryContractsManagementSection: View {
     }
 
     private var userContractsCard: some View {
-        VigilSettingsSection("提交前检查", isFirst: true) {
-            HStack(alignment: .center, spacing: 12) {
-                Text(
-                    userContracts.isEmpty
-                        ? "改指定文件后提交前必跑校验命令"
-                        : "已启用 \(userContracts.filter(\.enabled).count) / \(userContracts.count) 条"
-                )
-                .font(VigilSettingsTypography.body)
-                .monospacedDigit()
-                .foregroundStyle(VigilSettingsTheme.rowDescription)
-                .fixedSize(horizontal: false, vertical: true)
+        let enabledCount = userContracts.filter(\.enabled).count
+        let showToolbar = showAddButton || showRulesJsonButton
 
-                Spacer(minLength: 8)
+        return VigilSettingsSection(
+            "结束前必检",
+            summary: userContracts.isEmpty ? nil : "已启用 \(enabledCount) / \(userContracts.count)",
+            isFirst: true
+        ) {
+            if showToolbar {
+                HStack(alignment: .center, spacing: 12) {
+                    Text(
+                        userContracts.isEmpty
+                            ? "改指定文件后结束前必跑校验命令"
+                            : "已启用 \(enabledCount) / \(userContracts.count) 条"
+                    )
+                    .font(VigilSettingsTypography.body)
+                    .monospacedDigit()
+                    .foregroundStyle(VigilSettingsTheme.rowDescription)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
-                    VigilActionButton(
-                        title: isAdding ? "收起表单" : "新增检查项",
-                        icon: isAdding ? "chevron.up" : "plus",
-                        tone: isAdding ? .neutral : .primary
-                    ) {
-                        let next = !isAdding
-                        if next {
-                            resetEditForm()
-                            confirmingDeleteKey = nil
-                            addForm = DeliveryContractFormState(projectCwd: defaultProjectCwd)
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        if showAddButton {
+                            VigilActionButton(
+                                title: isAdding ? "收起表单" : "新增必检项",
+                                icon: isAdding ? "chevron.up" : "plus",
+                                tone: isAdding ? .neutral : .primary
+                            ) {
+                                let next = !isAdding
+                                if next {
+                                    resetEditForm()
+                                    confirmingDeleteKey = nil
+                                    addForm = DeliveryContractFormState(projectCwd: defaultProjectCwd)
+                                }
+                                isAdding = next
+                            }
                         }
-                        isAdding = next
-                    }
 
-                    VigilActionButton(
-                        title: "打开 rules.json",
-                        icon: "doc.text",
-                        tone: .neutral
-                    ) {
-                        CodeAndContractPolicyValidator.openGlobalPolicyFile(store: store)
+                        if showRulesJsonButton {
+                            VigilActionButton(
+                                title: "打开 rules.json",
+                                icon: "doc.text",
+                                tone: .neutral
+                            ) {
+                                CodeAndContractPolicyValidator.openGlobalPolicyFile(store: store)
+                            }
+                            .help("打开本地规则文件（若不存在将自动创建）")
+                        }
                     }
-                    .help("打开本地规则文件（若不存在将自动创建）")
+                    .layoutPriority(1)
                 }
-                .layoutPriority(1)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                VigilSettingsDivider()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
 
             if isAdding {
-                VigilSettingsDivider()
                 inlineAddContractForm
                     .id("vigil-add-delivery-contract-form")
+                VigilSettingsDivider()
             }
-
-            VigilSettingsDivider()
 
             if userContracts.isEmpty {
                 HStack(spacing: 12) {
@@ -2760,7 +2829,7 @@ struct DeliveryContractsManagementSection: View {
                         .foregroundStyle(PulsePalette.sky.opacity(0.84))
                         .frame(width: 28, height: 28)
 
-                    Text("暂未配置提交前检查，点击右上角添加。")
+                    Text("暂未配置结束前必检项，点击顶部「+ 新建」添加。")
                         .font(VigilSettingsTypography.body)
                         .foregroundStyle(VigilSettingsTheme.rowDescription)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2769,7 +2838,7 @@ struct DeliveryContractsManagementSection: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
             } else {
-                LazyVStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(userContracts.enumerated()), id: \.element.id) { index, contract in
                         if index > 0 {
                             VigilSettingsDivider()
@@ -2793,7 +2862,7 @@ struct DeliveryContractsManagementSection: View {
             summary: "\(repoContracts.count) 条已生效",
             isExpanded: $isRepoContractsExpanded
         ) {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(repoContracts.enumerated()), id: \.element.id) { index, contract in
                     if index > 0 {
                         VigilSettingsDivider()
@@ -2922,6 +2991,12 @@ struct DeliveryContractsManagementSection: View {
         let invalidLine = requireVerifyLines.first { !CodeAndContractPolicyValidator.validateRegex($0).isValid }
         let canDerive = !form.wrappedValue.verifyHint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
+        let advancedSummary: String = {
+            if invalidLine != nil { return "正则语法有误" }
+            if !requireVerifyLines.isEmpty { return "\(requireVerifyLines.count) 条匹配正则" }
+            return "排除文件与校验正则"
+        }()
+
         return VStack(alignment: .leading, spacing: 10) {
             PolicyScopePickerRow(
                 scope: form.scope,
@@ -2945,36 +3020,13 @@ struct DeliveryContractsManagementSection: View {
                     .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 10) {
-                    Text("触发文件")
-                        .font(VigilSettingsTypography.control)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                        .frame(width: 78, alignment: .leading)
-
-                    TextField("必填，修改命中这些 Glob 后要求验证，如 src/**/*.ts", text: form.whenModifiedRaw)
-                        .textFieldStyle(.plain)
-                        .font(VigilSettingsTypography.bodyCode)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
-                }
-
-                HStack(alignment: .top, spacing: 10) {
-                    Color.clear.frame(width: 78, height: 1)
-                    PolicyQuickGlobChipsStrip(
-                        presets: Self.quickWhenModifiedPresets,
-                        rawGlobs: form.whenModifiedRaw
-                    )
-                }
-            }
-
             HStack(alignment: .center, spacing: 10) {
-                Text("排除文件")
+                Text("触发文件")
                     .font(VigilSettingsTypography.control)
                     .foregroundStyle(VigilSettingsTheme.rowDescription)
                     .frame(width: 78, alignment: .leading)
 
-                TextField("选填，如 **/*.md, docs/**", text: form.excludeRaw)
+                TextField("必填，修改命中这些文件路径匹配后要求验证，如 src/**/*.ts", text: form.whenModifiedRaw)
                     .textFieldStyle(.plain)
                     .font(VigilSettingsTypography.bodyCode)
                     .foregroundStyle(VigilSettingsTheme.rowTitle)
@@ -2994,7 +3046,7 @@ struct DeliveryContractsManagementSection: View {
                     .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
 
                 VigilActionButton(
-                    title: "从命令生成匹配正则",
+                    title: "生成正则",
                     icon: "wand.and.stars",
                     tone: .accent,
                     compact: true
@@ -3008,53 +3060,98 @@ struct DeliveryContractsManagementSection: View {
                 .opacity(canDerive ? 1.0 : 0.45)
             }
 
-            HStack(alignment: .top, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("匹配正则")
-                        .font(VigilSettingsTypography.control)
-                        .foregroundStyle(VigilSettingsTheme.rowDescription)
-                    Text("每行一条")
-                        .font(VigilSettingsTypography.caption)
-                        .foregroundStyle(VigilSettingsTheme.metaText)
-                }
-                .frame(width: 78, alignment: .leading)
-                .padding(.top, 6)
+            VigilDisclosureRow(
+                title: "高级匹配规则（路径匹配 / 排除 / 正则）",
+                summary: advancedSummary,
+                summaryTint: invalidLine != nil ? PulsePalette.coral : VigilSettingsTheme.rowDescription,
+                defaultExpanded: invalidLine != nil
+            ) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .top, spacing: 10) {
+                        Text("快捷路径")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .frame(width: 78, alignment: .leading)
+                            .padding(.top, 4)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    TextEditor(text: form.requireVerifyRaw)
-                        .font(VigilSettingsTypography.bodyCode)
-                        .foregroundStyle(VigilSettingsTheme.rowTitle)
-                        .scrollContentBackground(.hidden)
-                        .padding(8)
-                        .frame(minHeight: 68, maxHeight: 112)
-                        .background(
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                .fill(Color.black.opacity(0.28))
+                        PolicyQuickGlobChipsStrip(
+                            presets: Self.quickWhenModifiedPresets,
+                            rawGlobs: form.whenModifiedRaw
                         )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
-                                .stroke(
-                                    invalidLine != nil
-                                        ? PulsePalette.coral.opacity(0.68)
-                                        : Color.white.opacity(0.10),
-                                    lineWidth: 1
-                                )
-                        )
+                    }
 
-                    if let invalidLine {
-                        HStack(spacing: 5) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(VigilSettingsTypography.captionStrong)
-                            Text("正则无效：\(invalidLine)")
-                                .font(VigilSettingsTypography.captionMedium)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("排除文件")
+                            .font(VigilSettingsTypography.control)
+                            .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            .frame(width: 78, alignment: .leading)
+
+                        TextField("选填，如 **/*.md, docs/**", text: form.excludeRaw)
+                            .textFieldStyle(.plain)
+                            .font(VigilSettingsTypography.bodyCode)
+                            .foregroundStyle(VigilSettingsTheme.rowTitle)
+                            .vigilInputSurface(cornerRadius: VigilSettingsRadius.inset)
+                    }
+
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("匹配正则")
+                                .font(VigilSettingsTypography.control)
+                                .foregroundStyle(VigilSettingsTheme.rowDescription)
+                            Text("每行一条")
+                                .font(VigilSettingsTypography.caption)
+                                .foregroundStyle(VigilSettingsTheme.metaText)
                         }
-                        .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                        .frame(width: 78, alignment: .leading)
+                        .padding(.top, 6)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextEditor(text: form.requireVerifyRaw)
+                                .font(VigilSettingsTypography.bodyCode)
+                                .foregroundStyle(VigilSettingsTheme.rowTitle)
+                                .scrollContentBackground(.hidden)
+                                .padding(8)
+                                .frame(minHeight: 68, maxHeight: 112)
+                                .background(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .fill(Color.black.opacity(0.28))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
+                                        .stroke(
+                                            invalidLine != nil
+                                                ? PulsePalette.coral.opacity(0.68)
+                                                : Color.white.opacity(0.10),
+                                            lineWidth: 1
+                                        )
+                                )
+
+                            if let invalidLine {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "exclamationmark.triangle")
+                                        .font(VigilSettingsTypography.captionStrong)
+                                    Text("正则无效：\(invalidLine)")
+                                        .font(VigilSettingsTypography.captionMedium)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .foregroundStyle(PulsePalette.coral.opacity(0.92))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
+            .background(
+                RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                    .fill(VigilSettingsTheme.groupBackground)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: VigilSettingsRadius.control, style: .continuous)
+                            .stroke(VigilSettingsTheme.groupBorder, lineWidth: 1)
+                    )
+            )
         }
     }
 
@@ -3078,9 +3175,25 @@ struct DeliveryContractsManagementSection: View {
 
         return HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
+                Text(headline)
+                    .font(VigilSettingsTypography.rowTitle)
+                    .foregroundStyle(contract.enabled ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                let metaParts: [String] = {
+                    var parts: [String] = []
+                    if contract.source == "smartflow" {
+                        parts.append("来自复盘")
+                    }
+                    if contract.hitCount > 0 {
+                        parts.append("命中 \(contract.hitCount) 次")
+                    }
+                    return parts
+                }()
+
+                HStack(spacing: 8) {
                     VigilSoftTag(
-                        title: "提交前检查",
+                        title: "必跑校验",
                         tint: PulsePalette.sky,
                         fillOpacity: 0.14
                     )
@@ -3126,34 +3239,23 @@ struct DeliveryContractsManagementSection: View {
                             }
                         )
                     } else {
-                        VigilSoftTag(
-                            title: scopeTitle,
-                            tint: VigilSettingsTheme.rowDescription,
-                            fillOpacity: 0.06
-                        )
+                        Text(scopeTitle)
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
                     }
 
-                    if contract.source == "smartflow" {
-                        VigilSoftTag(
-                            title: "来自复盘",
-                            tint: VigilSettingsTheme.rowDescription,
-                            fillOpacity: 0.08
-                        )
-                    }
-
-                    if contract.hitCount > 0 {
-                        Text("命中 \(contract.hitCount) 次")
-                            .font(VigilSettingsTypography.captionMedium)
+                    if !metaParts.isEmpty {
+                        Text("·")
+                            .font(VigilSettingsTypography.caption)
+                            .foregroundStyle(Color.white.opacity(0.24))
+                        Text(metaParts.joined(separator: " · "))
+                            .font(VigilSettingsTypography.caption)
                             .monospacedDigit()
-                            .foregroundStyle(PulsePalette.sky.opacity(0.84))
-                            .fixedSize()
+                            .foregroundStyle(VigilSettingsTheme.metaText)
+                            .lineLimit(1)
                     }
                 }
-
-                Text(headline)
-                    .font(VigilSettingsTypography.rowTitle)
-                    .foregroundStyle(contract.enabled ? VigilSettingsTheme.rowTitle : VigilSettingsTheme.metaText)
-                    .fixedSize(horizontal: false, vertical: true)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text("触发：\(whenSummary)")
@@ -3163,7 +3265,6 @@ struct DeliveryContractsManagementSection: View {
                         .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .help(whenSummary)
 
                     Text("检查：\(contract.verifyHint)")
                         .font(VigilSettingsTypography.code)
@@ -3172,7 +3273,6 @@ struct DeliveryContractsManagementSection: View {
                         .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .help(contract.verifyHint)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

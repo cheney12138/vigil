@@ -123,6 +123,37 @@ describe('diffGitGroundTruth', () => {
       { path: 'src/c.ts', status: 'untracked', addedLines: 0, removedLines: 0 },
     ]);
   });
+
+  it('headCommit 变化时排除 baseline 已存在且未变的 untracked 文件，保留 tracked、新增及增长的 untracked', () => {
+    const baseline = makeGroundTruth({
+      headCommit: 'c1',
+      fileDeltas: [
+        { path: '0', status: 'untracked', addedLines: 0, removedLines: 0 },
+        { path: 'scratch.ts', status: 'untracked', addedLines: 10, removedLines: 0 },
+        { path: 'grown.ts', status: 'untracked', addedLines: 5, removedLines: 0 },
+        { path: 'shrunk.ts', status: 'untracked', addedLines: 8, removedLines: 0 },
+        { path: 'src/tracked.ts', status: 'modified', addedLines: 2, removedLines: 1 },
+      ],
+    });
+    const latest = makeGroundTruth({
+      headCommit: 'c2',
+      fileDeltas: [
+        { path: '0', status: 'untracked', addedLines: 0, removedLines: 0 },
+        { path: 'scratch.ts', status: 'untracked', addedLines: 10, removedLines: 0 },
+        { path: 'grown.ts', status: 'untracked', addedLines: 12, removedLines: 0 },
+        { path: 'shrunk.ts', status: 'untracked', addedLines: 3, removedLines: 0 },
+        { path: 'new-file.ts', status: 'untracked', addedLines: 4, removedLines: 0 },
+        { path: 'src/tracked.ts', status: 'modified', addedLines: 2, removedLines: 1 },
+      ],
+    });
+
+    expect(diffGitGroundTruth(baseline, latest)).toEqual([
+      { path: 'grown.ts', status: 'untracked', addedLines: 7, removedLines: 0 },
+      { path: 'shrunk.ts', status: 'untracked', addedLines: 3, removedLines: 0 },
+      { path: 'new-file.ts', status: 'untracked', addedLines: 4, removedLines: 0 },
+      { path: 'src/tracked.ts', status: 'modified', addedLines: 2, removedLines: 1 },
+    ]);
+  });
 });
 
 describe('buildWorkspaceGitSummary', () => {
@@ -466,6 +497,40 @@ describe('reconcileWaveWithGitTruth', () => {
     expect(reconciled.deliveryReceipt?.uncoveredStacks).toEqual(['ts']);
     expect(reconciled.deliveryReceipt?.mutatedSourceFiles).toBe(2);
     expect(reconciled.deliveryReceipt?.gitReconciled).toBe(true);
+  });
+
+  it('headCommit 因 commit/checkout 变化时不将 baseline 已存在的未跟踪文件 "0" 归因进本轮改动', () => {
+    const wave = makeWave({
+      evidenceLevel: 'static_only',
+      health: 'healthy',
+      mutationCount: 0,
+      verifyPassCount: 0,
+      touchedFiles: [],
+      codeChanges: [],
+      deliveryReceipt: {
+        verdict: 'read_only',
+        summary: '',
+        mutatedSourceFiles: 0,
+      },
+    });
+    const gitInput: WorkspaceGitInput = {
+      baselineWaveKey: 'turn-2',
+      baseline: makeGroundTruth({
+        headCommit: 'commit-before',
+        untrackedFiles: ['0'],
+        fileDeltas: [{ path: '0', status: 'untracked', addedLines: 0, removedLines: 0 }],
+      }),
+      latest: makeGroundTruth({
+        headCommit: 'commit-after',
+        untrackedFiles: ['0'],
+        fileDeltas: [{ path: '0', status: 'untracked', addedLines: 0, removedLines: 0 }],
+      }),
+    };
+
+    const reconciled = reconcileWaveWithGitTruth(wave, gitInput, CWD);
+    expect(reconciled.codeChanges ?? []).toEqual([]);
+    expect(reconciled.touchedFiles).toEqual([]);
+    expect(reconciled.deliveryReceipt?.verdict).toBe('read_only');
   });
 });
 

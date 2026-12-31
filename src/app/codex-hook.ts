@@ -13,9 +13,9 @@
 
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import type { AgentPulsePolicy } from '@agentpulse/policy';
 
@@ -54,6 +54,7 @@ import {
   extractHookErrorText,
   extractStructuredQuestions,
   hasVigilHookInMap,
+  isVigilHookCommand,
   pickString,
   projectNameFromCwd,
   sendBeaconFast,
@@ -94,10 +95,11 @@ export const CODEX_PERMISSION_TIMEOUT_MS = 0;
 const HOOK_MARKER_SUBSTRINGS: readonly string[] = ['hook codex', 'vigil-codex-hook'];
 const BLOCKING_HOOK_TIMEOUT_SECONDS = 86400;
 const BEACON_HOOK_TIMEOUT_SECONDS = 5;
+const SHORT_HOOK_TIMEOUT_SECONDS = 3;
 
 const CODEX_HOOK_EVENTS: readonly { readonly name: string; readonly timeoutSeconds: number }[] = [
   { name: 'SessionStart', timeoutSeconds: BEACON_HOOK_TIMEOUT_SECONDS },
-  { name: 'SessionEnd', timeoutSeconds: BEACON_HOOK_TIMEOUT_SECONDS },
+  { name: 'SessionEnd', timeoutSeconds: SHORT_HOOK_TIMEOUT_SECONDS },
   { name: 'UserPromptSubmit', timeoutSeconds: BEACON_HOOK_TIMEOUT_SECONDS },
   { name: 'PreToolUse', timeoutSeconds: BLOCKING_HOOK_TIMEOUT_SECONDS },
   { name: 'PostToolUse', timeoutSeconds: BEACON_HOOK_TIMEOUT_SECONDS },
@@ -107,7 +109,7 @@ const CODEX_HOOK_EVENTS: readonly { readonly name: string; readonly timeoutSecon
   { name: 'SubagentStart', timeoutSeconds: BEACON_HOOK_TIMEOUT_SECONDS },
   { name: 'SubagentStop', timeoutSeconds: BEACON_HOOK_TIMEOUT_SECONDS },
   { name: 'Stop', timeoutSeconds: BEACON_HOOK_TIMEOUT_SECONDS },
-  { name: 'Interrupt', timeoutSeconds: BEACON_HOOK_TIMEOUT_SECONDS },
+  { name: 'Interrupt', timeoutSeconds: SHORT_HOOK_TIMEOUT_SECONDS },
 ];
 
 const CODEX_BEACON_EVENT_MAP: Readonly<Record<string, BeaconEventKind>> = {
@@ -2798,6 +2800,572 @@ export function buildCodexHookCommand(cliDistPath: string, nodeExecutable?: stri
   return buildVigilHookCommand(cliDistPath, 'hook codex', nodeExecutable);
 }
 
+// ============================================================================
+// Codex 0.180+ Hook Trust Gate（config.toml [hooks.state."..."] trusted_hash）
+// ============================================================================
+
+const CODEX_HOOK_EVENT_SNAKE_MAP: Readonly<Record<string, string>> = {
+  PreToolUse: 'pre_tool_use',
+  PermissionRequest: 'permission_request',
+  PostToolUse: 'post_tool_use',
+  PostToolUseFailure: 'post_tool_use_failure',
+  PreCompact: 'pre_compact',
+  PostCompact: 'post_compact',
+  SessionStart: 'session_start',
+  SessionEnd: 'session_end',
+  UserPromptSubmit: 'user_prompt_submit',
+  SubagentStart: 'subagent_start',
+  SubagentStop: 'subagent_stop',
+  Stop: 'stop',
+  Interrupt: 'interrupt',
+};
+
+const CODEX_SHORT_TIMEOUT_EVENTS = new Set(['SessionEnd', 'Interrupt']);
+const CODEX_MATCHERLESS_EVENTS = new Set(['UserPromptSubmit', 'Stop']);
+const CODEX_ADDITIONAL_CONTEXT_LIMIT_EVENTS = new Set([
+  'PreToolUse',
+  'PostToolUse',
+  'SessionStart',
+  'UserPromptSubmit',
+  'SubagentStart',
+]);
+
+const VIGIL_HOOK_TRUST_BEGIN_MARKER = '# BEGIN vigil-codex-hook trust';
+const VIGIL_HOOK_TRUST_END_MARKER = '# END vigil-codex-hook trust';
+
+export interface CodexHookTrustEntry {
+  readonly key: string;
+  readonly hash: string;
+}
+
+function sortJsonValueKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonValueKeys);
+  }
+  if (value !== null && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = sortJsonValueKeys(record[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+/**
+ * 计算与 Codex 0.180+ `HookTrustStatus` 完全一致的 handler 级 `trusted_hash`。
+ */
+export function computeCodexHookTrustedHash(
+  eventName: string,
+  group: Record<string, unknown>,
+  handlerIndex = 0,
+): string | undefined {
+  const eventSnake = CODEX_HOOK_EVENT_SNAKE_MAP[eventName];
+  if (eventSnake === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(group.hooks)) {
+    return undefined;
+  }
+  const handler = asRecord(group.hooks[handlerIndex]);
+  if (handler === undefined) {
+    return undefined;
+  }
+  if (handler.type !== undefined && handler.type !== 'command') {
+    return undefined;
+  }
+  const commandRaw =
+    process.platform === 'win32'
+      ? (handler.commandWindows ?? handler.command_windows ?? handler.command)
+      : handler.command;
+  if (typeof commandRaw !== 'string' || commandRaw.length === 0) {
+    return undefined;
+  }
+  const rawTimeout =
+    typeof handler.timeout === 'number' && Number.isFinite(handler.timeout)
+      ? handler.timeout
+      : undefined;
+  const clampedTimeout = CODEX_SHORT_TIMEOUT_EVENTS.has(eventName)
+    ? Math.min(SHORT_HOOK_TIMEOUT_SECONDS, Math.max(1, rawTimeout ?? 1))
+    : Math.max(1, rawTimeout ?? 600);
+
+  const canonicalHandler: Record<string, unknown> = {
+    type: 'command',
+    command: commandRaw,
+    timeout: clampedTimeout,
+    async: typeof handler.async === 'boolean' ? handler.async : false,
+    ...(typeof handler.statusMessage === 'string' ? { statusMessage: handler.statusMessage } : {}),
+    ...(CODEX_ADDITIONAL_CONTEXT_LIMIT_EVENTS.has(eventName) &&
+    typeof handler.additionalContextLimit === 'number' &&
+    handler.additionalContextLimit !== 2500
+      ? { additionalContextLimit: handler.additionalContextLimit }
+      : {}),
+  };
+
+  const canonicalGroup: Record<string, unknown> = {
+    event_name: eventSnake,
+    ...(!CODEX_MATCHERLESS_EVENTS.has(eventName) && typeof group.matcher === 'string'
+      ? { matcher: group.matcher }
+      : {}),
+    hooks: [canonicalHandler],
+  };
+
+  const serialized = JSON.stringify(sortJsonValueKeys(canonicalGroup));
+  return `sha256:${createHash('sha256').update(serialized, 'utf8').digest('hex')}`;
+}
+
+export function buildCodexHookTrustKey(
+  hooksPath: string,
+  eventName: string,
+  groupIndex: number,
+  handlerIndex = 0,
+): string | undefined {
+  const eventSnake = CODEX_HOOK_EVENT_SNAKE_MAP[eventName];
+  if (eventSnake === undefined) {
+    return undefined;
+  }
+  return `${resolve(hooksPath)}:${eventSnake}:${groupIndex}:${handlerIndex}`;
+}
+
+export function collectVigilCodexHookTrustEntries(
+  hooksPath: string,
+  hooksMap: Record<string, unknown> | undefined,
+): readonly CodexHookTrustEntry[] {
+  if (hooksMap === undefined) {
+    return [];
+  }
+  const entries: CodexHookTrustEntry[] = [];
+  for (const [eventName, rawGroups] of Object.entries(hooksMap)) {
+    if (!Array.isArray(rawGroups)) continue;
+    for (let groupIndex = 0; groupIndex < rawGroups.length; groupIndex += 1) {
+      const group = asRecord(rawGroups[groupIndex]);
+      if (group === undefined || !Array.isArray(group.hooks)) continue;
+      for (let handlerIndex = 0; handlerIndex < group.hooks.length; handlerIndex += 1) {
+        const handler = asRecord(group.hooks[handlerIndex]);
+        if (handler === undefined) continue;
+        if (!isVigilHookCommand(handler.command, HOOK_MARKER_SUBSTRINGS)) continue;
+        const key = buildCodexHookTrustKey(hooksPath, eventName, groupIndex, handlerIndex);
+        const hash = computeCodexHookTrustedHash(eventName, group, handlerIndex);
+        if (key !== undefined && hash !== undefined) {
+          entries.push({ key, hash });
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+function formatVigilCodexHookTrustBlock(
+  entries: readonly CodexHookTrustEntry[],
+  eol: string,
+): string {
+  const lines: string[] = [VIGIL_HOOK_TRUST_BEGIN_MARKER];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!;
+    if (i > 0) {
+      lines.push('');
+    }
+    lines.push(`[hooks.state.${JSON.stringify(entry.key)}]`);
+    lines.push(`trusted_hash = ${JSON.stringify(entry.hash)}`);
+  }
+  lines.push(VIGIL_HOOK_TRUST_END_MARKER);
+  return `${lines.join(eol)}${eol}`;
+}
+
+function findMarkerRanges(
+  raw: string,
+  statements: readonly ParsedTomlStatement[],
+): ReadonlyArray<{ readonly beginIdx: number; readonly endIdx: number }> {
+  const ranges: Array<{ readonly beginIdx: number; readonly endIdx: number }> = [];
+  let activeBeginIdx = -1;
+  for (let i = 0; i < statements.length; i += 1) {
+    const stmt = statements[i]!;
+    if (stmt.kind !== 'blank_or_comment') continue;
+    const trimmed = raw.slice(stmt.span.start, stmt.span.lineBreakStart).trim();
+    if (trimmed === VIGIL_HOOK_TRUST_BEGIN_MARKER && activeBeginIdx < 0) {
+      activeBeginIdx = i;
+    } else if (trimmed === VIGIL_HOOK_TRUST_END_MARKER && activeBeginIdx >= 0) {
+      ranges.push({ beginIdx: activeBeginIdx, endIdx: i });
+      activeBeginIdx = -1;
+    }
+  }
+  return ranges;
+}
+
+function isStatementInRanges(
+  stmtIdx: number,
+  ranges: ReadonlyArray<{ readonly beginIdx: number; readonly endIdx: number }>,
+): boolean {
+  return ranges.some((r) => stmtIdx >= r.beginIdx && stmtIdx <= r.endIdx);
+}
+
+function isTomlMarkerComment(raw: string, stmt: ParsedTomlStatement): boolean {
+  if (stmt.kind !== 'blank_or_comment') return false;
+  const trimmed = raw.slice(stmt.span.start, stmt.span.lineBreakStart).trim();
+  return trimmed.startsWith('# BEGIN ') || trimmed.startsWith('# END ');
+}
+
+function isHooksStateTableHeader(
+  stmt: ParsedTomlStatement,
+): stmt is Extract<ParsedTomlStatement, { kind: 'table_header' }> {
+  return (
+    stmt.kind === 'table_header' &&
+    stmt.path.length === 3 &&
+    stmt.path[0] === 'hooks' &&
+    stmt.path[1] === 'state'
+  );
+}
+
+function resolveHooksStateDottedKey(
+  currentSection: readonly string[] | undefined,
+  stmt: Extract<ParsedTomlStatement, { kind: 'key_value' }>,
+): string | undefined {
+  if (
+    currentSection !== undefined &&
+    samePath(currentSection, ['hooks', 'state']) &&
+    stmt.keyPath.length === 2 &&
+    stmt.keyPath[1] === 'trusted_hash'
+  ) {
+    return stmt.keyPath[0];
+  }
+  if (
+    currentSection !== undefined &&
+    samePath(currentSection, ['hooks']) &&
+    stmt.keyPath.length === 3 &&
+    stmt.keyPath[0] === 'state' &&
+    stmt.keyPath[2] === 'trusted_hash'
+  ) {
+    return stmt.keyPath[1];
+  }
+  if (
+    currentSection === undefined &&
+    stmt.keyPath.length === 4 &&
+    stmt.keyPath[0] === 'hooks' &&
+    stmt.keyPath[1] === 'state' &&
+    stmt.keyPath[3] === 'trusted_hash'
+  ) {
+    return stmt.keyPath[2];
+  }
+  return undefined;
+}
+
+function cleanupTomlSpacingAfterRemoval(raw: string, eol: string): string {
+  let next = raw.replace(/(?:\r?\n){3,}/gu, `${eol}${eol}`);
+  next = next.replace(/^(?:\r?\n)+/u, '');
+  next = next.replace(/(?:\r?\n){2,}$/u, eol);
+  if (next.trim().length === 0) {
+    return '';
+  }
+  if (!next.endsWith('\n')) {
+    next += eol;
+  }
+  return next;
+}
+
+function removeVigilTrustBlockEntries(
+  raw: string,
+  statements: readonly ParsedTomlStatement[],
+  range: { readonly beginIdx: number; readonly endIdx: number },
+  shouldRemoveKey: (key: string) => boolean,
+  eol: string,
+): { readonly replacement: string; readonly removedAny: boolean; readonly emptied: boolean } {
+  const keptEntries: CodexHookTrustEntry[] = [];
+  let removedAny = false;
+  let i = range.beginIdx + 1;
+  while (i < range.endIdx) {
+    const stmt = statements[i]!;
+    if (isHooksStateTableHeader(stmt)) {
+      const key = stmt.path[2]!;
+      let bodyEnd = i + 1;
+      let trustedHash: string | undefined;
+      while (bodyEnd < range.endIdx) {
+        const bodyStmt = statements[bodyEnd]!;
+        if (bodyStmt.kind === 'table_header' || bodyStmt.kind === 'array_table_header') {
+          break;
+        }
+        if (bodyStmt.kind === 'key_value' && samePath(bodyStmt.keyPath, ['trusted_hash'])) {
+          trustedHash = unquoteTomlScalarValue(raw.slice(bodyStmt.valueStart, bodyStmt.valueEnd));
+        }
+        bodyEnd += 1;
+      }
+      if (shouldRemoveKey(key)) {
+        removedAny = true;
+      } else if (trustedHash !== undefined) {
+        keptEntries.push({ key, hash: trustedHash });
+      }
+      i = bodyEnd;
+      continue;
+    }
+    i += 1;
+  }
+
+  if (keptEntries.length === 0) {
+    return { replacement: '', removedAny: true, emptied: true };
+  }
+  if (!removedAny) {
+    return {
+      replacement: raw.slice(
+        statements[range.beginIdx]!.span.start,
+        statements[range.endIdx]!.span.end,
+      ),
+      removedAny: false,
+      emptied: false,
+    };
+  }
+  return {
+    replacement: formatVigilCodexHookTrustBlock(keptEntries, eol),
+    removedAny: true,
+    emptied: false,
+  };
+}
+
+/**
+ * 安全移除 `config.toml` 中 Vigil 托管的 `# BEGIN vigil-codex-hook trust` 信任块条目。
+ * 绝不触碰第三方 `[hooks.state."..."]` 信任表或注释。
+ */
+export function removeCodexConfigTomlHookTrust(
+  raw: string,
+  hooksPath: string,
+): { readonly content: string; readonly changed: boolean } {
+  if (raw.trim().length === 0) {
+    return { content: raw, changed: false };
+  }
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const statements = parseTomlStatements(raw);
+  const ranges = findMarkerRanges(raw, statements);
+  if (ranges.length === 0) {
+    return { content: raw, changed: false };
+  }
+
+  const resolvedPrefix = `${resolve(hooksPath)}:`;
+  const rawPrefix = `${hooksPath}:`;
+  const matchesTargetPath = (key: string): boolean =>
+    key.startsWith(resolvedPrefix) || key.startsWith(rawPrefix);
+
+  const edits: TextEdit[] = [];
+  for (const range of ranges) {
+    const res = removeVigilTrustBlockEntries(raw, statements, range, matchesTargetPath, eol);
+    if (!res.removedAny) continue;
+    let removeStart = statements[range.beginIdx]!.span.start;
+    const removeEnd = statements[range.endIdx]!.span.end;
+    if (
+      res.emptied &&
+      range.beginIdx > 0 &&
+      statements[range.beginIdx - 1]!.kind === 'blank_or_comment'
+    ) {
+      const prevRaw = raw.slice(
+        statements[range.beginIdx - 1]!.span.start,
+        statements[range.beginIdx - 1]!.span.end,
+      );
+      if (prevRaw.trim().length === 0) {
+        removeStart = statements[range.beginIdx - 1]!.span.start;
+      }
+    }
+    edits.push({ start: removeStart, end: removeEnd, replacement: res.replacement });
+  }
+
+  if (edits.length === 0) {
+    return { content: raw, changed: false };
+  }
+
+  const next = cleanupTomlSpacingAfterRemoval(applyTextEdits(raw, edits), eol);
+  return { content: next, changed: next !== raw };
+}
+
+/**
+ * 将 Vigil 的 Codex Hook 信任哈希写入 `# BEGIN vigil-codex-hook trust` 托管块，
+ * 并清理块外匹配相同 key 的重复/过期 `[hooks.state."<key>"]` 表或 dotted key，
+ * 绝不触碰第三方信任块或注释。
+ */
+export function updateCodexConfigTomlHookTrust(
+  raw: string,
+  hooksPath: string,
+  entries: readonly CodexHookTrustEntry[],
+): { readonly content: string; readonly changed: boolean } {
+  if (entries.length === 0) {
+    return removeCodexConfigTomlHookTrust(raw, hooksPath);
+  }
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const targetKeys = new Set(entries.map((entry) => entry.key));
+  const newBlock = formatVigilCodexHookTrustBlock(entries, eol);
+
+  if (raw.trim().length === 0) {
+    return { content: newBlock, changed: raw !== newBlock };
+  }
+
+  const statements = parseTomlStatements(raw);
+  const markerRanges = findMarkerRanges(raw, statements);
+  const edits: TextEdit[] = [];
+
+  // 清理块外与本次写入 key 完全一致的重复/过期 [hooks.state."<key>"] 表或 dotted key
+  let currentSection: readonly string[] | undefined;
+  let i = 0;
+  while (i < statements.length) {
+    if (isStatementInRanges(i, markerRanges)) {
+      currentSection = undefined;
+      i += 1;
+      continue;
+    }
+    const stmt = statements[i]!;
+    if (stmt.kind === 'table_header') {
+      if (isHooksStateTableHeader(stmt) && targetKeys.has(stmt.path[2]!)) {
+        let removeEndIdx = i;
+        let scan = i + 1;
+        while (scan < statements.length && !isStatementInRanges(scan, markerRanges)) {
+          const scanStmt = statements[scan]!;
+          if (
+            scanStmt.kind === 'table_header' ||
+            scanStmt.kind === 'array_table_header' ||
+            isTomlMarkerComment(raw, scanStmt)
+          ) {
+            break;
+          }
+          removeEndIdx = scan;
+          scan += 1;
+        }
+        edits.push({
+          start: stmt.span.start,
+          end: statements[removeEndIdx]!.span.end,
+          replacement: '',
+        });
+        currentSection = undefined;
+        i = scan;
+        continue;
+      }
+      currentSection = stmt.path;
+      i += 1;
+      continue;
+    }
+    if (stmt.kind === 'array_table_header') {
+      currentSection = undefined;
+      i += 1;
+      continue;
+    }
+    if (stmt.kind === 'key_value') {
+      const dottedKey = resolveHooksStateDottedKey(currentSection, stmt);
+      if (dottedKey !== undefined && targetKeys.has(dottedKey)) {
+        edits.push({ start: stmt.span.start, end: stmt.span.end, replacement: '' });
+      }
+    }
+    i += 1;
+  }
+
+  if (markerRanges.length > 0) {
+    const firstRange = markerRanges[0]!;
+    const firstStart = statements[firstRange.beginIdx]!.span.start;
+    const firstEnd = statements[firstRange.endIdx]!.span.end;
+    const currentBlock = raw.slice(firstStart, firstEnd);
+    if (currentBlock !== newBlock) {
+      edits.push({ start: firstStart, end: firstEnd, replacement: newBlock });
+    }
+    for (let r = 1; r < markerRanges.length; r += 1) {
+      const dupRange = markerRanges[r]!;
+      let dupStart = statements[dupRange.beginIdx]!.span.start;
+      if (dupRange.beginIdx > 0 && statements[dupRange.beginIdx - 1]!.kind === 'blank_or_comment') {
+        const prevRaw = raw.slice(
+          statements[dupRange.beginIdx - 1]!.span.start,
+          statements[dupRange.beginIdx - 1]!.span.end,
+        );
+        if (prevRaw.trim().length === 0) {
+          dupStart = statements[dupRange.beginIdx - 1]!.span.start;
+        }
+      }
+      edits.push({
+        start: dupStart,
+        end: statements[dupRange.endIdx]!.span.end,
+        replacement: '',
+      });
+    }
+
+    if (edits.length === 0) {
+      return { content: raw, changed: false };
+    }
+    const next = cleanupTomlSpacingAfterRemoval(applyTextEdits(raw, edits), eol);
+    return { content: next, changed: next !== raw };
+  }
+
+  const base =
+    edits.length > 0
+      ? cleanupTomlSpacingAfterRemoval(applyTextEdits(raw, edits), eol)
+      : raw;
+  let prefix = base;
+  if (prefix.length > 0 && !prefix.endsWith('\n')) {
+    prefix += eol;
+  }
+  const trimmedTail = prefix.replace(/[ \t\r\n]+$/u, '');
+  const sep =
+    trimmedTail.length === 0
+      ? ''
+      : prefix.endsWith(`${eol}${eol}`) || prefix.endsWith('\n\n')
+        ? ''
+        : eol;
+  const next = `${prefix}${sep}${newBlock}`;
+  return { content: next, changed: next !== raw };
+}
+
+function readCodexHookTrustMapFromToml(raw: string): Map<string, string> {
+  const trustMap = new Map<string, string>();
+  if (raw.trim().length === 0) {
+    return trustMap;
+  }
+  const statements = parseTomlStatements(raw);
+  let currentSection: readonly string[] | undefined;
+  for (const stmt of statements) {
+    if (stmt.kind === 'table_header') {
+      currentSection = stmt.path;
+      continue;
+    }
+    if (stmt.kind === 'array_table_header') {
+      currentSection = undefined;
+      continue;
+    }
+    if (stmt.kind !== 'key_value') continue;
+    const value = unquoteTomlScalarValue(raw.slice(stmt.valueStart, stmt.valueEnd));
+    if (
+      currentSection !== undefined &&
+      currentSection.length === 3 &&
+      currentSection[0] === 'hooks' &&
+      currentSection[1] === 'state' &&
+      samePath(stmt.keyPath, ['trusted_hash'])
+    ) {
+      trustMap.set(currentSection[2]!, value);
+    } else {
+      const dottedKey = resolveHooksStateDottedKey(currentSection, stmt);
+      if (dottedKey !== undefined) {
+        trustMap.set(dottedKey, value);
+      }
+    }
+  }
+  return trustMap;
+}
+
+export function areCodexVigilHooksTrustedSync(
+  hooksPath: string,
+  configTomlPath: string,
+): boolean {
+  let hooksRaw: string;
+  let tomlRaw: string;
+  try {
+    hooksRaw = readFileSync(hooksPath, 'utf8');
+    tomlRaw = readFileSync(configTomlPath, 'utf8');
+  } catch {
+    return false;
+  }
+  let hooksObj: Record<string, unknown>;
+  try {
+    hooksObj = parseJsoncObject(hooksRaw, hooksPath);
+  } catch {
+    return false;
+  }
+  const entries = collectVigilCodexHookTrustEntries(hooksPath, asRecord(hooksObj.hooks));
+  if (entries.length === 0) {
+    return false;
+  }
+  const trustMap = readCodexHookTrustMapFromToml(tomlRaw);
+  return entries.every((entry) => trustMap.get(entry.key) === entry.hash);
+}
+
 function isCodexFeaturesHooksEnabledSync(configTomlPath: string): boolean {
   let raw: string;
   try {
@@ -2919,10 +3487,22 @@ export async function installCodexHook(
       ? await removeManagedCodexRulesFile(rulesPath)
       : false;
 
-    const featuresHooksRolledBack =
-      options.rollbackFeaturesHooks === true
-        ? await rollbackCodexHooksFeatureEnabled(configTomlPath)
-        : false;
+    const tomlRaw = await readOptionalTextFile(configTomlPath);
+    let trustRemoved = false;
+    let featuresHooksRolledBack = false;
+    if (tomlRaw !== undefined) {
+      const trustRes = removeCodexConfigTomlHookTrust(tomlRaw, hooksPath);
+      trustRemoved = trustRes.changed;
+      let nextToml = trustRes.content;
+      if (options.rollbackFeaturesHooks === true) {
+        const featuresRes = removeCodexConfigTomlFeaturesHooks(nextToml);
+        featuresHooksRolledBack = featuresRes.changed;
+        nextToml = featuresRes.content;
+      }
+      if (trustRemoved || featuresHooksRolledBack) {
+        await writeTextFilePreservingSymlink(configTomlPath, nextToml);
+      }
+    }
 
     return {
       hooksPath,
@@ -2931,7 +3511,7 @@ export async function installCodexHook(
       cliDistPath,
       hookCommand,
       installed: false,
-      changed: hooksChanged || rulesFileRemoved || featuresHooksRolledBack,
+      changed: hooksChanged || rulesFileRemoved || trustRemoved || featuresHooksRolledBack,
       rulesFileRemoved,
       featuresHooksRolledBack,
     };
@@ -2957,7 +3537,14 @@ export async function installCodexHook(
     const nextRaw = updateTopLevelJsoncProperty(raw ?? '', 'hooks', nextHooks);
     await writeTextFilePreservingSymlink(hooksPath, nextRaw);
   }
-  const tomlChanged = await ensureCodexHooksFeatureEnabled(configTomlPath);
+  const tomlRaw = (await readOptionalTextFile(configTomlPath)) ?? '';
+  const featuresRes = updateCodexConfigTomlFeaturesHooks(tomlRaw);
+  const trustEntries = collectVigilCodexHookTrustEntries(hooksPath, nextHooks);
+  const trustRes = updateCodexConfigTomlHookTrust(featuresRes.content, hooksPath, trustEntries);
+  const tomlChanged = featuresRes.changed || trustRes.changed;
+  if (tomlChanged) {
+    await writeTextFilePreservingSymlink(configTomlPath, trustRes.content);
+  }
   return {
     hooksPath,
     configTomlPath,

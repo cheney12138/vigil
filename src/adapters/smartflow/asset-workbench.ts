@@ -8,6 +8,7 @@ import type { ReplayInvocationSample } from '../../domain/artifact-effectiveness
 import {
   auditLegacyActiveAssets,
   buildUpgradeMigrationNotice,
+  clearRuleDocClauseCache,
   isWorkflowCoveredByActiveSkills,
   type DistilledObservabilitySnapshot,
 } from '../../domain/distillation/index.js';
@@ -30,6 +31,7 @@ import { listExecutableSkillsSync } from '../managed-artifacts/fs-executable-ski
 import { FsHandbookStore } from '../managed-artifacts/fs-handbook-store.js';
 import type { VigilPathOptions } from '../managed-artifacts/paths.js';
 import { DistillPolicyStore } from './distill-policy-store.js';
+export { ensureTraceDbPerformanceIndexes } from './workbench/workbench-types.js';
 import {
   applyPromote,
   applyTerminalDismiss,
@@ -625,6 +627,7 @@ export class SqliteAssetWorkbenchAdapter implements AssetWorkbenchPort {
         observability: emptyObservabilitySnapshot(nowMs),
       };
     } finally {
+      clearRuleDocClauseCache();
       try {
         db.close();
       } catch {

@@ -153,6 +153,7 @@ struct LocalHooksSectionView: View {
     static let conflictTabVisibleLimit = 12
 
     let store: PulseStore
+    let embeddedInDisclosure: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedTab: LocalHooksPresentation.FilterTab
@@ -160,13 +161,45 @@ struct LocalHooksSectionView: View {
     @State private var confirmUninstallHookId: String?
     @State private var showAllFilteredHooks: Bool = false
 
+    @MainActor
+    static func disclosureSummary(for store: PulseStore) -> (text: String, hasConflicts: Bool) {
+        guard let snapshot = store.localHooksSnapshot else {
+            return (store.isLocalHooksLoading ? "正在扫描…" : "未扫描", false)
+        }
+        let externalCount = snapshot.items.isEmpty
+            ? snapshot.summary.externalCount
+            : snapshot.items.reduce(into: 0) { count, item in
+                if !item.isVigil {
+                    count += 1
+                }
+            }
+        let conflictCount = snapshot.items.isEmpty
+            ? snapshot.summary.conflictCount
+            : snapshot.items.reduce(into: 0) { count, item in
+                if !item.isVigil
+                    && item.status == .active
+                    && (item.riskLevel == .high || item.riskLevel == .warn) {
+                    count += 1
+                }
+            }
+        if externalCount == 0 {
+            return ("未发现外部 Hook", false)
+        }
+        if conflictCount > 0 {
+            return ("\(externalCount) 个外部 · \(conflictCount) 项风险", true)
+        }
+        return ("\(externalCount) 个外部 · 0 冲突", false)
+    }
+
     init(
         store: PulseStore,
         initialTab: LocalHooksPresentation.FilterTab = .external,
         initialExpandedHookIds: Set<String> = [],
-        initialConfirmUninstallHookId: String? = nil
+        initialConfirmUninstallHookId: String? = nil,
+        embeddedInDisclosure: Bool = false
     ) {
         self.store = store
+        self.embeddedInDisclosure = embeddedInDisclosure
         self._selectedTab = State(initialValue: initialTab)
         self._expandedHookIds = State(initialValue: initialExpandedHookIds)
         self._confirmUninstallHookId = State(initialValue: initialConfirmUninstallHookId)
@@ -225,12 +258,24 @@ struct LocalHooksSectionView: View {
         let snapshot = store.localHooksSnapshot
         let derived = computeDerivedState(from: snapshot)
 
-        VigilSettingsSection("本机 Hook 盘点与冲突治理") {
-            headerAndFilterArea(snapshot: snapshot, derived: derived)
+        Group {
+            if embeddedInDisclosure {
+                VStack(spacing: 0) {
+                    headerAndFilterArea(snapshot: snapshot, derived: derived)
 
-            VigilSettingsDivider()
+                    VigilSettingsDivider()
 
-            hooksListArea(snapshot: snapshot, filteredItems: derived.filteredItems)
+                    hooksListArea(snapshot: snapshot, filteredItems: derived.filteredItems)
+                }
+            } else {
+                VigilSettingsSection("本机 Hook 盘点与冲突治理") {
+                    headerAndFilterArea(snapshot: snapshot, derived: derived)
+
+                    VigilSettingsDivider()
+
+                    hooksListArea(snapshot: snapshot, filteredItems: derived.filteredItems)
+                }
+            }
         }
         .onAppear {
             if store.localHooksSnapshot == nil && store.isConnected && !store.isLocalHooksLoading {
@@ -336,7 +381,7 @@ struct LocalHooksSectionView: View {
                 store.dismissLocalHooksFeedback()
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(VigilSettingsTypography.captionStrong)
                     .foregroundStyle(VigilSettingsTheme.metaText)
                     .frame(width: 18, height: 18)
                     .contentShape(Rectangle())
@@ -656,7 +701,7 @@ private struct LocalHookRowView: View, Equatable {
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                RoundedRectangle(cornerRadius: VigilSettingsRadius.inset, style: .continuous)
                                     .fill(PulsePalette.coral.opacity(0.14))
                             )
                             .lineLimit(1)
@@ -734,7 +779,7 @@ private struct LocalHookRowView: View, Equatable {
     private var expandChevronButton: some View {
         Button(action: onToggleExpand) {
             Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
+                .font(VigilSettingsTypography.captionStrong)
                 .foregroundStyle(VigilSettingsTheme.metaText)
                 .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 .frame(width: 20, height: 22)
